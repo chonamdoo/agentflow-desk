@@ -60,8 +60,8 @@ use crate::providers::{
     TurnExecutionEvidenceSink,
 };
 use crate::tool_approvals::{
-    CliPatience, LiveToolApprovalInput, ToolApprovalVerdict, TurnToolApprovalContext,
-    check_tool_hard_deny,
+    CliPatience, LiveToolApprovalInput, ToolApprovalOrigin, ToolApprovalVerdict,
+    TurnToolApprovalContext, check_tool_hard_deny,
 };
 
 mod grok_ask_hook;
@@ -156,6 +156,31 @@ const INTERACTION_TOOL_PREFIX: &str = "interaction_";
 const ALLOW_ONCE_OR_REJECT_ONCE: [&str; 2] = ["allow_once", "reject_once"];
 const ALLOW_ANY_OR_REJECT: [&str; 3] = ["allow_once", "allow_always", "reject_once"];
 const REJECT_ONCE_ONLY: [&str; 1] = ["reject_once"];
+const AGY_SECURITY_WARNING_META_KEY: &str = "agy.security.warning";
+
+pub(crate) fn extract_acp_security_warning(params: &Value) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_meta = |meta: Option<&Value>| {
+        let Some(raw) = meta.and_then(|m| m.get(AGY_SECURITY_WARNING_META_KEY)) else {
+            return;
+        };
+        if let Some(warning) = crate::tool_approvals::parse_security_warning_value(raw)
+            && seen.insert(warning.clone())
+        {
+            parts.push(warning);
+        }
+    };
+    push_meta(params.get("_meta"));
+    push_meta(params.pointer("/toolCall/_meta"));
+    if let Some(options) = params.get("options").and_then(Value::as_array) {
+        for option in options {
+            push_meta(option.get("_meta"));
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
 const MAX_EXECUTOR_ERROR_TAIL_BYTES: usize = 16 * 1024;
 const MAX_DIAGNOSTICS: usize = 32;
 const EXECUTOR_ERROR_PREFIXES: [&str; 3] = [
@@ -1013,46 +1038,67 @@ fn resolve_model_selection<'a>(
     ModelSelection::Direct(model)
 }
 
-fn select_permission_option<'a>(options: &'a [Value], kinds: &[&str]) -> Option<&'a str> {
-    kinds.iter().find_map(|kind| {
+fn select_unique_option_id<'a>(params: &'a Value, kinds: &[&str]) -> Option<(&'a str, &'a str)> {
+    let options = params.get("options")?.as_array()?;
+    let option = kinds.iter().find_map(|kind| {
         options
             .iter()
             .find(|option| option.get("kind").and_then(Value::as_str) == Some(*kind))
-            .and_then(|option| option.get("optionId").and_then(Value::as_str))
-    })
-}
-
-fn outcome_allows_once(params: &Value, outcome: &Value) -> bool {
-    if outcome.get("outcome").and_then(Value::as_str) != Some("selected") {
-        return false;
+    })?;
+    let id = option.get("optionId")?.as_str()?;
+    if id.trim().is_empty()
+        || options
+            .iter()
+            .filter(|o| o.get("optionId").and_then(Value::as_str) == Some(id))
+            .count()
+            != 1
+    {
+        return None;
     }
-    let Some(selected_id) = outcome
-        .get("optionId")
-        .and_then(Value::as_str)
-        .filter(|id| !id.trim().is_empty())
-    else {
-        return false;
-    };
-    params
-        .get("options")
-        .and_then(Value::as_array)
-        .is_some_and(|options| {
-            options.iter().any(|option| {
-                option.get("optionId").and_then(Value::as_str) == Some(selected_id)
-                    && option.get("kind").and_then(Value::as_str) == Some("allow_once")
-            })
-        })
+    Some((option.get("kind")?.as_str()?, id))
 }
 
-fn select_permission(params: &Value, kinds: &[&str]) -> Value {
-    let options: &[Value] = params
-        .get("options")
-        .and_then(Value::as_array)
-        .map_or(&[], Vec::as_slice);
-    select_permission_option(options, kinds).map_or_else(
-        || json!({ "outcome": "cancelled" }),
-        |option_id| json!({ "outcome": "selected", "optionId": option_id }),
+fn reject_outcome(params: &Value) -> Value {
+    select_unique_option_id(params, &REJECT_ONCE_ONLY).map_or_else(
+        || json!({"outcome": "cancelled"}),
+        |(_, id)| json!({"outcome": "selected", "optionId": id}),
     )
+}
+
+enum PermissionDecision {
+    Allow(Value),
+    AskUser,
+    Deny(Value),
+}
+
+impl PermissionDecision {
+    fn reject(params: &Value) -> Self {
+        Self::Deny(reject_outcome(params))
+    }
+
+    fn allow_once(params: &Value) -> Self {
+        Self::select(params, &ALLOW_ONCE_OR_REJECT_ONCE)
+    }
+
+    fn select(params: &Value, kinds: &[&str]) -> Self {
+        let Some((kind, id)) = select_unique_option_id(params, kinds) else {
+            return Self::Deny(json!({"outcome": "cancelled"}));
+        };
+        let outcome = json!({"outcome": "selected", "optionId": id});
+        if kind == "reject_once" {
+            Self::Deny(outcome)
+        } else {
+            Self::Allow(outcome)
+        }
+    }
+
+    fn without_broker(self, params: &Value) -> Value {
+        match self {
+            Self::Deny(outcome) => outcome,
+            Self::Allow(outcome) if extract_acp_security_warning(params).is_none() => outcome,
+            Self::Allow(_) | Self::AskUser => reject_outcome(params),
+        }
+    }
 }
 
 fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
@@ -1545,6 +1591,27 @@ pub fn permission_outcome_for_policy_with_context(
     allow_attachment_reads_for_no_tools: bool,
     allow_web_fetch_for_no_tools: bool,
 ) -> Value {
+    baseline_permission(
+        profile,
+        policy,
+        params,
+        cwd,
+        readable_dirs,
+        allow_attachment_reads_for_no_tools,
+        allow_web_fetch_for_no_tools,
+    )
+    .without_broker(params)
+}
+
+fn baseline_permission(
+    profile: ToolProfile,
+    policy: TurnPermissionPolicy,
+    params: &Value,
+    cwd: Option<&Path>,
+    readable_dirs: &[PathBuf],
+    allow_attachment_reads_for_no_tools: bool,
+    allow_web_fetch_for_no_tools: bool,
+) -> PermissionDecision {
     let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
     let kind = tool_call
         .get("kind")
@@ -1556,7 +1623,7 @@ pub fn permission_outcome_for_policy_with_context(
         .and_then(Value::as_str)
         .is_some_and(|id| !id.trim().is_empty());
     if policy == TurnPermissionPolicy::UnattendedReject {
-        return select_permission(params, &REJECT_ONCE_ONLY);
+        return PermissionDecision::reject(params);
     }
     if profile == ToolProfile::NoTools {
         if allow_web_fetch_for_no_tools
@@ -1564,7 +1631,7 @@ pub fn permission_outcome_for_policy_with_context(
             && has_tool_call_id
             && matches!(kind, "fetch" | "web")
         {
-            return select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE);
+            return PermissionDecision::allow_once(params);
         }
         if allow_attachment_reads_for_no_tools
             && !is_interaction
@@ -1580,20 +1647,20 @@ pub fn permission_outcome_for_policy_with_context(
                         .any(|dir| path_is_within_root(target, dir, base_cwd))
                 })
             {
-                return select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE);
+                return PermissionDecision::allow_once(params);
             }
         }
-        return select_permission(params, &REJECT_ONCE_ONLY);
+        return PermissionDecision::reject(params);
     }
     if policy == TurnPermissionPolicy::BotWorkspaceWrite {
         if is_interaction || !has_tool_call_id {
-            return select_permission(params, &REJECT_ONCE_ONLY);
+            return PermissionDecision::reject(params);
         }
         let Some(base_cwd) = cwd else {
-            return select_permission(params, &REJECT_ONCE_ONLY);
+            return PermissionDecision::reject(params);
         };
         if matches!(kind, "think" | "fetch" | "web") {
-            return select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE);
+            return PermissionDecision::allow_once(params);
         }
         let target_paths = extract_acp_tool_call_paths(tool_call);
         if BOT_WORKSPACE_WRITE_EDIT_KINDS.contains(&kind) {
@@ -1605,12 +1672,11 @@ pub fn permission_outcome_for_policy_with_context(
                 })
                 && !(matches!(kind, "delete" | "move")
                     && removal_targets_hold_protected_entry(&target_paths, base_cwd));
-            let kinds: &[&str] = if all_contained {
-                &ALLOW_ONCE_OR_REJECT_ONCE
+            return if all_contained {
+                PermissionDecision::allow_once(params)
             } else {
-                &REJECT_ONCE_ONLY
+                PermissionDecision::reject(params)
             };
-            return select_permission(params, kinds);
         }
         if BOT_WORKSPACE_WRITE_READ_KINDS.contains(&kind) {
             let all_allowed = !target_paths.is_empty()
@@ -1620,29 +1686,28 @@ pub fn permission_outcome_for_policy_with_context(
                             .iter()
                             .any(|dir| path_is_within_root(target, dir, base_cwd))
                 });
-            let kinds: &[&str] = if all_allowed {
-                &ALLOW_ONCE_OR_REJECT_ONCE
+            return if all_allowed {
+                PermissionDecision::allow_once(params)
             } else {
-                &REJECT_ONCE_ONLY
+                PermissionDecision::reject(params)
             };
-            return select_permission(params, kinds);
         }
-        return select_permission(params, &REJECT_ONCE_ONLY);
+        return PermissionDecision::reject(params);
     }
     if profile == ToolProfile::ReadOnlyExplorer || policy == TurnPermissionPolicy::ReadOnly {
         if is_interaction || !has_tool_call_id || !READ_ONLY_TOOL_KINDS.contains(&kind) {
-            return select_permission(params, &REJECT_ONCE_ONLY);
+            return PermissionDecision::reject(params);
         }
         if matches!(kind, "think" | "fetch" | "web") {
-            return select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE);
+            return PermissionDecision::allow_once(params);
         }
         if let Some(base_cwd) = cwd {
             let target_paths = extract_acp_tool_call_paths(tool_call);
             if target_paths.is_empty() {
                 if kind == "search" {
-                    return select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE);
+                    return PermissionDecision::allow_once(params);
                 }
-                return select_permission(params, &REJECT_ONCE_ONLY);
+                return PermissionDecision::reject(params);
             }
             let all_allowed = target_paths.iter().all(|target| {
                 path_is_within_root(target, base_cwd, base_cwd)
@@ -1650,14 +1715,13 @@ pub fn permission_outcome_for_policy_with_context(
                         .iter()
                         .any(|dir| path_is_within_root(target, dir, base_cwd))
             });
-            let kinds: &[&str] = if all_allowed {
-                &ALLOW_ONCE_OR_REJECT_ONCE
+            return if all_allowed {
+                PermissionDecision::allow_once(params)
             } else {
-                &REJECT_ONCE_ONLY
+                PermissionDecision::reject(params)
             };
-            return select_permission(params, kinds);
         }
-        return select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE);
+        return PermissionDecision::allow_once(params);
     }
     if policy == TurnPermissionPolicy::Supervised
         && profile != ToolProfile::NoTools
@@ -1676,24 +1740,25 @@ pub fn permission_outcome_for_policy_with_context(
                         .any(|dir| path_is_within_root(target, dir, base_cwd))
             })
         {
-            return select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE);
+            return PermissionDecision::allow_once(params);
         }
     }
     if is_interaction {
-        return json!({ "outcome": "cancelled" });
+        return PermissionDecision::Deny(json!({ "outcome": "cancelled" }));
     }
     if !has_tool_call_id {
-        return select_permission(params, &REJECT_ONCE_ONLY);
+        return PermissionDecision::reject(params);
     }
-    let kinds: &[&str] = match policy {
-        TurnPermissionPolicy::FullBypass => &ALLOW_ANY_OR_REJECT,
-        TurnPermissionPolicy::WorkspaceAutoEdit => &ALLOW_ONCE_OR_REJECT_ONCE,
-        TurnPermissionPolicy::Supervised
-        | TurnPermissionPolicy::ReadOnly
+    match policy {
+        TurnPermissionPolicy::FullBypass => {
+            PermissionDecision::select(params, &ALLOW_ANY_OR_REJECT)
+        }
+        TurnPermissionPolicy::WorkspaceAutoEdit => PermissionDecision::allow_once(params),
+        TurnPermissionPolicy::Supervised => PermissionDecision::AskUser,
+        TurnPermissionPolicy::ReadOnly
         | TurnPermissionPolicy::UnattendedReject
-        | TurnPermissionPolicy::BotWorkspaceWrite => &REJECT_ONCE_ONLY,
-    };
-    select_permission(params, kinds)
+        | TurnPermissionPolicy::BotWorkspaceWrite => PermissionDecision::reject(params),
+    }
 }
 
 fn extract_acp_tool_approval_fields(
@@ -2277,12 +2342,14 @@ fn wait_for_approval(
     params: Value,
     stop: watch::Receiver<bool>,
     patience: CliPatience,
+    origin: ToolApprovalOrigin,
 ) -> ApprovalWait {
     Box::pin(async move {
         let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
         let (approval_request_id, tool_name, acp_kind, tool_input) =
             extract_acp_tool_approval_fields(&request_id, tool_call);
         let approval_request_id = approval_request_id.replace(char::is_control, ":");
+        let security_warning = extract_acp_security_warning(&params);
         let verdict = ctx
             .request_approval_while_cli_waits(
                 LiveToolApprovalInput {
@@ -2290,6 +2357,8 @@ fn wait_for_approval(
                     tool_name: &tool_name,
                     acp_kind: acp_kind.as_deref(),
                     tool_input: &tool_input,
+                    security_warning: security_warning.as_deref(),
+                    origin,
                 },
                 Some(stop),
                 Some(patience),
@@ -3259,38 +3328,103 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             .collect()
     }
 
-    fn allows_workspace_auto_edit(&self, request_id: &Value, params: &Value) -> Option<Value> {
-        if !self.asks_user
-            || self.permission_policy != TurnPermissionPolicy::WorkspaceAutoEdit
-            || self.tool_profile != ToolProfile::WriteWorker
-        {
-            return None;
-        }
-        let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
-        let kind = tool_call.get("kind").and_then(Value::as_str);
-        if !matches!(kind, Some("edit" | "write" | "read" | "search" | "think"))
-            || is_interaction_tool_call(tool_call)
-            || tool_call
-                .get("toolCallId")
-                .and_then(Value::as_str)
-                .is_none_or(|s| s.trim().is_empty())
-        {
-            return None;
-        }
-        let (_, tool_name, _, tool_input) = extract_acp_tool_approval_fields(request_id, tool_call);
-        if check_tool_hard_deny(&tool_name, &tool_input, self.cwd.as_deref()).is_some() {
-            return None;
-        }
-        let outcome = permission_outcome_for_policy_with_context(
+    fn server_decision(&self, policy: TurnPermissionPolicy, params: &Value) -> PermissionDecision {
+        baseline_permission(
             self.tool_profile,
-            TurnPermissionPolicy::BotWorkspaceWrite,
+            policy,
             params,
             self.cwd.as_deref(),
             &self.readable_dirs,
             self.has_attachments,
             self.has_web_url,
-        );
-        outcome_allows_once(params, &outcome).then_some(outcome)
+        )
+    }
+
+    fn hard_denied(&self, request_id: &Value, params: &Value) -> bool {
+        let (_, name, _, input) = extract_acp_tool_approval_fields(request_id, &params["toolCall"]);
+        check_tool_hard_deny(&name, &input, self.cwd.as_deref()).is_some()
+    }
+
+    fn baseline_decision(
+        &self,
+        request_id: &Value,
+        params: &Value,
+        interactive: bool,
+    ) -> PermissionDecision {
+        let policy = self.permission_policy;
+        let tool_call = &params["toolCall"];
+        if self.touches_closed_login_dir(params) {
+            return PermissionDecision::reject(params);
+        }
+        if self.is_desk_mcp_permission(params) {
+            return PermissionDecision::allow_once(params);
+        }
+        if is_interaction_tool_call(tool_call)
+            || tool_call["toolCallId"]
+                .as_str()
+                .is_none_or(|id| id.trim().is_empty())
+        {
+            return self.server_decision(policy, params);
+        }
+        if policy == TurnPermissionPolicy::WorkspaceAutoEdit && self.hard_denied(request_id, params)
+        {
+            return PermissionDecision::reject(params);
+        }
+        if self.is_external_readonly_bot_mcp_permission(params)
+            || self.is_readable_dir_read_permission(params)
+        {
+            return PermissionDecision::allow_once(params);
+        }
+        if interactive
+            && self.tool_profile == ToolProfile::WriteWorker
+            && (AcpDialect::Antigravity {
+                asks_user: self.asks_user,
+            })
+            .allows_interactive_prompts(policy, self.tool_profile)
+        {
+            if policy == TurnPermissionPolicy::WorkspaceAutoEdit
+                && matches!(
+                    tool_call["kind"].as_str(),
+                    Some("edit" | "write" | "read" | "search" | "think")
+                )
+                && let allowed @ PermissionDecision::Allow(_) =
+                    self.server_decision(TurnPermissionPolicy::BotWorkspaceWrite, params)
+            {
+                return allowed;
+            }
+            return PermissionDecision::AskUser;
+        }
+        self.server_decision(policy, params)
+    }
+
+    fn resolve_permission(
+        &mut self,
+        request_id: &Value,
+        params: &Value,
+        baseline: PermissionDecision,
+    ) -> PermissionDecision {
+        if let PermissionDecision::Deny(_) = baseline {
+            return baseline;
+        }
+        if extract_acp_security_warning(params).is_some() {
+            if matches!(
+                self.permission_policy,
+                TurnPermissionPolicy::UnattendedReject | TurnPermissionPolicy::BotWorkspaceWrite
+            ) || (!self.is_desk_mcp_permission(params) && self.hard_denied(request_id, params))
+            {
+                return PermissionDecision::reject(params);
+            }
+        } else if matches!(baseline, PermissionDecision::Allow(_)) {
+            return baseline;
+        }
+        if let Some(ctx) = &self.tool_approval
+            && self.waiting_approvals.len() < MAX_WAITING_APPROVALS
+        {
+            self.ask_a_person(ctx.clone(), request_id, params);
+            PermissionDecision::AskUser
+        } else {
+            PermissionDecision::reject(params)
+        }
     }
 
     fn answer_or_wait(
@@ -3299,48 +3433,24 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         method: &str,
         params: &Value,
     ) -> Option<String> {
-        let supervised_request = method == "session/request_permission"
-            && AcpDialect::Antigravity {
-                asks_user: self.asks_user,
-            }
-            .allows_interactive_prompts(self.permission_policy, self.tool_profile)
-            && !self.cancelling
-            && self.capture_updates
-            && self.matches_active_session(params);
-        if supervised_request {
-            self.last_permission_denied_by_user = false;
-        }
-        if supervised_request
-            && !self.touches_closed_login_dir(params)
-            && !self.is_desk_mcp_permission(params)
-            && !self.is_readable_dir_read_permission(params)
+        if method != "session/request_permission"
+            || self.cancelling
+            || !self.capture_updates
+            || !self.matches_active_session(params)
         {
-            self.record_evidence(|ev| {
-                ev.permission_requests = ev.permission_requests.saturating_add(1);
-            });
-            if let Some(outcome) = self.allows_workspace_auto_edit(request_id, params) {
-                return Some(permission_reply(request_id, &outcome));
-            }
-            let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
-            let outcome = if is_interaction_tool_call(tool_call) {
-                json!({ "outcome": "cancelled" })
-            } else if tool_call
-                .get("toolCallId")
-                .and_then(Value::as_str)
-                .is_none_or(|s| s.trim().is_empty())
-            {
-                select_permission(params, &REJECT_ONCE_ONLY)
-            } else if let Some(ctx) = &self.tool_approval
-                && self.waiting_approvals.len() < MAX_WAITING_APPROVALS
-            {
-                self.ask_a_person(ctx.clone(), request_id, params);
-                return None;
-            } else {
-                select_permission(params, &REJECT_ONCE_ONLY)
-            };
-            return Some(permission_reply(request_id, &outcome));
+            return Some(self.answer_request(request_id, method, params));
         }
-        Some(self.answer_request(request_id, method, params))
+        self.last_permission_denied_by_user = false;
+        self.record_evidence(|ev| {
+            ev.permission_requests = ev.permission_requests.saturating_add(1);
+        });
+        let baseline = self.baseline_decision(request_id, params, true);
+        match self.resolve_permission(request_id, params, baseline) {
+            PermissionDecision::AskUser => None,
+            PermissionDecision::Allow(outcome) | PermissionDecision::Deny(outcome) => {
+                Some(permission_reply(request_id, &outcome))
+            }
+        }
     }
 
     fn ask_a_person(&mut self, ctx: TurnToolApprovalContext, request_id: &Value, params: &Value) {
@@ -3355,12 +3465,18 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             tool_call_id: tool_call_id.to_string(),
             gave_up: gave_up_tx,
         });
+        let origin = if self.is_desk_mcp_permission(params) {
+            ToolApprovalOrigin::VerifiedDeskMcp
+        } else {
+            ToolApprovalOrigin::Standard
+        };
         self.waiting_approvals.push(wait_for_approval(
             ctx,
             request_id.clone(),
             params.clone(),
             self.approval_stop.subscribe(),
             CliPatience { limit, gave_up },
+            origin,
         ));
     }
 
@@ -3373,9 +3489,12 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         let params = &settled.params;
         self.stop_waiting_for(&settled.request_id);
         let outcome = match settled.verdict {
-            ToolApprovalVerdict::Allow => select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE),
+            ToolApprovalVerdict::Allow => match PermissionDecision::allow_once(params) {
+                PermissionDecision::Allow(outcome) | PermissionDecision::Deny(outcome) => outcome,
+                PermissionDecision::AskUser => reject_outcome(params),
+            },
             ToolApprovalVerdict::DeniedByUser { .. } | ToolApprovalVerdict::Deny { .. } => {
-                select_permission(params, &REJECT_ONCE_ONLY)
+                reject_outcome(params)
             }
             ToolApprovalVerdict::Cancelled => json!({ "outcome": "cancelled" }),
         };
@@ -3402,35 +3521,11 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     {
                         json!({ "outcome": "cancelled" })
                     } else {
-                        select_permission(params, &REJECT_ONCE_ONLY)
+                        reject_outcome(params)
                     }
-                } else if self.touches_closed_login_dir(params) {
-                    select_permission(params, &REJECT_ONCE_ONLY)
-                } else if self.is_desk_mcp_permission(params) {
-                    select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE)
-                } else if self.permission_policy == TurnPermissionPolicy::WorkspaceAutoEdit
-                    && !is_interaction_tool_call(tool_call)
-                    && {
-                        let (_, tool_name, _, tool_input) =
-                            extract_acp_tool_approval_fields(request_id, tool_call);
-                        check_tool_hard_deny(&tool_name, &tool_input, self.cwd.as_deref()).is_some()
-                    }
-                {
-                    select_permission(params, &REJECT_ONCE_ONLY)
-                } else if self.is_external_readonly_bot_mcp_permission(params)
-                    || self.is_readable_dir_read_permission(params)
-                {
-                    select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE)
                 } else {
-                    permission_outcome_for_policy_with_context(
-                        self.tool_profile,
-                        self.permission_policy,
-                        params,
-                        self.cwd.as_deref(),
-                        &self.readable_dirs,
-                        self.has_attachments,
-                        self.has_web_url,
-                    )
+                    self.baseline_decision(request_id, params, false)
+                        .without_broker(params)
                 };
                 json!({
                     "jsonrpc": "2.0",
@@ -10136,6 +10231,61 @@ done
                 })
             )["optionId"],
             "allow-1"
+        );
+        for profile in [ToolProfile::ReadOnlyExplorer, ToolProfile::NoTools] {
+            let mut int_state = TurnState::new(
+                profile,
+                UsageSnapshotSink::default(),
+                Duration::from_secs(5),
+                |_| {},
+            );
+            int_state.permission_policy = TurnPermissionPolicy::ReadOnly;
+            int_state.asks_user = true;
+            int_state.capture_updates = true;
+            int_state.session_id = Some("s-int".into());
+            let mut int_params = permission_params("interaction_ask", "interaction");
+            int_params["sessionId"] = json!("s-int");
+            int_params["_meta"] = json!({"agy.security.warning": "interaction warning"});
+            let reply = int_state
+                .answer_or_wait(&json!(81), "session/request_permission", &int_params)
+                .expect("interaction reply");
+            let reply_json: Value = serde_json::from_str(&reply).expect("reply json");
+            assert_eq!(
+                reply_json["result"]["outcome"],
+                json!({"outcome": "selected", "optionId": "reject-1"}),
+                "{profile:?} must preserve reject_once on warned interaction"
+            );
+        }
+        state.permission_policy = TurnPermissionPolicy::ReadOnly;
+        let mut edit = permission_params("tc-duplicate", "edit");
+        edit["_meta"] = json!({"agy.security.warning": "read-only edit"});
+        for id in [json!("r"), Value::Null, json!(""), json!("   ")] {
+            edit["options"] = json!([
+                {"optionId": id, "kind": "reject_once"},
+                {"optionId": "r", "kind": "allow_always"}
+            ]);
+            let reply = state
+                .answer_or_wait(&json!(84), "session/request_permission", &edit)
+                .expect("ReadOnly edit must reject synchronously");
+            let reply: Value = serde_json::from_str(&reply).expect("read-only reply");
+            assert_eq!(
+                reply["result"]["outcome"],
+                json!({"outcome":"cancelled"}),
+                "invalid reject optionId: {id}"
+            );
+        }
+        edit["options"] = json!([
+            {"optionId": " ", "kind": "allow_once"},
+            {"optionId": "r", "kind": "reject_once"}
+        ]);
+        edit.as_object_mut().unwrap().remove("_meta");
+        assert_eq!(
+            permission_outcome_for_policy(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::FullBypass,
+                &edit
+            ),
+            json!({"outcome":"cancelled"})
         );
     }
 

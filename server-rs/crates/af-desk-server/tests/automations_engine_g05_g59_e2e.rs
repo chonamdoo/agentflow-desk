@@ -2248,6 +2248,7 @@ async fn issue_2582_session_triggers_emit_once_and_do_not_loop() {
             tool_name: "Bash",
             tool_input: &json!({ "command": "echo ok" }),
             risk_level: af_desk_db::session_tool_approvals::ToolApprovalRiskLevel::Low,
+            security_warning: None,
             action_hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             created_at: "2026-12-27T00:00:00Z",
             expires_at: "2026-12-27T00:10:00Z",

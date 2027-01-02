@@ -76,6 +76,7 @@ struct ApprovalRowUpdate {
     approval_id: String,
     new_tool_name: String,
     new_tool_input_json: String,
+    new_security_warning: Option<String>,
 }
 
 #[derive(Debug)]
@@ -476,12 +477,26 @@ fn apply_scrub_transaction(
         .map_err(|err| format!("트랜잭션 시작 실패: {err}"))?;
     let plan = collect_plan(&tx)?;
     let mut updated = 0usize;
+    let has_security_warning_col = plan.has_security_warning_column;
     for item in &plan.approval_updates {
-        tx.execute(
-            "UPDATE session_tool_approvals SET tool_name = ?1, tool_input_json = ?2 WHERE approval_id = ?3",
-            params![item.new_tool_name, item.new_tool_input_json, item.approval_id],
-        )
-        .map_err(|err| format!("session_tool_approvals 갱신 실패: {err}"))?;
+        if has_security_warning_col {
+            tx.execute(
+                "UPDATE session_tool_approvals SET tool_name = ?1, tool_input_json = ?2, security_warning = ?3 WHERE approval_id = ?4",
+                params![
+                    item.new_tool_name,
+                    item.new_tool_input_json,
+                    item.new_security_warning,
+                    item.approval_id
+                ],
+            )
+            .map_err(|err| format!("session_tool_approvals 갱신 실패: {err}"))?;
+        } else {
+            tx.execute(
+                "UPDATE session_tool_approvals SET tool_name = ?1, tool_input_json = ?2 WHERE approval_id = ?3",
+                params![item.new_tool_name, item.new_tool_input_json, item.approval_id],
+            )
+            .map_err(|err| format!("session_tool_approvals 갱신 실패: {err}"))?;
+        }
         updated += 1;
         on_row_updated(updated)?;
     }
@@ -523,11 +538,28 @@ fn purge_sqlite_residual_bytes(conn: &Connection) -> Result<(), String> {
 
 struct ScrubPlan {
     approvals_table_present: bool,
+    has_security_warning_column: bool,
     approvals_scanned: usize,
     approval_updates: Vec<ApprovalRowUpdate>,
     events_scanned: usize,
     event_updates: Vec<EventRowUpdate>,
     events_skipped_invalid_json: usize,
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info(`{table}`)"))
+        .map_err(|err| format!("테이블 컬럼 확인 실패 ({table}): {err}"))?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|err| format!("테이블 컬럼 읽기 실패 ({table}): {err}"))?;
+    for row in rows {
+        if row.map_err(|err| format!("테이블 컬럼 항목 실패 ({table}): {err}"))? == column
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn table_exists(conn: &Connection, table: &str) -> Result<bool, String> {
@@ -553,11 +585,19 @@ fn collect_plan(conn: &Connection) -> Result<ScrubPlan, String> {
 
     let mut approvals_scanned = 0usize;
     let mut approval_updates = Vec::new();
+    let has_security_warning_column = if approvals_table_present {
+        table_has_column(conn, "session_tool_approvals", "security_warning")?
+    } else {
+        false
+    };
     if approvals_table_present {
+        let sql = if has_security_warning_column {
+            "SELECT approval_id, tool_name, tool_input_json, security_warning FROM session_tool_approvals ORDER BY approval_id"
+        } else {
+            "SELECT approval_id, tool_name, tool_input_json, NULL FROM session_tool_approvals ORDER BY approval_id"
+        };
         let mut stmt = conn
-            .prepare(
-                "SELECT approval_id, tool_name, tool_input_json FROM session_tool_approvals ORDER BY approval_id",
-            )
+            .prepare(sql)
             .map_err(|err| format!("session_tool_approvals 조회 준비 실패: {err}"))?;
         let rows = stmt
             .query_map([], |row| {
@@ -565,20 +605,26 @@ fn collect_plan(conn: &Connection) -> Result<ScrubPlan, String> {
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
                 ))
             })
             .map_err(|err| format!("session_tool_approvals 조회 실패: {err}"))?;
         for row in rows {
-            let (approval_id, tool_name, tool_input_json) =
+            let (approval_id, tool_name, tool_input_json, security_warning) =
                 row.map_err(|err| format!("session_tool_approvals 행 읽기 실패: {err}"))?;
             approvals_scanned += 1;
             let new_tool_name = redact_tool_record_text(&tool_name);
             let new_tool_input_json = scrub_json_string(&tool_input_json)?;
-            if new_tool_name != tool_name || new_tool_input_json != tool_input_json {
+            let new_security_warning = security_warning.as_deref().map(redact_tool_record_text);
+            if new_tool_name != tool_name
+                || new_tool_input_json != tool_input_json
+                || new_security_warning != security_warning
+            {
                 approval_updates.push(ApprovalRowUpdate {
                     approval_id,
                     new_tool_name,
                     new_tool_input_json,
+                    new_security_warning,
                 });
             }
         }
@@ -618,6 +664,7 @@ fn collect_plan(conn: &Connection) -> Result<ScrubPlan, String> {
 
     Ok(ScrubPlan {
         approvals_table_present,
+        has_security_warning_column,
         approvals_scanned,
         approval_updates,
         events_scanned,
@@ -649,7 +696,12 @@ fn scrub_event_payload(raw: &str) -> Result<EventScrubOutcome, String> {
     };
     let mut changed = false;
 
-    for key in ["toolName", "tool_name"] {
+    for key in [
+        "toolName",
+        "tool_name",
+        "securityWarning",
+        "security_warning",
+    ] {
         if let Some(Value::String(text)) = obj.get_mut(key) {
             let redacted = redact_tool_record_text(text);
             if redacted != *text {

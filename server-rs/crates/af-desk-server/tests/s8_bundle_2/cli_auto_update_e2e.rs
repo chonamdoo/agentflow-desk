@@ -1028,6 +1028,7 @@ async fn idle_protection_concurrent_lock_and_interrupted_restart_recovery() {
         tool_name: "Edit",
         tool_input: &json!({"file":"a.rs"}),
         risk_level: ToolApprovalRiskLevel::Medium,
+        security_warning: None,
         action_hash: &action_hash,
         created_at: &created_at,
         expires_at: &expires_at,

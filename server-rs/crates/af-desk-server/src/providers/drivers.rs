@@ -3762,6 +3762,8 @@ where
                                                                 &tool_input,
                                                             )),
                                                             tool_input: &tool_input,
+                                                            security_warning: None,
+                                                            origin: crate::tool_approvals::ToolApprovalOrigin::Standard,
                                                         },
                                                         None,
                                                     )

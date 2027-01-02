@@ -14308,8 +14308,10 @@ pub fn spawn_session_turn_holding_workspace(
             deny_reason: None,
         });
         let tool_approval_live = is_live_tool_approval_enabled(provider, permission);
+        let tool_approval_available = session_autonomy_input.attended
+            && (tool_approval_live || is_security_warning_approval_enabled(provider, permission));
         let public_project_id_slot = TurnPublicProjectIdSlot::for_turn(session.project_id.clone());
-        let public_project_id = if tool_approval_live {
+        let public_project_id = if tool_approval_available {
             public_project_id_slot.resolve_once(&db).await
         } else {
             None
@@ -14719,7 +14721,7 @@ pub fn spawn_session_turn_holding_workspace(
         ));
         let cancel_timeout = cancel_timeout_duration();
         let tool_approval_ctx =
-            tool_approval_live.then(|| crate::tool_approvals::TurnToolApprovalContext {
+            tool_approval_available.then(|| crate::tool_approvals::TurnToolApprovalContext {
                 broker: Arc::clone(&state.tool_approvals),
                 db: Arc::clone(&db),
                 realtime: Arc::clone(&realtime),
@@ -17814,6 +17816,22 @@ const fn is_live_tool_approval_enabled(
             || provider.descriptor().capabilities.auto_edit_tool_approval
                 && matches!(permission.policy(), TurnPermissionPolicy::WorkspaceAutoEdit))
         && !permission.rejects_interactive_prompts()
+}
+
+const fn is_security_warning_approval_enabled(
+    provider: SupportedProvider,
+    permission: ResolvedPermission,
+) -> bool {
+    provider_supports_live_tool_approval(provider)
+        && matches!(
+            provider.orchestration_transport(),
+            crate::providers::OrchestrationTransport::AcpStdio
+        )
+        && !permission.rejects_interactive_prompts()
+        && !matches!(
+            permission.policy(),
+            TurnPermissionPolicy::UnattendedReject | TurnPermissionPolicy::BotWorkspaceWrite
+        )
 }
 
 async fn resolve_public_project_id_bounded(

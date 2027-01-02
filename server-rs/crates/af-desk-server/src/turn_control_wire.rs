@@ -40,11 +40,19 @@ pub struct ClaudeCanUseToolRequest {
     pub tool_input: Value,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolApprovalOrigin {
+    Standard,
+    VerifiedDeskMcp,
+}
+
 pub struct LiveToolApprovalInput<'a> {
     pub request_id: &'a str,
     pub tool_name: &'a str,
     pub acp_kind: Option<&'a str>,
     pub tool_input: &'a Value,
+    pub security_warning: Option<&'a str>,
+    pub origin: ToolApprovalOrigin,
 }
 
 pub fn parse_claude_can_use_tool_request(val: &Value) -> Option<ClaudeCanUseToolRequest> {

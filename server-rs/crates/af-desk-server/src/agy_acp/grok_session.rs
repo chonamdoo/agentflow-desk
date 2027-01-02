@@ -13,15 +13,14 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::Instant;
 
 use super::{
-    ACP_STOP_REASONS, ALLOW_ONCE_OR_REJECT_ONCE, AcpConnection, AcpFailure, AcpProcess,
-    AcpTurnPlan, AcpTurnRequest, AgentCapabilities, CHILD_EXIT_GRACE, JSONRPC_METHOD_NOT_FOUND,
-    MAX_ACP_ERROR_CHARS, MAX_WAITING_APPROVALS, MODEL_CONFIG_ID, REJECT_ONCE_ONLY, SettledApproval,
-    TurnInterrupt, TurnState, absolute_cwd, acp_initialize_params, build_allowed_attachment_roots,
+    ACP_STOP_REASONS, AcpConnection, AcpFailure, AcpProcess, AcpTurnPlan, AcpTurnRequest,
+    AgentCapabilities, CHILD_EXIT_GRACE, JSONRPC_METHOD_NOT_FOUND, MAX_ACP_ERROR_CHARS,
+    MODEL_CONFIG_ID, PermissionDecision, SettledApproval, TurnInterrupt, TurnState, absolute_cwd,
+    acp_initialize_params, baseline_permission, build_allowed_attachment_roots,
     build_verified_acp_prompt_blocks, child_home, collect_stderr, config_option_current_value,
     effective_model, extract_acp_tool_approval_fields, find_config_option, grok_ask_hook,
-    is_interaction_tool_call, json_i64_field, mcp_capabilities, outcome_allows_once,
-    permission_outcome_for_policy_with_context, permission_reply, read_bounded_line,
-    select_permission, settle_waiting_approvals, spawn_acp_process, tail_chars,
+    is_interaction_tool_call, json_i64_field, mcp_capabilities, permission_reply,
+    read_bounded_line, settle_waiting_approvals, spawn_acp_process, tail_chars,
     verify_protocol_version, wait_cancel,
 };
 use crate::chat_attachments::collect_attachment_parent_dirs;
@@ -612,53 +611,56 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
             || self.state.touches_closed_login_dir(params)
             || is_interaction_tool_call(tool_call)
             || text_field(tool_call, "toolCallId").is_none();
-        let outcome = if refused {
-            select_permission(params, &REJECT_ONCE_ONLY)
+        let baseline = if refused {
+            PermissionDecision::reject(params)
         } else if self.asks_user
-            && policy != TurnPermissionPolicy::BotWorkspaceWrite
+            && writes
+            && !matches!(
+                policy,
+                TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::BotWorkspaceWrite
+            )
             && let Some(approval) = &self.state.tool_approval
         {
             let (_, tool_name, _, tool_input) =
                 extract_acp_tool_approval_fields(request_id, tool_call);
-            let edits_workspace = policy == TurnPermissionPolicy::WorkspaceAutoEdit
+            if check_tool_hard_deny(&tool_name, &tool_input, approval.cwd.as_deref()).is_some() {
+                PermissionDecision::reject(params)
+            } else if policy == TurnPermissionPolicy::WorkspaceAutoEdit
                 && kind == Some("edit")
-                && check_tool_hard_deny(&tool_name, &tool_input, approval.cwd.as_deref()).is_none();
-            let allowed = edits_workspace
-                .then(|| self.server_outcome(TurnPermissionPolicy::BotWorkspaceWrite, params))
-                .filter(|outcome| outcome_allows_once(params, outcome));
-            if allowed.is_some() {
-                return allowed;
-            }
-            if self.state.waiting_approvals.len() >= MAX_WAITING_APPROVALS {
-                select_permission(params, &REJECT_ONCE_ONLY)
+                && let allowed @ PermissionDecision::Allow(_) =
+                    self.server_decision(TurnPermissionPolicy::BotWorkspaceWrite, params)
+            {
+                allowed
             } else {
-                self.state
-                    .ask_a_person(approval.clone(), request_id, params);
-                return None;
+                PermissionDecision::AskUser
             }
         } else if writes && policy == TurnPermissionPolicy::FullBypass {
-            select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE)
+            PermissionDecision::allow_once(params)
         } else if writes
             && matches!(
                 policy,
                 TurnPermissionPolicy::Supervised | TurnPermissionPolicy::WorkspaceAutoEdit
             )
         {
-            select_permission(params, &REJECT_ONCE_ONLY)
+            PermissionDecision::reject(params)
         } else {
-            self.server_outcome(policy, params)
+            self.server_decision(policy, params)
         };
-        if !outcome_allows_once(params, &outcome) {
-            self.denied.push(Denial {
-                by_user: false,
-                tool,
-            });
+        match self.state.resolve_permission(request_id, params, baseline) {
+            PermissionDecision::AskUser => None,
+            PermissionDecision::Allow(outcome) => Some(outcome),
+            PermissionDecision::Deny(outcome) => {
+                self.denied.push(Denial {
+                    by_user: false,
+                    tool,
+                });
+                Some(outcome)
+            }
         }
-        Some(outcome)
     }
 
-    fn server_outcome(&self, policy: TurnPermissionPolicy, params: &Value) -> Value {
-        permission_outcome_for_policy_with_context(
+    fn server_decision(&self, policy: TurnPermissionPolicy, params: &Value) -> PermissionDecision {
+        baseline_permission(
             self.state.tool_profile,
             policy,
             params,
@@ -674,22 +676,21 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
         self.state.stop_waiting_for(&settled.request_id);
         let mut tool = tool_label(params.get("toolCall").unwrap_or(&Value::Null));
         let mut by_user = false;
-        let outcome = match &settled.verdict {
-            ToolApprovalVerdict::Allow => select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE),
+        match &settled.verdict {
+            ToolApprovalVerdict::Allow => match PermissionDecision::allow_once(params) {
+                PermissionDecision::Allow(outcome) => return outcome,
+                PermissionDecision::Deny(outcome) => {
+                    self.denied.push(Denial { by_user, tool });
+                    return outcome;
+                }
+                PermissionDecision::AskUser => {}
+            },
             ToolApprovalVerdict::Cancelled => return json!({ "outcome": "cancelled" }),
-            ToolApprovalVerdict::DeniedByUser { .. } => {
-                by_user = true;
-                select_permission(params, &REJECT_ONCE_ONLY)
-            }
-            ToolApprovalVerdict::Deny { message } => {
-                tool = format!("{tool} ({message})");
-                select_permission(params, &REJECT_ONCE_ONLY)
-            }
-        };
-        if !outcome_allows_once(params, &outcome) {
-            self.denied.push(Denial { by_user, tool });
+            ToolApprovalVerdict::DeniedByUser { .. } => by_user = true,
+            ToolApprovalVerdict::Deny { message } => tool = format!("{tool} ({message})"),
         }
-        outcome
+        self.denied.push(Denial { by_user, tool });
+        super::reject_outcome(params)
     }
 
     fn absorb_usage(&mut self, usage: Option<&Value>) {
@@ -1983,6 +1984,22 @@ mod tests {
             Some(approval.clone()),
             &dir,
         );
+        let (_, _, mut readonly) =
+            start(TurnPermissionPolicy::ReadOnly, Some(approval.clone()), &dir);
+        readonly.state.capture_updates = true;
+        readonly.state.session_id = Some("lead".to_owned());
+        let duplicate = json!({
+            "sessionId":"lead",
+            "_meta":{"agy.security.warning":"read-only edit"},
+            "toolCall":{"toolCallId":"call-9","title":"edit","kind":"edit"},
+            "options":[{"optionId":"r","kind":"reject_once"},{"optionId":"r","kind":"allow_always"}]
+        });
+        assert_eq!(
+            readonly.judge_permission(&json!(9), &duplicate),
+            Some(json!({"outcome":"cancelled"}))
+        );
+        assert_eq!(readonly.denied.len(), 1);
+        assert!(readonly.state.waiting_approvals.is_empty());
         let plan = plan(ToolProfile::WriteWorker);
         let agent = async {
             let prompt = grok.open().await;

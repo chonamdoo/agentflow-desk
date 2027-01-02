@@ -29,7 +29,7 @@ use crate::providers::SupportedProvider;
 use crate::routes_wave0::json_response_opts;
 pub use crate::turn_control_wire::{
     CLAUDE_ASK_USER_QUESTION_TOOL, CLAUDE_SUPERVISED_ASK_TOOLS, ClaudeCanUseToolRequest,
-    LiveToolApprovalInput, ToolApprovalVerdict, build_claude_control_response,
+    LiveToolApprovalInput, ToolApprovalOrigin, ToolApprovalVerdict, build_claude_control_response,
     parse_claude_can_use_tool_request,
 };
 use crate::workspace_isolation::LeaseLimitPause;
@@ -56,6 +56,113 @@ const MAX_USER_QUESTION_OPTION_LABEL_LEN: usize = 256;
 const MAX_USER_QUESTION_OPTION_DESC_LEN: usize = 1_024;
 const MAX_USER_QUESTION_TITLE_CHARS: usize = 120;
 const MAX_USER_QUESTION_BODY_CHARS: usize = 512;
+pub const MAX_SECURITY_WARNING_CHARS: usize = 1_024;
+pub const DEFAULT_SECURITY_WARNING_FALLBACK: &str = "Security warning reported by provider";
+
+fn truncate_security_warning(mut text: String) -> String {
+    if let Some((end, _)) = text.char_indices().nth(MAX_SECURITY_WARNING_CHARS) {
+        text.truncate(end);
+        text.pop();
+        text.push('…');
+    }
+    text
+}
+
+fn strip_ansi_escapes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    let mut no_osc_terminator = false;
+    while let Some(ch) = chars.next() {
+        let osc = match ch {
+            '\u{009b}' => false,
+            '\u{009d}' => true,
+            '\x1b' if chars.next_if_eq(&'[').is_some() => false,
+            '\x1b' if chars.next_if_eq(&']').is_some() => true,
+            '\x1b' => continue,
+            _ => {
+                out.push(ch);
+                continue;
+            }
+        };
+        if osc {
+            if no_osc_terminator {
+                continue;
+            }
+            let mut rest = chars.clone();
+            loop {
+                match rest.next() {
+                    None => {
+                        no_osc_terminator = true;
+                        break;
+                    }
+                    Some('\x07' | '\u{009c}') => {
+                        chars = rest;
+                        break;
+                    }
+                    Some('\x1b') if rest.next_if_eq(&'\\').is_some() => {
+                        chars = rest;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            let start = out.len();
+            while let Some(c) = chars.next_if(|c| (' '..='?').contains(c)) {
+                out.push(c);
+            }
+            if chars.next_if(|c| ('@'..='~').contains(c)).is_some() {
+                out.truncate(start);
+            }
+        }
+    }
+    out
+}
+
+fn sanitize_security_warning(raw: &str) -> String {
+    let spaced = raw.replace(['\n', '\r', '\t'], " ");
+    let stripped = af_redact::strip_untrusted_control_and_bidi_chars(&spaced, false);
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        DEFAULT_SECURITY_WARNING_FALLBACK.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn parse_security_warning_value(value: &Value) -> Option<String> {
+    match value {
+        Value::Null | Value::Bool(false) | Value::Number(_) => None,
+        Value::Bool(true) => Some(DEFAULT_SECURITY_WARNING_FALLBACK.to_string()),
+        Value::String(s) => (!s.trim().is_empty()).then(|| s.clone()),
+        Value::Object(map) => {
+            if map.is_empty() {
+                return None;
+            }
+            ["message", "reason", "text"]
+                .into_iter()
+                .find_map(|key| {
+                    map.get(key)
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                })
+                .or_else(|| Some(DEFAULT_SECURITY_WARNING_FALLBACK.to_string()))
+        }
+        Value::Array(items) => {
+            let mut parts = Vec::new();
+            let mut seen = HashSet::new();
+            for item in items {
+                if let Some(warning) = parse_security_warning_value(item)
+                    && seen.insert(warning.clone())
+                {
+                    parts.push(warning);
+                }
+            }
+            (!parts.is_empty()).then(|| parts.join("; "))
+        }
+    }
+}
 
 const HARD_DENY_SENSITIVE_PATTERNS: &[&str] = &[
     "/.ssh/",
@@ -417,7 +524,9 @@ impl TurnToolApprovalContext {
                 message: "Tool approval request is missing request_id or tool_name".to_string(),
             };
         }
-        if let Some(reason) = check_tool_hard_deny(tool_name, input.tool_input, self.cwd.as_deref())
+        if input.origin != ToolApprovalOrigin::VerifiedDeskMcp
+            && let Some(reason) =
+                check_tool_hard_deny(tool_name, input.tool_input, self.cwd.as_deref())
         {
             return ToolApprovalVerdict::Deny { message: reason };
         }
@@ -463,7 +572,11 @@ impl TurnToolApprovalContext {
             shown_cell.clone(),
         );
 
-        let (aid_c, sid_c, tid_c, prov_c, req_c, tname_c, tinput_c, hash_c, cat_c, eat_c) = (
+        let raw_warning = input
+            .security_warning
+            .filter(|warning| !warning.trim().is_empty())
+            .map(str::to_string);
+        let (aid_c, sid_c, tid_c, prov_c, req_c, tname_c, tinput_c, hash_c, cat_c, eat_c, warn_c) = (
             approval_id.clone(),
             self.session_id.clone(),
             self.turn_id.clone(),
@@ -474,10 +587,22 @@ impl TurnToolApprovalContext {
             action_hash.clone(),
             now.to_rfc3339(),
             expires_at.to_rfc3339(),
+            raw_warning,
         );
         let redact_for_record = Arc::clone(&self.redact_for_record);
         let (created, created_estop_epoch) = match run_db(&self.db, move |d| {
             let (recorded_name, recorded_input) = redact_for_record(&tname_c, &tinput_c);
+            let recorded_warning = warn_c
+                .as_deref()
+                .map(|raw| redact_for_record(raw, &Value::Null).0)
+                .map(|redacted| {
+                    let plain = strip_ansi_escapes(&redacted).replace('\r', "\n");
+                    af_redact::strip_untrusted_control_and_bidi_chars(&plain, true)
+                })
+                .map(|plain| redact_for_record(&plain, &Value::Null).0)
+                .map(|redacted| sanitize_security_warning(&redacted))
+                .map(|sanitized| redact_for_record(&sanitized, &Value::Null).0)
+                .map(truncate_security_warning);
             d.create_session_tool_approval_unless_estopped(&CreateSessionToolApprovalInput {
                 approval_id: &aid_c,
                 session_id: &sid_c,
@@ -487,6 +612,7 @@ impl TurnToolApprovalContext {
                 tool_name: &recorded_name,
                 tool_input: &recorded_input,
                 risk_level,
+                security_warning: recorded_warning.as_deref(),
                 action_hash: &hash_c,
                 created_at: &cat_c,
                 expires_at: &eat_c,
@@ -1078,7 +1204,7 @@ async fn wait_opt_cancel(rx: Option<watch::Receiver<bool>>) {
 }
 
 pub fn approval_resolved_event_payload(rec: &SessionToolApprovalRecord) -> Value {
-    json!({
+    let mut payload = json!({
         "approvalId": rec.approval_id,
         "sessionId": rec.session_id,
         "turnId": rec.turn_id,
@@ -1093,7 +1219,11 @@ pub fn approval_resolved_event_payload(rec: &SessionToolApprovalRecord) -> Value
         "reason": rec.decision_reason,
         "decidedBy": rec.decided_by,
         "decidedAt": rec.decided_at,
-    })
+    });
+    if let Some(warning) = rec.security_warning.as_deref() {
+        payload["securityWarning"] = Value::String(warning.to_string());
+    }
+    payload
 }
 
 fn contains_sensitive_pattern(raw: &str) -> bool {
@@ -2302,6 +2432,8 @@ mod tests {
             tool_name: "Bash",
             acp_kind: None,
             tool_input: &tool_input,
+            security_warning: None,
+            origin: ToolApprovalOrigin::Standard,
         };
         let (_stop, stopped) = watch::channel(true);
         let after_stop = ctx.request_approval(request(), Some(stopped)).await;
@@ -2561,6 +2693,8 @@ mod tests {
                 tool_name: "Bash",
                 acp_kind: None,
                 tool_input: &json!({ "command": "echo hi" }),
+                security_warning: None,
+                origin: ToolApprovalOrigin::Standard,
             },
             None,
         )
@@ -2676,6 +2810,8 @@ mod tests {
                             tool_name: "Bash",
                             acp_kind: None,
                             tool_input: &json!({ "command": "echo hi" }),
+                            security_warning: None,
+                            origin: ToolApprovalOrigin::Standard,
                         },
                         None,
                         Some(CliPatience {

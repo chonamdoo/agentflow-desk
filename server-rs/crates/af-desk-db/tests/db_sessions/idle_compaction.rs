@@ -355,6 +355,7 @@ fn pending_tool_approval_blocks_until_expired_or_consumed() {
         tool_name: "Bash",
         tool_input: &input,
         risk_level: ToolApprovalRiskLevel::High,
+        security_warning: None,
         action_hash: &compute_tool_action_hash(SID, LAST_TURN, "claude", "r-1", "Bash", &input),
         created_at: LAST_ACTIVITY,
         expires_at: &expires,

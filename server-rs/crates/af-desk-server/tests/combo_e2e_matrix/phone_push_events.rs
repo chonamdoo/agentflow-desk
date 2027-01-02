@@ -235,6 +235,7 @@ impl Rig {
                 tool_name: "Bash",
                 tool_input: &input,
                 risk_level: ToolApprovalRiskLevel::Medium,
+                security_warning: None,
                 action_hash: &compute_tool_action_hash(
                     sid,
                     &turn,
