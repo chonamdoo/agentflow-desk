@@ -536,7 +536,7 @@ async fn direct_api_all_three_adapters_reserve_dispatch_and_settle_exact_micro_u
                     Some(format!("Bearer {sentinel}").as_str())
                 );
                 assert_eq!(sent.body["store"], false);
-                assert!(sent.body.get("include").is_none(), "{}", sent.body);
+                assert_eq!(sent.body["include"], json!(["reasoning.encrypted_content"]));
             }
             DirectApiRuntime::GoogleGenerateContent => {
                 assert_eq!(
