@@ -136,6 +136,14 @@ function isSliceRetryAllowed(
   return isSliceRetryEligible(slice);
 }
 
+function isSliceEffectivelyUnknown(
+  slice: SwarmBatchSliceDetail,
+  matchedTask: WorkTaskItem | undefined,
+): boolean {
+  if (matchedTask) return false;
+  return isUnknownSlice(slice);
+}
+
 function knownFailedRetryRefs(
   batch: SwarmBatchDetail,
   sharedTasks: readonly WorkTaskItem[] | undefined,
@@ -143,15 +151,34 @@ function knownFailedRetryRefs(
   return batch.slices
     .filter((slice) => {
       const matchedTask = matchWorkTaskForSlice(sharedTasks, batch.batchId, slice);
-      if (isTaskTerminalOrRunning(matchedTask)) return false;
-      return isKnownFailedRetryable(slice);
+      return (
+        !isSliceEffectivelyUnknown(slice, matchedTask) &&
+        isKnownFailedRetryable(slice) &&
+        isSliceRetryAllowed(slice, matchedTask)
+      );
     })
     .map((slice) => slice.ref.trim())
     .filter((ref) => ref.length > 0);
 }
 
-function unknownSliceCount(batch: SwarmBatchDetail): number {
-  const fromSlices = batch.slices.filter(isUnknownSlice).length;
+function unknownSliceCount(
+  batch: SwarmBatchDetail,
+  sharedTasks: readonly WorkTaskItem[] | undefined,
+): number {
+  const fromSlices = batch.slices.filter((slice) =>
+    isSliceEffectivelyUnknown(slice, matchWorkTaskForSlice(sharedTasks, batch.batchId, slice)),
+  ).length;
+  if (sharedTasks !== undefined) {
+    const resolvedIds = new Set(
+      batch.slices
+        .filter((slice) => Boolean(matchWorkTaskForSlice(sharedTasks, batch.batchId, slice)))
+        .map((slice) => slice.sliceId),
+    );
+    const unresolvedIntegration = (batch.integration?.unknownSliceIds ?? []).filter(
+      (id) => !resolvedIds.has(id),
+    ).length;
+    return Math.max(fromSlices, unresolvedIntegration);
+  }
   return Math.max(fromSlices, batch.integration?.unknownSliceIds.length ?? 0);
 }
 
@@ -385,6 +412,9 @@ export function SwarmApproval({
 
   const refreshFailed = batchesQuery.isError;
   const workTasksLoadFailed = Boolean(sessionId && workTasksEnabled && workTasksQuery.isError);
+  const workTasksInitialLoading = Boolean(
+    sessionId && workTasksEnabled && workTasksQuery.isPending,
+  );
   const [revisingBatchId, setRevisingBatchId] = useState<string | null>(null);
 
   const revise = useMutation({
@@ -422,7 +452,8 @@ export function SwarmApproval({
     batchesQuery.isFetching ||
     batchesQuery.isPlaceholderData ||
     refreshFailed ||
-    workTasksLoadFailed;
+    workTasksLoadFailed ||
+    workTasksInitialLoading;
 
   const canAct = () => !actionLocked && !isBusy && inFlightBatchesRef.current.size === 0;
 
@@ -441,7 +472,7 @@ export function SwarmApproval({
       batch.slices
         .filter((slice) => {
           const matchedTask = matchWorkTaskForSlice(sharedTasks, batch.batchId, slice);
-          return !isTaskTerminalOrRunning(matchedTask) && isSliceRetryEligible(slice);
+          return isSliceRetryAllowed(slice, matchedTask);
         })
         .map((slice) => slice.ref.trim()),
     );
@@ -469,7 +500,7 @@ export function SwarmApproval({
       for (const other of batch.slices) {
         if (other.ref === slice.ref) continue;
         const otherTask = matchWorkTaskForSlice(sharedTasks, batch.batchId, other);
-        if (isUnknownSlice(other) && !isTaskTerminalOrRunning(otherTask)) {
+        if (isSliceEffectivelyUnknown(other, otherTask)) {
           unknownCount += 1;
         } else if (
           isTaskTerminalOrRunning(otherTask) ||
@@ -527,7 +558,7 @@ export function SwarmApproval({
       {visibleBatches.map((batch) => {
         const meta = batchMeta(batch.state);
         const isProposed = batch.state === "proposed";
-        const unknownCount = unknownSliceCount(batch);
+        const unknownCount = unknownSliceCount(batch, sharedTasks);
         const scopeReason = isProposed
           ? null
           : scopeWarningReason(batch, t("role.swarmScopeConflictFallback"));
@@ -595,7 +626,7 @@ export function SwarmApproval({
                 const statusMeta = sliceStatusMeta(slice.status);
                 const displayedLabel = sharedMeta ? sharedMeta.labelKo : t(statusMeta.labelKey);
                 const displayedTone: DsStatusTone = sharedMeta ? sharedMeta.tone : statusMeta.tone;
-                const sliceIsUnknown = isUnknownSlice(slice);
+                const sliceIsUnknown = isSliceEffectivelyUnknown(slice, matchedTask);
                 const sliceCanRetry = !isProposed && isSliceRetryAllowed(slice, matchedTask);
 
                 return (
@@ -677,7 +708,7 @@ export function SwarmApproval({
                         className="text-xs text-fg3"
                       >
                         {t(
-                          slice.retryable
+                          sliceCanRetry
                             ? "role.swarmUnknownRetryHint"
                             : "role.swarmUnknownLockedHint",
                         )}

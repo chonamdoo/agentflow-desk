@@ -357,9 +357,11 @@ export function WorkTaskSessionBar({
         {task && parentSessionId && limitStopped ? (
           (() => {
             const continueBlockedReason = !task.canResume
-              ? task.waitingFor.length > 0 || task.status === "needs_review"
+              ? task.status === "needs_review"
                 ? "먼저 확인 요청에 답해야 이어 할 수 있어요"
-                : "지금은 이어 할 수 없는 상태예요"
+                : task.waitingFor.length > 0
+                  ? "선행 작업이 끝난 뒤 이어 할 수 있어요"
+                  : "지금은 이어 할 수 없는 상태예요"
               : null;
             return (
               <div className="flex shrink-0 flex-wrap items-center gap-1.5">

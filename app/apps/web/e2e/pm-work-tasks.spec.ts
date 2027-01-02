@@ -781,6 +781,9 @@ test("#4992 0-task PM team summary, unconfirmed/redacted members, #4782 skill se
     await expect(page.getByTestId("pm-team-children-counts")).toContainText("확인할 수 없음 1");
     await expect(page.getByTestId("pm-team-continue-btn")).toHaveText(/이어 하기/);
     await expect(page.getByText(/1\/2 실행 중/)).toHaveCount(0);
+    const unconfirmedCard = page.locator('[data-subagent-item-id="pm-mate-2"]');
+    await expect(unconfirmedCard).toContainText("확인할 수 없음");
+    await expect(unconfirmedCard).not.toContainText("시작하는 중");
 
     const zeroShotDir = process.env.AF_B4_SCREENSHOT_DIR;
     if (zeroShotDir) {
@@ -1085,6 +1088,7 @@ test("#4992 0-task PM team summary, unconfirmed/redacted members, #4782 skill se
     await expect(page.getByTestId("swarm-batches-panel")).toBeVisible();
     await expect(page.getByTestId("swarm-slice-status-copy")).toHaveText("확인 필요");
     await expect(page.getByTestId("swarm-slice-retry-copy")).toHaveCount(0);
+    await expect(page.getByTestId("swarm-batch-retry-failed")).toHaveCount(0);
 
     const copyDetailRes = await page.request.get(
       `${server.url}/api/sessions/${encodeURIComponent(pmSessionId)}/work-tasks/${encodeURIComponent(copy.id)}`,

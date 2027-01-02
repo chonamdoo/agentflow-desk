@@ -472,8 +472,16 @@ export function TimelineRowView({
               closed={closedQuestionRequestIds?.has(item.requestId) ?? false}
             />
           );
-        case "subagent":
-          return <SubagentCard item={item} sessionId={sessionId} />;
+        case "subagent": {
+          const entry = transcript?.items[item.id];
+          const parentTurn = entry ? transcript?.turns[entry.turnId] : undefined;
+          const staleUnconfirmed =
+            item.status === "in_progress" &&
+            !item.unconfirmed &&
+            Boolean(parentTurn && parentTurn.status !== "running");
+          const displayItem = staleUnconfirmed ? { ...item, unconfirmed: true } : item;
+          return <SubagentCard item={displayItem} sessionId={sessionId} />;
+        }
         case "plan":
           return <PlanCard item={item} />;
         case "todo_list":

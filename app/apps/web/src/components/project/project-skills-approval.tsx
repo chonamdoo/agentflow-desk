@@ -517,42 +517,40 @@ export function NewSessionSkillPicker({
   });
   const onPruneRef = useRef(onPruneBlockedSkills);
   onPruneRef.current = onPruneBlockedSkills;
-  const selectedSkillsRef = useRef(selectedSkills);
-  selectedSkillsRef.current = selectedSkills;
   const lastPrunedKeyRef = useRef<string>("");
 
   const skillsQuery = useQuery({
     queryKey: ["agent-config-skills", projectId, "project-trust"],
-    queryFn: async () => {
-      const data = await client.agentConfig.listSkills(projectId);
-      const nextEval = evaluateProjectSkillTrust(data, false);
-      const currentSelected = selectedSkillsRef.current;
-      if (currentSelected.length > 0) {
-        const allowed = currentSelected.filter((slug) =>
-          isSlashSkillAllowedForProject(slug, nextEval),
-        );
-        if (allowed.length !== currentSelected.length) {
-          onPruneRef.current?.(allowed);
-        }
-      }
-      return data;
-    },
+    queryFn: () => client.agentConfig.listSkills(projectId),
     retry: false,
     staleTime: 30_000,
   });
+
+  const pruneProjectRef = useRef(projectId);
+  pruneProjectRef.current = projectId;
+  const pruneUpdatedAtRef = useRef(skillsQuery.dataUpdatedAt);
+  pruneUpdatedAtRef.current = skillsQuery.dataUpdatedAt;
 
   const trustEval = useMemo(
     () => evaluateProjectSkillTrust(skillsQuery.data, skillsQuery.isError),
     [skillsQuery.data, skillsQuery.isError],
   );
 
-  if (skillsQuery.isSuccess && selectedSkills.length > 0) {
+  if (skillsQuery.isSuccess && !skillsQuery.isError && selectedSkills.length > 0) {
     const allowed = selectedSkills.filter((slug) => isSlashSkillAllowedForProject(slug, trustEval));
     if (allowed.length !== selectedSkills.length) {
       const pruneKey = `${projectId}:${skillsQuery.dataUpdatedAt}:${selectedSkills.join(",")}`;
       if (lastPrunedKeyRef.current !== pruneKey) {
         lastPrunedKeyRef.current = pruneKey;
+        const capturedProjectId = projectId;
+        const capturedUpdatedAt = skillsQuery.dataUpdatedAt;
         queueMicrotask(() => {
+          if (
+            pruneProjectRef.current !== capturedProjectId ||
+            pruneUpdatedAtRef.current !== capturedUpdatedAt
+          ) {
+            return;
+          }
           onPruneRef.current?.(allowed);
         });
       }

@@ -1,7 +1,11 @@
-const INLINE_SLASH_SKILL_RE = /(^|[ \t\r\n])\/skill:([a-zA-Z0-9_-]{1,64})(?=[ \t\r\n]|$)/g;
+const INLINE_SLASH_SKILL_PATTERN = /(^|[ \t\r\n])\/skill:([a-zA-Z0-9_-]{1,64})(?=[ \t\r\n]|$)/;
 const LEADING_SLASH_SKILL_RE = /^\s*\/skill:([a-zA-Z0-9_-]{1,64})(?=\s|$)/;
 
 const MAX_PINNED_COMPOSER_SKILLS = 24;
+
+function createInlineSlashSkillRe(): RegExp {
+  return new RegExp(INLINE_SLASH_SKILL_PATTERN.source, "g");
+}
 
 export function dedupeSkillIds(ids: readonly string[]): string[] {
   const seen = new Set<string>();
@@ -17,7 +21,7 @@ export function dedupeSkillIds(ids: readonly string[]): string[] {
 }
 
 export function hasUnappliedTrailingSlashSkill(text: string): boolean {
-  const allMatches = Array.from(text.matchAll(INLINE_SLASH_SKILL_RE));
+  const allMatches = Array.from(text.matchAll(createInlineSlashSkillRe()));
   if (allMatches.length === 0) return false;
   if (allMatches.length >= 2) return true;
   return !LEADING_SLASH_SKILL_RE.test(text);
@@ -78,8 +82,9 @@ export function promoteInlineSlashSkills(
   let searchFrom = 0;
 
   while (searchFrom <= working.length) {
-    INLINE_SLASH_SKILL_RE.lastIndex = searchFrom;
-    const match = INLINE_SLASH_SKILL_RE.exec(working);
+    const matcher = createInlineSlashSkillRe();
+    matcher.lastIndex = searchFrom;
+    const match = matcher.exec(working);
     if (!match) break;
     const sep = match[1] ?? "";
     const slug = (match[2] ?? "").trim();
@@ -99,8 +104,13 @@ export function promoteInlineSlashSkills(
     }
 
     if (shouldRemove) {
-      working = removeTokenPreservingSpacing(working, tokenStart, tokenEnd);
-      searchFrom = Math.max(0, tokenStart - 1);
+      const nextWorking = removeTokenPreservingSpacing(working, tokenStart, tokenEnd);
+      const removedBeforeToken = Math.max(
+        0,
+        working.length - nextWorking.length - (tokenEnd - tokenStart),
+      );
+      working = nextWorking;
+      searchFrom = Math.max(0, tokenStart - removedBeforeToken);
     } else {
       searchFrom = tokenEnd;
     }

@@ -545,6 +545,13 @@ printf '%s\\n' '{"type":"assistant","message":{"id":"m1","role":"assistant","con
     for (let i = 1; i <= 24; i += 1) {
       await page.getByTestId(`composer-remove-skill-cap-${String(i).padStart(2, "0")}`).click();
     }
+    await editor.fill("hello\r\n/skill:alpha-check");
+    await expect(page.getByTestId("composer-multi-slash-skill-notice")).toBeVisible();
+    await page.getByTestId("composer-promote-slash-skills-btn").click();
+    await expect(page.getByTestId("composer-selected-skill-alpha-check")).toBeVisible();
+    await editor.fill("hello /skill:beta-guide");
+    await expect(page.getByTestId("composer-multi-slash-skill-notice")).toBeVisible();
+    await page.getByTestId("composer-remove-skill-alpha-check").click();
     await editor.fill("");
 
     await page.keyboard.type("/skill:alpha-check /skill:be");

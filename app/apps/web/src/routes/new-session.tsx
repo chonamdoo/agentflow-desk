@@ -1,10 +1,5 @@
-import type {
-  AgentSkillListResponse,
-  AutonomyLevel,
-  NewTaskHeadroomSelection,
-  UserInputInit,
-} from "@codeden/contracts";
-import { useQueryClient } from "@tanstack/react-query";
+import type { AutonomyLevel, NewTaskHeadroomSelection, UserInputInit } from "@codeden/contracts";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { ChevronDown, ClipboardList, FolderX, MessageSquareText, PanelRight } from "lucide-react";
 import { useCallback, useId, useMemo, useRef, useState } from "react";
@@ -314,6 +309,20 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const excludesReady = !memoryGate.ok || wantedExcludes.length === 0 || memoryState === "ready";
   const client = useClient();
   const queryClient = useQueryClient();
+  const projectSkillsQuery = useQuery({
+    queryKey: ["agent-config-skills", projectId, "project-trust"],
+    queryFn: () => client.agentConfig.listSkills(projectId),
+    retry: false,
+    staleTime: 30_000,
+  });
+  const projectSkillTrust = useMemo(
+    () =>
+      evaluateProjectSkillTrust(
+        projectSkillsQuery.data,
+        projectSkillsQuery.isError || projectSkillsQuery.isPending,
+      ),
+    [projectSkillsQuery.data, projectSkillsQuery.isError, projectSkillsQuery.isPending],
+  );
   const check: RecallSendCheck = {
     refs: quoteRefs,
     quoteGate,
@@ -779,18 +788,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
           focusOnMount={!drawerNav}
           selectedSkills={draft.pinnedSkills}
           onRemoveSkill={(skillId) => togglePinnedSkill(projectId, skillId)}
-          canPromoteSkill={(skillId) => {
-            const cachedSkills = queryClient.getQueryData<AgentSkillListResponse>([
-              "agent-config-skills",
-              projectId,
-              "project-trust",
-            ]);
-            if (!cachedSkills) return false;
-            return isSlashSkillAllowedForProject(
-              skillId,
-              evaluateProjectSkillTrust(cachedSkills, false),
-            );
-          }}
+          canPromoteSkill={(skillId) => isSlashSkillAllowedForProject(skillId, projectSkillTrust)}
           onPromoteInlineSkills={(nextSkillIds, nextText) => {
             setPinnedSkills(projectId, nextSkillIds);
             useComposerStore.getState().setText(draftKey, nextText);
