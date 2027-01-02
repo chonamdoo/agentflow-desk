@@ -1331,11 +1331,9 @@ impl TurnLauncher for CodexAdapter {
             None
         };
 
-        let enable_web_search = request.permission.policy()
-            != TurnPermissionPolicy::UnattendedReject
-            && (request.permission.profile() == ToolProfile::ReadOnlyExplorer
-                || request.permission.policy() == TurnPermissionPolicy::BotWorkspaceWrite
-                || request.permission.grants_web_url(request.prompt));
+        let enable_web_search = request.permission.allows_read_only_web_search()
+            || (request.permission.policy() != TurnPermissionPolicy::UnattendedReject
+                && request.permission.grants_web_url(request.prompt));
         if enable_web_search {
             args.push("--search".to_string());
         }
