@@ -571,6 +571,12 @@ pub enum BackendMsg {
     },
     SwarmBatchRealtime(desk_protocol::SwarmBatchRealtimeEvent),
     WorkTasksRealtime(desk_protocol::WorkTasksRealtimeEvent),
+    SessionSchedulesRealtime(desk_protocol::SessionSchedulesRealtimeEvent),
+    SessionScheduleMutationFinished {
+        connection: u64,
+        session_id: String,
+        result: Result<(), String>,
+    },
     PmWorkTasksLoaded {
         connection: u64,
         parent_session_id: String,
@@ -1508,6 +1514,7 @@ pub enum BackendMsg {
     ProviderAccountProbeStarted(u64, u64, String),
     ProviderAccountActionResult(u64, u64, Result<(), String>),
     ProviderSettingsTabSelected(crate::provider_accounts_view::ProviderSettingsTab),
+    SelectProviderSettingsProvider(Option<String>),
     SetProviderOwnerAutoRotate {
         generation: u64,
         provider_id: String,
@@ -1724,6 +1731,23 @@ pub enum BackendMsg {
         seq: u64,
         target: crate::settings_pane::PermissionScopeTarget,
         result: Result<desk_protocol::PolicyEvaluateResponse, String>,
+    },
+    OpenInstallOriginRecovery,
+    InstallOriginRecoveryInspected {
+        connection: u64,
+        seq: u64,
+        result: Result<
+            desk_protocol::InstallOriginRecoveryInspection,
+            (desk_protocol::InstallOriginRecoveryErrorKind, String),
+        >,
+    },
+    InstallOriginRecoveryConfirmed {
+        connection: u64,
+        seq: u64,
+        result: Result<
+            desk_protocol::InstallOriginRecoveryReport,
+            (desk_protocol::InstallOriginRecoveryErrorKind, String),
+        >,
     },
     PermissionScopeSessionLoaded {
         connection: u64,
@@ -2146,6 +2170,18 @@ impl BackendMsg {
                 ..
             }
             | Self::PolicyEvaluated {
+                connection: generation,
+                ..
+            }
+            | Self::InstallOriginRecoveryInspected {
+                connection: generation,
+                ..
+            }
+            | Self::InstallOriginRecoveryConfirmed {
+                connection: generation,
+                ..
+            }
+            | Self::SessionScheduleMutationFinished {
                 connection: generation,
                 ..
             }
@@ -8976,6 +9012,222 @@ impl BackendController {
                     seq,
                     target,
                     result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn inspect_install_origin_recovery(&self, connection: u64, seq: u64) {
+        let Some(client) = self.client_for_view(connection) else {
+            let _ = self
+                .ui_tx
+                .try_send(BackendMsg::InstallOriginRecoveryInspected {
+                    connection,
+                    seq,
+                    result: Err((
+                        desk_protocol::InstallOriginRecoveryErrorKind::Other,
+                        "Nara 서버에 연결되지 않았습니다.".to_string(),
+                    )),
+                });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .inspect_install_origin_recovery()
+                .await
+                .map_err(|err| {
+                    let kind = desk_protocol::classify_install_origin_recovery_error(&err);
+                    let msg = err.refusal_message().unwrap_or_else(|| err.to_string());
+                    (kind, msg)
+                });
+            let _ = tx
+                .send(BackendMsg::InstallOriginRecoveryInspected {
+                    connection,
+                    seq,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn confirm_install_origin_recovery(
+        &self,
+        connection: u64,
+        seq: u64,
+        expected_generation: Option<u64>,
+    ) {
+        let Some(client) = self.client_for_view(connection) else {
+            let _ = self
+                .ui_tx
+                .try_send(BackendMsg::InstallOriginRecoveryConfirmed {
+                    connection,
+                    seq,
+                    result: Err((
+                        desk_protocol::InstallOriginRecoveryErrorKind::Other,
+                        "Nara 서버에 연결되지 않았습니다.".to_string(),
+                    )),
+                });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .confirm_install_origin_recovery(expected_generation)
+                .await
+                .map_err(|err| {
+                    let kind = desk_protocol::classify_install_origin_recovery_error(&err);
+                    let msg = err.refusal_message().unwrap_or_else(|| err.to_string());
+                    (kind, msg)
+                });
+            let _ = tx
+                .send(BackendMsg::InstallOriginRecoveryConfirmed {
+                    connection,
+                    seq,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn confirm_session_schedule_draft(
+        &self,
+        connection: u64,
+        session_id: String,
+        draft_id: String,
+        req: desk_protocol::ConfirmSessionScheduleDraftRequest,
+    ) {
+        let Some(client) = self.client_for_view(connection) else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .confirm_session_schedule_draft(&session_id, &draft_id, &req)
+                .await
+                .map(|_| ())
+                .map_err(|err| err.refusal_message().unwrap_or_else(|| err.to_string()));
+            let _ = tx
+                .send(BackendMsg::SessionScheduleMutationFinished {
+                    connection,
+                    session_id,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn cancel_session_schedule_draft(
+        &self,
+        connection: u64,
+        session_id: String,
+        draft_id: String,
+        req: desk_protocol::SessionScheduleActionRequest,
+    ) {
+        let Some(client) = self.client_for_view(connection) else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .cancel_session_schedule_draft(&session_id, &draft_id, &req)
+                .await
+                .map(|_| ())
+                .map_err(|err| err.refusal_message().unwrap_or_else(|| err.to_string()));
+            let _ = tx
+                .send(BackendMsg::SessionScheduleMutationFinished {
+                    connection,
+                    session_id,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn set_session_schedule_paused(
+        &self,
+        connection: u64,
+        session_id: String,
+        schedule_id: String,
+        paused: bool,
+        req: desk_protocol::SessionScheduleActionRequest,
+    ) {
+        let Some(client) = self.client_for_view(connection) else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let call = if paused {
+                client
+                    .pause_session_schedule(&session_id, &schedule_id, &req)
+                    .await
+            } else {
+                client
+                    .resume_session_schedule(&session_id, &schedule_id, &req)
+                    .await
+            };
+            let result = call
+                .map(|_| ())
+                .map_err(|err| err.refusal_message().unwrap_or_else(|| err.to_string()));
+            let _ = tx
+                .send(BackendMsg::SessionScheduleMutationFinished {
+                    connection,
+                    session_id,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn run_session_schedule_now(
+        &self,
+        connection: u64,
+        session_id: String,
+        schedule_id: String,
+        req: desk_protocol::SessionScheduleActionRequest,
+    ) {
+        let Some(client) = self.client_for_view(connection) else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .run_session_schedule_now(&session_id, &schedule_id, &req)
+                .await
+                .map(|_| ())
+                .map_err(|err| err.refusal_message().unwrap_or_else(|| err.to_string()));
+            let _ = tx
+                .send(BackendMsg::SessionScheduleMutationFinished {
+                    connection,
+                    session_id,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn delete_session_schedule(
+        &self,
+        connection: u64,
+        session_id: String,
+        schedule_id: String,
+        req: desk_protocol::SessionScheduleActionRequest,
+    ) {
+        let Some(client) = self.client_for_view(connection) else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .delete_session_schedule(&session_id, &schedule_id, &req)
+                .await
+                .map(|_| ())
+                .map_err(|err| err.refusal_message().unwrap_or_else(|| err.to_string()));
+            let _ = tx
+                .send(BackendMsg::SessionScheduleMutationFinished {
+                    connection,
+                    session_id,
+                    result,
                 })
                 .await;
         });
@@ -17083,6 +17335,9 @@ pub fn map_realtime_notice_to_backend_msg(
         }),
         RealtimeNotice::SwarmBatchUpdated(ev) => Some(BackendMsg::SwarmBatchRealtime(ev)),
         RealtimeNotice::WorkTasksUpdated(ev) => Some(BackendMsg::WorkTasksRealtime(ev)),
+        RealtimeNotice::SessionSchedulesUpdated(ev) => {
+            Some(BackendMsg::SessionSchedulesRealtime(ev))
+        }
         RealtimeNotice::ConnectionChanged(conn_state) => {
             Some(BackendMsg::RealtimeConnectionChanged(conn_state))
         }

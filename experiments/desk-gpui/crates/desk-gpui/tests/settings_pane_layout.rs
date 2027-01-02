@@ -923,7 +923,7 @@ fn measure_settings_detail(
 ) -> Result<Bounds<Pixels>, String> {
     let (title, first_section, required_texts): (&str, &str, &[&str]) = match tab {
         SettingsTab::Models => (
-            "모델 · 계정",
+            "프로바이더와 계정",
             "역할별 기본 모델",
             &[
                 "모바일 계정 전환 허용",
@@ -1291,7 +1291,7 @@ fn measure_rendered_accounts_and_toast(
                 #[cfg(feature = "gallery-observe")]
                 {
                     let mut required_texts = vec![
-                        "프로바이더 및 계정",
+                        "프로바이더와 계정",
                         "Claude Main",
                         "Claude Backup",
                         "Codex Main",

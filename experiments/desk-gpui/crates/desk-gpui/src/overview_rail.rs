@@ -3,13 +3,11 @@ use crate::diff_pane::{ChangedFileSummary, InspectorTab};
 use crate::icons::{IconName, icon_svg};
 use crate::media_preview::ActiveRightPanel;
 use crate::remote_access::host_place_label;
+use crate::session_html_view::{HtmlResultCardActions, HtmlResultCardIds, render_html_result_card};
 use crate::task_pane::render_primary_sidebar_row;
 use crate::theme::{
     StatusTone, ThemePalette, component_size, nara_layout, radius, space, target_switcher,
     type_scale,
-};
-use crate::session_html_view::{
-    HtmlResultCardActions, HtmlResultCardIds, render_html_result_card,
 };
 use crate::ui_components::file_viewer::{
     FileViewerCallbacks, FileViewerFindInput, FileViewerLoadState, FileViewerState, FileViewerTab,
@@ -19,7 +17,7 @@ use crate::ui_components::file_viewer::{
 use crate::ui_components::nara::{
     NaraDisplayLang, NaraFlowStep, PartState, RunningServerActions, RunningServerItem, UiCopyKey,
     nara_flow, nara_rstack, nara_running_servers_section_interactive, nara_thread_dock,
-    nara_toggle_switch, running_server_open_url,
+    running_server_open_url,
 };
 use crate::ui_components::render_toolbar_icon_button;
 use crate::workbench_git_pane::WorkbenchSectionTab;
@@ -51,6 +49,10 @@ pub(super) struct OverviewSessionData {
     pub(super) flow_steps: Vec<SessionFlowStep>,
     pub(super) artifacts: Vec<SessionArtifactRecord>,
     pub(super) github: Option<SessionGithubResponse>,
+    pub(super) schedules: Option<desk_protocol::SessionScheduleListResponse>,
+    pub(super) schedules_expanded: bool,
+    pub(super) schedule_error: Option<String>,
+    pub(super) schedule_action_seq: u64,
     pub(super) diff_additions: u64,
     pub(super) diff_deletions: u64,
     pub(super) diff_stats_measured: bool,
@@ -63,6 +65,9 @@ impl OverviewSessionData {
         self.flow_steps.clear();
         self.artifacts.clear();
         self.github = None;
+        self.schedules = None;
+        self.schedules_expanded = false;
+        self.schedule_error = None;
         self.diff_additions = 0;
         self.diff_deletions = 0;
         self.diff_stats_measured = false;
@@ -114,6 +119,31 @@ impl OverviewSessionData {
             self.github = Some(github);
         }
         true
+    }
+
+    pub(super) fn accept_schedules(
+        &mut self,
+        session_id: &str,
+        request_seq: u64,
+        schedules: Option<desk_protocol::SessionScheduleListResponse>,
+    ) -> bool {
+        if self.session_id.as_deref() != Some(session_id) || self.request_seq != request_seq {
+            return false;
+        }
+        if let Some(list) = schedules {
+            self.schedules = Some(list);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn next_schedule_request_id(&mut self, prefix: &str) -> String {
+        self.schedule_action_seq = self.schedule_action_seq.wrapping_add(1);
+        format!(
+            "gpui-{prefix}-{}-{}",
+            chrono::Utc::now().timestamp_millis(),
+            self.schedule_action_seq
+        )
     }
 }
 
@@ -277,6 +307,12 @@ fn format_artifact_size(bytes: i64) -> String {
     } else {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
     }
+}
+
+fn format_schedule_run_ms(ms: i64) -> Option<String> {
+    let dt = chrono::DateTime::from_timestamp_millis(ms)?;
+    let local = dt.with_timezone(&chrono::Local);
+    Some(local.format("%m/%d %H:%M").to_string())
 }
 
 pub(super) fn render_session_flow_detail_drawer(
@@ -586,11 +622,10 @@ impl SessionArtifactViewer {
                     );
                 }),
                 Arc::new(move |epoch, delta| {
-                    let _ = tx_step.try_send(
-                        crate::backend::BackendMsg::SessionArtifactViewerAction(
+                    let _ =
+                        tx_step.try_send(crate::backend::BackendMsg::SessionArtifactViewerAction(
                             SessionArtifactViewerAction::StepFind { epoch, delta },
-                        ),
-                    );
+                        ));
                 }),
             );
         });
@@ -616,8 +651,9 @@ impl SessionArtifactViewer {
             || artifact.session_id.as_deref() != Some(session_id.as_str())
         {
             self.close();
-            self.viewer_state.load_state =
-                FileViewerLoadState::Failed("이 결과 파일은 현재 대화에서 열 수 없어요".to_string());
+            self.viewer_state.load_state = FileViewerLoadState::Failed(
+                "이 결과 파일은 현재 대화에서 열 수 없어요".to_string(),
+            );
             self.viewer_state.error_message =
                 Some("이 결과 파일은 현재 대화에서 열 수 없어요".to_string());
             self.active_artifact = Some(artifact);
@@ -652,10 +688,9 @@ impl SessionArtifactViewer {
         {
             return false;
         }
-        let (Some(active), Some(session_id)) = (
-            self.active_artifact.clone(),
-            self.scope_session_id.clone(),
-        ) else {
+        let (Some(active), Some(session_id)) =
+            (self.active_artifact.clone(), self.scope_session_id.clone())
+        else {
             return false;
         };
         match result {
@@ -724,9 +759,7 @@ impl SessionArtifactViewer {
                 }
             },
             SessionArtifactFetchResult::MetaOnly(meta) => {
-                if meta.id != active.id
-                    || meta.session_id.as_deref() != Some(session_id.as_str())
-                {
+                if meta.id != active.id || meta.session_id.as_deref() != Some(session_id.as_str()) {
                     self.wipe_on_revocation();
                     return true;
                 }
@@ -764,9 +797,7 @@ impl SessionArtifactViewer {
                 content_type,
                 bytes,
             } => {
-                if meta.id != active.id
-                    || meta.session_id.as_deref() != Some(session_id.as_str())
-                {
+                if meta.id != active.id || meta.session_id.as_deref() != Some(session_id.as_str()) {
                     self.wipe_on_revocation();
                     return true;
                 }
@@ -885,7 +916,8 @@ impl SessionArtifactViewer {
                     },
                     ViewerKind::Json => match valid_utf8_no_nul(&bytes) {
                         Some(text) => {
-                            self.viewer_state.active_tab = self.viewer_state.initial_json_tab(&text);
+                            self.viewer_state.active_tab =
+                                self.viewer_state.initial_json_tab(&text);
                             self.viewer_state.text_content = Some(text);
                             self.viewer_state.load_state = FileViewerLoadState::Ready;
                         }
@@ -1048,8 +1080,10 @@ fn artifact_fetch_cap_bytes(record: &SessionArtifactRecord) -> u64 {
     if is_notebook_artifact_meta(record) {
         return MAX_NOTEBOOK_PREVIEW_BYTES;
     }
-    if matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "webp" | "gif"))
-        || mime.starts_with("image/")
+    if matches!(
+        ext.as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp" | "gif")
+    ) || mime.starts_with("image/")
     {
         return MAX_IMAGE_PREVIEW_BYTES;
     }
@@ -1117,7 +1151,8 @@ fn classify_meta_only_kind(record: &SessionArtifactRecord) -> (ViewerKind, Strin
             },
         );
     }
-    if matches!(ext.as_deref(), Some("mp4" | "m4v" | "mov" | "webm")) || mime.starts_with("video/") {
+    if matches!(ext.as_deref(), Some("mp4" | "m4v" | "mov" | "webm")) || mime.starts_with("video/")
+    {
         return (
             ViewerKind::Video,
             if mime.starts_with("video/") {
@@ -1477,14 +1512,16 @@ pub(super) fn render_session_artifact_viewer_drawer(
             palette,
             HtmlResultCardActions {
                 on_show_preview: Box::new(move |_, _| {
-                    let _ = tx_prev.try_send(crate::backend::BackendMsg::SessionArtifactViewerAction(
-                        SessionArtifactViewerAction::SetHtmlRaw(false),
-                    ));
+                    let _ =
+                        tx_prev.try_send(crate::backend::BackendMsg::SessionArtifactViewerAction(
+                            SessionArtifactViewerAction::SetHtmlRaw(false),
+                        ));
                 }),
                 on_show_raw: Box::new(move |_, _| {
-                    let _ = tx_raw.try_send(crate::backend::BackendMsg::SessionArtifactViewerAction(
-                        SessionArtifactViewerAction::SetHtmlRaw(true),
-                    ));
+                    let _ =
+                        tx_raw.try_send(crate::backend::BackendMsg::SessionArtifactViewerAction(
+                            SessionArtifactViewerAction::SetHtmlRaw(true),
+                        ));
                 }),
                 on_toggle_expand: Box::new(move |_, _| {
                     let _ = tx_expand.try_send(
@@ -1537,34 +1574,40 @@ pub(super) fn render_session_artifact_viewer_drawer(
             Some(viewer.find_input.clone().into_any_element()),
             FileViewerCallbacks {
                 on_select_tab: Arc::new(move |tab| {
-                    let _ = tx_tab.try_send(crate::backend::BackendMsg::SessionArtifactViewerAction(
-                        SessionArtifactViewerAction::SelectTab(tab),
-                    ));
+                    let _ =
+                        tx_tab.try_send(crate::backend::BackendMsg::SessionArtifactViewerAction(
+                            SessionArtifactViewerAction::SelectTab(tab),
+                        ));
                 }),
                 on_open_lightbox: Arc::new(move || {
-                    let _ = tx_lb.try_send(crate::backend::BackendMsg::SessionArtifactViewerAction(
-                        SessionArtifactViewerAction::ToggleExpand,
-                    ));
+                    let _ =
+                        tx_lb.try_send(crate::backend::BackendMsg::SessionArtifactViewerAction(
+                            SessionArtifactViewerAction::ToggleExpand,
+                        ));
                 }),
                 on_toggle_expand: Arc::new(move || {
-                    let _ = tx_exp.try_send(crate::backend::BackendMsg::SessionArtifactViewerAction(
-                        SessionArtifactViewerAction::ToggleExpand,
-                    ));
+                    let _ =
+                        tx_exp.try_send(crate::backend::BackendMsg::SessionArtifactViewerAction(
+                            SessionArtifactViewerAction::ToggleExpand,
+                        ));
                 }),
                 on_copy: Arc::new(move || {
-                    let _ = tx_copy.try_send(crate::backend::BackendMsg::SessionArtifactViewerAction(
-                        SessionArtifactViewerAction::Copy,
-                    ));
+                    let _ =
+                        tx_copy.try_send(crate::backend::BackendMsg::SessionArtifactViewerAction(
+                            SessionArtifactViewerAction::Copy,
+                        ));
                 }),
                 on_page_table: Arc::new(move |page| {
-                    let _ = tx_pt.try_send(crate::backend::BackendMsg::SessionArtifactViewerAction(
-                        SessionArtifactViewerAction::PageTable(page),
-                    ));
+                    let _ =
+                        tx_pt.try_send(crate::backend::BackendMsg::SessionArtifactViewerAction(
+                            SessionArtifactViewerAction::PageTable(page),
+                        ));
                 }),
                 on_page_code: Arc::new(move |page| {
-                    let _ = tx_pc.try_send(crate::backend::BackendMsg::SessionArtifactViewerAction(
-                        SessionArtifactViewerAction::PageCode(page),
-                    ));
+                    let _ =
+                        tx_pc.try_send(crate::backend::BackendMsg::SessionArtifactViewerAction(
+                            SessionArtifactViewerAction::PageCode(page),
+                        ));
                 }),
                 on_find_step: Arc::new(move |epoch, delta| {
                     let _ = tx_find_step.try_send(
@@ -1574,18 +1617,16 @@ pub(super) fn render_session_artifact_viewer_drawer(
                     );
                 }),
                 on_retry: Arc::new(move || {
-                    let _ = tx_retry.try_send(
-                        crate::backend::BackendMsg::SessionArtifactViewerAction(
+                    let _ =
+                        tx_retry.try_send(crate::backend::BackendMsg::SessionArtifactViewerAction(
                             SessionArtifactViewerAction::Retry,
-                        ),
-                    );
+                        ));
                 }),
                 on_close: Arc::new(move || {
-                    let _ = tx_close.try_send(
-                        crate::backend::BackendMsg::SessionArtifactViewerAction(
+                    let _ =
+                        tx_close.try_send(crate::backend::BackendMsg::SessionArtifactViewerAction(
                             SessionArtifactViewerAction::Close,
-                        ),
-                    );
+                        ));
                 }),
                 ..Default::default()
             },
@@ -1779,8 +1820,7 @@ impl DeskApp {
             && crate::media_preview::can_show_live_surface_with_side_thread(
                 viewport_width,
                 viewport_height,
-            )
-        {
+            ) {
             viewport_width.max(nara_layout::NARA_WIDE_MIN_WIDTH_PX)
         } else {
             viewport_width
@@ -1811,8 +1851,7 @@ impl DeskApp {
             viewport_height,
         ) == crate::ui_components::nara::NaraDesktopTier::Wide
             && self.live_surface_panel.read(cx).state.expanded;
-        self.active_right_panel() == ActiveRightPanel::LiveSurface
-            && (!can_pair || mirror_expanded)
+        self.active_right_panel() == ActiveRightPanel::LiveSurface && (!can_pair || mirror_expanded)
     }
 
     pub(super) fn toggle_overview(
@@ -2146,13 +2185,23 @@ impl DeskApp {
         let conn_gen = self.backend.connection_generation();
         let conn_scope = self.backend.draft_connection_scope(conn_gen);
         let html_epoch = self.thread_pane.read(cx).session_html.epoch();
+        let schedules_supported =
+            desk_protocol::is_session_schedules_available(self.capabilities.as_ref());
         let session_id = sid.to_string();
         let req_sid = session_id.clone();
         let read = self.backend.runtime.spawn(async move {
-            let (flow, artifacts, github) = tokio::join!(
+            let schedules_fut = async {
+                if schedules_supported {
+                    client.list_session_schedules(&req_sid).await.ok()
+                } else {
+                    None
+                }
+            };
+            let (flow, artifacts, github, schedules) = tokio::join!(
                 client.get_session_flow(&req_sid),
                 client.list_session_artifacts(&req_sid),
                 client.get_session_github(&req_sid),
+                schedules_fut,
             );
             let artifacts_status_res = artifacts.as_ref().map(|_| ()).map_err(|err| match err {
                 desk_protocol::DeskError::HttpStatus { status, .. } => Some(*status),
@@ -2163,10 +2212,16 @@ impl DeskApp {
                 (Err(_), Err(status)) => Err(status),
                 (Err(_), Ok(())) => Err(None),
             };
-            (flow.ok(), artifacts.ok(), github.ok(), artifacts_for_html)
+            (
+                flow.ok(),
+                artifacts.ok(),
+                github.ok(),
+                schedules,
+                artifacts_for_html,
+            )
         });
         cx.spawn(async move |this, cx| {
-            let Ok((flow, artifacts, github, artifacts_for_html)) = read.await else {
+            let Ok((flow, artifacts, github, schedules, artifacts_for_html)) = read.await else {
                 return;
             };
             let _ = this.update(cx, |app, cx| {
@@ -2177,6 +2232,12 @@ impl DeskApp {
                     artifacts,
                     github,
                 );
+                if app
+                    .overview_session_data
+                    .accept_schedules(&session_id, request_seq, schedules)
+                {
+                    changed = true;
+                }
                 if app.backend.connection_generation() == conn_gen
                     && app.active_session_id.as_deref() == Some(session_id.as_str())
                     && app.overview_session_data.session_id.as_deref() == Some(session_id.as_str())
@@ -2211,7 +2272,8 @@ impl DeskApp {
         self.nara_fold.set_left_drawer_open(false);
         self.right_panel.close_image_preview();
         self.session_artifact_viewer.close();
-        self.session_artifact_viewer.release_retired_viewer_images(cx);
+        self.session_artifact_viewer
+            .release_retired_viewer_images(cx);
         if self.is_active_context_general() {
             self.right_panel.close_live_surface();
             self.sync_live_surface_slot_collapsed(cx);
@@ -2240,18 +2302,21 @@ impl DeskApp {
     ) -> bool {
         let Some(client) = self.backend.current_desk_client() else {
             self.session_artifact_viewer.wipe_on_revocation();
-            self.session_artifact_viewer.release_retired_viewer_images(cx);
+            self.session_artifact_viewer
+                .release_retired_viewer_images(cx);
             return false;
         };
         let conn_gen = self.backend.connection_generation();
         let Some(conn_scope) = self.backend.draft_connection_scope(conn_gen) else {
             self.session_artifact_viewer.wipe_on_revocation();
-            self.session_artifact_viewer.release_retired_viewer_images(cx);
+            self.session_artifact_viewer
+                .release_retired_viewer_images(cx);
             return false;
         };
         let Some(session_id) = self.active_session_id.clone() else {
             self.session_artifact_viewer.close();
-            self.session_artifact_viewer.release_retired_viewer_images(cx);
+            self.session_artifact_viewer
+                .release_retired_viewer_images(cx);
             return false;
         };
         let req_gen_opt = self.session_artifact_viewer.begin_open(
@@ -2260,7 +2325,8 @@ impl DeskApp {
             conn_scope.to_string(),
             session_id.clone(),
         );
-        self.session_artifact_viewer.release_retired_viewer_images(cx);
+        self.session_artifact_viewer
+            .release_retired_viewer_images(cx);
         let Some(req_gen) = req_gen_opt else {
             return false;
         };
@@ -2268,7 +2334,8 @@ impl DeskApp {
         if !is_html_turn && is_html_artifact_meta(&artifact) {
             self.session_artifact_viewer
                 .set_failed(UNSUPPORTED_HTML_ARTIFACT_MSG.to_string());
-            self.session_artifact_viewer.release_retired_viewer_images(cx);
+            self.session_artifact_viewer
+                .release_retired_viewer_images(cx);
             return true;
         }
         let aid = artifact.id.clone();
@@ -2329,7 +2396,8 @@ impl DeskApp {
                     req_gen,
                     result,
                 ) {
-                    app.session_artifact_viewer.release_retired_viewer_images(cx);
+                    app.session_artifact_viewer
+                        .release_retired_viewer_images(cx);
                     cx.notify();
                 }
             });
@@ -2424,7 +2492,10 @@ impl DeskApp {
                     self.session_artifact_viewer.viewer_state.status_message = None;
                     self.session_artifact_viewer.viewer_state.error_message = Some(
                         self.display_lang
-                            .text("복사할 텍스트 원문이 없어요", "No text source available to copy")
+                            .text(
+                                "복사할 텍스트 원문이 없어요",
+                                "No text source available to copy",
+                            )
                             .to_string(),
                     );
                 }
@@ -2468,7 +2539,8 @@ impl DeskApp {
             }
             SessionArtifactViewerAction::Close => {
                 self.session_artifact_viewer.close();
-                self.session_artifact_viewer.release_retired_viewer_images(cx);
+                self.session_artifact_viewer
+                    .release_retired_viewer_images(cx);
                 self.workflow_drawer = WorkflowDrawer::Closed;
                 cx.notify();
             }
@@ -2571,7 +2643,7 @@ impl DeskApp {
                         s.id.clone(),
                         s.title.clone(),
                         crate::task_pane::session_status_label(&s.status),
-                        crate::task_pane::is_session_pinned(s.pinned_at.as_deref()),
+                        crate::task_pane::session_status_tone(&s.status),
                     )
                 })
         });
@@ -2585,10 +2657,11 @@ impl DeskApp {
             .filter(|_| holds_conversation(self.center_mode))
             .map(|(_, _, status, _)| *status)
             .unwrap_or_else(|| UiCopyKey::ShellStatusBeforeStart.text(lang));
-        let pin_info = active_session_entry
+        let thread_status_dot = active_session_entry
             .as_ref()
-            .filter(|(sid, _, _, _)| self.is_session_pin_eligible(sid, cx))
-            .map(|(sid, _, _, pinned)| (sid.clone(), *pinned));
+            .filter(|_| holds_conversation(self.center_mode))
+            .map(|(_, _, _, tone)| palette.tone_hex(*tone))
+            .unwrap_or(palette.fg3);
         let mut content = div()
             .w_full()
             .flex()
@@ -2626,7 +2699,7 @@ impl DeskApp {
                                 div()
                                     .size(px(space::S1_5U))
                                     .rounded_full()
-                                    .bg(rgb(palette.fg3)),
+                                    .bg(rgb(thread_status_dot)),
                             )
                             .child(
                                 div()
@@ -2669,6 +2742,423 @@ impl DeskApp {
         let in_conversation = holds_conversation(self.center_mode);
         let data_matches_session =
             active_sid.is_some() && self.overview_session_data.session_id.as_deref() == active_sid;
+        if in_conversation
+            && desk_protocol::is_session_schedules_available(self.capabilities.as_ref())
+            && let Some(sid_for_sched) = active_sid
+        {
+            has_summary_rows = true;
+            let sched_data = data_matches_session
+                .then_some(self.overview_session_data.schedules.as_ref())
+                .flatten();
+            let active_count = sched_data
+                .map(|l| l.schedules.iter().filter(|s| s.is_active()).count())
+                .unwrap_or(0);
+            let draft_count = sched_data.map(|l| l.drafts.len()).unwrap_or(0);
+            let (sched_badge, sched_tone) = match (active_count, draft_count) {
+                (a, d) if a > 0 && d > 0 => (
+                    match lang {
+                        NaraDisplayLang::Ko => format!("{a}개 활성 · 초안 {d}"),
+                        NaraDisplayLang::En => format!("{a} active · {d} draft"),
+                    },
+                    StatusTone::Needs,
+                ),
+                (a, 0) if a > 0 => (
+                    match lang {
+                        NaraDisplayLang::Ko => format!("{a}개 활성"),
+                        NaraDisplayLang::En => format!("{a} active"),
+                    },
+                    StatusTone::Done,
+                ),
+                (0, d) if d > 0 => (
+                    match lang {
+                        NaraDisplayLang::Ko => format!("초안 {d}"),
+                        NaraDisplayLang::En => format!("{d} draft"),
+                    },
+                    StatusTone::Needs,
+                ),
+                _ => (lang.text("없음", "None").to_string(), StatusTone::Idle),
+            };
+            content = content.child(
+                render_primary_sidebar_row(
+                    "overview-schedules-btn",
+                    IconName::Calendar,
+                    lang.text("스레드 자동화", "Thread automations"),
+                    self.overview_session_data.schedules_expanded,
+                    Some((sched_badge, sched_tone)),
+                    palette,
+                )
+                .tab_index(0)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.overview_session_data.schedules_expanded =
+                        !this.overview_session_data.schedules_expanded;
+                    this.overview_session_data.schedule_error = None;
+                    cx.notify();
+                })),
+            );
+            if self.overview_session_data.schedules_expanded {
+                let mut sched_box = div()
+                    .id("overview-schedules-detail")
+                    .w_full()
+                    .px(px(space::S2U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.sunk))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S2U));
+                if let Some(err) = self.overview_session_data.schedule_error.as_deref() {
+                    sched_box = sched_box.child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.failed))
+                            .child(err.to_string()),
+                    );
+                }
+                if let Some(list) = sched_data {
+                    if !list.automations_enabled {
+                        sched_box = sched_box.child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.needs))
+                                .child(lang.text(
+                                    "전체 자동화가 일시정지되어 있어요.",
+                                    "Automations are globally paused.",
+                                )),
+                        );
+                    }
+                    if list.drafts.is_empty() && list.schedules.is_empty() {
+                        sched_box = sched_box.child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg4))
+                                .child(lang.text(
+                                    "대화에서 반복 일정을 요청하면 확인 초안이 여기에 나타나요.",
+                                    "Ask for a recurring schedule in chat to review a draft here.",
+                                )),
+                        );
+                    }
+                    for (idx, draft) in list.drafts.iter().enumerate() {
+                        let sid_confirm = sid_for_sched.to_string();
+                        let sid_cancel = sid_for_sched.to_string();
+                        let draft_id_confirm = draft.id.clone();
+                        let draft_id_cancel = draft.id.clone();
+                        let rev_confirm = draft.revision.clone();
+                        let rev_cancel = draft.revision.clone();
+                        let runs_confirm = draft.next_runs_ms.clone();
+                        let autonomy_confirm =
+                            draft.autonomy.clone().unwrap_or_else(|| "auto".to_string());
+                        let can_confirm = list.access.can_manage
+                            && draft.state == "ready"
+                            && !draft.next_runs_ms.is_empty();
+                        let times_text = draft
+                            .next_runs_ms
+                            .iter()
+                            .filter_map(|ms| format_schedule_run_ms(*ms))
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        let mut draft_card = div()
+                            .id(("overview-schedule-draft", idx))
+                            .w_full()
+                            .p(px(space::S2U))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s2))
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::S1U))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(space::S1U))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_size(px(type_scale::XS2))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child(draft.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(type_scale::XS3))
+                                            .text_color(rgb(palette.needs))
+                                            .child(lang.text("확인 전", "Needs review")),
+                                    ),
+                            )
+                            .when(!times_text.is_empty(), |card| {
+                                card.child(
+                                    div()
+                                        .text_size(px(type_scale::XS3))
+                                        .text_color(rgb(palette.fg3))
+                                        .child(times_text),
+                                )
+                            });
+                        if list.access.can_manage {
+                            let mut btn_row =
+                                div().flex().flex_wrap().items_center().gap(px(space::S2U));
+                            if can_confirm {
+                                btn_row = btn_row.child(
+                                    div()
+                                        .id(("overview-schedule-draft-confirm", idx))
+                                        .cursor_pointer()
+                                        .text_size(px(type_scale::XS3))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.running))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let conn = this.backend.connection_generation();
+                                            let req_id = this
+                                                .overview_session_data
+                                                .next_schedule_request_id("confirm");
+                                            this.backend.confirm_session_schedule_draft(
+                                                conn,
+                                                sid_confirm.clone(),
+                                                draft_id_confirm.clone(),
+                                                desk_protocol::ConfirmSessionScheduleDraftRequest {
+                                                    request_id: req_id,
+                                                    expected_revision: rev_confirm.clone(),
+                                                    confirmed_next_runs_ms: runs_confirm.clone(),
+                                                    confirmed_autonomy: autonomy_confirm.clone(),
+                                                },
+                                            );
+                                            cx.notify();
+                                        }))
+                                        .child(lang.text("확인 후 활성화", "Confirm & enable")),
+                                );
+                            }
+                            btn_row = btn_row.child(
+                                div()
+                                    .id(("overview-schedule-draft-cancel", idx))
+                                    .cursor_pointer()
+                                    .text_size(px(type_scale::XS3))
+                                    .text_color(rgb(palette.fg3))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let conn = this.backend.connection_generation();
+                                        let req_id = this
+                                            .overview_session_data
+                                            .next_schedule_request_id("cancel");
+                                        this.backend.cancel_session_schedule_draft(
+                                            conn,
+                                            sid_cancel.clone(),
+                                            draft_id_cancel.clone(),
+                                            desk_protocol::SessionScheduleActionRequest {
+                                                request_id: req_id,
+                                                expected_revision: rev_cancel.clone(),
+                                            },
+                                        );
+                                        cx.notify();
+                                    }))
+                                    .child(lang.text("취소", "Cancel")),
+                            );
+                            draft_card = draft_card.child(btn_row);
+                        }
+                        sched_box = sched_box.child(draft_card);
+                    }
+                    for (idx, item) in list.schedules.iter().enumerate() {
+                        let is_active = item.is_active();
+                        let next_time = item
+                            .next_runs_ms
+                            .first()
+                            .and_then(|ms| format_schedule_run_ms(*ms));
+                        let mut item_card = div()
+                            .id(("overview-schedule-item", idx))
+                            .w_full()
+                            .p(px(space::S2U))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s2))
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::S1U))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(space::S1U))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_size(px(type_scale::XS2))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(palette.fg))
+                                            .child(item.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(type_scale::XS3))
+                                            .text_color(rgb(if is_active {
+                                                palette.done
+                                            } else {
+                                                palette.fg4
+                                            }))
+                                            .child(if is_active {
+                                                lang.text("활성", "Active")
+                                            } else {
+                                                lang.text("일시정지", "Paused")
+                                            }),
+                                    ),
+                            )
+                            .when_some(next_time, |card, when| {
+                                card.child(
+                                    div()
+                                        .text_size(px(type_scale::XS3))
+                                        .text_color(rgb(palette.fg3))
+                                        .child(when),
+                                )
+                            });
+                        let mut action_row =
+                            div().flex().flex_wrap().items_center().gap(px(space::S2U));
+                        let mut has_actions = false;
+                        if item.allows("run") {
+                            has_actions = true;
+                            let sid_run = sid_for_sched.to_string();
+                            let scid = item.id.clone();
+                            let rev = item.revision.clone();
+                            action_row = action_row.child(
+                                div()
+                                    .id(("overview-schedule-run", idx))
+                                    .cursor_pointer()
+                                    .text_size(px(type_scale::XS3))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.running))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let conn = this.backend.connection_generation();
+                                        let req_id = this
+                                            .overview_session_data
+                                            .next_schedule_request_id("run");
+                                        this.backend.run_session_schedule_now(
+                                            conn,
+                                            sid_run.clone(),
+                                            scid.clone(),
+                                            desk_protocol::SessionScheduleActionRequest {
+                                                request_id: req_id,
+                                                expected_revision: rev.clone(),
+                                            },
+                                        );
+                                        cx.notify();
+                                    }))
+                                    .child(lang.text("지금 실행", "Run now")),
+                            );
+                        }
+                        if (is_active && item.allows("pause"))
+                            || (!is_active && item.allows("resume"))
+                        {
+                            has_actions = true;
+                            let sid_toggle = sid_for_sched.to_string();
+                            let scid = item.id.clone();
+                            let rev = item.revision.clone();
+                            let next_paused = is_active;
+                            action_row = action_row.child(
+                                div()
+                                    .id(("overview-schedule-toggle", idx))
+                                    .cursor_pointer()
+                                    .text_size(px(type_scale::XS3))
+                                    .text_color(rgb(palette.fg2))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let conn = this.backend.connection_generation();
+                                        let req_id = this
+                                            .overview_session_data
+                                            .next_schedule_request_id("toggle");
+                                        this.backend.set_session_schedule_paused(
+                                            conn,
+                                            sid_toggle.clone(),
+                                            scid.clone(),
+                                            next_paused,
+                                            desk_protocol::SessionScheduleActionRequest {
+                                                request_id: req_id,
+                                                expected_revision: rev.clone(),
+                                            },
+                                        );
+                                        cx.notify();
+                                    }))
+                                    .child(if next_paused {
+                                        lang.text("일시정지", "Pause")
+                                    } else {
+                                        lang.text("재개", "Resume")
+                                    }),
+                            );
+                        }
+                        if item.allows("delete") {
+                            has_actions = true;
+                            let sid_del = sid_for_sched.to_string();
+                            let scid = item.id.clone();
+                            let rev = item.revision.clone();
+                            action_row = action_row.child(
+                                div()
+                                    .id(("overview-schedule-delete", idx))
+                                    .cursor_pointer()
+                                    .text_size(px(type_scale::XS3))
+                                    .text_color(rgb(palette.failed))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let conn = this.backend.connection_generation();
+                                        let req_id = this
+                                            .overview_session_data
+                                            .next_schedule_request_id("del");
+                                        this.backend.delete_session_schedule(
+                                            conn,
+                                            sid_del.clone(),
+                                            scid.clone(),
+                                            desk_protocol::SessionScheduleActionRequest {
+                                                request_id: req_id,
+                                                expected_revision: rev.clone(),
+                                            },
+                                        );
+                                        cx.notify();
+                                    }))
+                                    .child(lang.text("삭제", "Delete")),
+                            );
+                        }
+                        if has_actions {
+                            item_card = item_card.child(action_row);
+                        }
+                        sched_box = sched_box.child(item_card);
+                    }
+                } else {
+                    sched_box = sched_box.child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg4))
+                            .child(
+                                lang.text("예약 정보를 불러오는 중이에요.", "Loading schedules..."),
+                            ),
+                    );
+                }
+                content = content.child(sched_box);
+            }
+        }
+        if in_conversation {
+            let (running_subagents, total_subagents) = self.thread_pane.read(cx).subagent_counts();
+            if total_subagents > 0 {
+                has_summary_rows = true;
+                let agents_badge = format!("{running_subagents}/{total_subagents}");
+                let agents_tone = if running_subagents > 0 {
+                    StatusTone::Running
+                } else {
+                    StatusTone::Done
+                };
+                content = content.child(
+                    render_primary_sidebar_row(
+                        "overview-agents-btn",
+                        IconName::Bots,
+                        lang.text("실행 중인 에이전트", "Running agents"),
+                        false,
+                        Some((agents_badge, agents_tone)),
+                        palette,
+                    )
+                    .tab_index(0)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.thread_pane.update(cx, |pane, cx| {
+                            pane.subtasks_sheet_open = !pane.subtasks_sheet_open;
+                            cx.notify();
+                        });
+                    })),
+                );
+            }
+        }
         if in_conversation && data_matches_session {
             let flow_steps = map_flow_steps(&self.overview_session_data.flow_steps);
             if flow_steps.len() >= 2 {
@@ -2846,7 +3336,7 @@ impl DeskApp {
                 render_primary_sidebar_row(
                     "overview-diff-btn",
                     IconName::Diff,
-                    lang.text("Diff", "Diff"),
+                    lang.text("변경 파일", "Changed files"),
                     false,
                     Some((diff_badge, StatusTone::Running)),
                     palette,
@@ -2929,55 +3419,6 @@ impl DeskApp {
                     .child(lang.text("결과가 나오면 여기에 모여요.", "Results will appear here.")),
             );
         }
-        content = content.child(
-            div()
-                .w_full()
-                .h(px(nara_layout::ONE_PX))
-                .bg(rgba(palette.line)),
-        );
-        let (pin_checked, pin_enabled, pin_target_sid) = match pin_info {
-            Some((sid, pinned)) => (pinned, true, Some(sid)),
-            None => (false, false, None),
-        };
-        let pin_switch =
-            nara_toggle_switch("overview-pin-switch", pin_checked, pin_enabled, palette)
-                .when(!pin_enabled, |sw| {
-                    sw.tooltip(crate::ui_components::build_room_hint_tooltip(
-                        UiCopyKey::ShellPinDisabledHint.text(lang),
-                        palette,
-                    ))
-                })
-                .when_some(pin_target_sid, |sw, sid| {
-                    let next_pinned = !pin_checked;
-                    sw.on_click(cx.listener(move |this, _, _, cx| {
-                        let _ = this.backend.ui_tx.try_send(
-                            crate::backend::BackendMsg::RequestToggleSessionPin {
-                                session_id: sid.clone(),
-                                pinned: next_pinned,
-                            },
-                        );
-                        cx.notify();
-                    }))
-                });
-        content = content.child(
-            div()
-                .id("overview-pin-row")
-                .w_full()
-                .px(px(space::S2U))
-                .py(px(space::S2U))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(space::S2U))
-                .child(
-                    div()
-                        .text_size(px(type_scale::UI))
-                        .line_height(px(type_scale::LH_UI))
-                        .text_color(rgb(palette.fg2))
-                        .child(UiCopyKey::ShellPinConversation.text(lang)),
-                )
-                .child(pin_switch),
-        );
         if let Some(pip_el) = pip {
             let stack_height = (viewport_height - nara_layout::HEADER_HEIGHT_PX - space::S4U)
                 .max(nara_layout::ZERO_PX);

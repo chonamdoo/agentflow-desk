@@ -391,6 +391,9 @@ fn moved_chat_id(sent_to: &str, answered: Option<&str>) -> Option<String> {
 }
 
 fn classify_send_error(error: DeskError) -> SendFailure {
+    if error.api_error_code().as_deref() == Some(desk_protocol::INSTALL_ORIGIN_UNKNOWN_CODE) {
+        return SendFailure::InstallOriginUnknown;
+    }
     if let Some(reason) = crate::global_search_modal::recall::rejection(&error) {
         return SendFailure::Rejected(reason.into());
     }

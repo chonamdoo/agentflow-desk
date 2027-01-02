@@ -193,6 +193,7 @@ pub struct SettingsPaneCallbacks {
     >,
     pub on_load_permission_scope_session:
         Arc<dyn Fn(u64, u64, PermissionScopeTarget, String) + Send + Sync>,
+    pub on_open_install_origin_recovery: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Default for SettingsPaneCallbacks {
@@ -233,6 +234,7 @@ impl Default for SettingsPaneCallbacks {
             on_open_updates: Arc::new(|| {}),
             on_evaluate_policy: Arc::new(|_, _, _, _| {}),
             on_load_permission_scope_session: Arc::new(|_, _, _, _| {}),
+            on_open_install_origin_recovery: Arc::new(|| {}),
         }
     }
 }
@@ -2788,9 +2790,8 @@ impl SettingsPane {
         let trimmed_server_version = server_version.trim();
         if !trimmed_server_version.is_empty() {
             self.server_version = trimmed_server_version.to_string();
-            self.server_version_checked_at = Some(
-                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            );
+            self.server_version_checked_at =
+                Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
         } else {
             self.server_version.clear();
             self.server_version_checked_at = None;
@@ -3686,9 +3687,8 @@ impl SettingsPane {
 
     pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>, cx: &mut Context<Self>) {
         if capabilities.is_none() {
-            let had_any = self.capabilities.is_some()
-                || self.local_voice.is_some()
-                || self.voices.is_some();
+            let had_any =
+                self.capabilities.is_some() || self.local_voice.is_some() || self.voices.is_some();
             self.capabilities = None;
             self.local_voice = None;
             self.voices = None;
@@ -9249,30 +9249,34 @@ impl SettingsPane {
             .unwrap_or(0);
         let cloud_voices_count = self.voices.as_ref().map(|v| v.voices.len()).unwrap_or(0);
         let local_status_loaded = self.local_voice.is_some();
-        let local_needs_setup = self.local_voice.as_ref().is_some_and(local_voice_needs_setup);
+        let local_needs_setup = self
+            .local_voice
+            .as_ref()
+            .is_some_and(local_voice_needs_setup);
         let selected_local_state = self.local_voice.as_ref().and_then(|v| {
             v.models
                 .iter()
                 .find(|m| m.id == voice.dictation.local.model)
                 .and_then(|m| m.state.as_deref())
         });
-        let selected_local_label = match (local_status_loaded, local_needs_setup, selected_local_state) {
-            (false, _, _) => lang.text("상태 미확인", "status unconfirmed"),
-            (true, true, _) => lang.text(
-                "실행 프로그램 준비 필요 · 사용 불가",
-                "runtime setup required · unavailable",
-            ),
-            (true, false, Some("installed")) => lang.text("설치됨", "installed"),
-            (true, false, Some("downloading")) => lang.text("다운로드 중", "downloading"),
-            (true, false, Some("failed")) => lang.text(
-                "다운로드 실패 · 기존 설치 보존",
-                "download failed · existing installs kept",
-            ),
-            (true, false, _) => lang.text(
-                "모델 미설치 · 사용 불가",
-                "model not installed · unavailable",
-            ),
-        };
+        let selected_local_label =
+            match (local_status_loaded, local_needs_setup, selected_local_state) {
+                (false, _, _) => lang.text("상태 미확인", "status unconfirmed"),
+                (true, true, _) => lang.text(
+                    "실행 프로그램 준비 필요 · 사용 불가",
+                    "runtime setup required · unavailable",
+                ),
+                (true, false, Some("installed")) => lang.text("설치됨", "installed"),
+                (true, false, Some("downloading")) => lang.text("다운로드 중", "downloading"),
+                (true, false, Some("failed")) => lang.text(
+                    "다운로드 실패 · 기존 설치 보존",
+                    "download failed · existing installs kept",
+                ),
+                (true, false, _) => lang.text(
+                    "모델 미설치 · 사용 불가",
+                    "model not installed · unavailable",
+                ),
+            };
         let is_ko_en_only = voice.dictation.engine == "local"
             && voice
                 .dictation
@@ -9288,7 +9292,9 @@ impl SettingsPane {
                 .map(|v| {
                     v.models
                         .iter()
-                        .filter(|m| !m.id.ends_with(".en") && m.state.as_deref() == Some("installed"))
+                        .filter(|m| {
+                            !m.id.ends_with(".en") && m.state.as_deref() == Some("installed")
+                        })
                         .map(|m| m.id.as_str())
                         .collect()
                 })

@@ -20325,18 +20325,17 @@ impl BotsPane {
             .when_some(self.layout_probe.clone(), |el, probe| {
                 el.on_children_prepainted(move |children, _, _| {
                     if let Ok(mut map) = probe.lock()
-                        && children.len() >= 5
+                        && children.len() >= 4
                     {
                         for (name, bounds) in ["room-steer", "room-queue", "room-stop-and-send"]
                             .into_iter()
-                            .zip(&children[2..])
+                            .zip(&children[1..])
                         {
                             map.insert(name, *bounds);
                         }
                     }
                 })
-            })
-            .child(reply_pill);
+            });
         let room_dd_id = room.room_id.clone();
         let room_dd_active = self.room_deep_drill_enabled(&room_dd_id);
         hint_col = hint_col.child(
@@ -20402,6 +20401,7 @@ impl BotsPane {
             palette,
             (!disabled).then(|| cx.listener(|this, _, _, cx| this.open_attachment_picker(cx))),
         );
+        let left = left.child(reply_pill);
         let tray = tray.filter(|_| voice_toolbar.is_none());
         let toolbar = voice_toolbar.unwrap_or_else(|| {
             layout

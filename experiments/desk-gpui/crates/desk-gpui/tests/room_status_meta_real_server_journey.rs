@@ -350,6 +350,38 @@ pub fn run() {
                 .any(|m| Some(&m.message_id) == pair.reply_message_id.as_ref()
                     && !m.is_user_sender())
         );
+        let project = http_post_json(
+            &server.url,
+            &server.token,
+            "/api/projects",
+            &serde_json::json!({ "source": { "type": "local", "path": server.root.display().to_string() } }),
+        );
+        let project_id = project["project"]["id"]
+            .as_str()
+            .expect("project id")
+            .to_string();
+        let created_session = http_post_json(
+            &server.url,
+            &server.token,
+            "/api/sessions",
+            &serde_json::json!({
+                "projectId": project_id,
+                "provider": "claude",
+                "cwd": server.root.display().to_string(),
+                "text": "ROOM_META_OK schedule check"
+            }),
+        );
+        let session_id = created_session["session"]["id"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+        let sched_list = client
+            .list_session_schedules(&session_id)
+            .await
+            .expect("list_session_schedules on real af-desk-server");
+        assert_eq!(sched_list.session_id, session_id);
+        assert!(sched_list.schedules.is_empty());
+        assert!(sched_list.drafts.is_empty());
         (bot, done, failed, progress)
     });
     println!("REAL_SERVER_READY|url={}|bot_id={}", server.url, bot.bot_id);

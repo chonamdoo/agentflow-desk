@@ -380,11 +380,6 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 36] = [
                 status: BundleItemStatus::Included,
             },
             TemplateBundleItem {
-                title: "매일 09:00 미리 훑기",
-                detail: "",
-                status: BundleItemStatus::StartsOff,
-            },
-            TemplateBundleItem {
                 title: "GitHub",
                 detail: "",
                 status: BundleItemStatus::NotConnected,
@@ -426,42 +421,28 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 36] = [
         sample_message: "이번 주 보안 패치 대상 패키지 2건을 찾았습니다. 깨지는 API 변경은 없고 lockfile 갱신만 필요합니다.",
         sample_note: "외부 PR 생성과 설치 명령은 확인 후에만 진행합니다.",
         needs_setup: false,
-        bundle_items: &[
-            TemplateBundleItem {
-                title: "의존성 업데이트 점검",
-                detail: "dependency-upgrade",
-                status: BundleItemStatus::Included,
-            },
-            TemplateBundleItem {
-                title: "매주 월 09:00 점검",
-                detail: "",
-                status: BundleItemStatus::StartsOff,
-            },
-        ],
+        bundle_items: &[TemplateBundleItem {
+            title: "의존성 업데이트 점검",
+            detail: "dependency-upgrade",
+            status: BundleItemStatus::Included,
+        }],
     },
     BotTemplateItem {
         id: "unreviewed_agent_work",
         aliases: &["unreviewed-agent-work"],
         category: PickerCategory::Coding,
         title: "검토 안 된 에이전트 작업",
-        role: "아직 아무도 보지 않은 에이전트 작업 결과를 매일 정리한 목록입니다.",
-        summary: "에이전트가 완료했지만 아직 사람이 검토하지 않은 브랜치·PR·작업 결과를 매일 한 번 우선순위와 변경 요약으로 정리합니다.",
+        role: "아직 아무도 보지 않은 에이전트 작업 결과를 우선순위별로 정리합니다.",
+        summary: "에이전트가 완료했지만 아직 사람이 검토하지 않은 브랜치·PR·작업 결과를 요청 시 우선순위와 변경 요약으로 정리합니다.",
         default_instructions: UNREVIEWED_AGENT_WORK_DEFAULT_INSTRUCTIONS,
         sample_message: "어제 이후 미검토 에이전트 작업 4건이 쌓여 있습니다. 테스트 통과 3건, 확인 대기 1건입니다.",
         sample_note: "머지나 닫기는 실행하지 않고 검토 순서만 제안합니다.",
         needs_setup: false,
-        bundle_items: &[
-            TemplateBundleItem {
-                title: "미검토 작업 다이제스트",
-                detail: "unreviewed-agent-digest",
-                status: BundleItemStatus::Included,
-            },
-            TemplateBundleItem {
-                title: "매일 09:30 목록 정리",
-                detail: "",
-                status: BundleItemStatus::StartsOff,
-            },
-        ],
+        bundle_items: &[TemplateBundleItem {
+            title: "미검토 작업 다이제스트",
+            detail: "unreviewed-agent-digest",
+            status: BundleItemStatus::Included,
+        }],
     },
     BotTemplateItem {
         id: "workspace_hygiene",
@@ -554,18 +535,11 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 36] = [
         sample_message: "이번 릴리즈 초안 3개 섹션을 작성했습니다. 두 번째 항목은 수치 근거 확인이 필요해 비워 두었습니다.",
         sample_note: "공지 발행은 항상 사람 확인 뒤에만 진행합니다.",
         needs_setup: false,
-        bundle_items: &[
-            TemplateBundleItem {
-                title: "릴리즈 노트 작성",
-                detail: "release-notes-style",
-                status: BundleItemStatus::Included,
-            },
-            TemplateBundleItem {
-                title: "매주 금 17:00 초안 준비",
-                detail: "",
-                status: BundleItemStatus::StartsOff,
-            },
-        ],
+        bundle_items: &[TemplateBundleItem {
+            title: "릴리즈 노트 작성",
+            detail: "release-notes-style",
+            status: BundleItemStatus::Included,
+        }],
     },
     BotTemplateItem {
         id: "ci_failure_triage",
@@ -631,18 +605,11 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 36] = [
         sample_message: "아직 답장이 없는 질문 5건 중 2건이 4시간을 넘겼습니다. 관련 문서 링크와 1차 답변 초안을 함께 붙였습니다.",
         sample_note: "고객에게 직접 답장하지 않고 확인 후 게시합니다.",
         needs_setup: false,
-        bundle_items: &[
-            TemplateBundleItem {
-                title: "미응답 질문 분류",
-                detail: "support-triage",
-                status: BundleItemStatus::Included,
-            },
-            TemplateBundleItem {
-                title: "매일 10:00 미응답 점검",
-                detail: "",
-                status: BundleItemStatus::StartsOff,
-            },
-        ],
+        bundle_items: &[TemplateBundleItem {
+            title: "미응답 질문 분류",
+            detail: "support-triage",
+            status: BundleItemStatus::Included,
+        }],
     },
     BotTemplateItem {
         id: "feedback_digest",
@@ -730,18 +697,11 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 36] = [
         sample_message: "최근 머지된 CLI 옵션 변경 2건이 docs/getting-started.md 예시 명령에 아직 반영되지 않았습니다.",
         sample_note: "문서 수정 PR 생성과 반영은 확인 후 진행합니다.",
         needs_setup: false,
-        bundle_items: &[
-            TemplateBundleItem {
-                title: "문서·코드 정합성 점검",
-                detail: "docs-upkeep-audit",
-                status: BundleItemStatus::Included,
-            },
-            TemplateBundleItem {
-                title: "매주 금 16:00 문서 대조",
-                detail: "",
-                status: BundleItemStatus::StartsOff,
-            },
-        ],
+        bundle_items: &[TemplateBundleItem {
+            title: "문서·코드 정합성 점검",
+            detail: "docs-upkeep-audit",
+            status: BundleItemStatus::Included,
+        }],
     },
     BotTemplateItem {
         id: "spec_draft",
@@ -882,11 +842,6 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 36] = [
                 status: BundleItemStatus::Included,
             },
             TemplateBundleItem {
-                title: "매주 월 09:00 인수인계 초안",
-                detail: "",
-                status: BundleItemStatus::StartsOff,
-            },
-            TemplateBundleItem {
                 title: "알림 · 온콜 채널",
                 detail: "",
                 status: BundleItemStatus::NotConnected,
@@ -904,18 +859,11 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 36] = [
         sample_message: "아직 답장하지 않은 항목 4건이 있습니다. 디자인 승인 요청 1건이 오늘 마감입니다.",
         sample_note: "메시지 전송 없이 목록 정리와 답장 초안만 준비합니다.",
         needs_setup: false,
-        bundle_items: &[
-            TemplateBundleItem {
-                title: "미답장 항목 정리",
-                detail: "reply-draft-queue",
-                status: BundleItemStatus::Included,
-            },
-            TemplateBundleItem {
-                title: "매일 09:00 · 15:00 확인",
-                detail: "",
-                status: BundleItemStatus::StartsOff,
-            },
-        ],
+        bundle_items: &[TemplateBundleItem {
+            title: "미답장 항목 정리",
+            detail: "reply-draft-queue",
+            status: BundleItemStatus::Included,
+        }],
     },
     BotTemplateItem {
         id: "daily_standup",
@@ -928,26 +876,19 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 36] = [
         sample_message: "어제 완료 3건(418번 PR 머지 포함), 오늘 예정 2건, 확인 필요 1건을 스탠드업 형식으로 정리했습니다.",
         sample_note: "채널 공유 전에는 항상 초안을 먼저 보여 줍니다.",
         needs_setup: false,
-        bundle_items: &[
-            TemplateBundleItem {
-                title: "데일리 스탠드업 정리",
-                detail: "daily-standup",
-                status: BundleItemStatus::Included,
-            },
-            TemplateBundleItem {
-                title: "평일 09:15 초안 작성",
-                detail: "",
-                status: BundleItemStatus::StartsOff,
-            },
-        ],
+        bundle_items: &[TemplateBundleItem {
+            title: "데일리 스탠드업 정리",
+            detail: "daily-standup",
+            status: BundleItemStatus::Included,
+        }],
     },
     BotTemplateItem {
         id: "email_digest",
         aliases: &["inbox_triage", "email-digest-triage"],
         category: PickerCategory::Personal,
         title: "이메일 요약",
-        role: "하루 두 번, 내 답장이 필요한 이메일을 알려 줍니다.",
-        summary: "받은편지함에서 내 답장이 필요한 이메일만 하루 두 번 추려 요약하고 답장 초안을 준비합니다. 직접 발송은 하지 않습니다.",
+        role: "내 답장이 필요한 이메일을 추려 요약하고 초안을 준비합니다.",
+        summary: "받은편지함에서 내 답장이 필요한 이메일만 추려 요약하고 답장 초안을 준비합니다. 직접 발송은 하지 않습니다.",
         default_instructions: EMAIL_DIGEST_DEFAULT_INSTRUCTIONS,
         sample_message: "오늘 오전 답장이 필요한 이메일 3통을 추렸습니다. 계약 일정 회신 1통은 초안까지 준비해 두었습니다.",
         sample_note: "발송 권한 없이 읽기·요약·초안 작성만 수행합니다.",
@@ -957,11 +898,6 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 36] = [
                 title: "이메일 핵심 요약",
                 detail: "email-digest-triage",
                 status: BundleItemStatus::Included,
-            },
-            TemplateBundleItem {
-                title: "매일 09:00 · 16:00 요약",
-                detail: "",
-                status: BundleItemStatus::StartsOff,
             },
             TemplateBundleItem {
                 title: "메일",
@@ -981,18 +917,11 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 36] = [
         sample_message: "14:00 주간 제품 미팅 관련 PR 2건, 미결 이슈 3건, 지난주 결정 사항을 한 장으로 요약했습니다.",
         sample_note: "일정 수정 없이 읽기 전용으로 사전 브리프만 작성합니다.",
         needs_setup: false,
-        bundle_items: &[
-            TemplateBundleItem {
-                title: "미팅 사전 브리프",
-                detail: "meeting-prep-brief",
-                status: BundleItemStatus::Included,
-            },
-            TemplateBundleItem {
-                title: "미팅 30분 전 준비",
-                detail: "",
-                status: BundleItemStatus::StartsOff,
-            },
-        ],
+        bundle_items: &[TemplateBundleItem {
+            title: "미팅 사전 브리프",
+            detail: "meeting-prep-brief",
+            status: BundleItemStatus::Included,
+        }],
     },
     BotTemplateItem {
         id: "customer_segment_analyst",
@@ -1029,18 +958,11 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 36] = [
         sample_message: "최근 7일 호출 중 상위 2개 루틴이 전체 토큰의 61%를 차지합니다. 캐시 고정과 단일 패스 조정 시 예상 절감률 38%를 산출했습니다.",
         sample_note: "실제 모델·설정 변경은 승인 후에만 적용합니다.",
         needs_setup: false,
-        bundle_items: &[
-            TemplateBundleItem {
-                title: "토큰·호출 비용 감사",
-                detail: "cost-token-optimizer",
-                status: BundleItemStatus::Included,
-            },
-            TemplateBundleItem {
-                title: "매주 월 10:00 비용 점검",
-                detail: "",
-                status: BundleItemStatus::StartsOff,
-            },
-        ],
+        bundle_items: &[TemplateBundleItem {
+            title: "토큰·호출 비용 감사",
+            detail: "cost-token-optimizer",
+            status: BundleItemStatus::Included,
+        }],
     },
     BotTemplateItem {
         id: "regression_test_guardian",
@@ -1109,7 +1031,7 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 36] = [
         summary: "기록, 속도, 비용, CI, 시험, 불필요한 코드, PR 정리 등 10가지 작업 중 하나를 읽기 전용으로 조사하고 근거와 개선 계획을 보고합니다. 일반 프로젝트에서는 문서와 기록 네 가지만 점검합니다.",
         default_instructions: CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS,
         sample_message: "CI 시간 줄이기를 조사했습니다. 가장 오래 걸리는 단계, 줄일 방법, 예상 효과와 위험을 정리했습니다. 어떤 것부터 진행할지 골라 주세요.",
-        sample_note: "주간 정기 점검은 꺼진 채로 설치되며 읽기 전용으로만 동작합니다.",
+        sample_note: "주간 정기 점검은 첫 대화 뒤 꺼진 채로 생성되며 읽기 전용으로만 동작합니다.",
         needs_setup: false,
         bundle_items: &[
             TemplateBundleItem {
@@ -1119,7 +1041,7 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 36] = [
             },
             TemplateBundleItem {
                 title: "매주 월 09:00 주간 점검",
-                detail: "",
+                detail: "첫 대화 뒤 일시정지 상태로 생성",
                 status: BundleItemStatus::StartsOff,
             },
             TemplateBundleItem {
@@ -1161,18 +1083,11 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 36] = [
         sample_message: "최근 7일간 공개 릴리스 4건의 커밋 diff를 대조해 도입 가치가 높은 워크플로 패턴 2건과 비채택 사유 2건을 정리했습니다.",
         sample_note: "단순 복사가 아니라 대상 프로젝트 구조와 원칙에 맞춘 적용안만 제시합니다.",
         needs_setup: false,
-        bundle_items: &[
-            TemplateBundleItem {
-                title: "공개 레포 릴리스·diff 감시",
-                detail: "competitor-repo-watch",
-                status: BundleItemStatus::Included,
-            },
-            TemplateBundleItem {
-                title: "매주 월 09:00 주간 감시",
-                detail: "",
-                status: BundleItemStatus::StartsOff,
-            },
-        ],
+        bundle_items: &[TemplateBundleItem {
+            title: "공개 레포 릴리스·diff 감시",
+            detail: "competitor-repo-watch",
+            status: BundleItemStatus::Included,
+        }],
     },
     BotTemplateItem {
         id: WRITING_EDITOR_PRESET.slug_base,

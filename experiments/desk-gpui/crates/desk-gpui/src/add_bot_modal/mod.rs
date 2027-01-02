@@ -5568,14 +5568,21 @@ impl AddBotModal {
                             idx > 0,
                         ));
                     }
-                    detail = detail
-                        .child(comes_card)
-                        .child(
-                            div()
-                                .text_size(px(type_scale::legacy::T12))
-                                .text_color(rgb(palette.fg3))
-                                .child("자동화는 꺼진 채로 들어옵니다. 템플릿을 설치했다고 반복 작업이 조용히 돌기 시작하지 않습니다."),
-                        );
+                    let has_starts_off = tpl
+                        .bundle_items
+                        .iter()
+                        .any(|item| item.status == BundleItemStatus::StartsOff);
+                    let schedule_footnote = if has_starts_off {
+                        "자동화는 첫 대화 뒤 꺼진 채로 생성됩니다. 직접 켜기 전까지 반복 작업이 조용히 돌지 않습니다."
+                    } else {
+                        "반복 일정 없이 설치됩니다. 대화로 요청할 때만 실행됩니다."
+                    };
+                    detail = detail.child(comes_card).child(
+                        div()
+                            .text_size(px(type_scale::legacy::T12))
+                            .text_color(rgb(palette.fg3))
+                            .child(schedule_footnote),
+                    );
                     return crate::ui_components::render_block_scroll_viewport(
                         "picker-detail-scroll",
                         &self.detail_scroll,
