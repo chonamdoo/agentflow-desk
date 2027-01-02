@@ -1,0 +1,651 @@
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "@tanstack/react-router";
+import { AlertCircle, ChevronRight, RefreshCw } from "lucide-react";
+import { useCallback, useState } from "react";
+import { ProviderMark } from "@/components/common/bits";
+import { Badge, Button, type DsStatusTone } from "@/components/ui/design-system";
+import { useClient } from "@/lib/api";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
+import { useI18n } from "@/lib/i18n";
+import { useCachedProviders, useSession } from "@/lib/queries";
+import { cn } from "@/lib/utils";
+import { useConnectionStore } from "@/stores/connection";
+import { useLayoutStore } from "@/stores/layout";
+import {
+  fetchSessionAgents,
+  isSessionAgentsUnobserved,
+  type SessionAgentItem,
+  type SessionAgentScope,
+  SessionAgentsApiError,
+  type SessionAgentsResponse,
+  type SessionAgentTarget,
+  sessionAgentsKey,
+} from "./session-agents-api";
+
+const PAGE_LIMIT = 50;
+
+const AGENT_STATUS_META: Record<
+  string,
+  { readonly ko: string; readonly en: string; readonly tone: DsStatusTone }
+> = {
+  running: { ko: "진행 중", en: "Running", tone: "running" },
+  waiting: { ko: "대기", en: "Waiting", tone: "needs" },
+  blocked: { ko: "막힘", en: "Blocked", tone: "needs" },
+  done: { ko: "완료", en: "Done", tone: "done" },
+  failed: { ko: "실패", en: "Failed", tone: "failed" },
+  cancelled: { ko: "취소됨", en: "Cancelled", tone: "idle" },
+  unconfirmed: { ko: "확인할 수 없음", en: "Unconfirmed", tone: "needs" },
+};
+
+const AGENT_REASON_LABELS: Record<string, { readonly ko: string; readonly en: string }> = {
+  superseded: { ko: "새 시도로 대체됨", en: "Superseded" },
+  turn: { ko: "차례 대기", en: "Waiting for turn" },
+  approval: { ko: "승인 대기", en: "Waiting for approval" },
+  usage_limit: { ko: "사용량 한도", en: "Usage limit" },
+  declined: { ko: "거절됨", en: "Declined" },
+  question: { ko: "질문 대기", en: "Waiting for answer" },
+  result: { ko: "결과 확인 대기", en: "Review result" },
+  dependency: { ko: "선행 작업 대기", en: "Waiting on dependency" },
+  slot: { ko: "실행 자리 대기", en: "Waiting for slot" },
+  host_hold: { ko: "실행 대기", en: "Host hold" },
+  turn_failed: { ko: "실행 실패", en: "Turn failed" },
+  start_unknown: { ko: "시작 미확인", en: "Start unconfirmed" },
+};
+
+export function agentStatusMeta(status: string, locale: "ko" | "en") {
+  const entry = Object.hasOwn(AGENT_STATUS_META, status)
+    ? AGENT_STATUS_META[status]
+    : AGENT_STATUS_META.unconfirmed;
+  const resolved = entry ?? { ko: "확인할 수 없음", en: "Unconfirmed", tone: "needs" as const };
+  return {
+    label: locale === "ko" ? resolved.ko : resolved.en,
+    tone: resolved.tone,
+  };
+}
+
+function reasonLabel(reason: string | null | undefined, locale: "ko" | "en"): string | null {
+  if (!reason) return null;
+  if (!Object.hasOwn(AGENT_REASON_LABELS, reason)) return reason;
+  const entry = AGENT_REASON_LABELS[reason];
+  return entry ? (locale === "ko" ? entry.ko : entry.en) : reason;
+}
+
+export function canNavigateAgentTarget(
+  target: SessionAgentTarget | null | undefined,
+  projectId: string | null | undefined,
+): boolean {
+  if (!target) return false;
+  if (target.type === "session" && "sessionId" in target && typeof target.sessionId === "string") {
+    return target.sessionId.length > 0;
+  }
+  if (target.type === "task" && "sessionId" in target && typeof target.sessionId === "string") {
+    return target.sessionId.length > 0;
+  }
+  if (
+    target.type === "teammate" &&
+    "sessionId" in target &&
+    "threadId" in target &&
+    typeof target.sessionId === "string" &&
+    typeof target.threadId === "string"
+  ) {
+    return target.sessionId.length > 0 && target.threadId.length > 0;
+  }
+  if (target.type === "run" && "runId" in target && typeof target.runId === "string") {
+    return Boolean(projectId && target.runId.length > 0);
+  }
+  return false;
+}
+
+export function navigateAgentTarget(
+  target: SessionAgentTarget | null | undefined,
+  ctx: {
+    readonly currentSessionId: string;
+    readonly projectId: string | null | undefined;
+    readonly openChildThread: (sessionId: string, threadId: string, focusItemId?: string) => void;
+    readonly openRightTab: (tab: "work-tasks", sessionId?: string) => void;
+    readonly navigateToSession: (sessionId: string) => void;
+    readonly navigateToRun: (projectId: string, runId: string) => void;
+  },
+): void {
+  if (!target) return;
+  if (target.type === "teammate" && "sessionId" in target && "threadId" in target) {
+    const sid = typeof target.sessionId === "string" ? target.sessionId : "";
+    const tid = typeof target.threadId === "string" ? target.threadId : "";
+    const itemId =
+      "itemId" in target && typeof target.itemId === "string" ? target.itemId : undefined;
+    if (!sid || !tid) return;
+    if (sid !== ctx.currentSessionId) {
+      ctx.navigateToSession(sid);
+    }
+    ctx.openChildThread(sid, tid, itemId);
+    return;
+  }
+  if (target.type === "session" && "sessionId" in target && typeof target.sessionId === "string") {
+    if (target.sessionId) {
+      ctx.navigateToSession(target.sessionId);
+    }
+    return;
+  }
+  if (target.type === "task" && "sessionId" in target && typeof target.sessionId === "string") {
+    if (!target.sessionId) return;
+    if (target.sessionId !== ctx.currentSessionId) {
+      ctx.navigateToSession(target.sessionId);
+    }
+    ctx.openRightTab("work-tasks", target.sessionId);
+    return;
+  }
+  if (
+    target.type === "run" &&
+    "runId" in target &&
+    typeof target.runId === "string" &&
+    ctx.projectId
+  ) {
+    ctx.navigateToRun(ctx.projectId, target.runId);
+  }
+}
+
+export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }) {
+  const { lang } = useI18n();
+  const locale = lang === "ko" ? "ko" : "en";
+  const client = useClient();
+  const queryClient = useQueryClient();
+  const navigate = useNavigate();
+  const session = useSession(sessionId);
+  const capabilities = useCapabilities();
+  const providers = useCachedProviders();
+  const openChildThread = useLayoutStore((s) => s.openChildThread);
+  const openRightTab = useLayoutStore((s) => s.openRightTab);
+  const hostOriginExpired = useConnectionStore((s) => s.hostOriginExpired);
+  const agentsCapable = isCapabilityAvailable(capabilities, "sessions.agents");
+
+  const [scope, setScope] = useState<SessionAgentScope>("active");
+  const [extraPages, setExtraPages] = useState<{
+    readonly key: string;
+    readonly items: readonly SessionAgentItem[];
+    readonly nextCursor: string | null;
+  } | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [cursorNotice, setCursorNotice] = useState<{
+    readonly key: string;
+    readonly tone: "info" | "error";
+    readonly text: string;
+  } | null>(null);
+
+  const enabled = Boolean(
+    sessionId && agentsCapable && client.kind === "http" && !hostOriginExpired,
+  );
+
+  const firstPageQuery = useQuery({
+    queryKey: sessionAgentsKey(sessionId, scope),
+    queryFn: ({ signal }) =>
+      fetchSessionAgents(sessionId, { scope, limit: PAGE_LIMIT }, undefined, signal),
+    enabled,
+    staleTime: 10_000,
+    retry: false,
+  });
+
+  const data: SessionAgentsResponse | null | undefined = firstPageQuery.data;
+  const pageKey = `${sessionId}:${scope}:${data?.revision ?? ""}`;
+
+  const activeExtra = extraPages?.key === pageKey ? extraPages : null;
+  const visibleNotice = cursorNotice?.key === pageKey ? cursorNotice : null;
+
+  const items: readonly SessionAgentItem[] = (() => {
+    const base = data?.items ?? [];
+    if (!activeExtra || activeExtra.items.length === 0) return base;
+    const seen = new Set(base.map((entry) => entry.key));
+    const merged = [...base];
+    for (const entry of activeExtra.items) {
+      if (seen.has(entry.key)) continue;
+      seen.add(entry.key);
+      merged.push(entry);
+    }
+    return merged;
+  })();
+
+  const nextCursor = activeExtra ? activeExtra.nextCursor : (data?.nextCursor ?? null);
+
+  const handleLoadMore = useCallback(async () => {
+    if (!nextCursor || loadingMore || !data) return;
+    const currentKey = `${sessionId}:${scope}:${data.revision}`;
+    setLoadingMore(true);
+    setCursorNotice(null);
+    try {
+      const next = await fetchSessionAgents(sessionId, {
+        scope,
+        limit: PAGE_LIMIT,
+        cursor: nextCursor,
+      });
+      if (!next) return;
+      if (next.revision !== data.revision) {
+        setExtraPages(null);
+        await queryClient.invalidateQueries({ queryKey: sessionAgentsKey(sessionId) });
+        return;
+      }
+      setExtraPages((prev) => ({
+        key: currentKey,
+        items: [...(prev?.key === currentKey ? prev.items : []), ...next.items],
+        nextCursor: next.nextCursor,
+      }));
+    } catch (error) {
+      if (error instanceof SessionAgentsApiError && error.code === "agents_cursor_stale") {
+        setExtraPages(null);
+        const refreshed = await firstPageQuery.refetch();
+        const refreshedKey = `${sessionId}:${scope}:${refreshed.data?.revision ?? ""}`;
+        setCursorNotice({
+          key: refreshedKey,
+          tone: "info",
+          text:
+            locale === "ko"
+              ? "목록이 바뀌어 처음부터 다시 불러왔어요."
+              : "The list changed and was reloaded from the start.",
+        });
+      } else if (error instanceof SessionAgentsApiError && error.code === "invalid_cursor") {
+        setExtraPages(null);
+        setCursorNotice({
+          key: currentKey,
+          tone: "error",
+          text:
+            locale === "ko"
+              ? "페이지 위치가 유효하지 않아 처음부터 다시 확인해 주세요."
+              : "This page cursor is no longer valid. Reload to view the latest list.",
+        });
+      } else {
+        setCursorNotice({
+          key: currentKey,
+          tone: "error",
+          text:
+            error instanceof Error
+              ? error.message
+              : locale === "ko"
+                ? "에이전트 목록을 더 불러오지 못했어요."
+                : "Could not load more agents.",
+        });
+      }
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [data, firstPageQuery, loadingMore, locale, nextCursor, queryClient, scope, sessionId]);
+
+  const handleOpenTarget = useCallback(
+    (item: SessionAgentItem) => {
+      navigateAgentTarget(item.target, {
+        currentSessionId: sessionId,
+        projectId: data?.projectId ?? session?.projectId ?? null,
+        openChildThread,
+        openRightTab: (tab, targetSessionId) => openRightTab(tab, targetSessionId),
+        navigateToSession: (targetSessionId) => {
+          void navigate({ to: "/sessions/$sessionId", params: { sessionId: targetSessionId } });
+        },
+        navigateToRun: (projectId, runId) => {
+          void navigate({
+            to: "/projects/$projectId/factory/$itemId",
+            params: { projectId, itemId: runId },
+          });
+        },
+      });
+    },
+    [data?.projectId, navigate, openChildThread, openRightTab, session?.projectId, sessionId],
+  );
+
+  if (!agentsCapable) {
+    return null;
+  }
+
+  const unobserved = data ? isSessionAgentsUnobserved(data) : false;
+  const counts = data?.counts ?? null;
+  const taskCounts = data?.taskCounts ?? null;
+  const projectId = data?.projectId ?? session?.projectId ?? null;
+
+  return (
+    <div
+      data-panel-scroll="agents"
+      data-testid="session-agents-panel"
+      className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3 scroll-thin"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div
+          role="tablist"
+          aria-label={locale === "ko" ? "에이전트 범위" : "Agent scope"}
+          className="inline-flex items-center gap-1 rounded-[var(--r-md)] bg-[var(--s2)] p-0.5"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={scope === "active"}
+            data-testid="session-agents-scope-active"
+            onClick={() => {
+              setScope("active");
+              setExtraPages(null);
+              setCursorNotice(null);
+            }}
+            className={cn(
+              "nara-focus-inset rounded-[var(--r-sm)] px-2 py-1 text-[length:var(--t-2xs)] font-medium transition-colors",
+              scope === "active"
+                ? "bg-[var(--paper,var(--background))] text-[var(--fg)] shadow-xs"
+                : "text-[var(--fg3)] hover:text-[var(--fg)]",
+            )}
+          >
+            {locale === "ko" ? "작업 중인 에이전트" : "Active agents"}
+            {counts !== null && !unobserved ? (
+              <span className="ml-1 tabular-nums text-[var(--fg2)]">{counts.active}</span>
+            ) : null}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={scope === "past"}
+            data-testid="session-agents-scope-past"
+            onClick={() => {
+              setScope("past");
+              setExtraPages(null);
+              setCursorNotice(null);
+            }}
+            className={cn(
+              "nara-focus-inset rounded-[var(--r-sm)] px-2 py-1 text-[length:var(--t-2xs)] font-medium transition-colors",
+              scope === "past"
+                ? "bg-[var(--paper,var(--background))] text-[var(--fg)] shadow-xs"
+                : "text-[var(--fg3)] hover:text-[var(--fg)]",
+            )}
+          >
+            {locale === "ko" ? "이전 실행" : "Past runs"}
+            {counts !== null && !unobserved ? (
+              <span className="ml-1 tabular-nums text-[var(--fg2)]">{counts.past}</span>
+            ) : null}
+          </button>
+        </div>
+        <Button
+          type="button"
+          variant="ghost"
+          size="xs"
+          data-testid="session-agents-refresh"
+          onClick={() => {
+            setExtraPages(null);
+            setCursorNotice(null);
+            void firstPageQuery.refetch();
+          }}
+          disabled={firstPageQuery.isFetching}
+          aria-label={locale === "ko" ? "새로고침" : "Refresh"}
+        >
+          <RefreshCw
+            className={cn("size-3.5", firstPageQuery.isFetching && "animate-spin")}
+            aria-hidden="true"
+          />
+        </Button>
+      </div>
+
+      {data && unobserved ? (
+        <div
+          role="status"
+          data-testid="session-agents-observation-unobserved"
+          className="space-y-1 rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s2)] px-2.5 py-2 text-[length:var(--t-2xs)] text-[var(--fg2)]"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-medium text-[var(--fg)]">
+              {locale === "ko" ? "확인할 수 없음" : "Unconfirmed"}
+            </span>
+            <Badge tone="needs">
+              {data.observation === "unsupported"
+                ? locale === "ko"
+                  ? "제공자 미지원"
+                  : "Unsupported"
+                : locale === "ko"
+                  ? "관측 불가"
+                  : "Unobservable"}
+            </Badge>
+          </div>
+          <p className="text-[var(--fg3)]">
+            {data.observation === "unsupported"
+              ? locale === "ko"
+                ? "이 제공자는 팀원 목록을 알려 주지 않아 전체 수를 확인할 수 없어요."
+                : "This provider does not report teammate activity, so the total cannot be confirmed."
+              : locale === "ko"
+                ? "지금은 일부 에이전트 기록을 읽을 수 없어 전체 수를 확인할 수 없어요."
+                : "Some agent activity cannot be read right now, so the total cannot be confirmed."}
+          </p>
+          {taskCounts !== null ? (
+            <p data-testid="session-agents-task-counts" className="tabular-nums text-[var(--fg2)]">
+              {locale === "ko"
+                ? `작업 기록 · 진행 ${taskCounts.active} · 이전 ${taskCounts.past}${taskCounts.failed > 0 ? ` · 실패 ${taskCounts.failed}` : ""}`
+                : `Tasks · Active ${taskCounts.active} · Past ${taskCounts.past}${taskCounts.failed > 0 ? ` · Failed ${taskCounts.failed}` : ""}`}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+
+      {data && !unobserved && counts !== null && counts.total > 0 ? (
+        <div
+          data-testid="session-agents-summary-counts"
+          className="flex flex-wrap items-center gap-2 text-[length:var(--t-3xs)] tabular-nums text-[var(--fg2)]"
+        >
+          <span>{locale === "ko" ? `전체 ${counts.total}` : `Total ${counts.total}`}</span>
+          {counts.running > 0 ? (
+            <span className="text-[var(--running,var(--go))]">
+              {locale === "ko" ? `진행 ${counts.running}` : `Running ${counts.running}`}
+            </span>
+          ) : null}
+          {counts.waiting > 0 ? (
+            <span>{locale === "ko" ? `대기 ${counts.waiting}` : `Waiting ${counts.waiting}`}</span>
+          ) : null}
+          {counts.blocked > 0 ? (
+            <span className="text-[var(--needs)]">
+              {locale === "ko" ? `막힘 ${counts.blocked}` : `Blocked ${counts.blocked}`}
+            </span>
+          ) : null}
+          {counts.done > 0 ? (
+            <span>{locale === "ko" ? `완료 ${counts.done}` : `Done ${counts.done}`}</span>
+          ) : null}
+          {counts.failed > 0 ? (
+            <span className="text-[var(--failed)]">
+              {locale === "ko" ? `실패 ${counts.failed}` : `Failed ${counts.failed}`}
+            </span>
+          ) : null}
+          {counts.cancelled > 0 ? (
+            <span>
+              {locale === "ko" ? `취소됨 ${counts.cancelled}` : `Cancelled ${counts.cancelled}`}
+            </span>
+          ) : null}
+          {counts.unconfirmed > 0 ? (
+            <span className="text-[var(--needs)]">
+              {locale === "ko"
+                ? `확인할 수 없음 ${counts.unconfirmed}`
+                : `Unconfirmed ${counts.unconfirmed}`}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
+      {visibleNotice ? (
+        <div
+          role={visibleNotice.tone === "error" ? "alert" : "status"}
+          data-testid="session-agents-cursor-notice"
+          className={cn(
+            "flex items-center gap-1.5 rounded-[var(--r-md)] px-2.5 py-2 text-[length:var(--t-2xs)]",
+            visibleNotice.tone === "error"
+              ? "bg-[color-mix(in_srgb,var(--failed)_10%,transparent)] text-[var(--failed)]"
+              : "bg-[var(--s2)] text-[var(--fg2)]",
+          )}
+        >
+          <AlertCircle className="size-3.5 shrink-0" aria-hidden="true" />
+          <span className="min-w-0 break-words">{visibleNotice.text}</span>
+        </div>
+      ) : null}
+
+      {firstPageQuery.isError ? (
+        <div
+          role="alert"
+          data-testid="session-agents-error"
+          className="space-y-2 rounded-[var(--r-md)] border border-[color-mix(in_srgb,var(--failed)_30%,transparent)] bg-[color-mix(in_srgb,var(--failed)_8%,transparent)] p-3 text-[length:var(--t-2xs)] text-[var(--failed)]"
+        >
+          <p className="break-words">
+            {firstPageQuery.error instanceof Error
+              ? firstPageQuery.error.message
+              : locale === "ko"
+                ? "에이전트 목록을 불러오지 못했어요."
+                : "Could not load the agent list."}
+          </p>
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            onClick={() => void firstPageQuery.refetch()}
+          >
+            {locale === "ko" ? "다시 시도" : "Retry"}
+          </Button>
+        </div>
+      ) : firstPageQuery.isPending && data === undefined ? (
+        <p role="status" className="text-[length:var(--t-2xs)] text-[var(--fg3)]">
+          {locale === "ko" ? "에이전트 목록을 불러오고 있어요…" : "Loading agents…"}
+        </p>
+      ) : data === null ? (
+        <p
+          role="status"
+          data-testid="session-agents-unavailable"
+          className="rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s2)] px-3 py-4 text-center text-[length:var(--t-2xs)] text-[var(--fg2)]"
+        >
+          {locale === "ko"
+            ? "이 서버에서는 에이전트 목록을 지원하지 않아요."
+            : "The agent list is unavailable on this server."}
+        </p>
+      ) : items.length === 0 ? (
+        <p
+          data-testid="session-agents-empty"
+          className="rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--paper,var(--background))] px-3 py-4 text-center text-[length:var(--t-2xs)] text-[var(--fg3)]"
+        >
+          {unobserved
+            ? locale === "ko"
+              ? "표시할 수 있는 에이전트 기록이 없어요."
+              : "No observable agent entries."
+            : scope === "active"
+              ? locale === "ko"
+                ? "지금 일하는 에이전트가 없어요."
+                : "No active agents right now."
+              : locale === "ko"
+                ? "이전 실행 기록이 없어요."
+                : "No past agent runs."}
+        </p>
+      ) : (
+        <ul data-testid="session-agents-list" className="space-y-1.5">
+          {items.map((item) => {
+            const st = agentStatusMeta(item.status, locale);
+            const reason = reasonLabel(item.reason, locale);
+            const clickable = canNavigateAgentTarget(item.target, projectId);
+            const providerDisplay = item.provider
+              ? (providers?.find((p) => p.id === item.provider)?.displayName ?? item.provider)
+              : null;
+            const accountBadge = item.accountLabel?.trim() || null;
+            const hasUnobservedChildren = item.unobserved.includes("children");
+            const content = (
+              <div className="flex min-w-0 items-start justify-between gap-2">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    {item.provider ? (
+                      <ProviderMark provider={item.provider} className="size-3.5 shrink-0" />
+                    ) : null}
+                    <span className="min-w-0 truncate text-[length:var(--t-ui)] font-medium text-[var(--fg)]">
+                      {item.title || item.role || item.key}
+                    </span>
+                    <Badge tone={st.tone} className="shrink-0">
+                      {st.label}
+                    </Badge>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[length:var(--t-3xs)] text-[var(--fg3)]">
+                    <span>
+                      {item.kind === "task"
+                        ? locale === "ko"
+                          ? "작업"
+                          : "Task"
+                        : locale === "ko"
+                          ? "팀원"
+                          : "Teammate"}
+                    </span>
+                    {item.role ? <span>{item.role}</span> : null}
+                    {item.model ? (
+                      <span className="truncate">{item.model}</span>
+                    ) : providerDisplay ? (
+                      <span>{providerDisplay}</span>
+                    ) : null}
+                    {accountBadge ? (
+                      <span
+                        data-testid={`session-agent-account-${item.key}`}
+                        className="rounded-[var(--r-sm)] bg-[var(--s2)] px-1 text-[var(--fg2)]"
+                      >
+                        {accountBadge}
+                      </span>
+                    ) : null}
+                    {item.attempt !== null ? (
+                      <span className="tabular-nums">
+                        {locale === "ko" ? `시도 ${item.attempt}` : `Attempt ${item.attempt}`}
+                      </span>
+                    ) : null}
+                    {reason ? <span className="text-[var(--fg2)]">{reason}</span> : null}
+                    {hasUnobservedChildren ? (
+                      <span className="text-[var(--needs)]">
+                        {locale === "ko" ? "팀원 확인할 수 없음" : "Teammates unconfirmed"}
+                      </span>
+                    ) : null}
+                  </div>
+                  {item.detail ? (
+                    <p className="line-clamp-2 break-words text-[length:var(--t-2xs)] text-[var(--fg2)]">
+                      {item.detail}
+                    </p>
+                  ) : null}
+                </div>
+                {clickable ? (
+                  <ChevronRight
+                    className="mt-0.5 size-4 shrink-0 text-[var(--fg3)]"
+                    aria-hidden="true"
+                  />
+                ) : null}
+              </div>
+            );
+
+            return (
+              <li
+                key={item.key}
+                data-testid={`session-agent-row-${item.key}`}
+                className={cn(
+                  "rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--paper,var(--background))]",
+                  item.parentKey && "ml-3 border-l-2",
+                )}
+              >
+                {clickable ? (
+                  <button
+                    type="button"
+                    data-testid={`session-agent-open-${item.key}`}
+                    onClick={() => handleOpenTarget(item)}
+                    className="nara-focus-inset w-full cursor-pointer rounded-[var(--r-md)] p-2.5 text-left transition-colors hover:bg-[var(--hov)]"
+                  >
+                    {content}
+                  </button>
+                ) : (
+                  <div className="p-2.5">{content}</div>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      {nextCursor ? (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          data-testid="session-agents-load-more"
+          onClick={() => void handleLoadMore()}
+          disabled={loadingMore}
+          className="w-full"
+        >
+          {loadingMore
+            ? locale === "ko"
+              ? "불러오는 중…"
+              : "Loading…"
+            : locale === "ko"
+              ? "더 보기"
+              : "Load more"}
+        </Button>
+      ) : null}
+    </div>
+  );
+}

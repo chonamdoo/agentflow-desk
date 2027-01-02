@@ -9,6 +9,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { supportsReadOnly } from "@/components/thread/autonomy";
 import { useClient } from "@/lib/api";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import {
   isReadOnlyChat,
   isReadOnlyRefusal,
@@ -101,6 +102,8 @@ export function SessionOptions({
   const providerInfo = providers.find((p) => p.id === session.provider);
   const liveAutonomy = providerInfo?.capabilities.liveAutonomy ?? false;
   const setHandoff = useUiStore((s) => s.setHandoff);
+  const capabilities = useCapabilities();
+  const handoffAvailable = isCapabilityAvailable(capabilities, "sessions.handoff");
   const pickerRequest = useUiStore((s) =>
     s.accountPickerRequest?.sessionId === session.id ? s.accountPickerRequest.n : 0,
   );
@@ -181,7 +184,7 @@ export function SessionOptions({
         align={roleChat ? "end" : "start"}
         lockedProvider={session.provider}
         handoff={
-          session.role === "agent" && !isEverydaySession(session)
+          handoffAvailable && session.role === "agent" && !isEverydaySession(session)
             ? {
                 blocked: handoffBlocked,
                 // A folder that isn't a repository won't become one when a turn ends.

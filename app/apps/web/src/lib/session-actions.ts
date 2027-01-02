@@ -1,4 +1,5 @@
 import {
+  type ContextHandoffRequest,
   describeUnpushedWork,
   type HandoffSessionRequest,
   type Session,
@@ -9,6 +10,7 @@ import { type QueryClient, useMutation, useQueryClient } from "@tanstack/react-q
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import { useRef } from "react";
 import { toast } from "sonner";
+import { applySession } from "@/components/composer/session-account";
 import { usageKeys } from "@/components/usage/api";
 import { useConnectionStore } from "@/stores/connection";
 import { useFailoverNoticesStore } from "@/stores/failover-notices";
@@ -32,6 +34,7 @@ import {
 import { isCapabilityAvailable } from "./capabilities";
 import { copyWithFeedback, notifyCopyFailed } from "./copy";
 import { saveJson, saveMarkdown } from "./download";
+import { isReadOnlyChat } from "./fork-origin";
 import { isActive } from "./format";
 import { t } from "./i18n";
 import {
@@ -99,6 +102,97 @@ export function useHandoffSession(session: Session) {
       const errMsg = message(error);
       useFailoverNoticesStore.getState().setFailedHandoff(session.id, req, errMsg);
       toast.error(errMsg, { id: context?.toastId });
+    },
+  });
+}
+
+const CONTEXT_HANDOFF_ERROR_MESSAGES_KO: Record<string, string> = {
+  handoff_no_change: "현재 대화의 제공자·모델·계정과 같아 바꿀 내용이 없어요.",
+  secret_detected:
+    "메모에 비밀 값이나 인증 정보가 들어 있어 전달할 수 없어요. 민감한 내용을 지우고 다시 시도하세요.",
+  readonly_forbidden: "읽기 전용 기기에서는 컨텍스트를 인계할 수 없어요.",
+  forbidden: "이 기기에서는 컨텍스트를 인계할 권한이 없어요.",
+  account_provider_mismatch: "고른 계정이 선택한 제공자와 맞지 않아요. 계정을 다시 골라 주세요.",
+  mobile_account_switch_forbidden:
+    "모바일·원격 기기에서는 이 대화의 제공자나 계정을 바꿀 수 없도록 잠겨 있어요.",
+  session_archived: "보관된 대화에서는 컨텍스트를 인계할 수 없어요.",
+  project_archived: "보관된 프로젝트에서는 컨텍스트를 인계할 수 없어요.",
+  turn_running: "진행 중인 작업이 끝난 뒤 컨텍스트를 인계해 주세요.",
+  session_read_only: "읽기 전용 대화에서는 컨텍스트를 인계할 수 없어요.",
+  af_session_unsupported: "개발 작업 실행 세션은 같은 대화 인계를 지원하지 않아요.",
+  provider_disabled: "선택한 제공자가 꺼져 있어요. 설정 → 프로바이더와 계정에서 먼저 켜 주세요.",
+  provider_update_in_progress: "선택한 제공자가 업데이트 중이에요. 잠시 뒤 다시 시도해 주세요.",
+  unknown_provider: "지원하지 않는 제공자예요.",
+  invalid_request: "인계 요청 값이 올바르지 않아요. 입력을 확인해 주세요.",
+  provider_account_not_found: "고른 계정을 찾지 못했어요. 계정 목록을 새로고침해 주세요.",
+  account_unavailable: "고른 계정이 비활성화되었거나 보관되어 사용할 수 없어요.",
+  account_selection_required:
+    "이 제공자에 활성 계정이 여러 개 있어요. 사용할 계정을 직접 선택해 주세요.",
+  account_identity_unverified:
+    "선택한 계정의 신원이 아직 확인되지 않았어요. 계정 설정에서 확인을 마쳐 주세요.",
+  account_login_required: "선택한 계정에 다시 로그인해야 해요.",
+  account_multi_login_unsupported: "이 제공자는 복수 계정 분리를 지원하지 않아요.",
+  model_not_allowed: "현재 정책에서 허용되지 않은 모델이에요. 다른 모델을 선택해 주세요.",
+  provider_not_allowed: "현재 정책에서 허용되지 않은 제공자예요.",
+  policy_denied: "현재 정책에서 허용되지 않은 제공자·모델·계정 조합이에요.",
+  capability_unavailable: "이 서버에서는 컨텍스트 인계 기능을 사용할 수 없어요.",
+};
+
+export function inThreadContextHandoffBlocked(
+  session: Session,
+  locale: "ko" | "en" = "ko",
+): string | null {
+  if (session.archivedAt) {
+    return locale === "ko"
+      ? "보관된 대화에서는 컨텍스트를 인계할 수 없어요."
+      : "Archived sessions cannot perform context handoff.";
+  }
+  if (isActive(session.status)) {
+    return locale === "ko"
+      ? "진행 중인 작업이 끝난 뒤 컨텍스트를 인계해 주세요."
+      : "Wait for the running turn to finish before handing off context.";
+  }
+  if (isReadOnlyChat(session)) {
+    return locale === "ko"
+      ? "읽기 전용 대화에서는 컨텍스트를 인계할 수 없어요."
+      : "Read-only sessions cannot perform context handoff.";
+  }
+  if (session.af_run) {
+    return locale === "ko"
+      ? "개발 작업 실행 세션은 같은 대화 인계를 지원하지 않아요."
+      : "Managed coding runs do not support in-thread context handoff.";
+  }
+  return null;
+}
+
+export function contextHandoffErrorMessage(error: unknown, locale: "ko" | "en" = "ko"): string {
+  if (locale === "ko" && error instanceof ApiRequestError && error.code) {
+    if (Object.hasOwn(CONTEXT_HANDOFF_ERROR_MESSAGES_KO, error.code)) {
+      return CONTEXT_HANDOFF_ERROR_MESSAGES_KO[error.code] ?? error.message;
+    }
+  }
+  return error instanceof Error
+    ? error.message
+    : locale === "ko"
+      ? "컨텍스트를 인계하지 못했어요."
+      : "Could not hand off context.";
+}
+
+export function useContextHandoffSession(session: Session) {
+  const client = useClient();
+  const queryClient = useQueryClient();
+  const providers = useSnapshotData((s) => s.runner.providers, []);
+  return useMutation({
+    mutationFn: (req: ContextHandoffRequest) => client.contextHandoffSession(session.id, req),
+    onSuccess: (res, req) => {
+      applySession(queryClient, res.session);
+      void queryClient.invalidateQueries({ queryKey: ["session", session.id] });
+      void queryClient.invalidateQueries({ queryKey: sessionRecordKey(session.id) });
+      void queryClient.invalidateQueries({ queryKey: snapshotKey });
+      const name = providers.find((p) => p.id === req.provider)?.displayName ?? req.provider;
+      toast.success(`${name}로 컨텍스트를 인계했어요`, {
+        description: "같은 대화에서 다음 차례부터 새 설정으로 이어집니다.",
+      });
     },
   });
 }
@@ -1157,9 +1251,18 @@ export function useSessionActions(session: Session) {
     forkBlocked: fork.blocked,
     fork: () => fork.fork(),
     /** Agent sessions can be handed off to any provider: show the Hand off action. */
-    canHandoff: session.role === "agent",
+    canHandoff:
+      isCapabilityAvailable(capabilities, "sessions.handoff") &&
+      (session.role === "agent" || session.role === "pm" || session.role === "orchestrator"),
     /** Why Hand off is disabled right now (null when it can run). */
-    handoffBlocked: session.role === "agent" ? blocked : null,
+    handoffBlocked: (() => {
+      if (viewOnly) return VIEW_ONLY_CHANGE_REASON;
+      if (disconnected) return offlineActionErrorMessage();
+      const inThreadReason = inThreadContextHandoffBlocked(session);
+      if (inThreadReason === null) return null;
+      if (session.role === "agent") return blocked;
+      return inThreadReason;
+    })(),
     /** Open the handoff dialog, with `provider` chosen when given. */
     handoff: (provider?: string) =>
       setHandoff({ sessionId: session.id, provider: provider ?? null }),

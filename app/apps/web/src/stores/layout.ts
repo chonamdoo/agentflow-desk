@@ -6,6 +6,7 @@ import { shellMetrics } from "@/lib/shell-metrics";
 
 export type RightTab =
   | "work-tasks"
+  | "agents"
   | "schedules"
   | "diff"
   | "files"
@@ -19,6 +20,7 @@ export type RightTab =
 
 const PERSISTABLE_RIGHT_TABS: ReadonlySet<RightTab> = new Set([
   "work-tasks",
+  "agents",
   "schedules",
   "diff",
   "files",

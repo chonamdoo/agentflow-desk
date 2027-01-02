@@ -1,7 +1,19 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { ServerToClientMessage, type Session } from "@codeden/contracts";
+import {
+  CONTEXT_HANDOFF_NOTICE_CODE,
+  ServerToClientMessage,
+  type Session,
+  Session as SessionSchema,
+  UiServerMessage,
+} from "@codeden/contracts";
 import { describe, expect, it } from "vitest";
+import {
+  hopToHandoffStep,
+  parseContextHandoffNoticeData,
+} from "@/components/thread/context-handoff-line";
+import { isSessionAgentsUnobserved } from "@/components/workbench/session-agents-api";
+import { isCapabilityAvailable } from "@/lib/capabilities";
 import {
   isTeamLimitStopped,
   isWorkTaskSession,
@@ -77,6 +89,125 @@ describe("PM work tasks contracts", () => {
     if (wsEvent.type === "work_tasks") {
       expect(wsEvent.revision).toBe(list.revision);
     }
+
+    const agentsWsEvent = UiServerMessage.parse({
+      type: "session_agents",
+      action: "updated",
+      projectId: "proj-1",
+      sessionId: "sess-1",
+      revision: "rev-000000000001",
+      at: "2027-01-02T05:02:00.000Z",
+    });
+    expect(agentsWsEvent.type).toBe("session_agents");
+    if (agentsWsEvent.type === "session_agents") {
+      expect(agentsWsEvent.sessionId).toBe("sess-1");
+      expect(agentsWsEvent.revision).toBe("rev-000000000001");
+    }
+    const agentsWsNoProject = ServerToClientMessage.parse({
+      type: "session_agents",
+      action: "updated",
+      projectId: null,
+      sessionId: "sess-2",
+      revision: "rev-000000000002",
+      at: "2027-01-02T05:03:00.000Z",
+    });
+    expect(agentsWsNoProject.type).toBe("session_agents");
+
+    const parsedNotice = parseContextHandoffNoticeData({
+      id: "chnd-1",
+      kind: "notice",
+      status: "completed",
+      level: "info",
+      code: CONTEXT_HANDOFF_NOTICE_CODE,
+      message: "⇄ 컨텍스트 인계 [claude] → [codex]",
+      data: {
+        seqIndex: 3,
+        sources: [
+          {
+            provider: "claude",
+            model: "claude-opus-4-6",
+            accountId: "acc-owner",
+            accountDisplayName: "업무 계정",
+            switchedAt: "2027-01-02T05:00:00Z",
+          },
+          {
+            provider: "codex",
+            model: "gpt-5.4",
+            accountId: "acc-hidden",
+            switchedAt: "2027-01-02T05:01:00Z",
+          },
+        ],
+        target: {
+          provider: "gemini",
+          model: "gemini-2.5-pro",
+          switchedAt: "2027-01-02T05:02:00Z",
+        },
+      },
+    });
+    expect(parsedNotice?.seqIndex).toBe(3);
+    expect(parsedNotice?.sources).toHaveLength(2);
+    const firstSource = parsedNotice?.sources[0];
+    const secondSource = parsedNotice?.sources[1];
+    expect(firstSource).toBeDefined();
+    expect(secondSource).toBeDefined();
+    if (firstSource && secondSource) {
+      expect(hopToHandoffStep(firstSource, []).accountBadge).toBe("업무 계정");
+      expect(hopToHandoffStep(secondSource, []).accountBadge).toBeNull();
+    }
+    expect(
+      isSessionAgentsUnobserved({
+        observation: "unsupported",
+        counts: null,
+      }),
+    ).toBe(true);
+    expect(
+      isSessionAgentsUnobserved({
+        observation: "observed",
+        counts: {
+          running: 0,
+          waiting: 0,
+          blocked: 0,
+          done: 0,
+          failed: 0,
+          cancelled: 0,
+          unconfirmed: 0,
+          active: 0,
+          past: 0,
+          total: 0,
+        },
+      }),
+    ).toBe(false);
+    expect(
+      SessionSchema.shape.contextHandoff.safeParse(
+        parsedNotice ? { ...parsedNotice, updatedAt: "2027-01-02T05:02:00Z" } : null,
+      ).success,
+    ).toBe(true);
+    expect(isCapabilityAvailable(undefined, "sessions.agents")).toBe(false);
+    expect(isCapabilityAvailable(undefined, "sessions.handoff")).toBe(false);
+    expect(
+      isCapabilityAvailable(
+        {
+          schema: 1,
+          items: {
+            "sessions.agents": { state: "unavailable", reason: "disabled" },
+            "sessions.handoff": { state: "available" },
+          },
+        },
+        "sessions.agents",
+      ),
+    ).toBe(false);
+    expect(
+      isCapabilityAvailable(
+        {
+          schema: 1,
+          items: {
+            "sessions.agents": { state: "available" },
+            "sessions.handoff": { state: "available" },
+          },
+        },
+        "sessions.agents",
+      ),
+    ).toBe(true);
   });
 
   it("hides work_task sessions from activeSessions and maps contract statuses and unknown states/reasons", () => {

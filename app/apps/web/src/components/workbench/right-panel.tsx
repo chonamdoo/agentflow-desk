@@ -73,6 +73,17 @@ import {
   sessionArtifactsKey,
   sessionFlowKey,
 } from "./overview-api";
+import {
+  fetchSessionAgents,
+  isSessionAgentsUnobserved,
+  sessionAgentsKey,
+} from "./session-agents-api";
+import {
+  agentStatusMeta,
+  canNavigateAgentTarget,
+  navigateAgentTarget,
+  SessionAgentsPanel,
+} from "./session-agents-panel";
 import { listSessionSchedules, sessionSchedulesKey } from "./session-schedules-api";
 import { SessionSchedulesPanel } from "./session-schedules-panel";
 import { SideChatPanel } from "./side-chat-panel";
@@ -234,6 +245,7 @@ export function SessionRightStack({
   const capabilities = useCapabilities();
   const pmWorkTasksAvailable = isCapabilityAvailable(capabilities, "sessions.pm_work_tasks");
   const schedulesCapable = isCapabilityAvailable(capabilities, "sessions.schedules");
+  const agentsCapable = isCapabilityAvailable(capabilities, "sessions.agents");
   const pmWorkParentId = pmWorkTasksAvailable ? resolvePmWorkTasksParentId(session) : null;
   const hasWorkbench = hasRightPanel(session);
   const openRightTab = useLayoutStore((s) => s.openRightTab);
@@ -331,6 +343,18 @@ export function SessionRightStack({
     staleTime: 10_000,
     retry: false,
   });
+  const agentsEnabled = Boolean(
+    showOverview && sessionId && agentsCapable && client.kind === "http" && !hostOriginExpired,
+  );
+  const agentsQuery = useQuery({
+    queryKey: sessionAgentsKey(sessionId, "active"),
+    queryFn: ({ signal }) =>
+      fetchSessionAgents(sessionId, { scope: "active", limit: 50 }, undefined, signal),
+    enabled: agentsEnabled,
+    staleTime: 10_000,
+    retry: false,
+  });
+  const serverAgents = agentsQuery.data ?? null;
 
   const subagentItems = useMemo(() => {
     const rootThreadId = transcript?.rootThreadId ?? session?.rootThreadId ?? null;
@@ -480,7 +504,113 @@ export function SessionRightStack({
         onSelect: () => openRightTab("schedules", sessionId),
       });
     }
-    if (runningSubagents.length > 0) {
+    if (agentsCapable && serverAgents) {
+      const agentsUnobserved = isSessionAgentsUnobserved(serverAgents);
+      const agentsCounts = serverAgents.counts;
+      const agentsTaskCounts = serverAgents.taskCounts;
+      const agentProjectId = serverAgents.projectId ?? session?.projectId ?? null;
+      const headerStatus = agentsUnobserved
+        ? locale === "ko"
+          ? "확인할 수 없음"
+          : "Unconfirmed"
+        : agentsCounts !== null && agentsCounts.past > 0
+          ? locale === "ko"
+            ? `이전 ${agentsCounts.past}`
+            : `Past ${agentsCounts.past}`
+          : locale === "ko"
+            ? "전체 보기"
+            : "View all";
+      if (serverAgents.items.length > 0 || agentsUnobserved) {
+        out.push({
+          id: "agents",
+          title: locale === "ko" ? "작업 중인 에이전트" : "Active agents",
+          hideCount: agentsUnobserved,
+          initialCount: 3,
+          headerAction: (
+            <button
+              type="button"
+              data-testid="overview-agents-open-tab"
+              onClick={() => openRightTab("agents", sessionId)}
+              className="nara-focus-inset rounded-[var(--r-sm)] px-1.5 py-0.5 text-[length:var(--t-2xs)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
+            >
+              {headerStatus}
+            </button>
+          ),
+          body: agentsUnobserved ? (
+            <p
+              data-testid="overview-agents-unobserved"
+              className="px-2 py-1 text-[length:var(--t-2xs)] text-[var(--fg3)]"
+            >
+              {locale === "ko" ? "확인할 수 없음" : "Unconfirmed"}
+              {agentsTaskCounts !== null
+                ? locale === "ko"
+                  ? ` · 작업 진행 ${agentsTaskCounts.active} · 이전 ${agentsTaskCounts.past}`
+                  : ` · Tasks ${agentsTaskCounts.active} active · ${agentsTaskCounts.past} past`
+                : ""}
+            </p>
+          ) : undefined,
+          items: serverAgents.items.map((agent) => {
+            const clickable = canNavigateAgentTarget(agent.target, agentProjectId);
+            const metaParts = [agent.role, agent.model, agent.accountLabel?.trim() || null].filter(
+              Boolean,
+            );
+            const status = agentStatusMeta(agent.status, locale);
+            return {
+              id: agent.key,
+              testId: `overview-agent-${agent.key}`,
+              label: agent.title || agent.role || agent.key,
+              meta: metaParts.length > 0 ? metaParts.join(" · ") : undefined,
+              statusLabel: status.label,
+              statusTone:
+                agent.status === "running"
+                  ? "go"
+                  : agent.status === "done"
+                    ? "done"
+                    : agent.status === "cancelled"
+                      ? "default"
+                      : "warn",
+              onSelect: clickable
+                ? () =>
+                    navigateAgentTarget(agent.target, {
+                      currentSessionId: sessionId,
+                      projectId: agentProjectId,
+                      openChildThread,
+                      openRightTab: (tab, targetSessionId) => openRightTab(tab, targetSessionId),
+                      navigateToSession: (targetSessionId) => {
+                        void navigate({
+                          to: "/sessions/$sessionId",
+                          params: { sessionId: targetSessionId },
+                        });
+                      },
+                      navigateToRun: (projectId, runId) => {
+                        void navigate({
+                          to: "/projects/$projectId/factory/$itemId",
+                          params: { projectId, itemId: runId },
+                        });
+                      },
+                    })
+                : undefined,
+            };
+          }),
+        });
+      } else if (agentsCounts !== null && agentsCounts.past > 0) {
+        summaryItems.push({
+          id: "agents",
+          testId: "overview-agents-open-tab",
+          label: locale === "ko" ? "에이전트" : "Agents",
+          statusLabel:
+            agentsCounts.failed > 0
+              ? locale === "ko"
+                ? `이전 ${agentsCounts.past} · 실패 ${agentsCounts.failed}`
+                : `Past ${agentsCounts.past} · Failed ${agentsCounts.failed}`
+              : locale === "ko"
+                ? `이전 ${agentsCounts.past}`
+                : `Past ${agentsCounts.past}`,
+          statusTone: agentsCounts.failed > 0 ? "warn" : "default",
+          onSelect: () => openRightTab("agents", sessionId),
+        });
+      }
+    } else if (runningSubagents.length > 0) {
       out.push({
         id: "agents",
         title: locale === "ko" ? "실행 중인 에이전트" : "Active agents",
@@ -668,6 +798,8 @@ export function SessionRightStack({
     sessionSchedules.length,
     scheduleDrafts.length,
     activeSchedulesCount,
+    agentsCapable,
+    serverAgents,
     runningSubagents,
     openChildThread,
     sessionId,
@@ -845,6 +977,8 @@ export function RightPanel({
   const capabilities = useCapabilities();
   const pmWorkTasksAvailable = isCapabilityAvailable(capabilities, "sessions.pm_work_tasks");
   const schedulesCapable = isCapabilityAvailable(capabilities, "sessions.schedules");
+  const agentsCapable = isCapabilityAvailable(capabilities, "sessions.agents");
+  const hostOriginExpired = useConnectionStore((s) => s.hostOriginExpired);
   const pmWorkParentId = pmWorkTasksAvailable ? resolvePmWorkTasksParentId(session) : null;
   const hasWorkbench = hasRightPanel(session);
   const hasDiffAndDetails = hasWorkbench || (allowSessionTabs && hasSessionPanel(session));
@@ -896,6 +1030,21 @@ export function RightPanel({
     staleTime: 10_000,
     retry: false,
   });
+  const agentsQuery = useQuery({
+    queryKey: sessionAgentsKey(sessionId, "active"),
+    queryFn: ({ signal }) =>
+      fetchSessionAgents(sessionId, { scope: "active", limit: 50 }, undefined, signal),
+    enabled: Boolean(sessionId && agentsCapable && client.kind === "http" && !hostOriginExpired),
+    staleTime: 10_000,
+    retry: false,
+  });
+  const agentsTabBadge =
+    agentsQuery.data &&
+    !isSessionAgentsUnobserved(agentsQuery.data) &&
+    agentsQuery.data.counts !== null &&
+    agentsQuery.data.counts.active > 0
+      ? formatTabCount(agentsQuery.data.counts.active)
+      : undefined;
   const schedulesBadgeCount =
     (schedulesQuery.data?.schedules.length ?? 0) + (schedulesQuery.data?.drafts.length ?? 0);
   const artifactsCount = artifactsQuery.data?.length ?? 0;
@@ -922,6 +1071,16 @@ export function RightPanel({
                   : "Team",
             icon: ListChecks,
             ...(pmWorkTaskCount > 0 ? { count: formatTabCount(pmWorkTaskCount) } : {}),
+          },
+        ]
+      : []),
+    ...(agentsCapable && client.kind === "http"
+      ? [
+          {
+            id: "agents" as const,
+            label: locale === "ko" ? "에이전트" : "Agents",
+            icon: Bot,
+            ...(agentsTabBadge ? { count: agentsTabBadge } : {}),
           },
         ]
       : []),
@@ -967,6 +1126,7 @@ export function RightPanel({
       ? tabs.filter(
           (item) =>
             item.id === "work-tasks" ||
+            item.id === "agents" ||
             item.id === "schedules" ||
             item.id === "diff" ||
             item.id === "details",
@@ -975,13 +1135,14 @@ export function RightPanel({
         ? tabs.filter(
             (item) =>
               item.id === "work-tasks" ||
+              item.id === "agents" ||
               item.id === "schedules" ||
               (item.id === "details" &&
                 session?.role === "pm" &&
                 Boolean(session.branch || session.scope.paths?.length)),
           )
-        : schedulesCapable && client.kind === "http"
-          ? tabs.filter((item) => item.id === "schedules")
+        : (agentsCapable || schedulesCapable) && client.kind === "http"
+          ? tabs.filter((item) => item.id === "agents" || item.id === "schedules")
           : [];
   const explicitTabSelected =
     rightTabSelectedForSessionId === sessionId ||
@@ -998,8 +1159,8 @@ export function RightPanel({
         ? "work-tasks"
         : hasDiffAndDetails
           ? "diff"
-          : "details";
-  const hasOtherTabs = hasDiffAndDetails || hasPmWorkTasksTab;
+          : (visibleTabs[0]?.id ?? "details");
+  const hasOtherTabs = hasDiffAndDetails || hasPmWorkTasksTab || visibleTabs.length > 0;
   const active =
     tab === "thread" && showChild
       ? "thread"
@@ -1281,6 +1442,9 @@ export function RightPanel({
                 hideHeading
               />
             </div>
+          )}
+          {active === "agents" && agentsCapable && (
+            <SessionAgentsPanel key={sessionId} sessionId={sessionId} />
           )}
           {active === "schedules" && schedulesCapable && (
             <SessionSchedulesPanel key={sessionId} sessionId={sessionId} />

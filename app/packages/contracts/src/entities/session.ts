@@ -209,6 +209,25 @@ export const LimitNotification = z.discriminatedUnion("state", [
 ]);
 export type LimitNotification = z.infer<typeof LimitNotification>;
 
+export const CONTEXT_HANDOFF_NOTICE_CODE = "context_handoff";
+
+export const ContextHandoffHop = z.object({
+  provider: z.string().min(1),
+  model: z.string().nullable().optional(),
+  accountId: z.string().nullable().optional(),
+  accountDisplayName: z.string().nullable().optional(),
+  switchedAt: Timestamp,
+});
+export type ContextHandoffHop = z.infer<typeof ContextHandoffHop>;
+
+export const SessionContextHandoff = z.object({
+  seqIndex: z.number().int().positive(),
+  sources: z.array(ContextHandoffHop),
+  target: ContextHandoffHop,
+  updatedAt: Timestamp,
+});
+export type SessionContextHandoff = z.infer<typeof SessionContextHandoff>;
+
 /** An agent session of any role (§8.1). */
 export const Session = z.object({
   id: Id,
@@ -286,6 +305,7 @@ export const Session = z.object({
   afScope: AfScope.nullable().optional(),
   limitResume: LimitResume.nullable().optional(),
   limitNotification: LimitNotification.nullable().optional(),
+  contextHandoff: SessionContextHandoff.nullable().optional(),
   createdAt: Timestamp,
   updatedAt: Timestamp,
   endedAt: Timestamp.nullable(),

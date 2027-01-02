@@ -603,6 +603,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     queryClient.removeQueries({ queryKey: ["session"] });
     queryClient.removeQueries({ queryKey: ["session-record"] });
     queryClient.removeQueries({ queryKey: ["pm-work-tasks"] });
+    queryClient.removeQueries({ queryKey: ["session-agents"] });
     queryClient.removeQueries({ queryKey: updatesKey });
     queryClient.removeQueries({ queryKey: ["about"] });
     queryClient.removeQueries({ queryKey: snapshotKey });
@@ -1567,6 +1568,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
             void queryClient.invalidateQueries({ queryKey: ["host", "status"] });
             void queryClient.invalidateQueries({ queryKey: ["pm-work-tasks"] });
             void queryClient.invalidateQueries({ queryKey: ["session-schedules"] });
+            void queryClient.invalidateQueries({ queryKey: ["session-agents"] });
           }
           break;
         }
@@ -1606,6 +1608,18 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         }
         case "session_schedules": {
           void queryClient.invalidateQueries({ queryKey: ["session-schedules", msg.sessionId] });
+          break;
+        }
+        case "session_agents": {
+          const cached = queryClient.getQueriesData<{ readonly revision?: string } | null>({
+            queryKey: ["session-agents", msg.sessionId],
+          });
+          const allMatch =
+            cached.length > 0 &&
+            cached.every(([, data]) => data != null && data.revision === msg.revision);
+          if (!allMatch) {
+            void queryClient.invalidateQueries({ queryKey: ["session-agents", msg.sessionId] });
+          }
           break;
         }
         case "events":

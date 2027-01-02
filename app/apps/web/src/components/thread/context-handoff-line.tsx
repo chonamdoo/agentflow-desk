@@ -1,10 +1,24 @@
-import type { ProviderFailoverEndpoint, Session } from "@codeden/contracts";
+import {
+  CONTEXT_HANDOFF_NOTICE_CODE,
+  ContextHandoffHop,
+  type ItemOf,
+  type ProviderFailoverEndpoint,
+  type Session,
+} from "@codeden/contracts";
 import { AlertCircle, ArrowRightLeft } from "lucide-react";
+import { z } from "zod";
 import { ProviderMark } from "@/components/common/bits";
 import { resolveProviderDisplayName } from "@/components/usage/format";
 import { useI18n } from "@/lib/i18n";
 import type { useCachedProviders } from "@/lib/queries";
 import { cn } from "@/lib/utils";
+
+const ContextHandoffNoticeDataSchema = z.object({
+  seqIndex: z.number().int().positive(),
+  sources: z.array(ContextHandoffHop),
+  target: ContextHandoffHop,
+  note: z.string().nullable().optional(),
+});
 
 export interface ContextHandoffStep {
   readonly provider: string;
@@ -33,11 +47,37 @@ export function endpointToHandoffStep(
   };
 }
 
+export function hopToHandoffStep(
+  hop: ContextHandoffHop,
+  providers: ReturnType<typeof useCachedProviders>,
+): ContextHandoffStep {
+  const providerName = resolveProviderDisplayName(hop.provider, providers);
+  const label = hop.model?.trim() || providerName;
+  const displayAccount = hop.accountDisplayName?.trim() || null;
+  return {
+    provider: hop.provider,
+    label,
+    accountBadge: displayAccount && displayAccount !== label ? displayAccount : null,
+  };
+}
+
+export function parseContextHandoffNoticeData(item: ItemOf<"notice">) {
+  if (item.code !== CONTEXT_HANDOFF_NOTICE_CODE || !item.data) return null;
+  const parsed = ContextHandoffNoticeDataSchema.safeParse(item.data);
+  if (!parsed.success || parsed.data.sources.length === 0) return null;
+  return parsed.data;
+}
+
 export function deriveSessionHandoffSteps(
   session: Session,
   allSessions: readonly Session[],
   providers: ReturnType<typeof useCachedProviders>,
 ): ContextHandoffStep[] {
+  if (session.contextHandoff && session.contextHandoff.sources.length > 0) {
+    return [...session.contextHandoff.sources, session.contextHandoff.target].map((hop) =>
+      hopToHandoffStep(hop, providers),
+    );
+  }
   if (session.forkedFrom?.kind !== "handoff") return [];
   const byId = new Map(allSessions.map((entry) => [entry.id, entry]));
   const chain: Session[] = [session];
@@ -124,7 +164,7 @@ export function ContextHandoffLine({
         : "Your previous conversation and draft are preserved.");
     return (
       <div
-        role="status"
+        role="alert"
         data-testid="context-handoff-line"
         data-state="failed"
         className={cn(

@@ -4,6 +4,7 @@ import {
   type AfAttachRetryResponse,
   CancelLimitResumeRequest,
   ChangeLimitResumeRequest,
+  CONTEXT_HANDOFF_NOTICE_CODE,
   FeatureStatusResponseSchema,
   type LimitNotification,
   type LimitResume,
@@ -744,6 +745,65 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       ].join("\n\n");
       runTurn(id, brief, "codeden");
       return delay({ sessionId: id }, 400);
+    },
+    async contextHandoffSession(sessionId, req) {
+      const source = world.snapshot.sessions.find((s) => s.id === sessionId);
+      if (!source) throw new Error("Session not found");
+      if (running.has(sessionId)) {
+        throw new ApiRequestError(409, "turn_running", "Wait for the running turn to finish");
+      }
+      const now = new Date().toISOString();
+      const targetModel =
+        req.model === undefined
+          ? req.provider === source.provider
+            ? source.model
+            : null
+          : req.model;
+      const targetAccountId =
+        req.accountId === undefined ? (source.accountId ?? null) : req.accountId;
+      if (
+        req.provider === source.provider &&
+        (targetModel ?? null) === (source.model ?? null) &&
+        (targetAccountId ?? null) === (source.accountId ?? null)
+      ) {
+        throw new ApiRequestError(400, "handoff_no_change", "Target matches the current session");
+      }
+      const prev = source.contextHandoff;
+      const currentHop = {
+        provider: source.provider,
+        model: source.model ?? null,
+        accountId: source.accountId ?? null,
+        switchedAt: prev?.target.switchedAt ?? source.updatedAt,
+      };
+      const sources = prev ? [...prev.sources, prev.target] : [currentHop];
+      const targetHop = {
+        provider: req.provider,
+        model: targetModel ?? null,
+        accountId: targetAccountId ?? null,
+        switchedAt: now,
+      };
+      const seqIndex = (prev?.seqIndex ?? 0) + 1;
+      const contextHandoff = { seqIndex, sources, target: targetHop, updatedAt: now };
+      const updated = {
+        ...source,
+        provider: req.provider,
+        model: targetModel ?? null,
+        accountId: targetAccountId ?? null,
+        effort: req.effort ?? (req.provider === source.provider ? source.effort : null),
+        contextHandoff,
+        updatedAt: now,
+      };
+      world.updateSession(sessionId, updated);
+      const item = {
+        id: uid("chnd"),
+        kind: "notice" as const,
+        status: "completed" as const,
+        level: "info" as const,
+        code: CONTEXT_HANDOFF_NOTICE_CODE,
+        message: `⇄ 컨텍스트 인계 ${sources.map((h) => `[${h.provider}]`).join(", ")} → [${targetHop.provider}]`,
+        data: { seqIndex, sources, target: targetHop },
+      };
+      return delay({ session: updated, contextHandoff, item }, 120);
     },
     async reviewSession(sessionId, req) {
       const source = world.snapshot.sessions.find((s) => s.id === sessionId);

@@ -15,6 +15,8 @@ import type {
   CloneProjectResponse,
   CompactSessionResponse,
   ConflictRecord,
+  ContextHandoffRequest,
+  ContextHandoffResponse,
   CreateEmptyProjectRequest,
   CreateEmptyProjectResponse,
   CreateProjectRequest,
@@ -449,6 +451,10 @@ export interface CodeDenClient extends AfCompositionsApi {
    * work as its first message instead of the conversation (§9). The source is left as it is.
    */
   handoffSession(sessionId: string, req: HandoffSessionRequest): Promise<HandoffSessionResponse>;
+  contextHandoffSession(
+    sessionId: string,
+    req: ContextHandoffRequest,
+  ): Promise<ContextHandoffResponse>;
   /**
    * Review a session's changes (§9): a new read-only session, on the chosen provider, with its
    * code and a review brief. The source is unchanged.
