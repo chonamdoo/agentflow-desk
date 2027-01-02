@@ -407,7 +407,7 @@ pub struct CardEvidence {
 
 | | S1: `options_json`을 `{ "options": [...], ... }` 객체로 변경 | S2: `evidence_json TEXT` 컬럼 신설 (**승인 2026-12-06**) | S3: 옵션 객체 안에 분산 (`recommended: true` 등) |
 |---|---|---|---|
-| 영향 범위 | `proposal_spec_to_db_insert`, `merge_card_option_params`(`bots_platform.rs:1521-1599`), 배열 형태를 쓰는 기존 시험(`af-desk-db/src/rooms.rs:4140`, Android `RoomOwnerCardsAndParityTest.kt:62`, iOS `RoomOwnerCardsAndParityTests.swift:29`) | 신규 마이그레이션 1개, `migrate.rs:698-735`의 `add_column_if_missing` 1건, `af-desk-db/src/rooms.rs` 4곳(`RoomActionProposalInsert`·`OwnerCardRecord`·`serialize_owner_card`·`insert_owner_card_tx`·`load_*`) | 옵션 타입만 |
+| 영향 범위 | `proposal_spec_to_db_insert`, `merge_card_option_params`(`bots_platform.rs:1521-1599`), 배열 형태를 쓰는 기존 시험(`af-desk-db/src/rooms.rs:4140`, Android `RoomOwnerCardsAndParityTest.kt`(저가치 단위 시험 정리로 삭제), iOS `RoomOwnerCardsAndParityTests.swift:29`) | 신규 마이그레이션 1개, `migrate.rs:698-735`의 `add_column_if_missing` 1건, `af-desk-db/src/rooms.rs` 4곳(`RoomActionProposalInsert`·`OwnerCardRecord`·`serialize_owner_card`·`insert_owner_card_tx`·`load_*`) | 옵션 타입만 |
 | 장점 | 마이그레이션이 없다. GPUI·Web·Android·iOS 파서가 객체 형태를 이미 읽는다(§1.3) | `options_json` 배열이 유지된다. `merge_card_option_params`를 고치지 않는다(`:1528-1531`, `:1544-1591`). 기존 시험 형태가 유지된다. `migrate.rs:698-735`에 같은 방식의 선례가 있다. 모든 `SELECT`/`INSERT`가 컬럼명을 명시(`rooms.rs:734-737,754-757,1061-1065`)하므로 롤백이 안전하다. `dc2` `triangulation`도 같은 컬럼에 수용되어 추가 컬럼이 필요 없다 | 컬럼과 형태 변화가 없다 |
 | 단점 | 현행 `merge_card_option_params`는 `Vec<Value>`만 파싱하므로(`:1528-1531`) 객체는 `None`이 된다. 서버 바이너리를 롤백하면 신 카드의 옵션 파라미터 병합이 깨진다 | 컬럼이 15개가 된다. DB 계층 4곳을 고친다 | D1의 카드 수준 `recommendation { optionId, reason, evidence[] }` 및 `dc2` `triangulation` 형태와 다르다. 옵션에 묶이지 않는 `unverified` 항목을 둘 자리가 없다 |
 
