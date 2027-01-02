@@ -6073,6 +6073,12 @@ discovery_log = {discovery_log:?}
 seq = len([n for n in os.listdir(capture_dir) if n.endswith('.json')]) + 1
 record = {{"set_config_calls": [], "effort": None}}
 session_id = "grok-effort-session"
+def write_capture(path, payload):
+    tmp = f"{{path}}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(payload, f)
+    os.replace(tmp, path)
+
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -6117,9 +6123,16 @@ for line in sys.stdin:
                                     {{"id": "medium", "value": "medium", "label": "Medium", "description": None, "default": False}},
                                     {{"id": "high", "value": "high", "label": "High", "description": None, "default": True}},
                                     {{"id": "xhigh", "value": "xhigh", "label": "Extra High", "description": None, "default": False}},
+                                    {{"id": "bad;cmd", "value": "bad;cmd", "label": "Bad", "description": None, "default": False}},
                                 ],
                                 "reasoningEffort": "high",
                             }},
+                        }},
+                        {{
+                            "modelId": "grok-4.7",
+                            "name": "Grok 4.7 Duplicate",
+                            "description": None,
+                            "_meta": {{}},
                         }},
                     ],
                 }},
@@ -6177,8 +6190,7 @@ for line in sys.stdin:
                     }},
                 }}) + "\n")
                 sys.stdout.flush()
-                with open(os.path.join(capture_dir, f"turn-{{seq}}.json"), "w") as f:
-                    json.dump(record, f)
+                write_capture(os.path.join(capture_dir, f"turn-{{seq}}.json"), record)
                 continue
             record["effort"] = val
             sys.stdout.write(json.dumps({{
@@ -6193,8 +6205,7 @@ for line in sys.stdin:
             sys.stdout.flush()
     elif method == "session/prompt":
         prompt_text = json.dumps(msg.get("params", {{}}))
-        with open(os.path.join(capture_dir, f"turn-{{seq}}.json"), "w") as f:
-            json.dump(record, f)
+        write_capture(os.path.join(capture_dir, f"turn-{{seq}}.json"), record)
         reply_text = "<rewritten_prompt>pass2-effort-check</rewritten_prompt>" if "rewritten_prompt" in prompt_text else "effort-ok"
         sys.stdout.write(json.dumps({{
             "jsonrpc": "2.0",
@@ -6257,6 +6268,11 @@ for line in sys.stdin:
     assert!(
         models.iter().all(|m| m["id"] != "default"),
         "default model must be excluded from {models:?}"
+    );
+    assert_eq!(
+        models.iter().filter(|m| m["id"] == "grok-4.7").count(),
+        1,
+        "duplicate grok-4.7 model must be deduplicated in {models:?}"
     );
     let grok47 = models
         .iter()

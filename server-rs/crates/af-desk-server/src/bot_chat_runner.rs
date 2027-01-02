@@ -5303,7 +5303,6 @@ struct ResolvedSubagentSlot {
     account_id: Option<String>,
     role: Option<String>,
     effort: Option<String>,
-    effort_from_account_default: bool,
     profile_dir: Option<String>,
 }
 
@@ -5537,6 +5536,7 @@ fn resolve_explicit_subagent_slots(
     disabled: &[String],
     windows: &[RateLimitWindowRecord],
     now_ms: i64,
+    cached_discovery: Option<&crate::model_discovery::ModelDiscoveryCache>,
 ) -> Vec<ResolvedSubagentSlot> {
     let mut resolved = Vec::new();
     for spec in specs.iter().take(SUBAGENT_MAX_SLOTS) {
@@ -5552,7 +5552,6 @@ fn resolve_explicit_subagent_slots(
             .map(ToString::to_string);
         let mut model = spec.model.clone();
         let mut effort = spec.effort.clone();
-        let mut effort_from_account_default = false;
         let mut profile_dir = None;
 
         if let Some(ref req_aid) = account_id {
@@ -5563,10 +5562,16 @@ fn resolve_explicit_subagent_slots(
                 continue;
             };
             model = model.or_else(|| eligible.default_model.clone());
-            if effort.is_none() {
-                effort = eligible.default_effort.clone();
-                effort_from_account_default = effort.is_some();
-            }
+            effort = effort.or_else(|| {
+                let provider = SupportedProvider::from_id(&harness).ok()?;
+                filter_effort_for_cached_model(
+                    cached_discovery,
+                    provider,
+                    model.as_deref(),
+                    eligible.default_effort.as_deref(),
+                )
+                .map(str::to_string)
+            });
             profile_dir = eligible.profile_dir.clone();
         } else {
             let any_account_for_harness = accounts.iter().any(|a| {
@@ -5582,10 +5587,16 @@ fn resolve_explicit_subagent_slots(
                 };
                 account_id = Some(eligible.id.clone());
                 model = model.or_else(|| eligible.default_model.clone());
-                if effort.is_none() {
-                    effort = eligible.default_effort.clone();
-                    effort_from_account_default = effort.is_some();
-                }
+                effort = effort.or_else(|| {
+                    let provider = SupportedProvider::from_id(&harness).ok()?;
+                    filter_effort_for_cached_model(
+                        cached_discovery,
+                        provider,
+                        model.as_deref(),
+                        eligible.default_effort.as_deref(),
+                    )
+                    .map(str::to_string)
+                });
                 profile_dir = eligible.profile_dir.clone();
             } else if is_account_rate_limited(windows, &harness, None, now_ms) {
                 continue;
@@ -5599,7 +5610,6 @@ fn resolve_explicit_subagent_slots(
             account_id,
             role: spec.role.clone(),
             effort,
-            effort_from_account_default,
             profile_dir,
         });
     }
@@ -5614,6 +5624,7 @@ fn build_auto_account_slots(
     eligible_accounts: &[EligibleAccount],
     primary_provider: &str,
     primary_account_id: Option<&str>,
+    cached_discovery: Option<&crate::model_discovery::ModelDiscoveryCache>,
 ) -> Vec<ResolvedSubagentSlot> {
     let effective_primary = primary_account_id.or_else(|| {
         eligible_accounts
@@ -5627,14 +5638,24 @@ fn build_auto_account_slots(
         .iter()
         .filter(|acc| is_auto_poolable_harness(&acc.harness))
     {
+        let effort = SupportedProvider::from_id(&acc.harness)
+            .ok()
+            .and_then(|provider| {
+                filter_effort_for_cached_model(
+                    cached_discovery,
+                    provider,
+                    acc.default_model.as_deref(),
+                    acc.default_effort.as_deref(),
+                )
+                .map(str::to_string)
+            });
         let slot = ResolvedSubagentSlot {
             slot: 0,
             harness: acc.harness.clone(),
             model: acc.default_model.clone(),
             account_id: Some(acc.id.clone()),
             role: acc.label.clone(),
-            effort: acc.default_effort.clone(),
-            effort_from_account_default: acc.default_effort.is_some(),
+            effort,
             profile_dir: acc.profile_dir.clone(),
         };
         if acc.harness != primary_provider || effective_primary != Some(acc.id.as_str()) {
@@ -5659,6 +5680,7 @@ fn resolve_subagent_pool_on_db(
     primary_provider: &str,
     primary_account_id: Option<&str>,
     depth: u8,
+    cached_discovery: Option<&crate::model_discovery::ModelDiscoveryCache>,
 ) -> Result<SubagentPoolResolution, DbError> {
     if depth > 0 {
         return Ok(SubagentPoolResolution::empty());
@@ -5730,9 +5752,14 @@ fn resolve_subagent_pool_on_db(
         &disabled,
         &windows,
         now_ms,
+        cached_discovery,
     );
-    let auto_slots =
-        build_auto_account_slots(&eligible_accounts, primary_provider, primary_account_id);
+    let auto_slots = build_auto_account_slots(
+        &eligible_accounts,
+        primary_provider,
+        primary_account_id,
+        cached_discovery,
+    );
     let auto_poolable_accounts = eligible_accounts
         .iter()
         .filter(|acc| is_auto_poolable_harness(&acc.harness))
@@ -8788,6 +8815,13 @@ async fn run_bot_passes(
     let primary_provider_for_pool = cli.provider.clone();
     let primary_account_for_pool = cli.account_id.clone();
     let data_dir_for_pool = runtime.data_dir.clone();
+    let cached_discovery = runtime
+        .state
+        .env
+        .model_discovery
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
     let mut pool = run_db(&runtime.db, move |db| {
         resolve_subagent_pool_on_db(
             db,
@@ -8796,30 +8830,11 @@ async fn run_bot_passes(
             &primary_provider_for_pool,
             primary_account_for_pool.as_deref(),
             0,
+            cached_discovery.as_deref(),
         )
     })
     .await
     .map_err(bot_db_error)?;
-    let cached_discovery = runtime
-        .state
-        .env
-        .model_discovery
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    for slot in &mut pool.slots {
-        if slot.effort_from_account_default
-            && let Ok(provider) = SupportedProvider::from_id(&slot.harness)
-        {
-            slot.effort = filter_effort_for_cached_model(
-                cached_discovery.as_deref(),
-                provider,
-                slot.model.as_deref(),
-                slot.effort.as_deref(),
-            )
-            .map(str::to_string);
-        }
-    }
 
     if turn.model_selection.is_some() {
         pool.failover_on_limit = false;
@@ -10554,7 +10569,6 @@ mod tests {
                 profile_dir: None,
                 model: Some("claude-sonnet-5-5".to_string()),
                 effort: Some("high".to_string()),
-                effort_from_account_default: false,
                 role: Some("code reviewer".to_string()),
             },
             ResolvedSubagentSlot {
@@ -10564,7 +10578,6 @@ mod tests {
                 profile_dir: None,
                 model: Some("gpt-5.4".to_string()),
                 effort: None,
-                effort_from_account_default: false,
                 role: Some("verifier".to_string()),
             },
         ];
@@ -11076,7 +11089,6 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 account_id: Some("acc-codex".to_string()),
                 role: Some("코드 조사".to_string()),
                 effort: Some("medium".to_string()),
-                effort_from_account_default: false,
                 profile_dir: None,
             },
             ResolvedSubagentSlot {
@@ -11086,7 +11098,6 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 account_id: Some("acc-claude".to_string()),
                 role: Some("보조 검증".to_string()),
                 effort: Some("high".to_string()),
-                effort_from_account_default: false,
                 profile_dir: None,
             },
         ];
@@ -11322,7 +11333,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         }))
         .expect("account");
 
-        let pool = resolve_subagent_pool_on_db(&db, &dir, "imp-bot", "codex", None, 0)
+        let pool = resolve_subagent_pool_on_db(&db, &dir, "imp-bot", "codex", None, 0, None)
             .expect("initial pool");
         let eff = pool.effective_account_id("codex", None);
         assert_eq!(eff, Some("acc-codex-imp"));
@@ -11347,7 +11358,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         set_bot_account_rate_limit(&db, "codex", eff, stale_gen, Some(&future), true).await;
         assert!(db.usage_limits().expect("limits").windows.is_empty());
 
-        let fresh_pool = resolve_subagent_pool_on_db(&db, &dir, "imp-bot", "codex", None, 0)
+        let fresh_pool = resolve_subagent_pool_on_db(&db, &dir, "imp-bot", "codex", None, 0, None)
             .expect("fresh pool");
         let fresh_gen = fresh_pool.resolve_failed_auth_generation(eff, None, Some(0));
         assert_eq!(fresh_gen, Some(bumped));
@@ -11400,8 +11411,8 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         }))
         .expect("isolated account");
 
-        let pool =
-            resolve_subagent_pool_on_db(&db, &dir, "imp-iso-bot", "codex", None, 0).expect("pool");
+        let pool = resolve_subagent_pool_on_db(&db, &dir, "imp-iso-bot", "codex", None, 0, None)
+            .expect("pool");
         let eff = pool.effective_account_id("codex", None);
         assert_eq!(eff, Some("acc-codex-iso"));
         assert!(
@@ -11440,7 +11451,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         }))
         .expect("bot");
 
-        let empty_pool = resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", None, 0)
+        let empty_pool = resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", None, 0, None)
             .expect("empty pool");
         assert!(empty_pool.slots.is_empty());
 
@@ -11452,9 +11463,16 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             "defaultModel": "gpt-6.2"
         }))
         .expect("acc codex");
-        let single_acc_pool =
-            resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", Some("acc-codex-1"), 0)
-                .expect("single acc pool");
+        let single_acc_pool = resolve_subagent_pool_on_db(
+            &db,
+            &dir,
+            "pool-bot",
+            "codex",
+            Some("acc-codex-1"),
+            0,
+            None,
+        )
+        .expect("single acc pool");
         assert!(single_acc_pool.slots.is_empty());
 
         db.create_provider_account(&json!({
@@ -11466,9 +11484,16 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             "defaultEffort": "high"
         }))
         .expect("acc claude");
-        let default_off_pool =
-            resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", Some("acc-codex-1"), 0)
-                .expect("default off pool");
+        let default_off_pool = resolve_subagent_pool_on_db(
+            &db,
+            &dir,
+            "pool-bot",
+            "codex",
+            Some("acc-codex-1"),
+            0,
+            None,
+        )
+        .expect("default off pool");
         assert!(default_off_pool.slots.is_empty());
         assert!(!default_off_pool.failover_on_limit);
 
@@ -11484,24 +11509,38 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         )
         .expect("explicit auto mode");
 
-        let two_acc_pool =
-            resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", Some("acc-codex-1"), 0)
-                .expect("two acc pool");
+        let two_acc_pool = resolve_subagent_pool_on_db(
+            &db,
+            &dir,
+            "pool-bot",
+            "codex",
+            Some("acc-codex-1"),
+            0,
+            None,
+        )
+        .expect("two acc pool");
         assert_eq!(two_acc_pool.slots.len(), 2);
         assert_eq!(two_acc_pool.slots[0].harness, "claude");
         assert_eq!(two_acc_pool.slots[0].effort.as_deref(), Some("high"));
 
         let implicit_primary_pool =
-            resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", None, 0)
+            resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", None, 0, None)
                 .expect("implicit primary pool");
         assert_eq!(
             implicit_primary_pool.effective_account_id("codex", None),
             Some("acc-codex-1")
         );
 
-        let depth1_pool =
-            resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", Some("acc-codex-1"), 1)
-                .expect("depth 1 pool");
+        let depth1_pool = resolve_subagent_pool_on_db(
+            &db,
+            &dir,
+            "pool-bot",
+            "codex",
+            Some("acc-codex-1"),
+            1,
+            None,
+        )
+        .expect("depth 1 pool");
         assert!(depth1_pool.slots.is_empty());
         assert!(!depth1_pool.failover_on_limit);
 
@@ -11519,9 +11558,16 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             session_id: None,
         })
         .expect("rate limit claude");
-        let limited_pool =
-            resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", Some("acc-codex-1"), 0)
-                .expect("limited pool");
+        let limited_pool = resolve_subagent_pool_on_db(
+            &db,
+            &dir,
+            "pool-bot",
+            "codex",
+            Some("acc-codex-1"),
+            0,
+            None,
+        )
+        .expect("limited pool");
         assert!(limited_pool.slots.is_empty());
 
         db.upsert_rate_limit_window(RecordRateLimitWindowInput {
@@ -11536,9 +11582,16 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             session_id: None,
         })
         .expect("cleared limit");
-        let recovered_pool =
-            resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", Some("acc-codex-1"), 0)
-                .expect("recovered pool");
+        let recovered_pool = resolve_subagent_pool_on_db(
+            &db,
+            &dir,
+            "pool-bot",
+            "codex",
+            Some("acc-codex-1"),
+            0,
+            None,
+        )
+        .expect("recovered pool");
         assert_eq!(recovered_pool.slots.len(), 2);
 
         db.update_bot(
@@ -11553,9 +11606,16 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             }),
         )
         .expect("mode off");
-        let off_pool =
-            resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", Some("acc-codex-1"), 0)
-                .expect("off pool");
+        let off_pool = resolve_subagent_pool_on_db(
+            &db,
+            &dir,
+            "pool-bot",
+            "codex",
+            Some("acc-codex-1"),
+            0,
+            None,
+        )
+        .expect("off pool");
         assert!(off_pool.slots.is_empty());
         assert!(!off_pool.failover_on_limit);
 
@@ -11579,9 +11639,16 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             }),
         )
         .expect("mode manual");
-        let manual_pool =
-            resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", Some("acc-codex-1"), 0)
-                .expect("manual pool");
+        let manual_pool = resolve_subagent_pool_on_db(
+            &db,
+            &dir,
+            "pool-bot",
+            "codex",
+            Some("acc-codex-1"),
+            0,
+            None,
+        )
+        .expect("manual pool");
         assert_eq!(manual_pool.slots.len(), 1);
         assert_eq!(manual_pool.slots[0].model.as_deref(), Some("gpt-6.2-sol"));
         assert_eq!(manual_pool.slots[0].effort.as_deref(), Some("low"));
@@ -11615,9 +11682,16 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         let no_agy =
             |slots: &[ResolvedSubagentSlot]| slots.iter().all(|slot| slot.harness != "agy");
 
-        let codex_with_agy_accounts =
-            resolve_subagent_pool_on_db(&db, &dir, "agy-pool", "codex", Some("acc-codex-1"), 0)
-                .expect("auto pool");
+        let codex_with_agy_accounts = resolve_subagent_pool_on_db(
+            &db,
+            &dir,
+            "agy-pool",
+            "codex",
+            Some("acc-codex-1"),
+            0,
+            None,
+        )
+        .expect("auto pool");
         assert!(codex_with_agy_accounts.slots.is_empty());
 
         db.create_provider_account(&json!({
@@ -11627,9 +11701,16 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             "authMode": "subscription_cli"
         }))
         .expect("claude account");
-        let default_mixed =
-            resolve_subagent_pool_on_db(&db, &dir, "agy-pool", "codex", Some("acc-codex-1"), 0)
-                .expect("default off mixed pool");
+        let default_mixed = resolve_subagent_pool_on_db(
+            &db,
+            &dir,
+            "agy-pool",
+            "codex",
+            Some("acc-codex-1"),
+            0,
+            None,
+        )
+        .expect("default off mixed pool");
         assert!(default_mixed.slots.is_empty());
         assert!(!default_mixed.failover_on_limit);
 
@@ -11645,9 +11726,16 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         )
         .expect("explicit auto mode for agy pool");
 
-        let mixed_pool =
-            resolve_subagent_pool_on_db(&db, &dir, "agy-pool", "codex", Some("acc-codex-1"), 0)
-                .expect("mixed auto pool");
+        let mixed_pool = resolve_subagent_pool_on_db(
+            &db,
+            &dir,
+            "agy-pool",
+            "codex",
+            Some("acc-codex-1"),
+            0,
+            None,
+        )
+        .expect("mixed auto pool");
         assert_eq!(mixed_pool.slots.len(), 2);
         assert!(no_agy(&mixed_pool.slots));
         assert!(
@@ -11661,6 +11749,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 ),
                 "agy",
                 Some("acc-agy-1"),
+                None,
             )
             .iter()
             .any(|slot| slot.harness == "agy")
@@ -11681,9 +11770,16 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             }),
         )
         .expect("manual agy");
-        let manual_pool =
-            resolve_subagent_pool_on_db(&db, &dir, "agy-pool", "codex", Some("acc-codex-1"), 0)
-                .expect("manual pool");
+        let manual_pool = resolve_subagent_pool_on_db(
+            &db,
+            &dir,
+            "agy-pool",
+            "codex",
+            Some("acc-codex-1"),
+            0,
+            None,
+        )
+        .expect("manual pool");
         assert_eq!(manual_pool.slots.len(), 2);
         assert_eq!(manual_pool.slots[0].harness, "agy");
         assert_eq!(
@@ -11706,9 +11802,16 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             }),
         )
         .expect("switch to auto with stale agy slot");
-        let switched_auto =
-            resolve_subagent_pool_on_db(&db, &dir, "agy-pool", "codex", Some("acc-codex-1"), 0)
-                .expect("auto pool with explicit agy slot");
+        let switched_auto = resolve_subagent_pool_on_db(
+            &db,
+            &dir,
+            "agy-pool",
+            "codex",
+            Some("acc-codex-1"),
+            0,
+            None,
+        )
+        .expect("auto pool with explicit agy slot");
         assert_eq!(switched_auto.slots.len(), 1);
         assert_eq!(switched_auto.slots[0].harness, "claude");
         assert_eq!(switched_auto.slots[0].slot, 0);
@@ -11728,9 +11831,16 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             }),
         )
         .expect("switch to auto with only agy slot");
-        let only_agy_auto =
-            resolve_subagent_pool_on_db(&db, &dir, "agy-pool", "codex", Some("acc-codex-1"), 0)
-                .expect("auto pool falls back to non-agy auto slots");
+        let only_agy_auto = resolve_subagent_pool_on_db(
+            &db,
+            &dir,
+            "agy-pool",
+            "codex",
+            Some("acc-codex-1"),
+            0,
+            None,
+        )
+        .expect("auto pool falls back to non-agy auto slots");
         assert_eq!(only_agy_auto.slots.len(), 2);
         assert!(no_agy(&only_agy_auto.slots));
 
@@ -11895,7 +12005,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         }))
         .expect("bot");
 
-        let pool = resolve_subagent_pool_on_db(&db, &dir, "manual-acc-bot", "codex", None, 0)
+        let pool = resolve_subagent_pool_on_db(&db, &dir, "manual-acc-bot", "codex", None, 0, None)
             .expect("resolve pool");
         assert_eq!(pool.slots.len(), 1);
         assert_eq!(pool.slots[0].account_id.as_deref(), Some("acc-active"));
@@ -11915,9 +12025,16 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             }
         }))
         .expect("empty key bot");
-        let empty_key_pool =
-            resolve_subagent_pool_on_db(&db, &dir, "manual-acc-bot-empty-key", "claude", None, 0)
-                .expect("resolve empty key pool");
+        let empty_key_pool = resolve_subagent_pool_on_db(
+            &db,
+            &dir,
+            "manual-acc-bot-empty-key",
+            "claude",
+            None,
+            0,
+            None,
+        )
+        .expect("resolve empty key pool");
         assert!(empty_key_pool.slots.is_empty());
 
         drop(db);
@@ -12454,7 +12571,8 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 role: Some("active-agy".to_string()),
             },
         ];
-        let resolved_slots = resolve_explicit_subagent_slots(&stale_slots, &[], &[], &[], &[], 0);
+        let resolved_slots =
+            resolve_explicit_subagent_slots(&stale_slots, &[], &[], &[], &[], 0, None);
         let resolved_harnesses: Vec<&str> = resolved_slots
             .iter()
             .map(|slot| slot.harness.as_str())
