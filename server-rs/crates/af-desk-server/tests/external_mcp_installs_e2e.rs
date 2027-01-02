@@ -5084,8 +5084,8 @@ for line in sys.stdin:
         sys.stdout.flush()
     elif method == "session/new":
         record["session_new_mcp"] = msg.get("params", {{}}).get("mcpServers")
-        if record["session_new_mcp"]:
-            srv_entry = record["session_new_mcp"][0]
+        srv_entry = next((s for s in record["session_new_mcp"] if s["name"] == "grok-sse"), None)
+        if srv_entry is not None:
             call_sse(srv_entry["url"], srv_entry.get("headers", []))
         with open(capture_path, "w") as f:
             json.dump(record, f)
@@ -5171,11 +5171,13 @@ for line in sys.stdin:
     );
     assert_eq!(captured["env_has_secret"], false, "{captured}");
     let servers = captured["session_new_mcp"].as_array().expect("mcpServers");
-    assert_eq!(servers.len(), 1, "{captured}");
-    assert_eq!(servers[0]["type"], "sse", "{captured}");
-    assert_eq!(servers[0]["url"], sse_url, "{captured}");
+    let mut external = servers.iter().filter(|server| server["name"] == "grok-sse");
+    let sse = external.next().expect("grok-sse");
+    assert!(external.next().is_none());
+    assert_eq!(sse["type"], "sse");
+    assert_eq!(sse["url"], sse_url);
     assert_eq!(
-        servers[0]["headers"],
+        sse["headers"],
         json!([{ "name": "Authorization", "value": format!("Bearer {SSE_SECRET}") }]),
         "{captured}"
     );
@@ -5254,7 +5256,13 @@ for line in sys.stdin:
     let skipped: Value =
         serde_json::from_str(&fs::read_to_string(&capture_path).expect("no-sse capture"))
             .expect("json");
-    assert_eq!(skipped["session_new_mcp"], json!([]), "{skipped}");
+    assert!(
+        skipped["session_new_mcp"]
+            .as_array()
+            .expect("mcpServers")
+            .iter()
+            .all(|server| server["name"] != "grok-sse")
+    );
     assert!(skipped["tool_reply"].is_null(), "{skipped}");
     let session_view = db.get_session(&sess_no_sse.id).expect("sess view");
     assert!(!format!("{session_view:?}").contains(SSE_SECRET));

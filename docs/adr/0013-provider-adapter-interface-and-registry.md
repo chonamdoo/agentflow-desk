@@ -145,13 +145,19 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 - 이 규칙은 이름을 센다. 문자열을 이어 붙여 만든 이름, 앞글자만 비교하는 코드, 은퇴한 ID(`gemini`, `cursor`)는 잡지 못한다. 줄어든 목록은 `af-adr-lint --print-provider-name-pending`으로 뽑는다.
 - 출력 형식(`TurnOutput`, `StreamDialect`)은 출력 해석에만 쓴다. 권한 플래그와 실행 인자는 출력 형식으로 고르지 않는다. 형식이 같은 새 프로바이더가 다른 CLI의 권한 우회 플래그를 물려받지 않아야 한다(`fourth_provider_e2e.rs`, `af-arch-lint`의 `agy-forbidden-flags`).
 
+#### 세션 질문 카드 (#5001)
+
+- 제공자가 질문을 직접 보내면 기존 제어 채널을 쓴다. 직접 보낼 수 없는 어댑터는 `ProviderAdapter::QUESTION_MCP`에 ACP 전송을 지정한다. 실측을 통과한 어댑터만 `interactive_question`을 연다.
+- `providers/question_mcp.rs`가 Class B 도구 하나를 시도별로 제공한다. `AFDESK_B_OFF=1` 또는 `AF_B_OFF=1`이면 도구와 해당 기능 표시를 함께 끈다. 직접 질문하는 제공자의 기능은 유지한다. 실행 권한, 샌드박스, 답변 권한, 질문 저장과 만료는 Class A다.
+- **Unship** 제공자가 직접 질문하고 답을 받으며 중단 후 열린 카드가 0개임을 확인하면 해당 선언을 지운다. 마지막 선언을 지울 때 소유자 확인 후 도구 모듈과 전송 배선을 함께 제거한다.
+
 ### 2.9 닫힌 능력은 이슈 번호와 함께만 둔다 (2027-01-01, `#5018`)
 
 모든 프로바이더에서 모든 기능이 똑같이 동작해야 한다(소유자 지시, `#5019`). 닫힌 칸은 허용된 차이가 아니라 할 일이다.
 
 - **개별 팀원 정지(`#5016`)**. Grok은 `CONTRACTS.md` §33.1에 따라 현재 ACP 연결의 지원을 확인한 뒤 리더의 직속 팀원만 제어한다. `2.0.31`에서 팀원 취소와 별개인 셸 정지에 `taskId`가 필요한 것을 확인했다. `agy 1.6.7`은 `subagent/cancel`, `session/subagent/cancel`, `_x.ai/subagent/cancel`, `_google/subagent/cancel`에 모두 `-32601`을 반환했다. `/swarm` 기록은 관찰에만 쓰며 `subagent_stop`은 닫아 둔다. 개별 취소를 표준 ACP가 제공하면 연결별 확장 메서드 확인과 응답 변환(Class B)을 교체하고 공통 권한·실행 세대 검사는 유지한다.
 - **닫힌 칸 검사**: 닫힌 칸은 `tools/provider-capability-gaps.txt`에 `<프로바이더> <능력> #<이슈>`로 적는다. 시험 `every_closed_capability_of_every_registered_provider_names_an_issue`(`server-rs/crates/af-desk-server/src/providers/capability_gaps.rs`)가 `SupportedProvider::ALL`을 돌며 실제 값과 맞춰 본다. 목록에 없는 닫힌 칸, 열렸는데 남은 줄, 두 번 적은 줄, 형식이나 번호가 틀린 줄이 있으면 실패한다.
-- **열린 칸 연결 검사 (`#5079`)**: 같은 시험이 `all_registered_capability_wiring_problems`로 `SupportedProvider::ALL` 각 어댑터의 열린(`true`/지원 선언) 기능에 실제 연결이 있는지도 네트워크·모델 호출 없이 확인한다. 모든 능력은 `ProviderCapabilityKey` 열거형(`CAPABILITY_COUNT`)으로 단일 구조 분해되며 `CapabilityVerification::{Checked, Partial(reason), Unverifiable(reason)}` 분류를 컴파일 타임에 강제한다(필드 추가 시 컴파일이 깨져 결정을 강제하며 `_`로 뺀 것은 리뷰에서 본다). 검사는 `ProviderAdapter` 트레이트 메서드(`checked_launch`, `launch`, `build_login_command_payload`, `format_headless_worker_args`, `probe_account_identity`, `logout_account_for_route`)와 설명자 필드(`cli_memory.turn_off`, `team.records`, `af_worker`, `hooks.sources`, `skills`, `cli_update`, `cli_sync`, `config_root`, `TODO_TRACKING_CAPABILITY`, `ORCHESTRATION_TRANSPORT`) 및 `AcpTurnPlan::allows_interactive_prompts`·`AcpDialect::allows_interactive_questions`만 쓰며 `StreamDialect` 대리 분기나 프로바이더 이름 분기를 쓰지 않는다.
+- **열린 칸 연결 검사 (`#5079`)**: 같은 시험이 `all_registered_capability_wiring_problems`로 `SupportedProvider::ALL` 각 어댑터의 열린(`true`/지원 선언) 기능에 실제 연결이 있는지도 네트워크·모델 호출 없이 확인한다. 모든 능력은 `ProviderCapabilityKey` 열거형(`CAPABILITY_COUNT`)으로 단일 구조 분해되며 `CapabilityVerification::{Checked, Partial(reason), Unverifiable(reason)}` 분류를 컴파일 타임에 강제한다(필드 추가 시 컴파일이 깨져 결정을 강제하며 `_`로 뺀 것은 리뷰에서 본다). 검사는 `ProviderAdapter` 트레이트 메서드(`checked_launch`, `launch`, `build_login_command_payload`, `format_headless_worker_args`, `probe_account_identity`, `logout_account_for_route`)와 설명자 필드(`cli_memory.turn_off`, `team.records`, `af_worker`, `hooks.sources`, `skills`, `cli_update`, `cli_sync`, `config_root`, `TODO_TRACKING_CAPABILITY`, `QUESTION_MCP`, `ORCHESTRATION_TRANSPORT`) 및 `AcpTurnPlan::allows_interactive_prompts`·`AcpDialect::allows_interactive_questions`만 쓰며 `StreamDialect` 대리 분기나 프로바이더 이름 분기를 쓰지 않는다.
 - 가짜 어댑터 `FakeUnwiredAdapter`·`FakeConflictAdapter`가 구현 없이 열린 값을 선언하면 실패하는지는 `server-rs/crates/af-desk-server/tests/fourth_provider/missing_features.rs`의 `fake_unwired_open_capabilities_fail_wiring_check_while_real_providers_pass`가 확인한다.
 
 정적 연결만 확인하고 런타임·원격·모델 동작은 기계로 확인하지 못하는 열린 칸은 `capability_gaps::PARTIAL_OPEN_CAPABILITIES`에 분리한다.
@@ -163,7 +169,7 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 | `display_text` | `display_only_text.effort`가 비어 있지 않거나 `text_only_one_shot`인지만 정적으로 확인하며 실제 짧은 글 무도구 실행은 런타임 확인이 필요하다 |
 | `live_todo_stream` | 할 일 추적 메타데이터만 정적으로 확인하며 실제 진행 항목 이벤트 방출은 CLI·ACP 런타임 실행이 필요하다 |
 | `live_subagent_stream` | `team.records` 연결만 정적으로 확인하며 실제 하위 작업자 스트림 이벤트 방출은 CLI·ACP 런타임 실행이 필요하다 |
-| `interactive_question` | 상호작용 질문 제어 채널 연결만 정적으로 확인하며 질문 이벤트 왕복은 CLI·ACP 런타임 실행이 필요하다 |
+| `interactive_question` | 직접 질문 제어 채널 또는 시도별 MCP 설정을 정적으로 확인하며 질문 이벤트 왕복은 CLI·ACP 런타임 실행이 필요하다 |
 | `subagents` | `team.records` 연결만 정적으로 확인하며 실제 하위 작업자 생성·종료는 CLI·ACP 런타임 실행이 필요하다 |
 | `subagent_stop` | `subagents`·`team.records`·제어 채널 연결만 정적으로 확인하며 실제 중단 신호 처리 동작은 CLI 런타임 실행이 필요하다 |
 | `history_hide` | `AppServerJsonRpc` 전송 계약만 정적으로 확인하며 실제 기록 목록·숨기기 동작은 CLI 런타임 실행이 필요하다 |

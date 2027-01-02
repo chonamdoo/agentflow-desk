@@ -665,6 +665,34 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
         })
     }
 
+    fn question_permission(&self, params: &Value) -> bool {
+        use crate::providers::question_mcp::{TOOL, question_input};
+        let Some(mcp) = self.state.active_question_mcp() else {
+            return false;
+        };
+        let call = &params["toolCall"];
+        let meta = &call["_meta"];
+        if !self.state.matches_active_session(params)
+            || meta
+                .get("x.ai/requestingSessionId")
+                .is_some_and(|id| id != &params["sessionId"])
+            || params.pointer("/_meta/subagentInput").is_some()
+            || meta.get("subagentInput").is_some()
+            || call["kind"] != "other"
+            || call
+                .get("locations")
+                .is_some_and(|locations| !locations.as_array().is_some_and(Vec::is_empty))
+            || question_input(&call["rawInput"]).is_none()
+        {
+            return false;
+        }
+        if meta.get("mcp").is_some() || meta.get("is_mcp_tool_call").is_some() {
+            return self.state.is_question_mcp_permission(params);
+        }
+        let expected = format!("{}__{TOOL}", mcp.server_name);
+        call.get("name").unwrap_or(&call["title"]).as_str() == Some(expected.as_str())
+    }
+
     fn judge_permission(&mut self, request_id: &Value, params: &Value) -> Option<Value> {
         self.state.record_evidence(|evidence| {
             evidence.permission_requests = evidence.permission_requests.saturating_add(1);
@@ -697,6 +725,8 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
                 extract_acp_tool_approval_fields(request_id, tool_call);
             if check_tool_hard_deny(&tool_name, &tool_input, approval.cwd.as_deref()).is_some() {
                 PermissionDecision::reject(params)
+            } else if self.question_permission(params) {
+                PermissionDecision::allow_once(params)
             } else if policy == TurnPermissionPolicy::WorkspaceAutoEdit
                 && kind == Some("edit")
                 && let allowed @ PermissionDecision::Allow(_) =
@@ -1255,7 +1285,13 @@ where
     for message in skipped_diagnostics {
         turn.state.record_diagnostic(message);
     }
-    let mcp_servers: Vec<Value> = entries.into_iter().map(|(_, entry)| entry).collect();
+    let mut mcp_servers: Vec<Value> = entries.into_iter().map(|(_, entry)| entry).collect();
+    if !http_supported {
+        turn.state.question_mcp = None;
+    }
+    if let Some(mcp) = turn.state.active_question_mcp() {
+        mcp_servers.push(mcp.acp_server_entry());
+    }
     let mut params = json!({ "cwd": opening.cwd, "mcpServers": mcp_servers });
     if let Some(system_prompt) = opening.system_prompt {
         params["_meta"]["systemPromptOverride"] = json!(system_prompt);
@@ -1714,6 +1750,7 @@ where
     state.readable_dirs = readable_dirs;
     state.file_sink = turn_request.file_sink.take();
     state.evidence_sink = turn_request.evidence_sink.take();
+    state.question_mcp = turn_request.plan.question_mcp.as_deref().cloned();
     state.external_mcp = turn_request.plan.external_mcp.as_deref().cloned();
     state.tool_approval = turn_request.tool_approval.clone();
     if let Some(approval) = &mut state.tool_approval {

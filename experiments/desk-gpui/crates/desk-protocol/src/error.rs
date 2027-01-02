@@ -128,6 +128,34 @@ impl DeskError {
             })
     }
 
+    pub fn is_agents_cursor_stale(&self) -> bool {
+        matches!(self, Self::HttpStatus { status: 409, .. })
+            && self
+                .api_error_code()
+                .as_deref()
+                .is_some_and(|c| c == crate::session_agents::AGENTS_CURSOR_STALE_CODE)
+    }
+
+    pub fn is_invalid_agents_cursor(&self) -> bool {
+        matches!(self, Self::HttpStatus { status: 400, .. })
+            && self
+                .api_error_code()
+                .as_deref()
+                .is_some_and(|c| c == crate::session_agents::INVALID_CURSOR_CODE)
+    }
+
+    pub fn is_capability_unavailable(&self) -> bool {
+        matches!(self, Self::HttpStatus { status: 503, .. })
+            && self
+                .api_error_code()
+                .as_deref()
+                .is_some_and(|c| c == "capability_unavailable")
+    }
+
+    pub fn is_unauthorized(&self) -> bool {
+        matches!(self, Self::HttpStatus { status: 401, .. })
+    }
+
     pub fn is_turn_not_active(&self) -> bool {
         matches!(self, Self::HttpStatus { status: 409, .. })
             && self

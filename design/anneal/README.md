@@ -34,7 +34,7 @@ A request path selects one package, for example `sh tools/check-anneal.sh design
 - On **macOS (`arm64`)**: boots a `mounts: []` (zero host filesystem mounts, verified both via `limactl list` `Config.Mounts` and inside guest `mount`) Lima Linux `vz` VM (`af-anneal`) using a pinned Ubuntu 24.04 minimal cloud image digest, streams only `tools/check-anneal.sh`, the request, its listed Lean modules, and its declared Rust sources via `tar` over stdin, and runs verification inside an isolated guest `/tmp` directory.
 - Toolchains and `.olean` caches live outside the repository under `${ANNEAL_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/agentflow-anneal}`.
 
-The two server-side Rust files are `server-rs/crates/af-desk-server/src/orchestration/hold_gate_scalars.rs` and `server-rs/crates/af-desk-server/src/decision_grounding_scalars.rs`.
+The two server-side Rust files are `server-rs/crates/af-desk-server/src/hold_gate_scalars.rs` and `server-rs/crates/af-desk-server/src/decision_grounding_scalars.rs`.
 
 ## Class B Disable & Unship (`ADR-0002 §2.3`)
 

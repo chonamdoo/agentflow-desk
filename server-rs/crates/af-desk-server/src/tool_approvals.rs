@@ -816,6 +816,7 @@ impl TurnToolApprovalContext {
         request_id: &str,
         tool_input: &Value,
         cancel_rx: Option<watch::Receiver<bool>>,
+        limit: Option<Duration>,
     ) -> (Value, ToolApprovalVerdict) {
         if self.attempt.is_closed() || cancel_rx.as_ref().is_some_and(|stop| *stop.borrow()) {
             return (json!({}), ToolApprovalVerdict::Cancelled);
@@ -868,7 +869,8 @@ impl TurnToolApprovalContext {
         };
         let normalized_questions = validated.to_normalized_db_questions();
         let (title, body) = validated.inbox_title_and_body();
-        let expires_at = Utc::now() + self.broker.effective_ttl();
+        let ttl = self.broker.effective_ttl();
+        let expires_at = Utc::now() + limit.map_or(ttl, |budget| ttl.min(budget));
 
         let (sid_c, tid_c, req_c, title_c, body_c, questions_c) = (
             self.session_id.clone(),
@@ -964,13 +966,17 @@ impl TurnToolApprovalContext {
                 return (json!({}), ToolApprovalVerdict::Cancelled);
             }
             WaitOutcome::TimedOut => {
-                self.expire_question_and_notify(req_id, "expired").await;
-                return (
-                    json!({}),
-                    ToolApprovalVerdict::Deny {
-                        message: "User question request expired without a response".to_string(),
-                    },
-                );
+                let (settled, done) = oneshot::channel();
+                self.clone()
+                    .expire_owned(
+                        Expiry::Question(req_id.to_owned()),
+                        "expired".to_owned(),
+                        Some(settled),
+                    )
+                    .await;
+                if !done.await.unwrap_or(false) {
+                    return (json!({}), ToolApprovalVerdict::Cancelled);
+                }
             }
             WaitOutcome::Signalled => {}
         }
@@ -1783,6 +1789,10 @@ fn validate_question_id_str(raw: &str) -> Result<String, &'static str> {
         return Err("User question identifier is invalid");
     }
     Ok(raw.to_string())
+}
+
+pub(crate) fn valid_user_question_input(input: &Value) -> bool {
+    parse_claude_ask_user_question_input(input).is_ok()
 }
 
 fn parse_claude_ask_user_question_input(
@@ -2714,6 +2724,7 @@ mod tests {
                         ]
                     }),
                     None,
+                    None,
                 )
                 .await
         });
@@ -2803,7 +2814,10 @@ mod tests {
             let input = json!({
                 "questions": [{ "question": "유지할까요?", "options": [{ "label": "유지" }] }]
             });
-            return ctx.request_user_question("req-q", &input, None).await.1;
+            return ctx
+                .request_user_question("req-q", &input, None, None)
+                .await
+                .1;
         }
         ctx.request_approval(
             LiveToolApprovalInput {

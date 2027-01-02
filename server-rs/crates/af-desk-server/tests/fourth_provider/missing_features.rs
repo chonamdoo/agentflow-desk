@@ -229,6 +229,7 @@ impl af_desk_server::providers::ProviderAdapter for FakeUnwiredAdapter {
                 live_todo_stream: af_desk_server::providers::StructuredProgressSupport::Supported,
                 live_subagent_stream:
                     af_desk_server::providers::StructuredProgressSupport::Supported,
+                deliver_now: false,
                 live_tool_approval: true,
                 auto_edit_tool_approval: true,
                 interactive_question: true,
@@ -386,6 +387,7 @@ async fn fake_unwired_open_capabilities_fail_wiring_check_while_real_providers_p
                         af_desk_server::providers::StructuredProgressSupport::Unsupported,
                     live_subagent_stream:
                         af_desk_server::providers::StructuredProgressSupport::Unsupported,
+                    deliver_now: false,
                     live_tool_approval: false,
                     auto_edit_tool_approval: false,
                     interactive_question: false,

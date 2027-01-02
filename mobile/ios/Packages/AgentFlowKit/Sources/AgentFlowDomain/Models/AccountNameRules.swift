@@ -244,19 +244,22 @@ public struct ComposerAccountDirectory: Equatable, Sendable {
     private let registeredSubscriptionProviders: Set<String>
     private let registeredAccountKeys: Set<AccountKey>
     private let rawLabelsByKey: [AccountKey: String]
+    private let activeEnabledCountsByProvider: [String: Int]
 
     public init(
         accountsByProvider: [String: [ComposerAccountInfo]],
         hasLoaded: Bool,
         registeredSubscriptionProviders: Set<String> = [],
         rawLabelsByKey: [AccountKey: String] = [:],
-        registeredAccountKeys: Set<AccountKey> = []
+        registeredAccountKeys: Set<AccountKey> = [],
+        activeEnabledCountsByProvider: [String: Int] = [:]
     ) {
         self.hasLoaded = hasLoaded
         self.accountsByProvider = accountsByProvider
         self.registeredSubscriptionProviders = registeredSubscriptionProviders
         self.registeredAccountKeys = registeredAccountKeys
         self.rawLabelsByKey = rawLabelsByKey
+        self.activeEnabledCountsByProvider = activeEnabledCountsByProvider
         var map: [AccountKey: ComposerAccountInfo] = [:]
         for items in accountsByProvider.values {
             for item in items {
@@ -270,11 +273,15 @@ public struct ComposerAccountDirectory: Equatable, Sendable {
         var rawLabels: [AccountKey: String] = [:]
         var registeredProviders = Set<String>()
         var registeredKeys = Set<AccountKey>()
+        var enabledCounts: [String: Int] = [:]
         var connected: [ProviderAccountItem] = []
         for item in accounts {
             let provider = item.provider.wire.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let key = AccountKey(provider: provider, accountId: item.id)
             registeredKeys.insert(key)
+            if item.enabled {
+                enabledCounts[provider, default: 0] += 1
+            }
             let trimmedLabel = item.label.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedLabel.isEmpty {
                 rawLabels[key] = trimmedLabel
@@ -330,7 +337,8 @@ public struct ComposerAccountDirectory: Equatable, Sendable {
             hasLoaded: hasLoaded,
             registeredSubscriptionProviders: registeredProviders,
             rawLabelsByKey: rawLabels,
-            registeredAccountKeys: registeredKeys
+            registeredAccountKeys: registeredKeys,
+            activeEnabledCountsByProvider: enabledCounts
         )
     }
 
@@ -429,6 +437,16 @@ public struct ComposerAccountDirectory: Equatable, Sendable {
         }
         let items = accountsByProvider[cleanProvider] ?? []
         return items.contains { !Self.isHostDefaultAccountId($0.id, provider: cleanProvider) }
+    }
+
+    public func activeRegisteredAccountCount(for provider: String) -> Int {
+        let cleanProvider = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleanProvider.isEmpty else { return 0 }
+        if let count = activeEnabledCountsByProvider[cleanProvider] {
+            return count
+        }
+        let items = accountsByProvider[cleanProvider] ?? []
+        return items.count { !Self.isHostDefaultAccountId($0.id, provider: cleanProvider) }
     }
 
     public func resolve(provider: String?, accountId: String?, hostLoginInUse: Bool = false) -> ComposerAccountResolution {

@@ -9,7 +9,8 @@ use af_desk_db::DeskDb;
 use af_desk_db::write::now_millis;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::schedule::{
-    RoutineSchedulerState, collect_due_routine_slots, run_scheduler_tick_sync,
+    RoutineSchedulerState, collect_due_routine_slots, expand_routine_occurrences,
+    preview_schedule_occurrences, run_scheduler_tick_sync,
 };
 use af_desk_server::server::{RunningServer, spawn_server};
 use http::StatusCode;
@@ -1868,6 +1869,216 @@ async fn a_run_left_running_is_released_when_the_server_starts_again() {
     stopped.finish().await;
 }
 
+fn assert_preview_dispatches(schedule: &Value, runs: &[i64]) {
+    let root = temp_dir("preview-dispatch");
+    let db = DeskDb::open(&root.join("agentflow.db"), Some(&migrations_dir())).unwrap();
+    let bot = db
+        .create_bot(&json!({"displayName":"예약 대조","role":"ops"}))
+        .unwrap();
+    let bot_id = bot["botId"].as_str().unwrap();
+    let mut input = schedule.clone();
+    input["title"] = json!("시각 대조");
+    input["paused"] = json!(false);
+    input["missedPolicy"] = json!("skip");
+    let saved = db.create_bot_routine(bot_id, &input).unwrap();
+    let id = saved["routineId"].as_str().unwrap();
+    let meta = &saved["meta"];
+    assert_eq!(meta["timezone"], schedule["timezone"]);
+    assert_eq!(runs.len(), 3);
+    assert_eq!(
+        expand_routine_occurrences(meta, runs[0], runs[2], 0, 4),
+        runs
+    );
+    let mut state = RoutineSchedulerState::new(runs[0] - 60_000);
+    for &slot in runs {
+        assert_eq!(
+            run_scheduler_tick_sync(&db, &mut state, slot - 1).unwrap(),
+            0,
+            "{schedule}"
+        );
+        assert_eq!(
+            run_scheduler_tick_sync(&db, &mut state, slot).unwrap(),
+            1,
+            "{schedule}"
+        );
+        let records = db.list_all_bot_routine_runs(0, i64::MAX, 10).unwrap();
+        let active = records
+            .iter()
+            .find(|r| r["state"] == "RUNNING")
+            .expect("started");
+        assert_eq!(active["routineId"], id);
+        db.finish_bot_run(active["runId"].as_str().unwrap(), "DONE", None)
+            .unwrap();
+        assert_eq!(
+            run_scheduler_tick_sync(&db, &mut state, slot + 1).unwrap(),
+            0
+        );
+    }
+    assert_eq!(
+        db.list_all_bot_routine_runs(0, i64::MAX, 10).unwrap().len(),
+        3
+    );
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn preview_and_scheduler_agree_on_local_slots() {
+    let root = temp_dir("preview-slots");
+    let server = spawn_test_server(&root, None).await;
+    let (status, bot) = send_request(
+        server.port(),
+        "POST",
+        "/api/bots",
+        Some(TEST_TOKEN),
+        Some(&json!({"displayName":"달력 대조","role":"ops"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{bot}");
+    let bot_id = bot["bot"]["botId"]
+        .as_str()
+        .or_else(|| bot["botId"].as_str())
+        .unwrap();
+    for (zone, minute) in [
+        ("Asia/Seoul", 0),
+        ("Asia/Kolkata", 210),
+        ("UTC+05:30", 210),
+        ("", -1),
+        ("Missing/Zone", 540),
+    ] {
+        let mut schedule =
+            json!({"scheduleMode":"daily","timeOfDay":"09:00","timezoneRule":"local"});
+        if !zone.is_empty() {
+            schedule["timezone"] = json!(zone);
+        }
+        if zone == "Missing/Zone" {
+            schedule["timezoneRule"] = json!("legacy");
+        }
+        let mut input = schedule.clone();
+        input["title"] = json!("시각 대조");
+        input["paused"] = json!(true);
+        let (status, saved) = send_request(
+            server.port(),
+            "POST",
+            &format!("/api/bots/{bot_id}/routines"),
+            Some(TEST_TOKEN),
+            Some(&input),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{saved}");
+        let (status, calendar) = send_request(
+            server.port(),
+            "GET",
+            "/api/schedules/calendar?tzOffsetMinutes=-480",
+            Some(TEST_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{calendar}");
+        let runs: Vec<i64> = calendar["occurrences"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["routineId"] == saved["routineId"])
+            .take(3)
+            .map(|item| item["scheduledAtMs"].as_i64().unwrap())
+            .collect();
+        assert_eq!(runs.len(), 3, "{calendar}");
+        if !zone.is_empty() {
+            assert!(
+                runs.iter()
+                    .all(|ms| ms.rem_euclid(86_400_000) == minute * 60_000)
+            );
+        }
+        let id = saved["routineId"].as_str().unwrap();
+        let (status, dry) = send_request(
+            server.port(),
+            "POST",
+            &format!("/api/bots/{bot_id}/routines/{id}/run"),
+            Some(TEST_TOKEN),
+            Some(&json!({"dryRun":true,"tzOffsetMinutes":-480})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{dry}");
+        assert_eq!(dry["dryRun"]["nextScheduledSlotMs"], runs[0]);
+        assert_eq!(dry["dryRun"]["botRunCreated"], false);
+        if matches!(zone, "Asia/Seoul" | "Asia/Kolkata") {
+            let (status, result) = send_request(
+                server.port(),
+                "POST",
+                "/api/schedules/preview",
+                Some(TEST_TOKEN),
+                Some(&schedule),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            assert_eq!(result["timezone"], zone);
+            assert_eq!(result["nextRunsMs"], json!(runs));
+        }
+        assert_preview_dispatches(&schedule, &runs);
+    }
+    server.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+
+    let ms = |s: &str| {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .unwrap()
+            .timestamp_millis()
+    };
+    let weekdays = json!({"scheduleMode":"weekdays","timeOfDay":"09:00","timezoneRule":"local","timezone":"America/New_York"});
+    let friday = ms("2026-07-17T13:00:00Z");
+    let after = friday - 3_600_000;
+    let runs = preview_schedule_occurrences(&weekdays, after).unwrap();
+    assert_eq!(
+        runs,
+        [
+            friday,
+            ms("2026-07-20T13:00:00Z"),
+            ms("2026-07-21T13:00:00Z")
+        ]
+    );
+    assert_preview_dispatches(&weekdays, &runs);
+    let mut existing = weekdays;
+    existing.as_object_mut().unwrap().remove("timezoneRule");
+    assert_eq!(
+        expand_routine_occurrences(&existing, after, friday + 3_600_000, 0, 1),
+        [friday + 3_600_000]
+    );
+
+    for (time, cron, expected) in [
+        (
+            "02:30",
+            "30 2 * * *",
+            [
+                "2026-03-08T07:00:00Z",
+                "2026-03-09T06:30:00Z",
+                "2026-03-10T06:30:00Z",
+            ],
+        ),
+        (
+            "01:30",
+            "30 1 * * *",
+            [
+                "2026-11-01T05:30:00Z",
+                "2026-11-02T06:30:00Z",
+                "2026-11-03T06:30:00Z",
+            ],
+        ),
+    ] {
+        let runs = expected.map(ms);
+        for schedule in [
+            json!({"scheduleMode":"daily","timeOfDay":time,"timezoneRule":"local","timezone":"America/New_York"}),
+            json!({"scheduleMode":"custom","cron":cron,"timezoneRule":"local","timezone":"America/New_York"}),
+        ] {
+            assert_eq!(
+                preview_schedule_occurrences(&schedule, runs[0] - 3_600_000).unwrap(),
+                runs
+            );
+            assert_preview_dispatches(&schedule, &runs);
+        }
+    }
+}
+
 #[tokio::test]
 async fn timezone_rule_http_round_trip_and_unknown_zone_rejection() {
     let root = temp_dir("tz-rule-http");
@@ -1964,6 +2175,12 @@ async fn timezone_rule_http_round_trip_and_unknown_zone_rejection() {
     assert_eq!(st, StatusCode::OK, "{renamed_rt}");
     assert_eq!(renamed_rt["routine"]["timezoneRule"], "legacy");
     assert_eq!(renamed_rt["routine"]["timezone"], "Missing/Zone");
+    assert_eq!(renamed_rt["routine"]["meta"]["timezone"], "Missing/Zone");
+    assert_eq!(
+        renamed_rt["routine"]["meta"]["timezoneRuleChangedAtMs"],
+        Value::Null
+    );
+    assert_eq!(renamed_rt["routine"]["paused"], true);
 
     let (st, reject_switch_rt) = send_request(
         port,

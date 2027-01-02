@@ -261,6 +261,8 @@ public struct RootView: View {
     @State private var overviewModel = OverviewPanelModel()
     @State private var overviewHostSwitcherPresented = false
     @State private var pendingOpenPairingFromHostSwitcher = false
+    @State private var pendingAgentTarget: (target: SessionAgentTarget, nonce: Int)?
+    @State private var pendingAgentTargetNonce = 0
     @AppStorage("desk.appearance") private var appearance = "system"
     private let stores: AppStores
 
@@ -1642,8 +1644,44 @@ public struct RootView: View {
                 layoutState.closeRightPanel()
                 router.push(.projectDiff(projectId: projectId))
             },
+            onOpenAgentTarget: { target in
+                handleOverviewAgentTarget(target, activeSession: activeSession)
+            },
             showCloseButton: showCloseButton
         )
+    }
+
+    private func handleOverviewAgentTarget(
+        _ target: SessionAgentTarget,
+        activeSession: (projectId: String, projectName: String, sessionId: String, title: String)?
+    ) {
+        guard target.isNavigable else { return }
+        layoutState.closeRightPanel()
+        func navigateToSession(_ targetSessionId: String) {
+            guard targetSessionId != activeSession?.sessionId else { return }
+            let matchedProject = stores.projects.state.projects.first { project in
+                project.sessions.contains(where: { $0.id == targetSessionId })
+            }
+            openProjectSession(
+                matchedProject?.id ?? activeSession?.projectId ?? "",
+                matchedProject?.name ?? activeSession?.projectName ?? "",
+                targetSessionId
+            )
+        }
+        switch target {
+        case .run, .unknown:
+            return
+        case .session(let targetSessionId):
+            navigateToSession(targetSessionId)
+        case .task(let targetSessionId, _):
+            pendingAgentTargetNonce &+= 1
+            pendingAgentTarget = (target: target, nonce: pendingAgentTargetNonce)
+            navigateToSession(targetSessionId)
+        case .teammate(let targetSessionId, _, _, _):
+            pendingAgentTargetNonce &+= 1
+            pendingAgentTarget = (target: target, nonce: pendingAgentTargetNonce)
+            navigateToSession(targetSessionId)
+        }
     }
 
     private func openOverviewHostSwitcher() {
@@ -1981,7 +2019,21 @@ public struct RootView: View {
                 hostResourcesStore: stores.hostResources,
                 hasPendingApproval: stores.inbox.state.approvals.contains { $0.source == .sessionTool && $0.botId == sessionId },
                 liveSurfaceClient: stores.connection.state.workspace?.liveSurfaceClient(),
-                secretRequestRepository: stores.connection.state.workspace?.secretRequestClient()
+                secretRequestRepository: stores.connection.state.workspace?.secretRequestClient(),
+                pendingAgentTarget: pendingAgentTarget,
+                onConsumePendingAgentTarget: {
+                    pendingAgentTarget = nil
+                },
+                onOpenAgentSession: { targetSessionId in
+                    let matchedProject = stores.projects.state.projects.first { project in
+                        project.sessions.contains(where: { $0.id == targetSessionId })
+                    }
+                    openProjectSession(
+                        matchedProject?.id ?? projectId,
+                        matchedProject?.name ?? projectName,
+                        targetSessionId
+                    )
+                }
             )
             .followingMovedSession { movedId in
                 stores.projects.send(.load)

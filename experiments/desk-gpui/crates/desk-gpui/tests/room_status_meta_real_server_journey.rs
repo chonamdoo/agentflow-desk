@@ -8,22 +8,27 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
-    ConfirmSessionScheduleDraftRequest, CreateBotRequest, CreateRoomRequest,
-    CreateSessionScheduleDraftRequest, DeskClient, DeskConfig, DeskError, HostMode,
-    InstallOriginRecoveryErrorKind, RoomDetail, SessionScheduleActionRequest, SessionStatus,
-    classify_install_origin_recovery_error,
+    CAPABILITIES_SCHEMA, Capabilities, ConfirmSessionScheduleDraftRequest, CreateBotRequest,
+    CreateProviderAccountRequest, CreateRoomRequest, CreateSessionScheduleDraftRequest, DeskClient,
+    DeskConfig, DeskError, HostMode, InstallOriginRecoveryErrorKind, Item, ProviderAccountAuthMode,
+    RealtimeClient, RealtimeNotice, RoomDetail, SESSIONS_AGENTS_CAPABILITY_ID, SessionAgentItem,
+    SessionAgentTarget, SessionAgentsCounts, SessionAgentsObservation, SessionAgentsResponse,
+    SessionAgentsScope, SessionContextHandoffNoticeData, SessionContextHandoffRequest,
+    SessionScheduleActionRequest, SessionStatus, UpdateProviderAccountRequest,
+    classify_install_origin_recovery_error, format_context_handoff_error_ko,
+    is_session_agents_available, is_session_handoff_available, parse_context_handoff_notice,
 };
 use gpui::{
-    AnyWindowHandle, App, AppContext, Application, Bounds, Context, Entity, IntoElement,
-    ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions, div, point, px,
-    size,
+    AnyWindowHandle, App, AppContext, Application, Bounds, Context, Entity, FontWeight,
+    IntoElement, ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions, div,
+    point, px, rgb, size,
 };
 
 use super::composer_real_server_journey::http_post_json;
 use crate::bots_pane::{
     BotListItemView, BotsPane, BotsPaneCallbacks, LayoutProbe, room_message_meta,
 };
-use crate::theme::ThemeMode;
+use crate::theme::{ThemeMode, ThemePalette, radius, space, type_scale};
 
 fn noop_callbacks() -> BotsPaneCallbacks {
     BotsPaneCallbacks {
@@ -98,11 +103,19 @@ fn write_fake_provider(path: &Path) {
         "#!/bin/sh\n\
          if [ \"$1\" = \"--version\" ]; then echo '2.1.300 (Claude Code)'; exit 0; fi\n\
          if [ \"$1\" = \"auth\" ]; then echo '{\"loggedIn\":true}'; exit 0; fi\n\
-         input=$(/bin/cat) || { echo '{\"type\":\"error\",\"error\":{\"code\":\"internal_error\",\"message\":\"stdin read failed\"}}'; exit 1; }\n\
+         case \"$*\" in *--input-format*) IFS= read -r input || true ;; *) input=$(/bin/cat) || true ;; esac\n\
          case \"$* $input\" in\n\
            *ROOM_META_FAIL*)\n\
              echo '{\"type\":\"error\",\"error\":{\"code\":\"internal_error\",\"message\":\"provider failed\"}}'\n\
              exit 1 ;;\n\
+           *AGENTS_TEAM_CHECK*)\n\
+             echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"agents-team-1\",\"model\":\"claude-opus-5-6\"}'\n\
+             echo '{\"type\":\"assistant\",\"message\":{\"id\":\"msg_team_1\",\"model\":\"claude-opus-5-6\",\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_team_red\",\"name\":\"Agent\",\"input\":{\"description\":\"red\",\"subagent_type\":\"general-purpose\"}}]},\"parent_tool_use_id\":null,\"session_id\":\"agents-team-1\"}'\n\
+             echo '{\"type\":\"system\",\"subtype\":\"task_started\",\"task_id\":\"mate_red_1\",\"tool_use_id\":\"toolu_team_red\",\"description\":\"red\",\"task_type\":\"local_agent\",\"session_id\":\"agents-team-1\"}'\n\
+             sleep 0.2\n\
+             echo '{\"type\":\"system\",\"subtype\":\"task_notification\",\"task_id\":\"mate_red_1\",\"tool_use_id\":\"toolu_team_red\",\"description\":\"red\",\"status\":\"completed\",\"summary\":\"red finished\",\"session_id\":\"agents-team-1\"}'\n\
+             echo '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"AGENTS_TEAM_DONE\",\"session_id\":\"agents-team-1\"}'\n\
+             exit 0 ;;\n\
          esac\n\
          echo '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ROOM_META_DONE\",\"session_id\":\"room-meta-1\"}'\n",
     )
@@ -539,12 +552,582 @@ pub fn run() {
                 InstallOriginRecoveryErrorKind::AlreadyConfirmed
             );
         }
+
+        let live_snapshot = client.get_snapshot().await.expect("get_snapshot");
+        assert!(
+            is_session_agents_available(live_snapshot.capabilities.as_ref()),
+            "live af-desk-server must expose sessions.agents capability"
+        );
+        assert!(
+            is_session_handoff_available(live_snapshot.capabilities.as_ref()),
+            "live af-desk-server must expose sessions.handoff capability"
+        );
+        assert!(!is_session_agents_available(None));
+        let empty_caps: Capabilities = serde_json::from_value(serde_json::json!({
+            "schema": CAPABILITIES_SCHEMA,
+            "os": "macos",
+            "arch": "aarch64",
+            "items": {}
+        }))
+        .expect("decode empty Capabilities");
+        assert!(!is_session_agents_available(Some(&empty_caps)));
+        let unavailable_caps: Capabilities = serde_json::from_value(serde_json::json!({
+            "schema": CAPABILITIES_SCHEMA,
+            "os": "macos",
+            "arch": "aarch64",
+            "items": {
+                SESSIONS_AGENTS_CAPABILITY_ID: { "state": "unavailable", "reason": "disabled" }
+            }
+        }))
+        .expect("decode unavailable Capabilities");
+        assert!(!is_session_agents_available(Some(&unavailable_caps)));
+
+        let rt_handle = RealtimeClient::new(client.clone())
+            .start()
+            .await
+            .expect("connect real /ws RealtimeClient");
+        let mut rt_notices = rt_handle.subscribe_notices();
+        let ws_ready_deadline = Instant::now() + Duration::from_secs(10);
+        let mut state_rx = rt_handle.state();
+        loop {
+            if matches!(
+                state_rx.borrow().connection,
+                desk_protocol::ConnectionState::Open
+            ) {
+                break;
+            }
+            assert!(
+                Instant::now() < ws_ready_deadline,
+                "realtime /ws never connected"
+            );
+            let _ = tokio::time::timeout(Duration::from_millis(200), state_rx.changed()).await;
+        }
+
+        let team_session = http_post_json(
+            &server.url,
+            &server.token,
+            "/api/sessions",
+            &serde_json::json!({
+                "projectId": project_id,
+                "role": "worker",
+                "provider": "claude",
+                "cwd": server.root.display().to_string(),
+                "text": "AGENTS_TEAM_CHECK spawn teammate red"
+            }),
+        );
+        let team_sid = team_session["session"]["id"]
+            .as_str()
+            .expect("team session id")
+            .to_string();
+
+        let ws_agents_deadline = Instant::now() + Duration::from_secs(20);
+        let mut received_ws_agents = None;
+        while Instant::now() < ws_agents_deadline {
+            match tokio::time::timeout(Duration::from_millis(250), rt_notices.recv()).await {
+                Ok(Ok(RealtimeNotice::SessionAgentsUpdated(ev))) if ev.session_id == team_sid => {
+                    received_ws_agents = Some(ev);
+                    break;
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                Err(_) => {}
+            }
+        }
+        let ws_agents_ev = received_ws_agents.expect(
+            "real af-desk-server must emit top-level WS session_agents frame and RealtimeClient must deliver RealtimeNotice::SessionAgentsUpdated",
+        );
+        assert_eq!(ws_agents_ev.action, "updated");
+        assert!(!ws_agents_ev.revision.is_empty());
+        let mapped_backend_msg = crate::backend::map_realtime_notice_to_backend_msg(
+            RealtimeNotice::SessionAgentsUpdated(ws_agents_ev.clone()),
+            1,
+        );
+        assert!(matches!(
+            mapped_backend_msg,
+            Some(crate::backend::BackendMsg::SessionAgentsRealtime(ref ev))
+                if ev.session_id == team_sid && ev.revision == ws_agents_ev.revision
+        ));
+
+        let team_idle_deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let snap = client
+                .get_session_snapshot(&team_sid, Some(2))
+                .await
+                .expect("get team session snapshot");
+            if snap.session.status == SessionStatus::Idle {
+                break;
+            }
+            assert!(
+                Instant::now() < team_idle_deadline,
+                "team session never became idle: {:?}",
+                snap.session.status
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let past_agents = client
+            .list_session_agents(&team_sid, SessionAgentsScope::Past, Some(50), None)
+            .await
+            .expect("GET /api/sessions/:id/agents?scope=past on real af-desk-server");
+        assert_eq!(past_agents.session_id, team_sid);
+        assert_eq!(past_agents.observation, SessionAgentsObservation::Observed);
+        assert!(
+            past_agents.counts.as_ref().is_some_and(|c| c.past >= 1),
+            "expected at least 1 past teammate: {past_agents:?}"
+        );
+        assert!(
+            past_agents
+                .items
+                .iter()
+                .any(|item| item.display_title(false).contains("red")),
+            "expected teammate 'red' in real server response: {:?}",
+            past_agents.items
+        );
+        let mut overview_data = crate::overview_rail::OverviewSessionData::default();
+        let _ = overview_data.reset_for_session(Some(team_sid.clone()));
+        assert!(overview_data.record_agents_ws_revision(&team_sid, &past_agents.revision));
+        assert!(overview_data.has_unapplied_agents_revision());
+        let page_seq = overview_data.agents_page_seq;
+        let accept_outcome = overview_data.accept_agents_page(
+            &team_sid,
+            page_seq,
+            false,
+            None,
+            past_agents.clone(),
+        );
+        assert_eq!(
+            accept_outcome,
+            crate::overview_rail::AgentsPageAcceptOutcome::Accepted
+        );
+        assert!(!overview_data.has_unapplied_agents_revision());
+        assert_eq!(
+            overview_data.agents.as_ref().map(|r| r.revision.as_str()),
+            Some(past_agents.revision.as_str())
+        );
+        assert!(!overview_data.record_agents_ws_revision(&team_sid, &past_agents.revision));
+        let mut stale_preview = past_agents.items[0].clone();
+        stale_preview.detail = Some("old-detail".to_string());
+        overview_data.selected_agent_preview = Some(stale_preview);
+        assert!(overview_data.record_agents_ws_revision(&team_sid, "rev-after-collapse"));
+        overview_data.agents_loading = true;
+        overview_data.invalidate_agents_requests();
+        assert!(overview_data.has_unapplied_agents_revision());
+        let synced_page_seq = overview_data.agents_page_seq;
+        let mut refreshed_agents = past_agents.clone();
+        refreshed_agents.revision = "rev-after-collapse".to_string();
+        refreshed_agents.items[0].detail = Some("updated-detail".to_string());
+        assert_eq!(
+            overview_data.accept_agents_page(
+                &team_sid,
+                synced_page_seq,
+                false,
+                None,
+                refreshed_agents,
+            ),
+            crate::overview_rail::AgentsPageAcceptOutcome::Accepted
+        );
+        assert!(!overview_data.has_unapplied_agents_revision());
+        assert_eq!(
+            overview_data
+                .selected_agent_preview
+                .as_ref()
+                .and_then(|p| p.detail.as_deref()),
+            Some("updated-detail")
+        );
+        overview_data.apply_agents_hard_stop(false, "auth-expired".to_string());
+        assert!(overview_data.agents_hard_stopped);
+        assert!(!overview_data.agents_hide_row);
+        assert_eq!(overview_data.agents_error.as_deref(), Some("auth-expired"));
+        overview_data.apply_agents_hard_stop(true, String::new());
+        assert!(overview_data.agents_hard_stopped);
+        assert!(overview_data.agents_hide_row);
+        assert!(overview_data.agents_error.is_none());
+        overview_data.invalidate_agents_for_unavailable();
+        assert!(overview_data.agents.is_none());
+        assert_ne!(overview_data.agents_page_seq, page_seq);
+        rt_handle.shutdown().await;
+
+        let handoff_created = http_post_json(
+            &server.url,
+            &server.token,
+            "/api/sessions",
+            &serde_json::json!({
+                "projectId": project_id,
+                "role": "worker",
+                "provider": "claude",
+                "model": "claude-sonnet-4-6",
+                "cwd": server.root.display().to_string(),
+                "purpose": "Batch 5 multi-hop context handoff journey"
+            }),
+        );
+        let handoff_sid = handoff_created["session"]["id"]
+            .as_str()
+            .expect("handoff session id")
+            .to_string();
+
+        let hop1 = client
+            .context_handoff_session(
+                &handoff_sid,
+                &SessionContextHandoffRequest {
+                    provider: Some("codex".to_string()),
+                    model: Some("gpt-5.4".to_string()),
+                    account_id: None,
+                    effort: None,
+                    note: None,
+                },
+            )
+            .await
+            .expect("context handoff hop 1 (A -> B)");
+        assert_eq!(hop1.context_handoff.seq_index, 1);
+        assert_eq!(hop1.context_handoff.sources.len(), 1);
+        assert_eq!(hop1.context_handoff.target.provider, "codex");
+
+        let hop2 = client
+            .context_handoff_session(
+                &handoff_sid,
+                &SessionContextHandoffRequest {
+                    provider: Some("grok".to_string()),
+                    model: None,
+                    account_id: None,
+                    effort: None,
+                    note: None,
+                },
+            )
+            .await
+            .expect("context handoff hop 2 (A, B -> C)");
+        assert_eq!(hop2.context_handoff.seq_index, 2);
+        assert_eq!(hop2.context_handoff.sources.len(), 2);
+        assert_eq!(hop2.context_handoff.target.provider, "grok");
+
+        let hop3 = client
+            .context_handoff_session(
+                &handoff_sid,
+                &SessionContextHandoffRequest {
+                    provider: Some("claude".to_string()),
+                    model: Some("claude-opus-4-6".to_string()),
+                    account_id: None,
+                    effort: None,
+                    note: Some("다음 단계로 테스트 정리 이어서 진행".to_string()),
+                },
+            )
+            .await
+            .expect("context handoff hop 3 (A, B, C -> D)");
+        assert_eq!(hop3.context_handoff.seq_index, 3);
+        assert_eq!(hop3.context_handoff.sources.len(), 3);
+        assert_eq!(hop3.context_handoff.target.provider, "claude");
+        assert_eq!(
+            hop3.context_handoff.target.model.as_deref(),
+            Some("claude-opus-4-6")
+        );
+
+        let handoff_snap = client
+            .get_session_snapshot(&handoff_sid, Some(10))
+            .await
+            .expect("get_session_snapshot after 3 hops");
+        let snap_ch = handoff_snap
+            .session
+            .context_handoff
+            .as_ref()
+            .expect("snapshot session must persist contextHandoff");
+        assert_eq!(snap_ch.seq_index, 3);
+        assert_eq!(snap_ch.sources.len(), 3);
+        let parsed_notice_data = handoff_snap
+            .items
+            .iter()
+            .filter_map(|rec| match &rec.item {
+                Item::Notice(n) => parse_context_handoff_notice(n),
+                _ => None,
+            })
+            .find(|n| n.seq_index == 3)
+            .expect("snapshot transcript must contain code=context_handoff notice for seqIndex 3");
+        assert_eq!(parsed_notice_data.sources.len(), 3);
+        assert_eq!(parsed_notice_data.target.provider, "claude");
+
+        let created_acct = client
+            .create_provider_account(&CreateProviderAccountRequest {
+                provider_kind: "claude".to_string(),
+                label: Some("업무 키".to_string()),
+                display_alias: Some("업무".to_string()),
+                auth_mode: ProviderAccountAuthMode::ApiKey,
+                profile_isolation: None,
+                api_key: Some("sk-ant-api03-testaccountkey012345678901234567890".to_string()),
+                endpoint_url: None,
+                default_model: None,
+                default_effort: None,
+            })
+            .await
+            .expect("create_provider_account on real server");
+        let reg_acct_id = created_acct.account.id.clone();
+        let hop_to_acct = client
+            .context_handoff_session(
+                &handoff_sid,
+                &SessionContextHandoffRequest {
+                    provider: Some("claude".to_string()),
+                    model: Some("claude-opus-4-6".to_string()),
+                    account_id: SessionContextHandoffRequest::resolve_account_id_field(
+                        true,
+                        None,
+                        Some(Some(reg_acct_id.as_str())),
+                    ),
+                    effort: None,
+                    note: None,
+                },
+            )
+            .await
+            .expect("handoff to registered account");
+        assert_eq!(
+            hop_to_acct.session.account_id.as_deref(),
+            Some(reg_acct_id.as_str())
+        );
+        let stale_handoff_msg = crate::backend::BackendMsg::SessionContextHandedOff {
+            connection: 1,
+            session_id: handoff_sid.clone(),
+            patch_gen: 1,
+            session: Box::new(hop_to_acct.session.clone()),
+            context_handoff: hop_to_acct.context_handoff.clone(),
+        };
+        assert!(stale_handoff_msg.is_from_previous_quota_connection(2));
+        assert!(!stale_handoff_msg.is_from_previous_quota_connection(1));
+        assert!(!desk_protocol::can_revert_session_to_host_default(
+            true,
+            1,
+            hop_to_acct.session.account_id.as_deref(),
+        ));
+        let _ = client
+            .update_provider_account(
+                &reg_acct_id,
+                &UpdateProviderAccountRequest {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("disable registered account");
+        assert!(desk_protocol::can_revert_session_to_host_default(
+            true,
+            0,
+            hop_to_acct.session.account_id.as_deref(),
+        ));
+        let revert_req = SessionContextHandoffRequest {
+            provider: Some("claude".to_string()),
+            model: Some("claude-opus-4-6".to_string()),
+            account_id: SessionContextHandoffRequest::resolve_account_id_field(
+                true,
+                Some(reg_acct_id.as_str()),
+                Some(Some("host:claude")),
+            ),
+            effort: None,
+            note: None,
+        };
+        assert_eq!(revert_req.account_id, Some(None));
+        let hop_back_host = client
+            .context_handoff_session(&handoff_sid, &revert_req)
+            .await
+            .expect("explicit accountId: null must revert registered account back to host default");
+        assert!(
+            hop_back_host.session.account_id.is_none(),
+            "expected host default (None) after explicit accountId: null, got {:?}",
+            hop_back_host.session.account_id
+        );
+
+        let secret_err = client
+            .context_handoff_session(
+                &handoff_sid,
+                &SessionContextHandoffRequest {
+                    provider: Some("codex".to_string()),
+                    model: Some("gpt-5.4".to_string()),
+                    account_id: None,
+                    effort: None,
+                    note: Some("token sk-ant-api03-1234567890abcdefghijklmnop".to_string()),
+                },
+            )
+            .await
+            .expect_err("secret note must fail with 400 secret_detected");
+        assert!(matches!(secret_err, DeskError::HttpStatus { status: 400, .. }));
+        assert_eq!(secret_err.api_error_code().as_deref(), Some("secret_detected"));
+        assert!(format_context_handoff_error_ko(&secret_err).contains("비밀 값"));
+
+        let bad_auth_client = DeskClient::new(
+            DeskConfig::new(server.url.clone(), "invalid-token-batch5".to_string())
+                .expect("bad auth DeskConfig"),
+        )
+        .expect("bad auth DeskClient");
+        let unauth_err = bad_auth_client
+            .context_handoff_session(
+                &handoff_sid,
+                &SessionContextHandoffRequest {
+                    provider: Some("codex".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("invalid token must fail with 401");
+        assert!(unauth_err.is_unauthorized());
+        let unauth_agents_err = bad_auth_client
+            .list_session_agents(&team_sid, SessionAgentsScope::Active, Some(50), None)
+            .await
+            .expect_err("invalid token must fail agents list with 401");
+        assert!(unauth_agents_err.is_unauthorized());
+
+        let ro_pair = http_post_json(
+            &server.url,
+            &server.token,
+            "/api/network/mobile-pair",
+            &serde_json::json!({ "scope": "mobile:readonly", "allowLoopback": true }),
+        );
+        let ex_resp = http_post_json(
+            &server.url,
+            "",
+            "/api/auth/pair/exchange",
+            &serde_json::json!({
+                "code": ro_pair["code"],
+                "deviceName": "gpui-ro-test",
+                "platform": "ios",
+                "scope": "mobile:readonly",
+                "env": ro_pair["environmentId"]
+            }),
+        );
+        let ro_token = ex_resp["sessionToken"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no view-only token in {ex_resp}"));
+        let ro_client = DeskClient::new(
+            DeskConfig::new(server.url.clone(), ro_token.to_string()).expect("ro DeskConfig"),
+        )
+        .expect("ro DeskClient");
+        let ro_err = ro_client
+            .context_handoff_session(
+                &handoff_sid,
+                &SessionContextHandoffRequest {
+                    provider: Some("codex".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("mobile:readonly must fail with 403");
+        assert!(ro_err.is_forbidden());
+        assert!(format_context_handoff_error_ko(&ro_err).contains("권한"));
+
+        let side_chat_created = http_post_json(
+            &server.url,
+            &server.token,
+            &format!("/api/sessions/{session_id}/side-chat"),
+            &serde_json::json!({ "question": "읽기 전용 테스트" }),
+        );
+        let side_sid = side_chat_created["session"]["id"]
+            .as_str()
+            .expect("side_chat session id");
+        let side_idle_deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let snap = client
+                .get_session_snapshot(side_sid, Some(1))
+                .await
+                .expect("side_chat snapshot");
+            if snap.session.status == SessionStatus::Idle {
+                break;
+            }
+            assert!(
+                Instant::now() < side_idle_deadline,
+                "side_chat session never became idle: {:?}",
+                snap.session.status
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let side_err = client
+            .context_handoff_session(
+                side_sid,
+                &SessionContextHandoffRequest {
+                    provider: Some("codex".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("side_chat read-only session must fail with 409");
+        assert!(matches!(side_err, DeskError::HttpStatus { status: 409, .. }));
+        assert_eq!(side_err.api_error_code().as_deref(), Some("session_read_only"));
+
+        let fork_repo = server.root.join("fork-repo");
+        std::fs::create_dir_all(&fork_repo).expect("create fork repo dir");
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "AF Test"],
+            vec!["config", "user.email", "af-test@example.com"],
+            vec!["commit", "--allow-empty", "-m", "init"],
+        ] {
+            let st = Command::new("git")
+                .current_dir(&fork_repo)
+                .args(&args)
+                .status()
+                .expect("run git for fork repo");
+            assert!(st.success(), "git {args:?} failed");
+        }
+        let fork_project = http_post_json(
+            &server.url,
+            &server.token,
+            "/api/projects",
+            &serde_json::json!({ "source": { "type": "local", "path": fork_repo.display().to_string() } }),
+        );
+        let fork_project_id = fork_project["project"]["id"]
+            .as_str()
+            .expect("fork project id");
+        let fork_source = http_post_json(
+            &server.url,
+            &server.token,
+            "/api/sessions",
+            &serde_json::json!({
+                "projectId": fork_project_id,
+                "role": "agent",
+                "provider": "claude",
+                "cwd": fork_repo.display().to_string(),
+                "text": "ROOM_META_OK 기존 포크 호환 확인 원본"
+            }),
+        );
+        let fork_source_sid = fork_source["session"]["id"]
+            .as_str()
+            .expect("fork source session id");
+        let fork_idle_deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let snap = client
+                .get_session_snapshot(fork_source_sid, Some(1))
+                .await
+                .expect("fork source snapshot");
+            if snap.session.status == SessionStatus::Idle {
+                break;
+            }
+            assert!(
+                Instant::now() < fork_idle_deadline,
+                "fork source session never became idle: {:?}",
+                snap.session.status
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let fork_created = http_post_json(
+            &server.url,
+            &server.token,
+            &format!("/api/sessions/{fork_source_sid}/handoff"),
+            &serde_json::json!({ "provider": "claude", "note": "기존 포크 호환 확인" }),
+        );
+        assert!(
+            fork_created["sessionId"]
+                .as_str()
+                .or_else(|| fork_created["session"]["id"].as_str())
+                .is_some_and(|s| !s.is_empty()),
+            "legacy fork handoff endpoint must stay compatible: {fork_created}"
+        );
+        println!(
+            "BATCH5_REAL_SERVER_OK|ws_rev={}|past_agents={}|handoff_seq={}|reverted_host={}",
+            ws_agents_ev.revision,
+            past_agents.items.len(),
+            hop3.context_handoff.seq_index,
+            hop_back_host.session.account_id.is_none()
+        );
         (bot, done, failed, progress)
     });
     println!("REAL_SERVER_READY|url={}|bot_id={}", server.url, bot.bot_id);
     let server_slot = std::cell::RefCell::new(Some(server));
 
-    Application::new().run(move |cx: &mut App| {
+    Application::new()
+        .with_assets(crate::icons::DeskAssets)
+        .run(move |cx: &mut App| {
         let probe: LayoutProbe = Arc::new(Mutex::new(BTreeMap::new()));
         let pane = cx.new(|cx| {
             let mut pane = BotsPane::new(cx, noop_callbacks());
@@ -648,6 +1231,7 @@ pub fn run() {
                 &drawn,
                 &mut failures,
             );
+            capture_batch5_screenshots(cx);
         }));
         drop(server_slot.borrow_mut().take());
         match outcome {
@@ -667,4 +1251,560 @@ pub fn run() {
             }
         }
     });
+}
+
+#[derive(Clone, Copy)]
+enum Batch5CaptureScene {
+    AgentsActive,
+    AgentsPastUnobserved,
+    HandoffChainAndError,
+}
+
+struct Batch5ShowcaseView {
+    scene: Batch5CaptureScene,
+    theme: ThemeMode,
+    width: f32,
+    height: f32,
+}
+
+fn sample_batch5_active_agents() -> SessionAgentsResponse {
+    let mut items = vec![
+        SessionAgentItem {
+            key: "task:sess-b5:slice-1:1".to_string(),
+            parent_key: None,
+            kind: "task".to_string(),
+            status: "running".to_string(),
+            title: Some("백엔드 계약 및 DB 마이그레이션 점검".to_string()),
+            role: Some("worker".to_string()),
+            provider: Some("claude".to_string()),
+            model: Some("claude-opus-4-6".to_string()),
+            reason: None,
+            detail: Some("session_context_handoffs 누적 체인 검증 중".to_string()),
+            attempt: Some(1),
+            started_at: Some("2027-01-02T05:00:00.000Z".to_string()),
+            ended_at: None,
+            unobserved: Vec::new(),
+            target: Some(SessionAgentTarget {
+                target_type: "task".to_string(),
+                session_id: Some("sess-b5".to_string()),
+                task_id: Some("slice-1".to_string()),
+                ..Default::default()
+            }),
+            account_label: Some("업무".to_string()),
+        },
+        SessionAgentItem {
+            key: "thread:sess-b5:mate-review".to_string(),
+            parent_key: Some("task:sess-b5:slice-1:1".to_string()),
+            kind: "teammate".to_string(),
+            status: "waiting".to_string(),
+            title: None,
+            role: Some("보안 검토자".to_string()),
+            provider: Some("codex".to_string()),
+            model: Some("gpt-5.4".to_string()),
+            reason: Some("approval".to_string()),
+            detail: Some("읽기 전용 권한 경계 확인 대기 중".to_string()),
+            attempt: None,
+            started_at: Some("2027-01-02T05:02:00.000Z".to_string()),
+            ended_at: None,
+            unobserved: Vec::new(),
+            target: Some(SessionAgentTarget {
+                target_type: "teammate".to_string(),
+                session_id: Some("sess-b5".to_string()),
+                thread_id: Some("mate-review".to_string()),
+                ..Default::default()
+            }),
+            account_label: None,
+        },
+        SessionAgentItem {
+            key: "thread:sess-b5:mate-fallback".to_string(),
+            parent_key: Some("task:sess-b5:slice-1:1".to_string()),
+            kind: "teammate".to_string(),
+            status: "blocked".to_string(),
+            title: None,
+            role: None,
+            provider: Some("grok".to_string()),
+            model: Some("grok-4".to_string()),
+            reason: Some("usage_limit".to_string()),
+            detail: Some("주간 사용량 한도 도달".to_string()),
+            attempt: None,
+            started_at: Some("2027-01-02T05:03:00.000Z".to_string()),
+            ended_at: None,
+            unobserved: Vec::new(),
+            target: Some(SessionAgentTarget {
+                target_type: "run".to_string(),
+                run_id: Some("run-blocked-1".to_string()),
+                ..Default::default()
+            }),
+            account_label: None,
+        },
+    ];
+    for ix in 3..50 {
+        items.push(SessionAgentItem {
+            key: format!("thread:sess-b5:extra-{ix}"),
+            parent_key: None,
+            kind: "teammate".to_string(),
+            status: "running".to_string(),
+            title: Some(format!("하위 검증 작업 #{ix}")),
+            role: None,
+            provider: Some("claude".to_string()),
+            model: Some("claude-sonnet-4-6".to_string()),
+            started_at: Some("2027-01-02T05:04:00.000Z".to_string()),
+            ..Default::default()
+        });
+    }
+    SessionAgentsResponse {
+        schema: desk_protocol::SESSION_AGENTS_SCHEMA.to_string(),
+        session_id: "sess-b5".to_string(),
+        project_id: Some("proj-b5".to_string()),
+        scope: SessionAgentsScope::Active,
+        revision: "rev-b5-active-50".to_string(),
+        observation: SessionAgentsObservation::Observed,
+        unobserved: Vec::new(),
+        counts: Some(SessionAgentsCounts {
+            running: 54,
+            waiting: 1,
+            blocked: 1,
+            done: 4,
+            failed: 1,
+            cancelled: 1,
+            unconfirmed: 0,
+            active: 56,
+            past: 6,
+            total: 62,
+        }),
+        task_counts: Some(SessionAgentsCounts {
+            running: 1,
+            waiting: 0,
+            blocked: 0,
+            done: 3,
+            failed: 1,
+            cancelled: 0,
+            unconfirmed: 0,
+            active: 1,
+            past: 4,
+            total: 5,
+        }),
+        items,
+        next_cursor: Some("cur-page-2".to_string()),
+    }
+}
+
+fn sample_batch5_past_unobserved_agents() -> SessionAgentsResponse {
+    SessionAgentsResponse {
+        schema: desk_protocol::SESSION_AGENTS_SCHEMA.to_string(),
+        session_id: "sess-b5".to_string(),
+        project_id: Some("proj-b5".to_string()),
+        scope: SessionAgentsScope::Past,
+        revision: "rev-b5-past-1".to_string(),
+        observation: SessionAgentsObservation::Unsupported,
+        unobserved: vec!["children".to_string()],
+        counts: None,
+        task_counts: Some(SessionAgentsCounts {
+            running: 0,
+            waiting: 0,
+            blocked: 0,
+            done: 2,
+            failed: 1,
+            cancelled: 1,
+            unconfirmed: 0,
+            active: 0,
+            past: 4,
+            total: 4,
+        }),
+        items: vec![
+            SessionAgentItem {
+                key: "task:sess-b5:slice-prev:1".to_string(),
+                parent_key: None,
+                kind: "task".to_string(),
+                status: "failed".to_string(),
+                title: Some("이전 배포 검증 시도".to_string()),
+                role: Some("verifier".to_string()),
+                provider: Some("claude".to_string()),
+                model: Some("claude-sonnet-4-6".to_string()),
+                reason: Some("turn_failed".to_string()),
+                detail: Some("통합 검사 중 시간 초과로 실패했어요.".to_string()),
+                attempt: Some(1),
+                started_at: Some("2027-01-02T04:10:00.000Z".to_string()),
+                ended_at: Some("2027-01-02T04:18:00.000Z".to_string()),
+                unobserved: vec!["children".to_string()],
+                target: Some(SessionAgentTarget {
+                    target_type: "task".to_string(),
+                    session_id: Some("sess-b5".to_string()),
+                    task_id: Some("slice-prev".to_string()),
+                    ..Default::default()
+                }),
+                account_label: None,
+            },
+            SessionAgentItem {
+                key: "task:sess-b5:slice-prev:0".to_string(),
+                parent_key: None,
+                kind: "task".to_string(),
+                status: "cancelled".to_string(),
+                title: Some("초기 스키마 분석".to_string()),
+                role: None,
+                provider: Some("codex".to_string()),
+                model: Some("gpt-5.4".to_string()),
+                reason: Some("superseded".to_string()),
+                detail: None,
+                attempt: Some(1),
+                started_at: Some("2027-01-02T03:50:00.000Z".to_string()),
+                ended_at: Some("2027-01-02T03:58:00.000Z".to_string()),
+                unobserved: Vec::new(),
+                target: None,
+                account_label: None,
+            },
+        ],
+        next_cursor: Some("cur-past-2".to_string()),
+    }
+}
+
+fn sample_batch5_handoff_notice(include_owner_alias: bool) -> SessionContextHandoffNoticeData {
+    SessionContextHandoffNoticeData {
+        seq_index: 3,
+        sources: vec![
+            desk_protocol::ContextHandoffHop {
+                provider: "claude".to_string(),
+                model: Some("claude-sonnet-4-6".to_string()),
+                account_id: Some("acct-secret-owner-1".to_string()),
+                account_display_name: include_owner_alias.then(|| "업무".to_string()),
+                switched_at: "2027-01-02T05:00:00Z".to_string(),
+            },
+            desk_protocol::ContextHandoffHop {
+                provider: "codex".to_string(),
+                model: Some("gpt-5.4".to_string()),
+                account_id: Some("acct-secret-owner-2".to_string()),
+                account_display_name: None,
+                switched_at: "2027-01-02T05:05:00Z".to_string(),
+            },
+            desk_protocol::ContextHandoffHop {
+                provider: "grok".to_string(),
+                model: Some("grok-4".to_string()),
+                account_id: None,
+                account_display_name: None,
+                switched_at: "2027-01-02T05:10:00Z".to_string(),
+            },
+        ],
+        target: desk_protocol::ContextHandoffHop {
+            provider: "claude".to_string(),
+            model: Some("claude-opus-4-6".to_string()),
+            account_id: None,
+            account_display_name: None,
+            switched_at: "2027-01-02T05:15:00Z".to_string(),
+        },
+        note: Some("다음 차례에서 회귀 시험과 캡처 점검을 이어서 마무리해 주세요.".to_string()),
+    }
+}
+
+impl Render for Batch5ShowcaseView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ThemePalette::for_mode(self.theme);
+        let lang = crate::ui_components::nara::NaraDisplayLang::Ko;
+        let mut root = div()
+            .w(px(self.width))
+            .h(px(self.height))
+            .bg(rgb(palette.bg))
+            .p(px(space::S3U))
+            .flex()
+            .flex_col()
+            .gap(px(space::S2_5U))
+            .overflow_hidden();
+
+        match self.scene {
+            Batch5CaptureScene::AgentsActive => {
+                let resp = sample_batch5_active_agents();
+                let summary_badge = resp.format_summary_badge(false);
+                root = root
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(space::S2U))
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::UI))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child("작업 중인 에이전트"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(space::S2U))
+                                    .py(px(space::S0_5U))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.s2))
+                                    .text_size(px(type_scale::XS3))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.running))
+                                    .child(summary_badge),
+                            ),
+                    )
+                    .child(crate::overview_rail::render_session_agents_panel_body(
+                        crate::overview_rail::SessionAgentsPanelView {
+                            scope: SessionAgentsScope::Active,
+                            response: Some(&resp),
+                            loading: false,
+                            loading_more: false,
+                            error: None,
+                            notice: Some("목록이 바뀌어 처음부터 다시 불러왔어요."),
+                            selected_preview: None,
+                            lang,
+                            palette,
+                        },
+                        crate::overview_rail::SessionAgentsPanelActions {
+                            on_refresh: Some(Arc::new(|_, _| {})),
+                            on_load_more: Some(Arc::new(|_, _, _| {})),
+                            ..Default::default()
+                        },
+                    ));
+            }
+            Batch5CaptureScene::AgentsPastUnobserved => {
+                let resp = sample_batch5_past_unobserved_agents();
+                let summary_badge = resp.format_summary_badge(false);
+                let preview = resp.items[0].clone();
+                root = root
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(space::S2U))
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::UI))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child("이전 실행 · 관측 제한"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(space::S2U))
+                                    .py(px(space::S0_5U))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.s2))
+                                    .text_size(px(type_scale::XS3))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.needs))
+                                    .child(summary_badge),
+                            ),
+                    )
+                    .child(crate::overview_rail::render_session_agents_panel_body(
+                        crate::overview_rail::SessionAgentsPanelView {
+                            scope: SessionAgentsScope::Past,
+                            response: Some(&resp),
+                            loading: false,
+                            loading_more: false,
+                            error: None,
+                            notice: None,
+                            selected_preview: Some(&preview),
+                            lang,
+                            palette,
+                        },
+                        crate::overview_rail::SessionAgentsPanelActions {
+                            on_refresh: Some(Arc::new(|_, _| {})),
+                            on_load_more: Some(Arc::new(|_, _, _| {})),
+                            ..Default::default()
+                        },
+                    ));
+            }
+            Batch5CaptureScene::HandoffChainAndError => {
+                let owner_notice = sample_batch5_handoff_notice(true);
+                let non_owner_notice = sample_batch5_handoff_notice(false);
+                let secret_err = DeskError::HttpStatus {
+                    status: 400,
+                    message: r#"{"error":{"code":"secret_detected","message":"secret"}}"#
+                        .to_string(),
+                };
+                let actions = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S3U))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg2))
+                            .child("변경 취소"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.running))
+                            .child("다시 시도"),
+                    )
+                    .into_any_element();
+                root = root
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child("소유자 누적 컨텍스트 인계 (A, B, C → D)"),
+                    )
+                    .child(crate::thread_pane::render_context_handoff_notice_row(
+                        0,
+                        &owner_notice,
+                        lang,
+                        palette,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child("비소유자 안전 폴백 (원시 accountId 비노출)"),
+                    )
+                    .child(crate::thread_pane::render_context_handoff_notice_row(
+                        1,
+                        &non_owner_notice,
+                        lang,
+                        palette,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child("컨텍스트 인계 오류 복구 카드 (400 secret_detected)"),
+                    )
+                    .child(crate::ui_components::nara::nara_context_handoff(
+                        crate::ui_components::nara::NaraContextHandoffState::Failed {
+                            target_label: "gpt-5.4".to_string(),
+                            detail: Some(format_context_handoff_error_ko(&secret_err)),
+                        },
+                        lang,
+                        palette,
+                        Some(actions),
+                    ));
+            }
+        }
+        root
+    }
+}
+
+fn capture_batch5_screenshots(cx: &mut App) {
+    let cases = [
+        (
+            "b5-agents-active-light",
+            Batch5CaptureScene::AgentsActive,
+            ThemeMode::Light,
+            960.0,
+            700.0,
+        ),
+        (
+            "b5-agents-active-dark",
+            Batch5CaptureScene::AgentsActive,
+            ThemeMode::Dark,
+            960.0,
+            700.0,
+        ),
+        (
+            "b5-agents-past-unobserved-light",
+            Batch5CaptureScene::AgentsPastUnobserved,
+            ThemeMode::Light,
+            960.0,
+            700.0,
+        ),
+        (
+            "b5-agents-past-unobserved-dark",
+            Batch5CaptureScene::AgentsPastUnobserved,
+            ThemeMode::Dark,
+            960.0,
+            700.0,
+        ),
+        (
+            "b5-agents-narrow-400x640-light",
+            Batch5CaptureScene::AgentsActive,
+            ThemeMode::Light,
+            400.0,
+            640.0,
+        ),
+        (
+            "b5-agents-narrow-400x640-dark",
+            Batch5CaptureScene::AgentsActive,
+            ThemeMode::Dark,
+            400.0,
+            640.0,
+        ),
+        (
+            "b5-handoff-chain-error-light",
+            Batch5CaptureScene::HandoffChainAndError,
+            ThemeMode::Light,
+            960.0,
+            700.0,
+        ),
+        (
+            "b5-handoff-chain-error-dark",
+            Batch5CaptureScene::HandoffChainAndError,
+            ThemeMode::Dark,
+            960.0,
+            700.0,
+        ),
+        (
+            "b5-handoff-narrow-400x640-light",
+            Batch5CaptureScene::HandoffChainAndError,
+            ThemeMode::Light,
+            400.0,
+            640.0,
+        ),
+        (
+            "b5-handoff-narrow-400x640-dark",
+            Batch5CaptureScene::HandoffChainAndError,
+            ThemeMode::Dark,
+            400.0,
+            640.0,
+        ),
+    ];
+
+    for (name, scene, theme, w, h) in cases {
+        let win_handle: AnyWindowHandle = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.0), px(0.0)),
+                        size(px(w), px(h)),
+                    ))),
+                    show: false,
+                    focus: false,
+                    ..Default::default()
+                },
+                move |_, cx| {
+                    cx.new(|_| Batch5ShowcaseView {
+                        scene,
+                        theme,
+                        width: w,
+                        height: h,
+                    })
+                },
+            )
+            .expect("open Batch 5 showcase window")
+            .into();
+        let _ = win_handle.update(cx, |_, window, cx| {
+            window.draw(cx).clear();
+            let _ = name;
+            #[cfg(feature = "gallery-observe")]
+            if let Some(folder) = std::env::var_os("AF_GPUI_CAPTURE_DIR").map(PathBuf::from) {
+                std::fs::create_dir_all(&folder).expect("create AF_GPUI_CAPTURE_DIR");
+                std::thread::sleep(Duration::from_millis(60));
+                window.draw(cx).clear();
+                window.observe_begin();
+                window.draw(cx).clear();
+                let nodes = window.observe_take();
+                assert!(!nodes.is_empty(), "capture {name}: observed 0 layout nodes");
+                let (rw, rh, mut bytes) = window
+                    .observe_render_image()
+                    .expect("observe_render_image Metal frame");
+                for px_bgra in bytes.chunks_exact_mut(4) {
+                    px_bgra.swap(0, 2);
+                }
+                let out_path = folder.join(format!("{name}.png"));
+                image::save_buffer(&out_path, &bytes, rw, rh, image::ColorType::Rgba8)
+                    .expect("save Batch 5 PNG");
+                println!("BATCH5_CAPTURE_SAVED|name={name}|size={rw}x{rh}");
+            }
+        });
+    }
 }
