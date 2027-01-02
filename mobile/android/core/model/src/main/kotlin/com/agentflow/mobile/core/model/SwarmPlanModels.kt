@@ -165,8 +165,7 @@ fun matchWorkTaskForSlice(
 fun isWorkTaskBlockingSwarmRetry(task: WorkTaskItem?): Boolean {
     if (task == null) return false
     if (task.status == WorkTaskStatus.DONE ||
-        task.status == WorkTaskStatus.RUNNING ||
-        task.status == WorkTaskStatus.NEEDS_REVIEW
+        task.status == WorkTaskStatus.RUNNING
     ) {
         return true
     }
@@ -183,6 +182,7 @@ fun isSwarmSliceRetryAllowed(
     if (slice.ref.isBlank()) return false
     if (matchedTask != null) {
         if (matchedTask.canResume && (hasWorkTaskResume || slice.isRetryEligible)) return true
+        if (matchedTask.status == WorkTaskStatus.NEEDS_REVIEW) return false
         return matchedTask.status == WorkTaskStatus.FAILED && slice.isRetryEligible
     }
     return slice.isRetryEligible
@@ -203,7 +203,11 @@ fun effectiveKnownFailedRetryRefs(
 ): List<String> = batch.slices
     .filter { slice ->
         val matchedTask = matchWorkTaskForSlice(sharedTasks, batch.batchId, slice)
-        slice.isKnownFailedRetryable && isSwarmSliceRetryAllowed(slice, matchedTask, hasWorkTaskResume = false)
+        if (matchedTask != null && matchedTask.status != WorkTaskStatus.FAILED) {
+            false
+        } else {
+            slice.isKnownFailedRetryable && isSwarmSliceRetryAllowed(slice, matchedTask, hasWorkTaskResume = false)
+        }
     }
     .map { it.ref.trim() }
     .filter { it.isNotEmpty() }

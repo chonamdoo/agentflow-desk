@@ -175,11 +175,12 @@ internal fun SwarmPlanSection(
     onRefreshWorkTasks: (() -> Unit)? = null,
     onResumeWorkTask: ((WorkTaskItem) -> Unit)? = null,
 ) {
-    val activeWorkTasks = workTasksState?.takeIf { it.available }
-    val sharedTasks = activeWorkTasks?.snapshot?.tasks
-    val workTasksPending = activeWorkTasks != null &&
-        (activeWorkTasks.isLoading || (activeWorkTasks.snapshot == null && activeWorkTasks.loadError == null))
+    val activeWorkTasks = workTasksState?.takeIf { it.available || it.loadError != null }
+    val sharedTasks = activeWorkTasks?.takeIf { it.available }?.snapshot?.tasks
     val workTasksLoadFailed = activeWorkTasks != null && activeWorkTasks.loadError != null
+    val workTasksPending = activeWorkTasks != null &&
+        !workTasksLoadFailed &&
+        (activeWorkTasks.isLoading || (activeWorkTasks.available && activeWorkTasks.snapshot == null))
     val workTasksBusy = activeWorkTasks != null && activeWorkTasks.inFlightTaskIds.isNotEmpty()
     val workTasksLocked = workTasksPending || workTasksLoadFailed || workTasksBusy
     if (state.batches.isEmpty() && state.loadError == null && !state.isLoading && !workTasksLoadFailed) {
@@ -398,6 +399,24 @@ internal fun SwarmPlanSection(
                 reason = blockedReason,
                 isError = false,
                 modifier = Modifier.testTag("swarm-plan-blocked-note"),
+            )
+        }
+
+        activeWorkTasks?.actionError?.let { err ->
+            NaraNote(
+                title = "작업 재시도 오류",
+                reason = err,
+                isError = true,
+                modifier = Modifier.testTag("swarm-work-task-action-error"),
+            )
+        }
+
+        activeWorkTasks?.actionNotice?.let { notice ->
+            NaraNote(
+                title = "작업 상태 안내",
+                reason = notice,
+                isError = false,
+                modifier = Modifier.testTag("swarm-work-task-action-notice"),
             )
         }
 
@@ -798,7 +817,7 @@ private fun SwarmSliceRow(
         }
         if (!isProposed && sliceIsUnknown) {
             Text(
-                text = if (slice.retryable) {
+                text = if (sliceCanRetry) {
                     "상태를 확인하지 못했습니다. 중복 실행 위험을 확인한 뒤 개별 재시도해 주세요."
                 } else {
                     "상태를 확인하지 못해 자동 재시도를 잠갔습니다."

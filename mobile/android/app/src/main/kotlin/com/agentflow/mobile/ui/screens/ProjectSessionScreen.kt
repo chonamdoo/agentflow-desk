@@ -2224,6 +2224,11 @@ internal fun SessionMessageRow(
                 title = noticeTitle,
                 reason = message.content,
                 isError = message.isError,
+                tone = when {
+                    message.isError -> NoticeTone.DANGER
+                    message.noticeLevel == "warning" -> NoticeTone.WARN
+                    else -> NoticeTone.INFO
+                },
                 modifier = Modifier.testTag("session-notice-$code"),
             )
         }

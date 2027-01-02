@@ -5079,12 +5079,16 @@ class ProjectSessionViewModel internal constructor(
         val canWrite = activeProfile != null && MobileScope.isMobileOwner(activeProfile.scope) && !authExpired
         val isOffline = current.isConnectionLost ||
             (!authExpired && HomeBriefingHelpers.isConnectivityError(current.errorMessage))
+        val parentTurnActive = current.isSending ||
+            current.session?.isActiveTurn == true ||
+            !current.liveProgressLabel.isNullOrBlank()
         val begin = subagentCoordinator.beginStop(
             itemId = itemId,
             canWrite = canWrite,
             isOffline = isOffline,
             authExpired = authExpired,
             isArchived = current.session?.isArchived == true,
+            parentTurnActive = parentTurnActive,
         )
         if (begin !is SubagentStopBeginResult.Proceed) return
         mutableState.value = current.copy(subagents = begin.uiState)

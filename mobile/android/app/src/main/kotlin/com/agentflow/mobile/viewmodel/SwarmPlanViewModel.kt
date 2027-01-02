@@ -163,7 +163,11 @@ class SwarmPlanViewModel @Inject constructor(
         }
     }
 
-    fun approve(batch: SwarmBatch, compositionsShown: Boolean) {
+    fun approve(
+        batch: SwarmBatch,
+        compositionsShown: Boolean,
+        onMutated: (() -> Unit)? = null,
+    ) {
         val host = boundHost ?: return
         val projectId = boundProjectId ?: return
         if (sessionExpiry.isExpired(host)) {
@@ -205,6 +209,7 @@ class SwarmPlanViewModel @Inject constructor(
                         setBatchNotice(batch.batchId, "계획을 승인했습니다.")
                     }
                     refresh()
+                    onMutated?.invoke()
                 }.onFailure { err ->
                     handleMutationFailure(expectedGen, host, projectId, batch.batchId, err)
                 }
@@ -214,7 +219,10 @@ class SwarmPlanViewModel @Inject constructor(
         }
     }
 
-    fun reject(batch: SwarmBatch) {
+    fun reject(
+        batch: SwarmBatch,
+        onMutated: (() -> Unit)? = null,
+    ) {
         val host = boundHost ?: return
         val projectId = boundProjectId ?: return
         if (sessionExpiry.isExpired(host)) {
@@ -247,6 +255,7 @@ class SwarmPlanViewModel @Inject constructor(
                     if (!isCurrent(expectedGen, host, projectId)) return@onSuccess
                     setBatchNotice(batch.batchId, "계획을 거절했습니다.")
                     refresh()
+                    onMutated?.invoke()
                 }.onFailure { err ->
                     handleMutationFailure(expectedGen, host, projectId, batch.batchId, err)
                 }
@@ -261,6 +270,7 @@ class SwarmPlanViewModel @Inject constructor(
         baseOid: String?,
         slices: List<SwarmSlicePatch>,
         onSuccess: () -> Unit = {},
+        onMutated: (() -> Unit)? = null,
     ) {
         val host = boundHost ?: return
         val projectId = boundProjectId ?: return
@@ -306,6 +316,7 @@ class SwarmPlanViewModel @Inject constructor(
                     }
                     onSuccess()
                     refresh()
+                    onMutated?.invoke()
                 }.onFailure { err ->
                     handleMutationFailure(expectedGen, host, projectId, batch.batchId, err)
                 }
@@ -319,6 +330,7 @@ class SwarmPlanViewModel @Inject constructor(
         batch: SwarmBatch,
         sliceRefs: List<String>? = null,
         sharedTasks: List<WorkTaskItem>? = null,
+        onMutated: (() -> Unit)? = null,
     ) {
         val host = boundHost ?: return
         val projectId = boundProjectId ?: return
@@ -377,6 +389,7 @@ class SwarmPlanViewModel @Inject constructor(
                         setBatchNotice(batch.batchId, msg)
                     }
                     refresh()
+                    onMutated?.invoke()
                 }.onFailure { err ->
                     handleMutationFailure(expectedGen, host, projectId, batch.batchId, err)
                 }

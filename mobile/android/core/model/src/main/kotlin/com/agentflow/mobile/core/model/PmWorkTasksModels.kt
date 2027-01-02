@@ -715,12 +715,19 @@ private val PM_WORK_TASKS_REFRESH_ERROR_CODES = setOf(
     "estop_epoch_changed",
 )
 
-private val FILE_URL_REGEX = Regex("""file:\x2F\x2F[^\s"'`)\]|,;:]+""", RegexOption.IGNORE_CASE)
-private val UNIX_PATH_REGEX = Regex(
-    """(^|[^\w./-])/(?:Users|home|tmp|var|etc|opt|private|Volumes|root|usr|srv|mnt|workspaces?|Applications|Library)/[^\s"'`)\]|,;:]+""",
+private val FILE_URL_REGEX = Regex(
+    """file:\x2F\x2F/?(?:[^\s"'`)\]|,;:/]+(?:[ \t]+[^\s"'`)\]|,;:/]+){0,4}/)*[^\s"'`)\]|,;:/]+(?:(?:[ \t]+[^\s"'`)\]|,;:/]+){1,4}\.[A-Za-z0-9]{1,8})?""",
+    RegexOption.IGNORE_CASE,
 )
-private val HOME_PATH_REGEX = Regex("""(^|[^\w./-])~/[^\s"'`)\]|,;:]+""")
-private val WIN_PATH_REGEX = Regex("""(^|[^\w])[A-Za-z]:\\[^\s"'`)\]|,;:]+""")
+private val UNIX_PATH_REGEX = Regex(
+    """(^|[^\w./-])/(?:Users|home|tmp|var|etc|opt|private|Volumes|root|usr|srv|mnt|workspaces?|Applications|Library|data|storage|sdcard|System|run)/(?:[^\s"'`)\]|,;:/]+(?:[ \t]+[^\s"'`)\]|,;:/]+){0,4}/)*[^\s"'`)\]|,;:/]+(?:(?:[ \t]+[^\s"'`)\]|,;:/]+){1,4}\.[A-Za-z0-9]{1,8})?""",
+)
+private val HOME_PATH_REGEX = Regex(
+    """(^|[^\w./-])~/(?:[^\s"'`)\]|,;:/]+(?:[ \t]+[^\s"'`)\]|,;:/]+){0,4}/)*[^\s"'`)\]|,;:/]+(?:(?:[ \t]+[^\s"'`)\]|,;:/]+){1,4}\.[A-Za-z0-9]{1,8})?""",
+)
+private val WIN_PATH_REGEX = Regex(
+    """(^|[^\w])[A-Za-z]:[\\/](?:[^\s"'`)\]|,;:<>\\/]+(?:[ \t]+[^\s"'`)\]|,;:<>\\/]+){0,4}[\\/])*[^\s"'`)\]|,;:<>\\/]+(?:(?:[ \t]+[^\s"'`)\]|,;:<>\\/]+){1,4}\.[A-Za-z0-9]{1,8})?""",
+)
 private val EMAIL_REGEX = Regex("""[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}""")
 private val SECRET_TOKEN_REGEX = Regex(
     """\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|Bearer\s+[A-Za-z0-9._-]{16,})\b""",
@@ -734,7 +741,27 @@ fun sanitizeWorkTaskEvidenceText(raw: String): String = raw
     .replace(WIN_PATH_REGEX, "$1[경로 숨김]")
     .replace(EMAIL_REGEX, "[계정 숨김]")
 
-fun resolveWorkTaskResultBucket(task: WorkTaskItem): WorkTaskResultBucket {
+fun workTaskScopeKey(task: WorkTaskItem): String =
+    "${task.id}|${task.batchId}|${task.attempt}|${task.sessionId.orEmpty()}"
+
+fun isWorkTaskDetailResultMissing(
+    task: WorkTaskItem,
+    detail: WorkTaskDetailSnapshot?,
+): Boolean {
+    if (detail == null || workTaskScopeKey(detail.task) != workTaskScopeKey(task)) {
+        return false
+    }
+    val result = detail.result
+    return result == null ||
+        (task.completion == WorkTaskCompletion.HUMAN_CHOICE &&
+            result.type == WorkTaskRequestType.RESULT &&
+            result.choice == null)
+}
+
+fun resolveWorkTaskResultBucket(
+    task: WorkTaskItem,
+    resultMissing: Boolean = false,
+): WorkTaskResultBucket {
     val tone = task.displayStatusTone
     if (tone == StatusTone.FAILED || task.status == WorkTaskStatus.FAILED) {
         return WorkTaskResultBucket.FAILED
@@ -746,6 +773,9 @@ fun resolveWorkTaskResultBucket(task: WorkTaskItem): WorkTaskResultBucket {
     if (tone == StatusTone.DONE) {
         if (task.completion == WorkTaskCompletion.UNKNOWN) return WorkTaskResultBucket.DEFERRED
         if (task.completion == WorkTaskCompletion.CHECKS && task.runId.isNullOrBlank()) {
+            return WorkTaskResultBucket.MISSING
+        }
+        if (resultMissing && task.completion != WorkTaskCompletion.CHECKS) {
             return WorkTaskResultBucket.MISSING
         }
         return WorkTaskResultBucket.SUCCEEDED
@@ -764,7 +794,7 @@ fun resolveWorkTaskEvidence(
     val isApproval = task.completion == WorkTaskCompletion.HUMAN_APPROVAL
     val isSend = reason == "send" || reason == "send_check"
     val doneWithoutResult = resultMissing && tone == StatusTone.DONE && !isChecks
-    val bucket = if (doneWithoutResult) WorkTaskResultBucket.MISSING else resolveWorkTaskResultBucket(task)
+    val bucket = resolveWorkTaskResultBucket(task, resultMissing = resultMissing)
 
     val workKindLabel = when {
         isChecks -> "코드 작업"
@@ -889,13 +919,16 @@ fun splitApprovedWorkTaskPlans(
     return current to earlier
 }
 
-fun summarizeWorkTaskResults(tasks: List<WorkTaskItem>): WorkTaskResultsSummary {
+fun summarizeWorkTaskResults(
+    tasks: List<WorkTaskItem>,
+    isResultMissing: (WorkTaskItem) -> Boolean = { false },
+): WorkTaskResultsSummary {
     var succeeded = 0
     var failed = 0
     var deferred = 0
     var missing = 0
     tasks.forEach { task ->
-        when (resolveWorkTaskResultBucket(task)) {
+        when (resolveWorkTaskResultBucket(task, resultMissing = isResultMissing(task))) {
             WorkTaskResultBucket.SUCCEEDED -> succeeded += 1
             WorkTaskResultBucket.FAILED -> failed += 1
             WorkTaskResultBucket.DEFERRED -> deferred += 1

@@ -81,7 +81,6 @@ import com.agentflow.mobile.core.model.WorkTaskPmSummary
 import com.agentflow.mobile.core.model.WorkTaskRequestContent
 import com.agentflow.mobile.core.model.WorkTaskRequestDetail
 import com.agentflow.mobile.core.model.WorkTaskRequestType
-import com.agentflow.mobile.core.model.WorkTaskResult
 import com.agentflow.mobile.core.model.WorkTaskSkillDeliveryChannel
 import com.agentflow.mobile.core.model.WorkTaskSkillDeliveryStatus
 import com.agentflow.mobile.core.model.WorkTaskSkillEvidence
@@ -90,6 +89,7 @@ import com.agentflow.mobile.core.model.WorkTaskTeamState
 import com.agentflow.mobile.core.model.WorkTaskTeamSummary
 import com.agentflow.mobile.core.model.WorkTaskTodoProgress
 import com.agentflow.mobile.core.model.WorkTaskUnblockTarget
+import com.agentflow.mobile.core.model.isWorkTaskDetailResultMissing
 import com.agentflow.mobile.core.model.resolveScopedSkillEvidence
 import com.agentflow.mobile.core.model.resolveWorkTaskEvidence
 import com.agentflow.mobile.core.model.sanitizeWorkTaskEvidenceText
@@ -353,13 +353,14 @@ fun PmWorkTasksBackBar(
 @Composable
 private fun PmWorkTaskResultsSummaryCard(
     tasks: List<WorkTaskItem>,
+    isResultMissing: (WorkTaskItem) -> Boolean = { false },
     modifier: Modifier = Modifier,
 ) {
     val (current, earlier) = splitApprovedWorkTaskPlans(tasks)
     if (current.isEmpty()) return
     val tokens = AgentFlowTokens.colors
-    val counts = summarizeWorkTaskResults(current)
-    val earlierCounts = summarizeWorkTaskResults(earlier)
+    val counts = summarizeWorkTaskResults(current, isResultMissing)
+    val earlierCounts = summarizeWorkTaskResults(earlier, isResultMissing)
     val hasEarlier = earlier.isNotEmpty()
     val gateLabel = if (hasEarlier) "최근 계획 완료" else "전체 완료"
     val shape = RoundedCornerShape(AgentFlowRadius.md)
@@ -588,7 +589,7 @@ fun PmWorkTasksListContent(
     val pmSummary = state.snapshot?.pm
     val needsCount = tasks.count { it.displayStatusTone == StatusTone.NEEDS }
     val runningCount = tasks.count { it.displayStatusTone == StatusTone.RUNNING }
-    val buckets = summarizeWorkTaskResults(tasks)
+    val buckets = summarizeWorkTaskResults(tasks, state::isTaskResultMissing)
     val filtered = state.filteredTasks
 
     Column(
@@ -629,7 +630,10 @@ fun PmWorkTasksListContent(
             )
         }
         if (tasks.isNotEmpty()) {
-            PmWorkTaskResultsSummaryCard(tasks = tasks)
+            PmWorkTaskResultsSummaryCard(
+                tasks = tasks,
+                isResultMissing = state::isTaskResultMissing,
+            )
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -671,11 +675,20 @@ fun PmWorkTasksListContent(
                 )
             }
             tasks.isEmpty() && pmSummary?.hasTeamInfo == true -> {
+                val emptyTeamCopy = when (pmSummary.team?.state) {
+                    WorkTaskTeamState.STOPPED -> "개별 작업 목록 없이 PM 팀이 멈춰 있습니다."
+                    WorkTaskTeamState.FINISHED -> "개별 작업 목록 없이 PM 팀 작업이 끝났습니다."
+                    WorkTaskTeamState.STOPPING -> "개별 작업 목록 없이 PM 팀이 멈추고 있습니다."
+                    WorkTaskTeamState.RUNNING -> "개별 작업 목록 없이 PM 팀이 동작하고 있습니다."
+                    WorkTaskTeamState.UNKNOWN, null -> "개별 작업 목록 없이 PM 팀 상태를 확인하고 있습니다."
+                }
                 Text(
-                    text = "개별 작업 목록 없이 PM 팀이 동작하고 있습니다.",
+                    text = emptyTeamCopy,
                     style = MaterialTheme.typography.bodySmall,
                     color = tokens.fg3,
-                    modifier = Modifier.padding(vertical = AgentFlowSpacing.s2u),
+                    modifier = Modifier
+                        .padding(vertical = AgentFlowSpacing.s2u)
+                        .testTag("pm-work-tasks-empty-team-copy"),
                 )
             }
             filtered.isEmpty() -> {
@@ -691,7 +704,7 @@ fun PmWorkTasksListContent(
                     filtered.forEach { task ->
                         val isActive = task.id == state.activeTaskId ||
                             (activeSessionId != null && task.sessionId == activeSessionId)
-                        val evidence = resolveWorkTaskEvidence(task)
+                        val evidence = resolveWorkTaskEvidence(task, resultMissing = state.isTaskResultMissing(task))
                         val taskBusy = task.id in state.inFlightTaskIds
                         val limitStopped = task.team?.isLimitStopped == true
                         val continueBlockedReason = if (limitStopped) {
@@ -1041,7 +1054,7 @@ fun PmWorkTaskDetailHeaderCard(
 
         WorkTaskEvidenceSection(
             task = effectiveTask,
-            result = detail?.result,
+            detail = detail,
             scopeMatches = effectiveScopeMatches && !isUnverified,
             connectionStale = effectiveStale,
             readError = detailError != null,
@@ -1148,19 +1161,14 @@ fun PmWorkTaskDetailHeaderCard(
 @Composable
 private fun WorkTaskEvidenceSection(
     task: WorkTaskItem,
-    result: WorkTaskResult?,
+    detail: WorkTaskDetailSnapshot?,
     scopeMatches: Boolean,
     connectionStale: Boolean,
     readError: Boolean,
 ) {
     val tokens = AgentFlowTokens.colors
-    val detailUnverified = !scopeMatches || readError
-    val resultMissing = !detailUnverified && (
-        result == null ||
-            (task.completion == WorkTaskCompletion.HUMAN_CHOICE &&
-                result.type == WorkTaskRequestType.RESULT &&
-                result.choice == null)
-        )
+    val detailUnverified = !scopeMatches || readError || detail == null
+    val resultMissing = !detailUnverified && isWorkTaskDetailResultMissing(task, detail)
     val evidence = resolveWorkTaskEvidence(task, resultMissing = resultMissing)
     val isChecks = task.completion == WorkTaskCompletion.CHECKS
     val scopedSkillEvidence = resolveScopedSkillEvidence(
@@ -1460,9 +1468,9 @@ private fun WorkTaskTeamDetailSection(
             testTag = "pm-task-team-summary-${task.id}",
         )
         if (childItems.isNotEmpty()) {
-            val parentTeamActive = task.status == WorkTaskStatus.RUNNING ||
-                task.team?.state == WorkTaskTeamState.RUNNING ||
-                task.team?.state == WorkTaskTeamState.STOPPING
+            val parentTeamActive = task.team?.let { team ->
+                team.state == WorkTaskTeamState.RUNNING || team.state == WorkTaskTeamState.STOPPING
+            } ?: (task.status == WorkTaskStatus.RUNNING)
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
@@ -1588,7 +1596,7 @@ private fun WorkTaskRequestCard(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = request.title,
+                text = sanitizeWorkTaskEvidenceText(request.title),
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
                 color = tokens.fg,

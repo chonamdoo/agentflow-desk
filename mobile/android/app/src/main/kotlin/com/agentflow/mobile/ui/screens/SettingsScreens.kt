@@ -214,6 +214,7 @@ fun SettingsScreen(
                 SettingsStart.INDEX -> null
                 SettingsStart.FLOW -> SettingsPage.FLOW
                 SettingsStart.CHANNELS -> SettingsPage.CHANNELS
+                SettingsStart.ACCESS -> SettingsPage.ACCESS
             },
         )
     }
