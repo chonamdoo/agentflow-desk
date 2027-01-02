@@ -109,16 +109,19 @@ impl DeskDb {
                 state.save(tx, "RUNNING", 0, 0, now)?;
                 state.seq + 1
             } else {
-                let def_val = &def["definition"];
-                let def_json = serde_json::to_string(def_val)?;
+                let raw_def_json: String = tx.query_row(
+                    "SELECT definition_json FROM workflow_definitions WHERE workflow_id=?1 AND bot_id=?2 LIMIT 1",
+                    params![wf, who.bot],
+                    |r| r.get(0),
+                )?;
                 let _ = record_workflow_definition_version_on_conn(
                     tx,
                     &wf,
                     &who.bot,
                     ver,
                     sha,
-                    def_val,
-                    &def_json,
+                    &def["definition"],
+                    &raw_def_json,
                     now,
                 )?;
                 let run_number = next_workflow_run_number_on_conn(tx, &wf)?;
@@ -170,7 +173,6 @@ impl DeskDb {
             read_permit(tx, id, who, "mail.list", None)?;
             for (i, (kind, count)) in [("connector_read", read), ("tabular_query", filtered)].into_iter().enumerate() {
                 let step_input_sha = compute_handoff_input_sha256(&json!({
-                    "workflowRunId": a.run(),
                     "workflowId": a.workflow(),
                     "connectionId": id,
                     "stepIndex": i,

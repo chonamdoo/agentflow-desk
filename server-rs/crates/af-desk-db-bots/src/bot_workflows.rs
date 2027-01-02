@@ -389,6 +389,32 @@ pub fn compute_handoff_input_sha256(payload: &Value) -> String {
     sha256_lower_hex(canonical_json_string(payload).as_bytes())
 }
 
+pub fn compute_goal_json_input_sha256(goal_json: &str) -> String {
+    match serde_json::from_str::<Value>(goal_json) {
+        Ok(val) => compute_handoff_input_sha256(&val),
+        Err(_) => sha256_lower_hex(goal_json.as_bytes()),
+    }
+}
+
+pub(crate) fn load_handoff_goal_input_sha256_on_conn(
+    tx: &Connection,
+    run_id: &str,
+    step_index: i64,
+    generation: i64,
+) -> Option<String> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT goal_json FROM workflow_handoffs \
+             WHERE workflow_run_id=?1 AND step_index=?2 AND generation=?3 LIMIT 1",
+            params![run_id, step_index, generation],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    raw.map(|s| compute_goal_json_input_sha256(&s))
+}
+
 pub fn next_workflow_run_number_on_conn(tx: &Connection, wf_id: &str) -> Result<i64, DbError> {
     let next: i64 = tx.query_row(
         "SELECT COALESCE(MAX(run_number), 0) + 1 FROM workflow_runs WHERE workflow_id = ?1",
@@ -526,7 +552,7 @@ fn load_validated_def_on_conn(
     c: &Connection,
     bot_id: &str,
     wf_id: &str,
-) -> Result<(Value, Vec<Value>), DbError> {
+) -> Result<(Value, String, Vec<Value>), DbError> {
     let q = format!(
         "SELECT {DEF_COLS} FROM workflow_definitions WHERE workflow_id=?1 AND bot_id=?2 LIMIT 1"
     );
@@ -550,7 +576,7 @@ fn load_validated_def_on_conn(
         .and_then(Value::as_array)
         .ok_or_else(|| bd("steps array required"))?;
     let validated = validate_steps(steps)?;
-    Ok((def, validated))
+    Ok((def, raw_def, validated))
 }
 
 pub(crate) fn load_pinned_workflow_steps_on_conn(
@@ -976,13 +1002,19 @@ pub(crate) fn fail_workflow_delegation_on_conn(
         return Ok(WorkflowDelegationAdvance::Ignored);
     }
     touch_workflow_af_delegation_updated_at_on_conn(tx, delegation_id, now)?;
-    let fail_input_sha = compute_handoff_input_sha256(&json!({
-        "workflowRunId": link.workflow_run_id,
-        "stepIndex": link.step_index,
-        "generation": link.generation,
-        "kind": "delegate_af",
-        "delegationId": delegation_id,
-    }));
+    let fail_input_sha = load_handoff_goal_input_sha256_on_conn(
+        tx,
+        &link.workflow_run_id,
+        link.step_index,
+        link.generation,
+    )
+    .unwrap_or_else(|| {
+        compute_handoff_input_sha256(&json!({
+            "stepIndex": link.step_index,
+            "generation": link.generation,
+            "kind": "delegate_af",
+        }))
+    });
     record_workflow_step_raw_on_conn(
         tx,
         &link.workflow_run_id,
@@ -1307,15 +1339,13 @@ pub(crate) fn complete_workflow_delegation_step_on_conn(
         "compositeArtifactSha256": seal.composite_artifact_sha256,
         "artifactSha256": seal.artifact_sha256,
     });
-    let verified_input_sha = compute_handoff_input_sha256(&json!({
-        "workflowRunId": link.workflow_run_id,
-        "stepIndex": link.step_index,
-        "generation": link.generation,
-        "kind": "delegate_af",
-        "delegationId": record.delegation_id,
-        "step": step,
-        "state": rs.state,
-    }));
+    let verified_input_sha = load_handoff_goal_input_sha256_on_conn(
+        tx,
+        &link.workflow_run_id,
+        link.step_index,
+        link.generation,
+    )
+    .unwrap_or_else(|| compute_step_input_sha256(rs.cur, "delegate_af", step, &rs.state));
     if let Some(ok) = okey {
         rs.state.insert(ok.to_string(), verified_out.clone());
     }
@@ -2645,7 +2675,7 @@ impl BotsDb<'_> {
             check_estop(tx)?;
             let (bid, bot_ep) = bot_info(tx, bot_id)?;
             let ep = effective_policy_epoch(tx, bot_ep)?;
-            let (def, steps) = load_validated_def_on_conn(tx, &bid, wf_id)?;
+            let (def, raw_def, steps) = load_validated_def_on_conn(tx, &bid, wf_id)?;
             if steps.iter().any(|s| s["kind"] == "connector_read") {
                 return Err(br("Use the authorized workflow read route"));
             }
@@ -2655,8 +2685,7 @@ impl BotsDb<'_> {
             if has_row(tx, "workflow_runs", "workflow_run_id", &rid)? { return Err(cf("workflow_run_exists", format!("Run {rid} exists"))); }
             let is = serde_json::to_string(&Value::Object(init))?;
             let (ver, sha, ish, sc) = (def["version"].as_i64().unwrap_or(1), jstr(&def, "definitionSha256"), sha256_lower_hex(is.as_bytes()), steps.len() as i64);
-            let def_json_fallback = serde_json::to_string(&def["definition"])?;
-            let _ = record_workflow_definition_version_on_conn(tx, wf_id, &bid, ver, sha, &def["definition"], &def_json_fallback, now)?;
+            let _ = record_workflow_definition_version_on_conn(tx, wf_id, &bid, ver, sha, &def["definition"], &raw_def, now)?;
             let run_number = next_workflow_run_number_on_conn(tx, wf_id)?;
             let q = "INSERT INTO workflow_runs (workflow_run_id,workflow_id,definition_version,definition_sha256,bot_id,status,step_count,completed_steps,current_step_index,state_seq,state_json,state_sha256,taint,authority_ceiling,policy_epoch,created_at,updated_at,run_number) VALUES (?1,?2,?3,?4,?5,'PENDING',?6,0,0,0,?7,?8,?9,?10,?11,?12,?12,?13)";
             tx.execute(q, params![rid, wf_id, ver, sha, bid, sc, is, ish, taint, ceil, ep, now, run_number])?;
@@ -2853,16 +2882,7 @@ impl BotsDb<'_> {
                     format!("Handoff {handoff_id} already consumed"),
                 ));
             }
-            let handoff_input_sha = compute_handoff_input_sha256(&json!({
-                "workflowRunId": run_id,
-                "handoffId": handoff_id,
-                "stepIndex": rs.cur,
-                "generation": gen_n,
-                "kind": kind,
-                "goal": goal_json,
-                "state": rs.state,
-                "result": capped,
-            }));
+            let handoff_input_sha = compute_goal_json_input_sha256(&goal_json);
             rs.state.insert("lastHandoffOutput".into(), capped.clone());
             let step_idx = rs.cur;
             if !decision.advances() {

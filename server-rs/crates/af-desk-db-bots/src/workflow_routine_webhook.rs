@@ -1137,16 +1137,8 @@ impl BotWorkflowModelHandoffStore for BotsDb<'_> {
                     .get("outputKey")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty());
-                let handoff_input_sha = crate::bot_workflows::compute_handoff_input_sha256(&json!({
-                    "claimId": claim.claim_id,
-                    "handoffId": claim.handoff_id,
-                    "stepIndex": claim.step_index,
-                    "generation": claim.generation,
-                    "kind": claim.kind.as_str(),
-                    "step": step,
-                    "state": rs.state,
-                    "result": envelope,
-                }));
+                let handoff_input_sha =
+                    crate::bot_workflows::compute_goal_json_input_sha256(&goal_json);
                 rs.state
                     .insert("lastHandoffOutput".to_string(), envelope.clone());
                 if let Some(ok) = output_key {
@@ -1380,13 +1372,19 @@ impl BotWorkflowModelHandoffStore for BotsDb<'_> {
                         |r| r.get(0),
                     )?;
                     let fail_input_sha =
-                        crate::bot_workflows::compute_handoff_input_sha256(&json!({
-                            "claimId": claim.claim_id,
-                            "handoffId": claim.handoff_id,
-                            "stepIndex": claim.step_index,
-                            "generation": claim.generation,
-                            "kind": claim.kind.as_str(),
-                        }));
+                        crate::bot_workflows::load_handoff_goal_input_sha256_on_conn(
+                            tx,
+                            &claim.workflow_run_id,
+                            claim.step_index,
+                            claim.generation,
+                        )
+                        .unwrap_or_else(|| {
+                            crate::bot_workflows::compute_handoff_input_sha256(&json!({
+                                "stepIndex": claim.step_index,
+                                "generation": claim.generation,
+                                "kind": claim.kind.as_str(),
+                            }))
+                        });
                     tx.execute(
                         "INSERT INTO workflow_step_executions \
                          (workflow_run_id,step_index,attempt,kind,status,input_sha256,\

@@ -9571,6 +9571,10 @@ async fn workflow_definition_versions_immutable_replay_behavior_hash_and_scope()
         )
         .await;
     assert_eq!(st, StatusCode::CREATED, "{app_wf}");
+    let app_wf_sha = app_wf["workflow"]["definitionSha256"]
+        .as_str()
+        .expect("app wf sha")
+        .to_string();
     let (st, app_run) = h
         .req(
             Method::POST,
@@ -9769,6 +9773,120 @@ async fn workflow_definition_versions_immutable_replay_behavior_hash_and_scope()
     assert!(
         !app_out_sum.contains(secret_val),
         "secret leaked in outputSummary"
+    );
+
+    let app_hid = app_replay["handoffs"][0]["handoffId"]
+        .as_str()
+        .expect("app handoff id")
+        .to_string();
+    let app_wait_input_sha = app_replay["steps"][0]["inputSha256"]
+        .as_str()
+        .expect("app wait input sha")
+        .to_string();
+    let (st, app_done) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/workflows/{app_run_id}/handoffs/{app_hid}/complete"),
+            Some(json!({ "output": { "approved": true, "note": "yes" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{app_done}");
+    assert_eq!(app_done["workflowRun"]["status"], "SUCCEEDED");
+    assert_eq!(app_done["steps"][0]["displayState"], "succeeded");
+    assert_eq!(app_done["steps"][1]["displayState"], "succeeded");
+    assert_eq!(
+        app_done["snapshot"]["nodes"][0]["displayState"],
+        "succeeded"
+    );
+    assert_eq!(app_done["steps"][1]["inputSha256"], app_wait_input_sha);
+
+    let (st, app_run_rej) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{approval_wf_id}/run"),
+            Some(json!({ "initialState": { "apiKey": secret_val } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{app_run_rej}");
+    let app_rej_id = app_run_rej["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("app rej id")
+        .to_string();
+    let app_rej_hid = app_run_rej["outcome"]["pendingHandoff"]["handoffId"]
+        .as_str()
+        .expect("app rej hid")
+        .to_string();
+    let (st, app_rej_done) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/workflows/{app_rej_id}/handoffs/{app_rej_hid}/complete"),
+            Some(json!({ "output": { "approved": false, "note": "no" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{app_rej_done}");
+    assert_eq!(app_rej_done["workflowRun"]["status"], "CANCELLED");
+    assert_eq!(app_rej_done["steps"][0]["displayState"], "cancelled");
+    assert_eq!(app_rej_done["steps"][1]["displayState"], "cancelled");
+    assert_eq!(
+        app_rej_done["snapshot"]["nodes"][0]["displayState"],
+        "cancelled"
+    );
+    assert_eq!(
+        app_rej_done["steps"][1]["inputSha256"], app_wait_input_sha,
+        "handoff inputSha256 must not depend on approval result"
+    );
+
+    let db_edge = h.open_db();
+    db_edge
+        .with_conn(|conn| {
+            let now = now_millis();
+            conn.execute(
+                "INSERT INTO workflow_runs (workflow_run_id,workflow_id,definition_version,definition_sha256,bot_id,status,step_count,completed_steps,current_step_index,state_seq,state_json,state_sha256,taint,authority_ceiling,policy_epoch,created_at,updated_at,run_number) VALUES ('wfr-u18-del-cancel',?1,1,?2,?3,'CANCELLED',1,0,0,1,'{}',?4,0,3,1,?5,?5,99)",
+                af_desk_db::rusqlite::params![approval_wf_id, app_wf_sha, bot_id, sha256_lower_hex(b"{}"), now],
+            )?;
+            conn.execute(
+                "INSERT INTO workflow_handoffs (handoff_id,workflow_run_id,step_index,generation,kind,token_sha256,goal_json,deadline_at,state,escalation_card_id,result_json,created_at,updated_at) VALUES ('hoff-u18-del-cancel','wfr-u18-del-cancel',0,1,'delegate_af',?1,'{\"kind\":\"delegate_af\"}',?2,'consumed',NULL,NULL,?3,?3)",
+                af_desk_db::rusqlite::params![sha256_lower_hex(b"tok"), now + 60_000, now],
+            )?;
+            conn.execute(
+                "INSERT INTO workflow_step_executions (workflow_run_id,step_index,attempt,kind,status,input_sha256,output_sha256,output_json,llm_calls,started_at,ended_at) VALUES ('wfr-u18-del-cancel',0,1,'delegate_af','waiting_handoff',?1,?2,'{}',0,?3,?3)",
+                af_desk_db::rusqlite::params![sha256_lower_hex(b"in"), sha256_lower_hex(b"out"), now],
+            )?;
+            conn.execute(
+                "INSERT INTO workflow_runs (workflow_run_id,workflow_id,definition_version,definition_sha256,bot_id,status,step_count,completed_steps,current_step_index,state_seq,state_json,state_sha256,taint,authority_ceiling,policy_epoch,created_at,updated_at,run_number) VALUES ('wfr-u18-empty-fail',?1,1,?2,?3,'FAILED',1,0,0,1,'{}',?4,0,3,1,?5,?5,100)",
+                af_desk_db::rusqlite::params![approval_wf_id, app_wf_sha, bot_id, sha256_lower_hex(b"{}"), now],
+            )?;
+            Ok(())
+        })
+        .expect("seed terminal edge runs");
+    drop(db_edge);
+
+    let (st, del_cancel_replay) = h
+        .req(
+            Method::GET,
+            "/api/bots/workflows/wfr-u18-del-cancel/steps",
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{del_cancel_replay}");
+    assert_eq!(del_cancel_replay["steps"][0]["displayState"], "cancelled");
+    assert_eq!(
+        del_cancel_replay["snapshot"]["nodes"][0]["displayState"],
+        "cancelled"
+    );
+
+    let (st, empty_fail_replay) = h
+        .req(
+            Method::GET,
+            "/api/bots/workflows/wfr-u18-empty-fail/steps",
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{empty_fail_replay}");
+    assert_eq!(empty_fail_replay["steps"].as_array().map(Vec::len), Some(0));
+    assert_eq!(
+        empty_fail_replay["snapshot"]["nodes"][0]["displayState"],
+        "failed"
     );
 
     for (scope, dev_id) in [

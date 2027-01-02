@@ -1873,6 +1873,7 @@ fn attempt_display_state(
     kind: &str,
     run_status: &str,
     latest_handoff_state: Option<&str>,
+    later_attempt_display: Option<&'static str>,
 ) -> &'static str {
     match status {
         "succeeded" => "succeeded",
@@ -1886,27 +1887,32 @@ fn attempt_display_state(
         }
         "skipped" => "skipped",
         "waiting_handoff" => {
-            if is_approval_step_kind(kind) {
-                match latest_handoff_state {
-                    Some("consumed") => "running",
-                    Some("superseded" | "expired") => {
-                        if run_status == "CANCELLED" {
-                            "cancelled"
-                        } else {
-                            "failed"
+            if let Some(next_state) = later_attempt_display {
+                return next_state;
+            }
+            match run_status {
+                "CANCELLED" => "cancelled",
+                "FAILED" | "NEEDS_YOU" => "failed",
+                "SUCCEEDED" => "succeeded",
+                _ => {
+                    if is_approval_step_kind(kind) {
+                        match latest_handoff_state {
+                            Some("consumed") => "running",
+                            Some("superseded" | "expired") => "failed",
+                            _ => "awaiting_approval",
                         }
+                    } else {
+                        "running"
                     }
-                    _ => "awaiting_approval",
                 }
-            } else if run_status == "CANCELLED" {
-                "cancelled"
-            } else if matches!(run_status, "FAILED" | "NEEDS_YOU") {
-                "failed"
-            } else {
-                "running"
             }
         }
-        _ => "running",
+        _ => match run_status {
+            "CANCELLED" => "cancelled",
+            "FAILED" | "NEEDS_YOU" => "failed",
+            "SUCCEEDED" => "succeeded",
+            _ => "running",
+        },
     }
 }
 
@@ -2071,82 +2077,126 @@ impl BotsDb<'_> {
                  FROM workflow_step_executions WHERE workflow_run_id = ?1 \
                  ORDER BY step_index ASC, attempt ASC",
             )?;
-            let mut latest_attempt_display_by_step: BTreeMap<i64, String> = BTreeMap::new();
-            let steps = step_stmt
+            let raw_steps = step_stmt
                 .query_map([run_id], |r| {
-                    let step_index: i64 = r.get(1)?;
-                    let kind: String = r.get(3)?;
-                    let status: String = r.get(4)?;
-                    let input_sha256: String = r.get(5)?;
-                    let out_raw: String = r.get(7)?;
-                    let out_parsed = parse_json_str(&out_raw, json!({}));
-                    let def_step = usize::try_from(step_index)
-                        .ok()
-                        .and_then(|idx| def_steps.get(idx));
-                    let step_name = out_parsed
-                        .get("stepName")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| def_step.and_then(|s| s.get("stepName")).and_then(Value::as_str))
-                        .unwrap_or("")
-                        .to_string();
-                    let output_key = out_parsed
-                        .get("outputKey")
-                        .and_then(Value::as_str)
-                        .or_else(|| def_step.and_then(|s| s.get("outputKey")).and_then(Value::as_str))
-                        .map(ToString::to_string);
-                    let display_state = attempt_display_state(
-                        &status,
-                        &kind,
-                        run_status,
-                        latest_handoff_state_by_step.get(&step_index).map(String::as_str),
-                    );
-                    let input_summary = summarize_step_input(
-                        &kind,
-                        &input_sha256,
-                        def_step,
-                        latest_handoff_goal_by_step.get(&step_index).map(String::as_str),
-                    );
-                    let output_summary = redact_workflow_summary(&out_raw, 512);
-                    let reason_code = out_parsed
-                        .get("errorCode")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string)
-                        .or_else(|| (status == "skipped").then(|| "skipped".to_string()));
-                    let branch_count = step_branch_count(&kind, def_step);
                     Ok((
-                        step_index,
-                        display_state.to_string(),
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, i64>(9)?,
+                        r.get::<_, i64>(10)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut next_display_by_step: BTreeMap<i64, &'static str> = BTreeMap::new();
+            let mut resolved_display = vec!["running"; raw_steps.len()];
+            for (idx, (_, step_index, _, kind, status, _, _, _, _, _, _)) in
+                raw_steps.iter().enumerate().rev()
+            {
+                let disp = attempt_display_state(
+                    status,
+                    kind,
+                    run_status,
+                    latest_handoff_state_by_step
+                        .get(step_index)
+                        .map(String::as_str),
+                    next_display_by_step.get(step_index).copied(),
+                );
+                resolved_display[idx] = disp;
+                next_display_by_step.insert(*step_index, disp);
+            }
+            let mut latest_attempt_display_by_step: BTreeMap<i64, String> = BTreeMap::new();
+            let steps = raw_steps
+                .into_iter()
+                .zip(resolved_display)
+                .map(
+                    |(
+                        (
+                            wf_run_id,
+                            step_index,
+                            attempt,
+                            kind,
+                            status,
+                            input_sha256,
+                            output_sha256,
+                            out_raw,
+                            llm_calls,
+                            started_at,
+                            ended_at,
+                        ),
+                        display_state,
+                    )| {
+                        let out_parsed = parse_json_str(&out_raw, json!({}));
+                        let def_step = usize::try_from(step_index)
+                            .ok()
+                            .and_then(|idx| def_steps.get(idx));
+                        let step_name = out_parsed
+                            .get("stepName")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                def_step
+                                    .and_then(|s| s.get("stepName"))
+                                    .and_then(Value::as_str)
+                            })
+                            .unwrap_or("")
+                            .to_string();
+                        let output_key = out_parsed
+                            .get("outputKey")
+                            .and_then(Value::as_str)
+                            .or_else(|| {
+                                def_step
+                                    .and_then(|s| s.get("outputKey"))
+                                    .and_then(Value::as_str)
+                            })
+                            .map(ToString::to_string);
+                        let input_summary = summarize_step_input(
+                            &kind,
+                            &input_sha256,
+                            def_step,
+                            latest_handoff_goal_by_step
+                                .get(&step_index)
+                                .map(String::as_str),
+                        );
+                        let output_summary = redact_workflow_summary(&out_raw, 512);
+                        let reason_code = out_parsed
+                            .get("errorCode")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                            .or_else(|| (status == "skipped").then(|| "skipped".to_string()));
+                        let branch_count = step_branch_count(&kind, def_step);
+                        latest_attempt_display_by_step
+                            .insert(step_index, display_state.to_string());
                         json!({
-                            "workflowRunId": r.get::<_, String>(0)?,
+                            "workflowRunId": wf_run_id,
                             "stepIndex": step_index,
                             "nodeId": format!("step-{step_index}"),
-                            "attempt": r.get::<_, i64>(2)?,
+                            "attempt": attempt,
                             "stepName": step_name,
                             "kind": kind,
                             "status": status,
                             "displayState": display_state,
                             "outputKey": output_key,
                             "inputSha256": input_sha256,
-                            "outputSha256": r.get::<_, String>(6)?,
+                            "outputSha256": output_sha256,
                             "inputSummary": input_summary,
                             "outputSummary": output_summary,
                             "reasonCode": reason_code,
                             "branchCount": branch_count,
                             "output": out_parsed,
                             "outputJson": out_raw,
-                            "llmCalls": r.get::<_, i64>(8)?,
-                            "startedAt": r.get::<_, i64>(9)?,
-                            "endedAt": r.get::<_, i64>(10)?
-                        }),
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .map(|(step_index, display_state, obj)| {
-                    latest_attempt_display_by_step.insert(step_index, display_state);
-                    obj
-                })
+                            "llmCalls": llm_calls,
+                            "startedAt": started_at,
+                            "endedAt": ended_at
+                        })
+                    },
+                )
                 .collect::<Vec<_>>();
 
             let snapshot = snapshot_row.as_ref().map(|(snap_ver, behavior_sha, _)| {
@@ -2165,22 +2215,20 @@ impl BotsDb<'_> {
                             .get(&step_idx)
                             .map(String::as_str)
                             .unwrap_or_else(|| {
-                                if matches!(run_status, "RUNNING" | "PENDING")
-                                    && current_step_index == step_idx
-                                {
-                                    "running"
-                                } else if run_status == "WAITING_HANDOFF"
-                                    && current_step_index == step_idx
-                                {
-                                    if is_approval_step_kind(kind) {
-                                        "awaiting_approval"
-                                    } else {
-                                        "running"
+                                if current_step_index == step_idx {
+                                    match run_status {
+                                        "RUNNING" | "PENDING" => "running",
+                                        "WAITING_HANDOFF" => {
+                                            if is_approval_step_kind(kind) {
+                                                "awaiting_approval"
+                                            } else {
+                                                "running"
+                                            }
+                                        }
+                                        "CANCELLED" => "cancelled",
+                                        "FAILED" | "NEEDS_YOU" => "failed",
+                                        _ => "not_run",
                                     }
-                                } else if run_status == "CANCELLED"
-                                    && current_step_index == step_idx
-                                {
-                                    "cancelled"
                                 } else {
                                     "not_run"
                                 }

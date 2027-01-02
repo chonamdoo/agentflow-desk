@@ -6493,6 +6493,7 @@ impl BotsDb<'_> {
                     "botId": bot_id,
                     "status": "RUNNING",
                     "stepCount": step_count,
+                    "runNumber": wf_run_number,
                     "createdAt": now
                 }))
             })
