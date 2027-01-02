@@ -852,6 +852,7 @@ impl ServerState {
             .clone()
             .map(|host| host as Arc<dyn crate::session_state::ReportServerStarter>);
         session.server_token = Some(auth.token.clone());
+        session.env.register_runtime_secret(&auth.token);
         session.active_account_turns = Arc::clone(&active_account_turns);
         session.logging_out_accounts = Arc::clone(&logging_out_accounts);
         let work_board_epoch = match &db {
