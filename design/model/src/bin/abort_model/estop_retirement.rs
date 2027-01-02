@@ -150,6 +150,8 @@ struct Cfg {
     migrate_clean_db_bug: bool,
     clean_boot_clears_pending_auto: bool,
     clean_boot_clears_override: bool,
+    clean_boot_turns_automations_off: bool,
+    restore_crash_mutates_clean_live_db: bool,
 }
 
 fn check_state(s: &State) -> Option<&'static str> {
@@ -200,8 +202,9 @@ fn check_state(s: &State) -> Option<&'static str> {
     }
 
     if phase == PHASE_READY && was_active == 0 && from_restore == 0 {
+        let expected_auto_on = i32::from(live_settings_dirty == 0);
         let preserved = s[F_BOT] == BOT_ACTIVE
-            && s[F_AUTO_ON] == 1
+            && s[F_AUTO_ON] == expected_auto_on
             && s[F_OVERRIDE] == OVERRIDE_FALSE
             && s[F_FACTORY] == FACTORY_AUTO
             && s[F_PENDING_AUTO] == 1
@@ -319,6 +322,9 @@ fn apply_retirement(s: &State, c: &Cfg, active_input: bool) -> State {
             }
             if c.clean_boot_clears_override {
                 t[F_OVERRIDE] = OVERRIDE_NULL;
+            }
+            if c.clean_boot_turns_automations_off {
+                t[F_AUTO_ON] = 0;
             }
             if c.reset_epoch_to_zero {
                 t[F_EPOCH] = 0;
@@ -689,8 +695,22 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
     if phase == PHASE_RESTORE_SETTINGS_SAVED {
         let mut crash = *s;
         crash[F_PHASE] = PHASE_PRE_BOOT;
-        crash[F_LEGACY_ESTOP] = i32::from(s[F_LIVE_ESTOP] == 1 || s[F_BACKUP_ESTOP] == 1);
+        crash[F_LEGACY_ESTOP] = s[F_LIVE_ESTOP];
         crash[F_FROM_RESTORE] = 0;
+        if s[F_LIVE_ESTOP] == 0 {
+            crash[F_VAL_KIND] = -1;
+            crash[F_WAS_ACTIVE] = 0;
+            crash[F_BOT] = if c.restore_crash_mutates_clean_live_db {
+                BOT_PAUSED
+            } else {
+                BOT_ACTIVE
+            };
+            crash[F_ROOM] = ROOM_IDLE;
+            crash[F_OVERRIDE] = OVERRIDE_FALSE;
+            crash[F_FACTORY] = FACTORY_AUTO;
+            crash[F_SLICE] = SLICE_NONE;
+            crash[F_PENDING_AUTO] = 1;
+        }
         push(
             &mut out,
             "env:restore_crash_after_settings_before_rename",
@@ -745,7 +765,7 @@ pub(super) fn check(trace: bool) -> bool {
     );
 
     type Goal = (&'static str, fn(&State) -> bool);
-    let goals: [Goal; 9] = [
+    let goals: [Goal; 11] = [
         ("active_db_migrated_and_chat_open", |s| {
             s[F_PHASE] == PHASE_READY
                 && s[F_WAS_ACTIVE] == 1
@@ -815,6 +835,26 @@ pub(super) fn check(trace: bool) -> bool {
                 && s[F_LIVE_ESTOP] == 0
                 && s[F_BACKUP_ESTOP] == 0
                 && s[F_WAS_ACTIVE] == 0
+                && s[F_EPOCH] > s[F_INIT_EPOCH]
+        }),
+        ("restore_crash_live_clean_keeps_only_automations_off", |s| {
+            s[F_PHASE] == PHASE_READY
+                && s[F_FROM_RESTORE] == 0
+                && s[F_LIVE_ESTOP] == 0
+                && s[F_BACKUP_ESTOP] == 1
+                && s[F_WAS_ACTIVE] == 0
+                && s[F_AUTO_ON] == 0
+                && s[F_BOT] == BOT_ACTIVE
+                && s[F_EPOCH] == s[F_INIT_EPOCH]
+        }),
+        ("restore_crash_live_active_retires_on_next_boot", |s| {
+            s[F_PHASE] == PHASE_READY
+                && s[F_FROM_RESTORE] == 0
+                && s[F_LIVE_ESTOP] == 1
+                && s[F_LIVE_SETTINGS_DIRTY] == 1
+                && s[F_WAS_ACTIVE] == 1
+                && s[F_LEGACY_ESTOP] == 0
+                && s[F_BOT] == BOT_PAUSED
                 && s[F_EPOCH] > s[F_INIT_EPOCH]
         }),
     ];
@@ -1027,6 +1067,22 @@ pub(super) fn check(trace: bool) -> bool {
             "깨끗한 estop=0 DB에서 override=false를 잘못 삭제",
             Cfg {
                 clean_boot_clears_override: true,
+                ..Cfg::default()
+            },
+            "M4",
+        ),
+        (
+            "깨끗한 estop=0 DB에서 자동화를 잘못 끔(복원 크래시 예외 밖)",
+            Cfg {
+                clean_boot_turns_automations_off: true,
+                ..Cfg::default()
+            },
+            "M4",
+        ),
+        (
+            "live=0 복원 교체 크래시에서 라이브 DB까지 변경",
+            Cfg {
+                restore_crash_mutates_clean_live_db: true,
                 ..Cfg::default()
             },
             "M4",
