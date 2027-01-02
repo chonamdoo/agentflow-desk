@@ -19,7 +19,7 @@ use super::{
     TurnInterrupt, TurnState, absolute_cwd, acp_initialize_params, build_allowed_attachment_roots,
     build_verified_acp_prompt_blocks, child_home, collect_stderr, config_option_current_value,
     effective_model, extract_acp_tool_approval_fields, find_config_option, grok_ask_hook,
-    is_interaction_tool_call, json_i64_field, mcp_capabilities,
+    is_interaction_tool_call, json_i64_field, mcp_capabilities, outcome_allows_once,
     permission_outcome_for_policy_with_context, permission_reply, read_bounded_line,
     select_permission, settle_waiting_approvals, spawn_acp_process, tail_chars,
     verify_protocol_version, wait_cancel,
@@ -625,7 +625,7 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
                 && check_tool_hard_deny(&tool_name, &tool_input, approval.cwd.as_deref()).is_none();
             let allowed = edits_workspace
                 .then(|| self.server_outcome(TurnPermissionPolicy::BotWorkspaceWrite, params))
-                .filter(|outcome| allows(params, outcome));
+                .filter(|outcome| outcome_allows_once(params, outcome));
             if allowed.is_some() {
                 return allowed;
             }
@@ -648,7 +648,7 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
         } else {
             self.server_outcome(policy, params)
         };
-        if !allows(params, &outcome) {
+        if !outcome_allows_once(params, &outcome) {
             self.denied.push(Denial {
                 by_user: false,
                 tool,
@@ -686,7 +686,7 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
                 select_permission(params, &REJECT_ONCE_ONLY)
             }
         };
-        if !allows(params, &outcome) {
+        if !outcome_allows_once(params, &outcome) {
             self.denied.push(Denial { by_user, tool });
         }
         outcome
@@ -893,17 +893,6 @@ fn is_tool_call(update: &Value) -> bool {
 
 fn starts_teammate(update: &Value) -> bool {
     update.get("title").and_then(Value::as_str) == Some("spawn_subagent")
-}
-
-fn allows(params: &Value, outcome: &Value) -> bool {
-    params
-        .get("options")
-        .and_then(Value::as_array)
-        .is_some_and(|options| {
-            options.iter().any(|option| {
-                option["optionId"] == outcome["optionId"] && option["kind"] == "allow_once"
-            })
-        })
 }
 
 fn tool_label(tool_call: &Value) -> String {

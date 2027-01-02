@@ -1445,16 +1445,49 @@ printf '{"type":"result","subtype":"success","session_id":"cli-fb-1","result":"f
         )
         .expect("create session");
 
-    let (status, _) = harness
-        .req(
-            Method::POST,
-            &format!("/api/sessions/{}/messages", session.id),
-            Some(json!({ "text": "test fallback" })),
+    let db_arc = std::sync::Arc::new(db);
+    let state = std::sync::Arc::new(af_desk_server::session_state::SessionRuntimeState::new(
+        std::sync::Arc::new(af_desk_server::runtime_state::BotRuntimeState::new(
+            std::sync::Arc::new(af_desk_server::runtime_state::ExecEnvState::default()),
+        )),
+    ));
+    *state.env.test_provider_bin.lock().expect("bin") = Some(harness.root.join("fake-claude.sh"));
+    let turn_val = db_arc
+        .append_session_turn_message(
+            &session.id,
+            "messages",
+            &json!({ "text": "test fallback" }),
+            af_desk_db::write_sessions::TurnOrigin::Host,
         )
-        .await;
-    assert_eq!(status, StatusCode::OK);
-    let detail = harness.wait_idle(&session.id, 1).await;
-    assert_eq!(detail["turns"][0]["status"].as_str(), Some("completed"));
+        .expect("append turn");
+    af_desk_server::session_runner::spawn_session_turn_with_provenance(
+        af_desk_server::session_runner::SpawnTurnParams {
+            db: std::sync::Arc::clone(&db_arc),
+            state: std::sync::Arc::clone(&state),
+            realtime: std::sync::Arc::new(af_desk_server::event_hub::Batch4State::default()),
+            data_dir: harness.data_dir.clone(),
+            session: db_arc.get_session(&session.id).expect("reload session"),
+            thread_id: turn_val["threadId"].as_str().expect("tid").to_string(),
+            turn_id: turn_val["turnId"].as_str().expect("trid").to_string(),
+            prompt: "test fallback".to_string(),
+            attachments: Vec::new(),
+            is_queued_recovery: false,
+            turn_wake: None,
+        },
+        af_desk_server::policy_shadow::TurnProvenance {
+            grant: af_protocol::policy::ElevationGrant::Owner,
+            attended: false,
+        },
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let turns = db_arc.list_turns(&session.id).expect("list turns");
+        if turns.len() == 1 && turns[0].status == "completed" {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{turns:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     let logged = fs::read_to_string(&harness.calls_log).expect("read calls log");
     let modes: Vec<&str> = logged
@@ -1464,7 +1497,7 @@ printf '{"type":"result","subtype":"success","session_id":"cli-fb-1","result":"f
     assert_eq!(
         modes,
         vec!["auto", "acceptEdits"],
-        "must try auto first then fall back once to acceptEdits"
+        "unattended WorkspaceAutoEdit must try auto first then fall back once to acceptEdits"
     );
 }
 

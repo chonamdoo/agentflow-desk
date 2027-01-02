@@ -369,6 +369,7 @@ pub struct TurnToolApprovalContext {
     pub public_project_id: Option<String>,
     pub cwd: Option<PathBuf>,
     pub execution_cwd: Option<PathBuf>,
+    pub shell_sandboxed: bool,
     pub redact_for_record: RecordRedactor,
 }
 
@@ -452,7 +453,7 @@ impl TurnToolApprovalContext {
                     .map(str::to_owned),
                 tool_kind: approval_tool_kind(input.acp_kind),
                 request_text,
-                notice: (input.acp_kind == Some("execute"))
+                notice: (self.shell_sandboxed && input.acp_kind == Some("execute"))
                     .then(|| SupportedProvider::from_id(&self.provider).ok())
                     .flatten()
                     .and_then(SupportedProvider::supervised_shell_notice),
@@ -2292,6 +2293,7 @@ mod tests {
             public_project_id: None,
             cwd: Some(std::env::temp_dir()),
             execution_cwd: None,
+            shell_sandboxed: true,
             redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
         };
         let tool_input = json!({ "command": "echo hi" });
@@ -2440,6 +2442,7 @@ mod tests {
             public_project_id: None,
             cwd: Some(std::env::temp_dir()),
             execution_cwd: None,
+            shell_sandboxed: true,
             redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
         };
 
@@ -2540,6 +2543,7 @@ mod tests {
             public_project_id: None,
             cwd: Some(cwd.to_path_buf()),
             execution_cwd: None,
+            shell_sandboxed: true,
             redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
         }
     }

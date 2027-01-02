@@ -329,7 +329,7 @@ async fn accept_edits_retry_keeps_chat_text() {
         session(
             ToolProfile::WriteWorker,
             TurnPermissionPolicy::WorkspaceAutoEdit,
-            false,
+            true,
         ),
     );
     for (index, text) in TEXTS.iter().enumerate() {

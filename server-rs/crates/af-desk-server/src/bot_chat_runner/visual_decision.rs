@@ -343,7 +343,7 @@ mod tests {
                 write_boundary: Default::default(),
             },
             plan: Box::new(crate::agy_acp::AcpTurnPlan {
-                dialect: crate::agy_acp::AcpDialect::Antigravity,
+                dialect: crate::agy_acp::AcpDialect::Antigravity { asks_user: false },
                 provider,
                 private_store: false,
                 prompt: "choose".into(),

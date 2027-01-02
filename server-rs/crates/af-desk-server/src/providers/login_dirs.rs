@@ -1476,13 +1476,49 @@ done
     #[test]
     fn the_accept_edits_retry_keeps_the_login_dir_rules() {
         let stage = Stage::new();
-        let first = stage.launched(
-            SupportedProvider::Claude,
-            ToolProfile::WriteWorker,
-            TurnPermissionPolicy::WorkspaceAutoEdit,
-            IsolationScope::Session,
-            None,
-        );
+        let profile_key = SupportedProvider::Claude
+            .descriptor()
+            .account_env
+            .profile_dir
+            .env_var_name();
+        let account_env = AccountRuntimeEnv {
+            env: BTreeMap::from([(
+                profile_key.to_string(),
+                stage.at("data/profiles/acc-a").display().to_string(),
+            )]),
+            env_remove: Vec::new(),
+        };
+        let instructions =
+            TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());
+        let cwd = resolved(&stage.at("project"));
+        let first = SupportedProvider::Claude.launch(&TurnRequest {
+            prompt: "check",
+            resume_token: None,
+            model: None,
+            effort: None,
+            service_tier: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: ResolvedPermission::from_parts(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::WorkspaceAutoEdit,
+                true,
+            ),
+            isolation: IsolationScope::Session,
+            account_env: &account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
+            inline_report_mcp: None,
+            fallback_todo_mcp: None,
+            secret_request_mcp: None,
+            skill_mcp: None,
+            external_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: Some(&cwd),
+        });
         let retry = crate::providers::claude::transport_with_claude_accept_edits_fallback(&first)
             .expect("retry");
         let (program, args) = stage.spawned(retry.spawn_spec());

@@ -804,8 +804,9 @@ async fn blackbox_nodes_owner_unattended_and_parent_caps_enforce_p2_p9() {
         "blackbox claude must not receive bypass flag: {bb_claude_line}"
     );
     assert!(
-        bb_claude_line.contains("--permission-mode auto"),
-        "blackbox claude must clamp to auto: {bb_claude_line}"
+        bb_claude_line.contains("--permission-mode acceptEdits")
+            && bb_claude_line.contains("--permission-prompt-tool stdio"),
+        "blackbox claude must clamp to interactive auto-edit (acceptEdits + stdio): {bb_claude_line}"
     );
 
     let (st, _) = fx
@@ -1813,7 +1814,8 @@ async fn f1_non_owner_patch_cannot_forge_elevation_grant_or_clear_blackbox() {
     let bb_line = fx.invocation_lines().pop().expect("f1 blackbox invocation");
     assert!(
         !bb_line.contains("--dangerously-skip-permissions")
-            && bb_line.contains("--permission-mode auto"),
+            && bb_line.contains("--permission-mode acceptEdits")
+            && bb_line.contains("--permission-prompt-tool stdio"),
         "F1: PATCH startMeta.blackbox=false must NOT clear blackbox clamping: {bb_line}"
     );
 

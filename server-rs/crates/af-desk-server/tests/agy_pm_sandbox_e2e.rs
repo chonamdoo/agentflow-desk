@@ -135,7 +135,7 @@ impl Drop for TempFixture {
 
 fn read_only_plan(prompt: &str) -> AcpTurnPlan {
     AcpTurnPlan {
-        dialect: af_desk_server::agy_acp::AcpDialect::Antigravity,
+        dialect: af_desk_server::agy_acp::AcpDialect::Antigravity { asks_user: false },
         private_store: false,
         provider: SupportedProvider::Agy,
         prompt: prompt.to_string(),
