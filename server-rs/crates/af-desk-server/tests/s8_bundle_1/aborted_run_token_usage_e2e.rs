@@ -330,14 +330,21 @@ async fn bot_chat_killed_and_stopped_runs_record_emitted_usage() {
     let row3 = fx.wait_bot_message_terminal(&bot_id, &mid3).await;
     assert_eq!(row3["phase"], "failed", "{row3}");
 
-    let (st, u3) = fx
-        .req_json(
-            Method::GET,
-            &format!("/api/usage/sessions/bot:{bot_id}"),
-            None,
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{u3}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let u3 = loop {
+        let (st, usage) = fx
+            .req_json(
+                Method::GET,
+                &format!("/api/usage/sessions/bot:{bot_id}"),
+                None,
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{usage}");
+        if usage["turns"] == 3 || tokio::time::Instant::now() >= deadline {
+            break usage;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     assert_eq!(u3["turns"], 3, "{u3}");
     assert_eq!(u3["totals"]["inputTokens"], 10900, "{u3}");
     assert_eq!(u3["totals"]["outputTokens"], 110, "{u3}");

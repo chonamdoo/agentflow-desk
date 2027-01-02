@@ -91,7 +91,7 @@ async fn finish_reap_process_group_async(pgid: u32, grace: Duration) {
         return;
     }
     let deadline = tokio::time::Instant::now() + grace;
-    while is_process_group_alive(pgid) {
+    while is_process_group_alive(pgid) && has_running_group_member(pgid).await {
         let now = tokio::time::Instant::now();
         if now >= deadline {
             let _ = signal_process_group(pgid, "KILL");
@@ -152,13 +152,16 @@ async fn has_running_group_member(pgid: u32) -> bool {
     true
 }
 
+const LSTART_COLUMNS: usize = 5;
+
 #[derive(Debug, Clone)]
-struct ProcessRow {
-    pid: u32,
-    parent: u32,
-    group: u32,
-    ended: bool,
-    started: String,
+pub struct ProcessRow {
+    pub pid: u32,
+    pub parent: u32,
+    pub group: u32,
+    pub ended: bool,
+    pub started: String,
+    pub command: String,
 }
 
 fn parse_process_row(line: &str) -> Option<ProcessRow> {
@@ -171,15 +174,21 @@ fn parse_process_row(line: &str) -> Option<ProcessRow> {
         parent,
         group,
         ended,
-        started: columns.collect::<Vec<_>>().join(" "),
+        started: columns
+            .by_ref()
+            .take(LSTART_COLUMNS)
+            .collect::<Vec<_>>()
+            .join(" "),
+        command: columns.collect::<Vec<_>>().join(" "),
     })
 }
 
-async fn list_processes() -> Option<Vec<ProcessRow>> {
+pub async fn list_processes() -> Option<Vec<ProcessRow>> {
     #[cfg(unix)]
     for ps_bin in ["/bin/ps", "/usr/bin/ps"] {
         let Ok(listed) = tokio::process::Command::new(ps_bin)
-            .args(["-ax", "-o", "pid=,ppid=,pgid=,stat=,lstart="])
+            .args(["-ax", "-o", "pid=,ppid=,pgid=,stat=,lstart=,comm="])
+            .env("TZ", "UTC")
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stderr(Stdio::null())

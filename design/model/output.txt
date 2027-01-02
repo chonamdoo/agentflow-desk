@@ -344,7 +344,7 @@ PM의 답만 멈췄는데 작업도 잇지 않음                        상태 
     성질별 반례 수: S6=136  순환=0
 
 == #4835: 팀 전체 멈춤과 남은 수 확인 모델 ==
-팀 전체 멈춤 모델  상태 12595  전이 33734  반례 0  순환 0
+팀 전체 멈춤 모델  상태 134290  전이 432056  반례 0  순환 0
   도달 both_members_stopped
   도달 finished_result_kept
   도달 late_member_stopped
@@ -352,7 +352,17 @@ PM의 답만 멈췄는데 작업도 잇지 않음                        상태 
   도달 archived_after_stop
   도달 next_turn_after_budget_stop
   도달 per_member_stop_used
-팀 전체 멈춤 도달 가능성: 7 / 7
+  도달 outside_process_ended
+  도달 late_outside_process_listed
+  도달 outside_survivor_reported
+  도달 reused_pid_left_alone
+  도달 orphan_ended_from_list
+  도달 listed_process_ended_after_restart
+  도달 unsure_reported_not_stopped
+  도달 unread_orphan_missed
+  도달 child_born_after_group_end_ended
+  도달 group_mate_reported_not_stopped
+팀 전체 멈춤 도달 가능성: 17 / 17
   LeaderStopIsEnough -> TS1
   BudgetStopsLeaderOnly -> TS1
   TrustKnownMembersOnly -> TS1
@@ -362,8 +372,59 @@ PM의 답만 멈췄는데 작업도 잇지 않음                        상태 
   NewTurnBeforeVerdict -> TS3
   SkipMemberStop -> TS4
   CancelFinishedMember -> TS5
+  EndGroupOnly -> TS6
+  SkipReadAtStart -> TS6
+  SkipReadBeforeEnd -> TS6
+  SkipReadAfterEnd -> TS6
+  ReadFromCliOnly -> TS6
+  IgnoreGroupMates -> TS6
+  ListInMemory -> TS6
+  ListNotCounted -> TS6
+  UnsureIsGone -> TS6
+  SignalByPidOnly -> TS7
+  SignalWhenUnsure -> TS7
+  SignalOutsideGroup -> TS7
+  CountByPidOnly -> TS8
   WaitForMemberForever -> L_TS
   LeaveItemsRunning -> L_TS
-팀 전체 멈춤 변이 검출: 11 / 11
+팀 전체 멈춤 변이 검출: 24 / 24
+
+== #4989: 멈춤 기록, 다시 켜기, 다시 확인하기 모델 ==
+멈춤 확인 모델  상태 181  전이 404  반례 0  순환 0
+  도달 archived_after_every_process_ended
+  도달 unproven_reported_with_pid
+  도달 stopping_kept_after_restart
+  도달 checked_again_then_archived_after_restart
+  도달 both_stops_survive_a_crash
+멈춤 확인 도달 가능성: 5 / 5
+  RecordOneByOne -> SC1
+  ArchiveWhileLeft -> SC2
+  AnswerWithoutCheck -> SC2
+  ForgetStoppingOnRestart -> SC3
+  CheckOnlySignals -> SC4,L_SC
+  SignalUnproven -> SC5
+  HidePid -> SC6
+  NoCheckAgain -> L_SC
+멈춤 확인 변이 검출: 8 / 8
+
+워크플로 취소 중단 모델 [27781751(Opus1 부팅조회경쟁)]  상태 29  전이 47  반례 3  기대일치 예
+워크플로 취소 중단 모델 [27781751(Opus2 외부중단)]  상태 1  전이 1  반례 1  기대일치 예
+워크플로 취소 중단 모델 [27781751(Opus3 시작실패)]  상태 58  전이 107  반례 3  기대일치 예
+  변이 [원자적 취소 끔 + 조회 재확인 끔] -> 검출 (기대 L_WCA_abort_stuck)
+  변이 [부팅 회수 범위 확대(Opus2)] -> 검출 (기대 WCA2)
+  변이 [시작 불확정 실패 조회 끔(Opus3a)] -> 검출 (기대 L_WCA_abort_stuck)
+  변이 [NEEDS_YOU 취소 조회 끔(Opus3b)] -> 검출 (기대 L_WCA_abort_stuck)
+  변이 [라우트 분리 끔] -> 검출 (기대 WCA3)
+  변이 [실행ID CAS 끔(중복중단)] -> 검출 (기대 WCA1)
+  변이 [unknown 재바인딩 끔] -> 검출 (기대 L_WCA_abort_stuck)
+  변이 [실행ID 있어도 unknown 덮음] -> 검출 (기대 L_WCA_abort_stuck)
+  변이 [실행ID 저장 오류 때 중단 안 함] -> 검출 (기대 L_WCA_abort_stuck)
+워크플로 취소 중단 모델 [수정(일반실행)]  상태 16  전이 17  반례 0  기대일치 예
+워크플로 취소 중단 모델 [수정(시작중)]  상태 41  전이 58  반례 0  기대일치 예
+워크플로 취소 중단 모델 [수정(NEEDS_YOU)]  상태 22  전이 24  반례 0  기대일치 예
+워크플로 취소 중단 모델 [수정(부팅조회경쟁)]  상태 34  전이 40  반례 0  기대일치 예
+워크플로 취소 중단 모델 [수정(부팅·취소 조회경쟁)]  상태 54  전이 77  반례 0  기대일치 예
+워크플로 취소 중단 모델 [수정(조회·시작경쟁)]  상태 53  전이 98  반례 0  기대일치 예
+워크플로 취소 중단 모델 [수정(외부중단)]  상태 2  전이 1  반례 0  기대일치 예
 
 결과: 기대대로

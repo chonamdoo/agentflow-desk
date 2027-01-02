@@ -17,7 +17,7 @@ related: docs/adr/0002-deletable-harness-working-bots-and-rust-core.md
 
 | 사실 | 근거 |
 | --- | --- |
-| 기존 `/mcp` 엔드포인트는 `HostInstallToken`으로 임의 `botId`를 수용하며 `computer_click`·`qa_mobile_boot`·`desk.bots.estop` 같은 상태 변경 도구를 같은 `tools/list`에 노출한다. `outputSchema`도 없다. | `server-rs/crates/af-desk-server/src/routes_batch4/mcp_endpoint.rs:36-248, 407-436` |
+| 기존 `/mcp` 엔드포인트는 `HostInstallToken`으로 임의 `botId`를 수용하며 `computer_click`·`qa_mobile_boot`·`desk.bots.estop`*(과거 기록: `#5237`·`ADR-0035 §11`으로 전역 E-Stop 및 해당 MCP 도구 폐기)* 같은 상태 변경 도구를 같은 `tools/list`에 노출한다. `outputSchema`도 없다. | `server-rs/crates/af-desk-server/src/routes_batch4/mcp_endpoint.rs:36-248, 407-436` |
 | `DeskDb::list_qa_requests`와 `get_qa_request`는 내부에서 `sweep_expired_qa_leases_on_conn`으로 DB를 수정하므로 읽기 전용 브리핑에 쓸 수 없다. | `server-rs/crates/af-desk-db/src/write.rs:1616-1637` |
 | `compute_qa_overall_verdict`는 `QaAttemptState::Cancelled`를 `has_queued`에 묶어 전체 판정을 `Queued`로 계산한다. 브리핑이 플랫폼 원시 상태(`cancelled`)를 가리면 "iOS 취소"가 대기 중으로 오해될 수 있다. | `server-rs/crates/af-skill-bundle/src/qa_summary.rs:373-396` |
 | `project.read` 권한은 이미 존재하며, 테스트가 `project.read`·`fs.read_project`·`*`만으로는 `qa.read`를 부여하지 않음을 고정하고 있다. `is_host_only_capability("qa.read")`는 비스킬 턴 MCP 필터에 `qa.read`가 새지 않게 막는다. | `app/apps/server/src/bots/runtime/project-discovery.ts:146-171`, `server-rs/crates/af-desk-db/tests/qa_summary_skills_p0.rs:116-131, 217-236`, `server-rs/crates/af-desk-db-bots/src/skill_release.rs:75-78` |

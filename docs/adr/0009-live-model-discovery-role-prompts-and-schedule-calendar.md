@@ -65,7 +65,7 @@ scope: agentflow-desk (server-rs, desk-gpui, desk-protocol)
 
 **규칙**
 
-- 전체 정지 중이거나 루틴 또는 봇이 멈춰 있으면 실행을 만들지 않는다.
+- `host_boot_hold`·`settings.automations.enabled=false` 중이거나 루틴 또는 봇이 멈춰 있으면 실행을 만들지 않는다(`server-rs/crates/af-desk-server/src/schedule.rs:4154`는 `project_paused: false` 고정). *(전역 E-Stop은 `#5237` / `ADR-0035 §11`으로 폐기 결정됐으나 PR 3 이행 전까지 기존 차단을 유지하며 먼저 제거하지 않는다.)*
 - 같은 `(봇, 루틴)`이 실행 중이면 겹쳐 실행하지 않는다.
 - 기본 정책 `skip`은 90초 안의 최신 일정만 실행하고 오래된 일정은 건너뛴다. `run_once`는 최신 1건, `catch_up`은 최대 5건을 보충한다. `run_once_on_wake`는 깨어난 뒤 한 번 실행한다.
 - `tzOffsetMinutes`는 동쪽이 양수인 분 단위다. 서울은 `540`이다.

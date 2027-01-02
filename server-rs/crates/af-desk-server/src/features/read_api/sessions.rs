@@ -62,9 +62,8 @@ fn with_limit_resume(
     if !views.limit_notification.is_null() {
         detail["limitNotification"] = views.limit_notification;
     }
-    if db.is_session_stopping(&session.id)? {
-        detail["stopping"] = Value::Bool(true);
-    }
+    crate::session_cli_process::StopState::of(&db.list_stopping_cli_processes(&session.id)?)
+        .describe(&mut detail);
     Ok(detail)
 }
 

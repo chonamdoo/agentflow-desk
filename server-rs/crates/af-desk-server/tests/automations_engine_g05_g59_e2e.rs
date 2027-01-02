@@ -872,6 +872,7 @@ async fn g05_g59_manual_overlap_conflict_and_cancel_stops_session_turn_regressio
                 turn_id: turn1_id,
                 cancel_tx,
                 done_rx: None,
+                cli_settled_rx: None,
                 af_bound: false,
             },
         );

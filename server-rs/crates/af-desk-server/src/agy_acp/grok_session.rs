@@ -35,7 +35,8 @@ use crate::process_group::{DescendantGroups, reap_child_process_group};
 use crate::providers::acp_todos::AcpTodoReader;
 use crate::providers::acp_tool_calls::AcpToolCallReader;
 use crate::providers::drivers::{
-    CliProcessTracker, clear_spawned_cli_process_if_gone, sandbox_exec_spawn_failure,
+    CliProcessTracker, begin_cli_stop, clear_spawned_cli_process_if_gone,
+    sandbox_exec_spawn_failure,
 };
 use crate::providers::live_progress::{
     NormalizedProgressEvent, NormalizedSubagentStats, SubagentMember, SubagentState,
@@ -1643,6 +1644,12 @@ where
     let leaves_approvals = outcome.is_err() || !turn.state.waiting_approvals.is_empty();
     let approval = turn_request.tool_approval.as_ref();
     settle_waiting_approvals(&mut turn.state, approval.filter(|_| leaves_approvals)).await;
+    if matches!(
+        outcome,
+        Err(_) | Ok(Err(Stop::Agent(AcpFailure::Silent(_))))
+    ) {
+        begin_cli_stop(turn_request.cli_process_tracker.as_ref()).await;
+    }
     if outcome.is_err() {
         let lead = turn.state.session_id.clone();
         let running_prompt = turn.running_prompt;
