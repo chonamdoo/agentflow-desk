@@ -2712,6 +2712,9 @@ impl SettingsPane {
     ) {
         let incoming_doc = SettingsDocument::from_snapshot_value(settings_val);
         let incoming_style = incoming_doc.response_style.clone();
+        let was_connected = self.server_connected;
+        self.server_connected = true;
+        self.server_switched_unverified = false;
         let preserved_style = self.settings.response_style.clone();
         self.settings_loaded = true;
         self.settings_sync
@@ -2735,6 +2738,8 @@ impl SettingsPane {
             }
             self.sync_compaction_input();
             self.sync_idle_compaction_input(false);
+            self.notify_sidebar_update_notice();
+        } else if !was_connected {
             self.notify_sidebar_update_notice();
         }
         self.raw_providers = parse_picker_providers(raw_providers);
@@ -2785,8 +2790,6 @@ impl SettingsPane {
         let raw_policy_key = settings_permission_scope::policy_settings_fingerprint(settings_val);
         self.permission_scope
             .set_raw_policy_settings_key(raw_policy_key);
-        self.server_connected = true;
-        self.server_switched_unverified = false;
         let trimmed_server_version = server_version.trim();
         if !trimmed_server_version.is_empty() {
             self.server_version = trimmed_server_version.to_string();
@@ -2824,6 +2827,7 @@ impl SettingsPane {
 
     pub fn mark_server_connection_lost(&mut self) {
         self.server_connected = false;
+        self.notify_sidebar_update_notice();
     }
 
     pub fn step_back_about_subview(&mut self, cx: &mut Context<Self>) -> bool {
@@ -7341,10 +7345,15 @@ impl SettingsPane {
                 util_card =
                     util_card.child(crate::ui_components::nara::nara_unavailable_feature_row(
                         ("settings-utility-unsupported", u_idx),
-                        unsupported.display_name.clone(),
+                        lang_format!(
+                            lang,
+                            "{} · 지금 쓸 수 없음",
+                            "{} · Unavailable now",
+                            unsupported.display_name
+                        ),
                         lang.text(
-                            "단발 글 호출을 지원하지 않아 보조 모델로 고를 수 없어요.",
-                            "Doesn't support one-shot text calls, so it can't be chosen as a utility model.",
+                            "지금 단발 글 호출을 쓸 수 없어 보조 모델로 고를 수 없어요. 읽기 전용 샌드박스가 필요한 제공자라면 설정에서 켜 주세요.",
+                            "One-shot text calls are not available right now, so it can't be chosen as a utility model. If this provider requires the read-only sandbox, turn it on in settings.",
                         ),
                         palette,
                     ));

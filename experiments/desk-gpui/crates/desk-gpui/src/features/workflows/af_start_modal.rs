@@ -551,6 +551,16 @@ impl AfStartModalState {
         out
     }
 
+    pub fn active_provider_unsupported_title_ko(&self) -> &'static str {
+        match (&self.provider_choice, self.model_source) {
+            (AfStartProviderChoice::FollowDefault, _) => "기본 제공자 미지원",
+            (AfStartProviderChoice::Provider(_), AfStartModelSource::WorkflowDefault) => {
+                "작업 흐름에 저장된 제공자 미지원"
+            }
+            (AfStartProviderChoice::Provider(_), _) => "선택한 제공자 미지원",
+        }
+    }
+
     pub fn active_provider_unsupported_reason_ko(&self) -> Option<String> {
         let wire = self.wire_provider();
         if wire.trim().is_empty() || self.disabled_providers.contains(&wire) {
@@ -566,7 +576,7 @@ impl AfStartModalState {
             display
         };
         Some(format!(
-            "{label}은(는) 개발 작업 위임을 지원하지 않아 바로 시작할 수 없습니다. 아래에서 지원하는 제공자를 직접 선택해 주세요."
+            "{label}은(는) 개발 작업 위임을 지원하지 않아 바로 시작할 수 없습니다. 지원하는 제공자를 직접 선택해 주세요."
         ))
     }
 
@@ -1768,8 +1778,12 @@ impl Render for AfStartTaskModal {
             cx,
         );
         let start_blocked_by_pin = self.state.team_pin_block_reason_ko().is_some();
-        let can_submit =
-            !self.state.submitting && !start_blocked_by_pin && !self.state.flow_reselection_needed;
+        let start_blocked_by_provider =
+            self.state.active_provider_unsupported_reason_ko().is_some();
+        let can_submit = !self.state.submitting
+            && !start_blocked_by_pin
+            && !start_blocked_by_provider
+            && !self.state.flow_reselection_needed;
         let (action_bg, action_fg) = primary_action_style(palette, can_submit);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let on_close_header = self.callbacks.on_close.clone();
@@ -2738,7 +2752,7 @@ impl Render for AfStartTaskModal {
                 .when_some(unsupported_provider_reason, |col, reason| {
                     col.child(crate::ui_components::nara::nara_unavailable_feature_row(
                         "af-start-provider-unsupported-banner",
-                        "기본 제공자 미지원",
+                        self.state.active_provider_unsupported_title_ko(),
                         reason,
                         palette,
                     ))
@@ -4201,6 +4215,24 @@ mod tests {
             },
         ];
         state.set_runner_catalog(base_catalog.clone(), |_| false);
+
+        state.provider_choice = AfStartProviderChoice::FollowDefault;
+        state.model_source = AfStartModelSource::None;
+        assert_eq!(
+            state.active_provider_unsupported_title_ko(),
+            "기본 제공자 미지원"
+        );
+        state.provider_choice = AfStartProviderChoice::Provider("agy".into());
+        state.model_source = AfStartModelSource::WorkflowDefault;
+        assert_eq!(
+            state.active_provider_unsupported_title_ko(),
+            "작업 흐름에 저장된 제공자 미지원"
+        );
+        state.model_source = AfStartModelSource::ManualOverride;
+        assert_eq!(
+            state.active_provider_unsupported_title_ko(),
+            "선택한 제공자 미지원"
+        );
 
         state.select_provider(AfStartProviderChoice::Provider("codex".into()));
         assert_eq!(

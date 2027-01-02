@@ -53,25 +53,39 @@ pub fn format_dropped_models_notice(
     summary: &DroppedModelsSummary,
     lang: NaraDisplayLang,
 ) -> Option<String> {
+    format_dropped_models_notice_with_scope(summary, false, lang)
+}
+
+pub fn format_dropped_models_notice_with_scope(
+    summary: &DroppedModelsSummary,
+    all_dropped: bool,
+    lang: NaraDisplayLang,
+) -> Option<String> {
     if summary.count == 0 {
         return None;
     }
     let count = summary.count;
+    let prefix = if all_dropped {
+        match lang {
+            NaraDisplayLang::Ko => format!("서버가 보낸 모델 {count}개가 모두 목록에서 빠졌어요"),
+            NaraDisplayLang::En => {
+                format!("All {count} model(s) from the server were omitted from the list")
+            }
+        }
+    } else {
+        match lang {
+            NaraDisplayLang::Ko => format!("모델 {count}개가 목록에서 빠졌어요"),
+            NaraDisplayLang::En => format!("{count} model(s) omitted from the list"),
+        }
+    };
     if summary.reasons.is_empty() {
         Some(match lang {
-            NaraDisplayLang::Ko => {
-                format!("모델 {count}개가 목록에서 빠졌어요 (사유를 받지 못했어요)")
-            }
-            NaraDisplayLang::En => {
-                format!("{count} model(s) omitted from the list (reason not received)")
-            }
+            NaraDisplayLang::Ko => format!("{prefix} (사유를 받지 못했어요)"),
+            NaraDisplayLang::En => format!("{prefix} (reason not received)"),
         })
     } else {
         let reasons = summary.reasons.join(", ");
-        Some(match lang {
-            NaraDisplayLang::Ko => format!("모델 {count}개가 목록에서 빠졌어요 ({reasons})"),
-            NaraDisplayLang::En => format!("{count} model(s) omitted from the list ({reasons})"),
-        })
+        Some(format!("{prefix} ({reasons})"))
     }
 }
 
@@ -2081,7 +2095,7 @@ pub fn render_model_picker_popover_full(
             tab_close_cb(win, app);
         })
         .w(px(nara_layout::MODEL_PICKER_WIDE_WIDTH_PX))
-        .max_w(px(nara_layout::MODEL_PICKER_WIDE_WIDTH_PX))
+        .max_w_full()
         .h(px(nara_layout::MODEL_PICKER_HEIGHT_PX))
         .overflow_hidden()
         .rounded(px(radius::XL))
@@ -2149,10 +2163,15 @@ pub fn render_model_picker_popover_full(
             && !showing_favorites
             && active_provider.is_some_and(|p| p.id == provider.id);
         let is_locked_other = lock_provider_for_session && !is_active;
+        let tab_all_models_dropped = provider.models.is_empty()
+            && !provider.dropped_models.is_empty()
+            && provider.discovery_status.as_deref() != Some("pending")
+            && provider.discovery_status.as_deref() != Some("failed");
         let tab_needs_connect = !is_locked_other
             && (provider_needs_auth(&provider.id, auth_needed_providers)
                 || (provider.models.is_empty()
-                    && provider.discovery_status.as_deref() != Some("pending")));
+                    && provider.discovery_status.as_deref() != Some("pending")
+                    && !tab_all_models_dropped));
         let tab_ro_unsupported = read_only_active
             && is_provider_read_only_unsupported(
                 &provider.id,
@@ -2808,7 +2827,11 @@ pub fn render_model_picker_popover_full(
                 extras.read_only_unsupported_providers,
             );
         let disabled_by_unknown = is_blocked_by_unknown_account(&provider.id);
-        let dropped_models_notice = format_dropped_models_notice(&provider.dropped_models, lang);
+        let dropped_models_notice = format_dropped_models_notice_with_scope(
+            &provider.dropped_models,
+            provider.models.is_empty(),
+            lang,
+        );
         if provider.models.is_empty() {
             let dropped_only_empty = !is_pending
                 && !needs_auth
@@ -2856,7 +2879,7 @@ pub fn render_model_picker_popover_full(
                 .min_w_0()
                 .p(px(space::S2_5U))
                 .rounded(px(radius::SM))
-                .bg(if is_pending {
+                .bg(if is_pending || dropped_only_empty {
                     rgb(palette.s2)
                 } else {
                     palette.tint_bg(palette.needs)
@@ -2891,7 +2914,10 @@ pub fn render_model_picker_popover_full(
                         .child(dropped_line),
                 );
             }
-            if !is_pending && let Some(connect_cb) = on_connect.as_ref() {
+            if !is_pending
+                && !dropped_only_empty
+                && let Some(connect_cb) = on_connect.as_ref()
+            {
                 let shortcut_label = if needs_auth {
                     lang.text("계정 연결 / 다시 로그인", "Connect / Sign in again")
                 } else {
@@ -3224,123 +3250,104 @@ pub fn render_model_picker_popover_full(
 
     if show_service_tier
         && let (Some(provider), Some(model_for_speed)) = (effort_provider, model_for_options)
+        && !model_for_speed.service_tiers.is_empty()
     {
-        if !model_for_speed.service_tiers.is_empty() {
+        effort_col = effort_col.child(
+            div()
+                .w_full()
+                .pt(px(space::S2U))
+                .mt(px(space::S1U))
+                .border_t_1()
+                .border_color(rgba(palette.line))
+                .px(px(space::S1_5U))
+                .pb(px(space::S1U))
+                .text_size(px(type_scale::XS3))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .child(lang.text("속도", "Speed")),
+        );
+        let speed_choices: Vec<(Option<String>, String, Option<String>)> =
+            std::iter::once((None, lang.text("보통", "Standard").to_string(), None))
+                .chain(model_for_speed.service_tiers.iter().map(|tier| {
+                    (
+                        Some(tier.id.clone()),
+                        service_tier_label(&tier.id, Some(&tier.label), lang),
+                        tier.description.clone(),
+                    )
+                }))
+                .collect();
+        for (ix, (tier_id, tier_label, tier_desc)) in speed_choices.into_iter().enumerate() {
+            let is_active = current_service_tier_for_model == tier_id;
+            let next_sel = ModelSelection {
+                provider: provider.id.clone(),
+                model: Some(model_for_speed.id.clone()),
+                effort: current_effort_for_model.clone(),
+                service_tier: tier_id,
+            };
+            let select_cb = Arc::clone(&on_select);
             effort_col = effort_col.child(
                 div()
+                    .id((id_prefix, 450 + ix))
                     .w_full()
-                    .pt(px(space::S2U))
-                    .mt(px(space::S1U))
-                    .border_t_1()
-                    .border_color(rgba(palette.line))
-                    .px(px(space::S1_5U))
-                    .pb(px(space::S1U))
-                    .text_size(px(type_scale::XS3))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.fg3))
-                    .child(lang.text("속도", "Speed")),
-            );
-            let speed_choices: Vec<(Option<String>, String, Option<String>)> =
-                std::iter::once((None, lang.text("보통", "Standard").to_string(), None))
-                    .chain(model_for_speed.service_tiers.iter().map(|tier| {
-                        (
-                            Some(tier.id.clone()),
-                            service_tier_label(&tier.id, Some(&tier.label), lang),
-                            tier.description.clone(),
-                        )
-                    }))
-                    .collect();
-            for (ix, (tier_id, tier_label, tier_desc)) in speed_choices.into_iter().enumerate() {
-                let is_active = current_service_tier_for_model == tier_id;
-                let next_sel = ModelSelection {
-                    provider: provider.id.clone(),
-                    model: Some(model_for_speed.id.clone()),
-                    effort: current_effort_for_model.clone(),
-                    service_tier: tier_id,
-                };
-                let select_cb = Arc::clone(&on_select);
-                effort_col = effort_col.child(
-                    div()
-                        .id((id_prefix, 450 + ix))
-                        .w_full()
-                        .px(px(space::S2U))
-                        .py(px(space::S1_5U))
-                        .rounded(px(radius::MD))
-                        .hover(|s| s.bg(rgba(palette.hov)))
-                        .tab_index(0)
-                        .focus(|s| s.shadow(palette.settings_outline(rgb(palette.fg3).into())))
-                        .flex()
-                        .items_center()
-                        .gap(px(space::S2U))
-                        .cursor_pointer()
-                        .on_click(move |_, win, app| {
-                            select_cb(next_sel.clone(), win, app);
-                        })
-                        .child(
-                            div()
-                                .size(px(component_size::ICON_SM))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .when(is_active, |d| {
-                                    d.child(icon_svg(
-                                        IconName::Check,
-                                        component_size::ICON_SM,
-                                        Hsla::from(rgb(palette.fg)),
-                                    ))
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(space::S0_5U))
-                                .child(
+                    .px(px(space::S2U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::MD))
+                    .hover(|s| s.bg(rgba(palette.hov)))
+                    .tab_index(0)
+                    .focus(|s| s.shadow(palette.settings_outline(rgb(palette.fg3).into())))
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S2U))
+                    .cursor_pointer()
+                    .on_click(move |_, win, app| {
+                        select_cb(next_sel.clone(), win, app);
+                    })
+                    .child(
+                        div()
+                            .size(px(component_size::ICON_SM))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(is_active, |d| {
+                                d.child(icon_svg(
+                                    IconName::Check,
+                                    component_size::ICON_SM,
+                                    Hsla::from(rgb(palette.fg)),
+                                ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::S0_5U))
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::BODY))
+                                    .font_weight(if is_active {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(rgb(if is_active {
+                                        palette.fg
+                                    } else {
+                                        palette.fg2
+                                    }))
+                                    .child(tier_label),
+                            )
+                            .when_some(tier_desc, |d, desc| {
+                                d.child(
                                     div()
-                                        .text_size(px(type_scale::BODY))
-                                        .font_weight(if is_active {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(rgb(if is_active {
-                                            palette.fg
-                                        } else {
-                                            palette.fg2
-                                        }))
-                                        .child(tier_label),
+                                        .text_size(px(type_scale::XS3))
+                                        .text_color(rgb(palette.fg4))
+                                        .child(desc),
                                 )
-                                .when_some(tier_desc, |d, desc| {
-                                    d.child(
-                                        div()
-                                            .text_size(px(type_scale::XS3))
-                                            .text_color(rgb(palette.fg4))
-                                            .child(desc),
-                                    )
-                                }),
-                        ),
-                );
-            }
-        } else {
-            effort_col = effort_col.child(
-                div()
-                    .w_full()
-                    .pt(px(space::S2U))
-                    .mt(px(space::S1U))
-                    .border_t_1()
-                    .border_color(rgba(palette.line))
-                    .child(crate::ui_components::nara::nara_unavailable_feature_row(
-                        (id_prefix, 449usize),
-                        lang.text("속도", "Speed"),
-                        lang.text(
-                            "이 모델은 속도 옵션을 지원하지 않아요.",
-                            "This model doesn't support speed options.",
-                        ),
-                        palette,
-                    )),
+                            }),
+                    ),
             );
         }
     }
@@ -4585,6 +4592,31 @@ mod tests {
         assert_eq!(
             next_service_tier_for_row_click(acme, "m-ultra", true, false, Some("fast")),
             None
+        );
+
+        let partial = DroppedModelsSummary {
+            count: 1,
+            reasons: vec!["legacy".to_string()],
+            items: Vec::new(),
+        };
+        assert_eq!(
+            format_dropped_models_notice_with_scope(&partial, false, NaraDisplayLang::Ko)
+                .as_deref(),
+            Some("모델 1개가 목록에서 빠졌어요 (legacy)")
+        );
+        assert_eq!(
+            format_dropped_models_notice_with_scope(&partial, true, NaraDisplayLang::Ko).as_deref(),
+            Some("서버가 보낸 모델 1개가 모두 목록에서 빠졌어요 (legacy)")
+        );
+        let no_reason = DroppedModelsSummary {
+            count: 2,
+            reasons: Vec::new(),
+            items: Vec::new(),
+        };
+        assert_eq!(
+            format_dropped_models_notice_with_scope(&no_reason, true, NaraDisplayLang::Ko)
+                .as_deref(),
+            Some("서버가 보낸 모델 2개가 모두 목록에서 빠졌어요 (사유를 받지 못했어요)")
         );
     }
 }

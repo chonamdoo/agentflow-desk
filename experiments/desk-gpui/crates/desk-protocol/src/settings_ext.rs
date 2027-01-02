@@ -1519,18 +1519,17 @@ pub struct RefreshProviderModelsResponse {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        alias = "omittedModels",
-        alias = "skippedModels",
-        alias = "dropped_models",
-        alias = "omitted_models",
-        alias = "skipped_models"
+        deserialize_with = "crate::types::deserialize_optional_dropped_models"
     )]
-    pub dropped_models: Option<Value>,
+    pub dropped_models: Option<crate::DroppedModelsSummary>,
 }
 
 impl RefreshProviderModelsResponse {
     pub fn dropped_models_summary(&self) -> crate::DroppedModelsSummary {
-        crate::extract_dropped_models_summary(self.dropped_models.as_ref(), None)
+        self.dropped_models
+            .as_ref()
+            .map(crate::DroppedModelsSummary::normalized)
+            .unwrap_or_default()
     }
 }
 

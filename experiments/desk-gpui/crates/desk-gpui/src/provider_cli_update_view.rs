@@ -16,8 +16,8 @@ use gpui::{
 use crate::icons::provider_mark;
 use crate::provider_accounts_view::{ProviderAccountsViewState, ProviderSettingsAction};
 use crate::theme::{
-    StatusTone, ThemePalette, component_size, danger_pill_colors, primary_action_style, radius,
-    space, status_pill, type_scale,
+    StatusTone, ThemePalette, component_size, danger_pill_colors, opacity, primary_action_style,
+    radius, space, status_pill, type_scale,
 };
 use crate::ui_components::{
     render_settings_section, render_settings_switch, render_wrap_row_between_clamped,
@@ -513,6 +513,36 @@ pub fn deduplicate_cli_update_provider_ids(
     rows
 }
 
+pub fn collect_uncached_cli_check_errors(
+    state: &ProviderAccountsViewState,
+    targets: &[(String, String)],
+) -> Vec<(String, String, String)> {
+    let mut seen_ids: HashSet<String> = targets.iter().map(|(id, _)| id.clone()).collect();
+    let mut rows = Vec::new();
+
+    for provider in state.provider_toggle_rows() {
+        let norm = state.registry.normalize_or_raw(&provider.id);
+        if norm.is_empty() || seen_ids.contains(&norm) {
+            continue;
+        }
+        if let Some(err) = state.cli_update_errors.get(&norm) {
+            seen_ids.insert(norm.clone());
+            rows.push((norm, provider.display_name, err.clone()));
+        }
+    }
+
+    for (provider_id, err) in &state.cli_update_errors {
+        let norm = state.registry.normalize_or_raw(provider_id);
+        if norm.is_empty() || !seen_ids.insert(norm.clone()) {
+            continue;
+        }
+        let display_name = state.registry.display_name(&norm).to_string();
+        rows.push((norm, display_name, err.clone()));
+    }
+
+    rows
+}
+
 pub fn panel_auto_update_enabled(
     state: &ProviderAccountsViewState,
     targets: &[(String, String)],
@@ -531,6 +561,11 @@ pub fn render_cli_updates_panel(
     let lang = state.display_lang;
     let targets = if state.cli_update_available {
         deduplicate_cli_update_provider_ids(state)
+    } else {
+        Vec::new()
+    };
+    let failed_targets = if state.cli_update_available {
+        collect_uncached_cli_check_errors(state, &targets)
     } else {
         Vec::new()
     };
@@ -587,7 +622,26 @@ pub fn render_cli_updates_panel(
         );
     }
 
-    if targets.is_empty() {
+    if !state.server_connected {
+        panel = panel.child(
+            div()
+                .id("provider-cli-offline-banner")
+                .w_full()
+                .p(px(space::S2_5U))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.line2))
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.needs))
+                .child(lang.text(
+                    "서버 연결이 끊겨 CLI 새로고침·설치·재시도가 잠겨 있습니다. 연결이 복구된 뒤 다시 확인해 주세요.",
+                    "Disconnected from the server. Refresh, install, and retry are locked until reconnected.",
+                )),
+        );
+    }
+
+    if targets.is_empty() && failed_targets.is_empty() {
         return panel.child(
             div()
                 .w_full()
@@ -598,13 +652,21 @@ pub fn render_cli_updates_panel(
                 .border_color(rgba(palette.line))
                 .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.text_secondary))
-                .child(lang.text(
-                    "설치된 제공자 CLI 상태를 불러오는 중이거나 설치된 CLI가 없습니다.",
-                    "The installed provider CLIs are loading, or none are installed.",
-                )),
+                .child(if state.server_connected {
+                    lang.text(
+                        "설치된 제공자 CLI 상태를 불러오는 중이거나 설치된 CLI가 없습니다.",
+                        "The installed provider CLIs are loading, or none are installed.",
+                    )
+                } else {
+                    lang.text(
+                        "연결이 복구되면 설치된 제공자 CLI 상태를 다시 확인합니다.",
+                        "Installed provider CLI status will be checked again after reconnecting.",
+                    )
+                }),
         );
     }
 
+    let targets_len = targets.len();
     for (idx, (provider_id, display_name)) in targets.into_iter().enumerate() {
         if let Some(status) = state.cli_updates.get(&provider_id) {
             panel = panel.child(render_provider_cli_update_row(
@@ -619,7 +681,119 @@ pub fn render_cli_updates_panel(
         }
     }
 
+    for (err_idx, (provider_id, display_name, err)) in failed_targets.into_iter().enumerate() {
+        panel = panel.child(render_provider_cli_update_error_row(
+            targets_len + err_idx,
+            &provider_id,
+            Some(&display_name),
+            &err,
+            state,
+            palette,
+            on_action.clone(),
+        ));
+    }
+
     panel
+}
+
+pub fn render_provider_cli_update_error_row(
+    idx: usize,
+    provider_id: &str,
+    provider_label: Option<&str>,
+    error_text: &str,
+    state: &ProviderAccountsViewState,
+    palette: &'static ThemePalette,
+    on_action: impl Fn(ProviderSettingsAction) + Clone + 'static,
+) -> Stateful<Div> {
+    let lang = state.display_lang;
+    let offline_locked = !state.server_connected;
+    let is_updating = state.cli_update_triggering.contains(provider_id);
+
+    let mut title_group = div()
+        .min_w_0()
+        .flex_1()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(space::S1_5U));
+
+    if let Some(label) = provider_label {
+        title_group = title_group
+            .child(provider_mark(provider_id, component_size::ICON_MD))
+            .child(
+                div()
+                    .text_size(px(type_scale::BODY))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.text_primary))
+                    .child(format!("{label} CLI")),
+            );
+    } else {
+        title_group = title_group.child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.text_secondary))
+                .child(lang.text("CLI 업데이트", "CLI update")),
+        );
+    }
+
+    title_group = title_group.child(status_pill(
+        palette,
+        "●",
+        lang.text("버전 확인 실패", "Version check failed"),
+        StatusTone::Failed,
+    ));
+
+    let cb = on_action;
+    let pid = provider_id.to_string();
+    let actions = render_wrap_row_tight().child(cli_small_btn_stateful(
+        palette,
+        ("provider-cli-retry-btn", idx),
+        lang.text("다시 시도", "Retry"),
+        offline_locked || is_updating,
+        move || {
+            cb(ProviderSettingsAction::ReloadProviderCliUpdate(pid.clone()));
+        },
+    ));
+
+    let (danger_fg, _, _) = danger_pill_colors(palette);
+    let mut container = div()
+        .id(("provider-cli-error-row", idx))
+        .w_full()
+        .px(px(space::S3U))
+        .py(px(space::S2_5U))
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .flex_col()
+        .gap(px(space::S2U))
+        .child(
+            render_wrap_row_between_clamped()
+                .child(title_group)
+                .child(actions),
+        )
+        .child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .text_color(danger_fg)
+                .child(error_text.to_string()),
+        );
+
+    if offline_locked {
+        container = container.child(
+            div()
+                .text_size(px(type_scale::XS3))
+                .text_color(rgb(palette.text_tertiary))
+                .child(lang.text(
+                    "서버에 다시 연결되면 재시도할 수 있습니다.",
+                    "You can retry after reconnecting to the server.",
+                )),
+        );
+    }
+
+    container
 }
 
 pub fn render_provider_cli_update_row(
@@ -632,6 +806,7 @@ pub fn render_provider_cli_update_row(
     on_action: impl Fn(ProviderSettingsAction) + Clone + 'static,
 ) -> Div {
     let lang = state.display_lang;
+    let offline_locked = !state.server_connected;
     let is_updating = status.state == ProviderCliUpdateState::Updating
         || state.cli_update_triggering.contains(provider_id);
     let check_status = resolve_check_status(status);
@@ -639,13 +814,27 @@ pub fn render_provider_cli_update_row(
     let lookup_supported = state.provider_supports_cli_lookup(provider_id);
     let auto_update_supported =
         state.cli_auto_update_available && state.provider_supports_cli_auto_update(provider_id);
-    let error_text = state.cli_update_errors.get(provider_id).map(String::as_str);
-    let check_failed = !is_updating && error_text.is_some();
+    let check_error_text = state.cli_update_errors.get(provider_id).map(String::as_str);
+    let auto_update_error_text = state
+        .cli_auto_update_errors
+        .get(provider_id)
+        .map(String::as_str);
+    let reinstall_error_text = state
+        .cli_reinstall_errors
+        .get(provider_id)
+        .map(String::as_str);
+    let check_failed = !is_updating && check_error_text.is_some();
     let (check_label, check_tone) = if !lookup_supported {
         (
             lang.text("최신 버전 조회 미지원", "Latest version lookup unsupported")
                 .to_string(),
             StatusTone::Idle,
+        )
+    } else if offline_locked {
+        (
+            lang.text("연결 끊김 · 확인 잠김", "Disconnected · locked")
+                .to_string(),
+            StatusTone::Needs,
         )
     } else if check_failed {
         (
@@ -662,8 +851,10 @@ pub fn render_provider_cli_update_row(
         .or_else(|| state.cli_auto_update_settings.get(provider_id).copied())
         .unwrap_or(false);
     let auto_saving = state.cli_auto_update_saving.contains(provider_id);
-    let install_confirm_pending = state.cli_update_pending_confirm.as_deref() == Some(provider_id);
-    let consent_pending = state.cli_auto_update_pending_consent.as_deref() == Some(provider_id);
+    let install_confirm_pending =
+        !offline_locked && state.cli_update_pending_confirm.as_deref() == Some(provider_id);
+    let consent_pending =
+        !offline_locked && state.cli_auto_update_pending_consent.as_deref() == Some(provider_id);
     let reinstalling_root = state.cli_reinstalling_root.as_deref();
 
     let mut title_group = div()
@@ -704,7 +895,8 @@ pub fn render_provider_cli_update_row(
     }
 
     if !lookup_supported
-        || (!check_failed
+        || (!offline_locked
+            && !check_failed
             && matches!(
                 check_status,
                 ProviderCliUpdateCheckStatus::Unavailable | ProviderCliUpdateCheckStatus::Unknown
@@ -736,14 +928,13 @@ pub fn render_provider_cli_update_row(
     if lookup_supported {
         let cb = on_action.clone();
         let pid = provider_id.to_string();
-        actions = actions.child(cli_small_btn(
+        actions = actions.child(cli_small_btn_stateful(
             palette,
             ("provider-cli-refresh-btn", idx),
             lang.text("상태 새로고침", "Refresh status"),
+            offline_locked || is_updating,
             move || {
-                if !is_updating {
-                    cb(ProviderSettingsAction::ReloadProviderCliUpdate(pid.clone()));
-                }
+                cb(ProviderSettingsAction::ReloadProviderCliUpdate(pid.clone()));
             },
         ));
     }
@@ -751,10 +942,11 @@ pub fn render_provider_cli_update_row(
     if lookup_supported && !is_updating && !is_unsupported {
         let cb = on_action.clone();
         let pid = provider_id.to_string();
-        actions = actions.child(cli_small_btn(
+        actions = actions.child(cli_small_btn_stateful(
             palette,
             ("provider-cli-update-btn", idx),
             lang.text("CLI 업데이트", "Update CLI"),
+            offline_locked,
             move || {
                 cb(ProviderSettingsAction::RequestProviderCliUpdateConfirm(
                     pid.clone(),
@@ -996,7 +1188,17 @@ pub fn render_provider_cli_update_row(
         );
     }
 
-    if let Some(err) = error_text {
+    if let Some(err) = check_error_text {
+        let (danger_fg, _, _) = danger_pill_colors(palette);
+        container = container.child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .text_color(danger_fg)
+                .child(err.to_string()),
+        );
+    }
+
+    if !auto_update_supported && let Some(err) = auto_update_error_text {
         let (danger_fg, _, _) = danger_pill_colors(palette);
         container = container.child(
             div()
@@ -1007,7 +1209,12 @@ pub fn render_provider_cli_update_row(
     }
 
     if auto_update_supported {
-        let subtitle = if is_unsupported {
+        let subtitle = if offline_locked {
+            lang.text(
+                "서버 연결이 끊겨 자동 업데이트 설정을 변경할 수 없습니다.",
+                "Disconnected from the server. Automatic update settings are locked.",
+            )
+        } else if is_unsupported {
             if auto_enabled {
                 lang.text("지원하지 않는 설치 방식입니다. 동의를 철회(끄기)할 수 있습니다.", "This install method isn't supported. You can withdraw your consent (turn off).")
             } else {
@@ -1060,23 +1267,23 @@ pub fn render_provider_cli_update_row(
             let cb = on_action.clone();
             let pid = provider_id.to_string();
             let next_enabled = !auto_enabled;
-            auto_row = auto_row.child(
-                render_settings_switch(
-                    ("provider-cli-auto-toggle", idx),
-                    &lang_format!(
-                        lang,
-                        "{} 자동 업데이트",
-                        "{} automatic updates",
-                        provider_label.unwrap_or(provider_id)
-                    ),
-                    auto_enabled,
-                    palette,
+            let switch_locked = offline_locked || auto_saving || (next_enabled && is_unsupported);
+            let toggle = render_settings_switch(
+                ("provider-cli-auto-toggle", idx),
+                &lang_format!(
                     lang,
-                )
-                .on_click(move |_, _, _| {
-                    if auto_saving || (next_enabled && is_unsupported) {
-                        return;
-                    }
+                    "{} 자동 업데이트",
+                    "{} automatic updates",
+                    provider_label.unwrap_or(provider_id)
+                ),
+                auto_enabled,
+                palette,
+                lang,
+            );
+            let toggle = if switch_locked {
+                toggle.opacity(opacity::MUTED)
+            } else {
+                toggle.on_click(move |_, _, _| {
                     if next_enabled {
                         cb(ProviderSettingsAction::RequestProviderCliAutoUpdateConsent(
                             pid.clone(),
@@ -1087,8 +1294,9 @@ pub fn render_provider_cli_update_row(
                             enabled: false,
                         });
                     }
-                }),
-            );
+                })
+            };
+            auto_row = auto_row.child(toggle);
         }
 
         let mut auto_box = div()
@@ -1102,6 +1310,16 @@ pub fn render_provider_cli_update_row(
             .flex_col()
             .gap(px(space::S2U))
             .child(auto_row);
+
+        if let Some(err) = auto_update_error_text {
+            let (danger_fg, _, _) = danger_pill_colors(palette);
+            auto_box = auto_box.child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(danger_fg)
+                    .child(err.to_string()),
+            );
+        }
 
         if consent_pending {
             let (confirm_bg, confirm_fg) = primary_action_style(palette, true);
@@ -1277,10 +1495,11 @@ pub fn render_provider_cli_update_row(
                 PostUpdateItemState::Needs => {
                     let cb = on_action.clone();
                     let pid = provider_id.to_string();
-                    item_row = item_row.child(cli_small_btn(
+                    item_row = item_row.child(cli_small_btn_stateful(
                         palette,
                         ("provider-cli-postcheck-recheck", idx * 16 + item_idx),
                         lang.text("상태 새로고침", "Refresh status"),
+                        offline_locked || is_updating,
                         move || {
                             cb(ProviderSettingsAction::ReloadProviderCliUpdate(pid.clone()));
                         },
@@ -1330,10 +1549,11 @@ pub fn render_provider_cli_update_row(
             None => {
                 let cb = on_action.clone();
                 let pid = provider_id.to_string();
-                banner = banner.child(cli_small_btn(
+                banner = banner.child(cli_small_btn_stateful(
                     palette,
                     ("provider-cli-reinstall-reload-btn", idx),
                     lang.text("목록 다시 불러오기", "Reload list"),
+                    offline_locked,
                     move || cb(ProviderSettingsAction::ReloadProviderCliUpdate(pid.clone())),
                 ));
             }
@@ -1358,24 +1578,40 @@ pub fn render_provider_cli_update_row(
                                     .text_color(rgb(palette.text_secondary))
                                     .child(root.clone()),
                             )
-                            .child(cli_small_btn(
+                            .child(cli_small_btn_stateful(
                                 palette,
                                 ("provider-cli-reinstall-btn", idx * 64 + root_idx),
                                 btn_label,
+                                offline_locked || busy,
                                 move || {
-                                    if !busy {
-                                        cb(ProviderSettingsAction::ReinstallAfRoot {
-                                            provider_id: pid.clone(),
-                                            root: root_path.clone(),
-                                        });
-                                    }
+                                    cb(ProviderSettingsAction::ReinstallAfRoot {
+                                        provider_id: pid.clone(),
+                                        root: root_path.clone(),
+                                    });
                                 },
                             )),
                     );
                 }
             }
         }
+        if let Some(err) = reinstall_error_text {
+            let (danger_fg, _, _) = danger_pill_colors(palette);
+            banner = banner.child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(danger_fg)
+                    .child(err.to_string()),
+            );
+        }
         container = container.child(banner);
+    } else if let Some(err) = reinstall_error_text {
+        let (danger_fg, _, _) = danger_pill_colors(palette);
+        container = container.child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .text_color(danger_fg)
+                .child(err.to_string()),
+        );
     }
 
     container
@@ -1387,7 +1623,17 @@ fn cli_small_btn(
     label: &str,
     on_click: impl Fn() + 'static,
 ) -> Stateful<Div> {
-    div()
+    cli_small_btn_stateful(palette, id, label, false, on_click)
+}
+
+fn cli_small_btn_stateful(
+    palette: &'static ThemePalette,
+    id: impl Into<ElementId>,
+    label: &str,
+    disabled: bool,
+    on_click: impl Fn() + 'static,
+) -> Stateful<Div> {
+    let base = div()
         .id(id)
         .flex_shrink_0()
         .whitespace_nowrap()
@@ -1395,15 +1641,20 @@ fn cli_small_btn(
         .py(px(space::S1U))
         .rounded(px(radius::SM))
         .bg(rgb(palette.s3))
-        .hover(|s| s.bg(rgb(palette.s1)))
         .border_1()
         .border_color(rgba(palette.line2))
         .text_size(px(type_scale::XS3))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(palette.text_primary))
-        .cursor_pointer()
-        .on_click(move |_, _, _| on_click())
-        .child(label.to_string())
+        .child(label.to_string());
+    if disabled {
+        base.opacity(opacity::MUTED)
+            .text_color(rgb(palette.text_tertiary))
+    } else {
+        base.hover(|s| s.bg(rgb(palette.s1)))
+            .text_color(rgb(palette.text_primary))
+            .cursor_pointer()
+            .on_click(move |_, _, _| on_click())
+    }
 }
 
 #[cfg(test)]
@@ -1551,6 +1802,22 @@ mod tests {
         );
         let deduped = deduplicate_cli_update_provider_ids(&state);
         assert_eq!(deduped.len(), 1);
+
+        let mut uncached_state = ProviderAccountsViewState {
+            registry: state.registry.clone(),
+            installed_providers: state.installed_providers.clone(),
+            cli_update_available: true,
+            ..Default::default()
+        };
+        uncached_state
+            .cli_update_errors
+            .insert("claude".into(), "timeout".into());
+        let empty_targets = deduplicate_cli_update_provider_ids(&uncached_state);
+        assert!(empty_targets.is_empty());
+        let failed = collect_uncached_cli_check_errors(&uncached_state, &empty_targets);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0, "claude");
+        assert_eq!(failed[0].2, "timeout");
     }
 
     #[test]
