@@ -79,8 +79,7 @@ public final class LiveAccountFailoverRepository: AccountFailoverRepository, Sen
                     failureClass: envelope.status?.failureClass,
                     lastCheckedAt: envelope.status?.lastCheckedAt,
                     providerName: providers.name(for: provider),
-                    authState: envelope.status?.authState,
-                    isDefault: detail.isDefault ?? false
+                    authState: envelope.status?.authState
                 )
             }
             let multiAccountAvailable = snapshot.capabilities?.items?["providers.multi_account_login"]?.state == "available"

@@ -308,6 +308,7 @@ public struct ProjectSessionView: View {
     @State private var composerBarHeight: CGFloat = 0
     @State private var workItemsRefreshToken: UInt64 = 0
     @State private var threadOverviewRefreshNonce: UInt64 = 0
+    @State private var threadOverviewRealtimeNonce: UInt64 = 0
     @State private var showRecallSearch = false
     @State private var activeRecallSheetId: String?
     @State private var isVerifyingQuotes = false
@@ -2258,6 +2259,14 @@ public struct ProjectSessionView: View {
         )
         let failover = state.sessionId == sessionId ? state.failoverNotice : nil
         let failoverAnchor = failover.flatMap { notice in regularMessages.last { $0.id == notice.anchorMessageId }?.id }
+        let canRetryFailover = canCompose
+            && !disconnected
+            && !state.isSendBusy
+            && !state.isTurnInFlight
+            && (state.failoverRetryPayload?.hasContent == true)
+        let failoverRetryHandler: (() -> Void)? = canRetryFailover ? {
+            store.send(.retryFailoverMessage)
+        } : nil
         let settledSecrets = SecretRequestPlacement(settled: secretRequests.state.settled, messages: regularMessages)
         questionCards(after: nil, state: state, isConnected: !disconnected)
         secretRequestCards(settledSecrets.leading)
@@ -2287,7 +2296,7 @@ public struct ProjectSessionView: View {
                 SessionFailoverLine(
                     events: failover.events,
                     onCancel: { cancelFailoverHandoff() },
-                    onRetry: { retryFailoverHandoff(canCompose: canCompose, disconnected: disconnected) }
+                    onRetry: failoverRetryHandler
                 )
             }
         }
@@ -2296,7 +2305,7 @@ public struct ProjectSessionView: View {
             SessionFailoverLine(
                 events: failover.events,
                 onCancel: { cancelFailoverHandoff() },
-                onRetry: { retryFailoverHandoff(canCompose: canCompose, disconnected: disconnected) }
+                onRetry: failoverRetryHandler
             )
         }
         if state.isSending {
@@ -3514,7 +3523,13 @@ public struct ProjectSessionView: View {
                 #endif
             }
         }
-        .task(id: "\(hostId ?? "")|\(sessionId)|\(supportsSessionSchedules ? 1 : 0)|\(session?.status ?? "")|\(session?.isArchived == true ? 1 : 0)|\(state.realtimeOverviewRevision)|\(workItemsRefreshToken)|\(threadOverviewRefreshNonce)") {
+        .task(id: "\(workItemsRefreshToken)|\(state.realtimeOverviewRevision)") {
+            guard workItemsRefreshToken > 0 || state.realtimeOverviewRevision > 0 else { return }
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
+            threadOverviewRealtimeNonce &+= 1
+        }
+        .task(id: "\(hostId ?? "")|\(sessionId)|\(supportsSessionSchedules ? 1 : 0)|\(session?.status ?? "")|\(session?.isArchived == true ? 1 : 0)|\(threadOverviewRealtimeNonce)|\(threadOverviewRefreshNonce)") {
             await threadOverviewModel.refresh(
                 sessionId: sessionId,
                 projectId: sessionProjectId,
@@ -3641,18 +3656,6 @@ public struct ProjectSessionView: View {
         store.send(.clearFailoverNotice)
         if store.state.selectedModel != nil {
             store.send(.selectModel(nil))
-        }
-    }
-
-    private func retryFailoverHandoff(canCompose: Bool, disconnected: Bool) {
-        store.send(.clearFailoverNotice)
-        let liveState = store.state
-        let hasDraft = !liveState.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !liveState.attachments.isEmpty
-        if canCompose, !disconnected, !liveState.isSendBusy, !liveState.isTurnInFlight, hasDraft {
-            store.send(.sendMessage)
-        } else {
-            store.send(.forceRefresh)
         }
     }
 

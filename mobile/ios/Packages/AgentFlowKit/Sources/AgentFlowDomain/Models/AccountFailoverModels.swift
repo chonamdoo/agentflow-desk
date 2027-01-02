@@ -166,7 +166,6 @@ public struct ProviderAccountItem: Identifiable, Sendable, Equatable {
     public let failureClass: String?
     public let lastCheckedAt: String?
     public let authState: String?
-    public let isDefault: Bool
 
     public init(
         id: String,
@@ -187,8 +186,7 @@ public struct ProviderAccountItem: Identifiable, Sendable, Equatable {
         failureClass: String? = nil,
         lastCheckedAt: String? = nil,
         providerName: String? = nil,
-        authState: String? = nil,
-        isDefault: Bool = false
+        authState: String? = nil
     ) {
         self.id = id
         self.provider = provider
@@ -209,7 +207,6 @@ public struct ProviderAccountItem: Identifiable, Sendable, Equatable {
         self.failureClass = failureClass
         self.lastCheckedAt = lastCheckedAt
         self.authState = authState
-        self.isDefault = isDefault
     }
 
     public var displayLabel: String {

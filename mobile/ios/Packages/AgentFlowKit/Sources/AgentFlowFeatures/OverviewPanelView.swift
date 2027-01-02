@@ -46,6 +46,9 @@ public final class OverviewPanelModel {
     private var activeSessionId: String?
     private var activeHostId: String?
     private var loadGeneration: UInt64 = 0
+    private var schedulesGeneration: UInt64 = 0
+    private var sectionErrors: [String: String] = [:]
+    private static let sectionErrorOrder = ["진행", "결과", "할 일", "변경 파일", "이슈 · PR", "스레드 자동화"]
 
     public init() {}
 
@@ -59,6 +62,7 @@ public final class OverviewPanelModel {
 
     public func reset(sessionId: String?, hostId: String?) {
         loadGeneration &+= 1
+        schedulesGeneration &+= 1
         activeSessionId = sessionId
         activeHostId = hostId
         flow = .empty(sessionId: sessionId ?? "")
@@ -68,6 +72,7 @@ public final class OverviewPanelModel {
         githubLinks = SessionGitHubLinks(linkedPr: nil, linkedIssue: nil)
         schedules = .empty(sessionId: sessionId ?? "")
         schedulesLoadError = nil
+        sectionErrors = [:]
         loadError = nil
         isLoading = false
         liveSurfaceModel.close()
@@ -147,6 +152,7 @@ public final class OverviewPanelModel {
         generation: UInt64,
         fetchers: OverviewRefreshFetchers
     ) async {
+        let schedGen = schedulesGeneration
         async let flowTask = Self.capture(fetchers.fetchFlow)
         async let artifactsTask = Self.capture(fetchers.fetchArtifacts)
         async let workItemsTask = Self.capture(fetchers.fetchWorkItems)
@@ -170,8 +176,7 @@ public final class OverviewPanelModel {
             return
         }
 
-        var failedLabels: [String] = []
-        var firstFailure: Error?
+        var nextSectionErrors: [String: String] = [:]
         var sawCancellation = false
 
         func recordFailure(label: String, error: Error) {
@@ -179,10 +184,7 @@ public final class OverviewPanelModel {
                 sawCancellation = true
                 return
             }
-            failedLabels.append(label)
-            if firstFailure == nil {
-                firstFailure = error
-            }
+            nextSectionErrors[label] = UserFacingCopy.errorMessageKo(error)
         }
 
         switch flowResult {
@@ -205,25 +207,39 @@ public final class OverviewPanelModel {
         case .success(let value): githubLinks = value
         case .failure(let error): recordFailure(label: "이슈 · PR", error: error)
         }
-        switch schedulesResult {
-        case .success(let value):
-            schedules = value
-            schedulesLoadError = nil
-        case .failure(let error):
-            if !Self.isCancellationError(error) {
-                schedulesLoadError = UserFacingCopy.errorMessageKo(error)
+        if schedulesGeneration == schedGen {
+            switch schedulesResult {
+            case .success(let value):
+                schedules = value
+                schedulesLoadError = nil
+            case .failure(let error):
+                if !Self.isCancellationError(error) {
+                    schedulesLoadError = UserFacingCopy.errorMessageKo(error)
+                }
+                recordFailure(label: "스레드 자동화", error: error)
             }
-            recordFailure(label: "스레드 자동화", error: error)
+        } else if let existingError = sectionErrors["스레드 자동화"] {
+            nextSectionErrors["스레드 자동화"] = existingError
         }
 
-        if let firstFailure {
-            let sectionList = failedLabels.joined(separator: " · ")
-            let detail = UserFacingCopy.errorMessageKo(firstFailure)
-            loadError = "\(sectionList): \(detail)"
+        if !nextSectionErrors.isEmpty {
+            sectionErrors = nextSectionErrors
+            recomputeLoadError()
         } else if !sawCancellation {
+            sectionErrors = [:]
             loadError = nil
         }
         isLoading = false
+    }
+
+    private func recomputeLoadError() {
+        let orderedLabels = Self.sectionErrorOrder.filter { sectionErrors[$0] != nil }
+        guard let firstLabel = orderedLabels.first, let detail = sectionErrors[firstLabel] else {
+            loadError = nil
+            return
+        }
+        let sectionList = orderedLabels.joined(separator: " · ")
+        loadError = "\(sectionList): \(detail)"
     }
 
     private static func capture<T: Sendable>(_ operation: @Sendable () async throws -> T) async -> Result<T, Error> {
@@ -254,21 +270,30 @@ public final class OverviewPanelModel {
         isSupported: Bool = true
     ) async {
         guard activeSessionId == sessionId, activeHostId == hostId else { return }
+        schedulesGeneration &+= 1
+        let schedGen = schedulesGeneration
         guard isSupported else {
             schedules = .empty(sessionId: sessionId, isSupported: false)
             schedulesLoadError = nil
+            sectionErrors.removeValue(forKey: "스레드 자동화")
+            recomputeLoadError()
             return
         }
         guard let workspace else { return }
         do {
             let updated = try await workspace.fetchSessionSchedules(sessionId: sessionId)
-            guard activeSessionId == sessionId, activeHostId == hostId else { return }
+            guard activeSessionId == sessionId, activeHostId == hostId, schedulesGeneration == schedGen else { return }
             schedules = updated
             schedulesLoadError = nil
+            sectionErrors.removeValue(forKey: "스레드 자동화")
+            recomputeLoadError()
         } catch {
-            guard activeSessionId == sessionId, activeHostId == hostId else { return }
+            guard activeSessionId == sessionId, activeHostId == hostId, schedulesGeneration == schedGen else { return }
             if !Self.isCancellationError(error) {
-                schedulesLoadError = UserFacingCopy.errorMessageKo(error)
+                let message = UserFacingCopy.errorMessageKo(error)
+                schedulesLoadError = message
+                sectionErrors["스레드 자동화"] = message
+                recomputeLoadError()
             }
         }
     }
@@ -352,6 +377,14 @@ struct OverviewRightPanelView: View {
         return "\(hostId):\(gen):\(sessionId):\(repair)"
     }
 
+    private var liveSessionRevisionKey: String {
+        let sessionState = stores.projectSession.state
+        guard let activeSession, sessionState.sessionId == activeSession.sessionId else {
+            return ""
+        }
+        return "\(sessionState.session?.status ?? ""):\(sessionState.session?.isArchived == true ? 1 : 0):\(sessionState.isTurnInFlight ? 1 : 0):\(sessionState.realtimeOverviewRevision)"
+    }
+
     private var refreshTaskId: String {
         let hostId = stores.connection.state.activeProfile?.id ?? "offline"
         let sessionId = activeSession?.sessionId ?? "none"
@@ -360,14 +393,7 @@ struct OverviewRightPanelView: View {
         let capsKey = "\(caps.isReported ? 1 : 0):\(caps.surface ? 1 : 0):\(caps.android ? 1 : 0):\(caps.ios ? 1 : 0):\(caps.chrome ? 1 : 0):\(caps.remoteControl ? 1 : 0):\(supportsSessionSchedules ? 1 : 0)"
         let matchedUpdatedMs = matchedSession?.updatedAt.map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) } ?? 0
         let matchedKey = "\(matchedSession?.status ?? ""):\(matchedSession?.isArchived == true ? 1 : 0):\(matchedUpdatedMs)"
-        let sessionState = stores.projectSession.state
-        let liveSessionKey: String
-        if let activeSession, sessionState.sessionId == activeSession.sessionId {
-            liveSessionKey = "\(sessionState.session?.status ?? ""):\(sessionState.session?.isArchived == true ? 1 : 0):\(sessionState.isTurnInFlight ? 1 : 0):\(sessionState.realtimeOverviewRevision)"
-        } else {
-            liveSessionKey = ""
-        }
-        return "\(hostId):\(gen):\(sessionId):\(authContextKey):\(capsKey):\(matchedKey):\(liveSessionKey):\(realtimeRefreshNonce):\(refreshNonce)"
+        return "\(hostId):\(gen):\(sessionId):\(authContextKey):\(capsKey):\(matchedKey):\(realtimeRefreshNonce):\(refreshNonce)"
     }
 
     private func syncWorkItemsIfLoadedForActiveSession() {
@@ -724,13 +750,26 @@ struct OverviewRightPanelView: View {
             )
             activeWorkItemsDestination = nil
         }
+        .task(id: liveSessionRevisionKey) {
+            guard activeSession != nil, !liveSessionRevisionKey.isEmpty else { return }
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
+            realtimeRefreshNonce &+= 1
+        }
         .task(id: realtimeStreamTaskId) {
             guard let activeSession, !stores.connection.state.requiresRepair else { return }
+            var debounceTask: Task<Void, Never>?
+            defer { debounceTask?.cancel() }
             for await event in stores.roomRealtimeClient.streamSessionEvents(sessionId: activeSession.sessionId) {
                 if Task.isCancelled { break }
                 switch event {
                 case .schedulesUpdated, .terminal, .changed, .resync, .autonomyUpdated, .deleted:
-                    realtimeRefreshNonce &+= 1
+                    debounceTask?.cancel()
+                    debounceTask = Task {
+                        try? await Task.sleep(for: .milliseconds(200))
+                        guard !Task.isCancelled else { return }
+                        realtimeRefreshNonce &+= 1
+                    }
                 default:
                     break
                 }

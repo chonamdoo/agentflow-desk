@@ -412,11 +412,6 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
                                         .foregroundStyle(palette.fg)
                                         .lineLimit(1)
                                         .fixedSize(horizontal: false, vertical: true)
-                                    if account.isDefault {
-                                        StatusPill(text: "기본", tone: .idle)
-                                            .fixedSize()
-                                            .layoutPriority(1)
-                                    }
                                     if selectedAccountId == account.id {
                                         StatusPill(text: "새 대화 선택됨", tone: .done)
                                             .fixedSize()

@@ -3610,7 +3610,7 @@ public struct DeskSettingsDTO: Codable, Sendable {
 
 public struct ProviderAccountDetailDTO: Decodable, Sendable {
     public let id, providerKind, providerDisplayName, label, authMode, archivedAt, displayAlias: String?
-    public let enabled, isDefault: Bool?
+    public let enabled: Bool?
     public let priority, defaultDisplayNumber: Int?
     public let capabilities: ProviderAccountCapabilities?
 }

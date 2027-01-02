@@ -125,9 +125,8 @@ private enum SessionScheduleTimingParser {
         let monthField = fields[3]
         let dowField = fields[4]
 
-        if let stepRaw = minuteField.split(separator: "/").last,
-           minuteField.hasPrefix("*/"),
-           let step = Int(stepRaw), step > 0,
+        if minuteField.hasPrefix("*/"),
+           let step = Int(minuteField.dropFirst(2)), step > 0, step < 60, 60 % step == 0,
            hourField == "*", domField == "*", monthField == "*" {
             if dowField == "*" {
                 return "\(step)분마다"
@@ -139,14 +138,15 @@ private enum SessionScheduleTimingParser {
 
         if let minute = Int(minuteField), (0...59).contains(minute),
            hourField.hasPrefix("*/"),
-           let step = Int(hourField.dropFirst(2)), step > 0,
+           let step = Int(hourField.dropFirst(2)), step > 0, step < 24, 24 % step == 0,
            domField == "*", monthField == "*" {
             let intervalText = step == 1 ? "매시간" : "\(step)시간마다"
             if dowField == "*" {
                 return minute == 0 ? intervalText : "\(intervalText) \(minute)분"
             }
             if let days = parseCronWeekdayField(dowField) {
-                return "\(formatWeekdays(days, timeOfDay: nil)) \(intervalText)"
+                let minuteSuffix = minute == 0 ? "" : " \(minute)분"
+                return "\(formatWeekdays(days, timeOfDay: nil)) \(intervalText)\(minuteSuffix)"
             }
         }
 

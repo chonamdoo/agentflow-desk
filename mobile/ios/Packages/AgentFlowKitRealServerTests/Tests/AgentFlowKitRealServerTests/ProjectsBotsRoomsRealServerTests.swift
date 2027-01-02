@@ -144,10 +144,26 @@ final class ProjectsBotsRoomsRealServerTests: XCTestCase {
 
             let capabilities = try await repo.fetchServerCapabilities()
             XCTAssertTrue(capabilities.supportsSessionSchedules)
+            let unsupportedCapabilities = PhaseBServerCapabilities.resolve(schema: 1, items: [:])
+            XCTAssertFalse(unsupportedCapabilities.supportsSessionSchedules)
 
             let workspace = WorkspaceClient(api: phone.api, profiles: phone.profiles, host: phone.profile)
             let readonlyPhone = try await desk.pair(.readonly)
             let readonlyWorkspace = WorkspaceClient(api: readonlyPhone.api, profiles: readonlyPhone.profiles, host: readonlyPhone.profile)
+
+            let gatedPanel = OverviewPanelModel()
+            await gatedPanel.refresh(
+                sessionId: "missing-session-r3-fail-closed",
+                projectId: projectId,
+                hostId: phone.profile.id,
+                authContextKey: "r3-fail-closed",
+                scope: .standard,
+                workspace: workspace,
+                liveSurfaceCapabilities: nil,
+                schedulesSupported: unsupportedCapabilities.supportsSessionSchedules
+            )
+            XCTAssertFalse(gatedPanel.schedules.isSupported)
+            XCTAssertNil(gatedPanel.schedulesLoadError)
 
             await assertRefused("없는 대화 예약 조회는 session_not_found 오류", codes: ["session_not_found"]) {
                 _ = try await workspace.fetchSessionSchedules(sessionId: "missing-session-r2")
@@ -174,6 +190,135 @@ final class ProjectsBotsRoomsRealServerTests: XCTestCase {
             XCTAssertEqual(draft.nextRunsMs.count, SessionScheduleDraft.requiredPreviewRunCount)
             XCTAssertEqual(draft.timing?.timezone, "Asia/Seoul")
             XCTAssertEqual(draft.timing?.summaryKo, "평일 09:00")
+
+            for invalidCount in [1, 2] {
+                let shortDraft = SessionScheduleDraft(
+                    id: draft.id,
+                    sessionId: draft.sessionId,
+                    revision: draft.revision,
+                    state: draft.state,
+                    title: draft.title,
+                    promptMd: draft.promptMd,
+                    timing: draft.timing,
+                    nextRunsMs: Array(draft.nextRunsMs.prefix(invalidCount)),
+                    autonomy: draft.autonomy,
+                    questions: draft.questions
+                )
+                XCTAssertFalse(shortDraft.isReadyToConfirm)
+                do {
+                    try await workspace.confirmSessionScheduleDraft(sessionId: sessionId1, draft: shortDraft)
+                    XCTFail("Expected invalidInput for nextRunsMs.count == \(invalidCount)")
+                } catch DomainError.invalidInput {
+                }
+            }
+
+            let sessionReducer = ProjectSessionReducer()
+            var retryState = ProjectSessionState(
+                sessionId: sessionId1,
+                projectName: "Nara 3564",
+                composerText: "ORIG-A"
+            )
+            let sentRes = sessionReducer.reduce(state: retryState, intent: .sendMessage)
+            retryState = sentRes.state
+            let ackRes = sessionReducer.reduce(
+                state: retryState,
+                intent: .messageSent(sessionId: sessionId1, sentText: "ORIG-A", sendToken: retryState.nextSendToken)
+            )
+            retryState = ackRes.state
+            retryState.isAwaitingReply = false
+            retryState = sessionReducer.reduce(state: retryState, intent: .updateComposer("UNSENT-B")).state
+            let draftAttachment = ChatAttachmentDraft(
+                id: "draft-b-file",
+                name: "unsent-b.txt",
+                mimeType: "text/plain",
+                dataBase64: "ZHI=",
+                sizeBytes: 2
+            )
+            retryState.attachments = [draftAttachment]
+            let exhaustedEvent = ProviderFailoverNotification(
+                scope: "session",
+                reason: "all_exhausted",
+                fromProvider: "claude",
+                fromAccountLabel: "Claude A",
+                toProvider: nil,
+                toAccountLabel: nil,
+                resetsAt: nil,
+                targetId: sessionId1,
+                projectId: projectId,
+                title: nil,
+                body: nil
+            )
+            retryState = sessionReducer.reduce(
+                state: retryState,
+                intent: .realtimeFailover(sessionId: sessionId1, event: exhaustedEvent)
+            ).state
+            XCTAssertEqual(retryState.failoverRetryPayload?.text, "ORIG-A")
+            let retryRes = sessionReducer.reduce(state: retryState, intent: .retryFailoverMessage)
+            retryState = retryRes.state
+            XCTAssertEqual(retryState.composerText, "UNSENT-B")
+            if case .postMessage(_, let retriedText, _, _, _, _) = retryRes.effects.first {
+                XCTAssertEqual(retriedText, "ORIG-A")
+            } else {
+                XCTFail("Expected postMessage retry effect for ORIG-A")
+            }
+            let retryAck = sessionReducer.reduce(
+                state: retryState,
+                intent: .messageSent(sessionId: sessionId1, sentText: "ORIG-A", sendToken: retryState.nextSendToken)
+            )
+            XCTAssertEqual(retryAck.state.composerText, "UNSENT-B")
+            XCTAssertEqual(retryAck.state.attachments.map(\.id), ["draft-b-file"])
+
+            let errorPanel = OverviewPanelModel()
+            await errorPanel.refresh(
+                sessionId: sessionId1,
+                hostId: phone.profile.id,
+                fetchers: OverviewRefreshFetchers(
+                    fetchFlow: { .empty(sessionId: sessionId1) },
+                    fetchArtifacts: { [] },
+                    fetchWorkItems: { [] },
+                    fetchDiff: { [] },
+                    fetchGitHub: { SessionGitHubLinks(linkedPr: nil, linkedIssue: nil) },
+                    fetchSchedules: { throw DomainError.serverRefused(code: "unavailable", message: "일시 오류") }
+                )
+            )
+            XCTAssertNotNil(errorPanel.schedulesLoadError)
+            XCTAssertNotNil(errorPanel.loadError)
+            await errorPanel.reloadSchedules(
+                sessionId: sessionId1,
+                hostId: phone.profile.id,
+                workspace: workspace,
+                isSupported: true
+            )
+            XCTAssertNil(errorPanel.schedulesLoadError)
+            XCTAssertNil(errorPanel.loadError)
+            XCTAssertEqual(errorPanel.schedules.drafts.count, 1)
+
+            let staleRefreshTask = Task {
+                await errorPanel.refresh(
+                    sessionId: sessionId1,
+                    hostId: phone.profile.id,
+                    fetchers: OverviewRefreshFetchers(
+                        fetchFlow: { .empty(sessionId: sessionId1) },
+                        fetchArtifacts: { [] },
+                        fetchWorkItems: { [] },
+                        fetchDiff: { [] },
+                        fetchGitHub: { SessionGitHubLinks(linkedPr: nil, linkedIssue: nil) },
+                        fetchSchedules: {
+                            try await Task.sleep(for: .milliseconds(250))
+                            return .empty(sessionId: sessionId1, isSupported: true)
+                        }
+                    )
+                )
+            }
+            try await Task.sleep(for: .milliseconds(50))
+            await errorPanel.reloadSchedules(
+                sessionId: sessionId1,
+                hostId: phone.profile.id,
+                workspace: workspace,
+                isSupported: true
+            )
+            await staleRefreshTask.value
+            XCTAssertEqual(errorPanel.schedules.drafts.count, 1)
 
             let readonlySnapshot = try await readonlyWorkspace.fetchSessionSchedules(sessionId: sessionId1)
             XCTAssertTrue(readonlySnapshot.isSupported)

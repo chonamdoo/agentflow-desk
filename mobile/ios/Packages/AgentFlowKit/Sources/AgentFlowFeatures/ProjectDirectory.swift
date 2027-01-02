@@ -381,6 +381,7 @@ struct NaraPrioritySessionGroupsView<RowFooter: View>: View {
     let showsPinBadge: Bool
     let onOpen: (ProjectSessionSummary, ProjectSummary) -> Void
     let onResetFilter: (() -> Void)?
+    let onTogglePin: ((ProjectSessionSummary) -> Void)?
     let rowFooter: (PrioritizedProjectSession) -> RowFooter
 
     init(
@@ -392,6 +393,7 @@ struct NaraPrioritySessionGroupsView<RowFooter: View>: View {
         showsPinBadge: Bool = false,
         onOpen: @escaping (ProjectSessionSummary, ProjectSummary) -> Void,
         onResetFilter: (() -> Void)?,
+        onTogglePin: ((ProjectSessionSummary) -> Void)? = nil,
         @ViewBuilder rowFooter: @escaping (PrioritizedProjectSession) -> RowFooter
     ) {
         self.projection = projection
@@ -402,6 +404,7 @@ struct NaraPrioritySessionGroupsView<RowFooter: View>: View {
         self.showsPinBadge = showsPinBadge
         self.onOpen = onOpen
         self.onResetFilter = onResetFilter
+        self.onTogglePin = onTogglePin
         self.rowFooter = rowFooter
     }
 
@@ -515,6 +518,14 @@ struct NaraPrioritySessionGroupsView<RowFooter: View>: View {
                     }
                 }
                 .accessibilityIdentifier("project-priority-session-\(entry.session.id)")
+                .contextMenu {
+                    if let onTogglePin, !entry.session.isArchived {
+                        Button(entry.session.isPinned ? "고정 해제" : "고정") {
+                            onTogglePin(entry.session)
+                        }
+                        .accessibilityIdentifier("conversation-pin-toggle-\(entry.session.id)")
+                    }
+                }
                 rowFooter(entry)
             }
         }

@@ -245,6 +245,14 @@ struct ProjectWorkspace: View {
                     },
                     onResetFilter: !sessionQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? {
                         sessionQuery = ""
+                    } : nil,
+                    onTogglePin: connection.state.canEditWorkspace ? { session in
+                        ConversationPinActions.toggle(
+                            session: session,
+                            projects: store,
+                            connection: connection,
+                            onError: { pinErrorMessage = $0 }
+                        )
                     } : nil
                 ) { entry in
                     SessionActions(
