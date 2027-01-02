@@ -690,7 +690,25 @@ async fn deduplicates_retransmits_respects_month_boundary_model_switch_and_limit
         (Utc::now() - Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let obs_now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
-    db.upsert_rate_limit_window(RecordRateLimitWindowInput {
+    let mut probes = serde_json::Map::new();
+    for id in ["acc-claude-rec", "acc-codex-zero"] {
+        probes.insert(id.into(), json!({"authState":"ready","verificationState":"verified","lastCheckedAt":obs_now,
+            "identitySource":"cli_status","isolationStatus":"isolated_verified","authGeneration":1,"boundSubject":id,"identitySubject":id}));
+    }
+    fs::write(
+        fx.data_dir.join("provider-account-probes.json"),
+        serde_json::to_vec(&probes).unwrap(),
+    )
+    .unwrap();
+    let record = |input: RecordRateLimitWindowInput| {
+        let scope = af_desk_db::RateLimitWriteScope {
+            provider: input.provider.clone(),
+            account_id: input.account_id.clone(),
+            auth_generation: 1,
+        };
+        db.upsert_rate_limit_window_scoped(&scope, input)
+    };
+    record(RecordRateLimitWindowInput {
         account_id: "acc-claude-rec".to_string(),
         provider: "claude".to_string(),
         window_id: "5h".to_string(),
@@ -715,7 +733,7 @@ async fn deduplicates_retransmits_respects_month_boundary_model_switch_and_limit
     assert_eq!(w_exp["stale"], true);
     assert_eq!(w_exp["usedPercent"], 100.0);
 
-    db.upsert_rate_limit_window(RecordRateLimitWindowInput {
+    record(RecordRateLimitWindowInput {
         account_id: "acc-claude-rec".to_string(),
         provider: "claude".to_string(),
         window_id: "5h".to_string(),
@@ -727,7 +745,7 @@ async fn deduplicates_retransmits_respects_month_boundary_model_switch_and_limit
         session_id: None,
     })
     .expect("recover without percent");
-    db.upsert_rate_limit_window(RecordRateLimitWindowInput {
+    record(RecordRateLimitWindowInput {
         account_id: "acc-codex-zero".to_string(),
         provider: "codex".to_string(),
         window_id: "5h".to_string(),

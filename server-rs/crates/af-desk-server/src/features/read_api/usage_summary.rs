@@ -166,6 +166,17 @@ fn verified_subject_pool_key(snapshot: &AccountProbeSnapshot) -> Option<(String,
     if subject != observed_subject {
         return None;
     }
+    if subject.contains('@')
+        || crate::providers::claude_auth::is_email_subject(
+            subject,
+            snapshot.account_email.as_deref(),
+        )
+        || snapshot.bound_org.as_deref().is_some_and(|org| {
+            !org.trim().is_empty() && snapshot.identity_org.as_deref() != Some(org)
+        })
+    {
+        return None;
+    }
     let org = snapshot
         .bound_org
         .as_deref()
@@ -555,7 +566,7 @@ fn resolve_host_probe_snapshot<'a>(
     best.map(|(_, snapshot)| snapshot)
 }
 
-fn host_probe_signed_out(
+pub(super) fn host_probe_signed_out(
     probes: &BTreeMap<String, AccountProbeSnapshot>,
     provider: SupportedProvider,
     default_id: &str,
@@ -729,7 +740,23 @@ fn build_summary_response(input: SummaryRequest<'_>) -> Response {
                     SupportedProvider::from_id(provider).ok(),
                     signed_out,
                 );
-                if !signed_out {
+                let kind = SupportedProvider::from_id(provider).ok();
+                let can_probe =
+                    kind.is_some_and(|p| p.account_capabilities().per_account_usage_source);
+                row.manual_refresh_allowed = !signed_out && can_probe && is_manual_only(kind);
+                if !signed_out
+                    && row.auth_generation.is_some_and(|generation| {
+                        !can_probe
+                            || !crate::quota_summary::quota_identity_matches(
+                                probes.get(id),
+                                generation,
+                                account.profile_isolation == "isolated_dir",
+                                now,
+                            )
+                    })
+                {
+                    row.unavailable_reason = Some("identity_unverified");
+                } else if !signed_out {
                     index.insert((provider, id), entries.len());
                 }
             }
@@ -809,9 +836,20 @@ fn build_summary_response(input: SummaryRequest<'_>) -> Response {
 
     if let Some(cache) = usage_cache {
         for row in &mut entries {
-            if let Some(auth_gen) = row.auth_generation
-                && let Some(snap) =
-                    peek_usage_snapshot(cache, dir, &row.provider, &row.account_id, auth_gen)
+            if !matches!(
+                row.unavailable_reason,
+                Some("identity_unverified" | "auth_failed")
+            ) && let Some(auth_gen) = row.auth_generation
+                && let Some(snap) = peek_usage_snapshot(
+                    cache,
+                    dir,
+                    &row.provider,
+                    &row.account_id,
+                    auth_gen,
+                    probes
+                        .get(&row.account_id)
+                        .and_then(|p| p.bound_org.clone()),
+                )
             {
                 row.fetched_at = snap.fetched_at;
                 row.next_fetch_allowed_at = snap.next_fetch_allowed_at;
@@ -1630,6 +1668,8 @@ mod tests {
         let observed = (now - chrono::TimeDelta::minutes(1)).to_rfc3339();
 
         let shared_probe = |subject: &str, org: &str, iso: &str| AccountProbeSnapshot {
+            auth_generation: Some(1),
+            identity_source: Some("official_cli".into()),
             auth_state: "ready".to_string(),
             verification_state: Some("verified".to_string()),
             isolation_status: Some(iso.to_string()),
@@ -1641,17 +1681,40 @@ mod tests {
             ..AccountProbeSnapshot::default()
         };
         let mut probes = BTreeMap::new();
+        for id in [
+            "acc-acme-low",
+            "acc-acme-zero",
+            "acc-acme-stale",
+            "acc-acme-synth",
+        ] {
+            probes.insert(
+                id.to_owned(),
+                shared_probe(id, "org-acme", "isolated_verified"),
+            );
+        }
+        assert!(
+            super::verified_subject_pool_key(&shared_probe(
+                "same@example.com",
+                "org-acme",
+                "isolated_verified"
+            ))
+            .is_none()
+        );
+        let email_hash = format!("{:x}", Sha256::digest(b"email:same@example.com"));
+        let mut fallback = shared_probe(&email_hash, "org-acme", "isolated_verified");
+        fallback.account_email = Some("Same@Example.com".into());
+        assert!(super::verified_subject_pool_key(&fallback).is_none());
         probes.insert(
             "acc-codex-host".to_string(),
             shared_probe("sub-host", "org-1", "host_shared"),
         );
         probes.insert(
             "acc-acme-pool-a".to_string(),
-            shared_probe("secret-user@example.com", "org-acme", "isolated_verified"),
+            shared_probe("secret-user-id", "org-acme", "isolated_verified"),
         );
         probes.insert(
             "acc-acme-pool-b".to_string(),
-            shared_probe("secret-user@example.com", "org-acme", "isolated_verified"),
+            shared_probe("secret-user-id", "org-acme", "isolated_verified"),
         );
         std::fs::write(
             dir.join(crate::provider_secrets_store::PROBE_CACHE_FILE_NAME),
@@ -1681,11 +1744,11 @@ mod tests {
         let limits = RateLimitsResponse {
             windows: vec![
                 mk_win("codex", "default:codex", "ok", Some(20.0), false),
-                mk_win("acme", "acc-acme-low", "warning", Some(99.6), false),
-                mk_win("acme", "acc-acme-zero", "limited", Some(100.0), false),
-                mk_win("acme", "acc-acme-stale", "stale", Some(40.0), true),
-                mk_win("acme", "acc-acme-synth", "ok", Some(10.0), false),
-                mk_win("acme", "acc-acme-pool-a", "ok", Some(30.0), false),
+                mk_win("claude", "acc-acme-low", "warning", Some(99.6), false),
+                mk_win("claude", "acc-acme-zero", "limited", Some(100.0), false),
+                mk_win("claude", "acc-acme-stale", "stale", Some(40.0), true),
+                mk_win("claude", "acc-acme-synth", "ok", Some(10.0), false),
+                mk_win("claude", "acc-acme-pool-a", "ok", Some(30.0), false),
             ],
             warn_percent: 85,
             billing: BTreeMap::new(),
@@ -1701,7 +1764,7 @@ mod tests {
             },
             UsageAccount {
                 id: "acc-acme-low".to_string(),
-                provider: "acme".to_string(),
+                provider: "claude".to_string(),
                 label: "Low".to_string(),
                 auth_mode: "subscription_cli".to_string(),
                 profile_isolation: "isolated_dir".to_string(),
@@ -1709,7 +1772,7 @@ mod tests {
             },
             UsageAccount {
                 id: "acc-acme-zero".to_string(),
-                provider: "acme".to_string(),
+                provider: "claude".to_string(),
                 label: "Zero".to_string(),
                 auth_mode: "subscription_cli".to_string(),
                 profile_isolation: "isolated_dir".to_string(),
@@ -1717,7 +1780,7 @@ mod tests {
             },
             UsageAccount {
                 id: "acc-acme-stale".to_string(),
-                provider: "acme".to_string(),
+                provider: "claude".to_string(),
                 label: "Stale".to_string(),
                 auth_mode: "subscription_cli".to_string(),
                 profile_isolation: "isolated_dir".to_string(),
@@ -1725,7 +1788,7 @@ mod tests {
             },
             UsageAccount {
                 id: "acc-acme-synth".to_string(),
-                provider: "acme".to_string(),
+                provider: "claude".to_string(),
                 label: "Synthetic".to_string(),
                 auth_mode: "subscription_cli".to_string(),
                 profile_isolation: "isolated_dir".to_string(),
@@ -1733,7 +1796,7 @@ mod tests {
             },
             UsageAccount {
                 id: "acc-acme-pool-a".to_string(),
-                provider: "acme".to_string(),
+                provider: "claude".to_string(),
                 label: "Pool A".to_string(),
                 auth_mode: "subscription_cli".to_string(),
                 profile_isolation: "isolated_dir".to_string(),
@@ -1741,7 +1804,7 @@ mod tests {
             },
             UsageAccount {
                 id: "acc-acme-pool-b".to_string(),
-                provider: "acme".to_string(),
+                provider: "claude".to_string(),
                 label: "Pool B".to_string(),
                 auth_mode: "subscription_cli".to_string(),
                 profile_isolation: "isolated_dir".to_string(),
@@ -1758,31 +1821,31 @@ mod tests {
                 0,
             ),
             (
-                "acme",
+                "claude",
                 "acc-acme-low",
                 af_protocol::RateLimitObservationSource::RateLimitHeader,
                 1,
             ),
             (
-                "acme",
+                "claude",
                 "acc-acme-zero",
                 af_protocol::RateLimitObservationSource::RateLimitHeader,
                 1,
             ),
             (
-                "acme",
+                "claude",
                 "acc-acme-stale",
                 af_protocol::RateLimitObservationSource::RateLimitHeader,
                 1,
             ),
             (
-                "acme",
+                "claude",
                 "acc-acme-synth",
                 af_protocol::RateLimitObservationSource::Synthetic,
                 1,
             ),
             (
-                "acme",
+                "claude",
                 "acc-acme-pool-a",
                 af_protocol::RateLimitObservationSource::OfficialCli,
                 1,
@@ -1870,7 +1933,10 @@ mod tests {
         assert_eq!(pool_b.limiting_remaining_percent, None);
         let pool_id = pool_a.shared_pool_id.as_deref().expect("pool id");
         assert!(!pool_id.contains("secret-user"), "{pool_id}");
-        assert!(pool_id.starts_with("mac-studio-1:acme:pool:"), "{pool_id}");
+        assert!(
+            pool_id.starts_with("mac-studio-1:claude:pool:"),
+            "{pool_id}"
+        );
 
         let encoded = serde_json::to_value(&res).expect("serialize");
         let windows = encoded["windows"].as_array().expect("windows");

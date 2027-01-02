@@ -1093,10 +1093,11 @@ impl AuthCheckCoordinator {
                 observed: result.auth_generation,
             };
         }
-        if let (Some(pinned_org), Some(obs_org)) =
-            (entry.pinned_org.as_deref(), result.identity_org.as_deref())
+        let obs_org = result.identity_org.as_deref().unwrap_or_default().trim();
+        if let Some(pinned_org) = entry.pinned_org.as_deref().map(str::trim)
             && !pinned_org.is_empty()
-            && !obs_org.is_empty()
+            && (result.verification_state == AccountVerificationState::Verified
+                || !obs_org.is_empty())
             && !pinned_org.eq_ignore_ascii_case(obs_org)
         {
             let mut downgraded = result.clone();
@@ -1272,6 +1273,7 @@ impl AuthCheckCoordinator {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UsageCacheKey {
+    pub org_id: Option<String>,
     pub host_id: String,
     pub provider: String,
     pub account_id: String,
@@ -1356,11 +1358,11 @@ impl UsageQueryCache {
     }
 
     pub fn invalidate_account(&self, account_id: &str) {
-        if let Ok(mut guard) = self.entries.lock() {
-            guard.retain(|k, _| k.account_id != account_id);
-        }
         if let Ok(mut guard) = self.in_flight.lock() {
             guard.retain(|k, _| k.account_id != account_id);
+            if let Ok(mut entries) = self.entries.lock() {
+                entries.retain(|k, _| k.account_id != account_id);
+            }
         }
     }
 
@@ -1495,7 +1497,12 @@ impl UsageQueryCache {
             }
         };
 
-        if let Ok(mut guard) = self.entries.lock() {
+        if let Ok(active) = self.in_flight.lock()
+            && active
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, &slot))
+            && let Ok(mut guard) = self.entries.lock()
+        {
             guard.insert(
                 key.clone(),
                 UsageCacheEntry {
@@ -1997,26 +2004,81 @@ mod tests {
             Some("user1@example.com".to_string()),
             Some("org-1".to_string()),
         );
-        let wrong_org = coord.commit_result(
-            "acc-1",
-            AuthCheckResult {
-                account_id: "acc-1".to_string(),
+        for (verification_state, failure_class, subject, org) in [
+            (
+                AccountVerificationState::NeedsLogin,
+                AccountFailureClass::CliAuthExpired,
+                "user1@example.com",
+                None,
+            ),
+            (
+                AccountVerificationState::Unverified,
+                AccountFailureClass::OsKeychainLocked,
+                "user-1",
+                None,
+            ),
+            (
+                AccountVerificationState::Unverified,
+                AccountFailureClass::AuthCheckDelayed,
+                "user-1",
+                Some(" "),
+            ),
+        ] {
+            let id = failure_class.as_str();
+            coord.pin_expected_identity(id, Some(subject.into()), Some("org-1".into()));
+            let result = AuthCheckResult {
+                account_id: id.into(),
                 auth_generation: 2,
-                verification_state: AccountVerificationState::Verified,
-                isolation_status: AccountIsolationStatus::IsolatedVerified,
+                verification_state,
+                isolation_status: AccountIsolationStatus::Unverified,
                 identity_source: AccountIdentitySource::CliStatus,
-                identity_subject: Some("user1@example.com".to_string()),
-                identity_org: Some("org-wrong".to_string()),
-                failure_class: None,
+                identity_subject: Some(subject.into()),
+                identity_org: org.map(str::to_owned),
+                failure_class: Some(failure_class),
                 error_message: None,
                 retry_after_secs: None,
-            },
-            0,
-        );
-        assert!(matches!(
-            wrong_org,
-            AuthCommitOutcome::RejectedOrgMismatch { .. }
-        ));
+            };
+            let AuthCommitOutcome::Committed(preserved) =
+                coord.commit_result(id, result.clone(), 0)
+            else {
+                panic!("lost {failure_class:?}");
+            };
+            assert_eq!(preserved.verification_state, verification_state);
+            assert_eq!(preserved.failure_class, Some(failure_class));
+            assert!(matches!(
+                coord.commit_result(
+                    id,
+                    AuthCheckResult {
+                        identity_org: Some("org-2".into()),
+                        ..result
+                    },
+                    0
+                ),
+                AuthCommitOutcome::RejectedOrgMismatch { .. }
+            ));
+        }
+        for org in [Some("org-wrong"), None, Some(" ")] {
+            let wrong_org = coord.commit_result(
+                "acc-1",
+                AuthCheckResult {
+                    account_id: "acc-1".to_string(),
+                    auth_generation: 2,
+                    verification_state: AccountVerificationState::Verified,
+                    isolation_status: AccountIsolationStatus::IsolatedVerified,
+                    identity_source: AccountIdentitySource::CliStatus,
+                    identity_subject: Some("user1@example.com".to_string()),
+                    identity_org: org.map(str::to_owned),
+                    failure_class: None,
+                    error_message: None,
+                    retry_after_secs: None,
+                },
+                0,
+            );
+            assert!(matches!(
+                wrong_org,
+                AuthCommitOutcome::RejectedOrgMismatch { .. }
+            ));
+        }
         assert_eq!(
             coord
                 .last_committed("acc-1")
@@ -2035,6 +2097,7 @@ mod tests {
         let cache = Arc::new(UsageQueryCache::with_clock(clock.clone()));
         let calls = Arc::new(AtomicUsize::new(0));
         let key = UsageCacheKey {
+            org_id: None,
             host_id: "host-1".to_string(),
             provider: "agy".to_string(),
             account_id: "acc-agy-1".to_string(),
@@ -2237,6 +2300,7 @@ mod tests {
 
         let cache = UsageQueryCache::with_clock(clock.clone());
         let ukey = UsageCacheKey {
+            org_id: None,
             host_id: "h1".to_string(),
             provider: "claude".to_string(),
             account_id: "acc-past-reset".to_string(),

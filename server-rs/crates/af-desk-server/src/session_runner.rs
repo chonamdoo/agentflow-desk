@@ -1098,6 +1098,14 @@ fn conversation_message(
     }
 }
 
+pub(crate) async fn retire_mismatched_quota(db: &Arc<DeskDb>, id: &str, generation: Option<i64>) {
+    let Some(generation) = generation else { return };
+    let id = id.to_owned();
+    if let Err(err) = run_db(db, move |db| db.discard_account_quota(&id, generation)).await {
+        eprintln!("Failed to retire mismatched quota: {err}");
+    }
+}
+
 fn mark_probe_needs_login_if_not_stale(
     data_dir: &Path,
     account_id: &str,
@@ -9367,7 +9375,7 @@ pub async fn persist_usage_snapshot(
     snapshot: Option<&CliUsageSnapshot>,
     stage: UsageStage,
 ) {
-    let Some(snapshot) = snapshot.cloned() else {
+    let Some(mut snapshot) = snapshot.cloned() else {
         return;
     };
     let stage = match snapshot.precision {
@@ -9492,6 +9500,24 @@ pub async fn persist_usage_snapshot(
                 is_resumed: codex_is_resumed,
                 is_cumulative: snapshot.is_cumulative,
             });
+            if !snapshot.rate_limits.is_empty()
+                && let Some(generation) = auth_generation.filter(|g| *g > 0)
+                && SupportedProvider::from_id(&provider).is_ok_and(|kind|
+                    kind.descriptor().quota_refresh == crate::providers::QuotaRefreshPolicy::LastTurnObserved)
+            {
+                let probe = d.data_dir().and_then(|dir|
+                    crate::provider_secrets_store::read_probes_map(dir).remove(&account_id));
+                if !probe.is_some_and(|probe| {
+                    crate::quota_summary::quota_identity_matches(
+                        Some(&probe), generation,
+                        probe.isolation_status.as_deref() != Some("host_shared"),
+                        chrono::Utc::now(),
+                    ) && started_at.is_some_and(|start| chrono::DateTime::parse_from_rfc3339(&probe.last_checked_at)
+                        .is_ok_and(|at| at.timestamp_millis() <= start))
+                }) {
+                    snapshot.rate_limits.clear();
+                }
+            }
             let limits: Vec<RecordRateLimitWindowInput> = snapshot
                 .rate_limits
                 .into_iter()
@@ -14071,6 +14097,10 @@ pub fn spawn_session_turn_holding_workspace(
                         Ok(Some(auth_generation)) => Some((target_aid, auth_generation)),
                         Ok(None) => None,
                         Err(pre_err) => {
+                            if pre_err.identity_mismatch {
+                                retire_mismatched_quota(&db, &target_aid, turn_auth_generation)
+                                    .await;
+                            }
                             skill_obs_tracker.revoke_and_capture_current(&mut session_skill_mcp);
                             reseed_guard.revert_now().await;
                             let session_lock = state.session_lock(&session.id);
@@ -16175,6 +16205,14 @@ pub fn spawn_session_turn_holding_workspace(
                                                 claude_turn_auth_generation = None;
                                             }
                                             Err(pre_err) => {
+                                                if pre_err.identity_mismatch {
+                                                    retire_mismatched_quota(
+                                                        &db,
+                                                        &b_target_aid,
+                                                        b_auth_gen,
+                                                    )
+                                                    .await;
+                                                }
                                                 if pre_err.clears_existing_login {
                                                     mark_probe_needs_login_if_not_stale(
                                                         &data_dir,

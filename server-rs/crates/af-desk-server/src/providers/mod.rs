@@ -531,6 +531,17 @@ macro_rules! supported_providers {
                 }
             }
 
+            pub fn manual_account_quota(self) -> bool {
+                self.descriptor().quota_refresh == QuotaRefreshPolicy::ManualOnly
+                    && self.account_capabilities().per_account_usage_source
+            }
+
+            pub async fn probe_manual_quota(self, ctx: &AccountIdentityProbeContext<'_>, subject: &str, org: Option<&str>) -> ManualQuotaResult {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.probe_manual_quota(ctx, subject, org).await),+
+                }
+            }
+
             /// Probes live quota / rate-limit windows for an account when supported by this provider.
             pub async fn probe_quota(
                 self,
@@ -1375,7 +1386,9 @@ impl ProviderDescriptor {
                 LoginVerification::DeferredToSession => true,
             },
             manual_refresh_only: match self.quota_refresh {
-                QuotaRefreshPolicy::NotTracked | QuotaRefreshPolicy::AutomaticProbe => false,
+                QuotaRefreshPolicy::NotTracked
+                | QuotaRefreshPolicy::LastTurnObserved
+                | QuotaRefreshPolicy::AutomaticProbe => false,
                 QuotaRefreshPolicy::ManualOnly => true,
             },
             model_refresh: match self.models.refresh {
@@ -1688,6 +1701,7 @@ pub enum ModelRefreshPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuotaRefreshPolicy {
     NotTracked,
+    LastTurnObserved,
     AutomaticProbe,
     ManualOnly,
 }
@@ -2351,8 +2365,19 @@ pub trait ModelDiscoverer {
     > + Send;
 }
 
+pub type ManualQuotaResult = Result<Option<Vec<crate::cli_turn_types::CliRateLimitWindow>>, ()>;
+
 /// Probes live quota / rate-limit windows for a provider account when supported.
 pub trait QuotaProbe {
+    fn probe_manual_quota(
+        &self,
+        _ctx: &AccountIdentityProbeContext<'_>,
+        _subject: &str,
+        _org: Option<&str>,
+    ) -> impl Future<Output = ManualQuotaResult> + Send {
+        async { Ok(None) }
+    }
+
     fn probe_quota(
         &self,
         data_dir: &Path,
@@ -2446,6 +2471,7 @@ pub struct RouteSubscriptionProbeInput<'a> {
 }
 
 pub struct SubscriptionTurnPreflightError {
+    pub identity_mismatch: bool,
     pub code: &'static str,
     pub message: String,
     pub clears_existing_login: bool,
@@ -4543,7 +4569,7 @@ pub(crate) mod tests {
         assert!(claude.supports_multi_account());
         assert!(claude.supports_individual_logout());
         assert!(claude.supports_concurrent_multi_account());
-        assert!(!claude.per_account_usage_source);
+        assert!(claude.per_account_usage_source);
         assert!(claude.latest_version_check);
         assert!(!claude.opt_in_auto_update);
 

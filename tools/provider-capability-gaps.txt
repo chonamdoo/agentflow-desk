@@ -14,8 +14,6 @@ agy subagent_stop #5016
 agy subagents #4987
 agy text_only_one_shot #5019
 claude history_hide #5010
-claude per_account_usage_source #5009
-claude quota_refresh #5009
 codex auto_edit_tool_approval #4996
 codex forbids_supervised_mutating_mcp #4996
 codex interactive_question #5001
@@ -26,8 +24,6 @@ grok af_coding_delegation #5017
 grok auto_fallback #5004
 grok history_hide #5010
 grok interactive_question #5001
-grok per_account_usage_source #5009
-grok quota_refresh #5009
 grok reports_compaction #5008
 grok room_routing #5013
 grok session_work_tools_mcp #4797

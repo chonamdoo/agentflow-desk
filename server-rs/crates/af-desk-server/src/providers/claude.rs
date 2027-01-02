@@ -1297,7 +1297,7 @@ impl ProviderAdapter for ClaudeAdapter {
             isolated_multi_profile: true,
             individual_logout: true,
             concurrent_multi_account: true,
-            per_account_usage_source: false,
+            per_account_usage_source: true,
             latest_version_check: true,
             opt_in_auto_update: false,
         };
@@ -1366,7 +1366,7 @@ impl ProviderAdapter for ClaudeAdapter {
             visual_decision: VisualDecisionSupport::EveryModel,
             boxing_decision: VisualDecisionSupport::Unsupported,
         },
-        quota_refresh: QuotaRefreshPolicy::NotTracked,
+        quota_refresh: QuotaRefreshPolicy::LastTurnObserved,
         limit_scope: REGISTRATION.limit_scope,
         min_usage_interval_secs: crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS,
         cli_sync: Some(CliSyncSpec {
@@ -1598,6 +1598,8 @@ impl ProviderAdapter for ClaudeAdapter {
             .await
             .map(|preflight| Some(preflight.auth_generation))
             .map_err(|pre_err| super::SubscriptionTurnPreflightError {
+                identity_mismatch: pre_err.failure_class
+                    == super::claude_auth::ClaudeAuthFailureClass::AccountOrgMismatch,
                 clears_existing_login: pre_err.code == "account_login_required"
                     || pre_err.failure_class.clears_existing_login(),
                 code: pre_err.code,

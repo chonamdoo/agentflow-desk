@@ -1735,7 +1735,7 @@ impl QuotaProbe for CodexAdapter {
             SupportedProvider::Codex.id(),
             account,
         )?;
-        probe_codex_quota_with(bin, env).await
+        probe_codex_quota_with(bin, env, data_dir, account).await
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1754,17 +1754,20 @@ impl QuotaProbe for CodexAdapter {
             SupportedProvider::Codex.id(),
             account,
         )?;
-        probe_codex_quota_with(bin, env).await
+        probe_codex_quota_with(bin, env, data_dir, account).await
     }
 }
 
 async fn probe_codex_quota_with(
     bin: std::path::PathBuf,
     env: ChildDiscoveryEnv,
+    data_dir: &Path,
+    account: Option<&Value>,
 ) -> Option<Vec<crate::cli_turn_types::CliRateLimitWindow>> {
     tokio::time::timeout(DISCOVERY_TIMEOUT, async {
         let mut cmd = crate::git_env::command_tokio_without_git_env(bin);
         cmd.arg("app-server")
+            .args(["-c", "mcp_servers={}", "-c", "check_for_update_on_startup=false"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -1778,9 +1781,16 @@ async fn probe_codex_quota_with(
             .get(crate::providers::ProfileDirEnv::CodexHome.env_var_name())
             .map(Path::new);
         let result = async {
-            initialize_codex_metadata_with_home(&mut stdin, &mut lines, true, expected_codex_home)
-                .await
-                .ok()?;
+            let current = initialize_codex_metadata_with_home(&mut stdin, &mut lines, true, expected_codex_home).await.ok()??;
+            if let Some(row) = account {
+                let id = row["id"].as_str()?;
+                let snapshot = crate::provider_secrets_store::read_probes_map(data_dir).remove(id)?;
+                if !crate::quota_summary::quota_identity_matches(Some(&snapshot),
+                    row["authGeneration"].as_i64()?, row["profileIsolation"] == "isolated_dir", chrono::Utc::now())
+                    || current.subject() != snapshot.bound_subject || current.org() != snapshot.bound_org {
+                    return None;
+                }
+            }
             stdin
                 .write_all(
                     b"{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"account/rateLimits/read\",\"params\":{\"excludeResetCreditDetails\":true}}\n",
@@ -2385,7 +2395,9 @@ pub async fn initialize_codex_metadata(
     lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     subscription_only: bool,
 ) -> Result<(), String> {
-    initialize_codex_metadata_with_home(stdin, lines, subscription_only, None).await
+    initialize_codex_metadata_with_home(stdin, lines, subscription_only, None)
+        .await
+        .map(|_| ())
 }
 
 pub(crate) async fn initialize_codex_metadata_with_home(
@@ -2393,7 +2405,7 @@ pub(crate) async fn initialize_codex_metadata_with_home(
     lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     subscription_only: bool,
     expected_codex_home: Option<&Path>,
-) -> Result<(), String> {
+) -> Result<Option<super::codex_auth::CodexAccountIdentity>, String> {
     stdin
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"af-desk\",\"version\":\"0.1\"}}}\n")
         .await
@@ -2439,8 +2451,9 @@ pub(crate) async fn initialize_codex_metadata_with_home(
         {
             return Err("No active ChatGPT subscription login".to_owned());
         }
+        return Ok(super::codex_auth::parse_codex_account_read_result(&response["result"]).0);
     }
-    Ok(())
+    Ok(None)
 }
 
 async fn initialize_codex_discovery(

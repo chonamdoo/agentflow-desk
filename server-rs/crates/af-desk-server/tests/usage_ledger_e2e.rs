@@ -89,6 +89,32 @@ impl Fixture {
         self.request_as(TOKEN, method, path, body).await
     }
 
+    async fn completed_room_usage(&self, room_id: &str, turns: i64) -> Value {
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let (st, usage) = self
+                    .request(
+                        Method::GET,
+                        &format!("/api/usage/sessions/room:{room_id}"),
+                        None,
+                    )
+                    .await;
+                if st == StatusCode::OK && usage["turns"].as_i64().unwrap_or(0) >= turns {
+                    let (status, room) = self
+                        .request(Method::GET, &format!("/api/rooms/{room_id}"), None)
+                        .await;
+                    assert_eq!(status, StatusCode::OK, "{room}");
+                    if room["state"] == "COMPLETED" {
+                        break usage;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("room completion and usage")
+    }
+
     async fn request_as(
         &self,
         token: &str,
@@ -829,23 +855,7 @@ async fn live_session_and_bot_turns_record_usage_ledger_and_rate_limits_automati
         .await;
     assert_eq!(status, StatusCode::OK);
 
-    tokio::time::timeout(TIMEOUT, async {
-        loop {
-            let (st, usage) = fx
-                .request(
-                    Method::GET,
-                    &format!("/api/usage/sessions/room:{room_id}"),
-                    None,
-                )
-                .await;
-            if st == StatusCode::OK && usage["turns"].as_i64().unwrap_or(0) >= 1 {
-                break usage;
-            }
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-    })
-    .await
-    .expect("single room usage");
+    fx.completed_room_usage(&room_id, 1).await;
 
     let (status, _) = fx
         .request(
@@ -856,23 +866,7 @@ async fn live_session_and_bot_turns_record_usage_ledger_and_rate_limits_automati
         .await;
     assert_eq!(status, StatusCode::OK);
 
-    let room_usage_after_drill = tokio::time::timeout(TIMEOUT, async {
-        loop {
-            let (st, usage) = fx
-                .request(
-                    Method::GET,
-                    &format!("/api/usage/sessions/room:{room_id}"),
-                    None,
-                )
-                .await;
-            if st == StatusCode::OK && usage["turns"].as_i64().unwrap_or(0) >= 3 {
-                break usage;
-            }
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-    })
-    .await
-    .expect("deep-drill room usage");
+    let room_usage_after_drill = fx.completed_room_usage(&room_id, 3).await;
     assert_eq!(
         room_usage_after_drill["turns"], 3,
         "{room_usage_after_drill}"
@@ -2364,6 +2358,22 @@ async fn agy_thinking_tokens_are_recorded_and_priced_end_to_end() {
     fx.finish().await;
 }
 
+fn write_quota_probes(fx: &Fixture, accounts: &[(&str, i64)], observed_org: &str) {
+    let probes = accounts.iter().map(|&(id, generation)| (id.to_owned(), json!({
+        "authState":"ready", "verificationState":"verified", "lastCheckedAt":Utc::now(),
+        "identitySource":"cli_status", "isolationStatus":"isolated_verified",
+        "boundSubject":format!("{:x}",Sha256::digest(format!("acct:{id}"))),
+        "identitySubject":format!("{:x}",Sha256::digest(format!("acct:{id}"))),
+        "authGeneration":generation,
+        "boundOrg":"org-a", "identityOrg":observed_org, "accountEmail":"same@example.test"
+    }))).collect::<serde_json::Map<_,_>>();
+    fs::write(
+        fx.root.join("data/provider-account-probes.json"),
+        serde_json::to_vec(&probes).unwrap(),
+    )
+    .unwrap();
+}
+
 fn paired_sql_opt_str(v: Option<&str>) -> String {
     match v {
         Some(s) => format!("'{}'", s.replace('\'', "''")),
@@ -2407,6 +2417,13 @@ async fn paired_quota_summary_matches_across_limits_and_provider_accounts_endpoi
     let obs_ts = ts(-chrono::Duration::minutes(1));
     let measured_ts = ts(-chrono::Duration::minutes(6));
     let fx = Fixture::start(&reset_weekly).await;
+    let bindings = [
+        ("acc-codex-a", 2),
+        ("acc-codex-b", 1),
+        ("acc-claude-u", 1),
+        ("acc-claude-z", 1),
+    ];
+    write_quota_probes(&fx, &bindings, "org-a");
 
     let state = fx.server.state();
     let db = state.db.as_ref().expect("db");
@@ -2510,6 +2527,78 @@ async fn paired_quota_summary_matches_across_limits_and_provider_accounts_endpoi
     assert_eq!(z_snap["limitingWindowId"], "weekly");
     assert_eq!(z_lim["resetsAt"], reset_weekly);
     assert_eq!(z_snap["resetsAt"], reset_weekly);
+    assert_eq!(z_snap["observedAt"], obs_ts);
+    assert_eq!(z_lim["observedAt"], obs_ts);
+    write_quota_probes(&fx, &bindings, "org-b");
+    for path in ["/api/usage/limits", "/api/usage/limits?headroom=new_task"] {
+        let (status, hidden) = fx.request(Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            hidden["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|w| !w["accountId"].as_str().unwrap().starts_with("acc-")),
+            "{hidden}"
+        );
+        if let Some(entries) = hidden["summary"]["entries"].as_array() {
+            for row in entries.iter().filter(|row| row["source"] == "account") {
+                assert_eq!(row["unavailableReason"], "identity_unverified");
+                assert!(row["remainingPercent"].is_null());
+            }
+        }
+    }
+    let (_, hidden) = fx
+        .request(Method::GET, "/api/provider-accounts", None)
+        .await;
+    for (id, _) in bindings {
+        let status = &paired_find_account(&hidden, id)["status"];
+        assert_eq!(status["usage"]["unavailableReason"], "identity_unverified");
+        assert!(status["quotaSnapshot"]["limitingRemainingPercent"].is_null());
+        assert_eq!(status["quotaSnapshot"]["windows"], json!([]));
+    }
+
+    let bin = fx.root.join("probe-bin");
+    fs::create_dir_all(&bin).unwrap();
+    let cli = bin.join("claude");
+    fs::write(&cli, r#"#!/bin/sh
+case "$CLAUDE_CONFIG_DIR" in
+  */profiles/u) echo '{"loggedIn":true,"authMethod":"oauth","accountId":"acc-claude-u","email":"same@example.test"}' ;;
+  *) echo '{"loggedIn":false,"authMethod":"oauth"}' ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+    fx.server.set_test_setup_probe_env(
+        Some(
+            af_desk_server::setup_status::SetupProbeEnv::for_isolated_path(
+                bin,
+                fx.root.join("empty-home"),
+                Duration::from_secs(2),
+            ),
+        ),
+        None,
+    );
+    let (status, rejected) = fx
+        .request(
+            Method::POST,
+            "/api/provider-accounts/acc-claude-u/probe?refresh=manual",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rejected}");
+    assert_eq!(rejected["ok"], false);
+    assert_eq!(
+        rejected["status"]["failureClass"], "account_org_mismatch",
+        "{rejected}"
+    );
+    write_quota_probes(&fx, &bindings, "org-a");
+    let (_, restored) = fx.request(Method::GET, "/api/usage/limits", None).await;
+    let windows = restored["windows"].as_array().unwrap();
+    assert!(
+        windows.iter().all(|w| w["accountId"] != "acc-claude-u"),
+        "{restored}"
+    );
+    assert!(windows.iter().any(|w| w["accountId"] == "acc-claude-z"));
 
     fx.finish().await;
 }
@@ -2535,6 +2624,7 @@ async fn limits_fetched_at_comes_only_from_usage_query_cache_peek() {
     })
     .expect("seed");
 
+    write_quota_probes(&fx, &[("acc-peek", 1)], "org-a");
     let (st1, lim1) = fx.request(Method::GET, "/api/usage/limits", None).await;
     assert_eq!(st1, StatusCode::OK);
     let e1 = paired_find_summary_entry(&lim1, "acc-peek");
@@ -2543,6 +2633,7 @@ async fn limits_fetched_at_comes_only_from_usage_query_cache_peek() {
     assert!(e1["nextFetchAllowedAt"].is_null());
 
     let key = af_desk_server::account_auth_runtime::UsageCacheKey {
+        org_id: Some("org-a".to_owned()),
         host_id: fx.root.join("data").display().to_string(),
         provider: "codex".to_string(),
         account_id: "acc-peek".to_string(),

@@ -1,3 +1,4 @@
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, test } from "@playwright/test";
@@ -82,6 +83,33 @@ test("PR 08 paired quota display on real af-desk-server without route mocking", 
       const genPaired = createdPaired.account.authGeneration ?? 1;
       const genRestricted = createdRestricted.account.authGeneration ?? 1;
       const genStale = createdStale.account.authGeneration ?? 1;
+
+      writeFileSync(
+        join(server.home, "provider-account-probes.json"),
+        JSON.stringify(
+          Object.fromEntries(
+            ([
+              [pairedId, genPaired],
+              [restrictedId, genRestricted],
+              [staleId, genStale],
+            ] as const).map(([id, authGeneration]) => [
+              id,
+              {
+                authState: "ready",
+                lastCheckedAt: observedAt,
+                verificationState: "verified",
+                isolationStatus: "isolated_verified",
+                identitySource: "official_cli",
+                identitySubject: id,
+                boundSubject: id,
+                identityOrg: id,
+                boundOrg: id,
+                authGeneration,
+              },
+            ]),
+          ),
+        ),
+      );
 
       insert.run(
         pairedId,

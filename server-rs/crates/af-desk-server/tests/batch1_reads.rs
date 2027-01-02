@@ -1007,6 +1007,16 @@ async fn usage_limits_and_report_satisfy_web_ios_android_and_gpui_contracts() {
 
     let expected_host_id =
         af_desk_server::static_web::resolve_environment_id(Some(&data_dir), "inst-usage");
+    std::fs::write(
+        data_dir.join("provider-account-probes.json"),
+        serde_json::json!({
+            "acc-work": {"authState":"ready","verificationState":"verified","lastCheckedAt":obs_ts,
+            "identitySource":"cli_status","isolationStatus":"isolated_verified","authGeneration":1,
+            "boundSubject":"work-id","identitySubject":"work-id"}
+        })
+        .to_string(),
+    )
+    .unwrap();
     let (st, _, raw_limits) = send_get(port, "/api/usage/limits", true).await;
     assert_eq!(st, StatusCode::OK);
     let limits: Value = serde_json::from_slice(&raw_limits).expect("limits json");
@@ -1045,7 +1055,7 @@ async fn usage_limits_and_report_satisfy_web_ios_android_and_gpui_contracts() {
     assert!(!summary.to_string().contains("profiles/work"));
     assert!(!summary.to_string().contains("vault:"));
     let windows = limits["windows"].as_array().expect("windows array");
-    assert_eq!(windows.len(), 4);
+    assert_eq!(windows.len(), 3);
 
     let claude_5h = windows
         .iter()
@@ -1076,12 +1086,7 @@ async fn usage_limits_and_report_satisfy_web_ios_android_and_gpui_contracts() {
     assert_eq!(codex_5h["stale"], true);
     assert!(codex_5h.get("accountLabel").is_none());
 
-    let agy_5h = windows
-        .iter()
-        .find(|w| w["accountId"] == "acc-agy" && w["windowId"] == "5h")
-        .expect("agy 5h");
-    assert_eq!(agy_5h["provider"], "agy");
-    assert_eq!(agy_5h["usedPercent"], 100.0);
+    assert!(windows.iter().all(|w| w["accountId"] != "acc-agy"));
     assert_eq!(limits["billing"]["agy"], "unknown");
 
     let (st, _, raw_report) = send_get(

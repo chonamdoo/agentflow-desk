@@ -811,7 +811,7 @@ async fn manual_agy_setup_reuses_host_windows_without_another_cli_call() {
             assert_eq!(row["source"], "account");
             assert_eq!(row["state"], "unknown");
             assert!(row["remainingPercent"].is_null());
-            assert_eq!(row["unavailableReason"], "manual_only");
+            assert_eq!(row["unavailableReason"], "identity_unverified");
             assert_eq!(row["manualRefreshAllowed"], false);
         }
         let rows = limits["windows"].as_array().expect("windows");
@@ -984,6 +984,26 @@ async fn host_cli_usage_summary_synthesizes_three_providers_respects_disabled_db
         assert_eq!(row["manualRefreshAllowed"], expected_manual_refresh);
     }
     assert!(!agy_calls.exists());
+    server
+        .state()
+        .batch2_state
+        .setup_status_cache
+        .invalidate_provider("codex");
+    let (_, invalidated) = http_req(port, Method::GET, "/api/usage/limits", None).await;
+    assert!(
+        invalidated["summary"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["accountId"] != "default:codex"),
+        "{invalidated}"
+    );
+    assert_eq!(
+        http_req(port, Method::GET, "/api/setup/status", None)
+            .await
+            .0,
+        StatusCode::OK
+    );
 
     fs::write(
         data.join("settings.json"),
@@ -1024,7 +1044,7 @@ async fn host_cli_usage_summary_synthesizes_three_providers_respects_disabled_db
         .iter()
         .find(|e| e["accountId"] == "acc-claude-team" && e["source"] == "account")
         .expect("acc-claude-team");
-    assert!(claude_team["unavailableReason"].is_null());
+    assert_eq!(claude_team["unavailableReason"], "identity_unverified");
     assert_eq!(claude_team["manualRefreshAllowed"], false);
     assert!(
         db_entries
@@ -1127,6 +1147,45 @@ async fn host_cli_usage_summary_synthesizes_three_providers_respects_disabled_db
         .expect("default:agy");
     assert_eq!(signed_out_agy["manualRefreshAllowed"], false);
     assert_eq!(fs::read_to_string(&agy_calls).expect("agy calls"), "hit\n");
+
+    write_fake_bin(
+        &root.join("bin"),
+        "grok",
+        r#"#!/bin/sh
+case "$1" in
+  --version) echo 'grok 2.0.31' ;;
+  whoami) if [ "$2" = --format ]; then echo '{"isAuthenticated":true,"userId":"host-user"}'; else echo 'Logged in'; fi ;;
+  usage) echo '{"usedPercent":24}' ;;
+  *) exit 1 ;;
+esac
+"#,
+    );
+    server
+        .state()
+        .batch2_state
+        .setup_status_cache
+        .invalidate_provider("grok");
+    let (status, confirmed) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts/default:grok/probe?refresh=manual",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{confirmed}");
+    assert_eq!(
+        confirmed["status"]["usage"]["limitingRemainingPercent"], 76.0,
+        "{confirmed}"
+    );
+    let (_, current) = http_req(port, Method::GET, "/api/usage/limits", None).await;
+    assert!(
+        current["summary"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["accountId"] == "default:grok" && e["limitingRemainingPercent"] == 76.0),
+        "{current}"
+    );
 
     server.shutdown().await;
     fs::remove_dir_all(root).expect("cleanup");

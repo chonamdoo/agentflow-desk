@@ -988,6 +988,12 @@ pub async fn resolve_account_runtime_env_with_generation(
             env.entry(k).or_insert(v);
         }
     }
+    let auth_generation = Some(
+        acc.get("authGeneration")
+            .and_then(Value::as_i64)
+            .unwrap_or(1)
+            .max(1),
+    );
     let auth_mode = acc.get("authMode").and_then(Value::as_str);
     if subscription_only && auth_mode != Some("subscription_cli") {
         return Err(CliTurnError::new(
@@ -1030,18 +1036,15 @@ pub async fn resolve_account_runtime_env_with_generation(
                 .preflight_subscription_turn(acc, data_dir, &probe_env)
                 .await
             {
+                if pre_err.identity_mismatch {
+                    crate::session_runner::retire_mismatched_quota(db, aid, auth_generation).await;
+                }
                 return Err(CliTurnError::new(pre_err.code, pre_err.message));
             }
         }
     } else if auth_mode == Some("subscription_cli") && is_isolated_dir {
         env_remove.extend(provider_isolated_subscription_env_removals(&norm_provider));
     }
-    let auth_generation = Some(
-        acc.get("authGeneration")
-            .and_then(Value::as_i64)
-            .unwrap_or(1)
-            .max(1),
-    );
     Ok(ResolvedAccountRuntimeEnv {
         env: ProviderAccountRuntimeEnv { env, env_remove },
         auth_generation,
