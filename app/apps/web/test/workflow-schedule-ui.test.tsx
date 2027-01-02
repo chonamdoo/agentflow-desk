@@ -1296,7 +1296,7 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
         previewCalls.push(body.timezone);
         if (body.timezone === "america/new_york") {
           return Response.json(
-            { error: "invalid_timezone", message: "unknown timezone" },
+            { error: { code: "invalid_timezone", message: "unknown timezone" } },
             { status: 400 },
           );
         }
