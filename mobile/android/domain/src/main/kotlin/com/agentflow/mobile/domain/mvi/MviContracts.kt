@@ -1387,10 +1387,11 @@ object ConnectionReducer : MviReducer<ConnectionUiState, ConnectionUiIntent, Con
             )
             is ConnectionUiIntent.ClearFailedProbe -> Reduction(
                 if (state.lastProbeHostUrl == intent.hostUrl && state.lastProbe?.reachable == false) {
+                    val keepOtherError = state.errorMessage != null && state.errorMessage != state.lastProbe?.errorMessage
                     state.copy(
                         lastProbe = null,
                         lastProbeHostUrl = null,
-                        errorMessage = null,
+                        errorMessage = if (keepOtherError) state.errorMessage else null,
                     )
                 } else {
                     state

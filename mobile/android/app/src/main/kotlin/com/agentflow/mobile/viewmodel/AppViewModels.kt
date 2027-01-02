@@ -2714,10 +2714,13 @@ class ConnectionViewModel @Inject constructor(
 
     fun clearFailedProbeForOnlineHost(hostUrl: String) {
         val current = mutableState.value
-        if (current.lastProbeHostUrl == hostUrl && current.lastProbe?.reachable == false) {
+        val activeUrl = hostRepository.activeProfile.value?.baseUrl ?: current.activeProfile?.baseUrl
+        if (activeUrl == null || activeUrl == hostUrl) {
             probeJob?.cancel()
             probeJob = null
             probeGeneration += 1L
+        }
+        if (current.lastProbeHostUrl == hostUrl && current.lastProbe?.reachable == false) {
             dispatch(ConnectionUiIntent.ClearFailedProbe(hostUrl))
         }
     }

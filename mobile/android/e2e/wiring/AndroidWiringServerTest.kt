@@ -114,6 +114,8 @@ import com.agentflow.mobile.domain.repository.NotificationReadStore
 import com.agentflow.mobile.domain.repository.PersonalAssistResult
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.usecase.ConnectRemoteHostUseCase
+import com.agentflow.mobile.domain.usecase.LoadHomeDashboardUseCase
+import com.agentflow.mobile.domain.usecase.OrderApprovalsNarrowFirstUseCase
 import com.agentflow.mobile.personal.CalendarBusyReadResult
 import com.agentflow.mobile.personal.DeviceCalendarBusyProvider
 import com.agentflow.mobile.personal.DeviceSelectedContactReader
@@ -148,6 +150,7 @@ import com.agentflow.mobile.ui.screens.UpdateStatusSection
 import com.agentflow.mobile.ui.screens.roomMemberState
 import com.agentflow.mobile.update.AppReleaseUpdateUiState
 import com.agentflow.mobile.viewmodel.ConnectionViewModel
+import com.agentflow.mobile.viewmodel.HomeViewModel
 import com.agentflow.mobile.viewmodel.NotificationsViewModel
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
@@ -1783,6 +1786,9 @@ class AndroidWiringServerTest : WiringServerCase() {
                 val slowFailStarted = CompletableDeferred<Unit>()
                 val slowFailGate = CompletableDeferred<Unit>()
                 val slowFailReturned = CompletableDeferred<Unit>()
+                val snapRaceStarted = CompletableDeferred<Unit>()
+                val snapRaceGate = CompletableDeferred<Unit>()
+                val snapRaceReturned = CompletableDeferred<Unit>()
                 val probeCallCount = AtomicInteger(0)
                 val probeRaceRepo = object : HostConnectionRepository by hostsRepo {
                     override suspend fun probeHost(baseUrl: String, bearerToken: String?): HostProbeResult {
@@ -1795,6 +1801,12 @@ class AndroidWiringServerTest : WiringServerCase() {
                                 HostProbeResult(reachable = false, errorMessage = "delayed disconnect")
                             }
                             3 -> HostProbeResult(reachable = true, serverVersion = "0.9.0", latencyMs = 5L)
+                            4 -> withContext(NonCancellable) {
+                                snapRaceStarted.complete(Unit)
+                                snapRaceGate.await()
+                                snapRaceReturned.complete(Unit)
+                                HostProbeResult(reachable = false, errorMessage = "late failure after healthy snapshot")
+                            }
                             else -> HostProbeResult(reachable = false, errorMessage = "offline")
                         }
                     }
@@ -1807,6 +1819,13 @@ class AndroidWiringServerTest : WiringServerCase() {
                 await { raceConnVm.state.value.lastProbe?.reachable == true && raceConnVm.state.value.lastProbe?.latencyMs == 5L }
                 slowFailGate.complete(Unit)
                 runBlocking { slowFailReturned.await() }
+                compose.waitForIdle()
+                assertEquals(true, raceConnVm.state.value.lastProbe?.reachable)
+                raceConnVm.probeActiveHost()
+                runBlocking { snapRaceStarted.await() }
+                raceConnVm.clearFailedProbeForOnlineHost(owner.host.baseUrl)
+                snapRaceGate.complete(Unit)
+                runBlocking { snapRaceReturned.await() }
                 compose.waitForIdle()
                 assertEquals(true, raceConnVm.state.value.lastProbe?.reachable)
                 assertTrue(
@@ -1889,22 +1908,38 @@ class AndroidWiringServerTest : WiringServerCase() {
                     liveDisconnectHostsRepo,
                     ConnectRemoteHostUseCase(liveDisconnectHostsRepo),
                 )
+                val liveDisconnectHomeVm = HomeViewModel(
+                    loadHomeDashboard = LoadHomeDashboardUseCase(
+                        liveDisconnectSnapshots,
+                        OrderApprovalsNarrowFirstUseCase(),
+                    ),
+                    hostRepository = liveDisconnectHostsRepo,
+                    sessionExpiry = SessionExpiry(),
+                    onSnapshotAlerts = {},
+                    onClearAlerts = {},
+                    onSyncPush = {},
+                    pollIntervalMs = 60_000L,
+                )
                 await {
                     liveDisconnectConnVm.state.value.lastProbeHostUrl == liveDisconnectHost.baseUrl &&
                         liveDisconnectConnVm.state.value.lastProbe?.reachable == true
                 }
-                val onlineSnapResult = runBlocking { liveDisconnectSnapshots.fetchSnapshot() }
-                assertTrue(onlineSnapResult.isSuccess)
+                liveDisconnectHomeVm.refresh()
+                await {
+                    val st = liveDisconnectHomeVm.state.value
+                    st.snapshot != null && !st.connectionLost && !st.isHostOffline
+                }
+                val onlineHomeState = liveDisconnectHomeVm.state.value
                 val onlineHostFlag = resolveHostOnline(
-                    connected = true,
-                    authExpired = false,
-                    connectionLost = false,
-                    isHostOffline = false,
+                    connected = onlineHomeState.activeHost != null,
+                    authExpired = onlineHomeState.authExpired,
+                    connectionLost = onlineHomeState.connectionLost,
+                    isHostOffline = onlineHomeState.isHostOffline,
                 )
                 val onlineReachableFlag = resolveSettingsReachable(
                     hostOnline = onlineHostFlag,
-                    snapshotLoaded = onlineSnapResult.isSuccess,
-                    homeErrorMessage = null,
+                    snapshotLoaded = onlineHomeState.snapshot != null,
+                    homeErrorMessage = onlineHomeState.errorMessage,
                     lastProbeHostUrl = liveDisconnectConnVm.state.value.lastProbeHostUrl,
                     activeHostUrl = liveDisconnectHost.baseUrl,
                     lastProbeReachable = liveDisconnectConnVm.state.value.lastProbe?.reachable,
@@ -1937,33 +1972,27 @@ class AndroidWiringServerTest : WiringServerCase() {
                 if (!liveDisconnectDesk.process.waitFor(10, TimeUnit.SECONDS)) {
                     liveDisconnectDesk.process.destroyForcibly().waitFor()
                 }
-                val offlineSnapResult = runBlocking { liveDisconnectSnapshots.fetchSnapshot() }
-                assertTrue(offlineSnapResult.isFailure)
+                liveDisconnectHomeVm.refresh()
+                await {
+                    val st = liveDisconnectHomeVm.state.value
+                    st.connectionLost || st.isHostOffline
+                }
                 liveDisconnectConnVm.probeActiveHost()
                 await {
                     liveDisconnectConnVm.state.value.lastProbeHostUrl == liveDisconnectHost.baseUrl &&
                         liveDisconnectConnVm.state.value.lastProbe?.reachable == false
                 }
-                assertFalse(
-                    resolveSettingsReachable(
-                        hostOnline = true,
-                        snapshotLoaded = true,
-                        homeErrorMessage = null,
-                        lastProbeHostUrl = liveDisconnectConnVm.state.value.lastProbeHostUrl,
-                        activeHostUrl = liveDisconnectHost.baseUrl,
-                        lastProbeReachable = liveDisconnectConnVm.state.value.lastProbe?.reachable,
-                    ),
-                )
+                val offlineHomeState = liveDisconnectHomeVm.state.value
                 val offlineHostFlag = resolveHostOnline(
-                    connected = true,
-                    authExpired = false,
-                    connectionLost = true,
-                    isHostOffline = true,
+                    connected = offlineHomeState.activeHost != null,
+                    authExpired = offlineHomeState.authExpired,
+                    connectionLost = offlineHomeState.connectionLost,
+                    isHostOffline = offlineHomeState.isHostOffline,
                 )
                 val offlineReachableFlag = resolveSettingsReachable(
                     hostOnline = offlineHostFlag,
-                    snapshotLoaded = true,
-                    homeErrorMessage = offlineSnapResult.exceptionOrNull()?.message,
+                    snapshotLoaded = offlineHomeState.snapshot != null,
+                    homeErrorMessage = offlineHomeState.errorMessage,
                     lastProbeHostUrl = liveDisconnectConnVm.state.value.lastProbeHostUrl,
                     activeHostUrl = liveDisconnectHost.baseUrl,
                     lastProbeReachable = liveDisconnectConnVm.state.value.lastProbe?.reachable,
