@@ -18,6 +18,7 @@ import {
   resolveModel,
   speedTiers,
 } from "@/components/composer/model-picker/logic";
+import { dedupeSkillIds } from "@/components/composer/skill-selection";
 import type { RecallBlockReason } from "@/lib/recall";
 
 /**
@@ -281,8 +282,10 @@ export function buildStartRequest(
   recall?: StartRecall,
   headroomSelection?: NewTaskHeadroomSelection | null,
   providers?: readonly HeadroomProviderDescriptor[],
+  pinnedSkills?: readonly string[],
 ): StartSessionRequestInit {
   const key = workKey.trim();
+  const dedupedSkills = pinnedSkills ? dedupeSkillIds(pinnedSkills) : [];
   const validHeadroom =
     !key &&
     headroomSelection &&
@@ -310,6 +313,7 @@ export function buildStartRequest(
     ...(recall?.quoteRefs?.length ? { quoteRefs: [...recall.quoteRefs] } : {}),
     ...(recall?.excludeMemoryIds?.length ? { excludeMemoryIds: [...recall.excludeMemoryIds] } : {}),
     ...(validHeadroom ? { headroomSelection: validHeadroom } : {}),
+    ...(dedupedSkills.length > 0 ? { startMeta: { pinnedSkills: dedupedSkills } } : {}),
     ...(resolved.workspace === "repo_root" ? { workspace: { mode: "repo_root" as const } } : {}),
   };
 }

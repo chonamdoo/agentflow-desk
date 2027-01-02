@@ -29,6 +29,7 @@ import {
   type PolicyDetails,
 } from "@/components/project/draft-policy-notice";
 import { NewSessionHeader } from "@/components/project/new-session-header";
+import { NewSessionSkillPicker } from "@/components/project/project-skills-approval";
 import {
   ProviderHeadroom,
   type ProviderHeadroomHandle,
@@ -264,7 +265,8 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   // Settings → Providers → Agent sessions: provider, model and effort.
   const agent = useSnapshotData((s) => s.settings.providers.agent, null);
   const draft = useNewSessionStore((s) => getNewSessionDraft(s, projectId));
-  const { setChoice, setMaterialRef, setWorkKey } = useNewSessionStore.getState();
+  const { setChoice, setMaterialRef, setPinnedSkills, setWorkKey, togglePinnedSkill } =
+    useNewSessionStore.getState();
   const accounts = useProviderAccountsList().data?.accounts;
   const billingStopped = Boolean(
     accounts?.some((item) => item.account.id === draft.choice.accountId && isBillingInactive(item)),
@@ -714,6 +716,14 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
                 }}
                 testIdPrefix="new-session-materials"
               />
+              <NewSessionSkillPicker
+                key={`skills-${project.id}`}
+                projectId={project.id}
+                provider={resolved.provider?.id ?? null}
+                selectedSkills={draft.pinnedSkills ?? []}
+                disabled={blockKind !== null || start.sending || Boolean(start.conflict)}
+                onToggleSkill={(skillId) => togglePinnedSkill(projectId, skillId)}
+              />
             </div>
             <div
               className="w-full min-w-0"
@@ -757,6 +767,12 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
           placeholder={t("newSession.placeholder")}
           newConversation
           focusOnMount={!drawerNav}
+          selectedSkills={draft.pinnedSkills}
+          onRemoveSkill={(skillId) => togglePinnedSkill(projectId, skillId)}
+          onPromoteInlineSkills={(skillIds, nextText) => {
+            setPinnedSkills(projectId, [...(draft.pinnedSkills ?? []), ...skillIds]);
+            useComposerStore.getState().setText(draftKey, nextText);
+          }}
           effortCycle={{
             enabled: canCycleEffort({
               focused: true,

@@ -1,3 +1,4 @@
+import type { Session } from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { RotateCcw } from "lucide-react";
 import { useRef, useState } from "react";
@@ -11,8 +12,17 @@ import type {
   SwarmBatchSliceStatus,
   SwarmBatchState,
 } from "@/lib/api/feature-apis";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { createOfflineApiError, isClientDisconnected } from "@/lib/offline-guard";
+import {
+  fetchPmWorkTasks,
+  pmWorkTasksKeys,
+  resumePmWorkTask,
+  type WorkTaskItem,
+  workTaskErrorMessageKo,
+  workTaskStatusMeta,
+} from "@/lib/pm-work-tasks";
 import {
   getSwarmBatchSyncEpoch,
   reconcileSwarmBatchList,
@@ -27,6 +37,7 @@ import {
   type ShownWorkflows,
   shownWorkflows,
 } from "./plan-workflow";
+import { PmWorkTasksMobileTrigger } from "./pm-work-tasks-panel";
 import { SwarmReviseForm } from "./swarm-revise";
 import { UnblockLink } from "./unblock-link";
 
@@ -167,18 +178,77 @@ export function useHasProposedSwarmBatch(
   return Boolean(reconciledData?.batches.some((batch) => batch.state === "proposed"));
 }
 
-export function SwarmApproval({ projectId, updatedAt }: { projectId: string; updatedAt: string }) {
+export function usePmHasProposedSwarm(session: Session | undefined): boolean {
+  return useHasProposedSwarmBatch(
+    session?.role === "pm" ? (session.projectId ?? undefined) : undefined,
+    session?.role === "pm" ? session.updatedAt : undefined,
+  );
+}
+
+export function PmSessionAboveComposer({ session }: { session: Session }) {
+  if (session.role !== "pm") return null;
+  return (
+    <>
+      {session.projectId ? (
+        <SwarmApproval
+          projectId={session.projectId}
+          sessionId={session.id}
+          updatedAt={session.updatedAt}
+        />
+      ) : null}
+      <PmWorkTasksMobileTrigger sessionId={session.id} />
+    </>
+  );
+}
+
+function matchWorkTaskForSlice(
+  tasks: readonly WorkTaskItem[] | undefined,
+  batchId: string,
+  slice: SwarmBatchSliceDetail,
+): WorkTaskItem | undefined {
+  if (!tasks || tasks.length === 0) return undefined;
+  return (
+    tasks.find((task) => task.id === slice.sliceId) ??
+    tasks.find((task) => task.batchId === batchId && task.ref === slice.ref)
+  );
+}
+
+export function SwarmApproval({
+  projectId,
+  sessionId,
+  updatedAt,
+}: {
+  projectId: string;
+  sessionId?: string;
+  updatedAt: string;
+}) {
   const { lang, t } = useI18n();
   const { orchestration } = useClient();
   const cache = useQueryClient();
+  const workTasksEnabled = isCapabilityAvailable(useCapabilities(), "sessions.pm_work_tasks");
   const inFlightBatchesRef = useRef<Set<string>>(new Set());
   const actionLocked = useConnectionStore((s) => draftsLocked(s) || s.hostMode !== "normal");
 
   const { query: batchesQuery, reconciledData } = useSwarmBatchesQuery(projectId, updatedAt);
+  const workTasksQuery = useQuery({
+    queryKey: pmWorkTasksKeys.list(sessionId ?? ""),
+    queryFn: ({ signal }) => fetchPmWorkTasks(sessionId ?? "", signal),
+    enabled: Boolean(sessionId && workTasksEnabled),
+    retry: false,
+  });
+  const sharedTasks =
+    workTasksQuery.data &&
+    workTasksQuery.data.sessionId === sessionId &&
+    workTasksQuery.data.projectId === projectId
+      ? workTasksQuery.data.tasks
+      : undefined;
 
   const settleBatch = async (scopeProjectId: string, batchId: string) => {
     try {
       await settleSwarmBatchesRefresh(cache, scopeProjectId);
+      if (sessionId) {
+        await cache.invalidateQueries({ queryKey: pmWorkTasksKeys.all(sessionId) });
+      }
     } finally {
       inFlightBatchesRef.current.delete(batchId);
     }
@@ -255,6 +325,34 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
     onSettled: (_data, _error, { scopeProjectId, batchId }) => settleBatch(scopeProjectId, batchId),
   });
 
+  const resumeSingleTask = useMutation({
+    networkMode: "always",
+    retry: false,
+    mutationFn: ({
+      targetSessionId,
+      taskId,
+    }: {
+      scopeProjectId: string;
+      batchId: string;
+      targetSessionId: string;
+      taskId: string;
+    }) => {
+      if (isClientDisconnected()) return Promise.reject(createOfflineApiError(lang));
+      return resumePmWorkTask(targetSessionId, taskId);
+    },
+    onSuccess: () => {
+      toast.success(
+        t("role.swarmRetrySummary", {
+          retried: 1,
+          preserved: 0,
+          unknown: 0,
+        }),
+      );
+    },
+    onError: (error) => toast.error(workTaskErrorMessageKo(error)),
+    onSettled: (_data, _error, { scopeProjectId, batchId }) => settleBatch(scopeProjectId, batchId),
+  });
+
   const refreshFailed = batchesQuery.isError;
   const [revisingBatchId, setRevisingBatchId] = useState<string | null>(null);
 
@@ -289,6 +387,7 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
     decide.isPending ||
     revise.isPending ||
     retry.isPending ||
+    resumeSingleTask.isPending ||
     batchesQuery.isFetching ||
     batchesQuery.isPlaceholderData ||
     refreshFailed;
@@ -318,6 +417,25 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
       planSha: batch.planSha,
       sliceRefs: refs,
     });
+  };
+
+  const handleRetrySingleSlice = (
+    batch: SwarmBatchDetail,
+    slice: SwarmBatchSliceDetail,
+    matchedTask: WorkTaskItem | undefined,
+  ) => {
+    if (sessionId && matchedTask?.canResume) {
+      if (!canAct()) return;
+      inFlightBatchesRef.current.add(batch.batchId);
+      resumeSingleTask.mutate({
+        scopeProjectId: projectId,
+        batchId: batch.batchId,
+        targetSessionId: sessionId,
+        taskId: matchedTask.id,
+      });
+      return;
+    }
+    handleRetry(batch, [slice.ref]);
   };
 
   const loadErrorNotice = refreshFailed ? (
@@ -394,16 +512,36 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
 
             <ul className="space-y-2">
               {batch.slices.map((slice) => {
+                const matchedTask = matchWorkTaskForSlice(sharedTasks, batch.batchId, slice);
+                const sharedMeta = matchedTask
+                  ? workTaskStatusMeta(matchedTask.status, matchedTask.reason)
+                  : null;
                 const statusMeta = sliceStatusMeta(slice.status);
+                const displayedLabel = sharedMeta ? sharedMeta.labelKo : t(statusMeta.labelKey);
+                const displayedTone: DsStatusTone = sharedMeta ? sharedMeta.tone : statusMeta.tone;
                 const sliceIsUnknown = isUnknownSlice(slice);
                 const sliceCanRetry =
-                  !isProposed && isSliceRetryEligible(slice) && slice.ref.trim().length > 0;
+                  !isProposed &&
+                  (sliceIsUnknown
+                    ? slice.retryable && slice.ref.trim().length > 0
+                    : matchedTask
+                      ? sharedMeta?.tone !== "done" &&
+                        sharedMeta?.tone !== "running" &&
+                        (matchedTask.canResume ||
+                          (isSliceRetryEligible(slice) && slice.ref.trim().length > 0))
+                      : isSliceRetryEligible(slice) && slice.ref.trim().length > 0);
 
                 return (
                   <li
                     key={slice.ref}
                     data-testid={`swarm-slice-${slice.ref}`}
-                    data-slice-status={slice.status}
+                    data-slice-status={
+                      sliceIsUnknown
+                        ? slice.status
+                        : matchedTask
+                          ? matchedTask.status
+                          : slice.status
+                    }
                     data-slice-state={slice.state}
                     className="space-y-1 break-words rounded-[var(--r-md)] border border-line bg-s2/50 p-2"
                   >
@@ -415,10 +553,10 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
                         </span>
                         {!isProposed && (
                           <Badge
-                            tone={statusMeta.tone}
+                            tone={displayedTone}
                             data-testid={`swarm-slice-status-${slice.ref}`}
                           >
-                            {t(statusMeta.labelKey)}
+                            {displayedLabel}
                           </Badge>
                         )}
                         {slice.attemptCount > 1 && (
@@ -434,7 +572,7 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
                           data-testid={`swarm-slice-retry-${slice.ref}`}
                           aria-label={`${t("role.swarmRetrySlice")} ${slice.ref}`}
                           disabled={isBusy || actionLocked}
-                          onClick={() => handleRetry(batch, [slice.ref])}
+                          onClick={() => handleRetrySingleSlice(batch, slice, matchedTask)}
                         >
                           {t("role.swarmRetrySlice")}
                         </Button>

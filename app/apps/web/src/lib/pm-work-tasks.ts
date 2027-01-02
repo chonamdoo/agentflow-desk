@@ -65,6 +65,39 @@ const WorkTaskAttemptSchema = z.object({
   skillEvidence: OptionalSkillEvidenceSchema,
 });
 
+const TeamChildrenCountsSchema = z.object({
+  running: z.number().int().nonnegative(),
+  waiting: z.number().int().nonnegative(),
+  blocked: z.number().int().nonnegative(),
+  done: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+  cancelled: z.number().int().nonnegative(),
+  unconfirmed: z.number().int().nonnegative(),
+});
+
+const SessionTeamSummarySchema = z.object({
+  state: z.string().min(1),
+  stopReason: z.string().nullable().optional().default(null),
+  usedTokens: z.number().int().nonnegative(),
+  limitTokens: z.number().int().nonnegative(),
+  usageComplete: z.boolean(),
+});
+
+const TeamChildItemSchema = z.object({
+  id: z.string().min(1),
+  parentId: z.string().nullable().optional().default(null),
+  title: z.string().nullable().optional().default(null),
+  role: z.string().nullable().optional().default(null),
+  model: z.string().nullable().optional().default(null),
+  status: z.string().min(1),
+  waiting: z.string().nullable().optional().default(null),
+  unconfirmed: z.boolean().optional().default(false),
+  summary: z.string().nullable().optional().default(null),
+  totalTokens: z.number().int().nonnegative().nullable().optional().default(null),
+  startedAt: z.string().nullable().optional().default(null),
+  endedAt: z.string().nullable().optional().default(null),
+});
+
 const WorkTaskItemSchema = z.object({
   id: z.string().min(1),
   ref: z.string(),
@@ -92,6 +125,9 @@ const WorkTaskItemSchema = z.object({
   unblock: z.string().nullable().optional(),
   request: WorkTaskRequestSummarySchema.nullable(),
   skillEvidence: OptionalSkillEvidenceSchema,
+  children: TeamChildrenCountsSchema.nullable().optional(),
+  team: SessionTeamSummarySchema.nullable().optional(),
+  unobserved: z.array(z.string()).optional(),
 });
 
 export const WorkTaskListResponseSchema = z.object({
@@ -102,6 +138,9 @@ export const WorkTaskListResponseSchema = z.object({
   pm: z.object({
     answerCount: z.number().int().nonnegative(),
     latestAnswerAt: z.string().nullable(),
+    children: TeamChildrenCountsSchema.nullable().optional(),
+    team: SessionTeamSummarySchema.nullable().optional(),
+    unobserved: z.array(z.string()).optional(),
   }),
   tasks: z.array(WorkTaskItemSchema),
 });
@@ -111,6 +150,7 @@ export const WorkTaskDetailResponseSchema = z.object({
   request: WorkTaskRequestDetailSchema.nullable(),
   result: WorkTaskResultSchema.nullable(),
   attempts: z.array(WorkTaskAttemptSchema).optional(),
+  childItems: z.array(TeamChildItemSchema).optional(),
 });
 
 const WorkTaskMutationResponseSchema = z.object({
@@ -125,6 +165,9 @@ export type WorkTaskListResponse = z.infer<typeof WorkTaskListResponseSchema>;
 export type WorkTaskDetailResponse = z.infer<typeof WorkTaskDetailResponseSchema>;
 export type WorkTaskMutationResponse = z.infer<typeof WorkTaskMutationResponseSchema>;
 export type WorkTaskAttempt = z.infer<typeof WorkTaskAttemptSchema>;
+export type TeamChildrenCounts = z.infer<typeof TeamChildrenCountsSchema>;
+export type SessionTeamSummary = z.infer<typeof SessionTeamSummarySchema>;
+export type TeamChildItem = z.infer<typeof TeamChildItemSchema>;
 
 export const pmWorkTasksKeys = {
   all: (sessionId: string) => ["pm-work-tasks", sessionId] as const,
@@ -852,4 +895,108 @@ export function formatRequestContentSummary(content: Record<string, unknown>): s
   const raw = content.content;
   if (typeof raw === "string" && raw.trim().length > 0) return raw.trim();
   return null;
+}
+
+const TEAM_STATE_META: Readonly<Record<string, WorkTaskStatusMeta>> = {
+  running: { labelKo: "팀 진행 중", tone: "running" },
+  stopping: { labelKo: "팀 멈추는 중", tone: "needs" },
+  stopped: { labelKo: "팀 멈춤", tone: "idle" },
+  finished: { labelKo: "팀 완료", tone: "done" },
+};
+
+const TEAM_STOP_REASON_LABELS: Readonly<Record<string, string>> = {
+  user: "사용자가 멈춤",
+  estop: "비상 정지",
+  budget: "사용량 상한 도달",
+  timeout: "시간 상한 도달",
+  server_restarted: "서버 재시작으로 중단",
+  denied: "승인 거절",
+};
+
+export function teamStateMeta(state: string): WorkTaskStatusMeta {
+  return Object.hasOwn(TEAM_STATE_META, state)
+    ? (TEAM_STATE_META[state] ?? { labelKo: "확인할 수 없음", tone: "needs" })
+    : { labelKo: "확인할 수 없음", tone: "needs" };
+}
+
+export function teamStopReasonLabelKo(reason: string | null | undefined): string | null {
+  if (!reason) return null;
+  return Object.hasOwn(TEAM_STOP_REASON_LABELS, reason)
+    ? (TEAM_STOP_REASON_LABELS[reason] ?? "확인할 수 없음")
+    : "확인할 수 없음";
+}
+
+export function isTeamLimitStopped(team: SessionTeamSummary | null | undefined): boolean {
+  return Boolean(
+    team &&
+      team.state === "stopped" &&
+      (team.stopReason === "budget" || team.stopReason === "timeout"),
+  );
+}
+
+export function formatTeamTokensKo(team: SessionTeamSummary): string {
+  const used = team.usedTokens.toLocaleString("ko-KR");
+  const limit = team.limitTokens.toLocaleString("ko-KR");
+  return team.usageComplete ? `${used} / ${limit} 토큰` : `약 ${used} / ${limit} 토큰 (미확정)`;
+}
+
+export function hasUnobservedField(
+  unobserved: readonly string[] | undefined,
+  field: "todo" | "children" | "changedFiles",
+): boolean {
+  return Boolean(unobserved?.includes(field));
+}
+
+export function summarizeTeamChildrenParts(
+  children: TeamChildrenCounts | null | undefined,
+  unobserved?: readonly string[],
+): string[] {
+  if (hasUnobservedField(unobserved, "children")) {
+    return ["확인할 수 없음"];
+  }
+  if (!children) return [];
+  const entries: readonly [string, number][] = [
+    ["진행", children.running],
+    ["대기", children.waiting],
+    ["한도 막힘", children.blocked],
+    ["완료", children.done],
+    ["실패", children.failed],
+    ["취소", children.cancelled],
+    ["확인할 수 없음", children.unconfirmed],
+  ];
+  return entries.filter(([, count]) => count > 0).map(([label, count]) => `${label} ${count}`);
+}
+
+export function hasVisibleTeamState(
+  target:
+    | {
+        readonly team?: SessionTeamSummary | null;
+        readonly children?: TeamChildrenCounts | null;
+        readonly unobserved?: readonly string[];
+      }
+    | null
+    | undefined,
+): boolean {
+  if (!target) return false;
+  if (target.team) return true;
+  if (hasUnobservedField(target.unobserved, "children")) return true;
+  return summarizeTeamChildrenParts(target.children, target.unobserved).length > 0;
+}
+
+export function teamMemberStatusMeta(
+  member: Pick<TeamChildItem, "status" | "waiting" | "unconfirmed">,
+): WorkTaskStatusMeta {
+  if (member.unconfirmed) {
+    return { labelKo: "확인할 수 없음", tone: "needs" };
+  }
+  if (member.status === "in_progress") {
+    if (member.waiting === "approval") return { labelKo: "승인 대기", tone: "needs" };
+    if (member.waiting === "usage_limit") return { labelKo: "한도 대기", tone: "needs" };
+    if (member.waiting === "turn") return { labelKo: "차례 대기", tone: "needs" };
+    return { labelKo: "진행 중", tone: "running" };
+  }
+  if (member.status === "completed") return { labelKo: "완료", tone: "done" };
+  if (member.status === "failed") return { labelKo: "실패", tone: "failed" };
+  if (member.status === "cancelled") return { labelKo: "취소됨", tone: "idle" };
+  return { labelKo: "확인할 수 없음", tone: "needs" };
 }

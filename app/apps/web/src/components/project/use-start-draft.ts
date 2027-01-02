@@ -488,6 +488,7 @@ export function useStartDraft(
         recall,
         replaced ? null : attempt.origin.headroomSelection,
         queryClient.getQueryData<Snapshot>(snapshotKey)?.providers,
+        submitted.options.pinnedSkills,
       );
       recallSent(submitted, request);
       const result = await client.startSession(

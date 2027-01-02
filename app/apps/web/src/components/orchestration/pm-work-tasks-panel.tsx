@@ -14,6 +14,7 @@ import { listQueryFailed, QueryErrorAlert } from "@/components/common/query-erro
 import { NaraNote, type NaraNoteTone, NaraSheet } from "@/components/nara";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
+import { useClient } from "@/lib/api";
 import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import {
   createOfflineApiError,
@@ -23,14 +24,25 @@ import {
 import {
   fetchPmWorkTaskDetail,
   fetchPmWorkTasks,
+  formatTeamTokensKo,
   formatWorkTaskElapsedKo,
+  hasUnobservedField,
+  hasVisibleTeamState,
+  isTeamLimitStopped,
   matchesWorkTaskFilter,
   pausePmWorkTask,
   pmWorkTasksKeys,
   recordPmAnswerCountSeen,
   resolveScopedSkillEvidence,
   resumePmWorkTask,
+  type SessionTeamSummary,
+  summarizeTeamChildrenParts,
   summarizeWorkTasks,
+  type TeamChildItem,
+  type TeamChildrenCounts,
+  teamMemberStatusMeta,
+  teamStateMeta,
+  teamStopReasonLabelKo,
   type WorkTaskFilter,
   type WorkTaskItem,
   type WorkTaskResult,
@@ -47,6 +59,7 @@ import {
 } from "@/lib/snapshot-inbox";
 import { cn } from "@/lib/utils";
 import { useResponsiveSnapshot, useVirtualViewport } from "@/lib/viewport";
+import { useComposerStore } from "@/stores/composer";
 import { draftsLocked, type SocketState, useConnectionStore } from "@/stores/connection";
 import { UnblockLink } from "./unblock-link";
 
@@ -380,12 +393,25 @@ function SkillEvidenceSection({
   compact?: boolean;
 }) {
   const model = toSkillEvidenceViewModel(evidence, { isChecks, connectionStale, readError });
+  const selectiveUnsupported = Boolean(
+    evidence &&
+      (evidence.reason === "skill_transport_unsupported" ||
+        evidence.reason === "skill_mcp_v2_unsupported"),
+  );
 
   return (
     <div data-testid={testId} className="space-y-1 text-[length:var(--t-3xs)]">
       <div className="flex flex-wrap items-center gap-1.5">
         <span className="text-[var(--fg3,var(--muted-foreground))]">스킬 근거</span>
         <span className={cn("font-medium", statusTextToneClass(model.tone))}>{model.label}</span>
+        {selectiveUnsupported ? (
+          <span
+            data-testid="pm-skill-selective-unsupported"
+            className="rounded-[var(--r-pill)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-1.5 py-0.5 text-[var(--fg2,var(--muted-foreground))]"
+          >
+            선택형 미지원
+          </span>
+        ) : null}
         <span className="text-[var(--fg3,var(--muted-foreground))]">읽음 미확인</span>
       </div>
       {model.note ? (
@@ -537,6 +563,242 @@ function statusTextToneClass(tone: WorkTaskTone): string {
   if (tone === "done") return "text-[var(--done,var(--status-done))]";
   if (tone === "failed") return "text-[var(--failed,var(--status-failed))]";
   return "text-[var(--fg2,var(--muted-foreground))]";
+}
+
+function PmTeamSummaryCard({
+  sessionId,
+  team,
+  childrenCounts,
+  unobserved,
+  locked,
+}: {
+  sessionId: string;
+  team: SessionTeamSummary | null | undefined;
+  childrenCounts: TeamChildrenCounts | null | undefined;
+  unobserved: readonly string[] | undefined;
+  locked: boolean;
+}) {
+  const client = useClient();
+  const queryClient = useQueryClient();
+  const [continuing, setContinuing] = useState(false);
+  const [continueError, setContinueError] = useState<string | null>(null);
+  const activeSessionRef = useRef(sessionId);
+  activeSessionRef.current = sessionId;
+  const visible = hasVisibleTeamState({ team, children: childrenCounts, unobserved });
+  if (!visible) return null;
+
+  const stateMeta = team
+    ? teamStateMeta(team.state)
+    : { labelKo: "확인할 수 없음", tone: "needs" as const };
+  const stopLabel = team ? teamStopReasonLabelKo(team.stopReason) : null;
+  const memberParts = summarizeTeamChildrenParts(childrenCounts, unobserved);
+  const limitStopped = isTeamLimitStopped(team);
+
+  const handleContinue = async () => {
+    if (locked || continuing) return;
+    const targetSessionId = sessionId;
+    setContinueError(null);
+    if (client.restartResume) {
+      setContinuing(true);
+      try {
+        const resumable = await client.restartResume.isResumable(targetSessionId);
+        if (activeSessionRef.current !== targetSessionId) return;
+        if (resumable) {
+          await client.restartResume.resume(targetSessionId);
+          if (activeSessionRef.current !== targetSessionId) return;
+          await queryClient.invalidateQueries({ queryKey: pmWorkTasksKeys.list(targetSessionId) });
+          return;
+        }
+      } catch (err) {
+        if (activeSessionRef.current !== targetSessionId) return;
+        setContinueError(err instanceof Error ? err.message : "이어 하기에 실패했어요.");
+        return;
+      } finally {
+        if (activeSessionRef.current === targetSessionId) {
+          setContinuing(false);
+        }
+      }
+    }
+    if (activeSessionRef.current !== targetSessionId) return;
+    useComposerStore.getState().focus();
+  };
+
+  return (
+    <div
+      data-testid="pm-team-summary-card"
+      className="mb-2 space-y-1.5 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--paper,var(--background))] p-2.5"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-1.5">
+        <span className="text-[length:var(--t-2xs)] font-semibold text-[var(--fg,var(--foreground))]">
+          팀 현황
+        </span>
+        <div className="flex flex-wrap items-center gap-1">
+          <span
+            data-testid="pm-team-state-badge"
+            className={cn(
+              "inline-flex shrink-0 items-center rounded-[var(--r-pill)] border px-2 py-0.5 text-[length:var(--t-3xs)] font-medium",
+              statusToneClass(stateMeta.tone),
+            )}
+          >
+            {stateMeta.labelKo}
+          </span>
+          {stopLabel ? (
+            <span
+              data-testid="pm-team-stop-reason"
+              className="inline-flex shrink-0 items-center rounded-[var(--r-pill)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2 py-0.5 text-[length:var(--t-3xs)] text-[var(--fg2,var(--muted-foreground))]"
+            >
+              {stopLabel}
+            </span>
+          ) : null}
+        </div>
+      </div>
+      {memberParts.length > 0 ? (
+        <p
+          data-testid="pm-team-children-counts"
+          className="break-words text-[length:var(--t-3xs)] tabular-nums text-[var(--fg2,var(--muted-foreground))]"
+        >
+          팀원 · {memberParts.join(" · ")}
+        </p>
+      ) : null}
+      {team ? (
+        <p
+          data-testid="pm-team-usage"
+          className="break-words text-[length:var(--t-3xs)] tabular-nums text-[var(--fg3,var(--muted-foreground))]"
+        >
+          {formatTeamTokensKo(team)}
+        </p>
+      ) : null}
+      {limitStopped ? (
+        <div className="pt-1">
+          <Button
+            type="button"
+            size="xs"
+            variant="default"
+            data-testid="pm-team-continue-btn"
+            disabled={locked || continuing}
+            onClick={() => void handleContinue()}
+            className="min-h-8 pointer-coarse:min-h-11"
+          >
+            <Play className="size-3" aria-hidden="true" />
+            {continuing ? "이어 하는 중…" : "이어 하기"}
+          </Button>
+        </div>
+      ) : null}
+      {continueError ? (
+        <p role="alert" className="text-[length:var(--t-3xs)] text-[var(--failed)]">
+          {continueError}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+function TeamMembersDetailSection({
+  taskId,
+  team,
+  childrenCounts,
+  unobserved,
+  childItems,
+}: {
+  taskId: string;
+  team: SessionTeamSummary | null | undefined;
+  childrenCounts: TeamChildrenCounts | null | undefined;
+  unobserved: readonly string[] | undefined;
+  childItems: readonly TeamChildItem[] | undefined;
+}) {
+  const members = childItems ?? [];
+  const hasTeam = hasVisibleTeamState({ team, children: childrenCounts, unobserved });
+  if (!hasTeam && members.length === 0) return null;
+
+  const stateMeta = team ? teamStateMeta(team.state) : null;
+  const stopLabel = team ? teamStopReasonLabelKo(team.stopReason) : null;
+  const countParts = summarizeTeamChildrenParts(childrenCounts, unobserved);
+
+  return (
+    <div
+      data-testid={`pm-work-task-team-members-${taskId}`}
+      className="space-y-1.5 border-t border-[var(--line,var(--border))] pt-2"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-1.5">
+        <p className="font-medium text-[var(--fg,var(--foreground))]">팀원</p>
+        <div className="flex flex-wrap items-center gap-1">
+          {stateMeta ? (
+            <span
+              className={cn(
+                "inline-flex items-center rounded-[var(--r-pill)] border px-1.5 py-0.5 text-[length:var(--t-3xs)] font-medium",
+                statusToneClass(stateMeta.tone),
+              )}
+            >
+              {stateMeta.labelKo}
+            </span>
+          ) : null}
+          {stopLabel ? (
+            <span className="text-[length:var(--t-3xs)] text-[var(--fg3,var(--muted-foreground))]">
+              {stopLabel}
+            </span>
+          ) : null}
+        </div>
+      </div>
+      {countParts.length > 0 ? (
+        <p className="break-words text-[length:var(--t-3xs)] tabular-nums text-[var(--fg2,var(--muted-foreground))]">
+          {countParts.join(" · ")}
+        </p>
+      ) : null}
+      {team ? (
+        <p className="break-words text-[length:var(--t-3xs)] tabular-nums text-[var(--fg3,var(--muted-foreground))]">
+          {formatTeamTokensKo(team)}
+        </p>
+      ) : null}
+      {members.length > 0 ? (
+        <ul className="space-y-1">
+          {members.map((member) => {
+            const mMeta = teamMemberStatusMeta(member);
+            const title = sanitizeEvidenceText(member.title || member.role || member.id);
+            const summary = member.summary ? sanitizeEvidenceText(member.summary) : null;
+            return (
+              <li
+                key={member.id}
+                data-testid={`pm-team-member-${member.id}`}
+                data-unconfirmed={member.unconfirmed ? "true" : "false"}
+                className={cn(
+                  "space-y-0.5 rounded-[var(--r-sm)] bg-[var(--s2,var(--muted))] px-2 py-1.5 text-[length:var(--t-3xs)]",
+                  member.parentId && "ml-3",
+                )}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <span className="min-w-0 flex-1 break-words font-medium text-[var(--fg,var(--foreground))]">
+                    {title}
+                    {member.role && member.title ? ` · ${sanitizeEvidenceText(member.role)}` : ""}
+                  </span>
+                  <span
+                    className={cn(
+                      "inline-flex shrink-0 items-center rounded-[var(--r-pill)] border px-1.5 py-0.5 font-medium",
+                      statusToneClass(mMeta.tone),
+                    )}
+                  >
+                    {mMeta.labelKo}
+                  </span>
+                </div>
+                {summary ? (
+                  <p className="break-words text-[var(--fg2,var(--muted-foreground))]">{summary}</p>
+                ) : null}
+                {member.model || member.totalTokens !== null ? (
+                  <p className="break-words tabular-nums text-[var(--fg3,var(--muted-foreground))]">
+                    {[
+                      ...(member.model ? [sanitizeEvidenceText(member.model)] : []),
+                      ...(member.totalTokens !== null
+                        ? [`${member.totalTokens.toLocaleString("ko-KR")} 토큰`]
+                        : []),
+                    ].join(" · ")}
+                  </p>
+                ) : null}
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
+    </div>
+  );
 }
 
 function ResultsSummaryCard({ tasks }: { tasks: readonly WorkTaskItem[] }) {
@@ -767,7 +1029,7 @@ function WorkTaskDetailBody({
     );
   }
 
-  const { task: detailTask, request, result, attempts } = detailQuery.data;
+  const { task: detailTask, request, result, attempts, childItems } = detailQuery.data;
   const requestSummary = request ? formatSafeRequestSummary(request.content) : null;
   const resultSummary = result ? formatSafeRequestSummary(result.content) : null;
   const isChecks = detailTask.completion === "checks";
@@ -802,6 +1064,14 @@ function WorkTaskDetailBody({
         scopeMatches={detailScopeMatches}
         connectionStale={effectiveStale}
         readError={detailQuery.isError}
+      />
+
+      <TeamMembersDetailSection
+        taskId={expectedTask.id}
+        team={detailTask.team}
+        childrenCounts={detailTask.children}
+        unobserved={detailTask.unobserved}
+        childItems={childItems}
       />
 
       {request ? (
@@ -915,6 +1185,12 @@ function WorkTaskRow({
   const busy = busyTaskId === task.id;
   const disabled = locked || busyTaskId !== null;
   const isRetryFailed = meta.tone === "failed";
+  const limitStopped = isTeamLimitStopped(task.team);
+  const teamState = task.team ? teamStateMeta(task.team.state) : null;
+  const teamStopLabel = task.team ? teamStopReasonLabelKo(task.team.stopReason) : null;
+  const teamMemberParts = summarizeTeamChildrenParts(task.children, task.unobserved);
+  const unobservedTodo = hasUnobservedField(task.unobserved, "todo");
+  const unobservedFiles = hasUnobservedField(task.unobserved, "changedFiles");
   const safeTitle = sanitizeEvidenceText(task.title);
   const safeActivity = task.activity ? sanitizeEvidenceText(task.activity) : null;
 
@@ -988,10 +1264,33 @@ function WorkTaskRow({
               <span className="tabular-nums">
                 할 일 {task.todo.done}/{task.todo.total}
               </span>
+            ) : unobservedTodo ? (
+              <span data-testid={`pm-work-task-unobserved-todo-${task.id}`}>
+                할 일 확인할 수 없음
+              </span>
             ) : null}
             {elapsed ? <span className="tabular-nums">{elapsed}</span> : null}
             {task.changedFiles !== null ? (
               <span className="tabular-nums">바뀐 파일 {task.changedFiles}</span>
+            ) : unobservedFiles ? (
+              <span data-testid={`pm-work-task-unobserved-files-${task.id}`}>
+                바뀐 파일 확인할 수 없음
+              </span>
+            ) : null}
+            {teamState || teamMemberParts.length > 0 ? (
+              <span
+                data-testid={`pm-work-task-team-${task.id}`}
+                className={cn(
+                  "break-words font-medium",
+                  teamState ? statusTextToneClass(teamState.tone) : "text-[var(--needs)]",
+                )}
+              >
+                {[
+                  ...(teamState ? [teamState.labelKo] : ["팀원"]),
+                  ...(teamStopLabel ? [teamStopLabel] : []),
+                  ...teamMemberParts,
+                ].join(" · ")}
+              </span>
             ) : null}
             {task.waitingFor.length > 0 ? (
               <span className="break-words">
@@ -1002,45 +1301,62 @@ function WorkTaskRow({
         </div>
 
         <div className="flex flex-wrap items-center gap-1">
-          <UnblockLink unblock={task.unblock} projectId={projectId} />
-          {task.canPause ? (
+          {limitStopped ? (
             <Button
               type="button"
-              variant="outline"
+              variant="default"
               size="xs"
               className="min-h-8 pointer-coarse:min-h-11"
-              data-testid={`pm-work-task-pause-${task.id}`}
-              disabled={disabled}
-              onClick={onPause}
-            >
-              <Pause className="size-3" aria-hidden="true" />
-              {busy ? "멈추는 중…" : "멈추기"}
-            </Button>
-          ) : null}
-          {task.canResume ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              className="min-h-8 pointer-coarse:min-h-11"
-              data-testid={`pm-work-task-resume-${task.id}`}
-              disabled={disabled}
+              data-testid={`pm-work-task-continue-${task.id}`}
+              disabled={disabled || !task.canResume}
               onClick={onResume}
             >
-              {isRetryFailed ? (
-                <RotateCcw className="size-3" aria-hidden="true" />
-              ) : (
-                <Play className="size-3" aria-hidden="true" />
-              )}
-              {busy
-                ? isRetryFailed
-                  ? "다시 시도 중…"
-                  : "이어 가는 중…"
-                : isRetryFailed
-                  ? "다시 시도"
-                  : "이어 가기"}
+              <Play className="size-3" aria-hidden="true" />
+              {busy ? "이어 하는 중…" : "이어 하기"}
             </Button>
-          ) : null}
+          ) : (
+            <>
+              <UnblockLink unblock={task.unblock} projectId={projectId} />
+              {task.canPause ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  className="min-h-8 pointer-coarse:min-h-11"
+                  data-testid={`pm-work-task-pause-${task.id}`}
+                  disabled={disabled}
+                  onClick={onPause}
+                >
+                  <Pause className="size-3" aria-hidden="true" />
+                  {busy ? "멈추는 중…" : "멈추기"}
+                </Button>
+              ) : null}
+              {task.canResume ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  className="min-h-8 pointer-coarse:min-h-11"
+                  data-testid={`pm-work-task-resume-${task.id}`}
+                  disabled={disabled}
+                  onClick={onResume}
+                >
+                  {isRetryFailed ? (
+                    <RotateCcw className="size-3" aria-hidden="true" />
+                  ) : (
+                    <Play className="size-3" aria-hidden="true" />
+                  )}
+                  {busy
+                    ? isRetryFailed
+                      ? "다시 시도 중…"
+                      : "이어 가는 중…"
+                    : isRetryFailed
+                      ? "다시 시도"
+                      : "이어 가기"}
+                </Button>
+              ) : null}
+            </>
+          )}
           <Button
             type="button"
             variant="ghost"
@@ -1220,7 +1536,8 @@ function PmWorkTasksPanelEnabled({
   });
 
   const failed = listQueryFailed(listQuery);
-  if (!data || data.tasks.length === 0) {
+  const showPmTeam = Boolean(data && hasVisibleTeamState(data.pm));
+  if (!data || (data.tasks.length === 0 && !showPmTeam)) {
     if (!failed) return null;
     return (
       <section
@@ -1346,74 +1663,88 @@ function PmWorkTasksPanelEnabled({
 
       {(variant !== "inline" || open) && (
         <>
+          <PmTeamSummaryCard
+            key={sessionId}
+            sessionId={sessionId}
+            team={pm.team}
+            childrenCounts={pm.children}
+            unobserved={pm.unobserved}
+            locked={locked || targetMismatch}
+          />
           <ResultsSummaryCard tasks={tasks} />
 
-          <fieldset
-            aria-label="작업 상태 필터"
-            data-testid="pm-work-tasks-filters"
-            className="flex min-w-0 flex-wrap gap-1 border-b border-[var(--line,var(--border))] pb-2"
-          >
-            {filters.map((entry) => (
-              <button
-                key={entry.id}
-                type="button"
-                data-pm-filter={entry.id}
-                data-testid={`pm-work-tasks-filter-${entry.id}`}
-                aria-pressed={filter === entry.id}
-                onClick={() => setFilter(entry.id)}
-                className={cn(
-                  "nara-focus-inset min-h-7 rounded-[var(--r-pill)] px-2 text-[length:var(--t-2xs)] font-medium whitespace-nowrap transition-colors pointer-coarse:min-h-11",
-                  filter === entry.id
-                    ? "bg-[var(--sel)] font-semibold text-[var(--fg)]"
-                    : "bg-transparent text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",
-                )}
+          {tasks.length > 0 ? (
+            <>
+              <fieldset
+                aria-label="작업 상태 필터"
+                data-testid="pm-work-tasks-filters"
+                className="flex min-w-0 flex-wrap gap-1 border-b border-[var(--line,var(--border))] pb-2"
               >
-                {entry.label}
-              </button>
-            ))}
-          </fieldset>
+                {filters.map((entry) => (
+                  <button
+                    key={entry.id}
+                    type="button"
+                    data-pm-filter={entry.id}
+                    data-testid={`pm-work-tasks-filter-${entry.id}`}
+                    aria-pressed={filter === entry.id}
+                    onClick={() => setFilter(entry.id)}
+                    className={cn(
+                      "nara-focus-inset min-h-7 rounded-[var(--r-pill)] px-2 text-[length:var(--t-2xs)] font-medium whitespace-nowrap transition-colors pointer-coarse:min-h-11",
+                      filter === entry.id
+                        ? "bg-[var(--sel)] font-semibold text-[var(--fg)]"
+                        : "bg-transparent text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",
+                    )}
+                  >
+                    {entry.label}
+                  </button>
+                ))}
+              </fieldset>
 
-          {filteredTasks.length === 0 ? (
-            <p className="px-1 py-3 text-[length:var(--t-2xs)] text-[var(--fg3)]">
-              선택한 상태의 작업이 없어요.
-            </p>
-          ) : (
-            <ul
-              className={cn(
-                "min-w-0",
-                variant === "inline" && "mt-2 max-h-64 space-y-2 overflow-y-auto pr-0.5",
-                variant === "rail" && "flex flex-col",
-                variant === "sheet" && "flex flex-col",
+              {filteredTasks.length === 0 ? (
+                <p className="px-1 py-3 text-[length:var(--t-2xs)] text-[var(--fg3)]">
+                  선택한 상태의 작업이 없어요.
+                </p>
+              ) : (
+                <ul
+                  className={cn(
+                    "min-w-0",
+                    variant === "inline" && "mt-2 max-h-64 space-y-2 overflow-y-auto pr-0.5",
+                    variant === "rail" && "flex flex-col",
+                    variant === "sheet" && "flex flex-col",
+                  )}
+                >
+                  {filteredTasks.map((task) => (
+                    <WorkTaskRow
+                      key={task.id}
+                      sessionId={sessionId}
+                      projectId={data.projectId}
+                      task={task}
+                      active={Boolean(
+                        activeTaskSessionId && task.sessionId === activeTaskSessionId,
+                      )}
+                      compact={isCompact}
+                      locked={locked || targetMismatch}
+                      scopeMatches={!targetMismatch}
+                      connectionStale={
+                        Boolean(connectionNotice) || listQuery.isFetching || listQuery.isError
+                      }
+                      busyTaskId={busyTaskId}
+                      expanded={expandedTaskId === task.id}
+                      onOpenTask={() => {
+                        recordPmAnswerCountSeen(sessionId, pm.answerCount);
+                        onTaskOpened?.();
+                      }}
+                      onToggleDetail={() =>
+                        setExpandedTaskId((prev) => (prev === task.id ? null : task.id))
+                      }
+                      onPause={() => triggerAction(task.id, "pause")}
+                      onResume={() => triggerAction(task.id, "resume")}
+                    />
+                  ))}
+                </ul>
               )}
-            >
-              {filteredTasks.map((task) => (
-                <WorkTaskRow
-                  key={task.id}
-                  sessionId={sessionId}
-                  projectId={data.projectId}
-                  task={task}
-                  active={Boolean(activeTaskSessionId && task.sessionId === activeTaskSessionId)}
-                  compact={isCompact}
-                  locked={locked || targetMismatch}
-                  scopeMatches={!targetMismatch}
-                  connectionStale={
-                    Boolean(connectionNotice) || listQuery.isFetching || listQuery.isError
-                  }
-                  busyTaskId={busyTaskId}
-                  expanded={expandedTaskId === task.id}
-                  onOpenTask={() => {
-                    recordPmAnswerCountSeen(sessionId, pm.answerCount);
-                    onTaskOpened?.();
-                  }}
-                  onToggleDetail={() =>
-                    setExpandedTaskId((prev) => (prev === task.id ? null : task.id))
-                  }
-                  onPause={() => triggerAction(task.id, "pause")}
-                  onResume={() => triggerAction(task.id, "resume")}
-                />
-              ))}
-            </ul>
-          )}
+            </>
+          ) : null}
         </>
       )}
     </section>
@@ -1466,9 +1797,15 @@ function PmWorkTasksNarrowToggleEnabled({
 
   const data = listQuery.data;
   const failed = listQueryFailed(listQuery);
-  if ((!data || data.tasks.length === 0) && !failed) return null;
+  const showPmTeam = Boolean(data && hasVisibleTeamState(data.pm));
+  if ((!data || (data.tasks.length === 0 && !showPmTeam)) && !failed) return null;
 
   const summary = data ? summarizeWorkTasks(data.tasks) : null;
+  const toggleLabel = !data
+    ? "작업 확인"
+    : data.tasks.length > 0
+      ? `작업 ${data.tasks.length}`
+      : "팀 현황";
 
   return (
     <>
@@ -1482,7 +1819,7 @@ function PmWorkTasksNarrowToggleEnabled({
         className="nara-focus-inset inline-flex min-h-8 shrink-0 items-center gap-1.5 rounded-[var(--r-md)] bg-[var(--s2)] px-2.5 text-[length:var(--t-2xs)] font-medium text-[var(--fg)] transition-colors hover:bg-[var(--hov)] pointer-coarse:min-h-11"
       >
         <ListChecks className="size-3.5 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
-        <span className="tabular-nums">{data ? `작업 ${data.tasks.length}` : "작업 확인"}</span>
+        <span className="tabular-nums">{toggleLabel}</span>
         {summary && summary.needsReviewCount > 0 ? (
           <span
             aria-hidden="true"
@@ -1588,7 +1925,8 @@ function PmWorkTasksMobileTriggerEnabled({
 
   const data = listQuery.data;
   const failed = listQueryFailed(listQuery);
-  if (!data || data.tasks.length === 0) {
+  const showPmTeam = Boolean(data && hasVisibleTeamState(data.pm));
+  if (!data || (data.tasks.length === 0 && !showPmTeam)) {
     if (!failed) return null;
     return (
       <div className="mx-auto w-full max-w-[var(--sz-composer-max-width)] px-3 pb-2">
@@ -1621,7 +1959,9 @@ function PmWorkTasksMobileTriggerEnabled({
           className="nara-focus-inset inline-flex min-h-11 items-center gap-2 rounded-[var(--r-pill)] bg-[var(--lift)] px-4 text-[length:var(--t-ui)] font-medium text-[var(--fg)] shadow-[var(--lift-1)] transition-colors hover:bg-[var(--hov)]"
         >
           <ListChecks className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
-          <span className="tabular-nums">작업 {data.tasks.length}</span>
+          <span className="tabular-nums">
+            {data.tasks.length > 0 ? `작업 ${data.tasks.length}` : "팀 현황"}
+          </span>
           {summary.needsReviewCount > 0 ? (
             <span className="tabular-nums text-[length:var(--t-2xs)] font-semibold text-[var(--needs,var(--status-waiting))]">
               확인 {summary.needsReviewCount}

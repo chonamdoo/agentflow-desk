@@ -6,7 +6,7 @@ import {
   type UserInputInit,
 } from "@codeden/contracts";
 import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
-import { Archive, ArchiveRestore, ListPlus, Shield, Square, Zap } from "lucide-react";
+import { Archive, ArchiveRestore, ListPlus, Shield, Square, X, Zap } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useCallback, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
@@ -89,6 +89,11 @@ import { SessionOptions } from "./session-options";
 import { parseSideChatDraft } from "./side-chat-command";
 import { SideChatMenuItem } from "./side-chat-item";
 import {
+  extractInlineSlashSkills,
+  hasUnappliedTrailingSlashSkill,
+  stripInlineSlashSkills,
+} from "./skill-selection";
+import {
   COMPACT_FOCUS_MAX_BYTES,
   measureCompactFocusBytes,
   normalizeSlashCommandProvider,
@@ -114,6 +119,9 @@ export function Composer({
   contextSession,
   toolItems,
   pinnedBanner,
+  selectedSkills,
+  onRemoveSkill,
+  onPromoteInlineSkills,
   followup,
   focusOnMount,
   newConversation = false,
@@ -134,6 +142,9 @@ export function Composer({
   contextSession?: Session;
   toolItems?: ReactNode;
   pinnedBanner?: ReactNode;
+  selectedSkills?: readonly string[];
+  onRemoveSkill?: (skillId: string) => void;
+  onPromoteInlineSkills?: (skillIds: readonly string[], nextText: string) => void;
   followup?: FollowupControl;
   focusOnMount?: boolean;
   newConversation?: boolean;
@@ -240,7 +251,7 @@ export function Composer({
       if (e.key === "Enter" || e.key === "Tab") {
         e.preventDefault();
         const s = suggestions.items[suggestions.active];
-        if (s && !s.disabledReason) pick(s.insert);
+        if (s && !s.disabledReason && !s.withdrawn) pick(s.insert);
         return;
       }
     }
@@ -294,6 +305,78 @@ export function Composer({
     }
   };
 
+  const hasUnappliedSlash = hasUnappliedTrailingSlashSkill(draft.text);
+  const inlineSlashSkills = hasUnappliedSlash ? extractInlineSlashSkills(draft.text) : [];
+  const hasSelectedSkills = Boolean(selectedSkills && selectedSkills.length > 0);
+  const skillBanner =
+    hasUnappliedSlash || hasSelectedSkills ? (
+      <div className="flex flex-col gap-1.5 px-3 py-2 text-2xs">
+        {hasUnappliedSlash ? (
+          <div
+            role="status"
+            data-testid="composer-multi-slash-skill-notice"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--needs)]/40 bg-[var(--needs)]/10 px-2.5 py-1.5 text-[var(--fg)]"
+          >
+            <span className="min-w-0 flex-1 break-words">
+              {onPromoteInlineSkills
+                ? "슬래시 스킬을 연달아 쓰면 첫 항목만 고정되고 두 번째 이후는 적용되지 않아요. 선택한 스킬로 옮기면 모두 한 번씩 전달됩니다."
+                : "슬래시 스킬은 맨 앞 1개만 고정돼요. 두 번째 슬래시 스킬은 적용되지 않고 일반 글로 전송됩니다."}
+            </span>
+            {onPromoteInlineSkills && inlineSlashSkills.length > 0 ? (
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                data-testid="composer-promote-slash-skills-btn"
+                onClick={() =>
+                  onPromoteInlineSkills(inlineSlashSkills, stripInlineSlashSkills(draft.text))
+                }
+              >
+                선택한 스킬로 옮기기
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+        {hasSelectedSkills && selectedSkills ? (
+          <div
+            data-testid="composer-selected-skills"
+            className="flex flex-wrap items-center gap-1.5"
+          >
+            <span className="font-medium text-[var(--fg3)]">직접 지정 스킬</span>
+            {selectedSkills.map((skillId) => (
+              <span
+                key={skillId}
+                data-testid={`composer-selected-skill-${skillId}`}
+                className="inline-flex items-center gap-1 rounded-[var(--r-pill)] border border-[var(--line)] bg-[var(--s2)] px-2 py-0.5 font-mono text-3xs text-[var(--fg)]"
+              >
+                <span>{skillId}</span>
+                {onRemoveSkill ? (
+                  <button
+                    type="button"
+                    aria-label={`${skillId} 제외`}
+                    data-testid={`composer-remove-skill-${skillId}`}
+                    onClick={() => onRemoveSkill(skillId)}
+                    className="rounded-full p-0.5 text-[var(--fg3)] hover:text-[var(--fg)]"
+                  >
+                    <X className="size-3" />
+                  </button>
+                ) : null}
+              </span>
+            ))}
+          </div>
+        ) : null}
+      </div>
+    ) : null;
+  const combinedPinnedBanner =
+    skillBanner && pinnedBanner ? (
+      <div className="flex flex-col divide-y divide-[var(--line)]">
+        {skillBanner}
+        {pinnedBanner}
+      </div>
+    ) : (
+      (skillBanner ?? pinnedBanner)
+    );
+
   return (
     <ComposerBox
       voiceSend={sending ? undefined : () => submit()}
@@ -323,7 +406,7 @@ export function Composer({
         open: suggestions.open,
         activeId: activeItem && suggestionOptionId(listId, activeItem),
       }}
-      pinnedBanner={pinnedBanner}
+      pinnedBanner={combinedPinnedBanner}
       suggestionRow={
         activeFollowup && followup ? (
           <FollowupSuggestionRow
@@ -355,7 +438,7 @@ export function Composer({
               isSlash={suggestions.trigger?.kind === "command"}
               onHover={suggestions.setActive}
               onPick={(s) => {
-                if (!s.disabledReason) pick(s.insert);
+                if (!s.disabledReason && !s.withdrawn) pick(s.insert);
               }}
             />
           )}

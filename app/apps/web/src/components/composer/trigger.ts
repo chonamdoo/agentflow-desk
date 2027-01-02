@@ -23,6 +23,11 @@ export function detectTrigger(text: string, caret: number): Trigger | null {
   }
   const command = /^\/([\w:.-]*)$/.exec(before);
   if (command) return { kind: "command", query: command[1] ?? "", start: 0 };
+  const inlineSkill = /(^|\s)\/(skill:[\w.-]*)$/i.exec(before);
+  if (inlineSkill) {
+    const query = inlineSkill[2] ?? "";
+    return { kind: "command", query, start: caret - query.length - 1 };
+  }
   return null;
 }
 

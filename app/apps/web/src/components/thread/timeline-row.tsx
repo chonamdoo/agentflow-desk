@@ -457,8 +457,24 @@ export function TimelineRowView({
     case "card": {
       const item = row.item;
       switch (item.kind) {
-        case "approval_request":
-          return <ApprovalCard item={item} sessionId={sessionId} />;
+        case "approval_request": {
+          let planText: string | undefined;
+          if (item.action === "plan" && transcript) {
+            const entry = transcript.items[item.id];
+            const ids = entry ? (transcript.threads[entry.threadId]?.itemIds ?? []) : [];
+            if (entry) {
+              for (let i = ids.indexOf(item.id) - 1; i >= 0; i -= 1) {
+                const before = transcript.items[ids[i] ?? ""];
+                if (!before || before.turnId !== entry.turnId) break;
+                if (before.item.kind === "plan") {
+                  planText = before.item.text;
+                  break;
+                }
+              }
+            }
+          }
+          return <ApprovalCard item={item} sessionId={sessionId} plan={planText} />;
+        }
         case "user_question":
           return (
             <QuestionCard
