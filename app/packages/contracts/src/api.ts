@@ -30,7 +30,13 @@ import { ProjectExecutionBackend } from "./execution";
 import { UserInput } from "./input";
 import { FollowupsItem } from "./items";
 import { MaterialRef } from "./project-materials";
-import { AfScope, BrokenExecutable, ModelInfoList, RuntimeResponse } from "./provider";
+import {
+  AfScope,
+  BrokenExecutable,
+  DroppedModelsSummary,
+  ModelInfoList,
+  RuntimeResponse,
+} from "./provider";
 import { ProviderAccountId } from "./provider-accounts";
 import { ExcludeMemoryIds, QuoteRefs } from "./recall";
 import { NewTaskHeadroomSelection } from "./usage";
@@ -1032,6 +1038,7 @@ export type ClaudeSdkStatus = z.infer<typeof ClaudeSdkStatus>;
 export const RefreshModelsResponse = z.object({
   id: ProviderId,
   models: ModelInfoList,
+  droppedModels: DroppedModelsSummary.optional().catch(undefined),
   status: z.enum(["live", "failed"]),
   error: z.string().nullable(),
   fetchedAt: z.string().nullable(),

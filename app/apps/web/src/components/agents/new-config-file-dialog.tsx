@@ -2,6 +2,7 @@ import type { AgentConfigFileContent } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
 import { toast } from "sonner";
+import { UnsupportedCapabilityReason } from "@/components/common/unsupported-capability";
 import { Segmented } from "@/components/settings/settings-ui";
 import { Button } from "@/components/ui/button";
 import {
@@ -24,6 +25,7 @@ import {
   newConfigLocation,
   newConfigTemplate,
   supportsNewConfig,
+  unsupportedNewConfigReason,
 } from "./config-templates";
 
 export function NewConfigFileDialog({
@@ -39,11 +41,16 @@ export function NewConfigFileDialog({
   onOpenChange: (open: boolean) => void;
   onCreated: (file: AgentConfigFileContent) => void;
 }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const client = useClient();
   const providers = useSnapshotData((s) => s.providers, undefined) ?? [];
   const [scope, setScope] = useState<"user" | "project">(projectId ? "project" : "user");
   const supportedProviders = providers.filter((item) => supportsNewConfig(kind, item, scope));
+  const unsupportedReasons = providers.flatMap((item) => {
+    const label = providerDisplayName(providers, item.id, {});
+    const reason = unsupportedNewConfigReason(kind, item, scope, label, lang);
+    return reason ? [reason] : [];
+  });
   const [pickedProvider, setPickedProvider] = useState<string | null>(null);
   const selectedDescriptor =
     supportedProviders.find((item) => item.id === pickedProvider) ?? supportedProviders[0];
@@ -99,14 +106,25 @@ export function NewConfigFileDialog({
         </DialogHeader>
         <div className="space-y-4">
           <div className="flex flex-wrap items-center gap-3">
-            {supportedProviders.length > 0 && (
+            {providers.length > 0 && (
               <Segmented
+                wrap
+                testId="new-config-provider-choice"
                 value={providerId}
-                onChange={(next) => setPickedProvider(next)}
-                options={supportedProviders.map((item) => ({
-                  value: item.id,
-                  label: providerDisplayName(providers, item.id, {}),
-                }))}
+                onChange={(next) => {
+                  const candidate = providers.find((item) => item.id === next);
+                  if (supportsNewConfig(kind, candidate, scope)) setPickedProvider(next);
+                }}
+                options={providers.map((item) => {
+                  const label = providerDisplayName(providers, item.id, {});
+                  const reason = unsupportedNewConfigReason(kind, item, scope, label, lang);
+                  return {
+                    value: item.id,
+                    label,
+                    disabled: reason !== null,
+                    title: reason ?? undefined,
+                  };
+                })}
               />
             )}
             <Segmented
@@ -118,6 +136,11 @@ export function NewConfigFileDialog({
               ]}
             />
           </div>
+          <UnsupportedCapabilityReason
+            variant="list"
+            testId="new-config-unsupported-reasons"
+            reasons={unsupportedReasons}
+          />
           <div className="space-y-1.5">
             <Label htmlFor="new-config-name">Name</Label>
             <Input

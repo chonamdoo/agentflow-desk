@@ -10,6 +10,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { Loader2, ScanSearch } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
+import { UnsupportedCapabilityReason } from "@/components/common/unsupported-capability";
 import {
   type Availability,
   lowerFirst,
@@ -154,7 +155,14 @@ function ReviewForm({
   const name = target?.displayName ?? choice.provider;
   const availability = providerAvailability(choice.provider, checks);
   const problem = blocked ?? reviewTargetProblem(target, availability);
-  const sameProvider = choice.provider === session.provider;
+  const readOnlyDisabledReason = (candidate: ProviderInfo) =>
+    candidate.capabilities.readOnly
+      ? null
+      : t("models.reviewNeedsReadOnly", { name: candidate.displayName });
+  const unsupportedReviewProviders = providers.flatMap((candidate) => {
+    const reason = readOnlyDisabledReason(candidate);
+    return reason ? [reason] : [];
+  });
   const submit = () => {
     if (problem || review.isPending) return;
     review.mutate(
@@ -190,9 +198,15 @@ function ReviewForm({
               value={choice}
               onChange={setPicked}
               disabled={review.isPending}
+              providerDisabledReason={readOnlyDisabledReason}
             />
           </div>
-          {sameProvider && !problem && (
+          <UnsupportedCapabilityReason
+            variant="list"
+            testId="review-unsupported-providers"
+            reasons={unsupportedReviewProviders}
+          />
+          {choice.provider === session.provider && !problem && (
             <p className="text-xs text-muted-foreground">
               Same provider as this session. Another provider gives a more independent opinion.
             </p>

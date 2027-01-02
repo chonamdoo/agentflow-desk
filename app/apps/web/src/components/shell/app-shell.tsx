@@ -76,6 +76,7 @@ import { isAuditedCleanShellPath, useShellChromeMode } from "./shell-routes";
 import { ShortcutsDialog, useGlobalShortcuts } from "./shortcuts";
 import { Sidebar } from "./sidebar/sidebar";
 import { SidebarRail } from "./sidebar/sidebar-rail";
+import { SnapshotDegradedBanner } from "./snapshot-degraded-banner";
 import { StopAllDialog } from "./stop-all-dialog";
 import { UpdateBanner } from "./update-banner";
 import "@/routes/pm-start.css";
@@ -618,6 +619,7 @@ function Workspace() {
               aria-hidden={isSettingsRoute || undefined}
             >
               <HostModeBanner />
+              <SnapshotDegradedBanner />
               <HostResourcesBar
                 rightOverviewVisible={rightOverviewVisible}
                 inlineDockOpen={inlineDockOpen}

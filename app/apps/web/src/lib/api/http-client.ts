@@ -44,7 +44,6 @@ import {
   ProviderCliUpdateTriggerResponse,
   ProviderHistoryResponse,
   RecallMemoryListResponse,
-  RefreshModelsResponse,
   RefreshProjectResponse,
   RemoteImageGrant,
   ReorderProjectsResponse,
@@ -63,7 +62,6 @@ import {
   SessionTranscriptExport,
   Settings,
   SlashCommandList,
-  Snapshot,
   SpeechSummaryResponse,
   StarterIssueRevalidationResponse,
   StarterIssuesListResponse,
@@ -128,9 +126,15 @@ import {
   parseSetupStatus,
 } from "@/lib/setup-compat";
 import { clearSnapshotCoalesce, coalesceSnapshotRequest } from "@/lib/snapshot-coalesce";
+import {
+  parseResilientList,
+  parseResilientRefreshModels,
+  parseResilientSnapshot,
+} from "@/lib/snapshot-resilience";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 import { useSessionReadStore } from "@/stores/session-read";
+import { useSnapshotDiagnosticsStore } from "@/stores/snapshot-diagnostics";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { httpAutomationsApi } from "./automations-api";
 import { httpBotBackupsApi } from "./bot-backups-api";
@@ -299,6 +303,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     if (status === 401) {
       useTranscriptsStore.getState().clearAll();
       useSessionReadStore.getState().clearForAuthLoss();
+      useSnapshotDiagnosticsStore.getState().reset();
     } else {
       useTranscriptsStore.getState().clearSubagentControls();
       if (code === "forbidden_host" && useConnectionStore.getState().hostOriginExpired) {
@@ -320,6 +325,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       clearSnapshotCoalesce(client);
       useTranscriptsStore.getState().clearAll();
       useSessionReadStore.getState().clearForAuthLoss();
+      useSnapshotDiagnosticsStore.getState().reset();
       if (opts.onUnauthorized) {
         opts.onUnauthorized(reason);
       } else {
@@ -393,7 +399,8 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
         const requestLifecycle = continuityLifecycle;
         const startedRevoked = requestLifecycle.snapshot().revoked;
         const token = requestLifecycle.captureRequestToken();
-        const snapshot = await get("/snapshot", (v) => Snapshot.parse(v));
+        const { snapshot, report } = await get("/snapshot", parseResilientSnapshot);
+        useSnapshotDiagnosticsStore.getState().recordSnapshotReport(report);
         if (startedRevoked) {
           if (
             continuityLifecycle === requestLifecycle &&
@@ -432,7 +439,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     getSessionDetail: (id) => get(`/sessions/${enc(id)}`, (v) => SessionDetail.parse(v)),
     getSessions: (ids) =>
       get(`/sessions?${new URLSearchParams({ ids: ids.join(",") })}`, (v) =>
-        Session.array().parse(v),
+        parseResilientList(v, Session, "session").items,
       ),
     listArchivedSessions: (projectId, { cursor, limit } = {}) => {
       const params = new URLSearchParams();
@@ -769,9 +776,13 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
         return login;
       }),
     refreshModels: (providerId) =>
-      post(`/providers/${encodeURIComponent(providerId)}/refresh-models`, {}, (v) =>
-        RefreshModelsResponse.parse(v),
-      ),
+      post(`/providers/${encodeURIComponent(providerId)}/refresh-models`, {}, (v) => {
+        const parsed = parseResilientRefreshModels(v);
+        useSnapshotDiagnosticsStore
+          .getState()
+          .recordProviderRefreshReport(providerId, parsed.droppedInfo, parsed.unreadableModels);
+        return parsed.response;
+      }),
     getProviderCliUpdate: (providerId) =>
       get(`/providers/${encodeURIComponent(providerId)}/update`, (v) =>
         ProviderCliUpdateStatus.parse(v),

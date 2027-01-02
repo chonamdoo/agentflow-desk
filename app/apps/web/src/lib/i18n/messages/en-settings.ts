@@ -97,6 +97,8 @@ export const enSettings = {
   "models.refresh": "Refresh",
   "models.needsReadOnly":
     "{name}: can't enforce read-only, so it can't run the orchestrator or a PM.",
+  "models.reviewNeedsReadOnly":
+    "{name}: can't enforce read-only, so it can't run a code review.",
   "models.refreshNamed": "Refresh {name}'s models",
   "models.refreshAll": "Refresh every provider's models",
   "models.refreshing": "Refreshing models…",
@@ -1255,7 +1257,9 @@ export const enSettings = {
     "A model you pick for side jobs. Runs through an installed provider, no extra API key. On Auto no model runs: titles come from the reply text, and suggestions and summaries are skipped.",
   "settings.utility.model": "Model",
   "settings.utility.modelHelp":
-    "Only providers that can run one-shot text calls now are listed. A provider that needs the read-only sandbox appears once it is on.",
+    "Providers that can't run one-shot text calls stay listed as disabled with a reason. A provider that needs the read-only sandbox becomes selectable once it is on.",
+  "settings.utility.oneShotProviderUnsupported":
+    "{provider}: doesn't support one-shot text calls, so it can't be chosen as the utility model.",
   "settings.utility.incapableWarning":
     "{provider} can't run side jobs: one-shot text calls are not available now. If it needs the read-only sandbox, turn that on or pick another model. No model runs until then.",
   "settings.utility.noCapableProviders":

@@ -95,6 +95,8 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "models.show": "선택 목록에 {name} 보이기",
   "models.refresh": "다시 불러오기",
   "models.needsReadOnly": "{name}: 읽기 전용을 보장할 수 없어 총괄·PM 역할에는 쓸 수 없어요.",
+  "models.reviewNeedsReadOnly":
+    "{name}: 읽기 전용을 지원하지 않아 코드 리뷰를 실행할 수 없어요.",
   "models.refreshNamed": "{name} 모델 다시 불러오기",
   "models.refreshAll": "모든 모델 다시 불러오기",
   "models.refreshing": "불러오는 중…",
@@ -1234,7 +1236,9 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
     "보조 작업에 쓸 모델입니다. 설치된 프로바이더로 실행되며 추가 API 키가 필요 없습니다. 자동에서는 모델을 부르지 않고, 제목은 첫 답변 글에서 만들며 후속 제안과 요약은 건너뜁니다.",
   "settings.utility.model": "모델",
   "settings.utility.modelHelp":
-    "지금 단발 글 호출을 쓸 수 있는 프로바이더만 표시됩니다. 읽기 전용 샌드박스가 필요한 프로바이더는 켠 뒤에 나옵니다.",
+    "단발 글 호출을 지원하지 않는 프로바이더는 선택할 수 없으며 이유가 함께 표시됩니다. 읽기 전용 샌드박스가 필요한 프로바이더는 켠 뒤에 선택할 수 있습니다.",
+  "settings.utility.oneShotProviderUnsupported":
+    "{provider}: 단발 글 호출을 지원하지 않아 보조 모델로 선택할 수 없어요.",
   "settings.utility.incapableWarning":
     "{provider} 프로바이더는 지금 단발 글 호출을 쓸 수 없어 보조 작업을 실행할 수 없습니다. 읽기 전용 샌드박스가 필요한 프로바이더라면 켜거나 다른 모델을 고르세요. 그 전까지 모델이 실행되지 않습니다.",
   "settings.utility.noCapableProviders":

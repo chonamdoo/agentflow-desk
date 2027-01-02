@@ -336,6 +336,7 @@ export function providerConnectionNotice(
   provider: ProviderInfo,
   availability: Availability,
   accounts?: readonly ProviderAccountWithStatus[],
+  opts?: { allModelsDropped?: boolean },
 ): ProviderConnectionNotice | null {
   const isKo = isKoLocale();
   const matchingAccounts = (accounts ?? []).filter(
@@ -398,6 +399,9 @@ export function providerConnectionNotice(
   }
 
   if (provider.models.length === 0) {
+    if (opts?.allModelsDropped) {
+      return null;
+    }
     return {
       reason: isKo ? "연결된 모델 없음" : "No connected models",
       detail: isKo
