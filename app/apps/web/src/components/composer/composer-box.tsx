@@ -659,7 +659,8 @@ function DraftComposerBox({
       actions={actions}
       footer={footer}
       notice={
-        (storageWarning && (draft.text || draft.attachments.length > 0)) || dictationTarget ? (
+        (storageWarning && (draft.text || draft.attachments.length > 0)) ||
+        dictationTarget?.warning ? (
           <>
             {storageWarning && (draft.text || draft.attachments.length > 0) ? (
               <div
@@ -677,7 +678,7 @@ function DraftComposerBox({
                     : "Temporary storage is unavailable. Your latest changes won't survive a reload."}
               </div>
             ) : null}
-            {dictationTarget ? <DictationTargetNotice notice={dictationTarget} /> : null}
+            {dictationTarget?.warning ? <DictationTargetNotice notice={dictationTarget} /> : null}
           </>
         ) : null
       }

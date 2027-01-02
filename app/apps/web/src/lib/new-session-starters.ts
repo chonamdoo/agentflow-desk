@@ -152,7 +152,7 @@ export interface StarterCopy {
 }
 
 const KO_COPY: StarterCopy = {
-  heading: "무엇을 도와드릴까요?",
+  heading: "시작 예시",
   subheading: "카드를 고르면 초안이 채워져요. 보내기 전에 내용을 고칠 수 있어요.",
   issuesSectionTitle: "이어서 확인하기",
   examplesSectionTitle: "사용법과 예시",
@@ -277,7 +277,7 @@ const KO_COPY: StarterCopy = {
 };
 
 const EN_COPY: StarterCopy = {
-  heading: "How can I help?",
+  heading: "Examples",
   subheading: "Pick a card to fill the draft. You can edit your message before sending.",
   issuesSectionTitle: "Continue from linked issues",
   examplesSectionTitle: "Guide & examples",
