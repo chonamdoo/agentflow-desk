@@ -523,6 +523,6 @@ budget stop / resume: 12 schedules
   변이 [제안 비활성 검사 끔(WTS12)] -> 검출 (기대 WTS12)
   변이 검출: 14 / 14
 U18 bounded_repair 상태 69개, 반례 0건, 변이 검출 21/21
-U18 effect_send 상태 85개, 반례 0건, 변이 검출 10/10
+U18 effect_send 상태 95개, 반례 0건, 변이 검출 11/11
 
 결과: 기대대로

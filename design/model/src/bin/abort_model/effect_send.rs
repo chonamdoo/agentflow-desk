@@ -7,7 +7,9 @@ enum Stage {
     Ready,
     Claimed,
     Sending,
-    Uncertain,
+    InFlight,
+    Recorded,
+    Held,
     Done,
 }
 
@@ -23,6 +25,7 @@ enum Gate {
     Cancel,
     Restart,
     Late,
+    Durable,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -35,6 +38,8 @@ struct State {
     expired: bool,
     sent: u8,
     stopped: Option<Gate>,
+    closed: bool,
+    success: bool,
 }
 
 fn explore(missing: Option<Gate>) -> Result<usize, Gate> {
@@ -49,23 +54,27 @@ fn explore(missing: Option<Gate>) -> Result<usize, Gate> {
         expired: false,
         sent: 0,
         stopped: None,
+        closed: false,
+        success: false,
     }];
     while let Some(s) = pending.pop() {
         if !seen.insert(s) {
             continue;
         }
         let next = |stage| State { stage, ..s };
-        if s.stage == Done {
-            continue;
-        }
-        if let Some(stop) = s.stopped {
-            if s.stage == Sending && missing == Some(Gate::Late) {
+        if matches!(s.stage, Done | Held) {
+            if !s.closed {
+                return Err(Gate::Durable);
+            }
+            if s.stage == Done && s.stopped.is_some() {
                 return Err(Gate::Late);
             }
-            if missing != Some(stop) {
-                continue;
+            if s.sent > 1 {
+                return Err(Gate::Uncertain);
             }
-        } else {
+            continue;
+        }
+        if s.stopped.is_none() && s.stage != Sending {
             for stop in [Gate::Cancel, Gate::Restart] {
                 pending.push(State {
                     stopped: Some(stop),
@@ -93,6 +102,11 @@ fn explore(missing: Option<Gate>) -> Result<usize, Gate> {
                 }
             }
             Ready | Claimed => {
+                if let Some(stop) = s.stopped
+                    && missing != Some(stop)
+                {
+                    continue;
+                }
                 pending.push(State { body: false, ..s });
                 pending.push(State { target: false, ..s });
                 pending.push(State { expired: true, ..s });
@@ -128,23 +142,42 @@ fn explore(missing: Option<Gate>) -> Result<usize, Gate> {
                         return Err(gate);
                     }
                 }
-                pending.extend([next(Done), next(Uncertain), next(Ready)]);
+                pending.extend([next(InFlight), next(Ready)]);
             }
-            Uncertain => {
-                if missing == Some(Gate::Uncertain) {
+            InFlight => {
+                for success in [false, true] {
                     pending.push(State {
-                        sent: s.sent + 1,
-                        ..next(Uncertain)
-                    })
-                }
-                if s.sent > 1 {
-                    return Err(Gate::Uncertain);
+                        success,
+                        closed: true,
+                        ..next(Recorded)
+                    });
                 }
             }
-            Done => unreachable!(),
+            Recorded => {
+                if !s.success {
+                    pending.push(State {
+                        sent: s.sent + u8::from(missing == Some(Gate::Uncertain)),
+                        ..next(Held)
+                    });
+                    continue;
+                }
+                let needs_you = s.stopped.is_none();
+                if needs_you || missing == Some(Gate::Late) {
+                    pending.push(next(Done));
+                }
+                pending.push(State {
+                    closed: missing != Some(Gate::Durable) && s.closed,
+                    ..next(Held)
+                });
+            }
+            Done | Held => unreachable!(),
         }
     }
     assert!(seen.iter().any(|s| s.stage == Done));
+    assert!(
+        seen.iter()
+            .any(|s| s.stage == Held && s.stopped.is_some() && s.success && s.closed)
+    );
     Ok(seen.len())
 }
 
@@ -163,6 +196,7 @@ pub fn check() -> bool {
         Gate::Cancel,
         Gate::Restart,
         Gate::Late,
+        Gate::Durable,
     ];
     let caught = gates
         .iter()
