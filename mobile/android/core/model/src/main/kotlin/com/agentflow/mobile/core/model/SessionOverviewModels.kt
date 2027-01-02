@@ -240,6 +240,7 @@ data class SessionScheduleMutationResult(
     val noticeMessage: String? = null,
     val isErrorNotice: Boolean = false,
     val reloadFailed: Boolean = false,
+    val reloadErrorMessage: String? = null,
 )
 
 class SessionScheduleConflictException(
@@ -442,6 +443,20 @@ object SessionOverviewFormatter {
             "user" -> "일시정지된 예약이에요. 다시 켠 뒤 실행해 주세요."
             else -> knownServerErrorMessageKo(clean) ?: "지금 실행할 수 없어요 ($clean)."
         }
+    }
+
+    private val koreanCharRegex = Regex("[가-힣]")
+
+    fun sanitizeScheduleErrorMessage(raw: String?, fallback: String): String {
+        val text = raw?.trim().orEmpty()
+        if (text.isEmpty()) return fallback
+        if (text.contains("http://", ignoreCase = true) ||
+            text.contains("https://", ignoreCase = true) ||
+            !koreanCharRegex.containsMatchIn(text)
+        ) {
+            return fallback
+        }
+        return text
     }
 
     fun formatArtifactsCount(artifacts: List<SessionArtifactSummary>): String? {

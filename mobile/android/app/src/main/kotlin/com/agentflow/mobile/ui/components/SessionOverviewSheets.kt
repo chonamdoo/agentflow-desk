@@ -502,18 +502,19 @@ fun SessionSchedulesSheet(
             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
         ) {
             if (!loadError.isNullOrBlank()) {
+                val showWriteSucceededReloadHint = reloadFailedAfterWrite && errorMessage.isNullOrBlank()
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                 ) {
                     NaraNote(
-                        title = if (reloadFailedAfterWrite) {
+                        title = if (showWriteSucceededReloadHint) {
                             "요청은 반영됐지만 목록을 새로고침하지 못했어요"
                         } else {
                             "스레드 자동화를 불러오지 못했어요"
                         },
                         reason = loadError,
-                        isError = !reloadFailedAfterWrite,
+                        isError = !showWriteSucceededReloadHint,
                         modifier = Modifier.testTag("overview-schedules-load-error"),
                     )
                     if (onRetryLoad != null) {

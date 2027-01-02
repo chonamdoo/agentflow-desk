@@ -1756,8 +1756,6 @@ class ProjectSessionViewModel internal constructor(
         )
     }
 
-    fun retryModelHandoff() = Unit
-
     fun editInput(text: String) {
         val current = mutableState.value
         val nextStarter = current.starter.copy(

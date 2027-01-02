@@ -501,16 +501,17 @@ object SessionOverviewMapper {
         }
         if (minField.startsWith("*/") && hourField == "*" && domField == "*" && monthField == "*") {
             val step = minField.removePrefix("*/").toIntOrNull()
-            if (step != null && step > 0) {
-                val unit = if (step >= 60 && step % 60 == 0) "${step / 60}시간마다" else "${step}분마다"
-                return "$dowPrefix$unit"
+            if (step != null && step in 1..30 && 60 % step == 0) {
+                return "$dowPrefix${step}분마다"
             }
+            return "사용자 지정 반복"
         }
         if (minField == "0" && hourField.startsWith("*/") && domField == "*" && monthField == "*") {
             val step = hourField.removePrefix("*/").toIntOrNull()
-            if (step != null && step > 0) {
+            if (step != null && step in 1..12 && 24 % step == 0) {
                 return "${dowPrefix}${step}시간마다"
             }
+            return "사용자 지정 반복"
         }
         val minute = minField.toIntOrNull()?.takeIf { it in 0..59 }
         val hour = hourField.toIntOrNull()?.takeIf { it in 0..23 }

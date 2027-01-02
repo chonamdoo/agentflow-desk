@@ -259,7 +259,12 @@ class SessionOverviewRepositoryImpl internal constructor(
         if (id.isEmpty()) throw IOException("세션 정보가 비어 있어요.")
         val endpoint = requireMatchingEndpoint(host)
         withContext(ioDispatcher) {
-            fetchSchedules(endpoint, host, id)
+            try {
+                fetchSchedules(endpoint, host, id)
+            } catch (err: Throwable) {
+                if (err is UnauthorizedSessionException) throw err
+                throw IOException(formatSchedulesLoadError(err))
+            }
         }
     }
 
@@ -693,10 +698,11 @@ class SessionOverviewRepositoryImpl internal constructor(
         }
     }
 
-    private fun formatSchedulesLoadError(failure: Throwable?): String {
-        val msg = failure?.message?.trim().orEmpty()
-        return msg.ifEmpty { "네트워크 오류로 스레드 자동화 목록을 불러오지 못했어요." }
-    }
+    private fun formatSchedulesLoadError(failure: Throwable?): String =
+        SessionOverviewFormatter.sanitizeScheduleErrorMessage(
+            raw = failure?.message,
+            fallback = "네트워크 오류로 스레드 자동화 목록을 불러오지 못했어요.",
+        )
 
     private fun expireHostIfCurrent(endpoint: ActiveHostEndpoint, host: HostProfile) {
         if (registry.snapshot() === endpoint &&
@@ -739,7 +745,17 @@ class SessionOverviewRepositoryImpl internal constructor(
             "and-sched-${UUID.randomUUID()}"
         }
         withContext(ioDispatcher) {
-            val response = call(endpoint.binding, cleanId, reqId)
+            val response = try {
+                call(endpoint.binding, cleanId, reqId)
+            } catch (err: Throwable) {
+                if (err is UnauthorizedSessionException) throw err
+                throw IOException(
+                    SessionOverviewFormatter.sanitizeScheduleErrorMessage(
+                        raw = err.message,
+                        fallback = "네트워크 오류로 자동화 요청을 처리하지 못했어요. 다시 시도해 주세요.",
+                    ),
+                )
+            }
             val runRejectionNotice: String?
             try {
                 if (response.code() == 401) {
@@ -798,17 +814,18 @@ class SessionOverviewRepositoryImpl internal constructor(
                     reloadFailed = false,
                 )
             } else {
-                val partialMessage = if (runRejectionNotice != null) {
-                    "$runRejectionNotice 다만 최신 목록을 다시 불러오지 못했어요. 다시 시도해 새로고침해 주세요."
+                val reloadMessage = if (runRejectionNotice != null) {
+                    "최신 예약 목록을 다시 불러오지 못했어요. 다시 시도해 새로고침해 주세요."
                 } else {
                     "요청은 서버에 반영됐지만 최신 목록을 다시 불러오지 못했어요. 다시 시도해 새로고침해 주세요."
                 }
                 SessionScheduleMutationResult(
                     snapshot = null,
-                    noticeTitle = "요청은 반영됐지만 목록을 새로고침하지 못했어요",
-                    noticeMessage = partialMessage,
-                    isErrorNotice = false,
+                    noticeTitle = if (runRejectionNotice != null) "지금 실행하지 못했어요" else null,
+                    noticeMessage = runRejectionNotice,
+                    isErrorNotice = runRejectionNotice != null,
                     reloadFailed = true,
+                    reloadErrorMessage = reloadMessage,
                 )
             }
         }

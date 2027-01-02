@@ -424,8 +424,9 @@ class SessionOverviewViewModel @Inject constructor(
         previous: SessionOverviewData?,
         expectedHostKey: String?,
     ) {
+        val includeSchedules = schedulesAvailableFlag
+        val requestSchedulesGen = schedulesGeneration
         loadJob = viewModelScope.launch {
-            val includeSchedules = schedulesAvailableFlag
             val result = repository.loadOverview(host, sessionId, previous, includeSchedules = includeSchedules)
             if (requestGen != generation) return@launch
             if (requestEpoch != htmlPreviewEpoch) {
@@ -514,11 +515,20 @@ class SessionOverviewViewModel @Inject constructor(
                             SessionHtmlPreviewState.Error(message = "HTML 결과를 불러오지 못했어요.")
                         }
                     }
+                    val applySchedules = includeSchedules && schedulesAvailableFlag && requestSchedulesGen == schedulesGeneration
+                    val mergedData = if (applySchedules) {
+                        nextData
+                    } else {
+                        nextData.copy(
+                            schedules = prev.data.schedules,
+                            schedulesLoadError = prev.data.schedulesLoadError,
+                        )
+                    }
                     prev.copy(
-                        data = nextData,
+                        data = mergedData,
                         isLoading = false,
-                        schedulesLoadError = if (schedulesAvailableFlag) nextData.schedulesLoadError else null,
-                        scheduleReloadFailed = if (nextData.schedulesLoadError == null) false else prev.scheduleReloadFailed,
+                        schedulesLoadError = if (applySchedules) nextData.schedulesLoadError else prev.schedulesLoadError,
+                        scheduleReloadFailed = if (applySchedules && nextData.schedulesLoadError == null) false else prev.scheduleReloadFailed,
                         htmlPreviewsByArtifactId = nextPreviews,
                     )
                 }
@@ -552,11 +562,20 @@ class SessionOverviewViewModel @Inject constructor(
                     val isLoadingSame = id in htmlPreviewJobs && htmlPreviewFingerprints[id] == fp
                     isLoadedSame || isLoadingSame
                 }
+                val applySchedules = includeSchedules && schedulesAvailableFlag && requestSchedulesGen == schedulesGeneration
+                val mergedData = if (applySchedules) {
+                    nextData
+                } else {
+                    nextData.copy(
+                        schedules = prev.data.schedules,
+                        schedulesLoadError = prev.data.schedulesLoadError,
+                    )
+                }
                 prev.copy(
-                    data = nextData,
+                    data = mergedData,
                     isLoading = false,
-                    schedulesLoadError = if (schedulesAvailableFlag) nextData.schedulesLoadError else null,
-                    scheduleReloadFailed = if (nextData.schedulesLoadError == null) false else prev.scheduleReloadFailed,
+                    schedulesLoadError = if (applySchedules) nextData.schedulesLoadError else prev.schedulesLoadError,
+                    scheduleReloadFailed = if (applySchedules && nextData.schedulesLoadError == null) false else prev.scheduleReloadFailed,
                     htmlPreviewsByArtifactId = retained,
                 )
             }
@@ -905,7 +924,7 @@ class SessionOverviewViewModel @Inject constructor(
                 return@launch
             }
             mutableState.update { prev ->
-                if (prev.sessionId != sessionId || prev.hostKey != expectedHostKey || prev.isOffline || prev.isRevoked) {
+                if (reqGen != schedulesGeneration || prev.sessionId != sessionId || prev.hostKey != expectedHostKey || prev.isOffline || prev.isRevoked) {
                     return@update prev
                 }
                 result.fold(
@@ -918,8 +937,10 @@ class SessionOverviewViewModel @Inject constructor(
                         )
                     },
                     onFailure = { err ->
-                        val msg = err.message?.takeIf { it.isNotBlank() }
-                            ?: "스레드 자동화 목록을 불러오지 못했어요."
+                        val msg = SessionOverviewFormatter.sanitizeScheduleErrorMessage(
+                            raw = err.message,
+                            fallback = "스레드 자동화 목록을 불러오지 못했어요.",
+                        )
                         prev.copy(
                             data = prev.data.copy(schedulesLoadError = msg),
                             schedulesLoading = false,
@@ -983,8 +1004,11 @@ class SessionOverviewViewModel @Inject constructor(
         val sessionId = activeSessionId ?: return
         if (mutableState.value.isOffline || mutableState.value.isRevoked || mutableState.value.scheduleBusyId != null) return
         val expectedHostKey = hostScopeKey(host, activeAccountKey)
+        schedulesLoadJob?.cancel()
+        schedulesGeneration += 1L
         mutableState.update {
             it.copy(
+                schedulesLoading = false,
                 scheduleBusyId = itemId,
                 scheduleError = null,
                 scheduleErrorTitle = null,
@@ -1008,10 +1032,15 @@ class SessionOverviewViewModel @Inject constructor(
                 result.fold(
                     onSuccess = { outcome ->
                         val nextSnapshot = outcome.snapshot
+                        if (nextSnapshot != null) {
+                            schedulesLoadJob?.cancel()
+                            schedulesGeneration += 1L
+                        }
+                        val reloadMessage = outcome.reloadErrorMessage
                         val updatedData = if (nextSnapshot != null) {
                             prev.data.copy(schedules = nextSnapshot, schedulesLoadError = null)
                         } else if (outcome.reloadFailed) {
-                            prev.data.copy(schedulesLoadError = outcome.noticeMessage)
+                            prev.data.copy(schedulesLoadError = reloadMessage)
                         } else {
                             prev.data
                         }
@@ -1019,19 +1048,23 @@ class SessionOverviewViewModel @Inject constructor(
                             data = updatedData,
                             schedulesLoading = false,
                             schedulesLoadError = when {
-                                outcome.reloadFailed -> outcome.noticeMessage
+                                outcome.reloadFailed -> reloadMessage
                                 nextSnapshot != null -> null
                                 else -> prev.schedulesLoadError
                             },
                             scheduleBusyId = null,
-                            scheduleErrorTitle = if (outcome.reloadFailed) null else outcome.noticeTitle,
-                            scheduleError = if (outcome.reloadFailed) null else outcome.noticeMessage,
-                            scheduleReloadFailed = outcome.reloadFailed,
+                            scheduleErrorTitle = outcome.noticeTitle,
+                            scheduleError = outcome.noticeMessage,
+                            scheduleReloadFailed = outcome.reloadFailed && outcome.noticeMessage.isNullOrBlank(),
                         )
                     },
                     onFailure = { err ->
                         if (err is SessionScheduleConflictException) {
                             val refreshed = err.refreshedSnapshot
+                            if (refreshed != null) {
+                                schedulesLoadJob?.cancel()
+                                schedulesGeneration += 1L
+                            }
                             val updatedData = if (refreshed != null) {
                                 prev.data.copy(schedules = refreshed, schedulesLoadError = null)
                             } else {
@@ -1042,14 +1075,20 @@ class SessionOverviewViewModel @Inject constructor(
                                 schedulesLoadError = if (refreshed != null) null else prev.schedulesLoadError,
                                 scheduleBusyId = null,
                                 scheduleErrorTitle = if (refreshed != null) "최신 상태로 새로고침했어요" else "자동화 요청을 처리하지 못했어요",
-                                scheduleError = err.message ?: "다른 곳에서 예약이 바뀌었어요. 다시 확인해 주세요.",
+                                scheduleError = SessionOverviewFormatter.sanitizeScheduleErrorMessage(
+                                    raw = err.message,
+                                    fallback = "다른 곳에서 예약이 바뀌었어요. 다시 확인해 주세요.",
+                                ),
                                 scheduleReloadFailed = false,
                             )
                         } else {
                             prev.copy(
                                 scheduleBusyId = null,
                                 scheduleErrorTitle = null,
-                                scheduleError = err.message ?: "자동화 상태를 변경하지 못했어요.",
+                                scheduleError = SessionOverviewFormatter.sanitizeScheduleErrorMessage(
+                                    raw = err.message,
+                                    fallback = "자동화 상태를 변경하지 못했어요.",
+                                ),
                                 scheduleReloadFailed = false,
                             )
                         }

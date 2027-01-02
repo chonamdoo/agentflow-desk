@@ -106,7 +106,9 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.security.Security
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -495,7 +497,16 @@ class AndroidWiringServerTest : WiringServerCase() {
         }
         val hostsRepo = InMemoryHostRepository(listOf(owner.host), token)
         val sessionExpiry = SessionExpiry()
-        val overviewHttp = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+        val scheduleHttpCalls = AtomicInteger(0)
+        val overviewHttp = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry)).newBuilder()
+            .addNetworkInterceptor { chain ->
+                val path = chain.request().url.encodedPath
+                if ("/schedules" in path || "/schedule-drafts" in path) {
+                    scheduleHttpCalls.incrementAndGet()
+                }
+                chain.proceed(chain.request())
+            }
+            .build()
         val overviewRetrofit = NetworkModule.provideRetrofit(overviewHttp, json)
         val overviewApi = NetworkModule.provideApiService(overviewRetrofit)
         val workspaceApi = NetworkModule.provideWorkspaceApi(overviewRetrofit)
@@ -536,6 +547,7 @@ class AndroidWiringServerTest : WiringServerCase() {
         var screenMode by mutableStateOf("session")
         var darkThemeMode by mutableStateOf(false)
         var stopOnlySnapshotOverride by mutableStateOf<SessionSchedulesSnapshot?>(null)
+        var rejectedReloadVmOverride by mutableStateOf<SessionOverviewViewModel?>(null)
         var inboxResolved by mutableStateOf(false)
         val evidenceDir = (System.getenv("AF_EVIDENCE_DIR") ?: System.getProperty("af.evidence.dir"))
             ?.takeIf { it.isNotBlank() }
@@ -634,6 +646,27 @@ class AndroidWiringServerTest : WiringServerCase() {
                                     onDismiss = {},
                                 )
                             }
+                            "schedules_rejected_reload_failed" -> {
+                                val targetVm = rejectedReloadVmOverride ?: overviewVm
+                                val ovState by targetVm.state.collectAsState()
+                                SessionSchedulesSheet(
+                                    snapshot = ovState.data.schedules,
+                                    busyId = ovState.scheduleBusyId,
+                                    errorMessage = ovState.scheduleError,
+                                    errorTitle = ovState.scheduleErrorTitle,
+                                    isLoading = ovState.schedulesLoading,
+                                    loadError = ovState.schedulesLoadError ?: ovState.data.schedulesLoadError,
+                                    reloadFailedAfterWrite = ovState.scheduleReloadFailed,
+                                    onRetryLoad = targetVm::refreshSchedules,
+                                    onConfirmDraft = targetVm::confirmScheduleDraft,
+                                    onCancelDraft = targetVm::cancelScheduleDraft,
+                                    onPauseSchedule = targetVm::pauseSchedule,
+                                    onResumeSchedule = targetVm::resumeSchedule,
+                                    onRunScheduleNow = targetVm::runScheduleNow,
+                                    onDeleteSchedule = targetVm::deleteSchedule,
+                                    onDismiss = targetVm::closeSchedulesSheet,
+                                )
+                            }
                             else -> {
                                 val sessionState by conversation.state.collectAsState()
                                 ProjectSessionScreen(
@@ -703,13 +736,17 @@ class AndroidWiringServerTest : WiringServerCase() {
                     ),
                 ),
             )
+            scheduleHttpCalls.set(0)
             compose.runOnIdle {
                 overviewVm.bindSession(owner.host, sessionId, schedulesAvailable = false)
                 overviewVm.openSchedulesSheet()
                 screenMode = "overview_disabled"
             }
-            compose.waitForIdle()
+            await { !overviewVm.state.value.isLoading }
+            compose.runOnIdle { overviewVm.refresh() }
+            await { !overviewVm.state.value.isLoading }
             assertFalse(overviewVm.state.value.schedulesSheetOpen)
+            assertEquals(0, scheduleHttpCalls.get())
             compose.onAllNodesWithTag("overview-schedules-row").assertCountEquals(0)
 
             val missingLoadResult = runBlocking { overviewRepo.loadSchedules(owner.host, "missing-session-r2") }
@@ -779,6 +816,22 @@ class AndroidWiringServerTest : WiringServerCase() {
                 SessionOverviewMapper.describeSchedule(json.parseToJsonElement("""{"scheduleMode":"custom","cron":"*/15 2 * * *","timezone":"Asia/Seoul"}""")).first,
             )
             assertEquals(
+                "사용자 지정 반복",
+                SessionOverviewMapper.describeSchedule(json.parseToJsonElement("""{"scheduleMode":"custom","cron":"*/45 * * * *","timezone":"Asia/Seoul"}""")).first,
+            )
+            assertEquals(
+                "사용자 지정 반복",
+                SessionOverviewMapper.describeSchedule(json.parseToJsonElement("""{"scheduleMode":"custom","cron":"0 */5 * * *","timezone":"Asia/Seoul"}""")).first,
+            )
+            assertEquals(
+                "평일 15분마다",
+                SessionOverviewMapper.describeSchedule(json.parseToJsonElement("""{"scheduleMode":"custom","cron":"*/15 * * * 1-5","timezone":"Asia/Seoul"}""")).first,
+            )
+            assertEquals(
+                "6시간마다",
+                SessionOverviewMapper.describeSchedule(json.parseToJsonElement("""{"scheduleMode":"custom","cron":"0 */6 * * *","timezone":"Asia/Seoul"}""")).first,
+            )
+            assertEquals(
                 "매주 월·수·금 14:00",
                 SessionOverviewMapper.describeSchedule(json.parseToJsonElement("""{"scheduleMode":"weekly","daysOfWeek":["1","3","5"],"timeOfDay":"14:00","timezone":"Asia/Seoul"}""")).first,
             )
@@ -794,6 +847,39 @@ class AndroidWiringServerTest : WiringServerCase() {
                 "2시간마다",
                 SessionOverviewMapper.describeSchedule(json.parseToJsonElement("""{"scheduleMode":"interval","intervalHours":2,"timezone":"Asia/Seoul"}""")).first,
             )
+            val readonlyToken = pairedToken(MobileScope.MOBILE_READONLY)
+            val readonlyDevice = Device(readonlyToken, MobileScope.MOBILE_READONLY.wire)
+            val readonlyRegistry = ActiveHostRegistry().apply {
+                update(readonlyDevice.host.baseUrl, readonlyToken, readonlyDevice.host.id, readonlyDevice.host.pairedAtEpochMs)
+            }
+            val readonlyHosts = InMemoryHostRepository(listOf(readonlyDevice.host), readonlyToken)
+            val readonlyExpiry = SessionExpiry()
+            val readonlyRetrofit = NetworkModule.provideRetrofit(
+                NetworkModule.provideOkHttpClient(DynamicHostInterceptor(readonlyRegistry)),
+                json,
+            )
+            val readonlyApi = NetworkModule.provideApiService(readonlyRetrofit)
+            val readonlyWorkspace = WorkspaceRepository(
+                readonlyHosts,
+                readonlyRegistry,
+                NetworkModule.provideWorkspaceApi(readonlyRetrofit),
+                readonlyExpiry,
+            ) { error("unused") }
+            val readonlyOverviewRepo = SessionOverviewRepositoryImpl(
+                readonlyHosts,
+                readonlyApi,
+                readonlyWorkspace,
+                readonlyRegistry,
+                readonlyExpiry,
+            )
+            val readonlyList = runBlocking { readonlyOverviewRepo.loadSchedules(readonlyDevice.host, sessionId).getOrThrow() }
+            assertFalse(readonlyList.canManage)
+            assertEquals(1, readonlyList.drafts.size)
+            val readonlyConfirm = runBlocking {
+                readonlyOverviewRepo.confirmScheduleDraft(readonlyDevice.host, sessionId, createdDraft)
+            }
+            assertTrue(readonlyConfirm.isFailure)
+            assertEquals(1, call("GET", "/api/sessions/$sessionId/schedules").getValue("drafts").jsonArray.size)
             compose.onNodeWithTag("schedule-draft-autonomy-${createdDraft.id}").assertIsDisplayed()
             compose.onNodeWithText(createdDraft.autonomy, substring = true).assertIsDisplayed()
             compose.onNodeWithText("매일 09:00", substring = true).assertIsDisplayed()
@@ -824,6 +910,15 @@ class AndroidWiringServerTest : WiringServerCase() {
             assertTrue("delete" in activeSchedule.allowedActions)
             assertEquals("1개 활성", SessionOverviewFormatter.formatSchedulesSummary(overviewVm.state.value.data.schedules))
 
+            val readonlyActiveList = runBlocking { readonlyOverviewRepo.loadSchedules(readonlyDevice.host, sessionId).getOrThrow() }
+            assertFalse(readonlyActiveList.canManage)
+            assertTrue(readonlyActiveList.schedules.single().allowedActions.isEmpty())
+            val readonlyDelete = runBlocking {
+                readonlyOverviewRepo.deleteSchedule(readonlyDevice.host, sessionId, activeSchedule)
+            }
+            assertTrue(readonlyDelete.isFailure)
+            assertEquals(1, call("GET", "/api/sessions/$sessionId/schedules").getValue("schedules").jsonArray.size)
+
             call("PATCH", "/api/settings", """{"automations":{"enabled":false}}""")
             compose.onNodeWithTag("schedule-run-${activeSchedule.id}").performScrollTo().performClick()
             await {
@@ -833,6 +928,49 @@ class AndroidWiringServerTest : WiringServerCase() {
             compose.onNodeWithTag("overview-schedules-error").assertIsDisplayed()
             compose.onNodeWithText("전체 자동화가 일시중지 상태라 지금 실행하지 않았어요.", substring = true).assertIsDisplayed()
             captureThemePair("schedules-active-rejected")
+
+            var failReloadAfterRejectedRun = false
+            val rejectedReloadApi = object : AgentFlowApiService by overviewApi {
+                override suspend fun getSessionSchedules(
+                    host: HostBinding,
+                    sessionId: String,
+                ): Response<SessionSchedulesResponseDto> {
+                    if (failReloadAfterRejectedRun) {
+                        failReloadAfterRejectedRun = false
+                        throw IOException("Failed to connect to http://127.0.0.1:4321/api/sessions")
+                    }
+                    return overviewApi.getSessionSchedules(host, sessionId)
+                }
+            }
+            val rejectedReloadVm = SessionOverviewViewModel(
+                SessionOverviewRepositoryImpl(hostsRepo, rejectedReloadApi, workspace, registry, sessionExpiry),
+            )
+            compose.runOnIdle {
+                rejectedReloadVmOverride = rejectedReloadVm
+                rejectedReloadVm.bindSession(owner.host, sessionId, schedulesAvailable = true)
+            }
+            await { !rejectedReloadVm.state.value.isLoading && rejectedReloadVm.state.value.data.schedules.schedules.size == 1 }
+            failReloadAfterRejectedRun = true
+            compose.runOnIdle {
+                screenMode = "schedules_rejected_reload_failed"
+                rejectedReloadVm.runScheduleNow(rejectedReloadVm.state.value.data.schedules.schedules.single())
+            }
+            await {
+                rejectedReloadVm.state.value.scheduleBusyId == null &&
+                    rejectedReloadVm.state.value.scheduleError != null &&
+                    rejectedReloadVm.state.value.schedulesLoadError != null
+            }
+            assertEquals("전체 자동화가 일시중지 상태라 지금 실행하지 않았어요.", rejectedReloadVm.state.value.scheduleError)
+            assertFalse(rejectedReloadVm.state.value.scheduleReloadFailed)
+            assertFalse("http://" in rejectedReloadVm.state.value.schedulesLoadError.orEmpty())
+            assertFalse("Failed to connect" in rejectedReloadVm.state.value.schedulesLoadError.orEmpty())
+            compose.onNodeWithTag("overview-schedules-error").assertIsDisplayed()
+            compose.onNodeWithText("지금 실행하지 못했어요", substring = true).assertIsDisplayed()
+            compose.onNodeWithTag("overview-schedules-load-error").assertIsDisplayed()
+            compose.onNodeWithTag("overview-schedules-retry").assertIsDisplayed()
+            compose.onAllNodesWithText("요청은 반영됐지만", substring = true).assertCountEquals(0)
+            compose.runOnIdle { screenMode = "schedules_sheet" }
+            compose.waitForIdle()
             call("PATCH", "/api/settings", """{"automations":{"enabled":true}}""")
 
             compose.onNodeWithTag("schedule-pause-${activeSchedule.id}").performScrollTo().performClick()
@@ -881,6 +1019,7 @@ class AndroidWiringServerTest : WiringServerCase() {
             val flakyOverviewRepo = SessionOverviewRepositoryImpl(hostsRepo, flakyScheduleApi, workspace, registry, sessionExpiry)
             val firstPauseAttempt = runBlocking { flakyOverviewRepo.pauseSchedule(owner.host, sessionId, resumedSchedule) }
             assertTrue(firstPauseAttempt.isFailure)
+            assertFalse("transient timeout" in firstPauseAttempt.exceptionOrNull()?.message.orEmpty())
             failNextScheduleReload = true
             val secondPauseAttempt = runBlocking { flakyOverviewRepo.pauseSchedule(owner.host, sessionId, resumedSchedule) }
             assertTrue(secondPauseAttempt.isSuccess)
@@ -914,11 +1053,50 @@ class AndroidWiringServerTest : WiringServerCase() {
             compose.onNodeWithText("일시정지·삭제만 가능해요", substring = true).assertIsDisplayed()
             compose.onNodeWithTag("schedule-delete-${activeSchedule.id}").assertIsDisplayed()
 
-            compose.runOnIdle { screenMode = "schedules_sheet" }
-            compose.waitForIdle()
-            compose.onNodeWithTag("schedule-delete-${activeSchedule.id}").performScrollTo().performClick()
+            val staleOverviewStarted = CompletableDeferred<Unit>()
+            val releaseStaleOverview = CompletableDeferred<Unit>()
+            val holdNextSchedulesGet = AtomicBoolean(false)
+            val raceScheduleApi = object : AgentFlowApiService by overviewApi {
+                override suspend fun getSessionSchedules(
+                    host: HostBinding,
+                    sessionId: String,
+                ): Response<SessionSchedulesResponseDto> {
+                    if (holdNextSchedulesGet.compareAndSet(true, false)) {
+                        val staleResponse = overviewApi.getSessionSchedules(host, sessionId)
+                        staleOverviewStarted.complete(Unit)
+                        releaseStaleOverview.await()
+                        return staleResponse
+                    }
+                    return overviewApi.getSessionSchedules(host, sessionId)
+                }
+            }
+            val raceVm = SessionOverviewViewModel(
+                SessionOverviewRepositoryImpl(hostsRepo, raceScheduleApi, workspace, registry, sessionExpiry),
+            )
+            compose.runOnIdle {
+                rejectedReloadVmOverride = raceVm
+                screenMode = "schedules_rejected_reload_failed"
+                raceVm.bindSession(owner.host, sessionId, schedulesAvailable = true)
+            }
+            await { !raceVm.state.value.isLoading && raceVm.state.value.data.schedules.schedules.size == 1 }
+            holdNextSchedulesGet.set(true)
+            compose.runOnIdle { raceVm.refresh() }
+            await { staleOverviewStarted.isCompleted }
+            val scheduleToDelete = raceVm.state.value.data.schedules.schedules.single()
+            compose.onNodeWithTag("schedule-delete-${scheduleToDelete.id}").performScrollTo().performClick()
             await {
-                overviewVm.state.value.scheduleBusyId == null &&
+                raceVm.state.value.scheduleBusyId == null &&
+                    raceVm.state.value.data.schedules.schedules.isEmpty()
+            }
+            releaseStaleOverview.complete(Unit)
+            await { !raceVm.state.value.isLoading }
+            assertTrue(raceVm.state.value.data.schedules.schedules.isEmpty())
+            compose.runOnIdle {
+                screenMode = "schedules_sheet"
+                overviewVm.refreshSchedules()
+            }
+            await {
+                !overviewVm.state.value.schedulesLoading &&
                     overviewVm.state.value.data.schedules.schedules.isEmpty()
             }
             val serverSchedulesAfterDelete = call("GET", "/api/sessions/$sessionId/schedules").getValue("schedules").jsonArray

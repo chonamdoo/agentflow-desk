@@ -2463,7 +2463,6 @@ fun AgentFlowAppShell(
                             followupsSendOnClick = snapshot?.followupsSendOnClick ?: false,
                             onSendFollowup = { projectSessionViewModel.sendFollowup(it, providerDirectory) },
                             onCancelModelHandoff = projectSessionViewModel::cancelModelHandoff,
-                            onRetryModelHandoff = projectSessionViewModel::retryModelHandoff,
                             hostName = activeHost?.displayName.orEmpty(),
                             lastReceivedAt = snapshot?.generatedAt,
                             compactAction = {
