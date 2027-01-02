@@ -260,6 +260,13 @@ struct OutboundSender {
 }
 
 impl OutboundSender {
+    fn promote_route(&self, route_id: RouteId) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.closed {
+            state.promote_bulk_route_to_fast(route_id);
+        }
+    }
+
     fn try_send_control(&self, envelope: RelayEnvelope) -> bool {
         self.try_send_control_after_route(None, envelope)
     }
@@ -525,8 +532,13 @@ impl HostSlot {
         }
         let generation = self.next_detached_generation;
         self.next_detached_generation = self.next_detached_generation.wrapping_add(1);
-        self.recent_detached_routes
-            .insert(session_slot.clone(), (route_id, generation));
+        if let Some((prev_route_id, _)) = self
+            .recent_detached_routes
+            .insert(session_slot.clone(), (route_id, generation))
+            && prev_route_id != route_id
+        {
+            self.outbound.promote_route(prev_route_id);
+        }
         self.recent_detached_order
             .push_back((session_slot, generation));
         let threshold = max_entries.saturating_mul(4).max(64);
