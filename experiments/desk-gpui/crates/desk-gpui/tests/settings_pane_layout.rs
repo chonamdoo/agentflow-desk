@@ -1989,7 +1989,7 @@ fn verify_account_failover_real_server_e2e(
         pane.update(cx, |p, cx| {
             p.set_permission_scope_runtime_safety(
                 Some(host_status.mode),
-                Some(bots_status.estop),
+                Some(bots_status.legacy_stop_active()),
                 cx,
             );
             p.set_permission_scope_session_context(
