@@ -203,7 +203,13 @@ final class MultiAccountSlashCompactRealServerTests: XCTestCase {
             let mine: Set = [own, open, shared, command]
             let before = try await names(.project(project.id), "claude-code")
             XCTAssertEqual(before.intersection(mine), [command])
-            let config = try await desk.call("GET", "/api/agent-config/skills?projectId=\(project.id)")
+            let url = desk.baseURL.appendingPathComponent("api/agent-config/skills")
+                .appending(queryItems: [URLQueryItem(name: "projectId", value: project.id)])
+            var request = URLRequest(url: url)
+            request.setValue("Bearer \(desk.token)", forHTTPHeaderField: "Authorization")
+            let (data, response) = try await URLSession.shared.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+            let config = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
             let trust = try XCTUnwrap(config["projectTrust"] as? [String: Any])
             let candidates = try XCTUnwrap(trust["candidates"] as? [[String: Any]])
             let approvals = candidates.compactMap { $0["approval"] as? [String: Any] }
