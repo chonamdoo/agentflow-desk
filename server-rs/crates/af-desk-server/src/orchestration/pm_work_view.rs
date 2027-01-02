@@ -319,6 +319,13 @@ impl WorkSnapshot {
         ) && !self.is_over(task)
     }
 
+    pub(super) fn was_cancelled(&self, task: &PmWorkTask) -> bool {
+        (task.slice.state == SliceState::Withdrawn && !task.is_start_refused())
+            || self
+                .run(task)
+                .is_some_and(|run| run.status == RunStatus::Cancelled)
+    }
+
     pub fn is_over(&self, task: &PmWorkTask) -> bool {
         self.over_reason(task).is_some()
     }
@@ -525,7 +532,7 @@ impl WorkSnapshot {
         }
     }
 
-    fn activity(&self, task: &PmWorkTask, standing: &Standing) -> Option<String> {
+    pub(super) fn activity(&self, task: &PmWorkTask, standing: &Standing) -> Option<String> {
         if let Some(request) = &task.request {
             return one_line(&request.title);
         }
@@ -596,7 +603,7 @@ impl WorkSnapshot {
     }
 
     fn unobserved(&self, task: &PmWorkTask) -> Vec<&'static str> {
-        let has_hidden_team = self.team(task) == Some(&TeamSight::Unobservable);
+        let has_hidden_team = self.team(task).is_some_and(TeamSight::is_hidden);
         let has_uncounted_files = !task.runs_in_session()
             && self.run(task).is_some_and(|run| {
                 run.changed_files.is_none() && matches!(run.evidence, RunEvidence::Found(_))
@@ -610,7 +617,11 @@ impl WorkSnapshot {
         .collect()
     }
 
-    fn times(&self, task: &PmWorkTask, standing: &Standing) -> (Option<String>, Option<String>) {
+    pub(super) fn times(
+        &self,
+        task: &PmWorkTask,
+        standing: &Standing,
+    ) -> (Option<String>, Option<String>) {
         if !task.runs_in_session() {
             return (
                 task.started_at.clone(),
@@ -708,10 +719,7 @@ impl WorkSnapshot {
             "latestAnswerAt": self.answers.latest_at,
             "children": self.teams.pm.children_json(),
             "team": self.teams.pm.team_json(),
-            "unobserved": match self.teams.pm {
-                TeamSight::Unobservable => vec!["children"],
-                TeamSight::NotApplicable | TeamSight::Observed(_) => Vec::new(),
-            },
+            "unobserved": if self.teams.pm.is_hidden() { vec!["children"] } else { Vec::new() },
         });
         let mut content = json!([self.session_id, self.project_id, pm, tasks]);
         round_team_tokens(&mut content[2]);
@@ -838,7 +846,7 @@ fn round_team_tokens(holder: &mut Value) {
     }
 }
 
-fn revision_of(content: &Value) -> String {
+pub(super) fn revision_of(content: &Value) -> String {
     af_redact::sha256_hex(content.to_string().as_bytes())[..16].to_string()
 }
 

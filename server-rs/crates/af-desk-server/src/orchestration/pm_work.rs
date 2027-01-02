@@ -37,8 +37,8 @@ use af_desk_db::pm_swarm::work::{
 
 const BUSY_INTERVAL: Duration = Duration::from_secs(5);
 const IDLE_INTERVAL: Duration = Duration::from_secs(60);
-const SETTLE_DELAY: Duration = Duration::from_millis(150);
-const BOARD_MAX_AGE: Duration = Duration::from_secs(3);
+pub(super) const SETTLE_DELAY: Duration = Duration::from_millis(150);
+pub(super) const BOARD_MAX_AGE: Duration = Duration::from_secs(3);
 pub const READ_BOARD_MAX_AGE: Duration = Duration::from_secs(20);
 pub const PROVIDER_MCP_UNSUPPORTED_MESSAGE: &str =
     "This task's provider does not support MCP tools to submit results";
@@ -198,6 +198,7 @@ pub struct WorkTasks {
     boards: tokio::sync::Mutex<HashMap<String, ProjectRuns>>,
     finished: Mutex<HashMap<String, RunFacts>>,
     published: Mutex<HashMap<String, String>>,
+    pub(super) agent_notices: super::session_agents::AgentNotices,
     running: Mutex<JoinSet<()>>,
     pause_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     attach: Mutex<Option<Arc<dyn AfAttachNotifier>>>,
@@ -285,7 +286,7 @@ impl WorkTasks {
         self.boards.lock().await.remove(project_id);
     }
 
-    fn track(&self, job: impl Future<Output = ()> + Send + 'static) {
+    pub(super) fn track(&self, job: impl Future<Output = ()> + Send + 'static) {
         let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         while running.try_join_next().is_some() {}
         running.spawn(job);
@@ -320,7 +321,7 @@ impl WorkTasks {
             .clone()
     }
 
-    async fn runs(
+    pub(super) async fn runs(
         &self,
         db: &Arc<DeskDb>,
         data_dir: &Path,
@@ -520,6 +521,7 @@ pub struct WorkSupervisor {
 pub fn spawn_work_supervisor(supervisor: WorkSupervisor) {
     let work_tasks = Arc::clone(&supervisor.work_tasks);
     let mut shutdown_rx = supervisor.shutdown.clone();
+    work_tasks.track(supervisor.clone().notice_agents());
     work_tasks.track(async move {
         let mut changes = supervisor.realtime.db_notify_tx.subscribe();
         loop {
@@ -680,6 +682,7 @@ impl WorkSupervisor {
         published.insert(snapshot.session_id.clone(), revision.to_string());
         self.realtime
             .publish_frame(updated_frame(snapshot, revision, now));
+        self.work_tasks.agent_notices.ask(&snapshot.session_id);
     }
 
     async fn reconcile_paused_check_run(&self, task: &PmWorkTask, snapshot: &WorkSnapshot) -> bool {

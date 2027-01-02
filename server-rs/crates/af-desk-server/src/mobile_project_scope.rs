@@ -1868,6 +1868,10 @@ pub const REALTIME_FRAME_POLICIES: &[RealtimeFramePolicyEntry] = &[
         policy: RealtimeFrameScopePolicy::PayloadProjectId("/projectId"),
     },
     RealtimeFramePolicyEntry {
+        frame_type: "session_agents",
+        policy: RealtimeFrameScopePolicy::PayloadProjectId("/projectId"),
+    },
+    RealtimeFramePolicyEntry {
         frame_type: "inbox",
         policy: RealtimeFrameScopePolicy::ScopedInboxItems,
     },

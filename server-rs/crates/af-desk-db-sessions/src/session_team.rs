@@ -5,6 +5,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::SessionsDb;
+use crate::pm_swarm::work::WORK_SESSION_PURPOSE;
 use crate::session_cli_processes::is_session_stopping_on_conn;
 use af_desk_db_core::DbError;
 
@@ -30,6 +31,16 @@ const TEAM_PARENTS_SQL: &str = "SELECT s.id FROM sessions s \
        AND EXISTS (SELECT 1 FROM threads t CROSS JOIN items i \
            ON i.session_id = t.session_id AND i.thread_id = t.id AND i.kind = 'subagent' \
            WHERE t.session_id = s.id) \
+     ORDER BY s.id";
+
+const LIVE_TEAM_SESSIONS_SQL: &str = "SELECT s.id, \
+       CASE WHEN s.purpose = ?1 THEN s.parent_session_id END FROM sessions s \
+     WHERE s.deleted_at IS NULL \
+       AND EXISTS (SELECT 1 FROM threads t CROSS JOIN items i \
+           ON i.session_id = t.session_id AND i.thread_id = t.id AND i.kind = 'subagent' \
+           WHERE t.session_id = s.id) \
+       AND EXISTS (SELECT 1 FROM turns r WHERE r.session_id = s.id \
+           AND (r.status IN ('starting', 'running') OR r.completed_at >= ?2)) \
      ORDER BY s.id";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +112,50 @@ impl TeammateState {
             Self::Failed => "failed",
             Self::Declined => "declined",
             Self::Cancelled | Self::Unconfirmed => "cancelled",
+        }
+    }
+
+    pub const fn agent_status(self) -> AgentStatus {
+        match self {
+            Self::Working => AgentStatus::Running,
+            Self::Waiting(TeammateWait::Turn | TeammateWait::Approval) => AgentStatus::Waiting,
+            Self::Waiting(TeammateWait::UsageLimit) => AgentStatus::Blocked,
+            Self::Done => AgentStatus::Done,
+            Self::Failed => AgentStatus::Failed,
+            Self::Declined | Self::Cancelled => AgentStatus::Cancelled,
+            Self::Unconfirmed => AgentStatus::Unconfirmed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentStatus {
+    Running,
+    Waiting,
+    Blocked,
+    Done,
+    Failed,
+    Cancelled,
+    Unconfirmed,
+}
+
+impl AgentStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Waiting => "waiting",
+            Self::Blocked => "blocked",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Unconfirmed => "unconfirmed",
+        }
+    }
+
+    pub const fn is_active(self) -> bool {
+        match self {
+            Self::Running | Self::Waiting | Self::Blocked => true,
+            Self::Done | Self::Failed | Self::Cancelled | Self::Unconfirmed => false,
         }
     }
 }
@@ -215,19 +270,25 @@ pub struct TeamCounts {
 }
 
 impl TeamCounts {
-    fn add(&mut self, state: TeammateState) {
-        let cell = match state {
-            TeammateState::Working => &mut self.running,
-            TeammateState::Waiting(TeammateWait::Turn | TeammateWait::Approval) => {
-                &mut self.waiting
-            }
-            TeammateState::Waiting(TeammateWait::UsageLimit) => &mut self.blocked,
-            TeammateState::Done => &mut self.done,
-            TeammateState::Failed => &mut self.failed,
-            TeammateState::Declined | TeammateState::Cancelled => &mut self.cancelled,
-            TeammateState::Unconfirmed => &mut self.unconfirmed,
+    pub fn add(&mut self, status: AgentStatus) {
+        let cell = match status {
+            AgentStatus::Running => &mut self.running,
+            AgentStatus::Waiting => &mut self.waiting,
+            AgentStatus::Blocked => &mut self.blocked,
+            AgentStatus::Done => &mut self.done,
+            AgentStatus::Failed => &mut self.failed,
+            AgentStatus::Cancelled => &mut self.cancelled,
+            AgentStatus::Unconfirmed => &mut self.unconfirmed,
         };
         *cell += 1;
+    }
+
+    pub const fn active(&self) -> usize {
+        self.running + self.waiting + self.blocked
+    }
+
+    pub const fn past(&self) -> usize {
+        self.done + self.failed + self.cancelled + self.unconfirmed
     }
 }
 
@@ -243,7 +304,7 @@ impl SessionTeam {
         let mut counts = TeamCounts::default();
         for member in &self.members {
             match member.kind {
-                TeammateKind::Member => counts.add(member.state),
+                TeammateKind::Member => counts.add(member.state.agent_status()),
                 TeammateKind::Watcher => {}
             }
         }
@@ -418,7 +479,30 @@ pub fn session_team_on_conn(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveTeamSession {
+    pub session_id: String,
+    pub work_parent_id: Option<String>,
+}
+
 impl SessionsDb<'_> {
+    pub fn list_live_team_sessions(
+        &self,
+        ended_since: &str,
+    ) -> Result<Vec<LiveTeamSession>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare_cached(LIVE_TEAM_SESSIONS_SQL)?;
+            Ok(stmt
+                .query_map(params![WORK_SESSION_PURPOSE, ended_since], |row| {
+                    Ok(LiveTeamSession {
+                        session_id: row.get(0)?,
+                        work_parent_id: row.get(1)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+
     pub fn list_pm_team_parents(&self) -> Result<Vec<String>, DbError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare_cached(TEAM_PARENTS_SQL)?;

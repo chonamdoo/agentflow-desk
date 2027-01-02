@@ -5180,6 +5180,9 @@ pub async fn handle(
             {
                 return super::work_tasks::handle_work_tasks(method, &sid, rest, ctx).await;
             }
+            if action == "agents" && *method == Method::GET {
+                return Some(super::session_agents::list(&sid, ctx).await);
+            }
             if let Some(rest) = action
                 .strip_prefix("human-checks")
                 .filter(|rest| rest.is_empty() || rest.starts_with('/'))

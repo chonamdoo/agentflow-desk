@@ -5,7 +5,7 @@ use af_desk_db::{DbError, DeskDb};
 use serde_json::{Value, json};
 
 use crate::mcp_schema_compat::is_class_b_off;
-use crate::providers::SupportedProvider;
+use crate::providers::contract::lookup_provider_contract;
 
 pub const TEAM_LIMIT_TOKENS: i64 = 1_000_000;
 
@@ -13,6 +13,7 @@ pub const TEAM_LIMIT_TOKENS: i64 = 1_000_000;
 pub enum TeamSight {
     #[default]
     NotApplicable,
+    Unsupported,
     Unobservable,
     Observed(Box<TeamReading>),
 }
@@ -23,10 +24,13 @@ pub fn observe_team(
     provider: &str,
     scope: TeamScope,
 ) -> Result<TeamSight, DbError> {
-    let reads_teammates = !is_class_b_off()
-        && SupportedProvider::from_id(provider)
-            .is_ok_and(|provider| provider.live_subagent_stream_support().is_supported());
-    if !reads_teammates {
+    let Some(contract) = lookup_provider_contract(provider) else {
+        return Ok(TeamSight::Unobservable);
+    };
+    if !contract.delegation.live_subagent_stream.is_supported() {
+        return Ok(TeamSight::Unsupported);
+    }
+    if is_class_b_off() {
         return Ok(TeamSight::Unobservable);
     }
     Ok(TeamSight::Observed(Box::new(
@@ -35,10 +39,17 @@ pub fn observe_team(
 }
 
 impl TeamSight {
-    fn reading(&self) -> Option<&TeamReading> {
+    pub fn reading(&self) -> Option<&TeamReading> {
         match self {
             Self::Observed(reading) => Some(reading),
-            Self::NotApplicable | Self::Unobservable => None,
+            Self::NotApplicable | Self::Unsupported | Self::Unobservable => None,
+        }
+    }
+
+    pub const fn is_hidden(&self) -> bool {
+        match self {
+            Self::Unsupported | Self::Unobservable => true,
+            Self::NotApplicable | Self::Observed(_) => false,
         }
     }
 

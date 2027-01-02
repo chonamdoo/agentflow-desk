@@ -120,6 +120,7 @@ define_capability_ids!(
     SessionsLimitResumePolicy => "sessions.limit_resume_policy",
     SessionsLimitResetNotify => "sessions.limit_reset_notify",
     SessionsSchedules => "sessions.schedules",
+    SessionsAgents => "sessions.agents",
     SessionsCompletionChecks => "sessions.completion_checks",
     SessionsInlineReports => "sessions.inline_reports",
     SessionsResults => "sessions.results",
