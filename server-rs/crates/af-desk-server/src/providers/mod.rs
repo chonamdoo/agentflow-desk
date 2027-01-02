@@ -4076,6 +4076,17 @@ pub enum TurnTransport {
 }
 
 impl TurnTransport {
+    pub fn has_subagent_control(&self) -> bool {
+        match self {
+            Self::OneShotCli {
+                interactive_control,
+                dialect,
+                ..
+            } => interactive_control.is_some() && *dialect == StreamDialect::ClaudeStreamJson,
+            Self::AcpSession { plan, .. } => plan.dialect.has_subagent_control(),
+        }
+    }
+
     pub fn account_runtime_env(&self) -> AccountRuntimeEnv {
         let (Self::OneShotCli { spawn, .. } | Self::AcpSession { spawn, .. }) = self;
         AccountRuntimeEnv {
