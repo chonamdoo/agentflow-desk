@@ -3324,27 +3324,29 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 
 2026-12-17 소유자가 개별 취소가 입증된 자식만 전용 경로로 제어하도록 승인했고(`#1747#issuecomment-7808080373`), 2026-12-19 소유자 승인 아래 수행한 1회 실측(`#1747#issuecomment-7860673207`)으로 `claude` CLI의 `stop_task` 경로를 입증했다. `codex`와 `agy`는 Desk 전송 경로에 공식 단독 취소 API가 없어 관찰 전용(fail-closed)을 유지한다(`#1747#issuecomment-7858899667`). 기존 `af` 실행 중단·일시정지와 부모 세션의 명령은 그대로 둔다.
 
-1. **제공자별 지원 표.** 서버는 아래 표에서 개별 취소가 실측 입증된 제공자·버전·태스크 경로에만 제어를 연다. 버전 확인에 실패했거나 기준 미만인 제공자는 관찰 전용(fail-closed)을 유지한다. `liveSubagentStream`, 도구 이름, 모델이 출력한 식별자로 제어 가능 여부를 판단하지 않는다.
+1. **제공자별 지원 표.** 서버는 아래 표에서 개별 취소가 실측 입증된 제공자·버전·태스크 경로에만 제어를 연다. 필요한 버전 또는 현재 연결의 메서드 지원을 확인하지 못한 제공자는 관찰 전용(fail-closed)을 유지한다. `liveSubagentStream`, 도구 이름, 모델이 출력한 식별자로 제어 가능 여부를 판단하지 않는다.
 
    | 제공자 | 대상 자식·전송 경로 | 단독 취소 수단 | `controllable` · `controlId` | 비고 |
    |---|---|---|---|---|
    | `claude` (런타임 버전 확인 `>= 2.1.353`) | `stream-json` 백그라운드 `Agent` (`system/task_started`에서 `task_type == "local_agent"`와 비어 있지 않은 `task_id`를 확인하고 활성 제어 채널을 유지 중인 `subagent` 항목) | `control_request(subtype: "stop_task", task_id)` → `control_response` → `system/task_notification(status: "stopped")` | 조건 충족 시 `true` + 불투명 `controlId` 발급 | `2026-12-19` 1회 실측 입증(`#1747#issuecomment-7860673207`: `claude 2.1.353`, 대상 취소 1건, 형제 `completed`·부모 `rc=0` 취소 0건, 중복 0건). 버전 미확인·`2.1.353` 미만·`local_bash` 등 비-자식 태스크·미확인 `task_type`·제어 채널 미보유·종료·이미 요청된 실행은 제외 |
+   | `grok` (ACP 연결별 확인, `#5016`) | 현재 리더가 직접 띄운 `subagent_spawned`의 `subagent_id` | `_x.ai/subagent/cancel`에 리더의 `sessionId`와 대상 `subagentId`를 보낸다 | 조건 충족 시 `true` + 불투명 `controlId` 발급 | `2.0.31` 실측에서 대상 `cancelled`, 형제 `completed`, 리더 `end_turn`을 확인했다. 같은 연결에서 `sessionId`만 보냈을 때 `-32602`와 `missing field` 뒤의 `subagentId`가 함께 와야 한다 |
    | `codex` (`0.179.0`) | Desk `exec` 전송 경로의 `spawn_agent` | 없음(공식 단독 취소 API 미제공) | 생략(`false` 동등, 관찰 전용 fail-closed) | `#1747#issuecomment-7858899667`. 부모 `interrupt`·OS 프로세스 신호 우회 금지 |
    | `agy` | 관찰 전용(`/swarm` 팀원 카드는 기록 파일로 읽음) | 없음 | 생략(`false` 동등, 관찰 전용 fail-closed) | §33 관찰 전용 유지 |
    | 그 외·미확인 제공자 | 전체 | 없음 | 생략(`false` 동등, 관찰 전용 fail-closed) | 어댑터별 실측 입증 전 개방 금지 |
 
    `subagentStop`은 개별 자식 멈춤 제어 신호일 뿐 자율 위임 권한을 부여하지 않는다(D22 Option A, `ADR-0041`). 개별 취소를 지원하지 않거나 `cancelScope`가 `individual_and_turn`이 아니면 클라이언트는 개별 자식 정지 버튼을 숨긴다.
 
-2. **표시 조건과 대상 고정.** 서버는 현재 로그인에 쓰기 권한이 있고, 위 표의 지원 경로(`claude >= 2.1.353` 활성 `local_agent` `task_id`·제어 채널)를 확인했으며, 아직 멈춤 요청 기록이 없는 실행 중(`in_progress`) 자식에만 `subagent` 항목의 `controllable: true`와 `controlId: string`을 함께 보낸다. 지원 대상이 아니거나 조건이 하나라도 빠지면 두 필드를 생략한다(`controllable: false`와 부재 모두 클라이언트에서 관찰 전용으로 다룬다). 2026-12-20 소유자 `§8` 설계 승인(옵션 B)에 따라, 서버는 쓰기 가능한 인증 `/ws` 연결이 열릴 때 `hello` JSON 프레임에 메모리 전용 불투명 연결 식별자 `"connectionId": string`(`wsc_` 접두사, 읽기 전용·미인증 연결에서는 생략)을 함께 내려준다. HTTP 읽기 경로(`GET /api/sessions/:id`·`GET /api/sessions/:id/snapshot`·`GET /api/sessions/:id/threads/:threadId/items`)는 요청 헤더 `X-AF-Connection-Id`가 같은 인증 주체(`Local`·`Attach`·동일 `Mobile` 세션)의 살아 있는 `/ws` `connectionId`와 일치할 때만 해당 실시간 연결에 묶인 `controllable: true`와 `controlId`를 붙이며(`Cache-Control: no-store`), 헤더가 없거나 불일치·종료된 연결이면 두 필드를 생략한다(관찰 전용 fail-closed). `controlId`는 서버가 현재 인증 실시간 연결(`connectionId`)·프로젝트·부모 세션·부모 스레드·턴·항목·제공자·실제 자식 실행 세대에 연결해 발급한 불투명 식별자다. 식별자 자체는 권한을 주지 않는다. 서버는 인증한 실시간 연결에 보낼 때만 이 값을 붙이며, 이력·전체 방송·재생 데이터에는 남기지 않는다. 해당 `/ws` 연결 단절·재연결·인증 철회·서버 재시작·부모 교체·자식 ID 재사용 시 이전 `connectionId`와 그에 묶인 `controlId`를 즉시 폐기한다(같은 계정의 다른 살아 있는 `/ws` 연결 권한은 유지하며 HTTP/1.1 연결 풀링·유휴 TCP 종료에 영향받지 않는다). 전달 중이거나 요청을 접수했거나 전달 결과가 불명인 실행에는 새 권리를 발급하지 않는다. `controlSessionId`는 사용하지 않는다.
-3. **전용 동사 요청과 직렬화.** `POST /api/sessions/:sessionId/subagents/stop`은 부모 세션 아래에서 본문 `{"itemId":string,"controlId":string}`만 받으며(알 수 없는 필드 금지), 요청 헤더 `X-AF-Connection-Id`로 `controlId`를 발급받은 살아 있는 `/ws` 연결의 `connectionId`를 함께 보낸다. 서버는 대상·현재 쓰기 권한·`X-AF-Connection-Id`의 실시간 연결 일치를 접수 시점과 실행 직전에 대조한다. 철회·완료·재연결·실행기 단절 판정과 실행 확정을 자식 실행 세대 단위로 직렬화한다. 같은 자식 실행의 첫 요청만 어댑터의 `control_request(subtype: "stop_task", task_id)`로 한 번 전달한다. 부모나 형제에 대한 `interrupt`·`stop`, `af abort`, OS 프로세스 신호로 대체하지 않는다.
+2. **표시 조건과 대상 고정.** 서버는 현재 로그인에 쓰기 권한이 있고, 위 표의 지원 경로와 활성 제어 채널을 확인했으며, 아직 멈춤 요청 기록이 없는 실행 중(`in_progress`) 자식에만 `subagent` 항목의 `controllable: true`와 `controlId: string`을 함께 보낸다. 지원 대상이 아니거나 조건이 하나라도 빠지면 두 필드를 생략한다(`controllable: false`와 부재 모두 클라이언트에서 관찰 전용으로 다룬다). 2026-12-20 소유자 `§8` 설계 승인(옵션 B)에 따라, 서버는 쓰기 가능한 인증 `/ws` 연결이 열릴 때 `hello` JSON 프레임에 메모리 전용 불투명 연결 식별자 `"connectionId": string`(`wsc_` 접두사, 읽기 전용·미인증 연결에서는 생략)을 함께 내려준다. HTTP 읽기 경로(`GET /api/sessions/:id`·`GET /api/sessions/:id/snapshot`·`GET /api/sessions/:id/threads/:threadId/items`)는 요청 헤더 `X-AF-Connection-Id`가 같은 인증 주체(`Local`·`Attach`·동일 `Mobile` 세션)의 살아 있는 `/ws` `connectionId`와 일치할 때만 해당 실시간 연결에 묶인 `controllable: true`와 `controlId`를 붙이며(`Cache-Control: no-store`), 헤더가 없거나 불일치·종료된 연결이면 두 필드를 생략한다(관찰 전용 fail-closed). `controlId`는 서버가 현재 인증 실시간 연결(`connectionId`)·프로젝트·부모 세션·부모 스레드·턴·항목·제공자·실제 자식 실행 세대에 연결해 발급한 불투명 식별자다. 식별자 자체는 권한을 주지 않는다. 서버는 인증한 실시간 연결에 보낼 때만 이 값을 붙이며, 이력·전체 방송·재생 데이터에는 남기지 않는다. 해당 `/ws` 연결 단절·재연결·인증 철회·서버 재시작·부모 교체·자식 ID 재사용 시 이전 `connectionId`와 그에 묶인 `controlId`를 즉시 폐기한다(같은 계정의 다른 살아 있는 `/ws` 연결 권한은 유지하며 HTTP/1.1 연결 풀링·유휴 TCP 종료에 영향받지 않는다). 전달 중이거나 요청을 접수했거나 전달 결과가 불명인 실행에는 새 권리를 발급하지 않는다. `controlSessionId`는 사용하지 않는다.
+3. **전용 동사 요청과 직렬화.** `POST /api/sessions/:sessionId/subagents/stop`은 부모 세션 아래에서 본문 `{"itemId":string,"controlId":string}`만 받으며(알 수 없는 필드 금지), 요청 헤더 `X-AF-Connection-Id`로 `controlId`를 발급받은 살아 있는 `/ws` 연결의 `connectionId`를 함께 보낸다. 서버는 대상·현재 쓰기 권한·`X-AF-Connection-Id`의 실시간 연결 일치를 접수 시점과 실행 직전에 대조한다. 철회·완료·재연결·실행기 단절 판정과 실행 확정을 자식 실행 세대 단위로 직렬화한다. 같은 자식 실행의 첫 요청만 표의 단독 취소 수단으로 한 번 전달한다. 부모나 형제에 대한 `interrupt`·`stop`, `af abort`, OS 프로세스 신호로 대체하지 않는다.
 4. **영속 상태·결과·멱등 중복 처리.**
    - 중복 요청도 5항의 판정 순서를 따른다. 인증·부모·쓰기 권한·본문·자식 존재·실행 중(`in_progress`) 여부·제공자 지원 여부를 먼저 확인한 뒤, 해당 실행 세대에 이미 영속 요청 기록이 있고 같은 인증 연결에서 접수 당시 `controlId`로 요청한 경우 첫 전달 완료를 기다린 뒤 기존 접수 판정(`202 {"status":"requested"}` 또는 `202 {"status":"unknown"}`)을 추가 어댑터 호출 없이 반환한다. 이 기존 접수 반환은 전송 뒤 발생한 제어 핸들 소실(`409`)과 실행기 단절(`503`) 검사보다 우선한다.
    - 기존 접수 기록이 없는 첫 요청은 전송 전 제어 핸들과 실행기·제어 채널 연결을 먼저 확인한다. 전송 전에 단절을 확인하면 어댑터 호출 0건, 영속 요청 기록 0건으로 `503 runner_unavailable`을 반환한다.
-   - 전송이 가능하면 어댑터 `control_request` 쓰기 **직전**에 자식 실행 세대별 진행 중 요청을 SQLite에 영속 기록한다. 이 SQLite 쓰기가 실패하면 어댑터 호출 0건으로 `500 database_error`를 반환한다. 서버 재시작 시 남아 있던 진행 중·접수 미종료(`requested`) 기록은 모두 결과 불명(`unknown`)으로 복원한다.
-   - `control_response(subtype: "success")`를 확인하면 `202 {"status":"requested"}`를 반환한다. `control_response` 대기 기한은 §12 단일 lock 기한과 맞춘 **5초**(`5,000 ms`)다.
+   - 전송이 가능하면 어댑터의 취소 요청 쓰기 **직전**에 자식 실행 세대별 진행 중 요청을 SQLite에 영속 기록한다. 이 SQLite 쓰기가 실패하면 어댑터 호출 0건으로 `500 database_error`를 반환한다. 서버 재시작 시 남아 있던 진행 중·접수 미종료(`requested`) 기록은 모두 결과 불명(`unknown`)으로 복원한다.
+   - `control_response(subtype: "success")`를 확인하면 `202 {"status":"requested"}`를 반환한다. 단독 취소 응답 대기 기한은 §12 단일 lock 기한과 맞춘 **5초**(`5,000 ms`)다.
+   - Grok은 같은 요청의 `result.result.subagentId`가 대상과 일치하고 `cancelled: true`, `outcome.kind: "cancelled"`가 함께 와야 `requested`다. `already_finished`는 이미 끝난 자식, `not_found`는 찾지 못한 자식이다. 둘 다 취소 접수 증거가 없으므로 `unknown`으로 기록하며 원래 종료 이벤트를 따른다. 별도 셸의 `_x.ai/task/kill`은 `taskId`가 필요하다. 자식 정지 권한으로 셸을 제어하거나 자식 ID를 셸 ID로 바꾸지 않는다.
    - 전송 뒤 `control_response(subtype: "error")` 수신, 5초 응답 대기 시간 초과, 파이프 단절, 또는 서버 재시작으로 전달 결과를 확정할 수 없으면 요청 기록을 `unknown`으로 영속화하고 `202 {"status":"unknown"}`을 반환한다. 시간 초과·오류 응답·연결 해제·재시작 뒤 자동 재시도는 0회이며, 부모 `interrupt` 대체와 낙관적 `cancelled` 전환을 금지한다.
    - 이미 종료(`cancelled`·`completed`·`failed`)된 자식은 같은 연결·같은 `controlId`라도 기존 접수 결과보다 `409 subagent_stale`이 우선한다. 다른 유효한 연결에서 같은 자식에게 먼저 발급받았던 `controlId`로 요청하거나 재시작·재연결 뒤 이전 `controlId`로 요청하면 `409 subagent_stale`을 반환한다.
-   - 서버가 확인한 동일 자식의 최종 이벤트(`system/task_notification`)만 항목 상태를 끝낸다. `stopped`를 확인해야 `cancelled`로 확정하고, 자연 종료(`completed`)·실패(`failed`) 결과는 그대로 유지한다. 부모와 형제 결과를 바꾸지 않는다.
+   - 서버가 확인한 동일 자식의 최종 이벤트(`system/task_notification` 또는 `subagent_finished`)만 항목 상태를 끝낸다. `stopped` 또는 Grok의 `status: "cancelled"`를 확인해야 `cancelled`로 확정하고, 자연 종료(`completed`)·실패(`failed`) 결과는 그대로 유지한다. 부모와 형제 결과를 바꾸지 않는다.
 5. **판정·거절 순서 (§11 정합).** 아래 표 위에서부터 처음 일치하는 항목을 적용한다. 같은 계정이 볼 수 있는 부모에서만 쓰기 권한과 본문을 검사한다. 거절 시 어댑터 호출, 영속 요청 기록, 부모·형제·자식 상태 변경은 모두 0건이다.
 
    | 순서 | 조건 | 응답 |
@@ -3355,16 +3357,16 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
    | 4 | 본문 형식 오류·알 수 없는 필드·빈 `itemId`/`controlId`·앞뒤 공백 `controlId` | `400 invalid_request` |
    | 5 | 다른 부모의 자식·존재하지 않는 자식 | `404 subagent_not_found` |
    | 6 | 자식 종료(`status != 'in_progress'`)·실행 세대 교체 | `409 subagent_stale` |
-   | 7 | 개별 제어 미지원 제공자(`codex`·`agy`·미확인 제공자·버전 미확인 또는 `2.1.353` 미만 `claude`) | `409 subagent_not_controllable` |
+   | 7 | 개별 제어 미지원 제공자(메서드 미확인 `grok`·`codex`·`agy`·미확인 제공자·버전 미확인 또는 `2.1.353` 미만 `claude`) | `409 subagent_not_controllable` |
    | 8 | 지원 제공자에서 같은 살아 있는 인증 연결(`X-AF-Connection-Id`)·접수 당시 `controlId`로 이미 진행 중·접수된 실행에 중복 요청 | 기존 판정 `202 {"status":"requested" \| "unknown"}` (추가 호출 0건) |
    | 9 | 지원 제공자에서 `X-AF-Connection-Id` 누락·불일치·종료 또는 `controlId` 불일치·만료·다른 연결 사용·이전 실시간 연결 단절·재시작/재연결 후 이전 식별자 재사용 | `409 subagent_stale` |
-   | 10 | 지원 제공자에서 활성 `local_agent` `task_id`·제어 핸들 미보유 또는 소실 | `409 subagent_not_controllable` |
+   | 10 | 지원 제공자에서 활성 자식 식별자·제어 핸들 미보유 또는 소실 | `409 subagent_not_controllable` |
    | 11 | 실행기·제어 채널 연결 끊김을 전송 전에 확인 | `503 runner_unavailable` |
    | 12 | 전송 전 SQLite 영속 기록 실패 | `500 database_error` |
 
 6. **화면과 실서버 수락 기준.**
    - 앱(Mac GPUI·웹·Android·iOS)은 `/ws` `hello.connectionId`를 메모리에만 보관하고(저장소·내보내기·로그 금지, 단절·재연결·호스트 전환·재시작 시 즉시 폐기), 세션 조회와 멈춤 요청에 `X-AF-Connection-Id` 헤더를 붙여 보내며, `controllable == true`와 비어 있지 않은 `controlId`가 모두 유효하고 자식이 `in_progress`일 때만 개별 멈춤을 표시한다. 오프라인·요청 중·접수 불명일 때는 보내지 않으며, 복귀해 새 `hello.connectionId`를 받으면 원래 부모의 최신 스냅샷부터 다시 조회한다. `controlSessionId`를 통한 일반 세션 제어로 우회하지 않는다.
-   - 격리 실서버(`af-desk-server`)와 실제 클라이언트(자동 시험·CI에서는 유료 호출 없이 대역 `claude` 스트림 바이너리 사용)에서 같은 부모 아래 병렬 자식 2개(`child1`, `child2`) 중 `child1`만 멈춘 뒤 창·화면을 다시 연다: `child1` 단독 `stop_task` 호출 1건 및 최종 `cancelled`, `child2` 최종 `completed`(형제 취소 0건), 부모 정상 종료(부모 취소 0건), 중복 전달 0건을 확인한다.
+   - 격리 실서버(`af-desk-server`)와 실제 클라이언트(자동 시험·CI에서는 유료 호출 없이 대역 CLI 사용)에서 같은 부모 아래 병렬 자식 2개(`child1`, `child2`) 중 `child1`만 멈춘 뒤 창·화면을 다시 연다: `child1` 단독 취소 호출 1건 및 최종 `cancelled`, `child2` 최종 `completed`(형제 취소 0건), 부모 정상 종료(부모 취소 0건), 중복 전달 0건을 확인한다.
    - 다른 부모 세션 ID 요청 `404 subagent_not_found`(부작용 0건), 읽기 전용·권한 철회 `403 forbidden` / `401 unauthorized`(부작용 0건), `codex`·`agy` `controllable`/`controlId` 미노출 및 직접 호출 `409 subagent_not_controllable`(호출 0건), 전송 전 실행기 단절 `503 runner_unavailable`(호출·영속 기록 0건)을 확인한다.
    - 실행 중 동일 연결 중복 요청의 동일 `202` 반환(추가 호출 0건), 동시 두 연결 경합의 1건 접수 + 나머지 `409 subagent_stale`, 취소·자연 종료·실패 뒤 재요청의 `409 subagent_stale` 및 종료 결과 보존, `unknown` 뒤 재시작·재연결의 `409 subagent_stale` 및 새 `controlId` 미발급을 확인한다. 이 증거가 없는 제공자는 관찰 전용이다.
 
@@ -5949,6 +5951,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 목록이 바뀌면 `/ws`로 `{"type":"session_agents","action":"updated","projectId","sessionId","revision","at"}`를 보낸다. 내용은 싣지 않는다. 허용 프로젝트 밖의 휴대폰에는 가지 않는다. `projectId`가 `null`이면 그 대화를 읽을 수 있는 휴대폰에 간다. 클라이언트는 `revision`이 다르면 다시 읽는다. 저장하지 않는 알림이라 대화를 열 때와 다시 연결할 때 한 번 읽는다. 앞 시도의 대화를 보관하는 것처럼 턴과 작업이 그대로인 변경은 알리지 않는다. 다음에 읽으면 `revision`이 바뀌어 있다.
 
 ## 변경 기록
+
+### 2027-01-03 · 리더가 직접 띄운 팀원 한 명 멈춤 (`§33.1`, #5016)
+
+Grok은 현재 연결의 취소 메서드와 명시적인 부모 세션 ID를 확인한 뒤에만 개별 멈춤을 연다. Class B를 끄면 메서드를 확인하지 않고 제어 권한도 발급하지 않는다. agy는 관찰 전용이다.
 
 ### 2027-01-02 · U18 0단계 계약·형식 모델·ADR·아키텍처 경계 (`§26.1`·`§28`·`§30.1`, #5286)
 

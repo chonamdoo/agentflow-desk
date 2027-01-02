@@ -672,16 +672,6 @@ fn transport_carries_interactive_question(transport: &TurnTransport) -> bool {
     }
 }
 
-fn transport_has_control_channel(transport: &TurnTransport) -> bool {
-    matches!(
-        transport,
-        TurnTransport::OneShotCli {
-            interactive_control: Some(_),
-            ..
-        }
-    )
-}
-
 fn transport_args_equal(left: &TurnTransport, right: &TurnTransport) -> bool {
     match (left, right) {
         (
@@ -1103,10 +1093,7 @@ async fn check_capability_wiring<A: ProviderAdapter + Sync>(
             let Some(transport) = probe_launch(adapter, &req, problems, id, key) else {
                 return;
             };
-            if !caps.subagents
-                || desc.team.records.is_none()
-                || !transport_has_control_channel(&transport)
-            {
+            if !caps.subagents || desc.team.records.is_none() || !transport.has_subagent_control() {
                 record_unwired(
                     problems,
                     id,
