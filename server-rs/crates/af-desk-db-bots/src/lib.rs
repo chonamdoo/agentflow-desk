@@ -117,6 +117,7 @@ pub mod skill_script_approvals;
 pub mod tool_schema;
 pub mod work_board;
 pub mod workflow_routine_webhook;
+pub mod workflow_trials;
 pub mod write_bots;
 
 #[cfg(test)]

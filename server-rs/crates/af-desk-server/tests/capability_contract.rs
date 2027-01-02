@@ -131,6 +131,7 @@ const EXPECTED_IDS: &[&str] = &[
     "live.remote_control",
     "remote.encrypted",
     "notifications.turn_completed_category",
+    "bots.workflow_trials",
 ];
 
 const BUILD_FEATURE_IDS: &[&str] = &["skills.sync"];
@@ -362,6 +363,16 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
         "POST",
         "/api/bots/b-1/workflows/w-1/run",
         "bots.workflow_definitions",
+    ),
+    (
+        "GET",
+        "/api/bots/b-1/workflow-trials/tools",
+        "bots.workflow_trials",
+    ),
+    (
+        "POST",
+        "/api/bots/b-1/workflow-trials",
+        "bots.workflow_trials",
     ),
     ("GET", "/api/bots/workflows", "bots.workflow_handoff_steps"),
     (

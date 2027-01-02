@@ -727,6 +727,7 @@ fn unlisted_sites(found: Vec<(String, String)>, listed: &[(&str, &str)]) -> Vec<
 
 const NAMES_THAT_ARE_NOT_EVENTS: &[&str] = &[
     "af.attach",
+    "af.delegate",
     "af.lsp.install_proposal",
     "af.personal_effect.v1",
     "af.progress",

@@ -40,6 +40,7 @@ pub mod studios_workbench_factory;
 pub mod subagent_stop;
 pub mod voice;
 pub mod work_tasks;
+pub mod workflow_trials;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;

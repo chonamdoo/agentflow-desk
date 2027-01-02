@@ -162,4 +162,12 @@ pub(super) const ROWS: &[Row] = &[
         )],
         state: project_improvement_handoff_state,
     },
+    Row {
+        capability: Capability::BotsWorkflowTrials,
+        routes: &[
+            route(Verb::Any, "/api/bots/*/workflow-trials"),
+            route(Verb::Any, "/api/bots/*/workflow-trials/**"),
+        ],
+        state: available,
+    },
 ];

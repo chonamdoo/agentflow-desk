@@ -114,6 +114,7 @@ export const CapabilityId = z.enum([
   "live.remote_control",
   "remote.encrypted",
   "notifications.turn_completed_category",
+  "bots.workflow_trials",
 ]);
 export type CapabilityId = z.infer<typeof CapabilityId>;
 

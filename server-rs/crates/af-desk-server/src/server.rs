@@ -594,6 +594,7 @@ impl ServerState {
                         settings_continue_enabled,
                     )?;
                     let _ = opened.reconcile_orphaned_rooms_on_boot()?;
+                    let _ = opened.interrupt_open_workflow_trials_on_boot()?;
                     let _ =
                         crate::room_runner::reconcile_all_unknown_room_queue_launches(&opened, dir);
                     let _ = af_desk_db::AutomationGuardAdmissionStore::reconcile_orphaned_automation_runs_on_boot(&opened)?;
