@@ -3,8 +3,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use af_desk_db::af_delegations::{
+    AF_ABORT_TIMEOUT_BASE_BACKOFF_MS, AF_ABORT_TIMEOUT_MAX_ATTEMPTS, AfAbortTimeoutRecord,
+    PendingAbortSchedule, parse_pending_abort_schedule,
+};
 use af_desk_db::models::ProjectRecord;
-use af_desk_db::write::new_uuid;
+use af_desk_db::write::{new_uuid, now_millis};
 use af_desk_db::{
     AF_DELEGATION_STATUS_CANCELLED, AF_DELEGATION_STATUS_DONE_VERIFIED,
     AF_DELEGATION_STATUS_FAILED, AF_DELEGATION_STATUS_NEEDS_YOU, AF_DELEGATION_STATUS_PENDING,
@@ -2464,11 +2468,27 @@ async fn ensure_cancelled_abort_and_send(
         }
         Ok(false) => Ok(()),
         Err(err) => {
-            let abort_failure = invoke_user_abort(data_dir, project_path, af_run_id).await;
+            let abort_outcome = invoke_user_abort(
+                data_dir,
+                project_path,
+                af_run_id,
+                af_abort_timeout(realtime),
+            )
+            .await;
             let did_rec = delegation_id.to_string();
-            let _ = run_db(db, move |d| match abort_failure {
-                Some(code) => d.record_af_abort_outcome(&did_rec, "failed", Some(code)),
-                None => d.record_af_abort_outcome(&did_rec, "ok", None),
+            let base_backoff_ms = af_abort_retry_base_backoff_ms(realtime);
+            let _ = run_db(db, move |d| match abort_outcome {
+                AfAbortInvokeOutcome::Ok => d.record_af_abort_outcome(&did_rec, "ok", None),
+                AfAbortInvokeOutcome::Failed(code) => {
+                    d.record_af_abort_outcome(&did_rec, "failed", Some(code))
+                }
+                AfAbortInvokeOutcome::Timeout => d
+                    .record_af_abort_timeout(
+                        &did_rec,
+                        AF_ABORT_TIMEOUT_MAX_ATTEMPTS,
+                        base_backoff_ms,
+                    )
+                    .map(|_| true),
             })
             .await;
             sync_db_events_and_notify(db, realtime).await;
@@ -2547,11 +2567,57 @@ pub async fn abort_af_delegation_best_effort(
     }
 }
 
+const AF_ABORT_TIMEOUT_DEFAULT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfAbortInvokeOutcome {
+    Ok,
+    Timeout,
+    Failed(&'static str),
+}
+
+struct AbortRetrySlot {
+    realtime: Arc<Batch4State>,
+    delegation_id: String,
+}
+
+impl AbortRetrySlot {
+    fn acquire(realtime: &Arc<Batch4State>, delegation_id: &str) -> Option<Self> {
+        if realtime.try_begin_af_abort_retry(delegation_id) {
+            Some(Self {
+                realtime: Arc::clone(realtime),
+                delegation_id: delegation_id.to_string(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for AbortRetrySlot {
+    fn drop(&mut self) {
+        self.realtime.finish_af_abort_retry(&self.delegation_id);
+    }
+}
+
+fn af_abort_timeout(realtime: &Batch4State) -> Duration {
+    realtime
+        .af_abort_timeout_override()
+        .unwrap_or(AF_ABORT_TIMEOUT_DEFAULT)
+}
+
+fn af_abort_retry_base_backoff_ms(realtime: &Batch4State) -> i64 {
+    realtime
+        .af_abort_retry_backoff_override_ms()
+        .unwrap_or(AF_ABORT_TIMEOUT_BASE_BACKOFF_MS)
+}
+
 async fn invoke_user_abort(
     data_dir: &Path,
     project_path: &Path,
     af_run_id: &str,
-) -> Option<&'static str> {
+    timeout: Duration,
+) -> AfAbortInvokeOutcome {
     let abort_argv = vec![
         "abort".to_string(),
         "--run".to_string(),
@@ -2565,18 +2631,90 @@ async fn invoke_user_abort(
         argv: &abort_argv,
         kind: AfCallKind::Write,
         human: false,
-        timeout_override: Some(Duration::from_secs(10)),
+        timeout_override: Some(timeout),
         kill_grace_override: None,
         state_root_override: None,
         publish_credential: None,
     })
     .await;
     match abort_result {
-        Ok(out) if out.timed_out => Some("af_abort_timeout"),
-        Ok(out) if out.code != Some(0) => Some("af_abort_failed"),
-        Ok(_) => None,
-        Err(_) => Some("af_abort_unavailable"),
+        Ok(out) if out.timed_out => AfAbortInvokeOutcome::Timeout,
+        Ok(out) if out.code != Some(0) => AfAbortInvokeOutcome::Failed("af_abort_failed"),
+        Ok(_) => AfAbortInvokeOutcome::Ok,
+        Err(_) => AfAbortInvokeOutcome::Failed("af_abort_unavailable"),
     }
+}
+
+fn spawn_af_abort_timeout_retry(
+    db: Arc<DeskDb>,
+    realtime: Arc<Batch4State>,
+    data_dir: PathBuf,
+    project_path: PathBuf,
+    delegation_id: String,
+    af_run_id: String,
+    initial_next_retry_at: i64,
+    mut shutdown_rx: Option<watch::Receiver<bool>>,
+) {
+    tokio::spawn(async move {
+        let mut next_retry_at = initial_next_retry_at;
+        loop {
+            let wait_ms = next_retry_at.saturating_sub(now_millis());
+            if wait_ms > 0
+                && sleep_or_shutdown(Duration::from_millis(wait_ms as u64), &mut shutdown_rx).await
+            {
+                return;
+            }
+            let did_check = delegation_id.clone();
+            let rec = match run_db(&db, move |d| d.get_af_delegation(&did_check)).await {
+                Ok(rec) => rec,
+                Err(_) => return,
+            };
+            if rec.status != AF_DELEGATION_STATUS_CANCELLED
+                || rec
+                    .receipt_json
+                    .as_ref()
+                    .and_then(|v| v.get("afAbort"))
+                    .and_then(Value::as_str)
+                    != Some("pending")
+            {
+                return;
+            }
+            match parse_pending_abort_schedule(
+                rec.receipt_json.as_ref(),
+                now_millis(),
+                AF_ABORT_TIMEOUT_MAX_ATTEMPTS,
+            ) {
+                PendingAbortSchedule::Exhausted { .. } => {
+                    let did_fail = delegation_id.clone();
+                    let _ = run_db(&db, move |d| {
+                        d.record_af_abort_outcome(&did_fail, "failed", Some("af_abort_timeout"))
+                    })
+                    .await;
+                    sync_db_events_and_notify(&db, &realtime).await;
+                    return;
+                }
+                PendingAbortSchedule::WaitUntil {
+                    next_retry_at: updated_retry_at,
+                    ..
+                } => {
+                    next_retry_at = updated_retry_at;
+                }
+                PendingAbortSchedule::ReadyNow { .. } => {
+                    send_af_abort_and_record_with_shutdown(
+                        &db,
+                        &realtime,
+                        &data_dir,
+                        &project_path,
+                        &delegation_id,
+                        &af_run_id,
+                        shutdown_rx,
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+    });
 }
 
 pub async fn send_af_abort_and_record(
@@ -2587,14 +2725,70 @@ pub async fn send_af_abort_and_record(
     delegation_id: &str,
     af_run_id: &str,
 ) {
-    let abort_failure = invoke_user_abort(data_dir, project_path, af_run_id).await;
-    let did = delegation_id.to_string();
-    let _ = run_db(db, move |d| match abort_failure {
-        Some(code) => d.record_af_abort_outcome(&did, "failed", Some(code)),
-        None => d.record_af_abort_outcome(&did, "ok", None),
-    })
+    send_af_abort_and_record_with_shutdown(
+        db,
+        realtime,
+        data_dir,
+        project_path,
+        delegation_id,
+        af_run_id,
+        None,
+    )
     .await;
-    sync_db_events_and_notify(db, realtime).await;
+}
+
+async fn send_af_abort_and_record_with_shutdown(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    data_dir: &Path,
+    project_path: &Path,
+    delegation_id: &str,
+    af_run_id: &str,
+    shutdown_rx: Option<watch::Receiver<bool>>,
+) {
+    let Some(slot) = AbortRetrySlot::acquire(realtime, delegation_id) else {
+        return;
+    };
+    let timeout = af_abort_timeout(realtime);
+    let base_backoff_ms = af_abort_retry_base_backoff_ms(realtime);
+    let abort_outcome = invoke_user_abort(data_dir, project_path, af_run_id, timeout).await;
+    let did = delegation_id.to_string();
+    match abort_outcome {
+        AfAbortInvokeOutcome::Ok => {
+            let _ = run_db(db, move |d| d.record_af_abort_outcome(&did, "ok", None)).await;
+            sync_db_events_and_notify(db, realtime).await;
+        }
+        AfAbortInvokeOutcome::Failed(code) => {
+            let _ = run_db(db, move |d| {
+                d.record_af_abort_outcome(&did, "failed", Some(code))
+            })
+            .await;
+            sync_db_events_and_notify(db, realtime).await;
+        }
+        AfAbortInvokeOutcome::Timeout => {
+            let recorded = run_db(db, move |d| {
+                d.record_af_abort_timeout(&did, AF_ABORT_TIMEOUT_MAX_ATTEMPTS, base_backoff_ms)
+            })
+            .await;
+            sync_db_events_and_notify(db, realtime).await;
+            drop(slot);
+            if let Ok(AfAbortTimeoutRecord::RetryPending { next_retry_at, .. }) = recorded {
+                if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                    return;
+                }
+                spawn_af_abort_timeout_retry(
+                    Arc::clone(db),
+                    Arc::clone(realtime),
+                    data_dir.to_path_buf(),
+                    project_path.to_path_buf(),
+                    delegation_id.to_string(),
+                    af_run_id.to_string(),
+                    next_retry_at,
+                    shutdown_rx,
+                );
+            }
+        }
+    }
 }
 
 async fn retry_pending_abort_on_boot(
@@ -2602,6 +2796,7 @@ async fn retry_pending_abort_on_boot(
     realtime: Arc<Batch4State>,
     data_dir: PathBuf,
     rec: AfDelegationRecord,
+    shutdown_rx: Option<watch::Receiver<bool>>,
 ) {
     let did = rec.delegation_id.clone();
     let af_run_id = rec
@@ -2631,6 +2826,19 @@ async fn retry_pending_abort_on_boot(
         sync_db_events_and_notify(&db, &realtime).await;
         return;
     };
+    let schedule = parse_pending_abort_schedule(
+        rec.receipt_json.as_ref(),
+        now_millis(),
+        AF_ABORT_TIMEOUT_MAX_ATTEMPTS,
+    );
+    if matches!(schedule, PendingAbortSchedule::Exhausted { .. }) {
+        let _ = run_db(&db, move |d| {
+            d.record_af_abort_outcome(&did, "failed", Some("af_abort_timeout"))
+        })
+        .await;
+        sync_db_events_and_notify(&db, &realtime).await;
+        return;
+    }
     let project = match run_db(&db, move |d| d.get_project(&repo_id)).await {
         Ok(project) => project,
         Err(DbError::NotFound { .. }) => {
@@ -2652,7 +2860,33 @@ async fn retry_pending_abort_on_boot(
         sync_db_events_and_notify(&db, &realtime).await;
         return;
     }
-    send_af_abort_and_record(&db, &realtime, &data_dir, &project_path, &did, &af_run_id).await;
+    match schedule {
+        PendingAbortSchedule::Exhausted { .. } => unreachable!(),
+        PendingAbortSchedule::WaitUntil { next_retry_at, .. } => {
+            spawn_af_abort_timeout_retry(
+                db,
+                realtime,
+                data_dir,
+                project_path,
+                did,
+                af_run_id,
+                next_retry_at,
+                shutdown_rx,
+            );
+        }
+        PendingAbortSchedule::ReadyNow { .. } => {
+            send_af_abort_and_record_with_shutdown(
+                &db,
+                &realtime,
+                &data_dir,
+                &project_path,
+                &did,
+                &af_run_id,
+                shutdown_rx,
+            )
+            .await;
+        }
+    }
 }
 
 pub struct AfDelegationPollContext {
@@ -3091,6 +3325,7 @@ pub fn resume_active_af_delegations_on_boot(
                     Arc::clone(&abort_rt),
                     abort_dir.clone(),
                     rec,
+                    abort_shutdown.clone(),
                 )
                 .await;
             }

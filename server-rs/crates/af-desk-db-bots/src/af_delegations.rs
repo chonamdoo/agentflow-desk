@@ -26,6 +26,57 @@ pub const AF_DELEGATION_STATUS_NEEDS_YOU: &str = "NEEDS_YOU";
 pub const AF_DELEGATION_STATUS_DONE_VERIFIED: &str = "DONE_VERIFIED";
 pub const AF_DELEGATION_STATUS_FAILED: &str = "FAILED";
 pub const AF_DELEGATION_STATUS_CANCELLED: &str = "CANCELLED";
+pub const AF_ABORT_TIMEOUT_MAX_ATTEMPTS: u32 = 3;
+pub const AF_ABORT_TIMEOUT_BASE_BACKOFF_MS: i64 = 1_000;
+pub const AF_ABORT_TIMEOUT_MAX_BACKOFF_MS: i64 = 30_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfAbortTimeoutRecord {
+    RetryPending {
+        attempts: u32,
+        max_attempts: u32,
+        next_retry_at: i64,
+    },
+    ExhaustedFailed {
+        attempts: u32,
+        max_attempts: u32,
+    },
+    NotPending,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingAbortSchedule {
+    ReadyNow { attempts: u32 },
+    WaitUntil { attempts: u32, next_retry_at: i64 },
+    Exhausted { attempts: u32 },
+}
+
+pub fn parse_pending_abort_schedule(
+    receipt_json: Option<&Value>,
+    now_ms: i64,
+    max_attempts: u32,
+) -> PendingAbortSchedule {
+    let effective_max = max_attempts.max(1);
+    let attempts = receipt_json
+        .and_then(|v| v.get("afAbortAttempts"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(u64::from(u32::MAX)) as u32;
+    if attempts >= effective_max {
+        return PendingAbortSchedule::Exhausted { attempts };
+    }
+    if let Some(next_retry_at) = receipt_json
+        .and_then(|v| v.get("afAbortNextRetryAt"))
+        .and_then(Value::as_i64)
+        && next_retry_at > now_ms
+    {
+        return PendingAbortSchedule::WaitUntil {
+            attempts,
+            next_retry_at,
+        };
+    }
+    PendingAbortSchedule::ReadyNow { attempts }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1539,6 +1590,112 @@ impl BotsDb<'_> {
         self.record_af_abort_outcome_guarded(delegation_id, "unknown", Some(reason), true)
     }
 
+    pub fn record_af_abort_timeout(
+        &self,
+        delegation_id: &str,
+        max_attempts: u32,
+        base_backoff_ms: i64,
+    ) -> Result<AfAbortTimeoutRecord, DbError> {
+        let effective_max = max_attempts.max(1);
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let row: Option<(String, Option<String>)> = tx
+                    .query_row(
+                        "SELECT status, receipt_json FROM af_delegations WHERE delegation_id = ?1 LIMIT 1",
+                        [delegation_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((status, receipt_raw)) = row else {
+                    return Ok(AfAbortTimeoutRecord::NotPending);
+                };
+                if status != AF_DELEGATION_STATUS_CANCELLED {
+                    return Ok(AfAbortTimeoutRecord::NotPending);
+                }
+                let mut receipt_obj = receipt_raw
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                if receipt_obj.get("afAbort").and_then(Value::as_str) != Some("pending") {
+                    return Ok(AfAbortTimeoutRecord::NotPending);
+                }
+                let prev_attempts = receipt_obj
+                    .get("afAbortAttempts")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .min(u64::from(u32::MAX)) as u32;
+                let next_attempts = prev_attempts.saturating_add(1);
+                let outcome = if next_attempts < effective_max {
+                    let shift = next_attempts.saturating_sub(1).min(10);
+                    let backoff_ms = base_backoff_ms
+                        .max(0)
+                        .saturating_mul(1_i64 << shift)
+                        .min(AF_ABORT_TIMEOUT_MAX_BACKOFF_MS);
+                    let next_retry_at = now.saturating_add(backoff_ms);
+                    receipt_obj.insert("afAbort".to_string(), Value::String("pending".to_string()));
+                    receipt_obj.insert(
+                        "afAbortReason".to_string(),
+                        Value::String("af_abort_timeout".to_string()),
+                    );
+                    receipt_obj.insert("afAbortAttempts".to_string(), json!(next_attempts));
+                    receipt_obj.insert("afAbortNextRetryAt".to_string(), json!(next_retry_at));
+                    AfAbortTimeoutRecord::RetryPending {
+                        attempts: next_attempts,
+                        max_attempts: effective_max,
+                        next_retry_at,
+                    }
+                } else {
+                    receipt_obj.insert("afAbort".to_string(), Value::String("failed".to_string()));
+                    receipt_obj.insert(
+                        "afAbortReason".to_string(),
+                        Value::String("af_abort_timeout".to_string()),
+                    );
+                    receipt_obj.insert("afAbortAttempts".to_string(), json!(next_attempts));
+                    receipt_obj.remove("afAbortNextRetryAt");
+                    AfAbortTimeoutRecord::ExhaustedFailed {
+                        attempts: next_attempts,
+                        max_attempts: effective_max,
+                    }
+                };
+                let updated_raw = serde_json::to_string(&Value::Object(receipt_obj))?;
+                tx.execute(
+                    "UPDATE af_delegations SET receipt_json = ?2 WHERE delegation_id = ?1",
+                    params![delegation_id, updated_raw],
+                )?;
+                let record = load_af_delegation_by_id(tx, delegation_id)?;
+                let mut event_payload = json!({
+                    "delegationId": record.delegation_id,
+                    "requestId": record.request_id,
+                    "botId": record.bot_id,
+                    "repoId": record.repo_id,
+                    "afRunId": record.af_run_id,
+                    "status": record.status,
+                    "afAbortReason": "af_abort_timeout",
+                    "afAbortAttempts": next_attempts,
+                });
+                match outcome {
+                    AfAbortTimeoutRecord::RetryPending { next_retry_at, .. } => {
+                        event_payload["afAbort"] = Value::String("pending".to_string());
+                        event_payload["afAbortNextRetryAt"] = json!(next_retry_at);
+                    }
+                    AfAbortTimeoutRecord::ExhaustedFailed { .. } => {
+                        event_payload["afAbort"] = Value::String("failed".to_string());
+                    }
+                    AfAbortTimeoutRecord::NotPending => {}
+                }
+                append_event_on_conn(
+                    tx,
+                    Some(&record.repo_id),
+                    "af.delegation.updated",
+                    &event_payload,
+                )?;
+                Ok(outcome)
+            })
+        })
+    }
+
     fn record_af_abort_outcome_guarded(
         &self,
         delegation_id: &str,
@@ -1557,7 +1714,7 @@ impl BotsDb<'_> {
                 let changed = tx.execute(
                     "UPDATE af_delegations
                      SET receipt_json = json_set(
-                         COALESCE(receipt_json, '{}'),
+                         json_remove(COALESCE(receipt_json, '{}'), '$.afAbortNextRetryAt'),
                          '$.afAbort', ?2,
                          '$.afAbortReason', ?3
                      )
@@ -1605,7 +1762,7 @@ impl BotsDb<'_> {
                     "UPDATE af_delegations
                      SET af_run_id = COALESCE(af_run_id, ?2),
                          receipt_json = json_set(
-                             COALESCE(receipt_json, '{}'),
+                             json_remove(COALESCE(receipt_json, '{}'), '$.afAbortNextRetryAt'),
                              '$.afRunId', COALESCE(af_run_id, ?2),
                              '$.afAbort', 'pending',
                              '$.verificationPending', json('false'),
@@ -1776,7 +1933,7 @@ impl BotsDb<'_> {
                     "UPDATE af_delegations
                      SET af_run_id = ?2,
                          receipt_json = json_set(
-                             json_remove(COALESCE(receipt_json, '{}'), '$.afAbortReason'),
+                             json_remove(COALESCE(receipt_json, '{}'), '$.afAbortReason', '$.afAbortNextRetryAt'),
                              '$.afRunId', ?2,
                              '$.afAbort', 'pending',
                              '$.verificationPending', json('false'),
