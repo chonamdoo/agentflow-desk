@@ -46,7 +46,14 @@ type DictationRun = {
   end(unconfirmed?: string): void;
 };
 
+const reviewedTargets = new WeakMap<ReturnType<typeof useClient>, string>();
+
 export interface Dictation {
+  confirmation: {
+    hold: boolean;
+    accept(): void;
+    dismiss(): void;
+  } | null;
   engine: SpeechToText;
   phase: DictationPhase;
   draft: string;
@@ -103,9 +110,34 @@ export function useDictation({
   engine?: SpeechToText;
 }): Dictation {
   const engine = useDictationEngine(override);
+  const client = useClient();
   const { settings } = useSettings();
   const pushToTalk = settings.voice.dictation.pushToTalkShortcut ?? null;
   const combo = shortcut("dictate").combo;
+  const target = settings.voice.dictation;
+  const consentKey = JSON.stringify([
+    epoch,
+    target.engine,
+    target.engine === "local" ? target.local.model : null,
+    language ?? target.language,
+  ]);
+  const [request, setRequest] = useState<{
+    key: string;
+    draftKey: string;
+    client: typeof client;
+    hold: boolean;
+  } | null>(null);
+  const canStart = enabled && allowStart && engine.supported && !!draftKey;
+  if (
+    request &&
+    (!canStart ||
+      request.key !== consentKey ||
+      request.client !== client ||
+      request.draftKey !== draftKey ||
+      epoch !== getComposerDraftAuthEpoch())
+  ) {
+    setRequest(null);
+  }
   const [phase, setPhase] = useState<DictationPhase>("idle");
   const [draft, setDraft] = useState("");
   const [pending, setPending] = useState(0);
@@ -138,16 +170,13 @@ export function useDictation({
     }
   };
 
-  const start = () => {
-    if (
-      !enabled ||
-      !allowStart ||
-      !draftKey ||
-      epoch !== getComposerDraftAuthEpoch() ||
-      !engine.supported ||
-      active.current
-    )
+  const start = (hold = false) => {
+    if (!canStart || epoch !== getComposerDraftAuthEpoch() || active.current) return;
+    if (reviewedTargets.get(client) !== consentKey) {
+      if (!request) setRequest({ key: consentKey, draftKey, client, hold });
       return;
+    }
+    if (hold) held.current = true;
     const update = (final: string) => {
       if (!final.trim() || epoch !== getComposerDraftAuthEpoch()) return;
       const text =
@@ -241,8 +270,7 @@ export function useDictation({
       if (pushToTalk && matchesCombo(e, pushToTalk) && !typingWins(e)) {
         e.preventDefault();
         if (!e.repeat && phaseRef.current === "idle") {
-          handlers.current.start();
-          held.current = true;
+          handlers.current.start(true);
         }
         return;
       }
@@ -287,6 +315,18 @@ export function useDictation({
   }, [draftKey, engine]);
 
   return {
+    confirmation: request
+      ? {
+          hold: request.hold,
+          accept: () => {
+            setRequest(null);
+            if (!canStart || epoch !== getComposerDraftAuthEpoch() || active.current) return;
+            reviewedTargets.set(client, consentKey);
+            if (!request.hold) start();
+          },
+          dismiss: () => setRequest(null),
+        }
+      : null,
     engine,
     phase,
     draft,

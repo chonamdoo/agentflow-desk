@@ -11,16 +11,16 @@ use af_desk_db::limit_resume::{
     LimitResumeReservation,
 };
 use af_desk_db::settings::EffectiveSessionsLimitPolicy;
-use af_desk_db::{DbError, DeskDb};
+use af_desk_db::{DbError, DeskDb, SessionRecord};
 use af_protocol::host_mode::HostMode;
-use af_protocol::policy::{PolicyDenyReason, StopInput};
+use af_protocol::policy::{AutonomyLevel, PolicyDenyReason, StopInput};
 use chrono::Utc;
 use tokio::sync::watch;
 
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::http_primitives::run_db;
 use crate::orchestration::pm_runtime::{WorkSessionSlot, admit_work_session_for};
-use crate::policy_shadow::TurnProvenance;
+use crate::policy_shadow::{TurnProvenance, narrower_autonomy};
 use crate::provider_headroom::session_has_headroom_selection_confirmed;
 use crate::provider_update::{
     PROVIDER_UPDATE_IN_PROGRESS_CODE, PROVIDER_UPDATE_IN_PROGRESS_MESSAGE,
@@ -576,26 +576,67 @@ pub fn authorize_session_for_limit_resume_on_db(
     if session_has_headroom_selection_confirmed(session.start_meta.as_ref()) {
         return Err(LimitResumePolicyCheckError::HeadroomConfirmed);
     }
+    let (is_estop, _, epoch) = db
+        .get_estop_state()
+        .map_err(LimitResumePolicyCheckError::Db)?;
+    let epoch_moved =
+        reserved_epoch.is_some_and(|reserved| !session.is_af_bound() && epoch != reserved);
+    authorize_turn_on_db(
+        (db, data_dir),
+        host_mode,
+        &session,
+        provenance,
+        is_estop || epoch_moved,
+        None,
+    )
+}
+
+pub fn authorize_unattended_turn_on_db(
+    db: &DeskDb,
+    data_dir: &Path,
+    host_mode: HostMode,
+    session: &SessionRecord,
+    provenance: TurnProvenance,
+    autonomy_cap: AutonomyLevel,
+) -> Result<String, LimitResumePolicyCheckError> {
+    authorize_turn_on_db(
+        (db, data_dir),
+        host_mode,
+        session,
+        provenance,
+        false,
+        Some(autonomy_cap),
+    )
+}
+
+fn authorize_turn_on_db(
+    (db, data_dir): (&DeskDb, &Path),
+    host_mode: HostMode,
+    session: &SessionRecord,
+    provenance: TurnProvenance,
+    is_stopped: bool,
+    autonomy_cap: Option<AutonomyLevel>,
+) -> Result<String, LimitResumePolicyCheckError> {
     let settings = db
         .provider_settings_for_limit_resume_check(data_dir)
         .map_err(|_| LimitResumePolicyCheckError::SettingsUnreadable)?;
-    let raw = resolve_raw_session_autonomy_on_db(db, &settings, &session);
-    let autonomy = crate::policy_shadow::build_session_autonomy_input(
+    let raw = resolve_raw_session_autonomy_on_db(db, &settings, session);
+    let mut autonomy = crate::policy_shadow::build_session_autonomy_input(
         db,
         &settings,
-        &session,
+        session,
         &raw,
         session.model.as_deref(),
         Some(provenance),
     );
+    if let Some(cap) = autonomy_cap {
+        autonomy.requested = narrower_autonomy(autonomy.requested, cap);
+    }
     let write_targets =
-        crate::policy_shadow::resolve_session_write_targets_on_db(db, &session, &autonomy);
-    let (is_estop, _, epoch) = db
-        .get_estop_state()
-        .map_err(LimitResumePolicyCheckError::Db)?;
+        crate::policy_shadow::resolve_session_write_targets_on_db(db, session, &autonomy);
     let (scope_paused, project_paused) =
         crate::policy_shadow::resolve_unattended_automation_retry_stop_flags_with_settings(
-            db, &settings, &session, provenance,
+            db, &settings, session, provenance,
         );
     let requested_account = crate::policy_shadow::precheck_account(
         db,
@@ -608,14 +649,12 @@ pub fn authorize_session_for_limit_resume_on_db(
         requested_account,
     )
     .map_err(LimitResumePolicyCheckError::Db)?;
-    let epoch_moved =
-        reserved_epoch.is_some_and(|reserved| !session.is_af_bound() && epoch != reserved);
     let enforced = crate::policy_shadow::enforce_provider_policy_from_settings(
         &settings,
         crate::policy_shadow::ProviderPolicyStopParams {
             stop: StopInput {
                 host_mode,
-                estop: is_estop || epoch_moved,
+                estop: is_stopped,
                 scope_paused,
                 project_paused,
             },

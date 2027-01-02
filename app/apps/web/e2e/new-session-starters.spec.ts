@@ -107,6 +107,7 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
     await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${localProjectId}/new`);
     const root = page.getByTestId("new-session");
     await expect(root).toBeVisible();
+    await page.getByTestId("new-session-tools-toggle").click();
     await expect(page.getByTestId("new-session-starters-panel")).toBeVisible();
 
     page.on("request", (req) => {
@@ -231,6 +232,7 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
     await page.reload();
     await expect(page.getByTestId("new-session")).toBeVisible();
     await expectComposerValue(input, filledText);
+    await page.getByTestId("new-session-tools-toggle").click();
     await expect(page.getByTestId("new-session-starters-collapsed")).toBeVisible();
 
     await page.getByTestId("starter-reopen").click();
@@ -266,6 +268,7 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
     try {
       await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${localProjectId}/new`);
       await expect(page.getByTestId("new-session")).toBeVisible();
+      await page.getByTestId("new-session-tools-toggle").click();
       await page.getByTestId("starter-reopen").click();
       const blocked = page.getByTestId("starter-blocked-note");
       await expect(blocked).toBeVisible();
@@ -386,6 +389,7 @@ test("github-kind project reads only starter issues before sync and never posts 
 
     await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${createdProjectId}/new`);
     await expect(page.getByTestId("new-session")).toBeVisible();
+    await page.getByTestId("new-session-tools-toggle").click();
     const status = page.getByTestId("starter-issue-status");
     await expect(status).toBeVisible();
     await expect(status).toHaveAttribute("data-issue-status", "never_synced");
@@ -555,6 +559,7 @@ process.exit(1);
           await page.goto(`${server.url}/projects/${projectA.id}/new`, {
             waitUntil: "networkidle",
           });
+          await page.getByTestId("new-session-tools-toggle").click();
           const link = page.getByTestId("starter-last-failure-link");
           await expect(link).toBeVisible();
           await expect(link).toHaveAttribute("data-session-id", failedSessionId);
@@ -635,6 +640,7 @@ process.exit(1);
             await page.goto(`${server.url}/projects/${projectA.id}/new`, {
               waitUntil: "networkidle",
             });
+            await page.getByTestId("new-session-tools-toggle").click();
             await expect(page.getByTestId("starter-last-failure-link")).toBeVisible();
             await ctx.clearCookies();
             await page.reload({ waitUntil: "domcontentloaded" });
@@ -673,6 +679,7 @@ process.exit(1);
       await recoverPage.goto(`${server.url}/projects/${projectA.id}/new`, {
         waitUntil: "networkidle",
       });
+      await recoverPage.getByTestId("new-session-tools-toggle").click();
       await expect(recoverPage.getByTestId("new-session-starters-panel")).toBeVisible();
       await expect(recoverPage.getByTestId("starter-last-failure-link")).toHaveCount(0);
     } finally {
@@ -748,6 +755,7 @@ test("github-kind project suppresses starter issues on code -> manuscript materi
     await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${createdProjectId}/new`, {
       waitUntil: "networkidle",
     });
+    await page.getByTestId("new-session-tools-toggle").click();
     await expect(page.getByTestId("new-session-starters-panel")).toBeVisible();
     await expect(page.getByTestId("starter-issue-status")).toBeVisible();
     await expect(page.getByTestId("new-session-materials")).toBeVisible();

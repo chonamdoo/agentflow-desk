@@ -2,6 +2,7 @@ pub mod access;
 pub mod attach;
 pub mod attach_inbox;
 pub mod attach_plan;
+mod attach_take_over;
 pub mod cli;
 pub mod cli_capabilities;
 pub mod coding_worker;

@@ -248,19 +248,18 @@ test("orchestrator and PM pickers lock a provider that cannot enforce read-only"
     const popover = page.getByTestId("model-picker");
     const expectLocked = async (trigger: import("@playwright/test").Locator, name: string) => {
       await expectFitsEverywhere(page, name, async () => {
-        await page.keyboard.press("Escape");
+        if (await popover.isVisible()) await page.keyboard.press("Escape");
         await expect(popover).toHaveCount(0);
         await trigger.click();
+        for (const provider of locked) {
+          const reason = popover.getByTestId("model-picker-blocked");
+          await expect(reason).toContainText(`${provider.displayName}: can't enforce read-only`);
+          await expect(
+            popover.locator(`[data-picker-tab="${provider.id}"]`).first(),
+          ).toHaveAttribute("aria-disabled", "true");
+        }
         return popover;
       });
-      for (const provider of locked) {
-        const reason = popover.getByTestId("model-picker-blocked");
-        await expect(reason).toContainText(`${provider.displayName}: can't enforce read-only`);
-        await expect(popover.locator(`[data-picker-tab="${provider.id}"]`).first()).toHaveAttribute(
-          "aria-disabled",
-          "true",
-        );
-      }
       await page.keyboard.press("Escape");
       await expect(popover).toHaveCount(0);
     };

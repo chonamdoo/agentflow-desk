@@ -1223,6 +1223,16 @@ impl ServerState {
                         shutdown_tx.subscribe(),
                     );
                 }
+                crate::session_schedules::spawn_session_schedule_loop(
+                    crate::session_schedules::ScheduleRuntime {
+                        db: Arc::clone(sched_db),
+                        state: Arc::clone(&batch3_state.session),
+                        realtime: Arc::clone(&batch4_state),
+                        data_dir: dir.clone(),
+                    },
+                    Arc::clone(&power_gate),
+                    shutdown_tx.subscribe(),
+                );
                 if std::env::var("AFDESK_DISABLE_WORKFLOW_RUNTIME").as_deref() != Ok("1") {
                     crate::workflow_runtime::spawn_workflow_runtime(
                         Arc::clone(sched_db),

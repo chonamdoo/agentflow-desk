@@ -671,7 +671,17 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
   | `backoffMs` | 300000 | 0 이상의 정수 | 쉬는 시간 |
   | `maxStalledTurns` | 5 | 0 이상 100 이하의 정수 | 같은 카드에서 워커가 이만큼 이어서 끝났는데 `(attempt, waiting.kind, card_state)`가 그대로면 붙이기를 멈춘다 |
 
-  앞의 셋 가운데 하나라도 0이면 되풀이 제한이, `maxStalledTurns`가 0이면 정체 상한이 꺼진다. `AFDESK_B_OFF=1`이면 둘 다 꺼진다. 서버는 `PATCH /api/settings`에서 범위를 벗어난 값을 400 `invalid_settings_patch`로 거절하고, 저장된 값의 형식이 틀리면 그 키만 기본값으로 본다. 정체로 멈춘 카드는 그 세 값 가운데 하나가 바뀌거나, 사람이 "다시 붙이기"를 누르거나, 서버가 다시 뜨면 풀린다.
+  앞의 셋 가운데 하나라도 0이면 되풀이 제한이, `maxStalledTurns`가 0이면 정체 상한이 꺼진다. `AFDESK_B_OFF=1`이나 `AF_B_OFF=1`이면 둘 다 꺼진다. 서버는 `PATCH /api/settings`에서 범위를 벗어난 값을 400 `invalid_settings_patch`로 거절하고, 저장된 값의 형식이 틀리면 그 키만 기본값으로 본다. 정체로 멈춘 카드는 그 세 값 가운데 하나가 바뀌거나, 사람이 "다시 붙이기"를 누르거나, 서버가 다시 뜨면 풀린다.
+- **끝난 작업자의 run 이어받기 (B, `ADR-0002` §2.3, #5193).** 붙이기 루프가 띄운 작업자가 끝나도 그 세션의 결속은 남는다. 그래서 새 작업자는 결속되지 못한다. 호스트는 아래를 모두 만족할 때만 이어받고, 그 밖에는 이 규칙이 없을 때와 똑같이 한다.
+  1. 그 카드가 위의 붙이기 조건을 모두 지났다(`IDLE`, 이 호스트, 되풀이 제한과 정체 상한 포함).
+  2. 보드의 `owner_session_id`(§19)가 서버 DB `af_attach_worker_sessions`(§20.2)의 행과 `(run, 세션)`으로 정확히 같고, 그 행이 `ended`다. `running`이면 기록한 감독자 프로세스가 사라진 것을 부팅 ID와 시작 시각으로 확인한 때에만 `ended`로 바꾼다. 확인하지 못하면 `running`으로 둔다.
+  3. `af continue --worktree int-<run> --inspect-action takeover`로 원장 head를 고정한 뒤, `af status --board --run <run>`을 다시 읽어도 `card_state`, attempt, `owner_session_id`가 그대로다.
+  - **이어받는 명령은 INV-7의 attempt 회전 하나다.** `action.kind`가 `takeover`인 `af continue --worktree int-<run> --command <파일>`을 범위 밖에서 부른다. `--take-over`와 `--command`는 함께 쓰지 못한다(종료 코드 `2`). 고정한 head가 달라졌으면 `af`가 `superseded`로 거절하고 아무것도 적지 않는다. 최종 잠금 안에서 소유 세션의 `resume` 기록 가운데 아직 원장에 모으지 않은 것을 봐도 `superseded`다.
+  - **새 작업자의 결속.** 새 작업자는 회전한 attempt로 `af scope exec`에 들어가고, 첫 입력에 적힌 같은 명령을 다시 부른다. 같은 `command_id`라서 attempt는 더 늘지 않고 영수증만 다시 나온다. 훅이 그 영수증으로 새 세션을 결속한다. 회전한 순간부터 옛 attempt 토큰은 거부된다.
+  - **회전은 됐는데 결속 전에 끝난 경우.** `owner_session_id`는 `null`이다. 호스트는 `--resolve-command`로 지금 attempt가 자기 명령의 결과임을 확인하고, `af status --run <run>`의 `binding`이 `unbound`인 때에만 같은 명령을 다시 건넨다. 새로 이어받지 않는다. `bound`이면 `resume`으로 다시 열린 세션처럼 식별자만 가려진 것이므로 건네지 않는다.
+  - 이어받기가 `superseded`, `busy`, `unknown`으로 끝나면 이번 바퀴에는 작업자를 띄우지 않는다. 다른 거절이면 이어받지 않고 평소대로 붙인다. 이어받은 작업자의 진행 여부는 회전한 뒤의 attempt로 비교하므로 회전은 진행으로 세지 않는다.
+  - 명령 파일은 `<home>/af-attach/take-over/`에 `0600`으로 둔다. 토큰과 비밀은 들어 있지 않다. 보드에서 그 run의 `owner_session_id`를 보거나, run이 끝났거나, 빠진 프로젝트가 없는 보드에서 run이 사라졌으면 지운다.
+  - `AFDESK_B_OFF=1`이나 `AF_B_OFF=1`이면 이어받지 않고, 세션 기록(§20.2)과 명령 파일도 건드리지 않는다. 없애는 조건: 코어가 끝난 세션의 결속을 스스로 정리하게 되면 이 규칙과 표를 지운다.
 - **붙이기 상태 `attach`.** `GET /api/af/state`와 `GET /api/snapshot`의 `af` 객체에 호스트가 더하는 키다. `af-board/1`의 필드가 아니고 투영 DB에 두지 않는다. 표기는 그 객체의 다른 키처럼 snake_case다. 이 계약을 구현한 서버는 항상 싣는다.
 
   ```jsonc
@@ -1366,6 +1376,7 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
   "waiting": { "kind": "none", "since": 0, "retry_at": null, "retries": 0, "argv": null },   // (M2) argv: kind 가 controller 일 때 그 단계를 돌릴 명령
   "provider_block": null,                       // (afdesk/10+) decision 이 Blocked(ProviderUnavailable) 일 때만 { category, exhausted, retry_at, error_seq }
   "worker": { "provider": "…", "path": "managed", "model": null, "model_origin": "provider_default" },   // (afdesk/10) 기록이 없는 run 은 null
+  "owner_session_id": null,                     // 지금 attempt 의 살아 있는 결속을 가진 세션의 불투명 식별자. 읽기 전용
   "review": { "floor": "cross_provider", "required": 2, "max_parallel": 1, "independence": null,   // (afdesk/6) 리뷰 노드가 없는 run 은 null
               "slots": [ { "reviewer": "claude", "model_requested": "…", "model_observed": "…", "effort": "…", "verdict": "approve", "seq": 1 } ] } }
 // requests[] 의 항목
@@ -1387,6 +1398,11 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
   - `slots`: 가장 최근에 채택된 리뷰의 슬롯을 슬롯 번호 순으로. `reviewer`·`verdict`·`seq`는 `evidence.review`에서, `model_requested`·`model_observed`·`effort`는 같은 슬롯의 `cost.call{kind: reviewer}`에서 온다. 채택된 리뷰가 없으면 빈 배열이다.
   - `independence`: 그 run의 가장 최근 리뷰 결정이 `approve`일 때만 값이 있다. 그때 `next()`가 채택한 approve 사실(§15.2의 셈)의 서로 다른 `reviewer`가 둘 이상이면 `"cross_provider"`, 하나면 `"single"`. 리뷰가 아직 끝나지 않았거나, `request-changes`로 재작업에 들어갔거나, `required`를 채우지 못해 막혔으면 `null`이다. `slots`의 판정으로 계산하지 않는다.
 - **`worker`(`afdesk/10`, §53.4).** `run.created`의 작업자 기록 그대로다. `path`는 `attached` 또는 `managed`다. 기록이 없는 run과 옛 `af`에서는 `null`이거나 필드가 없다. 진행 루프는 `managed`만 부르고(§18.2), 붙이기 루프(§7.3)는 `managed`를 건너뛴다. `null`이면 진행 루프는 0회이고 붙이기 루프는 지금 규칙을 따른다. 호스트는 이 값을 `provider`나 `waiting.argv`로 짐작하지 않는다.
+- **`owner_session_id` (#5193).** 그 run의 지금 attempt에 살아 있는 결속(INV-7)을 가진 호스트 세션의 식별자다. `bindings.jsonl`과 원장에서 계산하는 읽기 전용 값이고, 원장과 결속 로그의 형식은 바뀌지 않는다. 문자열 또는 `null`이다.
+  - `null`인 경우: 살아 있는 결속이 없다. 원장을 읽을 수 없다. 범위 안에서 불렀다. 식별자가 `[A-Za-z0-9._-]` 1–128자가 아니거나 `.`·`..`이거나 비밀 검사에 걸린다. 그 세션이 `resume`으로 다시 열렸다(원장의 `session.generation` 또는 아직 모으지 않은 훅 기록). 그 훅 기록을 읽지 못했거나, 경로에 심볼릭 링크가 있거나, 4 MiB를 넘는다.
+  - `resume`을 `null`로 내는 까닭: 사람이 끝난 작업자 세션을 터미널에서 다시 열면 식별자가 같다. 그때부터 그 식별자는 끝난 작업자만을 뜻하지 않는다.
+  - 승인 토큰, attempt 토큰, nonce와 그 다이제스트, 결속의 체크아웃 경로, 대화 기록 경로는 싣지 않는다. 이 값은 권한이 아니다. 이 값을 알아도 결속되거나 이어받을 수 없다.
+  - 호스트는 §7.3의 이어받기 판단에만 쓴다. `null`과 필드 없음(옛 `af`)은 같은 뜻이고, 그때는 이어받지 않는다.
 - **`waiting.kind`의 결정표**(위에서부터 처음 맞는 것. 입력은 원장과 범위뿐이다).
 
 | `kind` | 조건 | `since` | `retry_at` |
@@ -1410,7 +1426,7 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
 
 | 안정 | 진단 |
 |---|---|
-| `card_state`, `desired`, `intent_pending`, `origin`, `request_id`, `run`, `attempt`(게이트가 낡은 값을 `stale_attempt`로 거른다), `title`, `provider`, `host`, `worktree`, `actions`, `waiting.kind`·`retry_at`·`retries`·`argv`, `provider_block`, `review`(`afdesk/6`), `worker`(`afdesk/10`), `cleanup.pending`·`recovery`, `prs`, `scope.grade`, `capacity`, `control.hold`, `kit`, `project`, `requests[].state`·`refused`, `roles[].role` | `scope.leaves`·`frozen`·`root`, `lock`, `self`, `waiting.since`, `roles[].members`, `pause_request` |
+| `card_state`, `desired`, `intent_pending`, `origin`, `request_id`, `run`, `attempt`(게이트가 낡은 값을 `stale_attempt`로 거른다), `title`, `provider`, `host`, `worktree`, `actions`, `waiting.kind`·`retry_at`·`retries`·`argv`, `provider_block`, `review`(`afdesk/6`), `worker`(`afdesk/10`), `owner_session_id`(§7.3의 이어받기에만), `cleanup.pending`·`recovery`, `prs`, `scope.grade`, `capacity`, `control.hold`, `kit`, `project`, `requests[].state`·`refused`, `roles[].role` | `scope.leaves`·`frozen`·`root`, `lock`, `self`, `waiting.since`, `roles[].members`, `pause_request` |
 
 ## 20. 데스크톱의 저장 (M1)
 
@@ -1444,6 +1460,7 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
 - **결과물의 출처 (`artifacts.thread_id`·`item_id`, `#3224`).** 턴에서 등록한 결과물은 두 값을 채운다. `NULL`은 사람 첨부, 그 밖의 서버 등록, 이 규칙 전의 자료다. 열을 더하지 않는다.
 - **직접 확인 (`session_human_checks`, `session_human_check_results`, `#3223`).** 확인 항목과 확인 결과를 `<home>/agentflow.db`에 둔다. 결과는 더하기만 한다. 요청 `requestId`와 처리 결과도 함께 저장해 서버를 다시 켜도 한 번만 보낸다. 마이그레이션은 §26.4의 단일 체인을 따른다.
 - **세션 CLI 고아 추적과 재시작 회수 (`session_cli_processes`, #3258).** 서버가 일반 세션 턴을 위해 CLI 프로세스 그룹을 띄울 때마다 `(session_id, turn_id)` 단위로 `cli_pid`, `cli_pgid`, `cli_start_time`, `cli_boot_id`를 `session_cli_processes`에 기록한다. 기록에 실패하거나 기존 `unverified_at` 행과 충돌하면 방금 띄운 프로세스 그룹을 즉시 정리하고 턴을 실패(fail-closed)시킨다. 서버 재시작 시(`HostMode::Normal` 진입 뒤) 남은 행은 부팅 ID·시작 시각·PGID·자기 프로세스 그룹 제외가 모두 일치할 때만 `TERM`→유예→`KILL`로 회수하고, `TERM` 뒤 리더가 먼저 종료돼도 비-좀비 그룹원이 남아 있으면 유예 후 `KILL`까지 확인한다. 불일치나 비-좀비 없음이 확인된 행만 지우며, 생존 여부를 증명할 수 없으면 `unverified_at`으로 남기고 `409 previous_cli_unverified`로 같은 세션의 새 턴·재개·같은 턴 내 재시도·전환·페일오버를 차단한다. 대기가 끝난 뒤의 큐 드레인 대기는 일시 DB 오류에 백오프로 재시도한다.
+- **붙이기 작업자의 세션 기록 (`af_attach_worker_sessions`, #5193).** 붙이기 루프(§7.3)가 띄운 작업자마다 한 행이다. `(run_id, owner_session_id)`(기본 키), `provider`, `state`(`running`·`ended`), 감독자 프로세스의 `supervisor_pid`·`supervisor_pgid`·`supervisor_start_time`·`supervisor_boot_id`, `created_at`, `updated_at`이다. `owner_session_id`는 작업자 CLI가 스스로 알린 세션 ID다. 코딩 run의 상태가 아니라 이 호스트가 띄운 프로세스의 상태다. §7.3의 이어받기에만 쓴다. 지우면 이어받지 않을 뿐이고 다른 동작은 같다. 백업 복원 때는 모두 지운다(§26.4).
 - **재시작 뒤 이어 하기의 저장 자리 (`#4952`·`#4835`).** `session_restart_continues`, `bot_restart_continues`, `bot_runs.resumed_from`, `bot_chat_messages.resumed_from`, `usage_ledger.provisional`은 구현됐다. 팀이 쓰는 나머지 열은 구현 전이다. 모두 `<home>/agentflow.db`다. 규칙은 §30.9와 §54.10이다.
   - `session_restart_continues`: 대화마다 한 행이다. `session_id`(기본 키), `cut_turn_id`, `turn_id`(새 턴), `state`(`pending`·`started`·`closed`), `reason`, `starts`, `provider`, `account_id`, `sender_device_id`, `estop_epoch`, `created_at`. 대화를 삭제하면 함께 지운다.
   - `bot_restart_continues`: 봇 답과 루틴 실행마다 한 행이다. `(kind, cut_id)`(기본 키, `kind`는 `bot_message`·`routine_run`), `resumed_id`, `bot_id`, `conversation_id`, `routine_id`, `state`(`pending`·`started`·`closed`), `reason`, `starts`, `provider`, `account_id`, `estop_epoch`, `created_at_ms`. 봇을 삭제하면 함께 지운다.
@@ -2687,6 +2704,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
   - `sessions.limit_resume_policy`(`CapabilityId::SessionsLimitResumePolicy`, `routes: []`): `#4738`에서 일시 오류 재시도(`sessions.autoRetry`)와 한도 후 동작(`sessions.limitResumeMode`) 분리, 6상태 해석표·구버전 쓰기 차단·롤백 동의 일관성·실행 직전 재검증 구현과 검증을 마친 뒤 `Available`로 연다.
   - `sessions.limit_reset_notify`(`CapabilityId::SessionsLimitResetNotify`, 미구현 단계 `routes: []`, `#4739` 라우트 도입 시 `POST /api/sessions/*/limit-resume/cancel`과 `POST /api/sessions/*/limit-resume/change` 두 단건 예약 경로를 게이트): `#4739`에서 한도 초기화 알림 예약(`session_limit_notifications`), `limitNotification` 응답, 확인함·허용 채널 1회 발송, 이번 예약 1건 취소·변경 및 늦은 요청 `409` 구현과 검증을 모두 마친 뒤에만 `Available`로 연다.
   - 구버전 앱에는 실제 자동 실행 예약만 `limitResume`으로 노출하고, 알림 예약(`limitNotification`)은 `sessions.limit_reset_notify`를 지원하는 앱에만 보인다. 클라이언트는 두 표지가 모두 `available`일 때만 3선택(직접 계속·알림만·자동 계속)과 이번 예약 취소·변경 전체 UI(`#4740`, `ADR-0008 §3.5` 별도 승인)를 노출한다. 표지가 없거나 `unavailable`인 구형·전환기 서버에서는 `#4730` 안내와 서버가 지원하는 조작만 노출한다. `AFDESK_B_OFF=1`은 Class A 권한 분리·읽기 실패 보류·자동 권한 확대 차단·알림 전용 실행 `0`건 불변식을 끄지 않는다.
+- **대화 예약 표지 (`sessions.schedules`, `#5230`, §61).** 데이터베이스와 데이터 폴더가 있으면 `available`이다. 없으면 `disabled`이고 §61의 경로는 `503 capability_unavailable`이다. 앱은 이 표지가 `available`일 때만 대화 예약 화면을 보인다.
 - **일반 대화 완료 알림 분류 표지 (`notifications.turn_completed_category`, `#4741`, §7.6, `NotBuilt == 0` 래칫 준수).** 스냅샷 전용 표지 `notifications.turn_completed_category`(`CapabilityId::NotificationsTurnCompletedCategory`, `routes: []`, `capabilities.schema` `1` 유지)를 등록해 서버가 독립 영속 키 `notifications.categories.turn_completed` 저장·소비와 기존 `needs_you` 호환 규칙을 지원함을 알린다. 새 라우트나 권한/인증 정책을 추가하지 않으며 기본 상태는 `Available`이다. 구형 서버(`items` 부재)에서는 클라이언트가 이 키를 지원하지 않는 것으로 본다.
 
 ### 28.1 프로바이더 설명자 필드 (`providers[]`, `runner.providers[].capabilities`, `runner.providers[].models[]`, ADR-0013 §2.2)
@@ -5588,6 +5606,8 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 - `DELETE /api/sessions/:id`는 로컬 소유자와 `mobile:standard`(허용 프로젝트 안)만 부른다. `mobile:readonly`는 `403`이다. 허용 프로젝트 밖의 대화는 없는 대화와 같은 `404`다.
 - 답하는 중, 미결 승인, 대기 중인 말, 열린 터미널, 끝나지 않은 `af` 결속 run(`done`·`aborted`를 확인하지 못하면 끝나지 않은 것이다. 보관해도 같다), 남은 작업 대화, 끝나지 않은 PM 작업, 도는 완료 검사, 예약한 이어 하기가 있으면 `409`와 까닭을 돌려주고 아무것도 바꾸지 않는다. `af` 원장은 고치지 않는다.
+- **켜진 대화 예약(§61)이 있으면 먼저 거절한다.** 본문 없이 부르면 `409 session_has_active_schedules`와 `activeScheduleCount`, `pausedScheduleCount`, `schedulesRevision`, `schedules`를 준다. 사람이 그 목록을 보고 확인하면 `{"cascadeSchedules":true,"expectedSchedulesRevision":"…"}`로 다시 부른다. 서버는 대화와 그 대화의 예약·초안을 한 트랜잭션으로 지운다. 확인한 뒤 예약이 바뀌었으면 `409 schedule_revision_conflict`와 지금 목록을 주고 아무것도 지우지 않는다. 위 거절 까닭(답하는 중, 미결 승인, 대기 중인 말 등)은 이 본문으로도 넘어갈 수 없다. 멈춘 예약만 있으면 확인 없이 함께 지운다.
+- 프로젝트 자동화(`automations`)와 이미 끝난 예약의 실행 기록은 지우지 않는다. 실행 기록에는 결과 상태와 시각만 남고 지시 문구는 없다.
 - 삭제가 받아들여진 때부터 그 대화는 목록, 검색, 조회, 보내기, 되돌리기에 없다.
 - 삭제를 받아들이면 `session.deleted` 이벤트(`sessionId`, `projectId`)를 남긴다. 제한된 휴대폰은 허용 프로젝트의 대화와 프로젝트가 없는 대화의 이벤트만 받는다. 끊겼다 다시 이어도 같다.
 - 메시지, 첨부, 검색 색인, 대기 중인 말, 이어 쓰기 정보, 할 일을 지운다. 그 대화를 근거로 승인한 기억은 무효로 한다.
@@ -5704,11 +5724,72 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ---
 
+## 61. 대화 예약 (`#5230`)
+
+> **승인됨(2027-01-02).** 소유자 결정: 일반 대화 안에서만 만들고, 사람이 다음 3회를 보고 한 번 확인해야 켜지며, 놓친 회차와 겹친 회차는 건너뛴다.
+
+대화 예약은 정해진 시각마다 **같은 대화**에 말을 보내는 반복 예약이다. 프로젝트 자동화(`automations`)와 다른 기능이고 표도 다르다. 자동화 목록에는 대화 예약이 없고, 대화 예약 목록에는 자동화가 없다.
+
+### 61.1 만들기와 켜기
+
+- **초안은 실행하지 않는다.** 초안은 사람이 HTTP로 만들거나 에이전트가 `propose_schedule`로 제안한다. 어느 쪽이든 켜는 길은 사람의 `confirm` 하나다.
+- **시각은 추정하지 않는다.** 주기나 시각이 없으면 초안은 `needs_input`이고 `questions[].reason`이 `missing_cycle`, `missing_time`, `missing_weekday`, `missing_day`, `one_time`, `unsupported_cycle` 중 하나다. "30분 뒤 한 번" 같은 한 번짜리 요청은 `one_time`이다. 반복으로 바꿔 저장하지 않는다. 원문의 시각이 둘 이상이거나(`매일 오전 9시와 오후 6시`, `매일 9, 18시`) 하나라도 읽지 못하면 `unsupported_cycle`이다. 간격 주기에 시각이 함께 있어도(`매일 9시부터 3시간마다`) 같다. 날짜만 있는 월간·연간 주기(`매월 1일, 15일`)는 `missing_time`이다. `오전`·`오후`는 바로 뒤의 시각에만 붙인다. 시간대는 보낸 값, 프로젝트 시간대, 호스트 시간대 순서로 정한다.
+- **확인.** `confirm`은 화면에 보인 `nextRunsMs` 3개와 `autonomy`를 그대로 돌려보낸다. 서버가 다시 계산한 값과 다르면 `409 schedule_draft_changed`와 `current`를 주고 켜지 않는다.
+- **켜진 예약 편집.** 이름만 바꾸면 바로 저장한다. 실행 시각이나 지시 문구를 바꾸면 `confirmedNextRunsMs`와 `confirmedAutonomy`가 있어야 한다. 없거나 다르면 `409 schedule_confirmation_required`와 `preview`를 주고 아무것도 바꾸지 않는다. 다시 확인하면 권한도 그때 값으로 새로 적는다.
+- **허용 대화.** 일반 대화만 된다. PM 대화, 작업에 묶인 대화, 봇·자동화가 연 대화, 읽기 전용 곁가지 대화는 `409 schedule_session_not_allowed`다. 보관한 대화는 `session_archived`, 보관한 프로젝트는 `project_archived`다.
+
+### 61.2 에이전트 도구
+
+- 도구는 `propose_schedule` 하나다. 켜기, 편집, 실행, 삭제 도구는 만들지 않는다.
+- 사람이 보낸 턴이고 허용 대화일 때만 붙인다. 예약, 작업, 봇, 무인 턴에는 붙이지 않는다. 일상 대화(`general`, `ideation`, `doc`)에는 이 도구만 붙인다(토큰 역할 `session_schedule`). 나머지 대화의 토큰 역할은 `session_work_items_and_schedule`이다. 둘 다 그 턴 동안만 유효하다.
+- 입력은 `promptMd`, `scheduleQuotes`(사용자가 쓴 시각 표현의 원문 1–4개), 선택 `title`이다. 원문이 비었거나 그 대화에서 사람이 보낸 말에 없으면 `schedule_source_unverified`로 거절하고 앞 초안은 그대로 둔다. 숫자나 낱말을 잘라 낸 원문도 거절한다(`19시`에서 `9시`, `3시간마다`에서 `3시`). 에이전트의 글과 도구 출력은 근거가 되지 않는다. 사람이 메시지에 붙여 넣은 글은 직접 친 글과 구분하지 못한다. 그래도 초안까지만 만들고 확인 전 실행은 0회다.
+- 범위 도구를 붙일 수 없는 프로바이더에서는 앱이 `scheduleText`로 초안을 만든다.
+
+### 61.3 실행
+
+- **회차당 턴 하나.** 회차 키는 `schedule:<scheduleId>:<slotMs>`다. 다음 시각 옮기기, 실행 기록, 턴 접수를 한 트랜잭션으로 한다. 재시작이나 중복 처리에도 같은 회차의 턴은 최대 1개다.
+- **못 하는 회차는 쌓지 않는다.** 정기 회차는 `skipped`, `지금 실행`은 `rejected`로 까닭과 함께 적는다. 까닭은 `missed`, `turn_running`, `waiting_for_user`, `limit_resume_waiting`, `messages_waiting`, `workspace_busy`, `automations_paused`, `unavailable`, 보관·복원 사유, §30.2의 거부 코드다.
+- **한도 예약이 먼저다.** §30.1의 한도 재개나 알림 예약이 대기 중이면 회차를 `limit_resume_waiting`으로 넘기고 그 예약은 지우지 않는다. 턴을 접수하는 트랜잭션 안에서 다시 확인한다.
+- **작업 폴더.** 쓰기 권한이 있는 회차는 쓰기 임대를 얻은 뒤 접수하고 그 임대를 턴에 넘긴다. 같은 폴더의 다른 회차는 `workspace_busy`다.
+- **놓친 회차.** 꺼짐이나 잠자기로 지난 회차는 실행하지 않는다. 한 행에 `missed`와 `missedCount`(최대 500)로 적는다.
+- **권한.** 확인할 때의 권한과 실행할 때의 권한 중 좁은 쪽을 쓴다. 뒤에 대화 권한을 넓혀도 따라가지 않는다. 보호 경로 판정과 완료 검사(§51)의 자동 수정 턴에도 좁은 쪽을 쓴다. 무인 턴이므로 승인 질문은 §30.5대로 자동으로 거절한다.
+- **이어 하기(§30.9).** 예약 턴이 한도나 재시작으로 끊기면 기존 이어 하기가 잇는다. 실행 기록의 `resumedTurnId`가 이은 턴을 가리키고 승인 권한도 그대로 적용한다. 예약은 같은 회차를 다시 시작하지 않는다.
+
+### 61.4 멈추기
+
+- `settings.automations.enabled=false`면 대화 예약도 모두 쉰다. 다시 켜면 다음 회차부터 한다. 예약 상태는 바꾸지 않는다. 팩토리 `kill-switch`와 별개다. 예약 회차의 판정은 `desk_flags.estop`을 읽지 않는다(2027-01-02 소유자 결정). 모든 턴이 함께 쓰는 러너의 확인은 #5237에서 없앤다.
+- 대화나 프로젝트를 보관하면 켜진 예약은 `paused`가 된다(`pauseReason` `session_archived`, `project_archived`). 보관을 풀어도 저절로 켜지지 않는다. 백업을 되돌리면 모든 예약이 `host_restored`로 멈춘다. 셋 다 사람이 `resume`한다.
+- 일시정지는 앞으로의 회차만 막는다. 이미 도는 턴은 멈추지 않는다.
+
+### 61.5 HTTP
+
+쓰기 본문에는 모두 `requestId`(1–128바이트)가 있다. 같은 요청을 다시 보내면 `idempotentReplay: true`다. 같은 `requestId`에 다른 본문이면 `409 request_id_reused`다. `expectedRevision`이 옛 값이면 `409 schedule_revision_conflict`와 `current`를 주고 쓰지 않는다. `지금 실행`을 동시에 두 번 보내도 턴은 하나이고 늦은 쪽은 `idempotentReplay: true`다.
+
+| 경로 | 하는 일 |
+|---|---|
+| `GET /api/sessions/:id/schedules` | 그 대화의 초안과 예약, `schedulesRevision`, `access`, `automationsEnabled` |
+| `POST /api/sessions/:id/schedule-drafts` | 초안 만들기. `schedule`이나 `scheduleText` 중 하나 |
+| `PATCH`·`DELETE /api/sessions/:id/schedule-drafts/:draftId` | 초안 고치기·취소 |
+| `POST /api/sessions/:id/schedule-drafts/:draftId/confirm` | 확인하고 켜기 |
+| `GET`·`PATCH`·`DELETE /api/sessions/:id/schedules/:scheduleId` | 상세·편집·삭제 |
+| `POST /api/sessions/:id/schedules/:scheduleId/{pause,resume,run}` | 일시정지·재개·지금 실행 |
+| `GET /api/sessions/:id/schedules/:scheduleId/runs` | 실행 이력. `limit`(1–100, 기본 20), `cursor` |
+| `GET /api/session-schedules` | 전체 목록. `projectId`, `state`로 거른다. 행의 동작은 일시정지와 삭제뿐이다 |
+
+- **권한.** 쓰기는 로컬 소유자와 `mobile:standard`만 한다. `mobile:readonly`는 읽기만 된다. 허용 프로젝트 밖의 대화는 `404`다. 도는 턴의 `status`는 `turns`에서 읽는다. 완료 판정이 아니다.
+- **알림.** 예약이 바뀌면 WS 프레임 `{"type":"session_schedules","action":"updated","projectId","sessionId","revision","at"}`을 보낸다. 앱은 다시 읽는다. 보관으로 멈출 때는 `session.updated`, 턴이 끝날 때는 기존 턴 이벤트가 온다.
+
+---
+
 ## 변경 기록
 
 ### 2027-01-02 · 전체 봇 멈춤(E-Stop) 전면 폐기 2단계: 이행 함수 준비와 복원 크래시 경계 정정 (`§26.3`·`§26.4`, #5237)
 
 복원 교체 단계에서 `settings.json` 저장과 DB `rename()` 사이에 크래시가 나면 라이브 DB에 따라 복구가 갈린다고 `§26.4`를 고쳤다. `live=1`이면 다음 부팅이 이행을 재실행하고, `live=0`이면 복원을 다시 실행하며 자동화 꺼짐만 남는다. `design/model/src/bin/abort_model/estop_retirement.rs`에 두 경로를 먼저 넣고 반례 0건을 확인했다. 이행 함수는 `af-desk-db`의 `estop_retirement`에 준비했고 부팅과 복원에는 아직 연결하지 않았다. 닿는 패키지: `af-desk-db`, `af-desk-db-bots`, `af-desk-db-delivery`, `af-desk-server`.
+
+### 2027-01-02 · 대화 예약 (`§28`·`§55`·`§61`, #5230)
+
+같은 대화에 반복해서 말을 보내는 예약을 더했다. 사람이 다음 3회를 확인해야 켜진다. 켜진 예약이 있는 대화의 삭제는 먼저 거절하고, 목록을 확인한 뒤에만 함께 지운다. 표 `session_schedules`, `session_schedule_drafts`, `session_schedule_requests`, `session_schedule_runs`와 표지 `sessions.schedules`를 더했다. `automations`의 표와 동작은 그대로다. 닿는 패키지는 `af-protocol`, `af-desk-db-base`, `af-desk-db-sessions`, `af-desk-db`, `af-desk-server`다.
 
 ### 2027-01-02 · 전체 봇 멈춤(E-Stop) 전면 폐기 1단계: 형식 모델·ADR-0035·계약 개정 (`§7.7`·`§11`·`§26.3`·`§26.4`·`§30.2`·`§30.3`, #5237)
 
@@ -6923,3 +7004,10 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | # | 무엇을 | 왜 | 닿는 패키지 |
 |---|---|---|---|
 | 1 | §26.7의 Grok 권한·계획 모드 문장을 개정했다. 일반 읽기 전용(`ReadOnlyExplorer`/`ReadOnly`)과 계획 모드는 `--deny Bash|Edit|MCPTool`·`--no-subagents`·`judge_permission` 쓰기 거절을 유지한 채 `--disable-web-search`를 내리고 `fetch`/`web`을 허용한다(Grok CLI 기본값은 `features.web_fetch = false`). `NoTools`·`UnattendedReject`는 웹 포함 전체 차단(`--deny *`, `--disable-web-search`), 비-읽기 전용 승인 거절(`WriteWorker`)은 기존 셸·편집·MCP·웹 가져오기 차단을 유지한다. | 소유자 패리티 결정(`#5019`, `#5015`)에 따라 `ReadOnly` 대화에서 4제공자의 웹 검색 동작을 맞추고 Grok의 쓰기·셸·외부 MCP·하위 에이전트 차단 경계는 유지하기 위함이다. | `af-desk-server`(`af-desk-providers`, `af-desk-sessions`) |
+
+### 2027-01-02 · 끝난 Desk 작업자의 run 이어받기 (#5193)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §19에 읽기 전용 `owner_session_id`를 더했다. 경로와 비밀은 싣지 않고, `resume`으로 다시 열린 세션은 `null`이다. | Desk가 끝난 자기 작업자와 사람이 쓰는 세션을 가르지 못했다. | `core`(`af-cli`) |
+| 2 | §7.3에 이어받기 조건을 적고 §20.2에 `af_attach_worker_sessions`를 더했다. INV-7, 원장, 결속 로그의 형식은 바뀌지 않는다. | 끝난 작업자의 결속이 남아 새 작업자가 결속되지 못하고 정체 상한까지 헛돌았다. | `af-desk-db-sessions`, `af-desk-db`, `af-desk-server`(`af-desk-providers`) |

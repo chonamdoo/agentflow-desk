@@ -119,6 +119,7 @@ define_capability_ids!(
     SessionsPmWorkTasks => "sessions.pm_work_tasks",
     SessionsLimitResumePolicy => "sessions.limit_resume_policy",
     SessionsLimitResetNotify => "sessions.limit_reset_notify",
+    SessionsSchedules => "sessions.schedules",
     SessionsCompletionChecks => "sessions.completion_checks",
     SessionsInlineReports => "sessions.inline_reports",
     SessionsResults => "sessions.results",

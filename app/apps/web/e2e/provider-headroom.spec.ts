@@ -173,6 +173,7 @@ test("PR 10 new-session provider headroom comparison and confirmation on real af
     }
 
     await expect(page.getByTestId("new-session")).toBeVisible();
+    await page.getByTestId("new-session-settings-toggle").click();
     await expect(page.getByTestId("compare-headroom-btn")).toBeVisible();
     await expect(page.getByTestId("account-failover-section")).toHaveCount(0);
 
@@ -437,6 +438,7 @@ test("PR 10 real-server recommended headroom Apply, live 409 headroom_changed, r
 
     await expect(page.getByTestId("new-session")).toBeVisible();
 
+    await page.getByTestId("new-session-settings-toggle").click();
     await page.getByTestId("compare-headroom-btn").click();
     const panel = page.getByTestId("provider-headroom-panel");
     await expect(panel).toBeVisible();

@@ -202,8 +202,8 @@ function ModelPickerShell({
             className="max-h-[min(calc(100dvh-max(44px,env(safe-area-inset-top))),calc(560px+env(safe-area-inset-bottom)))] gap-0 overflow-y-auto rounded-t-[var(--r-xl)] border-t-0 bg-[var(--s1)] p-0 pb-[max(var(--s4u),env(safe-area-inset-bottom))] shadow-[var(--lift-2)]"
           >
             <div className="mx-auto mt-2 mb-1 h-1 w-9 shrink-0 rounded-full bg-[var(--fg4)]" />
-            <SheetTitle className="sr-only">모델 선택</SheetTitle>
-            <SheetDescription className="sr-only">
+            <SheetTitle className="sr-only start-[var(--s1u)]">모델 선택</SheetTitle>
+            <SheetDescription className="sr-only start-[var(--s1u)]">
               프로바이더, 모델, 생각하는 정도와 실행 권한을 고릅니다.
             </SheetDescription>
             {pickerBody}

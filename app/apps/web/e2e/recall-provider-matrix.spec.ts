@@ -113,7 +113,10 @@ for (const surface of ["wide", "touch"] as const) {
             startsBefore: number,
             expectRefusal: () => Promise<void>,
           ) => {
-            await expect(button).toBeEnabled();
+            await expect(button).toBeDisabled();
+            const offlineNotice = root.getByTestId("draft-policy");
+            await expect(offlineNotice).toContainText(/offline|오프라인/i);
+            await expect(offlineNotice).toBeVisible();
             expect(await page.evaluate(() => navigator.onLine)).toBe(false);
             const control = touch ? button : input;
             const activation = await control.evaluateHandle(
@@ -122,22 +125,46 @@ for (const surface of ["wide", "touch"] as const) {
                 window.addEventListener(
                   type,
                   (event) => {
-                    if (!(event.target instanceof Node) || !node.contains(event.target)) return;
+                    if (!(event.target instanceof Node)) return;
+                    if (event instanceof PointerEvent) {
+                      const rect = node.getBoundingClientRect();
+                      if (
+                        event.pointerType !== "touch" ||
+                        !(
+                          node.contains(event.target) ||
+                          (getComputedStyle(node).pointerEvents === "none" &&
+                            event.target === node.parentElement &&
+                            node.parentElement?.matches(".message-send"))
+                        ) ||
+                        event.clientX < rect.left ||
+                        event.clientX > rect.right ||
+                        event.clientY < rect.top ||
+                        event.clientY > rect.bottom
+                      )
+                        return;
+                    } else if (!node.contains(event.target)) return;
                     seen.trusted = event.isTrusted;
                     seen.prevented = event.defaultPrevented;
                   },
-                  { once: true },
+                  { once: true, capture: type === "pointerdown" },
                 );
                 return seen;
               },
-              touch ? "click" : "keydown",
+              touch ? "pointerdown" : "keydown",
             );
-            if (touch) await button.tap();
-            else await input.press("Enter");
+            if (touch) {
+              await button.scrollIntoViewIfNeeded();
+              const bounds = await button.boundingBox();
+              if (!bounds) throw new Error("Missing submit target");
+              await page.touchscreen.tap(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+            } else {
+              await input.press("Enter");
+            }
             await expect.poll(() => activation.evaluate((seen) => seen.trusted)).toBe(true);
             if (!touch) expect(await activation.evaluate((seen) => seen.prevented)).toBe(true);
             await expectRefusal();
-            await expect(button).toBeEnabled();
+            await expect(button).toBeDisabled();
+            await expect(offlineNotice).toBeVisible();
             await draftHeld(text, startsBefore);
           };
           const submit = async (startsBefore = starts.length) => {
@@ -293,9 +320,10 @@ for (const surface of ["wide", "touch"] as const) {
             .filter({ hasText: "Couldn't start the session" })
             .filter({ hasText: /You are offline\.|오프라인 상태입니다\./ });
           await expect(offlineToast).toHaveCount(0);
-          await refusedOffline(openDraft, startsBeforeMemoryOffline, () =>
-            expect(offlineToast).toBeVisible(),
-          );
+          await refusedOffline(openDraft, startsBeforeMemoryOffline, async () => {
+            await expect(panel.getByTestId("recall-memory-unavailable")).toBeVisible();
+            await expect(offlineToast).toHaveCount(0);
+          });
           await page.context().setOffline(false);
           await expect(confirm).toBeEnabled({ timeout: 30_000 });
           await expect(panel.getByTestId(`recall-memory-${memoryId}`)).toContainText(instruction, {

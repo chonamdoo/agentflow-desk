@@ -89,6 +89,7 @@ for (const surface of ["wide", "touch"]) {
             },
           });
           await page.goto(route);
+          await activate("new-session-tools-toggle");
           await expect(page.getByTestId("starter-blocked-note")).toHaveAttribute(
             "data-block-kind",
             "policy_blocked",
@@ -106,6 +107,7 @@ for (const surface of ["wide", "touch"]) {
           await input.fill("");
           await api("PATCH", "/settings", { providers: { allowlist } });
           await page.goto(route);
+          await activate("new-session-tools-toggle");
           await expect(run).toBeEnabled();
           await activate("starter-card-run_project");
           await expect(page.getByTestId("new-session-starters-collapsed")).toBeVisible();
