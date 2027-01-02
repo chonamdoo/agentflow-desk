@@ -2548,6 +2548,14 @@ export const enPages = {
     "Cannot run because this workflow includes an unsupported step.",
   "bots.workflows.skills.unpinnedNote": "Not pinned, so these will not run. Click to remove.",
   "bots.workflows.skills.unpinnedBadge": "unpinned",
+  "bots.workflows.schedule.timezone": "Timezone",
+  "bots.workflows.schedule.serverTzOption": "Server timezone (unset)",
+  "bots.workflows.schedule.serverTzNote":
+    "No timezone is stored, so this schedule uses the server computer's timezone.",
+  "bots.workflows.schedule.serverTzPreviewUnavailable":
+    "Next 3 runs: server timezone is unavailable. Choose a timezone to preview exact times.",
+  "bots.workflows.schedule.nonIanaPreviewUnavailable":
+    "Next 3 runs: preview is unavailable for stored timezone ({tz}). If the server recognizes it, runs use that timezone; otherwise they use the server computer's timezone. Choose a timezone to see exact times.",
   "thread.turn.worked": "Worked for {duration}",
   "thread.turn.fileChanged": "{count} file changed",
   "thread.turn.filesChanged": "{count} files changed",
