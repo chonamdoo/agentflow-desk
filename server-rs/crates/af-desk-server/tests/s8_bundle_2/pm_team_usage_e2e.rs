@@ -2200,7 +2200,10 @@ async fn pm_team_command_checks_context_replays_and_interrupted_turns() {
         off_room.stop().await;
     }
 
-    let cancel_turn = agy_team(&recorded["agy_team"]);
+    let cancel_turn = vec![
+        json!(["gate", "release"]),
+        agy_answer(&recorded["agy_team"]["result"]),
+    ];
     let cancel_room = Room::idle("agy", &[cancel_turn], env).await;
     let (_, cancel_pm_id) = cancel_room.project_pm("agy").await;
     let cancel_sent = cancel_room
@@ -2266,5 +2269,6 @@ async fn pm_team_command_checks_context_replays_and_interrupted_turns() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert!(queued_cut_dir.is_dir(), "another turn owns this directory");
     cancel_room.stop().await;
 }
