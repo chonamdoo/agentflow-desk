@@ -8,6 +8,7 @@ import { useMutation } from "@tanstack/react-query";
 import { Loader2, PlugZap } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
+import { UnsupportedCapabilityReason } from "@/components/common/unsupported-capability";
 import { Segmented } from "@/components/settings/settings-ui";
 import { Button } from "@/components/ui/button";
 import {
@@ -72,7 +73,7 @@ export function McpServerDialog({
   existingServers?: readonly McpServerEntry[];
   onSaved: () => void;
 }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const client = useClient();
   const choices = useProviderChoices(PROVIDER_LABELS);
   const providers = useOptionalSnapshotData((s) => s.providers, undefined) ?? [];
@@ -80,6 +81,12 @@ export function McpServerDialog({
     providers.find((entry) => entry.id === id)?.capabilities?.mcpSse === true;
   const [picked, setPicked] = useState<string | null>(null);
   const provider = picked ?? choices.first;
+  const sseSupported = supportsMcpSse(provider);
+  const sseDisabledReason = sseSupported
+    ? null
+    : lang === "ko"
+      ? `${choices.label(provider)}은(는) SSE 방식 외부 MCP 연결을 지원하지 않아요.`
+      : `${choices.label(provider)} doesn't support SSE MCP servers.`;
   const [scope, setScope] = useState<McpConfigScope>("user");
   const [name, setName] = useState("");
   const [form, setForm] = useState<McpForm>(emptyMcpForm);
@@ -227,15 +234,28 @@ export function McpServerDialog({
                 />
               </Field>
               <Segmented
+                testId="mcp-transport-choice"
                 value={form.type}
-                onChange={(type) => set({ type })}
+                onChange={(type) => {
+                  if (type === "sse" && !sseSupported) return;
+                  set({ type });
+                }}
                 options={[
                   { value: "stdio", label: "Command" },
                   { value: "http", label: "HTTP" },
-                  ...(supportsMcpSse(provider) ? [{ value: "sse" as const, label: "SSE" }] : []),
+                  {
+                    value: "sse" as const,
+                    label: "SSE",
+                    disabled: !sseSupported,
+                    title: sseDisabledReason ?? undefined,
+                  },
                 ]}
               />
             </div>
+            <UnsupportedCapabilityReason
+              testId="mcp-sse-unsupported-reason"
+              reason={sseDisabledReason}
+            />
             {form.type === "stdio" ? (
               <>
                 <Field id="mcp-command" label="Command">

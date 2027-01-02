@@ -13,6 +13,7 @@ import {
   useState,
 } from "react";
 import { ProviderMark } from "@/components/common/bits";
+import { UnsupportedCapabilityReason } from "@/components/common/unsupported-capability";
 import { supportsReadOnly } from "@/components/thread/autonomy";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
@@ -31,6 +32,10 @@ import { useOptionalSnapshotData, useSetupStatus } from "@/lib/queries";
 import { matchesCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { useWindowWidth } from "@/lib/viewport";
+import {
+  type ProviderDroppedModelsInfo,
+  useSnapshotDiagnosticsStore,
+} from "@/stores/snapshot-diagnostics";
 import { isCustom, withCustomModels } from "./custom";
 import { EffortColumn, focusEffort } from "./effort-column";
 import { isHidden, visibleRows } from "./hidden";
@@ -105,6 +110,7 @@ export interface ModelPickerProps {
   align?: "start" | "end";
   triggerVariant?: "ghost" | "field";
   requireReadOnly?: boolean;
+  providerDisabledReason?: (provider: ProviderInfo) => string | null;
   permissions?: PickerPermissions;
   triggerAriaLabel?: string;
   contentTestId?: string;
@@ -425,6 +431,31 @@ function StandaloneModelPicker({
   );
 }
 
+function resolveProviderDroppedInfo(
+  provider: ProviderInfo | undefined,
+  storeMap: Readonly<Record<string, ProviderDroppedModelsInfo>>,
+): ProviderDroppedModelsInfo | null {
+  if (!provider) return null;
+  const fromStore = storeMap[provider.id];
+  if (!fromStore || fromStore.count <= 0) return null;
+  return {
+    ...fromStore,
+    allDropped: provider.models.length === 0 && fromStore.count > 0,
+  };
+}
+
+function formatDroppedModelsLine(info: ProviderDroppedModelsInfo, lang: "ko" | "en"): string {
+  const reason = lang === "ko" ? "응답 형식을 읽지 못했어요" : "unreadable response format";
+  const prefix = info.allDropped
+    ? lang === "ko"
+      ? `서버가 보낸 모델 ${info.count}개를 모두 목록에서 뺐어요`
+      : `All ${info.count} model${info.count === 1 ? "" : "s"} from the server were omitted`
+    : lang === "ko"
+      ? `모델 ${info.count}개를 목록에서 뺐어요`
+      : `${info.count} model${info.count === 1 ? "" : "s"} omitted from this list`;
+  return lang === "ko" ? `${prefix} · 사유: ${reason}` : `${prefix} · reason: ${reason}`;
+}
+
 function ConnectedModelPicker({
   providers: listed,
   accounts,
@@ -449,6 +480,7 @@ function ConnectedModelPicker({
   align = "start",
   triggerVariant,
   requireReadOnly,
+  providerDisabledReason,
   permissions,
   triggerAriaLabel,
   contentTestId = "model-picker",
@@ -459,6 +491,7 @@ function ConnectedModelPicker({
   hideFooterOptions = false,
 }: ModelPickerProps) {
   const { lang, t } = useI18n();
+  const droppedModelsByProvider = useSnapshotDiagnosticsStore((s) => s.droppedModelsByProvider);
   const compact = useWindowWidth() < COMPACT_WIDTH;
   const navigate = useNavigate();
   const checks = useSetupStatus({ staleTime: 60_000 }).data?.checks;
@@ -499,10 +532,12 @@ function ConnectedModelPicker({
   // The user's custom model ids join the listed ones (§13).
   const { custom } = useCustomModels();
   const providers = withCustomModels(listed, custom);
-  const roleBlock = (candidate: ProviderInfo) =>
-    requireReadOnly && !supportsReadOnly(candidate)
-      ? t("models.needsReadOnly", { name: candidate.displayName })
-      : null;
+  const roleBlock = (candidate: ProviderInfo) => {
+    if (requireReadOnly && !supportsReadOnly(candidate)) {
+      return t("models.needsReadOnly", { name: candidate.displayName });
+    }
+    return providerDisabledReason?.(candidate) ?? null;
+  };
   const roleBlocked = providers.flatMap((p) => {
     const reason = roleBlock(p);
     return reason ? [{ id: p.id, reason }] : [];
@@ -573,18 +608,85 @@ function ConnectedModelPicker({
       void navigate({ to: "/setup" });
     }
   };
+  const tabDropped =
+    !searching && tab?.kind === "provider"
+      ? resolveProviderDroppedInfo(tab.provider, droppedModelsByProvider)
+      : null;
+  const shownDropped = resolveProviderDroppedInfo(provider, droppedModelsByProvider);
   const connectionNotice =
     !searching && tab?.kind === "provider"
-      ? providerConnectionNotice(tab.provider, tab.availability, effectiveAccounts)
+      ? providerConnectionNotice(tab.provider, tab.availability, effectiveAccounts, {
+          allModelsDropped: tabDropped?.allDropped ?? false,
+        })
       : null;
-  const notice =
-    tab?.kind === "provider" && connectionNotice ? (
-      <SetupNotice
-        name={tab.provider.displayName}
-        notice={connectionNotice}
-        onNavigate={navigateToConnection}
-      />
-    ) : undefined;
+  const fallbackDefaultModel = tab?.kind === "provider" ? tab.provider.models[0] : undefined;
+  const tabHasExplicitDefault =
+    tab?.kind === "provider" && tab.provider.models.some((entry) => entry.isDefault);
+  const defaultChangedMessage =
+    !searching &&
+    tab?.kind === "provider" &&
+    tabDropped?.defaultModelDropped &&
+    !tabHasExplicitDefault &&
+    fallbackDefaultModel
+      ? lang === "ko"
+        ? `기본 모델(${tabDropped.droppedDefaultId ?? "기본값"})을 읽지 못해 임시로 ${localizeModelLabel(fallbackDefaultModel.label, lang, t)}을(를) 기본으로 표시하고 있어요. 저장된 기본 모델 설정은 바뀌지 않았어요.`
+        : `Could not read the default model (${tabDropped.droppedDefaultId ?? "default"}); showing ${fallbackDefaultModel.label} temporarily without changing your saved default.`
+      : null;
+  const missingSavedModelMessage =
+    !searching &&
+    tab?.kind === "provider" &&
+    provider?.id === tab.provider.id &&
+    resolved.missing !== null
+      ? lang === "ko"
+        ? `저장된 모델(${resolved.missing})이 현재 목록에 없어요. 다른 모델로 임의로 바꾸지 않았어요.`
+        : `Saved model (${resolved.missing}) is not in the current list and was kept unchanged.`
+      : null;
+  const hasInlineNotice = Boolean(
+    (tab?.kind === "provider" && connectionNotice) ||
+      tabDropped ||
+      defaultChangedMessage ||
+      missingSavedModelMessage,
+  );
+  const notice = hasInlineNotice ? (
+    <>
+      {tab?.kind === "provider" && connectionNotice && (
+        <SetupNotice
+          name={tab.provider.displayName}
+          notice={connectionNotice}
+          onNavigate={navigateToConnection}
+        />
+      )}
+      {tabDropped && tabDropped.count > 0 && (
+        <p
+          role="status"
+          data-testid="model-picker-dropped-models-notice"
+          data-dropped-count={tabDropped.count}
+          data-all-dropped={tabDropped.allDropped ? "true" : "false"}
+          className="mb-1.5 rounded-md border border-[var(--line)] bg-[var(--s2)] px-2.5 py-1.5 text-[length:var(--t-2xs)] leading-relaxed text-[var(--fg2)]"
+        >
+          {formatDroppedModelsLine(tabDropped, lang)}
+        </p>
+      )}
+      {defaultChangedMessage && (
+        <p
+          role="status"
+          data-testid="model-picker-default-changed-notice"
+          className="mb-1.5 rounded-md border border-status-waiting/25 bg-status-waiting/[0.06] px-2.5 py-1.5 text-[length:var(--t-2xs)] leading-relaxed text-[var(--fg)]"
+        >
+          {defaultChangedMessage}
+        </p>
+      )}
+      {missingSavedModelMessage && (
+        <p
+          role="status"
+          data-testid="model-picker-missing-default-notice"
+          className="mb-1.5 rounded-md border border-[var(--line)] bg-[var(--s2)] px-2.5 py-1.5 text-[length:var(--t-2xs)] leading-relaxed text-[var(--fg2)]"
+        >
+          {missingSavedModelMessage}
+        </p>
+      )}
+    </>
+  ) : undefined;
 
   const firstKey = (list: ModelRow[]) =>
     list.find((r) => r.key === selectedKey)?.key ?? list[0]?.key ?? "";
@@ -1155,6 +1257,9 @@ function ConnectedModelPicker({
       provider,
       providerAvailability(provider.id, checks),
       effectiveAccounts,
+      {
+        allModelsDropped: shownDropped?.allDropped ?? false,
+      },
     ) === null;
 
   const trigger = (
@@ -1251,25 +1356,19 @@ function ConnectedModelPicker({
           </div>
         )}
       {roleBlocked.length > 0 && (
-        <ul
-          data-testid="model-picker-blocked"
-          className="w-80 min-w-full space-y-[var(--s1u)] px-[var(--s3u)] py-[var(--s1_5u)] text-xs text-muted-foreground max-sm:w-auto"
-        >
-          {roleBlocked.map((entry) => (
-            <li key={entry.id} className="break-words">
-              {entry.reason}
-            </li>
-          ))}
-        </ul>
+        <UnsupportedCapabilityReason
+          variant="list"
+          testId="model-picker-blocked"
+          reasons={roleBlocked.map((entry) => entry.reason)}
+          className="mx-1 mb-1.5 w-auto max-sm:w-auto"
+        />
       )}
       {bodyContent ??
-        (openTabs.length === 0 ? (
+        (providers.length === 0 ? (
           <div className="flex w-72 flex-col items-center gap-2 px-4 py-6 text-center text-xs text-muted-foreground max-sm:w-full">
-            {roleBlocked.length === 0 && (
-              <p data-testid="model-picker-empty-message">
-                {emptyState?.message ?? "연결된 프로바이더가 없어요. 러너 상태를 확인해 주세요."}
-              </p>
-            )}
+            <p data-testid="model-picker-empty-message">
+              {emptyState?.message ?? "연결된 프로바이더가 없어요. 러너 상태를 확인해 주세요."}
+            </p>
             {!emptyState?.hideConnectShortcut && (
               <button
                 type="button"
@@ -1280,6 +1379,44 @@ function ConnectedModelPicker({
                 프로바이더 연결 <ArrowRight className="size-3" aria-hidden />
               </button>
             )}
+          </div>
+        ) : openTabs.length === 0 ? (
+          <div className="grid min-h-0 flex-1 grid-cols-[53px_minmax(0,1fr)] max-sm:flex max-sm:flex-col">
+            <div className="contents max-sm:flex max-sm:min-h-0 max-sm:flex-1">
+              <ProviderRail
+                tabs={tabs.filter((item) => item.kind === "provider")}
+                selectedId=""
+                onSelect={() => {}}
+                onFocusSearch={() => {}}
+                onHandoff={
+                  handoff
+                    ? (id) => {
+                        openPicker(false);
+                        handoff.onHandoff(id);
+                      }
+                    : undefined
+                }
+                accountDisplays={railAccountDisplays}
+              />
+              <div className="flex min-w-0 flex-1 flex-col items-center justify-center gap-2 px-4 py-6 text-center text-xs text-muted-foreground">
+                {(emptyState?.message || roleBlocked.length === 0) && (
+                  <p data-testid="model-picker-empty-message">
+                    {emptyState?.message ??
+                      "연결된 프로바이더가 없어요. 러너 상태를 확인해 주세요."}
+                  </p>
+                )}
+                {!emptyState?.hideConnectShortcut && (
+                  <button
+                    type="button"
+                    data-testid="model-picker-connect-shortcut"
+                    onClick={() => navigateToConnection("setup")}
+                    className="nara-focus-inset inline-flex items-center gap-1 rounded-[var(--r-md)] px-2 py-1 font-medium text-[var(--fg)] outline-none hover:bg-[var(--hov)]"
+                  >
+                    프로바이더 연결 <ArrowRight className="size-3" aria-hidden />
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
         ) : (
           <div
