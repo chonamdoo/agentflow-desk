@@ -417,8 +417,8 @@ impl AgyTeam {
     }
 
     pub fn has_no_teammates(&self) -> bool {
-        self.roster != Roster::Unreadable
-            && !self.mates.values().any(|mate| {
+        self.roster != Roster::Present
+            || !self.mates.values().any(|mate| {
                 let may_have_come =
                     mate.attendance == Attendance::ThisTurn || mate.reading == Reading::Lost;
                 may_have_come && TeammateKind::of_role(Some(&mate.role)) == TeammateKind::Member
