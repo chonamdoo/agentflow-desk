@@ -196,6 +196,10 @@ fn reverse_check_rejects_new_unmapped_action_until_feature_map_cites_it() {
     <button data-testid={flag ? "probe-cond-a" : "probe-cond-b"} />
     <button data-testid={flag ? "probe-cond-partial" : dyn} />
     <span data-testid={dyn} />
+    <button data-testid={`probe-template-${dyn}-row-${flag}`} />
+    <button data-testid={flag ? undefined : undefined} />
+    <button data-testid={flag ? dyn : other} />
+    <button data-testid={flag ? "probe-cond-a" : other ? dyn : missing} />
   </>
 );
 "#;
@@ -206,13 +210,18 @@ fn reverse_check_rejects_new_unmapped_action_until_feature_map_cites_it() {
     let cond_web = &cond_json["webControls"];
     assert_eq!(
         cond_web["newUnmapped"],
-        serde_json::json!(["probe-cond-a", "probe-cond-b", "probe-cond-partial"])
+        serde_json::json!([
+            "probe-cond-a",
+            "probe-cond-b",
+            "probe-cond-partial",
+            "probe-template-*-row-*"
+        ])
     );
-    assert_eq!(cond_web["unparsedDynamicTestids"], 2);
+    assert_eq!(cond_web["unparsedDynamicTestids"], 4);
 
     fx.rewrite(
         cond_src,
-        "`testid:probe-cond-a` `testid:probe-cond-b` `testid:probe-cond-partial`\n",
+        "`testid:probe-cond-a` `testid:probe-cond-b` `testid:probe-cond-partial` `testid:probe-template-*-row-*`\n",
         CLEAN_BASELINE,
     );
     let cond_mapped = fx.run(&[]);
@@ -222,7 +231,7 @@ fn reverse_check_rejects_new_unmapped_action_until_feature_map_cites_it() {
         stderr_of(&cond_mapped)
     );
     assert!(
-        stdout_of(&cond_mapped).contains("unparsed_dynamic=2"),
+        stdout_of(&cond_mapped).contains("unparsed_dynamic=4"),
         "{}",
         stdout_of(&cond_mapped)
     );
