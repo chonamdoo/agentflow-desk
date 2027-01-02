@@ -6,9 +6,9 @@ use std::process::Command;
 use serde::Serialize;
 
 use crate::feature_map::{
-    DynamicTestid, ScopedTempDir, collect_web_testids, is_ident_byte, is_selector_byte,
-    parse_dynamic_testid_expr, read_text_lossy, skip_ascii_ws, verify_feature_map,
-    walk_files_with_extension, web_dynamic_testids_in_text, web_testids_in_text,
+    ScopedTempDir, collect_web_testids, is_ident_byte, is_selector_byte, parse_dynamic_testid_expr,
+    read_text_lossy, skip_ascii_ws, verify_feature_map, walk_files_with_extension,
+    web_dynamic_testids_in_text, web_testids_in_text,
 };
 
 pub const WEB_CONTROLS_BASELINE: &str = "tools/feature-map-unmapped-web-controls-pending.txt";
@@ -124,12 +124,10 @@ impl JsxOpeningTag {
         {
             return vec![lit.to_string()];
         }
-        if let Some(expr) = attr.expr.as_deref()
-            && let DynamicTestid::Conditional { ids, .. } = parse_dynamic_testid_expr(expr)
-        {
-            return ids;
-        }
-        Vec::new()
+        attr.expr
+            .as_deref()
+            .map(|expr| parse_dynamic_testid_expr(expr).0)
+            .unwrap_or_default()
     }
 
     pub fn component_test_id_prop(&self) -> Option<&str> {
@@ -212,7 +210,7 @@ pub(crate) fn skip_template(bytes: &[u8], open: usize) -> Option<usize> {
     None
 }
 
-fn skip_comment(bytes: &[u8], start: usize) -> usize {
+pub(crate) fn skip_comment(bytes: &[u8], start: usize) -> usize {
     let mut cur = start + 2;
     if bytes[start + 1] == b'/' {
         while cur < bytes.len() && bytes[cur] != b'\n' {
@@ -371,10 +369,10 @@ pub fn classify_web_testids(repo_root: &Path) -> WebTestidClassification {
     let mut unparsed_dynamic_testids = 0usize;
     for path in walk_files_with_extension(&repo_root.join(WEB_SOURCE_ROOT), "tsx") {
         let text = read_text_lossy(&path);
-        let (conditional, _templates, unparsed) = web_dynamic_testids_in_text(&text);
+        let (dynamic, unparsed) = web_dynamic_testids_in_text(&text);
         unparsed_dynamic_testids += unparsed;
         let mut raw_counts: BTreeMap<String, usize> = BTreeMap::new();
-        for testid in web_testids_in_text(&text).into_iter().chain(conditional) {
+        for testid in web_testids_in_text(&text).into_iter().chain(dynamic) {
             *raw_counts.entry(testid).or_insert(0) += 1;
         }
         let mut parsed_counts: BTreeMap<String, usize> = BTreeMap::new();

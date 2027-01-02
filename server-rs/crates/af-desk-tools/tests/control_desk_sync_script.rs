@@ -15,10 +15,14 @@ const SCREEN: &str = concat!(
     "    <button data-testid={id ? \"cond-a\" : \"cond-b\"} />\n",
     "    <button data-testid={id ? \"cond-partial\" : id} />\n",
     "    <button data-testid={id ? `cond-tmpl-a-${id}` : `cond-tmpl-b-${id}`} />\n",
+    "    <button data-testid={/* ) */ (id /* ? 'ghost' : */ ? /* : */ `note-${id}` : // ) ?\n",
+    "      'fallback' /* ? */)} />\n",
     "  </>\n",
     ");\n",
 );
 const CITED: &str = concat!(
+    "- `testid:note-*`\n",
+    "- `testid:fallback`\n",
     "- `testid:device-ask-phone`\n",
     "- `testid:send-preview-target-*`\n",
     "- `testid:cond-a`\n",
@@ -54,7 +58,14 @@ fn violations(screen: &str, extra_map: &str) -> Vec<String> {
     fs::write(repo.path().join("app/apps/web/src/App.tsx"), screen).expect("write screen");
     let map_path = repo.path().join("docs/qa/desk-feature-map.md");
     let map = fs::read_to_string(&map_path).expect("read map");
-    fs::write(&map_path, format!("{map}{CITED}{extra_map}")).expect("write map");
+    let map = format!("{map}{CITED}{extra_map}");
+    let ids = af_desk_tools::feature_map::collect_citable_web_testids(repo.path());
+    let rust_missing: Vec<_> = af_desk_tools::feature_map::parse_cited_tokens_str(&map)
+        .into_iter()
+        .filter(|token| token.kind == "testid" && !ids.contains(&token.value))
+        .flat_map(|token| missing(&token.value))
+        .collect();
+    fs::write(&map_path, map).expect("write map");
     let out = Command::new("sh")
         .arg(repo_root().join(".agent-flow/checks/control-desk-sync.sh"))
         .arg(repo.path())
@@ -67,12 +78,14 @@ fn violations(screen: &str, extra_map: &str) -> Vec<String> {
         String::from_utf8_lossy(&out.stderr)
     );
     let report: Value = serde_json::from_slice(&out.stdout).expect("check report");
-    report["violations"]
+    let shell_missing: Vec<_> = report["violations"]
         .as_array()
         .expect("violations")
         .iter()
         .map(|v| v["message"].as_str().expect("message").to_string())
-        .collect()
+        .collect();
+    assert_eq!(shell_missing, rust_missing);
+    shell_missing
 }
 
 fn missing(name: &str) -> Vec<String> {
@@ -84,6 +97,7 @@ fn missing(name: &str) -> Vec<String> {
 #[test]
 fn accepts_test_id_props_and_template_test_ids() {
     assert_eq!(violations(SCREEN, ""), Vec::<String>::new());
+    assert_eq!(violations(SCREEN, "- `testid:ghost`\n"), missing("ghost"));
 }
 
 #[test]
