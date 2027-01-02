@@ -55,30 +55,6 @@ codegen-units = 256
 debug = 0
 codegen-units = 256
 
-[profile.dev.package.af-protocol]
-incremental = true
-
-[profile.dev.package.af-desk-db-core]
-incremental = true
-
-[profile.dev.package.af-desk-db-base]
-incremental = true
-
-[profile.dev.package.af-desk-db-sessions]
-incremental = true
-
-[profile.dev.package.af-desk-db-bots]
-incremental = true
-
-[profile.dev.package.af-desk-db-usage]
-incremental = true
-
-[profile.dev.package.af-desk-db-access]
-incremental = true
-
-[profile.dev.package.af-desk-db-delivery]
-incremental = true
-
 [profile.dev.package.af-desk-db]
 incremental = true
 
@@ -86,6 +62,12 @@ incremental = true
 incremental = true
 
 [profile.dev.package.af-desk-providers]
+incremental = true
+
+[profile.dev.package.af-desk-direct-api]
+incremental = true
+
+[profile.dev.package.af-desk-qa-browser]
 incremental = true
 
 [profile.dev.package.af-desk-sessions]

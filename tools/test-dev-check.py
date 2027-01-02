@@ -245,6 +245,9 @@ class BuildChecks(unittest.TestCase):
                 ["--workspace"], ["--all"], ["--all-targets"], ["--bins"], ["--examples"], ["--release"], ["-r"],
                 ["-vr"], ["--profile", "release"], ["--profile=dist"], ["--config", "build.jobs=18"], ["-j", "18"],
             )],
+            ("check", ["-p", "af-desk-server"]),
+            ("check", ["-p", "af-*", "--lib"]),
+            ("check", ["-p", "af-desk-server", "--bin", "af-desk-server", "--release"]),
             ("android", ["connectedDebugAndroidTest"]),
             ("android", [":app:cAT"]),
             ("android", ["deviceCheck"]),
@@ -298,8 +301,10 @@ class BuildChecks(unittest.TestCase):
             with self.subTest(manifest=manifest), contextlib.chdir(root):
                 self.assertEqual(scope("build", {}, ["--manifest-path", manifest]), scope(task, {}))
                 self.assertEqual(scope("build", {}, [f"--manifest-path={manifest}"]), scope(task, {}))
+                self.assertEqual(scope("check", {}, [f"--manifest-path={manifest}"]), scope(task, {}))
             with self.subTest(cwd=manifest), contextlib.chdir((root / manifest).parent):
                 self.assertEqual(scope("build", {}), scope(task, {}))
+                self.assertEqual(scope("check", {}), scope(task, {}))
         for crate in ("server-rs/crates/af-test-support-guard", "experiments/desk-gpui/crates/desk-test-support-guard"):
             with self.subTest(excluded=crate):
                 self.assertEqual(scope("build", {}, ["--manifest-path", str(root / crate / "Cargo.toml")]),
@@ -313,6 +318,7 @@ class BuildChecks(unittest.TestCase):
         for task, args in [
             ("server", ["--test=room_summary_e2e", "--", "--nocapture"]),
             ("build", ["-p", "af-desk-server", "--bin", "af-desk-server"]),
+            ("check", ["--manifest-path", "server-rs/Cargo.toml", "-p", "af-desk-server", "--bin", "af-desk-server"]),
             ("build", ["--package=af-protocol", "--lib", "--profile", "dev"]),
             ("build", ["--manifest-path", "server-rs/Cargo.toml", "--offline", "--locked",
                        "-p", "af-desk-server", "--bin=af-desk-server", "--features", "af-desk-server/test-support"]),
@@ -1546,6 +1552,7 @@ class SameContentRuns(unittest.TestCase):
         self.assertFalse(API["cacheable"]("server", ["--no-run"]))
         self.assertTrue(API["cacheable"]("server", ["-p", "af-protocol"]))
         self.assertFalse(API["cacheable"]("build", []))
+        self.assertFalse(API["cacheable"]("check", []))
 
     def test_old_records_are_removed(self):
         records = self.folder / f"af-desk-{os.getuid()}-passed"
@@ -1709,20 +1716,16 @@ class RustEditLoopSettings(unittest.TestCase):
         self.assertIn("desk-test-support-guard", crate["dev-dependencies"])
         self.assertIn("desk-test-support-guard/enabled", crate["features"]["test-support"])
 
-    def test_edited_crates_build_incrementally(self):
+    def test_only_server_crates_tied_to_the_work_tree_are_pinned_incremental(self):
+        chain = {"af-desk-db", "af-desk-core", "af-desk-providers", "af-desk-direct-api", "af-desk-qa-browser",
+                 "af-desk-sessions", "af-desk-factory", "af-desk-bots", "af-desk-routes", "af-desk-server"}
         for path, names in (
-            ("server-rs/Cargo.toml", (
-                "af-protocol", "af-desk-db", "af-desk-db-core", "af-desk-db-base", "af-desk-db-sessions",
-                "af-desk-db-bots", "af-desk-db-usage", "af-desk-db-access", "af-desk-db-delivery", "af-desk-core",
-                "af-desk-providers", "af-desk-sessions", "af-desk-factory", "af-desk-bots", "af-desk-routes",
-                "af-desk-server",
-            )),
-            ("experiments/desk-gpui/Cargo.toml", ("af-protocol", "desk-protocol", "desk-ui-kit", "desk-gpui")),
+            ("server-rs/Cargo.toml", chain),
+            ("experiments/desk-gpui/Cargo.toml", {"af-protocol", "desk-protocol", "desk-ui-kit", "desk-gpui"}),
         ):
             packages = self.manifest(path)["profile"]["dev"]["package"]
-            for name in names:
-                with self.subTest(package=name):
-                    self.assertIs(packages[name]["incremental"], True)
+            with self.subTest(path=path):
+                self.assertEqual({name for name, options in packages.items() if options.get("incremental")}, names)
 
     def test_database_crates_do_not_wait_for_lint_crates(self):
         gate = self.manifest("server-rs/crates/af-review-gate/Cargo.toml")["dependencies"]
@@ -2112,8 +2115,9 @@ class SccacheWrapper(unittest.TestCase):
             "keys = ('RUSTC_WRAPPER', 'CARGO_INCREMENTAL', 'CARGO_BUILD_INCREMENTAL', 'SCCACHE_ALLOW_INCREMENTAL', "
             "'CARGO_PROFILE_DEV_INCREMENTAL', 'CARGO_PROFILE_TEST_INCREMENTAL', "
             "'CARGO_PROFILE_DEV_CODEGEN_UNITS', 'CARGO_PROFILE_TEST_CODEGEN_UNITS', "
-            "'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_TARGET_DIR', "
-            "'SCCACHE_BASEDIRS', 'SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS'); "
+            "'RUSTC_BOOTSTRAP', 'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_TARGET_DIR', "
+            "'SCCACHE_BASEDIRS', 'SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS', 'SCCACHE_IGNORE_SERVER_IO_ERROR', "
+            "'CARGO_BUILD_BUILD_DIR', 'CARGO_PROFILE_DEV_STRIP', 'CARGO_PROFILE_TEST_STRIP'); "
             "data = {k: os.environ[k] for k in keys if k in os.environ}; "
             "data['_argv'] = sys.argv[1:]; "
             "pathlib.Path(os.environ['AF_TEST_ENV_LOG']).write_text(json.dumps(data))"
@@ -2123,6 +2127,7 @@ class SccacheWrapper(unittest.TestCase):
             "server-check": ("rust", "server-rs", [sys.executable, "-c", self.probe_code]),
             "gpui": ("rust", "experiments/desk-gpui", [sys.executable, "-c", self.probe_code]),
             "build": ("rust", None, [sys.executable, "-c", self.probe_code]),
+            "check": ("rust", None, [sys.executable, "-c", self.probe_code]),
         }
         self.clean_env = {
             "PATH": os.pathsep.join([str(self.bin_dir), "/usr/bin", "/bin"]),
@@ -2139,9 +2144,12 @@ class SccacheWrapper(unittest.TestCase):
         for key in ("RUSTC_WRAPPER", "CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL", "SCCACHE_ALLOW_INCREMENTAL",
                     "CARGO_PROFILE_DEV_INCREMENTAL", "CARGO_PROFILE_TEST_INCREMENTAL",
                     "CARGO_PROFILE_DEV_CODEGEN_UNITS", "CARGO_PROFILE_TEST_CODEGEN_UNITS",
-                    "AF_LEAF_INCREMENTAL", "AF_RUST_NIGHTLY", "AF_RUST_NIGHTLY_TOOLCHAIN",
-                    "RUSTUP_TOOLCHAIN", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
-                    "CARGO_TARGET_DIR", "AF_SCCACHE_OFF", API["CLASS_B_ENV"], API["CLASS_B_ALT_ENV"]):
+                    "CARGO_PROFILE_DEV_STRIP", "CARGO_PROFILE_TEST_STRIP", "AF_LINKER_OFF",
+                    "SCCACHE_BASEDIRS", "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS", "SCCACHE_IGNORE_SERVER_IO_ERROR",
+                    "AF_LEAF_INCREMENTAL", "AF_RUST_NIGHTLY", "AF_RUST_NIGHTLY_TOOLCHAIN", "AF_RUSTC_THREADS_OFF",
+                    "RUSTC_BOOTSTRAP", "RUSTUP_TOOLCHAIN", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
+                    "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR",
+                    "AF_SCCACHE_OFF", API["CLASS_B_ENV"], API["CLASS_B_ALT_ENV"]):
             os.environ.pop(key, None)
         self.addCleanup(self.api_patch.stop)
         self.addCleanup(self.env_patch.stop)
@@ -2157,17 +2165,23 @@ class SccacheWrapper(unittest.TestCase):
 
     def test_sccache_enabled_sets_profile_flags_and_respects_disables(self):
         expected = str(self.sccache)
-        for task in ("server", "server-check", "gpui", "build"):
+        for task in ("server", "server-check", "gpui", "build", "check"):
+            args = (["--manifest-path", str(self.repo / "server-rs/Cargo.toml"), "-p", "af-policy", "--lib"]
+                    if task == "check" else [])
             with self.subTest(task=task), patch.dict(os.environ, {"CARGO_INCREMENTAL": "0"}):
-                env, rec = self.run_task(task)
+                env, rec = self.run_task(task, args)
                 self.assertEqual(env["RUSTC_WRAPPER"], expected)
+                self.assertEqual(env["SCCACHE_IGNORE_SERVER_IO_ERROR"], "1")
                 self.assertNotIn("SCCACHE_ALLOW_INCREMENTAL", env)
                 self.assertEqual(env["CARGO_PROFILE_DEV_INCREMENTAL"], "false")
                 self.assertEqual(env["CARGO_PROFILE_TEST_INCREMENTAL"], "false")
                 self.assertEqual(env["CARGO_PROFILE_DEV_CODEGEN_UNITS"], "256")
                 self.assertEqual(env["CARGO_PROFILE_TEST_CODEGEN_UNITS"], "256")
                 self.assertNotIn("CARGO_INCREMENTAL", env)
-                self.assertNotIn("CARGO_TARGET_DIR", env)
+                if task == "check":
+                    self.assertEqual(env["CARGO_TARGET_DIR"], str(self.repo / "server-rs/target"))
+                else:
+                    self.assertNotIn("CARGO_TARGET_DIR", env)
                 self.assertTrue(rec["sccache"])
         with patch.dict(os.environ, {"CARGO_PROFILE_DEV_INCREMENTAL": "true",
                                      "CARGO_PROFILE_TEST_CODEGEN_UNITS": "16"}):
@@ -2209,7 +2223,7 @@ class SccacheWrapper(unittest.TestCase):
             self.assertNotIn("SCCACHE_ALLOW_INCREMENTAL", env)
             self.assertFalse(rec["sccache"])
 
-    def test_first_build_shares_external_crates_and_splits_only_workspace_crates(self):
+    def test_first_build_shares_every_crate_except_incremental_workspace_crates(self):
         source = Path(__file__).resolve().parent / "rustc-wrapper/sccache"
         script = self.repo / API["RUSTC_WRAPPER_SCRIPT"]
         script.parent.mkdir(parents=True, exist_ok=True)
@@ -2223,7 +2237,13 @@ class SccacheWrapper(unittest.TestCase):
         self.assertTrue(API["configure_rustc_threads"]("server", [], env))
         inside, outside = os.path.realpath(self.repo) + "/server-rs/crates/a", "/registry/b"
         for folder, out_dir, args, expected in (
-            (inside, "", ["--crate-name", "a b"], "rustc|1|--crate-name|a b|-Zthreads=8|"),
+            (inside, "", ["--crate-name", "a b"], f"sccache|1|{rustc}|--crate-name|a b|-Zthreads=8|"),
+            (inside, "", ["--crate-name", "a", "-C", "incremental=/t/i"],
+             "rustc|1|--crate-name|a|-C|incremental=/t/i|-Zthreads=8|"),
+            (inside, "", ["--crate-name", "a", "-Cincremental=/t/i"],
+             "rustc|1|--crate-name|a|-Cincremental=/t/i|-Zthreads=8|"),
+            (inside, "/o p", ["--crate-name", "a"],
+             f"rustc|stable|--crate-name|a|--remap-path-prefix={os.path.realpath(self.repo)}=/workspace|--remap-path-prefix=/o p=/out|"),
             (inside, "", ["--crate-name", "___", "--print=cfg"], f"sccache|stable|{rustc}|--crate-name|___|--print=cfg|"),
             (outside, "", ["--crate-name", "b"], f"sccache|stable|{rustc}|--crate-name|b|"),
             (outside, "/o p", ["--crate-type", "proc-macro", "-C", "x"],
@@ -2235,11 +2255,36 @@ class SccacheWrapper(unittest.TestCase):
                 self.assertEqual((done.returncode, done.stdout.strip()), (0, expected))
         done = subprocess.run([str(script), rustc, "-vV"], stdout=subprocess.PIPE, text=True)
         self.assertEqual(done.stdout, "rustc|stable|-vV|")
+        done_missing = subprocess.run([str(script), rustc, "--crate-name", "a"], stdout=subprocess.PIPE, text=True,
+                                      env=dict(env, AF_SCCACHE_BIN=str(self.base / "nonexistent-sccache")))
+        self.assertEqual((done_missing.returncode, done_missing.stdout.strip()), (0, "rustc|stable|--crate-name|a|"))
         data, _ = self.run_task("server-check", ["-p", "af-policy"])
         self.assertEqual(data["RUSTC_WRAPPER"], str(script))
-        self.assertEqual(os.path.realpath(data["SCCACHE_BASEDIRS"]), os.path.realpath(self.repo / "server-rs/target"))
+        self.assertEqual(data["SCCACHE_BASEDIRS"], os.path.realpath(self.repo))
+        with patch.dict(os.environ, {"CARGO_TARGET_DIR": str(self.base / "outside")}):
+            outside_target, _ = self.run_task("server-check", ["-p", "af-policy"])
+            self.assertEqual(outside_target["SCCACHE_BASEDIRS"],
+                             os.pathsep.join(os.path.realpath(path) for path in (self.repo, self.base / "outside")))
         self.assertIn("CARGO_MANIFEST_DIR", data["SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS"])
         self.assertIn('profile.dev.package."af-adr-lint".opt-level=0', data["_argv"])
+        sym_repo = self.repo / "repo-link"
+        sym_repo.symlink_to(self.repo)
+        check = ["--manifest-path", str(sym_repo / "server-rs/Cargo.toml"), "-p", "af-policy", "--lib"]
+        expected_check = ["--manifest-path", os.path.realpath(self.repo / "server-rs/Cargo.toml"),
+                          "-p", "af-policy", "--lib"]
+        data, _ = self.run_task("check", check)
+        self.assertEqual((data["RUSTC_WRAPPER"], data["_argv"]), (str(self.sccache), expected_check))
+        self.assertEqual(data["CARGO_BUILD_BUILD_DIR"], os.path.realpath(self.repo / "server-rs/target/.af-dev-check"))
+        self.assertEqual(data["SCCACHE_BASEDIRS"], os.path.realpath(self.repo))
+        self.assertIn("CARGO_MANIFEST_DIR", data["SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS"])
+        self.assertNotIn('profile.dev.package."af-adr-lint".opt-level=0', data["_argv"])
+        with patch.dict(os.environ, {"AF_RUSTC_THREADS_OFF": "1"}):
+            data_no_thr, _ = self.run_task("check", check)
+            self.assertEqual(data_no_thr["RUSTC_WRAPPER"], str(self.sccache))
+            self.assertNotIn("SCCACHE_BASEDIRS", data_no_thr)
+        for name in ("AF_SCCACHE_OFF", API["CLASS_B_ENV"]):
+            with self.subTest(off=name), patch.dict(os.environ, {name: "1"}):
+                self.assertEqual(self.run_task("check", check)[0]["RUSTC_WRAPPER"], "")
         with patch.dict(os.environ, {"AF_RUSTC_THREADS_OFF": "1"}):
             data, _ = self.run_task("server-check", ["-p", "af-policy"])
             self.assertEqual((data["RUSTC_WRAPPER"], data["_argv"]), (str(self.sccache), ["-p", "af-policy"]))
@@ -2248,6 +2293,163 @@ class SccacheWrapper(unittest.TestCase):
             data, _ = self.run_task("server", release)
             self.assertEqual(data["RUSTC_WRAPPER"], str(self.sccache))
             self.assertNotIn("SCCACHE_BASEDIRS", data)
+            check_rel, _ = self.run_task("check", [*check, *release])
+            self.assertEqual(check_rel["RUSTC_WRAPPER"], str(self.sccache))
+            self.assertNotIn("SCCACHE_BASEDIRS", check_rel)
+        with patch.dict(os.environ, {
+            "RUSTC_BOOTSTRAP": "1",
+            "RUSTFLAGS": "-D warnings -Zthreads=8 -Z threads=4",
+            "CARGO_ENCODED_RUSTFLAGS": "-D\x1fwarnings\x1f-Zthreads=8\x1f-Z\x1fthreads=2",
+        }):
+            isolated, _ = self.run_task("check", check)
+            self.assertNotIn("RUSTC_BOOTSTRAP", isolated)
+            self.assertEqual(isolated["RUSTFLAGS"], "-D warnings")
+            self.assertEqual(isolated["CARGO_ENCODED_RUSTFLAGS"], "-D\x1fwarnings")
+        with patch.dict(os.environ, {
+            "RUSTFLAGS": "-Zthreads=8",
+            "CARGO_ENCODED_RUSTFLAGS": "-Z\x1fthreads=8",
+        }):
+            stripped, _ = self.run_task("check", check)
+            self.assertNotIn("RUSTFLAGS", stripped)
+            self.assertNotIn("CARGO_ENCODED_RUSTFLAGS", stripped)
+
+    def test_check_verifies_discovered_manifest_before_creating_target(self):
+        package = self.repo / "pkg"
+        package.mkdir()
+        outside = self.base / "Cargo.toml"
+        outside.write_text('[workspace]\nmembers = []\n')
+        (package / "Cargo.toml").symlink_to(outside)
+        with contextlib.chdir(package):
+            for args in ([], ["--manifest-path=Cargo.toml"], ["-mCargo.toml"]):
+                with self.subTest(args=args), self.assertRaisesRegex(ValueError, "current worktree"):
+                    self.run_task("check", args)
+            self.assertFalse((package / "target").exists())
+            self.assertFalse((outside.parent / "target").exists())
+            child = package / "member"
+            child.mkdir()
+            (child / "Cargo.toml").write_text('[package]\nname = "member"\n')
+            with self.assertRaisesRegex(ValueError, "current worktree"):
+                self.run_task("check", ["--manifest-path", "member/Cargo.toml"])
+            self.assertFalse((child / "target").exists())
+            self.assertFalse(self.env_log.exists())
+
+    def test_check_never_falls_back_to_discovery_for_empty_manifest(self):
+        with contextlib.chdir(self.repo / "server-rs"):
+            for args in (["--manifest-path="], ["--manifest-path"], ["--manifest-path", ""]):
+                with self.subTest(args=args), self.assertRaisesRegex(ValueError, "--manifest-path"):
+                    self.run_task("check", args)
+            self.assertFalse(Path("target").exists())
+            self.assertFalse(self.env_log.exists())
+
+    def test_check_release_clears_inherited_cache_roots(self):
+        with contextlib.chdir(self.repo / "server-rs"), patch.dict(os.environ, {"SCCACHE_BASEDIRS": "/caller"}):
+            for args in (["--release"], ["-r"], ["--profile=release"], ["--profile", "dist"]):
+                with self.subTest(args=args):
+                    self.assertNotIn("SCCACHE_BASEDIRS", self.run_task("check", args)[0])
+            self.assertEqual(self.run_task("check")[0]["SCCACHE_BASEDIRS"], "/caller")
+
+    def test_check_rejects_external_manifest_missing_cargo_toml_nested_git_and_symlink_targets(self):
+        other = self.base / "other"
+        (other / "server-rs").mkdir(parents=True)
+        (other / "server-rs/Cargo.toml").write_text('[workspace]\nmembers = []\n')
+        with self.assertRaisesRegex(ValueError, "current worktree"):
+            self.run_task("check", ["--manifest-path", str(other / "server-rs/Cargo.toml"), "-p", "af-policy", "--lib"])
+        self.assertFalse((other / "server-rs/target/.af-dev-check-worktree").exists())
+        self.assertFalse((other / "server-rs/target").exists())
+        with contextlib.chdir(self.repo):
+            with self.assertRaisesRegex(ValueError, "Cargo.toml"):
+                self.run_task("check", ["-p", "af-policy", "--lib"])
+            self.assertFalse((self.repo / "target").exists())
+        alias = self.base / "outside-alias"
+        alias.symlink_to(self.repo / "server-rs")
+        with self.assertRaisesRegex(ValueError, "current worktree"):
+            self.run_task("check", ["--manifest-path", str(alias / "Cargo.toml")])
+        nested = self.repo / "nested-wt"
+        (nested / "server-rs").mkdir(parents=True)
+        (nested / ".git").write_text("gitdir: /nowhere\n")
+        (nested / "server-rs/Cargo.toml").write_text('[workspace]\nmembers = []\n')
+        with self.assertRaisesRegex(ValueError, "nested git worktree"):
+            self.run_task("check", ["--manifest-path", str(nested / "server-rs/Cargo.toml"), "-p", "af-policy", "--lib"])
+        self.assertFalse((nested / "server-rs/target").exists())
+        target = self.repo / "server-rs/target"
+        target.mkdir(parents=True)
+        outside_build = self.base / "outside-build"
+        outside_build.mkdir()
+        (target / ".af-dev-check").symlink_to(outside_build)
+        with self.assertRaisesRegex(ValueError, "build directory must stay inside the current worktree"):
+            self.run_task("check", ["--manifest-path", str(self.repo / "server-rs/Cargo.toml"), "-p", "af-policy", "--lib"])
+        (target / ".af-dev-check").unlink()
+        target.rmdir()
+        outside_target = self.base / "outside-target"
+        outside_target.mkdir()
+        target.symlink_to(outside_target)
+        with self.assertRaisesRegex(ValueError, "worktree"):
+            self.run_task("check", ["--manifest-path", str(self.repo / "server-rs/Cargo.toml"), "-p", "af-policy", "--lib"])
+        self.assertFalse((outside_target / ".af-dev-check-worktree").exists())
+        target.unlink()
+        outside_sub = other / "sub"
+        outside_sub.mkdir(parents=True)
+        (other / "Cargo.toml").write_text('[workspace]\nmembers = []\n')
+        link_dir = self.repo / "server-rs/link"
+        link_dir.symlink_to(outside_sub)
+        with self.assertRaisesRegex(ValueError, "current worktree"):
+            self.run_task("check", ["--manifest-path", str(link_dir / "../Cargo.toml"), "-p", "af-policy", "--lib"])
+        self.assertFalse((other / "target").exists())
+        link_dir.unlink()
+        with self.assertRaisesRegex(ValueError, "existing Cargo.toml"):
+            self.run_task("check", ["--manifest-path", str(self.repo / "server-rs/missing/Cargo.toml"), "-p", "af-policy", "--lib"])
+        self.assertFalse((self.repo / "server-rs/target").exists())
+        nested_target = nested / "target"
+        nested_target.mkdir()
+        target.symlink_to(nested_target)
+        with self.assertRaisesRegex(ValueError, "nested git worktree"):
+            self.run_task("check", ["--manifest-path", str(self.repo / "server-rs/Cargo.toml"), "-p", "af-policy", "--lib"])
+        self.assertFalse((nested_target / ".af-dev-check-worktree").exists())
+        target.unlink()
+        link_out = self.repo / "server-rs/link-out"
+        link_out.symlink_to(outside_target)
+        with self.assertRaisesRegex(ValueError, "current worktree"):
+            self.run_task("check", ["--manifest-path", str(self.repo / "server-rs/Cargo.toml"),
+                                    "--target-dir", str(link_out / "t"), "-p", "af-policy", "--lib"])
+        self.assertFalse((outside_target / "t").exists())
+        for key in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"):
+            with self.subTest(key=key), patch.dict(os.environ, {key: str(link_out / "t")}), \
+                    contextlib.chdir(self.repo / "server-rs"), self.assertRaisesRegex(ValueError, "current worktree"):
+                self.run_task("check")
+            self.assertFalse((outside_target / "t").exists())
+        link_out.unlink()
+        with contextlib.chdir(self.repo / "server-rs"), patch.dict(os.environ, {
+            "CARGO_TARGET_DIR": "fallback", "CARGO_BUILD_TARGET_DIR": "other",
+        }):
+            data, _ = self.run_task("check", ["--target-dir=chosen"])
+            chosen = Path.cwd() / "chosen"
+            self.assertTrue((chosen / ".af-dev-check-worktree").is_file())
+            self.assertEqual(data["CARGO_TARGET_DIR"], str(chosen))
+            self.assertEqual(data["CARGO_BUILD_BUILD_DIR"], str(chosen / ".af-dev-check"))
+            self.assertFalse(Path("fallback").exists())
+            self.assertFalse(Path("other").exists())
+
+    def test_macos_server_builds_skip_the_debug_strip_step(self):
+        names = ("CARGO_PROFILE_DEV_STRIP", "CARGO_PROFILE_TEST_STRIP")
+        for platform, off, task, expected in (
+            ("darwin", {}, "server", "false"), ("darwin", {}, "server-check", "false"),
+            ("darwin", {}, "build", "false"), ("darwin", {}, "check", "false"),
+            ("linux", {}, "server", None), ("darwin", {}, "gpui", None),
+            ("darwin", {"AF_LINKER_OFF": "1"}, "server", None),
+            ("darwin", {API["CLASS_B_ENV"]: "1"}, "server", None),
+            ("darwin", {API["CLASS_B_ALT_ENV"]: "1"}, "server", None),
+        ):
+            args = (["--manifest-path", str(self.repo / "server-rs/Cargo.toml"), "-p", "af-policy", "--lib"]
+                    if task == "check" else [])
+            with self.subTest(platform=platform, off=off, task=task), patch.dict(os.environ, off), \
+                    patch.object(sys, "platform", platform):
+                data, _ = self.run_task(task, args)
+                self.assertEqual([data.get(name) for name in names], [expected, expected])
+        with patch.object(sys, "platform", "darwin"), patch.dict(os.environ, {
+            "CARGO_PROFILE_DEV_STRIP": "debuginfo", "CARGO_PROFILE_TEST_STRIP": "symbols",
+        }):
+            data, _ = self.run_task("server")
+            self.assertEqual([data.get(name) for name in names], ["debuginfo", "symbols"])
 
     def test_leaf_incremental_injects_quoted_config_for_explicit_packages(self):
         with patch.dict(os.environ, {"AF_LEAF_INCREMENTAL": "1", "CARGO_INCREMENTAL": "0", "CARGO_BUILD_INCREMENTAL": "1"}):
@@ -2278,6 +2480,13 @@ class SccacheWrapper(unittest.TestCase):
             ])
             env_build, _ = self.run_task("build", ["-p", "af-policy"])
             self.assertEqual(env_build["_argv"], ["-p", "af-policy"])
+            check_args = ["--manifest-path", str(self.repo / "server-rs/Cargo.toml"), "-p", "af-policy", "--lib"]
+            env_check, _ = self.run_task("check", check_args)
+            self.assertEqual(env_check["_argv"], [
+                "--config", 'profile.dev.package."af-policy".incremental=true',
+                "--config", 'profile.test.package."af-policy".incremental=true',
+                *check_args,
+            ])
         with patch.dict(os.environ, {"AF_LEAF_INCREMENTAL": "0"}):
             env_off, _ = self.run_task("server-check", ["-p", "af-policy"])
             self.assertEqual(env_off["_argv"], ["-p", "af-policy"])

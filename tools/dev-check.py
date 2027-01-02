@@ -26,6 +26,7 @@ TASKS = {
     "server-check": ("rust", "server-rs", ["cargo", "check", "--locked", "--tests"]),
     "gpui": ("rust", "experiments/desk-gpui", ["cargo", "test", "--locked"]),
     "build": ("rust", None, ["cargo", "build"]),
+    "check": ("rust", None, ["cargo", "check"]),
     "core": ("rust", "core", ["cargo", "test", "--locked"]),
     "core-build": ("rust", "core", ["cargo", "build", "--locked", "--release"]),
     "android": ("client", "mobile/android", ["./gradlew", "--no-daemon", "--max-workers=4"]),
@@ -116,7 +117,7 @@ XCRUN_BIN = "/usr/bin/xcrun"
 _DIRECT_GIT_UNSET = object()
 _DIRECT_GIT = _DIRECT_GIT_UNSET
 
-SCCACHE_TASKS = ("server", "server-check", "gpui", "build", "core")
+SCCACHE_TASKS = ("server", "server-check", "gpui", "build", "check", "core")
 RUSTC_WRAPPER_SCRIPT = "tools/rustc-wrapper/sccache"
 RUSTC_THREADS = 8
 MAX_BUILD_JOBS = 12
@@ -125,14 +126,16 @@ BUILD_SWITCHES = ("--lib", "--locked", "--offline", "--frozen", "-q", "--quiet",
 BUILD_VALUE_FLAGS = ("-p", "--package", "--bin", "--profile", "--manifest-path", "--target-dir", "--target",
                      "-F", "--features", "--message-format", "--color")
 UNOPTIMIZED_LINTS = ("af-adr-lint", "af-arch-lint")
-LEAF_INCREMENTAL_TASKS = ("server", "server-check", "gpui")
+LEAF_INCREMENTAL_TASKS = ("server", "server-check", "gpui", "check")
+NAMED_TARGET_TASKS = ("build", "check")
+UNSTRIPPED_TASKS = ("server", "server-check", "build", "check")
 LEAF_PACKAGE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 NIGHTLY_TASKS = ("server", "server-check", "gpui")
 CORE_TASKS = ("core", "core-build")
 CORE_EMBEDDED_ASSETS = "core/assets"
 CORE_REVIEW_SCHEMAS = "core/assets/schemas"
 COUNTED_TASKS = ("server", "gpui", "core")
-ISOLATED_TASKS = (*NIGHTLY_TASKS, "core")
+ISOLATED_TASKS = (*NIGHTLY_TASKS, "check", "core")
 NIGHTLY_THREADS_CAP = 8
 NIGHTLY_TOOLCHAIN_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 NIGHTLY_DATE_SUFFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:-|$)")
@@ -238,16 +241,112 @@ def build_workspace(args, cwd):
         elif flag in CARGO_VALUE_FLAGS:
             next(it, None)
     start = Path(os.path.abspath(cwd / manifest)).parent if manifest else cwd
-    packages = [folder for folder in (start, *start.parents) if (folder / "Cargo.toml").is_file()]
-    for folder in packages:
-        workspace = tomllib.loads((folder / "Cargo.toml").read_text(encoding="utf-8")).get("workspace")
+    return workspace_for(start, (folder / "Cargo.toml" for folder in (start, *start.parents)
+                                 if (folder / "Cargo.toml").is_file()))
+
+
+def workspace_for(start, manifests):
+    package = None
+    for manifest in manifests:
+        folder = manifest.parent
+        package = package or folder
+        workspace = tomllib.loads(manifest.read_text(encoding="utf-8")).get("workspace")
         if workspace is None:
             continue
-        excluded, listed = (any(packages[0].is_relative_to(folder / path) for path in workspace.get(key, ()))
+        excluded, listed = (any(package.is_relative_to(folder / path) for path in workspace.get(key, ()))
                             for key in ("exclude", "members"))
         if listed or not excluded:
             return folder
-    return packages[0] if packages else start
+    return package or start
+
+
+def check_path_args(args, cwd):
+    paths = {}
+    rest = []
+    it = iter(args)
+    for flag in it:
+        if flag == "--":
+            rest.extend([flag, *it])
+            break
+        name, joined, value = flag.partition("=")
+        if flag.startswith("-m"):
+            name = "--manifest-path"
+            joined = flag[2:]
+            value = joined.removeprefix("=")
+        if name not in ("--manifest-path", "--target-dir", "--config"):
+            rest.append(flag)
+            continue
+        if not joined:
+            value = next(it, "")
+        if not value or value.startswith("-"):
+            raise ValueError(f"check requires a value for {name}")
+        if name == "--config":
+            check_cargo_config(cwd, value)
+            rest.extend([name, value])
+        elif name in paths:
+            raise ValueError(f"duplicate {name}")
+        else:
+            paths[name] = cwd / value
+    return paths, rest
+
+
+def resolve_and_verify_check_paths(args, env):
+    root = ROOT.resolve()
+    cwd = Path.cwd()
+    paths, rest = check_path_args(args, cwd)
+
+    def verify(path, label):
+        resolved = Path(os.path.realpath(path))
+        pending = [path, resolved]
+        seen = set()
+        while pending:
+            candidate = pending.pop()
+            if not candidate.is_relative_to(root) or not Path(os.path.abspath(candidate)).is_relative_to(root):
+                raise ValueError(f"check {label} must stay inside the current worktree: {candidate}")
+            for folder in (candidate, *candidate.parents):
+                if folder == root or folder in seen:
+                    break
+                seen.add(folder)
+                if folder.is_symlink():
+                    pending.append(folder.parent / folder.readlink())
+                elif folder.name == "..":
+                    pending.append(Path(os.path.realpath(folder)))
+                elif os.path.lexists(folder / ".git"):
+                    raise ValueError(f"check refuses a nested git worktree for {label}: {folder}")
+        if resolved.is_symlink():
+            raise ValueError(f"check refuses a symlink loop for {label}: {path}")
+        return resolved
+
+    def checked_manifest(path):
+        resolved = verify(path, "manifest")
+        if path.name != "Cargo.toml" or resolved.name != "Cargo.toml" or not resolved.is_file():
+            raise ValueError(f"check manifest must be an existing Cargo.toml file: {path}")
+        return resolved
+
+    def manifests_above(start):
+        for folder in (start, *start.parents):
+            if not folder.is_relative_to(root):
+                break
+            candidate = folder / "Cargo.toml"
+            if os.path.lexists(candidate):
+                yield checked_manifest(candidate)
+
+    if "--manifest-path" in paths:
+        manifest = checked_manifest(paths["--manifest-path"])
+    else:
+        manifest = next(manifests_above(verify(cwd, "workspace")), None)
+        if manifest is None:
+            raise ValueError(f"check requires a Cargo.toml workspace: {cwd}")
+    workspace = workspace_for(manifest.parent, manifests_above(manifest.parent))
+    workspace = verify(workspace, "workspace")
+    targets = [paths["--target-dir"]] if "--target-dir" in paths else []
+    targets.extend(cwd / env[key] for key in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR") if env.get(key))
+    verified_targets = [verify(path, "target") for path in targets]
+    target = verified_targets[0] if verified_targets else verify(workspace / "target", "target")
+    build = verify(target / ".af-dev-check", "build directory")
+    if env.get("CARGO_BUILD_BUILD_DIR") and verify(cwd / env["CARGO_BUILD_BUILD_DIR"], "build directory") != build:
+        raise ValueError("dev-check manages the build directory; unset CARGO_BUILD_BUILD_DIR and use --target-dir")
+    return workspace, target, ["--manifest-path", str(manifest), *rest]
 
 
 def rust_target_scope(task, env=None, args=()):
@@ -256,6 +355,9 @@ def rust_target_scope(task, env=None, args=()):
     directory = TASKS[task][1]
     base = ROOT / directory if directory else Path.cwd()
     source = os.environ if env is None else env
+    if task == "check":
+        _, target, _ = resolve_and_verify_check_paths(args, source)
+        return str(target), "rust-target"
     explicit = explicit_target_dir(args, base) or source.get("CARGO_TARGET_DIR") or source.get("CARGO_BUILD_TARGET_DIR")
     workspace = base if directory else build_workspace(args, base)
     target = os.path.realpath(base / explicit if explicit else workspace / "target")
@@ -265,9 +367,9 @@ def rust_target_scope(task, env=None, args=()):
     return target, "rust-target"
 
 
-def check_target_owner(task, scope, *, claim=True):
+def check_target_owner(task, scope, *, claim=True, workspace=None):
     target = Path(scope[0])
-    workspace = (ROOT / (TASKS[task][1] or "")).resolve()
+    workspace = workspace or (ROOT / (TASKS[task][1] or "")).resolve()
     marker = target / ".af-dev-check-worktree"
     owner = hashlib.sha256(os.fsencode(ROOT.resolve())).hexdigest()
     if marker.is_symlink():
@@ -457,7 +559,7 @@ def parallel_eligible(task, args, in_changed=False):
                 if not arg.startswith("-") and android_exclusive_arg(arg):
                     return False
         return True
-    if task == "build":
+    if task in NAMED_TARGET_TASKS:
         return parallel_build_refusal(args) is None
     flags = args[:args.index("--")] if "--" in args else args
     if {"--workspace", "--all", "--all-targets"}.intersection(flags):
@@ -566,6 +668,7 @@ def configure_sccache(task, env):
         return False
     env["RUSTC_WRAPPER"] = wrapper
     env.pop("CARGO_BUILD_INCREMENTAL", None)
+    env.setdefault("SCCACHE_IGNORE_SERVER_IO_ERROR", "1")
     env.setdefault("CARGO_PROFILE_DEV_INCREMENTAL", "false")
     env.setdefault("CARGO_PROFILE_TEST_INCREMENTAL", "false")
     env.setdefault("CARGO_PROFILE_DEV_CODEGEN_UNITS", "256")
@@ -585,6 +688,12 @@ def configure_rustc_threads(task, args, env):
     return True
 
 
+def skip_debug_strip(task, env):
+    if task in UNSTRIPPED_TASKS and sys.platform == "darwin" and not class_b_disabled(env, "AF_LINKER_OFF"):
+        env.setdefault("CARGO_PROFILE_DEV_STRIP", "false")
+        env.setdefault("CARGO_PROFILE_TEST_STRIP", "false")
+
+
 def unoptimized_lint_args(task, args):
     if task not in ("server", "server-check") or release_profile_requested(args):
         return []
@@ -592,8 +701,10 @@ def unoptimized_lint_args(task, args):
             for part in ("--config", f'profile.dev.package."{name}".opt-level=0')]
 
 
-def share_external_crates(target, env):
-    env.setdefault("SCCACHE_BASEDIRS", str(target))
+def share_cached_crates(target, env):
+    root = os.path.realpath(ROOT)
+    target = os.path.realpath(target)
+    env.setdefault("SCCACHE_BASEDIRS", root if Path(target).is_relative_to(root) else os.pathsep.join((root, target)))
     env.setdefault("SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS", "CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH")
 
 
@@ -664,15 +775,38 @@ def has_explicit_toolchain(command, args):
     return (len(command) > 1 and command[1].startswith("+")) or any(arg.startswith("+") for arg in flags)
 
 
+def without_zthreads(tokens):
+    kept = []
+    it = iter(enumerate(tokens))
+    for idx, token in it:
+        if token.partition("=")[0] == "-Zthreads":
+            continue
+        if token == "-Z" and idx + 1 < len(tokens) and tokens[idx + 1].partition("=")[0] == "threads":
+            next(it)
+            continue
+        kept.append(token)
+    return kept
+
+
 def has_zthreads(tokens):
-    for idx, tok in enumerate(tokens):
-        if tok == "-Zthreads" or tok.startswith("-Zthreads="):
-            return True
-        if tok == "-Z" and idx + 1 < len(tokens) and (
-            tokens[idx + 1] == "threads" or tokens[idx + 1].startswith("threads=")
-        ):
-            return True
-    return False
+    return len(without_zthreads(tokens)) != len(tokens)
+
+
+def isolate_check_env(args, env):
+    env.pop("RUSTC_BOOTSTRAP", None)
+    if release_profile_requested(args):
+        env.pop("SCCACHE_BASEDIRS", None)
+    for key, sep in (("RUSTFLAGS", None), ("CARGO_ENCODED_RUSTFLAGS", "\x1f")):
+        if key not in env:
+            continue
+        tokens = env[key].split(sep)
+        kept = without_zthreads(tokens)
+        if kept == tokens:
+            continue
+        if kept:
+            env[key] = (sep or " ").join(kept)
+        else:
+            env.pop(key)
 
 
 def rustc_host(env):
@@ -2687,6 +2821,9 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
         auto_jobs = parallel and "CARGO_BUILD_JOBS" not in env
         env.setdefault("CARGO_BUILD_JOBS", cargo_build_jobs(parallel))
         env.pop("CARGO_INCREMENTAL", None)
+        if task == "check":
+            isolate_check_env(args, env)
+        skip_debug_strip(task, env)
         sccache_enabled = configure_sccache(task, env)
         first_build = sccache_enabled and configure_rustc_threads(task, args, env)
         if first_build:
@@ -2731,10 +2868,18 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
             if record and fingerprint(task, args, tools, require_passed=require_passed) != key:
                 record = None
             if task in ISOLATED_TASKS:
-                check_target_owner(task, scope)
+                workspace = None
+                if task == "check":
+                    workspace, target, args = resolve_and_verify_check_paths(args, env)
+                    if str(target) != scope[0]:
+                        raise ValueError("check target changed while waiting for its lock")
+                    env.pop("CARGO_BUILD_TARGET_DIR", None)
+                    env["CARGO_TARGET_DIR"] = str(target)
+                check_target_owner(task, scope, workspace=workspace)
                 env["CARGO_BUILD_BUILD_DIR"] = str(Path(scope[0]) / ".af-dev-check")
-                if first_build:
-                    share_external_crates(scope[0], env)
+                if first_build or (task == "check" and sccache_enabled and not release_profile_requested(args)
+                                   and not class_b_disabled(env, "AF_RUSTC_THREADS_OFF")):
+                    share_cached_crates(scope[0], env)
             if lane == "rust" and parallel:
                 running = claim_job_slot(stack, folder)
                 if auto_jobs and level == 1:
@@ -2940,8 +3085,8 @@ def main():
             )
         if task == "server-check":
             parser.error("parallel server-check requires explicit -p/--package without globs, --workspace, --all, or --all-targets")
-        if task == "build":
-            parser.error(f"build cannot run with --parallel: {parallel_build_refusal(args)}; run it without --parallel")
+        if task in NAMED_TARGET_TASKS:
+            parser.error(f"{task} cannot run with --parallel: {parallel_build_refusal(args)}; run it without --parallel")
         parser.error(f"{task} cannot run with --parallel for these arguments")
     try:
         return run(task, args, opts.wait, opts.parallel, force=opts.force)
