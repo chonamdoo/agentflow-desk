@@ -259,6 +259,11 @@ test("starter set adds new automations off, preserves enabled ones, and bot temp
               () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
             ),
           ).toBe(true);
+          expect(
+            await page
+              .getByTestId("bot-templates-modal")
+              .evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+          ).toBe(true);
           await page.screenshot({
             path: join(shotDir, `5261-bot-templates-${label}-${theme}.png`),
             animations: "disabled",
