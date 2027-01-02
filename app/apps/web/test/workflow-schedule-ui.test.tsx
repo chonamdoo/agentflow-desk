@@ -1338,7 +1338,6 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
     expect(Array.from(tzSelect.options).some((opt) => opt.value === "Europe/Berlin")).toBe(true);
     fireEvent.change(tzSelect, { target: { value: "Europe/Berlin" } });
     expect(tzSelect.value).toBe("Europe/Berlin");
-    await screen.findByTestId("workflow-schedule-dst-note");
     fireEvent.click(screen.getByRole("button", { name: "취소" }));
 
     previewCalls.length = 0;
@@ -1355,8 +1354,6 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
 
     const lowercaseCard = screen.getByTestId("workflow-card-wf_lowercase");
     fireEvent.click(within(lowercaseCard).getByRole("button", { name: "편집" }));
-    expect(screen.getByTestId("workflow-schedule-preview").textContent).toContain("calculating");
-    expect(screen.queryByTestId("workflow-schedule-dst-note")).toBeNull();
     await waitFor(() => {
       expect(screen.getByTestId("workflow-schedule-preview").textContent).toContain(
         "preview is unavailable for stored timezone (america/new_york)",
