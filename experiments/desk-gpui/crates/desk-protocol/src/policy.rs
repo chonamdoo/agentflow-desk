@@ -290,6 +290,8 @@ pub struct InstallOriginRecoveryConfirmRequest {
 pub enum InstallOriginRecoveryErrorKind {
     OwnerRequired,
     UnsupportedServer,
+    AlreadyConfirmed,
+    RollbackReconciliationRequired,
     GenerationConflict,
     Other,
 }
@@ -307,6 +309,12 @@ pub fn classify_install_origin_recovery_error(err: &DeskError) -> InstallOriginR
             },
             _,
         ) => InstallOriginRecoveryErrorKind::UnsupportedServer,
+        (_, Some("install_origin_already_confirmed")) => {
+            InstallOriginRecoveryErrorKind::AlreadyConfirmed
+        }
+        (_, Some("rollback_reconciliation_required")) => {
+            InstallOriginRecoveryErrorKind::RollbackReconciliationRequired
+        }
         (DeskError::HttpStatus { status: 409, .. }, _) => {
             InstallOriginRecoveryErrorKind::GenerationConflict
         }

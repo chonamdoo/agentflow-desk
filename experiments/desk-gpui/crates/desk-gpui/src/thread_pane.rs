@@ -16773,6 +16773,18 @@ impl Render for ThreadPane {
                 let sid_cancel = sid.clone();
                 let sid_retry = sid.clone();
                 let retry_sel = failure.retry_selection.clone();
+                let headline = match lang {
+                    crate::ui_components::nara::NaraDisplayLang::Ko => {
+                        format!("{}로 모델을 바꾸지 못했어요.", failure.target_label)
+                    }
+                    crate::ui_components::nara::NaraDisplayLang::En => {
+                        format!("Could not switch the model to {}.", failure.target_label)
+                    }
+                };
+                let detail = lang.text(
+                    "이전 모델과 작성 중인 글은 그대로 남아 있어요.",
+                    "Your previous model and draft remain intact.",
+                );
                 let actions = div()
                     .flex()
                     .items_center()
@@ -16780,6 +16792,7 @@ impl Render for ThreadPane {
                     .child(
                         div()
                             .id("thread-context-handoff-cancel")
+                            .tab_index(0)
                             .cursor_pointer()
                             .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::MEDIUM)
@@ -16794,6 +16807,7 @@ impl Render for ThreadPane {
                     .child(
                         div()
                             .id("thread-context-handoff-retry")
+                            .tab_index(0)
                             .cursor_pointer()
                             .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -16807,21 +16821,55 @@ impl Render for ThreadPane {
                                 cx.notify();
                             }))
                             .child(lang.text("다시 시도", "Try again")),
-                    )
-                    .into_any_element();
+                    );
                 root = root.child(
                     centered_reading_row(
                         div()
                             .id("thread-context-handoff-bar")
                             .mb(px(space::S1_5U))
-                            .child(crate::ui_components::nara::nara_context_handoff(
-                                crate::ui_components::nara::NaraContextHandoffState::Failed {
-                                    target_label: failure.target_label,
-                                },
-                                lang,
-                                palette,
-                                Some(actions),
-                            )),
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                                    .px(px(space::S3U))
+                                    .py(px(space::S2_5U))
+                                    .rounded(px(radius::MD))
+                                    .bg(rgba(palette.hov))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(space::S1_5U))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(space::S1_5U))
+                                            .child(icon_svg(
+                                                IconName::Alert,
+                                                component_size::ICON_SM,
+                                                Hsla::from(rgb(palette.needs)),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .text_size(px(type_scale::UI))
+                                                    .line_height(px(type_scale::LH_UI))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(palette.fg))
+                                                    .child(headline),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(type_scale::XS2))
+                                            .line_height(px(type_scale::LH_XS2))
+                                            .text_color(rgb(palette.fg3))
+                                            .child(detail),
+                                    )
+                                    .child(actions),
+                            ),
                     )
                     .flex_shrink_0(),
                 );

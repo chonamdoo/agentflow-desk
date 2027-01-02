@@ -2237,7 +2237,7 @@ pub(crate) struct SessionModelMeta {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct SessionModelContext {
+pub(crate) struct SessionModelContext {
     provider: String,
     model: Option<String>,
     effort: Option<String>,
@@ -3556,6 +3556,8 @@ pub struct DeskApp {
     draft_models_by_project: Arc<Mutex<HashMap<String, ModelSelection>>>,
     pending_start_submit: Arc<Mutex<Option<NewSessionSubmit>>>,
     pending_session_model_patches: Arc<Mutex<HashMap<String, (u64, ModelSelection)>>>,
+    pub(crate) pending_session_model_previous:
+        Arc<Mutex<HashMap<(String, u64), SessionModelContext>>>,
     pending_effort_patch_ids:
         Arc<Mutex<HashMap<(String, u64), (crate::composer_ux::EffortTarget, u64, bool)>>>,
     pending_session_autonomy_patches:
@@ -3566,7 +3568,7 @@ pub struct DeskApp {
     usage_overlay: usage_overlay::UsageOverlayState,
     session_roles_slot: Arc<Mutex<HashMap<String, String>>>,
     session_providers_slot: Arc<Mutex<HashMap<String, String>>>,
-    session_model_context_slot: Arc<Mutex<HashMap<String, SessionModelContext>>>,
+    pub(crate) session_model_context_slot: Arc<Mutex<HashMap<String, SessionModelContext>>>,
     explicit_model_override_sessions: Arc<Mutex<HashSet<String>>>,
     picker_providers: Vec<PickerProvider>,
     picker_catalog_loaded: bool,
@@ -3781,6 +3783,8 @@ pub struct DeskApp {
     project_detail_context_menu_return_focus: Option<FocusHandle>,
     project_detail_context_menu_scroll: ScrollHandle,
     install_origin_recovery: InstallOriginRecoveryModalState,
+    schedule_draft_when_input: Entity<overview_rail::ScheduleDraftTextInput>,
+    schedule_draft_prompt_input: Entity<overview_rail::ScheduleDraftTextInput>,
     is_standalone_server: bool,
 }
 
@@ -3789,11 +3793,53 @@ enum InstallOriginRecoveryPhase {
     Loading,
     Ready(desk_protocol::InstallOriginRecoveryInspection),
     Submitting(desk_protocol::InstallOriginRecoveryInspection),
-    Succeeded(desk_protocol::InstallOriginRecoveryReport),
+    Succeeded {
+        report: desk_protocol::InstallOriginRecoveryReport,
+        settings_refreshed: bool,
+        policy_refreshed: bool,
+        refresh_failed: bool,
+    },
     Error {
         kind: desk_protocol::InstallOriginRecoveryErrorKind,
         message: String,
     },
+}
+
+fn format_install_origin_blocked_reason(
+    blocked_code: Option<&str>,
+    blocked_reason: Option<&str>,
+    lang: ui_components::nara::NaraDisplayLang,
+) -> String {
+    match blocked_code.map(str::trim) {
+        Some("install_origin_already_confirmed") => lang
+            .text(
+                "설치 출처가 이미 확인되어 다시 덮어쓸 수 없어요.",
+                "Installation origin is already confirmed and cannot be overwritten.",
+            )
+            .to_string(),
+        Some("rollback_reconciliation_required") => lang
+            .text(
+                "이전 서버 롤백 기록이 남아 있거나 손상되어 복구를 확정할 수 없어요. 먼저 롤백 정리를 완료해 주세요.",
+                "Cannot confirm installation origin while legacy server rollback metadata is active or invalid.",
+            )
+            .to_string(),
+        Some("settings_unreadable") => lang
+            .text(
+                "settings.json을 읽거나 검증할 수 없어 설치 출처 복구를 확정할 수 없어요.",
+                "Cannot confirm installation origin while settings.json cannot be parsed or validated.",
+            )
+            .to_string(),
+        _ => match lang {
+            ui_components::nara::NaraDisplayLang::Ko => {
+                "현재 상태에서는 설치 출처 복구를 확정할 수 없어요.".to_string()
+            }
+            ui_components::nara::NaraDisplayLang::En => blocked_reason
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Installation origin recovery cannot be confirmed in the current state.")
+                .to_string(),
+        },
+    }
 }
 
 struct InstallOriginRecoveryModalState {
@@ -4768,6 +4814,9 @@ impl DeskApp {
         let pending_start_submit: Arc<Mutex<Option<NewSessionSubmit>>> = Arc::new(Mutex::new(None));
         let pending_session_model_patches: Arc<Mutex<HashMap<String, (u64, ModelSelection)>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let pending_session_model_previous: Arc<
+            Mutex<HashMap<(String, u64), SessionModelContext>>,
+        > = Arc::new(Mutex::new(HashMap::new()));
         let pending_effort_patch_ids: Arc<
             Mutex<HashMap<(String, u64), (crate::composer_ux::EffortTarget, u64, bool)>>,
         > = Arc::new(Mutex::new(HashMap::new()));
@@ -5049,6 +5098,8 @@ impl DeskApp {
         let draft_project_for_change = draft_project_slot.clone();
         let session_providers_for_change = session_providers_slot.clone();
         let pending_model_patches_for_change = pending_session_model_patches.clone();
+        let pending_model_previous_for_change = pending_session_model_previous.clone();
+        let session_model_ctx_for_change = session_model_context_slot.clone();
         let pending_effort_patch_ids_for_change = pending_effort_patch_ids.clone();
         let pending_autonomy_patches_for_change = pending_session_autonomy_patches.clone();
         let pending_autonomy_patch_ids_for_change = pending_autonomy_patch_ids.clone();
@@ -5431,6 +5482,17 @@ impl DeskApp {
                         .lock()
                         .expect("pending_model_patches")
                         .insert(sid.clone(), (patch_gen, selection.clone()));
+                    if let Some(prev_ctx) = session_model_ctx_for_change
+                        .lock()
+                        .expect("session_model_context")
+                        .get(&sid)
+                        .cloned()
+                    {
+                        pending_model_previous_for_change
+                            .lock()
+                            .expect("pending_model_previous")
+                            .insert((sid.clone(), patch_gen), prev_ctx);
+                    }
                     let effort_dispatch = pending_effort_dispatch_for_change
                         .lock()
                         .expect("pending_effort_dispatch")
@@ -7603,6 +7665,7 @@ impl DeskApp {
             draft_models_by_project,
             pending_start_submit,
             pending_session_model_patches,
+            pending_session_model_previous,
             pending_effort_patch_ids,
             pending_session_autonomy_patches,
             pending_autonomy_patch_ids,
@@ -7848,6 +7911,20 @@ impl DeskApp {
             project_detail_context_menu_return_focus: None,
             project_detail_context_menu_scroll: ScrollHandle::new(),
             install_origin_recovery: InstallOriginRecoveryModalState::new(cx),
+            schedule_draft_when_input: cx.new(|cx| {
+                overview_rail::ScheduleDraftTextInput::new(
+                    "overview-schedule-draft-when-input",
+                    ThemePalette::for_mode(ThemeMode::Dark),
+                    cx,
+                )
+            }),
+            schedule_draft_prompt_input: cx.new(|cx| {
+                overview_rail::ScheduleDraftTextInput::new(
+                    "overview-schedule-draft-prompt-input",
+                    ThemePalette::for_mode(ThemeMode::Dark),
+                    cx,
+                )
+            }),
             is_standalone_server: initial_is_standalone,
         };
 
@@ -8605,6 +8682,10 @@ impl DeskApp {
             .lock()
             .expect("pending_model_patches")
             .remove(session_id);
+        self.pending_session_model_previous
+            .lock()
+            .expect("pending_model_previous")
+            .retain(|(sid, _), _| sid != session_id);
         self.pending_effort_patch_ids
             .lock()
             .expect("pending_effort_patch_ids")
@@ -13321,6 +13402,10 @@ impl DeskApp {
                 .lock()
                 .expect("pending model patches")
                 .clear();
+            self.pending_session_model_previous
+                .lock()
+                .expect("pending model previous")
+                .clear();
             self.pending_effort_patch_ids
                 .lock()
                 .expect("pending_effort_patch_ids")
@@ -13347,6 +13432,12 @@ impl DeskApp {
             self.project_task_base_orders.clear();
             self.project_detail_context_menu = None;
             self.install_origin_recovery.reset_for_connection();
+            self.overview_session_data.schedule_draft_form_open = false;
+            self.overview_session_data.schedule_draft_submitting = false;
+            self.schedule_draft_when_input
+                .update(cx, |input, cx| input.clear(cx));
+            self.schedule_draft_prompt_input
+                .update(cx, |input, cx| input.clear(cx));
             self.thread_pane.update(cx, |pane, _| {
                 pane.clear_all_context_handoffs();
             });
@@ -20318,17 +20409,11 @@ impl DeskApp {
                 host_login_in_use,
                 idle,
             } => {
-                let prev_handoff_hop = self.sessions_meta.get(&session_id).and_then(|meta| {
-                    let prev_provider = meta.provider.trim();
-                    if prev_provider.is_empty() {
-                        return None;
-                    }
-                    Some(self.build_handoff_hop_record(
-                        prev_provider,
-                        meta.model.as_deref(),
-                        meta.account_id.as_deref(),
-                    ))
-                });
+                let _prev_model_context = self
+                    .pending_session_model_previous
+                    .lock()
+                    .expect("pending_model_previous")
+                    .remove(&(session_id.clone(), patch_gen));
                 let patch = ConfirmedSessionModelPatch {
                     session_id: &session_id,
                     patch_gen,
@@ -20384,21 +20469,12 @@ impl DeskApp {
                     )
                 };
                 if let Some(meta) = self.sessions_meta.get(&session_id) {
-                    if matched
-                        && !is_autonomy_patch
-                        && let Some(from_hop) = prev_handoff_hop
-                    {
-                        let to_hop = self.build_handoff_hop_record(
-                            &meta.provider,
-                            meta.model.as_deref(),
-                            meta.account_id.as_deref(),
-                        );
-                        if from_hop != to_hop {
-                            let sid_handoff = session_id.clone();
-                            self.thread_pane.update(cx, |pane, cx| {
-                                pane.record_context_handoff_hop(&sid_handoff, from_hop, to_hop, cx);
-                            });
-                        }
+                    if matched && !is_autonomy_patch {
+                        let sid_clear = session_id.clone();
+                        self.thread_pane.update(cx, |pane, cx| {
+                            pane.clear_context_handoff_failure(&sid_clear);
+                            cx.notify();
+                        });
                     }
                     self.session_model_context_slot
                         .lock()
@@ -20462,7 +20538,13 @@ impl DeskApp {
                 session_id,
                 patch_gen,
                 message,
+                install_origin_unknown,
+                is_read_only,
             } => {
+                self.pending_session_model_previous
+                    .lock()
+                    .expect("pending_model_previous")
+                    .remove(&(session_id.clone(), patch_gen));
                 let (matched, restored_provider, failed_selection) = {
                     let mut pending_guard = self
                         .pending_session_model_patches
@@ -20537,6 +20619,12 @@ impl DeskApp {
                 }
                 let is_limit_switch =
                     self.fail_limit_switch_patch(&session_id, patch_gen, &message, cx);
+                if install_origin_unknown
+                    && (matched || matched_autonomy || is_limit_switch)
+                    && self.active_session_id.as_deref() == Some(session_id.as_str())
+                {
+                    self.open_install_origin_recovery_modal(cx);
+                }
                 if matched_autonomy
                     && self.active_session_id.as_deref() == Some(session_id.as_str())
                 {
@@ -20565,11 +20653,13 @@ impl DeskApp {
                     self.sync_thread_model_picker(cx);
                     self.refresh_thread_slash_commands(cx);
                     if !is_limit_switch {
-                        let is_read_only_err =
-                            message.contains("session_read_only") || message.contains("read-only");
-                        let handoff_failure = (!is_read_only_err && !matched_autonomy)
-                            .then_some(failed_selection)
-                            .flatten();
+                        let is_read_only_err = is_read_only
+                            || message.contains("session_read_only")
+                            || message.contains("read-only");
+                        let handoff_failure =
+                            (!install_origin_unknown && !is_read_only_err && !matched_autonomy)
+                                .then_some(failed_selection)
+                                .flatten();
                         let handoff_target = handoff_failure.as_ref().map(|sel| {
                             self.build_handoff_hop_record(&sel.provider, sel.model.as_deref(), None)
                                 .model_label
@@ -21144,9 +21234,23 @@ impl DeskApp {
                 target,
                 result,
             } => {
+                let eval_ok = result.is_ok();
                 self.settings_pane.update(cx, |pane, cx| {
                     pane.apply_policy_evaluation(connection, seq, target, result, cx);
                 });
+                if self.install_origin_recovery.open
+                    && self.install_origin_recovery.connection_generation == connection
+                    && let InstallOriginRecoveryPhase::Succeeded {
+                        policy_refreshed,
+                        refresh_failed,
+                        ..
+                    } = &mut self.install_origin_recovery.phase
+                {
+                    *policy_refreshed = true;
+                    if !eval_ok {
+                        *refresh_failed = true;
+                    }
+                }
                 cx.notify();
             }
             BackendMsg::OpenInstallOriginRecovery => {
@@ -21181,12 +21285,17 @@ impl DeskApp {
                 {
                     match result {
                         Ok(report) => {
-                            self.install_origin_recovery.phase =
-                                InstallOriginRecoveryPhase::Succeeded(report);
-                            self.settings_pane.update(cx, |pane, cx| {
-                                pane.refresh_permission_scope_if_needed(true, cx);
+                            let started_policy = self.settings_pane.update(cx, |pane, cx| {
+                                pane.refresh_permission_scope_if_needed(true, cx)
                             });
                             self.backend.refresh_settings_document();
+                            self.install_origin_recovery.phase =
+                                InstallOriginRecoveryPhase::Succeeded {
+                                    report,
+                                    settings_refreshed: false,
+                                    policy_refreshed: !started_policy,
+                                    refresh_failed: false,
+                                };
                         }
                         Err((kind, message)) => {
                             self.install_origin_recovery.phase =
@@ -21211,13 +21320,40 @@ impl DeskApp {
                 if self.backend.connection_generation() == connection
                     && self.active_session_id.as_deref() == Some(session_id.as_str())
                 {
+                    self.overview_session_data.schedule_draft_submitting = false;
                     match result {
-                        Ok(()) => {
+                        Ok(backend::SessionScheduleMutationOutcome::DraftCreated) => {
+                            self.overview_session_data.schedule_draft_form_open = false;
+                            self.overview_session_data.schedule_error = None;
+                            self.schedule_draft_when_input
+                                .update(cx, |input, cx| input.clear(cx));
+                            self.schedule_draft_prompt_input
+                                .update(cx, |input, cx| input.clear(cx));
+                            self.refresh_overview_session_data_in_place(&session_id, cx);
+                        }
+                        Ok(backend::SessionScheduleMutationOutcome::Completed) => {
                             self.overview_session_data.schedule_error = None;
                             self.refresh_overview_session_data_in_place(&session_id, cx);
                         }
+                        Ok(backend::SessionScheduleMutationOutcome::RunAttempted(run)) => {
+                            if let Some(run) = run
+                                && run.decision.trim() != "started"
+                            {
+                                self.overview_session_data.schedule_error =
+                                    Some(overview_rail::format_schedule_run_rejection_notice(
+                                        &run,
+                                        self.display_lang,
+                                    ));
+                            } else {
+                                self.overview_session_data.schedule_error = None;
+                            }
+                            self.refresh_overview_session_data_in_place(&session_id, cx);
+                        }
                         Err(err) => {
-                            self.overview_session_data.schedule_error = Some(err);
+                            self.overview_session_data.schedule_error = Some(err.message);
+                            if err.is_conflict {
+                                self.refresh_overview_session_data_in_place(&session_id, cx);
+                            }
                         }
                     }
                     cx.notify();
@@ -21230,6 +21366,7 @@ impl DeskApp {
                 session_id,
                 result,
             } => {
+                let load_ok = result.is_ok();
                 self.settings_pane.update(cx, |pane, cx| {
                     pane.apply_conversation_permission_scope(
                         connection,
@@ -21240,6 +21377,19 @@ impl DeskApp {
                         cx,
                     );
                 });
+                if self.install_origin_recovery.open
+                    && self.install_origin_recovery.connection_generation == connection
+                    && let InstallOriginRecoveryPhase::Succeeded {
+                        policy_refreshed,
+                        refresh_failed,
+                        ..
+                    } = &mut self.install_origin_recovery.phase
+                {
+                    *policy_refreshed = true;
+                    if !load_ok {
+                        *refresh_failed = true;
+                    }
+                }
                 cx.notify();
             }
             BackendMsg::OpenAfStartModal { project_id } => {
@@ -23728,6 +23878,15 @@ impl DeskApp {
                         self.sync_thread_context_tokens(cx);
                         self.sync_status_bar_usage(true);
                     }
+                    if self.install_origin_recovery.open
+                        && self.install_origin_recovery.connection_generation == connection
+                        && let InstallOriginRecoveryPhase::Succeeded {
+                            settings_refreshed, ..
+                        } = &mut self.install_origin_recovery.phase
+                    {
+                        *settings_refreshed = true;
+                        notified = true;
+                    }
                     if notified {
                         cx.notify();
                     }
@@ -23743,6 +23902,18 @@ impl DeskApp {
                     });
                     if !from_patch {
                         let mut notified = false;
+                        if self.install_origin_recovery.open
+                            && self.install_origin_recovery.connection_generation == connection
+                            && let InstallOriginRecoveryPhase::Succeeded {
+                                settings_refreshed,
+                                refresh_failed,
+                                ..
+                            } = &mut self.install_origin_recovery.phase
+                        {
+                            *settings_refreshed = true;
+                            *refresh_failed = true;
+                            notified = true;
+                        }
                         if factory_request > 0
                             && self
                                 .backend
@@ -25672,6 +25843,18 @@ impl DeskApp {
                 );
             }
         }
+        let active_session_schedule_meta_changed =
+            self.active_session_id.as_deref().is_some_and(|sid| {
+                match (self.sessions_meta.get(sid), sessions_meta.get(sid)) {
+                    (Some(prev), Some(next)) => {
+                        prev.archived != next.archived
+                            || prev.autonomy != next.autonomy
+                            || prev.effective_autonomy != next.effective_autonomy
+                    }
+                    (None, Some(_)) => true,
+                    _ => false,
+                }
+            });
         if state.snapshot.is_some() {
             let active_conn = self.backend.connection_generation();
             let current_stamp = RevisionStamp::new(active_conn, resync_count, seq);
@@ -25868,6 +26051,8 @@ impl DeskApp {
             if prev_running && !now_running {
                 should_request_thread = true;
                 self.refresh_active_workspace_inspector(&active_sid, cx);
+                self.refresh_overview_session_data_in_place(&active_sid, cx);
+            } else if active_session_schedule_meta_changed {
                 self.refresh_overview_session_data_in_place(&active_sid, cx);
             }
             let post_idle_thread_gen = if should_request_thread {
@@ -26697,6 +26882,7 @@ impl DeskApp {
                         lang.text("취소", "Cancel"),
                         palette,
                     )
+                    .tab_index(0)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.close_install_origin_recovery_modal(Some(window), cx);
                     })),
@@ -26708,6 +26894,15 @@ impl DeskApp {
                     + insp.counts.pending_limit_notifications
                     + insp.counts.pending_restart_continues
                     + insp.counts.pending_bot_restart_continues;
+                let next_limit_mode = match insp.current_limit_resume_mode.as_deref() {
+                    Some("notify") => lang.text("알림 유지 (notify)", "Keep notify"),
+                    _ => lang.text("수동 (manual)", "Manual"),
+                };
+                let allowlist_action = if insp.allowlist_key_absent {
+                    lang.text("누락된 초기 허용 목록 생성", "Seed missing allowlist")
+                } else {
+                    lang.text("기존 허용 목록 유지", "Keep existing allowlist")
+                };
                 let summary_lines = [
                     (
                         lang.text("현재 출처 상태", "Current origin"),
@@ -26716,6 +26911,14 @@ impl DeskApp {
                     (
                         lang.text("설정 세대", "Settings generation"),
                         insp.settings_generation.to_string(),
+                    ),
+                    (
+                        lang.text("적용될 한도 후 동작", "Limit mode after recovery"),
+                        next_limit_mode.to_string(),
+                    ),
+                    (
+                        lang.text("모델 허용 목록", "Model allowlist"),
+                        allowlist_action.to_string(),
                     ),
                     (
                         lang.text("세션 / 자동화", "Sessions / Automations"),
@@ -26768,19 +26971,17 @@ impl DeskApp {
                             .text_size(px(type_scale::UI))
                             .text_color(rgb(palette.fg2))
                             .child(lang.text(
-                                "소유자 확인을 완료하면 설치 출처를 확인됨으로 고정하고, 한도 해제 자동 계속은 수동으로 유지하며 대기 중인 자동 재개·알림 예약을 정리합니다. 작성 중인 초안은 그대로 유지되며 자동으로 재전송하지 않습니다.",
-                                "Confirming marks installation origin as owner-confirmed, sets limit resume mode to manual, and closes pending auto-resume queues. Drafts stay intact and nothing is auto-resent.",
+                                "소유자 확인을 완료하면 설치 출처를 확인됨으로 고정합니다. 기존 한도 알림(notify) 동작은 그대로 유지하고 자동 재개나 미설정 상태만 수동으로 바꾸며, 누락된 모델 허용 목록을 생성하고 대기 중인 자동 재개·알림 예약을 정리합니다. 작성 중인 초안은 그대로 유지되며 자동으로 재전송하지 않습니다.",
+                                "Confirming marks installation origin as owner-confirmed. Existing notify limit mode is preserved while auto-resume or unset modes switch to manual; missing provider allowlists are created, and pending auto-resume/notification queues are closed. Drafts stay intact and nothing is auto-resent.",
                             )),
                     )
                     .child(info_box);
                 if !insp.can_confirm {
-                    let reason = insp.blocked_reason.unwrap_or_else(|| {
-                        lang.text(
-                            "현재 상태에서는 설치 출처 복구를 확정할 수 없어요.",
-                            "Installation origin recovery cannot be confirmed in the current state.",
-                        )
-                        .to_string()
-                    });
+                    let reason = format_install_origin_blocked_reason(
+                        insp.blocked_code.as_deref(),
+                        insp.blocked_reason.as_deref(),
+                        lang,
+                    );
                     body = body.child(
                         div()
                             .w_full()
@@ -26800,6 +27001,7 @@ impl DeskApp {
                         lang.text("취소", "Cancel"),
                         palette,
                     )
+                    .tab_index(0)
                     .when(!is_submitting, |btn| {
                         btn.on_click(cx.listener(|this, _, window, cx| {
                             this.close_install_origin_recovery_modal(Some(window), cx);
@@ -26810,6 +27012,7 @@ impl DeskApp {
                     footer = footer.child(
                         div()
                             .id("install-origin-confirm-btn")
+                            .tab_index(0)
                             .px(px(space::S3U))
                             .py(px(space::S1_5U))
                             .rounded(px(radius::MD))
@@ -26830,21 +27033,52 @@ impl DeskApp {
                     );
                 }
             }
-            InstallOriginRecoveryPhase::Succeeded(report) => {
+            InstallOriginRecoveryPhase::Succeeded {
+                report,
+                settings_refreshed,
+                policy_refreshed,
+                refresh_failed,
+            } => {
                 let closed_total = report.closed_resumes
                     + report.closed_notifications
                     + report.closed_restart_continues
                     + report.closed_bot_restart_continues;
+                let refresh_done = settings_refreshed && policy_refreshed;
+                let status_headline = if !refresh_done {
+                    lang.text(
+                        "설치 출처 복구를 완료했어요. 최신 설정과 정책을 다시 확인하는 중이에요…",
+                        "Installation origin recovered. Refreshing settings and policy…",
+                    )
+                } else if refresh_failed {
+                    lang.text(
+                        "설치 출처 복구를 완료했지만 정책 재확인을 마치지 못했어요.",
+                        "Installation origin recovered, but policy refresh did not complete.",
+                    )
+                } else {
+                    lang.text(
+                        "설치 출처 복구를 완료하고 정책을 다시 확인했어요.",
+                        "Installation origin recovered and policy refreshed.",
+                    )
+                };
+                let allowlist_summary = if report.seeded_allowlist {
+                    lang.text(
+                        " · 초기 모델 허용 목록 생성됨",
+                        " · initial allowlist seeded",
+                    )
+                } else {
+                    ""
+                };
                 body = body
                     .child(
                         div()
                             .text_size(px(type_scale::UI))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(palette.done))
-                            .child(lang.text(
-                                "설치 출처 복구를 완료하고 정책을 다시 확인했어요.",
-                                "Installation origin recovered and policy refreshed.",
-                            )),
+                            .text_color(rgb(if refresh_failed {
+                                palette.needs
+                            } else {
+                                palette.done
+                            }))
+                            .child(status_headline),
                     )
                     .child(
                         div()
@@ -26852,11 +27086,11 @@ impl DeskApp {
                             .text_color(rgb(palette.fg2))
                             .child(match lang {
                                 ui_components::nara::NaraDisplayLang::Ko => format!(
-                                    "출처: {} · 한도 후 동작: {} · 정리된 대기 예약: {}건. 작성 중인 초안은 그대로 남아 있으며 자동으로 보내지 않았어요.",
+                                    "출처: {} · 한도 후 동작: {}{allowlist_summary} · 정리된 대기 예약: {}건. 작성 중인 초안은 그대로 남아 있으며 자동으로 보내지 않았어요.",
                                     report.origin, report.saved_limit_resume_mode, closed_total
                                 ),
                                 ui_components::nara::NaraDisplayLang::En => format!(
-                                    "Origin: {} · Limit mode: {} · Closed pending items: {}. Your draft is preserved and nothing was auto-resent.",
+                                    "Origin: {} · Limit mode: {}{allowlist_summary} · Closed pending items: {}. Your draft is preserved and nothing was auto-resent.",
                                     report.origin, report.saved_limit_resume_mode, closed_total
                                 ),
                             }),
@@ -26864,6 +27098,7 @@ impl DeskApp {
                 footer = footer.child(
                     div()
                         .id("install-origin-done-btn")
+                        .tab_index(0)
                         .px(px(space::S3U))
                         .py(px(space::S1_5U))
                         .rounded(px(radius::MD))
@@ -26892,6 +27127,19 @@ impl DeskApp {
                             "This server version does not support in-app installation origin recovery.",
                         )
                         .to_string(),
+                    desk_protocol::InstallOriginRecoveryErrorKind::AlreadyConfirmed => lang
+                        .text(
+                            "설치 출처가 이미 확인되어 다시 덮어쓸 수 없어요.",
+                            "Installation origin is already confirmed and cannot be overwritten.",
+                        )
+                        .to_string(),
+                    desk_protocol::InstallOriginRecoveryErrorKind::RollbackReconciliationRequired => {
+                        lang.text(
+                            "이전 서버 롤백 기록이 남아 있거나 손상되어 복구를 확정할 수 없어요. 먼저 롤백 정리를 완료해 주세요.",
+                            "Cannot confirm installation origin while legacy server rollback metadata is active or invalid.",
+                        )
+                        .to_string()
+                    }
                     desk_protocol::InstallOriginRecoveryErrorKind::GenerationConflict => lang
                         .text(
                             "다른 곳에서 설정이 바뀌었어요. 최신 상태를 다시 불러온 뒤 확인해 주세요.",
@@ -26918,6 +27166,7 @@ impl DeskApp {
                         lang.text("닫기", "Close"),
                         palette,
                     )
+                    .tab_index(0)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.close_install_origin_recovery_modal(Some(window), cx);
                     })),
@@ -26933,6 +27182,7 @@ impl DeskApp {
                             lang.text("다시 불러오기", "Reload"),
                             palette,
                         )
+                        .tab_index(0)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.open_install_origin_recovery_modal(cx);
                         })),
@@ -26949,8 +27199,6 @@ impl DeskApp {
             .p(px(space::S4U))
             .rounded(px(radius::XL))
             .bg(rgb(palette.surface_card))
-            .border_1()
-            .border_color(rgba(palette.line))
             .shadow(palette.lift_3())
             .flex()
             .flex_col()
@@ -26976,6 +27224,7 @@ impl DeskApp {
                         row.child(
                             div()
                                 .id("install-origin-close-x")
+                                .tab_index(0)
                                 .cursor_pointer()
                                 .p(px(space::S1U))
                                 .rounded(px(radius::SM))

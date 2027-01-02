@@ -4000,8 +4000,8 @@ fn render_provider_accounts_settings_observed_internal(
                                 ("provider-owner-rotate-toggle", idx),
                                 &lang_format!(
                                     lang,
-                                    "{} · 소유자 본인 계정 자동 순환",
-                                    "{} · rotate your own accounts automatically",
+                                    "{} · 한도에 따라 자동 전환",
+                                    "{} · switch automatically on limit",
                                     item.display_name
                                 ),
                                 owner_rotate_enabled,
@@ -4280,6 +4280,8 @@ fn render_provider_accounts_settings_observed_internal(
                         .child(div().size(px(space::S1_5U)).rounded_full().bg(rgb(
                             if item.is_disabled {
                                 palette.fg4
+                            } else if item.needs_login {
+                                palette.needs
                             } else {
                                 palette.done
                             },

@@ -9786,8 +9786,8 @@ impl SettingsPane {
             lang.text("도구별 CLI 업데이트", "CLI updates by tool"),
             Some(
                 lang.text(
-                    "설정 → 모델 · 계정 → CLI 업데이트 화면으로 바로 이동합니다.",
-                    "Go straight to Settings → Models & Accounts → CLI updates.",
+                    "설정 → 프로바이더와 계정 → CLI 업데이트 화면으로 바로 이동합니다.",
+                    "Go straight to Settings → Providers & Accounts → CLI updates.",
                 )
                 .to_string(),
             ),
