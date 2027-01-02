@@ -39,7 +39,7 @@ function createNaraComposer({ React, Button, Attach, Microphone, Send }) {
     }, [phone, account, Boolean(model), voice]);
     return phone ? space : "full";
   }
-  function Tools({model, replyTarget, attach, talk, close}) {
+  function Tools({model, attach, talk, close}) {
     const choose = action => { close(); action(); };
     return h(ModalDialog, {label:"입력 도구", cls:"composerTools", dismiss:close},
       h("div", {className:"flowBody flowLines", "data-part":"composer-tools"},
@@ -47,7 +47,6 @@ function createNaraComposer({ React, Button, Attach, Microphone, Send }) {
           h(Button,{className:"textAction",onClick:close},"닫기")),
         h(SettingGroup,{label:"사용할 도구"},
           h(SettingRow,{title:"첨부",icon:Attach,onClick:()=>choose(attach)}),
-          replyTarget && React.cloneElement(replyTarget,{more:true,onSelect:close}),
           model && React.cloneElement(model,{more:true,onOpen:()=>choose(model.props.onOpen)}),
           h(SettingRow,{title:"말하기",sub:NaraVoiceInput.locationText(),
             trigger:{"aria-label":"말하기","aria-description":NaraVoiceInput.locationText()},icon:Microphone,onClick:()=>choose(talk)}))));
@@ -84,8 +83,8 @@ function createNaraComposer({ React, Button, Attach, Microphone, Send }) {
         h(Button, { onClick: voice.cancel }, "취소"),
         h(Button, { className: "primary", onClick: voice.finish, disabled }, "녹음 완료")));
     return phone
-      ? h(React.Fragment,null, h("div", { ...frame, className: "phonewrite" }, attach, !compact && replyTarget, message, !hiddenModel && model, !compact && mic, submit),
-          compact && tools && h(Tools, { model:hiddenModel, replyTarget, attach:add, talk:speak, close }))
+      ? h(React.Fragment,null, h("div", { ...frame, className: "phonewrite" }, attach, replyTarget, message, !hiddenModel && model, !compact && mic, submit),
+          compact && tools && h(Tools, { model:hiddenModel, attach:add, talk:speak, close }))
       : h("div", { className: "compose" }, h("div", frame, file, message,
           h("div", { className: "line" }, attach, replyTarget, h("span", { className: "grow" }), model, mic, submit)));
   };

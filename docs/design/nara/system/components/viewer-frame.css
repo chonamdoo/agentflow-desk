@@ -41,6 +41,77 @@
   overflow: hidden;
   min-inline-size: 0;
 }
+.vfWorkspace[data-mode="dock"] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(260px, 44%);
+  gap: var(--s3u);
+  align-items: stretch;
+  min-block-size: 320px;
+}
+@media (max-width: 640px) {
+  .vfWorkspace[data-mode="dock"] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.vfChatContext {
+  display: grid;
+  align-content: start;
+  gap: var(--s2u);
+  padding: var(--s4u);
+  border-radius: var(--r4);
+  background: var(--s1);
+  border: var(--border-hairline) solid var(--line);
+  color: var(--fg2);
+  font-size: var(--t2);
+}
+.vfChatContext p { margin: 0; }
+.vfContextChip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s2u);
+  padding: var(--s2u) var(--s3u);
+  border-radius: var(--r3);
+  background: var(--lift);
+  color: var(--fg);
+  justify-self: start;
+}
+.vfDockPane {
+  display: flex;
+  min-inline-size: 0;
+}
+.vfDockPane > .vfFrame {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+}
+.vfDockPane .vfBody {
+  flex: 1 1 auto;
+  min-block-size: 260px;
+}
+dialog.vfModalDialog {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  inline-size: min(1080px, calc(100vw - 48px));
+  max-inline-size: calc(100vw - 24px);
+  max-block-size: calc(100dvh - 32px);
+  overflow: visible;
+}
+dialog.vfModalDialog::backdrop {
+  background: var(--scrim, rgba(0, 0, 0, 0.56));
+}
+.vfFrame.isExpand {
+  min-block-size: min(640px, calc(100dvh - 64px));
+  display: flex;
+  flex-direction: column;
+  background: var(--card, var(--bg));
+  box-shadow: var(--sh2);
+}
+.vfFrame.isExpand .vfBody {
+  flex: 1 1 auto;
+  overflow: auto;
+  padding: var(--s5u);
+}
 .vfHead {
   display: flex;
   align-items: center;

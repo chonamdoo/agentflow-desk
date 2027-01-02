@@ -229,10 +229,15 @@ const ThreadActivity = (() => {
     return h("div",{ref:viewRef,tabIndex:-1,className:"threadEventBody","data-state":action,
       "data-view":view || "default","aria-busy":action==="saving"},body);
   }
-  function Agents({model}) {
+  function Agents({model, standalone = false}) {
     const {sample,agents:{history,state,all,selected},update} = model;
     const title = "에이전트";
-    if (state === "none") return null;
+    if (state === "none") {
+      if (!standalone) return null;
+      return h("section",{className:"railGroup threadWorkers","aria-label":title,"data-part":"thread-agents-empty"},
+        h("b",null,title),
+        h("small",{role:"status"},"진행하거나 대기 중인 작업이 없어요."));
+    }
     if (state) {
       const message = {loading:"목록을 확인하고 있어요.",unsupported:"이 서버에서는 목록을 볼 수 없어요.",
         unobservable:"작업 상태를 불러오지 못했어요."};
@@ -335,5 +340,185 @@ const ThreadActivity = (() => {
       : "2/3 · 실패 1";
     return { schedules: scheduleLabel, agents: agentLabel };
   }
-  return { cases, Panel, Schedules, Agents, Settings, Transcript, summary, useExample };
+  function Board() {
+    const [preset, setPreset] = React.useState(1);
+    const [stepOpen, setStepOpen] = React.useState(false);
+    const presets = [
+      ["일반 대화", "비어 있는 항목은 숨기고 다른 기기에서 이어보기만 남겨요.", "row · form"],
+      ["개발 · 미러링", "작업 흐름, 예약, 에이전트, 서버 1개, 실행 화면 3개를 1줄 리듬으로 묶어요.", "flow · row · cal · run · out · form"],
+      ["PM · 에이전트", "작업 흐름과 담당자 진행 상태, 할 일, 결과를 먼저 확인해요.", "flow · run · row · out"],
+      ["스레드 자동화", "초안 확인 전에는 실행하지 않고 켜진 예약이 있으면 대화 삭제를 409로 막아요.", "cal · ask · note · form"],
+      ["읽기 전용 · 오류", "마지막 상태와 조회 시각을 남기고 확인한 0건과 조회 실패를 구분해요.", "note · row · form"],
+    ];
+    const rowItem = (label, value, tone) =>
+      h("div", { className: "threadBoardRow", key: label },
+        h("span", null, label),
+        h("small", { className: tone ? "tone-" + tone : undefined }, value));
+    const sampleCard = ([titleText, stateText, desc, tone], idx) =>
+      h("div", { className: "threadBoardSample", key: titleText + "-" + idx },
+        h("div", { className: "threadRule" },
+          h("b", null, titleText),
+          h("small", { className: tone ? "tone-" + tone : undefined }, stateText)),
+        desc && h("small", null, desc));
+    const preview = () => {
+      if (preset === 0) {
+        return h("div", { className: "threadBoardRail", "data-preset": "general" },
+          h("div", { className: "threadTop" }, h("b", null, "이번 주 작업 정리"), h("span", { className: "stateTag" }, "대기")),
+          h("small", null, "클라우드 · 서울 · main"),
+          h("div", { className: "railGroup" }, rowItem("다른 기기에서 이어보기", "연결됨")));
+      }
+      if (preset === 1) {
+        return h("div", { className: "threadBoardRail", "data-preset": "dev-mirror" },
+          h("div", { className: "threadTop" }, h("b", null, defaultThreadTitle), h("span", { className: "stateTag active" }, "진행 중")),
+          h("small", null, "클라우드 · 서울 · main"),
+          h(NaraControls.Button, { className: "flowCard", onClick: () => setStepOpen(v => !v) },
+            h("span", { className: "between" }, h("b", null, "호환성 검사"), h("small", null, "3 / 4")),
+            h("span", { className: "progressParts" }, [0, 1, 2, 3].map(n => h("i", { key: n, className: n < 2 ? "past" : n === 2 ? "now" : "" })))),
+          stepOpen && h("small", { role: "status" }, "진행 중 · 이전 버전 저장 대화로 호환성 확인"),
+          h("div", { className: "railGroup" },
+            rowItem("스레드 자동화", "1개 활성", "green"),
+            rowItem("실행 중인 에이전트", "2/3 · 실패 1", "blue"),
+            rowItem("실행 중인 서버", "1개"),
+            rowItem("결과", "2개"),
+            rowItem("할 일", "2 / 4"),
+            rowItem("변경 파일", "+38 −12"),
+            rowItem("이슈 · PR", "2개"),
+            rowItem("실행 화면", "3개"),
+            rowItem("백그라운드 작업", "검색 테스트"),
+            rowItem("다른 기기에서 이어보기", "연결됨")));
+      }
+      if (preset === 2) {
+        return h("div", { className: "threadBoardRail", "data-preset": "pm-agents" },
+          h("div", { className: "threadTop" }, h("b", null, "검색 개선 작업 분담"), h("span", { className: "stateTag active" }, "진행 중")),
+          h("small", null, "클라우드 · 서울 · main"),
+          h("div", { className: "flowCard" },
+            h("span", { className: "between" }, h("b", null, "호환성 검사"), h("small", null, "3 / 4")),
+            h("span", { className: "progressParts" }, [0, 1, 2, 3].map(n => h("i", { key: n, className: n < 2 ? "past" : n === 2 ? "now" : "" })))),
+          h("div", { className: "railGroup" },
+            rowItem("실행 중인 에이전트", "2/3 · 실패 1", "blue"),
+            rowItem("할 일", "2 / 4"),
+            rowItem("결과", "2개")));
+      }
+      if (preset === 3) {
+        return h("div", { className: "threadBoardRail", "data-preset": "schedules" },
+          h("div", { className: "threadTop" }, h("b", null, "이 대화의 예약"), h("span", { className: "stateTag" }, "초안 확인")),
+          sampleCard(["검색 속도 점검", "매시간 · Asia/Seoul", "다음 3회 14:00 · 15:00 · 16:00 · 취소 / 확인 후 켜기", "blue"], 0),
+          sampleCard(["조건 누락", "needs_input", "얼마나 자주 확인할까요?", "blue"], 1),
+          sampleCard(["대화 삭제 차단", "409", "켜진 예약을 모두 끈 뒤 삭제할 수 있어요.", "red"], 2));
+      }
+      return h("div", { className: "threadBoardRail", "data-preset": "readonly-error" },
+        h("div", { className: "threadTop" }, h("b", null, defaultThreadTitle), h("span", { className: "stateTag" }, "오프라인")),
+        h("div", { className: "threadBoardSample" },
+          h("b", null, "읽기 전용 · 연결이 끊겼어요."),
+          h("small", null, "오후 1:09에 마지막으로 확인한 상태예요. 연결을 복구한 뒤 다시 확인해 주세요.")),
+        h("div", { className: "railGroup" },
+          rowItem("스레드 자동화", "활성 1 · 마지막 상태"),
+          rowItem("에이전트", "확인할 수 없음", "red"),
+          rowItem("실행 중인 서버", "0개 · 확인됨")),
+        h("div", { className: "threadPresets" },
+          h(Button, { disabled: true }, "지금 실행"),
+          h(Button, { disabled: true }, "일시정지")));
+    };
+    const categories = [
+      ["1. 작업 흐름", "flow · run · note", [
+        ["호환성 검사", "진행 중 · 3 / 4", "현재 단계를 진행하고 있어요.", "blue"],
+        ["변경 검토 승인", "사람 확인 대기 · 4 / 4", "승인을 기다리고 있어요.", "blue"],
+        ["검색 테스트 실패", "막힘 · 실패 · 2 / 4", "실패 로그를 확인해 주세요.", "red"],
+        ["변경 검토 완료", "완료 · 4 / 4", "모든 단계를 통과했어요.", "green"],
+      ]],
+      ["2. 스레드 자동화 · 이 대화의 예약", "cal · ask · row · note · form", [
+        ["검색 속도 점검", "초안 확인", "매시간 · 다음 3회 14:00 · 15:00 · 16:00", "blue"],
+        ["조건 누락", "needs_input", "얼마나 자주 확인할까요?", "blue"],
+        ["한 번만 요청", "반복 여부 확인", "매시간 · 매일 오전 9시 선택", ""],
+        ["아침 요약", "활성", "매일 오전 9시 · 다음 1월 3일 09:00", "green"],
+        ["아침 요약", "일시정지", "다음 회차부터 쉬어요.", ""],
+        ["최근 실행 실패", "연결 끊김", "마지막 실행 기록을 확인하세요.", "red"],
+        ["권한 거절", "실행 안 함", "승인이 필요한 요청이라 실행하지 않았어요.", "red"],
+        ["예약 미지원", "사용 불가", "이 서버에서는 예약을 사용할 수 없어요.", ""],
+        ["대화 삭제 차단", "409", "켜진 예약을 모두 끈 뒤 삭제할 수 있어요.", "red"],
+        ["확인 응답 대기", "저장 중", "응답을 기다리는 동안 다시 보낼 수 없어요.", ""],
+        ["응답 유실", "상태 확인", "켜졌는지 확인할 수 없어요.", ""],
+        ["초안 취소", "등록 안 됨", "예약을 실행하지 않았어요.", ""],
+        ["조건 변경", "다시 확인", "다른 기기에서 바꾼 시간을 확인하세요.", ""],
+        ["지금 실행", "실행 중", "현재 대화에서 예약을 실행하고 있어요.", "blue"],
+        ["정기 회차", "건너뜀", "다른 작업이 진행 중이었어요.", ""],
+        ["지금 실행", "거절", "다른 작업이 끝나면 다시 시도하세요.", ""],
+        ["서버 중지", "회차 누락", "지난 회차는 다시 실행하지 않아요.", ""],
+        ["보관 · 복원", "꺼짐", "복원해도 직접 켤 때까지 쉬어요.", ""],
+        ["읽기 전용", "변경 잠김", "확인한 상태를 유지합니다.", ""],
+        ["PM 대화", "프로젝트 자동화", "프로젝트에서 예약을 설정하세요.", ""],
+      ]],
+      ["3. 실행 중인 에이전트", "run · row · hist · note", [
+        ["모아 · 검색 시간 측정", "진행 중", "3분 · 같은 조건으로 측정 중", "blue"],
+        ["두리 · 색인 확인", "대기 중", "선행 작업이 끝나면 시작해요.", ""],
+        ["단비 · 호환성 검사", "한도 차단", "한도 초기화를 기다려요.", "red"],
+        ["모아 · 최근 대화 점검", "이전 · 완료", "대화 8개 확인", ""],
+        ["두리 · 검색 기록 비교", "이전 · 실패", "기록을 읽을 수 없었어요.", "red"],
+        ["단비 · 웹 테스트", "이전 · 취소", "사용자가 취소했어요.", ""],
+        ["관측 불가", "확인할 수 없음", "작업 상태를 불러오지 못했어요. 다시 시도", "red"],
+        ["조회 성공", "0명", "진행하거나 대기 중인 작업이 없어요.", ""],
+        ["조회 중", "불러오는 중", "", ""],
+        ["미지원", "조회 불가", "", ""],
+      ]],
+      ["4. 실행 중인 서버", "run · row · note", [
+        ["대화 검색", "시작 중", "", ""],
+        ["localhost:5173", "실행 중", "이 Mac · 웹 서버", "green"],
+        ["서버 중지", "0개", "", ""],
+        ["실행 실패", "포트 사용 중", "다른 포트로 다시 시작하세요.", "red"],
+      ]],
+      ["5. 결과", "out · row · note", [
+        ["search.html", "산출물", "미리 보기 · 원문", ""],
+        ["검색 테스트", "8개 통과", "12초 · 중앙값 86 ms", "green"],
+        ["보안 차단", "열기 제한", "권한을 확인하기 전에는 내용을 표시하지 않아요.", "red"],
+        ["보고서", "생성 중", "", ""],
+      ]],
+      ["6. 할 일", "row · form · hist", [
+        ["검토 의견 반영", "할 일", "", ""],
+        ["호환성 검사", "진행 중", "", "blue"],
+        ["색인 갱신", "완료", "", "green"],
+        ["중복 확인", "제외", "변경 기록에서 다시 열 수 있어요.", ""],
+      ]],
+      ["7. 변경 파일", "view · row · note", [
+        ["파일 2개", "+38 −12", "search.rs · messages.rs", ""],
+        ["변경 없음", "0개", "", ""],
+        ["비교 실패", "다시 시도", "파일을 읽을 수 없어요.", "red"],
+        ["읽기 전용", "검토만 가능", "", ""],
+      ]],
+      ["8. 이슈 · PR", "row · hist · note", [
+        ["이슈 #124", "열림", "", ""],
+        ["PR #128", "검토 요청", "", ""],
+        ["검사 실패", "수정 필요", "", "red"],
+        ["PR #128", "병합됨", "", "green"],
+      ]],
+      ["9. 실행 화면", "head · view · note", [
+        ["Pixel 10", "내가 제어 중", "뒤로 · 홈 · 키보드 · 화면 캡처 · 확대 · 더 보기", "green"],
+        ["iPhone 16 Pro", "AI 제어 중", "제어 넘겨받기", "blue"],
+        ["Chrome", "보기 전용", "제어 권한이 없어 입력 도구를 숨겨요.", ""],
+        ["연결 끊김", "다시 연결", "오후 1:09 · 마지막 화면 유지", "red"],
+      ]],
+      ["10. 백그라운드 작업 · 이어보기", "run · row · form", [
+        ["검색 테스트", "실행 중", "", "blue"],
+        ["검색 테스트", "완료", "", "green"],
+        ["검색 테스트", "실패", "", "red"],
+        ["다른 기기에서 이어보기", "연결됨", "", ""],
+        ["이어보기", "권한 필요", "", ""],
+        ["이어보기", "연결 끊김", "", ""],
+      ]],
+    ];
+    return h("div", { className: "threadBoard", "data-part": "thread-board" },
+      h("div", { className: "threadPresets" }, presets.map(([label], idx) =>
+        h(Button, { key: label, active: preset === idx, "aria-pressed": preset === idx, onClick: () => setPreset(idx) }, (idx + 1) + " · " + label))),
+      h("div", { className: "threadBoardTop" },
+        h("div", { className: "threadBoardMeta" },
+          h("h4", null, presets[preset][0]),
+          h("p", null, presets[preset][1]),
+          h("code", null, presets[preset][2])),
+        preview()),
+      h("div", { className: "threadBoardSections", "data-part": "thread-feature-board" },
+        categories.map(([heading, tags, items]) =>
+          h("section", { className: "threadBoardSection", key: heading },
+            h("div", { className: "threadRule" }, h("b", null, heading), h("code", null, tags)),
+            h("div", { className: "threadBoardGrid" }, items.map(sampleCard))))));
+  }
+  return { cases, Panel, Schedules, Agents, Board, Settings, Transcript, summary, useExample };
 })();

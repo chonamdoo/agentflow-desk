@@ -5,8 +5,14 @@ const MenuExamples = (() => {
   const kind = Object.hasOwn(kinds, example) ? kinds[example] : "";
   const first = example === "firstProject";
   const side = ["thread", "project", "bot"].includes(kind);
-  const tag = (type, valid = true, target) => valid && kind === type
-    ? { ref:NaraNavigation.connect(target), "data-menu-anchor":type, "data-target-id":target?.id, "data-testid":"trigger-"+type, "aria-haspopup":"menu", "aria-expanded":false }
+  const tag = (type, valid = true, target) => target
+    ? {
+        ref: NaraNavigation.connect(target),
+        "data-menu-anchor": type,
+        "data-target-id": target.id,
+        "aria-haspopup": "menu",
+        ...(valid && kind === type ? { "data-testid": "trigger-" + type, "aria-expanded": false } : {}),
+      }
     : {};
   function useFirstProject() {
     const [state, set] = React.useState(first ? "empty" : "ready");

@@ -27,7 +27,7 @@ function conversationModelExample(state) {
   const notice = { from: handoffModel(origin), to: handoffModel(selected), chain, state, at: 0 };
   return {
     [defaultThreadTitle]: state === "done"
-      ? { selected, chain, records: [notice] }
+      ? { selected, chain: [...chain, handoffModel(selected)], records: [notice] }
       : { selected, chain, pending: notice },
   };
 }
@@ -49,12 +49,16 @@ function useConversationModels(initialState) {
     const { selected, pending, records = [], chain = [] } = current;
     const update = (value) => setThreads((all) => ({ ...all, [thread]: value }));
     const switching = pending?.state === "sending";
+    const sameEntry = (a, b) => a && b && a.id === b.id && (a.badge || "") === (b.badge || "");
     const choose = (next, previous, at) => {
       if (switching) return;
       const from = pending?.from ?? handoffModel(previous);
       const to = handoffModel(next);
-      const sameModel = from.id === to.id && (from.badge || "") === (to.badge || "");
-      const nextChain = pending?.chain ?? (chain.length ? chain : [from]);
+      const sameModel = sameEntry(from, to);
+      const baseChain = chain.length
+        ? (sameEntry(chain[chain.length - 1], from) ? chain : [...chain, from])
+        : [from];
+      const nextChain = pending?.chain ?? baseChain;
       update({
         selected: next,
         records,
@@ -129,8 +133,9 @@ function ConversationTail({ messages, models, blocked, offset = 0 }) {
   const { pending, records, retry, restore } = models;
   for (let index = 0; index <= messages.length; index++) {
     const at = index + offset;
-    const record = records.find((entry) => entry.at === at);
-    if (record) rows.push(e.jsx(ModelHandoff, record, "handoff-" + at));
+    records.filter((entry) => entry.at === at).forEach((record, recIndex) => {
+      rows.push(e.jsx(ModelHandoff, record, "handoff-" + at + "-" + recIndex));
+    });
     if (pending && pending.at === at) {
       rows.push(e.jsx(ModelHandoff, { ...pending, disabled: blocked, onRetry: retry, onRestore: restore }, "pending"));
     }

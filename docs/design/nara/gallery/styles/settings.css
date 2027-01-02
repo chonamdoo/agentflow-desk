@@ -505,7 +505,7 @@ section > button.row:hover,
   margin-top: 19px;
 }
 .full .setpage {
-  padding: clamp(32px, 8vh, 91px) 0 0;
+  padding: 40px 0 0;
 }
 .full .modalhead,
 .full .setcontent {
@@ -531,7 +531,7 @@ section > button.row:hover,
   width: 460px;
 }
 .other .inside {
-  max-height: min(calc(100vh - 60px), 660px);
+  max-height: min(calc(100% - 60px), 660px);
 }
 .otherbody {
   flex: auto;

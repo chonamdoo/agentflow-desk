@@ -109,7 +109,7 @@
     if (kind === "thread") {
       return [
         { type: "item", id: "thr-open", label: "열기" },
-        { type:"item", id:"thr-pin", label:activeMenuOpts.pinned?"고정 해제":"고정하기", meta:isPhone?"":"⇧⌘P", disabled:activeMenuOpts.blocked },
+        { type:"item", id:"thr-pin", label:activeMenuOpts.pinned?"고정 해제":"고정", meta:isPhone?"":"⇧⌘P", disabled:activeMenuOpts.blocked },
         { type: "item", id: "thr-rename", label: "이름 바꾸기…" },
         { type: "sep" },
         { type: "item", id: "thr-link", label: "링크 복사" },
@@ -360,11 +360,21 @@
     if (first) first.focus({ preventScroll: true });
   };
 
-  const attachOpenHandlers = (row, trigger, kind) => {
-    trigger.addEventListener("click", event => {
-      event.stopPropagation();
-      openMenu(kind, trigger, null);
-    });
+  const attachOpenHandlers = (row, trigger, kind, options = {}) => {
+    let suppressClickUntil = 0;
+    if (options.clickOpens) {
+      trigger.addEventListener("click", event => {
+        event.stopPropagation();
+        openMenu(kind, trigger, null);
+      });
+    } else {
+      trigger.addEventListener("click", event => {
+        if (performance.now() < suppressClickUntil) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      }, true);
+    }
     row.addEventListener("contextmenu", event => {
       event.preventDefault();
       openMenu(kind, trigger, { x: event.clientX, y: event.clientY });
@@ -383,9 +393,10 @@
     });
     row.addEventListener("touchstart", event => {
       if (longPressTimer) clearTimeout(longPressTimer);
-      const t = event.touches[0];
+      const t = event.touches?.[0];
       longPressTimer = setTimeout(() => {
         longPressTimer = null;
+        suppressClickUntil = performance.now() + 500;
         openMenu(kind, trigger, t ? { x: t.clientX, y: t.clientY } : null);
       }, 450);
     }, { passive: true });
@@ -414,6 +425,36 @@
       const pt = r ? { x: r.left, y: r.bottom + 4 } : null;
       openMenu("bot", trigger, pt, opts || null);
     };
+
+    const ensureStatus = () => {
+      if (statusEl && statusEl.isConnected) return statusEl;
+      statusEl = document.createElement("div");
+      statusEl.className = "naraPopupStatus";
+      statusEl.setAttribute("role", "status");
+      document.body.append(statusEl);
+      return statusEl;
+    };
+
+    const boundAnchors = new WeakSet();
+    const showcaseKind = { menuBot: "bot", menuThread: "thread", menuProject: "project", menuMessage: "message" }[screen];
+    const bindAnchors = () => {
+      for (const anchor of document.querySelectorAll("[data-menu-anchor]")) {
+        const anchorKind = anchor.dataset.menuAnchor;
+        if (!anchorKind || boundAnchors.has(anchor)) continue;
+        if (showcaseKind && anchor.dataset.testid === "trigger-" + showcaseKind) continue;
+        boundAnchors.add(anchor);
+        ensureStatus();
+        attachOpenHandlers(anchor, anchor, anchorKind, { clickOpens: false });
+      }
+    };
+    const rootEl = document.getElementById("root") || document.body;
+    new MutationObserver(bindAnchors).observe(rootEl, { childList: true, subtree: true });
+    bindAnchors();
+    window.addEventListener("resize", () => {
+      if (!openMenuEl || !lastTriggerEl || params.get("botHeader") === "1") return;
+      const r = lastTriggerEl.getBoundingClientRect();
+      clampPosition(openMenuEl, r.right + 4, r.top);
+    });
     if (!SCREENS.has(screen) && params.get("botHeader") !== "1") return;
 
     const mountBotHeader = () => {
@@ -1084,19 +1125,16 @@
       return;
     }
 
-    const kind = { menuBot:"bot", menuThread:"thread", menuProject:"project", menuMessage:"message" }[screen];
+    const kind = showcaseKind;
     if (!kind) return;
-    statusEl = document.createElement("div");
-    statusEl.className = "naraPopupStatus";
-    statusEl.setAttribute("role", "status");
-    document.body.append(statusEl);
+    ensureStatus();
     const bound = new WeakSet();
     let launched = false;
     const launch = () => {
       const answer = kind === "message";
       const trigger = answer
         ? [...document.querySelectorAll(".historyLog .response,.mobilechat .say0,.historyLog .say0")].at(-1)
-        : document.querySelector('[data-menu-anchor="' + kind + '"]');
+        : document.querySelector('[data-testid="trigger-' + kind + '"]');
       if (!trigger || !trigger.isConnected || !trigger.getBoundingClientRect().width || (answer && !window.naraAnswerMenu)) return false;
       if (bound.has(trigger)) return true;
       bound.add(trigger);
@@ -1109,7 +1147,7 @@
         });
       } else {
         botRowBadgeEl = document.querySelector("[data-part=bot-status]");
-        attachOpenHandlers(trigger, trigger, kind);
+        attachOpenHandlers(trigger, trigger, kind, { clickOpens: true });
       }
       if (launched) return true;
       launched=true;
@@ -1122,11 +1160,6 @@
     };
     new MutationObserver(launch).observe(document.getElementById("root"), {childList:true,subtree:true});
     launch();
-    window.addEventListener("resize", () => {
-      if (!openMenuEl || !lastTriggerEl) return;
-      const r = lastTriggerEl.getBoundingClientRect();
-      clampPosition(openMenuEl, r.right + 4, r.top);
-    });
   };
 
   if (document.readyState === "loading") {

@@ -2,7 +2,7 @@
 
 [시작점](START.md) · [팀 작업 244가지 상태](design-system.html?part=orchestration) · [피처맵](Nara-피처맵.html?feature=F1225) · [계획 승인](Nara-설정-비교.html?screen=teamWork&platform=web&layout=b&teamCase=plan) · [안내문과 발송](Nara-설정-비교.html?screen=teamWork&platform=web&layout=b&teamCase=send) · [휴대폰 대화](Nara-설정-비교.html?screen=teamWork&teamCase=mixed&teamView=chat&platform=phone&layout=a&size=320x480)
 
-2027-01-01 · A01 · 사용자 결정과 [봇 ReAct 루프 도입 검토](t3-thread://v2/cf52ae90-df9d-4d98-aa54-ffbad11bf25b/22a7d074-6a85-4861-8de0-357cf33e265b)를 대조했다. [최신 설계](DECISIONS.md)는 [PM과 제공자 팀](https://github.com/chonamdoo/agentflow-desk/blob/3c593a7343/docs/adr/0041-representative-pm-autonomous-orchestration.md), [계약 §33.3](https://github.com/chonamdoo/agentflow-desk/blob/3c593a7343/design/SPEC/CONTRACTS.md#L3217)과 [§54](https://github.com/chonamdoo/agentflow-desk/blob/3c593a7343/design/SPEC/CONTRACTS.md#L5075)다. 아래에서 제품에 반영된 범위와 개발할 범위를 구분한다. 그림과 상태 전환은 설계 예시다. 실제 팀 생성, 작업 제어, 외부 발송, 모델 호출은 하지 않는다.
+2027-01-01 · A01 · 사용자 결정과 봇 ReAct 루프 도입 검토를 대조했다. [최신 설계](DECISIONS.md)는 [PM과 제공자 팀](https://github.com/chonamdoo/agentflow-desk/blob/3c593a7343/docs/adr/0041-representative-pm-autonomous-orchestration.md), [계약 §33.3](https://github.com/chonamdoo/agentflow-desk/blob/3c593a7343/design/SPEC/CONTRACTS.md#L3217)과 [§54](https://github.com/chonamdoo/agentflow-desk/blob/3c593a7343/design/SPEC/CONTRACTS.md#L5075)다. 아래에서 제품에 반영된 범위와 개발할 범위를 구분한다. 그림과 상태 전환은 설계 예시다. 실제 팀 생성, 작업 제어, 외부 발송, 모델 호출은 하지 않는다.
 
 **여러 일을 맡길 때는 PM과 대화한다.** PM이 일을 나누면 오른쪽 스레드에서 담당자, 대기 이유, 내가 확인할 일, 결과를 본다. 여러 팀원이 답변을 올려 대화가 갈라지지 않게 한다. 필요할 때만 작업을 열어 담당자에게 직접 말할 수 있다.
 

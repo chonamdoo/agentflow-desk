@@ -4921,13 +4921,6 @@ function ZN({ index: l, threadName, network, mobile, onName, onPermission, space
                   onClick: () => menu.open(141),
                 }),
                 e.jsx(FormItem, {
-                  title: i ? "고정 해제" : "고정하기",
-                  sub: i ? "왼쪽 메뉴 위쪽에 고정됨" : "목록 위쪽에 고정",
-                  onClick: () => {
-                    r(!i), se(i ? "대화 고정을 풀었어요." : "대화를 고정했어요.");
-                  },
-                }),
-                e.jsx(FormItem, {
                   title: "이름 바꾸기",
                   sub: c,
                   onClick: () => menu.open(34),

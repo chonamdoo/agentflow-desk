@@ -10760,14 +10760,6 @@ function zD({ line: l }) {
                           }),
                         ],
                       }),
-                      e.jsx(NaraControls.Button, {
-                        type: "button",
-                        "data-testid": "session-info-pin-toggle",
-                        "aria-pressed": Fs,
-                        onClick: () => Xl((te) => !te),
-                        style: Fs ? As : Ut,
-                        children: Fs ? "상단 고정 해제" : "이 대화 상단 고정",
-                      }),
                       Pt !== "none" &&
                         e.jsxs(NaraControls.Button, {
                           type: "button",

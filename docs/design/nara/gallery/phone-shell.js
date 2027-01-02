@@ -430,6 +430,11 @@ function PhoneApp({ network: l }) {
     ),
     [D, Z] = l.conversation,
     [H, U] = l.drafts,
+    [replyTargets, setReplyTargets] = React.useState({}),
+    replyKey = l.project[0] + ":" + D,
+    replyBot = replyTargets[replyKey] ?? "모든 봇",
+    setReplyBot = (next) => setReplyTargets((prev) => ({ ...prev, [replyKey]: next })),
+    showReplyTarget = l.project[0] === -2 || urlParams.has("botRoom") || defaultBots.some(([name]) => name === D),
     W = { ...e1(l, D), theme: l.appearance[0] ? "light" : "dark" },
     q = D === defaultThreadTitle ? x : H[D] || "",
     oe = (Ce) => (D === defaultThreadTitle ? j(Ce) : U((Je) => ({ ...Je, [D]: Ce }))),
@@ -1122,6 +1127,14 @@ function PhoneApp({ network: l }) {
                     D === defaultThreadTitle && zr.includes(currentScreen)
                       ? "메시지 보내기"
                       : "보내기",
+                  replyTarget: showReplyTarget
+                    ? e.jsx(ReplyTargetPicker, {
+                        value: replyBot,
+                        options: ["모든 봇", "자동", ...l.botList.map((bot) => bot[0])],
+                        onChange: setReplyBot,
+                        disabled: h,
+                      })
+                    : null,
                   model: e.jsx(ModelModes.Trigger, {
                     library:l.accountExample,
                     choice:currentModel, phone:true, disabled:h || models.switching, onOpen:()=>setChooseOpen(true),

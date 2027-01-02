@@ -565,7 +565,7 @@ function draw(){
   if(current==='galleryFirstRun'&&new URLSearchParams(location.search).get('details')==='1')options.set('details','1')
  }
  if(current==='listen'&&new URLSearchParams(location.search).get('recording')==='1')options.set('recording','1')
- const _qp=new URLSearchParams(location.search);if(['jump','action949','action950'].includes(current)){if(_qp.get('room')==='1')options.set('room','1');if(_qp.has('turns'))options.set('turns',_qp.get('turns'))}for(const _k of ['touchOnly','botContext','quotePopover','copied','menu','attachDemo','sideChatOpen']){if(_qp.has(_k))options.set(_k,_qp.get(_k))}
+ const _qp=new URLSearchParams(location.search);if(['jump','action949','action950'].includes(current)){if(_qp.get('room')==='1')options.set('room','1');if(_qp.has('turns'))options.set('turns',_qp.get('turns'))}for(const _k of ['touchOnly','botContext','botRoom','quotePopover','copied','menu','attachDemo','sideChatOpen']){if(_qp.has(_k))options.set(_k,_qp.get(_k))}
  if(current==='action950')options.set('touchOnly','1')
  if(isPhone)options.set('phone',i?'ios':'android')
  if(platform.value==='web')options.set('web','1');if(mobileWeb)options.set('phone','web')

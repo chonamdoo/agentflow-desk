@@ -108,36 +108,78 @@ const NaraViewerFrame = (() => {
     return { name: filenames[type], kind: kinds[type], raw: rawValues[type], body, variants: variantsByType[type] || null };
   }
 
-  function Viewer({ type = 0, variant = 0, state = 0, mode = 0, onMode, onRetry }) {
+  function Viewer({ type = 0, variant = 0, state = 0, mode, onMode, onRetry, className, expandLabel, rawOverride, bodyOverride, titleOverride, hideDock = false }) {
     const [rawMode, setRaw] = React.useState(false);
     const [copied, setCopied] = React.useState(false);
+    const [localMode, setLocalMode] = React.useState(0);
+    const activeMode = onMode ? (mode ?? 0) : localMode;
+    const setMode = next => (onMode ? onMode(next) : setLocalMode(next));
+    const dialogRef = React.useRef(null);
+    const zoomBtnRef = React.useRef(null);
     const payload = describePayload(type, variant);
+    const rawValue = rawOverride ?? payload.raw;
+    const displayName = titleOverride || payload.name;
     const errorInfo = [
       null,
       ["archive.bin", "바이너리 파일", "내용을 미리 볼 수 없어요."],
       ["tool.exe", "실행 파일 차단", "실행 파일은 자동으로 열지 않아요."],
       ["unlinked.html", "HTML 출처를 확인할 수 없음", "현재 대화에 연결된 결과만 열 수 있어요."],
       ["events.log", "크기 초과", "미리 보기 크기 제한을 넘었어요."],
-      [payload.name, "불러오는 중", "파일 내용을 확인하고 있어요."],
+      [displayName, "불러오는 중", "파일 내용을 확인하고 있어요."],
       ["empty.md", "빈 파일", "표시할 내용이 없어요."],
-      [payload.name, "파일을 열 수 없음", "연결 상태를 확인한 뒤 다시 시도하세요."],
+      [displayName, "파일을 열 수 없음", "연결 상태를 확인한 뒤 다시 시도하세요."],
     ][state];
     React.useEffect(() => { setRaw(false); setCopied(false); }, [type, variant, state]);
-    const canRaw = !state && payload.raw !== null;
+    React.useEffect(() => {
+      if (activeMode !== 2) return;
+      const dialog = dialogRef.current;
+      if (dialog && !dialog.open) dialog.showModal();
+      const onKeyDown = event => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          dialog?.close();
+        }
+      };
+      window.addEventListener("keydown", onKeyDown, true);
+      return () => window.removeEventListener("keydown", onKeyDown, true);
+    }, [activeMode]);
+    const canRaw = !state && rawValue !== null;
     const copy = async () => {
       if (!canRaw) return;
-      const res = await SentMessage.copy(payload.raw);
+      const res = await SentMessage.copy(rawValue);
       if (res.ok) setCopied(true);
     };
-    return h("div", { className: "vfFrame", "data-part": "viewer-frame", "data-kind": payload.kind, "data-state": displayStates[state], "data-mode": ["inline", "dock", "expand"][mode] },
-      h("div", { className: "vfHead" },
-        h("div", { className: "vfTitle" }, h(Glyph, { name: state > 0 && state < 4 ? "lock" : "code", size: 16 }), h("b", null, errorInfo ? errorInfo[0] : payload.name)),
+    const modeName = ["inline", "dock", "expand"][activeMode];
+    const renderFrame = (inModal) =>
+      h("div", {
+        className: joinClasses("vfFrame", className, inModal && "isExpand", activeMode === 1 && !inModal && "isDock"),
+        "data-part": "viewer-frame",
+        "data-kind": payload.kind,
+        "data-state": displayStates[state],
+        "data-mode": inModal ? "expand" : modeName,
+      },
+      h("header", { className: "vfHead" },
+        h("div", { className: "vfTitle" }, h(Glyph, { name: state > 0 && state < 4 ? "lock" : "code", size: 16 }), h("b", null, errorInfo ? errorInfo[0] : displayName)),
         h("div", { className: "vfTools" },
           h(Button, { active: !rawMode, "aria-pressed": !rawMode, onClick: () => setRaw(false) }, "미리 보기"),
           h(Button, { active: rawMode, "aria-pressed": rawMode, disabled: !canRaw, onClick: () => setRaw(true) }, "원문"),
           h(Button, { disabled: !canRaw, onClick: copy }, copied ? "복사됨" : "복사"),
-          h(Button, { icon: () => h(Glyph, { name: mode === 2 ? "minus" : "big" }), title: mode === 2 ? "확대 닫기" : "확대", onClick: () => onMode?.(mode === 2 ? 0 : 2) }),
-          h(Button, { icon: () => h(Glyph, { name: mode === 1 ? "x" : "panel" }), title: mode === 1 ? "옆 칸 닫기" : "옆 칸 열기", onClick: () => onMode?.(mode === 1 ? 0 : 1) }))),
+          h(NaraControls.Button, {
+            type: "button",
+            ref: inModal ? null : zoomBtnRef,
+            className: "icon fileZoom",
+            "aria-label": inModal ? "미리 보기 닫기" : (expandLabel || "확대"),
+            title: inModal ? "확대 닫기" : "확대",
+            onClick: () => (inModal ? dialogRef.current?.close() : setMode(2)),
+          }, h(Glyph, { name: inModal ? "x" : "big" })),
+          !hideDock && !inModal && h(NaraControls.Button, {
+            type: "button",
+            className: "icon",
+            "aria-label": activeMode === 1 ? "옆 칸 닫기" : "옆 칸 열기",
+            title: activeMode === 1 ? "옆 칸 닫기" : "옆 칸 열기",
+            onClick: () => setMode(activeMode === 1 ? 0 : 1),
+          }, h(Glyph, { name: activeMode === 1 ? "x" : "panel" })))),
       h("div", { className: "vfBody" },
         errorInfo
           ? h("div", { className: "vfEmpty", role: state === 7 ? "alert" : "status" },
@@ -145,7 +187,27 @@ const NaraViewerFrame = (() => {
               h("b", null, errorInfo[1]),
               h("small", null, errorInfo[2]),
               state === 7 && onRetry && h(Button, { className: "textAction", "data-priority": "primary", onClick: onRetry }, "다시 시도"))
-          : rawMode ? h("pre", { className: "vfCode" }, payload.raw) : payload.body));
+          : rawMode ? h("pre", { className: "vfCode", tabIndex: 0 }, rawValue) : (bodyOverride || payload.body)));
+    const mainView = activeMode === 1
+      ? h("div", { className: "vfWorkspace", "data-mode": "dock" },
+          h("div", { className: "vfChatContext" },
+            h("small", null, "대화 본문"),
+            h("p", null, "옆 칸에서 결과를 열어 둔 채 대화를 계속 읽고 답장할 수 있어요."),
+            h("div", { className: "vfContextChip" }, h(Glyph, { name: "code", size: 14 }), h("span", null, displayName), h("small", null, "옆 칸 열림"))),
+          h("div", { className: "vfDockPane" }, renderFrame(false)))
+      : renderFrame(false);
+    return h(React.Fragment, null,
+      mainView,
+      activeMode === 2 && h(NaraControls.Dialog, {
+        className: "vfModalDialog previewLarge",
+        ref: dialogRef,
+        "aria-label": displayName + " 크게 보기",
+        onClick: event => { if (event.target === dialogRef.current) dialogRef.current.close(); },
+        onClose: () => {
+          setMode(0);
+          zoomBtnRef.current?.focus({ preventScroll: true });
+        },
+      }, renderFrame(true)));
   }
 
   function Showcase() {

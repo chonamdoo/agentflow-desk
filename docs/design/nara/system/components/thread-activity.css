@@ -71,3 +71,73 @@
 [data-part="thread-activity"] :is([data-result="failed"],[data-result="denied"],[data-result="rejected"],[data-status="실패"] small) {
   color:var(--red);
 }
+.threadBoard, .threadBoardSections, .threadBoardSection, .threadBoardMeta {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--s3u);
+  min-inline-size: 0;
+}
+.threadPresets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s1_5u);
+}
+.threadPresets button {
+  padding-inline: var(--s2_5u);
+  min-block-size: var(--sz-button-min);
+  border-radius: var(--r2);
+  background: var(--lift);
+  color: var(--fg2);
+  font-size: var(--t2);
+}
+.threadPresets button[aria-pressed="true"] {
+  background: var(--sel);
+  color: var(--fg);
+  font-weight: 600;
+}
+.threadBoardTop {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(240px, 320px);
+  gap: var(--s4u);
+  align-items: start;
+}
+@media (max-width: 720px) {
+  .threadBoardTop { grid-template-columns: minmax(0, 1fr); }
+}
+.threadBoardMeta h4, .threadBoardMeta p { margin: 0; }
+.threadBoardMeta p { color: var(--fg2); font-size: var(--t2); }
+.threadBoardMeta code, .threadBoardSection code { color: var(--fg3); font-size: var(--t1); }
+.threadBoardRail {
+  display: grid;
+  gap: var(--s2u);
+  padding: var(--s3u);
+  border-radius: var(--r4);
+  background: var(--s1);
+  border: var(--border-hairline) solid var(--line);
+}
+.threadBoardRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2u);
+  padding: var(--s1_5u) 0;
+  font-size: var(--t2);
+}
+.threadBoardGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: var(--s2u);
+}
+.threadBoardSample {
+  display: grid;
+  gap: var(--s1u);
+  padding: var(--s2_5u) var(--s3u);
+  border-radius: var(--r3);
+  background: var(--lift);
+  border: var(--border-hairline) solid var(--line);
+  font-size: var(--t2);
+}
+.threadBoardSample small { color: var(--fg3); font-size: var(--t1); }
+.threadBoard .tone-blue { color: var(--blue); }
+.threadBoard .tone-green { color: var(--green); }
+.threadBoard .tone-red { color: var(--red); }

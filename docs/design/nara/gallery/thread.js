@@ -88,8 +88,11 @@ function ComposerArea({
   const z = x === defaultThreadTitle,
     naraNarrowJump = currentScreen === "action950",
     w = j === -2 ? x : "한결",
-    [replyBot, setReplyBot] = React.useState("모든 봇"),
-    showReplyTarget = j === -2 || currentScreen === "group" || urlParams.has("botRoom"),
+    [replyTargets, setReplyTargets] = React.useState({}),
+    replyKey = j + ":" + x,
+    replyBot = replyTargets[replyKey] ?? "모든 봇",
+    setReplyBot = (next) => setReplyTargets((prev) => ({ ...prev, [replyKey]: next })),
+    showReplyTarget = j === -2 || urlParams.has("botRoom"),
     N = (D, Z) =>
       e.jsxs("div", {
         className: "response",

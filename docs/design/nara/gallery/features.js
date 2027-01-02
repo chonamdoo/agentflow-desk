@@ -732,98 +732,47 @@ const k9 = [
 ].join(`
 `);
 function N9() {
-  const [l, i] = React.useState(!1),
-    [r, c] = React.useState(!1),
-    u = React.useRef(),
-    d = React.useRef();
-  React.useEffect(() => {
-    if (!r) return;
-    u.current.showModal();
-    const x = (j) => {
-      var p;
-      j.key === "Escape" &&
-        (j.preventDefault(), j.stopImmediatePropagation(), (p = u.current) == null || p.close());
-    };
-    return (
-      window.addEventListener("keydown", x, !0), () => window.removeEventListener("keydown", x, !0)
-    );
-  }, [r]);
-  const h = (x) =>
-    e.jsxs("div", {
-      className: "htmlResult",
+  return e.jsx(NaraViewerFrame.Viewer, {
+    type: 0,
+    className: "htmlResult",
+    titleOverride: "search.html",
+    expandLabel: "HTML 확대",
+    rawOverride: k9,
+    bodyOverride: e.jsxs("section", {
+      className: "htmlContent",
       children: [
-        e.jsxs("header", {
+        e.jsx("h2", { children: JC }),
+        e.jsxs("table", {
           children: [
-            e.jsx(dk, { size: 17 }),
-            e.jsx("b", { children: "search.html" }),
-            e.jsx("span", { className: "grow" }),
-            ["미리 보기", "원문"].map((j, p) =>
-              e.jsx(NaraControls.Button, { "aria-pressed": l === !!p, onClick: () => i(!!p), children: j }, j),
-            ),
-            e.jsx(NaraControls.Button, {
-              className: "fileZoom",
-              ref: x ? null : d,
-              onClick: () => (x ? u.current.close() : c(!0)),
-              "aria-label": x ? "미리 보기 닫기" : "HTML 확대",
-              title: x ? "닫기" : "확대",
-              children: x ? e.jsx(or, { size: 17 }) : e.jsx(ck, { size: 16 }),
+            e.jsx("thead", {
+              children: e.jsxs("tr", {
+                children: [
+                  e.jsx("th", { children: "측정값" }),
+                  e.jsx("th", { children: "개선 전" }),
+                  e.jsx("th", { children: "개선 후" }),
+                ],
+              }),
+            }),
+            e.jsx("tbody", {
+              children: KC.map(([j, p, y]) =>
+                e.jsxs(
+                  "tr",
+                  {
+                    children: [
+                      e.jsx("th", { scope: "row", children: j }),
+                      e.jsxs("td", { children: [p, " ms"] }),
+                      e.jsxs("td", { children: [e.jsxs("strong", { children: [y, " ms"] })] }),
+                    ],
+                  },
+                  j,
+                ),
+              ),
             }),
           ],
         }),
-        l
-          ? e.jsx("pre", { tabIndex: 0, children: k9 })
-          : e.jsxs("section", {
-              className: "htmlContent",
-              children: [
-                e.jsx("h2", { children: JC }),
-                e.jsxs("table", {
-                  children: [
-                    e.jsx("thead", {
-                      children: e.jsxs("tr", {
-                        children: [
-                          e.jsx("th", { children: "측정값" }),
-                          e.jsx("th", { children: "개선 전" }),
-                          e.jsx("th", { children: "개선 후" }),
-                        ],
-                      }),
-                    }),
-                    e.jsx("tbody", {
-                      children: KC.map(([j, p, y]) =>
-                        e.jsxs(
-                          "tr",
-                          {
-                            children: [
-                              e.jsx("th", { scope: "row", children: j }),
-                              e.jsxs("td", { children: [p, " ms"] }),
-                              e.jsx("td", { children: e.jsxs("strong", { children: [y, " ms"] }) }),
-                            ],
-                          },
-                          j,
-                        ),
-                      ),
-                    }),
-                  ],
-                }),
-                e.jsx("p", { children: "대화 1만 건 · 같은 검색어로 20회 측정" }),
-              ],
-            }),
+        e.jsx("p", { children: "대화 1만 건 · 같은 검색어로 20회 측정" }),
       ],
-    });
-  return e.jsxs(e.Fragment, {
-    children: [
-      h(!1),
-      r &&
-        e.jsx(NaraControls.Dialog, {
-          className: "previewLarge",
-          ref: u,
-          "aria-label": "search.html 크게 보기",
-          onClose: () => {
-            var x;
-            c(!1), (x = d.current) == null || x.focus({ preventScroll: !0 });
-          },
-          children: h(!0),
-        }),
-    ],
+    }),
   });
 }
 function w9({ mode: l, blocked: i }) {

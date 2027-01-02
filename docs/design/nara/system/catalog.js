@@ -26,7 +26,7 @@ const NaraCatalog = (() => {
     modelModes: ["대화", "모델별 모드", "입력창과 선택 목록이 같은 값을 표시해요. 지원 여부는 예시이며 실제로는 모델·계정·연결 환경에 따라 달라요."],
     handoff: ["대화", "모델 변경", "다른 프로바이더를 고르면 대화에서 이어받는 시점과 다음 동작을 알려요."],
     ...Object.fromEntries(Object.values(NaraFlows.entries).map(item=>[item.screen,[item.group,item.name,item.description]])),
-    threadActivity: ["작업", "대화 예약과 에이전트", "현재 대화의 예약과 진행 중인 작업을 확인하세요."],
+    threadActivity: ["작업", "우측 스레드 · 예약과 에이전트", "우측 스레드 5종 조합, 10개 기능 상태, 현재 대화의 예약과 에이전트를 확인하세요."],
     orchestration: ["작업", "PM과 작업자", "승인, 담당자별 진행, 결과와 근거를 확인하세요."],
   };
   const requested = urlParams.get("part") === "improve" ? "projectProposals" : urlParams.get("part");
@@ -229,6 +229,8 @@ const NaraCatalog = (() => {
   function Activity() {
     const model=ThreadActivity.useExample("confirm");
     return h(React.Fragment,null,
+      h(Case,{title:"우측 스레드 조합 5종 · 기능별 상태",code:"thread-board",full:true,url:screen("thread")},
+        h(ThreadActivity.Board)),
       h(CaseSelect,{id:"threadActivity",items:ThreadActivity.cases,value:model.current,set:model.reset,label:"스레드 상태"}),
       h(Case,{title:model.sample.label,code:"activity-"+model.current,url:screen("threadActivity",{activityCase:model.current})},
         h("div",{className:"rail dsTeam"},h(ThreadActivity.Panel,{model,key:model.current}))));

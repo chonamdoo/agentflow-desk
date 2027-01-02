@@ -486,7 +486,7 @@ function NM({ line: l }) {
       conflictMode: null,
       notice: r.retryActive ? "이전 요청의 전송 결과를 확인하지 못했어요." : "",
     })),
-    [de, B] = NaraGroupMembers.useRoomValue(p, { id: "auto", label: "자동 (기본)" }),
+    [de, B] = NaraGroupMembers.useRoomValue(p, { id: "all", label: "모든 봇" }),
     [Y, Q] = React.useState(!!r.showReplyOpen),
     [ee, ce] = React.useState(!!r.showErrorFull),
     [O, ne] = React.useState(!1),
@@ -564,8 +564,8 @@ function NM({ line: l }) {
                     : "",
     Fs = React.useMemo(
       () => [
-        { id: "auto", label: "자동 (기본)" },
         { id: "all", label: "모든 봇" },
+        { id: "auto", label: "자동" },
         ...Rt.memberIds.map(($) => {
           const Ye = Wa.find((yt) => yt.id === $);
           return { id: $, label: Ye ? Ye.name : $ };
@@ -642,7 +642,7 @@ function NM({ line: l }) {
       j(rooms => rooms.map(room => room.id === original.id && !NaraGroupMembers.changed(room, original)
         ? { ...room, memberIds:ids, revision:original.revision+1 } : room));
       if (de.id !== "auto" && de.id !== "all" && !ids.includes(de.id))
-        B({id:"auto",label:"자동 (기본)"});
+        B({id:"auto",label:"자동"});
       closeMembers();
     },
     Ln = ($) => {
@@ -1582,11 +1582,11 @@ function NM({ line: l }) {
                   className: "bar",
                   style: as,
                   children: [
-                    e.jsx(NaraControls.Button, {
-                      type: "button",
+                    e.jsx(Button, {
+                      icon: Sa,
+                      title: "첨부",
                       disabled: An,
                       onClick: () => oe(($) => !$),
-                      children: "도구",
                     }),
                     e.jsxs(NaraControls.Button, {
                       ref: Cs,
@@ -1598,7 +1598,7 @@ function NM({ line: l }) {
                       disabled: An,
                       style: { paddingInline: "var(--s3u)" },
                       onClick: () => Q(($) => !$),
-                      children: ["답장할 봇: ", de.label],
+                      children: ["답장: ", de.label, e.jsx(Er, { size: 14 })],
                     }),
                     e.jsxs(NaraControls.Label, {
                       style: {

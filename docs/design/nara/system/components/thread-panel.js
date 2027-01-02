@@ -257,7 +257,7 @@ function ThreadPanel({
     ] }) : He,
       threadActivity: activity ? e.jsx(ThreadActivity.Panel, { model: activity, blocked: v }) : He,
       schedulesView: activity ? e.jsx(ThreadActivity.Schedules, { model: activity, blocked: v }) : He,
-      agentsView: activity ? e.jsx(ThreadActivity.Agents, { model: activity }) : He,
+      agentsView: activity ? e.jsx(ThreadActivity.Agents, { model: activity, standalone: true }) : He,
       progressView: e.jsxs(e.Fragment, {
         children: [
           bt
@@ -437,6 +437,11 @@ function ThreadPanel({
             onClick: () => Z("prView"),
           }),
           e.jsx(SettingRow, {
+            title: "검색 색인 초기화 정리",
+            icon: am,
+            sub: "PR #125 · 병합됨",
+          }),
+          e.jsx(SettingRow, {
             title: "검색 속도 개선",
             icon: bx,
             sub: "이슈 #124 · 열림",
@@ -452,22 +457,29 @@ function ThreadPanel({
           Le("diffView", Fc, null, "2개"),
         ],
       }),
-      diffView: e.jsx(e.Fragment, {
-        children: gm.map(([Me, tt, it]) =>
-          e.jsxs(
-            SettingRow,
-            {
-              title: Me,
-              icon: Fc,
-              onClick: p ? () => p(0) : void 0,
-              children: [
-                e.jsx("span", { className: "positive", children: tt }),
-                e.jsx("span", { className: "negative", children: it }),
-              ],
-            },
-            Me,
+      diffView: e.jsxs(e.Fragment, {
+        children: [
+          gm.map(([Me, tt, it]) =>
+            e.jsxs(
+              SettingRow,
+              {
+                title: Me,
+                icon: Fc,
+                onClick: p ? () => p(0) : void 0,
+                children: [
+                  e.jsx("span", { className: "positive", children: tt }),
+                  e.jsx("span", { className: "negative", children: it }),
+                ],
+              },
+              Me,
+            ),
           ),
-        ),
+          v &&
+            e.jsx("p", {
+              role: "alert",
+              children: "비교 실패 · 파일을 읽을 수 없어요. 연결을 확인한 뒤 다시 시도하세요.",
+            }),
+        ],
       }),
       hostView: e.jsxs(e.Fragment, {
         children: [
@@ -493,6 +505,7 @@ function ThreadPanel({
             onClick: () => Z("liveView"),
           }),
           e.jsx("p", { children: "이 Mac에서 실행 중" }),
+          e.jsx("small", { children: "포트 사용 중 오류가 나면 다른 포트로 다시 시작할 수 있어요." }),
         ],
       }),
       assignView: e.jsxs(e.Fragment, {

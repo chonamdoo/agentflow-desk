@@ -4,7 +4,7 @@ const BotGuidance = (() => {
     paused:{ label:"봇 일시 정지", paused:true },
     empty:{ label:"예약 없음", empty:true },
     readOnly:{ label:"보기 전용", readOnly:true },
-    hold:{ label:"전체 멈춤 상태", hold:true },
+    hold:{ label:"자동 작업 잠김", hold:true },
     failed:{ label:"기준 변경 거절", failed:true },
   };
   const cases = new Set(["action565","action566","action567"]);
@@ -22,7 +22,7 @@ const BotGuidance = (() => {
         onDismiss && h(Button, { icon:or, title:"닫기", "data-testid":"bot-onboarding-dismiss-btn", onClick:onDismiss })),
       h("p",{role:"status"},onboarding ? "대화를 시작하거나 외부 연결과 예약을 확인하세요." :
         sample.paused ? "봇 설정에서 다시 시작할 수 있어요." : changed ? "위험할 때만 확인" : "매번 확인"),
-      locked && h("p",{className:"modeNote"},sample.hold ? "전체 멈춤 중에는 변경할 수 없어요." : "보기 전용으로 연결했어요."),
+      locked && h("p",{className:"modeNote"},sample.hold ? "자동 작업이 잠겨 있어 변경할 수 없어요." : "보기 전용으로 연결했어요."),
       failed && h("p",{role:"alert",className:"negative"},"확인 기준을 바꾸지 못했어요. 기존 설정을 다시 불러왔어요."),
       h("div",{className:"guideLinks"},
         navigate("외부 연결","bot-onboarding-connect-btn",onConnect),

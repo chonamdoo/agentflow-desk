@@ -54,7 +54,8 @@ dialog.composerTools {
   position: relative;
   display: inline-flex;
   align-items: center;
-  flex: none;
+  flex: 0 1 auto;
+  min-inline-size: 0;
 }
 [data-part="reply-target"] {
   display: inline-flex;
@@ -67,6 +68,14 @@ dialog.composerTools {
   color: var(--fg2);
   font-size: var(--t2);
   white-space: nowrap;
+}
+[data-part="input"].phonewrite .replyTargetWrap {
+  max-inline-size: 136px;
+}
+[data-part="input"].phonewrite [data-part="reply-target"] {
+  max-inline-size: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 [data-part="reply-target"]:hover {
   background: var(--s3);
