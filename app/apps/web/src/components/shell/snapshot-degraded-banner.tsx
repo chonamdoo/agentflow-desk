@@ -31,11 +31,16 @@ export function SnapshotDegradedBanner() {
   const { lang } = useI18n();
   const unreadableCount = useSnapshotDiagnosticsStore((s) => s.unreadableCount);
   const unreadableByKind = useSnapshotDiagnosticsStore((s) => s.unreadableByKind);
-  const snapshotSeq = useSnapshotDiagnosticsStore((s) => s.snapshotSeq);
-  const dismissedSeq = useSnapshotDiagnosticsStore((s) => s.dismissedSeq);
+  const errorFingerprint = useSnapshotDiagnosticsStore((s) => s.errorFingerprint);
+  const dismissedFingerprint = useSnapshotDiagnosticsStore((s) => s.dismissedFingerprint);
   const dismissBanner = useSnapshotDiagnosticsStore((s) => s.dismissBanner);
 
-  if (unreadableCount <= 0 || dismissedSeq === snapshotSeq) return null;
+  if (
+    unreadableCount <= 0 ||
+    (errorFingerprint !== null && dismissedFingerprint === errorFingerprint)
+  ) {
+    return null;
+  }
 
   const title =
     lang === "ko"

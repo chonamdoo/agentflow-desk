@@ -437,40 +437,15 @@ function resolveProviderDroppedInfo(
 ): ProviderDroppedModelsInfo | null {
   if (!provider) return null;
   const fromStore = storeMap[provider.id];
-  if (fromStore && fromStore.count > 0) return fromStore;
-  const direct = provider.droppedModels;
-  if (!direct || direct.count <= 0) return null;
-  const reasonSet = new Set<string>();
-  for (const r of direct.reasons) {
-    const trimmed = r.trim();
-    if (trimmed.length > 0) reasonSet.add(trimmed);
-  }
-  for (const item of direct.items ?? []) {
-    const trimmed = item.reason?.trim();
-    if (trimmed) reasonSet.add(trimmed);
-  }
-  const reasons = [...reasonSet];
+  if (!fromStore || fromStore.count <= 0) return null;
   return {
-    count: direct.count,
-    serverCount: direct.count,
-    clientMalformedCount: 0,
-    reasons,
-    serverReasonMissing: reasons.length === 0,
-    items: (direct.items ?? []).map((item) => ({
-      id: item.id ?? null,
-      reason: item.reason?.trim() || null,
-    })),
-    defaultModelDropped: false,
-    droppedDefaultId: null,
-    allDropped: provider.models.length === 0 && direct.count > 0,
+    ...fromStore,
+    allDropped: provider.models.length === 0 && fromStore.count > 0,
   };
 }
 
 function formatDroppedModelsLine(info: ProviderDroppedModelsInfo, lang: "ko" | "en"): string {
-  const reasonParts: string[] = [...info.reasons];
-  if (info.clientMalformedCount > 0) {
-    reasonParts.push(lang === "ko" ? "응답 형식을 읽지 못했어요" : "unreadable response format");
-  }
+  const reason = lang === "ko" ? "응답 형식을 읽지 못했어요" : "unreadable response format";
   const prefix = info.allDropped
     ? lang === "ko"
       ? `서버가 보낸 모델 ${info.count}개를 모두 목록에서 뺐어요`
@@ -478,14 +453,7 @@ function formatDroppedModelsLine(info: ProviderDroppedModelsInfo, lang: "ko" | "
     : lang === "ko"
       ? `모델 ${info.count}개를 목록에서 뺐어요`
       : `${info.count} model${info.count === 1 ? "" : "s"} omitted from this list`;
-  if (reasonParts.length > 0) {
-    return lang === "ko"
-      ? `${prefix} · 사유: ${reasonParts.join(", ")}`
-      : `${prefix} · reason: ${reasonParts.join(", ")}`;
-  }
-  return lang === "ko"
-    ? `${prefix} · 사유를 받지 못했어요`
-    : `${prefix} · no reason provided by server`;
+  return lang === "ko" ? `${prefix} · 사유: ${reason}` : `${prefix} · reason: ${reason}`;
 }
 
 function ConnectedModelPicker({
@@ -694,7 +662,6 @@ function ConnectedModelPicker({
           data-testid="model-picker-dropped-models-notice"
           data-dropped-count={tabDropped.count}
           data-all-dropped={tabDropped.allDropped ? "true" : "false"}
-          data-reason-missing={tabDropped.serverReasonMissing ? "true" : "false"}
           className="mb-1.5 rounded-md border border-[var(--line)] bg-[var(--s2)] px-2.5 py-1.5 text-[length:var(--t-2xs)] leading-relaxed text-[var(--fg2)]"
         >
           {formatDroppedModelsLine(tabDropped, lang)}
@@ -1286,9 +1253,14 @@ function ConnectedModelPicker({
   };
   const triggerReady =
     !provider ||
-    providerConnectionNotice(provider, providerAvailability(provider.id, checks), effectiveAccounts, {
-      allModelsDropped: shownDropped?.allDropped ?? false,
-    }) === null;
+    providerConnectionNotice(
+      provider,
+      providerAvailability(provider.id, checks),
+      effectiveAccounts,
+      {
+        allModelsDropped: shownDropped?.allDropped ?? false,
+      },
+    ) === null;
 
   const trigger = (
     <PickerTrigger
@@ -1392,13 +1364,11 @@ function ConnectedModelPicker({
         />
       )}
       {bodyContent ??
-        (openTabs.length === 0 ? (
+        (providers.length === 0 ? (
           <div className="flex w-72 flex-col items-center gap-2 px-4 py-6 text-center text-xs text-muted-foreground max-sm:w-full">
-            {roleBlocked.length === 0 && (
-              <p data-testid="model-picker-empty-message">
-                {emptyState?.message ?? "연결된 프로바이더가 없어요. 러너 상태를 확인해 주세요."}
-              </p>
-            )}
+            <p data-testid="model-picker-empty-message">
+              {emptyState?.message ?? "연결된 프로바이더가 없어요. 러너 상태를 확인해 주세요."}
+            </p>
             {!emptyState?.hideConnectShortcut && (
               <button
                 type="button"
@@ -1409,6 +1379,44 @@ function ConnectedModelPicker({
                 프로바이더 연결 <ArrowRight className="size-3" aria-hidden />
               </button>
             )}
+          </div>
+        ) : openTabs.length === 0 ? (
+          <div className="grid min-h-0 flex-1 grid-cols-[53px_minmax(0,1fr)] max-sm:flex max-sm:flex-col">
+            <div className="contents max-sm:flex max-sm:min-h-0 max-sm:flex-1">
+              <ProviderRail
+                tabs={tabs.filter((item) => item.kind === "provider")}
+                selectedId=""
+                onSelect={() => {}}
+                onFocusSearch={() => {}}
+                onHandoff={
+                  handoff
+                    ? (id) => {
+                        openPicker(false);
+                        handoff.onHandoff(id);
+                      }
+                    : undefined
+                }
+                accountDisplays={railAccountDisplays}
+              />
+              <div className="flex min-w-0 flex-1 flex-col items-center justify-center gap-2 px-4 py-6 text-center text-xs text-muted-foreground">
+                {(emptyState?.message || roleBlocked.length === 0) && (
+                  <p data-testid="model-picker-empty-message">
+                    {emptyState?.message ??
+                      "연결된 프로바이더가 없어요. 러너 상태를 확인해 주세요."}
+                  </p>
+                )}
+                {!emptyState?.hideConnectShortcut && (
+                  <button
+                    type="button"
+                    data-testid="model-picker-connect-shortcut"
+                    onClick={() => navigateToConnection("setup")}
+                    className="nara-focus-inset inline-flex items-center gap-1 rounded-[var(--r-md)] px-2 py-1 font-medium text-[var(--fg)] outline-none hover:bg-[var(--hov)]"
+                  >
+                    프로바이더 연결 <ArrowRight className="size-3" aria-hidden />
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
         ) : (
           <div

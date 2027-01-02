@@ -403,9 +403,7 @@ function Workspace() {
   const hasDockPanel = Boolean(sideChatParentId && (hasSessionDock || hasSideChat || hasChild));
   const panelSession = currentSession ?? projectChat ?? activeOrchestratorSession;
   const panel =
-    sideChatParentId && (hasDockPanel || hasOverviewPanel(panelSession))
-      ? sideChatParentId
-      : null;
+    sideChatParentId && (hasDockPanel || hasOverviewPanel(panelSession)) ? sideChatParentId : null;
   const mirrorPreserveKey = `${liveMirrorActive ? 1 : 0}:${keepRightInlineAfterMirror ? 1 : 0}`;
   if (prevMirrorPreserveKeyRef.current !== mirrorPreserveKey) {
     prevMirrorPreserveKeyRef.current = mirrorPreserveKey;

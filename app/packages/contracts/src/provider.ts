@@ -136,25 +136,12 @@ function dropUnreadableModels(raw: unknown): unknown {
 
 export const ModelInfoList = z.preprocess(dropUnreadableModels, z.array(ModelInfo));
 
-export const DroppedModelEntry = z.object({
-  id: z.string().nullable().optional(),
-  reason: z.string().nullable().optional(),
-});
-export type DroppedModelEntry = z.infer<typeof DroppedModelEntry>;
-
-export const DroppedModelsSummary = z.object({
-  count: z.int().nonnegative(),
-  reasons: z.array(z.string()).default([]),
-  items: z.array(DroppedModelEntry).optional(),
-});
-export type DroppedModelsSummary = z.infer<typeof DroppedModelsSummary>;
-
+/** Static description of a provider adapter as loaded by a runner. */
 export const ProviderInfo = z.object({
   id: ProviderId,
   displayName: z.string(),
   capabilities: ProviderCapabilities,
   models: ModelInfoList.default([]),
-  droppedModels: DroppedModelsSummary.optional().catch(undefined),
 });
 export type ProviderInfo = z.infer<typeof ProviderInfo>;
 

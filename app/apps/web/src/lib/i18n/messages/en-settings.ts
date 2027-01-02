@@ -97,8 +97,7 @@ export const enSettings = {
   "models.refresh": "Refresh",
   "models.needsReadOnly":
     "{name}: can't enforce read-only, so it can't run the orchestrator or a PM.",
-  "models.reviewNeedsReadOnly":
-    "{name}: can't enforce read-only, so it can't run a code review.",
+  "models.reviewNeedsReadOnly": "{name}: can't enforce read-only, so it can't run a code review.",
   "models.refreshNamed": "Refresh {name}'s models",
   "models.refreshAll": "Refresh every provider's models",
   "models.refreshing": "Refreshing models…",

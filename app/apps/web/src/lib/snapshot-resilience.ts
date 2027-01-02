@@ -1,12 +1,13 @@
 import {
   Automation,
   Capabilities,
-  DroppedModelsSummary,
   ExecutionDecision,
   InboxItem,
   ModelInfo,
+  PolicySurface,
   Project,
   ProviderCapabilities,
+  ProviderId,
   ProviderInfo,
   RefreshModelsResponse,
   RunnerRecord,
@@ -23,8 +24,20 @@ import type {
   UnreadableItemBreakdown,
 } from "@/stores/snapshot-diagnostics";
 
+const NON_PROVIDER_SENTINELS = new Set(["auto", "none", "off", "disabled"]);
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isValidProviderMatrixKey(key: string): boolean {
+  return (
+    key !== "__proto__" &&
+    key !== "constructor" &&
+    key !== "prototype" &&
+    !NON_PROVIDER_SENTINELS.has(key) &&
+    ProviderId.safeParse(key).success
+  );
 }
 
 export function parseResilientList<T>(
@@ -32,7 +45,12 @@ export function parseResilientList<T>(
   schema: z.ZodType<T>,
   label: string,
 ): { items: T[]; dropped: number } {
-  if (!Array.isArray(raw)) return { items: [], dropped: 0 };
+  if (!Array.isArray(raw)) {
+    console.error(`[resilience] non-array ${label} list`, {
+      receivedType: raw === null ? "null" : typeof raw,
+    });
+    return { items: [], dropped: 1 };
+  }
   const items: T[] = [];
   let dropped = 0;
   for (const entry of raw) {
@@ -93,75 +111,68 @@ function sanitizeProviderCapabilitiesFailClosed(
 
 function inspectProviderModels(
   rawModels: unknown,
-  rawDropped: unknown,
   providerId: string,
 ): {
   validModels: ModelInfo[];
   droppedInfo: ProviderDroppedModelsInfo | null;
   clientMalformedCount: number;
 } {
+  if (!Array.isArray(rawModels)) {
+    console.error("[resilience] non-array provider models list", {
+      providerId,
+      receivedType: rawModels === null ? "null" : typeof rawModels,
+    });
+    return {
+      validModels: [],
+      clientMalformedCount: 1,
+      droppedInfo: {
+        count: 1,
+        items: [{ id: null }],
+        defaultModelDropped: false,
+        droppedDefaultId: null,
+        allDropped: true,
+      },
+    };
+  }
+
   const validModels: ModelInfo[] = [];
   const clientItems: DroppedModelNoticeItem[] = [];
   let clientMalformedCount = 0;
   let defaultModelDropped = false;
   let droppedDefaultId: string | null = null;
 
-  if (Array.isArray(rawModels)) {
-    for (const entry of rawModels) {
-      const parsed = ModelInfo.safeParse(entry);
-      if (parsed.success) {
-        validModels.push(parsed.data);
-      } else {
-        clientMalformedCount += 1;
-        const id = isPlainRecord(entry) && typeof entry.id === "string" ? entry.id : null;
-        if (isPlainRecord(entry) && entry.isDefault === true) {
-          defaultModelDropped = true;
-          if (droppedDefaultId === null) droppedDefaultId = id;
-        }
-        clientItems.push({ id, reason: null });
-        console.error("[resilience] unreadable model entry skipped", {
-          providerId,
-          id,
-          issues: parsed.error.issues,
-        });
+  for (const entry of rawModels) {
+    const parsed = ModelInfo.safeParse(entry);
+    if (parsed.success) {
+      validModels.push(parsed.data);
+    } else {
+      clientMalformedCount += 1;
+      const id = isPlainRecord(entry) && typeof entry.id === "string" ? entry.id : null;
+      if (isPlainRecord(entry) && entry.isDefault === true) {
+        defaultModelDropped = true;
+        if (droppedDefaultId === null) droppedDefaultId = id;
       }
+      clientItems.push({ id });
+      console.error("[resilience] unreadable model entry skipped", {
+        providerId,
+        id,
+        issues: parsed.error.issues,
+      });
     }
   }
 
-  const parsedServerDropped =
-    rawDropped !== undefined ? DroppedModelsSummary.safeParse(rawDropped) : null;
-  const serverSummary = parsedServerDropped?.success ? parsedServerDropped.data : null;
-  const serverCount = serverSummary?.count ?? 0;
-  const serverItems: DroppedModelNoticeItem[] = (serverSummary?.items ?? []).map((item) => ({
-    id: item.id ?? null,
-    reason: item.reason?.trim() || null,
-  }));
-  const reasonSet = new Set<string>();
-  for (const reason of serverSummary?.reasons ?? []) {
-    const trimmed = reason.trim();
-    if (trimmed.length > 0) reasonSet.add(trimmed);
-  }
-  for (const item of serverItems) {
-    if (item.reason) reasonSet.add(item.reason);
-  }
-  const serverReasons = [...reasonSet];
-  const totalCount = serverCount + clientMalformedCount;
-  if (totalCount === 0) {
+  if (clientMalformedCount === 0) {
     return { validModels, droppedInfo: null, clientMalformedCount: 0 };
   }
   return {
     validModels,
     clientMalformedCount,
     droppedInfo: {
-      count: totalCount,
-      serverCount,
-      clientMalformedCount,
-      reasons: serverReasons,
-      serverReasonMissing: serverCount > 0 && serverReasons.length === 0,
-      items: [...serverItems, ...clientItems],
+      count: clientMalformedCount,
+      items: clientItems,
       defaultModelDropped,
       droppedDefaultId,
-      allDropped: validModels.length === 0 && totalCount > 0,
+      allDropped: validModels.length === 0 && clientMalformedCount > 0,
     },
   };
 }
@@ -176,7 +187,10 @@ function sanitizeRunnerProviders(
   unreadableCaps: number;
 } {
   if (!Array.isArray(rawProviders)) {
-    return { providers: [], droppedProviders: 0, droppedModels: 0, unreadableCaps: 0 };
+    console.error("[resilience] non-array runner providers list", {
+      receivedType: rawProviders === null ? "null" : typeof rawProviders,
+    });
+    return { providers: [], droppedProviders: 1, droppedModels: 0, unreadableCaps: 0 };
   }
   const providers: Record<string, unknown>[] = [];
   let droppedProviders = 0;
@@ -190,9 +204,7 @@ function sanitizeRunnerProviders(
     }
     const providerId = entry.id;
     const capCheck = sanitizeProviderCapabilitiesFailClosed(entry.capabilities, providerId);
-    unreadableCaps += capCheck.unreadable;
-    const inspected = inspectProviderModels(entry.models, entry.droppedModels, providerId);
-    droppedModels += inspected.clientMalformedCount;
+    const inspected = inspectProviderModels(entry.models, providerId);
     const candidate = {
       ...entry,
       displayName: typeof entry.displayName === "string" ? entry.displayName : providerId,
@@ -208,6 +220,8 @@ function sanitizeRunnerProviders(
       });
       continue;
     }
+    unreadableCaps += capCheck.unreadable;
+    droppedModels += inspected.clientMalformedCount;
     if (inspected.droppedInfo) {
       droppedMap[providerId] = inspected.droppedInfo;
     }
@@ -216,35 +230,115 @@ function sanitizeRunnerProviders(
   return { providers, droppedProviders, droppedModels, unreadableCaps };
 }
 
-const FAIL_CLOSED_EXECUTION_DECISION = {
+const FAIL_CLOSED_EXECUTION_DECISION: ExecutionDecision = {
   allowed: false,
   code: "unreadable_policy",
   reason: "Policy response could not be read",
   effectiveAutonomy: null,
-} as const;
+};
 
-function sanitizeExecutionMatrixFailClosed(raw: unknown): {
-  value: unknown;
+function buildFailClosedSurfaceMap(): Record<PolicySurface, ExecutionDecision> {
+  const row = {} as Record<PolicySurface, ExecutionDecision>;
+  for (const surface of PolicySurface.options) {
+    row[surface] = FAIL_CLOSED_EXECUTION_DECISION;
+  }
+  return row;
+}
+
+function collectKnownProviderIds(
+  raw: Record<string, unknown>,
+  descriptors: readonly SnapshotProviderDescriptor[] | undefined,
+  runnerProviders: readonly Record<string, unknown>[],
+): string[] {
+  const seen = new Set<string>();
+  const add = (candidate: unknown) => {
+    if (typeof candidate === "string" && isValidProviderMatrixKey(candidate)) {
+      seen.add(candidate);
+    }
+  };
+  for (const item of descriptors ?? []) add(item.id);
+  for (const item of runnerProviders) add(item.id);
+  if (Array.isArray(raw.providers)) {
+    for (const item of raw.providers) {
+      if (isPlainRecord(item)) add(item.id);
+    }
+  }
+  if (isPlainRecord(raw.runner) && Array.isArray(raw.runner.providers)) {
+    for (const item of raw.runner.providers) {
+      if (isPlainRecord(item)) add(item.id);
+    }
+  }
+  if (isPlainRecord(raw.settings) && isPlainRecord(raw.settings.providers)) {
+    const provSettings = raw.settings.providers;
+    for (const roleKey of ["agent", "pm", "orchestrator"]) {
+      const roleEntry = provSettings[roleKey];
+      if (isPlainRecord(roleEntry)) add(roleEntry.provider);
+    }
+    if (Array.isArray(provSettings.disabled)) {
+      for (const entry of provSettings.disabled) add(entry);
+    }
+    if (isPlainRecord(provSettings.defaultModels)) {
+      for (const key of Object.keys(provSettings.defaultModels)) add(key);
+    }
+    if (Array.isArray(provSettings.allowlist)) {
+      for (const entry of provSettings.allowlist) {
+        if (isPlainRecord(entry)) add(entry.provider);
+      }
+    }
+  }
+  return [...seen];
+}
+
+function sanitizeExecutionMatrixFailClosed(
+  raw: unknown,
+  knownProviderIds: readonly string[],
+): {
+  value: Record<string, Record<PolicySurface, ExecutionDecision>> | undefined;
   unreadable: number;
 } {
   if (raw === undefined) return { value: undefined, unreadable: 0 };
   if (!isPlainRecord(raw)) {
-    console.error("[resilience] unreadable executionMatrix coerced fail-closed");
-    return { value: undefined, unreadable: 1 };
+    console.error("[resilience] unreadable executionMatrix coerced fail-closed", {
+      receivedType: raw === null ? "null" : typeof raw,
+    });
+    const out: Record<string, Record<PolicySurface, ExecutionDecision>> = {};
+    for (const providerId of knownProviderIds) {
+      if (isValidProviderMatrixKey(providerId)) {
+        out[providerId] = buildFailClosedSurfaceMap();
+      }
+    }
+    return { value: out, unreadable: 1 };
   }
-  const out: Record<string, Record<string, unknown>> = {};
+  const out: Record<string, Record<PolicySurface, ExecutionDecision>> = {};
   let unreadable = 0;
   for (const [providerId, surfaces] of Object.entries(raw)) {
+    if (!isValidProviderMatrixKey(providerId)) {
+      unreadable += 1;
+      console.error("[resilience] invalid executionMatrix provider key dropped", {
+        providerId,
+      });
+      continue;
+    }
     if (!isPlainRecord(surfaces)) {
       unreadable += 1;
+      out[providerId] = buildFailClosedSurfaceMap();
       console.error("[resilience] unreadable executionMatrix provider entry coerced fail-closed", {
         providerId,
       });
       continue;
     }
-    const surfaceMap: Record<string, unknown> = {};
-    for (const [surface, decision] of Object.entries(surfaces)) {
-      const parsed = ExecutionDecision.safeParse(decision);
+    const surfaceMap = {} as Record<PolicySurface, ExecutionDecision>;
+    for (const surface of PolicySurface.options) {
+      if (!Object.hasOwn(surfaces, surface)) {
+        unreadable += 1;
+        surfaceMap[surface] = FAIL_CLOSED_EXECUTION_DECISION;
+        console.error("[resilience] missing executionMatrix surface coerced fail-closed", {
+          providerId,
+          surface,
+        });
+        continue;
+      }
+      const parsed = ExecutionDecision.safeParse(surfaces[surface]);
       if (parsed.success) {
         surfaceMap[surface] = parsed.data;
       } else {
@@ -272,6 +366,7 @@ export function parseResilientSnapshot(raw: unknown): {
       snapshot,
       report: {
         snapshotSeq: snapshot.seq,
+        snapshotGeneratedAt: snapshot.generatedAt,
         unreadableCount: 0,
         unreadableByKind: {
           sessions: 0,
@@ -300,11 +395,16 @@ export function parseResilientSnapshot(raw: unknown): {
     raw.providers !== undefined
       ? parseResilientList(raw.providers, SnapshotProviderDescriptor, "provider-descriptor")
       : { items: undefined, dropped: 0 };
+  const runnersRes =
+    raw.runners !== undefined
+      ? parseResilientList(raw.runners, RunnerRecord, "runner")
+      : { items: undefined, dropped: 0 };
 
   const droppedModelsByProvider: Record<string, ProviderDroppedModelsInfo> = {};
   let droppedRunnerProviders = 0;
   let droppedModels = 0;
-  let unreadableOther = 0;
+  let unreadableOther = runnersRes.dropped;
+  let runnerProvidersList: Record<string, unknown>[] = [];
 
   let sanitizedRunner = raw.runner;
   if (isPlainRecord(raw.runner)) {
@@ -312,27 +412,8 @@ export function parseResilientSnapshot(raw: unknown): {
     droppedRunnerProviders += res.droppedProviders;
     droppedModels += res.droppedModels;
     unreadableOther += res.unreadableCaps;
+    runnerProvidersList = res.providers;
     sanitizedRunner = { ...raw.runner, providers: res.providers };
-  }
-
-  let sanitizedRunners = raw.runners;
-  if (Array.isArray(raw.runners)) {
-    const validRunners: unknown[] = [];
-    for (const runnerEntry of raw.runners) {
-      if (isPlainRecord(runnerEntry)) {
-        const scratchMap: Record<string, ProviderDroppedModelsInfo> = {};
-        const res = sanitizeRunnerProviders(runnerEntry.providers, scratchMap);
-        const candidate = { ...runnerEntry, providers: res.providers };
-        const parsedRunner = RunnerRecord.safeParse(candidate);
-        if (parsedRunner.success) {
-          validRunners.push(parsedRunner.data);
-          continue;
-        }
-      }
-      unreadableOther += 1;
-      console.error("[resilience] unreadable runner record skipped");
-    }
-    sanitizedRunners = validRunners;
   }
 
   let sanitizedCapabilities = raw.capabilities;
@@ -342,7 +423,8 @@ export function parseResilientSnapshot(raw: unknown): {
     console.error("[resilience] unreadable capabilities payload coerced fail-closed");
   }
 
-  const matrixRes = sanitizeExecutionMatrixFailClosed(raw.executionMatrix);
+  const knownProviderIds = collectKnownProviderIds(raw, descriptorsRes.items, runnerProvidersList);
+  const matrixRes = sanitizeExecutionMatrixFailClosed(raw.executionMatrix, knownProviderIds);
   unreadableOther += matrixRes.unreadable;
 
   const candidate: Record<string, unknown> = {
@@ -354,7 +436,7 @@ export function parseResilientSnapshot(raw: unknown): {
     ...(scheduledRes.items !== undefined ? { scheduled: scheduledRes.items } : {}),
     ...(descriptorsRes.items !== undefined ? { providers: descriptorsRes.items } : {}),
     runner: sanitizedRunner,
-    ...(sanitizedRunners !== undefined ? { runners: sanitizedRunners } : {}),
+    ...(runnersRes.items !== undefined ? { runners: runnersRes.items } : {}),
     capabilities: sanitizedCapabilities,
     ...(raw.executionMatrix !== undefined ? { executionMatrix: matrixRes.value } : {}),
   };
@@ -384,6 +466,7 @@ export function parseResilientSnapshot(raw: unknown): {
     snapshot,
     report: {
       snapshotSeq: snapshot.seq,
+      snapshotGeneratedAt: snapshot.generatedAt,
       unreadableCount,
       unreadableByKind,
       droppedModelsByProvider,
@@ -404,7 +487,7 @@ export function parseResilientRefreshModels(raw: unknown): {
     };
   }
   const providerId = typeof raw.id === "string" ? raw.id : "unknown";
-  const inspected = inspectProviderModels(raw.models, raw.droppedModels, providerId);
+  const inspected = inspectProviderModels(raw.models, providerId);
   const response = RefreshModelsResponse.parse({
     ...raw,
     models: inspected.validModels,

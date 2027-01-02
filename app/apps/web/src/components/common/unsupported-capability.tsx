@@ -44,22 +44,24 @@ export function UnsupportedCapabilityReason({
 
   if (variant === "list") {
     return (
-      <ul
+      <div
         role="note"
         data-testid={testId}
         data-unsupported-capability="true"
         className={cn(
-          "space-y-[var(--s1u)] rounded-[var(--r-md)] bg-[var(--s2)]/70 px-[var(--s3u)] py-[var(--s2u)] text-[length:var(--t-2xs)] leading-relaxed text-[var(--fg3)]",
+          "rounded-[var(--r-md)] bg-[var(--s2)]/70 px-[var(--s3u)] py-[var(--s2u)] text-[length:var(--t-2xs)] leading-relaxed text-[var(--fg3)]",
           className,
         )}
       >
-        {list.map((item) => (
-          <li key={item} className="flex items-start gap-[var(--s1_5u)] break-words">
-            <Info className="mt-0.5 size-3.5 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
-            <span className="min-w-0 flex-1">{item}</span>
-          </li>
-        ))}
-      </ul>
+        <ul className="space-y-[var(--s1u)]">
+          {list.map((item) => (
+            <li key={item} className="flex items-start gap-[var(--s1_5u)] break-words">
+              <Info className="mt-0.5 size-3.5 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
+              <span className="min-w-0 flex-1">{item}</span>
+            </li>
+          ))}
+        </ul>
+      </div>
     );
   }
 

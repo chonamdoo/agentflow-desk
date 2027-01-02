@@ -34,7 +34,6 @@ export function useRefreshModels() {
                         ? {
                             ...p,
                             models: result.models,
-                            droppedModels: result.droppedModels,
                             capabilities: {
                               ...p.capabilities,
                               discoveryStatus: result.status,

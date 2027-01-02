@@ -95,8 +95,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "models.show": "선택 목록에 {name} 보이기",
   "models.refresh": "다시 불러오기",
   "models.needsReadOnly": "{name}: 읽기 전용을 보장할 수 없어 총괄·PM 역할에는 쓸 수 없어요.",
-  "models.reviewNeedsReadOnly":
-    "{name}: 읽기 전용을 지원하지 않아 코드 리뷰를 실행할 수 없어요.",
+  "models.reviewNeedsReadOnly": "{name}: 읽기 전용을 지원하지 않아 코드 리뷰를 실행할 수 없어요.",
   "models.refreshNamed": "{name} 모델 다시 불러오기",
   "models.refreshAll": "모든 모델 다시 불러오기",
   "models.refreshing": "불러오는 중…",

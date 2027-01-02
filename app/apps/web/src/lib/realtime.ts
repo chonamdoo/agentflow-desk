@@ -49,6 +49,7 @@ import { type DraftScope, useConnectionStore } from "@/stores/connection";
 import { useFailoverNoticesStore } from "@/stores/failover-notices";
 import { useSessionLimitsStore } from "@/stores/session-limits";
 import { resolveSessionReadScope, useSessionReadStore } from "@/stores/session-read";
+import { useSnapshotDiagnosticsStore } from "@/stores/snapshot-diagnostics";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { useTurnBookmarksStore } from "@/stores/turn-bookmarks";
 import { rereadAccountFailover } from "./account-rotation";
@@ -1328,6 +1329,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       return;
     }
     useSessionLimitsStore.getState().clear();
+    useSnapshotDiagnosticsStore.getState().reset();
     const guard = captureConnectionResponseGuard();
     const read = snapshotReadGuard(queryClient);
     const refetchEpoch = beginPersonalAssistCapabilityRevalidation();

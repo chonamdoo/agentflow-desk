@@ -127,6 +127,10 @@ import {
 } from "@/lib/setup-compat";
 import { clearSnapshotCoalesce, coalesceSnapshotRequest } from "@/lib/snapshot-coalesce";
 import {
+  captureConnectionResponseGuard,
+  isConnectionResponseGuardCurrent,
+} from "@/lib/snapshot-inbox";
+import {
   parseResilientList,
   parseResilientRefreshModels,
   parseResilientSnapshot,
@@ -399,8 +403,9 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
         const requestLifecycle = continuityLifecycle;
         const startedRevoked = requestLifecycle.snapshot().revoked;
         const token = requestLifecycle.captureRequestToken();
+        const responseGuard = captureConnectionResponseGuard();
         const { snapshot, report } = await get("/snapshot", parseResilientSnapshot);
-        useSnapshotDiagnosticsStore.getState().recordSnapshotReport(report);
+        let accepted = false;
         if (startedRevoked) {
           if (
             continuityLifecycle === requestLifecycle &&
@@ -410,12 +415,18 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
             continuityLifecycle = new RemoteContinuityLifecycle({ hostId: origin });
             revokedSawUnauthorized = false;
             continuityLifecycle.updateAvailability({ capabilities: snapshot.capabilities });
+            accepted = true;
           }
         } else if (
           continuityLifecycle === requestLifecycle &&
-          requestLifecycle.shouldAcceptResponse(token).accept
+          requestLifecycle.shouldAcceptResponse(token).accept &&
+          isConnectionResponseGuardCurrent(responseGuard)
         ) {
           requestLifecycle.updateAvailability({ capabilities: snapshot.capabilities });
+          accepted = true;
+        }
+        if (accepted) {
+          useSnapshotDiagnosticsStore.getState().recordSnapshotReport(report);
         }
         return snapshot;
       }),
@@ -437,10 +448,23 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     clearConnectionId: () => liveSocket.clearConnectionId(),
 
     getSessionDetail: (id) => get(`/sessions/${enc(id)}`, (v) => SessionDetail.parse(v)),
-    getSessions: (ids) =>
-      get(`/sessions?${new URLSearchParams({ ids: ids.join(",") })}`, (v) =>
-        parseResilientList(v, Session, "session").items,
-      ),
+    getSessions: (ids) => {
+      const requestLifecycle = continuityLifecycle;
+      const token = requestLifecycle.captureRequestToken();
+      const responseGuard = captureConnectionResponseGuard();
+      const requestKey = [...ids].sort().join(",");
+      return get(`/sessions?${new URLSearchParams({ ids: ids.join(",") })}`, (v) => {
+        const res = parseResilientList(v, Session, "session");
+        if (
+          continuityLifecycle === requestLifecycle &&
+          requestLifecycle.shouldAcceptResponse(token).accept &&
+          isConnectionResponseGuardCurrent(responseGuard)
+        ) {
+          useSnapshotDiagnosticsStore.getState().recordSessionsFetchReport(requestKey, res.dropped);
+        }
+        return res.items;
+      });
+    },
     listArchivedSessions: (projectId, { cursor, limit } = {}) => {
       const params = new URLSearchParams();
       if (cursor) params.set("cursor", cursor);
@@ -775,14 +799,25 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
         if (!login.command.trim()) throw new Error(`"${tool}" has no sign-in command`);
         return login;
       }),
-    refreshModels: (providerId) =>
-      post(`/providers/${encodeURIComponent(providerId)}/refresh-models`, {}, (v) => {
+    refreshModels: (providerId) => {
+      const requestLifecycle = continuityLifecycle;
+      const token = requestLifecycle.captureRequestToken();
+      const responseGuard = captureConnectionResponseGuard();
+      return post(`/providers/${encodeURIComponent(providerId)}/refresh-models`, {}, (v) => {
         const parsed = parseResilientRefreshModels(v);
-        useSnapshotDiagnosticsStore
-          .getState()
-          .recordProviderRefreshReport(providerId, parsed.droppedInfo, parsed.unreadableModels);
+        if (
+          parsed.response.status === "live" &&
+          continuityLifecycle === requestLifecycle &&
+          requestLifecycle.shouldAcceptResponse(token).accept &&
+          isConnectionResponseGuardCurrent(responseGuard)
+        ) {
+          useSnapshotDiagnosticsStore
+            .getState()
+            .recordProviderRefreshReport(providerId, parsed.droppedInfo, parsed.unreadableModels);
+        }
         return parsed.response;
-      }),
+      });
+    },
     getProviderCliUpdate: (providerId) =>
       get(`/providers/${encodeURIComponent(providerId)}/update`, (v) =>
         ProviderCliUpdateStatus.parse(v),
