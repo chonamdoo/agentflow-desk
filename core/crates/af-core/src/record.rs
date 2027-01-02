@@ -212,7 +212,17 @@ pub enum CommandResult {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub struct SelectedInputPin {
+    pub sha256: String,
+    pub content_sha256: String,
+    pub bytes: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct RunCreated {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_inputs: Vec<SelectedInputPin>,
     /// New-run opt-in for the bounded managed worker CLI (§7.1a).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_worker: Option<bool>,

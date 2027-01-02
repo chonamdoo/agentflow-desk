@@ -2078,7 +2078,9 @@ pub fn render_now_with_mode(
         copies: review_copies(dir, state),
         receipts: verify_receipts(dir, state),
     };
-    render::render(state, &inputs)
+    let mut rendered = render::render(state, &inputs)?;
+    crate::selected_inputs::append(&mut rendered.suffix, dir, state.records(), root)?;
+    Some(rendered)
 }
 
 /// #111 P3: the latest validated plan read from `runs/<run>/plan/<rev>.json`

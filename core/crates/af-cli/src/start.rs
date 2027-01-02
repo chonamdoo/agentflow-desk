@@ -42,7 +42,7 @@ use crate::store::RunDir;
 use crate::{VERSION, claim, decl, project, stack};
 
 pub const USAGE: &str = "usage: af start (--composition <id>[@<version>] [--route <file>] | \
-                         --flow <id>@<version> --reason <text>) [--spec <file>] \
+                         --flow <id>@<version> --reason <text>) [--spec <file>] [--selected-input <path>]… \
                          [--profile <id>[:<root>]] [--model worker=<name>] [--effort worker=<level>] [--allow-dirty] \
                          [--reuse-existing-worktree] [--no-approval] [--budget <USD>] [--managed] \
                          [--request-id <uuid>] [--origin <origin>] [--title <text>] [--provider <id>] \
@@ -68,6 +68,8 @@ pub struct Options {
     flow: Option<String>,
     reason: Option<String>,
     spec: Option<String>,
+    selected_paths: Vec<String>,
+    selected_inputs: Vec<crate::selected_inputs::Snapshot>,
     pub(crate) profile: Option<String>,
     models: Vec<String>,
     efforts: Vec<String>,
@@ -101,6 +103,7 @@ pub fn takes_value(arg: &str) -> bool {
             | "--flow"
             | "--reason"
             | "--spec"
+            | "--selected-input"
             | "--profile"
             | "--model"
             | "--effort"
@@ -131,6 +134,7 @@ fn parse_with_start_args(args: &[String]) -> Result<(Options, Vec<String>), Stri
             "--route" if o.route.is_none() => o.route = Some(value(arg)?),
             "--flow" if o.flow.is_none() => o.flow = Some(value(arg)?),
             "--reason" if o.reason.is_none() => o.reason = Some(value(arg)?),
+            "--selected-input" => o.selected_paths.push(value(arg)?),
             "--spec" if o.spec.is_none() => o.spec = Some(value(arg)?),
             "--profile" if o.profile.is_none() => o.profile = Some(value(arg)?),
             "--model" => o.models.push(value(arg)?),
@@ -425,6 +429,9 @@ fn start_command(opts: &Options, flow: Option<Value>) -> Option<Vec<Value>> {
     let mut pair = |flag: &str, value: &str| words.extend([json!(flag), json!(value)]);
     if let Some(spec) = &opts.spec {
         pair("--spec", spec);
+    }
+    for path in &opts.selected_paths {
+        pair("--selected-input", path);
     }
     if let Some(profile) = &opts.profile {
         pair("--profile", profile);
@@ -3838,6 +3845,7 @@ struct Plan {
     records: Vec<Map<String, Value>>,
     secret: String,
     composition: Vec<u8>,
+    selected_inputs: Vec<crate::selected_inputs::Snapshot>,
     /// `(prompt_ref, bytes)`: copied to `bundle/<prompt_ref>`.
     prompt_copies: Vec<(String, Vec<u8>)>,
     skill_copies: Vec<(String, Vec<u8>)>,
@@ -5090,6 +5098,14 @@ fn plan(
         "repo_id": repo_id,
         "worker": worker,
     });
+    if !opts.selected_inputs.is_empty() {
+        created["selected_inputs"] = json!(
+            opts.selected_inputs
+                .iter()
+                .map(|input| &input.pin)
+                .collect::<Vec<_>>()
+        );
+    }
     if opts.managed {
         if opts.reuse {
             return Err(refuse(
@@ -5410,6 +5426,7 @@ fn plan(
         records,
         secret,
         composition: comp.bytes,
+        selected_inputs: opts.selected_inputs.clone(),
         prompt_copies: {
             let mut copies: Vec<(String, Vec<u8>)> = loaded.prompts;
             copies.push((
@@ -7934,6 +7951,15 @@ fn write_journaled(
         .map_err(|e| io_fail("run secret", e))?;
     dir.write_in(run_lock, "bundle", "composition.yaml", &plan.composition)
         .map_err(|e| io_fail("bundle copy", e))?;
+    for (i, input) in plan.selected_inputs.iter().enumerate() {
+        dir.write_reference(
+            run_lock,
+            crate::selected_inputs::DIR,
+            &format!("{i}.json"),
+            &input.bytes,
+        )
+        .map_err(|e| io_fail("selected input", e))?;
+    }
     for (reference, bytes) in &plan.prompt_copies {
         let (sub, name) = reference.rsplit_once('/').unwrap_or(("", reference));
         let subdir = if sub.is_empty() {
@@ -8135,13 +8161,15 @@ fn resolve_replay_paths(opts: &mut Options, cwd: &Path, leader: &Path) -> R<()> 
             continue;
         }
         let Some(value) = args.next() else { break };
-        if !matches!(flag.as_str(), "--spec" | "--route") {
+        if !matches!(flag.as_str(), "--spec" | "--route" | "--selected-input") {
             continue;
         }
         let path = Path::new(value);
         let guarded_spec = flag == "--spec" && !opts.allow_dirty;
         let absolute = cwd.join(path);
-        let resolved = if guarded_spec && is_lexical_c0_spec(leader, cwd, value) {
+        let resolved = if flag == "--selected-input" {
+            absolute
+        } else if guarded_spec && is_lexical_c0_spec(leader, cwd, value) {
             c0_spec.clone()
         } else {
             let canonical = canonical(&absolute);
@@ -8250,6 +8278,7 @@ pub fn validate_before_install(
     let k7_mode = opts.request_id.is_some() || opts.origin.is_some();
     let outcome = (|| {
         validate_start_args(&mut opts)?;
+        load_selected_inputs(&opts)?;
         if saved_start_replay(&opts, common)?.is_some() {
             return Ok(None);
         }
@@ -8371,6 +8400,10 @@ pub fn start_kit_requirements(
     let is_custom_report = is_custom && is_custom_report_composition_start(cwd, &opts);
     let needed = [
         ("afdesk/1", true),
+        (
+            af_install::kitjson::SELECTED_INPUT,
+            !opts.selected_paths.is_empty(),
+        ),
         ("afdesk/2", opts.host.is_some()),
         ("afdesk/3", !opts.exec_args.is_empty()),
         ("afdesk/5", is_custom),
@@ -8416,6 +8449,11 @@ pub(crate) fn validate_relay_task(
     }
 }
 
+fn load_selected_inputs(opts: &Options) -> R<Vec<crate::selected_inputs::Snapshot>> {
+    crate::selected_inputs::load(&opts.selected_paths)
+        .map_err(|why| refuse("selected_inputs_invalid", why))
+}
+
 pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (String, u8)> {
     let diag_start = crate::diag::monotonic_ns();
     let mut opts = parse(args).map_err(|error| parse_error(args, &error))?;
@@ -8446,6 +8484,7 @@ pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (S
     let k7_mode = opts.request_id.is_some() || opts.origin.is_some();
     let outcome = (|| -> R<(String, u8)> {
         validate_task(&opts, last_arg)?;
+        opts.selected_inputs = load_selected_inputs(&opts)?;
         let mut ctx = context(&opts)?;
         crate::registry::check_state_root_pin(&ctx.common, "start", &[])
             .map_err(registration_refusal)?;

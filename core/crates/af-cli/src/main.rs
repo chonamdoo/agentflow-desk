@@ -88,6 +88,7 @@ mod runsel;
 mod sandbox_cmd;
 mod scope;
 mod seams;
+mod selected_inputs;
 mod skill_apply;
 mod skill_cmd;
 mod skill_mcp;
@@ -127,7 +128,7 @@ pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --dump-constants \
                      | af boundary --launcher-as-bare <word> | af replay --run <uuidv7> | af replay --export <file> \
                      | af export --run <uuidv7> --out <file> [--redact-free-text] [--support] \
-                     | af start (--composition <id> [--route <file>] | --flow <id>@<v> --reason <text>) [--managed] [options] \
+                     | af start (--composition <id> [--route <file>] | --flow <id>@<v> --reason <text>) [--managed] [--selected-input <path>]… [options] \
                      | af composition list --routing [--brief] \
                      | af run-tasks --run <uuidv7> --provider <id> \
                      | af run-tasks --collect --run <uuidv7> \
@@ -1551,6 +1552,9 @@ fn required_relay_caps(cwd: &Path, args: &[String]) -> Vec<&'static str> {
     if needs_coding_workers {
         caps.push(af_install::kitjson::CODING_WORKERS);
     }
+    if args.first().is_some_and(|verb| verb == "start") && has_cli_flag(args, "--selected-input") {
+        caps.push(af_install::kitjson::SELECTED_INPUT);
+    }
     caps
 }
 
@@ -1584,6 +1588,7 @@ pub(crate) fn flag_takes_val(flag: &str) -> bool {
             | "--composition"
             | "--profile"
             | "--spec"
+            | "--selected-input"
             | "--route"
             | "--action"
             | "--by"

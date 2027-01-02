@@ -1322,7 +1322,7 @@ fn launch(
     if spawn.is_some() && prior_cost.is_none() {
         launch_facts.push(rec("cost.call", call.clone(), &task, n));
     }
-    let paths = af_sandbox::ManagedWorkerPaths {
+    let mut paths = af_sandbox::ManagedWorkerPaths {
         checkout: allocation.path.clone(),
         provider_home: parent.join("home"),
         scratch: scratch.clone(),
@@ -1342,6 +1342,9 @@ fn launch(
             peer_provider_homes: vec![],
         },
     };
+    paths
+        .input_files
+        .extend(crate::selected_inputs::files(&records, &cx.root).map(|(path, _)| path));
     let mut profile =
         af_sandbox::managed_worker_profile(&paths, &af_sandbox::system_view()).map_err(io_fail)?;
     profile

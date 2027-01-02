@@ -589,6 +589,27 @@ impl RunDir {
         self.subdir(subdir, true).map(|_| ())
     }
 
+    pub fn write_reference(
+        &self,
+        _lock: &RunLock,
+        subdir: &str,
+        name: &str,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        let sub = self.subdir(subdir, true)?;
+        let fd = openat(
+            &sub,
+            name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o400),
+        )?;
+        let mut file = File::from(fd);
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fsync(&sub)?;
+        Ok(())
+    }
+
     /// Write `bytes` as `<subdir>/<name>` of the run directory (0700 dir,
     /// 0600 file; staging + fsync + rename). Never the ledger (INV-6).
     pub fn write_in(

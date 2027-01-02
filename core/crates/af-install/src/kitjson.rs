@@ -14,6 +14,7 @@ pub const CODING_WORKERS: &str = "afdesk/10";
 /// Custom `disposition: report` workflows with `findings` and `approval`
 /// nodes (design §10.5 V10r·V11·V12, `chonamdoo/agentflow-desk#2874`).
 pub const CUSTOM_REPORT_WORKFLOWS: &str = "afdesk/12";
+pub const SELECTED_INPUT: &str = "selected-input/1";
 pub const CURRENT_CAPABILITIES: &[&str] = &[
     "afdesk/1",
     "afdesk/2",
@@ -22,6 +23,7 @@ pub const CURRENT_CAPABILITIES: &[&str] = &[
     "afdesk/5",
     CODING_WORKERS,
     CUSTOM_REPORT_WORKFLOWS,
+    SELECTED_INPUT,
 ];
 
 /// Paths of one repository's runtime root `<common>/agent-flow/`.
@@ -267,6 +269,7 @@ mod tests {
             "afdesk/5",
             "afdesk/10",
             "afdesk/12",
+            "selected-input/1",
         ] {
             assert!(CURRENT_CAPABILITIES.contains(&cap), "missing {cap}");
         }

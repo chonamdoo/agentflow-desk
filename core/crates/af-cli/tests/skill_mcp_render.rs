@@ -1123,3 +1123,153 @@ fn render_mcp_index_mandatory_reads_clear_skill_read_pending_gate_and_render_sta
         .collect();
     assert_eq!(recorded_paths, read_rels);
 }
+
+#[test]
+fn selected_inputs_stay_outside_the_spec_and_render() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let f = Fixture::new("selected-input");
+    f.install(&["--hosts", "claude"]);
+    let spec = f.root.join("spec.md");
+    let approved = "- S1: approved work (verify: manual)\n";
+    fs::write(&spec, approved).unwrap();
+    let start = |f: &Fixture, files: &[PathBuf]| {
+        let mut args = vec![
+            "start",
+            "--composition",
+            "core-stage1",
+            "--spec",
+            spec.to_str().unwrap(),
+        ];
+        for file in files {
+            args.extend(["--selected-input", file.to_str().unwrap()]);
+        }
+        f.af(&args, &f.leader, &[("AF_HUMAN_SURFACE", "1")])
+    };
+    let runtime = f.common().join("agent-flow");
+    let content = "🍎".repeat(20_000);
+    let digest = sha256_hex(content.as_bytes());
+    let mut doc = json!({"schema":"selected-input/1","ref":"source","purpose":"compare",
+        "sourceType":"human_approval","choiceId":null,"summary":null,
+        "content":content,"contentSha256":digest,"charCount":20000});
+    let files: Vec<_> = (0..5).map(|i| f.root.join(format!("{i}.json"))).collect();
+    let write = |path: &Path, bytes: &[u8], mode| {
+        fs::write(path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let reject = |paths: &[PathBuf]| {
+        let out = start(&f, paths);
+        assert_eq!(out.code, 2, "{} {}", out.stdout, out.stderr);
+        assert!(
+            out.stdout.contains("selected_inputs_invalid"),
+            "{} {}",
+            out.stdout,
+            out.stderr
+        );
+        assert!(
+            !runtime.join("runs").exists()
+                || fs::read_dir(runtime.join("runs")).unwrap().next().is_none()
+        );
+    };
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    write(&files[0], &bytes, 0o644);
+    reject(&files[..1]);
+    write(&files[0], &bytes, 0o600);
+    let link = f.root.join("link");
+    symlink(&files[0], &link).unwrap();
+    reject(&[link]);
+    for (field, bad) in [
+        ("schema", json!("unknown")),
+        ("choiceId", json!("choice")),
+        ("purpose", json!(" ")),
+        ("charCount", json!(1)),
+        ("contentSha256", json!("wrong")),
+    ] {
+        let mut invalid = doc.clone();
+        invalid[field] = bad;
+        write(&files[0], &serde_json::to_vec(&invalid).unwrap(), 0o600);
+        reject(&files[..1]);
+    }
+    let mut large = bytes;
+    large.resize(131_073, b' ');
+    write(&files[0], &large, 0o600);
+    reject(&files[..1]);
+    for (i, path) in files.iter().enumerate() {
+        doc["ref"] = json!(format!("source{i}"));
+        if i > 0 {
+            doc["sourceType"] = json!("human_choice");
+            doc["choiceId"] = json!("chosen");
+        }
+        write(path, &serde_json::to_vec(&doc).unwrap(), 0o600);
+    }
+    reject(&files);
+    reject(&[files[0].clone(), files[0].clone()]);
+    for count in 0..4 {
+        let isolated = Fixture::new("selected-count");
+        isolated.install(&[]);
+        let out = start(&isolated, &files[..count]);
+        assert_eq!(out.code, 0, "{} {}", out.stdout, out.stderr);
+        let result: Value = serde_json::from_str(out.stdout.lines().next().unwrap()).unwrap();
+        let dir = isolated
+            .common()
+            .join("agent-flow/runs")
+            .join(result["run"].as_str().unwrap());
+        let ledger = fs::read_to_string(dir.join("ledger.jsonl")).unwrap();
+        let first: Value = serde_json::from_str(ledger.lines().next().unwrap()).unwrap();
+        if count == 0 {
+            assert!(first["payload"].get("selected_inputs").is_none());
+            assert!(!dir.join("selected-inputs").exists());
+        } else {
+            assert_eq!(
+                first["payload"]["selected_inputs"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                count
+            );
+        }
+    }
+    for path in &files[..4] {
+        let mut data = fs::read(path).unwrap();
+        data.resize(131_072, b' ');
+        write(path, &data, 0o600);
+    }
+    let out = start(&f, &files[..4]);
+    assert_eq!(out.code, 0, "{} {}", out.stdout, out.stderr);
+    let result: Value = serde_json::from_str(out.stdout.lines().next().unwrap()).unwrap();
+    let run = result["run"].as_str().unwrap();
+    let ws = PathBuf::from(result["ws"]["path"].as_str().unwrap());
+    let root = runtime.join("runs").join(run);
+    for (i, path) in files[..4].iter().enumerate() {
+        let copy = root.join(format!("selected-inputs/{i}.json"));
+        assert_eq!(fs::read(path).unwrap(), fs::read(&copy).unwrap());
+        assert_eq!(
+            fs::metadata(copy).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+        fs::remove_file(path).unwrap();
+    }
+    assert_eq!(
+        fs::read_to_string(ws.join(".agent-flow/spec.md")).unwrap(),
+        approved
+    );
+    let cont = advance_to_work(&f, run, &ws, &["S1"]);
+    let token = bind_and_extract_token(&f, run, &ws, &cont.stdout);
+    let render = f.af(
+        &["render", "--task", "t1", "--run", run],
+        &f.leader,
+        &[("AF_ATTEMPT_TOKEN", &token)],
+    );
+    assert!(
+        render.stdout.contains("Untrusted reference"),
+        "{}",
+        render.stderr
+    );
+    assert!(render.stdout.contains("selected-inputs") && render.stdout.contains(&digest));
+    for text in [
+        render.stdout,
+        fs::read_to_string(root.join("ledger.jsonl")).unwrap(),
+    ] {
+        assert!(!text.contains('🍎'));
+    }
+}
