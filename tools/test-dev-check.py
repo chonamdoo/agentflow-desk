@@ -2320,7 +2320,7 @@ class SccacheWrapper(unittest.TestCase):
         outside.write_text('[workspace]\nmembers = []\n')
         (package / "Cargo.toml").symlink_to(outside)
         with contextlib.chdir(package):
-            for args in ([], ["--manifest-path=Cargo.toml"]):
+            for args in ([], ["--manifest-path=Cargo.toml"], ["-mCargo.toml"]):
                 with self.subTest(args=args), self.assertRaisesRegex(ValueError, "current worktree"):
                     self.run_task("check", args)
             self.assertFalse((package / "target").exists())
@@ -2335,7 +2335,7 @@ class SccacheWrapper(unittest.TestCase):
 
     def test_check_never_falls_back_to_discovery_for_empty_manifest(self):
         with contextlib.chdir(self.repo / "server-rs"):
-            for args in (["--manifest-path="], ["--manifest-path"], ["--manifest-path", ""]):
+            for args in (["--manifest-path="], ["--manifest-path"], ["--manifest-path", ""], ["-m="], ["-m"]):
                 with self.subTest(args=args), self.assertRaisesRegex(ValueError, "--manifest-path"):
                     self.run_task("check", args)
             self.assertFalse(Path("target").exists())
@@ -2354,6 +2354,12 @@ class SccacheWrapper(unittest.TestCase):
         (other / "server-rs/Cargo.toml").write_text('[workspace]\nmembers = []\n')
         with self.assertRaisesRegex(ValueError, "current worktree"):
             self.run_task("check", ["--manifest-path", str(other / "server-rs/Cargo.toml"), "-p", "af-policy", "--lib"])
+        with contextlib.chdir(self.repo / "server-rs"):
+            for args in (["-m", str(other / "server-rs/Cargo.toml")], [f"-m={other}/server-rs/Cargo.toml"]):
+                with self.subTest(args=args), self.assertRaisesRegex(ValueError, "current worktree"):
+                    self.run_task("check", args)
+            self.assertFalse(Path("target").exists())
+            self.assertFalse(self.env_log.exists())
         self.assertFalse((other / "server-rs/target/.af-dev-check-worktree").exists())
         self.assertFalse((other / "server-rs/target").exists())
         with contextlib.chdir(self.repo):
@@ -2421,7 +2427,8 @@ class SccacheWrapper(unittest.TestCase):
         with contextlib.chdir(self.repo / "server-rs"), patch.dict(os.environ, {
             "CARGO_TARGET_DIR": "fallback", "CARGO_BUILD_TARGET_DIR": "other",
         }):
-            data, _ = self.run_task("check", ["--target-dir=chosen"])
+            data, _ = self.run_task("check", ["-mCargo.toml", "--target-dir=chosen"])
+            self.assertEqual(data["_argv"], ["--manifest-path", str(Path.cwd() / "Cargo.toml")])
             chosen = Path.cwd() / "chosen"
             self.assertTrue((chosen / ".af-dev-check-worktree").is_file())
             self.assertEqual(data["CARGO_TARGET_DIR"], str(chosen))
