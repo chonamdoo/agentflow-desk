@@ -155,7 +155,7 @@ const NaraSystem = (() => {
     "gallery/phone-shell.js",
     "system/components/composer.js",
   ];
-  function frame(params, { settings, catalog } = {}) {
+  function frame(params, { settings, catalog, bodySlot } = {}) {
     const link = (file) => '<link rel="stylesheet" href="' + file + '">';
     const script = (file, defer = false) => '<script ' + (defer ? 'defer ' : '') + 'src="' + file + '"></script>';
     const head = styles.map(link);
@@ -174,6 +174,7 @@ const NaraSystem = (() => {
       ...head,
       '<body><div id="root"></div>',
       "<script>window.naraParams=" + JSON.stringify(params.toString()) + ";</script>",
+      bodySlot?.outerHTML ?? "",
       ...body,
       "</body></html>",
     ].join("");

@@ -141,3 +141,41 @@
 .threadBoard .tone-blue { color: var(--blue); }
 .threadBoard .tone-green { color: var(--green); }
 .threadBoard .tone-red { color: var(--red); }
+.agentList, .agentCommand { display:grid; gap:var(--s3u); }
+.agentList > b { font-size:var(--t5); }
+.agentList .segment { width:100%; background:var(--s2); }
+.agentList .segment button { flex:1; padding-inline:var(--s1u); }
+.agentList [data-result="failed"] { color:var(--red); }
+.agentList .row { padding-inline:0; width:100%; }
+.agentList .row + small { margin-block-start:var(--s1u); }
+.threadAgentDetail {
+  height:100%;
+  min-height:0;
+  grid-template-rows:auto minmax(0,1fr) auto;
+  margin:0;
+  line-height:1.6;
+  color:var(--fg);
+  overflow-wrap:anywhere;
+}
+.threadAgentDetail header {
+  display:flex;
+  gap:0;
+  align-items:center;
+  padding-block:var(--s2u);
+  border-bottom:1px solid var(--line);
+}
+.threadAgentDetail header > div { flex:1; min-width:0; margin-inline-start:var(--s1u); }
+.threadAgentDetail header b { display:block; font-size:var(--t3); word-break:keep-all; }
+.threadAgentDetail header small { font-size:var(--t2); white-space:nowrap; font-variant-numeric:tabular-nums; }
+.threadAgentDetail [role="log"] { overflow-y:auto; }
+.threadAgentDetail [role="log"] p { margin-block:0 var(--s3u); }
+.threadAgentDetail small { display:block; color:var(--fg2); font-size:var(--t2); }
+.threadAgentDetail header button { font-size:var(--t5); width:var(--sz-icon-button); min-width:var(--sz-icon-button); padding:0; flex:none; justify-content:center; }
+.threadAgentDetail header button[aria-label="중지"] { color:var(--red); }
+.agentCommand .compose { padding:0; }
+dialog.agentExpanded { width:min(90vw,48rem); }
+.agentExpanded .threadAgentDetail { height:80dvh; padding:var(--s4u); }
+.phonebody > .rail:has(> .threadAgentDetail) {
+  flex:1;
+  min-height:var(--sz-compose-menu);
+}

@@ -10363,12 +10363,38 @@ async fn run_gated_session_turn_attempt(
         }
         _ => None,
     };
-    let cli_tracker = crate::session_cli_process::tracker(
+    let mut cli_tracker = crate::session_cli_process::tracker(
         Arc::clone(ctx.db),
         Arc::clone(ctx.realtime),
         ctx.session_id.to_string(),
         ctx.turn_id.to_string(),
     );
+    let _delivery = match transport {
+        TurnTransport::OneShotCli {
+            spawn,
+            dialect: crate::providers::StreamDialect::ClaudeStreamJson,
+            interactive_control: Some(_),
+            ..
+        } if spawn.args.iter().any(|arg| arg == "--replay-user-messages") => true,
+        TurnTransport::AcpSession { plan, .. } => {
+            matches!(plan.dialect, crate::agy_acp::AcpDialect::Antigravity { .. })
+        }
+        _ => false,
+    }
+    .then(|| {
+        let key = (ctx.session_id.to_owned(), ctx.turn_id.to_owned());
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        cli_tracker.bind_deliveries(rx);
+        ctx.state
+            .deliveries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), tx);
+        DeliveryBinding {
+            state: ctx.state,
+            key,
+        }
+    });
     let cancel_answer_sink = cli_tracker.shared_answer_sink();
     let stopped_cli = cli_tracker.clone();
     let (budget_spent, mut budget_rx) = oneshot::channel();
@@ -10919,6 +10945,21 @@ impl Drop for TurnSubagentCleanupGuard {
         self.channel.mark_disconnected();
         self.coordinator
             .finish_turn(&self.session_id, &self.turn_id);
+    }
+}
+
+struct DeliveryBinding<'a> {
+    state: &'a SessionRuntimeState,
+    key: (String, String),
+}
+
+impl Drop for DeliveryBinding<'_> {
+    fn drop(&mut self) {
+        self.state
+            .deliveries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
     }
 }
 

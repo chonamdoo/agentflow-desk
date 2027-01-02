@@ -55,7 +55,7 @@ pub(super) async fn http_req(
     http_req_with_token(port, TEST_TOKEN, method, path, body).await
 }
 
-async fn http_req_with_token(
+pub(super) async fn http_req_with_token(
     port: u16,
     token: &str,
     method: Method,

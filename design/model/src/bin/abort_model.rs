@@ -4116,6 +4116,70 @@ fn budget_races() -> bool {
     checked == 12
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum WorkFault {
+    None,
+    LateLock,
+    StaleParent,
+    CancelWrite,
+}
+
+fn work_pause_races() -> bool {
+    let failures = |fault| {
+        let mut bad = 0;
+        for resume_at in 0..=2 {
+            for archive_at in 0..=5 {
+                for disconnect_at in 0..=5 {
+                    let mut db_paused = false;
+                    let mut af_paused = false;
+                    let mut notified = false;
+                    let mut accepted = false;
+                    for step in 0..5 {
+                        if resume_at == step && (step == 2 || fault == WorkFault::LateLock) {
+                            accepted = db_paused && archive_at > step;
+                        }
+                        if step == 2 && resume_at < step && fault != WorkFault::LateLock {
+                            accepted = db_paused && archive_at > step;
+                        }
+                        if disconnect_at <= step && fault == WorkFault::CancelWrite {
+                            break;
+                        }
+                        match step {
+                            0 => af_paused = true,
+                            1 => db_paused = true,
+                            2 if accepted => af_paused = false,
+                            3 if accepted
+                                && archive_at <= step
+                                && fault != WorkFault::StaleParent =>
+                            {
+                                af_paused = true;
+                            }
+                            3 if accepted => db_paused = false,
+                            4 => notified = true,
+                            _ => {}
+                        }
+                    }
+                    if db_paused != af_paused || db_paused != (archive_at <= 3) || !notified {
+                        bad += 1;
+                    }
+                }
+            }
+        }
+        bad
+    };
+    let bad = failures(WorkFault::None);
+    let caught = [
+        WorkFault::LateLock,
+        WorkFault::StaleParent,
+        WorkFault::CancelWrite,
+    ]
+    .into_iter()
+    .filter(|fault| failures(*fault) > 0)
+    .count();
+    println!("work pause / resume: 108 schedules, {bad} counterexamples, {caught}/3 mutations");
+    bad == 0 && caught == 3
+}
+
 fn main() -> ExitCode {
     let mut allok = true;
     let p1 = [
@@ -4642,6 +4706,7 @@ fn main() -> ExitCode {
     println!();
     allok &= team_stop::check(tr);
     allok &= budget_races();
+    allok &= work_pause_races();
     println!();
     allok &= stop_check::check(tr);
     println!();

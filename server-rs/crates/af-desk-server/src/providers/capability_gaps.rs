@@ -431,6 +431,7 @@ fn capability_states_from_parts(
         supports_session_continuation,
         live_todo_stream,
         live_subagent_stream,
+        deliver_now: _,
         live_tool_approval,
         interactive_question,
         subagents,

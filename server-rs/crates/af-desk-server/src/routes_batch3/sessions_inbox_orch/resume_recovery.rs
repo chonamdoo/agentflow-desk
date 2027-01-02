@@ -88,6 +88,12 @@ pub(crate) async fn resume_session(
     run_db(host.db, move |db| {
         let current = db.get_session(&sid_c)?;
         current.validate_wire_role()?;
+        if db.has_unsure_delivery(&sid_c)? {
+            return Err(DbError::Conflict {
+                code: "delivery_unsure",
+                message: "Resolve the unconfirmed delivery before resuming".to_string(),
+            });
+        }
         crate::routes_batch3::prior_work_attempt::reject_if_prior_attempt_on_db(db, &sid_c)?;
         let settings = af_desk_db::read_settings_json(&data_dir);
         let raw =

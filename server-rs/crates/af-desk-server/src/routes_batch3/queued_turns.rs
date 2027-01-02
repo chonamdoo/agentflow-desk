@@ -288,11 +288,12 @@ pub(super) async fn send_now(
     message_id: &str,
     turn_id: &str,
 ) -> Response<Full<Bytes>> {
-    let lock = ctx.state.session_lock(&sid);
-    let _guard = lock.lock().await;
     if let Some(denied) =
         refuse_unless_owner_or_phone(ctx, &sid, message_id, &Method::POST, true).await
     {
+        return denied;
+    }
+    if let Some(denied) = in_flight(ctx, &sid, message_id) {
         return denied;
     }
     if delivery_has(ctx, &sid, turn_id) {
@@ -470,6 +471,9 @@ pub(super) async fn change(
     } else {
         None
     };
+    if let Some(denied) = in_flight(ctx, &sid, message_id) {
+        return denied;
+    }
     if delivery_has(ctx, &sid, turn_id) {
         return already_sent(ctx);
     }
@@ -477,12 +481,12 @@ pub(super) async fn change(
     let tid_db = turn_id.to_owned();
     let (messages, can_drain) = match run_db(ctx.db, move |db| {
         super::prior_work_attempt::reject_if_prior_attempt_on_db(db, &sid_db)?;
-        let (messages, deleted_was_held) =
+        let (messages, removed_barrier) =
             db.change_queued_owner_turn_checked(&sid_db, &tid_db, text.as_deref(), is_owner)?;
         if text.is_none() {
             crate::policy_shadow::take_queued_turn_provenance_db(db, &sid_db, &tid_db);
         }
-        let can_drain = if deleted_was_held {
+        let can_drain = if removed_barrier {
             let session = db.get_session(&sid_db)?;
             session.archived_at.is_none()
                 && !session.status.eq_ignore_ascii_case("archived")
@@ -537,4 +541,234 @@ pub(super) async fn change(
         }
     }
     json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp)
+}
+
+pub(super) fn in_flight(
+    ctx: &Batch3Context<'_>,
+    sid: &str,
+    mid: &str,
+) -> Option<Response<Full<Bytes>>> {
+    ctx.state
+        .session
+        .in_flight_deliveries
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&(sid.to_string(), mid.to_string()))
+        .then(|| {
+            ctx.err(
+                StatusCode::CONFLICT,
+                "delivery_unsure",
+                "Delivery has not settled",
+            )
+        })
+}
+
+struct Flight {
+    state: Arc<crate::session_state::SessionRuntimeState>,
+    key: (String, String),
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        self.state
+            .in_flight_deliveries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
+pub(super) async fn deliver(
+    ctx: &Batch3Context<'_>,
+    sid: &str,
+    mid: &str,
+    guard: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
+) -> Option<Response<Full<Bytes>>> {
+    use crate::turn_control_wire::{DeliveryOutcome, DeliveryRequest};
+    if let Err(err) = verified_sender_device_for_ctx(ctx) {
+        return Some(mobile_verify_error_response(ctx, err));
+    }
+    if let Some(denied) = refuse_unless_owner_or_phone(ctx, sid, mid, &Method::POST, true).await {
+        return Some(denied);
+    }
+    if let Some(denied) = in_flight(ctx, sid, mid) {
+        return Some(denied);
+    }
+    let state = Arc::clone(&ctx.state.session);
+    let target = state
+        .active_turns
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(sid)
+        .map(|active| active.turn_id.clone());
+    let (sid_db, mid_db) = (sid.to_string(), mid.to_string());
+    let clicked_by = TurnProvenance::for_actor(ctx.actor);
+    let host_mode = ctx.host_state.current_mode();
+    let target_db = target.clone();
+    let data_dir = ctx.data_dir.to_path_buf();
+    let provider_update = Arc::clone(&ctx.state.env.provider_update);
+    let inspected = run_db(ctx.db, move |db| {
+        let session = db.get_session(&sid_db)?;
+        let message = db.delivery_candidate(&sid_db, &mid_db)?;
+        let denied = |code: &'static str| DbError::Conflict {
+            code,
+            message: code.to_string(),
+        };
+        if message.input["attachments"]
+            .as_array()
+            .is_some_and(|files| !files.is_empty())
+            || message
+                .input
+                .get("materialRef")
+                .is_some_and(|v| !v.is_null())
+        {
+            return Err(denied("deliver_attachments_unsupported"));
+        }
+        let Some(target) = target_db else {
+            if db.has_running_session_turn(&sid_db)? {
+                return Err(denied("steer_unsupported"));
+            }
+            return Ok(message);
+        };
+        let rights = send_now_rights(db, &sid_db, &mid_db, clicked_by);
+        let active = crate::policy_shadow::message_sender_db(db, &sid_db, &target, true);
+        if !rights.attended
+            || crate::policy_shadow::narrow_turn_provenance(active, rights) != active
+            || session.is_af_bound()
+            || session.validate_wire_role()? == SessionWireRole::Orchestrator
+        {
+            return Err(denied("steer_not_allowed"));
+        }
+        check_send_now(
+            db,
+            &data_dir,
+            host_mode,
+            &provider_update,
+            &session,
+            &message.input,
+            &SendNowAs {
+                selected: None,
+                provenance: rights,
+            },
+        )?;
+        Ok(message)
+    })
+    .await;
+    let message = match inspected {
+        Ok(message) => message,
+        Err(err) => return Some(db_error_response(err, &ctx.as_batch1())),
+    };
+    let target = target?;
+    let channel = state
+        .deliveries
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(sid.to_string(), target.clone()))
+        .cloned();
+    let Some(channel) = channel.filter(|tx| !tx.is_closed()) else {
+        return Some(ctx.err(
+            StatusCode::CONFLICT,
+            "steer_unsupported",
+            "Running transport does not accept messages",
+        ));
+    };
+    let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
+    let connected = ctx.b2.live_standard_mobile_device_ids();
+    let (sid_db, target_db) = (sid.to_string(), target.clone());
+    let key = (sid.to_string(), mid.to_string());
+    let db = Arc::clone(ctx.db);
+    let realtime = Arc::clone(ctx.realtime);
+    let data_dir = ctx.data_dir.to_owned();
+    let sid_bg = sid.to_string();
+    let reserve_guard = guard.take();
+    let (started, receipt) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let reservation = run_db(&db, move |db| {
+            db.reserve_delivery(&sid_db, &target_db, &message, is_owner, &connected)
+        })
+        .await?;
+        let Some(reservation) = reservation else {
+            drop(reserve_guard);
+            sync_db_events_and_notify(&db, &realtime).await;
+            return Err(DbError::Conflict {
+                code: "message_held",
+                message: "Sender disconnected".to_string(),
+            });
+        };
+        state
+            .in_flight_deliveries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone());
+        let flight = Flight {
+            state: Arc::clone(&state),
+            key,
+        };
+        let id_bg = reservation.id;
+        let (request, reply) = DeliveryRequest::new(id_bg.clone(), reservation.text);
+        let deadline = request.deadline;
+        drop(channel.try_send(request));
+        drop(reserve_guard);
+        let _ = started.send((id_bg.clone(), deadline));
+        sync_db_events_and_notify(&db, &realtime).await;
+        let outcome = reply.await.unwrap_or(DeliveryOutcome::Unsure);
+        let lock = state.session_lock(&sid_bg);
+        let guard = lock.lock().await;
+        let delivered = outcome == DeliveryOutcome::Delivered;
+        if outcome != DeliveryOutcome::Unsure {
+            let sid_db = sid_bg.clone();
+            run_db(&db, move |db| {
+                db.finish_delivery(&sid_db, &id_bg, delivered)
+            })
+            .await?;
+        }
+        if delivered && let Some(turn_id) = queued_owner_turn_id(&flight.key.1) {
+            state.take_queued_turn_wake(&sid_bg, turn_id);
+        }
+        drop(flight);
+        drop(guard);
+        sync_db_events_and_notify(&db, &realtime).await;
+        if outcome != DeliveryOutcome::Unsure
+            && !state
+                .active_turns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&sid_bg)
+        {
+            crate::session_runner::drain_next_queued_turn(
+                &db, &state, &realtime, &data_dir, &sid_bg,
+            )
+            .await;
+        }
+        Ok::<_, DbError>(outcome)
+    });
+    let Ok((id, deadline)) = receipt.await else {
+        return Some(match task.await {
+            Ok(Err(err)) => db_error_response(err, &ctx.as_batch1()),
+            _ => ctx.err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "delivery_failed",
+                "Delivery task stopped",
+            ),
+        });
+    };
+    let (status, delivery) = match tokio::time::timeout_at(deadline, task).await {
+        Ok(Ok(Ok(DeliveryOutcome::Delivered))) => (StatusCode::OK, "delivered"),
+        Ok(Ok(Ok(DeliveryOutcome::NotSent | DeliveryOutcome::Rejected))) => {
+            return Some(ctx.err(
+                StatusCode::CONFLICT,
+                "steer_unsupported",
+                "The message was not accepted",
+            ));
+        }
+        Ok(Ok(Err(err))) => return Some(db_error_response(err, &ctx.as_batch1())),
+        _ => (StatusCode::ACCEPTED, "unsure"),
+    };
+    Some(json_response_opts(
+        status,
+        &json!({"ok":true,"status":delivery,"deliveryState":delivery,
+        "sessionId":sid,"messageId":mid,"turnId":target,"deliveryId":id}),
+        ctx.csp_host,
+        ctx.skip_csp,
+    ))
 }

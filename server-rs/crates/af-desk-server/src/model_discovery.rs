@@ -1727,6 +1727,7 @@ pub(crate) fn runner_provider_capabilities_from_caps(
     json!({
         "resume": true,
         "steer": false,
+        "deliverNow": caps.deliver_now,
         "interrupt": true,
         "approvals": caps.live_tool_approval,
         "userQuestions": caps.interactive_question,
@@ -3439,6 +3440,15 @@ mod tests {
         assert_eq!(agy_unlocked["planMode"], true);
         assert_eq!(agy_unlocked["oneShot"], true);
         assert_eq!(agy_unlocked["followups"], false);
+        for (caps, supported) in [
+            (&agy_unlocked, true),
+            (&claude, true),
+            (&codex, false),
+            (&grok, false),
+        ] {
+            assert_eq!(caps["deliverNow"], supported);
+            assert_eq!(caps["steer"], false);
+        }
 
         let mut custom_caps = SupportedProvider::Agy.descriptor().capabilities;
         custom_caps.live_tool_approval = false;

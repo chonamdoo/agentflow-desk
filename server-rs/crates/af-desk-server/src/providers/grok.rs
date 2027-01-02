@@ -611,6 +611,7 @@ impl ProviderAdapter for GrokAdapter {
             usage_tokens: REGISTRATION.usage_tokens,
             live_todo_stream: StructuredProgressSupport::Supported,
             live_subagent_stream: StructuredProgressSupport::Supported,
+            deliver_now: false,
             live_tool_approval: true,
             auto_edit_tool_approval: true,
             interactive_question: false,

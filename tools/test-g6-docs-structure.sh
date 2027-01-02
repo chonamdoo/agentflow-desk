@@ -40,6 +40,7 @@ const requiredAnchors = [
   "app/AGENTS.md",
   "experiments/desk-gpui/AGENTS.md",
   "mobile/AGENTS.md",
+  "docs/design/nara/AGENTS.md",
   "design/SPEC/IMPLEMENTER-GUIDE.md",
   "design/SPEC/CONTRACTS.md",
   "M<n>.md",
@@ -52,9 +53,11 @@ const claudeFiles = [
   "server-rs/CLAUDE.md",
   "experiments/desk-gpui/CLAUDE.md",
   "mobile/CLAUDE.md",
+  "docs/design/nara/CLAUDE.md",
 ];
 
 const subdirAgents = [
+  { rel: "docs/design/nara/AGENTS.md", mustInclude: ["template-slot.html", "design/tokens/shared-parts.json", "tools/export-nara-preview.mjs", "check-feature-links.mjs all"] },
   { rel: "server-rs/AGENTS.md", mustInclude: ["../AGENTS.md", "cargo test --locked --manifest-path server-rs/Cargo.toml", "sh tools/lint-diff.sh --staged", "bash tools/check-adr-ci.sh"] },
   { rel: "experiments/desk-gpui/AGENTS.md", mustInclude: ["../../AGENTS.md", "experiments/desk-gpui/Cargo.toml", "sh tools/lint-diff.sh --staged"] },
   { rel: "mobile/AGENTS.md", mustInclude: ["../AGENTS.md", "./gradlew testDebugUnitTest", "mobile/ios/Packages/AgentFlowKit", "mobile/ios/AgentFlow.xcodeproj", "sh tools/lint-diff.sh --staged"] },
@@ -194,6 +197,7 @@ const fixtureDirs = [
   "server-rs",
   "experiments/desk-gpui",
   "mobile",
+  "docs/design/nara",
   "design/SPEC",
   "docs/adr",
   "docs/qa",
@@ -208,6 +212,7 @@ const fixtureFiles = [
   "server-rs/AGENTS.md", "server-rs/CLAUDE.md",
   "experiments/desk-gpui/AGENTS.md", "experiments/desk-gpui/CLAUDE.md",
   "mobile/AGENTS.md", "mobile/CLAUDE.md",
+  "docs/design/nara/AGENTS.md", "docs/design/nara/CLAUDE.md",
   "design/SPEC/IMPLEMENTER-GUIDE.md", "design/SPEC/CONTRACTS.md", "design/DESIGN.md",
   "design/SPEC/M0.md", "design/SPEC/M1.md", "design/SPEC/M2.md", "design/SPEC/M3.md", "design/SPEC/M4.md", "design/SPEC/M5.md", "design/SPEC/M6.md",
   "design/model/Cargo.toml", "tools/check-adr-ci.sh", "tools/gallery-gate.sh",

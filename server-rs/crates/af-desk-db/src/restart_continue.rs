@@ -251,6 +251,12 @@ fn reserve_on_tx(tx: &Connection, cut: &CutTurn, now: &str) -> Result<(), DbErro
     )?;
     if is_project_stopped_on_conn(tx, &session)? {
         stop_waiting_session_on_conn(tx, &cut.session_id)?;
+    } else if crate::write_sessions::mid_turn::has_unsure(tx, &cut.session_id)? {
+        close_restart_continue_on_conn(
+            tx,
+            &cut.session_id,
+            RestartContinueReason::WaitingForPerson,
+        )?;
     }
     Ok(())
 }
@@ -544,9 +550,10 @@ fn is_line_waiting_on_conn(
         "SELECT EXISTS( \
              SELECT 1 FROM queued_messages \
              WHERE session_id = ?1 AND held_state IS NULL AND (?5 IS NULL OR created_at <= ?5) \
+               AND delivery_state IS NULL \
          ) OR EXISTS( \
              SELECT 1 FROM turns \
-             WHERE session_id = ?1 AND status = 'queued' AND held_state IS NULL \
+             WHERE session_id = ?1 AND status = 'queued' AND held_state IS NULL AND delivery_state IS NULL \
                AND COALESCE(kind, '') NOT IN (?2, ?3) AND (?5 IS NULL OR started_at <= ?5) \
                AND (?4 = 0 OR EXISTS( \
                    SELECT 1 FROM items \
@@ -593,7 +600,7 @@ pub(crate) fn only_wakes_wait_on_conn(
     Ok(conn.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 \
          AND (status IN ('running', 'starting') \
-              OR (status = 'queued' AND (held_state IS NOT NULL OR kind = ?2))))",
+              OR (status = 'queued' AND (held_state IS NOT NULL OR delivery_state IS NOT NULL OR kind = ?2))))",
         params![session_id, COMPLETION_CHECK_TURN_KIND],
         |r| r.get(0),
     )?)
@@ -660,6 +667,9 @@ fn check_on_conn(
     )?;
     if running {
         return Ok(Refused(RestartContinueReason::Replaced));
+    }
+    if crate::write_sessions::mid_turn::has_unsure(conn, session_id)? {
+        return Ok(Refused(RestartContinueReason::WaitingForPerson));
     }
     if holds_back_line_on_conn(conn, session_id)? {
         return Ok(Refused(RestartContinueReason::Budget));
