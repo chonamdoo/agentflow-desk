@@ -204,6 +204,8 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 
 ### 계약·불변식
 
+- **Class B `agy` MCP 입력 스키마 보정 경계 (`#5069`):** 프로바이더 이름 비교 없이 `agy_acp.rs` 어댑터 경계에서만 `mcp_schema_compat.rs`의 `McpHttpCompatProxy`·`--internal-mcp-compat-stdio-proxy`를 거쳐 `tools/list`의 `items` 누락 배열과 비-RE2 `pattern`·`patternProperties`를 보정한다(`AFDESK_B_OFF=1`·`AF_B_OFF=1`로 끔). `tools/call` 본문과 다른 프로바이더 스키마는 바꾸지 않는다. Unship 조건은 `ADR-0002` §2.3을 따른다.
+
 - 호출부(`routes_batch*`, `session_runner.rs`, `room_runner.rs`, `setup_status.rs`, `model_discovery.rs`, `agent_instructions.rs`, `bot_chat_runner.rs` 공식 경로)에 프로바이더 ID 문자열 분기(`if id == "agy"` 등)를 두지 않는다.
 - ADR-0012의 전역 전용 CLI 동기화, `.bak-<ts>`, 심볼릭 링크 차단, 권한 우선순위 체인, `read_only` 강제, 무인 비-`full` 보호 불변식을 유지한다.
 - `af start --provider` 코딩 세션 위임 가능 여부는 `POST /api/af/start`의 `build_af_op_argv`가 `SupportedProvider::from_id` 및 `capabilities.af_coding_delegation`으로 `400` Fail-Fast 검증한다(기본 `false`, `Claude`/`Codex`만 `true`, `CONTRACTS.md` 기준). 반면 다중 프로바이더 워크플로 스텝(`resolve_workflow_step_invocation`)은 각 스텝에서 전체 `SupportedProvider`를 계속 사용할 수 있다.
