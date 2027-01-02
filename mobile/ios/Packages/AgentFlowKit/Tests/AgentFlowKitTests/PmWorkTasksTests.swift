@@ -316,6 +316,22 @@ final class PmWorkTasksTests: XCTestCase {
             PmWorkTaskTextSanitizer.sanitize("file:///Users/alice/Plan.pdf to dev/null"),
             "[경로 숨김] to dev/null"
         )
+        XCTAssertEqual(
+            PmWorkTaskTextSanitizer.sanitize("/Users/alice/Acme.Co 고객/급여.xlsx 확인"),
+            "[경로 숨김] 확인"
+        )
+        XCTAssertEqual(
+            PmWorkTaskTextSanitizer.sanitize(#""/Users/alice/Report.pdf 최종 급여.xlsx""#),
+            #""[경로 숨김]""#
+        )
+        XCTAssertEqual(
+            PmWorkTaskTextSanitizer.sanitize(#""/Users/alice/Report.pdf 최종 급여.xlsx" 확인"#),
+            #""[경로 숨김]" 확인"#
+        )
+        XCTAssertEqual(
+            PmWorkTaskTextSanitizer.sanitize("/Users/alice/Plan.pdf 결과 성공/실패 확인"),
+            "[경로 숨김] 결과 성공/실패 확인"
+        )
 
         let startUnknownTask = PmWorkTask(
             id: "slice-su",
@@ -353,6 +369,42 @@ final class PmWorkTasksTests: XCTestCase {
             ]
         )
         XCTAssertFalse(emptyObjBatch.hasApprovablePlan)
+        let mixedEmptyBatch = SwarmPlanBatch(
+            batchId: "b-mixed-empty",
+            planSha: "sha-m",
+            state: "proposed",
+            baseOid: "abc",
+            slices: [
+                SwarmPlanSlice(ref: "s1", sliceId: "id1", task: "정상 작업", ownedPaths: [], acceptanceCommand: "", provider: "claude", model: "sonnet", effort: nil, composition: nil, state: "scoped", status: "proposed", retryable: false),
+                SwarmPlanSlice(ref: "s2", sliceId: "id2", task: " {} ", ownedPaths: [], acceptanceCommand: "", provider: "claude", model: "sonnet", effort: nil, composition: nil, state: "scoped", status: "proposed", retryable: false)
+            ]
+        )
+        XCTAssertFalse(mixedEmptyBatch.hasApprovablePlan)
+        let mixedBlankBatch = SwarmPlanBatch(
+            batchId: "b-mixed-blank",
+            planSha: "sha-mb",
+            state: "proposed",
+            baseOid: "abc",
+            slices: [
+                SwarmPlanSlice(ref: "s1", sliceId: "id1", task: "정상 작업", ownedPaths: [], acceptanceCommand: "", provider: "claude", model: "sonnet", effort: nil, composition: nil, state: "scoped", status: "proposed", retryable: false),
+                SwarmPlanSlice(ref: "s2", sliceId: "id2", task: "   ", ownedPaths: [], acceptanceCommand: "", provider: "claude", model: "sonnet", effort: nil, composition: nil, state: "scoped", status: "proposed", retryable: false)
+            ]
+        )
+        XCTAssertFalse(mixedBlankBatch.hasApprovablePlan)
+        XCTAssertFalse(
+            SwarmPlanEditSheet.canSaveEdits(
+                slices: [SwarmPlanSliceEdit(ref: "s1", task: " {} ", ownedPaths: [], acceptanceCommand: "", provider: "claude", model: "sonnet", effort: .keep, composition: .keep, completion: "human_approval")],
+                canMutate: true,
+                isSaving: false
+            )
+        )
+        XCTAssertFalse(
+            SwarmPlanEditSheet.canSaveEdits(
+                slices: [SwarmPlanSliceEdit(ref: "s1", task: "정상 작업", ownedPaths: [], acceptanceCommand: "", provider: "claude", model: "sonnet", effort: .keep, composition: .keep, completion: "human_approval")],
+                canMutate: false,
+                isSaving: false
+            )
+        )
         let unstartableBatch = SwarmPlanBatch(
             batchId: "b-unstart",
             planSha: "sha-u",
@@ -410,6 +462,27 @@ final class PmWorkTasksTests: XCTestCase {
         )
         XCTAssertThrowsError(
             try JSONDecoder().decode(PmWorkTaskSkillEvidence.self, from: Data(#"{"schema":99,"status":"delivered"}"#.utf8))
+        )
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(PmWorkTaskSkillEvidence.self, from: Data(#"{"schema":1,"status":"delivered"}"#.utf8))
+        )
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(PmWorkTaskSkillEvidence.self, from: Data(#"{"schema":1,"status":"delivered","attempt":0,"provider":"claude"}"#.utf8))
+        )
+        let contradictoryEvidence = try JSONDecoder().decode(
+            PmWorkTaskSkillEvidence.self,
+            from: Data(#"{"schema":1,"status":"delivered","attempt":1,"provider":"claude","skills":[{"skillId":"alpha-skill","status":"delivered","missing":true}]}"#.utf8)
+        )
+        XCTAssertTrue(contradictoryEvidence.isContradictory)
+        XCTAssertNil(
+            PmWorkTaskSkillEvidence.scoped(
+                contradictoryEvidence,
+                expectedAttempt: 1,
+                expectedSessionId: "s-work",
+                completion: .humanApproval,
+                scopeMatches: true,
+                connectionStale: false
+            )
         )
         XCTAssertEqual(SwarmPlanWorkTaskBridge.effectiveKnownFailedRetryRefs(batch: bridgeBatch, sharedTasks: shared), ["fail"])
         XCTAssertEqual(SwarmPlanWorkTaskBridge.effectiveUnknownCount(batch: bridgeBatch, sharedTasks: shared), 1)
@@ -650,6 +723,84 @@ final class PmWorkTasksTests: XCTestCase {
         }
         XCTAssertEqual(vm.taskResultVerification(for: doneMissingTask), .failed)
         XCTAssertFalse(vm.resultsSummary.allComplete)
+        XCTAssertNil(vm.taskSkillEvidence(for: doneMissingTask))
+
+        let runningSkillEvidence = PmWorkTaskSkillEvidence(
+            schema: 1,
+            status: .delivered,
+            attempt: 1,
+            provider: "claude",
+            skills: [PmWorkTaskSkillEvidenceEntry(skillId: "alpha-skill", status: .delivered, bodyStatus: .delivered)]
+        )
+        let runningSkillTask = PmWorkTask(
+            id: "task-run-skill",
+            ref: "rs",
+            batchId: "b-skill",
+            title: "실행 중 스킬 작업",
+            status: .running,
+            completion: .humanApproval,
+            attempt: 1,
+            sessionId: "s-run-skill",
+            skillEvidence: runningSkillEvidence
+        )
+        let runningSkillList = PmWorkTasksView(sessionId: "s-pm-skill", projectId: "p-1", revision: "r-s1", tasks: [runningSkillTask])
+        let runningSkillDetail = PmWorkTaskDetail(task: runningSkillTask, request: nil, result: nil)
+        let runningSkillRepo = StubPmWorkTasksRepo(
+            views: [runningSkillList],
+            detailsByTaskId: ["task-run-skill": .success(runningSkillDetail)]
+        )
+        await vm.load(
+            hostId: "h1",
+            authContextKey: "auth1",
+            expectedProjectId: "p-1",
+            pmSessionId: "s-pm-skill",
+            currentSessionId: "s-pm-skill",
+            isWorkTaskSession: false,
+            repository: runningSkillRepo,
+            allowLoad: true
+        )
+        await vm.loadDetail(taskId: "task-run-skill", repository: runningSkillRepo)
+        XCTAssertEqual(vm.taskSkillEvidence(for: runningSkillTask)?.status, .delivered)
+
+        let runningSkillFailRepo = StubPmWorkTasksRepo(
+            views: [runningSkillList],
+            detailsByTaskId: ["task-run-skill": .failure(DomainError.serverRefused(code: "internal", message: "detail_fail"))]
+        )
+        await vm.loadDetail(taskId: "task-run-skill", repository: runningSkillFailRepo)
+        XCTAssertNotNil(vm.detailError)
+        XCTAssertNil(vm.taskSkillEvidence(for: runningSkillTask))
+
+        await vm.load(
+            hostId: "h1",
+            authContextKey: "auth1",
+            expectedProjectId: "p-1",
+            pmSessionId: "s-pm-skill",
+            currentSessionId: "s-pm-skill",
+            isWorkTaskSession: false,
+            repository: runningSkillFailRepo,
+            allowLoad: true,
+            forceReloadDetail: true
+        )
+        for _ in 0..<20 where !vm.skillEvidenceFailedScopeKeys.contains(runningSkillTask.scopeKey) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(vm.skillEvidenceFailedScopeKeys.contains(runningSkillTask.scopeKey))
+        XCTAssertNil(vm.taskSkillEvidence(for: runningSkillTask))
+
+        let mismatchedOwnerView = PmWorkTasksView(sessionId: "other-pm", projectId: "p-other", revision: "r-mis", tasks: [])
+        let mismatchedRepo = StubPmWorkTasksRepo(views: [mismatchedOwnerView])
+        await vm.load(
+            hostId: "h1",
+            authContextKey: "auth1",
+            expectedProjectId: "p-1",
+            pmSessionId: "s-pm-mis",
+            currentSessionId: "s-pm-mis",
+            isWorkTaskSession: false,
+            repository: mismatchedRepo,
+            allowLoad: true
+        )
+        XCTAssertTrue(vm.isMismatchedOwner)
+        XCTAssertTrue(vm.hasResolvedInitialLoad)
 
         repo.listError = DomainError.serverRefused(code: "service_unavailable", message: "503")
         await vm.load(
@@ -667,6 +818,7 @@ final class PmWorkTasksTests: XCTestCase {
         XCTAssertTrue(vm.canRetryLoad)
         XCTAssertEqual(vm.taskResultVerification(for: doneMissingTask), .failed)
         XCTAssertFalse(vm.resultsSummary.allComplete)
+        XCTAssertNil(vm.taskSkillEvidence(for: doneMissingTask))
 
         let presentTask = PmWorkTask(
             id: "task-present",

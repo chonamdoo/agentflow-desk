@@ -153,6 +153,7 @@ public final class PmWorkTasksViewModel {
     public private(set) var pmTeamContinueError: String?
     public private(set) var resultVerificationByScopeKey: [String: PmWorkTaskResultVerification] = [:]
     public private(set) var skillEvidenceByScopeKey: [String: PmWorkTaskSkillEvidence] = [:]
+    public private(set) var skillEvidenceFailedScopeKeys: Set<String> = []
     public private(set) var connectionStale = false
     public private(set) var detailRefreshPendingAfterReconnect = false
     public private(set) var isFeatureDisabled = false
@@ -207,11 +208,22 @@ public final class PmWorkTasksViewModel {
     }
 
     public func taskSkillEvidence(for task: PmWorkTask) -> PmWorkTaskSkillEvidence? {
-        guard !connectionStale, !detailRefreshPendingAfterReconnect, loadError == nil, !isScopeDenied else {
+        guard !connectionStale,
+              !detailRefreshPendingAfterReconnect,
+              loadError == nil,
+              !isScopeDenied,
+              !isMismatchedOwner,
+              !skillEvidenceFailedScopeKeys.contains(task.scopeKey) else {
             return nil
         }
+        if detailError != nil && (inspectedTaskId == task.id || selectedDetail?.task.scopeKey == task.scopeKey) {
+            return nil
+        }
+        let matchingSelectedDetail = (detailError == nil && selectedDetail?.task.scopeKey == task.scopeKey)
+            ? selectedDetail
+            : nil
         let raw = skillEvidenceByScopeKey[task.scopeKey]
-            ?? (selectedDetail?.task.scopeKey == task.scopeKey ? selectedDetail?.task.skillEvidence : nil)
+            ?? matchingSelectedDetail?.task.skillEvidence
             ?? task.skillEvidence
         return PmWorkTaskSkillEvidence.scoped(
             raw,
@@ -395,6 +407,7 @@ public final class PmWorkTasksViewModel {
         pmTeamContinueError = nil
         resultVerificationByScopeKey = [:]
         skillEvidenceByScopeKey = [:]
+        skillEvidenceFailedScopeKeys = []
         connectionStale = false
         detailRefreshPendingAfterReconnect = false
         isFeatureDisabled = false
@@ -437,6 +450,7 @@ public final class PmWorkTasksViewModel {
         resultVerifyTask = nil
         resultVerificationByScopeKey = [:]
         skillEvidenceByScopeKey = [:]
+        skillEvidenceFailedScopeKeys = []
         connectionStale = true
         if activeIsWorkTaskSession || selectedDetail != nil || inspectedTaskId != nil {
             detailRefreshPendingAfterReconnect = true
@@ -546,6 +560,8 @@ public final class PmWorkTasksViewModel {
             loadErrorCode = nil
             loadFailureKind = nil
             resultVerificationByScopeKey = [:]
+            skillEvidenceByScopeKey = [:]
+            skillEvidenceFailedScopeKeys = []
             connectionStale = false
             detailRefreshPendingAfterReconnect = false
             self.isFeatureDisabled = true
@@ -602,6 +618,7 @@ public final class PmWorkTasksViewModel {
                 loadFailureKind = .scopeChanged
                 resultVerificationByScopeKey = [:]
                 skillEvidenceByScopeKey = [:]
+                skillEvidenceFailedScopeKeys = []
                 connectionStale = false
                 detailRefreshPendingAfterReconnect = false
                 hasResolvedInitialLoad = true
@@ -623,10 +640,12 @@ public final class PmWorkTasksViewModel {
             if forceReloadDetail {
                 resultVerificationByScopeKey = [:]
                 skillEvidenceByScopeKey = [:]
+                skillEvidenceFailedScopeKeys = []
                 selectedDetail = nil
             } else {
                 resultVerificationByScopeKey = resultVerificationByScopeKey.filter { activeScopeKeys.contains($0.key) }
                 skillEvidenceByScopeKey = skillEvidenceByScopeKey.filter { activeScopeKeys.contains($0.key) }
+                skillEvidenceFailedScopeKeys = skillEvidenceFailedScopeKeys.filter { activeScopeKeys.contains($0) }
             }
             if let existingDetail = selectedDetail,
                !fetched.tasks.contains(where: { $0.id == existingDetail.task.id && $0.scopeKey == existingDetail.task.scopeKey }) {
@@ -672,9 +691,11 @@ public final class PmWorkTasksViewModel {
                 detailRefreshPendingAfterReconnect = false
             }
             let pendingVerifyTasks = fetched.tasks.filter { task in
-                guard task.requiresDetailResultVerification else { return false }
-                let existing = resultVerificationByScopeKey[task.scopeKey]
-                return existing != .present && existing != .missing
+                if task.requiresDetailResultVerification {
+                    let existing = resultVerificationByScopeKey[task.scopeKey]
+                    return existing != .present && existing != .missing
+                }
+                return forceReloadDetail && task.completion != .checks && task.sessionId?.isEmpty == false
             }
             if !pendingVerifyTasks.isEmpty {
                 resultVerifyTask = Task { [weak self] in
@@ -688,9 +709,11 @@ public final class PmWorkTasksViewModel {
                               self.activeCurrentSessionId == currentSessionId else {
                             return
                         }
-                        let existing = self.resultVerificationByScopeKey[task.scopeKey]
-                        if existing == .present || existing == .missing {
-                            continue
+                        if !forceReloadDetail && task.requiresDetailResultVerification {
+                            let existing = self.resultVerificationByScopeKey[task.scopeKey]
+                            if existing == .present || existing == .missing {
+                                continue
+                            }
                         }
                         do {
                             let detail = try await repository.fetchWorkTaskDetail(sessionId: pmSessionId, taskId: task.id)
@@ -703,8 +726,11 @@ public final class PmWorkTasksViewModel {
                                 return
                             }
                             if detail.task.scopeKey == task.scopeKey {
-                                self.resultVerificationByScopeKey[task.scopeKey] =
-                                    PmWorkTaskResultVerification.resolve(task: task, detail: detail)
+                                if task.requiresDetailResultVerification {
+                                    self.resultVerificationByScopeKey[task.scopeKey] =
+                                        PmWorkTaskResultVerification.resolve(task: task, detail: detail)
+                                }
+                                self.skillEvidenceFailedScopeKeys.remove(task.scopeKey)
                                 if let evidence = detail.task.skillEvidence {
                                     self.skillEvidenceByScopeKey[task.scopeKey] = evidence
                                 } else {
@@ -725,7 +751,11 @@ public final class PmWorkTasksViewModel {
                                   self.activePmSessionId == pmSessionId else {
                                 return
                             }
-                            self.resultVerificationByScopeKey[task.scopeKey] = .failed
+                            if task.requiresDetailResultVerification {
+                                self.resultVerificationByScopeKey[task.scopeKey] = .failed
+                            }
+                            self.skillEvidenceByScopeKey.removeValue(forKey: task.scopeKey)
+                            self.skillEvidenceFailedScopeKeys.insert(task.scopeKey)
                         }
                     }
                 }
@@ -748,6 +778,9 @@ public final class PmWorkTasksViewModel {
             case "capability_unavailable":
                 view = nil
                 selectedDetail = nil
+                resultVerificationByScopeKey = [:]
+                skillEvidenceByScopeKey = [:]
+                skillEvidenceFailedScopeKeys = []
                 loadError = nil
                 loadErrorCode = nil
                 loadFailureKind = nil
@@ -864,6 +897,7 @@ public final class PmWorkTasksViewModel {
                 resultVerificationByScopeKey[detail.task.scopeKey] =
                     PmWorkTaskResultVerification.resolve(task: detail.task, detail: detail)
             }
+            skillEvidenceFailedScopeKeys.remove(detail.task.scopeKey)
             if let evidence = detail.task.skillEvidence {
                 skillEvidenceByScopeKey[detail.task.scopeKey] = evidence
             } else {
@@ -888,9 +922,12 @@ public final class PmWorkTasksViewModel {
                 return
             }
             detailRefreshPendingAfterReconnect = false
-            if let failedTask = tasks.first(where: { $0.id == taskId }),
-               failedTask.requiresDetailResultVerification {
-                resultVerificationByScopeKey[failedTask.scopeKey] = .failed
+            if let failedTask = tasks.first(where: { $0.id == taskId }) {
+                if failedTask.requiresDetailResultVerification {
+                    resultVerificationByScopeKey[failedTask.scopeKey] = .failed
+                }
+                skillEvidenceByScopeKey.removeValue(forKey: failedTask.scopeKey)
+                skillEvidenceFailedScopeKeys.insert(failedTask.scopeKey)
             }
             detailError = PmWorkTasksCopy.errorMessageKo(error)
         }

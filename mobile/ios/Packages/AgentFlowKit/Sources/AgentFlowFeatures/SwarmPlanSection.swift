@@ -80,19 +80,19 @@ public struct SwarmPlanSection: View {
     private var workTasksLoadFailed: Bool {
         guard isWorkTasksExpected,
               let workTasksModel,
-              !workTasksModel.isFeatureDisabled,
-              !workTasksModel.isMismatchedOwner else {
+              !workTasksModel.isFeatureDisabled else {
             return false
         }
-        return workTasksModel.loadError != nil || workTasksModel.isScopeDenied
+        return workTasksModel.loadError != nil
+            || workTasksModel.isScopeDenied
+            || workTasksModel.isMismatchedOwner
     }
 
     private var workTasksPending: Bool {
         guard isWorkTasksExpected,
               let workTasksModel,
               !workTasksLoadFailed,
-              !workTasksModel.isFeatureDisabled,
-              !workTasksModel.isMismatchedOwner else {
+              !workTasksModel.isFeatureDisabled else {
             return false
         }
         return workTasksModel.isLoading || (!workTasksModel.hasResolvedInitialLoad && workTasksModel.view == nil)
@@ -105,6 +105,10 @@ public struct SwarmPlanSection: View {
 
     private var workTasksLocked: Bool {
         workTasksPending || workTasksLoadFailed || workTasksBusy
+    }
+
+    private var canMutatePlan: Bool {
+        effectiveCanMutate && !workTasksLocked && !viewModel.isLoading && viewModel.loadError == nil
     }
 
     private var sharedTasks: [PmWorkTask]? {
@@ -223,7 +227,7 @@ public struct SwarmPlanSection: View {
                     batch: batch,
                     slices: $editingSlices,
                     isSaving: viewModel.inFlightBatchId == batch.batchId,
-                    canMutate: effectiveCanMutate && !workTasksLocked,
+                    canMutate: canMutatePlan,
                     errorMessage: viewModel.actionError,
                     onClose: { closeEditSheet() },
                     onSave: {
@@ -235,7 +239,7 @@ public struct SwarmPlanSection: View {
                                 projectId: projectId,
                                 authContextKey: authContextKey,
                                 repository: repository,
-                                canMutate: effectiveCanMutate && !workTasksLocked,
+                                canMutate: canMutatePlan,
                                 onMutated: onMutated
                             )
                             if ok || SwarmPlanErrorCopy.shouldReloadAfterError(code: viewModel.lastActionErrorCode) {
@@ -257,7 +261,7 @@ public struct SwarmPlanSection: View {
                         projectId: projectId,
                         authContextKey: authContextKey,
                         repository: repository,
-                        canMutate: effectiveCanMutate && !workTasksLocked,
+                        canMutate: canMutatePlan,
                         onMutated: onMutated
                     )
                 }
@@ -394,7 +398,7 @@ public struct SwarmPlanSection: View {
                                             projectId: projectId,
                                             authContextKey: authContextKey,
                                             repository: repository,
-                                            canMutate: effectiveCanMutate && !workTasksLocked,
+                                            canMutate: canMutatePlan,
                                             sharedTasks: sharedTasks,
                                             onMutated: onMutated
                                         )
@@ -434,7 +438,7 @@ public struct SwarmPlanSection: View {
                             projectId: projectId,
                             authContextKey: authContextKey,
                             repository: repository,
-                            canMutate: effectiveCanMutate && !workTasksLocked,
+                            canMutate: canMutatePlan,
                             sharedTasks: sharedTasks,
                             onMutated: onMutated
                         )
@@ -479,7 +483,7 @@ public struct SwarmPlanSection: View {
                             projectId: projectId,
                             authContextKey: authContextKey,
                             repository: repository,
-                            canMutate: effectiveCanMutate && !workTasksLocked,
+                            canMutate: canMutatePlan,
                             onMutated: onMutated
                         )
                     }
@@ -662,7 +666,7 @@ struct SwarmPlanEditSheet: View {
     let onSave: () -> Void
     @FocusState private var focusedField: String?
 
-    static func canSaveEdits(
+    nonisolated static func canSaveEdits(
         slices: [SwarmPlanSliceEdit],
         canMutate: Bool,
         isSaving: Bool
@@ -683,7 +687,10 @@ struct SwarmPlanEditSheet: View {
             }()
             let commandValid = (slice.completion ?? "checks") != "checks"
                 || !slice.acceptanceCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            return !slice.task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let trimmedTask = slice.task.trimmingCharacters(in: .whitespacesAndNewlines)
+            let compactTask = trimmedTask.filter { !$0.isWhitespace }
+            return !trimmedTask.isEmpty
+                && compactTask != "{}"
                 && !slice.provider.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && !slice.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && effortValid

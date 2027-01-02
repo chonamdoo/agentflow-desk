@@ -259,7 +259,7 @@ public struct SwarmPlanBatch: Equatable, Sendable, Identifiable {
     }
 
     public var hasApprovablePlan: Bool {
-        !slices.isEmpty && slices.contains { slice in
+        !slices.isEmpty && slices.allSatisfy { slice in
             let trimmed = slice.task.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty { return false }
             let compact = trimmed.filter { !$0.isWhitespace }

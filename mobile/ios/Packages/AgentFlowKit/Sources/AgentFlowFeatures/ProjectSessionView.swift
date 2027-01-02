@@ -531,7 +531,8 @@ public struct ProjectSessionView: View {
                 repository: pmWorkTasksRepository,
                 allowLoad: allowLoad,
                 isOffline: offline,
-                isFeatureDisabled: pmWorkTasksExplicitlyDisabled
+                isFeatureDisabled: pmWorkTasksExplicitlyDisabled,
+                forceReloadDetail: true
             )
         }
     }
@@ -1370,10 +1371,16 @@ public struct ProjectSessionView: View {
                    let detail = pmWorkTasksModel.activeTaskDetail,
                    detail.hasAttemptsField,
                    !detail.attempts.isEmpty {
+                    let activeScopeMatches = (pmWorkTasksModel.activeTask.map { $0.scopeKey == detail.task.scopeKey } ?? true)
+                        && !pmWorkTasksModel.isMismatchedOwner
+                        && !pmWorkTasksModel.isScopeDenied
+                    let attemptsReadError = pmWorkTasksModel.detailError != nil || pmWorkTasksModel.loadError != nil
                     PmWorkTaskPastAttemptsSection(
                         taskId: detail.task.id,
                         completion: detail.task.completion,
-                        connectionStale: disconnected || pmWorkTasksModel.connectionStale || pmWorkTasksModel.detailRefreshPendingAfterReconnect,
+                        scopeMatches: activeScopeMatches,
+                        connectionStale: disconnected || pmWorkTasksModel.connectionStale || pmWorkTasksModel.detailRefreshPendingAfterReconnect || attemptsReadError,
+                        readError: attemptsReadError,
                         attempts: detail.attempts,
                         onOpenAttempt: { attemptSessionId in
                             guard let parentPmId = workTaskParentSessionId else { return }

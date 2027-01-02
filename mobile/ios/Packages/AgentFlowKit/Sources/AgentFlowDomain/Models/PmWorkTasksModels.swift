@@ -1357,12 +1357,39 @@ public struct PmWorkTaskSkillEvidence: Codable, Sendable, Equatable, Hashable {
                 debugDescription: "Unsupported skillEvidence schema: \(decodedSchema)"
             )
         }
+        let rawStatus = try c.decode(String.self, forKey: .status)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard let decodedStatus = PmWorkTaskSkillDeliveryStatus(rawValue: rawStatus) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .status,
+                in: c,
+                debugDescription: "Unsupported skillEvidence status: \(rawStatus)"
+            )
+        }
+        let decodedAttempt = try c.decode(Int.self, forKey: .attempt)
+        guard decodedAttempt >= 1 else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .attempt,
+                in: c,
+                debugDescription: "Invalid skillEvidence attempt: \(decodedAttempt)"
+            )
+        }
+        let decodedProvider = try c.decode(String.self, forKey: .provider)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !decodedProvider.isEmpty else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .provider,
+                in: c,
+                debugDescription: "Empty skillEvidence provider"
+            )
+        }
         self.schema = decodedSchema
-        self.status = try c.decodeIfPresent(PmWorkTaskSkillDeliveryStatus.self, forKey: .status) ?? .unobservable
+        self.status = decodedStatus
         self.reason = try c.decodeIfPresent(String.self, forKey: .reason)
-        self.attempt = try c.decodeIfPresent(Int.self, forKey: .attempt) ?? 1
+        self.attempt = decodedAttempt
         self.turnId = try c.decodeIfPresent(String.self, forKey: .turnId)
-        self.provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? "unknown"
+        self.provider = decodedProvider
         self.skillTransport = try c.decodeIfPresent(PmWorkTaskSkillTransport.self, forKey: .skillTransport) ?? .unknown
         self.resumed = try c.decodeIfPresent(Bool.self, forKey: .resumed) ?? false
         self.compacted = try c.decodeIfPresent(Bool.self, forKey: .compacted) ?? false
@@ -1386,6 +1413,12 @@ public struct PmWorkTaskSkillEvidence: Codable, Sendable, Equatable, Hashable {
         reason == "skill_transport_unsupported" || reason == "skill_mcp_v2_unsupported"
     }
 
+    public var isContradictory: Bool {
+        guard status == .delivered || status == .listed else { return false }
+        let hasFailedOrMissingSkill = skills.contains { $0.missing || $0.status == .failed || $0.bodyStatus == .failed }
+        return hasFailedOrMissingSkill || counts.failureCount > 0
+    }
+
     public static func scoped(
         _ evidence: PmWorkTaskSkillEvidence?,
         expectedAttempt: Int,
@@ -1395,6 +1428,7 @@ public struct PmWorkTaskSkillEvidence: Codable, Sendable, Equatable, Hashable {
         connectionStale: Bool
     ) -> PmWorkTaskSkillEvidence? {
         guard let evidence,
+              !evidence.isContradictory,
               scopeMatches,
               !connectionStale,
               completion != .checks,
@@ -1887,7 +1921,7 @@ public enum PmWorkTaskTextSanitizer {
             return true
         }
         let afterToken = String(chars[afterStart..<afterEnd])
-        return matchesFileExtension(afterToken)
+        return fileExtensionEndOffset(in: afterToken) != nil
     }
 
     private static func scanLocalPathBody(
@@ -1943,8 +1977,7 @@ public enum PmWorkTaskTextSanitizer {
                     let token = String(chars[nextStart..<nextEnd])
                     if firstHasExtension {
                         if pathKoreanBreakTokens.contains(token)
-                            || pathTrailingStopwords.contains(token.lowercased())
-                            || !matchesAsciiFilenameToken(token) {
+                            || pathTrailingStopwords.contains(token.lowercased()) {
                             break
                         }
                     }
@@ -2026,7 +2059,24 @@ public enum PmWorkTaskTextSanitizer {
                 var tail = tokenEnd
                 while tail < chars.count && chars[tail] == " " { tail += 1 }
                 if tail < chars.count && !chars[tail...].contains(sep) {
-                    return true
+                    var tailHasExtension = false
+                    var probe = tail
+                    while probe < chars.count {
+                        let probeEnd = scanPathTokenEnd(chars, pos: probe, sep: sep)
+                        if probeEnd > probe {
+                            let probeToken = String(chars[probe..<probeEnd])
+                            if fileExtensionEndOffset(in: probeToken) != nil {
+                                tailHasExtension = true
+                                break
+                            }
+                            probe = probeEnd + 1
+                        } else {
+                            probe += 1
+                        }
+                    }
+                    if !tailHasExtension {
+                        return true
+                    }
                 }
             }
             idx = tokenEnd + 1

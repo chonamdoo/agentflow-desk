@@ -1021,7 +1021,7 @@ struct PmWorkTaskSkillEvidenceSection: View {
     }
 
     private var summary: (label: String, tone: StatusTone, note: String, counts: String?) {
-        if let evidence {
+        if let evidence, !evidence.isContradictory {
             let label: String
             let tone: StatusTone
             let note: String
@@ -1176,7 +1176,9 @@ struct PmWorkTaskPastAttemptsSection: View {
     @Environment(\.colorScheme) private var colorScheme
     let taskId: String
     let completion: PmWorkTaskCompletion?
+    let scopeMatches: Bool
     let connectionStale: Bool
+    let readError: Bool
     let attempts: [PmWorkTaskAttempt]
     let onOpenAttempt: (String) -> Void
 
@@ -1192,8 +1194,8 @@ struct PmWorkTaskPastAttemptsSection: View {
                     expectedAttempt: attempt.attempt,
                     expectedSessionId: attempt.sessionId,
                     completion: completion,
-                    scopeMatches: true,
-                    connectionStale: connectionStale
+                    scopeMatches: scopeMatches,
+                    connectionStale: connectionStale || readError
                 )
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                     HStack(spacing: AgentFlowSpace.u2) {
@@ -1215,7 +1217,7 @@ struct PmWorkTaskPastAttemptsSection: View {
                             evidence: scopedEvidence,
                             isChecks: false,
                             connectionStale: connectionStale,
-                            readError: false,
+                            readError: readError,
                             compact: true,
                             identifier: "pm-work-task-attempt-skill-\(taskId)-\(attempt.attempt)"
                         )
@@ -1415,7 +1417,9 @@ struct PmWorkTaskDetailSheet: View {
                         PmWorkTaskPastAttemptsSection(
                             taskId: task.id,
                             completion: task.completion,
-                            connectionStale: connectionStale,
+                            scopeMatches: detail.task.scopeKey == task.scopeKey,
+                            connectionStale: connectionStale || detailError != nil,
+                            readError: detailError != nil,
                             attempts: detail.attempts,
                             onOpenAttempt: { sid in
                                 onOpenSession(sid, "\(sanitizedTaskTitle) · 지난 시도")
