@@ -1677,6 +1677,47 @@ async fn fail_delegation(
     }
 }
 
+async fn fail_uncertain_workflow_or_delegation(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    data_dir: &Path,
+    is_workflow: bool,
+    upd: UpdateAfDelegationStatusInput,
+    outcome_code: &'static str,
+    reason: String,
+    taint: bool,
+    prefill: Value,
+) -> AfDelegationOutcome {
+    if !is_workflow {
+        return fail_delegation(db, realtime, upd, outcome_code, reason, taint, prefill).await;
+    }
+    let res = run_db(db, move |d| d.update_af_delegation_status(&upd)).await;
+    sync_db_events_and_notify(db, realtime).await;
+    if let Ok((rec, false)) = res
+        && rec.status == AF_DELEGATION_STATUS_CANCELLED
+        && rec
+            .af_run_id
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        && matches!(
+            rec.receipt_json
+                .as_ref()
+                .and_then(|v| v.get("afAbort"))
+                .and_then(Value::as_str),
+            Some("pending" | "unknown")
+        )
+    {
+        lookup_and_abort_cancelled_workflow_delegation(db, realtime, data_dir, rec).await;
+    }
+    AfDelegationOutcome::FallbackPrefill {
+        fallback_reason_code: outcome_code,
+        reason,
+        tainted: taint,
+        prefill,
+    }
+}
+
 struct PersistedSubmission {
     record: AfDelegationRecord,
     project: ProjectRecord,
@@ -2079,9 +2120,11 @@ async fn submit_persisted_delegation(
                 },
                 reason.clone(),
             );
-            return fail_delegation(
+            return fail_uncertain_workflow_or_delegation(
                 db,
                 realtime,
+                data_dir,
+                is_workflow,
                 upd,
                 "af_start_timeout",
                 reason,
@@ -2102,7 +2145,18 @@ async fn submit_persisted_delegation(
             let detail = redact_sensitive_text_untruncated(&err.message);
             let reason = format!("af 실행에 실패해 코딩 세션 프리필로 전환합니다: {detail}");
             let upd = fail_or_needs_you(uncertain_status, "unknown", detail);
-            return fail_delegation(db, realtime, upd, err.code, reason, taint, prefill).await;
+            return fail_uncertain_workflow_or_delegation(
+                db,
+                realtime,
+                data_dir,
+                is_workflow,
+                upd,
+                err.code,
+                reason,
+                taint,
+                prefill,
+            )
+            .await;
         }
     };
 
@@ -2118,9 +2172,11 @@ async fn submit_persisted_delegation(
             },
             reason.clone(),
         );
-        return fail_delegation(
+        return fail_uncertain_workflow_or_delegation(
             db,
             realtime,
+            data_dir,
+            is_workflow,
             upd,
             "af_run_id_missing",
             reason,
@@ -2173,9 +2229,11 @@ async fn submit_persisted_delegation(
                 "af_run_id_persist_failed",
                 reason.clone(),
             );
-            return fail_delegation(
+            return fail_uncertain_workflow_or_delegation(
                 db,
                 realtime,
+                data_dir,
+                is_workflow,
                 upd,
                 "af_run_id_persist_failed",
                 reason,
@@ -2228,16 +2286,45 @@ async fn submit_persisted_delegation(
             "delegation_cancelled"
         };
         let abort_res = if !transitioned && record.status == AF_DELEGATION_STATUS_CANCELLED {
-            ensure_cancelled_abort_and_send(
-                db,
-                realtime,
-                data_dir,
-                &project_path,
-                &record.delegation_id,
-                &start_meta.af_run_id,
-                cancel_reason,
-            )
-            .await
+            if is_workflow {
+                let did = record.delegation_id.clone();
+                let af_rid = start_meta.af_run_id.clone();
+                match run_db(db, move |d| {
+                    d.bind_cancelled_af_delegation_run_id_for_abort(
+                        &did,
+                        &af_rid,
+                        "workflow_cancelled",
+                    )
+                })
+                .await
+                {
+                    Ok(true) => {
+                        send_af_abort_and_record(
+                            db,
+                            realtime,
+                            data_dir,
+                            &project_path,
+                            &record.delegation_id,
+                            &start_meta.af_run_id,
+                        )
+                        .await;
+                        Ok(())
+                    }
+                    Ok(false) => Ok(()),
+                    Err(err) => Err(err),
+                }
+            } else {
+                ensure_cancelled_abort_and_send(
+                    db,
+                    realtime,
+                    data_dir,
+                    &project_path,
+                    &record.delegation_id,
+                    &start_meta.af_run_id,
+                    cancel_reason,
+                )
+                .await
+            }
         } else if wf_status_after.as_deref() == Some("CANCELLED") || !is_workflow {
             abort_af_delegation_best_effort(
                 db,
@@ -2461,7 +2548,7 @@ async fn invoke_user_abort(
     }
 }
 
-async fn send_af_abort_and_record(
+pub async fn send_af_abort_and_record(
     db: &Arc<DeskDb>,
     realtime: &Arc<Batch4State>,
     data_dir: &Path,
@@ -2494,6 +2581,17 @@ async fn retry_pending_abort_on_boot(
         .map(ToString::to_string);
     let repo_id = rec.repo_id.clone();
     let Some(af_run_id) = af_run_id else {
+        if is_workflow_origin(&rec)
+            && run_db(&db, {
+                let did_state = did.clone();
+                move |d| d.get_af_delegation_submit_state(&did_state)
+            })
+            .await
+            .is_ok_and(|s| s.start_attempted)
+        {
+            lookup_and_abort_cancelled_workflow_delegation(&db, &realtime, &data_dir, rec).await;
+            return;
+        }
         let _ = run_db(&db, move |d| {
             d.record_af_abort_outcome(&did, "unknown", Some("af_abort_target_unavailable"))
         })
@@ -2661,13 +2759,14 @@ fn reconstruct_delegation_origin(rec: &af_desk_db::AfDelegationRecord) -> Delega
     }
 }
 
-async fn mark_cancelled_abort_unknown(
+async fn mark_active_cancelled_abort_unknown(
     db: &Arc<DeskDb>,
     realtime: &Arc<Batch4State>,
     rec: &AfDelegationRecord,
     af_run_id: Option<&str>,
     reason: &'static str,
 ) {
+    let did = rec.delegation_id.clone();
     let mut receipt_obj = rec
         .receipt_json
         .as_ref()
@@ -2692,18 +2791,17 @@ async fn mark_cancelled_abort_unknown(
         Value::String(reason.to_string()),
     );
     let upd = UpdateAfDelegationStatusInput {
-        delegation_id: rec.delegation_id.clone(),
+        delegation_id: did.clone(),
         status: AF_DELEGATION_STATUS_CANCELLED.to_string(),
         af_run_id: af_run_id.map(ToString::to_string),
         run_done_event_sha256: None,
         tamper_verdict_sha256: None,
         receipt_json: Some(Value::Object(receipt_obj)),
     };
-    let did = rec.delegation_id.clone();
     let res = run_db(db, move |d| {
         let (updated, transitioned) = d.update_af_delegation_status(&upd)?;
         if !transitioned && updated.status == AF_DELEGATION_STATUS_CANCELLED {
-            let _ = d.mark_cancelled_af_delegation_abort_unknown(&did, reason)?;
+            let _ = d.record_af_abort_outcome(&did, "unknown", Some(reason))?;
         }
         Ok(())
     })
@@ -2717,12 +2815,52 @@ async fn mark_cancelled_abort_unknown(
     sync_db_events_and_notify(db, realtime).await;
 }
 
-async fn lookup_and_abort_cancelled_workflow_delegation(
+pub async fn lookup_and_abort_cancelled_workflow_delegation(
     db: &Arc<DeskDb>,
     realtime: &Arc<Batch4State>,
     data_dir: &Path,
-    rec: AfDelegationRecord,
+    mut rec: AfDelegationRecord,
 ) {
+    if rec.status != AF_DELEGATION_STATUS_CANCELLED {
+        let mut receipt_obj = rec
+            .receipt_json
+            .as_ref()
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        receipt_obj.insert("verificationPending".to_string(), Value::Bool(false));
+        receipt_obj.insert(
+            "terminalStatus".to_string(),
+            Value::String("cancelled".to_string()),
+        );
+        receipt_obj.insert(
+            "reason".to_string(),
+            Value::String("workflow_cancelled".to_string()),
+        );
+        receipt_obj.insert("afAbort".to_string(), Value::String("pending".to_string()));
+        receipt_obj.remove("afAbortReason");
+        let upd = UpdateAfDelegationStatusInput {
+            delegation_id: rec.delegation_id.clone(),
+            status: AF_DELEGATION_STATUS_CANCELLED.to_string(),
+            af_run_id: None,
+            run_done_event_sha256: None,
+            tamper_verdict_sha256: None,
+            receipt_json: Some(Value::Object(receipt_obj)),
+        };
+        match run_db(db, move |d| d.update_af_delegation_status(&upd)).await {
+            Ok((updated, _)) => {
+                rec = updated;
+            }
+            Err(err) => {
+                eprintln!(
+                    "failed to mark active workflow delegation cancelled for lookup {}: {err}",
+                    rec.delegation_id
+                );
+                return;
+            }
+        }
+        sync_db_events_and_notify(db, realtime).await;
+    }
     let repo_id = rec.repo_id.clone();
     let (project, public_project_id) = match run_db(db, move |d| {
         let p = d.get_project(&repo_id)?;
@@ -2733,13 +2871,25 @@ async fn lookup_and_abort_cancelled_workflow_delegation(
     {
         Ok((p, public_id)) if Path::new(&p.path).is_dir() => (p, public_id),
         Ok(_) => {
-            mark_cancelled_abort_unknown(db, realtime, &rec, None, "project_path_unavailable")
-                .await;
+            mark_active_cancelled_abort_unknown(
+                db,
+                realtime,
+                &rec,
+                None,
+                "project_path_unavailable",
+            )
+            .await;
             return;
         }
         Err(DbError::NotFound { .. }) => {
-            mark_cancelled_abort_unknown(db, realtime, &rec, None, "af_abort_target_unavailable")
-                .await;
+            mark_active_cancelled_abort_unknown(
+                db,
+                realtime,
+                &rec,
+                None,
+                "af_abort_target_unavailable",
+            )
+            .await;
             return;
         }
         Err(_) => return,
@@ -2775,24 +2925,39 @@ async fn lookup_and_abort_cancelled_workflow_delegation(
         &origin_str,
     );
     let Some(af_run_id) = found_run_id else {
-        mark_cancelled_abort_unknown(db, realtime, &rec, None, "af_run_id_lookup_unresolved").await;
+        let did = rec.delegation_id.clone();
+        let _ = run_db(db, move |d| {
+            d.record_af_abort_outcome(&did, "unknown", Some("af_run_id_lookup_unresolved"))
+        })
+        .await;
+        sync_db_events_and_notify(db, realtime).await;
         return;
     };
-    if let Err(err) = abort_af_delegation_best_effort(
-        db,
-        realtime,
-        data_dir,
-        &project_path,
-        &rec.delegation_id,
-        &af_run_id,
-        "workflow_cancelled",
-    )
+    let did = rec.delegation_id.clone();
+    let af_rid = af_run_id.clone();
+    match run_db(db, move |d| {
+        d.bind_cancelled_af_delegation_run_id_for_abort(&did, &af_rid, "workflow_cancelled")
+    })
     .await
     {
-        eprintln!(
-            "failed to abort cancelled workflow delegation={} run={af_run_id}: {err}",
-            rec.delegation_id
-        );
+        Ok(true) => {
+            send_af_abort_and_record(
+                db,
+                realtime,
+                data_dir,
+                &project_path,
+                &rec.delegation_id,
+                &af_run_id,
+            )
+            .await;
+        }
+        Ok(false) => {}
+        Err(err) => {
+            eprintln!(
+                "failed to bind af run id for cancelled workflow delegation={} run={af_run_id}: {err}",
+                rec.delegation_id
+            );
+        }
     }
 }
 
@@ -2827,7 +2992,7 @@ async fn abort_cancelled_workflow_delegation_on_boot(
     let project = match run_db(&db, move |d| d.get_project(&repo_id)).await {
         Ok(project) => project,
         Err(DbError::NotFound { .. }) => {
-            mark_cancelled_abort_unknown(
+            mark_active_cancelled_abort_unknown(
                 &db,
                 &realtime,
                 &rec,
@@ -2841,7 +3006,7 @@ async fn abort_cancelled_workflow_delegation_on_boot(
     };
     let project_path = PathBuf::from(&project.path);
     if !project_path.is_dir() {
-        mark_cancelled_abort_unknown(
+        mark_active_cancelled_abort_unknown(
             &db,
             &realtime,
             &rec,
@@ -2875,30 +3040,46 @@ pub fn resume_active_af_delegations_on_boot(
     data_dir: PathBuf,
     shutdown_rx: Option<watch::Receiver<bool>>,
 ) -> usize {
-    let mut dispatched_abort_ids: HashSet<String> = HashSet::new();
-    if let Ok(cancelled_wf) = db.list_cancelled_workflow_af_delegations_needing_abort() {
-        for rec in cancelled_wf {
-            dispatched_abort_ids.insert(rec.delegation_id.clone());
-            tokio::spawn(abort_cancelled_workflow_delegation_on_boot(
-                Arc::clone(&db),
-                Arc::clone(&realtime),
-                data_dir.clone(),
-                rec,
-            ));
-        }
-    }
-    if let Ok(pending) = db.list_af_delegations_pending_abort() {
-        for rec in pending {
-            if dispatched_abort_ids.contains(&rec.delegation_id) {
-                continue;
+    let cancelled_wf = db
+        .list_cancelled_workflow_af_delegations_needing_abort()
+        .unwrap_or_default();
+    let pending_aborts = db.list_af_delegations_pending_abort().unwrap_or_default();
+    if !cancelled_wf.is_empty() || !pending_aborts.is_empty() {
+        let abort_db = Arc::clone(&db);
+        let abort_rt = Arc::clone(&realtime);
+        let abort_dir = data_dir.clone();
+        let abort_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut dispatched_abort_ids: HashSet<String> = HashSet::new();
+            for rec in cancelled_wf {
+                if abort_shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+                    return;
+                }
+                dispatched_abort_ids.insert(rec.delegation_id.clone());
+                abort_cancelled_workflow_delegation_on_boot(
+                    Arc::clone(&abort_db),
+                    Arc::clone(&abort_rt),
+                    abort_dir.clone(),
+                    rec,
+                )
+                .await;
             }
-            tokio::spawn(retry_pending_abort_on_boot(
-                Arc::clone(&db),
-                Arc::clone(&realtime),
-                data_dir.clone(),
-                rec,
-            ));
-        }
+            for rec in pending_aborts {
+                if abort_shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+                    return;
+                }
+                if dispatched_abort_ids.contains(&rec.delegation_id) {
+                    continue;
+                }
+                retry_pending_abort_on_boot(
+                    Arc::clone(&abort_db),
+                    Arc::clone(&abort_rt),
+                    abort_dir.clone(),
+                    rec,
+                )
+                .await;
+            }
+        });
     }
     let recoverable_wf = db
         .list_recoverable_workflow_af_delegations()
@@ -3297,23 +3478,70 @@ async fn lookup_and_bind_workflow_af_run_or_needs_you(
         };
     sync_db_events_and_notify(db, realtime).await;
     if !transitioned && updated.status == AF_DELEGATION_STATUS_CANCELLED {
-        if let Err(err) = ensure_cancelled_abort_and_send(
-            db,
-            realtime,
-            data_dir,
-            &project_path,
-            &updated.delegation_id,
-            &af_run_id,
-            "workflow_cancelled",
-        )
+        let did = updated.delegation_id.clone();
+        let af_rid = af_run_id.clone();
+        match run_db(db, move |d| {
+            d.bind_cancelled_af_delegation_run_id_for_abort(&did, &af_rid, "workflow_cancelled")
+        })
         .await
         {
-            eprintln!(
-                "failed to mark af abort pending after boot lookup cancel race for delegation={}: {err}",
-                updated.delegation_id
-            );
+            Ok(true) => {
+                send_af_abort_and_record(
+                    db,
+                    realtime,
+                    data_dir,
+                    &project_path,
+                    &updated.delegation_id,
+                    &af_run_id,
+                )
+                .await;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                eprintln!(
+                    "failed to bind af run id after boot lookup cancel race for delegation={}: {err}",
+                    updated.delegation_id
+                );
+            }
         }
         return;
+    }
+    if transitioned
+        && let DelegationOrigin::Workflow {
+            ref workflow_run_id,
+            ..
+        } = origin
+    {
+        let wf_rid = workflow_run_id.clone();
+        let wf_status_after = run_db(db, move |d| {
+            Ok(d.list_workflow_steps(&wf_rid).ok().and_then(|v| {
+                v.pointer("/workflowRun/status")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            }))
+        })
+        .await
+        .ok()
+        .flatten();
+        if wf_status_after.as_deref() == Some("CANCELLED") {
+            if let Err(err) = abort_af_delegation_best_effort(
+                db,
+                realtime,
+                data_dir,
+                &project_path,
+                &updated.delegation_id,
+                &af_run_id,
+                "workflow_cancelled",
+            )
+            .await
+            {
+                eprintln!(
+                    "failed to abort cancelled workflow after boot lookup bind for delegation={}: {err}",
+                    updated.delegation_id
+                );
+            }
+            return;
+        }
     }
     spawn_af_delegation_poller_with_delay(
         AfDelegationPollContext {

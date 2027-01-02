@@ -146,13 +146,14 @@ impl DeskDb {
         self.bots().list_active_af_delegations_for_resume()
     }
 
-    pub fn mark_cancelled_af_delegation_abort_unknown(
+    pub fn bind_cancelled_af_delegation_run_id_for_abort(
         &self,
         delegation_id: &str,
+        af_run_id: &str,
         reason: &str,
     ) -> Result<bool, DbError> {
         self.bots()
-            .mark_cancelled_af_delegation_abort_unknown(delegation_id, reason)
+            .bind_cancelled_af_delegation_run_id_for_abort(delegation_id, af_run_id, reason)
     }
 
     pub fn list_cancelled_workflow_af_delegations_needing_abort(

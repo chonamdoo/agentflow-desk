@@ -655,7 +655,7 @@ pub fn is_terminal_af_delegation_status(status: &str) -> bool {
     )
 }
 
-fn map_af_delegation_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AfDelegationRecord> {
+pub(crate) fn map_af_delegation_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AfDelegationRecord> {
     let receipt_raw: Option<String> = r.get(14)?;
     let receipt_json = receipt_raw
         .as_deref()
@@ -679,7 +679,7 @@ fn map_af_delegation_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AfDelegation
     })
 }
 
-fn load_af_delegation_by_id(
+pub(crate) fn load_af_delegation_by_id(
     conn: &rusqlite::Connection,
     delegation_id: &str,
 ) -> Result<AfDelegationRecord, DbError> {
@@ -1741,26 +1741,34 @@ impl BotsDb<'_> {
         })
     }
 
-    pub fn mark_cancelled_af_delegation_abort_unknown(
+    pub fn bind_cancelled_af_delegation_run_id_for_abort(
         &self,
         delegation_id: &str,
+        af_run_id: &str,
         reason: &str,
     ) -> Result<bool, DbError> {
+        let af_run_id = af_run_id.trim();
+        if af_run_id.is_empty() {
+            return Ok(false);
+        }
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let changed = tx.execute(
                     "UPDATE af_delegations
-                     SET receipt_json = json_set(
-                             COALESCE(receipt_json, '{}'),
-                             '$.afAbort', 'unknown',
-                             '$.afAbortReason', ?2,
+                     SET af_run_id = ?2,
+                         receipt_json = json_set(
+                             json_remove(COALESCE(receipt_json, '{}'), '$.afAbortReason'),
+                             '$.afRunId', ?2,
+                             '$.afAbort', 'pending',
                              '$.verificationPending', json('false'),
-                             '$.terminalStatus', 'cancelled'
+                             '$.terminalStatus', 'cancelled',
+                             '$.reason', ?3
                          )
                      WHERE delegation_id = ?1
                        AND status = 'CANCELLED'
-                       AND COALESCE(json_extract(receipt_json, '$.afAbort'), '') NOT IN ('ok', 'failed', 'unknown', 'pending')",
-                    params![delegation_id, reason],
+                       AND (af_run_id IS NULL OR trim(af_run_id) = '')
+                       AND json_extract(receipt_json, '$.afAbort') IN ('pending', 'unknown')",
+                    params![delegation_id, af_run_id, reason],
                 )?;
                 if changed == 1 {
                     let record = load_af_delegation_by_id(tx, delegation_id)?;
@@ -1775,7 +1783,7 @@ impl BotsDb<'_> {
                             "repoId": record.repo_id,
                             "afRunId": record.af_run_id,
                             "status": record.status,
-                            "afAbort": "unknown",
+                            "afAbort": "pending",
                         }),
                     )?;
                 }
@@ -1801,7 +1809,7 @@ impl BotsDb<'_> {
                    ON d.delegation_id = l.delegation_id
                   AND d.bot_id = r.bot_id
                  WHERE r.status = 'CANCELLED'
-                   AND d.status IN ('PENDING', 'SUBMITTED', 'RUNNING', 'NEEDS_YOU', 'CANCELLED')
+                   AND d.status IN ('PENDING', 'SUBMITTED', 'RUNNING', 'NEEDS_YOU')
                    AND COALESCE(json_extract(d.receipt_json, '$.afAbort'), '') NOT IN ('ok', 'failed', 'unknown')
                    AND (
                        (d.af_run_id IS NOT NULL AND trim(d.af_run_id) != '')

@@ -7131,6 +7131,28 @@ exit 0
                 )
                 .await;
             assert_eq!(st, StatusCode::OK, "{approved}");
+            let db = h_ref.open_db();
+            let ready_deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let dels = db
+                    .list_af_delegations(Some("proj-wf-cancel-boot"), Some(&bot_id))
+                    .expect("list dels");
+                if dels.iter().any(|d| {
+                    d.af_run_id.is_some()
+                        && d.receipt_json
+                            .as_ref()
+                            .and_then(|v| v.get("originWorkflowRunId"))
+                            .and_then(Value::as_str)
+                            == Some(run_id.as_str())
+                }) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < ready_deadline,
+                    "delegation for {run_id} must record af_run_id: {dels:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             run_id
         }
     };
@@ -7140,40 +7162,31 @@ exit 0
     let run_c = start_del("impl_c").await;
 
     let db = h.open_db();
-    let ready_deadline = Instant::now() + Duration::from_secs(10);
-    let (del_a_id, del_a_run, del_b_id, del_b_run, del_c_id, del_c_run) = loop {
-        let dels = db
-            .list_af_delegations(Some("proj-wf-cancel-boot"), Some(&bot_id))
-            .expect("list dels");
-        let bound: Vec<_> = dels
-            .iter()
-            .filter_map(|d| d.af_run_id.as_deref().map(|r| (d, r)))
-            .collect();
-        if bound.len() == 3 {
-            let find_for = |wf_run_id: &str| {
-                bound
-                    .iter()
-                    .find(|(d, _)| {
-                        d.receipt_json
-                            .as_ref()
-                            .and_then(|v| v.get("originWorkflowRunId"))
-                            .and_then(Value::as_str)
-                            == Some(wf_run_id)
-                    })
-                    .map(|(d, r)| (d.delegation_id.clone(), (*r).to_string()))
-                    .expect("delegation for workflow run")
-            };
-            let (da, ra) = find_for(&run_a);
-            let (db_id, rb) = find_for(&run_b);
-            let (dc, rc) = find_for(&run_c);
-            break (da, ra, db_id, rb, dc, rc);
-        }
-        assert!(
-            Instant::now() < ready_deadline,
-            "all 3 delegations must record af_run_id: {dels:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    let dels = db
+        .list_af_delegations(Some("proj-wf-cancel-boot"), Some(&bot_id))
+        .expect("list dels");
+    let find_for = |wf_run_id: &str| {
+        dels.iter()
+            .find(|d| {
+                d.receipt_json
+                    .as_ref()
+                    .and_then(|v| v.get("originWorkflowRunId"))
+                    .and_then(Value::as_str)
+                    == Some(wf_run_id)
+            })
+            .map(|d| {
+                (
+                    d.delegation_id.clone(),
+                    d.af_run_id.clone().expect("af_run_id"),
+                )
+            })
+            .expect("delegation for workflow run")
     };
+    let (del_a_id, del_a_run) = find_for(&run_a);
+    let (del_b_id, del_b_run) = find_for(&run_b);
+    let (del_c_id, del_c_run) = find_for(&run_c);
+    assert_ne!(del_a_run, del_b_run);
+    assert_ne!(del_a_run, del_c_run);
     drop(db);
 
     let TestHarness {
@@ -7190,26 +7203,18 @@ exit 0
         Some(&af_desk_db::test_support::migrations_dir()),
     )
     .expect("open db");
-    db.cancel_workflow_run(&run_a)
-        .expect("commit workflow cancel only for run_a");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE workflow_runs SET status = 'CANCELLED' WHERE workflow_run_id = ?1",
+            [&run_a],
+        )?;
+        Ok(())
+    })
+    .expect("commit workflow cancel only for run_a");
     db.cancel_workflow_run(&run_c)
         .expect("commit workflow cancel for run_c");
-    db.update_af_delegation_status(&af_desk_db::UpdateAfDelegationStatusInput {
-        delegation_id: del_c_id.clone(),
-        status: af_desk_db::AF_DELEGATION_STATUS_CANCELLED.to_string(),
-        af_run_id: Some(del_c_run.clone()),
-        run_done_event_sha256: None,
-        tamper_verdict_sha256: None,
-        receipt_json: Some(json!({
-            "afRunId": del_c_run,
-            "terminalStatus": "cancelled",
-            "afAbort": "ok",
-            "originKind": "workflow",
-            "originBotId": bot_id,
-            "originWorkflowRunId": run_c
-        })),
-    })
-    .expect("mark del_c already aborted ok");
+    db.record_af_abort_outcome(&del_c_id, "ok", None)
+        .expect("mark del_c already aborted ok");
     let before_a = db.get_af_delegation(&del_a_id).expect("del_a before boot");
     assert_eq!(before_a.status, "RUNNING");
     assert!(
@@ -7576,11 +7581,12 @@ exit 0
     assert!(submit_state.start_attempted);
     assert_eq!(del.status, "CANCELLED");
     assert!(del.af_run_id.is_none());
-    assert!(
+    assert_eq!(
         del.receipt_json
             .as_ref()
             .and_then(|v| v.get("afAbort"))
-            .is_none()
+            .and_then(Value::as_str),
+        Some("pending")
     );
     let board_json = json!({
         "schema": "af-board/1",
@@ -7782,6 +7788,23 @@ exit 0
     .expect("write board meta");
     drop(db);
 
+    fs::write(h.root.join("start-release"), "go").expect("release start");
+    let db = h.open_db();
+    let release_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let cur = db
+            .get_af_delegation(&del.delegation_id)
+            .expect("delegation after start release");
+        if cur.status != "PENDING" {
+            break;
+        }
+        assert!(
+            Instant::now() < release_deadline,
+            "first server af start task must settle before restart: {cur:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(db);
     let TestHarness {
         server,
         data_dir,

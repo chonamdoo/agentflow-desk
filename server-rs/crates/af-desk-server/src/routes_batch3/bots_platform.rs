@@ -45,7 +45,8 @@ use crate::event_hub::sync_db_events_and_notify;
 use crate::features::af_cli::delegation::{
     AfDelegationApprovalBinding, AfDelegationOutcome, AfDelegationParams, DelegationOrigin,
     abort_af_delegation_best_effort, check_project_allows_code_delegation,
-    extract_delegation_target_paths, start_af_delegation,
+    extract_delegation_target_paths, lookup_and_abort_cancelled_workflow_delegation,
+    send_af_abort_and_record, start_af_delegation,
 };
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::{parse_query_map, resolve_contained_path, run_db};
@@ -5603,133 +5604,91 @@ pub async fn handle(
             && !run_id.contains('/')
             && *method == Method::POST
         {
+            let db = Arc::clone(ctx.db);
+            let realtime = Arc::clone(ctx.realtime);
+            let b3 = Arc::clone(ctx.state);
+            let data_dir = ctx.data_dir.to_path_buf();
             let rid = run_id.to_string();
-            let res = run_db(ctx.db, move |db| db.cancel_workflow_run(&rid)).await;
-            return Some(match res {
-                Ok(run) => {
-                    crate::bot_chat_runner::cancel_active_bot_conversation_turns(
-                        &ctx.state.bot,
-                        &format!("wf-run-{run_id}"),
-                    );
-                    crate::workflow_runtime::cancel_active_workflow_runs(
-                        &ctx.state.bot.workflow_run_cancels,
-                        run_id,
-                    );
-                    let db = Arc::clone(ctx.db);
-                    let realtime = Arc::clone(ctx.realtime);
-                    let data_dir = ctx.data_dir.to_path_buf();
-                    let rid_task = run_id.to_string();
-                    if let Err(err) = tokio::spawn(async move {
-                        let rid_dels = rid_task.clone();
-                        let abort_targets = run_db(&db, move |db| {
-                            let active_delegations =
-                                db.list_active_workflow_af_delegations_for_run(&rid_dels)?;
-                            let mut targets = Vec::with_capacity(active_delegations.len());
-                            for rec in active_delegations {
-                                let af_run_id = rec
-                                    .af_run_id
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(ToString::to_string);
-                                let project_path = db
-                                    .get_project(&rec.repo_id)
-                                    .ok()
-                                    .map(|p| PathBuf::from(p.path));
-                                targets.push((rec.delegation_id, af_run_id, project_path));
+            let res = tokio::spawn(async move {
+                let rid_tx = rid.clone();
+                let (run, abort_targets) = run_db(&db, move |db| {
+                    db.cancel_workflow_run_with_abort_targets(&rid_tx)
+                })
+                .await?;
+                crate::bot_chat_runner::cancel_active_bot_conversation_turns(
+                    &b3.bot,
+                    &format!("wf-run-{rid}"),
+                );
+                crate::workflow_runtime::cancel_active_workflow_runs(
+                    &b3.bot.workflow_run_cancels,
+                    &rid,
+                );
+                for target in abort_targets {
+                    let rec = target.record;
+                    let af_run_id = rec
+                        .af_run_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    if let Some(af_run_id) = af_run_id {
+                        let repo_id = rec.repo_id.clone();
+                        let project = run_db(&db, move |db| db.get_project(&repo_id)).await;
+                        match project {
+                            Ok(project) if Path::new(&project.path).is_dir() => {
+                                let project_path = PathBuf::from(project.path);
+                                send_af_abort_and_record(
+                                    &db,
+                                    &realtime,
+                                    &data_dir,
+                                    &project_path,
+                                    &rec.delegation_id,
+                                    &af_run_id,
+                                )
+                                .await;
                             }
-                            Ok(targets)
-                        })
-                        .await;
-                        match abort_targets {
-                            Ok(targets) => {
-                                for (delegation_id, maybe_af_run_id, maybe_project_path) in targets
-                                {
-                                    if let (Some(af_run_id), Some(project_path)) =
-                                        (maybe_af_run_id.as_deref(), maybe_project_path.as_deref())
-                                        && project_path.is_dir()
-                                    {
-                                        if let Err(err) = abort_af_delegation_best_effort(
-                                            &db,
-                                            &realtime,
-                                            &data_dir,
-                                            project_path,
-                                            &delegation_id,
-                                            af_run_id,
-                                            "workflow_cancelled",
-                                        )
-                                        .await
-                                        {
-                                            eprintln!(
-                                                "failed to mark af abort pending for workflow={rid_task} delegation={delegation_id}: {err}"
-                                            );
-                                        }
-                                    } else {
-                                        let did = delegation_id.clone();
-                                        let af_rid = maybe_af_run_id.clone();
-                                        let _ = run_db(&db, move |db| {
-                                            let mut receipt_obj = db
-                                                .get_af_delegation(&did)
-                                                .ok()
-                                                .and_then(|rec| rec.receipt_json)
-                                                .and_then(|v| v.as_object().cloned())
-                                                .unwrap_or_default();
-                                            receipt_obj.insert(
-                                                "verificationPending".to_string(),
-                                                Value::Bool(false),
-                                            );
-                                            receipt_obj.insert(
-                                                "terminalStatus".to_string(),
-                                                Value::String("cancelled".to_string()),
-                                            );
-                                            receipt_obj.insert(
-                                                "reason".to_string(),
-                                                Value::String("workflow_cancelled".to_string()),
-                                            );
-                                            if let Some(ref rid) = af_rid {
-                                                receipt_obj.insert(
-                                                    "afRunId".to_string(),
-                                                    Value::String(rid.clone()),
-                                                );
-                                                receipt_obj.insert(
-                                                    "afAbort".to_string(),
-                                                    Value::String("unknown".to_string()),
-                                                );
-                                                receipt_obj.insert(
-                                                    "afAbortReason".to_string(),
-                                                    Value::String(
-                                                        "project_path_unavailable".to_string(),
-                                                    ),
-                                                );
-                                            }
-                                            let upd = af_desk_db::UpdateAfDelegationStatusInput {
-                                                delegation_id: did,
-                                                status: af_desk_db::AF_DELEGATION_STATUS_CANCELLED
-                                                    .to_string(),
-                                                af_run_id: af_rid,
-                                                run_done_event_sha256: None,
-                                                tamper_verdict_sha256: None,
-                                                receipt_json: Some(Value::Object(receipt_obj)),
-                                            };
-                                            db.update_af_delegation_status(&upd)?;
-                                            Ok(())
-                                        })
-                                        .await;
-                                    }
-                                }
+                            Ok(_) => {
+                                let did = rec.delegation_id.clone();
+                                let _ = run_db(&db, move |db| {
+                                    db.record_af_abort_outcome(
+                                        &did,
+                                        "unknown",
+                                        Some("project_path_unavailable"),
+                                    )
+                                })
+                                .await;
                             }
-                            Err(err) => {
-                                eprintln!(
-                                    "failed to list active workflow af delegations for cancel {rid_task}: {err}"
-                                );
+                            Err(_) => {
+                                let did = rec.delegation_id.clone();
+                                let _ = run_db(&db, move |db| {
+                                    db.record_af_abort_outcome(
+                                        &did,
+                                        "unknown",
+                                        Some("af_abort_target_unavailable"),
+                                    )
+                                })
+                                .await;
                             }
                         }
-                        sync_db_events_and_notify(&db, &realtime).await;
-                    })
-                    .await
-                    {
-                        eprintln!("workflow cancel abort task join failed for {run_id}: {err}");
+                    } else if target.prev_status == af_desk_db::AF_DELEGATION_STATUS_NEEDS_YOU {
+                        lookup_and_abort_cancelled_workflow_delegation(
+                            &db, &realtime, &data_dir, rec,
+                        )
+                        .await;
                     }
+                }
+                sync_db_events_and_notify(&db, &realtime).await;
+                Ok::<Value, af_desk_db::DbError>(run)
+            })
+            .await
+            .unwrap_or_else(|err| {
+                Err(af_desk_db::DbError::InvalidInput {
+                    code: "workflow_cancel_join_failed",
+                    message: format!("Workflow cancel task failed: {err}"),
+                })
+            });
+            return Some(match res {
+                Ok(run) => {
                     let mut payload = json!({ "workflowRun": run });
                     crate::routes_batch3::bot_workflows::strip_delegation_fields(
                         &mut payload,
