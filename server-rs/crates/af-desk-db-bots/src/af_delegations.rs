@@ -655,7 +655,7 @@ pub fn is_terminal_af_delegation_status(status: &str) -> bool {
     )
 }
 
-fn map_af_delegation_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AfDelegationRecord> {
+pub(crate) fn map_af_delegation_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AfDelegationRecord> {
     let receipt_raw: Option<String> = r.get(14)?;
     let receipt_json = receipt_raw
         .as_deref()
@@ -679,7 +679,7 @@ fn map_af_delegation_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AfDelegation
     })
 }
 
-fn load_af_delegation_by_id(
+pub(crate) fn load_af_delegation_by_id(
     conn: &rusqlite::Connection,
     delegation_id: &str,
 ) -> Result<AfDelegationRecord, DbError> {
@@ -1528,6 +1528,24 @@ impl BotsDb<'_> {
         outcome: &str,
         reason: Option<&str>,
     ) -> Result<bool, DbError> {
+        self.record_af_abort_outcome_guarded(delegation_id, outcome, reason, false)
+    }
+
+    pub fn record_af_abort_unknown_without_run_id(
+        &self,
+        delegation_id: &str,
+        reason: &str,
+    ) -> Result<bool, DbError> {
+        self.record_af_abort_outcome_guarded(delegation_id, "unknown", Some(reason), true)
+    }
+
+    fn record_af_abort_outcome_guarded(
+        &self,
+        delegation_id: &str,
+        outcome: &str,
+        reason: Option<&str>,
+        requires_no_run_id: bool,
+    ) -> Result<bool, DbError> {
         if !matches!(outcome, "ok" | "failed" | "unknown") {
             return Err(DbError::InvalidInput {
                 code: "invalid_af_abort_outcome",
@@ -1544,8 +1562,9 @@ impl BotsDb<'_> {
                          '$.afAbortReason', ?3
                      )
                      WHERE delegation_id = ?1 AND status = 'CANCELLED'
-                       AND json_extract(receipt_json, '$.afAbort') = 'pending'",
-                    params![delegation_id, outcome, reason],
+                       AND json_extract(receipt_json, '$.afAbort') = 'pending'
+                       AND (?4 = 0 OR af_run_id IS NULL OR trim(af_run_id) = '')",
+                    params![delegation_id, outcome, reason, requires_no_run_id],
                 )?;
                 if changed == 1 {
                     let record = load_af_delegation_by_id(tx, delegation_id)?;
@@ -1733,6 +1752,89 @@ impl BotsDb<'_> {
                        WHERE l.delegation_id = af_delegations.delegation_id
                    )
                  ORDER BY COALESCE(observed_at, 0) ASC, delegation_id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], map_af_delegation_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn bind_cancelled_af_delegation_run_id_for_abort(
+        &self,
+        delegation_id: &str,
+        af_run_id: &str,
+        reason: &str,
+    ) -> Result<bool, DbError> {
+        let af_run_id = af_run_id.trim();
+        if af_run_id.is_empty() {
+            return Ok(false);
+        }
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let changed = tx.execute(
+                    "UPDATE af_delegations
+                     SET af_run_id = ?2,
+                         receipt_json = json_set(
+                             json_remove(COALESCE(receipt_json, '{}'), '$.afAbortReason'),
+                             '$.afRunId', ?2,
+                             '$.afAbort', 'pending',
+                             '$.verificationPending', json('false'),
+                             '$.terminalStatus', 'cancelled',
+                             '$.reason', ?3
+                         )
+                     WHERE delegation_id = ?1
+                       AND status = 'CANCELLED'
+                       AND (af_run_id IS NULL OR trim(af_run_id) = '')
+                       AND json_extract(receipt_json, '$.afAbort') IN ('pending', 'unknown')",
+                    params![delegation_id, af_run_id, reason],
+                )?;
+                if changed == 1 {
+                    let record = load_af_delegation_by_id(tx, delegation_id)?;
+                    append_event_on_conn(
+                        tx,
+                        Some(&record.repo_id),
+                        "af.delegation.updated",
+                        &json!({
+                            "delegationId": record.delegation_id,
+                            "requestId": record.request_id,
+                            "botId": record.bot_id,
+                            "repoId": record.repo_id,
+                            "afRunId": record.af_run_id,
+                            "status": record.status,
+                            "afAbort": "pending",
+                        }),
+                    )?;
+                }
+                Ok(changed == 1)
+            })
+        })
+    }
+
+    pub fn list_cancelled_workflow_af_delegations_needing_abort(
+        &self,
+    ) -> Result<Vec<AfDelegationRecord>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT d.delegation_id, d.request_id, d.bot_id, d.run_id,
+                        d.step_id, d.repo_id, d.task_sha256,
+                        d.repeat_failed_task_key, d.taint, d.af_run_id,
+                        d.status, d.observed_at, d.run_done_event_sha256,
+                        d.tamper_verdict_sha256, d.receipt_json
+                 FROM workflow_af_delegations AS l
+                 JOIN workflow_runs AS r
+                   ON r.workflow_run_id = l.workflow_run_id
+                 JOIN af_delegations AS d
+                   ON d.delegation_id = l.delegation_id
+                  AND d.bot_id = r.bot_id
+                 WHERE r.status = 'CANCELLED'
+                   AND d.status IN ('PENDING', 'SUBMITTED', 'RUNNING', 'NEEDS_YOU')
+                   AND COALESCE(json_extract(d.receipt_json, '$.afAbort'), '') NOT IN ('ok', 'failed', 'unknown')
+                   AND (
+                       (d.af_run_id IS NOT NULL AND trim(d.af_run_id) != '')
+                       OR d.start_attempted = 1
+                   )
+                 ORDER BY l.created_at ASC, l.delegation_id ASC",
             )?;
             let rows = stmt
                 .query_map([], map_af_delegation_row)?
