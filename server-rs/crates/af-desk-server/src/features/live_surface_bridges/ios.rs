@@ -9,14 +9,17 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::live_surface_sessions::{LiveSurfaceSessionManager, LiveSurfaceSlot};
-use crate::qa_tooling::{idb_companion_present, ios_input_tooling_present, tool_path};
+use crate::qa_tooling::{
+    idb_companion_present, ios_input_tooling_present, is_remote_automation_timeout, tool_path,
+};
 
 use super::{
     CAPTURE_TIMEOUT, CaptureMode, CommandOutcome, DUMP_TIMEOUT, ERROR_THRESHOLD,
-    IDLE_POLL_INTERVAL, INPUT_TIMEOUT, MAX_DUMPSYS_BYTES, RECONNECT_BACKOFF,
-    apply_screen_restriction, capture_mode, clear_forced_pause, image, publish_decoded_frame,
-    record_capture_failure, run_bounded_stdout_command, run_bounded_stdout_command_cancellable,
-    run_status_command, run_status_command_with_stdin, sleep_or_cancel, validate,
+    IDLE_POLL_INTERVAL, INPUT_TIMEOUT, IOS_AXE_TAP_TIMEOUT, IOS_AXE_TEXT_TIMEOUT,
+    MAX_DUMPSYS_BYTES, RECONNECT_BACKOFF, apply_screen_restriction, capture_mode,
+    clear_forced_pause, image, publish_decoded_frame, record_capture_failure,
+    run_bounded_stdout_command, run_bounded_stdout_command_cancellable, run_status_command,
+    run_status_command_with_stdin, sleep_or_cancel, validate,
 };
 
 fn remove_dir_with_retry(path: &Path) {
@@ -451,7 +454,7 @@ pub(super) async fn run_capture_loop(
     temp_dir.cleanup().await;
 }
 
-enum IosInputBackend {
+pub(super) enum IosInputBackend {
     Idb(PathBuf),
     Axe(PathBuf),
 }
@@ -461,7 +464,7 @@ struct IosInputCommand<'a> {
     stdin: Option<&'a [u8]>,
 }
 
-fn select_ios_input_backend(
+pub(super) fn select_ios_input_backend(
     #[cfg(any(test, feature = "test-support"))] tool_overrides: &Arc<
         Mutex<std::collections::BTreeMap<String, PathBuf>>,
     >,
@@ -556,9 +559,27 @@ pub(super) async fn dispatch_input(
         }
         IosInputBackend::Axe(axe) => {
             let cmd = build_axe_command(udid, dimensions, scale, action)?;
-            run_status_command_with_stdin(&axe, &cmd.args, cmd.stdin, INPUT_TIMEOUT)
-                .await
-                .map_err(|err| ("dispatch_failed".to_owned(), err))
+            let timeout = match action {
+                LiveSurfaceInputAction::Tap { .. } => IOS_AXE_TAP_TIMEOUT,
+                LiveSurfaceInputAction::Text { .. } => IOS_AXE_TEXT_TIMEOUT,
+                _ => INPUT_TIMEOUT,
+            };
+            match run_status_command_with_stdin(&axe, &cmd.args, cmd.stdin, timeout).await {
+                Ok(()) => Ok(()),
+                Err(err)
+                    if matches!(action, LiveSurfaceInputAction::Tap { .. })
+                        && is_remote_automation_timeout(&err.stderr) =>
+                {
+                    let LiveSurfaceInputAction::Tap { point } = action else {
+                        return Err(("dispatch_failed".to_owned(), err.message));
+                    };
+                    let touch_args = build_axe_touch_args(udid, dimensions, scale, point)?;
+                    run_status_command_with_stdin(&axe, &touch_args, None, IOS_AXE_TAP_TIMEOUT)
+                        .await
+                        .map_err(|touch_err| ("dispatch_failed".to_owned(), touch_err.message))
+                }
+                Err(err) => Err(("dispatch_failed".to_owned(), err.message)),
+            }
         }
     }
 }
@@ -661,7 +682,7 @@ fn build_axe_command<'a>(
             )),
         },
         LiveSurfaceInputAction::Text { text, .. } => {
-            validate::validate_ios_text(text).map_err(|(code, msg)| (code.to_owned(), msg))?;
+            validate::validate_ios_axe_text(text).map_err(|(code, msg)| (code.to_owned(), msg))?;
             Ok(IosInputCommand {
                 args: vec![
                     "type".to_owned(),
@@ -677,6 +698,41 @@ fn build_axe_command<'a>(
             "Scroll wheel input is not supported on iOS simulator.".to_owned(),
         )),
     }
+}
+
+fn build_axe_touch_args(
+    udid: &str,
+    dimensions: Option<(u32, u32)>,
+    scale: f64,
+    point: &af_protocol::live_surface::LiveSurfaceNormalizedPoint,
+) -> Result<Vec<String>, (String, String)> {
+    let eff_scale = if scale.is_finite() && scale >= 1.0 {
+        scale
+    } else {
+        return Err((
+            "geometry_unavailable".to_owned(),
+            "Invalid iOS display scale.".to_owned(),
+        ));
+    };
+    let (w, h) = dimensions.ok_or_else(|| {
+        (
+            "geometry_unavailable".to_owned(),
+            "Frame dimensions are not yet known.".to_owned(),
+        )
+    })?;
+    let px = f64::from(validate::normalized_to_pixel(point.x, w));
+    let py = f64::from(validate::normalized_to_pixel(point.y, h));
+    Ok(vec![
+        "touch".to_owned(),
+        "-x".to_owned(),
+        format_point(px / eff_scale),
+        "-y".to_owned(),
+        format_point(py / eff_scale),
+        "--down".to_owned(),
+        "--up".to_owned(),
+        "--udid".to_owned(),
+        udid.to_owned(),
+    ])
 }
 
 fn build_idb_args(

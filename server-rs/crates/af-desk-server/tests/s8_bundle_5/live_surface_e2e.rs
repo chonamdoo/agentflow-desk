@@ -4981,6 +4981,7 @@ async fn d21_s4_s5_ios_bridge_streams_jpeg_rejects_back_and_blocks_unsafe_udid()
     assert_eq!(ended["surfaceId"].as_str(), Some(surface_id.as_str()));
 
     if cfg!(target_os = "macos")
+        && std::env::var_os("AFDESK_DISABLE_HOST_AXE").as_deref() != Some(std::ffi::OsStr::new("1"))
         && (std::path::Path::new("/opt/homebrew/bin/axe").is_file()
             || std::path::Path::new("/usr/local/bin/axe").is_file())
     {
@@ -4999,12 +5000,18 @@ async fn d21_s4_s5_ios_bridge_streams_jpeg_rejects_back_and_blocks_unsafe_udid()
 
     let axe_log = tool_dir.join("axe.log");
     let axe_stdin_log = tool_dir.join("axe.stdin.log");
+    let axe_env_leak_log = tool_dir.join("axe.env.leak");
+    let fail_tap_once = tool_dir.join("fail-tap-once");
     let fake_axe = tool_dir.join("axe");
     write_executable(
         &fake_axe,
         &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nif [ \"$1\" = \"type\" ] && [ \"$2\" = \"--stdin\" ]; then\n  cat > \"{}\"\nfi\nexit 0\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nif [ -n \"${{AFDESK_TOKEN+x}}\" ]; then echo \"AFDESK_TOKEN\" >> \"{}\"; fi\nif [ -n \"${{CODEDEN_GIT_CREDENTIAL_FILE+x}}\" ]; then echo \"CODEDEN_GIT_CREDENTIAL_FILE\" >> \"{}\"; fi\nif [ \"$1\" = \"tap\" ] && [ -f \"{}\" ]; then\n  rm -f \"{}\"\n  echo \"Timed out creating the simulator remote automation session\" >&2\n  exit 1\nfi\nif [ \"$1\" = \"type\" ] && [ \"$2\" = \"--stdin\" ]; then\n  cat > \"{}\"\nfi\nexit 0\n",
             axe_log.display(),
+            axe_env_leak_log.display(),
+            axe_env_leak_log.display(),
+            fail_tap_once.display(),
+            fail_tap_once.display(),
             axe_stdin_log.display()
         ),
     );
@@ -5227,9 +5234,62 @@ async fn d21_s4_s5_ios_bridge_streams_jpeg_rejects_back_and_blocks_unsafe_udid()
         assert_eq!(ack["accepted"].as_bool(), Some(true), "{ack}");
     }
 
+    for (input_id, action) in [
+        ("axe-text-empty", json!({ "kind": "text", "text": "" })),
+        (
+            "axe-text-non-ascii",
+            json!({ "kind": "text", "text": "한글" }),
+        ),
+    ] {
+        axe_ws
+            .send(Message::Text(
+                json!({
+                    "type": "input",
+                    "inputId": input_id,
+                    "controlEpoch": axe_epoch,
+                    "isComposing": false,
+                    "action": action
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("send invalid axe text");
+        let ack = recv_next_message_of_type(&mut axe_ws, "input.ack").await;
+        assert_eq!(ack["accepted"].as_bool(), Some(false), "{ack}");
+        assert_eq!(ack["reasonCode"].as_str(), Some("invalid_input"), "{ack}");
+    }
+
+    fs::write(&fail_tap_once, b"1").expect("write fail-tap-once marker");
+    axe_ws
+        .send(Message::Text(
+            json!({
+                "type": "input",
+                "inputId": "axe-tap-fallback",
+                "controlEpoch": axe_epoch,
+                "isComposing": false,
+                "action": { "kind": "tap", "point": { "x": 0.5, "y": 0.5 } }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send fallback tap");
+    let fallback_ack = recv_next_message_of_type(&mut axe_ws, "input.ack").await;
+    assert_eq!(
+        fallback_ack["accepted"].as_bool(),
+        Some(true),
+        "{fallback_ack}"
+    );
+    assert!(!fail_tap_once.exists());
+
     let axe_log_text = fs::read_to_string(&axe_log).expect("read axe log");
     assert!(
         axe_log_text.contains(&format!("tap -x 196 -y 426 --udid {udid}")),
+        "{axe_log_text}"
+    );
+    assert!(
+        axe_log_text.contains(&format!("touch -x 196 -y 426 --down --up --udid {udid}")),
         "{axe_log_text}"
     );
     assert!(
@@ -5253,6 +5313,11 @@ async fn d21_s4_s5_ios_bridge_streams_jpeg_rejects_back_and_blocks_unsafe_udid()
     assert!(!axe_log_text.contains(secret_stdin_text), "{axe_log_text}");
     let axe_stdin_text = fs::read_to_string(&axe_stdin_log).expect("read axe stdin log");
     assert_eq!(axe_stdin_text, secret_stdin_text);
+    assert!(
+        !axe_env_leak_log.exists(),
+        "secret env leaked to axe: {}",
+        fs::read_to_string(&axe_env_leak_log).unwrap_or_default()
+    );
 
     bridges.set_test_tool_path("axe", Some(tool_dir.join("missing-axe")));
     assert!(!bridges.ios_live_input_available());
@@ -5738,12 +5803,12 @@ async fn d21_s4_s5_chrome_fake_cdp_streams_frames_emits_live_state_and_dispatche
                     frame_bytes_opt = Some(bytes.to_vec());
                 }
                 Some(Ok(Message::Ping(_))) => continue,
-                other => panic!("unexpected ws item waiting for ios live frame: {other:?}"),
+                other => panic!("unexpected ws item waiting for chrome live frame: {other:?}"),
             }
         }
     })
     .await
-    .expect("timed out waiting for ios live frame");
+    .expect("timed out waiting for chrome live frame");
     let frame_bytes = frame_bytes_opt.expect("frame bytes");
     let (hdr, _) = decode_live_surface_frame(&frame_bytes).expect("decode afls chrome png");
     assert_eq!(hdr.codec, LiveSurfaceFrameCodec::Png);

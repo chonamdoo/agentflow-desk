@@ -163,7 +163,13 @@ fn xcrun_finds_simctl_with_timeout(xcrun: &Path, timeout: Duration) -> bool {
 }
 
 pub fn ios_input_tooling_present() -> bool {
-    cfg!(target_os = "macos") && tool_path("axe").is_file()
+    cfg!(target_os = "macos") && is_executable_file(&tool_path("axe"))
+}
+
+pub fn is_remote_automation_timeout(detail: &str) -> bool {
+    detail
+        .to_ascii_lowercase()
+        .contains("remote automation session")
 }
 
 pub fn android_adb_tooling_present() -> bool {
