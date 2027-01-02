@@ -95,6 +95,16 @@ pub fn check_team_budget_on_tx(
     Ok(())
 }
 
+pub(crate) fn pause_if_spent_on_conn(tx: &Connection, session_id: &str) -> Result<bool, DbError> {
+    if let Some(key) = current_team_key_on_conn(tx, session_id)?
+        && is_key_spent_on_conn(tx, &key)?
+    {
+        pause_spent_team_on_conn(tx, &key)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn mark_open_turns_on_tx(
     tx: &Connection,
     team_key: &str,
@@ -140,7 +150,7 @@ pub(crate) fn renew_team_to_continue_on_conn(
     Ok(())
 }
 
-pub(crate) fn renew_team_for_owner_turn_on_conn(
+fn renew_team_for_owner_turn_on_conn(
     conn: &Connection,
     session_id: &str,
     turn_id: &str,
@@ -159,14 +169,12 @@ pub(crate) fn renew_team_for_owner_turn_on_conn(
     Ok(())
 }
 
-pub(crate) fn renew_team_for_queued_turn_on_conn(
+pub(crate) fn renew_team_for_started_turn_on_conn(
     conn: &Connection,
     session_id: &str,
     turn_id: &str,
 ) -> Result<(), DbError> {
-    let follows_restart =
-        previous_turn_was_cut_by_restart_on_conn(conn, session_id, Some(turn_id))?;
-    if follows_restart && !is_team_spent_on_conn(conn, session_id)? {
+    if previous_turn_was_cut_by_restart_on_conn(conn, session_id, Some(turn_id))? {
         return Ok(());
     }
     renew_team_for_owner_turn_on_conn(conn, session_id, turn_id)
@@ -413,17 +421,7 @@ impl DeskDb {
     }
 
     pub fn pause_spent_team(&self, session_id: &str) -> Result<bool, DbError> {
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                if let Some(key) = current_team_key_on_conn(tx, session_id)?
-                    && is_key_spent_on_conn(tx, &key)?
-                {
-                    pause_spent_team_on_conn(tx, &key)?;
-                    return Ok(true);
-                }
-                Ok(false)
-            })
-        })
+        self.with_conn(|conn| with_write_tx(conn, |tx| pause_if_spent_on_conn(tx, session_id)))
     }
 
     pub fn team_slot(&self, session_id: &str) -> Result<TeamSlot, DbError> {

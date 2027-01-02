@@ -28,8 +28,7 @@ use crate::settings::{is_known_provider_id, is_registered_provider_id, normalize
 use crate::team_budget::{
     TEAM_BUDGET_SPENT, is_idle_and_spent_on_conn, is_running_on_conn, is_running_turn_on_conn,
     is_stopping_at_limit_on_conn, is_team_spent_on_conn, refuse_spent_team_on_conn,
-    renew_team_for_owner_turn_on_conn, renew_team_for_queued_turn_on_conn,
-    renew_team_to_continue_on_conn, require_team_slot_on_conn,
+    renew_team_for_started_turn_on_conn, renew_team_to_continue_on_conn, require_team_slot_on_conn,
 };
 use crate::tool_call_items::cancel_open_tool_calls_on_conn;
 use crate::worktree_claims::{
@@ -2239,6 +2238,10 @@ fn record_turn_dequeue(
 }
 
 fn record_dropped_turns(tx: &Connection, sid: &str, now: &str) -> Result<(), DbError> {
+    tx.execute(
+        "DELETE FROM desk_flags WHERE key = ?1",
+        [format!("queued_recovery:{sid}")],
+    )?;
     let mut stmt = tx.prepare(
         "SELECT t.id FROM turns t
          JOIN items i ON i.rowid = (
@@ -2428,6 +2431,25 @@ fn queued_session_turn_with_attachments_on_conn(
     };
     if only.is_none() && held_state.as_deref() == Some(crate::held_queue::HELD_STATE_HELD) {
         return Ok(None);
+    }
+    if turn_item_raw.is_none()
+        && let Some(prompt) = conn
+            .query_row(
+                "SELECT json_extract(value, '$.prompt') FROM desk_flags \
+             WHERE key = ?1 AND json_extract(value, '$.turnId') = ?2",
+                params![format!("queued_recovery:{session_id}"), turn_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+    {
+        let source = crate::material_refs::load_recovery_source(conn, session_id, &turn_id)?;
+        let attachments = conn.query_row(
+            "SELECT data FROM items WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'user_message' \
+             ORDER BY position LIMIT 1",
+            params![session_id,source], |r| r.get::<_,String>(0),
+        ).optional()?.as_deref().and_then(prompt_and_attachments_from_item_json)
+            .map(|(_, attachments)| attachments).unwrap_or_default();
+        return Ok(Some((thread_id, turn_id, prompt, attachments)));
     }
     let (prompt, attachments) = turn_item_raw
         .as_deref()
@@ -5217,10 +5239,7 @@ impl DeskDb {
             && (matches!(limit_reservation, LimitReservation::Take(_))
                 || body.get("whenBusy").and_then(Value::as_str)
                     == Some(WhenBusyMode::Reject.as_wire_str()));
-        let team_turn_limit = match origin {
-            TurnOrigin::Host => self.team_turn_limit(),
-            TurnOrigin::Owner => usize::MAX,
-        };
+        let team_turn_limit = self.team_turn_limit();
         let sid = session_id.to_string();
         let act = action.to_string();
         let payload = body.clone();
@@ -5457,6 +5476,7 @@ impl DeskDb {
                             spent_turn
                         ],
                     )?;
+                    finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
                     if !another_turn_runs {
                         af_desk_db_sessions::pm_swarm::work::revoke_session_work_task_tokens_on_conn(
                             tx, &sid,
@@ -5464,7 +5484,6 @@ impl DeskDb {
                         af_desk_db_sessions::pm_swarm::work::clear_session_work_request_turn_flags_on_conn(
                             tx, &sid,
                         )?;
-                        finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
                         crate::completion_checks::record_stop_for_session_on_conn(
                             tx,
                             &sid,
@@ -5825,6 +5844,14 @@ impl DeskDb {
                         require_team_slot_on_conn(tx, &sid, team_turn_limit)?;
                     }
                 }
+                let owner_after_restart = origin == TurnOrigin::Owner && !should_queue
+                    && crate::team_budget::previous_turn_was_cut_by_restart_on_conn(tx, &sid, None)?;
+                if owner_after_restart
+                    && crate::team_budget::team_slot_on_conn(tx, &sid, None, team_turn_limit)? == crate::team_budget::TeamSlot::Full
+                {
+                    should_queue = true;
+                    interrupt_queued = false;
+                }
                 let is_owner_immediate = is_owner && interrupt_queued;
                 if send_now_queued_msg.is_none()
                     && !should_queue
@@ -5840,6 +5867,9 @@ impl DeskDb {
                 }
 
                 if !should_queue {
+                    if owner_after_restart && is_team_spent_on_conn(tx, &sid)? {
+                        renew_team_to_continue_on_conn(tx, &sid)?;
+                    }
                     let interrupt_sql = if interrupt_queued {
                         record_dropped_turns(tx, &sid, &now)?;
                         tx.execute(
@@ -6038,7 +6068,7 @@ impl DeskDb {
                 )?;
                 upsert_item_search_on_conn(tx, &sid, &item_id, "user_message", &item_json)?;
                 if !should_queue {
-                    renew_team_for_owner_turn_on_conn(tx, &sid, &turn_id)?;
+                    renew_team_for_started_turn_on_conn(tx, &sid, &turn_id)?;
                     crate::team_budget::pin_started_turn_on_conn(tx, &sid, &turn_id)?;
                 }
                 let claimed_queued = match send_now_queued_msg {
@@ -6291,7 +6321,11 @@ impl DeskDb {
         if changed == 0 {
             return Ok(false);
         }
-        renew_team_for_queued_turn_on_conn(tx, sid, trid)?;
+        tx.execute(
+            "DELETE FROM desk_flags WHERE key = ?1 AND json_extract(value, '$.turnId') = ?2",
+            params![format!("queued_recovery:{sid}"), trid],
+        )?;
+        renew_team_for_started_turn_on_conn(tx, sid, trid)?;
         crate::team_budget::pin_started_turn_on_conn(tx, sid, trid)?;
         if let Some(prov) = provenance {
             let stored_raw: Option<String> = tx
@@ -8114,7 +8148,7 @@ impl DeskDb {
     }
 
     pub fn resume_session_recovery(&self, session_id: &str) -> Result<Value, DbError> {
-        self.resume_session_recovery_inner(session_id, None, None)
+        self.resume_session_recovery_inner(session_id, None, None, None)
     }
 
     pub fn continue_session_after_restart(
@@ -8123,7 +8157,12 @@ impl DeskDb {
         cut_turn_id: &str,
         source_turn_id: Option<&str>,
     ) -> Result<Value, DbError> {
-        self.resume_session_recovery_inner(session_id, Some(source_turn_id), Some(cut_turn_id))
+        self.resume_session_recovery_inner(
+            session_id,
+            Some(source_turn_id),
+            Some(cut_turn_id),
+            None,
+        )
     }
 
     pub fn resume_session_recovery_for_turn(
@@ -8131,7 +8170,22 @@ impl DeskDb {
         session_id: &str,
         source_turn_id: Option<&str>,
     ) -> Result<Value, DbError> {
-        self.resume_session_recovery_inner(session_id, Some(source_turn_id), None)
+        self.resume_session_recovery_inner(session_id, Some(source_turn_id), None, None)
+    }
+
+    pub fn queue_prepared_recovery(
+        &self,
+        session_id: &str,
+        source_turn_id: Option<&str>,
+        cut_turn_id: Option<&str>,
+        prompt: &str,
+    ) -> Result<Value, DbError> {
+        self.resume_session_recovery_inner(
+            session_id,
+            Some(source_turn_id),
+            cut_turn_id,
+            Some(prompt),
+        )
     }
 
     fn resume_session_recovery_inner(
@@ -8139,6 +8193,7 @@ impl DeskDb {
         session_id: &str,
         source_turn: Option<Option<&str>>,
         continues_cut_turn: Option<&str>,
+        prompt: Option<&str>,
     ) -> Result<Value, DbError> {
         let sid = session_id.to_string();
         let now = now_iso();
@@ -8165,6 +8220,7 @@ impl DeskDb {
                 let turn_id = match continues_cut_turn {
                     Some(cut) => {
                         refuse_spent_team_on_conn(tx, &sid)?;
+                        require_team_slot_on_conn(tx, &sid, self.team_turn_limit())?;
                         crate::restart_continue::claim_on_tx(tx, &sid, cut, &new_turn_id)?
                     }
                     None => {
@@ -8225,6 +8281,14 @@ impl DeskDb {
                      ON CONFLICT(session_id, id) DO UPDATE SET started_at = excluded.started_at",
                     params![sid, turn_id, thread_id, now],
                 )?;
+                if let Some(prompt) = prompt {
+                    crate::write::set_policy_flag_on_tx(
+                        tx,
+                        &format!("queued_recovery:{sid}"),
+                        &json!({"turnId":turn_id, "prompt":prompt}).to_string(),
+                        chrono::Utc::now().timestamp_millis(),
+                    )?;
+                }
                 if let Some(source_turn_id) = source_turn {
                     crate::material_refs::save_recovery_source_tx(
                         tx,

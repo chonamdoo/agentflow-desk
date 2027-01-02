@@ -54,7 +54,8 @@ const SESSION_BACKGROUND_TABLES: [&str; 5] = [
     "approved_recall_injections",
 ];
 
-const SESSION_FLAG_NAMES: [&str; 12] = [
+const SESSION_FLAG_NAMES: [&str; 13] = [
+    "queued_recovery",
     "context_handoff_note",
     "session_resume_account",
     "session_resume_anchor",

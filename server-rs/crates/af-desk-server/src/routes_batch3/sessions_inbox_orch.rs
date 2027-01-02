@@ -5071,6 +5071,7 @@ pub async fn handle(
                 let lock = ctx.state.session_lock(&sid);
                 let _guard = lock.lock().await;
                 crate::session_cli_process::refresh_unverified_for_session(ctx.db, &sid).await;
+                crate::cut_turn_usage::recover_cut_turns(ctx.db, Some(&sid)).await;
                 let res = resume_recovery::resume_session(
                     resume_recovery::ResumeHost {
                         db: ctx.db,

@@ -21,7 +21,7 @@
 | `server-rs/crates/af-desk-server/src/workspace_isolation.rs:412-416,436-456,480-499` | `BotCwdKind`와 예상·실제 경로 판정에 연결 여부를 반영한다. |
 | `server-rs/crates/af-desk-server/src/providers/mod.rs:638-663,684-724,2640-2651,2664-2709` | `resolve_bot_turn_permission` 한 곳에서 쓰기를 제한한다. 기존 사유와 읽기 전용 잠금을 적용한다. |
 | `server-rs/crates/af-desk-server/src/bot_chat_runner.rs:714-734,3005,5469-5509,5538` | 1:1 대화의 `planned_turn_cwd`가 반환한 연결 여부를 사전 검사와 실행에 함께 전달한다. |
-| `server-rs/crates/af-desk-server/src/session_runner.rs:7398-7412,7398-7404` | 세션의 프로젝트 연결 여부를 `@봇` 권한 계산 전에 확인한다. |
+| `server-rs/crates/af-desk-server/src/session_runner.rs:8848-8872` | 세션의 프로젝트 연결 여부를 `@봇` 권한 계산 전에 확인한다. |
 | `server-rs/crates/af-desk-server/src/bot_shared.rs:645-666` | `BotChatOrigin::Session`의 전달값과 실행 경로를 다시 대조한다. |
 | `server-rs/crates/af-desk-server/src/room_runner.rs:1583,2115,3081-3098,3192-3200,3884,6276-6277` | 방 전용 격리 경로와 단일 대상 턴의 쓰기 조건을 유지한다. |
 | `server-rs/crates/af-desk-server/src/bot_write_scope.rs:18-35,168,193-205`, `server-rs/crates/af-desk-server/src/bot_answer.rs:88-99` | `effectiveWriteScope.direct`와 응답 가능 여부가 실행 판정과 일치해야 한다. |

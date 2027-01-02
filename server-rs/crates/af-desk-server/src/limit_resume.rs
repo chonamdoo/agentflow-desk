@@ -373,6 +373,9 @@ async fn resume(runtime: &LimitResumeRuntime, reservation: &LimitResumeReservati
     .await;
     let (db_mode, session) = match check {
         Ok(Some((mode, LimitResumeCheck::Ready(session)))) => (mode, session),
+        Ok(Some((_, LimitResumeCheck::Refused(LimitResumeReason::PolicyDenied)))) => {
+            return close_for_spent_team(runtime, reservation).await;
+        }
         Ok(Some((_, LimitResumeCheck::Refused(reason)))) => {
             let res = close(runtime, reservation, reason).await;
             drop(session_guard);
@@ -571,9 +574,16 @@ async fn close_for_spent_team(
     runtime: &LimitResumeRuntime,
     reservation: &LimitResumeReservation,
 ) -> Attempt {
-    let sid = reservation.session_id.clone();
-    match run_db(&runtime.db, move |db| db.pause_spent_team(&sid)).await {
-        Ok(true) => close(runtime, reservation, LimitResumeReason::PolicyDenied).await,
+    let reservation = reservation.clone();
+    match run_db(&runtime.db, move |db| {
+        db.close_limit_resume_for_spent_team(&reservation)
+    })
+    .await
+    {
+        Ok(true) => {
+            sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+            Attempt::Settled
+        }
         Ok(false) | Err(_) => Attempt::Held,
     }
 }

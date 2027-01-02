@@ -9,7 +9,7 @@ pub const CACHE_READ_DISCOUNT: i64 = 10;
 pub const TEAM_WARNING_PERCENT: i64 = 80;
 pub const TEAM_BUDGET_SPENT: &str = "team_budget_spent";
 pub const TEAM_BUDGET_WARNING: &str = "team_budget_warning";
-pub const TEAM_BUDGET_SPENT_MESSAGE: &str = "이 팀이 정한 양을 모두 써서 멈췄어요. `이어 하기`를 누르거나 말을 보내면 100만을 더 쓸 수 있어요.";
+pub const TEAM_BUDGET_SPENT_MESSAGE: &str = "이 팀이 정한 양을 모두 써서 멈췄어요. 이어 하기를 누르거나 말을 보내면 100만을 더 쓸 수 있어요.";
 
 pub const RAN_TURN_SQL: &str = "(turns.status <> 'queued' \
      AND NOT (turns.status = 'interrupted' AND EXISTS (\
@@ -55,7 +55,15 @@ pub fn current_team_key_on_conn(
 ) -> Result<Option<String>, DbError> {
     match task_team_key_on_conn(conn, session_id)? {
         Some(key) => Ok(Some(key)),
-        None => flag_on_conn(conn, &period_flag(session_id)),
+        None => {
+            if let Some(key) = flag_on_conn(conn, &period_flag(session_id))? {
+                return Ok(Some(key));
+            }
+            if let Some(cut) = cut_team_turn_on_conn(conn, session_id, None)? {
+                return recorded_team_key_on_conn(conn, session_id, &cut);
+            }
+            Ok(None)
+        }
     }
 }
 
@@ -127,8 +135,13 @@ pub fn cut_team_turn_on_conn(
     session_id: &str,
     before_turn: Option<&str>,
 ) -> Result<Option<String>, DbError> {
-    let mut stmt = conn.prepare_cached(&ran_before_sql("id, status, COALESCE(kind, '') = ?3"))?;
+    let mut stmt = conn.prepare_cached(&ran_before_sql(
+        "id, status, COALESCE(kind, '') = ?3, team_key IS NULL AND EXISTS(SELECT 1 FROM items i \
+          WHERE i.session_id = turns.session_id AND i.turn_id = turns.id AND i.kind = 'user_message' \
+          AND json_extract(i.data, '$.input.origin') = 'owner')",
+    ))?;
     let mut rows = stmt.query(params![session_id, before_turn, RECOVERY_TURN_KIND])?;
+    let mut latest_pinned = None;
     while let Some(row) = rows.next()? {
         let (turn_id, status, is_recovery): (String, String, bool) =
             (row.get(0)?, row.get(1)?, row.get(2)?);
@@ -136,9 +149,16 @@ pub fn cut_team_turn_on_conn(
             return Ok(None);
         }
         if has_teammate_on_conn(conn, session_id, &turn_id)? {
-            return Ok(Some(turn_id));
+            return Ok(Some(latest_pinned.unwrap_or(turn_id)));
         }
-        if !is_recovery && used_tokens_outside_a_team_on_conn(conn, session_id, &turn_id)? {
+        if latest_pinned.is_none()
+            && recorded_team_key_on_conn(conn, session_id, &turn_id)?.is_some()
+        {
+            latest_pinned = Some(turn_id.clone());
+        }
+        if row.get::<_, bool>(3)?
+            || (!is_recovery && used_tokens_outside_a_team_on_conn(conn, session_id, &turn_id)?)
+        {
             return Ok(None);
         }
     }
@@ -190,7 +210,8 @@ fn claim_provider_team_on_conn(
     if let Some(key) = flag_on_conn(conn, &flag)? {
         return Ok(key);
     }
-    let key = format!("team:{session_id}:{turn_id}");
+    let key = recorded_team_key_on_conn(conn, session_id, turn_id)?
+        .unwrap_or_else(|| format!("team:{session_id}:{turn_id}"));
     conn.execute(
         "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)",
         params![flag, key, now_millis()],
@@ -325,6 +346,13 @@ pub fn start_session_team_period_on_conn(
     conn: &Connection,
     session_id: &str,
 ) -> Result<(), DbError> {
+    if let Some(cut) = cut_team_turn_on_conn(conn, session_id, None)? {
+        let previous = recorded_team_key_on_conn(conn, session_id, &cut)?
+            .or(flag_on_conn(conn, &period_flag(session_id))?)
+            .unwrap_or_else(|| format!("team:{session_id}:{cut}"));
+        pin_key_on_conn(conn, session_id, &cut, &previous)?;
+        claim_usage_of_turn_on_conn(conn, session_id, &cut, &previous)?;
+    }
     conn.execute(
         "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",

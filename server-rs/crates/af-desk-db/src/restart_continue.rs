@@ -436,6 +436,10 @@ pub(crate) fn close_queued_recovery_turns_on_conn(conn: &Connection) -> Result<(
              WHERE session_id = ?1 AND id = ?2",
             params![session_id, turn_id, now, TURN_STOP_REASON_POLICY_STOP],
         )?;
+        conn.execute(
+            "DELETE FROM desk_flags WHERE key = ?1",
+            [format!("queued_recovery:{session_id}")],
+        )?;
         set_idle_without_open_turns_on_conn(conn, &session_id, &now)?;
         crate::limit_resume::emit_session_updated_on_conn(conn, &session_id)?;
     }

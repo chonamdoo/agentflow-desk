@@ -36,17 +36,9 @@ impl DeskDb {
         session_id: &str,
         holds_work: impl FnOnce(&crate::models::SessionRecord) -> bool,
     ) -> Result<agent_facts::AgentFacts, DbError> {
-        let mut facts = SessionsDb(&self.handle).read_agent_facts(session_id, holds_work)?;
-        if let Some(work) = facts.work.as_mut() {
-            for task in work.tasks.iter().filter(|task| !task.is_accepted()) {
-                if let Some(id) = task.session_id.as_deref()
-                    && let Some(session) = work.sessions.get_mut(id)
-                {
-                    session.waits_for_team_slot = self.waits_for_team_slot(id)?;
-                }
-            }
-        }
-        Ok(facts)
+        SessionsDb(&self.handle).read_agent_facts(session_id, holds_work, |tx, id| {
+            self.waits_for_team_slot_on_conn(tx, id)
+        })
     }
 
     pub fn pm_work_session_notes(&self, session_id: &str) -> Result<WorkSessionNotes, DbError> {

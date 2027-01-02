@@ -162,6 +162,19 @@ async fn continue_cut_turn(runtime: &LimitResumeRuntime, cut: RestartContinue) -
     let turn = match resumed {
         Ok((_, Some(turn))) => turn,
         Ok((_, None)) => return later(),
+        Err(DbError::Conflict {
+            code: af_desk_db::team_budget::TEAM_SLOT_FULL,
+            ..
+        }) => {
+            crate::held_queue::tell_waiting_for_team_slot(
+                &runtime.db,
+                &runtime.realtime,
+                &cut.session_id,
+                &cut.cut_turn_id,
+            )
+            .await;
+            return later();
+        }
         Err(DbError::Conflict { code, .. })
             if [
                 GONE_CODE,

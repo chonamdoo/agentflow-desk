@@ -1386,6 +1386,30 @@ impl DeskDb {
         )
     }
 
+    pub fn close_limit_resume_for_spent_team(
+        &self,
+        reservation: &LimitResumeReservation,
+    ) -> Result<bool, DbError> {
+        let sid = &reservation.session_id;
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let Some(current) = reservation_on_conn(tx, sid, &reservation.failed_turn_id)?
+                else {
+                    return Ok(false);
+                };
+                if current.revision != reservation.revision
+                    || !crate::team_budget::pause_if_spent_on_conn(tx, sid)?
+                {
+                    return Ok(false);
+                }
+                if close_limit_resume_only_on_conn(tx, sid, LimitResumeReason::PolicyDenied)? {
+                    emit_session_updated_on_conn(tx, sid)?;
+                }
+                Ok(true)
+            })
+        })
+    }
+
     pub fn close_limit_resume(
         &self,
         session_id: &str,

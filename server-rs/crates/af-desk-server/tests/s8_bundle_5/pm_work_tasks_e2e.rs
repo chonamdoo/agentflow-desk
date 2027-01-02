@@ -5332,6 +5332,11 @@ async fn a_person_resumes_a_team_that_is_still_stopping() {
 
 #[tokio::test]
 async fn a_sibling_spends_the_budget_while_a_limit_resume_waits() {
+    race_limit_resume(false).await;
+    race_limit_resume(true).await;
+}
+
+async fn race_limit_resume(renew_before_due: bool) {
     let fx = Fx::start("budget-reservation").await;
     fx.turn_on().await;
     let desk = fx.project("shared").await;
@@ -5345,7 +5350,9 @@ async fn a_sibling_spends_the_budget_while_a_limit_resume_waits() {
         Some(json!({"sessions":{"limitResumeMode":"auto_resume"}})),
     )
     .await;
-    let resets_at = (chrono::Utc::now() + chrono::TimeDelta::seconds(10)).to_rfc3339();
+    let resets_at = (chrono::Utc::now()
+        + chrono::TimeDelta::seconds(if renew_before_due { 90 } else { 10 }))
+    .to_rfc3339();
     fx.rule_with(json!({
         "when":"# limited", "fail":true,
         "steps":[{"emit":[{"type":"result","is_error":true,"result":format!("You've hit your limit · resets {resets_at}")}]}]
@@ -5394,6 +5401,10 @@ async fn a_sibling_spends_the_budget_while_a_limit_resume_waits() {
         }
     };
     wait_for("scheduled").await;
+    let reservation = db.next_limit_resume_except(&[]).unwrap().unwrap();
+    assert_eq!(reservation.session_id, sid);
+    assert!(!db.close_limit_resume_for_spent_team(&reservation).unwrap());
+    wait_for("scheduled").await;
     fx.release("allow");
     fx.until_status(
         &desk,
@@ -5404,6 +5415,18 @@ async fn a_sibling_spends_the_budget_while_a_limit_resume_waits() {
         ],
     )
     .await;
+    if renew_before_due {
+        assert!(db.is_team_spent(sid).unwrap());
+        fx.ok(Method::POST, &desk.action(&quiet, "resume"), None)
+            .await;
+        assert!(!db.close_limit_resume_for_spent_team(&reservation).unwrap());
+        assert_eq!(
+            db.next_limit_resume_except(&[]).unwrap().unwrap().revision,
+            reservation.revision
+        );
+        assert!(!db.is_team_spent(sid).unwrap());
+        return;
+    }
     wait_for("policy_denied").await;
     let old_key = fx.usage_rows(task(&view, "spender")["sessionId"].as_str().unwrap())[0]
         .2
@@ -5417,6 +5440,7 @@ async fn a_sibling_spends_the_budget_while_a_limit_resume_waits() {
         !db.pause_spent_team(sid).unwrap(),
         "a renewed team must stay open"
     );
+    assert!(!db.close_limit_resume_for_spent_team(&reservation).unwrap());
     for suffix in [":retry:transient_0", ""] {
         let id = format!("{turn_id}{suffix}");
         db.record_turn_usage(af_desk_db::RecordTurnUsageInput {
@@ -5433,6 +5457,180 @@ async fn a_sibling_spends_the_budget_while_a_limit_resume_waits() {
         assert_eq!(row.2.as_ref(), Some(&old_key), "{rows:?}");
     }
     assert!(!db.is_team_spent(other).unwrap());
+}
+
+#[tokio::test]
+async fn a_restarted_team_keeps_its_owner_period_until_spent() {
+    use af_desk_db::write_sessions::{TurnOrigin, repair_orphaned_running_turns_on_conn};
+    let mut fx = Fx::start("owner-period").await;
+    fx.turn_on().await;
+    let desk = fx.project("owner-period").await;
+    let sid = &desk.pm;
+    fx.rule(
+        "owner-budget",
+        json!([{"emit":two_teammates(false)},{"hold":"owner-cut"}]),
+    );
+    fx.say(sid, "owner-budget").await;
+    fx.held("owner-cut").await;
+    fx.until(&desk, "owner team", |v| {
+        v["pm"]["team"]["state"] == "running"
+    })
+    .await;
+    let db = fx.db();
+    let (first, thread): (String, String) = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT id,thread_id FROM turns WHERE session_id=?1 AND status='running'",
+                [sid],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    fx.server.take().unwrap().shutdown().await;
+    let restart = || db.with_conn(repair_orphaned_running_turns_on_conn).unwrap();
+    restart();
+    let key = |id: &str| {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT team_key FROM turns WHERE session_id=?1 AND id=?2",
+                (sid, id),
+                |row| row.get::<_, Option<String>>(0),
+            )?)
+        })
+        .unwrap()
+    };
+    let charge = |turn: &str, tokens| {
+        db.record_turn_usage(af_desk_db::RecordTurnUsageInput {
+            session_id: sid.clone(),
+            thread_id: thread.clone(),
+            turn_id: turn.to_string(),
+            provider: "claude".to_string(),
+            input_tokens: tokens,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let say = || {
+        db.append_session_turn_message(
+            sid,
+            "messages",
+            &json!({"text":"owner continues"}),
+            TurnOrigin::Owner,
+        )
+        .unwrap()["turnId"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let recovery = db
+        .resume_session_recovery_for_turn(sid, Some(&first))
+        .unwrap();
+    let resumed = recovery["turnId"].as_str().unwrap();
+    db.start_queued_session_turn(sid, &thread, resumed).unwrap();
+    let old = key(&first).expect("cut turn pinned before renewal");
+    let renewed = key(resumed).expect("manual recovery has its own period");
+    assert_ne!(old, renewed);
+    charge(&first, 1_000_000);
+    assert!(!db.is_team_spent(sid).unwrap());
+    charge(resumed, 900_000);
+    restart();
+    db.with_conn(|conn| af_desk_db::team_budget::end_session_team_period_on_conn(conn, sid))
+        .unwrap();
+    let continued = say();
+    assert_eq!(key(&continued).as_ref(), Some(&renewed));
+    charge(&continued, 100_000);
+    assert!(db.is_team_spent(sid).unwrap());
+    restart();
+    let fresh = say();
+    let fresh_key = key(&fresh).unwrap();
+    assert_ne!(fresh_key, renewed);
+    assert_ne!(fresh_key, old);
+    assert!(!db.is_team_spent(sid).unwrap());
+    db.append_session_turn_message(sid, "interrupt", &json!({}), TurnOrigin::Owner)
+        .unwrap();
+    let plain = say();
+    assert_eq!(key(&plain), None);
+    restart();
+    assert_eq!(key(&say()), None);
+}
+
+#[tokio::test]
+async fn restart_slots_protect_the_claim_and_the_queued_recovery_prompt() {
+    let mut fx = Fx::start("recovery-slots").await;
+    fx.turn_on().await;
+    let mut chats = Vec::new();
+    for n in 0..6 {
+        let name = format!("slot-cut-{n}");
+        let desk = fx.project(&name).await;
+        fx.rule(&name, json!([{"emit":two_teammates(false)},{"hold":name}]));
+        fx.say(&desk.pm, &name).await;
+        fx.held(&name).await;
+        fx.until(&desk, "before restart", |v| {
+            v["pm"]["team"]["state"] == "running"
+        })
+        .await;
+        chats.push(desk.pm);
+    }
+    for n in 0..4 {
+        fx.rule(CONTINUED, json!([{"hold":format!("automatic-{n}")}]));
+    }
+    fx.restart().await;
+    fx.held("automatic-3").await;
+    let db = fx.db();
+    let waiting: Vec<_> = chats
+        .iter()
+        .filter(|s| db.waits_for_team_slot(s).unwrap())
+        .collect();
+    assert_eq!(waiting.len(), 2);
+    let sid = waiting[0];
+    let pending = || {
+        db.with_conn(|conn|Ok(conn.query_row(
+        "SELECT cut_turn_id,state,starts,turn_id FROM session_restart_continues WHERE session_id=?1",[sid],
+        |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,Option<String>>(3)?)))?)).unwrap()
+    };
+    let before = pending();
+    assert_eq!(before.1, "pending");
+    assert!(matches!(
+        db.continue_session_after_restart(sid, &before.0, None),
+        Err(af_desk_db::DbError::Conflict {
+            code: "team_slot_full",
+            ..
+        })
+    ));
+    assert_eq!(pending(), before);
+    let owner = waiting[1];
+    fx.rule("owner-slot", json!([{"hold":"owner-started"}]));
+    fx.say(owner, "owner-slot").await;
+    assert!(db.waits_for_team_slot(owner).unwrap());
+    let notice = "The server stopped before the previous turn finished.";
+    fx.rule(notice, json!([{"hold":"manual-started"}]));
+    let queued = fx
+        .ok(
+            Method::POST,
+            &format!("/api/sessions/{sid}/resume-recovery"),
+            None,
+        )
+        .await;
+    assert_eq!(queued["alreadyQueued"], false, "{queued}");
+    let (_, id, prompt, _) = db
+        .next_queued_session_turn_with_attachments(sid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(id, queued["turnId"]);
+    assert!(prompt.contains(notice), "{prompt}");
+    assert!(db.waits_for_team_slot(sid).unwrap());
+    fx.release("automatic-0");
+    fx.release("automatic-1");
+    fx.held("manual-started").await;
+    fx.held("owner-started").await;
+    for name in [
+        "automatic-2",
+        "automatic-3",
+        "manual-started",
+        "owner-started",
+    ] {
+        fx.release(name);
+    }
 }
 
 #[tokio::test]

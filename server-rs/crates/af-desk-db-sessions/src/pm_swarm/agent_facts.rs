@@ -102,12 +102,21 @@ impl SessionsDb<'_> {
         &self,
         session_id: &str,
         holds_work: impl FnOnce(&SessionRecord) -> bool,
+        waits: impl Fn(&Connection, &str) -> Result<bool, DbError>,
     ) -> Result<AgentFacts, DbError> {
         self.with_read_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
             let session = get_session_on_conn(&tx, session_id)?;
             let work = if holds_work(&session) {
-                Some(work_facts(&tx, session_id)?)
+                let mut work = work_facts(&tx, session_id)?;
+                for task in work.tasks.iter().filter(|task| !task.is_accepted()) {
+                    if let Some(id) = task.session_id.as_deref()
+                        && let Some(session) = work.sessions.get_mut(id)
+                    {
+                        session.waits_for_team_slot = waits(&tx, id)?;
+                    }
+                }
+                Some(work)
             } else {
                 None
             };
