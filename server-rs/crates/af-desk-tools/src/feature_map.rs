@@ -12,8 +12,8 @@ use crate::feature_map_ledger::{
 };
 use crate::feature_map_web_controls::{
     CANONICAL_FEATURE_MAP, WebControlsReport, audit_web_controls, is_canonical_feature_map,
-    run_web_control_self_test_probes, scan_jsx_opening_tags, skip_braced, skip_quoted,
-    skip_template,
+    run_web_control_self_test_probes, scan_jsx_opening_tags, skip_braced, skip_comment,
+    skip_quoted, skip_template,
 };
 
 pub const ALL_KINDS: [&str; 5] = ["testid", "gpui-id", "ios-id", "android-tag", "api"];
@@ -277,11 +277,32 @@ pub(crate) fn web_testids_in_text(text: &str) -> Vec<String> {
     extract_quoted_after(text, "data-testid=", false, "", false, is_selector_byte)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum DynamicTestid {
-    Conditional { ids: Vec<String>, unparsed: usize },
-    Template(String),
-    Unparsed,
+fn without_comments(expr: &str) -> std::borrow::Cow<'_, str> {
+    if !expr.contains('/') {
+        return expr.into();
+    }
+    let bytes = expr.as_bytes();
+    let mut clean = String::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => i = skip_quoted(bytes, i),
+            b'`' => i = skip_template(bytes, i).unwrap_or(bytes.len()),
+            b'/' if matches!(bytes.get(i + 1), Some(b'/' | b'*')) => {
+                clean.push_str(&expr[start..i]);
+                clean.push(' ');
+                i = skip_comment(bytes, i);
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if start == 0 {
+        return expr.into();
+    }
+    clean.push_str(&expr[start..]);
+    clean.into()
 }
 
 fn strip_outer_parens(mut expr: &str) -> &str {
@@ -446,7 +467,7 @@ fn web_template_testid_expr(expr: &str) -> Option<String> {
             _ => return None,
         }
     }
-    (cur + 1 == bytes.len() && pattern.contains('*')).then_some(pattern)
+    (cur + 1 == bytes.len() && !pattern.is_empty()).then_some(pattern)
 }
 
 fn parse_quoted_selector(expr: &str) -> Option<String> {
@@ -458,49 +479,33 @@ fn parse_quoted_selector(expr: &str) -> Option<String> {
     (!id.is_empty() && id.bytes().all(is_selector_byte)).then(|| id.to_string())
 }
 
-fn parse_branch_testids(expr: &str) -> (Vec<String>, usize) {
+fn parse_branch_testids(expr: &str) -> (Vec<String>, bool) {
     let trimmed = strip_outer_parens(expr);
     if matches!(trimmed, "undefined" | "null") {
-        return (Vec::new(), 0);
+        return (Vec::new(), false);
     }
     if let Some((when_true, when_false)) = find_top_level_ternary(trimmed) {
         let (mut ids, mut unparsed) = parse_branch_testids(when_true);
         let (false_ids, false_unparsed) = parse_branch_testids(when_false);
         ids.extend(false_ids);
-        unparsed += false_unparsed;
+        unparsed |= false_unparsed;
         return (ids, unparsed);
     }
     if let Some(id) = parse_quoted_selector(trimmed) {
-        return (vec![id], 0);
+        return (vec![id], false);
     }
     match web_template_testid_expr(trimmed) {
-        Some(pattern) => (vec![pattern], 0),
-        None => (Vec::new(), 1),
+        Some(pattern) => (vec![pattern], false),
+        None => (Vec::new(), true),
     }
 }
 
-pub(crate) fn parse_dynamic_testid_expr(expr: &str) -> DynamicTestid {
-    let trimmed = strip_outer_parens(expr);
-    if let Some((when_true, when_false)) = find_top_level_ternary(trimmed) {
-        let (mut ids, mut unparsed) = parse_branch_testids(when_true);
-        let (false_ids, false_unparsed) = parse_branch_testids(when_false);
-        ids.extend(false_ids);
-        unparsed += false_unparsed;
-        return if ids.is_empty() {
-            DynamicTestid::Unparsed
-        } else {
-            DynamicTestid::Conditional { ids, unparsed }
-        };
-    }
-    if let Some(pattern) = web_template_testid_expr(trimmed) {
-        return DynamicTestid::Template(pattern);
-    }
-    DynamicTestid::Unparsed
+pub(crate) fn parse_dynamic_testid_expr(expr: &str) -> (Vec<String>, bool) {
+    parse_branch_testids(&without_comments(expr))
 }
 
-pub(crate) fn web_dynamic_testids_in_text(text: &str) -> (Vec<String>, Vec<String>, usize) {
-    let mut conditional = Vec::new();
-    let mut templates = Vec::new();
+pub(crate) fn web_dynamic_testids_in_text(text: &str) -> (Vec<String>, usize) {
+    let mut found = Vec::new();
     let mut unparsed = 0usize;
     for (at, open) in text.match_indices("data-testid={") {
         let open_brace = at + open.len() - 1;
@@ -509,19 +514,11 @@ pub(crate) fn web_dynamic_testids_in_text(text: &str) -> (Vec<String>, Vec<Strin
             continue;
         };
         let expr = &text[open_brace + 1..end - 1];
-        match parse_dynamic_testid_expr(expr) {
-            DynamicTestid::Conditional {
-                ids,
-                unparsed: branch_unparsed,
-            } => {
-                conditional.extend(ids);
-                unparsed += branch_unparsed;
-            }
-            DynamicTestid::Template(pattern) => templates.push(pattern),
-            DynamicTestid::Unparsed => unparsed += 1,
-        }
+        let (ids, incomplete) = parse_dynamic_testid_expr(expr);
+        found.extend(ids);
+        unparsed += usize::from(incomplete);
     }
-    (conditional, templates, unparsed)
+    (found, unparsed)
 }
 
 pub fn collect_web_testids(repo_root: &Path) -> BTreeSet<String> {
@@ -545,7 +542,6 @@ pub fn collect_citable_web_testids(repo_root: &Path) -> BTreeSet<String> {
                 .iter()
                 .filter_map(|tag| tag.component_test_id_prop().map(str::to_string)),
         );
-        found.extend(web_dynamic_testids_in_text(&text).1);
     }
     found
 }
