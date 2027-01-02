@@ -248,6 +248,8 @@ final class ProjectsBotsRoomsRealServerTests: XCTestCase {
                 title: nil,
                 body: nil
             )
+            let draftModel = ComposerModel(accountId: "acct-draft", provider: "codex", model: "gpt-6-2", label: "Draft Model")
+            retryState.selectedModel = draftModel
             retryState = sessionReducer.reduce(
                 state: retryState,
                 intent: .realtimeFailover(sessionId: sessionId1, event: exhaustedEvent)
@@ -256,17 +258,79 @@ final class ProjectsBotsRoomsRealServerTests: XCTestCase {
             let retryRes = sessionReducer.reduce(state: retryState, intent: .retryFailoverMessage)
             retryState = retryRes.state
             XCTAssertEqual(retryState.composerText, "UNSENT-B")
-            if case .postMessage(_, let retriedText, _, _, _, _) = retryRes.effects.first {
+            XCTAssertEqual(retryState.selectedModel, draftModel)
+            if case .postMessage(_, let retriedText, _, let retriedModel, _, _) = retryRes.effects.first {
                 XCTAssertEqual(retriedText, "ORIG-A")
+                XCTAssertNil(retriedModel)
             } else {
                 XCTFail("Expected postMessage retry effect for ORIG-A")
             }
-            let retryAck = sessionReducer.reduce(
+            let retryFail = sessionReducer.reduce(
                 state: retryState,
-                intent: .messageSent(sessionId: sessionId1, sentText: "ORIG-A", sendToken: retryState.nextSendToken)
+                intent: .sendFailed(sessionId: sessionId1, message: "일시 실패", sendToken: retryState.nextSendToken)
+            ).state
+            XCTAssertEqual(retryFail.failoverRetryPayload?.text, "ORIG-A")
+            XCTAssertNotNil(retryFail.failoverNotice)
+            let retryAgain = sessionReducer.reduce(state: retryFail, intent: .retryFailoverMessage)
+            let retryAck = sessionReducer.reduce(
+                state: retryAgain.state,
+                intent: .messageSent(sessionId: sessionId1, sentText: "ORIG-A", sendToken: retryAgain.state.nextSendToken)
             )
             XCTAssertEqual(retryAck.state.composerText, "UNSENT-B")
             XCTAssertEqual(retryAck.state.attachments.map(\.id), ["draft-b-file"])
+            XCTAssertEqual(retryAck.state.selectedModel, draftModel)
+
+            var multiFailState = retryAck.state
+            multiFailState.composerText = "MSG-B"
+            multiFailState.attachments = []
+            let sendB = sessionReducer.reduce(state: multiFailState, intent: .sendMessage)
+            multiFailState = sessionReducer.reduce(
+                state: sendB.state,
+                intent: .messageSent(sessionId: sessionId1, sentText: "MSG-B", sendToken: sendB.state.nextSendToken)
+            ).state
+            multiFailState.messages = [
+                ProjectSessionMessage(id: "m-b", clientMessageId: sendB.state.clientMessageIdsBySendToken[sendB.state.nextSendToken], role: .user, content: "MSG-B")
+            ]
+            multiFailState = sessionReducer.reduce(
+                state: multiFailState,
+                intent: .realtimeFailover(sessionId: sessionId1, event: exhaustedEvent)
+            ).state
+            XCTAssertEqual(multiFailState.failoverRetryPayload?.text, "MSG-B")
+
+            var choiceState = multiFailState
+            let sendChoice = sessionReducer.reduce(state: choiceState, intent: .submitChoice("CHOICE-B"))
+            choiceState = sessionReducer.reduce(
+                state: sendChoice.state,
+                intent: .messageSent(sessionId: sessionId1, sentText: "CHOICE-B", sendToken: sendChoice.state.nextSendToken)
+            ).state
+            choiceState.messages = [
+                ProjectSessionMessage(id: "m-choice", clientMessageId: sendChoice.state.clientMessageIdsBySendToken[sendChoice.state.nextSendToken], role: .user, content: "CHOICE-B")
+            ]
+            choiceState = sessionReducer.reduce(
+                state: choiceState,
+                intent: .realtimeFailover(sessionId: sessionId1, event: exhaustedEvent)
+            ).state
+            XCTAssertEqual(choiceState.failoverRetryPayload?.text, "CHOICE-B")
+
+            var desktopState = choiceState
+            desktopState.messages = [
+                ProjectSessionMessage(id: "m-desktop", clientMessageId: "desktop-client-msg", role: .user, content: "DESKTOP-B")
+            ]
+            desktopState = sessionReducer.reduce(
+                state: desktopState,
+                intent: .realtimeFailover(sessionId: sessionId1, event: exhaustedEvent)
+            ).state
+            XCTAssertEqual(desktopState.failoverRetryPayload?.text, "DESKTOP-B")
+
+            var desktopWithAttachment = choiceState
+            desktopWithAttachment.messages = [
+                ProjectSessionMessage(id: "m-desktop-att", clientMessageId: "desktop-att-msg", role: .user, content: "DESKTOP-ATT", hasAttachments: true)
+            ]
+            desktopWithAttachment = sessionReducer.reduce(
+                state: desktopWithAttachment,
+                intent: .realtimeFailover(sessionId: sessionId1, event: exhaustedEvent)
+            ).state
+            XCTAssertNil(desktopWithAttachment.failoverRetryPayload)
 
             let errorPanel = OverviewPanelModel()
             await errorPanel.refresh(

@@ -152,6 +152,7 @@ public final class OverviewPanelModel {
         generation: UInt64,
         fetchers: OverviewRefreshFetchers
     ) async {
+        schedulesGeneration &+= 1
         let schedGen = schedulesGeneration
         async let flowTask = Self.capture(fetchers.fetchFlow)
         async let artifactsTask = Self.capture(fetchers.fetchArtifacts)
@@ -349,6 +350,7 @@ struct OverviewRightPanelView: View {
     @State private var activeWorkItemsDestination: SessionWorkItemsDestination?
     @State private var refreshNonce = 0
     @State private var realtimeRefreshNonce: UInt64 = 0
+    @State private var lastLiveSessionRevisionKey = ""
 
     private var authContextKey: String {
         let profile = stores.connection.state.activeProfile
@@ -749,9 +751,16 @@ struct OverviewRightPanelView: View {
                 hostId: stores.connection.state.activeProfile?.id
             )
             activeWorkItemsDestination = nil
+            lastLiveSessionRevisionKey = ""
         }
         .task(id: liveSessionRevisionKey) {
             guard activeSession != nil, !liveSessionRevisionKey.isEmpty else { return }
+            if lastLiveSessionRevisionKey.isEmpty {
+                lastLiveSessionRevisionKey = liveSessionRevisionKey
+                return
+            }
+            guard lastLiveSessionRevisionKey != liveSessionRevisionKey else { return }
+            lastLiveSessionRevisionKey = liveSessionRevisionKey
             try? await Task.sleep(for: .milliseconds(200))
             guard !Task.isCancelled else { return }
             realtimeRefreshNonce &+= 1
