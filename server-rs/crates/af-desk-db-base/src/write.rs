@@ -969,7 +969,7 @@ pub fn read_legacy_server_rollback_record_on_conn(
     Ok(Some(record))
 }
 
-fn resolve_effective_sessions_limit_policy_with_persisted_on_conn(
+pub fn resolve_effective_sessions_limit_policy_with_persisted_on_conn(
     conn: &Connection,
     persisted: Option<&Value>,
     data_dir: &Path,

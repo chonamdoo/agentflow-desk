@@ -399,23 +399,20 @@ pub fn confirm_install_origin_recovery_on_conn(
             write_allowlist_seed_record_on_conn(tx, crate::settings::TRANSIT_PROVIDER_IDS)?;
             write_allowlist_mode_if_absent_on_conn(tx, AllowlistEnrollmentMode::OwnerManaged)?;
         }
-        let (closed_resumes, closed_notifications) = if af_desk_db_core::has_table(
-            tx,
-            "session_limit_resumes",
-        )? && af_desk_db_core::has_table(
-            tx,
-            "session_limit_notifications",
-        )? {
-            let closed = crate::limit_resume::close_pending_limit_reservations_on_tx(tx, true)?;
-            (closed.closed_resumes, closed.closed_notifications)
-        } else {
-            (
+        let (closed_resumes, closed_notifications) =
+            if af_desk_db_core::has_table(tx, "session_limit_resumes")?
+                && af_desk_db_core::has_table(tx, "session_limit_notifications")?
+            {
+                let closed = crate::limit_resume::close_pending_limit_reservations_on_tx(tx, true)?;
+                (closed.closed_resumes, closed.closed_notifications)
+            } else {
+                (
                 af_desk_db_base::write::close_unconsented_exec_resumes_for_offline_rollback_on_tx(
                     tx, false,
                 )?,
                 0,
             )
-        };
+            };
         let closed_restart_continues =
             if af_desk_db_core::has_table(tx, "session_restart_continues")? {
                 let pending_sessions: Vec<String> = tx
@@ -461,7 +458,11 @@ pub fn confirm_install_origin_recovery_on_conn(
             settings: &'a Value,
         }
         let policy =
-            af_desk_db_base::write::resolve_effective_sessions_limit_policy_on_conn(tx, data_dir);
+            af_desk_db_base::write::resolve_effective_sessions_limit_policy_with_persisted_on_conn(
+                tx,
+                Some(&event_settings),
+                data_dir,
+            );
         let projected =
             crate::settings::project_settings_for_read_with_reply_style_and_limit_resume_policy(
                 &event_settings,

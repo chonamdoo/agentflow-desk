@@ -1679,7 +1679,7 @@ async fn host_confirm_install_origin_command(
                     )
                 } else {
                     format!(
-                        "Install origin recovery inspect (origin={}, markerState={:?}, rollbackState={:?}, settingsReadable={}, allowlistKeyAbsent={}, generation={}, sessions={}, pendingResumes={}, pendingNotifications={}, enabledAutomations={}, canConfirm={}).\n",
+                        "Install origin recovery inspect (origin={}, markerState={:?}, rollbackState={:?}, settingsReadable={}, allowlistKeyAbsent={}, generation={}, sessions={}, pendingResumes={}, pendingNotifications={}, pendingRestartContinues={}, pendingBotRestartContinues={}, enabledAutomations={}, canConfirm={}).\n",
                         inspection.origin,
                         inspection.marker_state,
                         inspection.rollback_state,
@@ -1689,6 +1689,8 @@ async fn host_confirm_install_origin_command(
                         inspection.counts.sessions,
                         inspection.counts.pending_limit_resumes,
                         inspection.counts.pending_limit_notifications,
+                        inspection.counts.pending_restart_continues,
+                        inspection.counts.pending_bot_restart_continues,
                         inspection.counts.enabled_automations,
                         inspection.can_confirm
                     )
@@ -1708,12 +1710,14 @@ async fn host_confirm_install_origin_command(
                 )
             } else {
                 format!(
-                    "Install origin recovery confirmed (origin={}, savedLimitResumeMode={}, seededAllowlist={}, closedResumes={}, closedNotifications={}, generation={}, sessions={}, enabledAutomations={}).\n",
+                    "Install origin recovery confirmed (origin={}, savedLimitResumeMode={}, seededAllowlist={}, closedResumes={}, closedNotifications={}, closedRestartContinues={}, closedBotRestartContinues={}, generation={}, sessions={}, enabledAutomations={}).\n",
                     report.origin,
                     report.saved_limit_resume_mode.as_str(),
                     report.seeded_allowlist,
                     report.closed_resumes,
                     report.closed_notifications,
+                    report.closed_restart_continues,
+                    report.closed_bot_restart_continues,
                     report.settings_generation,
                     report.counts.sessions,
                     report.counts.enabled_automations

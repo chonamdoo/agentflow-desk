@@ -4639,6 +4639,27 @@ async fn install_origin_unknown_surfaces_recovery_blocks_auto_exec_and_recovers_
         after_settings["providers"]["allowlist"].is_array(),
         "{after_settings}"
     );
+    let latest_settings_event: Value = fx
+        .db()
+        .with_conn(|conn| {
+            let raw: String = conn.query_row(
+                "SELECT payload FROM events WHERE type = 'settings.updated' ORDER BY seq DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(serde_json::from_str(&raw)?)
+        })
+        .expect("read latest settings.updated event");
+    assert_eq!(
+        latest_settings_event["settings"]["sessions"]["limitResumeMode"], "manual",
+        "{latest_settings_event}"
+    );
+    assert!(
+        latest_settings_event["settings"]["autonomy"].is_object()
+            && latest_settings_event["settings"]["usage"].is_object()
+            && latest_settings_event["settings"]["providers"]["disabled"].is_array(),
+        "settings.updated event must project full defaulted settings: {latest_settings_event}"
+    );
 
     let (st, second) = fx
         .req(
