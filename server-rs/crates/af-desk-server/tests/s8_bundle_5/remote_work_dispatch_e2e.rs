@@ -3877,7 +3877,52 @@ async fn issue_5336_s2_a1_caller_identity_non_json_fail_closed_and_read_only_sta
             start,
         );
     let mobile_sess = mobile_sessions[0].1.clone();
+    let mobile_host_id = mobile_hub.config().host_id.clone();
+    db.ensure_remote_host_identity(&mobile_host_id, 1, None, None, start)
+        .unwrap();
+    let mut phone_id_pk = [0x11u8; 65];
+    phone_id_pk[0] = 0x04;
+    db.upsert_approved_remote_device(
+        &mobile_host_id,
+        &af_protocol::ApprovedDeviceRecord {
+            device_id: "phone-s2-a1".to_owned(),
+            device_key_epoch: 1,
+            device_identity_pubkey: af_protocol::RedactedArray(phone_id_pk),
+            device_noise_pubkey: af_protocol::RedactedArray([0x22u8; 32]),
+            key_protection_level: af_protocol::KeyProtectionLevel::HardwareSecureEnclave,
+            permission_scope:
+                af_desk_server::encrypted_remote_ingress::REMOTE_SCOPE_MOBILE_STANDARD.to_owned(),
+            can_approve_enrollments: false,
+            project_scope_restricted: true,
+            allowed_project_ids: vec![PROJECT_ID.to_owned()],
+            approved_by: "qr:s2-a1".to_owned(),
+            approved_at_ms: start.saturating_sub(1_000),
+            expires_at_ms: None,
+            revoked_at_ms: None,
+        },
+        start,
+    )
+    .unwrap();
     *state.encrypted_remote_hub.lock().unwrap() = mobile_hub;
+
+    assert!(
+        state
+            .batch2_state
+            .live_standard_mobile_device_ids()
+            .contains("phone-s2-a1")
+    );
+    assert!(
+        state
+            .batch2_state
+            .live_mobile_device_ids()
+            .contains("phone-s2-a1")
+    );
+    let resolved_mobile = state
+        .batch2_state
+        .verified_mobile_session_by_id("phone-s2-a1")
+        .expect("encrypted remote phone should be visible to push/queue rosters");
+    assert_eq!(resolved_mobile.allowed_project_ids, vec![PROJECT_ID]);
+    assert!(resolved_mobile.project_scope_restricted);
 
     let (auth_st, auth_body) =
         remote_http(&state, &mobile_sess, Method::GET, "/api/auth/status", None).await;
@@ -3897,6 +3942,83 @@ async fn issue_5336_s2_a1_caller_identity_non_json_fail_closed_and_read_only_sta
     assert_eq!(push_st, StatusCode::OK, "push token body: {push_body}");
     assert_eq!(push_body["registered"], true);
     assert_eq!(push_body["platform"], "apns");
+    assert!(
+        db.list_mobile_push_tokens()
+            .unwrap()
+            .iter()
+            .any(|tok| tok.device_id == "phone-s2-a1")
+    );
+
+    let thread_id = "thread-s2-a1".to_owned();
+    let now_iso = "2027-01-03T00:00:00.000Z";
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO threads (session_id, id, created_at) VALUES (?1, ?2, ?3)",
+            af_desk_db::rusqlite::params![SESSION_ID, &thread_id, now_iso],
+        )?;
+        conn.execute(
+            "UPDATE sessions SET root_thread_id = ?1 WHERE id = ?2",
+            af_desk_db::rusqlite::params![&thread_id, SESSION_ID],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (id, session_id, thread_id, status, started_at)
+             VALUES ('turn-busy-s2-a1', ?1, ?2, 'running', ?3)",
+            af_desk_db::rusqlite::params![SESSION_ID, &thread_id, now_iso],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let (q1_st, q1_body) = remote_http(
+        &state,
+        &mobile_sess,
+        Method::POST,
+        &format!("/api/sessions/{SESSION_ID}/messages"),
+        Some(&json!({ "text": "queued-from-remote-1", "whenBusy": "queue" })),
+    )
+    .await;
+    assert_eq!(q1_st, StatusCode::OK, "queue 1 body: {q1_body}");
+    let q1_turn_id = q1_body["turnId"]
+        .as_str()
+        .expect("queued turnId")
+        .to_owned();
+
+    db.with_conn(|conn| {
+        Ok(conn.execute(
+            "UPDATE turns SET status = 'completed', completed_at = ?1 WHERE id = 'turn-busy-s2-a1'",
+            [now_iso],
+        )?)
+    })
+    .unwrap();
+    let live_standard = state.batch2_state.live_standard_mobile_device_ids();
+    let (start_outcome, _) = db
+        .start_queued_session_turn_checked(
+            (SESSION_ID, &thread_id, &q1_turn_id),
+            false,
+            &live_standard,
+            false,
+            None,
+        )
+        .expect("start queued turn");
+    assert_eq!(
+        start_outcome,
+        af_desk_db::held_queue::PreStartTurnOutcome::Ready,
+        "active encrypted remote mobile queued turn must start instead of being held"
+    );
+
+    let (q2_st, q2_body) = remote_http(
+        &state,
+        &mobile_sess,
+        Method::POST,
+        &format!("/api/sessions/{SESSION_ID}/messages"),
+        Some(&json!({ "text": "queued-from-remote-2", "whenBusy": "queue" })),
+    )
+    .await;
+    assert_eq!(q2_st, StatusCode::OK, "queue 2 body: {q2_body}");
+    let q2_turn_id = q2_body["turnId"]
+        .as_str()
+        .expect("queued turnId 2")
+        .to_owned();
 
     let mut bad_headers = HeaderMap::new();
     bad_headers.insert("content-type", "text/plain".parse().unwrap());
@@ -3912,6 +4034,21 @@ async fn issue_5336_s2_a1_caller_identity_non_json_fail_closed_and_read_only_sta
     .expect("dispatch");
     assert_eq!(bad_ct_resp.status(), StatusCode::BAD_REQUEST);
 
+    let mut dup_headers = HeaderMap::new();
+    dup_headers.append("content-type", "application/json".parse().unwrap());
+    dup_headers.append("content-type", "text/plain".parse().unwrap());
+    let dup_ct_resp = dispatch_encrypted_remote_http_request(
+        Arc::clone(&state),
+        mobile_sess.clone(),
+        Method::POST,
+        "/api/sessions".parse().unwrap(),
+        dup_headers,
+        Bytes::from_static(br#"{"projectId":"proj-4291"}"#),
+    )
+    .await
+    .expect("dispatch");
+    assert_eq!(dup_ct_resp.status(), StatusCode::BAD_REQUEST);
+
     let mut json_headers = HeaderMap::new();
     json_headers.insert("content-type", "application/json".parse().unwrap());
     let bad_json_resp = dispatch_encrypted_remote_http_request(
@@ -3925,6 +4062,41 @@ async fn issue_5336_s2_a1_caller_identity_non_json_fail_closed_and_read_only_sta
     .await
     .expect("dispatch");
     assert_eq!(bad_json_resp.status(), StatusCode::BAD_REQUEST);
+
+    {
+        let mut hub = state.encrypted_remote_hub.lock().unwrap();
+        hub.revoke_device_durable(db, "phone-s2-a1", "owner-local", now_ms())
+            .expect("revoke remote phone");
+    }
+    assert!(
+        !state
+            .batch2_state
+            .live_standard_mobile_device_ids()
+            .contains("phone-s2-a1")
+    );
+    assert!(
+        !state
+            .batch2_state
+            .live_mobile_device_ids()
+            .contains("phone-s2-a1")
+    );
+    assert!(
+        !db.list_mobile_push_tokens()
+            .unwrap()
+            .iter()
+            .any(|tok| tok.device_id == "phone-s2-a1")
+    );
+    let (held_state, held_reason): (Option<String>, Option<String>) = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT held_state, held_reason FROM turns WHERE id = ?1",
+                [&q2_turn_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(held_state.as_deref(), Some("held"));
+    assert_eq!(held_reason.as_deref(), Some("phone_access_changed"));
 
     let mut cluster = RemoteWorkTestCluster::setup(db, HOST_ID, PROJECT_ID, start);
     let qa_sess = cluster.qa_session.clone();

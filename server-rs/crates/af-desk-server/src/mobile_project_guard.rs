@@ -184,7 +184,7 @@ pub async fn authorize(req: GuardedRequest<'_>) -> Result<Authorized, Box<Respon
             session,
             &req.parts.method,
             req.path,
-            req.parts.headers.get(http::header::CONTENT_TYPE),
+            &req.parts.headers,
             req.body,
         )
     {

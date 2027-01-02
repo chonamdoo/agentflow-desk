@@ -1436,6 +1436,7 @@ impl ServerState {
             )
             .map_err(|err| std::io::Error::other(err.to_string()))?,
         ));
+        batch2_state.attach_encrypted_remote_hub(Arc::clone(&encrypted_remote_hub));
         let remote_relay_egress = Arc::new(
             crate::remote_relay_egress::RemoteRelayEgressManager::from_env(
                 remote_relay_status,
@@ -4436,7 +4437,7 @@ pub async fn dispatch_encrypted_remote_http_request(
             session,
             &parts.method,
             &auth_parts.decoded_path,
-            parts.headers.get(http::header::CONTENT_TYPE),
+            &parts.headers,
             &body,
         )
     {

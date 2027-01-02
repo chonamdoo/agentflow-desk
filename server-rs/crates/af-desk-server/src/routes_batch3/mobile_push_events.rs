@@ -663,7 +663,11 @@ fn live_phones(b2: &Batch2State) -> HashMap<String, RecallProjectScope> {
         .filter_map(|id| b2.verified_mobile_session_by_id(&id))
         .filter(|phone| is_valid_mobile_scope(&phone.scope))
         .map(|phone| {
-            let scope = RecallProjectScope::from_allowed(Some(phone.allowed_project_ids));
+            let scope = if phone.project_scope_restricted && phone.allowed_project_ids.is_empty() {
+                RecallProjectScope::Projects(Vec::new())
+            } else {
+                RecallProjectScope::from_allowed(Some(phone.allowed_project_ids))
+            };
             (phone.session_id, scope)
         })
         .collect()
