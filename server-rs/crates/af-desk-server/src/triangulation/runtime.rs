@@ -260,6 +260,20 @@ impl SecondVoteRunner for HostSecondVoteRunner {
                 })?;
             let mut effective_checker = checker.clone();
             effective_checker.default_model = resolved_model.clone();
+            let cached_discovery = self
+                .state
+                .model_discovery
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            effective_checker.default_effort =
+                crate::bot_chat_runner::filter_effort_for_cached_model(
+                    cached_discovery.as_deref(),
+                    checker.provider,
+                    effective_checker.default_model.as_deref(),
+                    effective_checker.default_effort.as_deref(),
+                )
+                .map(str::to_string);
             let shadow_db = Arc::clone(&self.db);
             let shadow_data_dir = self.data_dir.clone();
             let shadow_host_mode = self.state.current_host_mode();
