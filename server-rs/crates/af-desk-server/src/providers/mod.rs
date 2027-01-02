@@ -113,6 +113,18 @@ macro_rules! supported_providers {
                 }
             }
 
+            pub const fn project_subagent_dir(self) -> Option<&'static str> {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::PROJECT_SUBAGENT_DIR),+
+                }
+            }
+
+            pub fn new_subagent_content(self, content: &str) -> Option<String> {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::new_subagent_content(content)),+
+                }
+            }
+
             pub const fn skill_transport(self) -> SkillTransport {
                 if self.supports_skills_mcp() {
                     self.descriptor().capabilities.mcp_transport
@@ -2560,6 +2572,11 @@ pub trait ProviderAdapter:
     const MARKS_STALE_ON_PROBE_FAILURE: bool = false;
     const RUNTIME_SAFE_ARGS: &'static [runtime_settings::AllowedArgRule] = &[];
     const DESCRIPTOR: ProviderDescriptor;
+    const PROJECT_SUBAGENT_DIR: Option<&'static str> = Self::DESCRIPTOR.skills.subagent_dir;
+
+    fn new_subagent_content(_content: &str) -> Option<String> {
+        None
+    }
 
     fn apply_pm_delegation_isolation(&self, transport: TurnTransport) -> TurnTransport {
         transport

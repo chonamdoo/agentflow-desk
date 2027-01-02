@@ -279,27 +279,33 @@ test("#5055 and #5067 real server keeps unsupported capabilities visible and dis
         page.getByTestId(`skill-switch-unsupported-${noSkillSwitchProvider?.id ?? ""}`).first(),
       ).toBeVisible();
 
-      const noSubagentProvider = descriptors.find(
-        (p) => !p.subagentDir || p.subagentFormat === "none",
-      );
-      expect(noSubagentProvider).toBeDefined();
-      await page.goto(
-        `${server.url}/agents?tab=subagents&project=${encodeURIComponent(project.project.id)}`,
-      );
-      await page.getByRole("button", { name: /New subagent/i }).click();
-      const choice = page.getByTestId("new-config-provider-choice");
-      await expect(choice).toBeVisible();
-      const disabledBtn = choice.getByRole("button", {
-        name: noSubagentProvider?.displayName ?? noSubagentProvider?.id ?? "",
-      });
-      await expect(disabledBtn).toBeVisible();
-      await expect(disabledBtn).toBeDisabled();
-      const reasonsBox = page.getByTestId("new-config-unsupported-reasons");
-      await expect(reasonsBox).toBeVisible();
-      await expect(reasonsBox).toHaveAttribute("role", "note");
-      await expect(reasonsBox).toContainText(
-        noSubagentProvider?.displayName ?? noSubagentProvider?.id ?? "",
-      );
+      for (const kind of ["skill", "subagent"]) {
+        await page.goto(
+          `${server.url}/agents?tab=${kind}s&project=${encodeURIComponent(project.project.id)}`,
+        );
+        await page.getByRole("button", { name: new RegExp(`New ${kind}`, "i") }).click();
+        const choice = page.getByTestId("new-config-provider-choice");
+        await expect(choice).toBeVisible();
+        for (const scope of ["This project", "Everywhere (user)"]) {
+          await page.getByRole("button", { name: scope, exact: true }).click();
+          for (const provider of descriptors) {
+            const supported =
+              kind === "skill"
+                ? Boolean(scope === "This project" ? provider.projectSkillsDir : provider.skillsDir)
+                : Boolean(provider.subagentDir && provider.subagentFormat !== "none");
+            const name = provider.displayName ?? provider.id;
+            const button = choice.getByRole("button", { name, exact: true });
+            await expect(button).toBeVisible();
+            await expect(button).toBeEnabled({ enabled: supported });
+            if (!supported) {
+              const reasons = page.getByTestId("new-config-unsupported-reasons");
+              await expect(reasons).toHaveAttribute("role", "note");
+              await expect(reasons).toContainText(name);
+            }
+          }
+        }
+        await page.keyboard.press("Escape");
+      }
     });
 
     await test.step("Review dialog unconditionally opens from session menu and shows non-readOnly provider reason across widths and themes", async () => {

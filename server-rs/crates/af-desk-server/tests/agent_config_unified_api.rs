@@ -3864,3 +3864,153 @@ async fn four_provider_hooks_discovery_and_security_boundaries() {
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+#[tokio::test]
+async fn native_skill_and_subagent_crud() {
+    if run_with_isolated_home("native_skill_and_subagent_crud") {
+        return;
+    }
+    let home = PathBuf::from(std::env::var("HOME").unwrap());
+    let project = home.join("project");
+    fs::create_dir_all(&project).unwrap();
+    let srv = spawn_server(test_config(home.join("data"), home.join("lock")), None)
+        .await
+        .unwrap();
+    let port = srv.port();
+    let (status, created) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({"name":"Native","path":project})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let pid = created["project"]["id"].as_str().unwrap();
+    let (_, snapshot) = http_req(port, Method::GET, "/api/snapshot", None).await;
+    for (provider, user_skills, project_skills, user_agents, project_agents) in [
+        (
+            "grok",
+            ".grok/skills",
+            ".grok/skills",
+            ".grok/agents",
+            ".grok/agents",
+        ),
+        (
+            "agy",
+            ".gemini/config/skills",
+            ".agents/skills",
+            ".gemini/config/agents",
+            ".agents/agents",
+        ),
+    ] {
+        let desc = snapshot["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == provider)
+            .unwrap();
+        for (root, base, skills, agents, key) in [
+            ("home", &home, user_skills, user_agents, "skillsDir"),
+            (
+                "project",
+                &project,
+                project_skills,
+                project_agents,
+                "projectSkillsDir",
+            ),
+        ] {
+            for (kind, dir, field, suffix, tools) in [
+                ("skill", skills, key, "probe/SKILL.md", ""),
+                (
+                    "subagent",
+                    agents,
+                    "subagentDir",
+                    "probe.md",
+                    "tools: Read, Grep, Glob\n",
+                ),
+            ] {
+                let input_dir = desc[field].as_str().expect("missing creation directory");
+                assert_eq!(
+                    input_dir,
+                    if kind == "skill" { skills } else { user_agents }
+                );
+                assert_eq!(desc["subagentFormat"], "markdown_frontmatter");
+                let rel = format!("{dir}/{suffix}");
+                let content =
+                    format!("---\nname: probe\ndescription: probe\n{tools}---\n\nCheck files.\n");
+                let endpoint = "/api/agent-config/file";
+                let mut req = json!({
+                    "root": root,
+                    "projectId": pid,
+                    "path": format!("{input_dir}/{suffix}"),
+                    "content": content,
+                });
+                let (status, write) =
+                    http_req(port, Method::POST, endpoint, Some(req.clone())).await;
+                assert_eq!(status, StatusCode::OK, "{rel}: {write}");
+                let saved = fs::read_to_string(base.join(&rel)).unwrap();
+                if kind == "subagent" && provider == "agy" {
+                    assert_eq!(write["file"]["path"], rel);
+                    assert_eq!(write["file"]["content"], saved);
+                    assert!(saved.contains("tools: [view_file, grep_search, find_by_name]"));
+                } else {
+                    assert_eq!(saved, content);
+                }
+                let (_, list) = http_req(
+                    port,
+                    Method::GET,
+                    &format!("{endpoint}s?projectId={pid}"),
+                    None,
+                )
+                .await;
+                assert!(
+                    list["files"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|f| f["path"] == rel && f["root"] == root && f["kind"] == kind),
+                    "{rel}: {list}"
+                );
+                let url = format!("{endpoint}?root={root}&projectId={pid}&path={rel}");
+                let (_, read) = http_req(port, Method::GET, &url, None).await;
+                assert_eq!(read["content"], saved);
+                assert_eq!(read["sha256"], write["sha256"]);
+                req["path"] = json!(rel);
+                req["content"] = json!(format!("{saved}Updated\n"));
+                req["expectedSha256"] = read["sha256"].clone();
+                let (status, updated) =
+                    http_req(port, Method::PUT, endpoint, Some(req.clone())).await;
+                assert_eq!(status, StatusCode::OK, "{updated}");
+                assert_eq!(fs::read_to_string(base.join(&rel)).unwrap(), req["content"]);
+                let (_, deleted) = http_req(port, Method::DELETE, &url, None).await;
+                assert_eq!(deleted["deleted"], true, "{deleted}");
+                assert!(!base.join(&rel).exists());
+                req["path"] = json!(format!("{input_dir}/../escape.md"));
+                let (status, denied) = http_req(port, Method::POST, endpoint, Some(req)).await;
+                assert!(
+                    matches!(status, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN),
+                    "{denied}"
+                );
+            }
+        }
+    }
+    for path in [
+        ".grok/config.toml",
+        ".grok/agents/settings.json",
+        ".grok/skills/probe/other.md",
+        ".gemini/config/agents/nested/escape.md",
+    ] {
+        let (status, response) = http_req(
+            port,
+            Method::POST,
+            "/api/agent-config/file",
+            Some(json!({"root":"home", "path":path, "content":"blocked"})),
+        )
+        .await;
+        assert!(
+            matches!(status, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN),
+            "{path}: {response}"
+        );
+        assert!(!home.join(path).exists());
+    }
+    srv.shutdown().await;
+}

@@ -1963,7 +1963,7 @@ async fn slash_commands_filter_by_provider_scan_user_dirs_and_reject_symlinks() 
     );
     write_skill(
         &home_dir,
-        ".gemini/antigravity-cli/skills",
+        ".gemini/config/skills",
         "agy-user-dup",
         "agy primary desc",
     );
@@ -2232,7 +2232,7 @@ async fn slash_commands_filter_by_provider_scan_user_dirs_and_reject_symlinks() 
                     "url={url}"
                 );
             }
-            if desc.skills.user_dir == Some(".gemini/antigravity-cli/skills") {
+            if desc.skills.user_dir == Some(".gemini/config/skills") {
                 assert_eq!(
                     find(arr, "agy-user-dup").expect("agy dup")["description"],
                     "agy primary desc",

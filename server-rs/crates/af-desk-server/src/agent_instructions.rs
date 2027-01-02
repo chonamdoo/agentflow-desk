@@ -6567,7 +6567,7 @@ pub fn discover_agent_config_files(
         for supported in SupportedProvider::ALL {
             let desc = supported.descriptor();
             let (Some(rel_prefix), Some(ext)) = (
-                desc.skills.subagent_dir,
+                supported.project_subagent_dir(),
                 desc.skills.subagent_format.extension(),
             ) else {
                 continue;

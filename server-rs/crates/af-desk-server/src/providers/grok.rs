@@ -652,13 +652,13 @@ impl ProviderAdapter for GrokAdapter {
             af_worker: &["--no-memory"],
         },
         skills: SkillSpec {
-            user_dir: None,
+            user_dir: Some(".grok/skills"),
             extra_user_dirs: &[],
-            project_dir: None,
+            project_dir: Some(".grok/skills"),
             user_command_dirs: &[],
             project_command_dirs: &[],
-            subagent_dir: None,
-            subagent_format: super::SubagentFormat::None,
+            subagent_dir: Some(".grok/agents"),
+            subagent_format: super::SubagentFormat::MarkdownFrontmatter,
             override_store: None,
         },
         hooks: super::HookSpec {

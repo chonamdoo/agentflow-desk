@@ -183,6 +183,16 @@ fn turn_off_agy_cli_memory(transport: &mut TurnTransport) -> Result<(), super::P
 }
 
 impl ProviderAdapter for AgyAdapter {
+    const PROJECT_SUBAGENT_DIR: Option<&'static str> = Some(".agents/agents");
+
+    fn new_subagent_content(content: &str) -> Option<String> {
+        let (header, body) = content.strip_prefix("---\n")?.split_once("\n---\n")?;
+        let fields = header.strip_suffix("\ntools: Read, Grep, Glob")?;
+        Some(format!(
+            "---\n{fields}\ntools: [view_file, grep_search, find_by_name]\n---\n{body}"
+        ))
+    }
+
     const QUESTION_MCP: Option<super::question_mcp::Channel> =
         Some(super::question_mcp::Channel::Acp);
     const TEAMMATE_APPROVAL_LIMIT: Option<Duration> = Some(Duration::from_secs(60));
@@ -387,13 +397,13 @@ impl ProviderAdapter for AgyAdapter {
             af_worker: &AGY_ACP_ARGS,
         },
         skills: super::SkillSpec {
-            user_dir: Some(".gemini/antigravity-cli/skills"),
-            extra_user_dirs: &[".gemini/config/skills", ".agents/skills"],
+            user_dir: Some(".gemini/config/skills"),
+            extra_user_dirs: &[".gemini/antigravity-cli/skills", ".agents/skills"],
             project_dir: Some(".agents/skills"),
             user_command_dirs: &[],
             project_command_dirs: &[],
-            subagent_dir: None,
-            subagent_format: super::SubagentFormat::None,
+            subagent_dir: Some(".gemini/config/agents"),
+            subagent_format: super::SubagentFormat::MarkdownFrontmatter,
             override_store: None,
         },
         hooks: super::HookSpec {

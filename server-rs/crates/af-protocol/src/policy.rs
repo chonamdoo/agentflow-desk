@@ -209,8 +209,35 @@ pub fn is_forbidden_provider_history_rel_path(sub_rel: &str) -> bool {
         || has_forbidden_provider_history_extension(&leaf_stem)
 }
 
+fn native_home_config_root(rel: &str) -> Option<&'static str> {
+    for root in [".grok", ".gemini/config"] {
+        let Some(path) = rel
+            .strip_prefix(root)
+            .and_then(|path| path.strip_prefix('/'))
+        else {
+            continue;
+        };
+        let mut parts = path.split('/');
+        match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some("agents"), Some(file), None, None)
+                if !file.starts_with('.') && file.ends_with(".md") =>
+            {
+                return Some(root);
+            }
+            (Some("skills"), Some(name), Some("SKILL.md"), None)
+                if !name.is_empty() && !name.starts_with('.') =>
+            {
+                return Some(root);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 pub fn is_allowed_home_config_relative_path(normalized_rel: &str) -> bool {
-    HOME_CONFIG_ALLOWED_FILES.contains(&normalized_rel)
+    native_home_config_root(normalized_rel).is_some()
+        || HOME_CONFIG_ALLOWED_FILES.contains(&normalized_rel)
         || HOME_CONFIG_ALLOWED_PREFIXES
             .iter()
             .any(|prefix| normalized_rel.starts_with(prefix))
@@ -659,6 +686,10 @@ pub fn is_protected_config_write_target(input: &ConfigWritePolicyInput<'_>) -> b
             })
         }
         ConfigWriteRoot::Home => input.resolved_home_dir.and_then(|h| {
+            if let Some(root) = native_home_config_root(&norm_rel) {
+                return (target_folded == fold_path_case(&join_normalized_path(h, &norm_rel)))
+                    .then(|| fold_path_case(&join_normalized_path(h, root)));
+            }
             HOME_CONFIG_ALLOWED_PREFIXES
                 .iter()
                 .find(|prefix| norm_rel.starts_with(*prefix))

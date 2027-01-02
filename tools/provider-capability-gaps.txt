@@ -8,7 +8,6 @@ agy isolated_multi_profile #5012
 agy per_account_usage_source #5009
 agy reports_compaction #5008
 agy skill_switches #5007
-agy skills.subagent_dir #5054
 agy subagent_stop #5016
 agy subagents #4987
 agy text_only_one_shot #5019
@@ -27,7 +26,4 @@ grok room_routing #5013
 grok session_work_tools_mcp #4797
 grok skill_switches #5007
 grok skills_mcp #4797
-grok skills.project_dir #5054
-grok skills.subagent_dir #5054
-grok skills.user_dir #5054
 grok todo_scoped_mcp #4797

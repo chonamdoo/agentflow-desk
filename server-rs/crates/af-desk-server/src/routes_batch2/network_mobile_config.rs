@@ -660,6 +660,31 @@ fn read_agent_config_baseline(
     }
 }
 
+fn new_subagent_file(root: &str, rel: &str, content: &str) -> Option<(String, String)> {
+    if !matches!(root, "home" | "project") {
+        return None;
+    }
+    let (dir, name) = rel.rsplit_once('/')?;
+    let provider = SupportedProvider::ALL.into_iter().find(|provider| {
+        let skills = provider.descriptor().skills;
+        skills.subagent_dir == Some(dir)
+            && skills.subagent_format.extension()
+                == Path::new(name).extension().and_then(|ext| ext.to_str())
+    })?;
+    let target = if root == "project" {
+        provider.project_subagent_dir()?
+    } else {
+        dir
+    };
+    let native = provider.new_subagent_content(content);
+    (target != dir || native.is_some()).then(|| {
+        (
+            format!("{target}/{name}"),
+            native.unwrap_or_else(|| content.to_owned()),
+        )
+    })
+}
+
 async fn handle_agent_config(
     method: &Method,
     path: &str,
@@ -806,6 +831,14 @@ async fn handle_agent_config(
                         ));
                     }
                 };
+                let native = if *method == Method::POST {
+                    new_subagent_file(root_name, rel, content)
+                } else {
+                    None
+                };
+                let (rel, content) = native.as_ref().map_or((rel, content), |(path, text)| {
+                    (path.as_str(), text.as_str())
+                });
                 if content.len() > MAX_AGENT_CONFIG_BYTES {
                     return Some(json_error_opts(
                         StatusCode::PAYLOAD_TOO_LARGE,
@@ -969,13 +1002,24 @@ async fn handle_agent_config(
                 if let Some(ref root) = resolved.project_root {
                     crate::project_materials::invalidate_project_materials_cache(root);
                 }
+                let sha = sha256_lower_hex(content.as_bytes());
+                let mut response = json!({"ok": true, "sha256": sha, "backupPath": backup_path});
+                if native.is_some() {
+                    response["file"] = json!({
+                        "root": root_name,
+                        "path": rel,
+                        "absolutePath": resolved.target_path,
+                        "exists": true,
+                        "content": content,
+                        "sha256": sha,
+                    });
+                    if root_name == "project" {
+                        response["file"]["projectId"] = json!(body_project_id);
+                    }
+                }
                 Some(json_response_opts(
                     StatusCode::OK,
-                    &json!({
-                        "ok": true,
-                        "sha256": sha256_lower_hex(content.as_bytes()),
-                        "backupPath": backup_path,
-                    }),
+                    &response,
                     ctx.csp_host,
                     ctx.skip_csp,
                 ))
