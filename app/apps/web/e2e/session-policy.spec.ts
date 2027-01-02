@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { COMPOSER_EDITOR_SELECTOR, expectComposerValue } from "./support/composer";
+import { startProxiedServer } from "./support/proxied-server";
 import { startE2eServer } from "./support/server";
 
 test("blocked discovered default stays visible and a policy change preserves the draft", async ({
@@ -729,11 +730,12 @@ test("real-server thread schedules draft confirm, WS session_schedules live upda
 
 test("#5290 (#5272) multi-hop in-thread context handoff A,B,C->D, newline note, secret_detected retry, mobile:readonly 403, and legacy fork tab against real server", async ({
   page,
+  browser,
 }, testInfo) => {
-  test.setTimeout(120_000);
+  test.setTimeout(150_000);
   const promptLog = testInfo.outputPath("b5-handoff-prompts.txt");
   writeFileSync(promptLog, "");
-  const server = await startE2eServer({
+  const server = await startProxiedServer({
     env: (base, env) => {
       const binDir = join(base, "b5-providers");
       mkdirSync(binDir, { recursive: true });
@@ -849,19 +851,22 @@ test("#5290 (#5272) multi-hop in-thread context handoff A,B,C->D, newline note, 
     expect(res.ok(), `${method} ${path} ${res.status()}: ${text}`).toBe(true);
     return JSON.parse(text) as T;
   };
+  const readBodyLuminance = () =>
+    page.evaluate(() => {
+      const bg = window.getComputedStyle(document.body).backgroundColor;
+      const match = bg.match(/\d+/g);
+      if (!match || match.length < 3) return { bg, lum: -1 };
+      const [r, g, b] = match.slice(0, 3).map(Number);
+      return { bg, lum: Math.round(((r ?? 0) + (g ?? 0) + (b ?? 0)) / 3) };
+    });
   const applyTheme = async (theme: "light" | "dark") => {
     await api("PATCH", "/settings", { appearance: { theme, language: "ko" } });
-    await page.evaluate((nextTheme) => {
-      window.localStorage.setItem(
-        "codeden.theme",
-        JSON.stringify({ state: { preference: nextTheme }, version: 0 }),
-      );
-      document.documentElement.classList.toggle("dark", nextTheme === "dark");
-      document.documentElement.style.colorScheme = nextTheme;
-    }, theme);
     await expect
-      .poll(() => page.evaluate(() => document.documentElement.classList.contains("dark")))
-      .toBe(theme === "dark");
+      .poll(async () => {
+        const { lum } = await readBodyLuminance();
+        return theme === "dark" ? lum >= 0 && lum < 80 : lum > 180;
+      })
+      .toBe(true);
   };
   try {
     await api("POST", "/setup/complete", {});
@@ -978,11 +983,26 @@ test("#5290 (#5272) multi-hop in-thread context handoff A,B,C->D, newline note, 
     const shotDir = process.env.AF_B5_SCREENSHOT_DIR;
     if (shotDir) {
       mkdirSync(shotDir, { recursive: true });
-      await applyTheme("dark");
-      await page.screenshot({
-        path: join(shotDir, "b5-handoff-error-1280x800-dark.png"),
-        animations: "disabled",
-      });
+      for (const [width, height, label] of [
+        [1280, 800, "1280x800"],
+        [320, 640, "320x640"],
+      ] as const) {
+        await page.setViewportSize({ width, height });
+        for (const theme of ["light", "dark"] as const) {
+          await applyTheme(theme);
+          await expect(failedBanner).toBeVisible();
+          expect(
+            await page.evaluate(
+              () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+            ),
+          ).toBe(true);
+          await page.screenshot({
+            path: join(shotDir, `b5-handoff-error-${label}-${theme}.png`),
+            animations: "disabled",
+          });
+        }
+      }
+      await page.setViewportSize({ width: 1280, height: 800 });
       await applyTheme("light");
     }
 
@@ -1112,6 +1132,72 @@ test("#5290 (#5272) multi-hop in-thread context handoff A,B,C->D, newline note, 
         : []),
     ]) {
       expect(hop.accountDisplayName).toBeUndefined();
+    }
+
+    const roContext = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
+      extraHTTPHeaders: { authorization: `Bearer ${paired.sessionToken}` },
+    });
+    try {
+      const roPage = await roContext.newPage();
+      await roPage.goto(`http://${paired.boundHost}/sessions/${sid}`, {
+        waitUntil: "networkidle",
+      });
+      await roPage.getByRole("button", { name: "더보기" }).click();
+      const roHandoffMenuItem = roPage.getByRole("menuitem", { name: /인계/ });
+      await expect(roHandoffMenuItem).toBeVisible();
+      await expect(roHandoffMenuItem).toHaveAttribute("aria-disabled", "true");
+    } finally {
+      await roContext.close();
+    }
+
+    await page.getByRole("button", { name: "더보기" }).click();
+    await page.getByRole("menuitem", { name: /인계/ }).click();
+    const forkDialog = page.getByTestId("handoff-dialog");
+    await expect(forkDialog).toBeVisible();
+    await forkDialog.getByTestId("handoff-mode-fork").click();
+    await expect(forkDialog.getByTestId("handoff-mode-fork")).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    const forkRespPromise = page.waitForResponse(
+      (r) =>
+        new URL(r.url()).pathname === `/api/sessions/${sid}/handoff` &&
+        r.request().method() === "POST",
+    );
+    await forkDialog.getByTestId("handoff-submit-btn").click();
+    const forkResp = await forkRespPromise;
+    expect(forkResp.status()).toBe(200);
+    const forkJson = (await forkResp.json()) as { sessionId: string };
+    expect(forkJson.sessionId).toBeTruthy();
+    expect(forkJson.sessionId).not.toBe(sid);
+    await expect(forkDialog).toBeHidden();
+    await expect(page).toHaveURL(new RegExp(`/sessions/${forkJson.sessionId}`));
+
+    const clearHandoffCap = server.onPageRequest("/api/snapshot", async (ctx) => {
+      const upstream = await ctx.forward();
+      const body = upstream.json<{
+        capabilities?: { items?: Record<string, unknown> };
+      }>();
+      const items = { ...(body.capabilities?.items ?? {}) };
+      delete items["sessions.handoff"];
+      return {
+        status: upstream.status,
+        json: {
+          ...body,
+          capabilities: {
+            ...(body.capabilities ?? { schema: 1 }),
+            items,
+          },
+        },
+      };
+    });
+    try {
+      await page.goto(`${server.url}/sessions/${sid}`, { waitUntil: "networkidle" });
+      await page.getByRole("button", { name: "더보기" }).click();
+      await expect(page.getByRole("menuitem", { name: /인계/ })).toHaveCount(0);
+    } finally {
+      clearHandoffCap();
     }
   } finally {
     await server.stop();

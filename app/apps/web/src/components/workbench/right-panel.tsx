@@ -1,5 +1,5 @@
 import type { DiffScope, ItemOf } from "@codeden/contracts";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import {
   Bot,
@@ -74,8 +74,10 @@ import {
   sessionFlowKey,
 } from "./overview-api";
 import {
+  captureSessionAgentsGeneration,
   fetchSessionAgents,
   isSessionAgentsUnobserved,
+  reconcileSessionAgentsRevision,
   sessionAgentsKey,
 } from "./session-agents-api";
 import {
@@ -240,6 +242,7 @@ export function SessionRightStack({
   const locale = lang === "ko" ? "ko" : "en";
   const navigate = useNavigate();
   const client = useClient();
+  const queryClient = useQueryClient();
   const session = useSession(sessionId);
   const project = useProject(session?.projectId);
   const capabilities = useCapabilities();
@@ -250,6 +253,7 @@ export function SessionRightStack({
   const hasWorkbench = hasRightPanel(session);
   const openRightTab = useLayoutStore((s) => s.openRightTab);
   const openChildThread = useLayoutStore((s) => s.openChildThread);
+  const openWorkTaskDetail = useLayoutStore((s) => s.openWorkTaskDetail);
   const transcript = useTranscriptsStore((s) => s.byId[sessionId]);
   const offline = useClientDisconnected();
   const viewOnly = useConnectionStore((s) => s.viewOnly);
@@ -348,8 +352,17 @@ export function SessionRightStack({
   );
   const agentsQuery = useQuery({
     queryKey: sessionAgentsKey(sessionId, "active"),
-    queryFn: ({ signal }) =>
-      fetchSessionAgents(sessionId, { scope: "active", limit: 50 }, undefined, signal),
+    queryFn: async ({ signal }) => {
+      const startGen = captureSessionAgentsGeneration(sessionId);
+      const result = await fetchSessionAgents(
+        sessionId,
+        { scope: "active", limit: 50 },
+        undefined,
+        signal,
+      );
+      reconcileSessionAgentsRevision(queryClient, sessionId, startGen, result?.revision);
+      return result;
+    },
     enabled: agentsEnabled,
     staleTime: 10_000,
     retry: false,
@@ -521,10 +534,16 @@ export function SessionRightStack({
             ? "전체 보기"
             : "View all";
       if (serverAgents.items.length > 0 || agentsUnobserved) {
+        const overviewCountLabel = serverAgents.nextCursor
+          ? `${serverAgents.items.length}+`
+          : agentsCounts !== null
+            ? String(agentsCounts.active)
+            : undefined;
         out.push({
           id: "agents",
           title: locale === "ko" ? "작업 중인 에이전트" : "Active agents",
           hideCount: agentsUnobserved,
+          countLabel: overviewCountLabel,
           initialCount: 3,
           headerAction: (
             <button
@@ -573,19 +592,21 @@ export function SessionRightStack({
                 ? () =>
                     navigateAgentTarget(agent.target, {
                       currentSessionId: sessionId,
-                      projectId: agentProjectId,
                       openChildThread,
-                      openRightTab: (tab, targetSessionId) => openRightTab(tab, targetSessionId),
+                      openWorkTaskDetail,
                       navigateToSession: (targetSessionId) => {
                         void navigate({
                           to: "/sessions/$sessionId",
                           params: { sessionId: targetSessionId },
                         });
                       },
-                      navigateToRun: (projectId, runId) => {
+                      navigateToTeammate: (targetSessionId, threadId, itemId) => {
                         void navigate({
-                          to: "/projects/$projectId/factory/$itemId",
-                          params: { projectId, itemId: runId },
+                          to: "/sessions/$sessionId",
+                          params: { sessionId: targetSessionId },
+                          search: itemId
+                            ? { item: itemId, thread: threadId, threadItem: itemId }
+                            : {},
                         });
                       },
                     })
@@ -802,6 +823,7 @@ export function SessionRightStack({
     serverAgents,
     runningSubagents,
     openChildThread,
+    openWorkTaskDetail,
     sessionId,
     artifactsCount,
     workItemsDone,
@@ -985,6 +1007,7 @@ export function RightPanel({
   const showChild = Boolean(child && child.sessionId === sessionId);
   const showSideChat = Boolean(sideChat && sideChat.parentSessionId === sessionId);
   const client = useClient();
+  const queryClient = useQueryClient();
   const pmWorkTasksQuery = useQuery({
     queryKey: pmWorkTasksKeys.list(pmWorkParentId ?? ""),
     queryFn: ({ signal }) => fetchPmWorkTasks(pmWorkParentId ?? "", signal),
@@ -1032,8 +1055,17 @@ export function RightPanel({
   });
   const agentsQuery = useQuery({
     queryKey: sessionAgentsKey(sessionId, "active"),
-    queryFn: ({ signal }) =>
-      fetchSessionAgents(sessionId, { scope: "active", limit: 50 }, undefined, signal),
+    queryFn: async ({ signal }) => {
+      const startGen = captureSessionAgentsGeneration(sessionId);
+      const result = await fetchSessionAgents(
+        sessionId,
+        { scope: "active", limit: 50 },
+        undefined,
+        signal,
+      );
+      reconcileSessionAgentsRevision(queryClient, sessionId, startGen, result?.revision);
+      return result;
+    },
     enabled: Boolean(sessionId && agentsCapable && client.kind === "http" && !hostOriginExpired),
     staleTime: 10_000,
     retry: false,

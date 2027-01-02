@@ -12,8 +12,10 @@ import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
 import {
+  captureSessionAgentsGeneration,
   fetchSessionAgents,
   isSessionAgentsUnobserved,
+  reconcileSessionAgentsRevision,
   type SessionAgentItem,
   type SessionAgentScope,
   SessionAgentsApiError,
@@ -50,6 +52,21 @@ const AGENT_REASON_LABELS: Record<string, { readonly ko: string; readonly en: st
   host_hold: { ko: "실행 대기", en: "Host hold" },
   turn_failed: { ko: "실행 실패", en: "Turn failed" },
   start_unknown: { ko: "시작 미확인", en: "Start unconfirmed" },
+  estop: { ko: "긴급 중지", en: "Emergency stopped" },
+  user: { ko: "사용자 일시 정지", en: "Paused by user" },
+  server_restarted: { ko: "서버 재시작", en: "Server restarted" },
+  turn_interrupted: { ko: "실행 중단됨", en: "Turn interrupted" },
+  no_result: { ko: "제출된 결과 없음", en: "No submitted result" },
+  run_needs_you: { ko: "사용자 확인 필요", en: "Needs attention" },
+  run_blocked: { ko: "실행 막힘", en: "Run blocked" },
+  start_failed: { ko: "시작 실패", en: "Failed to start" },
+  run_failed: { ko: "작업 실패", en: "Run failed" },
+  cancelled: { ko: "취소됨", en: "Cancelled" },
+  send: { ko: "전달 실패", en: "Send failed" },
+  send_check: { ko: "전달 확인 필요", en: "Check delivery" },
+  provider_mcp_unsupported: { ko: "도구 연결 미지원", en: "MCP unsupported" },
+  worker_permission: { ko: "작업자 권한 필요", en: "Worker permission required" },
+  worker_not_attached: { ko: "작업자 연결 끊김", en: "Worker not attached" },
 };
 
 export function agentStatusMeta(status: string, locale: "ko" | "en") {
@@ -63,23 +80,40 @@ export function agentStatusMeta(status: string, locale: "ko" | "en") {
   };
 }
 
-function reasonLabel(reason: string | null | undefined, locale: "ko" | "en"): string | null {
+export function agentReasonLabel(
+  reason: string | null | undefined,
+  locale: "ko" | "en",
+): string | null {
   if (!reason) return null;
-  if (!Object.hasOwn(AGENT_REASON_LABELS, reason)) return reason;
+  if (!Object.hasOwn(AGENT_REASON_LABELS, reason)) {
+    return locale === "ko" ? "확인 필요" : "Needs review";
+  }
   const entry = AGENT_REASON_LABELS[reason];
-  return entry ? (locale === "ko" ? entry.ko : entry.en) : reason;
+  return entry
+    ? locale === "ko"
+      ? entry.ko
+      : entry.en
+    : locale === "ko"
+      ? "확인 필요"
+      : "Needs review";
 }
 
 export function canNavigateAgentTarget(
   target: SessionAgentTarget | null | undefined,
-  projectId: string | null | undefined,
+  _projectId?: string | null | undefined,
 ): boolean {
   if (!target) return false;
   if (target.type === "session" && "sessionId" in target && typeof target.sessionId === "string") {
     return target.sessionId.length > 0;
   }
-  if (target.type === "task" && "sessionId" in target && typeof target.sessionId === "string") {
-    return target.sessionId.length > 0;
+  if (
+    target.type === "task" &&
+    "sessionId" in target &&
+    "taskId" in target &&
+    typeof target.sessionId === "string" &&
+    typeof target.taskId === "string"
+  ) {
+    return target.sessionId.length > 0 && target.taskId.length > 0;
   }
   if (
     target.type === "teammate" &&
@@ -90,9 +124,6 @@ export function canNavigateAgentTarget(
   ) {
     return target.sessionId.length > 0 && target.threadId.length > 0;
   }
-  if (target.type === "run" && "runId" in target && typeof target.runId === "string") {
-    return Boolean(projectId && target.runId.length > 0);
-  }
   return false;
 }
 
@@ -100,11 +131,10 @@ export function navigateAgentTarget(
   target: SessionAgentTarget | null | undefined,
   ctx: {
     readonly currentSessionId: string;
-    readonly projectId: string | null | undefined;
     readonly openChildThread: (sessionId: string, threadId: string, focusItemId?: string) => void;
-    readonly openRightTab: (tab: "work-tasks", sessionId?: string) => void;
+    readonly openWorkTaskDetail: (sessionId: string, taskId: string) => void;
     readonly navigateToSession: (sessionId: string) => void;
-    readonly navigateToRun: (projectId: string, runId: string) => void;
+    readonly navigateToTeammate: (sessionId: string, threadId: string, itemId?: string) => void;
   },
 ): void {
   if (!target) return;
@@ -112,10 +142,12 @@ export function navigateAgentTarget(
     const sid = typeof target.sessionId === "string" ? target.sessionId : "";
     const tid = typeof target.threadId === "string" ? target.threadId : "";
     const itemId =
-      "itemId" in target && typeof target.itemId === "string" ? target.itemId : undefined;
+      "itemId" in target && typeof target.itemId === "string" && target.itemId.length > 0
+        ? target.itemId
+        : undefined;
     if (!sid || !tid) return;
-    if (sid !== ctx.currentSessionId) {
-      ctx.navigateToSession(sid);
+    if (itemId || sid !== ctx.currentSessionId) {
+      ctx.navigateToTeammate(sid, tid, itemId);
     }
     ctx.openChildThread(sid, tid, itemId);
     return;
@@ -126,21 +158,18 @@ export function navigateAgentTarget(
     }
     return;
   }
-  if (target.type === "task" && "sessionId" in target && typeof target.sessionId === "string") {
-    if (!target.sessionId) return;
+  if (
+    target.type === "task" &&
+    "sessionId" in target &&
+    "taskId" in target &&
+    typeof target.sessionId === "string" &&
+    typeof target.taskId === "string"
+  ) {
+    if (!target.sessionId || !target.taskId) return;
     if (target.sessionId !== ctx.currentSessionId) {
       ctx.navigateToSession(target.sessionId);
     }
-    ctx.openRightTab("work-tasks", target.sessionId);
-    return;
-  }
-  if (
-    target.type === "run" &&
-    "runId" in target &&
-    typeof target.runId === "string" &&
-    ctx.projectId
-  ) {
-    ctx.navigateToRun(ctx.projectId, target.runId);
+    ctx.openWorkTaskDetail(target.sessionId, target.taskId);
   }
 }
 
@@ -154,7 +183,7 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
   const capabilities = useCapabilities();
   const providers = useCachedProviders();
   const openChildThread = useLayoutStore((s) => s.openChildThread);
-  const openRightTab = useLayoutStore((s) => s.openRightTab);
+  const openWorkTaskDetail = useLayoutStore((s) => s.openWorkTaskDetail);
   const hostOriginExpired = useConnectionStore((s) => s.hostOriginExpired);
   const agentsCapable = isCapabilityAvailable(capabilities, "sessions.agents");
 
@@ -177,8 +206,17 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
 
   const firstPageQuery = useQuery({
     queryKey: sessionAgentsKey(sessionId, scope),
-    queryFn: ({ signal }) =>
-      fetchSessionAgents(sessionId, { scope, limit: PAGE_LIMIT }, undefined, signal),
+    queryFn: async ({ signal }) => {
+      const startGen = captureSessionAgentsGeneration(sessionId);
+      const result = await fetchSessionAgents(
+        sessionId,
+        { scope, limit: PAGE_LIMIT },
+        undefined,
+        signal,
+      );
+      reconcileSessionAgentsRevision(queryClient, sessionId, startGen, result?.revision);
+      return result;
+    },
     enabled,
     staleTime: 10_000,
     retry: false,
@@ -206,7 +244,7 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
   const nextCursor = activeExtra ? activeExtra.nextCursor : (data?.nextCursor ?? null);
 
   const handleLoadMore = useCallback(async () => {
-    if (!nextCursor || loadingMore || !data) return;
+    if (!enabled || !nextCursor || loadingMore || !data) return;
     const currentKey = `${sessionId}:${scope}:${data.revision}`;
     setLoadingMore(true);
     setCursorNotice(null);
@@ -216,7 +254,13 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
         limit: PAGE_LIMIT,
         cursor: nextCursor,
       });
-      if (!next) return;
+      if (!next) {
+        setExtraPages(null);
+        setCursorNotice(null);
+        queryClient.setQueryData(sessionAgentsKey(sessionId, scope), null);
+        void queryClient.invalidateQueries({ queryKey: sessionAgentsKey(sessionId) });
+        return;
+      }
       if (next.revision !== data.revision) {
         setExtraPages(null);
         await queryClient.invalidateQueries({ queryKey: sessionAgentsKey(sessionId) });
@@ -230,6 +274,7 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
     } catch (error) {
       if (error instanceof SessionAgentsApiError && error.code === "agents_cursor_stale") {
         setExtraPages(null);
+        if (!enabled) return;
         const refreshed = await firstPageQuery.refetch();
         const refreshedKey = `${sessionId}:${scope}:${refreshed.data?.revision ?? ""}`;
         setCursorNotice({
@@ -265,27 +310,37 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
     } finally {
       setLoadingMore(false);
     }
-  }, [data, firstPageQuery, loadingMore, locale, nextCursor, queryClient, scope, sessionId]);
+  }, [
+    data,
+    enabled,
+    firstPageQuery,
+    loadingMore,
+    locale,
+    nextCursor,
+    queryClient,
+    scope,
+    sessionId,
+  ]);
 
   const handleOpenTarget = useCallback(
     (item: SessionAgentItem) => {
       navigateAgentTarget(item.target, {
         currentSessionId: sessionId,
-        projectId: data?.projectId ?? session?.projectId ?? null,
         openChildThread,
-        openRightTab: (tab, targetSessionId) => openRightTab(tab, targetSessionId),
+        openWorkTaskDetail,
         navigateToSession: (targetSessionId) => {
           void navigate({ to: "/sessions/$sessionId", params: { sessionId: targetSessionId } });
         },
-        navigateToRun: (projectId, runId) => {
+        navigateToTeammate: (targetSessionId, threadId, itemId) => {
           void navigate({
-            to: "/projects/$projectId/factory/$itemId",
-            params: { projectId, itemId: runId },
+            to: "/sessions/$sessionId",
+            params: { sessionId: targetSessionId },
+            search: itemId ? { item: itemId, thread: threadId, threadItem: itemId } : {},
           });
         },
       });
     },
-    [data?.projectId, navigate, openChildThread, openRightTab, session?.projectId, sessionId],
+    [navigate, openChildThread, openWorkTaskDetail, sessionId],
   );
 
   if (!agentsCapable) {
@@ -360,11 +415,12 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
           size="xs"
           data-testid="session-agents-refresh"
           onClick={() => {
+            if (!enabled) return;
             setExtraPages(null);
             setCursorNotice(null);
             void firstPageQuery.refetch();
           }}
-          disabled={firstPageQuery.isFetching}
+          disabled={!enabled || firstPageQuery.isFetching}
           aria-label={locale === "ko" ? "새로고침" : "Refresh"}
         >
           <RefreshCw
@@ -488,7 +544,11 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
             type="button"
             variant="outline"
             size="xs"
-            onClick={() => void firstPageQuery.refetch()}
+            disabled={!enabled || firstPageQuery.isFetching}
+            onClick={() => {
+              if (!enabled) return;
+              void firstPageQuery.refetch();
+            }}
           >
             {locale === "ko" ? "다시 시도" : "Retry"}
           </Button>
@@ -528,7 +588,7 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
         <ul data-testid="session-agents-list" className="space-y-1.5">
           {items.map((item) => {
             const st = agentStatusMeta(item.status, locale);
-            const reason = reasonLabel(item.reason, locale);
+            const reason = agentReasonLabel(item.reason, locale);
             const clickable = canNavigateAgentTarget(item.target, projectId);
             const providerDisplay = item.provider
               ? (providers?.find((p) => p.id === item.provider)?.displayName ?? item.provider)
@@ -627,14 +687,14 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
         </ul>
       )}
 
-      {nextCursor ? (
+      {nextCursor && data !== null ? (
         <Button
           type="button"
           variant="outline"
           size="sm"
           data-testid="session-agents-load-more"
           onClick={() => void handleLoadMore()}
-          disabled={loadingMore}
+          disabled={!enabled || loadingMore}
           className="w-full"
         >
           {loadingMore

@@ -28,6 +28,10 @@ import { unifiedConnectorsQuery } from "@/components/channels/unified-connectors
 import { usageKeys } from "@/components/usage/api";
 import { sessionArtifactsKey, sessionFlowKey } from "@/components/workbench/overview-api";
 import {
+  clearObservedSessionAgentsRevisions,
+  handleSessionAgentsWsUpdate,
+} from "@/components/workbench/session-agents-api";
+import {
   sessionWorkItemsHistoryKey,
   sessionWorkItemsKey,
 } from "@/components/workbench/work-items-api";
@@ -594,6 +598,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     clearMissedTranscriptState();
     setSnapshotHost(queryClient, null);
     clearPmWorkTasksClientState();
+    clearObservedSessionAgentsRevisions();
     clearPolicyScopeQueries();
     clearAccountRecoveryQueries();
     void queryClient.cancelQueries({ queryKey: ["auth", "status", "owner-settings"] });
@@ -1611,15 +1616,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           break;
         }
         case "session_agents": {
-          const cached = queryClient.getQueriesData<{ readonly revision?: string } | null>({
-            queryKey: ["session-agents", msg.sessionId],
-          });
-          const allMatch =
-            cached.length > 0 &&
-            cached.every(([, data]) => data != null && data.revision === msg.revision);
-          if (!allMatch) {
-            void queryClient.invalidateQueries({ queryKey: ["session-agents", msg.sessionId] });
-          }
+          void handleSessionAgentsWsUpdate(queryClient, msg.sessionId, msg.revision);
           break;
         }
         case "events":

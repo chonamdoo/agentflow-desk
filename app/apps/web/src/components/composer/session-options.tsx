@@ -1,15 +1,9 @@
-import {
-  isEverydaySession,
-  type Session,
-  type Snapshot,
-  type UpdateSessionRequest,
-} from "@codeden/contracts";
+import type { Session, Snapshot, UpdateSessionRequest } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { supportsReadOnly } from "@/components/thread/autonomy";
 import { useClient } from "@/lib/api";
-import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import {
   isReadOnlyChat,
   isReadOnlyRefusal,
@@ -18,7 +12,7 @@ import {
 } from "@/lib/fork-origin";
 import { t } from "@/lib/i18n";
 import { sessionRecordKey, snapshotKey, useEnabledProviders } from "@/lib/queries";
-import { NOT_A_REPO_ACTION_REASON, useHandoffBlocked } from "@/lib/session-actions";
+import { useSessionHandoffState } from "@/lib/session-actions";
 import { useLocaleStore } from "@/stores/locale";
 import { useUiStore } from "@/stores/ui";
 import { ChecksToggle } from "./checks-toggle";
@@ -102,12 +96,10 @@ export function SessionOptions({
   const providerInfo = providers.find((p) => p.id === session.provider);
   const liveAutonomy = providerInfo?.capabilities.liveAutonomy ?? false;
   const setHandoff = useUiStore((s) => s.setHandoff);
-  const capabilities = useCapabilities();
-  const handoffAvailable = isCapabilityAvailable(capabilities, "sessions.handoff");
   const pickerRequest = useUiStore((s) =>
     s.accountPickerRequest?.sessionId === session.id ? s.accountPickerRequest.n : 0,
   );
-  const handoffBlocked = useHandoffBlocked(session);
+  const handoffState = useSessionHandoffState(session);
   const role = session.role;
   const autonomy = shownAutonomy(session);
   const requested = requestedAutonomy(session);
@@ -184,11 +176,10 @@ export function SessionOptions({
         align={roleChat ? "end" : "start"}
         lockedProvider={session.provider}
         handoff={
-          handoffAvailable && session.role === "agent" && !isEverydaySession(session)
+          handoffState.canHandoff && session.role === "agent"
             ? {
-                blocked: handoffBlocked,
-                // A folder that isn't a repository won't become one when a turn ends.
-                lasting: handoffBlocked === NOT_A_REPO_ACTION_REASON,
+                blocked: handoffState.entryBlocked,
+                lasting: false,
                 onHandoff: (provider) => setHandoff({ sessionId: session.id, provider }),
               }
             : undefined

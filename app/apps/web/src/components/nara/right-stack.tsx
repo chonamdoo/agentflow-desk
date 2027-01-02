@@ -62,6 +62,7 @@ export interface NaraOverviewSection {
   initialCount?: number;
   headerAction?: ReactNode;
   hideCount?: boolean;
+  countLabel?: string;
   body?: ReactNode;
 }
 
@@ -154,7 +155,9 @@ export function NaraOverviewCard({
                     <h3 className="flex items-center gap-1.5 text-[length:var(--t-2xs)] font-medium text-[var(--fg4)]">
                       {section.title && <span>{section.title}</span>}
                       {!section.hideCount && section.items.length > 0 && (
-                        <span className="tabular-nums">{section.items.length}</span>
+                        <span className="tabular-nums">
+                          {section.countLabel ?? section.items.length}
+                        </span>
                       )}
                     </h3>
                     {section.headerAction}

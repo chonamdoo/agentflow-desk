@@ -7,12 +7,25 @@ import {
   Session as SessionSchema,
   UiServerMessage,
 } from "@codeden/contracts";
+import { QueryClient } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";
 import {
   hopToHandoffStep,
   parseContextHandoffNoticeData,
 } from "@/components/thread/context-handoff-line";
-import { isSessionAgentsUnobserved } from "@/components/workbench/session-agents-api";
+import {
+  captureSessionAgentsGeneration,
+  clearObservedSessionAgentsRevisions,
+  handleSessionAgentsWsUpdate,
+  isSessionAgentsUnobserved,
+  reconcileSessionAgentsRevision,
+  sessionAgentsKey,
+} from "@/components/workbench/session-agents-api";
+import {
+  agentReasonLabel,
+  canNavigateAgentTarget,
+  navigateAgentTarget,
+} from "@/components/workbench/session-agents-panel";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import {
   isTeamLimitStopped,
@@ -27,6 +40,7 @@ import {
   workTaskStatusMeta,
 } from "@/lib/pm-work-tasks";
 import { activeSessions } from "@/lib/session-filter";
+import { useLayoutStore } from "@/stores/layout";
 
 const FIXTURE = JSON.parse(
   readFileSync(
@@ -43,7 +57,7 @@ const FIXTURE = JSON.parse(
 };
 
 describe("PM work tasks contracts", () => {
-  it("parses canonical fixture list, details, ws event, and nullable/omitted kind", () => {
+  it("parses canonical fixture list, details, ws event, and nullable/omitted kind", async () => {
     const list = WorkTaskListResponseSchema.parse(FIXTURE.list);
     expect(list.tasks.length).toBeGreaterThan(0);
     expect(list.pm.team?.state).toBe("running");
@@ -208,6 +222,103 @@ describe("PM work tasks contracts", () => {
         "sessions.agents",
       ),
     ).toBe(true);
+
+    clearObservedSessionAgentsRevisions();
+    const raceClient = new QueryClient();
+    const startGenBeforeWs = captureSessionAgentsGeneration("s-race");
+    let aborted = false;
+    let resolveFirst: ((val: { revision: string }) => void) | undefined;
+    const inFlight = raceClient
+      .fetchQuery({
+        queryKey: sessionAgentsKey("s-race", "active"),
+        queryFn: ({ signal }) =>
+          new Promise<{ revision: string }>((resolve, reject) => {
+            signal.addEventListener("abort", () => {
+              aborted = true;
+              reject(new Error("aborted"));
+            });
+            resolveFirst = resolve;
+          }),
+      })
+      .catch(() => null);
+    const invalidated = await handleSessionAgentsWsUpdate(raceClient, "s-race", "rev-2");
+    expect(invalidated).toBe(true);
+    expect(aborted).toBe(true);
+    resolveFirst?.({ revision: "rev-1" });
+    await inFlight;
+    raceClient.setQueryData(sessionAgentsKey("s-race", "active"), { revision: "rev-1" });
+    reconcileSessionAgentsRevision(raceClient, "s-race", startGenBeforeWs, "rev-1");
+    await Promise.resolve();
+    expect(raceClient.getQueryState(sessionAgentsKey("s-race", "active"))?.isInvalidated).toBe(
+      true,
+    );
+    const startGenAfterWs = captureSessionAgentsGeneration("s-race");
+    raceClient.setQueryData(sessionAgentsKey("s-race", "active"), { revision: "rev-3" });
+    reconcileSessionAgentsRevision(raceClient, "s-race", startGenAfterWs, "rev-3");
+    await Promise.resolve();
+    expect(raceClient.getQueryState(sessionAgentsKey("s-race", "active"))?.isInvalidated).toBe(
+      false,
+    );
+    raceClient.setQueryData(sessionAgentsKey("s-race", "active"), { revision: "rev-2" });
+    const redundant = await handleSessionAgentsWsUpdate(raceClient, "s-race", "rev-2");
+    expect(redundant).toBe(false);
+    clearObservedSessionAgentsRevisions();
+
+    expect(canNavigateAgentTarget({ type: "run", runId: "run-1" }, "p-1")).toBe(false);
+    expect(canNavigateAgentTarget({ type: "task", sessionId: "s-pm", taskId: "t-2" }, "p-1")).toBe(
+      true,
+    );
+    const navCalls: string[] = [];
+    navigateAgentTarget(
+      { type: "task", sessionId: "s-pm", taskId: "t-2" },
+      {
+        currentSessionId: "s-pm",
+        openChildThread: () => navCalls.push("child"),
+        openWorkTaskDetail: (sid, tid) => navCalls.push(`task:${sid}:${tid}`),
+        navigateToSession: (sid) => navCalls.push(`session:${sid}`),
+        navigateToTeammate: () => navCalls.push("teammate"),
+      },
+    );
+    navigateAgentTarget(
+      {
+        type: "teammate",
+        sessionId: "s-pm",
+        threadId: "th-old",
+        turnId: "turn-1",
+        itemId: "item-old",
+      },
+      {
+        currentSessionId: "s-pm",
+        openChildThread: (sid, tid, item) => navCalls.push(`child:${sid}:${tid}:${item ?? ""}`),
+        openWorkTaskDetail: () => navCalls.push("task"),
+        navigateToSession: () => navCalls.push("session"),
+        navigateToTeammate: (sid, tid, item) =>
+          navCalls.push(`nav-mate:${sid}:${tid}:${item ?? ""}`),
+      },
+    );
+    expect(navCalls).toEqual([
+      "task:s-pm:t-2",
+      "nav-mate:s-pm:th-old:item-old",
+      "child:s-pm:th-old:item-old",
+    ]);
+    useLayoutStore.getState().openWorkTaskDetail("s-pm", "t-2");
+    const firstFocus = useLayoutStore.getState();
+    expect(firstFocus.rightTab).toBe("work-tasks");
+    expect(firstFocus.rightOpen).toBe(true);
+    expect(firstFocus.focusedWorkTask?.sessionId).toBe("s-pm");
+    expect(firstFocus.focusedWorkTask?.taskId).toBe("t-2");
+    const firstSeq = firstFocus.focusedWorkTask?.seq ?? 0;
+    useLayoutStore.getState().openWorkTaskDetail("s-pm", "t-3");
+    const secondFocus = useLayoutStore.getState();
+    expect(secondFocus.focusedWorkTask?.taskId).toBe("t-3");
+    expect(secondFocus.focusedWorkTask?.seq).toBeGreaterThan(firstSeq);
+    useLayoutStore.getState().openRightTab("agents", "s-pm");
+    expect(useLayoutStore.getState().focusedWorkTask).toBeNull();
+    expect(agentReasonLabel("estop", "ko")).toBe("긴급 중지");
+    expect(agentReasonLabel("no_result", "ko")).toBe("제출된 결과 없음");
+    expect(agentReasonLabel("worker_not_attached", "ko")).toBe("작업자 연결 끊김");
+    expect(agentReasonLabel("future_unknown_code", "ko")).toBe("확인 필요");
+    expect(agentReasonLabel("future_unknown_code", "en")).toBe("Needs review");
   });
 
   it("hides work_task sessions from activeSessions and maps contract statuses and unknown states/reasons", () => {

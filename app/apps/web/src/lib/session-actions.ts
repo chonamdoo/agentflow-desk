@@ -2,6 +2,7 @@ import {
   type ContextHandoffRequest,
   describeUnpushedWork,
   type HandoffSessionRequest,
+  isEverydaySession,
   type Session,
   type Snapshot,
   type UnpushedWork,
@@ -31,12 +32,12 @@ import {
   hasArchiveServerSwitched,
   isArchiveServerIdentityCertain,
 } from "./api/http-orchestration";
-import { isCapabilityAvailable } from "./capabilities";
+import { isCapabilityAvailable, useCapabilities } from "./capabilities";
 import { copyWithFeedback, notifyCopyFailed } from "./copy";
 import { saveJson, saveMarkdown } from "./download";
 import { isReadOnlyChat } from "./fork-origin";
 import { isActive } from "./format";
-import { t } from "./i18n";
+import { t, useI18n } from "./i18n";
 import {
   createOfflineApiError,
   isClientDisconnected,
@@ -44,7 +45,13 @@ import {
   useClientDisconnected,
 } from "./offline-guard";
 import { platform } from "./platform";
-import { sessionRecordKey, snapshotKey, useProject, useSnapshotData } from "./queries";
+import {
+  sessionRecordKey,
+  snapshotKey,
+  useProject,
+  useProjectArchived,
+  useSnapshotData,
+} from "./queries";
 import {
   canReview,
   canStop,
@@ -138,7 +145,7 @@ const CONTEXT_HANDOFF_ERROR_MESSAGES_KO: Record<string, string> = {
   capability_unavailable: "이 서버에서는 컨텍스트 인계 기능을 사용할 수 없어요.",
 };
 
-export function inThreadContextHandoffBlocked(
+function inThreadContextHandoffBlocked(
   session: Session,
   locale: "ko" | "en" = "ko",
 ): string | null {
@@ -176,6 +183,49 @@ export function contextHandoffErrorMessage(error: unknown, locale: "ko" | "en" =
     : locale === "ko"
       ? "컨텍스트를 인계하지 못했어요."
       : "Could not hand off context.";
+}
+
+export function useSessionHandoffState(session: Session) {
+  const { lang } = useI18n();
+  const locale: "ko" | "en" = lang === "ko" ? "ko" : "en";
+  const capabilities = useCapabilities();
+  const projectArchived = useProjectArchived(session.projectId);
+  const writeBlocked = useWriteBlockedReason();
+  const rawForkBlocked = useHandoffBlocked(session);
+  const forkSupportedForSession = session.role === "agent" && !isEverydaySession(session);
+  const canHandoff =
+    isCapabilityAvailable(capabilities, "sessions.handoff") &&
+    (session.role === "agent" || session.role === "pm" || session.role === "orchestrator");
+  const commonBlocked =
+    writeBlocked ??
+    (projectArchived
+      ? locale === "ko"
+        ? "보관된 프로젝트에서는 컨텍스트를 인계할 수 없어요."
+        : "Archived projects cannot perform context handoff."
+      : session.archivedAt
+        ? locale === "ko"
+          ? "보관된 대화에서는 컨텍스트를 인계할 수 없어요."
+          : "Archived sessions cannot perform context handoff."
+        : session.af_run
+          ? locale === "ko"
+            ? "개발 작업 실행 세션은 컨텍스트를 인계할 수 없어요."
+            : "Managed coding runs cannot perform context handoff."
+          : null);
+  const inThreadBlocked = commonBlocked ?? inThreadContextHandoffBlocked(session, locale);
+  const forkBlocked = forkSupportedForSession ? (commonBlocked ?? rawForkBlocked) : inThreadBlocked;
+  const entryBlocked =
+    inThreadBlocked === null
+      ? null
+      : forkSupportedForSession && forkBlocked === null
+        ? null
+        : inThreadBlocked;
+  return {
+    canHandoff,
+    forkSupported: forkSupportedForSession,
+    inThreadBlocked,
+    forkBlocked,
+    entryBlocked,
+  };
 }
 
 export function useContextHandoffSession(session: Session) {
@@ -1136,7 +1186,7 @@ export function useSessionActions(session: Session) {
   });
   const fork = useForkSession(session);
   const setHandoff = useUiStore((s) => s.setHandoff);
-  const blocked = useHandoffBlocked(session);
+  const handoffState = useSessionHandoffState(session);
   const setReview = useUiStore((s) => s.setReview);
   const setWorktreeRemovalSessionId = useUiStore((s) => s.setWorktreeRemovalSessionId);
   const reviewable = canReview(session);
@@ -1251,18 +1301,9 @@ export function useSessionActions(session: Session) {
     forkBlocked: fork.blocked,
     fork: () => fork.fork(),
     /** Agent sessions can be handed off to any provider: show the Hand off action. */
-    canHandoff:
-      isCapabilityAvailable(capabilities, "sessions.handoff") &&
-      (session.role === "agent" || session.role === "pm" || session.role === "orchestrator"),
+    canHandoff: handoffState.canHandoff,
     /** Why Hand off is disabled right now (null when it can run). */
-    handoffBlocked: (() => {
-      if (viewOnly) return VIEW_ONLY_CHANGE_REASON;
-      if (disconnected) return offlineActionErrorMessage();
-      const inThreadReason = inThreadContextHandoffBlocked(session);
-      if (inThreadReason === null) return null;
-      if (session.role === "agent") return blocked;
-      return inThreadReason;
-    })(),
+    handoffBlocked: handoffState.entryBlocked,
     /** Open the handoff dialog, with `provider` chosen when given. */
     handoff: (provider?: string) =>
       setHandoff({ sessionId: session.id, provider: provider ?? null }),

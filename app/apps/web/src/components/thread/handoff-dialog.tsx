@@ -1,6 +1,5 @@
 import {
   HANDOFF_NOTE_MAX,
-  isEverydaySession,
   type ProviderInfo,
   type Session,
   type SetupCheck,
@@ -27,22 +26,14 @@ import { Label } from "@/components/ui/label";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { isReadOnlyChat, shownAutonomy } from "@/lib/fork-origin";
 import { t, useI18n } from "@/lib/i18n";
-import {
-  useEnabledProviders,
-  useProjectArchived,
-  useSession,
-  useSetupStatus,
-  useSnapshotData,
-} from "@/lib/queries";
+import { useEnabledProviders, useSession, useSetupStatus, useSnapshotData } from "@/lib/queries";
 import {
   contextHandoffErrorMessage,
-  inThreadContextHandoffBlocked,
   useContextHandoffSession,
-  useHandoffBlocked,
   useHandoffSession,
+  useSessionHandoffState,
 } from "@/lib/session-actions";
 import { cn } from "@/lib/utils";
-import { useWriteBlockedReason } from "@/lib/view-only";
 import { useUiStore } from "@/stores/ui";
 import { ContextHandoffLine } from "./context-handoff-line";
 import { SessionTargetFields } from "./session-target-fields";
@@ -143,18 +134,7 @@ function HandoffForm({
   const locale = isKo ? "ko" : "en";
   const providers = useEnabledProviders();
   const checks = useSetupStatus({ staleTime: 60_000 }).data?.checks;
-  const projectArchived = useProjectArchived(session.projectId);
-  const writeBlocked = useWriteBlockedReason();
-  const forkSupported = session.role === "agent" && !isEverydaySession(session);
-  const inThreadBlocked =
-    writeBlocked ??
-    (projectArchived
-      ? isKo
-        ? "보관된 프로젝트에서는 컨텍스트를 인계할 수 없어요."
-        : "Archived projects cannot perform context handoff."
-      : inThreadContextHandoffBlocked(session, locale));
-  const rawForkBlocked = useHandoffBlocked(session);
-  const forkBlocked = writeBlocked ?? rawForkBlocked;
+  const { forkSupported, inThreadBlocked, forkBlocked } = useSessionHandoffState(session);
   const [mode, setMode] = useState<HandoffMode>(() =>
     !forkSupported || inThreadBlocked === null ? "in_thread" : "fork",
   );
@@ -209,7 +189,7 @@ function HandoffForm({
   const submit = effectiveMode === "in_thread" ? submitInThread : submitFork;
 
   return (
-    <DialogContent className="sm:max-w-lg" data-testid="handoff-dialog">
+    <DialogContent className="gap-3 sm:max-w-lg sm:gap-4" data-testid="handoff-dialog">
       <DialogHeader>
         <DialogTitle className="flex items-center gap-2">
           <ArrowRightLeft className="size-4 text-muted-foreground" />
@@ -225,7 +205,7 @@ function HandoffForm({
               : "Continue the work in a new session, on any provider. It starts from this session's code and a brief of what was done."}
         </DialogDescription>
       </DialogHeader>
-      <div className="flex flex-col gap-4">
+      <div className="flex flex-col gap-3 sm:gap-4">
         {forkSupported ? (
           <div
             role="tablist"
@@ -335,7 +315,7 @@ function HandoffForm({
           </p>
         )}
       </div>
-      <DialogFooter>
+      <DialogFooter className="pt-2 sm:pt-4">
         <Button variant="ghost" onClick={onDone}>
           {t("ambient.cancel")}
         </Button>

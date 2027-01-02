@@ -1180,19 +1180,22 @@ test("#5288 (#5231) session agents list (§62): real WS live update, active/past
     expect(res.ok(), `PATCH ${path} ${res.status()}: ${await res.text()}`).toBe(true);
     return (await res.json()) as T;
   };
+  const readBodyLuminance = () =>
+    page.evaluate(() => {
+      const bg = window.getComputedStyle(document.body).backgroundColor;
+      const match = bg.match(/\d+/g);
+      if (!match || match.length < 3) return { bg, lum: -1 };
+      const [r, g, b] = match.slice(0, 3).map(Number);
+      return { bg, lum: Math.round(((r ?? 0) + (g ?? 0) + (b ?? 0)) / 3) };
+    });
   const applyTheme = async (theme: "light" | "dark") => {
     await patch("/settings", { appearance: { theme, language: "ko" } });
-    await page.evaluate((nextTheme) => {
-      window.localStorage.setItem(
-        "codeden.theme",
-        JSON.stringify({ state: { preference: nextTheme }, version: 0 }),
-      );
-      document.documentElement.classList.toggle("dark", nextTheme === "dark");
-      document.documentElement.style.colorScheme = nextTheme;
-    }, theme);
     await expect
-      .poll(() => page.evaluate(() => document.documentElement.classList.contains("dark")))
-      .toBe(theme === "dark");
+      .poll(async () => {
+        const { lum } = await readBodyLuminance();
+        return theme === "dark" ? lum >= 0 && lum < 80 : lum > 180;
+      })
+      .toBe(true);
   };
   const writeDb = (fn: (db: DatabaseSync) => void) => {
     const db = new DatabaseSync(join(server.home, "agentflow.db"), { timeout: 10_000 });
@@ -1392,6 +1395,15 @@ test("#5288 (#5231) session agents list (§62): real WS live update, active/past
     await panel.getByTestId("session-agents-scope-past").click();
     await expect(panel.getByTestId("session-agents-list")).toContainText("광고 문구");
     await expect(panel.getByTestId("session-agents-list")).toContainText("완료");
+    const copySessionId = copyDetail.task.sessionId;
+    expect(copySessionId).toBeTruthy();
+    await panel
+      .locator('[data-testid^="session-agent-open-task:"]')
+      .filter({ hasText: "광고 문구" })
+      .first()
+      .click();
+    await expect(page).toHaveURL(new RegExp(`/sessions/${copySessionId}`));
+    await expect(page.getByRole("heading", { name: "광고 문구" })).toBeVisible();
 
     const ownerAgentsRes = await page.request.get(
       `${server.url}/api/sessions/${encodeURIComponent(pmSessionId)}/agents?scope=active&limit=1`,

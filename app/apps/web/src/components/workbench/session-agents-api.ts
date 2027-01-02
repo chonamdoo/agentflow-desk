@@ -1,3 +1,4 @@
+import type { QueryClient } from "@tanstack/react-query";
 import { z } from "zod";
 import { serverOrigin } from "@/lib/api";
 import { explainDeviceRefusal, botFetch as fetch } from "@/lib/view-only";
@@ -103,10 +104,60 @@ export class SessionAgentsApiError extends Error {
   }
 }
 
+const observedAgentsState = new Map<string, { readonly gen: number; readonly revision: string }>();
+
 export function sessionAgentsKey(sessionId: string, scope?: SessionAgentScope) {
   return scope
     ? (["session-agents", sessionId, scope] as const)
     : (["session-agents", sessionId] as const);
+}
+
+export function clearObservedSessionAgentsRevisions(): void {
+  observedAgentsState.clear();
+}
+
+export function captureSessionAgentsGeneration(sessionId: string): number {
+  return observedAgentsState.get(sessionId)?.gen ?? 0;
+}
+
+export function reconcileSessionAgentsRevision(
+  queryClient: QueryClient,
+  sessionId: string,
+  startGen: number,
+  receivedRevision: string | null | undefined,
+): void {
+  const latest = observedAgentsState.get(sessionId);
+  if (!latest) return;
+  if (latest.gen > startGen && (!receivedRevision || receivedRevision !== latest.revision)) {
+    queueMicrotask(() => {
+      void queryClient.invalidateQueries({ queryKey: sessionAgentsKey(sessionId) });
+    });
+  }
+}
+
+export async function handleSessionAgentsWsUpdate(
+  queryClient: QueryClient,
+  sessionId: string,
+  revision: string,
+): Promise<boolean> {
+  const queryKey = sessionAgentsKey(sessionId);
+  const queries = queryClient.getQueryCache().findAll({ queryKey });
+  const hasFetching = queries.some((q) => q.state.fetchStatus === "fetching");
+  const allMatch =
+    !hasFetching &&
+    queries.length > 0 &&
+    queries.every((q) => {
+      const data = q.state.data as { readonly revision?: string } | null | undefined;
+      return data != null && data.revision === revision;
+    });
+  if (allMatch) {
+    return false;
+  }
+  const nextGen = (observedAgentsState.get(sessionId)?.gen ?? 0) + 1;
+  observedAgentsState.set(sessionId, { gen: nextGen, revision });
+  await queryClient.cancelQueries({ queryKey });
+  await queryClient.invalidateQueries({ queryKey });
+  return true;
 }
 
 export function isSessionAgentsUnobserved(
@@ -157,7 +208,7 @@ export async function fetchSessionAgents(
       parsed.success && parsed.data.error?.message
         ? parsed.data.error.message
         : `Request failed with HTTP ${res.status}`;
-    if (res.status === 503 && code === "capability_unavailable") {
+    if (code === "capability_unavailable") {
       return null;
     }
     explainDeviceRefusal(res, code, message);
