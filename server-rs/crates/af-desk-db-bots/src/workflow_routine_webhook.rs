@@ -6,7 +6,10 @@ use serde_json::{Value, json};
 
 use crate::BotsDb;
 pub use crate::bot_workflows::MAX_HANDED_INPUT_BYTES;
-use crate::bot_workflows::{RunState, cap_value, check_estop, effective_policy_epoch};
+use crate::bot_workflows::{
+    RunState, cap_value, check_estop, check_run_policy_pins, effective_policy_epoch,
+    workflow_has_model,
+};
 use crate::bot_workflows::{
     execute_steps, jstr, latest_handoff_generation_on_conn, load_pinned_workflow_steps_on_conn,
     validate_handoff_matches_step,
@@ -852,6 +855,9 @@ impl BotWorkflowModelHandoffStore for BotsDb<'_> {
                     });
                 }
                 let steps = load_pinned_workflow_steps_on_conn(tx, &run, &rs)?;
+                if workflow_has_model(&steps) {
+                    check_run_policy_pins(tx, &rs.run_id)?;
+                }
                 validate_handoff_matches_step(&steps, rs.cur, kind.as_str(), &goal_json)?;
                 let owner_approval_id = if kind == ModelHandoffKind::Review {
                     Some(consume_review_owner_approval_on_tx(
@@ -1084,6 +1090,9 @@ impl BotWorkflowModelHandoffStore for BotsDb<'_> {
                     });
                 }
                 let steps = load_pinned_workflow_steps_on_conn(tx, &run, &rs)?;
+                if workflow_has_model(&steps) {
+                    check_run_policy_pins(tx, &rs.run_id)?;
+                }
                 validate_handoff_matches_step(&steps, rs.cur, claim.kind.as_str(), &goal_json)?;
 
                 let completed_at = input.now_ms.max(claim.claimed_at);
@@ -1142,7 +1151,16 @@ impl BotWorkflowModelHandoffStore for BotsDb<'_> {
                 rs.state
                     .insert("lastHandoffOutput".to_string(), envelope.clone());
                 if let Some(ok) = output_key {
-                    rs.state.insert(ok.to_string(), envelope.clone());
+                    let result = if step["kind"] == "bot_turn" { &envelope["output"] } else { &envelope };
+                    rs.state.insert(ok.to_string(), result.clone());
+                }
+                if step["kind"] == "bot_turn" {
+                    let assigned = get_bot_on_conn(tx, jstr(step, "assigneeBotId"))?;
+                    let owner = get_bot_on_conn(tx, &rs.bot_id)?;
+                    rs.taint = 1;
+                    rs.ceil = rs.ceil.min(1)
+                        .min(assigned["autonomyLevel"].as_i64().unwrap_or(0))
+                        .min(owner["autonomyLevel"].as_i64().unwrap_or(0));
                 }
                 let step_out = json!({
                     "stepName": step_name,
@@ -1212,7 +1230,7 @@ impl BotWorkflowModelHandoffStore for BotsDb<'_> {
                 rs.rec(
                     tx,
                     rs.cur,
-                    claim.kind.as_str(),
+                    jstr(step,"kind"),
                     "succeeded",
                     &handoff_input_sha,
                     &step_out,

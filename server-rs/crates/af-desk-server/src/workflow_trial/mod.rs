@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::bot_workflows::{
     compute_behavior_sha256, compute_step_input_sha256, eval_extract_step, eval_pred,
-    execute_tabular_query_with_deadline,
+    execute_tabular_query_with_deadline, select_step_input_state, workflow_has_model,
 };
 use af_desk_db::workflow_trials::{TrialEffectWrite, TrialStepWrite};
 use serde_json::{Map, Value, json};
@@ -56,11 +56,20 @@ fn jstr<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
-pub fn run_stage1_trial(input: TrialRunInput) -> TrialRunOutput {
+pub trait TrialModel {
+    fn check(&self) -> Result<(), &'static str>;
+    fn invoke(
+        &self,
+        idx: usize,
+        step: &Value,
+        inputs: Value,
+        remaining: Duration,
+    ) -> Result<(Value, String, i64), &'static str>;
+}
+
+pub fn run_trial(input: TrialRunInput, model: &impl TrialModel) -> TrialRunOutput {
     let started_at = unix_ms();
     let timer = Instant::now();
-    let wall_ms = locked_spec_wall_ms(&input.locked_spec);
-    let deadline = timer + Duration::from_millis(wall_ms as u64);
 
     let steps: Vec<Value> = input
         .definition
@@ -68,6 +77,15 @@ pub fn run_stage1_trial(input: TrialRunInput) -> TrialRunOutput {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let wall_ms = locked_spec_wall_ms(&input.locked_spec, &steps);
+    let deadline = timer + Duration::from_millis(wall_ms as u64);
+    let has_model = workflow_has_model(&steps);
+    let mut model_steps = 0;
+    let mut ceiling = if input.definition["trigger"]["type"] == "manual" {
+        3
+    } else {
+        1
+    };
     let behavior_sha256 = compute_behavior_sha256(&input.definition);
     let read_scope = locked_spec_scope_paths(&input.locked_spec, "readPaths");
     let write_scope = locked_spec_scope_paths(&input.locked_spec, "writePaths");
@@ -115,6 +133,10 @@ pub fn run_stage1_trial(input: TrialRunInput) -> TrialRunOutput {
         }
         iters += 1;
 
+        if has_model && let Err(reason) = model.check() {
+            failed_info = Some((idx, String::new(), "policy".into(), reason.into(), "failed"));
+            break;
+        }
         let step = &steps[idx];
         let kind = jstr(step, "kind").to_string();
         let name = jstr(step, "stepName").to_string();
@@ -280,7 +302,46 @@ pub fn run_stage1_trial(input: TrialRunInput) -> TrialRunOutput {
                     }
                     _ => Err(("E_WORKFLOW_STEP_INVALID".into(), "failed")),
                 },
-                "ai" | "review" | "ask_owner" | "bot_turn" => {
+                "ai" | "bot_turn" if has_model => {
+                    let handed = if step.get("inputStateKeys").is_some() {
+                        select_step_input_state(step, &state)
+                    } else {
+                        Map::new()
+                    };
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    match model.invoke(idx, step, Value::Object(handed), remaining) {
+                        Ok((output, session, cap)) => {
+                            model_steps += 1;
+                            ceiling = ceiling.min(cap);
+                            if let Some(key) = &out_key {
+                                let value = if kind == "ai" {
+                                    json!({"output": output})
+                                } else {
+                                    output.clone()
+                                };
+                                state.insert(key.clone(), value);
+                            }
+                            Ok((
+                                "real",
+                                json!({
+                                    "output": output,
+                                    "sessionId": session,
+                                    "taint": 1,
+                                    "authorityCeiling": ceiling
+                                }),
+                            ))
+                        }
+                        Err(code) => Err((
+                            code.into(),
+                            if code == "trial_timeout" {
+                                "expired"
+                            } else {
+                                "failed"
+                            },
+                        )),
+                    }
+                }
+                "ai" | "review" | "ask_owner" => {
                     if matches!(kind.as_str(), "ask_owner" | "review") {
                         approval_seen = true;
                     }
@@ -504,7 +565,14 @@ pub fn run_stage1_trial(input: TrialRunInput) -> TrialRunOutput {
                 "passed".to_string(),
                 "passed".to_string(),
                 None,
-                Some("passed_wiring_only".to_string()),
+                Some(
+                    if model_steps > 0 {
+                        "passed_with_simulation"
+                    } else {
+                        "passed_wiring_only"
+                    }
+                    .to_string(),
+                ),
                 None,
             )
         };
@@ -512,6 +580,8 @@ pub fn run_stage1_trial(input: TrialRunInput) -> TrialRunOutput {
     let not_reached = steps.len().saturating_sub(step_records.len()) as i64;
     let evidence_counts = json!({
         "real": real_count,
+        "taint":i64::from(model_steps>0 || input.definition["trigger"]["type"]!="manual"),
+        "authorityCeiling":ceiling,
         "overlay": overlay_count,
         "assumed": assumed_count,
         "simulated": simulated_count,

@@ -103,6 +103,12 @@ impl WorkflowStepRunner for RealBotWorkflowStepRunner {
         request: &'a WorkflowStepExecutionRequest,
     ) -> WorkflowStepFuture<'a> {
         Box::pin(async move {
+            let goal: Value = serde_json::from_str(&request.goal_json).map_err(|_| {
+                WorkflowStepRunError::deterministic("workflow_goal_invalid", "Invalid handoff goal")
+            })?;
+            if goal["kind"] == "bot_turn" {
+                return super::model::run_live(&self.runtime, request, &goal).await;
+            }
             let db_target = Arc::clone(&self.runtime.db);
             let bot_id_target = request.bot_id.clone();
             let _ = run_db(&db_target, move |db| {

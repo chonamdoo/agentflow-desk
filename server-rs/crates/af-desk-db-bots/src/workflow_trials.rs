@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 use crate::BotsDb;
 use crate::bot_workflows::{
     bot_info, cf, compute_behavior_sha256, effective_policy_epoch, get_def_json, jstr,
-    upsert_def_on_tx,
+    upsert_def_on_tx, verify_policy_pins, workflow_has_model, workflow_policy_pins,
 };
 use crate::write_bots::canonical_json_string;
 use af_desk_db_core::{
@@ -14,6 +14,95 @@ use af_desk_db_core::{
 pub const TRIAL_ADOPTION_TTL_MS: i64 = 15 * 60 * 1_000;
 pub const TRIAL_BADGE_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
 pub const STAGE1_WALL_TIMEOUT_MS: i64 = 25_000;
+pub const MODEL_WALL_TIMEOUT_MS: i64 = 600_000;
+pub const MODEL_STEP_TIMEOUT_MS: i64 = 90_000;
+pub const MODEL_CALL_LIMIT: i64 = 12;
+
+pub fn trial_wall_cap(steps: &[Value]) -> i64 {
+    if workflow_has_model(steps) {
+        MODEL_WALL_TIMEOUT_MS
+    } else {
+        STAGE1_WALL_TIMEOUT_MS
+    }
+}
+
+fn trial_pins(row: &TrialRow) -> Result<Value, DbError> {
+    let tools: Value = serde_json::from_str(&row.tools_json)?;
+    Ok(tools["botPolicyPins"].clone())
+}
+
+fn check_trial_pins(c: &Connection, row: &TrialRow) -> Result<(), DbError> {
+    let pins = trial_pins(row)?;
+    if !pins.is_null() {
+        verify_policy_pins(c, &pins)?;
+    }
+    Ok(())
+}
+
+pub fn record_trial_tokens(c: &Connection, id: &str, tokens: Option<i64>) -> Result<bool, DbError> {
+    if let Some(tokens) = tokens {
+        c.execute(
+            "UPDATE workflow_trials SET tokens_used=coalesce(tokens_used,0)+?2 WHERE trial_id=?1",
+            params![id, tokens],
+        )?;
+    }
+    Ok(c.query_row(
+        "SELECT json_extract(locked_spec_json,'$.limits.maxTokens') IS NULL
+             OR (?2 IS NOT NULL AND tokens_used<=json_extract(locked_spec_json,'$.limits.maxTokens'))
+         FROM workflow_trials WHERE trial_id=?1",
+        params![id, tokens],
+        |r| r.get(0),
+    )?)
+}
+
+pub fn check_trial_model_call(
+    c: &Connection,
+    owner: &str,
+    id: &str,
+    generation: i64,
+    reserve: bool,
+) -> Result<(), DbError> {
+    let row = load_trial_row(c, owner, id)?.ok_or_else(|| trial_nf("Missing trial"))?;
+    if row.status != "running"
+        || row.generation != generation
+        || row.deadline_at.is_none_or(|end| end <= now_millis())
+    {
+        return Err(cf(
+            "workflow_trial_changed",
+            "Trial stopped or expired".into(),
+        ));
+    }
+    let pins = trial_pins(&row)?;
+    verify_policy_pins(c, &pins)?;
+    if reserve {
+        let spec: Value = serde_json::from_str(
+            row.locked_spec_json
+                .as_deref()
+                .ok_or_else(|| trial_bad("No locked spec"))?,
+        )?;
+        let limit = spec
+            .pointer("/limits/maxModelCalls")
+            .and_then(Value::as_i64)
+            .unwrap_or(MODEL_CALL_LIMIT)
+            .min(MODEL_CALL_LIMIT);
+        if row.model_calls >= limit
+            || spec
+                .pointer("/limits/maxTokens")
+                .and_then(Value::as_u64)
+                .is_some_and(|limit| row.tokens_used.unwrap_or(0) as u64 >= limit)
+        {
+            return Err(cf(
+                "workflow_model_limit",
+                "Trial model budget exhausted".into(),
+            ));
+        }
+        c.execute(
+            "UPDATE workflow_trials SET model_calls=model_calls+1 WHERE trial_id=?1",
+            [id],
+        )?;
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrialStatus {
@@ -466,6 +555,14 @@ fn build_receipt_view(
         live_tools_sha256,
     );
     let mut parsed: Value = serde_json::from_str(&row.receipt_json).unwrap_or_else(|_| json!({}));
+    let status = if status == "valid"
+        && !parsed["botPolicyPins"].is_null()
+        && verify_policy_pins(conn, &parsed["botPolicyPins"]).is_err()
+    {
+        "stale"
+    } else {
+        status
+    };
     if let Some(obj) = parsed.as_object_mut() {
         obj.insert("receiptId".into(), json!(row.receipt_id));
         obj.insert("trialId".into(), json!(row.trial_id));
@@ -807,11 +904,16 @@ impl BotsDb<'_> {
                 } else {
                     TrialStatus::AwaitingConfirmation.as_str()
                 };
-                let effective_wall_ms = input.wall_ms.clamp(1, STAGE1_WALL_TIMEOUT_MS);
+                let steps = input.draft_definition_json["steps"].as_array().ok_or_else(|| trial_bad("Missing steps"))?;
+                let mut tools = input.tools_json.clone();
+                if workflow_has_model(steps) {
+                    tools["botPolicyPins"] = workflow_policy_pins(tx, &bid, steps)?;
+                }
+                let effective_wall_ms = input.wall_ms.clamp(1, trial_wall_cap(steps));
                 let deadline_at = input
                     .start_immediately
                     .then_some(now.saturating_add(effective_wall_ms));
-                let tools_str = serde_json::to_string(&input.tools_json)?;
+                let tools_str = serde_json::to_string(&tools)?;
                 let draft_str = serde_json::to_string(&input.draft_definition_json)?;
                 let init_str = serde_json::to_string(&input.initial_state_json)?;
                 let stubs_str = serde_json::to_string(&input.stubs_json)?;
@@ -900,7 +1002,7 @@ impl BotsDb<'_> {
                         "Workflow trial lockedSpecSha256 mismatch".into(),
                     ));
                 }
-                if row.policy_epoch != live_policy_epoch {
+                if row.policy_epoch != live_policy_epoch || check_trial_pins(tx,&row).is_err() {
                     return Err(cf(
                         "workflow_trial_changed",
                         "Policy epoch changed since trial draft was created".into(),
@@ -940,11 +1042,11 @@ impl BotsDb<'_> {
                     .as_deref()
                     .and_then(|s| serde_json::from_str(s).ok())
                     .ok_or_else(|| trial_bad("Trial has no locked spec"))?;
+                let cap = if trial_pins(&row)?.is_null() { STAGE1_WALL_TIMEOUT_MS } else { MODEL_WALL_TIMEOUT_MS };
                 let confirm_wall_ms = locked_spec
                     .pointer("/limits/wallMs")
                     .and_then(Value::as_i64)
-                    .unwrap_or(STAGE1_WALL_TIMEOUT_MS)
-                    .clamp(1, STAGE1_WALL_TIMEOUT_MS);
+                    .unwrap_or(cap).clamp(1,cap);
                 let deadline = now.saturating_add(confirm_wall_ms);
                 let changed = tx.execute(
                     "UPDATE workflow_trials
@@ -1074,7 +1176,10 @@ impl BotsDb<'_> {
                 }
 
                 let drifted =
-                    row.policy_epoch != live_policy_epoch || row.tools_sha256 != live_tools_sha256;
+                    row.policy_epoch != live_policy_epoch
+                    || row.tools_sha256 != live_tools_sha256
+                    || check_trial_pins(tx, &row).is_err()
+                    || row.deadline_at.is_none_or(|end| end <= now);
                 let (final_status, reason_code, emit_receipt) =
                     if input.final_status == TrialStatus::Passed.as_str() && drifted {
                         (
@@ -1197,7 +1302,8 @@ impl BotsDb<'_> {
                         "triggerProfile": row.trigger_profile,
                         "evidence": input.evidence_counts,
                         "attempts": input.attempt,
-                        "modelCalls": 0,
+                        "modelCalls": row.model_calls,
+                        "botPolicyPins":trial_pins(&row)?,
                         "issuedAt": now,
                         "adoptionExpiresAt": adoption_expires_at,
                         "badgeExpiresAt": badge_expires_at,
@@ -1387,7 +1493,7 @@ impl BotsDb<'_> {
                         "Locked spec hash mismatch".into(),
                     ));
                 }
-                if receipt.policy_epoch != live_policy_epoch {
+                if receipt.policy_epoch != live_policy_epoch || check_trial_pins(tx,&row).is_err() {
                     return Err(cf(
                         "workflow_trial_receipt_stale",
                         "Policy epoch changed since trial passed".into(),

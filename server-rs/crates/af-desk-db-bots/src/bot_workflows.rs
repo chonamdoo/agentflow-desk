@@ -35,6 +35,7 @@ const DEF_COLS: &str = "workflow_id,bot_id,version,definition_sha256,name,descri
 const BAD_SQL: &str = "insert update delete drop create alter attach detach pragma vacuum reindex replace trigger load_extension recursive with values explain analyze begin commit rollback savepoint release join cross natural left right full inner outer union intersect except over window sqlite_master sqlite_schema";
 const GOAL_KEYS: &[&str] = &[
     "goalPrompt",
+    "assigneeBotId",
     "question",
     "repoId",
     "taskSummary",
@@ -383,6 +384,94 @@ pub fn eval_extract_step(
     ))
 }
 
+pub fn workflow_has_model(steps: &[Value]) -> bool {
+    steps.iter().any(|step| step["kind"] == "bot_turn")
+}
+
+fn policy_pin(c: &Connection, id: &str) -> Result<Value, DbError> {
+    let bot = get_bot_on_conn(c, id)?;
+    if bot["botId"] != id
+        || bot["state"] != "active"
+        || bot["expiresAt"].as_i64().is_some_and(|n| n <= now_millis())
+    {
+        return Err(cf(
+            "workflow_bot_unavailable",
+            "Expected an active bot ID".into(),
+        ));
+    }
+    let epoch = effective_policy_epoch(c, bot["policyEpoch"].as_i64().unwrap_or(1))?;
+    let mut policy = Map::new();
+    for key in [
+        "bindingId",
+        "bindingGeneration",
+        "providerPreference",
+        "toolProfile",
+        "writeMode",
+        "soulSha256",
+        "instructionsMd",
+        "role",
+        "execTier",
+        "execHostId",
+    ] {
+        policy.insert(key.to_string(), bot[key].clone());
+    }
+    Ok(
+        json!({"policyEpoch":epoch,"projectId":bot["projectId"],"autonomyLevel":bot["autonomyLevel"],"policySha256":sha256_lower_hex(canonical_json_string(&Value::Object(policy)).as_bytes())}),
+    )
+}
+
+pub(crate) fn workflow_policy_pins(
+    c: &Connection,
+    owner: &str,
+    steps: &[Value],
+) -> Result<Value, DbError> {
+    if !workflow_has_model(steps) {
+        return Ok(Value::Null);
+    }
+    let mut pins = json!({});
+    pins[owner] = policy_pin(c, owner)?;
+    for step in steps.iter().filter(|s| s["kind"] == "bot_turn") {
+        let id = jstr(step, "assigneeBotId");
+        if pins.get(id).is_some() {
+            continue;
+        }
+        let pin = policy_pin(c, id)?;
+        if pin["projectId"] != pins[owner]["projectId"] {
+            return Err(DbError::Forbidden {
+                code: "workflow_bot_project_mismatch",
+                message: "Bots must share the same project".into(),
+            });
+        }
+        pins[id] = pin;
+    }
+    Ok(pins)
+}
+
+pub(crate) fn verify_policy_pins(c: &Connection, pins: &Value) -> Result<(), DbError> {
+    for (id, pin) in pins
+        .as_object()
+        .ok_or_else(|| bd("missing bot policy pins"))?
+    {
+        if policy_pin(c, id)? != *pin {
+            return Err(cf(
+                "stale_policy_epoch",
+                "Workflow bot policy changed".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn check_run_policy_pins(c: &Connection, rid: &str) -> Result<(), DbError> {
+    let raw: Option<String> = c.query_row(
+        "SELECT bot_policy_pins_json FROM workflow_runs WHERE workflow_run_id=?1",
+        [rid],
+        |r| r.get(0),
+    )?;
+    let pins: Value = serde_json::from_str(&raw.ok_or_else(|| bd("missing policy pins"))?)?;
+    verify_policy_pins(c, &pins)
+}
+
 pub fn validate_steps(steps: &[Value]) -> Result<Vec<Value>, DbError> {
     if steps.is_empty() || steps.len() > MAX_WORKFLOW_STEPS {
         return Err(bd("steps count"));
@@ -457,6 +546,52 @@ pub fn validate_steps(steps: &[Value]) -> Result<Vec<Value>, DbError> {
                 }
                 valid_rel_path(&req_str(o, "scratchSubdir", 128)?, "scratchSubdir")?;
                 &["outputKey"]
+            }
+            "bot_turn" => {
+                let id = req_str(o, "assigneeBotId", 128)?;
+                valid_id(&id, "assigneeBotId", 128, false)?;
+                if step["assigneeBotId"] != id
+                    || o.keys().any(|k| {
+                        !matches!(
+                            k.as_str(),
+                            "kind"
+                                | "stepName"
+                                | "goalPrompt"
+                                | "assigneeBotId"
+                                | "inputStateKeys"
+                                | "outputKey"
+                                | "outputSchema"
+                                | "deadlineMs"
+                        )
+                    })
+                {
+                    return Err(bd("invalid bot_turn fields"));
+                }
+                if let Some(keys) = o.get("inputStateKeys") {
+                    let keys = keys.as_array().ok_or_else(|| bd("inputStateKeys"))?;
+                    if keys.iter().any(|k| {
+                        k.as_str().is_none_or(|x| {
+                            x.trim().is_empty() || x == RESERVED_STATE_KEY_BOT_RUN_ID
+                        })
+                    }) {
+                        return Err(bd("inputStateKeys"));
+                    }
+                }
+                if let Some(schema) = o.get("outputSchema") {
+                    if schema["type"] != "object"
+                        || schema.as_object().is_none_or(|v| {
+                            v.keys().any(|k| !matches!(k.as_str(), "type" | "required"))
+                        })
+                        || schema.get("required").is_some_and(|v| {
+                            v.as_array().is_none_or(|a| {
+                                a.iter().any(|k| k.as_str().is_none_or(str::is_empty))
+                            })
+                        })
+                    {
+                        return Err(bd("outputSchema"));
+                    }
+                }
+                &["goalPrompt", "outputKey"]
             }
             "ai" | "review" => &["goalPrompt", "outputKey"],
             "ask_owner" => &["question", "outputKey"],
@@ -808,7 +943,9 @@ pub(crate) fn validate_handoff_matches_step(
     let step = steps
         .get(cur)
         .ok_or_else(|| stale("Current step missing from pinned definition"))?;
-    if jstr(step, "kind") != kind {
+    let bot_turn = step["kind"] == "bot_turn";
+    let queue_kind = if bot_turn { "ai" } else { jstr(step, "kind") };
+    if queue_kind != kind {
         return Err(stale("Handoff kind does not match pinned step"));
     }
     let goal: Value =
@@ -821,8 +958,16 @@ pub(crate) fn validate_handoff_matches_step(
     {
         return Err(stale("Handoff goal stepIndex mismatch"));
     }
+    if bot_turn
+        && (goal["kind"] != "bot_turn"
+            || ["assigneeBotId", "goalPrompt", "outputSchema"]
+                .iter()
+                .any(|k| goal[*k] != step[*k]))
+    {
+        return Err(stale("Bot turn goal mismatch"));
+    }
     if let Some(goal_kind) = goal_obj.get("kind")
-        && goal_kind.as_str() != Some(kind)
+        && goal_kind.as_str() != step["kind"].as_str()
     {
         return Err(stale("Handoff goal kind mismatch"));
     }
@@ -2279,7 +2424,16 @@ impl RunState {
             jstr(step, "stepName"),
             step.get("outputKey").and_then(Value::as_str),
         );
-        let (capped, _, _) = cap_value(Value::Object(self.state.clone()), MAX_HANDED_INPUT_BYTES);
+        let input = if k == "bot_turn" {
+            if step.get("inputStateKeys").is_some() {
+                select_step_input_state(step, &self.state)
+            } else {
+                Map::new()
+            }
+        } else {
+            self.state.clone()
+        };
+        let (capped, _, _) = cap_value(Value::Object(input), MAX_HANDED_INPUT_BYTES);
         let mut goal = json!({ "stepIndex": self.cur, "stepName": sn, "kind": k, "outputKey": ok, "handedState": capped });
         for key in GOAL_KEYS {
             if let Some(v) = step.get(*key) {
@@ -2305,7 +2459,20 @@ impl RunState {
                 .clamp(1_000, 86_400_000);
         let gs = serde_json::to_string(&goal)?;
         let iq = "INSERT INTO workflow_handoffs (handoff_id,workflow_run_id,step_index,generation,kind,token_sha256,goal_json,deadline_at,state,escalation_card_id,result_json,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'dispatched',NULL,NULL,?9,?9)";
-        c.execute(iq, params![hid, r, ci, gn, k, sh, gs, dl, now])?;
+        c.execute(
+            iq,
+            params![
+                hid,
+                r,
+                ci,
+                gn,
+                if k == "bot_turn" { "ai" } else { k },
+                sh,
+                gs,
+                dl,
+                now
+            ],
+        )?;
         let handoff_input_sha = compute_handoff_input_sha256(&goal);
         let out = json!({ "stepName": sn, "outputKey": ok, "handoffId": hid, "generation": gn });
         self.rec(
@@ -2335,6 +2502,16 @@ pub fn execute_steps(
         if matches!(jstr(&run, "status"), "SUCCEEDED" | "FAILED" | "CANCELLED") {
             return Ok((run, None, None));
         }
+        if workflow_has_model(steps) {
+            if rs.seq == 0 {
+                let pins = workflow_policy_pins(c, &rs.bot_id, steps)?;
+                c.execute(
+                    "UPDATE workflow_runs SET bot_policy_pins_json=?2 WHERE workflow_run_id=?1 AND bot_policy_pins_json IS NULL",
+                    params![rid, pins.to_string()],
+                )?;
+            }
+            check_run_policy_pins(c, rid)?;
+        }
         if rs.seq >= max_t || rs.cur >= steps.len() {
             let (st, code) = if rs.seq >= max_t {
                 ("FAILED", Some("E_WORKFLOW_MAX_ITERATIONS".into()))
@@ -2352,8 +2529,10 @@ pub fn execute_steps(
         if kind == "delegate_af" && !allow_delegate_af_handoff && rs.taint == 0 && rs.ceil > 1 {
             return Err(delegate_af_unavailable());
         }
-        if matches!(kind, "ai" | "review" | "ask_owner" | "delegate_af")
-            && !(kind == "delegate_af" && (rs.taint == 1 || rs.ceil <= 1))
+        if matches!(
+            kind,
+            "ai" | "bot_turn" | "review" | "ask_owner" | "delegate_af"
+        ) && !(kind == "delegate_af" && (rs.taint == 1 || rs.ceil <= 1))
         {
             let pending = rs.handoff(c, step, now)?;
             rs.save(c, "WAITING_HANDOFF", rs.comp, rs.cur, now)?;
@@ -2642,6 +2821,13 @@ pub(crate) fn upsert_def_on_tx(
     };
     d.insert("version".into(), json!(ver));
     let def_v = Value::Object(d);
+    workflow_policy_pins(
+        tx,
+        &bid,
+        def_v["steps"]
+            .as_array()
+            .ok_or_else(|| bd("missing steps"))?,
+    )?;
     let (ds, ts, ks) = (
         serde_json::to_string(&def_v)?,
         serde_json::to_string(&def_v["trigger"])?,
@@ -3062,6 +3248,12 @@ impl BotsDb<'_> {
             }
             let steps = load_pinned_workflow_steps_on_conn(tx, &run, &rs)?;
             validate_handoff_matches_step(&steps, rs.cur, &kind, &goal_json)?;
+            if workflow_has_model(&steps) {
+                check_run_policy_pins(tx, run_id)?;
+            }
+            if steps[rs.cur]["kind"] == "bot_turn" && decision.advances() {
+                return Err(cf("workflow_model_required", "Bot turns require a model claim".into()));
+            }
             if kind == "delegate_af" && decision.advances() {
                 return Err(delegate_af_unavailable());
             }
@@ -3293,6 +3485,9 @@ impl BotsDb<'_> {
                 }
                 let steps = load_pinned_workflow_steps_on_conn(tx, &run, &rs)?;
                 validate_handoff_matches_step(&steps, rs.cur, &kind, &goal_json)?;
+                if workflow_has_model(&steps) {
+                    check_run_policy_pins(tx, &rs.run_id)?;
+                }
                 if rs.taint != 0 || rs.ceil <= 1 {
                     return Err(cf(
                         "E_POLICY_ASK_CEILING",

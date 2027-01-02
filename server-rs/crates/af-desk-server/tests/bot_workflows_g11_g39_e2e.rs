@@ -10217,6 +10217,17 @@ async fn verify_trial_protection(
         .unwrap();
     assert_eq!(remaining, 0);
 
+    write["relPath"] = json!("out");
+    let mut child = write.clone();
+    child["relPath"] = json!("out/a.md");
+    for pair in [json!([write, child]), json!([child, write])] {
+        let (_,conflict)=h.req(Method::POST,&path,Some(json!({"source":{"kind":"definition","steps":pair},"initialState":{"summaryText":"ok"}}))).await;
+        assert_eq!(
+            conflict["trial"]["reasonCode"], "E_WF_UNSAFE_PATH",
+            "{conflict}"
+        );
+        assert!(conflict["trial"]["verifiedTrialReceipt"].is_null());
+    }
     write["relPath"] = json!("input");
     let (status, directory) = h.req(Method::POST, &path, Some(json!({
         "source": {"kind": "definition", "steps": [write]}, "initialState": {"summaryText": "ok"}
@@ -11875,4 +11886,265 @@ async fn u18_pr3_model_free_trial_engine_isolation_fences_receipts_and_auth() {
     assert_eq!(stale_status, "expired");
 
     h2.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn u18_pr4_isolated_bot_turn_policy_and_stop_fences() {
+    let h = TestHarness::start("u18-pr4", HostMode::Normal).await;
+    let db = h.open_db();
+    let owner = "bot-u18-owner";
+    let worker = "bot-u18-worker";
+    let path = format!("/api/bots/{owner}/workflow-trials");
+    let log = h.root.join("calls");
+    let block = h.root.join("hold");
+    let fake = h.root.join("fake-turn");
+    fs::write(&fake,format!(r#"#!/bin/sh
+set -eu
+found=0
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--tools" ] && [ "$2" = "" ]; then found=1; fi
+  shift
+done
+[ "$found" = 1 ] || exit 73
+printf '%s\n' "$PWD" >> '{}'
+while [ -f '{}' ]; do sleep 0.03; done
+printf '%s\n' '{{"type":"result","subtype":"success","result":"{{\"ok\":true}}","usage":{{"input_tokens":10,"output_tokens":4}}}}'
+"#,log.display(),block.display())).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    h.server.set_test_provider_bin(Some(fake));
+    for (id, harness, level) in [
+        (owner, "claude", 3),
+        (worker, "claude", 1),
+        ("bot-u18-other", "codex", 3),
+        ("bot-u18-no-tools", "agy", 1),
+    ] {
+        db.create_bot(&json!({"botId":id,"slug":id,"displayName":id,"role":"assistant","agentHarness":harness,"autonomyLevel":level})).unwrap();
+    }
+    let step = json!({"kind":"bot_turn","stepName":"answer","goalPrompt":"Reply with one JSON object containing ok=true","assigneeBotId":worker,"inputStateKeys":["question"],"outputSchema":{"type":"object","required":["ok"]},"outputKey":"answer"});
+    let mut second = step.clone();
+    second["stepName"] = json!("again");
+    second["outputKey"] = json!("other");
+    let mut wrong = step.clone();
+    wrong["assigneeBotId"] = json!("bot-u18-other");
+    let (_, denied) = h
+        .req(
+            Method::POST,
+            &path,
+            Some(json!({"source":{"kind":"definition","steps":[wrong]}})),
+        )
+        .await;
+    assert_eq!(
+        denied["trial"]["reasonCode"], "workflow_model_policy_mismatch",
+        "{denied}"
+    );
+    db.with_conn(|c| {
+        c.execute("INSERT INTO desk_flags(key,value,updated_at) VALUES('bot_project_id:bot-u18-other','elsewhere',?1)", [now_millis()])?;
+        Ok(())
+    }).unwrap();
+    let (status, off_project) = h
+        .req(
+            Method::POST,
+            &path,
+            Some(json!({
+                "source":{"kind":"definition","steps":[wrong]}
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{off_project}");
+    assert_eq!(
+        off_project["error"]["code"],
+        "workflow_bot_project_mismatch"
+    );
+    wrong["assigneeBotId"] = json!("bot-u18-no-tools");
+    let (_, unsupported) = h
+        .req(
+            Method::POST,
+            "/api/bots/bot-u18-no-tools/workflow-trials",
+            Some(json!({"source":{"kind":"definition","steps":[wrong]}})),
+        )
+        .await;
+    assert_eq!(
+        unsupported["trial"]["reasonCode"], "workflow_no_tools_unsupported",
+        "{unsupported}"
+    );
+    assert!(!log.exists());
+    let workspace = h.data_dir.join("bots").join(owner).join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(workspace.join("seed"), "abc").unwrap();
+    let before = dir_tree_sha256(&workspace);
+    let request = json!({
+        "source":{"kind":"definition","steps":[step,second]},
+        "initialState":{"question":"ok","secretInput":"unselected"}
+    });
+    let (st, res) = h.req(Method::POST, &path, Some(request.clone())).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    let trial = &res["trial"];
+    assert_eq!(trial["status"], "passed", "{res}");
+    assert_eq!(trial["usage"]["modelCalls"], 2);
+    assert_eq!(trial["usage"]["tokens"], 28);
+    assert_eq!(
+        trial["verifiedTrialReceipt"]["verdict"],
+        "passed_with_simulation"
+    );
+    assert_eq!(trial["verifiedTrialReceipt"]["modelCalls"], 2);
+    assert_eq!(trial["verifiedTrialReceipt"]["evidence"]["taint"], 1);
+    assert_eq!(
+        trial["verifiedTrialReceipt"]["evidence"]["authorityCeiling"],
+        1
+    );
+    assert_eq!(trial["lockedSpec"]["limits"]["wallMs"], 600_000);
+    assert_ne!(
+        trial["steps"][0]["output"]["sessionId"],
+        trial["steps"][1]["output"]["sessionId"]
+    );
+    assert!(
+        trial["steps"][0]["output"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .starts_with("wf-run-trial-")
+    );
+    assert_eq!(before, dir_tree_sha256(&workspace));
+    let dirs = fs::read_to_string(&log).unwrap();
+    let paths: Vec<_> = dirs.lines().collect();
+    assert_eq!(paths.len(), 2);
+    assert_ne!(paths[0], paths[1]);
+    assert!(paths.iter().all(|p| !Path::new(p).exists()));
+    let mut limited = request.clone();
+    limited["lockedSpec"] = json!({
+        "schema":1,"allowedToolIds":["model.bot_turn"],"limits":{"maxModelCalls":1}
+    });
+    let (_, exhausted) = h.req(Method::POST, &path, Some(limited)).await;
+    assert_eq!(
+        exhausted["trial"]["reasonCode"], "workflow_model_limit",
+        "{exhausted}"
+    );
+    assert_eq!(exhausted["trial"]["usage"]["modelCalls"], 1);
+    assert!(exhausted["trial"]["verifiedTrialReceipt"].is_null());
+    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 3);
+    let mut legacy = second.clone();
+    legacy["kind"] = json!("ai");
+    legacy["assigneeBotId"] = json!("bot-u18-other");
+    let (_, mixed) = h
+        .req(
+            Method::POST,
+            &path,
+            Some(json!({"source":{"kind":"definition","steps":[step,legacy]}})),
+        )
+        .await;
+    assert_eq!(mixed["trial"]["usage"]["modelCalls"], 2, "{mixed}");
+    assert_eq!(mixed["trial"]["status"], "passed", "{mixed}");
+    let id = trial["trialId"].as_str().unwrap();
+    let (st, adopted) = h
+        .req(
+            Method::POST,
+            &format!("{path}/{id}/adopt"),
+            Some(json!({"expectedRevision":trial["revision"],"name":"Assigned"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{adopted}");
+    let wid = adopted["workflow"]["workflowId"].as_str().unwrap();
+    let (st, started) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{owner}/workflows/{wid}/run"),
+            Some(json!({"dryRun":false})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{started}");
+    let rid = started["workflowRun"]["workflowRunId"].as_str().unwrap();
+    let until = Instant::now() + Duration::from_secs(24);
+    loop {
+        let row: (String, i64, i64, String) = db.with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT status,taint,authority_ceiling,state_json FROM workflow_runs WHERE workflow_run_id=?1",
+                [rid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?)
+        }).unwrap();
+        if row.0 == "SUCCEEDED" {
+            assert_eq!((row.1, row.2), (1, 1));
+            assert_eq!(
+                serde_json::from_str::<Value>(&row.3).unwrap()["answer"]["ok"],
+                true
+            );
+            break;
+        }
+        assert!(Instant::now() < until && row.0 != "FAILED", "{row:?}");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    for mode in ["cancel", "restart", "policy"] {
+        let calls = fs::read_to_string(&log).unwrap().lines().count();
+        fs::write(&block, "hold").unwrap();
+        let mut body = request.clone();
+        body["requestId"] = json!(mode);
+        let start = h.req(Method::POST, &path, Some(body));
+        let stop = async {
+            let until = Instant::now() + Duration::from_secs(10);
+            while fs::read_to_string(&log).unwrap().lines().count() == calls {
+                assert!(Instant::now() < until, "no model launch {mode}");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let tid: String = db
+                .with_conn(|c| {
+                    Ok(c.query_row(
+                        "SELECT trial_id FROM workflow_trials WHERE request_id=?1",
+                        [mode],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap();
+            match mode {
+                "cancel" => {
+                    let (st, res) = h
+                        .req(
+                            Method::POST,
+                            &format!("{path}/{tid}/cancel"),
+                            Some(json!({})),
+                        )
+                        .await;
+                    assert_eq!(st, StatusCode::OK, "{res}");
+                }
+                "restart" => {
+                    assert_eq!(db.interrupt_open_workflow_trials_on_boot().unwrap(), 1);
+                }
+                _ => {
+                    db.with_conn(|c| {
+                        c.execute(
+                            "UPDATE bots SET policy_epoch=policy_epoch+1 WHERE bot_id=?1",
+                            [worker],
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+            }
+            fs::remove_file(&block).unwrap();
+        };
+        let ((_, result), ()) = tokio::join!(start, stop);
+        assert_eq!(
+            fs::read_to_string(&log).unwrap().lines().count(),
+            calls + 1,
+            "extra CLI call after {mode}"
+        );
+        assert!(
+            result["trial"]["verifiedTrialReceipt"].is_null(),
+            "{result}"
+        );
+        assert_eq!(
+            result["trial"]["status"],
+            match mode {
+                "cancel" => "cancelled",
+                "restart" => "interrupted",
+                _ => "failed",
+            },
+            "{result}"
+        );
+    }
+    let (_, badge) = h.req(Method::GET, &format!("{path}/{id}"), None).await;
+    assert_eq!(
+        badge["trial"]["verifiedTrialReceipt"]["status"], "stale",
+        "{badge}"
+    );
+    h.shutdown().await;
 }

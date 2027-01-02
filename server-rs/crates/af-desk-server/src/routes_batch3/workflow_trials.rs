@@ -14,7 +14,8 @@ use hyper::Response;
 use serde_json::{Map, Value, json};
 
 use crate::batch1_context::db_error_response;
-use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::bot_chat_runner::BotChatRuntime;
+use crate::event_hub::sync_db_events_and_notify;
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::{is_owner_approval_actor, run_db};
 use crate::mobile_project_scope::bot_in_scope;
@@ -22,13 +23,14 @@ use crate::policy_shadow::{is_bot_scope_paused, is_project_scope_paused};
 use crate::routes_batch3::{Batch3Context, request_read_scope};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::stop_guard::{enforce_stop_policy, stop_deny_http_response};
+use crate::workflow_runtime::model::TrialCaller;
 use crate::workflow_trial::effects::TrialOverlayFs;
 use crate::workflow_trial::fence::{
     check_acceptance_vacuous, default_locked_spec, locked_spec_wall_ms, skips_check,
     validate_locked_spec_and_steps,
 };
 use crate::workflow_trial::tools::build_tool_catalog;
-use crate::workflow_trial::{TrialRunInput, run_stage1_trial};
+use crate::workflow_trial::{TrialRunInput, run_trial};
 
 fn parse_trigger_profile_from_query(raw_query: Option<&str>) -> String {
     let Some(raw) = raw_query else {
@@ -177,6 +179,12 @@ fn redact_trial_for_mobile(mut payload: Value) -> Value {
         trial.remove("draftDefinition");
         trial.remove("lockedSpec");
         trial.remove("tools");
+        if let Some(receipt) = trial
+            .get_mut("verifiedTrialReceipt")
+            .and_then(Value::as_object_mut)
+        {
+            receipt.remove("botPolicyPins");
+        }
         if let Some(steps) = trial.get_mut("steps").and_then(Value::as_array_mut) {
             for step in steps {
                 if let Some(obj) = step.as_object_mut() {
@@ -209,8 +217,7 @@ async fn reply_json(
 }
 
 async fn spawn_and_await_trial_execution(
-    db: Arc<DeskDb>,
-    realtime: Arc<Batch4State>,
+    ctx: &Batch3Context<'_>,
     canonical_bot_id: String,
     trial_id: String,
     generation: i64,
@@ -222,17 +229,33 @@ async fn spawn_and_await_trial_execution(
     workspace_root: PathBuf,
     protected_login_dirs: Vec<String>,
 ) -> Result<Value, DbError> {
+    let db = Arc::clone(ctx.db);
+    let realtime = Arc::clone(ctx.realtime);
+    let caller = TrialCaller {
+        runtime: BotChatRuntime {
+            db: Arc::clone(ctx.db),
+            state: Arc::clone(&ctx.state.bot),
+            realtime: Arc::clone(ctx.realtime),
+            data_dir: ctx.data_dir.to_path_buf(),
+        },
+        owner: canonical_bot_id.clone(),
+        id: trial_id.clone(),
+        generation,
+    };
     let steps_json = draft_def.get("steps").cloned().unwrap_or_else(|| json!([]));
     let handle = tokio::spawn(async move {
         let exec_res = tokio::task::spawn_blocking(move || {
-            run_stage1_trial(TrialRunInput {
-                workspace_root: Some(workspace_root),
-                protected_login_dirs,
-                definition: draft_def,
-                locked_spec,
-                initial_state,
-                stubs,
-            })
+            run_trial(
+                TrialRunInput {
+                    workspace_root: Some(workspace_root),
+                    protected_login_dirs,
+                    definition: draft_def,
+                    locked_spec,
+                    initial_state,
+                    stubs,
+                },
+                &caller,
+            )
         })
         .await;
         let db_for_write = Arc::clone(&db);
@@ -753,7 +776,7 @@ async fn handle_create_trial(
         .get("runImmediately")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let wall_ms = locked_spec_wall_ms(&locked_spec);
+    let wall_ms = locked_spec_wall_ms(&locked_spec, &steps);
     let create_input = CreateTrialInput {
         bot_id: canonical_bot_id.clone(),
         project_id: effective_project,
@@ -790,8 +813,7 @@ async fn handle_create_trial(
         .to_string();
     let generation = detail["trial"]["generation"].as_i64().unwrap_or(1);
     let recorded = spawn_and_await_trial_execution(
-        Arc::clone(ctx.db),
-        Arc::clone(ctx.realtime),
+        ctx,
         canonical_bot_id.clone(),
         trial_id,
         generation,
@@ -970,8 +992,7 @@ async fn handle_confirm_trial(
     };
     let canonical_bot_id = ready.bot_id.clone();
     let recorded = spawn_and_await_trial_execution(
-        Arc::clone(ctx.db),
-        Arc::clone(ctx.realtime),
+        ctx,
         canonical_bot_id.clone(),
         trial_id.to_string(),
         ready.generation,
