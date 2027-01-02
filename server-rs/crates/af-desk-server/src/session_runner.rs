@@ -11,7 +11,8 @@ use af_desk_db::limit_resume::{
 };
 use af_desk_db::validation::truncate_utf8_chars;
 use af_desk_db::write_sessions::{
-    EverydayLens, FailSessionTurnWithLimitPlanParams, SessionModeKind, TurnOrigin,
+    EverydayLens, FailSessionTurnWithLimitPlanParams, FailedTurnResume, ResumeIdentity,
+    ResumeUpdate, SessionModeKind, TurnOrigin,
 };
 use af_desk_db::write_usage::CodexCumulativeContext;
 use af_desk_db::{
@@ -8568,6 +8569,7 @@ async fn fail_turn_and_notify(
 
 #[derive(Default)]
 struct FailTurnNotifyExtra<'a> {
+    resume: Option<FailedTurnResume>,
     resets_at: Option<&'a str>,
     limit_reset: Option<String>,
     limit_resume: Option<PendingLimitResume>,
@@ -8591,6 +8593,7 @@ async fn fail_turn_and_notify_extra(
     let limit_payload = (turn.emit_native_provider_limit && code == "usage_limit_reached")
         .then(|| turn.limit_reached_payload(&msg_owned, extra.resets_at, extra.limit_meta));
     let FailTurnNotifyExtra {
+        resume,
         limit_reset,
         limit_resume,
         file_evidence,
@@ -8610,15 +8613,18 @@ async fn fail_turn_and_notify_extra(
                 action: LimitFailureAction::None,
             },
         };
-        let failed = d.fail_session_turn_with_limit_plan(FailSessionTurnWithLimitPlanParams {
-            session_id: &sid,
-            thread_id: &tid,
-            turn_id: &trid,
-            error_code: &code_owned,
-            error_message: &msg_owned,
-            file_evidence,
-            limit,
-        })?;
+        let failed = d.fail_session_turn_with_resume(
+            FailSessionTurnWithLimitPlanParams {
+                session_id: &sid,
+                thread_id: &tid,
+                turn_id: &trid,
+                error_code: &code_owned,
+                error_message: &msg_owned,
+                file_evidence,
+                limit,
+            },
+            resume,
+        )?;
         if failed["ok"] == true
             && let Some(payload) = limit_payload
         {
@@ -8679,6 +8685,7 @@ async fn complete_turn_and_notify(
         file_evidence,
         genui,
         TurnCompletion {
+            resume_update: None,
             pm_delegation_isolated: None,
             team_results: af_desk_db::write_sessions::TurnTeamResults::Collected,
         },
@@ -8703,7 +8710,20 @@ pub fn usage_total_tokens(provider: SupportedProvider, snapshot: &CliUsageSnapsh
     })
 }
 
+fn resume_identity(
+    identity: Option<crate::agy_account::AgyAccountIdentity>,
+) -> Option<ResumeIdentity> {
+    identity
+        .filter(|id| id.source != crate::agy_account::AgyIdentitySource::None)
+        .map(|id| ResumeIdentity {
+            subject: id.subject,
+            organization: id.organization,
+            source: id.source.as_str(),
+        })
+}
+
 struct TurnCompletion {
+    resume_update: Option<ResumeUpdate>,
     pm_delegation_isolated: Option<bool>,
     team_results: af_desk_db::write_sessions::TurnTeamResults,
 }
@@ -8784,6 +8804,7 @@ async fn complete_turn_and_notify_with_pm_isolation(
             human_check_finalize,
             completion.pm_delegation_isolated,
             completion.team_results,
+            completion.resume_update,
         )
     })
     .await
@@ -17241,13 +17262,8 @@ pub fn spawn_session_turn_holding_workspace(
                     && has_open_pm_work_request_for_turn(&db, &session.id, &turn_id).await;
                 if let Some(failure) = reply.failure_with_tool_result(&final_text, has_tool_result)
                 {
-                    if has_one_shot_quotes {
-                        let sid_clear = session.id.clone();
-                        let _ = run_db(&db, move |d| {
-                            let _ = d.clear_session_resume_token(&sid_clear)?;
-                            Ok(())
-                        })
-                        .await;
+                    let update = if has_one_shot_quotes {
+                        Some(ResumeUpdate::Clear)
                     } else if let Some(tok) = output
                         .parsed
                         .resume_token
@@ -17275,55 +17291,30 @@ pub fn spawn_session_turn_holding_workspace(
                             .await
                             .is_ok_and(|res| res.is_ok())
                         };
-                        let sid_tok = session.id.clone();
-                        let tok_owned = tok.to_string();
-                        let exp_provider = session.provider.clone();
-                        let exp_account = session.account_id.clone();
-                        let resolved_acct = resolved_account_id.clone();
-                        let observed_agy_id = output.observed_account_identity.clone();
-                        let focus_delivery = observed_compact_focus_gen.map_or(
+                        Some(if exposure_ok {
+                            ResumeUpdate::Bind {
+                                token: tok.to_owned(),
+                                account_id: resolved_account_id.clone(),
+                                identity: resume_identity(output.observed_account_identity),
+                                seen_turn_ids: Vec::new(),
+                                floor_position: 0,
+                            }
+                        } else {
+                            ResumeUpdate::Clear
+                        })
+                    } else {
+                        None
+                    };
+                    let resume = update.map(|update| FailedTurnResume {
+                        update,
+                        expected_provider: session.provider.clone(),
+                        expected_account_id: session.account_id.clone(),
+                        focus: observed_compact_focus_gen.map_or(
                             af_desk_db::write_sessions::CompactFocusDelivery::NotDelivered,
                             af_desk_db::write_sessions::CompactFocusDelivery::Delivered,
-                        );
-                        let pm_delegation_isolated = pm_delegation_check.then_some(true);
-                        let _ = run_db(&db, move |d| {
-                            if !exposure_ok {
-                                let _ = d.clear_session_resume_token(&sid_tok)?;
-                                return Ok(());
-                            }
-                            d.set_session_resume_token_if_identity_matches_with_focus_and_pm_isolation(
-                                &sid_tok,
-                                &tok_owned,
-                                &exp_provider,
-                                exp_account.as_deref(),
-                                focus_delivery,
-                                pm_delegation_isolated,
-                            )?;
-                            if d.get_session(&sid_tok)?.resume_token.as_deref()
-                                == Some(tok_owned.as_str())
-                            {
-                                d.set_session_resume_account_id(
-                                    &sid_tok,
-                                    &tok_owned,
-                                    resolved_acct.as_deref(),
-                                )?;
-                                if let Some(ref identity) = observed_agy_id
-                                    && identity.source
-                                        != crate::agy_account::AgyIdentitySource::None
-                                {
-                                    d.set_agy_session_identity(
-                                        &sid_tok,
-                                        &tok_owned,
-                                        &identity.subject,
-                                        identity.organization.as_deref(),
-                                        identity.source.as_str(),
-                                    )?;
-                                }
-                            }
-                            Ok(())
-                        })
-                        .await;
-                    }
+                        ),
+                        pm_isolated: pm_delegation_check.then_some(true),
+                    });
                     let observed_for_empty = output
                         .usage
                         .as_ref()
@@ -17357,21 +17348,28 @@ pub fn spawn_session_turn_holding_workspace(
                         Ok(())
                     })
                     .await;
-                    fail_turn_and_notify(
+                    fail_turn_and_notify_extra(
                         &db,
                         &realtime,
                         &turn,
                         failure.code,
                         &failure.message,
-                        None,
-                        files,
+                        FailTurnNotifyExtra {
+                            resume,
+                            limit_reset: crate::session_extensions::known_reset(
+                                None,
+                                &failure.message,
+                            ),
+                            file_evidence: files,
+                            ..Default::default()
+                        },
                     )
                     .await;
                     if let Some(pending) = pending_turn_results.take() {
                         pending.commit().await;
                     }
                 } else {
-                    let observed_agy_id = output.observed_account_identity.clone();
+                    let observed_agy_id = output.observed_account_identity;
                     let mut persisted_resume_token = if has_one_shot_quotes {
                         None
                     } else {
@@ -17462,6 +17460,17 @@ pub fn spawn_session_turn_holding_workspace(
                                 files,
                                 final_genui_blocks,
                                 TurnCompletion {
+                                    resume_update: if clear_stale_resume {
+                                        Some(ResumeUpdate::Clear)
+                                    } else {
+                                        anchor_token.map(|token| ResumeUpdate::Bind {
+                                            token,
+                                            account_id: resolved_account_id.clone(),
+                                            identity: resume_identity(observed_agy_id),
+                                            seen_turn_ids: anchor_seen_turn_ids,
+                                            floor_position: anchor_floor_position,
+                                        })
+                                    },
                                     pm_delegation_isolated,
                                     team_results,
                                 },
@@ -17566,9 +17575,6 @@ pub fn spawn_session_turn_holding_workspace(
                             let _ = run_db(&db, move |d| {
                                 use crate::account_failover::*;
                                 let (sid, prov, acct, exec_m, obs_m, att_m, proj, req_m) = d_args;
-                                if clear_stale_resume {
-                                    let _ = d.clear_session_resume_token(&sid)?;
-                                }
                                 if !downgraded {
                                     clear_account_rate_limit(
                                         d,
@@ -17635,41 +17641,6 @@ pub fn spawn_session_turn_holding_workspace(
                             })
                             .await;
                             sync_db_events_and_notify(&db, &realtime).await;
-                            if let Some(tok) = anchor_token {
-                                let sid_anchor = session.id.clone();
-                                let resolved_acct = resolved_account_id.clone();
-                                let _ = run_db(&db, move |d| {
-                                    d.set_session_resume_anchor(
-                                        &sid_anchor,
-                                        &tok,
-                                        &anchor_seen_turn_ids,
-                                        anchor_floor_position,
-                                    )?;
-                                    if d.get_session(&sid_anchor)?.resume_token.as_deref()
-                                        == Some(tok.as_str())
-                                    {
-                                        d.set_session_resume_account_id(
-                                            &sid_anchor,
-                                            &tok,
-                                            resolved_acct.as_deref(),
-                                        )?;
-                                        if let Some(ref identity) = observed_agy_id
-                                            && identity.source
-                                                != crate::agy_account::AgyIdentitySource::None
-                                        {
-                                            d.set_agy_session_identity(
-                                                &sid_anchor,
-                                                &tok,
-                                                &identity.subject,
-                                                identity.organization.as_deref(),
-                                                identity.source.as_str(),
-                                            )?;
-                                        }
-                                    }
-                                    Ok(())
-                                })
-                                .await;
-                            }
                         }
                     }
                 }
@@ -17779,6 +17750,7 @@ pub fn spawn_session_turn_holding_workspace(
                     meta.model_observed = observed_for_telemetry.clone();
                     meta.attempted_models = attempted_models.clone();
                     let extra = FailTurnNotifyExtra {
+                        resume: None,
                         resets_at: reset_override.as_deref().or(error.resets_at.as_deref()),
                         limit_reset,
                         limit_resume,
@@ -17802,6 +17774,7 @@ pub fn spawn_session_turn_holding_workspace(
                         final_error_code,
                         &final_error_message,
                         FailTurnNotifyExtra {
+                            resume: None,
                             resets_at: error.resets_at.as_deref(),
                             limit_reset,
                             limit_resume,
