@@ -54,7 +54,10 @@
 | 호스트 신뢰 평면(`af-desk-server`) | 승인 기기 공개키, 기기별 권한(`mobile:readonly` 기본), 허용 프로젝트, 만료·철회, `af` 호출 | (최종 권한 단독 보유) |
 
 - 로그인은 OIDC Authorization Code Flow + PKCE `S256` + Passkey 우선을 사용하고, 네이티브 앱은 시스템 브라우저를 쓴다.
-- 데이터 평면은 Rust 공용 코어에서 **`Noise_IK_25519_AESGCM_SHA256`**(X25519, HKDF-SHA256, AES-256-GCM), ECDSA P-256/SHA-256 신원 서명, 결정적 CBOR 직렬화, TLS 1.3 WSS(`nara-remote-v1`)를 사용한다.
+- 데이터 평면은 Rust 공용 코어에서 **`Noise_IK_25519_AESGCM_SHA256`**(X25519, HKDF-SHA256, AES-256-GCM), ECDSA P-256/SHA-256 신원 서명, TLS 1.3 WSS(`nara-remote-v1`)를 사용하며, 계층별 와이어 형식은 `S2-B0`에서 다음과 같이 단일화한다.
+  - **Outer Relay Envelope (`af-remote-relay` · `remote_relay_egress`)**: 고정 `22B` 바이너리 헤더(`version: 1B = 0x01`, `kind: 1B`, `route_id: 16B`, `payload_len: 4B BE`) + 불투명 암호문 또는 제어 UTF-8 JSON. 외곽 프레임 상한 `256 KiB`(`REMOTE_OUTER_FRAME_MAX_BYTES`), 중계 최소 허용 `max_frame_bytes = 16,442 B`(`MIN_RELAY_MAX_FRAME_BYTES = 22 + 20 + 16,384 + 16`; 미만 중계는 `invalid_max_frame_bytes`로 거절). 기존 `af-protocol`의 미사용 `18B` `RemoteRelayRecord`와 초기 CBOR 초안 표기는 본 계층형 규격으로 대체한다.
+  - **Inner Tunnel Frame (`af-protocol` · `af-remote-secure`)**: 고정 `20B` 바이너리 헤더(`version: 1B = 0x01`, `kind: 1B`, `flags: 2B BE`, `stream_id: 4B BE`, `sequence: 8B BE`, `payload_length: 4B BE`) + 제어·열기·오류 프레임의 UTF-8 JSON 및 `HttpData`/`HttpDataResponse`/`WsText`/`WsBinary`/`SseData`의 원시 바이트(청크 상한 `16 KiB` = `16,384 B`, AEAD 태그 `16 B`, 최대 암호문 `16,420 B`).
+  - **비대칭 Ed25519 JWKS(`kid` 로테이션) 및 CRL/`epoch`**: 중계 입장은 정적 호스트 공개키 JSON 1회 로드와 단일 공유 HMAC 비밀키를 폐기하고, 발행자(Control/Host)가 서명한 비대칭 Ed25519 JWKS(`kid` 로테이션 중 구·신 키 겹침 허용, 폐기 `kid` 즉시 거절)로 검증한다. 클라이언트 입장 티켓은 기기 공개키에 결속하고(`ticket_device == auth_device`), 단조 증가 CRL/`epoch`로 철회·만료 기기를 즉시 차단한다.
 - 키 역할을 분리한다: `HostIdentityKey`, `HostNoiseKey`, `DeviceIdentityKey`(네이티브 iOS Secure Enclave · Android StrongBox/TEE · Mac Keychain Secure Enclave 하드웨어 보호 P-256 키; Web은 비내보내기 `SubtleCrypto`/Passkey 결속 P-256 키로 제한하며 검증 불가·비보호 키는 거절하는 fail-closed 정책), `DeviceNoiseKey`, 연결별 `EphemeralKey`/`TrafficKey`, `RelayAdmissionKey`.
 - 기기 서명 키와 Noise 공개키를 승인 기록에 함께 결속해, Noise 키만 유출돼도 접근이 완료되지 않게 한다.
 - 최초 기기 등록은 **128비트 이상 1회용 `invite_secret`(만료 2분 이내) QR** 또는 **등록 승인 권한이 있는 기존 승인 기기의 서명**으로만 수행한다. 계정 로그인만으로 새 기기를 자동 승인하지 않는다.
@@ -112,6 +115,22 @@
 - 웹 클라이언트는 Rust WASM 암호화 코어 + Web Crypto API + Dedicated/Shared Worker(Service Worker는 WebSocket을 가로채지 못함) + 엄격한 CSP + SRI + 재현 빌드 + 제3자 스크립트 제거를 적용한다.
 - **명시적 한계**: 최초 HTML 제공 출처 자체가 침해되면 SRI 해시·CSP·검증 코드도 함께 변조될 수 있다. 따라서 보안 등급은 서명된 네이티브 앱(iOS·Android·GPUI)을 최상위로 두고, 독립 배포 Web/PWA는 기본 `mobile:readonly`로 시작한다.
 
+### 2.7 경로별 17종 권한(`RemotePermissionBits`), `RevokeAllOtherDevices`, 런타임 E2EE 토글 및 `#4568` 개방 조건 (`S2-B0`)
+
+- **단조 축소 교집합**: 모든 원격 요청의 실효 권한은 `EffectiveBits = DeviceBits ∩ RouteBits ∩ LinkBits`로 계산하며, 어떤 경로·링크·클라이언트도 기기 승인 범위를 초과해 승격할 수 없다.
+- **17종 권한 비트 (`RemotePermissionBits`, `u32` 하위 17비트)**:
+  1. `sessions.read` (0) · `sessions.write` (1) · `sessions.interrupt` (2) · `sessions.approve` (3)
+  2. `projects.read` (4) · `projects.write` (5) · `git.read` (6) · `git.write` (7) · `files.read` (8)
+  3. `providers.read` (9) · `providers.manage` (10) · `bots.read` (11) · `bots.write` (12)
+  4. `qa.dispatch` (13) · `live_surface.view` (14) · `live_surface.control` (15)
+  5. `relay.admin_config` (16)
+- **`relay.admin_config` 원격 기본 거부**: 비트 16(`relay.admin_config`: 중계 설정, 런타임 E2EE 토글, 기기 권한 편집, `RevokeAllOtherDevices`)은 모든 원격 경로(`encrypted-remote`·`tailscale-remote`·머신 링크)에서 기본 거부(`403 owner_required`)하며 `local`/`ssh-attach` 소유자만 실행한다.
+- **`RevokeAllOtherDevices` 및 런타임 E2EE 토글**:
+  - `RevokeAllOtherDevices`는 소유자만 호출할 수 있고, 호출자 자신의 세션을 제외한 모든 원격 승인 기기를 철회하고 CRL/`epoch`를 증가시켜 활성 E2EE·WS·SSE·실시간 화면 연결과 복구 티켓을 즉시 종료한다.
+  - 런타임 E2EE 토글을 끄면 모든 활성 원격 연결을 즉시 끊고 신규 핸드셰이크를 거절하며 `remote.encrypted`를 `Unavailable(Disabled)`로 전환한다. 켜기는 `HostMode::Normal` 소유자만 허용한다.
+- **`remote.encrypted` (`#4568`) 동적 개방 조건**: `remote.encrypted` 표지는 `e2ee_enabled && host_mode == Normal && relay_configured && !legacy_upstream && r1_checks_passed` 5개 조건을 모두 충족할 때만 `Available`을 반환하며, 하나라도 거짓이면 fail-closed `Unavailable`을 유지한다.
+- **클라우드 프로바이더 계정 정책**: 클라우드 호스트도 로컬 호스트와 동일하게 구독 중인 프로바이더(`claude`·`codex`·`agy`·`grok`)마다 최소 1개 또는 각각 `N`개(`multiAccountLogin`) 계정을 독립 `profile_dir`로 격리 운영하며, 로그인 결속`(host_id, connection_generation, provider_id, account_id, profile_dir)`과 가용 계정 판정 정책을 동일하게 적용한다.
+
 ---
 
 ## 3. Class A / Class B 경계 및 Unship 조건 (`ADR-0002 §2.3`)
@@ -155,6 +174,8 @@
 | `R2`·`R3` | 연결 유지와 등록 보안(#4246) |
 | `H0`–`H6` | 이중 서명 임대와 저널 분리(#4229), 실행 노드(#4260), 실행 컴퓨터 화면(#4372) |
 | `S1` (선행 경계 강화) | 원격 셋업·전용 프로필 결속 모델 `remote_setup_binding_model.rs`, 모바일 `/api/setup/*` 쓰기 차단(`auth.rs`·`mobile_project_writes.rs` `DeniedForMobile`·`providers_secrets.rs`/`smalls.rs` 소유자/SSH-attach 가드) 및 `PATCH /api/settings` `setupCompleted`/`setup` 비소유자 차단(`projects_settings.rs`), `setup_status.rs` 4종(`claude`·`codex`·`agy`·`grok`) 구독 API 키 env 제거·`disabled_providers` 제외·`GrokAdapter::probe` JSON/`api_key_auth` 거부, `provider_login_sessions.rs`·`mobile_oauth_callback_relay.rs` 정규 `provider_id`·`profile_dir` 결속 및 불일치 시 리스너 즉시 회수(#5328) |
+| `S2-A1`–`S2-A3` (기반·성능·스트리밍 완성) | `CallerIdentity` 분리·비-JSON fail-closed·인덱스 집계 분리(#5336/#5339), `SecureTransport` 고정 스크래치 zero-copy(`82.3%` AES-GCM 천장)·`RelayHub` 64-샤드/3계층 WRR/바이트 상한(#5340/#5345), `remote_relay_egress` 64 MiB HTTP 스트리밍·WS/SSE 다중화·`Resume` 커서 검증(`apply_resumed_cursor`)/콜드 재시작 시딩·원자적 자동 `Rekey`·`watch::Receiver<HostMode>`·TLS 1.3 고정·`MIN_RELAY_MAX_FRAME_BYTES` 검증(#5347/#5371) |
+| `S2-B0` (계약·모델 선행 확정) | 계층별 와이어 형식(22B Outer / 20B Inner + JSON/원시 바이트), 비대칭 Ed25519 JWKS(`kid`)/CRL/`epoch`, 경로별 17종 권한(`RemotePermissionBits`)·`RevokeAllOtherDevices`·런타임 E2EE 토글·`#4568` 동적 개방 조건 정본화 및 `remote_route_permission_model.rs` 전수 BFS 반례 0건 검증(#5372) |
 
 병합은 출시가 아니다. 기능 표지 `remote.encrypted`는 아직 `unavailable(disabled)`이다. 중계 서버 배포, 외부 감사, §5의 실기기·성능 수락 기준은 통과했다는 기록이 없다(`[미확인]`).
 
@@ -169,6 +190,7 @@
 - `design/model/src/bin/abort_model.rs`: 연결 단절(`transport_lost`)을 접수 성공이나 중단 완료로 오판하지 않는 불변식 유지 확인.
 - `design/model/src/bin/qa_lease_model.rs`: 연결 교체, 중복 임대, 노드 철회, 실행 중 잠자기, 늦은 증거 제출, 현재 활성 임대 재검증 시나리오 추가 및 반례 `0`건 확인.
 - `design/model/src/bin/remote_setup_binding_model.rs`: 원격 호스트 연결·세대별 셋업 판정·전용 프로필 결속·모바일 `/api/setup/*` 및 `PATCH /api/settings` 셋업 쓰기 차단·비-`normal` 모드 변이 차단(목표 설계 포함) 10종 가드 전수 BFS 및 1:1 반례 도달 확인(#5328, 반례 `0`건).
+- `design/model/src/bin/remote_route_permission_model.rs`: 경로별 17종 권한 교집합(`Device ∩ Route ∩ Link`), `relay.admin_config` 원격 기본 거부, 비-`normal` 모드 차단, 비대칭 Ed25519 JWKS `kid` 로테이션·폐기, CRL/`epoch` 철회, 티켓-기기 키 결속, 런타임 E2EE 토글, `remote.encrypted`(#4568) 동적 개방 조건, `RevokeAllOtherDevices`, 외곽 프레임 최소 크기(`16,442 B`) 10종 가드 전수 BFS 및 1:1 반례 도달 확인(#5372, 반례 `0`건).
 
 ### 5.2 필수 보안 수락 조건
 
