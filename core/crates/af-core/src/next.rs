@@ -704,7 +704,6 @@ impl State {
 
     // --- the Decision ---------------------------------------------------------------------
 
-    /// The Decision for the folded prefix.
     fn blocking_provider_slot(&self, exp: &crate::graph::Expanded) -> Option<&Slot> {
         let fans_out = exp.graph.nodes.iter().any(|n| n.kind == Kind::FanOut);
         let active = self.active_id();
@@ -732,6 +731,7 @@ impl State {
         }
     }
 
+    /// The Decision for the folded prefix.
     pub fn decide(&self) -> Decision {
         self.next_step().decision
     }
