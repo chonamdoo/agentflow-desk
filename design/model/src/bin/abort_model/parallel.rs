@@ -17,6 +17,8 @@ enum Gate {
     Cancel,
     Restart,
     Generation,
+    EStop,
+    PolicyGeneration,
     Atomic,
     Taint,
     Ceiling,
@@ -31,6 +33,8 @@ struct State {
     taint: u8,
     ceiling: u8,
     stale: bool,
+    estop: bool,
+    policy_generation: u8,
 }
 
 fn explore(n: u8, initial: (u8, u8), missing: Option<Gate>) -> Result<usize, Gate> {
@@ -44,6 +48,8 @@ fn explore(n: u8, initial: (u8, u8), missing: Option<Gate>) -> Result<usize, Gat
         taint: initial.0,
         ceiling: initial.1,
         stale: false,
+        estop: false,
+        policy_generation: 1,
     }];
     let mut seen = BTreeSet::new();
     while let Some(s) = queue.pop() {
@@ -62,6 +68,12 @@ fn explore(n: u8, initial: (u8, u8), missing: Option<Gate>) -> Result<usize, Gat
             });
         }
         if s.decision == Joined {
+            if s.estop {
+                return Err(Gate::EStop);
+            }
+            if s.policy_generation != 1 {
+                return Err(Gate::PolicyGeneration);
+            }
             if s.done != all || s.published != all {
                 return Err(Gate::Complete);
             }
@@ -76,6 +88,19 @@ fn explore(n: u8, initial: (u8, u8), missing: Option<Gate>) -> Result<usize, Gat
         }
         match s.decision {
             Open => {
+                if s.estop {
+                    queue.push(State {
+                        estop: false,
+                        policy_generation: 2,
+                        ..s
+                    });
+                } else {
+                    queue.push(State { estop: true, ..s });
+                    queue.push(State {
+                        policy_generation: 2,
+                        ..s
+                    });
+                }
                 for decision in [Failed, Cancelled, Interrupted] {
                     queue.push(State {
                         decision,
@@ -104,6 +129,16 @@ fn explore(n: u8, initial: (u8, u8), missing: Option<Gate>) -> Result<usize, Gat
                     next.published = next.done
                 }
                 if next.done == all || missing == Some(Gate::Complete) {
+                    if (s.estop && missing != Some(Gate::EStop))
+                        || (s.policy_generation != 1 && missing != Some(Gate::PolicyGeneration))
+                    {
+                        queue.push(State {
+                            decision: Interrupted,
+                            commits: 1,
+                            ..s
+                        });
+                        continue;
+                    }
                     next.commits += 1;
                     next.published = next.done;
                     if s.decision == Open {
@@ -137,6 +172,8 @@ pub fn check() -> bool {
         Gate::Cancel,
         Gate::Restart,
         Gate::Generation,
+        Gate::EStop,
+        Gate::PolicyGeneration,
         Gate::Atomic,
         Gate::Taint,
         Gate::Ceiling,
