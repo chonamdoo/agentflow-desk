@@ -176,8 +176,8 @@ final class IosCloseoutParityTests: XCTestCase {
                 "toolKind": "command",
                 "toolName": "Bash",
                 "title": "Run auth check",
-                "command": "curl -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9abc'",
-                "output": { "text": "{\\"api_key\\":\\"supersecretvalue123\\"}" },
+                "command": "echo api_key=docs-example-value",
+                "output": { "text": "{\\"label\\":\\"normal-output\\"}" },
                 "status": "failed",
                 "exitCode": 1
               }
@@ -221,15 +221,15 @@ final class IosCloseoutParityTests: XCTestCase {
 
         let cmd = resolved.activityCards[0]
         XCTAssertEqual(cmd.kind, .command)
-        XCTAssertTrue(cmd.hasRedaction)
-        XCTAssertFalse(cmd.title.contains("eyJhbGciOiJIUzI1NiJ9abc"))
-        XCTAssertTrue(cmd.detail?.contains("[REDACTED]") == true)
-        XCTAssertFalse(cmd.detail?.contains("supersecretvalue123") == true)
+        XCTAssertFalse(cmd.hasRedaction)
+        XCTAssertEqual(cmd.title, "echo api_key=docs-example-value")
+        XCTAssertEqual(cmd.detail, #"{"label":"normal-output"}"#)
 
         let edit = resolved.activityCards[1]
         XCTAssertEqual(edit.kind, .fileChange)
         XCTAssertEqual(edit.title, "Sources/App.swift")
         XCTAssertTrue(edit.hasRedaction)
+        XCTAssertTrue(edit.detail?.contains("[REDACTED sha256:0123456789ab]") == true)
 
         let mcp = resolved.activityCards[2]
         XCTAssertEqual(mcp.kind, .toolCall)

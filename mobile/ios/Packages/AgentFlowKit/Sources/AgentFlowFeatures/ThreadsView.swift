@@ -2525,42 +2525,32 @@ public struct BotLiveRunView: View {
         let phraseOrFull = (activeSelection?.isEmpty == false) ? (activeSelection ?? trimmedAnswer) : trimmedAnswer
         if canCompose {
             Section("이어서 하기") {
-                Button {
+                Button("이 답변으로 이어 묻기") {
                     insertBotSelectedQuote(phraseOrFull)
-                } label: {
-                    Label("이 답변으로 이어 묻기", systemImage: "text.quote")
                 }
                 .disabled(phraseOrFull.isEmpty)
             }
         }
         Section("복사하기") {
-            Button {
+            Button("선택 영역 복사") {
                 if let activeSelection, !activeSelection.isEmpty {
                     copyBotText(activeSelection)
                 }
-            } label: {
-                Label("선택 영역 복사", systemImage: "selection.pin.in.out")
             }
             .disabled(activeSelection?.isEmpty != false)
-            Button {
+            Button("답변 복사") {
                 copyBotText(message.content)
-            } label: {
-                Label("답변 복사", systemImage: "doc.on.doc")
             }
             .disabled(trimmedAnswer.isEmpty)
         }
         Section("봇") {
             if botSummary != nil {
-                Button {
+                Button("봇 설정 열기") {
                     showsBotSettings = true
-                } label: {
-                    Label("봇 설정 열기", systemImage: "gearshape")
                 }
             }
-            Button {
+            Button("봇 ID 복사") {
                 copyBotText(botId)
-            } label: {
-                Label("봇 ID 복사", systemImage: "number")
             }
         }
     }
@@ -2657,7 +2647,7 @@ public struct BotLiveRunView: View {
                 Text(UserFacingCopy.pauseThisBotScopeNotice(botName: botName))
             }
             .alert(UserFacingCopy.deleteBotConfirmTitle, isPresented: $deleteAlertPresented) {
-                Button("삭제") {
+                Button("삭제", role: .destructive) {
                     onDeleteBot?()
                 }
                 Button("취소", role: .cancel) {}
