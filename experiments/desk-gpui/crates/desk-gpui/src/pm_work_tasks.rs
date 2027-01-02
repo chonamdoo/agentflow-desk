@@ -1654,7 +1654,7 @@ pub fn render_pm_work_task_list_panel(
             .p(px(space::S2_5U))
             .rounded(px(radius::MD))
             .bg(rgb(palette.s2))
-            .border_1()
+            .border(px(crate::theme::border::HAIRLINE))
             .border_color(rgba(palette.line))
             .flex()
             .flex_col()
@@ -1938,162 +1938,49 @@ pub fn render_pm_work_task_list_panel(
             .team
             .as_ref()
             .is_some_and(WorkTaskTeamSummary::is_timeout_stopped);
-        let skill_badge_row = task.skill_evidence.as_ref().map(|ev| {
-            let (ev_label, ev_tone) = skill_evidence_status_meta(ev, lang);
-            let (sub_label, sub_tone) = result_submission_meta(task, lang);
-            let mut badges = div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(space::S1U))
-                .child(render_compact_chip(
-                    format!("{}: {ev_label}", lang.text("스킬", "Skills")),
-                    ev_tone,
-                    palette,
-                ));
-            if ev.is_selective_unsupported() {
-                badges = badges.child(render_compact_chip(
-                    lang.text("선택형 미지원", "Selective unsupported")
-                        .to_string(),
-                    StatusTone::Needs,
-                    palette,
-                ));
-            }
-            badges.child(render_compact_chip(
-                sub_label.to_string(),
-                sub_tone,
-                palette,
-            ))
-        });
+        if task_budget_limit {
+            meta_parts.push(
+                lang.text("한도 도달 · 100만 추가 가능", "Limit reached · +1M")
+                    .to_string(),
+            );
+        } else if task_timeout_stopped {
+            meta_parts.push(lang.text("시간 초과", "Timed out").to_string());
+        }
+        if task_unconfirmed {
+            meta_parts.push(lang.text("확인할 수 없음", "Unconfirmed").to_string());
+        }
+        if let Some(ev) = task.skill_evidence.as_ref() {
+            let (ev_label, _) = skill_evidence_status_meta(ev, lang);
+            meta_parts.push(format!("{}: {ev_label}", lang.text("스킬", "Skills")));
+        }
         let open_target = task.session_id.clone().map(|sid| (task.id.clone(), sid));
         let on_open = Arc::clone(&callbacks.on_open_task);
-        let row = div()
-            .id(SharedString::from(format!("pm-work-task-row-{}", task.id)))
-            .w_full()
-            .flex_shrink_0()
-            .px(px(space::S1_5U))
-            .py(px(space::S2_5U))
-            .border_b_1()
-            .border_color(rgba(palette.line))
-            .flex()
-            .flex_col()
-            .gap(px(space::S1U))
-            .bg(if is_active {
-                rgba(palette.sel)
-            } else {
-                crate::theme::transparent()
-            })
-            .when(open_target.is_some(), |d| {
-                d.cursor_pointer().hover(|s| s.bg(rgba(palette.hov)))
-            })
-            .when_some(open_target, |d, (tid, sid)| {
-                d.on_click(move |_, window, cx| on_open(tid.clone(), sid.clone(), window, cx))
-            })
-            .child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(type_scale::UI))
-                            .line_height(px(type_scale::LH_UI))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .child(sanitize_pm_display_text(&task.title)),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .text_size(px(type_scale::XS2))
-                            .line_height(px(type_scale::LH_XS2))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(tone_color(tone, palette))
-                            .child(status_label),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .whitespace_nowrap()
-                    .truncate()
-                    .text_size(px(type_scale::XS2))
-                    .line_height(px(type_scale::LH_XS2))
-                    .text_color(rgb(palette.fg3))
-                    .child(meta_parts.join(" · ")),
-            )
-            .when(
-                task_budget_limit || task_timeout_stopped || task_unconfirmed,
-                |d| {
-                    let mut flags = div().w_full().flex().flex_wrap().gap(px(space::S1U));
-                    if task_budget_limit {
-                        flags = flags.child(render_compact_chip(
-                            lang.text("한도 도달 · 100만을 더 쓸 수 있어요", "Limit reached · +1M")
-                                .to_string(),
-                            StatusTone::Needs,
-                            palette,
-                        ));
-                    } else if task_timeout_stopped {
-                        flags = flags.child(render_compact_chip(
-                            lang.text("시간 초과", "Timed out").to_string(),
-                            StatusTone::Needs,
-                            palette,
-                        ));
-                    }
-                    if task_unconfirmed {
-                        flags = flags.child(render_compact_chip(
-                            lang.text("확인할 수 없음", "Unconfirmed").to_string(),
-                            StatusTone::Needs,
-                            palette,
-                        ));
-                    }
-                    d.child(flags)
-                },
-            )
-            .when_some(skill_badge_row, |d, badges| d.child(badges))
-            .when(
-                task.reason
-                    .as_deref()
-                    .is_some_and(is_blocked_work_task_reason),
-                |d| {
-                    let on_unblock = Arc::clone(&callbacks.on_unblock);
-                    let action = task
-                        .unblock
-                        .clone()
-                        .zip(unblock_label(task.unblock.as_deref(), lang));
-                    d.child(
-                        div()
-                            .w_full()
-                            .text_size(px(type_scale::XS2))
-                            .line_height(px(type_scale::LH_XS2))
-                            .text_color(rgb(palette.fg2))
-                            .child(sanitize_pm_display_text(
-                                task.activity.as_deref().unwrap_or_default(),
-                            )),
-                    )
-                    .when_some(action, |d, (target, label)| {
-                        d.child(div().flex().items_center().child(action_button(
-                            format!("pm-work-task-unblock-{}", task.id),
-                            label,
-                            false,
-                            true,
-                            palette,
-                            move |window, cx| {
-                                cx.stop_propagation();
-                                on_unblock(target.clone(), window, cx);
-                            },
-                        )))
-                    })
-                },
-            );
+        let row_tone = match tone {
+            StatusTone::Running => crate::ui_components::nara::PmTaskStatusTone::Running,
+            StatusTone::Needs => crate::ui_components::nara::PmTaskStatusTone::Waiting,
+            StatusTone::Done => crate::ui_components::nara::PmTaskStatusTone::Done,
+            StatusTone::Failed | StatusTone::Refusal => {
+                crate::ui_components::nara::PmTaskStatusTone::Failed
+            }
+            _ => crate::ui_components::nara::PmTaskStatusTone::Idle,
+        };
+        let row = crate::ui_components::nara::render_pm_task_row(
+            crate::ui_components::nara::PmTaskRowSpec {
+                task_id: task.id.clone(),
+                title: sanitize_pm_display_text(&task.title),
+                status_label: status_label.to_string(),
+                status_tone: row_tone,
+                summary: meta_parts.join(" · "),
+                selected: is_active,
+                interactive: open_target.is_some(),
+                on_open_detail: open_target.map(|(tid, sid)| {
+                    std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
+                        on_open(tid.clone(), sid.clone(), window, cx);
+                    }) as crate::ui_components::nara::ClosedSlotCallback
+                }),
+            },
+            palette,
+        );
         list_col = list_col.child(row);
     }
     root.child(list_col)
@@ -2116,6 +2003,7 @@ pub struct PmWorkTaskBackBarCallbacks {
     pub on_toggle_menu: Arc<dyn Fn(&mut Window, &mut App) + 'static>,
     pub on_mutate: Arc<dyn Fn(String, PmWorkTaskMutationAction, &mut Window, &mut App) + 'static>,
     pub on_continue_team: Option<Arc<dyn Fn(String, &mut Window, &mut App) + 'static>>,
+    pub on_unblock: Option<Arc<dyn Fn(String, &mut Window, &mut App) + 'static>>,
 }
 
 pub fn render_pm_work_task_back_bar(
@@ -2253,6 +2141,21 @@ pub fn render_pm_work_task_back_bar(
             }
         });
 
+    let unblock_action = props
+        .task
+        .filter(|task| {
+            !props.is_past_attempt
+                && task
+                    .reason
+                    .as_deref()
+                    .is_some_and(is_blocked_work_task_reason)
+        })
+        .and_then(|task| {
+            task.unblock
+                .clone()
+                .zip(unblock_label(task.unblock.as_deref(), lang))
+        });
+
     let mut right = div().relative().flex().items_center().flex_shrink_0();
     if let Some((task_id, action, action_label, icon)) = action_btn {
         let on_mutate = Arc::clone(&callbacks.on_mutate);
@@ -2277,6 +2180,7 @@ pub fn render_pm_work_task_back_bar(
             ));
         } else {
             let on_toggle = Arc::clone(&callbacks.on_toggle_menu);
+            let on_unblock_cb = callbacks.on_unblock.clone();
             right = right
                 .child(
                     div()
@@ -2307,8 +2211,11 @@ pub fn render_pm_work_task_back_bar(
                             .p(px(space::S1U))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.surface_card))
-                            .border_1()
+                            .border(px(crate::theme::border::HAIRLINE))
                             .border_color(rgba(palette.line))
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::S0_5U))
                             .child(
                                 div()
                                     .id("pm-task-more-action")
@@ -2341,10 +2248,88 @@ pub fn render_pm_work_task_back_bar(
                                         })),
                                     ))
                                     .child(action_label),
+                            )
+                            .when_some(
+                                unblock_action.clone().zip(on_unblock_cb),
+                                |menu, ((target, label), cb)| {
+                                    menu.child(
+                                        div()
+                                            .id("pm-task-more-unblock")
+                                            .h(px(crate::theme::component_size::CONTROL_SM))
+                                            .px(px(space::S2_5U))
+                                            .rounded(px(radius::SM))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(space::S1_5U))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgba(palette.hov)))
+                                            .on_click(move |_, window, cx| {
+                                                cb(target.clone(), window, cx);
+                                            })
+                                            .text_size(px(type_scale::UI))
+                                            .text_color(rgb(palette.fg))
+                                            .child(label),
+                                    )
+                                },
                             ),
                     )
                 });
         }
+    } else if let Some(((target, label), on_unblock_cb)) = unblock_action.zip(callbacks.on_unblock)
+    {
+        let on_toggle = Arc::clone(&callbacks.on_toggle_menu);
+        right = right
+            .child(
+                div()
+                    .id("pm-task-more-toggle")
+                    .cursor_pointer()
+                    .h(px(crate::theme::component_size::CONTROL_SM))
+                    .w(px(crate::theme::component_size::CONTROL_SM))
+                    .rounded(px(radius::SM))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(rgba(palette.hov)))
+                    .on_click(move |_, window, cx| on_toggle(window, cx))
+                    .child(icon_svg(
+                        IconName::Dots,
+                        space::S3_5U,
+                        Hsla::from(rgb(palette.fg2)),
+                    )),
+            )
+            .when(props.menu_open, |d| {
+                d.child(
+                    div()
+                        .id("pm-task-more-menu")
+                        .absolute()
+                        .right_0()
+                        .top(px(crate::theme::component_size::CONTROL_SM + space::S1U))
+                        .min_w(px(space::both_sides(space::S9U)))
+                        .p(px(space::S1U))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.surface_card))
+                        .border(px(crate::theme::border::HAIRLINE))
+                        .border_color(rgba(palette.line))
+                        .child(
+                            div()
+                                .id("pm-task-more-unblock")
+                                .h(px(crate::theme::component_size::CONTROL_SM))
+                                .px(px(space::S2_5U))
+                                .rounded(px(radius::SM))
+                                .flex()
+                                .items_center()
+                                .gap(px(space::S1_5U))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(palette.hov)))
+                                .on_click(move |_, window, cx| {
+                                    on_unblock_cb(target.clone(), window, cx);
+                                })
+                                .text_size(px(type_scale::UI))
+                                .text_color(rgb(palette.fg))
+                                .child(label),
+                        ),
+                )
+            });
     }
 
     div()
@@ -2437,7 +2422,7 @@ pub fn render_pm_work_task_decision_card(
             .p(px(space::S3U))
             .rounded(px(radius::LG))
             .bg(rgb(palette.lift))
-            .border_1()
+            .border(px(crate::theme::border::HAIRLINE))
             .border_color(if is_send || is_send_check {
                 palette.tint_border(palette.needs)
             } else {
@@ -2897,7 +2882,7 @@ fn render_compact_chip(label: String, tone: StatusTone, palette: &'static ThemeP
         .py(px(space::S0_5U))
         .rounded(px(radius::SM))
         .bg(bg)
-        .border_1()
+        .border(px(crate::theme::border::HAIRLINE))
         .border_color(border)
         .text_size(px(type_scale::XS3))
         .font_weight(FontWeight::MEDIUM)
@@ -2949,7 +2934,7 @@ fn render_skill_evidence_panel(
         .p(px(space::S2_5U))
         .rounded(px(radius::MD))
         .bg(rgb(palette.s2))
-        .border_1()
+        .border(px(crate::theme::border::HAIRLINE))
         .border_color(rgba(palette.line))
         .flex()
         .flex_col()
@@ -3231,7 +3216,7 @@ pub fn render_pm_work_task_mobile_pill(
                 .px(px(space::S3_5U))
                 .rounded(px(radius::PILL))
                 .bg(rgb(palette.lift))
-                .border_1()
+                .border(px(crate::theme::border::HAIRLINE))
                 .border_color(rgba(palette.line))
                 .flex()
                 .items_center()

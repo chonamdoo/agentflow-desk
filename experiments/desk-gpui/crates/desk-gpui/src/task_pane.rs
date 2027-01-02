@@ -2674,22 +2674,40 @@ impl TaskListPane {
             Some("⌘ ,"),
             palette,
         )
-        .when_some(self.update_notice_version.as_deref(), |el, _version| {
+        .when_some(self.update_notice_version.as_deref(), |el, version| {
             let dot =
                 crate::app_updates::render_update_notice_dot("sidebar-update-notice", palette);
+            let show_cli_tag = version.starts_with("cli:") || version.contains("cli");
             el.child(
                 div()
                     .flex_shrink_0()
-                    .when_some(settings_probe, |wrap, probe| {
-                        wrap.on_children_prepainted(move |children, _, _| {
-                            if let Ok(mut map) = probe.lock()
-                                && let Some(bounds) = children.first().copied()
-                            {
-                                map.insert("sidebar-update-notice", bounds);
-                            }
-                        })
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S1U))
+                    .when(show_cli_tag, |wrap| {
+                        wrap.child(
+                            div()
+                                .id("sidebar-update-cli-tag")
+                                .text_size(px(type_scale::XS3))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.amb))
+                                .child("CLI"),
+                        )
                     })
-                    .child(dot),
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .when_some(settings_probe, |wrap, probe| {
+                                wrap.on_children_prepainted(move |children, _, _| {
+                                    if let Ok(mut map) = probe.lock()
+                                        && let Some(bounds) = children.first().copied()
+                                    {
+                                        map.insert("sidebar-update-notice", bounds);
+                                    }
+                                })
+                            })
+                            .child(dot),
+                    ),
             )
         })
         .tab_index(0)
@@ -3085,7 +3103,7 @@ impl TaskListPane {
                         .min_h(px(component_size::CONTROL_MD))
                         .flex_shrink_0()
                         .pl(px(space::S2U))
-                        .pr(px(space::S0_5U))
+                        .pr(px(space::S2U))
                         .py(px(space::S1U))
                         .rounded(px(radius::MD))
                         .bg(if is_active {

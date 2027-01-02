@@ -3552,6 +3552,9 @@ mod tests {
                 supports_effort: false,
                 discovery_status: None,
                 discovery_error: None,
+                discovery_failure_kind: None,
+                omitted_model_count: 0,
+                omitted_model_reasons: Vec::new(),
                 dropped_models: Default::default(),
             }],
             |_| false,
@@ -4106,6 +4109,9 @@ mod tests {
             ],
             discovery_status: Some("live".into()),
             discovery_error: None,
+            discovery_failure_kind: None,
+            omitted_model_count: 0,
+            omitted_model_reasons: Vec::new(),
             dropped_models: Default::default(),
         }]);
 
@@ -4202,6 +4208,9 @@ mod tests {
                 models: claude_models,
                 discovery_status: Some("live".into()),
                 discovery_error: None,
+                discovery_failure_kind: None,
+                omitted_model_count: 0,
+                omitted_model_reasons: Vec::new(),
                 dropped_models: Default::default(),
             },
             PickerProvider {
@@ -4211,6 +4220,9 @@ mod tests {
                 models: vec![],
                 discovery_status: Some("live".into()),
                 discovery_error: None,
+                discovery_failure_kind: None,
+                omitted_model_count: 0,
+                omitted_model_reasons: Vec::new(),
                 dropped_models: Default::default(),
             },
         ];
@@ -4261,6 +4273,9 @@ mod tests {
             models: vec![],
             discovery_status: Some("failed".into()),
             discovery_error: Some("offline".into()),
+            discovery_failure_kind: None,
+            omitted_model_count: 0,
+            omitted_model_reasons: Vec::new(),
             dropped_models: Default::default(),
         }];
         state.set_runner_catalog(failed_catalog, |_| false);
@@ -4278,6 +4293,9 @@ mod tests {
             models: vec![],
             discovery_status: Some("pending".into()),
             discovery_error: None,
+            discovery_failure_kind: None,
+            omitted_model_count: 0,
+            omitted_model_reasons: Vec::new(),
             dropped_models: Default::default(),
         }];
         state.set_runner_catalog(pending_catalog, |_| false);
@@ -4302,6 +4320,9 @@ mod tests {
             }],
             discovery_status: Some("live".into()),
             discovery_error: None,
+            discovery_failure_kind: None,
+            omitted_model_count: 0,
+            omitted_model_reasons: Vec::new(),
             dropped_models: Default::default(),
         }];
         state.set_runner_catalog(populated_missing_catalog, |_| false);
@@ -4605,6 +4626,9 @@ mod tests {
             }],
             discovery_status: Some("live".to_string()),
             discovery_error: None,
+            discovery_failure_kind: None,
+            omitted_model_count: 0,
+            omitted_model_reasons: Vec::new(),
             dropped_models: Default::default(),
         }]);
         state.apply_compositions(AfCompositionListResponse {

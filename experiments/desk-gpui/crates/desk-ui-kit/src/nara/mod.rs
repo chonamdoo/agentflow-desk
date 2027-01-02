@@ -1,5 +1,6 @@
 mod bot_face;
 mod chat_parts;
+pub mod closed_slots;
 mod copy_labels;
 pub mod question_dock;
 pub mod responsive_fold;
@@ -26,6 +27,13 @@ pub use chat_parts::{
     NaraMessage, NaraNote, NaraOutputTile, NaraRunLine, nara_ask, nara_context_handoff, nara_flow,
     nara_input, nara_msg, nara_note, nara_note_with_actions, nara_note_with_detail_and_actions,
     nara_out, nara_out_with_slots, nara_page_note, nara_run, should_show_queued_after_turn,
+};
+pub use closed_slots::{
+    ApprovalWarningKind, ApprovalWarningReason, ApprovalWarningSpec, AttentionToastSpec,
+    AttentionToastTone, ClosedSlotCallback, ClosedSlotHoverCallback, ConfirmDangerDialogSpec,
+    PmTaskRowSpec, PmTaskStatusTone, ThreadScheduleRowSpec, compact_toast_line,
+    dedup_approval_warning_reasons, render_approval_warning, render_attention_toast_slot,
+    render_confirm_danger_dialog, render_pm_task_row, render_thread_schedule_row,
 };
 pub use copy_labels::{
     NaraAutonomyLevel, NaraLimitResumeReason, NaraSentItem, NaraSentStatus, NaraStalledReason,

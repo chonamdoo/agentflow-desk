@@ -89,6 +89,31 @@ pub struct SessionToolApprovalRecord {
     pub execution_cwd: Option<String>,
     #[serde(default)]
     pub notice: Option<String>,
+    #[serde(default)]
+    pub security_warning: Option<String>,
+}
+
+pub const DEFAULT_SECURITY_WARNING_FALLBACK: &str = "Security warning reported by provider";
+
+impl SessionToolApprovalRecord {
+    pub fn security_warning_text(&self) -> Option<&str> {
+        self.security_warning.as_deref().map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                DEFAULT_SECURITY_WARNING_FALLBACK
+            } else {
+                trimmed
+            }
+        })
+    }
+
+    pub fn has_security_warning(&self) -> bool {
+        self.security_warning.is_some()
+    }
+
+    pub fn allows_auto_approval(&self) -> bool {
+        !self.has_security_warning()
+    }
 }
 
 const fn unknown_risk_level() -> ToolApprovalRiskLevel {
@@ -244,7 +269,8 @@ mod tests {
                 "createdAt": "2026-12-23T10:00:00+00:00",
                 "expiresAt": "2026-12-23T10:02:00+00:00",
                 "decidedAt": null,
-                "consumedAt": null
+                "consumedAt": null,
+                "securityWarning": "Untrusted command parameter detected"
             }],
             "items": []
         }))
@@ -256,6 +282,18 @@ mod tests {
             ToolApprovalRiskLevel::Medium
         );
         assert_eq!(listed.approvals[0].tool_input["command"], "make check");
+        assert_eq!(
+            listed.approvals[0].security_warning_text(),
+            Some("Untrusted command parameter detected")
+        );
+        assert!(!listed.approvals[0].allows_auto_approval());
+        let mut blank_warn = listed.approvals[0].clone();
+        blank_warn.security_warning = Some("   ".to_string());
+        assert_eq!(
+            blank_warn.security_warning_text(),
+            Some(DEFAULT_SECURITY_WARNING_FALLBACK)
+        );
+        assert!(!blank_warn.allows_auto_approval());
     }
 
     #[test]

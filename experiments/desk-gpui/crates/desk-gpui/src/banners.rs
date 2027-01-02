@@ -564,11 +564,44 @@ pub fn render_remote_attach_card(
     render_remote_attach_card_with_local_switch(progress, palette, on_retry, None)
 }
 
+pub fn is_host_key_mismatch_error(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("host key verification failed")
+        || lower.contains("known_hosts")
+        || raw.contains("원격 호스트 키 확인에 실패")
+}
+
+fn progress_has_host_key_mismatch(progress: &RemoteAttachProgress) -> bool {
+    let step_mismatch = [
+        &progress.step_destination,
+        &progress.step_issue_code,
+        &progress.step_forward,
+        &progress.step_verify_exchange,
+    ]
+    .into_iter()
+    .any(|state| matches!(state, RemoteAttachStepState::Failed(msg) if is_host_key_mismatch_error(msg)));
+    let notice_mismatch = progress
+        .fallback_prevented_notice
+        .as_deref()
+        .is_some_and(is_host_key_mismatch_error);
+    step_mismatch || notice_mismatch
+}
+
 pub fn render_remote_attach_card_with_local_switch(
     progress: &RemoteAttachProgress,
     palette: &'static ThemePalette,
     on_retry: impl Fn() + 'static,
     on_switch_local: Option<Box<dyn Fn()>>,
+) -> Div {
+    render_remote_attach_card_with_actions(progress, palette, on_retry, on_switch_local, None)
+}
+
+pub fn render_remote_attach_card_with_actions(
+    progress: &RemoteAttachProgress,
+    palette: &'static ThemePalette,
+    on_retry: impl Fn() + 'static,
+    on_switch_local: Option<Box<dyn Fn()>>,
+    on_edit_destination: Option<Box<dyn Fn()>>,
 ) -> Div {
     let (action_bg, action_fg) = primary_action_style(palette, true);
     let remote_port = progress.remote_port.unwrap_or(DEFAULT_REMOTE_ATTACH_PORT);
@@ -676,7 +709,6 @@ pub fn render_remote_attach_card_with_local_switch(
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .truncate()
                                 .font_family(crate::theme::MONO_FONT_FAMILY)
                                 .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.fg3))
@@ -715,7 +747,7 @@ pub fn render_remote_attach_card_with_local_switch(
                 .py(px(space::S2_5U))
                 .rounded(px(radius::LG))
                 .bg(rgb(palette.s2))
-                .border_1()
+                .border(px(crate::theme::border::HAIRLINE))
                 .border_color(rgba(palette.line))
                 .shadow(palette.lift_1())
                 .flex()
@@ -735,7 +767,7 @@ pub fn render_remote_attach_card_with_local_switch(
                                 .flex_shrink_0()
                                 .rounded(px(radius::PILL))
                                 .bg(step_bg)
-                                .border_1()
+                                .border(px(crate::theme::border::HAIRLINE))
                                 .border_color(step_border)
                                 .flex()
                                 .items_center()
@@ -781,7 +813,7 @@ pub fn render_remote_attach_card_with_local_switch(
                 .py(px(space::S2_5U))
                 .rounded(px(radius::LG))
                 .bg(danger_bg)
-                .border_1()
+                .border(px(crate::theme::border::HAIRLINE))
                 .border_color(danger_border)
                 .flex()
                 .items_start()
@@ -806,7 +838,7 @@ pub fn render_remote_attach_card_with_local_switch(
             .py(px(space::legacy::PX9))
             .rounded(px(radius::LG))
             .bg(rgb(palette.sunk))
-            .border_1()
+            .border(px(crate::theme::border::HAIRLINE))
             .border_color(rgba(palette.line))
             .flex()
             .items_center()
@@ -829,10 +861,33 @@ pub fn render_remote_attach_card_with_local_switch(
         let mut actions = div()
             .flex_shrink_0()
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_end()
             .gap(px(space::S2U))
             .pt(px(space::S0_5U));
+        if progress.failed_stage().is_some()
+            && !progress_has_host_key_mismatch(progress)
+            && let Some(edit_dest) = on_edit_destination
+        {
+            actions = actions.child(
+                div()
+                    .id("remote-attach-edit-destination-btn")
+                    .px(px(space::S3U))
+                    .py(px(space::legacy::PX7))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s2))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .border(px(crate::theme::border::HAIRLINE))
+                    .border_color(rgba(palette.line2))
+                    .text_color(rgb(palette.fg))
+                    .text_size(px(type_scale::legacy::T12))
+                    .font_weight(FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .on_click(move |_, _, _| edit_dest())
+                    .child("주소 수정"),
+            );
+        }
         if let Some(switch_local) = on_switch_local {
             actions = actions.child(
                 div()
@@ -842,7 +897,7 @@ pub fn render_remote_attach_card_with_local_switch(
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s2))
                     .hover(|s| s.bg(rgb(palette.s3)))
-                    .border_1()
+                    .border(px(crate::theme::border::HAIRLINE))
                     .border_color(rgba(palette.line2))
                     .text_color(rgb(palette.fg))
                     .text_size(px(type_scale::legacy::T12))
@@ -1303,7 +1358,7 @@ mod tests {
 
     use super::{
         disconnect_banner_detail, format_connection_error_ko, format_disconnect_header_line,
-        format_disconnect_reason_ko, has_http_status_token, host_note,
+        format_disconnect_reason_ko, has_http_status_token, host_note, is_host_key_mismatch_error,
         remote_attach_step_error_detail,
     };
     use crate::surface_state::{ConnectionHealth, HostModeState};
@@ -1569,6 +1624,11 @@ mod tests {
         let host_key_raw = "2단계(일회용 코드 발급) 실패 — 로컬 서버를 대신 띄우지 않았습니다: Host key verification failed.";
         let host_key_card = remote_attach_step_error_detail(host_key_raw);
         assert!(host_key_card.starts_with("원격 호스트 키 확인에 실패"));
+        assert!(is_host_key_mismatch_error(host_key_raw));
+        assert!(is_host_key_mismatch_error(&host_key_card));
+        assert!(!is_host_key_mismatch_error(
+            "3단계(SSH 포워드 및 헬스 확인) 실패: IO error: Connection refused (os error 61)"
+        ));
 
         let unknown_stage_raw = "2단계(일회용 코드 발급) 실패 — 로컬 서버를 대신 띄우지 않았습니다: custom remote helper exited with code 9";
         assert_eq!(

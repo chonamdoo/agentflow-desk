@@ -271,6 +271,7 @@ pub enum RealtimeNotice {
         session_id: String,
         approval_id: Option<String>,
         event_type: String,
+        security_warning: Option<String>,
     },
     SessionSecretRequestUpdated {
         session_id: String,
@@ -323,6 +324,7 @@ pub enum RealtimeNotice {
         run_id: Option<String>,
         event_type: String,
     },
+    WorkflowTrialUpdated(crate::workflows::WorkflowTrialUpdatedPayload),
     RoomMessage {
         room_id: String,
         chain_id: Option<String>,
@@ -1706,6 +1708,15 @@ pub fn classify_realtime_event_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNo
                     session_id,
                     approval_id: extract_non_empty_str(payload, &["approvalId", "approval_id"]),
                     event_type: ty.to_string(),
+                    security_warning: extract_non_empty_str(
+                        payload,
+                        &["securityWarning", "security_warning"],
+                    )
+                    .or_else(|| {
+                        payload.get("approval").and_then(|a| {
+                            extract_non_empty_str(a, &["securityWarning", "security_warning"])
+                        })
+                    }),
                 })
                 .into_iter()
                 .collect()
@@ -1775,6 +1786,14 @@ pub fn classify_realtime_event_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNo
                 automation_id,
                 event_type: ty.to_string(),
             }]
+        }
+        "workflow.trial.updated" => {
+            serde_json::from_value::<crate::workflows::WorkflowTrialUpdatedPayload>(payload.clone())
+                .ok()
+                .filter(|p| !p.bot_id.trim().is_empty() && !p.trial_id.trim().is_empty())
+                .map(RealtimeNotice::WorkflowTrialUpdated)
+                .into_iter()
+                .collect()
         }
         ty if ty.starts_with("workflow.") => vec![RealtimeNotice::WorkflowUpdated {
             bot_id: extract_bot_id(payload),

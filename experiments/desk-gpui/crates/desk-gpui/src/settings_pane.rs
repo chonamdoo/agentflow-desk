@@ -3428,6 +3428,7 @@ impl SettingsPane {
                 &u.cli_update_summary,
                 &self.deferred_cli_versions,
             )
+            .map(|ver| format!("cli:{ver}"))
         })
     }
 
@@ -7745,7 +7746,7 @@ impl SettingsPane {
                     .p(px(space::S3U))
                     .rounded(px(radius::LG))
                     .bg(card_bg)
-                    .border_1()
+                    .border(px(border::HAIRLINE))
                     .border_color(card_border)
                     .hover(|s| s.bg(rgb(palette.s3)))
                     .cursor_pointer()
@@ -7879,7 +7880,7 @@ impl SettingsPane {
                     .p(px(space::S3U))
                     .rounded(px(radius::LG))
                     .bg(card_bg)
-                    .border_1()
+                    .border(px(border::HAIRLINE))
                     .border_color(card_border)
                     .hover(|s| s.bg(rgb(palette.s3)))
                     .cursor_pointer()
@@ -10146,7 +10147,54 @@ this.spawn_update_action(cx, async move {
                 "Manage whether remote access is allowed and its password.",
             )),
         );
+        let remote_encrypted_avail =
+            desk_protocol::is_remote_encrypted_available(self.capabilities.as_ref());
+        let remote_encrypted_hint = if remote_encrypted_avail {
+            lang.text(
+                "서버 기능 표지(remote.encrypted)가 활성화되어 종단 간 암호화 중계(인바운드 포트 0개)를 사용할 수 있습니다.",
+                "Server capability remote.encrypted is available for zero-inbound E2EE relay.",
+            )
+            .to_string()
+        } else {
+            let reason_label = self
+                .capabilities
+                .as_ref()
+                .and_then(|c| c.items.get(desk_protocol::REMOTE_ENCRYPTED_CAPABILITY_ID))
+                .and_then(|state| match state {
+                    CapabilityState::Unavailable { reason } => {
+                        Some(capability_reason(*reason, lang))
+                    }
+                    CapabilityState::Available => None,
+                })
+                .unwrap_or_else(|| lang.text("미개방", "Unavailable"));
+            lang_format!(
+                lang,
+                "서버 기능 표지(remote.encrypted) 상태: {reason_label}. 서버에서 활성화될 때까지 암호화 원격 페어링이 잠깁니다.",
+                "Server capability remote.encrypted: {reason_label}. Encrypted remote pairing stays locked until enabled."
+            )
+        };
         net_card = net_card
+            .child(Self::render_setting_row(
+                palette,
+                lang.text("원격 암호화 중계 (E2EE)", "Encrypted remote relay (E2EE)"),
+                Some(remote_encrypted_hint),
+                div()
+                    .id("settings-remote-encrypted-capability")
+                    .child(status_pill(
+                        palette,
+                        if remote_encrypted_avail { "✓" } else { "○" },
+                        if remote_encrypted_avail {
+                            lang.text("사용 가능", "Available")
+                        } else {
+                            lang.text("잠김", "Locked")
+                        },
+                        if remote_encrypted_avail {
+                            StatusTone::Done
+                        } else {
+                            StatusTone::Idle
+                        },
+                    )),
+            ))
             .child(Self::render_setting_row(
                 palette,
                 lang.text("원격 HTTP 접속 허용", "Allow remote HTTP access"),
@@ -11927,6 +11975,9 @@ mod tests {
             display_name: "Alpha".into(),
             discovery_status: None,
             discovery_error: None,
+            discovery_failure_kind: None,
+            omitted_model_count: 0,
+            omitted_model_reasons: Vec::new(),
             supports_effort: true,
             models: vec![model("first", false), model("default", true)],
             dropped_models: Default::default(),

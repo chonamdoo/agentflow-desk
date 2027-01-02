@@ -1442,7 +1442,7 @@ impl RenderOnce for SessionQuestionTextInput {
             .h(height)
             .rounded(px(radius::legacy::R6))
             .bg(rgb(self.palette.sunk))
-            .border_1()
+            .border(px(crate::theme::border::HAIRLINE))
             .border_color(border_color)
             .cursor_text()
             .on_mouse_down(
@@ -1948,21 +1948,21 @@ fn render_question_card_with_origin<V: 'static>(
                         })
                 }),
             |d| {
-                d.child(
-                    div()
-                        .w_full()
-                        .min_w(px(crate::theme::nara_layout::ZERO_PX))
-                        .flex_shrink_0()
-                        .px(px(space::S2_5U))
-                        .py(px(space::S1_5U))
-                        .rounded(px(radius::SM))
-                        .bg(palette.tint_bg(palette.needs))
-                        .border_1()
-                        .border_color(palette.tint_border(palette.needs))
-                        .text_size(px(type_scale::XS2))
-                        .text_color(rgb(palette.needs))
-                        .child(crate::thread_pane::session_tool_approvals::HIDDEN_BIDI_NOTICE),
-                )
+                d.children(crate::ui_components::nara::render_approval_warning(
+                    crate::ui_components::nara::ApprovalWarningSpec {
+                        request_id: format!("question-card-{}", meta.request_id),
+                        reasons: vec![crate::ui_components::nara::ApprovalWarningReason::new(
+                            crate::ui_components::nara::ApprovalWarningKind::HiddenChars,
+                            crate::thread_pane::session_tool_approvals::HIDDEN_BIDI_NOTICE,
+                        )],
+                        raw_expanded: false,
+                        lang: crate::ui_components::nara::NaraDisplayLang::Ko,
+                        review_action_label: None,
+                        on_toggle_raw: None,
+                        on_review: None,
+                    },
+                    palette,
+                ))
             },
         );
 
@@ -1976,7 +1976,7 @@ fn render_question_card_with_origin<V: 'static>(
                     .py(px(space::S2U))
                     .rounded(px(radius::SM))
                     .bg(palette.tint_bg(palette.failed))
-                    .border_1()
+                    .border(px(crate::theme::border::HAIRLINE))
                     .border_color(palette.tint_border(palette.failed))
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.failed))
@@ -2373,7 +2373,7 @@ fn render_question_card_with_origin<V: 'static>(
                         .py(px(space::S2U))
                         .rounded(px(radius::SM))
                         .bg(rgb(palette.sunk))
-                        .border_1()
+                        .border(px(crate::theme::border::HAIRLINE))
                         .border_color(rgba(palette.line))
                         .text_size(px(type_scale::BODY))
                         .text_color(rgb(palette.fg2))
@@ -2418,7 +2418,7 @@ fn render_question_card_with_origin<V: 'static>(
                 .py(px(space::S1_5U))
                 .rounded(px(radius::SM))
                 .bg(palette.tint_bg(palette.failed))
-                .border_1()
+                .border(px(crate::theme::border::HAIRLINE))
                 .border_color(palette.tint_border(palette.failed))
                 .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.failed))
@@ -2478,7 +2478,7 @@ fn render_question_card_with_origin<V: 'static>(
                 .py(px(space::S2U))
                 .rounded(px(radius::MD))
                 .bg(cancel_bg)
-                .border_1()
+                .border(px(crate::theme::border::HAIRLINE))
                 .border_color(cancel_border)
                 .text_size(px(type_scale::legacy::T12))
                 .font_weight(FontWeight::SEMIBOLD)

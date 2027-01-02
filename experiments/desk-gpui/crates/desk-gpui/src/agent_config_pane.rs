@@ -2236,7 +2236,7 @@ impl AgentConfigPane {
                         .h(px(component_size::CONTROL_MD))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.sunk))
-                        .border_1()
+                        .border(px(crate::theme::border::HAIRLINE))
                         .border_color(if is_active {
                             palette.active_border()
                         } else {
@@ -2283,7 +2283,7 @@ impl AgentConfigPane {
                 .py(px(space::legacy::PX9))
                 .rounded(px(radius::LG))
                 .bg(tone_bg)
-                .border_1()
+                .border(px(crate::theme::border::HAIRLINE))
                 .border_color(tone_border)
                 .flex()
                 .items_start()
@@ -2702,7 +2702,7 @@ impl AgentConfigPane {
                                                 .py(px(space::legacy::PX5))
                                                 .rounded(px(radius::MD))
                                                 .bg(danger_bg)
-                                                .border_1()
+                                                .border(px(crate::theme::border::HAIRLINE))
                                                 .border_color(danger_border)
                                                 .text_size(px(type_scale::legacy::T11_5))
                                                 .font_weight(FontWeight::MEDIUM)
@@ -2801,7 +2801,7 @@ impl AgentConfigPane {
                         .min_w_0()
                         .rounded(px(radius::LG))
                         .bg(rgb(palette.sunk))
-                        .border_1()
+                        .border(px(crate::theme::border::HAIRLINE))
                         .border_color(rgba(palette.line2))
                         .overflow_hidden()
                         .child(
@@ -2840,7 +2840,7 @@ impl AgentConfigPane {
                         .min_w_0()
                         .rounded(px(radius::LG))
                         .bg(rgb(palette.sunk))
-                        .border_1()
+                        .border(px(crate::theme::border::HAIRLINE))
                         .border_color(if editor_active {
                             palette.active_border()
                         } else {
@@ -2975,7 +2975,7 @@ impl AgentConfigPane {
             } else {
                 rgb(palette.sunk)
             })
-            .border_1()
+            .border(px(crate::theme::border::HAIRLINE))
             .border_color(if selected {
                 palette.active_border()
             } else {
@@ -3110,7 +3110,7 @@ impl AgentConfigPane {
             } else {
                 rgb(palette.s1)
             })
-            .border_1()
+            .border(px(crate::theme::border::HAIRLINE))
             .border_color(if selected {
                 palette.active_border()
             } else {
@@ -3525,7 +3525,7 @@ impl AgentConfigPane {
                                                         .py(px(space::legacy::PX5))
                                                         .rounded(px(radius::MD))
                                                         .bg(danger_bg)
-                                                        .border_1()
+                                                        .border(px(crate::theme::border::HAIRLINE))
                                                         .border_color(danger_border)
                                                         .text_size(px(type_scale::legacy::T11_5))
                                                         .text_color(danger_fg)
@@ -3605,7 +3605,7 @@ impl AgentConfigPane {
                     } else {
                         rgb(palette.s2)
                     })
-                    .border_1()
+                    .border(px(crate::theme::border::HAIRLINE))
                     .border_color(if active {
                         palette.tint_border(palette.ember)
                     } else {
@@ -3781,7 +3781,7 @@ impl AgentConfigPane {
                                 .p(px(space::S2U))
                                 .rounded(px(radius::MD))
                                 .bg(rgb(palette.s1))
-                                .border_1()
+                                .border(px(crate::theme::border::HAIRLINE))
                                 .border_color(rgba(palette.line))
                                 .flex()
                                 .flex_col()
@@ -3926,7 +3926,7 @@ impl AgentConfigPane {
                 .p(px(space::S2U))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.s1))
-                .border_1()
+                .border(px(crate::theme::border::HAIRLINE))
                 .border_color(rgba(palette.line))
                 .flex()
                 .flex_col()
@@ -4295,7 +4295,7 @@ impl AgentConfigPane {
                         .p(px(space::S2U))
                         .rounded(px(radius::SM))
                         .bg(palette.tint_bg(palette.needs))
-                        .border_1()
+                        .border(px(crate::theme::border::HAIRLINE))
                         .border_color(palette.tint_border(palette.needs))
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.needs))
@@ -4315,7 +4315,7 @@ impl AgentConfigPane {
                         .p(px(space::S2U))
                         .rounded(px(radius::SM))
                         .bg(palette.tint_bg(palette.needs))
-                        .border_1()
+                        .border(px(crate::theme::border::HAIRLINE))
                         .border_color(palette.tint_border(palette.needs))
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.needs))
@@ -4731,7 +4731,7 @@ impl AgentConfigPane {
                         .py(px(space::S2_5U))
                         .rounded(px(radius::LG))
                         .bg(rgb(palette.s2))
-                        .border_1()
+                        .border(px(crate::theme::border::HAIRLINE))
                         .border_color(palette.active_border())
                         .flex()
                         .flex_wrap()
@@ -4814,7 +4814,7 @@ impl AgentConfigPane {
                         .py(px(space::S2_5U))
                         .rounded(px(radius::LG))
                         .bg(danger_bg)
-                        .border_1()
+                        .border(px(crate::theme::border::HAIRLINE))
                         .border_color(danger_border)
                         .text_size(px(type_scale::legacy::T12))
                         .text_color(danger_fg)
@@ -4834,7 +4834,7 @@ impl AgentConfigPane {
                         .py(px(space::legacy::PX9))
                         .rounded(px(radius::LG))
                         .bg(rgb(palette.s2))
-                        .border_1()
+                        .border(px(crate::theme::border::HAIRLINE))
                         .border_color(palette.active_border())
                         .text_size(px(type_scale::legacy::T12))
                         .text_color(rgb(palette.fg))
@@ -5213,7 +5213,7 @@ fn render_action_chip(
         .rounded(px(radius::MD))
         .bg(rgb(palette.s2))
         .hover(|s| s.bg(rgb(palette.s3)))
-        .border_1()
+        .border(px(crate::theme::border::HAIRLINE))
         .border_color(rgba(palette.line2))
         .text_size(px(type_scale::legacy::T11_5))
         .font_weight(FontWeight::MEDIUM)

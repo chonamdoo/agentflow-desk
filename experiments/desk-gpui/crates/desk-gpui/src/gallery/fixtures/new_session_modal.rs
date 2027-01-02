@@ -330,6 +330,9 @@ fn sample_picker_providers() -> Vec<PickerProvider> {
             supports_effort: true,
             discovery_status: None,
             discovery_error: None,
+            discovery_failure_kind: None,
+            omitted_model_count: 0,
+            omitted_model_reasons: Vec::new(),
             models: vec![
                 PickerModelOption {
                     id: "opus".to_string(),
@@ -360,6 +363,9 @@ fn sample_picker_providers() -> Vec<PickerProvider> {
             supports_effort: true,
             discovery_status: None,
             discovery_error: None,
+            discovery_failure_kind: None,
+            omitted_model_count: 0,
+            omitted_model_reasons: Vec::new(),
             models: vec![PickerModelOption {
                 id: "gpt-5.4".to_string(),
                 label: "GPT-5.4".to_string(),

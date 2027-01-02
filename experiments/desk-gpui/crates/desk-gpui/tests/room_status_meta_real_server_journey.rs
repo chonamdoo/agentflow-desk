@@ -54,6 +54,12 @@ fn noop_callbacks() -> BotsPaneCallbacks {
         on_inspect_workflow_run: Arc::new(|_| {}),
         on_cancel_workflow_run: Arc::new(|_, _| {}),
         on_complete_workflow_handoff: Arc::new(|_, _, _, _| {}),
+        on_load_workflow_trial_tools: Arc::new(|_| {}),
+        on_create_workflow_trial: Arc::new(|_, _, _| {}),
+        on_confirm_workflow_trial: Arc::new(|_, _, _, _| {}),
+        on_cancel_workflow_trial: Arc::new(|_, _, _| {}),
+        on_adopt_workflow_trial: Arc::new(|_, _, _, _| {}),
+        on_delete_workflow_trial: Arc::new(|_, _, _| {}),
         on_upsert_binding: Arc::new(|_, _, _, _| {}),
         on_delete_binding: Arc::new(|_, _| {}),
         on_approve_send_preview: Arc::new(|_| {}),
@@ -1258,6 +1264,10 @@ enum Batch5CaptureScene {
     AgentsActive,
     AgentsPastUnobserved,
     HandoffChainAndError,
+    P1ClosedSlotsAndApproval,
+    U21LiveAgentDetail,
+    Batch6WorkflowReplayAndTrial,
+    S1RemoteAttachEditDest,
 }
 
 struct Batch5ShowcaseView {
@@ -1680,6 +1690,258 @@ impl Render for Batch5ShowcaseView {
                         Some(actions),
                     ));
             }
+            Batch5CaptureScene::P1ClosedSlotsAndApproval => {
+                use crate::ui_components::nara::{
+                    ApprovalWarningKind, ApprovalWarningReason, ApprovalWarningSpec,
+                    AttentionToastSpec, AttentionToastTone, ConfirmDangerDialogSpec, PmTaskRowSpec,
+                    PmTaskStatusTone, ThreadScheduleRowSpec, render_approval_warning,
+                    render_attention_toast_slot, render_confirm_danger_dialog, render_pm_task_row,
+                    render_thread_schedule_row,
+                };
+                let warning = render_approval_warning(
+                    ApprovalWarningSpec {
+                        request_id: "cap-req-1".to_string(),
+                        reasons: vec![
+                            ApprovalWarningReason::new(
+                                ApprovalWarningKind::SecurityWarning,
+                                "외부 명령 실행 전 보안 검토가 필요합니다 (curl https://example.com)",
+                            ),
+                            ApprovalWarningReason::new(
+                                ApprovalWarningKind::HiddenChars,
+                                "숨은 방향 제어 문자(<U+202E>)가 포함돼 있어 원문을 확인해야 합니다.",
+                            ),
+                        ],
+                        raw_expanded: true,
+                        lang,
+                        review_action_label: Some("원문 검토".to_string()),
+                        on_toggle_raw: None,
+                        on_review: None,
+                    },
+                    palette,
+                );
+                let pm_row = render_pm_task_row(
+                    PmTaskRowSpec {
+                        task_id: "cap-pm-1".to_string(),
+                        title: "인증 미들웨어 회귀 점검".to_string(),
+                        status_label: "진행 중".to_string(),
+                        status_tone: PmTaskStatusTone::Running,
+                        summary: "세션 만료 시 401 응답과 재로그인 유도 경로 확인".to_string(),
+                        selected: false,
+                        interactive: true,
+                        on_open_detail: None,
+                    },
+                    palette,
+                );
+                let schedule_row = render_thread_schedule_row(
+                    ThreadScheduleRowSpec {
+                        schedule_id: "cap-sched-1".to_string(),
+                        name: "매일 아침 회귀 점검".to_string(),
+                        status_summary: "활성 · 매일 09:00".to_string(),
+                        next_run_summary: Some("다음 실행: 내일 09:00".to_string()),
+                        enabled: true,
+                        locked: false,
+                        can_edit: true,
+                        can_run_now: true,
+                        can_toggle: true,
+                        lang,
+                        on_edit: None,
+                        on_run_now: None,
+                        on_toggle: None,
+                    },
+                    palette,
+                );
+                let toast = render_attention_toast_slot(
+                    AttentionToastSpec {
+                        target_id: "cap-toast-1".to_string(),
+                        summary: "보안 확인 필요: 외부 명령 승인 대기 1건".to_string(),
+                        short_hint: Some("확인 화면에서 세부 내용을 검토하세요.".to_string()),
+                        tone: AttentionToastTone::Needs,
+                        open_label: "확인 열기".to_string(),
+                        dismiss_label: "닫기".to_string(),
+                        on_open: None,
+                        on_dismiss: None,
+                        on_hover: None,
+                    },
+                    palette,
+                );
+                let confirm = render_confirm_danger_dialog(
+                    ConfirmDangerDialogSpec {
+                        dialog_id: "cap-confirm-1".to_string(),
+                        title: "대화를 영구 삭제할까요?".to_string(),
+                        body_lines: vec![
+                            "대화 기록이 영구 삭제되며 되돌릴 수 없습니다.".to_string(),
+                            "작업 폴더의 파일은 디스크에 그대로 남습니다.".to_string(),
+                        ],
+                        confirm_label: "영구 삭제".to_string(),
+                        cancel_label: "취소".to_string(),
+                        destructive: true,
+                        confirm_enabled: true,
+                        on_confirm: None,
+                        on_cancel: None,
+                    },
+                    palette,
+                );
+                root = root
+                    .child(toast)
+                    .children(warning)
+                    .child(pm_row)
+                    .child(schedule_row)
+                    .child(confirm);
+            }
+            Batch5CaptureScene::U21LiveAgentDetail => {
+                let resp = sample_batch5_active_agents();
+                let preview = resp.items[0].clone();
+                let logs = vec![
+                    "schema_check · 마이그레이션 제약 검증 통과".to_string(),
+                    "cargo_test · session_agents 12/12 통과".to_string(),
+                ];
+                let sent = vec!["회귀 케이스 2건도 함께 확인해 줘".to_string()];
+                root = root.child(crate::overview_rail::render_session_agents_panel_body_live(
+                    crate::overview_rail::SessionAgentsPanelView {
+                        scope: SessionAgentsScope::Active,
+                        response: Some(&resp),
+                        loading: false,
+                        loading_more: false,
+                        error: None,
+                        notice: None,
+                        selected_preview: Some(&preview),
+                        lang,
+                        palette,
+                    },
+                    crate::overview_rail::SessionAgentLiveDetail {
+                        controllable: true,
+                        stop_child_thread_id: Some("child-thread-1"),
+                        read_only: false,
+                        expanded: false,
+                        live_logs: &logs,
+                        sent_commands: &sent,
+                    },
+                    crate::overview_rail::SessionAgentsPanelActions {
+                        on_close_preview: Some(Arc::new(|_, _| {})),
+                        ..Default::default()
+                    },
+                    crate::overview_rail::SessionAgentLiveDetailActions {
+                        on_stop: Some(Arc::new(|_, _, _| {})),
+                        on_toggle_expand: Some(Arc::new(|_, _| {})),
+                        on_close_panel: Some(Arc::new(|_, _| {})),
+                        on_send_steer: Some(Arc::new(|_, _, _, _| {})),
+                    },
+                ));
+            }
+            Batch5CaptureScene::Batch6WorkflowReplayAndTrial => {
+                let trace = desk_protocol::WorkflowRunStepsResponse {
+                    workflow_run: desk_protocol::WorkflowRunRecord {
+                        workflow_run_id: "wfrun-20270103".to_string(),
+                        workflow_id: "wf-links".to_string(),
+                        run_number: Some(3),
+                        definition_version: 2,
+                        definition_sha256: Some("abc123def456".to_string()),
+                        bot_id: "bot-1".to_string(),
+                        status: "succeeded".to_string(),
+                        step_count: 2,
+                        completed_steps: 2,
+                        current_step_index: 2,
+                        created_at: 0,
+                        updated_at: 0,
+                    },
+                    snapshot: Some(desk_protocol::WorkflowRunSnapshot {
+                        version: 2,
+                        definition_sha256: "abc123def456".to_string(),
+                        behavior_sha256: "beh789".to_string(),
+                        nodes: vec![
+                            desk_protocol::WorkflowRunSnapshotNode {
+                                node_id: "n-1".to_string(),
+                                step_index: 0,
+                                step_name: "링크 점검 (links.check)".to_string(),
+                                kind: "code".to_string(),
+                                display_state: "succeeded".to_string(),
+                                ..Default::default()
+                            },
+                            desk_protocol::WorkflowRunSnapshotNode {
+                                node_id: "n-2".to_string(),
+                                step_index: 1,
+                                step_name: "요약 보고 작성".to_string(),
+                                kind: "llm".to_string(),
+                                display_state: "succeeded".to_string(),
+                                ..Default::default()
+                            },
+                        ],
+                    }),
+                    steps: Vec::new(),
+                    handoffs: Vec::new(),
+                };
+                let trial = desk_protocol::WorkflowTrialRecord {
+                    trial_id: "trial-901".to_string(),
+                    bot_id: "bot-1".to_string(),
+                    status: "completed".to_string(),
+                    revision: 4,
+                    verified_trial_receipt: Some(desk_protocol::WorkflowTrialReceipt {
+                        status: "valid".to_string(),
+                        ..Default::default()
+                    }),
+                    effects: vec![desk_protocol::WorkflowTrialEffect {
+                        effect_kind: "outbound.message".to_string(),
+                        target_label: "#ops-alerts".to_string(),
+                        disposition: "virtual_only".to_string(),
+                        dispatchable: false,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                root = root
+                    .child(
+                        crate::bots_pane::bot_workflows_view::render_workflow_trace_box(
+                            "bot-1",
+                            "wfrun-20",
+                            &trace,
+                            false,
+                            palette,
+                            Arc::new(|_, _, _, _| {}),
+                        ),
+                    )
+                    .child(
+                        crate::bots_pane::bot_workflows_view::render_workflow_trial_panel(
+                            0,
+                            Some(&trial),
+                            None,
+                            true,
+                            false,
+                            palette,
+                            crate::bots_pane::bot_workflows_view::WorkflowTrialActions {
+                                on_primary: Arc::new(|| {}),
+                                on_toggle_more: std::rc::Rc::new(|_| {}),
+                                on_load_tools: Arc::new(|| {}),
+                                on_cancel_trial: Arc::new(|| {}),
+                                on_delete_trial: Arc::new(|| {}),
+                            },
+                        ),
+                    );
+            }
+            Batch5CaptureScene::S1RemoteAttachEditDest => {
+                let progress = crate::remote_attach::RemoteAttachProgress {
+                    destination: "dev@100.64.0.42".to_string(),
+                    remote_port: Some(4327),
+                    local_port: Some(51432),
+                    step_destination: crate::remote_attach::RemoteAttachStepState::Done,
+                    step_issue_code: crate::remote_attach::RemoteAttachStepState::Done,
+                    step_forward: crate::remote_attach::RemoteAttachStepState::Failed(
+                        "3단계(SSH 포워드 및 헬스 확인) 실패: IO error: Connection refused (os error 61)"
+                            .to_string(),
+                    ),
+                    step_verify_exchange: crate::remote_attach::RemoteAttachStepState::Pending,
+                    fallback_prevented_notice: Some(
+                        "로컬 서버를 대신 띄우지 않았습니다. 원격 주소를 수정하거나 다시 시도해 주세요."
+                            .to_string(),
+                    ),
+                };
+                root = root.child(crate::banners::render_remote_attach_card_with_actions(
+                    &progress,
+                    palette,
+                    || {},
+                    Some(Box::new(|| {})),
+                    Some(Box::new(|| {})),
+                ));
+            }
         }
         root
     }
@@ -1806,5 +2068,173 @@ fn capture_batch5_screenshots(cx: &mut App) {
                 println!("BATCH5_CAPTURE_SAVED|name={name}|size={rw}x{rh}");
             }
         });
+    }
+
+    if let Some(mac_b6_folder) = std::env::var_os("AF_MAC_B6_CAPTURE_DIR").map(PathBuf::from) {
+        let mac_b6_cases = [
+            (
+                "01-p1-closed-slots-1280x800-light",
+                Batch5CaptureScene::P1ClosedSlotsAndApproval,
+                ThemeMode::Light,
+                1280.0,
+                800.0,
+            ),
+            (
+                "02-p1-closed-slots-1280x800-dark",
+                Batch5CaptureScene::P1ClosedSlotsAndApproval,
+                ThemeMode::Dark,
+                1280.0,
+                800.0,
+            ),
+            (
+                "03-p1-closed-slots-400x640-light",
+                Batch5CaptureScene::P1ClosedSlotsAndApproval,
+                ThemeMode::Light,
+                400.0,
+                640.0,
+            ),
+            (
+                "04-p1-closed-slots-400x640-dark",
+                Batch5CaptureScene::P1ClosedSlotsAndApproval,
+                ThemeMode::Dark,
+                400.0,
+                640.0,
+            ),
+            (
+                "05-u21-live-agent-1280x800-light",
+                Batch5CaptureScene::U21LiveAgentDetail,
+                ThemeMode::Light,
+                1280.0,
+                800.0,
+            ),
+            (
+                "06-u21-live-agent-1280x800-dark",
+                Batch5CaptureScene::U21LiveAgentDetail,
+                ThemeMode::Dark,
+                1280.0,
+                800.0,
+            ),
+            (
+                "07-u21-live-agent-400x640-light",
+                Batch5CaptureScene::U21LiveAgentDetail,
+                ThemeMode::Light,
+                400.0,
+                640.0,
+            ),
+            (
+                "08-u21-live-agent-400x640-dark",
+                Batch5CaptureScene::U21LiveAgentDetail,
+                ThemeMode::Dark,
+                400.0,
+                640.0,
+            ),
+            (
+                "09-b6-workflow-replay-trial-1280x800-light",
+                Batch5CaptureScene::Batch6WorkflowReplayAndTrial,
+                ThemeMode::Light,
+                1280.0,
+                800.0,
+            ),
+            (
+                "10-b6-workflow-replay-trial-1280x800-dark",
+                Batch5CaptureScene::Batch6WorkflowReplayAndTrial,
+                ThemeMode::Dark,
+                1280.0,
+                800.0,
+            ),
+            (
+                "11-b6-workflow-replay-trial-400x640-light",
+                Batch5CaptureScene::Batch6WorkflowReplayAndTrial,
+                ThemeMode::Light,
+                400.0,
+                640.0,
+            ),
+            (
+                "12-b6-workflow-replay-trial-400x640-dark",
+                Batch5CaptureScene::Batch6WorkflowReplayAndTrial,
+                ThemeMode::Dark,
+                400.0,
+                640.0,
+            ),
+            (
+                "13-s1-remote-attach-1280x800-light",
+                Batch5CaptureScene::S1RemoteAttachEditDest,
+                ThemeMode::Light,
+                1280.0,
+                800.0,
+            ),
+            (
+                "14-s1-remote-attach-1280x800-dark",
+                Batch5CaptureScene::S1RemoteAttachEditDest,
+                ThemeMode::Dark,
+                1280.0,
+                800.0,
+            ),
+            (
+                "15-s1-remote-attach-400x640-light",
+                Batch5CaptureScene::S1RemoteAttachEditDest,
+                ThemeMode::Light,
+                400.0,
+                640.0,
+            ),
+            (
+                "16-s1-remote-attach-400x640-dark",
+                Batch5CaptureScene::S1RemoteAttachEditDest,
+                ThemeMode::Dark,
+                400.0,
+                640.0,
+            ),
+        ];
+        std::fs::create_dir_all(&mac_b6_folder).expect("create AF_MAC_B6_CAPTURE_DIR");
+        for (name, scene, theme, w, h) in mac_b6_cases {
+            let win_handle: AnyWindowHandle = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.0), px(0.0)),
+                            size(px(w), px(h)),
+                        ))),
+                        show: false,
+                        focus: false,
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        cx.new(|_| Batch5ShowcaseView {
+                            scene,
+                            theme,
+                            width: w,
+                            height: h,
+                        })
+                    },
+                )
+                .expect("open Mac B6 P1 showcase window")
+                .into();
+            let _ = win_handle.update(cx, |_, window, cx| {
+                window.draw(cx).clear();
+                let _ = (&name, &mac_b6_folder);
+                #[cfg(feature = "gallery-observe")]
+                {
+                    std::thread::sleep(Duration::from_millis(60));
+                    window.draw(cx).clear();
+                    window.observe_begin();
+                    window.draw(cx).clear();
+                    let nodes = window.observe_take();
+                    assert!(!nodes.is_empty(), "capture {name}: observed 0 layout nodes");
+                    let (rw, rh, mut bytes) = window
+                        .observe_render_image()
+                        .expect("observe_render_image Metal frame");
+                    for px_bgra in bytes.chunks_exact_mut(4) {
+                        px_bgra.swap(0, 2);
+                    }
+                    let out_path = mac_b6_folder.join(format!("{name}.png"));
+                    image::save_buffer(&out_path, &bytes, rw, rh, image::ColorType::Rgba8)
+                        .expect("save Mac B6 P1 PNG");
+                    println!(
+                        "MAC_B6_P1_CAPTURE_SAVED|name={name}|size={rw}x{rh}|nodes={}",
+                        nodes.len()
+                    );
+                }
+            });
+        }
     }
 }

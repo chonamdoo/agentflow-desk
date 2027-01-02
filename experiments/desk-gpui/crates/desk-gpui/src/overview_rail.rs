@@ -417,7 +417,7 @@ impl Render for ScheduleDraftTextInput {
             .px(px(space::S2U))
             .rounded(px(radius::SM))
             .bg(rgb(palette.s1))
-            .border_1()
+            .border(px(crate::theme::border::HAIRLINE))
             .border_color(if is_focused {
                 palette.active_border()
             } else {
@@ -475,6 +475,8 @@ pub(super) struct OverviewSessionData {
     pub(super) agents_ws_revision: Option<String>,
     pub(super) agents_needs_resync: bool,
     pub(super) selected_agent_preview: Option<desk_protocol::SessionAgentItem>,
+    pub(super) selected_agent_expanded: bool,
+    pub(super) agent_steer_logs: std::collections::HashMap<String, Vec<String>>,
     pub(super) diff_additions: u64,
     pub(super) diff_deletions: u64,
     pub(super) diff_stats_measured: bool,
@@ -506,6 +508,8 @@ impl OverviewSessionData {
         self.agents_hide_row = false;
         self.agents_page_seq = self.agents_page_seq.wrapping_add(1);
         self.agents_ws_gen = self.agents_ws_gen.wrapping_add(1);
+        self.selected_agent_expanded = false;
+        self.agent_steer_logs.clear();
         self.agents_ws_revision = None;
         self.agents_needs_resync = false;
         self.selected_agent_preview = None;
@@ -613,6 +617,8 @@ impl OverviewSessionData {
         self.agents_hard_stopped = false;
         self.agents_hide_row = false;
         self.agents_ws_gen = self.agents_ws_gen.wrapping_add(1);
+        self.selected_agent_expanded = false;
+        self.agent_steer_logs.clear();
         self.agents_ws_revision = None;
         self.agents_needs_resync = false;
         self.selected_agent_preview = None;
@@ -641,6 +647,8 @@ impl OverviewSessionData {
             return false;
         }
         self.agents_ws_gen = self.agents_ws_gen.wrapping_add(1);
+        self.selected_agent_expanded = false;
+        self.agent_steer_logs.clear();
         self.agents_ws_revision = Some(revision.to_string());
         self.agents_needs_resync = true;
         true
@@ -909,13 +917,397 @@ pub struct SessionAgentsPanelActions {
     pub on_close_preview: Option<Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>>,
 }
 
+pub struct SessionAgentLiveDetail<'a> {
+    pub controllable: bool,
+    pub stop_child_thread_id: Option<&'a str>,
+    pub read_only: bool,
+    pub expanded: bool,
+    pub live_logs: &'a [String],
+    pub sent_commands: &'a [String],
+}
+
+#[derive(Default)]
+pub struct SessionAgentLiveDetailActions {
+    pub on_stop: Option<Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync>>,
+    pub on_toggle_expand: Option<Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>>,
+    pub on_close_panel: Option<Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>>,
+    pub on_send_steer: Option<Arc<dyn Fn(String, String, &mut Window, &mut App) + Send + Sync>>,
+}
+
+fn format_agent_elapsed_short(started_at: Option<&str>, lang: NaraDisplayLang) -> Option<String> {
+    let raw = started_at.map(str::trim).filter(|s| !s.is_empty())?;
+    let start = chrono::DateTime::parse_from_rfc3339(raw).ok()?;
+    let secs = (chrono::Utc::now().timestamp() - start.timestamp()).max(0);
+    let mins = secs / 60;
+    let rem = secs % 60;
+    Some(match lang {
+        NaraDisplayLang::Ko => {
+            if mins > 0 {
+                format!("실행 중 · {mins}분 {rem}초")
+            } else {
+                format!("실행 중 · {rem}초")
+            }
+        }
+        NaraDisplayLang::En => {
+            if mins > 0 {
+                format!("Running · {mins}m {rem}s")
+            } else {
+                format!("Running · {rem}s")
+            }
+        }
+    })
+}
+
 pub fn render_session_agents_panel_body(
     view: SessionAgentsPanelView<'_>,
     actions: SessionAgentsPanelActions,
 ) -> Stateful<Div> {
+    render_session_agents_panel_body_live(
+        view,
+        SessionAgentLiveDetail {
+            controllable: false,
+            stop_child_thread_id: None,
+            read_only: true,
+            expanded: false,
+            live_logs: &[],
+            sent_commands: &[],
+        },
+        actions,
+        SessionAgentLiveDetailActions::default(),
+    )
+}
+
+pub fn render_session_agents_panel_body_live(
+    view: SessionAgentsPanelView<'_>,
+    live_detail: SessionAgentLiveDetail<'_>,
+    actions: SessionAgentsPanelActions,
+    live_actions: SessionAgentLiveDetailActions,
+) -> Stateful<Div> {
     let lang = view.lang;
     let is_en = lang == NaraDisplayLang::En;
     let palette = view.palette;
+
+    if let Some(preview) = view.selected_preview {
+        let (status_label, _) = session_agent_status_meta(&preview.status, lang);
+        let is_running = matches!(
+            preview.status.trim().to_ascii_lowercase().as_str(),
+            "running" | "waiting"
+        );
+        let subtitle = if is_running {
+            format_agent_elapsed_short(preview.started_at.as_deref(), lang)
+                .unwrap_or_else(|| status_label.to_string())
+        } else {
+            let time = format_agent_time_range(
+                preview.started_at.as_deref(),
+                preview.ended_at.as_deref(),
+                lang,
+            );
+            match time {
+                Some(t) => format!("{status_label} · {t}"),
+                None => status_label.to_string(),
+            }
+        };
+        let can_stop = is_running
+            && !live_detail.read_only
+            && live_detail.controllable
+            && live_detail
+                .stop_child_thread_id
+                .is_some_and(|id| !id.trim().is_empty());
+        let writable = is_running && !live_detail.read_only && live_detail.controllable;
+        let bot_face = crate::ui_components::nara::nara_bot_face(
+            &preview.key,
+            component_size::AVATAR_SM,
+            palette,
+        );
+        let on_back = actions.on_close_preview.clone();
+        let on_stop = live_actions.on_stop.clone();
+        let stop_child_id = live_detail.stop_child_thread_id.map(ToString::to_string);
+        let on_expand = live_actions.on_toggle_expand.clone();
+        let on_close = live_actions.on_close_panel.clone();
+        let on_steer = live_actions.on_send_steer.clone();
+        let steer_key = preview.key.clone();
+
+        let mut header_controls = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(space::S1U));
+        if can_stop && let Some(cid) = stop_child_id {
+            header_controls = header_controls.child(
+                div()
+                    .id("overview-agent-detail-stop")
+                    .tab_index(0)
+                    .size(px(component_size::CONTROL_SM))
+                    .rounded(px(radius::SM))
+                    .bg(palette.tint_bg(palette.failed))
+                    .border(px(crate::theme::border::HAIRLINE))
+                    .border_color(palette.tint_border(palette.failed))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(palette.failed))
+                    .when_some(on_stop, |el, cb| {
+                        el.cursor_pointer()
+                            .on_click(move |_, win, cx| cb(cid.clone(), win, cx))
+                    })
+                    .child("■"),
+            );
+        }
+        if !live_detail.expanded {
+            header_controls = header_controls.child(
+                div()
+                    .id("overview-agent-detail-expand")
+                    .tab_index(0)
+                    .size(px(component_size::CONTROL_SM))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg2))
+                    .when_some(on_expand, |el, cb| {
+                        el.cursor_pointer()
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .on_click(move |_, win, cx| cb(win, cx))
+                    })
+                    .child("↗"),
+            );
+        }
+        header_controls = header_controls.child(
+            div()
+                .id("overview-agent-detail-close")
+                .tab_index(0)
+                .size(px(component_size::CONTROL_SM))
+                .rounded(px(radius::SM))
+                .bg(rgb(palette.s2))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.fg2))
+                .when_some(
+                    on_close.or_else(|| actions.on_close_preview.clone()),
+                    |el, cb| {
+                        el.cursor_pointer()
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .on_click(move |_, win, cx| cb(win, cx))
+                    },
+                )
+                .child("×"),
+        );
+
+        let header = div()
+            .w_full()
+            .min_w(px(crate::theme::nara_layout::ZERO_PX))
+            .pb(px(space::S2U))
+            .border_b(px(crate::theme::border::HAIRLINE))
+            .border_color(rgba(palette.line))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(space::S1_5U))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S1_5U))
+                    .child(
+                        div()
+                            .id("overview-agent-detail-back")
+                            .tab_index(0)
+                            .size(px(component_size::CONTROL_SM))
+                            .flex_shrink_0()
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s2))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg2))
+                            .when_some(on_back, |el, cb| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .on_click(move |_, win, cx| cb(win, cx))
+                            })
+                            .child("←"),
+                    )
+                    .child(div().flex_shrink_0().child(bot_face))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(preview.display_title(is_en)),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(type_scale::XS3))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(subtitle),
+                            ),
+                    ),
+            )
+            .child(header_controls);
+
+        let mut log_col = div()
+            .id("overview-agent-live-log")
+            .w_full()
+            .min_w(px(crate::theme::nara_layout::ZERO_PX))
+            .p(px(space::S2U))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s2))
+            .flex()
+            .flex_col()
+            .gap(px(space::S1_5U));
+
+        if let Some(detail_line) = preview
+            .detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            log_col = log_col.child(
+                div()
+                    .w_full()
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .text_color(rgb(palette.fg2))
+                    .child(detail_line.to_string()),
+            );
+        }
+        for line in live_detail.live_logs {
+            log_col = log_col.child(
+                div()
+                    .w_full()
+                    .text_size(px(type_scale::XS3))
+                    .line_height(px(type_scale::LH_XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child(line.clone()),
+            );
+        }
+        for cmd in live_detail.sent_commands {
+            log_col = log_col.child(
+                div()
+                    .w_full()
+                    .text_size(px(type_scale::XS3))
+                    .line_height(px(type_scale::LH_XS2))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.fg))
+                    .child(match lang {
+                        NaraDisplayLang::Ko => format!("추가 지시 · {cmd}"),
+                        NaraDisplayLang::En => format!("Follow-up · {cmd}"),
+                    }),
+            );
+        }
+        if preview
+            .detail
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+            && live_detail.live_logs.is_empty()
+            && live_detail.sent_commands.is_empty()
+        {
+            log_col = log_col.child(
+                div()
+                    .w_full()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.fg4))
+                    .child(lang.text(
+                        "실시간 작업 기록을 기다리고 있어요.",
+                        "Waiting for live activity logs.",
+                    )),
+            );
+        }
+
+        let footer = if writable {
+            let prompt_hint = lang.text("추가 지시 보내기", "Send follow-up instruction");
+            div()
+                .id("overview-agent-steer-input")
+                .w_full()
+                .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                .px(px(space::S2U))
+                .py(px(space::S2U))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s1))
+                .border(px(crate::theme::border::HAIRLINE))
+                .border_color(rgba(palette.line2))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(prompt_hint),
+                )
+                .child(
+                    div()
+                        .id("overview-agent-steer-send")
+                        .tab_index(0)
+                        .flex_shrink_0()
+                        .px(px(space::S2U))
+                        .py(px(space::S0_5U))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.action_bg))
+                        .text_size(px(type_scale::XS3))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.action_fg))
+                        .when_some(on_steer, |el, cb| {
+                            let key = steer_key.clone();
+                            let msg = lang
+                                .text("진행 상황을 요약해 주세요", "Summarize current progress")
+                                .to_string();
+                            el.cursor_pointer().on_click(move |_, win, cx| {
+                                cb(key.clone(), msg.clone(), win, cx);
+                            })
+                        })
+                        .child(lang.text("보내기", "Send")),
+                )
+        } else {
+            div()
+                .id("overview-agent-readonly-note")
+                .w_full()
+                .text_size(px(type_scale::XS3))
+                .text_color(rgb(palette.fg4))
+                .child(lang.text(
+                    "관찰 전용 · 작업 기록만 볼 수 있어요.",
+                    "Read-only · Activity logs only.",
+                ))
+        };
+
+        return div()
+            .id("overview-agent-live-detail")
+            .w_full()
+            .flex_shrink_0()
+            .px(px(space::S2U))
+            .pb(px(space::S2U))
+            .flex()
+            .flex_col()
+            .gap(px(space::S2U))
+            .child(header)
+            .child(log_col)
+            .child(footer);
+    }
+
     let active_scope = view.scope;
     let scoped_response = view.response.filter(|resp| resp.scope == active_scope);
     let on_scope_active = actions.on_select_scope.clone();
@@ -1100,7 +1492,7 @@ pub fn render_session_agents_panel_body(
             div()
                 .id("overview-agents-cursor-notice")
                 .w_full()
-                .p(px(space::S1_5U))
+                .p(px(space::S2U))
                 .rounded(px(radius::SM))
                 .bg(rgb(palette.s2))
                 .text_size(px(type_scale::XS3))
@@ -1115,10 +1507,10 @@ pub fn render_session_agents_panel_body(
             div()
                 .id("overview-agents-error-box")
                 .w_full()
-                .p(px(space::S1_5U))
+                .p(px(space::S2U))
                 .rounded(px(radius::SM))
                 .bg(palette.tint_bg(palette.failed))
-                .border_1()
+                .border(px(crate::theme::border::HAIRLINE))
                 .border_color(palette.tint_border(palette.failed))
                 .flex()
                 .items_center()
@@ -1171,74 +1563,35 @@ pub fn render_session_agents_panel_body(
                 div()
                     .id("overview-agents-unobservable-notice")
                     .w_full()
-                    .p(px(space::S1_5U))
+                    .p(px(space::S2U))
                     .rounded(px(radius::SM))
                     .bg(palette.tint_bg(palette.needs))
-                    .border_1()
+                    .border(px(crate::theme::border::HAIRLINE))
                     .border_color(palette.tint_border(palette.needs))
                     .text_size(px(type_scale::XS3))
                     .text_color(rgb(palette.needs))
                     .child(reason_line),
             );
         } else if let Some(counts) = resp.counts.as_ref()
-            && counts.total > 0
+            && (counts.failed > 0 || counts.blocked > 0 || counts.unconfirmed > 0)
         {
-            let mut summary_parts = Vec::new();
-            summary_parts.push(if resp.has_more() && !resp.items.is_empty() {
-                if is_en {
-                    format!("Loaded {}+ / Total {}", resp.items.len(), counts.total)
-                } else {
-                    format!("표시 {}+ · 전체 {}", resp.items.len(), counts.total)
-                }
-            } else if is_en {
-                format!("Total {}", counts.total)
-            } else {
-                format!("전체 {}", counts.total)
-            });
-            if counts.running > 0 {
-                summary_parts.push(if is_en {
-                    format!("Running {}", counts.running)
-                } else {
-                    format!("진행 {}", counts.running)
-                });
-            }
-            if counts.waiting > 0 {
-                summary_parts.push(if is_en {
-                    format!("Waiting {}", counts.waiting)
-                } else {
-                    format!("대기 {}", counts.waiting)
-                });
-            }
+            let mut alert_parts = Vec::new();
             if counts.blocked > 0 {
-                summary_parts.push(if is_en {
+                alert_parts.push(if is_en {
                     format!("Blocked {}", counts.blocked)
                 } else {
                     format!("막힘 {}", counts.blocked)
                 });
             }
-            if counts.done > 0 {
-                summary_parts.push(if is_en {
-                    format!("Done {}", counts.done)
-                } else {
-                    format!("완료 {}", counts.done)
-                });
-            }
             if counts.failed > 0 {
-                summary_parts.push(if is_en {
+                alert_parts.push(if is_en {
                     format!("Failed {}", counts.failed)
                 } else {
                     format!("실패 {}", counts.failed)
                 });
             }
-            if counts.cancelled > 0 {
-                summary_parts.push(if is_en {
-                    format!("Cancelled {}", counts.cancelled)
-                } else {
-                    format!("취소됨 {}", counts.cancelled)
-                });
-            }
             if counts.unconfirmed > 0 {
-                summary_parts.push(if is_en {
+                alert_parts.push(if is_en {
                     format!("Unconfirmed {}", counts.unconfirmed)
                 } else {
                     format!("확인할 수 없음 {}", counts.unconfirmed)
@@ -1250,7 +1603,7 @@ pub fn render_session_agents_panel_body(
                     .w_full()
                     .text_size(px(type_scale::XS3))
                     .text_color(rgb(palette.fg2))
-                    .child(summary_parts.join(" · ")),
+                    .child(alert_parts.join(" · ")),
             );
         }
 
@@ -1378,15 +1731,7 @@ pub fn render_session_agents_panel_body(
                             .to_string(),
                     );
                 }
-                let is_navigable = item
-                    .target
-                    .as_ref()
-                    .is_some_and(desk_protocol::SessionAgentTarget::is_navigable);
-                let click_cb = if is_navigable {
-                    actions.on_open_item.clone()
-                } else {
-                    None
-                };
+                let click_cb = actions.on_open_item.clone();
                 let item_for_click = item.clone();
                 let title_text = item.display_title(is_en);
                 let has_parent = item
@@ -1396,16 +1741,14 @@ pub fn render_session_agents_panel_body(
                 let mut row = div()
                     .id(("overview-agent-row", ix))
                     .w_full()
-                    .p(px(space::S1_5U))
+                    .px(px(space::S2U))
+                    .py(px(space::S2U))
                     .rounded(px(radius::SM))
                     .bg(rgb(palette.s2))
                     .flex()
                     .flex_col()
                     .gap(px(space::S0_5U))
-                    .when(has_parent, |el| {
-                        el.border_l(px(crate::theme::border::THICK))
-                            .border_color(rgba(palette.line2))
-                    });
+                    .when(has_parent, |el| el.ml(px(space::S3U)));
                 if let Some(cb) = click_cb {
                     row = row
                         .tab_index(0)
@@ -1414,16 +1757,6 @@ pub fn render_session_agents_panel_body(
                         .on_click(move |_, win, cx| cb(item_for_click.clone(), win, cx));
                 }
                 row = row
-                    .when_some(parent_label, |el, pl| {
-                        el.child(
-                            div()
-                                .w_full()
-                                .truncate()
-                                .text_size(px(type_scale::XS3))
-                                .text_color(rgb(palette.fg4))
-                                .child(pl),
-                        )
-                    })
                     .child(
                         div()
                             .w_full()
@@ -1456,51 +1789,26 @@ pub fn render_session_agents_panel_body(
                                             .text_color(st_fg)
                                             .child(st_label),
                                     )
-                                    .when(is_navigable, |el| {
-                                        el.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_size(px(type_scale::XS2))
-                                                .text_color(rgb(palette.fg3))
-                                                .child("›"),
-                                        )
-                                    }),
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(type_scale::XS2))
+                                            .text_color(rgb(palette.fg3))
+                                            .child("›"),
+                                    ),
                             ),
                     )
                     .when(!meta_parts.is_empty(), |el| {
                         el.child(
                             div()
                                 .w_full()
+                                .truncate()
                                 .text_size(px(type_scale::XS3))
                                 .text_color(rgb(palette.fg3))
                                 .child(meta_parts.join(" · ")),
                         )
-                    })
-                    .when_some(time_range, |el, time_line| {
-                        el.child(
-                            div()
-                                .w_full()
-                                .text_size(px(type_scale::XS3))
-                                .text_color(rgb(palette.fg4))
-                                .child(time_line),
-                        )
-                    })
-                    .when_some(
-                        item.detail
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string),
-                        |el, detail_line| {
-                            el.child(
-                                div()
-                                    .w_full()
-                                    .text_size(px(type_scale::XS3))
-                                    .text_color(rgb(palette.fg2))
-                                    .child(detail_line),
-                            )
-                        },
-                    );
+                    });
+                let _ = (parent_label, time_range);
                 if has_parent {
                     agents_box = agents_box.child(div().w_full().pl(px(space::S3U)).child(row));
                 } else {
@@ -1526,7 +1834,7 @@ pub fn render_session_agents_panel_body(
                     .p(px(space::S2U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s1))
-                    .border_1()
+                    .border(px(crate::theme::border::HAIRLINE))
                     .border_color(rgba(palette.line2))
                     .flex()
                     .flex_col()
@@ -2110,7 +2418,7 @@ pub(super) fn render_session_flow_detail_drawer(
         .flex()
         .flex_col()
         .bg(rgb(palette.surface_card))
-        .border_1()
+        .border(px(crate::theme::border::HAIRLINE))
         .border_color(rgba(palette.border_subtle))
         .child(
             div()
@@ -3055,7 +3363,7 @@ pub(super) fn render_session_artifacts_detail_drawer(
         .flex()
         .flex_col()
         .bg(rgb(palette.surface_card))
-        .border_1()
+        .border(px(crate::theme::border::HAIRLINE))
         .border_color(rgba(palette.border_subtle))
         .child(
             div()
@@ -3127,7 +3435,7 @@ pub(super) fn render_session_artifact_html_copy_bar(
                     .justify_end()
                     .gap(px(space::S1_5U))
                     .px(px(space::S3U))
-                    .py(px(space::S1_5U))
+                    .py(px(space::S2U))
                     .border_b_1()
                     .border_color(rgba(palette.line))
                     .child(
@@ -3140,7 +3448,7 @@ pub(super) fn render_session_artifact_html_copy_bar(
                             .px(px(space::S2U))
                             .py(px(space::S0_5U))
                             .rounded(px(radius::SM))
-                            .border_1()
+                            .border(px(crate::theme::border::HAIRLINE))
                             .border_color(rgba(palette.line))
                             .hover(|s| s.bg(rgba(palette.hov)))
                             .text_size(px(type_scale::XS2))
@@ -3349,7 +3657,7 @@ pub(super) fn render_session_artifact_viewer_drawer(
         .flex()
         .flex_col()
         .bg(rgb(palette.surface_card))
-        .border_1()
+        .border(px(crate::theme::border::HAIRLINE))
         .border_color(rgba(palette.border_subtle))
         .child(
             div()
@@ -4191,7 +4499,9 @@ impl DeskApp {
         item: &desk_protocol::SessionAgentItem,
         cx: &mut Context<Self>,
     ) {
+        self.overview_session_data.selected_agent_preview = Some(item.clone());
         let Some(target) = item.target.as_ref().filter(|t| t.is_navigable()) else {
+            cx.notify();
             return;
         };
         match target.target_type.as_str() {
@@ -4876,7 +5186,7 @@ impl DeskApp {
                     .id("overview-schedules-detail")
                     .w_full()
                     .px(px(space::S2U))
-                    .py(px(space::S1_5U))
+                    .py(px(space::S2U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.sunk))
                     .flex()
@@ -5315,7 +5625,7 @@ impl DeskApp {
                         }
                         sched_box = sched_box.child(draft_card);
                     }
-                    for (idx, item) in list.schedules.iter().enumerate() {
+                    for item in &list.schedules {
                         let is_active = item.is_active();
                         let next_time = item
                             .next_runs_ms
@@ -5330,13 +5640,6 @@ impl DeskApp {
                                     .map(|r| format_schedule_pause_reason(r, lang))
                             })
                             .flatten();
-                        let item_autonomy = (!item.autonomy.trim().is_empty()).then(|| {
-                            let label = format_schedule_autonomy_label(&item.autonomy, lang);
-                            match lang {
-                                NaraDisplayLang::Ko => format!("권한: {label}"),
-                                NaraDisplayLang::En => format!("Permission: {label}"),
-                            }
-                        });
                         let active_run_line = item
                             .active_run
                             .as_ref()
@@ -5345,204 +5648,98 @@ impl DeskApp {
                             .last_run
                             .as_ref()
                             .map(|run| format_schedule_run_summary(run, false, lang));
-                        let mut item_card = div()
-                            .id(("overview-schedule-item", idx))
-                            .w_full()
-                            .p(px(space::S2U))
-                            .rounded(px(radius::SM))
-                            .bg(rgb(palette.s2))
-                            .flex()
-                            .flex_col()
-                            .gap(px(space::S1U))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(space::S1U))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .flex_1()
-                                            .truncate()
-                                            .text_size(px(type_scale::XS2))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(palette.fg))
-                                            .child(item.title.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(type_scale::XS3))
-                                            .text_color(rgb(if is_active {
-                                                palette.done
-                                            } else {
-                                                palette.fg4
-                                            }))
-                                            .child(if is_active {
-                                                lang.text("활성", "Active")
-                                            } else {
-                                                lang.text("일시정지", "Paused")
-                                            }),
-                                    ),
-                            )
-                            .when_some(pause_reason_text, |card, reason| {
-                                card.child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .text_size(px(type_scale::XS3))
-                                        .text_color(rgb(palette.needs))
-                                        .child(reason),
-                                )
-                            })
-                            .when_some(item_autonomy, |card, line| {
-                                card.child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .text_size(px(type_scale::XS3))
-                                        .text_color(rgb(palette.fg3))
-                                        .child(line),
-                                )
-                            })
-                            .when_some(next_time, |card, when| {
-                                card.child(
-                                    div()
-                                        .text_size(px(type_scale::XS3))
-                                        .text_color(rgb(palette.fg3))
-                                        .child(when),
-                                )
-                            })
-                            .when_some(active_run_line, |card, line| {
-                                card.child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .text_size(px(type_scale::XS3))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(palette.running))
-                                        .child(line),
-                                )
-                            })
-                            .when_some(last_run_line, |card, line| {
-                                card.child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .text_size(px(type_scale::XS3))
-                                        .text_color(rgb(palette.fg3))
-                                        .child(line),
-                                )
-                            });
-                        let mut action_row =
-                            div().flex().flex_wrap().items_center().gap(px(space::S2U));
-                        let mut has_actions = false;
-                        if item.allows("run") {
-                            has_actions = true;
-                            let sid_run = sid_for_sched.to_string();
-                            let scid = item.id.clone();
-                            let rev = item.revision.clone();
-                            action_row = action_row.child(
-                                div()
-                                    .id(("overview-schedule-run", idx))
-                                    .tab_index(0)
-                                    .cursor_pointer()
-                                    .text_size(px(type_scale::XS3))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(palette.running))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let conn = this.backend.connection_generation();
-                                        let req_id = this
-                                            .overview_session_data
-                                            .next_schedule_request_id("run");
-                                        this.backend.run_session_schedule_now(
-                                            conn,
-                                            sid_run.clone(),
-                                            scid.clone(),
-                                            desk_protocol::SessionScheduleActionRequest {
-                                                request_id: req_id,
-                                                expected_revision: rev.clone(),
-                                            },
-                                        );
-                                        cx.notify();
-                                    }))
-                                    .child(lang.text("지금 실행", "Run now")),
-                            );
+                        let mut status_parts = vec![if is_active {
+                            lang.text("활성", "Active").to_string()
+                        } else {
+                            lang.text("일시정지", "Paused").to_string()
+                        }];
+                        if let Some(reason) = pause_reason_text {
+                            status_parts.push(reason);
                         }
-                        if (is_active && item.allows("pause"))
-                            || (!is_active && item.allows("resume"))
-                        {
-                            has_actions = true;
-                            let sid_toggle = sid_for_sched.to_string();
-                            let scid = item.id.clone();
-                            let rev = item.revision.clone();
-                            let next_paused = is_active;
-                            action_row = action_row.child(
-                                div()
-                                    .id(("overview-schedule-toggle", idx))
-                                    .tab_index(0)
-                                    .cursor_pointer()
-                                    .text_size(px(type_scale::XS3))
-                                    .text_color(rgb(palette.fg2))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let conn = this.backend.connection_generation();
-                                        let req_id = this
-                                            .overview_session_data
-                                            .next_schedule_request_id("toggle");
-                                        this.backend.set_session_schedule_paused(
-                                            conn,
-                                            sid_toggle.clone(),
-                                            scid.clone(),
-                                            next_paused,
-                                            desk_protocol::SessionScheduleActionRequest {
-                                                request_id: req_id,
-                                                expected_revision: rev.clone(),
-                                            },
-                                        );
-                                        cx.notify();
-                                    }))
-                                    .child(if next_paused {
-                                        lang.text("일시정지", "Pause")
-                                    } else {
-                                        lang.text("재개", "Resume")
-                                    }),
-                            );
+                        if let Some(run_line) = active_run_line.or(last_run_line) {
+                            status_parts.push(run_line);
                         }
-                        if item.allows("delete") {
-                            has_actions = true;
-                            let sid_del = sid_for_sched.to_string();
-                            let scid = item.id.clone();
-                            let rev = item.revision.clone();
-                            action_row = action_row.child(
-                                div()
-                                    .id(("overview-schedule-delete", idx))
-                                    .tab_index(0)
-                                    .cursor_pointer()
-                                    .text_size(px(type_scale::XS3))
-                                    .text_color(rgb(palette.failed))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let conn = this.backend.connection_generation();
-                                        let req_id = this
-                                            .overview_session_data
-                                            .next_schedule_request_id("del");
-                                        this.backend.delete_session_schedule(
-                                            conn,
-                                            sid_del.clone(),
-                                            scid.clone(),
-                                            desk_protocol::SessionScheduleActionRequest {
-                                                request_id: req_id,
-                                                expected_revision: rev.clone(),
-                                            },
-                                        );
-                                        cx.notify();
-                                    }))
-                                    .child(lang.text("삭제", "Delete")),
-                            );
-                        }
-                        if has_actions {
-                            item_card = item_card.child(action_row);
-                        }
-                        sched_box = sched_box.child(item_card);
+                        let can_run_now = item.allows("run");
+                        let can_toggle = (is_active && item.allows("pause"))
+                            || (!is_active && item.allows("resume"));
+                        let can_edit = list.access.can_manage;
+                        let app_run = cx.entity();
+                        let sid_run = sid_for_sched.to_string();
+                        let scid_run = item.id.clone();
+                        let rev_run = item.revision.clone();
+                        let app_toggle = cx.entity();
+                        let sid_toggle = sid_for_sched.to_string();
+                        let scid_toggle = item.id.clone();
+                        let rev_toggle = item.revision.clone();
+                        let next_paused = is_active;
+                        let app_edit = cx.entity();
+                        sched_box = sched_box.child(
+                            crate::ui_components::nara::render_thread_schedule_row(
+                                crate::ui_components::nara::ThreadScheduleRowSpec {
+                                    schedule_id: item.id.clone(),
+                                    name: item.title.clone(),
+                                    status_summary: status_parts.join(" · "),
+                                    next_run_summary: next_time,
+                                    enabled: is_active,
+                                    locked: !list.access.can_manage,
+                                    can_edit,
+                                    can_run_now,
+                                    can_toggle,
+                                    lang,
+                                    on_edit: Some(std::rc::Rc::new(move |_, cx| {
+                                        app_edit.update(cx, |this, cx| {
+                                            this.overview_session_data.schedule_draft_form_open =
+                                                true;
+                                            cx.notify();
+                                        });
+                                    })),
+                                    on_run_now: Some(std::rc::Rc::new(move |_, cx| {
+                                        let sid = sid_run.clone();
+                                        let scid = scid_run.clone();
+                                        let rev = rev_run.clone();
+                                        app_run.update(cx, |this, cx| {
+                                            let conn = this.backend.connection_generation();
+                                            let req_id = this
+                                                .overview_session_data
+                                                .next_schedule_request_id("run");
+                                            this.backend.run_session_schedule_now(
+                                                conn,
+                                                sid,
+                                                scid,
+                                                desk_protocol::SessionScheduleActionRequest {
+                                                    request_id: req_id,
+                                                    expected_revision: rev,
+                                                },
+                                            );
+                                            cx.notify();
+                                        });
+                                    })),
+                                    on_toggle: Some(std::rc::Rc::new(move |_, cx| {
+                                        let sid = sid_toggle.clone();
+                                        let scid = scid_toggle.clone();
+                                        let rev = rev_toggle.clone();
+                                        app_toggle.update(cx, |this, cx| {
+                                            let conn = this.backend.connection_generation();
+                                            let req_id = this
+                                                .overview_session_data
+                                                .next_schedule_request_id("toggle");
+                                            this.backend.set_session_schedule_paused(
+                                                conn,
+                                                sid,
+                                                scid,
+                                                next_paused,
+                                                desk_protocol::SessionScheduleActionRequest {
+                                                    request_id: req_id,
+                                                    expected_revision: rev,
+                                                },
+                                            );
+                                            cx.notify();
+                                        });
+                                    })),
+                                },
+                                palette,
+                            ),
+                        );
                     }
                 } else {
                     sched_box = sched_box.child(
@@ -5655,7 +5852,68 @@ impl DeskApp {
                 let sid_more = sid_for_agents.to_string();
                 let app_open = cx.entity();
                 let app_close_preview = cx.entity();
-                let agents_box = render_session_agents_panel_body(
+                let selected_preview = data_matches_session
+                    .then_some(self.overview_session_data.selected_agent_preview.as_ref())
+                    .flatten();
+                let mut live_logs: Vec<String> = Vec::new();
+                let mut controllable = false;
+                let mut stop_child_thread_id: Option<String> = None;
+                if let Some(preview) = selected_preview {
+                    let target_thread = preview
+                        .target
+                        .as_ref()
+                        .and_then(|t| t.thread_id.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(coord) = self.thread_pane.read(cx).visible_subagents() {
+                        if let Some(child) = coord.projection().children.iter().find(|c| {
+                            target_thread.is_some_and(|tid| c.child_thread_id == tid)
+                                || c.item_id == preview.key
+                                || c.child_thread_id == preview.key
+                        }) {
+                            controllable = child.control.control_id().is_some();
+                            stop_child_thread_id = Some(child.child_thread_id.clone());
+                            if let Some(summary) = child
+                                .summary
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                live_logs.push(summary.to_string());
+                            }
+                            if let Some(latest) = child
+                                .latest_activity
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                live_logs.push(latest.to_string());
+                            }
+                            for tool in &child.tool_calls {
+                                if tool.summary.trim().is_empty() {
+                                    live_logs
+                                        .push(format!("{} · {:?}", tool.tool_name, tool.status));
+                                } else {
+                                    live_logs.push(format!(
+                                        "{} · {}",
+                                        tool.tool_name,
+                                        tool.summary.trim()
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                let sent_commands = selected_preview
+                    .and_then(|p| self.overview_session_data.agent_steer_logs.get(&p.key))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let read_only = !self.surface_state.can_start_work();
+                let app_stop = cx.entity();
+                let app_expand = cx.entity();
+                let app_close_panel = cx.entity();
+                let app_steer = cx.entity();
+                let agents_box = render_session_agents_panel_body_live(
                     SessionAgentsPanelView {
                         scope: active_scope,
                         response: agents_resp,
@@ -5666,11 +5924,17 @@ impl DeskApp {
                         notice: data_matches_session
                             .then_some(self.overview_session_data.agents_notice.as_deref())
                             .flatten(),
-                        selected_preview: data_matches_session
-                            .then_some(self.overview_session_data.selected_agent_preview.as_ref())
-                            .flatten(),
+                        selected_preview,
                         lang,
                         palette,
+                    },
+                    SessionAgentLiveDetail {
+                        controllable,
+                        stop_child_thread_id: stop_child_thread_id.as_deref(),
+                        read_only,
+                        expanded: self.overview_session_data.selected_agent_expanded,
+                        live_logs: &live_logs,
+                        sent_commands,
                     },
                     SessionAgentsPanelActions {
                         on_select_scope: if !self.overview_session_data.agents_hard_stopped {
@@ -5774,6 +6038,47 @@ impl DeskApp {
                         on_close_preview: Some(Arc::new(move |_, cx| {
                             app_close_preview.update(cx, |this, cx| {
                                 this.overview_session_data.selected_agent_preview = None;
+                                this.overview_session_data.selected_agent_expanded = false;
+                                cx.notify();
+                            });
+                        })),
+                    },
+                    SessionAgentLiveDetailActions {
+                        on_stop: Some(Arc::new(move |child_id, _, cx| {
+                            app_stop.update(cx, |this, cx| {
+                                this.thread_pane.update(cx, |pane, cx| {
+                                    pane.request_stop_subagent(&child_id);
+                                    cx.notify();
+                                });
+                            });
+                        })),
+                        on_toggle_expand: Some(Arc::new(move |_, cx| {
+                            app_expand.update(cx, |this, cx| {
+                                this.overview_session_data.selected_agent_expanded =
+                                    !this.overview_session_data.selected_agent_expanded;
+                                this.thread_pane.update(cx, |pane, cx| {
+                                    pane.subtasks_sheet_open =
+                                        this.overview_session_data.selected_agent_expanded;
+                                    cx.notify();
+                                });
+                                cx.notify();
+                            });
+                        })),
+                        on_close_panel: Some(Arc::new(move |_, cx| {
+                            app_close_panel.update(cx, |this, cx| {
+                                this.overview_session_data.selected_agent_preview = None;
+                                this.overview_session_data.selected_agent_expanded = false;
+                                this.overview_session_data.agents_expanded = false;
+                                cx.notify();
+                            });
+                        })),
+                        on_send_steer: Some(Arc::new(move |key, msg, _, cx| {
+                            app_steer.update(cx, |this, cx| {
+                                this.overview_session_data
+                                    .agent_steer_logs
+                                    .entry(key)
+                                    .or_default()
+                                    .push(msg);
                                 cx.notify();
                             });
                         })),
@@ -5795,7 +6100,7 @@ impl DeskApp {
                         .flex_shrink_0()
                         .overflow_hidden()
                         .px(px(space::S2U))
-                        .py(px(space::S1_5U))
+                        .py(px(space::S2U))
                         .flex()
                         .flex_col()
                         .gap(px(space::S1_5U))
@@ -5915,7 +6220,7 @@ impl DeskApp {
                     .id("overview-work-items-empty")
                     .w_full()
                     .px(px(space::S2U))
-                    .py(px(space::S1_5U))
+                    .py(px(space::S2U))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -6210,7 +6515,7 @@ pub(crate) fn branch_row(
         .w_full()
         .flex_shrink_0()
         .px(px(space::S2_5U))
-        .py(px(space::S1_5U))
+        .py(px(space::S2U))
         .flex()
         .items_center()
         .gap(px(space::S2U))

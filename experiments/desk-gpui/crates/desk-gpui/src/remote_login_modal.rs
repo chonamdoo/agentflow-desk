@@ -1121,6 +1121,10 @@ impl RemoteLoginModal {
         self.open.is_some()
     }
 
+    pub fn reset_accepted_terms(&mut self) {
+        self.accepted_terms.clear();
+    }
+
     pub fn focus(&self, window: &mut Window) {
         self.focus.focus(window);
     }

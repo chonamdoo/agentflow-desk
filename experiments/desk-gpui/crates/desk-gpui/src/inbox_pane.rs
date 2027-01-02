@@ -499,38 +499,67 @@ fn render_tool_approval_inbox_card(
                 .text_color(rgb(palette.fg2))
                 .child(input_preview),
         )
-        .when(is_empty_plan_tool, |card| {
-            card.child(
-                div()
-                    .id(("inbox-tool-approval-empty-plan", ix))
-                    .w_full()
-                    .min_w(px(crate::theme::nara_layout::ZERO_PX))
-                    .flex_shrink_0()
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.failed))
-                    .child("빈 계획은 승인할 수 없어요. 계획 내용이 채워진 뒤 다시 확인해 주세요."),
-            )
-        })
-        .when(has_hidden_bidi, |card| {
-            card.child(
-                div()
-                    .w_full()
-                    .min_w(px(crate::theme::nara_layout::ZERO_PX))
-                    .flex_shrink_0()
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.needs))
-                    .child(crate::thread_pane::session_tool_approvals::HIDDEN_BIDI_NOTICE),
-            )
-        })
-        .when(show_truncated_notice, |card| {
-            card.child(
-                div()
-                    .w_full()
-                    .min_w(px(crate::theme::nara_layout::ZERO_PX))
-                    .flex_shrink_0()
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.needs))
-                    .child(crate::thread_pane::session_tool_approvals::TRUNCATED_NOTICE),
+        .children({
+            let mut reasons = Vec::new();
+            if is_empty_plan_tool {
+                reasons.push(crate::ui_components::nara::ApprovalWarningReason::new(
+                    crate::ui_components::nara::ApprovalWarningKind::EmptyPlan,
+                    "빈 계획은 승인할 수 없어요. 계획 내용이 채워진 뒤 다시 확인해 주세요.",
+                ));
+            }
+            if let Some(sec_warn) = approval.security_warning_text() {
+                let raw_sec = if pane.read_only_connection {
+                    crate::thread_pane::session_tool_approvals::mask_secrets_text(sec_warn)
+                } else {
+                    sec_warn.to_string()
+                };
+                let visible_sec = desk_protocol::format_visible_bidi_and_invisible(&raw_sec);
+                let short_sec =
+                    crate::ui_components::truncate_utf8_preview(&visible_sec, 120, "…");
+                reasons.push(
+                    crate::ui_components::nara::ApprovalWarningReason::with_raw_detail(
+                        crate::ui_components::nara::ApprovalWarningKind::SecurityWarning,
+                        format!("제공자 보안 경고 (자동 허용 제외): {short_sec}"),
+                        visible_sec,
+                    ),
+                );
+            }
+            if has_hidden_bidi
+                || approval
+                    .security_warning_text()
+                    .is_some_and(desk_protocol::contains_visible_bidi_or_invisible)
+            {
+                reasons.push(crate::ui_components::nara::ApprovalWarningReason::new(
+                    crate::ui_components::nara::ApprovalWarningKind::HiddenChars,
+                    crate::thread_pane::session_tool_approvals::HIDDEN_BIDI_NOTICE,
+                ));
+            }
+            if show_truncated_notice {
+                reasons.push(crate::ui_components::nara::ApprovalWarningReason::new(
+                    crate::ui_components::nara::ApprovalWarningKind::Truncated,
+                    crate::thread_pane::session_tool_approvals::TRUNCATED_NOTICE,
+                ));
+            }
+            let raw_key = format!("warn-raw:{}", approval.approval_id);
+            let raw_expanded = pane.expanded_tool_approval_ids.contains(&raw_key);
+            let toggle_handle = cx.entity();
+            let toggle_key = raw_key.clone();
+            crate::ui_components::nara::render_approval_warning(
+                crate::ui_components::nara::ApprovalWarningSpec {
+                    request_id: format!("inbox-tool-{}", approval.approval_id),
+                    reasons,
+                    raw_expanded,
+                    lang: pane.display_lang,
+                    review_action_label: None,
+                    on_toggle_raw: Some(std::rc::Rc::new(move |_, cx| {
+                        toggle_handle.update(cx, |this, cx| {
+                            this.toggle_tool_approval_expanded(&toggle_key);
+                            cx.notify();
+                        });
+                    })),
+                    on_review: None,
+                },
+                palette,
             )
         })
         .when(preview_state.shows_toggle(), |card| {
@@ -579,7 +608,7 @@ fn render_tool_approval_inbox_card(
                         } else {
                             reject_bg
                         })
-                        .border_1()
+                        .border(px(crate::theme::border::HAIRLINE))
                         .border_color(if is_plan_tool {
                             rgba(palette.line)
                         } else {
@@ -624,7 +653,7 @@ fn render_tool_approval_inbox_card(
                             .py(px(space::S1U))
                             .rounded(px(radius::MD))
                             .bg(reject_bg)
-                            .border_1()
+                            .border(px(crate::theme::border::HAIRLINE))
                             .border_color(reject_border)
                             .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -1427,7 +1456,7 @@ fn render_managed_readonly_chip(palette: &'static ThemePalette) -> gpui::Div {
         .py(px(space::S0_5U))
         .rounded_full()
         .bg(bg)
-        .border_1()
+        .border(px(crate::theme::border::HAIRLINE))
         .border_color(border)
         .text_size(px(type_scale::legacy::T12))
         .font_weight(FontWeight::MEDIUM)
@@ -1441,8 +1470,11 @@ impl Render for InboxPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ThemePalette::for_mode(self.theme_mode);
         let viewport_width: f32 = window.viewport_size().width.into();
+        let stacked_narrow = viewport_width < 680.0;
         let pane_w = (viewport_width - 260.0).max(320.0);
-        let detail_w = if pane_w < 780.0 {
+        let detail_w = if stacked_narrow {
+            viewport_width.max(320.0)
+        } else if pane_w < 780.0 {
             (pane_w * 0.44).clamp(240.0, 356.0)
         } else {
             356.0
@@ -1819,23 +1851,23 @@ impl Render for InboxPane {
                         .flex_col()
                         .gap(px(space::S1_5U))
                         .when(sift_has_hidden, |el| {
-                            el.child(
-                                div()
-                                    .w_full()
-                                    .min_w(px(crate::theme::nara_layout::ZERO_PX))
-                                    .flex_shrink_0()
-                                    .px(px(space::S2_5U))
-                                    .py(px(space::S1_5U))
-                                    .rounded(px(radius::SM))
-                                    .bg(palette.tint_bg(palette.needs))
-                                    .border_1()
-                                    .border_color(palette.tint_border(palette.needs))
-                                    .text_size(px(type_scale::XS2))
-                                    .text_color(rgb(palette.needs))
-                                    .child(
-                                        crate::thread_pane::session_tool_approvals::HIDDEN_BIDI_NOTICE,
-                                    ),
-                            )
+                            el.children(crate::ui_components::nara::render_approval_warning(
+                                crate::ui_components::nara::ApprovalWarningSpec {
+                                    request_id: format!("sift-{}", lead_item.id),
+                                    reasons: vec![
+                                        crate::ui_components::nara::ApprovalWarningReason::new(
+                                            crate::ui_components::nara::ApprovalWarningKind::HiddenChars,
+                                            crate::thread_pane::session_tool_approvals::HIDDEN_BIDI_NOTICE,
+                                        ),
+                                    ],
+                                    raw_expanded: false,
+                                    lang: self.display_lang,
+                                    review_action_label: None,
+                                    on_toggle_raw: None,
+                                    on_review: None,
+                                },
+                                palette,
+                            ))
                         })
                         .child(nara_sift_with_actions(
                             NaraSiftCard {
@@ -1905,6 +1937,24 @@ impl Render for InboxPane {
             );
         }
 
+        if stacked_narrow && let Some(detail) = selected_detail {
+            let narrow_split = render_fill_row_clip()
+                .when_some(self.layout_probe.clone(), |el, probe| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        if let Ok(mut map) = probe.lock() {
+                            map.remove("inbox-list-col");
+                            if let Some(b) = children.first().copied() {
+                                map.insert("inbox-detail-panel", b);
+                            }
+                        }
+                    })
+                })
+                .child(render_inbox_detail(
+                    detail, detail_w, true, self, palette, cx,
+                ));
+            return root.child(narrow_split);
+        }
+
         let mut split = render_fill_row_clip()
             .when_some(self.layout_probe.clone(), |el, probe| {
                 el.on_children_prepainted(move |children, _, _| {
@@ -1921,7 +1971,9 @@ impl Render for InboxPane {
             .child(list_col);
 
         if let Some(detail) = selected_detail {
-            split = split.child(render_inbox_detail(detail, detail_w, self, palette, cx));
+            split = split.child(render_inbox_detail(
+                detail, detail_w, false, self, palette, cx,
+            ));
         }
 
         root.child(split)
@@ -2066,7 +2118,7 @@ fn render_empty_inbox(lang: NaraDisplayLang, palette: &'static ThemePalette) -> 
                 .size(px(space::legacy::PX40))
                 .rounded_full()
                 .bg(done_bg)
-                .border_1()
+                .border(px(crate::theme::border::HAIRLINE))
                 .border_color(done_border)
                 .flex()
                 .items_center()
@@ -2183,8 +2235,8 @@ fn render_inbox_body_or_diff_preview(body: &str, palette: &'static ThemePalette)
     }
     let normalized = humanize_approval_reason_ko(trimmed);
     let is_diff = looks_like_diff_preview(&normalized);
-    let (visible, has_hidden) = desk_protocol::visualize_bidi_and_invisible_chars(&normalized);
-    let content = if !is_diff {
+    let (visible, _has_hidden) = desk_protocol::visualize_bidi_and_invisible_chars(&normalized);
+    if !is_diff {
         div()
             .w_full()
             .min_w_0()
@@ -2199,7 +2251,7 @@ fn render_inbox_body_or_diff_preview(body: &str, palette: &'static ThemePalette)
             .p(px(space::S2_5U))
             .rounded(px(radius::MD))
             .bg(rgb(palette.sunk))
-            .border_1()
+            .border(px(crate::theme::border::HAIRLINE))
             .border_color(rgba(palette.line))
             .font_family(MONO_FONT_FAMILY)
             .text_size(px(type_scale::XS2))
@@ -2232,38 +2284,13 @@ fn render_inbox_body_or_diff_preview(body: &str, palette: &'static ThemePalette)
             diff_box = diff_box.child(row);
         }
         diff_box
-    };
-
-    if has_hidden {
-        div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(space::S1_5U))
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .px(px(space::S2U))
-                    .py(px(space::S1U))
-                    .rounded(px(radius::SM))
-                    .bg(palette.tint_bg(palette.needs))
-                    .border_1()
-                    .border_color(palette.tint_border(palette.needs))
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.needs))
-                    .child(crate::thread_pane::session_tool_approvals::HIDDEN_BIDI_NOTICE),
-            )
-            .child(content)
-    } else {
-        content
     }
 }
 
 fn render_inbox_detail(
     item: InboxItemView,
     detail_width: f32,
+    stacked_narrow: bool,
     pane: &InboxPane,
     palette: &'static ThemePalette,
     cx: &mut Context<InboxPane>,
@@ -2321,7 +2348,7 @@ fn render_inbox_detail(
         .p(px(space::legacy::PX13))
         .rounded(px(radius::LG))
         .bg(rgb(palette.s2))
-        .border_1()
+        .border(px(crate::theme::border::HAIRLINE))
         .border_color(palette.authority_border())
         .flex()
         .flex_col()
@@ -2357,7 +2384,7 @@ fn render_inbox_detail(
         .p(px(space::legacy::PX13))
         .rounded(px(radius::LG))
         .bg(palette.bot_prose_bg())
-        .border_1()
+        .border(px(crate::theme::border::HAIRLINE))
         .border_color(palette.bot_prose_border())
         .flex()
         .flex_col()
@@ -2373,15 +2400,6 @@ fn render_inbox_detail(
                     "질문 및 상세 내용"
                 }),
         );
-    if is_empty_plan {
-        question_and_preview = question_and_preview.child(
-            div()
-                .id("inbox-detail-empty-plan-notice")
-                .text_size(px(type_scale::XS2))
-                .text_color(rgb(palette.failed))
-                .child("빈 계획은 승인할 수 없어요. 계획 내용이 채워진 뒤 다시 확인해 주세요."),
-        );
-    }
     if show_body_in_detail {
         question_and_preview =
             question_and_preview.child(render_inbox_body_or_diff_preview(&display_body, palette));
@@ -2391,7 +2409,7 @@ fn render_inbox_detail(
         div()
             .rounded(px(radius::XL))
             .bg(rgb(palette.s1))
-            .border_1()
+            .border(px(crate::theme::border::HAIRLINE))
             .border_color(rgba(palette.line))
     } else {
         amber_rimmed_card(palette)
@@ -2463,7 +2481,7 @@ fn render_inbox_detail(
                         .rounded(px(radius::SM))
                         .bg(rgb(palette.s2))
                         .hover(|s| s.bg(rgb(palette.s3)))
-                        .border_1()
+                        .border(px(crate::theme::border::HAIRLINE))
                         .border_color(rgba(palette.line))
                         .flex()
                         .items_center()
@@ -2493,9 +2511,39 @@ fn render_inbox_detail(
                 ))
             },
         )
-        .when(
-            (desk_protocol::contains_visible_bidi_or_invisible(&item.title)
+        .when(stacked_narrow, |d| {
+            d.child(
+                div()
+                    .id("inbox-detail-back-btn")
+                    .w_full()
+                    .pb(px(space::S1U))
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S1_5U))
+                    .cursor_pointer()
+                    .text_size(px(type_scale::UI))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.fg2))
+                    .hover(|s| s.text_color(rgb(palette.fg)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.selected_item_id = None;
+                        cx.notify();
+                    }))
+                    .child("←")
+                    .child(pane.display_lang.text("확인", "Review")),
+            )
+        })
+        .children({
+            let mut reasons = Vec::new();
+            if is_empty_plan {
+                reasons.push(crate::ui_components::nara::ApprovalWarningReason::new(
+                    crate::ui_components::nara::ApprovalWarningKind::EmptyPlan,
+                    "빈 계획은 승인할 수 없어요. 계획 내용이 채워진 뒤 다시 확인해 주세요.",
+                ));
+            }
+            let detail_has_hidden = desk_protocol::contains_visible_bidi_or_invisible(&item.title)
                 || desk_protocol::contains_visible_bidi_or_invisible(&item.body)
+                || display_body_has_hidden
                 || item
                     .request_id
                     .as_deref()
@@ -2507,26 +2555,26 @@ fn render_inbox_detail(
                 || item
                     .session_id
                     .as_deref()
-                    .is_some_and(desk_protocol::contains_visible_bidi_or_invisible))
-                && !(show_body_in_detail && display_body_has_hidden),
-            |d| {
-                d.child(
-                    div()
-                        .w_full()
-                        .min_w(px(crate::theme::nara_layout::ZERO_PX))
-                        .flex_shrink_0()
-                        .px(px(space::S2_5U))
-                        .py(px(space::S1_5U))
-                        .rounded(px(radius::SM))
-                        .bg(palette.tint_bg(palette.needs))
-                        .border_1()
-                        .border_color(palette.tint_border(palette.needs))
-                        .text_size(px(type_scale::XS2))
-                        .text_color(rgb(palette.needs))
-                        .child(crate::thread_pane::session_tool_approvals::HIDDEN_BIDI_NOTICE),
-                )
-            },
-        )
+                    .is_some_and(desk_protocol::contains_visible_bidi_or_invisible);
+            if detail_has_hidden {
+                reasons.push(crate::ui_components::nara::ApprovalWarningReason::new(
+                    crate::ui_components::nara::ApprovalWarningKind::HiddenChars,
+                    crate::thread_pane::session_tool_approvals::HIDDEN_BIDI_NOTICE,
+                ));
+            }
+            crate::ui_components::nara::render_approval_warning(
+                crate::ui_components::nara::ApprovalWarningSpec {
+                    request_id: format!("inbox-detail-{}", item.id),
+                    reasons,
+                    raw_expanded: false,
+                    lang: pane.display_lang,
+                    review_action_label: None,
+                    on_toggle_raw: None,
+                    on_review: None,
+                },
+                palette,
+            )
+        })
         .child(question_and_preview)
         .when(is_session_question, |d| {
             if let Some(meta) = question_meta.as_ref() {
@@ -2554,7 +2602,7 @@ fn render_inbox_detail(
                         .py(px(space::S2U))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.s2))
-                        .border_1()
+                        .border(px(crate::theme::border::HAIRLINE))
                         .border_color(rgba(palette.line))
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg3))
@@ -2649,7 +2697,7 @@ fn render_inbox_detail(
                             .bg(if is_plan { rgb(palette.s2) } else { danger_bg })
                             .hover(|s| s.shadow(palette.lift_2()))
                             .active(|s| s.shadow(palette.lift_1()))
-                            .border_1()
+                            .border(px(crate::theme::border::HAIRLINE))
                             .border_color(if is_plan {
                                 rgba(palette.line)
                             } else {
@@ -2684,7 +2732,7 @@ fn render_inbox_detail(
                                 .bg(danger_bg)
                                 .hover(|s| s.shadow(palette.lift_2()))
                                 .active(|s| s.shadow(palette.lift_1()))
-                                .border_1()
+                                .border(px(crate::theme::border::HAIRLINE))
                                 .border_color(danger_border)
                                 .flex()
                                 .items_center()
@@ -2717,7 +2765,7 @@ fn render_inbox_detail(
                                     .rounded(px(radius::MD))
                                     .bg(rgb(palette.s2))
                                     .hover(|s| s.bg(rgb(palette.s3)).shadow(palette.lift_2()))
-                                    .border_1()
+                                    .border(px(crate::theme::border::HAIRLINE))
                                     .border_color(rgba(palette.line2))
                                     .shadow(palette.lift_1())
                                     .text_center()
@@ -2740,7 +2788,7 @@ fn render_inbox_detail(
                                     .rounded(px(radius::MD))
                                     .bg(rgb(palette.s2))
                                     .hover(|s| s.bg(rgb(palette.s3)))
-                                    .border_1()
+                                    .border(px(crate::theme::border::HAIRLINE))
                                     .border_color(rgba(palette.line))
                                     .text_center()
                                     .text_size(px(type_scale::legacy::T11_5))
@@ -3097,7 +3145,7 @@ fn render_inbox_row(
                                                     .rounded(px(radius::SM))
                                                     .bg(rgb(palette.s2))
                                                     .hover(|s| s.bg(rgb(palette.s3)))
-                                                    .border_1()
+                                                    .border(px(crate::theme::border::HAIRLINE))
                                                     .border_color(rgba(palette.line2))
                                                     .text_color(rgb(palette.fg2))
                                                     .font_weight(FontWeight::MEDIUM)
@@ -3180,7 +3228,7 @@ fn render_inbox_row(
                                                     } else {
                                                         danger_bg
                                                     })
-                                                    .border_1()
+                                                    .border(px(crate::theme::border::HAIRLINE))
                                                     .border_color(if is_plan_row {
                                                         rgba(palette.line)
                                                     } else {
@@ -3212,7 +3260,9 @@ fn render_inbox_row(
                                                             .py(px(space::S0_5U))
                                                             .rounded(px(radius::SM))
                                                             .bg(danger_bg)
-                                                            .border_1()
+                                                            .border(px(
+                                                                crate::theme::border::HAIRLINE,
+                                                            ))
                                                             .border_color(danger_border)
                                                             .text_color(danger_fg)
                                                             .font_weight(FontWeight::MEDIUM)
@@ -3240,7 +3290,7 @@ fn render_inbox_row(
                                                     .rounded(px(radius::SM))
                                                     .bg(rgb(palette.s2))
                                                     .hover(|s| s.bg(rgb(palette.s3)))
-                                                    .border_1()
+                                                    .border(px(crate::theme::border::HAIRLINE))
                                                     .border_color(rgba(palette.line))
                                                     .text_color(rgb(palette.fg3))
                                                     .cursor_pointer()
@@ -3645,22 +3695,22 @@ fn render_bot_approval_inbox_card(
                 explain_bot_approval_reason_ko(&card),
             ))
         })
-        .when(card_has_hidden_bidi && !preview_has_hidden, |el| {
-            el.child(
-                div()
-                    .w_full()
-                    .min_w(px(crate::theme::nara_layout::ZERO_PX))
-                    .flex_shrink_0()
-                    .px(px(space::S2_5U))
-                    .py(px(space::S1_5U))
-                    .rounded(px(radius::SM))
-                    .bg(palette.tint_bg(palette.needs))
-                    .border_1()
-                    .border_color(palette.tint_border(palette.needs))
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.needs))
-                    .child(crate::thread_pane::session_tool_approvals::HIDDEN_BIDI_NOTICE),
-            )
+        .when(card_has_hidden_bidi || preview_has_hidden, |el| {
+            el.children(crate::ui_components::nara::render_approval_warning(
+                crate::ui_components::nara::ApprovalWarningSpec {
+                    request_id: format!("bot-approval-{}", card.approval_id),
+                    reasons: vec![crate::ui_components::nara::ApprovalWarningReason::new(
+                        crate::ui_components::nara::ApprovalWarningKind::HiddenChars,
+                        crate::thread_pane::session_tool_approvals::HIDDEN_BIDI_NOTICE,
+                    )],
+                    raw_expanded: false,
+                    lang: pane.display_lang,
+                    review_action_label: None,
+                    on_toggle_raw: None,
+                    on_review: None,
+                },
+                palette,
+            ))
         });
 
     if has_context_panel {
@@ -3671,7 +3721,7 @@ fn render_bot_approval_inbox_card(
             .p(px(space::legacy::PX11))
             .rounded(px(radius::MD))
             .bg(rgb(palette.sunk))
-            .border_1()
+            .border(px(crate::theme::border::HAIRLINE))
             .border_color(rgba(palette.line))
             .flex()
             .flex_col()
@@ -3880,7 +3930,7 @@ fn render_bot_approval_inbox_card(
                                         s.shadow(palette.lift_2())
                                     }
                                 })
-                                .border_1()
+                                .border(px(crate::theme::border::HAIRLINE))
                                 .border_color(danger_border)
                                 .shadow(palette.lift_1())
                                 .flex()

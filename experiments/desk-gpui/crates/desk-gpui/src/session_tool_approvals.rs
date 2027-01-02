@@ -26,6 +26,8 @@ const SENDING: &str = "답을 보내고 있어요.";
 const LOAD_FAILED: &str = "승인 요청을 불러오지 못했어요. 잠시 뒤 다시 확인해요.";
 const OUTCOME_UNKNOWN: &str = "답이 저장됐는지 확인하지 못했어요. 다시 보내지 않았어요.";
 const MOBILE_RISK: &str = "이 기기에서는 위험한 요청을 승인할 수 없어요.";
+const EMPTY_PLAN_APPROVAL: &str =
+    "계획 내용이 비어 있어 승인할 수 없어요. 고쳐 달라고 하거나 그만두기를 선택해 주세요.";
 const DECIDE_FAILED: &str = "답을 저장하지 못했어요. 상태를 확인한 뒤 다시 눌러 주세요.";
 pub(crate) const TRUNCATED_NOTICE: &str =
     "내용이 길어 일부를 줄였어요. 전체 보기를 눌러 끝까지 확인한 뒤 승인할 수 있어요.";
@@ -94,6 +96,7 @@ pub enum ToolApprovalFailure {
     FullStop,
     HostHold,
     MobileRisk,
+    EmptyPlanApproval,
     Settled,
     Unsupported,
     Rejected,
@@ -106,6 +109,8 @@ impl From<&DeskError> for ToolApprovalFailure {
             (DeskError::SessionRevoked, _) => Self::SignedOut,
             (_, Some("tool_approval_actor_forbidden")) => Self::ReadOnly,
             (_, Some("mobile_tool_risk_blocked")) => Self::MobileRisk,
+            (_, Some("empty_plan_approval")) => Self::EmptyPlanApproval,
+            _ if error.is_empty_plan_approval() => Self::EmptyPlanApproval,
             (_, Some("estop_active")) => Self::FullStop,
             (_, Some("host_boot_hold")) => Self::HostHold,
             (
@@ -331,17 +336,23 @@ impl ToolApprovals {
         settled
     }
 
+    pub fn is_expanded(&self, item_id: &str) -> bool {
+        self.pending
+            .iter()
+            .find(|record| item_id_of(&record.approval_id) == item_id)
+            .map(|record| self.expanded.contains(&record.approval_id))
+            .unwrap_or_else(|| self.expanded.contains(item_id))
+    }
+
     pub fn toggle_expanded(&mut self, item_id: &str) -> bool {
-        let Some(approval_id) = self
+        let key = self
             .pending
             .iter()
             .find(|record| item_id_of(&record.approval_id) == item_id)
             .map(|record| record.approval_id.clone())
-        else {
-            return false;
-        };
-        if !self.expanded.insert(approval_id.clone()) {
-            self.expanded.remove(&approval_id);
+            .unwrap_or_else(|| item_id.to_string());
+        if !self.expanded.insert(key.clone()) {
+            self.expanded.remove(&key);
         }
         true
     }
@@ -431,6 +442,7 @@ impl ToolApprovals {
             ToolApprovalFailure::FullStop => Some(FULL_STOP),
             ToolApprovalFailure::HostHold => Some(HOST_HOLD),
             ToolApprovalFailure::MobileRisk => Some(MOBILE_RISK),
+            ToolApprovalFailure::EmptyPlanApproval => Some(EMPTY_PLAN_APPROVAL),
             ToolApprovalFailure::Unsupported | ToolApprovalFailure::Rejected => Some(DECIDE_FAILED),
         };
         if !open_here {
@@ -500,7 +512,18 @@ impl ToolApprovals {
                 });
                 let is_empty_plan =
                     is_tool_approval_empty_plan_with_fallback(record, fallback_plan);
+                let security_warning = record.security_warning_text().map(|raw| {
+                    let text = if should_show_server_text(record, read_only) {
+                        raw.to_string()
+                    } else {
+                        mask_secrets(raw)
+                    };
+                    desk_protocol::format_visible_bidi_and_invisible(&text)
+                });
                 let has_hidden_bidi = has_hidden_bidi
+                    || record
+                        .security_warning_text()
+                        .is_some_and(desk_protocol::contains_visible_bidi_or_invisible)
                     || plan_body
                         .as_deref()
                         .is_some_and(desk_protocol::contains_visible_bidi_or_invisible);
@@ -517,6 +540,7 @@ impl ToolApprovals {
                     preview_state,
                     show_truncated_notice: unblocked && preview_state.is_truncated(),
                     has_hidden_bidi,
+                    security_warning,
                     is_plan,
                     is_empty_plan,
                     plan_body,
@@ -602,6 +626,7 @@ pub struct ToolApprovalCard {
     pub preview_state: BodyPreviewState,
     pub show_truncated_notice: bool,
     pub has_hidden_bidi: bool,
+    pub security_warning: Option<String>,
     pub is_plan: bool,
     pub is_empty_plan: bool,
     pub plan_body: Option<String>,
@@ -630,6 +655,7 @@ impl ToolApprovalCard {
             preview_state: BodyPreviewState::Full,
             show_truncated_notice: false,
             has_hidden_bidi,
+            security_warning: None,
             is_plan,
             is_empty_plan,
             plan_body,

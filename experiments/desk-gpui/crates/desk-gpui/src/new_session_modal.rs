@@ -4487,6 +4487,9 @@ mod tests {
             models: vec![],
             discovery_status: None,
             discovery_error: None,
+            discovery_failure_kind: None,
+            omitted_model_count: 0,
+            omitted_model_reasons: Vec::new(),
             dropped_models: Default::default(),
         }]);
         assert!(state.build_submit().is_none());
@@ -4517,6 +4520,9 @@ mod tests {
                 supports_effort: true,
                 discovery_status: None,
                 discovery_error: None,
+                discovery_failure_kind: None,
+                omitted_model_count: 0,
+                omitted_model_reasons: Vec::new(),
                 models: vec![
                     PickerModelOption {
                         service_tiers: Vec::new(),
@@ -4547,6 +4553,9 @@ mod tests {
                 supports_effort: true,
                 discovery_status: None,
                 discovery_error: None,
+                discovery_failure_kind: None,
+                omitted_model_count: 0,
+                omitted_model_reasons: Vec::new(),
                 models: vec![PickerModelOption {
                     service_tiers: Vec::new(),
                     id: "gpt-5.4".to_string(),

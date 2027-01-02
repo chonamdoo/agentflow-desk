@@ -201,6 +201,34 @@ pub struct ThreadItemView {
     pub genui_blocks: Option<Arc<Vec<CoreInlineBlock>>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EarlierTurnsPhase {
+    #[default]
+    Idle,
+    Loading,
+    Success,
+    End,
+    Failed,
+}
+
+impl EarlierTurnsPhase {
+    pub const fn label(self, lang: crate::ui_components::nara::NaraDisplayLang) -> &'static str {
+        match self {
+            Self::Idle | Self::Success => lang.text("이전 턴 더 보기", "Load earlier turns"),
+            Self::Loading => lang.text("이전 턴을 불러오는 중...", "Loading earlier turns..."),
+            Self::Failed => lang.text(
+                "불러오지 못했어요 · 다시 시도",
+                "Could not load · Try again",
+            ),
+            Self::End => lang.text("대화의 시작입니다", "Start of conversation"),
+        }
+    }
+
+    pub const fn is_disabled(self) -> bool {
+        matches!(self, Self::Loading | Self::End)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreadRoleKind {
     User,
@@ -2919,6 +2947,10 @@ pub struct ThreadPane {
     on_queue_edit: Option<QueueEditHandler>,
     on_queue_delete: Option<QueueMessageHandler>,
     cursor_blink: CursorBlink,
+    pub(crate) earlier_turns_phase: EarlierTurnsPhase,
+    pub(crate) earlier_turns_requests: usize,
+    pub(crate) earlier_turns_loaded_window: usize,
+    on_load_earlier_turns: Option<Arc<dyn Fn(String, usize) + Send + Sync>>,
     pub(crate) list_state: ListState,
     pub(crate) approvals_scroll_handle: ScrollHandle,
     pub(crate) stacked_cards_scroll_handle: ScrollHandle,
@@ -3318,6 +3350,10 @@ impl ThreadPane {
             on_queue_edit: None,
             on_queue_delete: None,
             cursor_blink: CursorBlink::default(),
+            earlier_turns_phase: EarlierTurnsPhase::Idle,
+            earlier_turns_requests: 0,
+            earlier_turns_loaded_window: 10,
+            on_load_earlier_turns: None,
             list_state: ListState::new(0, ListAlignment::Bottom, px(dim::legacy::D400)),
             approvals_scroll_handle: ScrollHandle::new(),
             stacked_cards_scroll_handle: ScrollHandle::new(),
@@ -6737,6 +6773,40 @@ impl ThreadPane {
         self.on_stop_subagent = Some(handler);
     }
 
+    pub fn set_on_load_earlier_turns(&mut self, handler: Arc<dyn Fn(String, usize) + Send + Sync>) {
+        self.on_load_earlier_turns = Some(handler);
+    }
+
+    pub fn request_load_earlier_turns(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.earlier_turns_phase.is_disabled() {
+            return false;
+        }
+        if !self.has_more_before && self.earlier_turns_phase != EarlierTurnsPhase::Failed {
+            return false;
+        }
+        let Some(sid) = self.session_id.clone() else {
+            return false;
+        };
+        self.earlier_turns_phase = EarlierTurnsPhase::Loading;
+        self.earlier_turns_requests += 1;
+        let next_window = self.earlier_turns_loaded_window.saturating_add(10);
+        self.earlier_turns_loaded_window = next_window;
+        if let Some(handler) = self.on_load_earlier_turns.clone() {
+            handler(sid, next_window);
+        }
+        cx.notify();
+        true
+    }
+
+    pub fn mark_earlier_turns_failed(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if self.session_id.as_deref() == Some(session_id)
+            && self.earlier_turns_phase == EarlierTurnsPhase::Loading
+        {
+            self.earlier_turns_phase = EarlierTurnsPhase::Failed;
+            cx.notify();
+        }
+    }
+
     pub fn set_subagents(
         &mut self,
         session_id: &str,
@@ -7206,7 +7276,7 @@ impl ThreadPane {
             .unwrap_or_default()
     }
 
-    fn visible_subagents(&self) -> Option<&SubagentControlCoordinator> {
+    pub(crate) fn visible_subagents(&self) -> Option<&SubagentControlCoordinator> {
         let coord = self.subagents.as_ref()?;
         let shown = self
             .displayed_session_id
@@ -10610,6 +10680,9 @@ impl ThreadPane {
             self.clear_side_chat_state();
             self.unread_message_id = None;
             self.subtasks_sheet_open = false;
+            self.has_more_before = false;
+            self.earlier_turns_phase = EarlierTurnsPhase::Idle;
+            self.earlier_turns_loaded_window = 10;
             self.items.clear();
             self.item_thread_ids.clear();
             self.pending_approvals.clear();
@@ -11637,6 +11710,15 @@ impl ThreadPane {
     ) {
         self.rail_meta_by_item_id = meta;
         self.has_more_before = has_more_before;
+        if self.earlier_turns_phase == EarlierTurnsPhase::Loading {
+            self.earlier_turns_phase = if has_more_before {
+                EarlierTurnsPhase::Success
+            } else {
+                EarlierTurnsPhase::End
+            };
+        } else if !has_more_before && self.earlier_turns_phase != EarlierTurnsPhase::End {
+            self.earlier_turns_phase = EarlierTurnsPhase::Idle;
+        }
     }
 
     pub fn set_turn_bookmarks(
@@ -16321,7 +16403,53 @@ impl Render for ThreadPane {
                 crate::theme::nara_layout::CENTER_BOTTOM_FADE_HEIGHT_PX,
                 palette.bg,
             );
+            let show_earlier_turns = self.has_more_before
+                || matches!(
+                    self.earlier_turns_phase,
+                    EarlierTurnsPhase::Loading | EarlierTurnsPhase::Failed | EarlierTurnsPhase::End
+                );
+            let earlier_phase = self.earlier_turns_phase;
+            let earlier_disabled = earlier_phase.is_disabled();
+            let earlier_label = earlier_phase.label(self.display_lang);
+            let earlier_turns_bar = show_earlier_turns.then(|| {
+                div()
+                    .id("thread-earlier-turns-bar")
+                    .w_full()
+                    .flex_shrink_0()
+                    .py(px(space::S2U))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("thread-earlier-turns-btn")
+                            .tab_index(0)
+                            .px(px(space::S3_5U))
+                            .py(px(space::S1_5U))
+                            .rounded_full()
+                            .bg(rgb(palette.s2))
+                            .border(px(crate::theme::border::HAIRLINE))
+                            .border_color(rgba(palette.line2))
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if earlier_disabled {
+                                rgb(palette.fg3)
+                            } else if earlier_phase == EarlierTurnsPhase::Failed {
+                                rgb(palette.failed)
+                            } else {
+                                rgb(palette.fg)
+                            })
+                            .when(!earlier_disabled, |el| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.request_load_earlier_turns(cx);
+                                    }))
+                            })
+                            .child(earlier_label),
+                    )
+            });
             let list_column = render_fill_column_clip()
+                .children(earlier_turns_bar)
                 .when_some(self.layout_probe.clone(), |el, probe| {
                     el.on_children_prepainted(move |children, _, _| {
                         if let Ok(mut map) = probe.lock() {
@@ -18128,51 +18256,72 @@ impl Render for ThreadPane {
                         desk_protocol::visualize_bidi_and_invisible_chars(&raw_body_text);
                     let has_hidden_bidi =
                         card_state.has_hidden_bidi || title_has_hidden || body_has_hidden;
-                    if has_hidden_bidi {
-                        ask_body = ask_body.child(
-                            div()
-                                .id(("thread-inline-approval-bidi-warning", ix))
-                                .w_full()
-                                .min_w(px(crate::theme::nara_layout::ZERO_PX))
-                                .flex_shrink_0()
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.needs))
-                                .child(session_tool_approvals::HIDDEN_BIDI_NOTICE),
+                    let mut warning_reasons = Vec::new();
+                    if empty_plan {
+                        warning_reasons.push(
+                            crate::ui_components::nara::ApprovalWarningReason::new(
+                                crate::ui_components::nara::ApprovalWarningKind::EmptyPlan,
+                                "빈 계획은 승인할 수 없어요. 계획 내용이 채워진 뒤 다시 확인해 주세요.",
+                            ),
                         );
                     }
-                    if empty_plan {
-                        ask_body = ask_body.child(
-                            div()
-                                .id(("thread-inline-plan-empty-blocked", ix))
-                                .w_full()
-                                .min_w(px(crate::theme::nara_layout::ZERO_PX))
-                                .flex_shrink_0()
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.failed))
-                                .child("빈 계획은 승인할 수 없어요. 계획 내용이 채워진 뒤 다시 확인해 주세요."),
+                    if let Some(sec_warn) = card_state.security_warning.as_deref() {
+                        let short_sec =
+                            crate::ui_components::truncate_utf8_preview(sec_warn, 120, "…");
+                        warning_reasons.push(
+                            crate::ui_components::nara::ApprovalWarningReason::with_raw_detail(
+                                crate::ui_components::nara::ApprovalWarningKind::SecurityWarning,
+                                format!("제공자 보안 경고 (자동 허용 제외): {short_sec}"),
+                                sec_warn.to_string(),
+                            ),
+                        );
+                    }
+                    if has_hidden_bidi {
+                        warning_reasons.push(
+                            crate::ui_components::nara::ApprovalWarningReason::new(
+                                crate::ui_components::nara::ApprovalWarningKind::HiddenChars,
+                                session_tool_approvals::HIDDEN_BIDI_NOTICE,
+                            ),
                         );
                     }
                     if let Some(notice) = card_state.notice {
-                        ask_body = ask_body.child(
-                            div()
-                                .w_full()
-                                .min_w(px(crate::theme::nara_layout::ZERO_PX))
-                                .flex_shrink_0()
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.needs))
-                                .child(notice),
+                        warning_reasons.push(
+                            crate::ui_components::nara::ApprovalWarningReason::new(
+                                crate::ui_components::nara::ApprovalWarningKind::Policy,
+                                notice,
+                            ),
                         );
                     }
                     if is_tool && card_state.show_truncated_notice {
-                        ask_body = ask_body.child(
-                            div()
-                                .w_full()
-                                .min_w(px(crate::theme::nara_layout::ZERO_PX))
-                                .flex_shrink_0()
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.needs))
-                                .child(session_tool_approvals::TRUNCATED_NOTICE),
+                        warning_reasons.push(
+                            crate::ui_components::nara::ApprovalWarningReason::new(
+                                crate::ui_components::nara::ApprovalWarningKind::Truncated,
+                                session_tool_approvals::TRUNCATED_NOTICE,
+                            ),
                         );
+                    }
+                    if !warning_reasons.is_empty() {
+                        let raw_toggle_id = format!("warn-raw:{}", item.id);
+                        let raw_expanded = self.tool_approvals.is_expanded(&raw_toggle_id);
+                        let pane_toggle = cx.entity();
+                        let toggle_id = raw_toggle_id.clone();
+                        ask_body =
+                            ask_body.children(crate::ui_components::nara::render_approval_warning(
+                                crate::ui_components::nara::ApprovalWarningSpec {
+                                    request_id: format!("thread-approval-{}", item.id),
+                                    reasons: warning_reasons,
+                                    raw_expanded,
+                                    lang: self.display_lang,
+                                    review_action_label: None,
+                                    on_toggle_raw: Some(std::rc::Rc::new(move |_, cx| {
+                                        pane_toggle.update(cx, |this, cx| {
+                                            this.toggle_tool_approval_expanded(&toggle_id, cx);
+                                        });
+                                    })),
+                                    on_review: None,
+                                },
+                                palette,
+                            ));
                     }
                     if !desk_protocol::trim_ascii_whitespace(&raw_body_text).is_empty()
                         && (!empty_plan || has_hidden_bidi)
@@ -20223,19 +20372,24 @@ fn render_assistant_message(
                     .overflow_hidden();
 
                 if let Some(language) = lang {
-                    code_box = code_box.child(
-                        div()
-                            .px(px(space::S3_5U))
-                            .py(px(space::S1_5U))
-                            .rounded_t(px(radius::LG - border::HAIRLINE))
-                            .bg(rgb(palette.s1))
-                            .border_b_1()
-                            .border_color(rgba(palette.line))
-                            .font_family(crate::theme::MONO_FONT_FAMILY)
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.fg4))
-                            .child(language.clone()),
-                    );
+                    code_box = code_box
+                        .child(
+                            div()
+                                .px(px(space::S3_5U))
+                                .py(px(space::S1_5U))
+                                .bg(rgb(palette.s1))
+                                .font_family(crate::theme::MONO_FONT_FAMILY)
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg4))
+                                .child(language.clone()),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(border::HAIRLINE))
+                                .flex_shrink_0()
+                                .bg(rgba(palette.line)),
+                        );
                 }
 
                 let display_code = if code.is_empty() {
@@ -23232,11 +23386,20 @@ fn render_other_row(
         _ => None,
     };
 
+    let is_inline_media_omitted = item.meta.as_deref() == Some("inline_media_omitted");
     let base_card = if is_approval {
         amber_rimmed_card(palette)
             .px(px(space::S4U))
             .pt(px(space::S3U))
             .pb(px(space::S3_5U))
+    } else if is_inline_media_omitted {
+        div()
+            .px(px(space::S3_5U))
+            .py(px(space::S2_5U))
+            .rounded(px(radius::MD))
+            .bg(palette.tint_bg(palette.needs))
+            .border(px(border::HAIRLINE))
+            .border_color(palette.tint_border(palette.needs))
     } else {
         div()
             .px(px(space::S3_5U))
@@ -23263,6 +23426,19 @@ fn render_other_row(
                     tone: StatusTone::Needs,
                 },
             ))
+    } else if is_inline_media_omitted {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(space::S1_5U))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(palette.needs))
+            .child(icon_svg(
+                IconName::Alert,
+                13.0,
+                Hsla::from(rgb(palette.needs)),
+            ))
+            .child(item.badge.clone())
     } else if let Some(spec) = resolved_approval_spec {
         div()
             .flex()
@@ -23331,14 +23507,23 @@ fn render_other_row(
                     (is_approval || resolved_approval_spec.is_some())
                         && desk_protocol::contains_visible_bidi_or_invisible(&item.body),
                     |d| {
-                        d.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.needs))
-                                .child(session_tool_approvals::HIDDEN_BIDI_NOTICE),
-                        )
+                        d.children(crate::ui_components::nara::render_approval_warning(
+                            crate::ui_components::nara::ApprovalWarningSpec {
+                                request_id: format!("thread-other-{}", item.id),
+                                reasons: vec![
+                                    crate::ui_components::nara::ApprovalWarningReason::new(
+                                        crate::ui_components::nara::ApprovalWarningKind::HiddenChars,
+                                        session_tool_approvals::HIDDEN_BIDI_NOTICE,
+                                    ),
+                                ],
+                                raw_expanded: false,
+                                lang: crate::ui_components::nara::NaraDisplayLang::Ko,
+                                review_action_label: None,
+                                on_toggle_raw: None,
+                                on_review: None,
+                            },
+                            palette,
+                        ))
                     },
                 )
                 .child(
@@ -23990,7 +24175,12 @@ fn apply_progress_to_working_card(
     card: &mut WorkingCardData,
     progress: &ThreadTurnProgressTracker,
 ) {
-    if progress.is_waiting_workspace()
+    let is_waiting_phase = progress.is_waiting_workspace()
+        || progress
+            .progress_phase
+            .as_deref()
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("waiting"));
+    if is_waiting_phase
         && matches!(
             card.visual_state,
             WorkingVisualState::Active | WorkingVisualState::Late
@@ -24000,13 +24190,20 @@ fn apply_progress_to_working_card(
         card.stage = WorkingStage::Waiting;
         card.note = None;
         card.phase_label = progress.phase_label.clone().or(card.phase_label.take());
-    } else if card.visual_state != WorkingVisualState::Active {
+    } else if !matches!(
+        card.visual_state,
+        WorkingVisualState::Active | WorkingVisualState::Late
+    ) {
         return;
     }
-    card.phase_label = card
+    if let Some(live_label) = progress
         .phase_label
-        .clone()
-        .or_else(|| progress.phase_label.clone());
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        card.phase_label = Some(live_label.to_string());
+    }
     if card.stage == WorkingStage::Thinking
         && let Some(label) = card.phase_label.as_deref()
     {
@@ -26527,6 +26724,9 @@ mod tests {
                 supports_effort: true,
                 discovery_status: None,
                 discovery_error: None,
+                discovery_failure_kind: None,
+                omitted_model_count: 0,
+                omitted_model_reasons: Vec::new(),
                 models: vec![crate::model_picker::PickerModelOption {
                     service_tiers: Vec::new(),
                     id: "opus".to_string(),
@@ -26545,6 +26745,9 @@ mod tests {
                 supports_effort: true,
                 discovery_status: None,
                 discovery_error: None,
+                discovery_failure_kind: None,
+                omitted_model_count: 0,
+                omitted_model_reasons: Vec::new(),
                 models: vec![crate::model_picker::PickerModelOption {
                     service_tiers: Vec::new(),
                     id: "gpt-5.4".to_string(),
@@ -26563,6 +26766,9 @@ mod tests {
                 supports_effort: false,
                 discovery_status: None,
                 discovery_error: None,
+                discovery_failure_kind: None,
+                omitted_model_count: 0,
+                omitted_model_reasons: Vec::new(),
                 models: vec![crate::model_picker::PickerModelOption {
                     service_tiers: Vec::new(),
                     id: "gemini-4-carbon-medium".to_string(),
@@ -26785,6 +26991,9 @@ mod tests {
             supports_effort: true,
             discovery_status: None,
             discovery_error: None,
+            discovery_failure_kind: None,
+            omitted_model_count: 0,
+            omitted_model_reasons: Vec::new(),
             models: vec![crate::model_picker::PickerModelOption {
                 id: "m1".to_string(),
                 label: "Model 1".to_string(),

@@ -619,7 +619,7 @@ pub fn render_cli_updates_panel(
                 .p(px(space::S3U))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.s2))
-                .border_1()
+                .border(px(crate::theme::border::HAIRLINE))
                 .border_color(rgba(palette.line))
                 .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.text_secondary))
@@ -638,7 +638,7 @@ pub fn render_cli_updates_panel(
                 .p(px(space::S2_5U))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.s2))
-                .border_1()
+                .border(px(crate::theme::border::HAIRLINE))
                 .border_color(rgba(palette.line2))
                 .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.needs))
@@ -656,7 +656,7 @@ pub fn render_cli_updates_panel(
                 .p(px(space::S3U))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.s2))
-                .border_1()
+                .border(px(crate::theme::border::HAIRLINE))
                 .border_color(rgba(palette.line))
                 .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.text_secondary))
@@ -702,6 +702,17 @@ pub fn render_cli_updates_panel(
     }
 
     panel
+}
+
+fn is_cli_connection_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("offline")
+        || lower.contains("disconnect")
+        || lower.contains("connection refused")
+        || lower.contains("timed out")
+        || lower.contains("network")
+        || text.contains("연결")
+        || text.contains("오프라인")
 }
 
 pub fn render_provider_cli_update_error_row(
@@ -765,6 +776,7 @@ pub fn render_provider_cli_update_error_row(
     ));
 
     let (danger_fg, _, _) = danger_pill_colors(palette);
+    let show_error_detail = !offline_locked || !is_cli_connection_error(error_text);
     let mut container = div()
         .id(("provider-cli-error-row", idx))
         .w_full()
@@ -772,7 +784,7 @@ pub fn render_provider_cli_update_error_row(
         .py(px(space::S2_5U))
         .rounded(px(radius::MD))
         .bg(rgb(palette.s1))
-        .border_1()
+        .border(px(crate::theme::border::HAIRLINE))
         .border_color(rgba(palette.line))
         .flex()
         .flex_col()
@@ -781,23 +793,14 @@ pub fn render_provider_cli_update_error_row(
             render_wrap_row_between_clamped()
                 .child(title_group)
                 .child(actions),
-        )
-        .child(
+        );
+
+    if show_error_detail {
+        container = container.child(
             div()
                 .text_size(px(type_scale::XS2))
                 .text_color(danger_fg)
                 .child(error_text.to_string()),
-        );
-
-    if offline_locked {
-        container = container.child(
-            div()
-                .text_size(px(type_scale::XS3))
-                .text_color(rgb(palette.text_tertiary))
-                .child(lang.text(
-                    "서버에 다시 연결되면 재시도할 수 있습니다.",
-                    "You can retry after reconnecting to the server.",
-                )),
         );
     }
 
@@ -839,11 +842,7 @@ pub fn render_provider_cli_update_row(
             StatusTone::Idle,
         )
     } else if offline_locked {
-        (
-            lang.text("연결 끊김 · 확인 잠김", "Disconnected · locked")
-                .to_string(),
-            StatusTone::Needs,
-        )
+        (String::new(), StatusTone::Idle)
     } else if check_failed {
         (
             lang.text("버전 확인 실패", "Version check failed")
@@ -902,22 +901,25 @@ pub fn render_provider_cli_update_row(
         );
     }
 
-    if !lookup_supported
-        || (!offline_locked
-            && !check_failed
-            && matches!(
-                check_status,
-                ProviderCliUpdateCheckStatus::Unavailable | ProviderCliUpdateCheckStatus::Unknown
-            ))
-    {
-        title_group = title_group.child(
-            div()
-                .text_size(px(type_scale::XS3))
-                .text_color(rgb(palette.text_tertiary))
-                .child(check_label),
-        );
-    } else {
-        title_group = title_group.child(status_pill(palette, "●", check_label, check_tone));
+    if !check_label.is_empty() {
+        if !lookup_supported
+            || (!offline_locked
+                && !check_failed
+                && matches!(
+                    check_status,
+                    ProviderCliUpdateCheckStatus::Unavailable
+                        | ProviderCliUpdateCheckStatus::Unknown
+                ))
+        {
+            title_group = title_group.child(
+                div()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.text_tertiary))
+                    .child(check_label),
+            );
+        } else {
+            title_group = title_group.child(status_pill(palette, "●", check_label, check_tone));
+        }
     }
 
     if is_updating {
@@ -973,7 +975,7 @@ pub fn render_provider_cli_update_row(
         .py(px(space::S2_5U))
         .rounded(px(radius::MD))
         .bg(rgb(palette.s1))
-        .border_1()
+        .border(px(crate::theme::border::HAIRLINE))
         .border_color(rgba(palette.line))
         .flex()
         .flex_col()
@@ -997,7 +999,7 @@ pub fn render_provider_cli_update_row(
             .p(px(space::S2_5U))
             .rounded(px(radius::SM))
             .bg(rgb(palette.s2))
-            .border_1()
+            .border(px(crate::theme::border::HAIRLINE))
             .border_color(rgba(palette.line2))
             .flex()
             .flex_col()
@@ -1170,7 +1172,7 @@ pub fn render_provider_cli_update_row(
                 .p(px(space::S2U))
                 .rounded(px(radius::SM))
                 .bg(rgb(palette.s2))
-                .border_1()
+                .border(px(crate::theme::border::HAIRLINE))
                 .border_color(rgba(palette.line))
                 .text_size(px(type_scale::XS2))
                 .font_weight(FontWeight::MEDIUM)
@@ -1188,7 +1190,7 @@ pub fn render_provider_cli_update_row(
                 .p(px(space::S2U))
                 .rounded(px(radius::SM))
                 .bg(rgb(palette.s2))
-                .border_1()
+                .border(px(crate::theme::border::HAIRLINE))
                 .border_color(rgba(palette.line))
                 .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.text_secondary))
@@ -1312,7 +1314,7 @@ pub fn render_provider_cli_update_row(
             .p(px(space::S2_5U))
             .rounded(px(radius::SM))
             .bg(rgb(palette.s2))
-            .border_1()
+            .border(px(crate::theme::border::HAIRLINE))
             .border_color(rgba(palette.line))
             .flex()
             .flex_col()
@@ -1341,7 +1343,7 @@ pub fn render_provider_cli_update_row(
                         .p(px(space::S2_5U))
                         .rounded(px(radius::SM))
                         .bg(rgb(palette.s1))
-                        .border_1()
+                        .border(px(crate::theme::border::HAIRLINE))
                         .border_color(rgba(palette.line2))
                         .flex()
                         .flex_col()
@@ -1437,7 +1439,7 @@ pub fn render_provider_cli_update_row(
             .p(px(space::S2_5U))
             .rounded(px(radius::SM))
             .bg(rgb(palette.s2))
-            .border_1()
+            .border(px(crate::theme::border::HAIRLINE))
             .border_color(rgba(palette.line))
             .flex()
             .flex_col()
@@ -1538,7 +1540,7 @@ pub fn render_provider_cli_update_row(
             .p(px(space::S2U))
             .rounded(px(radius::SM))
             .bg(rgb(palette.s2))
-            .border_1()
+            .border(px(crate::theme::border::HAIRLINE))
             .border_color(rgba(palette.line))
             .flex()
             .flex_col()
@@ -1649,7 +1651,7 @@ fn cli_small_btn_stateful(
         .py(px(space::S1U))
         .rounded(px(radius::SM))
         .bg(rgb(palette.s3))
-        .border_1()
+        .border(px(crate::theme::border::HAIRLINE))
         .border_color(rgba(palette.line2))
         .text_size(px(type_scale::XS3))
         .font_weight(FontWeight::MEDIUM)

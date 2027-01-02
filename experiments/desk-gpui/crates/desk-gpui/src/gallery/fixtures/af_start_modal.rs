@@ -71,6 +71,9 @@ pub(super) fn sample_providers() -> Vec<PickerProvider> {
         }],
         discovery_status: Some("live".into()),
         discovery_error: None,
+        discovery_failure_kind: None,
+        omitted_model_count: 0,
+        omitted_model_reasons: Vec::new(),
         dropped_models: Default::default(),
     }]
 }
@@ -197,6 +200,9 @@ fn capability_hidden(fx: &mut FixtureCx) -> GalleryView {
             ],
             discovery_status: Some("live".into()),
             discovery_error: None,
+            discovery_failure_kind: None,
+            omitted_model_count: 0,
+            omitted_model_reasons: Vec::new(),
             dropped_models: Default::default(),
         }]);
         m.state.apply_compositions(sample_list(Vec::new()));
@@ -253,6 +259,9 @@ fn review_enabled(fx: &mut FixtureCx) -> GalleryView {
             ],
             discovery_status: Some("live".into()),
             discovery_error: None,
+            discovery_failure_kind: None,
+            omitted_model_count: 0,
+            omitted_model_reasons: Vec::new(),
             dropped_models: Default::default(),
         }]);
         m.state.apply_compositions(sample_list(Vec::new()));

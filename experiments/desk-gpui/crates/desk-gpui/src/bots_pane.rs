@@ -54,7 +54,7 @@ mod bot_dictation;
 #[path = "bot_pages_view.rs"]
 mod bot_pages_view;
 #[path = "bot_workflows_view.rs"]
-mod bot_workflows_view;
+pub(crate) mod bot_workflows_view;
 #[path = "room_execution_hold.rs"]
 pub(crate) mod room_execution_hold;
 use crate::a2ui_card_view::render_unstored_card;
@@ -1673,6 +1673,16 @@ pub struct BotsPaneCallbacks {
     pub on_inspect_workflow_run: Arc<dyn Fn(String) + Send + Sync>,
     pub on_cancel_workflow_run: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_complete_workflow_handoff: Arc<dyn Fn(String, String, String, bool) + Send + Sync>,
+    pub on_load_workflow_trial_tools: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_create_workflow_trial:
+        Arc<dyn Fn(String, String, desk_protocol::CreateWorkflowTrialRequest) + Send + Sync>,
+    pub on_confirm_workflow_trial: Arc<
+        dyn Fn(String, String, String, desk_protocol::ConfirmWorkflowTrialRequest) + Send + Sync,
+    >,
+    pub on_cancel_workflow_trial: Arc<dyn Fn(String, String, String) + Send + Sync>,
+    pub on_adopt_workflow_trial:
+        Arc<dyn Fn(String, String, String, desk_protocol::AdoptWorkflowTrialRequest) + Send + Sync>,
+    pub on_delete_workflow_trial: Arc<dyn Fn(String, String, String) + Send + Sync>,
     pub on_upsert_binding: Arc<dyn Fn(String, String, BotChannelBindingMode, bool) + Send + Sync>,
     pub on_delete_binding: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_approve_send_preview: Arc<dyn Fn(BotApprovalCard) + Send + Sync>,
@@ -3183,6 +3193,10 @@ pub struct BotsPane {
     workflow_runs_by_bot: HashMap<String, Vec<WorkflowRunRecord>>,
     workflow_trace_by_run: HashMap<String, WorkflowRunStepsResponse>,
     selected_workflow_run_id: Option<String>,
+    workflow_trials_available: bool,
+    workflow_trials_by_workflow: HashMap<String, desk_protocol::WorkflowTrialRecord>,
+    workflow_trial_tools_by_bot: HashMap<String, desk_protocol::WorkflowTrialToolCatalog>,
+    workflow_trial_more_open: HashSet<String>,
     routine_dry_run_notice: Option<String>,
     workflow_dry_run_notice: Option<WorkflowDryRunResponse>,
     available_connectors: Vec<ExternalConnectorStatus>,
@@ -3515,6 +3529,10 @@ impl BotsPane {
             workflow_runs_by_bot: HashMap::new(),
             workflow_trace_by_run: HashMap::new(),
             selected_workflow_run_id: None,
+            workflow_trials_available: false,
+            workflow_trials_by_workflow: HashMap::new(),
+            workflow_trial_tools_by_bot: HashMap::new(),
+            workflow_trial_more_open: HashSet::new(),
             routine_dry_run_notice: None,
             workflow_dry_run_notice: None,
             available_connectors: Vec::new(),
@@ -8004,6 +8022,9 @@ impl BotsPane {
                 supports_effort: desc.capabilities.reasoning_effort,
                 discovery_status: None,
                 discovery_error: None,
+                discovery_failure_kind: None,
+                omitted_model_count: 0,
+                omitted_model_reasons: Vec::new(),
                 models: Vec::new(),
                 dropped_models: Default::default(),
             })
@@ -8944,6 +8965,77 @@ impl BotsPane {
                 account_picker: Default::default(),
             },
         )
+    }
+
+    pub fn set_workflow_trials_available(&mut self, available: bool, cx: &mut Context<Self>) {
+        if self.workflow_trials_available != available {
+            self.workflow_trials_available = available;
+            if !available {
+                self.workflow_trials_by_workflow.clear();
+                self.workflow_trial_tools_by_bot.clear();
+                self.workflow_trial_more_open.clear();
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn apply_workflow_trial_tools(
+        &mut self,
+        bot_id: String,
+        tools: desk_protocol::WorkflowTrialToolCatalog,
+        cx: &mut Context<Self>,
+    ) {
+        self.workflow_trial_tools_by_bot.insert(bot_id, tools);
+        cx.notify();
+    }
+
+    pub fn apply_workflow_trial_loaded(
+        &mut self,
+        workflow_id: String,
+        trial: desk_protocol::WorkflowTrialRecord,
+        cx: &mut Context<Self>,
+    ) {
+        let should_store = self
+            .workflow_trials_by_workflow
+            .get(&workflow_id)
+            .is_none_or(|prev| prev.trial_id != trial.trial_id || trial.revision >= prev.revision);
+        if should_store {
+            self.workflow_trials_by_workflow.insert(workflow_id, trial);
+            cx.notify();
+        }
+    }
+
+    pub fn apply_workflow_trial_action_done(
+        &mut self,
+        workflow_id: String,
+        action: &'static str,
+        trial: Option<desk_protocol::WorkflowTrialRecord>,
+        cx: &mut Context<Self>,
+    ) {
+        if action == "delete" {
+            self.workflow_trials_by_workflow.remove(&workflow_id);
+        } else if let Some(next) = trial {
+            self.apply_workflow_trial_loaded(workflow_id, next, cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    pub fn apply_workflow_trial_updated(
+        &mut self,
+        payload: &desk_protocol::WorkflowTrialUpdatedPayload,
+        cx: &mut Context<Self>,
+    ) {
+        for trial in self.workflow_trials_by_workflow.values_mut() {
+            if trial.trial_id == payload.trial_id && payload.revision >= trial.revision {
+                trial.revision = payload.revision;
+                if !payload.status.trim().is_empty() {
+                    trial.status = payload.status.clone();
+                }
+                cx.notify();
+                break;
+            }
+        }
     }
 
     pub fn has_loaded_workflow_trace(&self, run_id: &str) -> bool {
@@ -16774,16 +16866,23 @@ impl BotsPane {
                             .child("봇 메모 (판정 입력 아님)"),
                     )
                     .when(note_has_hidden, |el| {
-                        el.child(
-                            div()
-                                .w_full()
-                                .min_w(px(crate::theme::nara_layout::ZERO_PX))
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.needs))
-                                .child(
-                                    crate::thread_pane::session_tool_approvals::HIDDEN_BIDI_NOTICE,
-                                ),
-                        )
+                        el.children(crate::ui_components::nara::render_approval_warning(
+                            crate::ui_components::nara::ApprovalWarningSpec {
+                                request_id: format!("bot-qa-note-{}", req.request_id),
+                                reasons: vec![
+                                    crate::ui_components::nara::ApprovalWarningReason::new(
+                                        crate::ui_components::nara::ApprovalWarningKind::HiddenChars,
+                                        crate::thread_pane::session_tool_approvals::HIDDEN_BIDI_NOTICE,
+                                    ),
+                                ],
+                                raw_expanded: false,
+                                lang: crate::ui_components::nara::NaraDisplayLang::Ko,
+                                review_action_label: None,
+                                on_toggle_raw: None,
+                                on_review: None,
+                            },
+                            palette,
+                        ))
                     })
                     .child(
                         div()
@@ -17454,23 +17553,23 @@ impl BotsPane {
                         explain_bot_approval_reason_ko(card),
                     ))
                     .when(inline_has_hidden_bidi, |el| {
-                        el.child(
-                            div()
-                                .w_full()
-                                .min_w(px(crate::theme::nara_layout::ZERO_PX))
-                                .flex_shrink_0()
-                                .px(px(space::S2_5U))
-                                .py(px(space::S1_5U))
-                                .rounded(px(radius::SM))
-                                .bg(palette.tint_bg(palette.needs))
-                                .border_1()
-                                .border_color(palette.tint_border(palette.needs))
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.needs))
-                                .child(
-                                    crate::thread_pane::session_tool_approvals::HIDDEN_BIDI_NOTICE,
-                                ),
-                        )
+                        el.children(crate::ui_components::nara::render_approval_warning(
+                            crate::ui_components::nara::ApprovalWarningSpec {
+                                request_id: format!("bot-skill-inline-{}", card.card_id),
+                                reasons: vec![
+                                    crate::ui_components::nara::ApprovalWarningReason::new(
+                                        crate::ui_components::nara::ApprovalWarningKind::HiddenChars,
+                                        crate::thread_pane::session_tool_approvals::HIDDEN_BIDI_NOTICE,
+                                    ),
+                                ],
+                                raw_expanded: false,
+                                lang: crate::ui_components::nara::NaraDisplayLang::Ko,
+                                review_action_label: None,
+                                on_toggle_raw: None,
+                                on_review: None,
+                            },
+                            palette,
+                        ))
                     });
                 if self.read_only_send {
                     script_card = script_card.child(
@@ -17636,23 +17735,23 @@ impl BotsPane {
                         ))
                     })
                     .when(inline_has_hidden_bidi, |el| {
-                        el.child(
-                            div()
-                                .w_full()
-                                .min_w(px(crate::theme::nara_layout::ZERO_PX))
-                                .flex_shrink_0()
-                                .px(px(space::S2_5U))
-                                .py(px(space::S1_5U))
-                                .rounded(px(radius::SM))
-                                .bg(palette.tint_bg(palette.needs))
-                                .border_1()
-                                .border_color(palette.tint_border(palette.needs))
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.needs))
-                                .child(
-                                    crate::thread_pane::session_tool_approvals::HIDDEN_BIDI_NOTICE,
-                                ),
-                        )
+                        el.children(crate::ui_components::nara::render_approval_warning(
+                            crate::ui_components::nara::ApprovalWarningSpec {
+                                request_id: format!("bot-confirm-inline-{}", card.card_id),
+                                reasons: vec![
+                                    crate::ui_components::nara::ApprovalWarningReason::new(
+                                        crate::ui_components::nara::ApprovalWarningKind::HiddenChars,
+                                        crate::thread_pane::session_tool_approvals::HIDDEN_BIDI_NOTICE,
+                                    ),
+                                ],
+                                raw_expanded: false,
+                                lang: crate::ui_components::nara::NaraDisplayLang::Ko,
+                                review_action_label: None,
+                                on_toggle_raw: None,
+                                on_review: None,
+                            },
+                            palette,
+                        ))
                     })
                     .child(
                         div()
@@ -17900,16 +17999,23 @@ impl BotsPane {
                         explain_bot_approval_reason_ko(&card),
                     ))
                     .when(preview_has_hidden, |d| {
-                        d.child(
-                            div()
-                                .w_full()
-                                .min_w(px(crate::theme::nara_layout::ZERO_PX))
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.needs))
-                                .child(
-                                    crate::thread_pane::session_tool_approvals::HIDDEN_BIDI_NOTICE,
-                                ),
-                        )
+                        d.children(crate::ui_components::nara::render_approval_warning(
+                            crate::ui_components::nara::ApprovalWarningSpec {
+                                request_id: format!("bot-send-preview-{}", card.card_id),
+                                reasons: vec![
+                                    crate::ui_components::nara::ApprovalWarningReason::new(
+                                        crate::ui_components::nara::ApprovalWarningKind::HiddenChars,
+                                        crate::thread_pane::session_tool_approvals::HIDDEN_BIDI_NOTICE,
+                                    ),
+                                ],
+                                raw_expanded: false,
+                                lang: crate::ui_components::nara::NaraDisplayLang::Ko,
+                                review_action_label: None,
+                                on_toggle_raw: None,
+                                on_review: None,
+                            },
+                            palette,
+                        ))
                     })
                     .child(
                         div()
@@ -22603,7 +22709,7 @@ impl BotsPane {
                 .child(mcp_link_card)
                 .child(self.render_channel_bindings_card(bot, palette))
                 .child(self.render_schedules_card(bot, palette))
-                .child(self.render_workflows_card(bot, palette))
+                .child(self.render_workflows_card(bot, palette, cx))
                 .child(render_inspector_description_card(bot, pack_copy, palette))
                 .child(self.render_diagnostics_card(bot, runs, palette, cx))
                 .child(self.render_delete_bot_card(bot, palette, cx)),
@@ -24104,6 +24210,7 @@ impl BotsPane {
         &self,
         bot: &BotListItemView,
         palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
     ) -> gpui::Div {
         let defs = self
             .workflows_by_bot
@@ -24188,7 +24295,7 @@ impl BotsPane {
                         .p(px(space::S2U))
                         .rounded(px(radius::legacy::R8))
                         .bg(rgb(palette.bg))
-                        .border_1()
+                        .border(px(crate::theme::border::HAIRLINE))
                         .border_color(rgba(palette.line))
                         .flex()
                         .flex_col()
@@ -24214,7 +24321,10 @@ impl BotsPane {
                                         .font_family(crate::theme::MONO_FONT_FAMILY)
                                         .text_size(px(type_scale::legacy::T9_5))
                                         .text_color(rgb(palette.fg3))
-                                        .child(format!("{step_total}단계")),
+                                        .child(format!(
+                                            "v{} · {step_total}단계",
+                                            wf.version.max(1)
+                                        )),
                                 ),
                         )
                         .child(
@@ -24231,7 +24341,7 @@ impl BotsPane {
                                         .py(px(space::S0_5U))
                                         .rounded(px(radius::XS))
                                         .bg(rgb(palette.s2))
-                                        .border_1()
+                                        .border(px(crate::theme::border::HAIRLINE))
                                         .border_color(rgba(palette.line))
                                         .text_size(px(type_scale::XS3))
                                         .text_color(rgb(palette.fg2))
@@ -24248,7 +24358,7 @@ impl BotsPane {
                                         .py(px(space::S0_5U))
                                         .rounded(px(radius::XS))
                                         .bg(rgb(palette.s2))
-                                        .border_1()
+                                        .border(px(crate::theme::border::HAIRLINE))
                                         .border_color(rgba(palette.line))
                                         .text_size(px(type_scale::XS3))
                                         .text_color(if blocked {
@@ -24271,7 +24381,7 @@ impl BotsPane {
                                         .py(px(space::S0_5U))
                                         .rounded(px(radius::XS))
                                         .bg(rgb(palette.s3))
-                                        .border_1()
+                                        .border(px(crate::theme::border::HAIRLINE))
                                         .border_color(rgba(palette.line2))
                                         .text_size(px(type_scale::XS3))
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -24295,7 +24405,7 @@ impl BotsPane {
                                         .py(px(space::S0_5U))
                                         .rounded(px(radius::XS))
                                         .bg(danger_bg)
-                                        .border_1()
+                                        .border(px(crate::theme::border::HAIRLINE))
                                         .border_color(danger_border)
                                         .text_size(px(type_scale::XS3))
                                         .text_color(danger_fg)
@@ -24305,7 +24415,143 @@ impl BotsPane {
                                         })
                                         .child("삭제"),
                                 ),
-                        ),
+                        )
+                        .when(self.workflow_trials_available, |el| {
+                            let trial = self.workflow_trials_by_workflow.get(&wf.workflow_id);
+                            let tools = self.workflow_trial_tools_by_bot.get(&bot.bot_id);
+                            let more_open = self.workflow_trial_more_open.contains(&wf.workflow_id);
+                            let bot_for_primary = bot.bot_id.clone();
+                            let wf_for_primary = wf.clone();
+                            let trial_for_primary = trial.cloned();
+                            let on_create = self.callbacks.on_create_workflow_trial.clone();
+                            let on_confirm = self.callbacks.on_confirm_workflow_trial.clone();
+                            let on_adopt = self.callbacks.on_adopt_workflow_trial.clone();
+                            let on_primary: Arc<dyn Fn() + Send + Sync> =
+                                Arc::new(move || match trial_for_primary.as_ref() {
+                                    Some(t)
+                                        if matches!(
+                                            t.status.trim().to_ascii_lowercase().as_str(),
+                                            "draft" | "awaiting_confirm" | "created"
+                                        ) =>
+                                    {
+                                        on_confirm(
+                                            bot_for_primary.clone(),
+                                            wf_for_primary.workflow_id.clone(),
+                                            t.trial_id.clone(),
+                                            desk_protocol::ConfirmWorkflowTrialRequest {
+                                                expected_revision: t.revision,
+                                                locked_spec_sha256: t
+                                                    .locked_spec_sha256
+                                                    .clone()
+                                                    .unwrap_or_default(),
+                                                initial_state: None,
+                                                stubs: None,
+                                            },
+                                        );
+                                    }
+                                    Some(t)
+                                        if matches!(
+                                            t.status.trim().to_ascii_lowercase().as_str(),
+                                            "completed" | "succeeded"
+                                        ) && t.verified_trial_receipt.as_ref().is_some_and(
+                                            |r| r.status.eq_ignore_ascii_case("valid"),
+                                        ) =>
+                                    {
+                                        on_adopt(
+                                            bot_for_primary.clone(),
+                                            wf_for_primary.workflow_id.clone(),
+                                            t.trial_id.clone(),
+                                            desk_protocol::AdoptWorkflowTrialRequest {
+                                                expected_revision: t.revision,
+                                                workflow_id: Some(
+                                                    wf_for_primary.workflow_id.clone(),
+                                                ),
+                                                name: Some(wf_for_primary.name.clone()),
+                                                description: None,
+                                                expected_sha256: (!wf_for_primary
+                                                    .definition_sha256
+                                                    .is_empty())
+                                                .then(|| wf_for_primary.definition_sha256.clone()),
+                                            },
+                                        );
+                                    }
+                                    _ => {
+                                        on_create(
+                                            bot_for_primary.clone(),
+                                            wf_for_primary.workflow_id.clone(),
+                                            desk_protocol::CreateWorkflowTrialRequest {
+                                                request_id: None,
+                                                trigger_profile: Some("manual".to_string()),
+                                                project_id: None,
+                                                run_immediately: Some(false),
+                                                initial_state: Some(serde_json::json!({})),
+                                                stubs: None,
+                                                locked_spec: None,
+                                                locked_spec_sha256: None,
+                                                source:
+                                                    desk_protocol::WorkflowTrialSource::Workflow {
+                                                        workflow_id: wf_for_primary
+                                                            .workflow_id
+                                                            .clone(),
+                                                        expected_sha256: (!wf_for_primary
+                                                            .definition_sha256
+                                                            .is_empty())
+                                                        .then(|| {
+                                                            wf_for_primary.definition_sha256.clone()
+                                                        }),
+                                                        definition: serde_json::to_value(
+                                                            &wf_for_primary.definition,
+                                                        )
+                                                        .ok(),
+                                                    },
+                                            },
+                                        );
+                                    }
+                                });
+                            let wf_more_id = wf.workflow_id.clone();
+                            let on_tools_cb = self.callbacks.on_load_workflow_trial_tools.clone();
+                            let bot_tools = bot.bot_id.clone();
+                            let on_cancel_cb = self.callbacks.on_cancel_workflow_trial.clone();
+                            let on_delete_cb = self.callbacks.on_delete_workflow_trial.clone();
+                            let bot_c = bot.bot_id.clone();
+                            let bot_d = bot.bot_id.clone();
+                            let wf_c = wf.workflow_id.clone();
+                            let wf_d = wf.workflow_id.clone();
+                            let tid_c = trial.map(|t| t.trial_id.clone());
+                            let tid_d = trial.map(|t| t.trial_id.clone());
+                            let on_toggle_more_pane = cx.entity().clone();
+                            el.child(bot_workflows_view::render_workflow_trial_panel(
+                                idx,
+                                trial,
+                                tools,
+                                more_open,
+                                blocked,
+                                palette,
+                                bot_workflows_view::WorkflowTrialActions {
+                                    on_primary,
+                                    on_toggle_more: std::rc::Rc::new(move |cx| {
+                                        let id = wf_more_id.clone();
+                                        on_toggle_more_pane.update(cx, |this, cx| {
+                                            if !this.workflow_trial_more_open.insert(id.clone()) {
+                                                this.workflow_trial_more_open.remove(&id);
+                                            }
+                                            cx.notify();
+                                        });
+                                    }),
+                                    on_load_tools: Arc::new(move || on_tools_cb(bot_tools.clone())),
+                                    on_cancel_trial: Arc::new(move || {
+                                        if let Some(tid) = tid_c.clone() {
+                                            on_cancel_cb(bot_c.clone(), wf_c.clone(), tid);
+                                        }
+                                    }),
+                                    on_delete_trial: Arc::new(move || {
+                                        if let Some(tid) = tid_d.clone() {
+                                            on_delete_cb(bot_d.clone(), wf_d.clone(), tid);
+                                        }
+                                    }),
+                                },
+                            ))
+                        }),
                 );
             }
         }
@@ -24333,7 +24579,7 @@ impl BotsPane {
                         .py(px(space::legacy::PX5))
                         .rounded(px(radius::legacy::R6))
                         .bg(rgb(palette.bg))
-                        .border_1()
+                        .border(px(crate::theme::border::HAIRLINE))
                         .border_color(rgba(palette.line))
                         .flex()
                         .items_center()
@@ -24347,13 +24593,26 @@ impl BotsPane {
                                 .text_size(px(type_scale::legacy::T9_5))
                                 .text_color(rgb(palette.fg2))
                                 .truncate()
-                                .child(format!(
-                                    "{} · {} ({}/{})",
-                                    short_run_id(&run.workflow_run_id),
-                                    run.status,
-                                    run.completed_steps,
-                                    run.step_count
-                                )),
+                                .child(match (run.run_number, run.definition_version) {
+                                    (Some(num), ver) if num > 0 && ver > 0 => format!(
+                                        "#{num} · v{ver} · {} ({}/{})",
+                                        run.status, run.completed_steps, run.step_count
+                                    ),
+                                    (_, ver) if ver > 0 => format!(
+                                        "v{ver} · {} · {} ({}/{})",
+                                        short_run_id(&run.workflow_run_id),
+                                        run.status,
+                                        run.completed_steps,
+                                        run.step_count
+                                    ),
+                                    _ => format!(
+                                        "{} · {} ({}/{})",
+                                        short_run_id(&run.workflow_run_id),
+                                        run.status,
+                                        run.completed_steps,
+                                        run.step_count
+                                    ),
+                                }),
                         )
                         .child(
                             div()
@@ -26267,7 +26526,6 @@ fn centered_bots_feed_row(child: AnyElement) -> gpui::Div {
         )
 }
 
-/// Renders the clickable top pagination row (`이전 대화 불러오기`) for virtualized bot and room feeds.
 pub fn render_load_older_messages_row<F>(
     id: impl Into<ElementId>,
     loading: bool,
@@ -26278,9 +26536,9 @@ where
     F: Fn(&mut App) + 'static,
 {
     let label = if loading {
-        "이전 대화 불러오는 중…"
+        "이전 턴을 불러오는 중..."
     } else {
-        "이전 대화 불러오기"
+        "이전 턴 더 보기"
     };
     div().w_full().flex().justify_center().child(
         div()
@@ -26291,7 +26549,7 @@ where
             .py(px(space::S1_5U))
             .rounded_full()
             .bg(rgb(palette.s2))
-            .border_1()
+            .border(px(crate::theme::border::HAIRLINE))
             .border_color(rgba(palette.line2))
             .text_size(px(type_scale::legacy::T11_5))
             .font_weight(FontWeight::MEDIUM)
@@ -31404,6 +31662,9 @@ mod tests {
                 supports_effort: desc.capabilities.reasoning_effort,
                 discovery_status: None,
                 discovery_error: None,
+                discovery_failure_kind: None,
+                omitted_model_count: 0,
+                omitted_model_reasons: Vec::new(),
                 models: Vec::new(),
                 dropped_models: Default::default(),
             })
@@ -31541,6 +31802,9 @@ mod tests {
             supports_effort: false,
             discovery_status: Some("pending".to_string()),
             discovery_error: None,
+            discovery_failure_kind: None,
+            omitted_model_count: 0,
+            omitted_model_reasons: Vec::new(),
             models: Vec::new(),
             dropped_models: Default::default(),
         }];
@@ -31564,6 +31828,9 @@ mod tests {
             supports_effort: false,
             discovery_status: Some("live".to_string()),
             discovery_error: None,
+            discovery_failure_kind: None,
+            omitted_model_count: 0,
+            omitted_model_reasons: Vec::new(),
             models: vec![crate::model_picker::PickerModelOption {
                 service_tiers: Vec::new(),
                 id: "gemini-4-neon-high".to_string(),
