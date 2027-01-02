@@ -646,6 +646,168 @@ impl ChildServer {
         })
         .expect("count")
     }
+
+    fn reverted_rows(&self) -> i64 {
+        let db = af_desk_db::DeskDb::open(
+            &self.root.join("data").join("agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open db");
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM decision_card_metrics WHERE reverted_at IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("reverted count")
+    }
+
+    fn summary_reverted_count(&self) -> i64 {
+        let db = af_desk_db::DeskDb::open(
+            &self.root.join("data").join("agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open db");
+        db.decision_metrics_summary(None, Some("session"))
+            .expect("summary")
+            .reverted_count
+    }
+
+    async fn request_with_auth(
+        &self,
+        method: Method,
+        path: &str,
+        auth: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let socket = TcpStream::connect(("127.0.0.1", self.port))
+            .await
+            .expect("connect");
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
+            .await
+            .expect("handshake");
+        tokio::spawn(conn);
+        let payload = if body.is_null() {
+            Bytes::new()
+        } else {
+            Bytes::from(body.to_string())
+        };
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", format!("127.0.0.1:{}", self.port))
+            .header("content-type", "application/json");
+        if let Some(value) = auth {
+            builder = builder.header("authorization", value);
+        }
+        let req = builder.body(Full::new(payload)).expect("request");
+        let resp = sender.send_request(req).await.expect("send");
+        let status = resp.status();
+        let raw = resp.into_body().collect().await.expect("body").to_bytes();
+        (status, serde_json::from_slice(&raw).unwrap_or(Value::Null))
+    }
+
+    async fn wait_session_settled(&self, sid: &str) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let (st, snap) = self
+                .request(
+                    Method::GET,
+                    &format!("/api/sessions/{sid}/snapshot"),
+                    Value::Null,
+                )
+                .await;
+            assert_eq!(st, StatusCode::OK, "{snap}");
+            let settled = snap["turns"].as_array().is_some_and(|turns| {
+                !turns.is_empty()
+                    && turns
+                        .iter()
+                        .all(|t| matches!(t["status"].as_str(), Some("completed" | "failed")))
+            });
+            if settled {
+                return;
+            }
+            assert!(Instant::now() < deadline, "session did not settle: {snap}");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+
+    async fn wait_checkpoint_count(&self, sid: &str, min_count: usize) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let (st, body) = self
+                .request(
+                    Method::GET,
+                    &format!("/api/sessions/{sid}/checkpoints"),
+                    Value::Null,
+                )
+                .await;
+            assert_eq!(st, StatusCode::OK, "{body}");
+            let count = body["checkpoints"].as_array().map_or(0, std::vec::Vec::len);
+            if count >= min_count {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "checkpoints never reached {min_count}: {body}"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+
+    fn init_git_repo(&self) -> PathBuf {
+        let repo = self.root.join("repo");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "Metrics Test"],
+            vec!["config", "user.email", "metrics@example.test"],
+        ] {
+            let st = af_desk_server::git_env::git_std_command()
+                .args(&args)
+                .current_dir(&repo)
+                .status()
+                .expect("git");
+            assert!(st.success(), "git {args:?} failed");
+        }
+        fs::write(repo.join("README.md"), "baseline\n").expect("write readme");
+        for args in [
+            vec!["add", "README.md"],
+            vec![
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        ] {
+            let st = af_desk_server::git_env::git_std_command()
+                .args(&args)
+                .current_dir(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00+0000")
+                .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00+0000")
+                .status()
+                .expect("git");
+            assert!(st.success(), "git {args:?} failed");
+        }
+        repo
+    }
+
+    fn write_turn_provider(&self, reply_lines: &[String]) {
+        let stub = self.root.join("stub-provider.sh");
+        let body: String = reply_lines
+            .iter()
+            .map(|line| format!("printf '%s\\n' '{line}'\n"))
+            .collect();
+        fs::write(&stub, format!("#!/bin/sh\nset -eu\n{body}")).expect("stub");
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).expect("chmod stub");
+    }
 }
 
 #[tokio::test]
@@ -671,4 +833,147 @@ async fn t_met_off_child_process_with_class_b_off_writes_no_rows_and_api_is_404(
         .await;
     assert_eq!(st, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["error"]["code"], "decision_metrics_disabled", "{body}");
+}
+
+async fn run_session_select_and_restore(server: &ChildServer) -> (String, PathBuf) {
+    let repo = server.init_git_repo();
+    server.write_turn_provider(&card_reply_lines());
+    let (st, proj) = server
+        .request(
+            Method::POST,
+            "/api/projects",
+            json!({ "name": "metrics-demo", "path": repo }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let (st, sess) = server
+        .request(
+            Method::POST,
+            "/api/sessions",
+            json!({
+                "projectId": proj["project"]["id"],
+                "role": "agent",
+                "provider": "codex",
+                "cwd": repo,
+                "input": { "text": "선택지를 만들어 줘" }
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess}");
+    let sid = sess["sessionId"].as_str().expect("sid").to_string();
+    server.wait_session_settled(&sid).await;
+    server.wait_checkpoint_count(&sid, 2).await;
+
+    server.write_turn_provider(&codex_reply_lines("적용했습니다"));
+    let (st, sent) = server
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            json!({ "text": "Option A" }),
+        )
+        .await;
+    assert!(st.is_success(), "{sent}");
+    server.wait_session_settled(&sid).await;
+    server.wait_checkpoint_count(&sid, 3).await;
+    fs::write(repo.join("README.md"), "after-accept\n").expect("modify readme");
+    (sid, repo)
+}
+
+#[tokio::test]
+async fn t_met_wiring_checkpoint_restore_records_single_revert_and_class_b_off_records_none() {
+    let on = ChildServer::start(false).await;
+    let (sid, repo) = run_session_select_and_restore(&on).await;
+    assert_eq!(on.metric_rows(), 1);
+    assert_eq!(on.reverted_rows(), 0);
+    assert_eq!(on.summary_reverted_count(), 0);
+
+    let (unauth_st, _) = on
+        .request_with_auth(
+            Method::POST,
+            &format!("/api/sessions/{sid}/restore"),
+            None,
+            json!({ "index": 0 }),
+        )
+        .await;
+    assert_eq!(unauth_st, StatusCode::UNAUTHORIZED);
+    assert_eq!(on.reverted_rows(), 0);
+
+    let (bad_st, bad_body) = on
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{sid}/restore"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(bad_st, StatusCode::BAD_REQUEST, "{bad_body}");
+    assert_eq!(on.reverted_rows(), 0);
+
+    let (st, restored) = on
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{sid}/restore"),
+            json!({ "index": 0 }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{restored}");
+    assert_eq!(
+        fs::read_to_string(repo.join("README.md")).expect("readme"),
+        "baseline\n"
+    );
+    assert_eq!(on.reverted_rows(), 1);
+    assert_eq!(on.summary_reverted_count(), 1);
+
+    let (st_dup, restored_dup) = on
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{sid}/restore"),
+            json!({ "index": 0 }),
+        )
+        .await;
+    assert_eq!(st_dup, StatusCode::OK, "{restored_dup}");
+    assert_eq!(on.reverted_rows(), 1);
+    assert_eq!(on.summary_reverted_count(), 1);
+
+    let (sum_st, summary) = on
+        .request(Method::GET, "/api/decision-metrics/summary", Value::Null)
+        .await;
+    assert_eq!(sum_st, StatusCode::OK, "{summary}");
+    assert_eq!(summary["cardCount"], 1, "{summary}");
+    assert_eq!(summary["selectedCount"], 1, "{summary}");
+    let keys: std::collections::BTreeSet<&str> = summary
+        .as_object()
+        .expect("summary object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert!(
+        keys.contains("cardCount") && !keys.contains("revertedCount"),
+        "{summary}"
+    );
+
+    let off = ChildServer::start(true).await;
+    let (off_sid, off_repo) = run_session_select_and_restore(&off).await;
+    let (off_st, off_restored) = off
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{off_sid}/restore"),
+            json!({ "index": 0 }),
+        )
+        .await;
+    assert_eq!(off_st, StatusCode::OK, "{off_restored}");
+    assert_eq!(
+        fs::read_to_string(off_repo.join("README.md")).expect("off readme"),
+        "baseline\n"
+    );
+    assert_eq!(off.metric_rows(), 0);
+    assert_eq!(off.reverted_rows(), 0);
+    assert_eq!(off.summary_reverted_count(), 0);
+    let (off_sum_st, off_sum_body) = off
+        .request(Method::GET, "/api/decision-metrics/summary", Value::Null)
+        .await;
+    assert_eq!(off_sum_st, StatusCode::NOT_FOUND, "{off_sum_body}");
+    assert_eq!(
+        off_sum_body["error"]["code"], "decision_metrics_disabled",
+        "{off_sum_body}"
+    );
 }

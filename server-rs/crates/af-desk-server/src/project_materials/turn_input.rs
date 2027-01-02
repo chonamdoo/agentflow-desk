@@ -338,7 +338,7 @@ fn bounded_material_text(raw: &str, already_truncated: bool) -> (String, bool) {
     (escape_xml_text(kept), truncated)
 }
 
-fn render_material_block(live: &ReadMaterialSnapshot) -> String {
+pub(super) fn render_material_block(live: &ReadMaterialSnapshot) -> String {
     let (state, body) = match live.content.as_deref() {
         None => (
             "not_inlined",

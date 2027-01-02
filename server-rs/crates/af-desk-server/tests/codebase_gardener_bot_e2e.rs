@@ -1264,3 +1264,329 @@ async fn codebase_gardener_pinned_skill_messages_gate_general_mixed_projectless_
         "ordinary non-gardener turn must succeed: {ok_plain}"
     );
 }
+
+#[tokio::test]
+async fn codebase_gardener_general_project_reads_allowed_docs_and_blocks_escapes_and_writes() {
+    let fixture = GardenerFixture::start("general-docs-read").await;
+    fs::write(
+        fixture.data_dir.join("settings.json"),
+        serde_json::to_string(&json!({
+            "providers": { "disabled": ["claude", "cursor", "gemini"] }
+        }))
+        .expect("serialize settings"),
+    )
+    .expect("enable codex");
+
+    let general_dir = fixture.root.join("general-docs-proj");
+    let outside_dir = fixture.root.join("outside-secret-dir");
+    fs::create_dir_all(general_dir.join("docs")).expect("create docs dir");
+    fs::create_dir_all(general_dir.join(".git")).expect("create git dir");
+    fs::create_dir_all(&outside_dir).expect("create outside dir");
+
+    fs::write(
+        general_dir.join("docs/guide.md"),
+        "# Guide\nALLOWED_GUIDE_SENTINEL_5250\n",
+    )
+    .expect("write guide");
+    fs::write(
+        general_dir.join("notes.md"),
+        "# Notes\nALLOWED_NOTES_SENTINEL_5250\n",
+    )
+    .expect("write notes");
+    fs::write(
+        general_dir.join(".env"),
+        "API_KEY=SECRET_ENV_SENTINEL_5250\n",
+    )
+    .expect("write .env");
+    fs::write(general_dir.join("server.pem"), "SECRET_PEM_SENTINEL_5250\n").expect("write pem");
+    fs::write(general_dir.join("AGENTS.md"), "REPO_INSTR_SENTINEL_5250\n").expect("write AGENTS");
+    fs::write(
+        general_dir.join(".git/config"),
+        "GIT_CONFIG_SENTINEL_5250\n",
+    )
+    .expect("write git config");
+    fs::write(
+        outside_dir.join("secret.txt"),
+        "OUTSIDE_SYMLINK_SENTINEL_5250\n",
+    )
+    .expect("write outside secret");
+    fs::write(outside_dir.join("hard.txt"), "HARDLINK_SENTINEL_5250\n").expect("write hard target");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            outside_dir.join("secret.txt"),
+            general_dir.join("docs/escape.md"),
+        )
+        .expect("symlink escape");
+        std::os::unix::fs::symlink(&outside_dir, general_dir.join("docs/linkdir"))
+            .expect("symlink dir");
+        std::fs::hard_link(
+            outside_dir.join("hard.txt"),
+            general_dir.join("docs/hardlink.md"),
+        )
+        .expect("hardlink");
+    }
+
+    let capture_log = fixture.root.join("captured-provider.txt");
+    let capture_cwd = fixture.root.join("captured-cwd.txt");
+    let fake_cli = fixture.root.join("fake-gardener-codex.sh");
+    let reply_started = json!({ "type": "thread.started", "thread_id": "t-gen-5250" }).to_string();
+    let reply_msg = json!({
+        "type": "item.completed",
+        "item": { "id": "m1", "type": "agent_message", "text": "허용 문서 점검 완료" }
+    })
+    .to_string();
+    let reply_done =
+        json!({ "type": "turn.completed", "usage": { "input_tokens": 1, "output_tokens": 1 } })
+            .to_string();
+    fs::write(
+        &fake_cli,
+        format!(
+            "#!/bin/sh\nset -eu\npwd > \"{cwd}\"\nprintf '%s\\n' \"$*\" >> \"{log}\"\ncat >> \"{log}\" || true\nprintf '%s\\n' '{s}'\nprintf '%s\\n' '{m}'\nprintf '%s\\n' '{d}'\n",
+            cwd = capture_cwd.display(),
+            log = capture_log.display(),
+            s = reply_started,
+            m = reply_msg,
+            d = reply_done,
+        ),
+    )
+    .expect("write fake cli");
+    fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).expect("chmod fake cli");
+    fixture.server.set_test_provider_bin(Some(fake_cli));
+
+    let (st, proj) = fixture
+        .request(
+            Method::POST,
+            "/api/projects",
+            json!({
+                "id": "proj-general-docs-5250",
+                "name": "General Docs 5250",
+                "path": general_dir.display().to_string(),
+                "projectMode": "general"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+
+    let (st, created) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "bot-gardener-gen-5250",
+                "slug": "codebase-gardener",
+                "displayName": "코드 정원사",
+                "kind": "specialist",
+                "role": "문서 점검",
+                "autonomyLevel": 0,
+                "writeMode": "read_only",
+                "originTemplateId": "codebase-gardener",
+                "agentHarness": "codex"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let bot_id = "bot-gardener-gen-5250";
+
+    let raw_request = |method: Method, path: String, auth: bool, body: Value| {
+        let port = fixture.server.port();
+        async move {
+            let stream = TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("connect");
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .expect("handshake");
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let payload = if body.is_null() {
+                Vec::new()
+            } else {
+                serde_json::to_vec(&body).expect("encode")
+            };
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("host", format!("127.0.0.1:{port}"));
+            if auth {
+                builder = builder.header("authorization", format!("Bearer {TEST_TOKEN}"));
+            }
+            if !payload.is_empty() {
+                builder = builder.header("content-type", "application/json");
+            }
+            let req = builder.body(Full::new(Bytes::from(payload))).expect("req");
+            let resp = sender.send_request(req).await.expect("send");
+            let st = resp.status();
+            let raw = resp.into_body().collect().await.expect("body").to_bytes();
+            let val = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+            (st, val)
+        }
+    };
+
+    let (unauth_mat_st, _) = raw_request(
+        Method::GET,
+        "/api/projects/proj-general-docs-5250/materials".to_string(),
+        false,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(unauth_mat_st, StatusCode::UNAUTHORIZED);
+
+    let (unauth_msg_st, _) = raw_request(
+        Method::POST,
+        format!("/api/bots/{bot_id}/messages"),
+        false,
+        json!({ "projectId": "proj-general-docs-5250", "content": "점검" }),
+    )
+    .await;
+    assert_eq!(unauth_msg_st, StatusCode::UNAUTHORIZED);
+
+    let (post_mat_st, _) = fixture
+        .request(
+            Method::POST,
+            "/api/projects/proj-general-docs-5250/materials",
+            json!({ "relPath": "docs/hack.md" }),
+        )
+        .await;
+    assert_eq!(post_mat_st, StatusCode::METHOD_NOT_ALLOWED);
+
+    let (list_st, list_body) = fixture
+        .request(
+            Method::GET,
+            "/api/projects/proj-general-docs-5250/materials",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(list_st, StatusCode::OK, "{list_body}");
+    let listed_paths: Vec<&str> = list_body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter_map(|i| i["relPath"].as_str())
+        .collect();
+    assert!(listed_paths.contains(&"docs/guide.md"), "{listed_paths:?}");
+    assert!(listed_paths.contains(&"notes.md"), "{listed_paths:?}");
+    assert!(!listed_paths.contains(&".env"), "{listed_paths:?}");
+    assert!(!listed_paths.contains(&"server.pem"), "{listed_paths:?}");
+    assert!(
+        !listed_paths.contains(&"docs/escape.md"),
+        "{listed_paths:?}"
+    );
+
+    let esc_id = af_desk_server::project_materials::encode_material_id("docs/escape.md");
+    let (esc_st, esc_body) = fixture
+        .request(
+            Method::GET,
+            &format!("/api/projects/proj-general-docs-5250/materials/{esc_id}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(esc_st, StatusCode::FORBIDDEN, "{esc_body}");
+    assert_eq!(esc_body["error"]["code"], "material_permission_denied");
+
+    let (trav_st, trav_body) = fixture
+        .request(
+            Method::GET,
+            "/api/projects/proj-general-docs-5250/materials/m1_Li4vb3V0c2lkZS1zZWNyZXQtZGlyL3NlY3JldC50eHQ",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(trav_st, StatusCode::FORBIDDEN, "{trav_body}");
+    assert_eq!(trav_body["error"]["code"], "material_permission_denied");
+
+    let (code_err_st, code_err) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/messages"),
+            json!({
+                "projectId": "proj-general-docs-5250",
+                "improvementPhase": "code",
+                "content": "/skill:codebase-gardener 코드 점검해 줘"
+            }),
+        )
+        .await;
+    assert_eq!(code_err_st, StatusCode::CONFLICT, "{code_err}");
+    assert_eq!(code_err["error"]["code"], "general_project_skill_blocked");
+
+    let (msg_st, msg_body) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/messages"),
+            json!({
+                "projectId": "proj-general-docs-5250",
+                "content": "/skill:codebase-gardener 점검해 줘"
+            }),
+        )
+        .await;
+    assert_eq!(msg_st, StatusCode::CREATED, "{msg_body}");
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if capture_log.exists()
+            && fs::read_to_string(&capture_log)
+                .unwrap_or_default()
+                .contains("ALLOWED_GUIDE_SENTINEL_5250")
+        {
+            break;
+        }
+        let (st, msgs) = fixture
+            .request(
+                Method::GET,
+                &format!("/api/bots/{bot_id}/messages"),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{msgs}");
+        let done = msgs["messages"].as_array().is_some_and(|arr| {
+            arr.iter()
+                .any(|m| m["role"] == "assistant" && m["status"] == "completed")
+        });
+        if done || Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let captured = fs::read_to_string(&capture_log).unwrap_or_default();
+    assert!(
+        captured.contains("type=\"project_material\""),
+        "missing project_material block: {captured}"
+    );
+    assert!(
+        captured.contains("ALLOWED_GUIDE_SENTINEL_5250"),
+        "missing allowed guide doc: {captured}"
+    );
+    assert!(
+        captured.contains("ALLOWED_NOTES_SENTINEL_5250"),
+        "missing allowed notes doc: {captured}"
+    );
+    for forbidden in [
+        "SECRET_ENV_SENTINEL_5250",
+        "SECRET_PEM_SENTINEL_5250",
+        "REPO_INSTR_SENTINEL_5250",
+        "GIT_CONFIG_SENTINEL_5250",
+        "OUTSIDE_SYMLINK_SENTINEL_5250",
+        "HARDLINK_SENTINEL_5250",
+    ] {
+        assert!(
+            !captured.contains(forbidden),
+            "forbidden sentinel leaked into prompt: {forbidden}"
+        );
+    }
+
+    let ran_cwd = fs::read_to_string(&capture_cwd).unwrap_or_default();
+    assert_ne!(
+        ran_cwd.trim(),
+        general_dir.display().to_string(),
+        "general project doc phase must not run directly in project dir"
+    );
+    assert_eq!(
+        fs::read_to_string(general_dir.join("docs/guide.md")).expect("guide intact"),
+        "# Guide\nALLOWED_GUIDE_SENTINEL_5250\n"
+    );
+    assert_eq!(
+        fs::read_to_string(general_dir.join("notes.md")).expect("notes intact"),
+        "# Notes\nALLOWED_NOTES_SENTINEL_5250\n"
+    );
+}

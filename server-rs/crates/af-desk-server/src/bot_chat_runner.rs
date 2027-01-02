@@ -2624,6 +2624,7 @@ struct BotCliTurn {
     file_sink: Option<FileEvidenceSink>,
     elevation_grant: af_protocol::policy::ElevationGrant,
     improvement_phase: Option<crate::providers::improvement_scope::ImprovementPhasePlan>,
+    general_doc_project_id: Option<String>,
     doc_scratch_cwd: Option<Arc<crate::providers::improvement_scope::IsolatedDocScratchDir>>,
     code_scope_cwd: Option<Arc<crate::providers::improvement_scope::IsolatedCodeScopeDir>>,
     project_skill_scope: Option<crate::skill_mcp::BotProjectSkillScope>,
@@ -3138,6 +3139,7 @@ impl BotCliTurn {
             cwd_provenance: spec.cwd_provenance,
             elevation_grant: spec.elevation_grant,
             improvement_phase,
+            general_doc_project_id: effective_project_id.map(str::to_string),
             doc_scratch_cwd,
             code_scope_cwd,
             project_skill_scope,
@@ -3683,6 +3685,18 @@ impl BotCliTurn {
         )
         .await
         .map_err(|err| Box::new((err, snapshot_evidence(&evidence_sink))))?;
+        let user_prompt = if cancel_ctx.material.is_none() {
+            crate::project_materials::prompt_with_general_doc_materials(
+                &cancel_ctx.runtime.db,
+                &cancel_ctx.runtime.data_dir,
+                &user_prompt,
+                self.general_doc_project_id.as_deref(),
+                self.improvement_phase.as_ref(),
+            )
+            .await
+        } else {
+            user_prompt
+        };
         let effective_prompt = format_bot_turn_prompt(&user_prompt, &self.provider, roster, memory);
         let prefix_sha256 = compute_static_prefix_sha256(pass.instructions.as_deref());
         let mut account_env = ProviderAccountRuntimeEnv::default();
@@ -6904,6 +6918,7 @@ async fn run_pass_with_failover_and_evidence(
                 file_sink: primary_cli.file_sink.clone(),
                 elevation_grant: primary_cli.elevation_grant,
                 improvement_phase: primary_cli.improvement_phase.clone(),
+                general_doc_project_id: primary_cli.general_doc_project_id.clone(),
                 doc_scratch_cwd: primary_cli.doc_scratch_cwd.clone(),
                 code_scope_cwd: primary_cli.code_scope_cwd.clone(),
                 project_skill_scope: primary_cli.project_skill_scope.clone(),
@@ -8292,6 +8307,18 @@ async fn run_direct_api_turn(
         TurnRecipient::Bot(turn.bot_id()),
     )
     .await?;
+    let user_text = if turn.material.is_none() {
+        crate::project_materials::prompt_with_general_doc_materials(
+            &runtime.db,
+            &runtime.data_dir,
+            &user_text,
+            turn.run_project_id(),
+            improvement_phase.as_ref(),
+        )
+        .await
+    } else {
+        user_text
+    };
     let mut messages = vec![DirectApiMessage::UserText(user_text)];
     let mut turn_pin: Option<crate::direct_api::DirectApiTurnPin> = None;
     let mut seen_tool_call_ids = std::collections::HashSet::new();

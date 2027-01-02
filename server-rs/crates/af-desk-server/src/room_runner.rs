@@ -1618,12 +1618,14 @@ struct RoomCliRunParams<'a> {
     elevation_grant: af_protocol::policy::ElevationGrant,
     initiator_kind: UsageInitiatorKind,
     improvement_phase: Option<&'a crate::providers::improvement_scope::ImprovementPhasePlan>,
+    general_doc_project_id: Option<&'a str>,
     code_scope_cwd: Option<&'a crate::providers::improvement_scope::IsolatedCodeScopeDir>,
 }
 
 struct RoomImprovementContext {
     phase: crate::providers::improvement_scope::ImprovementPhasePlan,
     guidance: String,
+    project_id: Option<String>,
     project_root: Option<PathBuf>,
 }
 
@@ -1775,6 +1777,7 @@ async fn resolve_room_improvement_context(
         Ok(Some(RoomImprovementContext {
             phase: active,
             guidance,
+            project_id: plan.project_id,
             project_root,
         }))
     })
@@ -2423,7 +2426,21 @@ async fn run_room_cli_pass(
         )
         .await
         {
-            Ok(prompt) => (prompt, None),
+            Ok(prompt) => {
+                let prompt = if params.material.is_none() {
+                    crate::project_materials::prompt_with_general_doc_materials(
+                        &params.runtime.db,
+                        &params.runtime.data_dir,
+                        &prompt,
+                        params.general_doc_project_id,
+                        params.improvement_phase,
+                    )
+                    .await
+                } else {
+                    prompt
+                };
+                (prompt, None)
+            }
             Err(err) => (params.prompt.to_string(), Some(err)),
         }
     };
@@ -3686,11 +3703,16 @@ async fn execute_single_room_bot_cli(
             ));
         }
     };
-    let (improvement_phase, improvement_guidance, improvement_project_root) = match improvement_ctx
-    {
-        Some(ctx) => (Some(ctx.phase), Some(ctx.guidance), ctx.project_root),
-        None => (None, None, None),
-    };
+    let (improvement_phase, improvement_guidance, improvement_project_id, improvement_project_root) =
+        match improvement_ctx {
+            Some(ctx) => (
+                Some(ctx.phase),
+                Some(ctx.guidance),
+                ctx.project_id,
+                ctx.project_root,
+            ),
+            None => (None, None, None, None),
+        };
     let tool_profile = improvement_phase
         .as_ref()
         .map_or(tool_profile, |phase| phase.tool_profile);
@@ -3919,6 +3941,7 @@ async fn execute_single_room_bot_cli(
                     elevation_grant,
                     initiator_kind,
                     improvement_phase: improvement_phase.as_ref(),
+                    general_doc_project_id: improvement_project_id.as_deref(),
                     code_scope_cwd: _isolated_cwd.as_ref().and_then(RoomIsolatedCwd::code_scope),
                 },
                 cancel_rx,
@@ -3988,6 +4011,7 @@ async fn execute_single_room_bot_cli(
                 elevation_grant: af_protocol::policy::ElevationGrant::Absent,
                 initiator_kind,
                 improvement_phase: improvement_phase.as_ref(),
+                general_doc_project_id: improvement_project_id.as_deref(),
                 code_scope_cwd: _isolated_cwd.as_ref().and_then(RoomIsolatedCwd::code_scope),
             },
             cancel_rx,
@@ -4090,6 +4114,7 @@ async fn execute_single_room_bot_cli(
                 elevation_grant: af_protocol::policy::ElevationGrant::Absent,
                 initiator_kind,
                 improvement_phase: improvement_phase.as_ref(),
+                general_doc_project_id: improvement_project_id.as_deref(),
                 code_scope_cwd: _isolated_cwd.as_ref().and_then(RoomIsolatedCwd::code_scope),
             },
             cancel_rx,
@@ -4590,11 +4615,16 @@ async fn run_room_deep_drill_entry_pass1(
             };
         }
     };
-    let (improvement_phase, improvement_guidance, improvement_project_root) = match improvement_ctx
-    {
-        Some(ctx) => (Some(ctx.phase), Some(ctx.guidance), ctx.project_root),
-        None => (None, None, None),
-    };
+    let (improvement_phase, improvement_guidance, improvement_project_id, improvement_project_root) =
+        match improvement_ctx {
+            Some(ctx) => (
+                Some(ctx.phase),
+                Some(ctx.guidance),
+                ctx.project_id,
+                ctx.project_root,
+            ),
+            None => (None, None, None, None),
+        };
     let room_cwd_kind = if improvement_phase
         .as_ref()
         .is_some_and(|phase| !phase.allow_git_paths || phase.requires_isolated_code_scope())
@@ -4723,6 +4753,7 @@ async fn run_room_deep_drill_entry_pass1(
             elevation_grant: af_protocol::policy::ElevationGrant::Absent,
             initiator_kind: params.initiator_kind,
             improvement_phase: improvement_phase.as_ref(),
+            general_doc_project_id: improvement_project_id.as_deref(),
             code_scope_cwd: _isolated_cwd.as_ref().and_then(RoomIsolatedCwd::code_scope),
         },
         cancel_rx,

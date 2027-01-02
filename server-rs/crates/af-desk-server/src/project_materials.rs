@@ -41,6 +41,33 @@ pub use turn_input::{
     prompt_with_material, recheck_material, withdraw_unused_start,
 };
 
+const GENERAL_DOC_MAX_FILES: usize = 16;
+const GENERAL_DOC_MAX_FILE_BYTES: u64 = 16 * 1024;
+const GENERAL_DOC_MAX_TOTAL_BYTES: usize = 32 * 1024;
+const GENERAL_DOC_MAX_DEPTH: usize = 8;
+const GENERAL_DOC_MAX_ENTRIES: usize = 2_000;
+const IGNORED_GENERAL_DOC_DIRS: &[&str] = &[
+    ".git",
+    ".agent-flow",
+    ".hg",
+    ".svn",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".docker",
+    "node_modules",
+    "target",
+    ".next",
+    "dist",
+    "build",
+    ".turbo",
+    ".cache",
+    ".venv",
+    "venv",
+    "__pycache__",
+];
+
 pub const DEFAULT_MATERIALS_LIMIT: usize = 20;
 pub const MAX_MATERIALS_LIMIT: usize = 50;
 pub const MAX_PREVIEW_BYTES: usize = 65_536;
@@ -1093,6 +1120,195 @@ fn read_safe_material_keeping_binary(
         keep_binary_bytes,
         |_| {},
     )
+}
+
+fn is_ignored_general_doc_dir(segment: &str) -> bool {
+    let folded = fold_path_case(segment);
+    IGNORED_GENERAL_DOC_DIRS.contains(&folded.as_str())
+}
+
+fn is_repo_instruction_doc(filename: &str) -> bool {
+    matches!(
+        filename.trim().to_ascii_lowercase().as_str(),
+        "agents.md" | "claude.md"
+    )
+}
+
+fn is_forbidden_general_doc_segment(segment: &str) -> bool {
+    is_protected_dir_segment(segment)
+        || is_ignored_general_doc_dir(segment)
+        || is_forbidden_config_filename(segment)
+        || crate::artifact_security::is_forbidden_secret_filename(segment)
+}
+
+fn collect_allowed_general_doc_materials(
+    project_root: &Path,
+    data_dir: &Path,
+) -> Result<Option<String>, MaterialFsError> {
+    let scope = ProtectedScope::for_data_dir(data_dir);
+    let (root_handle, canon_root) = pin_project_root(project_root, &scope)?;
+    let mut visited = 0usize;
+    let mut candidates: Vec<(String, u64)> = Vec::new();
+    let initial_dir = root_handle
+        .try_clone_cloexec()
+        .map_err(map_bundle_fs_error)?;
+    let mut stack: Vec<(PinnedDirHandle, String, usize)> = vec![(initial_dir, String::new(), 0)];
+
+    while let Some((dir_handle, rel_prefix, depth)) = stack.pop() {
+        if depth > GENERAL_DOC_MAX_DEPTH {
+            continue;
+        }
+        let remaining = GENERAL_DOC_MAX_ENTRIES.saturating_sub(visited);
+        if remaining == 0 {
+            break;
+        }
+        let Ok((entries, _)) = dir_handle.read_dir_entries_no_follow(remaining) else {
+            continue;
+        };
+        for entry in entries {
+            visited = visited.saturating_add(1);
+            if visited > GENERAL_DOC_MAX_ENTRIES {
+                break;
+            }
+            let seg = entry.name.as_str();
+            if is_forbidden_general_doc_segment(seg) {
+                continue;
+            }
+            let rel_posix = if rel_prefix.is_empty() {
+                seg.to_string()
+            } else {
+                format!("{rel_prefix}/{seg}")
+            };
+            if is_forbidden_material_rel_path(&rel_posix) {
+                continue;
+            }
+            let projected = canon_root.join(&rel_posix);
+            if scope.is_abs_target_protected(&projected) {
+                continue;
+            }
+            match entry.kind {
+                DirEntryKind::Directory => {
+                    let Ok(child_dir) = dir_handle.open_child_dir_no_follow(seg) else {
+                        continue;
+                    };
+                    let Ok(child_id) = child_dir.identity() else {
+                        continue;
+                    };
+                    if scope.is_dir_identity_protected(child_id) {
+                        continue;
+                    }
+                    stack.push((child_dir, rel_posix, depth + 1));
+                }
+                DirEntryKind::RegularFile => {
+                    if is_repo_instruction_doc(seg) || entry.size_bytes > GENERAL_DOC_MAX_FILE_BYTES
+                    {
+                        continue;
+                    }
+                    candidates.push((rel_posix, entry.size_bytes));
+                }
+                DirEntryKind::Symlink | DirEntryKind::Other => {}
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut blocks = Vec::new();
+    let mut total_bytes = 0usize;
+    for (rel_posix, _) in candidates {
+        if blocks.len() >= GENERAL_DOC_MAX_FILES || total_bytes >= GENERAL_DOC_MAX_TOTAL_BYTES {
+            break;
+        }
+        let Ok((_, meta)) = open_pinned_material_file_no_follow(
+            &root_handle,
+            &canon_root,
+            &scope,
+            &rel_posix,
+            |_| {},
+        ) else {
+            continue;
+        };
+        if !crate::artifact_security::is_nlink_single(&meta)
+            || meta.len() > GENERAL_DOC_MAX_FILE_BYTES
+        {
+            continue;
+        }
+        let Ok(snap) = read_safe_material_from_pinned_root_with_hook(
+            &root_handle,
+            &canon_root,
+            &scope,
+            &rel_posix,
+            |_| {},
+        ) else {
+            continue;
+        };
+        if snap.content.is_none() {
+            continue;
+        }
+        let block = turn_input::render_material_block(&snap);
+        if total_bytes.saturating_add(block.len()) > GENERAL_DOC_MAX_TOTAL_BYTES
+            && !blocks.is_empty()
+        {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(block.len());
+        blocks.push(block);
+    }
+
+    if blocks.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(blocks.join("\n\n")))
+    }
+}
+
+pub async fn prompt_with_general_doc_materials(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    prompt: &str,
+    project_id: Option<&str>,
+    phase: Option<&crate::providers::improvement_scope::ImprovementPhasePlan>,
+) -> String {
+    let Some(phase) = phase else {
+        return prompt.to_string();
+    };
+    if phase.phase != crate::providers::improvement_scope::ImprovementPhase::Doc
+        || phase.skip_reason != Some("general_project")
+    {
+        return prompt.to_string();
+    }
+    let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return prompt.to_string();
+    };
+    let pid_owned = pid.to_string();
+    let project_root = run_db(db, move |d| {
+        let project = match d.get_project(&pid_owned) {
+            Ok(p) => p,
+            Err(DbError::NotFound { .. }) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if project.archived_at.is_some()
+            || project.project_mode != af_desk_db::models::ProjectMode::General
+            || project.path.trim().is_empty()
+        {
+            return Ok(None);
+        }
+        Ok(Some(PathBuf::from(project.path)))
+    })
+    .await;
+    let Ok(Some(project_root)) = project_root else {
+        return prompt.to_string();
+    };
+    let data_dir = data_dir.to_path_buf();
+    let collected = tokio::task::spawn_blocking(move || {
+        collect_allowed_general_doc_materials(&project_root, &data_dir)
+    })
+    .await;
+    match collected {
+        Ok(Ok(Some(block))) => {
+            crate::conversation_recall::prepend_one_shot_quote_block(prompt, &block)
+        }
+        _ => prompt.to_string(),
+    }
 }
 
 #[cfg(test)]
