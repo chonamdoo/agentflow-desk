@@ -9,7 +9,7 @@ import {
   test,
 } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
-import { expectComposerValue } from "./support/composer";
+import { COMPOSER_EDITOR_SELECTOR, expectComposerValue } from "./support/composer";
 import { proxyPageTraffic } from "./support/proxied-server";
 import { startE2eServer } from "./support/server";
 
@@ -17,19 +17,37 @@ const SEND_REASON = "보기만 권한에서는 메시지를 보낼 수 없습니
 const CHANGE_REASON = "보기만 권한에서는 변경할 수 없습니다.";
 const RAW_REFUSAL = "This endpoint is not permitted";
 
-async function setup(request: APIRequestContext) {
+async function setup(request: APIRequestContext, options?: { holdTurn?: boolean }) {
   let runs = "";
+  let releasePath = "";
   const server = await startE2eServer({
     env: (base, env) => {
       runs = join(base, "runs");
       writeFileSync(runs, "");
+      releasePath = options?.holdTurn ? join(base, "release-turn") : "";
       const script = join(base, "provider.mjs");
       writeFileSync(
         script,
-        `import { appendFileSync } from "node:fs";
+        `import { appendFileSync, existsSync } from "node:fs";
 appendFileSync(${JSON.stringify(runs)}, "x");
 const out = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
-out({ type: "result", subtype: "success", session_id: "s", result: "REPLY", usage: { input_tokens: 10, output_tokens: 2 } });
+out({ type: "system", subtype: "init", session_id: "s" });
+const releasePath = ${JSON.stringify(releasePath)};
+const finish = () => {
+  out({ type: "result", subtype: "success", session_id: "s", result: "REPLY", usage: { input_tokens: 10, output_tokens: 2 } });
+  process.exit(0);
+};
+if (!releasePath) {
+  finish();
+} else {
+  const startedAt = Date.now();
+  const timer = setInterval(() => {
+    if (existsSync(releasePath) || Date.now() - startedAt > 60_000) {
+      clearInterval(timer);
+      finish();
+    }
+  }, 50);
+}
 `,
       );
       const bin = join(base, "af-bin", "provider");
@@ -84,7 +102,14 @@ out({ type: "result", subtype: "success", session_id: "s", result: "REPLY", usag
     title: "Details",
     fields: [{ id: "n", label: "Name", type: "text" }],
   });
-  return { server, api, runCount: () => readFileSync(runs, "utf8").length };
+  return {
+    server,
+    api,
+    runCount: () => readFileSync(runs, "utf8").length,
+    releaseTurn: () => {
+      if (releasePath) writeFileSync(releasePath, "go");
+    },
+  };
 }
 
 type Setup = Awaited<ReturnType<typeof setup>>;
@@ -440,9 +465,13 @@ test("a refusal before the first socket opens keeps the page locked", async ({
     await page.getByTestId("inspector-archive-bot").click();
     await page.getByTestId("bot-archive-confirm").click();
     await expect(notice(page)).toBeVisible();
-    await expect(page.locator('[data-mobile-topbar-wrap="true"][data-socket="open"]')).toHaveCount(0);
+    await expect(page.locator('[data-mobile-topbar-wrap="true"][data-socket="open"]')).toHaveCount(
+      0,
+    );
     releaseSocket();
-    await expect(page.locator('[data-mobile-topbar-wrap="true"][data-socket="open"]')).toBeVisible();
+    await expect(
+      page.locator('[data-mobile-topbar-wrap="true"][data-socket="open"]'),
+    ).toBeVisible();
     await expectLocked(page);
     await device.context.close();
   } finally {
@@ -473,13 +502,19 @@ test("a late refusal of the lost connection does not lock the new one", async ({
     });
     await device.open("idle");
     await openSettings(page);
-    await expect(page.locator('[data-mobile-topbar-wrap="true"][data-socket="open"]')).toBeVisible();
+    await expect(
+      page.locator('[data-mobile-topbar-wrap="true"][data-socket="open"]'),
+    ).toBeVisible();
     await page.getByTestId("inspector-archive-bot").click();
     await page.getByTestId("bot-archive-confirm").click();
     await expect.poll(() => refused).toBe(true);
     device.reconnect();
-    await expect(page.locator('[data-mobile-topbar-wrap="true"][data-socket="open"]')).toHaveCount(0);
-    await expect(page.locator('[data-mobile-topbar-wrap="true"][data-socket="open"]')).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator('[data-mobile-topbar-wrap="true"][data-socket="open"]')).toHaveCount(
+      0,
+    );
+    await expect(page.locator('[data-mobile-topbar-wrap="true"][data-socket="open"]')).toBeVisible({
+      timeout: 30_000,
+    });
     const answered = page.waitForResponse((response) => response.request().method() === "DELETE");
     releaseAnswer();
     await (await answered).finished();
@@ -646,6 +681,133 @@ test("createFetcher does not lock viewOnly on a real-server mobile:standard deni
     await expect(notice(page)).toHaveCount(0);
     await device.context.close();
   } finally {
+    await setupResult.server.stop();
+  }
+});
+
+test("#5156 SessionComposer blocks Enter send and stop requests in viewOnly mode while preserving draft and 320px/360x360 layout", async ({
+  browser,
+  request,
+}) => {
+  test.setTimeout(90_000);
+  const setupResult = await setup(request, { holdTurn: true });
+  try {
+    await setupResult.api("PATCH", "/settings", { appearance: { language: "ko" } });
+    const { project } = (await setupResult.api("POST", "/projects", {
+      source: { type: "local", path: setupResult.server.repo },
+    })) as { project: { id: string } };
+    const created = (await setupResult.api("POST", "/sessions", {
+      projectId: project.id,
+      role: "agent",
+      provider: "claude",
+      model: discoveredModel,
+      purpose: "View-only SessionComposer guard",
+      title: "보기 전용 입력창 가드",
+    })) as { session?: { id: string }; sessionId?: string };
+    const sid = created.session?.id ?? created.sessionId ?? "";
+    expect(sid).toBeTruthy();
+
+    await setupResult.api("POST", `/sessions/${encodeURIComponent(sid)}/messages`, {
+      input: { text: "keep running while readonly checks stop guard", attachments: [] },
+      whenBusy: "queue",
+    });
+    await expect
+      .poll(async () => {
+        const res = (await setupResult.api("GET", `/sessions/${encodeURIComponent(sid)}`)) as {
+          session?: { status?: string };
+        };
+        return res.session?.status ?? "";
+      })
+      .toBe("running");
+
+    const device = await openDevice(browser, request, setupResult, "mobile:readonly", 1280);
+    const { page, writes, sent } = device;
+    await device.open("idle");
+    const addProjectTrigger = page
+      .getByRole("button", { name: /^(프로젝트 추가|Add project)$/ })
+      .first();
+    await addProjectTrigger.click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    await dialog.getByLabel(/이름|Name/).fill("readonly-lock-probe");
+    await dialog.getByRole("button", { name: /빈 프로젝트 만들기|Create empty/ }).click();
+    await expect
+      .poll(() => writes.some((entry) => entry === "POST /api/projects/empty 403"))
+      .toBe(true);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+
+    const sessionLink = page.locator(`a[href="/sessions/${encodeURIComponent(sid)}"]`).first();
+    await expect(sessionLink).toBeVisible();
+    await sessionLink.click();
+    const editor = page.locator(COMPOSER_EDITOR_SELECTOR).first();
+    await expect(editor).toBeVisible();
+
+    const stopBtn = page.locator("[data-composer-stop]").first();
+    await expect(stopBtn).toBeVisible();
+    await expect(stopBtn).toBeDisabled();
+
+    writes.length = 0;
+    sent.length = 0;
+    await editor.click();
+    await page.keyboard.press("ControlOrMeta+Period");
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(300);
+
+    expect(
+      [...sent, ...writes].filter((entry) => entry.includes(`/api/sessions/${sid}/interrupt`)),
+    ).toEqual([]);
+    const stillRunning = (await setupResult.api("GET", `/sessions/${encodeURIComponent(sid)}`)) as {
+      session?: { status?: string };
+    };
+    expect(stillRunning.session?.status).toBe("running");
+
+    await page.keyboard.type("읽기 전용 초안 보존 테스트");
+    await expectComposerValue(editor, "읽기 전용 초안 보존 테스트");
+    const submitBtn = page.locator("[data-composer-submit]").first();
+    await expect(submitBtn).toBeVisible();
+    await expect(submitBtn).toBeDisabled();
+
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("ControlOrMeta+Enter");
+    await page.keyboard.press("ControlOrMeta+Period");
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(300);
+
+    await expectComposerValue(editor, "읽기 전용 초안 보존 테스트");
+    expect(
+      [...sent, ...writes].filter(
+        (entry) =>
+          entry.includes(`/api/sessions/${sid}/messages`) ||
+          entry.includes(`/api/sessions/${sid}/interrupt`),
+      ),
+    ).toEqual([]);
+
+    for (const [width, height] of [
+      [320, 480],
+      [360, 360],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      for (const theme of ["light", "dark"] as const) {
+        await page.evaluate((mode) => {
+          document.documentElement.classList.toggle("dark", mode === "dark");
+          document.documentElement.dataset.theme = mode;
+        }, theme);
+        await page.waitForTimeout(200);
+        const overflow = await page.evaluate(
+          () => document.documentElement.scrollWidth - window.innerWidth,
+        );
+        expect(
+          overflow,
+          `SessionComposer ${theme} ${width}x${height} overflow`,
+        ).toBeLessThanOrEqual(1);
+        await expect(editor).toBeInViewport({ ratio: 0.9 });
+        await expect(submitBtn).toBeInViewport({ ratio: 0.9 });
+      }
+    }
+    await device.context.close();
+  } finally {
+    setupResult.releaseTurn();
     await setupResult.server.stop();
   }
 });

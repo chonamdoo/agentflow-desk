@@ -5,8 +5,12 @@ import type {
   SessionToolApprovalRecord,
 } from "@codeden/contracts";
 import { AlertTriangle, ShieldAlert } from "lucide-react";
+import { InvisibleCharsWarning } from "@/components/common/invisible-chars-warning";
+import { SecurityWarningBanner } from "@/components/common/security-warning-banner";
 import { Button } from "@/components/ui/button";
+import { countInvisibleControlChars } from "@/lib/invisible-chars";
 import { useProject, useSession } from "@/lib/queries";
+import { normalizeSecurityWarning } from "@/lib/tool-approvals";
 import { ApprovalCard } from "../thread/cards/approval-card";
 import { resolveSafeApprovalTarget } from "./approval-review-model";
 
@@ -57,6 +61,8 @@ export function ApprovalReviewDetail({
   const safeTarget = resolveSafeApprovalTarget(inboxItem, sessions);
   const session = useSession(safeTarget.kind === "detail" ? safeTarget.sessionId : undefined);
   const project = useProject(safeTarget.kind === "detail" ? safeTarget.projectId : undefined);
+  const fallbackSecurityWarning = normalizeSecurityWarning(inboxItem?.securityWarning);
+  const fallbackInvisibleCount = countInvisibleControlChars([fallbackSecurityWarning]);
 
   if (safeTarget.kind === "fallback_list") {
     return (
@@ -68,6 +74,16 @@ export function ApprovalReviewDetail({
           <AlertTriangle className="size-4 shrink-0" />
           <span>요청 식별자를 안전하게 확인할 수 없어 목록으로 돌아가야 합니다.</span>
         </div>
+        <SecurityWarningBanner
+          warning={fallbackSecurityWarning}
+          compact
+          testId="approval-review-fallback-security-warning"
+        />
+        <InvisibleCharsWarning
+          count={fallbackInvisibleCount}
+          compact
+          testId="approval-review-fallback-invisible-chars-warning"
+        />
         <div className="font-mono text-2xs text-[var(--fg3,var(--muted-foreground))]">
           reason: {safeTarget.reason}
         </div>
@@ -97,6 +113,16 @@ export function ApprovalReviewDetail({
           <ShieldAlert className="size-4 shrink-0" />
           <span>승인 상세 근거를 아직 불러오지 못했습니다.</span>
         </div>
+        <SecurityWarningBanner
+          warning={fallbackSecurityWarning}
+          compact
+          testId="approval-review-fallback-security-warning"
+        />
+        <InvisibleCharsWarning
+          count={fallbackInvisibleCount}
+          compact
+          testId="approval-review-fallback-invisible-chars-warning"
+        />
         <p className="break-all">
           프로젝트 {project?.name ?? safeTarget.projectId ?? "미지정"} · 세션{" "}
           <code>{session?.id ?? safeTarget.sessionId}</code> · 요청{" "}

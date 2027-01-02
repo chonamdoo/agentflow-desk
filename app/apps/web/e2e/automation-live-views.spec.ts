@@ -164,6 +164,9 @@ test("starter set adds new automations off, preserves enabled ones, and bot temp
     await api("POST", `/automations/${audit.automation.id}/enable`, {});
 
     await addStarterBtn.click();
+    await expect(
+      page.getByText(/기본 묶음이 이미 모두 들어 있어요 \(켜 둔 1개 유지\)/),
+    ).toBeVisible();
     const afterReadd = (await api("GET", `/automations?projectId=${project.id}`)) as {
       automations: Array<{
         automation: { id: string; templateId: string | null; enabled: boolean };
@@ -178,6 +181,56 @@ test("starter set adds new automations off, preserves enabled ones, and bot temp
     expect(auditAfter?.automation.enabled).toBe(true);
     expect(depsAfter?.automation.enabled).toBe(false);
 
+    const shotDir = process.env.AF_B7_SCREENSHOT_DIR;
+    const setTheme = async (theme: "light" | "dark") => {
+      await api("PATCH", "/settings", { appearance: { language: "ko", theme } });
+      await page.evaluate((nextTheme) => {
+        window.localStorage.setItem(
+          "codeden.theme",
+          JSON.stringify({ state: { preference: nextTheme }, version: 0 }),
+        );
+        document.documentElement.classList.toggle("dark", nextTheme === "dark");
+        document.documentElement.dataset.theme = nextTheme;
+        document.documentElement.style.colorScheme = nextTheme;
+      }, theme);
+    };
+    if (shotDir) {
+      mkdirSync(shotDir, { recursive: true });
+      for (const [width, height, label] of [
+        [1280, 800, "1280"],
+        [320, 640, "320"],
+      ] as const) {
+        await page.setViewportSize({ width, height });
+        for (const theme of ["light", "dark"] as const) {
+          await setTheme(theme);
+          await expect(addStarterBtn).toBeVisible();
+          await page.waitForTimeout(200);
+          expect(
+            await page.evaluate(
+              () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+            ),
+          ).toBe(true);
+          await page.screenshot({
+            path: join(shotDir, `5261-starter-gallery-${label}-${theme}.png`),
+            animations: "disabled",
+          });
+        }
+      }
+      await page.setViewportSize({ width: 1280, height: 800 });
+    }
+
+    const secondRepo = join(server.userHome, "second-auto-repo");
+    mkdirSync(secondRepo, { recursive: true });
+    const { project: project2 } = (await api("POST", "/projects", {
+      source: { type: "local", path: secondRepo },
+    })) as { project: { id: string } };
+    await page.goto(`${server.url}/projects/${project2.id}/automations`);
+    const panelStarterBtn = page.getByTestId("panel-add-starter-set-btn");
+    await expect(panelStarterBtn).toBeVisible();
+    await panelStarterBtn.click();
+    await expect(page.getByText(/기본 묶음 \d+개를 꺼진 상태로 추가했어요/).first()).toBeVisible();
+    await expect(page.getByTestId("automations-list")).toBeVisible();
+
     await page.goto(`${server.url}/bots`);
     const openTemplates = page.getByTestId("open-templates-gallery-btn");
     await expect(openTemplates).toBeVisible();
@@ -188,6 +241,37 @@ test("starter set adds new automations off, preserves enabled ones, and bot temp
     await expect(page.getByTestId("template-scheduled-trigger-badge")).toContainText(
       "매주 월요일 오전 9시",
     );
+    if (shotDir) {
+      for (const [width, height, label] of [
+        [1280, 800, "1280"],
+        [320, 640, "320"],
+      ] as const) {
+        await page.setViewportSize({ width, height });
+        for (const theme of ["light", "dark"] as const) {
+          await setTheme(theme);
+          const badge = page.getByTestId("template-scheduled-trigger-badge");
+          await badge.evaluate((el) => el.scrollIntoView({ block: "center" }));
+          await expect(badge).toBeVisible();
+          await expect(badge).toBeInViewport();
+          await page.waitForTimeout(200);
+          expect(
+            await page.evaluate(
+              () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+            ),
+          ).toBe(true);
+          expect(
+            await page
+              .getByTestId("bot-templates-modal")
+              .evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+          ).toBe(true);
+          await page.screenshot({
+            path: join(shotDir, `5261-bot-templates-${label}-${theme}.png`),
+            animations: "disabled",
+          });
+        }
+      }
+      await page.setViewportSize({ width: 1280, height: 800 });
+    }
     await page.setViewportSize({ width: 1280, height: 820 });
     await page.screenshot({ path: testInfo.outputPath("bot-templates-1280-dark.png") });
 

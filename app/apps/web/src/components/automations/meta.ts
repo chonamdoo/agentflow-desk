@@ -173,3 +173,41 @@ export const TRIGGERED_BY: Record<AutomationRun["triggeredBy"], string> = {
   manual: "Manual",
   catch_up: "Catch-up",
 };
+
+export function formatStarterSetToast(
+  automations: ReadonlyArray<{ readonly id: string; readonly enabled: boolean }>,
+  existingIds: ReadonlySet<string>,
+  existingKnown: boolean,
+  isKo: boolean,
+): string {
+  if (!existingKnown) {
+    return isKo ? "기본 묶음을 적용했어요" : "Starter set applied";
+  }
+  if (automations.length === 0) {
+    return isKo
+      ? "이 프로젝트에 적용할 기본 묶음 항목이 없어요"
+      : "No starter automations apply to this project";
+  }
+  const addedOffCount = automations.filter(
+    (item) => !existingIds.has(item.id) && !item.enabled,
+  ).length;
+  const keptOnCount = automations.filter((item) => item.enabled).length;
+  if (addedOffCount > 0 && keptOnCount > 0) {
+    return isKo
+      ? `기본 묶음 ${addedOffCount}개를 꺼진 상태로 추가했어요 (이미 켜 둔 ${keptOnCount}개는 유지)`
+      : `Added ${addedOffCount} starter automations turned off (${keptOnCount} already on kept on)`;
+  }
+  if (addedOffCount > 0) {
+    return isKo
+      ? `기본 묶음 ${addedOffCount}개를 꺼진 상태로 추가했어요`
+      : `Starter set added off: ${addedOffCount} automations`;
+  }
+  if (keptOnCount > 0) {
+    return isKo
+      ? `기본 묶음이 이미 모두 들어 있어요 (켜 둔 ${keptOnCount}개 유지)`
+      : `Starter set already added (${keptOnCount} on kept on)`;
+  }
+  return isKo
+    ? `기본 묶음 ${automations.length}개가 이미 꺼진 상태로 들어 있어요`
+    : `Starter set already added (${automations.length} off)`;
+}

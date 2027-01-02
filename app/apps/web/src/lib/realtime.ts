@@ -353,7 +353,8 @@ function invalidateWorkbench(queryClient: QueryClient, env: EventEnvelope): void
   }
   if (
     env.type === "session.tool_approval.requested" ||
-    env.type === "session.tool_approval.resolved"
+    env.type === "session.tool_approval.resolved" ||
+    (env.type === "session.needs_input" && Boolean(env.payload.approvalId))
   ) {
     const id = env.payload.sessionId || env.sessionId;
     if (id) invalidateSessionToolApprovals(queryClient, id);

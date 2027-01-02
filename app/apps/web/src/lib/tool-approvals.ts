@@ -121,6 +121,11 @@ export async function fetchPendingToolApprovals(): Promise<SessionToolApprovalRe
 
 export const TOOL_APPROVAL_INBOX_PREFIX = "tool-approval:";
 
+export function normalizeSecurityWarning(raw?: string | null): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  return raw.trim().length > 0 ? raw : undefined;
+}
+
 export function extractToolApprovalId(inboxItemId: string): string | null {
   return inboxItemId.startsWith(TOOL_APPROVAL_INBOX_PREFIX)
     ? inboxItemId.slice(TOOL_APPROVAL_INBOX_PREFIX.length)
@@ -133,6 +138,7 @@ export function sessionToolApprovalToInboxItem(
 ): InboxItem {
   const paths = extractPathsFromInput(rec.toolInput);
   const command = extractExecutedCommand(rec);
+  const securityWarning = normalizeSecurityWarning(rec.securityWarning);
   const summaryParts = [rec.decisionReason?.trim(), command, paths.join(", ")].filter(
     (v): v is string => Boolean(v && v.trim().length > 0),
   );
@@ -144,6 +150,7 @@ export function sessionToolApprovalToInboxItem(
     notify: "needs_you",
     title: `${rec.toolName} (${rec.riskLevel})`,
     body: summaryParts[0] ?? null,
+    ...(securityWarning ? { securityWarning } : {}),
     projectId,
     sessionId: rec.sessionId,
     threadId: null,
@@ -287,6 +294,8 @@ export function toApprovalRequestItem(rec: SessionToolApprovalRecord): ItemOf<"a
         ? "user"
         : undefined;
 
+  const securityWarning = normalizeSecurityWarning(rec.securityWarning);
+
   return {
     id: rec.approvalId,
     kind: "approval_request",
@@ -295,6 +304,7 @@ export function toApprovalRequestItem(rec: SessionToolApprovalRecord): ItemOf<"a
     action,
     title: `${rec.toolName} (${rec.riskLevel})`,
     reason: rec.notice ?? rec.decisionReason ?? undefined,
+    ...(securityWarning ? { securityWarning } : {}),
     command,
     cwd: rec.executionCwd ?? undefined,
     paths: paths.length > 0 ? paths : undefined,
