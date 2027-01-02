@@ -251,14 +251,17 @@ fn reserve_on_tx(tx: &Connection, cut: &CutTurn, now: &str) -> Result<(), DbErro
     )?;
     if is_project_stopped_on_conn(tx, &session)? {
         stop_waiting_session_on_conn(tx, &cut.session_id)?;
+    } else if crate::write_sessions::mid_turn::has_unsure(tx, &cut.session_id)? {
+        close_restart_continue_on_conn(
+            tx,
+            &cut.session_id,
+            RestartContinueReason::WaitingForPerson,
+        )?;
     }
     Ok(())
 }
 
 fn waited_for_person_on_conn(conn: &Connection, cut: &CutTurn) -> Result<bool, DbError> {
-    if crate::write_sessions::mid_turn::has_unsure(conn, &cut.session_id)? {
-        return Ok(true);
-    }
     Ok(conn.query_row(
         "SELECT EXISTS( \
              SELECT 1 FROM session_tool_approvals \

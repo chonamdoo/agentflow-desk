@@ -2232,7 +2232,7 @@ async fn delivery_restart_and_removal_follow_the_runnable_queue() {
 
 #[tokio::test]
 async fn delivery_alone_prevents_restart_recovery_and_replay_after_removal() {
-    for queued_turn in [true, false] {
+    for (queued_turn, remove_before_resume) in [(true, false), (false, false), (true, true)] {
         let mut room = Room::delivery_room(
             "claude",
             "supervised",
@@ -2260,27 +2260,31 @@ async fn delivery_alone_prevents_restart_recovery_and_replay_after_removal() {
         room.deliver(&mid, StatusCode::ACCEPTED).await;
         room.server.kill().await.unwrap();
         room.release("finish");
+        if remove_before_resume {
+            room.with_db(|db| {
+                db.change_queued_owner_turn_checked(
+                    &room.sid,
+                    mid.strip_prefix("turn-").unwrap(),
+                    None,
+                    true,
+                )
+                .unwrap();
+                assert!(db.next_restart_continue_except(&[]).unwrap().is_none());
+            });
+        }
         room.start_again().await;
         let path = format!("/api/sessions/{}", room.sid);
-        tokio::time::timeout(Duration::from_secs(15), async {
-            loop {
-                let state: String = room
-                    .read_only()
-                    .query_row(
-                        "SELECT state FROM session_restart_continues WHERE session_id=?1",
-                        [&room.sid],
-                        |r| r.get(0),
-                    )
-                    .unwrap();
-                if state != "pending" {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .expect("restart decision");
-        for removed in [false, true] {
+        let mut removed = remove_before_resume;
+        loop {
+            let state: String = room
+                .read_only()
+                .query_row(
+                    "SELECT state FROM session_restart_continues WHERE session_id=?1",
+                    [&room.sid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(state, "closed");
             let snap = room.get(&format!("{path}/snapshot")).await;
             let recovery: i64 = room
                 .read_only()
@@ -2297,7 +2301,10 @@ async fn delivery_alone_prevents_restart_recovery_and_replay_after_removal() {
                     .as_array()
                     .unwrap()
                     .iter()
-                    .all(|rec| rec["item"]["code"] != "continued_after_restart")
+                    .all(|rec| !matches!(
+                        rec["item"]["code"].as_str(),
+                        Some("continued_after_restart" | "not_continued_after_restart")
+                    ))
             );
             assert_eq!(note(&room.root, "played").as_deref(), Some("x"));
             assert_eq!(room.delivery_state()["sent"], 0);
@@ -2318,6 +2325,7 @@ async fn delivery_alone_prevents_restart_recovery_and_replay_after_removal() {
             assert_eq!(conflict_code(&body), "delivery_unsure");
             room.ask(Method::DELETE, &format!("{path}/queue/{mid}"), json!({}))
                 .await;
+            removed = true;
             room.killed_and_started_again().await;
         }
         room.stop().await;

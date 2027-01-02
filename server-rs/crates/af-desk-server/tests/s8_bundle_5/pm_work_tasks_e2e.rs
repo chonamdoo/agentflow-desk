@@ -5022,6 +5022,41 @@ async fn tasks_of_one_plan_share_a_limit_until_a_person_allows_more() {
     let view = fx.tasks(&desk).await;
     let team = &task(&view, "left")["team"];
     assert_eq!(team["usageComplete"], false, "{view:#}");
+
+    let db = fx.db();
+    fx.server.take().unwrap().shutdown().await;
+    let sid = left_session.as_str();
+    let say = |text: &str| {
+        db.append_session_turn_message(
+            sid,
+            "messages",
+            &json!({"text": text}),
+            af_desk_db::write_sessions::TurnOrigin::Owner,
+        )
+        .unwrap()
+    };
+    let active = say("continue");
+    assert_eq!(active["status"], "running");
+    let pending = say("delivery");
+    let id = pending["turnId"].as_str().unwrap();
+    assert_eq!(say("later")["status"], "queued");
+    let message = db.delivery_candidate(sid, &format!("turn-{id}")).unwrap();
+    db.reserve_delivery(
+        sid,
+        active["turnId"].as_str().unwrap(),
+        &message,
+        true,
+        &Default::default(),
+    )
+    .unwrap()
+    .unwrap();
+    db.with_conn(af_desk_db::write_sessions::repair_orphaned_running_turns_on_conn)
+        .unwrap();
+    assert!(db.has_unsure_delivery(sid).unwrap());
+    assert!(!db.waits_since_team_was_renewed(sid).unwrap());
+    db.change_queued_owner_turn_checked(sid, id, None, true)
+        .unwrap();
+    assert!(db.waits_since_team_was_renewed(sid).unwrap());
 }
 
 async fn a_provider_team_stops_at_its_limit_and_only_a_person_starts_it_again() {

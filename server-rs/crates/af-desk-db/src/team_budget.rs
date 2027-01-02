@@ -373,6 +373,9 @@ impl DeskDb {
 
     pub fn waits_since_team_was_renewed(&self, session_id: &str) -> Result<bool, DbError> {
         self.with_conn(|conn| {
+            if crate::write_sessions::mid_turn::has_unsure(conn, session_id)? {
+                return Ok(false);
+            }
             let plan_team: Option<(String, String)> = conn
                 .query_row(
                     "SELECT plan_id, team_key FROM pm_swarm_slices \
