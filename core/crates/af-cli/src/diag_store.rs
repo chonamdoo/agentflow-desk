@@ -483,45 +483,81 @@ fn read_regular_in_limited(
     Ok(Some(buf))
 }
 
+enum ReplaceOutcome {
+    Replaced,
+    ReplacedSyncFailed(io::Error),
+    FailedBeforeRename(io::Error),
+}
+
+fn atomic_replace_in_outcome(
+    dir_fd: &OwnedFd,
+    name: &str,
+    bytes: &[u8],
+    deadline: Instant,
+) -> ReplaceOutcome {
+    if let Err(e) = check_budget(deadline) {
+        return ReplaceOutcome::FailedBeforeRename(e);
+    }
+    let tmp = format!(".{name}.tmp.{}", std::process::id());
+    let _ = unlinkat(dir_fd, &tmp, AtFlags::empty());
+    let fd = match openat(
+        dir_fd,
+        &tmp,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    ) {
+        Ok(fd) => fd,
+        Err(e) => return ReplaceOutcome::FailedBeforeRename(io::Error::from(e)),
+    };
+    let mut file = File::from(fd);
+    if let Err(e) = file.write_all(bytes) {
+        let _ = unlinkat(dir_fd, &tmp, AtFlags::empty());
+        return ReplaceOutcome::FailedBeforeRename(e);
+    }
+    if let Err(e) = check_budget(deadline) {
+        let _ = unlinkat(dir_fd, &tmp, AtFlags::empty());
+        return ReplaceOutcome::FailedBeforeRename(e);
+    }
+    maybe_signal_and_delay_fsync();
+    if let Err(e) = fsync(&file).map_err(io::Error::from) {
+        let _ = unlinkat(dir_fd, &tmp, AtFlags::empty());
+        return ReplaceOutcome::FailedBeforeRename(e);
+    }
+    drop(file);
+    if let Err(e) = check_budget(deadline) {
+        let _ = unlinkat(dir_fd, &tmp, AtFlags::empty());
+        return ReplaceOutcome::FailedBeforeRename(e);
+    }
+    if let Err(e) = renameat(dir_fd, &tmp, dir_fd, name).map_err(io::Error::from) {
+        return ReplaceOutcome::FailedBeforeRename(e);
+    }
+    if check_budget(deadline).is_ok() {
+        maybe_signal_and_delay_fsync();
+        if let Err(e) = fsync(dir_fd).map_err(io::Error::from) {
+            return ReplaceOutcome::ReplacedSyncFailed(e);
+        }
+    }
+    ReplaceOutcome::Replaced
+}
+
 fn atomic_replace_in(
     dir_fd: &OwnedFd,
     name: &str,
     bytes: &[u8],
     deadline: Instant,
 ) -> io::Result<()> {
-    check_budget(deadline)?;
-    let tmp = format!(".{name}.tmp.{}", std::process::id());
-    let _ = unlinkat(dir_fd, &tmp, AtFlags::empty());
-    let fd = openat(
-        dir_fd,
-        &tmp,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
-    )
-    .map_err(io::Error::from)?;
-    let mut file = File::from(fd);
-    if let Err(e) = file.write_all(bytes) {
-        let _ = unlinkat(dir_fd, &tmp, AtFlags::empty());
-        return Err(e);
+    match atomic_replace_in_outcome(dir_fd, name, bytes, deadline) {
+        ReplaceOutcome::Replaced => Ok(()),
+        ReplaceOutcome::ReplacedSyncFailed(e) | ReplaceOutcome::FailedBeforeRename(e) => Err(e),
     }
-    check_budget(deadline).inspect_err(|_| {
-        let _ = unlinkat(dir_fd, &tmp, AtFlags::empty());
-    })?;
-    maybe_signal_and_delay_fsync();
-    if let Err(e) = fsync(&file).map_err(io::Error::from) {
-        let _ = unlinkat(dir_fd, &tmp, AtFlags::empty());
-        return Err(e);
+}
+
+struct FlockGuard(File);
+
+impl Drop for FlockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
-    drop(file);
-    check_budget(deadline).inspect_err(|_| {
-        let _ = unlinkat(dir_fd, &tmp, AtFlags::empty());
-    })?;
-    renameat(dir_fd, &tmp, dir_fd, name).map_err(io::Error::from)?;
-    if check_budget(deadline).is_ok() {
-        maybe_signal_and_delay_fsync();
-        fsync(dir_fd).map_err(io::Error::from)?;
-    }
-    Ok(())
 }
 
 fn try_lock_until(file: &File, lock_dl: Instant, budget_dl: Instant) -> io::Result<bool> {
@@ -597,6 +633,7 @@ pub fn record_timeout_spool(diag_dir: &Path, line: &[u8], deadline: Instant) -> 
     if !matches!(lock_file.try_lock(), Ok(())) {
         return Ok(());
     }
+    let _lock_guard = FlockGuard(lock_file);
     check_budget(deadline)?;
     let mut spool = open_regular_rw_in(&dir_fd, ".lock_timeout.jsonl")?;
     let st = fstat(&spool).map_err(io::Error::from)?;
@@ -850,6 +887,7 @@ fn drain_timeout_spool(dir_fd: &OwnedFd, meta: &mut Meta, deadline: Instant) -> 
     if !try_lock_until(&aux_lock, deadline, deadline)? {
         return Ok(());
     }
+    let aux_lock = FlockGuard(aux_lock);
     check_budget(deadline)?;
     {
         let mut spool = open_regular_rw_in(dir_fd, ".lock_timeout.jsonl")?;
@@ -1577,6 +1615,7 @@ pub fn write_hook_or_cli_batch(
             return outcome;
         }
     }
+    let _lock_guard = FlockGuard(lock_file);
 
     let mut meta = read_meta(&dir_fd);
     if drain_timeout_spool(&dir_fd, &mut meta, deadline).is_err() || check_budget(deadline).is_err()
@@ -1936,6 +1975,12 @@ fn load_evict_states(diag_dir: &Path, common: &Path) -> Vec<EvictStreamState> {
         .collect()
 }
 
+enum UnassocUpdate {
+    Unchanged,
+    Rewritten,
+    Removed,
+}
+
 fn evict_expired_unassociated(
     diag_dir: &Path,
     st: &EvictStreamState,
@@ -1944,7 +1989,7 @@ fn evict_expired_unassociated(
     ts_now: &str,
     corr_fn: &dyn Fn() -> String,
     deadline: Instant,
-) {
+) -> UnassocUpdate {
     let mut kept = Vec::new();
     let mut dropped_min: Option<u64> = None;
     let mut dropped_max: Option<u64> = None;
@@ -1979,7 +2024,7 @@ fn evict_expired_unassociated(
         }
     }
     if !dropped_any {
-        return;
+        return UnassocUpdate::Unchanged;
     }
     if let (Ok((sfd, sname)), Some(a), Some(b)) = (
         stream_dir_and_name(diag_dir, UNASSOCIATED_STREAM),
@@ -2004,55 +2049,107 @@ fn evict_expired_unassociated(
             out.extend_from_slice(&l);
             out.push(b'\n');
         }
-        let _ = atomic_replace_in(&sfd, &sname, &out, deadline);
-        if let Some(entry) = meta.streams.get_mut(UNASSOCIATED_STREAM) {
-            entry.evicted_min_seq = a;
-            entry.evicted_max_seq = b;
-            entry.evicted_count = lost;
-            entry.prior_gap_unknown |= prior_gap_unknown;
+        match atomic_replace_in_outcome(&sfd, &sname, &out, deadline) {
+            ReplaceOutcome::Replaced | ReplaceOutcome::ReplacedSyncFailed(_) => {
+                if let Some(entry) = meta.streams.get_mut(UNASSOCIATED_STREAM) {
+                    entry.evicted_min_seq = a;
+                    entry.evicted_max_seq = b;
+                    entry.evicted_count = lost;
+                    entry.prior_gap_unknown |= prior_gap_unknown;
+                }
+                UnassocUpdate::Rewritten
+            }
+            ReplaceOutcome::FailedBeforeRename(_) => UnassocUpdate::Unchanged,
         }
+    } else if remove_stream_file(diag_dir, UNASSOCIATED_STREAM, meta) {
+        UnassocUpdate::Removed
     } else {
-        remove_stream_file(diag_dir, UNASSOCIATED_STREAM, meta);
+        UnassocUpdate::Unchanged
     }
 }
 
 fn evict_stage1_retention(
     diag_dir: &Path,
-    common: &Path,
+    states: Vec<EvictStreamState>,
     meta: &mut Meta,
     now_secs: i64,
     ts_now: &str,
     corr_fn: &dyn Fn() -> String,
     deadline: Instant,
-) {
-    for st in load_evict_states(diag_dir, common) {
-        if check_budget(deadline).is_err() {
-            break;
+) -> Option<Vec<EvictStreamState>> {
+    let mut kept = Vec::with_capacity(states.len());
+    let mut stopped = false;
+    for mut st in states {
+        if stopped || check_budget(deadline).is_err() {
+            stopped = true;
+            kept.push(st);
+            continue;
         }
         if st.name == UNASSOCIATED_STREAM {
-            evict_expired_unassociated(diag_dir, &st, meta, now_secs, ts_now, corr_fn, deadline);
-        } else if now_secs - st.last_ts > RETENTION_WINDOW_SECS {
-            if st.ended {
-                remove_stream_file(diag_dir, &st.name, meta);
-            } else {
-                delete_unfinished_stream(diag_dir, &st.name, &st.scan, meta);
+            match evict_expired_unassociated(
+                diag_dir, &st, meta, now_secs, ts_now, corr_fn, deadline,
+            ) {
+                UnassocUpdate::Unchanged => kept.push(st),
+                UnassocUpdate::Rewritten => {
+                    if check_budget(deadline).is_err() {
+                        return None;
+                    }
+                    st.scan = scan_stream_file(&diag_dir.join("unassociated.jsonl"));
+                    kept.push(st);
+                }
+                UnassocUpdate::Removed => {}
             }
+        } else if now_secs - st.last_ts > RETENTION_WINDOW_SECS {
+            let removed = if st.ended {
+                remove_stream_file(diag_dir, &st.name, meta)
+            } else {
+                delete_unfinished_stream(diag_dir, &st.name, &st.scan, meta)
+            };
+            if !removed {
+                kept.push(st);
+            }
+        } else {
+            kept.push(st);
         }
     }
+    Some(kept)
 }
 
-fn evict_stage2_ended_runs(diag_dir: &Path, common: &Path, meta: &mut Meta, deadline: Instant) {
-    let mut ended: Vec<EvictStreamState> = load_evict_states(diag_dir, common)
-        .into_iter()
-        .filter(|s| s.ended)
-        .collect();
+fn evict_stage2_ended_runs(
+    diag_dir: &Path,
+    states: Vec<EvictStreamState>,
+    meta: &mut Meta,
+    deadline: Instant,
+) -> (bool, u64, u64) {
+    let mut events = 0u64;
+    let mut bytes = 0u64;
+    let mut ended = Vec::new();
+    for st in states {
+        events += st.scan.lines.len() as u64;
+        bytes += st.scan.bytes;
+        if st.ended {
+            ended.push(st);
+        }
+    }
+    let over = |ev: u64, b: u64, m: &Meta| {
+        ev > GLOBAL_MAX_EVENTS || b + meta_byte_len(m) + TIMEOUT_RESERVED_BYTES > GLOBAL_MAX_BYTES
+    };
+    if !over(events, bytes, meta) {
+        return (false, events, bytes);
+    }
     af_core::sort::by_key(&mut ended, |s| s.last_ts);
     for st in ended {
-        if check_budget(deadline).is_err() || !global_over_budget(diag_dir, meta).0 {
+        if check_budget(deadline).is_err() || !over(events, bytes, meta) {
             break;
         }
-        remove_stream_file(diag_dir, &st.name, meta);
+        let st_events = st.scan.lines.len() as u64;
+        let st_bytes = st.scan.bytes;
+        if remove_stream_file(diag_dir, &st.name, meta) {
+            events = events.saturating_sub(st_events);
+            bytes = bytes.saturating_sub(st_bytes);
+        }
     }
+    (over(events, bytes, meta), events, bytes)
 }
 
 fn evict_stage3_unassociated(
@@ -2259,25 +2356,39 @@ pub fn evict_global_on_write_exit(
     if !matches!(try_lock_until(&lock_file, deadline, deadline), Ok(true)) {
         return;
     }
+    let _lock_guard = FlockGuard(lock_file);
     let mut meta = read_meta(&dir_fd);
     let _ = drain_timeout_spool(&dir_fd, &mut meta, deadline);
 
+    let mut cached: Option<(u64, u64)> = None;
+    let mut still_over = false;
     if check_budget(deadline).is_ok() {
-        evict_stage1_retention(
-            &diag_dir, common, &mut meta, now_secs, ts_now, corr_fn, deadline,
-        );
+        let states = load_evict_states(&diag_dir, common);
+        if let Some(remaining) = evict_stage1_retention(
+            &diag_dir, states, &mut meta, now_secs, ts_now, corr_fn, deadline,
+        ) {
+            let (over, events, bytes) =
+                evict_stage2_ended_runs(&diag_dir, remaining, &mut meta, deadline);
+            still_over = over;
+            cached = Some((events, bytes));
+        }
     }
-    if check_budget(deadline).is_ok() && global_over_budget(&diag_dir, &meta).0 {
-        evict_stage2_ended_runs(&diag_dir, common, &mut meta, deadline);
-    }
-    if check_budget(deadline).is_ok() && global_over_budget(&diag_dir, &meta).0 {
+    if check_budget(deadline).is_ok() && still_over {
         evict_stage3_unassociated(&diag_dir, &mut meta, ts_now, corr_fn, deadline);
+        still_over = check_budget(deadline).is_ok() && global_over_budget(&diag_dir, &meta).0;
+        cached = None;
     }
-    if check_budget(deadline).is_ok() && global_over_budget(&diag_dir, &meta).0 {
+    if check_budget(deadline).is_ok() && still_over {
         evict_stage4_unfinished_runs(&diag_dir, common, &mut meta, ts_now, corr_fn, deadline);
+        cached = None;
     }
 
-    recompute_cached_totals(&diag_dir, &mut meta);
+    if let Some((events, bytes)) = cached {
+        meta.total_events_cached = events;
+        meta.total_bytes_cached = bytes;
+    } else if check_budget(deadline).is_ok() {
+        recompute_cached_totals(&diag_dir, &mut meta);
+    }
     let _ = write_meta(&dir_fd, &meta, deadline);
 }
 

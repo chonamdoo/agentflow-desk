@@ -5204,9 +5204,14 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn an_unreaped_exited_child_is_no_longer_running() {
-        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "read _ || true"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
         let pid = child.id();
         let start = start_time_of(pid).expect("child info");
+        drop(child.stdin.take());
         let deadline = Instant::now() + Duration::from_secs(10);
         while still_running(pid, start) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
@@ -5265,6 +5270,10 @@ mod tests {
         assert!(!err.writer_closed());
         drop(stdout_writer);
         drop(stderr_writer);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while (!out.writer_closed() || !err.writer_closed()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(out.writer_closed() && out.fd.is_some());
         assert!(err.writer_closed() && err.fd.is_some());
         drain_output_batch(&mut out, &mut err, 12, 16);

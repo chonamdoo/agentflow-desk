@@ -1709,6 +1709,7 @@ mod tests {
         run
     }
 
+    const ORIGIN_A: &[u8] = b"#!/bin/sh\n# origin-A\n";
     const CUSTOM: &str = "./custom-hook.sh";
     const USER_SKILL: &[u8] = b"---\nname: agent-flow\n---\n# team rules\n";
     const TAMPERED: &[u8] = b"#!/bin/sh\necho tampered\n";
@@ -1770,7 +1771,7 @@ mod tests {
         bytes.extend_from_slice(b"*.tmp\n");
         fs::write(&exclude, bytes).unwrap();
         faults::arm(None);
-        let installed = run_install(&leader, b"origin-A", true);
+        let installed = run_install(&leader, ORIGIN_A, true);
         assert_eq!(installed.code, 0, "{}", installed.stderr);
         fs::write(leader.join(SKILL), USER_SKILL).unwrap();
         apply_exports(&leader);
@@ -1938,7 +1939,7 @@ mod tests {
             faults::arm(Some(n));
             assert_ne!(run_uninstall(&leader, false).code, 0, "crash point {n}");
             faults::arm(None);
-            let reinstalled = run_install(&leader, b"origin-A", true);
+            let reinstalled = run_install(&leader, ORIGIN_A, true);
             assert_eq!(
                 reinstalled.code, 0,
                 "crash point {n}: {}",
@@ -1965,7 +1966,7 @@ mod tests {
         let purge_setup = |name: &str| {
             let leader = repo(name);
             faults::arm(None);
-            assert_eq!(run_install(&leader, b"origin-A", false).code, 0);
+            assert_eq!(run_install(&leader, ORIGIN_A, false).code, 0);
             let ws = leader.join("../").join(format!(
                 "{}-ws",
                 leader.file_name().unwrap().to_string_lossy()

@@ -61,7 +61,7 @@ INTERNAL_DEPENDENCIES: dict[str, frozenset[str]] = {
     "af-git": frozenset({"af-sandbox"}),
     "af-host": frozenset({"af-core"}),
     "af-install": frozenset({"af-boundary", "af-core", "af-git"}),
-    "af-review": frozenset({"af-core"}),
+    "af-review": frozenset({"af-core", "af-host"}),
     "af-sandbox": frozenset(),
 }
 
