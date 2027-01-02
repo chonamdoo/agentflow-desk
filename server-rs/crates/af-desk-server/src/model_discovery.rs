@@ -3810,7 +3810,8 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(codex["approvals"], false);
+        assert_eq!(codex["approvals"], true);
+        assert_eq!(codex["steer"], false);
         assert_eq!(codex["vendorHistory"], true);
         assert_eq!(codex["userQuestions"], false);
         assert_eq!(codex["subagents"], true);

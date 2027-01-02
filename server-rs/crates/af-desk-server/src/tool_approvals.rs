@@ -227,6 +227,8 @@ const PATH_INPUT_KEYS: &[&str] = &[
     "oldpath",
     "new_path",
     "newpath",
+    "move_path",
+    "movepath",
     "destination",
     "dest",
     "cwd",
@@ -1448,7 +1450,14 @@ fn resolve_via_existing_ancestor(path: &Path) -> Result<Option<PathBuf>, String>
     }))
 }
 
-fn check_resolved_path_hard_deny(raw: &str, cwd: Option<&Path>) -> Option<String> {
+fn check_resolved_path_hard_deny(
+    raw: &str,
+    cwd: Option<&Path>,
+    move_target: bool,
+) -> Option<String> {
+    if move_target && cwd.is_none() {
+        return Some("Cannot verify move destination without a workspace".to_string());
+    }
     let raw_path = Path::new(raw);
     let candidate = if raw_path.is_relative() {
         match cwd {
@@ -1461,7 +1470,7 @@ fn check_resolved_path_hard_deny(raw: &str, cwd: Option<&Path>) -> Option<String
 
     let resolved = match resolve_via_existing_ancestor(&candidate) {
         Ok(Some(path)) => path,
-        Ok(None) => return None,
+        Ok(None) => return move_target.then(|| "Cannot verify move destination".to_string()),
         Err(reason) => return Some(reason),
     };
 
@@ -1479,6 +1488,9 @@ fn check_resolved_path_hard_deny(raw: &str, cwd: Option<&Path>) -> Option<String
             .flatten()
             .unwrap_or_else(|| ws.to_path_buf());
         let lexically_in_ws = candidate.starts_with(ws) || candidate.starts_with(&canon_ws);
+        if move_target && !resolved.starts_with(&canon_ws) {
+            return Some("Blocked move outside session workspace".to_string());
+        }
         if lexically_in_ws && !resolved.starts_with(&canon_ws) {
             return Some("Blocked symlink escape outside session workspace".to_string());
         }
@@ -1490,7 +1502,11 @@ fn is_listed_key(keys: &[&str], key: &str) -> bool {
     keys.iter().any(|listed| key.eq_ignore_ascii_case(listed))
 }
 
-fn inspect_value_hard_deny(val: &Value, is_path: bool, cwd: Option<&Path>) -> Option<String> {
+fn inspect_value_hard_deny(
+    val: &Value,
+    path_key: Option<&str>,
+    cwd: Option<&Path>,
+) -> Option<String> {
     match val {
         Value::String(s) => {
             if contains_sensitive_pattern(s) {
@@ -1499,7 +1515,7 @@ fn inspect_value_hard_deny(val: &Value, is_path: bool, cwd: Option<&Path>) -> Op
                         .to_string(),
                 );
             }
-            if is_path {
+            if let Some(key) = path_key {
                 if path_has_parent_traversal(s) {
                     return Some("Blocked path traversal segment in tool input".to_string());
                 }
@@ -1511,7 +1527,11 @@ fn inspect_value_hard_deny(val: &Value, is_path: bool, cwd: Option<&Path>) -> Op
                 if path_targets_blocked_system_root(s) {
                     return Some("Blocked access to restricted system directory".to_string());
                 }
-                if let Some(reason) = check_resolved_path_hard_deny(s, cwd) {
+                if let Some(reason) = check_resolved_path_hard_deny(
+                    s,
+                    cwd,
+                    is_listed_key(&["move_path", "movepath"], key),
+                ) {
                     return Some(reason);
                 }
             }
@@ -1519,7 +1539,7 @@ fn inspect_value_hard_deny(val: &Value, is_path: bool, cwd: Option<&Path>) -> Op
         }
         Value::Array(items) => {
             for item in items {
-                if let Some(reason) = inspect_value_hard_deny(item, is_path, cwd) {
+                if let Some(reason) = inspect_value_hard_deny(item, path_key, cwd) {
                     return Some(reason);
                 }
             }
@@ -1534,7 +1554,9 @@ fn inspect_value_hard_deny(val: &Value, is_path: bool, cwd: Option<&Path>) -> Op
             for (k, v) in map {
                 let names_path = is_listed_key(PATH_INPUT_KEYS, k)
                     || (is_transfer && is_listed_key(TRANSFER_INPUT_KEYS, k));
-                if let Some(reason) = inspect_value_hard_deny(v, names_path, cwd) {
+                if let Some(reason) =
+                    inspect_value_hard_deny(v, names_path.then_some(k.as_str()), cwd)
+                {
                     return Some(reason);
                 }
             }
@@ -1552,7 +1574,7 @@ pub fn check_tool_hard_deny(
     if tool_name.trim().is_empty() {
         return Some("Empty tool name is forbidden".to_string());
     }
-    inspect_value_hard_deny(tool_input, false, cwd)
+    inspect_value_hard_deny(tool_input, None, cwd)
 }
 
 fn has_critical_command_pattern(val: &Value, key_hint: Option<&str>) -> bool {
@@ -2328,6 +2350,21 @@ mod tests {
 
     #[test]
     fn hard_deny_blocks_sensitive_paths_and_traversal_before_ask() {
+        for key in ["move_path", "movePath"] {
+            for (target, denied) in [
+                ("/etc/cron.d/x", true),
+                ("../outside", true),
+                ("/tmp/elsewhere/x", true),
+                ("src/lib.rs", false),
+            ] {
+                let input = json!({"changes":[{"kind":{"type":"update", (key):target}}]});
+                assert_eq!(
+                    check_tool_hard_deny("Edit", &input, Some(Path::new("/tmp/ws"))).is_some(),
+                    denied,
+                    "{input}"
+                );
+            }
+        }
         assert!(
             check_tool_hard_deny("Read", &json!({"file_path": "~/.ssh/id_rsa"}), None).is_some()
         );

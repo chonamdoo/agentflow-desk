@@ -15,6 +15,7 @@ use super::team_usage::{CutTurn, TeamShare};
 pub const UNSHIP_TRIGGER: &str = "Remove claude_team.rs and its TeamSpec in the claude descriptor once the stream's last totals and teammate results fill the card by themselves (ADR-0041 §7.4). After removal the behavior must equal AFDESK_B_OFF=1.";
 
 pub const TEAM: TeamSpec = TeamSpec {
+    work_session_control: false,
     command: None,
     per_turn_private_dir: false,
     read_only_file_hint: None,

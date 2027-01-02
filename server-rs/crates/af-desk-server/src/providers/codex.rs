@@ -477,8 +477,8 @@ impl ProviderAdapter for CodexAdapter {
             live_todo_stream: crate::providers::StructuredProgressSupport::Supported,
             live_subagent_stream: crate::providers::StructuredProgressSupport::Supported,
             deliver_now: false,
-            live_tool_approval: false,
-            auto_edit_tool_approval: false,
+            live_tool_approval: true,
+            auto_edit_tool_approval: true,
             interactive_question: false,
             subagents: true,
             fork_handoff: true,
@@ -1315,6 +1315,12 @@ fn append_codex_external_mcp_servers(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppServerPlan {
+    pub(super) thread: Value,
+    pub(super) images: Vec<String>,
+}
+
 impl TurnLauncher for CodexAdapter {
     fn launch(&self, request: &TurnRequest<'_>) -> TurnTransport {
         let mut args = Vec::new();
@@ -1345,20 +1351,15 @@ impl TurnLauncher for CodexAdapter {
         let enable_web_search = request.permission.allows_read_only_web_search()
             || (request.permission.policy() != TurnPermissionPolicy::UnattendedReject
                 && request.permission.grants_web_url(request.prompt));
-        if enable_web_search {
-            args.push("--search".to_string());
-        }
-        args.push("exec".to_string());
-        if let Some(tok) = clean_resume {
-            args.push("resume".to_string());
-            args.push(tok.to_string());
-        }
-        args.push("--json".to_string());
-        args.push("--skip-git-repo-check".to_string());
-        for att in crate::chat_attachments::ordered_images_for_provider(request.attachments) {
-            args.push("-i".to_string());
-            args.push(att.path.display().to_string());
-        }
+        let app_server = request.isolation == IsolationScope::Session
+            && request.permission.has_team_control()
+            && matches!(
+                request.permission.policy(),
+                TurnPermissionPolicy::ReadOnly
+                    | TurnPermissionPolicy::Supervised
+                    | TurnPermissionPolicy::WorkspaceAutoEdit
+            );
+        let mut dir_args = Vec::new();
         if clean_resume.is_none() && request.permission.profile() != ToolProfile::NoTools {
             let mut readable_dirs = collect_attachment_parent_dirs(request.attachments);
             for extra_dir in request.extra_readable_dirs {
@@ -1369,16 +1370,77 @@ impl TurnLauncher for CodexAdapter {
                 }
             }
             for dir in &readable_dirs {
-                args.push("--add-dir".to_string());
-                args.push(dir.display().to_string());
+                dir_args.push("--add-dir".to_string());
+                dir_args.push(dir.display().to_string());
             }
+        }
+        let mut plan = None;
+        if app_server {
+            args.extend(dir_args);
+            let sandbox = if request.permission.policy() == TurnPermissionPolicy::WorkspaceAutoEdit
+            {
+                "workspace-write"
+            } else {
+                "read-only"
+            };
+            let approval = if request.permission.rejects_interactive_prompts()
+                || request.permission.policy() != TurnPermissionPolicy::WorkspaceAutoEdit
+            {
+                "never"
+            } else {
+                "on-request"
+            };
+            let mut thread =
+                serde_json::json!({"approvalPolicy":approval, "approvalsReviewer":"user"});
+            if let Some(token) = clean_resume {
+                thread["threadId"] = token.into();
+            }
+            if let Some(model) = clean_model {
+                thread["model"] = model.into();
+            }
+            if let Some(cwd) = request.cwd {
+                thread["cwd"] = cwd.display().to_string().into();
+            }
+            let images = crate::chat_attachments::ordered_images_for_provider(request.attachments)
+                .into_iter()
+                .map(|a| a.path.display().to_string())
+                .collect();
+            plan = Some(AppServerPlan { thread, images });
+            args.extend([
+                "app-server".into(),
+                "-c".into(),
+                format!("sandbox_mode={sandbox:?}"),
+                "-c".into(),
+                format!("approval_policy={approval:?}"),
+            ]);
+            if enable_web_search {
+                args.extend(["-c".into(), "web_search=\"live\"".into()]);
+            }
+        } else {
+            if enable_web_search {
+                args.push("--search".to_string());
+            }
+            args.push("exec".to_string());
+            if let Some(tok) = clean_resume {
+                args.push("resume".to_string());
+                args.push(tok.to_string());
+            }
+            args.push("--json".to_string());
+            args.push("--skip-git-repo-check".to_string());
+            for att in crate::chat_attachments::ordered_images_for_provider(request.attachments) {
+                args.push("-i".to_string());
+                args.push(att.path.display().to_string());
+            }
+            args.extend(dir_args);
         }
         let isolation_args = match request.isolation {
             IsolationScope::AfWorker => CODEX_AF_WORKER_ISOLATION_ARGS,
             IsolationScope::Session | IsolationScope::Bot => CODEX_SESSION_ISOLATION_ARGS,
         };
         args.extend(isolation_args.iter().map(|arg| (*arg).to_string()));
-        if let Some(m) = clean_model {
+        if let Some(m) = clean_model
+            && !app_server
+        {
             args.push("-m".to_string());
             args.push(m.to_string());
         }
@@ -1396,7 +1458,7 @@ impl TurnLauncher for CodexAdapter {
             .map(str::to_ascii_lowercase)
             .filter(|t| is_safe_service_tier_token(t))
         {
-            if clean_resume.is_some() {
+            if clean_resume.is_some() || app_server {
                 args.push("-c".to_string());
                 args.push(format!("service_tier=\"{tier}\""));
             } else {
@@ -1404,10 +1466,12 @@ impl TurnLauncher for CodexAdapter {
                 args.push(tier);
             }
         }
-        args.extend(
-            self.permission_plan_for_scope(request.permission, request.isolation)
-                .into_args(clean_resume.is_some()),
-        );
+        if !app_server {
+            args.extend(
+                self.permission_plan_for_scope(request.permission, request.isolation)
+                    .into_args(clean_resume.is_some()),
+            );
+        }
         args.extend(codex_no_tools_args(request, enable_web_search));
         let mut env = request.account_env.env.clone();
         match request.isolation {
@@ -1633,15 +1697,22 @@ impl TurnLauncher for CodexAdapter {
         }
         let effective_prompt =
             append_attachments_prompt_block(request.prompt, handoff_context, request.attachments);
-        args.push("-".to_string());
+        if !app_server {
+            args.push("-".to_string());
+        }
         let input = frame_prompt(&effective_prompt, prefixed_role_prompt, handoff_context);
         if let Some((key, value)) = Self::DESCRIPTOR.cli_update.disable_auto_update_env {
             env.insert(key.to_string(), value.to_string());
         }
 
+        let mut input = Some(input);
+        let interactive_control = plan.map(|plan| super::StdioControlSpec {
+            app_server: Some(plan),
+            initial_user_message: input.take().unwrap_or_default(),
+        });
         TurnTransport::OneShotCli {
             spawn: ProcessSpec {
-                input: Some(input),
+                input,
                 args,
                 env,
                 env_remove: request.account_env.env_remove.clone(),
@@ -1655,7 +1726,7 @@ impl TurnLauncher for CodexAdapter {
             },
             dialect: StreamDialect::CodexJsonl,
             startup_timeout: Self::DESCRIPTOR.turn.startup_timeout,
-            interactive_control: None,
+            interactive_control,
         }
     }
 }
@@ -3019,7 +3090,7 @@ mod tests {
             false,
         );
 
-        let turn1 = SupportedProvider::Codex.launch(&TurnRequest {
+        let mut request = TurnRequest {
             prompt: "implement helper",
             resume_token: None,
             model: None,
@@ -3042,7 +3113,14 @@ mod tests {
             attachments: &[],
             extra_readable_dirs: std::slice::from_ref(&skills_dir),
             cwd: Some(ws_dir.as_path()),
-        });
+        };
+        let turn1 = SupportedProvider::Codex.launch(&request);
+        request.permission = perm.with_pm_work_task(true);
+        let app = SupportedProvider::Codex.launch(&request);
+        let app_args = &app.spawn_spec().args;
+        assert!(app_args.windows(3).any(|w| w[0] == "--add-dir"
+            && w[1] == skills_dir.display().to_string()
+            && w[2] == "app-server"));
         let turn1_args = &turn1.spawn_spec().args;
         assert!(
             turn1_args

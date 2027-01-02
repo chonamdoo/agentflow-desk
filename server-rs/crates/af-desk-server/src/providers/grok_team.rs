@@ -11,6 +11,7 @@ use super::team_usage::TeamShare;
 pub const UNSHIP_TRIGGER: &str = "Remove grok_team.rs and its TeamSpec in the grok descriptor once Grok reports teammate usage while a teammate runs and serves the full teammate answer over ACP (ADR-0041 §7.4). After removal the behavior must equal AFDESK_B_OFF=1.";
 
 pub const TEAM: TeamSpec = TeamSpec {
+    work_session_control: false,
     command: None,
     per_turn_private_dir: false,
     read_only_file_hint: None,

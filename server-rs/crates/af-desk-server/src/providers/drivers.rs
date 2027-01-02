@@ -1,3 +1,5 @@
+mod codex_app;
+pub use codex_app::Steer;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::future::Future;
@@ -59,9 +61,9 @@ use crate::providers::live_progress::{
 use crate::providers::login_dirs::{LoginDenyRun, LoginDirGuard, LoginDirs};
 use crate::providers::tool_calls::named_tool_approval_kind;
 use crate::providers::{
-    AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, ClaudeControlStdioSpec, ProcessSpec,
-    ProviderError, ProviderSession, StartupTimeout, StreamDialect, SupportedProvider,
-    TurnExecutionEvidence, TurnExecutionEvidenceSink, TurnTransport,
+    AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, ProcessSpec, ProviderError, ProviderSession,
+    StartupTimeout, StdioControlSpec, StreamDialect, SupportedProvider, TurnExecutionEvidence,
+    TurnExecutionEvidenceSink, TurnTransport,
 };
 use crate::runtime_state::ExecEnvState;
 use crate::setup_status::{ProbeRules, probe_executable};
@@ -152,6 +154,7 @@ pub struct StreamTerminal {
     pub(crate) saw_text: bool,
     pub completed: bool,
     pub saw_json_record: bool,
+    pub(crate) unanswered_steer: bool,
 }
 
 impl StreamTerminal {
@@ -672,6 +675,7 @@ pub struct CliProcessTracker {
     clear_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     deliveries: Option<Arc<std::sync::Mutex<Option<crate::turn_control_wire::DeliveryReceiver>>>>,
     last_answer: AnswerSink,
+    steering: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<Steer>>>>,
 }
 
 impl CliProcessTracker {
@@ -681,6 +685,7 @@ impl CliProcessTracker {
             clear_flag: None,
             deliveries: None,
             last_answer: AnswerSink::default(),
+            steering: Default::default(),
         }
     }
 
@@ -690,7 +695,14 @@ impl CliProcessTracker {
             clear_flag: Some(flag),
             deliveries: self.deliveries.clone(),
             last_answer: Arc::clone(&self.last_answer),
+            steering: self.steering.clone(),
         }
+    }
+
+    pub fn steering_channel(&self) -> tokio::sync::mpsc::Sender<Steer> {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        *self.steering.lock().unwrap_or_else(|err| err.into_inner()) = Some(rx);
+        tx
     }
 
     pub fn bind_deliveries(&mut self, rx: crate::turn_control_wire::DeliveryReceiver) {
@@ -782,14 +794,20 @@ pub(crate) async fn clear_spawned_cli_process_if_gone(tracked: Option<TrackedCli
 
 pub(crate) struct OneShotControlOptions<'a> {
     pub(crate) evidence_sink: Option<TurnExecutionEvidenceSink>,
-    pub(crate) interactive_control: Option<&'a ClaudeControlStdioSpec>,
+    pub(crate) interactive_control: Option<&'a StdioControlSpec>,
     pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     pub(crate) live_progress: Option<LiveProgressStreamConfig>,
     pub subagent_control: Option<crate::turn_control_wire::SubagentControlReceiver>,
     pub cli_process_tracker: Option<CliProcessTracker>,
 }
 
-fn extract_codex_resume_token(args: &[String]) -> Option<&str> {
+fn extract_codex_resume_token<'a>(
+    args: &'a [String],
+    control: Option<&'a StdioControlSpec>,
+) -> Option<&'a str> {
+    if let Some(plan) = control.and_then(|c| c.app_server.as_ref()) {
+        return plan.thread["threadId"].as_str();
+    }
     let exec_pos = args.iter().position(|a| a == "exec")?;
     if args.get(exec_pos + 1).map(String::as_str) != Some("resume") {
         return None;
@@ -1028,7 +1046,8 @@ where
                 && first_cleared.load(std::sync::atomic::Ordering::Acquire)
                 && *dialect == StreamDialect::CodexJsonl
                 && zero_side_effects
-                && let Some(resume_tok) = extract_codex_resume_token(&spawn.args)
+                && let Some(resume_tok) =
+                    extract_codex_resume_token(&spawn.args, interactive_control.as_ref())
                 && is_codex_archived_thread_error(&err.message)
             {
                 let runtime_env = AccountRuntimeEnv {
@@ -1567,11 +1586,17 @@ where
     let provider_label = handles.provider_label;
     let disabled_providers = handles.disabled_providers;
     let evidence_sink = control.evidence_sink.clone();
-    let resume_requested = evidence_sink.as_ref().is_some_and(|sink| {
-        sink.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .resume_requested
-    });
+    let app_server = control
+        .interactive_control
+        .and_then(|c| c.app_server.as_ref())
+        .is_some();
+    let resume_requested = (app_server
+        && extract_codex_resume_token(&spawn.args, control.interactive_control).is_some())
+        || evidence_sink.as_ref().is_some_and(|sink| {
+            sink.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .resume_requested
+        });
     let initial_todos = control
         .live_progress
         .as_ref()
@@ -1673,7 +1698,15 @@ where
             } else {
                 is_cli_error_output_for_dialect(dialect, &stdout)
             };
-            if status.success() && !failed {
+            if status.success() && !failed && (!app_server || stream_terminal.completed) {
+                if stream_terminal.unanswered_steer {
+                    let mut err = CliTurnError::new(
+                        "steer_unanswered",
+                        "Turn ended without a response to the additional input",
+                    );
+                    err.usage = usage.map(Box::new);
+                    return Err(err);
+                }
                 let mut parsed =
                     parse_captured_output_for_dialect(dialect, &stdout, truncated, streamed_files);
                 if truncated && stream_terminal.saw_json_record {
@@ -1692,7 +1725,11 @@ where
                 });
             }
             let error_output = match stream_terminal.error_record() {
-                Some(record) if truncated => record,
+                Some(record) if truncated || app_server => record,
+                None if app_server && status.success() && stderr_bytes.is_empty() => {
+                    "app-server closed before turn completion"
+                }
+                None if app_server => "",
                 _ => stdout.as_str(),
             };
             let stderr_text = String::from_utf8_lossy(&stderr_bytes);
@@ -3584,7 +3621,23 @@ where
         Some(ctrl) => (Some(ctrl.cmd_rx), Some(ctrl.stdin_alive)),
         None => (None, None),
     };
-    if let Some(spec) = control.interactive_control {
+    let mut app = None;
+    if let Some(spec) = control.interactive_control
+        && let Some(plan) = &spec.app_server
+    {
+        let steering = control
+            .cli_process_tracker
+            .as_ref()
+            .and_then(|t| t.steering.lock().ok()?.take());
+        app = Some(codex_app::Connection::new(
+            plan,
+            &spec.initial_user_message,
+            child_stdin
+                .take()
+                .ok_or_else(|| std::io::Error::from(ErrorKind::BrokenPipe))?,
+            steering,
+        )?);
+    } else if let Some(spec) = control.interactive_control {
         write_stdin_line_best_effort(&mut child_stdin, &spec.initial_user_message).await;
     }
     let stdin_alive_guard = StdinAliveGuard::new(stop_stdin_alive, child_stdin.is_some());
@@ -3635,6 +3688,7 @@ where
     let mut cancelled = false;
     let mut cancel_kill_deadline: Option<tokio::time::Instant> = None;
     let mut cancel_sigkill_sent = false;
+    let mut interrupt_deadline = None;
 
     while exit_status.is_none()
         || stdout_reader.is_some()
@@ -3680,6 +3734,11 @@ where
                 cancelled = true;
                 team_stdin_hold.clear_deliveries();
                 deliveries = None;
+                if let Some(app) = &mut app {
+                    app.stop();
+                    interrupt_deadline =
+                        Some(tokio::time::Instant::now() + Duration::from_millis(250));
+                }
                 cancel_rx = None;
                 child_stdin = None;
                 stdin_alive_guard.mark_dead();
@@ -3704,7 +3763,7 @@ where
                 if let Some(ctx) = &tool_approval {
                     ctx.expire_all_pending_for_turn("turn_cancelled").await;
                 }
-                if exit_status.is_none() {
+                if exit_status.is_none() && app.is_none() {
                     if signal_child_cancel(child_pid, child_pgid, "TERM") {
                         cancel_kill_deadline = Some(tokio::time::Instant::now() + reap_grace);
                     } else {
@@ -3716,6 +3775,16 @@ where
                         #[cfg(not(unix))]
                         break;
                     }
+                }
+            }
+            _ = sleep_until_opt(interrupt_deadline), if interrupt_deadline.is_some() && exit_status.is_none() => {
+                interrupt_deadline=None;
+                signal_child_cancel(child_pid,child_pgid,"TERM");
+                cancel_kill_deadline=Some(tokio::time::Instant::now()+reap_grace);
+            }
+            sent = codex_app::Connection::drive(&mut app), if app.is_some() && !cancelled && exit_status.is_none() => {
+                if sent {
+                    inactivity_deadline = inactivity_timeout.map(|d| tokio::time::Instant::now() + d);
                 }
             }
             res = &mut wait_fut, if exit_status.is_none() => {
@@ -3806,8 +3875,18 @@ where
                     }
                     Ok(n) => {
                         let bytes = &stdout_chunk[..n];
-                        tracker.feed_bytes(bytes);
-                        stdout_retainer.push(bytes);
+                        if let Some(connection)=&mut app {
+                            connection.feed(bytes,tool_approval.as_ref(),&mut tracker,&mut stdout_retainer);
+                            if connection.done && connection.waiting() {
+                                connection.clear_approvals();
+                                if let Some(ctx)=&tool_approval {
+                                    ctx.expire_all_pending_for_turn("turn_ended").await;
+                                }
+                            }
+                        } else {
+                            tracker.feed_bytes(bytes);
+                            stdout_retainer.push(bytes);
+                        }
                         if reads_team
                             || child_stdin.is_some()
                             || !pending_stop_requests.is_empty()
@@ -3969,7 +4048,7 @@ where
             _ = sleep_until_opt(startup_deadline), if startup_deadline.is_some() && !saw_output && exit_status.is_none() && !cancelled => {
                 return Err(std::io::Error::new(ErrorKind::TimedOut, "cli_startup_timeout"));
             }
-            _ = sleep_until_opt(inactivity_deadline), if inactivity_deadline.is_some() && exit_status.is_none() && pending_approvals.is_empty() && !cancelled => {
+            _ = sleep_until_opt(inactivity_deadline), if inactivity_deadline.is_some() && exit_status.is_none() && pending_approvals.is_empty() && !app.as_ref().is_some_and(|a| a.waiting()) && !cancelled => {
                 return Err(std::io::Error::new(ErrorKind::TimedOut, "cli_inactivity_timeout"));
             }
             _ = sleep_until_opt(idle_team_deadline), if idle_team_deadline.is_some() && exit_status.is_none() && pending_approvals.is_empty() && pending_stop_requests.is_empty() && !cancelled => {
@@ -4021,7 +4100,7 @@ where
         }
     }
 
-    if !pending_approvals.is_empty() {
+    if !pending_approvals.is_empty() || app.as_ref().is_some_and(|a| a.waiting()) {
         drop(pending_approvals);
         if let Some(ctx) = &tool_approval {
             ctx.expire_all_pending_for_turn("process_exited").await;
@@ -5047,11 +5126,11 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             "--json".to_string(),
         ];
         assert_eq!(
-            super::extract_codex_resume_token(&with_search),
+            super::extract_codex_resume_token(&with_search, None),
             Some("th-hidden-1")
         );
         let fresh = vec!["exec".to_string(), "--json".to_string()];
-        assert_eq!(super::extract_codex_resume_token(&fresh), None);
+        assert_eq!(super::extract_codex_resume_token(&fresh, None), None);
     }
 
     #[test]

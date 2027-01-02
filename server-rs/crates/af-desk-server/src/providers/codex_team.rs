@@ -15,6 +15,7 @@ use super::team_usage::{CutTurn, TeamShare};
 pub const UNSHIP_TRIGGER: &str = "Remove codex_team.rs and its TeamSpec in the codex descriptor once Codex turns run on app-server and its thread notifications carry each teammate's name, model, end state, tokens and last message (ADR-0041 §7.4). After removal the behavior must equal AFDESK_B_OFF=1.";
 
 pub const TEAM: TeamSpec = TeamSpec {
+    work_session_control: true,
     command: None,
     per_turn_private_dir: false,
     read_only_file_hint: None,
@@ -48,16 +49,23 @@ fn locate(root: &Path, _lead: Option<&str>, member: &str) -> Option<PathBuf> {
     })
 }
 
-fn cells(usage: &Value) -> Option<TokenCells> {
-    let count = |key: &str| usage[key].as_i64().map(|tokens| tokens.max(0));
-    let cached = count("cached_input_tokens").unwrap_or(0);
+pub(super) fn cells(usage: &Value) -> Option<TokenCells> {
+    let count = |key: &str, wire: &str| {
+        usage[key]
+            .as_i64()
+            .or_else(|| usage[wire].as_i64())
+            .map(|tokens| tokens.max(0))
+    };
+    let cached = count("cached_input_tokens", "cachedInputTokens").unwrap_or(0);
     Some(TokenCells {
-        input_tokens: count("input_tokens")?.saturating_sub(cached).max(0),
-        output_tokens: count("output_tokens")?,
+        input_tokens: count("input_tokens", "inputTokens")?
+            .saturating_sub(cached)
+            .max(0),
+        output_tokens: count("output_tokens", "outputTokens")?,
         cache_read_tokens: cached,
-        cache_write_tokens: count("cache_write_input_tokens").unwrap_or(0),
+        cache_write_tokens: count("cache_write_input_tokens", "cacheWriteInputTokens").unwrap_or(0),
         cache_write_1h_tokens: 0,
-        reasoning_tokens: count("reasoning_output_tokens").unwrap_or(0),
+        reasoning_tokens: count("reasoning_output_tokens", "reasoningOutputTokens").unwrap_or(0),
     })
 }
 

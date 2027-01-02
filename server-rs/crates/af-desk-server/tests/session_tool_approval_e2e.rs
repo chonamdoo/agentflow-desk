@@ -590,6 +590,183 @@ impl ApprovalFixture {
     }
 }
 
+#[path = "support/codex_app.rs"]
+mod codex_app;
+
+#[tokio::test]
+async fn codex_app_two_processes_answer_zero_independently() {
+    if std::env::var("AFDESK_INACTIVITY_TIMEOUT_SECS").as_deref() != Ok("1") {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("codex_app_two_processes_answer_zero_independently")
+            .env("AFDESK_INACTIVITY_TIMEOUT_SECS", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+    let stage = temp_dir("dual-approvals");
+    let cli = stage.join("bin/codex");
+    write_executable(&cli, &codex_app::script(None));
+    let fx = ApprovalFixture::start("dual-approvals", cli, None).await;
+    let (status, body) = send_json(
+        fx.port,
+        "PATCH",
+        "/api/settings",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({"sessions":{"pmWorkTasks":true}})),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    let state = fx.server.state();
+    let db = state.db.as_ref().unwrap();
+    let mut sessions = Vec::new();
+    for name in [
+        "one",
+        "two",
+        "unanswered",
+        "side-effect",
+        "limit",
+        "stderr",
+        "archived",
+        "stale",
+    ] {
+        let path = fx.workspace.join(name);
+        fs::create_dir_all(&path).unwrap();
+        let (status, body) = send_json(
+            fx.port,
+            "POST",
+            "/api/sessions",
+            None,
+            Some(TEST_TOKEN),
+            Some(&json!({"provider":"codex","role":"worker","cwd":path,"autonomy":"auto"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let sid = body["sessionId"].as_str().unwrap().to_owned();
+        fx.send_message(&sid, "delegate").await;
+        let ready = fx.wait_turn_done(&sid).await;
+        assert!(ready.to_string().contains("team ready"), "{ready}");
+        assert_eq!(
+            db.get_session(&sid).unwrap().resume_token.as_deref(),
+            Some("leader")
+        );
+        sessions.push(sid);
+    }
+    let [
+        first,
+        second,
+        unanswered,
+        side_effect,
+        limit,
+        stderr,
+        archived,
+        stale,
+    ]: [String; 8] = sessions.try_into().unwrap();
+    fx.send_message(&first, "review").await;
+    fx.send_message(&second, "review").await;
+    let a = fx.wait_pending_approval(&first, "Bash").await;
+    let b = fx.wait_pending_approval(&second, "Bash").await;
+    let record = |card: &Value| {
+        db.get_session_tool_approval(card["approvalId"].as_str().unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    let steer = |card: &Value| {
+        let sender = state.batch3_state.session.steering.lock().unwrap()[&record(card).turn_id]
+            .sender
+            .clone();
+        async move {
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            sender
+                .send(af_desk_server::providers::drivers::Steer {
+                    text: "change course".into(),
+                    reply,
+                })
+                .await
+                .expect("send steer");
+            assert!(
+                tokio::time::timeout(Duration::from_secs(3), rx)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            );
+        }
+    };
+    steer(&a).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let keys = [record(&a).request_id, record(&b).request_id];
+    assert_ne!(keys[0], keys[1], "two processes reused approval zero");
+    assert!(keys.iter().all(|key| key.ends_with(":0")));
+    assert_eq!(
+        decide_card(&fx, &second, &b, "deny").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        decide_card(&fx, &first, &a, "approve").await.0,
+        StatusCode::OK
+    );
+    for (sid, reply) in [(&first, "accept"), (&second, "decline")] {
+        let snap = fx.wait_turn_done(sid).await;
+        assert_eq!(
+            snap["turns"].as_array().unwrap().last().unwrap()["status"],
+            "completed",
+            "{snap}"
+        );
+        assert!(
+            snap["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["item"]["kind"] == "assistant_message"
+                    && row["item"]["text"] == reply),
+            "{snap}"
+        );
+    }
+    let scenario = stage.join("bin/scenario");
+    fs::write(&scenario, "unanswered").unwrap();
+    fx.send_message(&unanswered, "review").await;
+    let pending = fx.wait_pending_approval(&unanswered, "Bash").await;
+    steer(&pending).await;
+    let snap = fx.wait_turn_done(&unanswered).await;
+    assert_eq!(
+        snap["turns"][1]["error"]["code"], "steer_unanswered",
+        "{snap}"
+    );
+    assert_eq!(record(&pending).status, "expired");
+    assert_eq!(
+        db.get_session(&unanswered).unwrap().resume_token.as_deref(),
+        Some("leader")
+    );
+    for (sid, mode, expected) in [
+        (&side_effect, "side-effect", "session_not_found"),
+        (&stderr, "stderr", "usage_limit_reached"),
+        (&limit, "limit", "usage_limit_reached"),
+    ] {
+        fs::write(&scenario, mode).unwrap();
+        fx.send_message(sid, "review").await;
+        let snap = fx.wait_turn_done(sid).await;
+        assert_eq!(snap["turns"][1]["error"]["code"], expected, "{mode} {snap}");
+    }
+    fs::write(&scenario, "archived").unwrap();
+    fx.send_message(&archived, "review").await;
+    let snap = fx.wait_turn_done(&archived).await;
+    assert_eq!(snap["turns"][1]["status"], "completed", "{snap}");
+    assert!(snap.to_string().contains("restored thread"), "{snap}");
+    fs::write(&scenario, "stale").unwrap();
+    fx.send_message(&stale, "review").await;
+    let snap = fx.wait_turn_done(&stale).await;
+    assert_eq!(snap["turns"][1]["status"], "completed", "{snap}");
+    assert!(snap.to_string().contains("fresh exec"), "{snap}");
+    fx.finish().await;
+    fs::remove_dir_all(stage).unwrap();
+}
+
 #[tokio::test]
 async fn claude_supervised_stdio_approve_executes_and_deny_blocks_with_permissions_ask() {
     let stage = temp_dir("claude-approve-deny-stage");

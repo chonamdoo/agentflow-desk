@@ -35,6 +35,9 @@ const TEST_TOKEN: &str = "pm-work-tasks-e2e-token-0123456789abcdef";
 const TIMEOUT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(40);
 
+#[path = "../support/codex_app.rs"]
+mod codex_app;
+
 const SCRIPTED_PROVIDER: &str = r#"#!__PY__
 import json, os, signal, subprocess, sys, time, urllib.request
 log = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[0]))), "logs")
@@ -49,7 +52,9 @@ if argv == ["--version"]:
 if argv[:2] == ["auth", "status"]:
     emit({"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "apiKeySource": "none", "subscriptionType": "max"})
     sys.exit(0)
-codex = "exec" in argv
+__APP_SERVER__
+app = "app-server" in argv
+codex = app or "exec" in argv
 if not codex and "-p" not in argv:
     sys.exit(0)
 servers = {}
@@ -63,8 +68,12 @@ for i, arg in enumerate(argv):
             servers.setdefault(name, {})["url"] = json.loads(value)
         if prop == "bearer_token_env_var":
             servers.setdefault(name, {})["headers"] = {"Authorization": "Bearer " + os.environ[json.loads(value)]}
+sid = "%s-%d" % ("codex" if codex else "claude", os.getpid())
 at = -1 if codex else argv.index("-p") + 1
-if "--input-format" in argv and argv[argv.index("--input-format") + 1] == "stream-json":
+if app:
+    _,turn=begin(sid)
+    prompt=turn["params"]["input"][0]["text"]
+elif "--input-format" in argv and argv[argv.index("--input-format") + 1] == "stream-json":
     prompt = json.loads(sys.stdin.readline())["message"]["content"]
 else:
     piped = argv[at] == "-" if codex else argv[at].startswith("--")
@@ -103,8 +112,9 @@ for name in sorted(os.listdir(rules)):
     rule = candidate
     break
 
-sid = "%s-%d" % ("codex" if codex else "claude", os.getpid())
-if codex:
+if app:
+    started(turn)
+elif codex:
     emit({"type": "thread.started", "thread_id": sid})
 else:
     emit({"type": "system", "subtype": "init", "session_id": sid})
@@ -182,7 +192,12 @@ if rule.get("fail"):
     sys.stderr.write("synthetic failure\n")
     sys.exit(3)
 text = rule.get("say", "ok")
-if codex:
+if app:
+    if text:
+        send(method="item/completed",params={"threadId":sid,"turnId":"t","item":{"type":"agentMessage","id":"a","text":text}})
+    send(method="thread/tokenUsage/updated",params={"threadId":sid,"turnId":"t","tokenUsage":{"total":{"inputTokens":1,"outputTokens":1,"totalTokens":2}}})
+    end(sid,"t","completed")
+elif codex:
     if text:
         emit({"type": "item.completed", "item": {"type": "agent_message", "text": text}})
     emit({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}})
@@ -269,10 +284,11 @@ for line in sys.stdin:
 const FAKE_AF: &str = r#"#!/bin/sh
 set -eu
 root="${0%/*}"
-if [ "$1" = scope ] && [ "$2" = exec ]; then
-  while [ "$1" != -- ]; do shift; done
+if [ "${1:-}" = scope ] && [ "${2:-}" = exec ]; then
+  while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
   shift
-  case "$1" in "$root"/bin/*) exec "$@" ;; *) exit 2 ;; esac
+  [ "${1%/*}" = "$root/bin" ] || exit 2
+  exec "$@"
 fi
 printf '%s human=%s\n' "$*" "${AF_HUMAN_SURFACE-unset}" >> "$root/af.log"
 if [ -f "$root/hold-$1" ] && mv "$root/hold-$1" "$root/logs/ready-$1" 2>/dev/null; then
@@ -486,7 +502,8 @@ impl Fx {
         for dir in ["bin", "home", "lock", "data", "logs/rules", "wt"] {
             fs::create_dir_all(root.join(dir)).expect("mkdir");
         }
-        let provider_script = SCRIPTED_PROVIDER.replace("__PY__", python3_path());
+        let provider_script =
+            codex_app::script(Some(SCRIPTED_PROVIDER)).replace("__PY__", python3_path());
         for name in ["claude", "codex"] {
             write_exec(&root.join("bin").join(name), &provider_script);
         }
@@ -13438,7 +13455,7 @@ async fn worker_tool_result_allows_empty_reply_across_providers_and_rejects_unsu
     ] {
         write_exec(
             &fx.root.join("bin").join(provider.descriptor().binary_name),
-            &SCRIPTED_PROVIDER.replace("__PY__", python3_path()),
+            &codex_app::script(Some(SCRIPTED_PROVIDER)).replace("__PY__", python3_path()),
         );
     }
     let empty_acp = r##"#!__PY__

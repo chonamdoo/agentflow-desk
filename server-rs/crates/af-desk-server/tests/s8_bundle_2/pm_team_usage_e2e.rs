@@ -123,6 +123,36 @@ def next_turn():
     path.write_text("x" * (played + 1))
     return turns[min(played, len(turns) - 1)]
 
+if provider == "codex" and sys.argv[1] == "app-server":
+    steps = fill(next_turn())
+    thread = steps[0][1]["thread_id"]
+    for raw in sys.stdin:
+        msg = json.loads(raw)
+        method = msg["method"]
+        if method == "initialize":
+            send({"id": msg["id"], "result": {"userAgent":"fixture"}})
+        elif method == "thread/resume":
+            assert msg["params"]["threadId"] == thread
+            send({"id":msg["id"], "result":{"thread":{"id":thread}}})
+        elif method == "turn/start":
+            assert msg["params"]["threadId"] == thread
+            turn = {"id":"resumed","status":"inProgress","items":[]}
+            send({"id":msg["id"],"result":{"turn":turn}})
+            play([step for step in steps if step[0] == "write"])
+            params = {"threadId":thread,"turnId":turn["id"]}
+            for action, event, *_ in steps:
+                if action != "send":
+                    continue
+                if event["type"] == "item.completed":
+                    item = event["item"]
+                    assert item["type"] == "agent_message"
+                    send({"method":"item/completed","params":dict(params,item=dict(item,type="agentMessage"))})
+                if event["type"] == "turn.completed":
+                    send({"method":"thread/tokenUsage/updated","params":dict(params,tokenUsage={"total":event["usage"]})})
+                    send({"method":"turn/completed","params":dict(params,turn=dict(turn,status="completed"))})
+            break
+    sys.exit(0)
+
 if provider in ("claude", "codex"):
     play(next_turn())
     sys.exit(0)
@@ -2527,6 +2557,140 @@ async fn pm_team_command_checks_context_replays_and_interrupted_turns() {
     }
     assert!(queued_cut_dir.is_dir(), "another turn owns this directory");
     cancel_room.stop().await;
+}
+
+#[path = "../support/codex_app.rs"]
+mod codex_app;
+
+#[tokio::test]
+async fn codex_app_recovers_stream_and_interrupts_late_members() {
+    let mut room = Room::idle("codex", &[], &[]).await;
+    write_executable(
+        &room.root.join("bin/scripted-cli"),
+        &codex_app::script(None),
+    );
+    room.ask(
+        Method::PATCH,
+        "/api/settings",
+        json!({"sessions":{"pmWorkTasks":true}}),
+    )
+    .await;
+    room.sid = room.with_db(|db| work_session(db, &room.root, "live"));
+    room.say().await;
+    room.reached("running").await;
+    assert_eq!(
+        room.usage_when(|(total, _)| total == 65_000).await.0,
+        65_000
+    );
+    room.post("interrupt", json!({})).await;
+    room.reached("stopped").await;
+    assert_eq!(room.turn_end().await, "interrupted");
+    assert_eq!(
+        note(&room.root, "stops").as_deref(),
+        Some("leader/t\nearly/t1\nlate/t2\n")
+    );
+    let snap = room
+        .get(&format!("/api/sessions/{}/snapshot", room.sid))
+        .await;
+    let members: Vec<_> = snap["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| &row["item"])
+        .filter(|item| item["kind"] == "subagent")
+        .collect();
+    assert!(
+        members.iter().any(|item| item["childThreadId"] == "early"),
+        "{snap}"
+    );
+    assert!(
+        members.iter().all(|item| item["status"] == "cancelled"),
+        "{snap}"
+    );
+    room.sid = room.with_db(|db| work_session(db, &room.root, "race"));
+    room.turns = 0;
+    room.release("delay");
+    room.release("stops");
+    room.say().await;
+    room.reached("before-leader").await;
+    tokio::join!(room.post("interrupt", json!({})), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        room.release("release-leader");
+    });
+    room.reached("stopped").await;
+    assert_eq!(room.turn_end().await, "interrupted");
+    assert_eq!(
+        note(&room.root, "stops").as_deref(),
+        Some("leader/t\nearly/t1\nlate/t2\n")
+    );
+    shutdown_subagent_server(&mut room.server).await;
+    fs::remove_dir_all(room.root).unwrap();
+}
+
+fn work_session(db: &DeskDb, dir: &Path, name: &str) -> String {
+    use af_desk_db::{
+        NewPmSwarmSlice, NewPmWorkTask, PmWorkPlanInput, SliceMode, SliceProvenance,
+        UsageInitiatorKind, WorkCompletion, plan_slice_request_id,
+    };
+    let path = dir.join(name);
+    std::fs::create_dir_all(&path).unwrap();
+    let (project, _) = db
+        .create_project(&json!({"name":name,"path":path}))
+        .unwrap();
+    let project_id = project.id;
+    db.update_project(&project_id, &json!({"autonomy":"auto"}))
+        .unwrap();
+    let (pm, _) = db
+        .ensure_role_session(
+            "pm",
+            Some(&project_id),
+            false,
+            &json!({"provider":"codex"}),
+            UsageInitiatorKind::Owner,
+        )
+        .unwrap();
+    let plan = format!("plan-{name}");
+    let slice = format!("slice-{name}");
+    let task = NewPmWorkTask {
+        slice: NewPmSwarmSlice {
+            slice_id: slice.clone(),
+            project_id: project_id.clone(),
+            mode: SliceMode::Plan,
+            provenance: SliceProvenance::User,
+            declared_owned_paths_json: "[]".into(),
+            plan_id: Some(plan.clone()),
+            plan_sha: Some("sha".into()),
+            authorized_estop_epoch: 0,
+            request_id: plan_slice_request_id(&plan, &slice, 0),
+            pinned_provider: "codex".into(),
+            pinned_model: "default".into(),
+            pinned_effort: None,
+        },
+        completion: WorkCompletion::HumanApproval,
+        kind: Some("design".into()),
+        title: Some(name.into()),
+        depends_on: Vec::new(),
+    };
+    db.create_pm_work_plan(&PmWorkPlanInput {
+        parent_session_id: &pm.id,
+        project_id: &project_id,
+        plan_id: &plan,
+        plan_sha: "sha",
+        body_json: "{}",
+        tasks: &[task],
+    })
+    .unwrap();
+    db.decide_pm_batch(&project_id, &plan, "sha", true, |_, _| Ok(()))
+        .unwrap();
+    let sid = db
+        .start_pm_work_session(&slice, &[], "start")
+        .unwrap()
+        .session_id
+        .unwrap();
+    db.finish_pm_work_message(&slice, &format!("work-start-{slice}"))
+        .unwrap();
+    assert!(db.is_open_approved_pm_work_session(&sid).unwrap());
+    sid
 }
 
 impl Room {

@@ -315,7 +315,7 @@ mod tests {
         ChildCollectConfig, ChildCollectOutcome, CollectedChildOutput, OneShotControlOptions,
         StreamingUsageTracker, collect_child_output_with_limits_and_control,
     };
-    use crate::providers::{ClaudeControlStdioSpec, StreamDialect};
+    use crate::providers::{StdioControlSpec, StreamDialect};
 
     const EXPECT_ANSWER: &str = r#"
 expect_answer() {
@@ -415,7 +415,8 @@ while IFS= read -r ignored; do :; done
             .kill_on_drop(true)
             .spawn()
             .expect("spawn fake claude");
-        let control = ClaudeControlStdioSpec {
+        let control = StdioControlSpec {
+            app_server: None,
             initial_user_message: r#"{"type":"user"}"#.to_string(),
         };
         let outcome = collect_child_output_with_limits_and_control(
@@ -520,7 +521,8 @@ while IFS= read -r ignored; do :; done
             .kill_on_drop(true)
             .spawn()
             .expect("spawn idle fake claude");
-        let control = ClaudeControlStdioSpec {
+        let control = StdioControlSpec {
+            app_server: None,
             initial_user_message: r#"{"type":"user"}"#.to_string(),
         };
         let flushed = Arc::new(Mutex::new(Vec::new()));

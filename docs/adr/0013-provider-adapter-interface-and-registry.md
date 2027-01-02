@@ -206,7 +206,7 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 | `forbids_supervised_mutating_mcp` | `true`. 승인을 물을 수 없어 쓰는 MCP를 막은 상태다. 막는 규칙은 승인이 될 때까지 그대로 둔다 |
 | `room_routing` | `DeskMcpTools`가 아니다. 꼬리표 방식에는 방의 지난 글을 찾는 도구가 없다 |
 | `live_todo_stream`, `live_subagent_stream` | `Unsupported` |
-| `auto_edit_tool_approval` | `false`. 자동 편집(`WorkspaceAutoEdit`) 중 위험 도구나 작업 폴더 밖 작업을 승인 카드로 묻는 기능이다. `live_tool_approval`이 전제이며 `claude`·`agy`·`grok`은 열려 있고 `codex`는 `codex app-server` 대기(`#4996`)로 닫혀 있다 |
+| `auto_edit_tool_approval` | `false`. 자동 편집(`WorkspaceAutoEdit`) 중 위험 도구나 작업 폴더 밖 작업을 승인 카드로 묻는 기능이다. `live_tool_approval`이 전제이며 네 제공자가 지원한다. `codex`는 PM 작업 기능을 켰고 직전 턴의 팀을 이어 가는 대화형 자동 편집 턴에서 `app-server`로 묻는다. 읽기 전용 작업 세션과 팀이 없는 대화의 `exec`는 묻지 않는다(`#4996`) |
 | `mcp_sse` | `Unsupported`. 서버가 SSE를 바꿔 주는 `ServerRelay`는 열린 값이다. 공개 응답 `capabilities.mcpSse`는 `Native`일 때만 `true`라 이 목록과 다를 수 있다(`#5011`) |
 | `cli_memory` | `Unknown`. 휴대폰에서 받은 글을 그 프로바이더에 보내지 않는다 |
 | `visual_decision` | `EveryModel`이 아니다. 일부 모델만 되는 `ListedModels`도 닫힌 칸이다 |

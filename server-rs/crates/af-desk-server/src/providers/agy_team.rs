@@ -39,6 +39,7 @@ const TEAMMATE_ERROR: &str =
     "encountered an error and has either stopped or failed to start execution";
 
 pub const TEAM: TeamSpec = TeamSpec {
+    work_session_control: false,
     command: Some("/swarm"),
     per_turn_private_dir: true,
     read_only_file_hint: Some(READ_ONLY_TEAM_FILE_READ_HINT),

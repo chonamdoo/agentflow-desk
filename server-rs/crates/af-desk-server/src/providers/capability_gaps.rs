@@ -657,7 +657,12 @@ fn transport_carries_interactive_prompt_for_policy(
         TurnTransport::OneShotCli {
             interactive_control,
             ..
-        } => interactive_control.is_some(),
+        } => interactive_control.as_ref().is_some_and(|control| {
+            control.app_server.as_ref().is_none_or(|plan| {
+                expected_policy == TurnPermissionPolicy::WorkspaceAutoEdit
+                    && plan.thread["approvalPolicy"] == "on-request"
+            })
+        }),
         TurnTransport::AcpSession { plan, .. } => {
             plan.permission_policy == expected_policy && plan.allows_interactive_prompts()
         }
@@ -964,24 +969,30 @@ async fn check_capability_wiring<A: ProviderAdapter + Sync>(
             }
         }
         ProviderCapabilityKey::LiveToolApproval => {
-            let req = req_with(env.supervised, IsolationScope::Session);
+            let permission = if desc.team.work_session_control {
+                env.auto_edit.with_resumed_team(true)
+            } else {
+                env.supervised
+            };
+            let req = req_with(permission, IsolationScope::Session);
             let Some(transport) = probe_launch(adapter, &req, problems, id, key) else {
                 return;
             };
-            if !transport_carries_interactive_prompt_for_policy(
-                &transport,
-                TurnPermissionPolicy::Supervised,
-            ) {
+            if !transport_carries_interactive_prompt_for_policy(&transport, permission.policy()) {
                 record_unwired(
                     problems,
                     id,
                     key.as_str(),
-                    "supervised launch has no interactive approval channel",
+                    "launch has no interactive approval channel",
                 );
             }
         }
         ProviderCapabilityKey::AutoEditToolApproval => {
-            let req = req_with(env.auto_edit, IsolationScope::Session);
+            let req = req_with(
+                env.auto_edit
+                    .with_resumed_team(desc.team.work_session_control),
+                IsolationScope::Session,
+            );
             let Some(transport) = probe_launch(adapter, &req, problems, id, key) else {
                 return;
             };
