@@ -6,6 +6,10 @@ import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.model.ArtifactHtmlPreview
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.SessionAgentItem
+import com.agentflow.mobile.core.model.SessionAgentsException
+import com.agentflow.mobile.core.model.SessionAgentsPage
+import com.agentflow.mobile.core.model.SessionAgentsScope
 import com.agentflow.mobile.core.model.SessionArtifactPreview
 import com.agentflow.mobile.core.model.SessionArtifactSummary
 import com.agentflow.mobile.core.model.SessionHtmlArtifacts
@@ -44,10 +48,29 @@ sealed interface SessionHtmlPreviewState {
 }
 
 @Immutable
+data class SessionAgentsUiState(
+    val available: Boolean = false,
+    val scope: SessionAgentsScope = SessionAgentsScope.ACTIVE,
+    val page: SessionAgentsPage? = null,
+    val items: List<SessionAgentItem> = emptyList(),
+    val isLoading: Boolean = false,
+    val isLoadingMore: Boolean = false,
+    val errorMessage: String? = null,
+    val staleReloadNotice: String? = null,
+) {
+    val nextCursor: String?
+        get() = page?.nextCursor
+
+    val revision: String?
+        get() = page?.revision?.takeIf { it.isNotBlank() }
+}
+
+@Immutable
 data class SessionOverviewUiState(
     val sessionId: String? = null,
     val hostKey: String? = null,
     val data: SessionOverviewData = SessionOverviewData(),
+    val agents: SessionAgentsUiState = SessionAgentsUiState(),
     val isLoading: Boolean = false,
     val isOffline: Boolean = false,
     val isRevoked: Boolean = false,
@@ -81,6 +104,7 @@ class SessionOverviewViewModel @Inject constructor(
 
     private var loadJob: Job? = null
     private var schedulesLoadJob: Job? = null
+    private var agentsJob: Job? = null
     private var previewJob: Job? = null
     private val htmlPreviewJobs = mutableMapOf<String, Job>()
     private val htmlPreviewJobSeqs = mutableMapOf<String, Long>()
@@ -89,6 +113,7 @@ class SessionOverviewViewModel @Inject constructor(
     private var activeHost: HostProfile? = null
     private var activeSessionId: String? = null
     private var activeAccountKey: String? = null
+    private var agentsAvailable: Boolean = false
     private var hostOffline: Boolean = false
     private var wsDisconnected: Boolean = false
     private var isForeground: Boolean = true
@@ -96,6 +121,11 @@ class SessionOverviewViewModel @Inject constructor(
     private var schedulesAvailableFlag: Boolean = false
     private var generation: Long = 0L
     private var schedulesGeneration: Long = 0L
+    private var agentsGeneration: Long = 0L
+    private var observedAgentsWsGen: Long = 0L
+    private var observedAgentsWsRevision: String? = null
+    private var reconciledAgentsWsGen: Long = 0L
+    private var lastAgentsRevision: String? = null
     private var previewGeneration: Long = 0L
     private var htmlPreviewEpoch: Long = 0L
     private var htmlPreviewSeq: Long = 0L
@@ -154,6 +184,8 @@ class SessionOverviewViewModel @Inject constructor(
         if (cancelOverview) {
             loadJob?.cancel()
             generation += 1L
+            agentsJob?.cancel()
+            agentsGeneration += 1L
         }
         previewJob?.cancel()
         cancelHtmlPreviewJobs()
@@ -163,6 +195,11 @@ class SessionOverviewViewModel @Inject constructor(
         mutableState.update { prev ->
             prev.copy(
                 isLoading = if (cancelOverview) false else prev.isLoading,
+                agents = if (cancelOverview) {
+                    prev.agents.copy(isLoading = false, isLoadingMore = false)
+                } else {
+                    prev.agents
+                },
                 isOffline = offline,
                 isRevoked = revoked,
                 artifactPreview = null,
@@ -182,10 +219,16 @@ class SessionOverviewViewModel @Inject constructor(
     ) {
         loadJob?.cancel()
         schedulesLoadJob?.cancel()
+        agentsJob?.cancel()
         previewJob?.cancel()
         cancelHtmlPreviewJobs()
         generation += 1L
         schedulesGeneration += 1L
+        agentsGeneration += 1L
+        observedAgentsWsGen = 0L
+        observedAgentsWsRevision = null
+        reconciledAgentsWsGen = 0L
+        lastAgentsRevision = null
         previewGeneration += 1L
         val nextEpoch = htmlPreviewEpoch + 1L
         htmlPreviewEpoch = nextEpoch
@@ -193,6 +236,7 @@ class SessionOverviewViewModel @Inject constructor(
             sessionId = sessionId,
             hostKey = hostKey,
             data = SessionOverviewData(sessionId = sessionId.orEmpty()),
+            agents = SessionAgentsUiState(available = agentsAvailable && !revoked && hostKey != null && sessionId != null),
             isLoading = false,
             isOffline = offline,
             isRevoked = revoked,
@@ -209,6 +253,7 @@ class SessionOverviewViewModel @Inject constructor(
         revoked: Boolean = false,
         accountKey: String? = null,
         schedulesAvailable: Boolean = false,
+        sessionsAgentsAvailable: Boolean = false,
     ) {
         val nextHostKey = hostScopeKey(host, accountKey)
         val nextSessionId = sessionId?.trim()?.takeIf { it.isNotEmpty() }
@@ -216,6 +261,8 @@ class SessionOverviewViewModel @Inject constructor(
         val identityChanged = nextHostKey != prevState.hostKey || nextSessionId != prevState.sessionId
         val schedulesCapabilityChanged = schedulesAvailable != schedulesAvailableFlag
         schedulesAvailableFlag = schedulesAvailable
+        val agentsAvailabilityChanged = sessionsAgentsAvailable != agentsAvailable
+        agentsAvailable = sessionsAgentsAvailable
         val wasHostOffline = hostOffline
         hostOffline = offline
         if (identityChanged || (wasHostOffline && !offline)) {
@@ -229,7 +276,7 @@ class SessionOverviewViewModel @Inject constructor(
         activeHost = host
         activeSessionId = nextSessionId
         activeAccountKey = accountKey
-        if (!identityChanged && !availabilityChanged && !schedulesCapabilityChanged) {
+        if (!identityChanged && !availabilityChanged && !schedulesCapabilityChanged && !agentsAvailabilityChanged) {
             return
         }
         if (host == null || nextSessionId == null || revoked) {
@@ -252,12 +299,26 @@ class SessionOverviewViewModel @Inject constructor(
             } else {
                 schedulesLoadJob?.cancel()
                 schedulesGeneration += 1L
+                if (!agentsAvailable) {
+                    agentsJob?.cancel()
+                    agentsGeneration += 1L
+                    observedAgentsWsGen = 0L
+                    observedAgentsWsRevision = null
+                    reconciledAgentsWsGen = 0L
+                    lastAgentsRevision = null
+                }
                 purgeHtmlPreviews(offline = true, revoked = false, cancelOverview = true)
                 mutableState.update { prev ->
                     prev.copy(
                         schedulesAvailable = schedulesAvailable,
                         schedulesLoading = false,
                         schedulesSheetOpen = if (schedulesAvailable) prev.schedulesSheetOpen else false,
+                        agentsSheetOpen = if (agentsAvailable) prev.agentsSheetOpen else false,
+                        agents = if (agentsAvailable) {
+                            prev.agents.copy(available = true, isLoading = false, isLoadingMore = false)
+                        } else {
+                            SessionAgentsUiState(available = false)
+                        },
                     )
                 }
             }
@@ -266,10 +327,16 @@ class SessionOverviewViewModel @Inject constructor(
         if (identityChanged) {
             loadJob?.cancel()
             schedulesLoadJob?.cancel()
+            agentsJob?.cancel()
             previewJob?.cancel()
             cancelHtmlPreviewJobs()
             generation += 1L
             schedulesGeneration += 1L
+            agentsGeneration += 1L
+            observedAgentsWsGen = 0L
+            observedAgentsWsRevision = null
+            reconciledAgentsWsGen = 0L
+            lastAgentsRevision = null
             previewGeneration += 1L
             val nextEpoch = htmlPreviewEpoch + 1L
             htmlPreviewEpoch = nextEpoch
@@ -278,6 +345,10 @@ class SessionOverviewViewModel @Inject constructor(
                 sessionId = nextSessionId,
                 hostKey = nextHostKey,
                 data = SessionOverviewData(sessionId = nextSessionId),
+                agents = SessionAgentsUiState(
+                    available = agentsAvailable,
+                    isLoading = canLoadNow && agentsAvailable,
+                ),
                 isLoading = canLoadNow,
                 isOffline = false,
                 isRevoked = false,
@@ -287,12 +358,30 @@ class SessionOverviewViewModel @Inject constructor(
             )
             if (canLoadNow) {
                 fetch(host, nextSessionId, generation, nextEpoch, previous = null, expectedHostKey = nextHostKey)
+                if (agentsAvailable) {
+                    loadSessionAgentsInternal(
+                        host = host,
+                        sessionId = nextSessionId,
+                        scope = SessionAgentsScope.ACTIVE,
+                        append = false,
+                        cursor = null,
+                        expectedHostKey = nextHostKey,
+                    )
+                }
             }
             return
         }
         if (!schedulesAvailable) {
             schedulesLoadJob?.cancel()
             schedulesGeneration += 1L
+        }
+        if (!agentsAvailable) {
+            agentsJob?.cancel()
+            agentsGeneration += 1L
+            observedAgentsWsGen = 0L
+            observedAgentsWsRevision = null
+            reconciledAgentsWsGen = 0L
+            lastAgentsRevision = null
         }
         mutableState.update { prev ->
             prev.copy(
@@ -305,6 +394,12 @@ class SessionOverviewViewModel @Inject constructor(
                 scheduleError = if (schedulesAvailable) prev.scheduleError else null,
                 scheduleErrorTitle = if (schedulesAvailable) prev.scheduleErrorTitle else null,
                 scheduleReloadFailed = if (schedulesAvailable) prev.scheduleReloadFailed else false,
+                agentsSheetOpen = if (agentsAvailable) prev.agentsSheetOpen else false,
+                agents = if (agentsAvailable) {
+                    prev.agents.copy(available = true)
+                } else {
+                    SessionAgentsUiState(available = false)
+                },
                 data = if (schedulesAvailable) {
                     prev.data
                 } else {
@@ -314,8 +409,20 @@ class SessionOverviewViewModel @Inject constructor(
         }
         if (availabilityChanged) {
             seedLoadingAndRefresh()
-        } else if (schedulesCapabilityChanged && schedulesAvailable) {
-            refreshSchedules()
+        } else {
+            if (schedulesCapabilityChanged && schedulesAvailable) {
+                refreshSchedules()
+            }
+            if (agentsAvailabilityChanged && agentsAvailable && canShowAndFetchHtml) {
+                loadSessionAgentsInternal(
+                    host = host,
+                    sessionId = nextSessionId,
+                    scope = mutableState.value.agents.scope,
+                    append = false,
+                    cursor = null,
+                    expectedHostKey = nextHostKey,
+                )
+            }
         }
     }
 
@@ -399,6 +506,30 @@ class SessionOverviewViewModel @Inject constructor(
                     refreshSchedules()
                 }
             }
+            is DeskRealtimeEvent.SessionAgentsUpdated -> {
+                val currentSessionId = activeSessionId ?: return
+                if (!agentsAvailable) return
+                if (event.sessionId == currentSessionId) {
+                    val incomingRev = event.revision?.trim()?.takeIf { it.isNotEmpty() }
+                    val currentAgents = mutableState.value.agents
+                    val alreadyCurrent = incomingRev != null &&
+                        incomingRev == lastAgentsRevision &&
+                        currentAgents.page?.revision == incomingRev &&
+                        currentAgents.errorMessage == null &&
+                        !currentAgents.isLoading &&
+                        !currentAgents.isLoadingMore &&
+                        agentsJob?.isActive != true
+                    if (!alreadyCurrent) {
+                        observedAgentsWsGen += 1L
+                        observedAgentsWsRevision = incomingRev
+                        agentsJob?.cancel()
+                        agentsGeneration += 1L
+                        if (canShowAndFetchHtml) {
+                            refreshSessionAgents()
+                        }
+                    }
+                }
+            }
             else -> Unit
         }
     }
@@ -414,6 +545,253 @@ class SessionOverviewViewModel @Inject constructor(
         val previous = mutableState.value.data.takeIf { it.sessionId == sessionId }
         mutableState.update { it.copy(isLoading = true) }
         fetch(host, sessionId, currentGen, htmlPreviewEpoch, previous = previous, expectedHostKey = expectedHostKey)
+        if (agentsAvailable) {
+            loadSessionAgentsInternal(
+                host = host,
+                sessionId = sessionId,
+                scope = mutableState.value.agents.scope,
+                append = false,
+                cursor = null,
+                expectedHostKey = expectedHostKey,
+            )
+        }
+    }
+
+    fun selectAgentsScope(scope: SessionAgentsScope) {
+        if (!agentsAvailable) return
+        val host = activeHost ?: return
+        val sessionId = activeSessionId ?: return
+        if (!canShowAndFetchHtml) return
+        val current = mutableState.value.agents
+        if (current.scope == scope && current.page?.scope == scope && !current.isLoading && current.errorMessage == null) {
+            return
+        }
+        val expectedHostKey = hostScopeKey(host, activeAccountKey)
+        mutableState.update { prev ->
+            prev.copy(
+                agents = prev.agents.copy(
+                    scope = scope,
+                    items = emptyList(),
+                    page = prev.agents.page?.copy(nextCursor = null),
+                    errorMessage = null,
+                    staleReloadNotice = null,
+                ),
+            )
+        }
+        loadSessionAgentsInternal(
+            host = host,
+            sessionId = sessionId,
+            scope = scope,
+            append = false,
+            cursor = null,
+            expectedHostKey = expectedHostKey,
+        )
+    }
+
+    fun loadMoreSessionAgents() {
+        if (!agentsAvailable) return
+        val host = activeHost ?: return
+        val sessionId = activeSessionId ?: return
+        if (!canShowAndFetchHtml) return
+        val current = mutableState.value.agents
+        val cursor = current.nextCursor ?: return
+        if (current.isLoading || current.isLoadingMore) return
+        val expectedHostKey = hostScopeKey(host, activeAccountKey)
+        loadSessionAgentsInternal(
+            host = host,
+            sessionId = sessionId,
+            scope = current.scope,
+            append = true,
+            cursor = cursor,
+            expectedHostKey = expectedHostKey,
+        )
+    }
+
+    fun refreshSessionAgents() {
+        if (!agentsAvailable) return
+        val host = activeHost ?: return
+        val sessionId = activeSessionId ?: return
+        if (!canShowAndFetchHtml) return
+        val expectedHostKey = hostScopeKey(host, activeAccountKey)
+        loadSessionAgentsInternal(
+            host = host,
+            sessionId = sessionId,
+            scope = mutableState.value.agents.scope,
+            append = false,
+            cursor = null,
+            expectedHostKey = expectedHostKey,
+        )
+    }
+
+    private fun loadSessionAgentsInternal(
+        host: HostProfile,
+        sessionId: String,
+        scope: SessionAgentsScope,
+        append: Boolean,
+        cursor: String?,
+        expectedHostKey: String?,
+        retriedStale: Boolean = false,
+        staleNotice: String? = null,
+    ) {
+        if (!agentsAvailable || !canShowAndFetchHtml) return
+        agentsJob?.cancel()
+        val reqGen = ++agentsGeneration
+        val startWsGen = observedAgentsWsGen
+        val expectedRevision = if (append) mutableState.value.agents.revision else null
+        mutableState.update { prev ->
+            if (prev.sessionId != sessionId || prev.hostKey != expectedHostKey) return@update prev
+            prev.copy(
+                agents = prev.agents.copy(
+                    available = true,
+                    scope = scope,
+                    isLoading = !append,
+                    isLoadingMore = append,
+                    errorMessage = null,
+                    staleReloadNotice = staleNotice ?: if (append) prev.agents.staleReloadNotice else null,
+                ),
+            )
+        }
+        agentsJob = viewModelScope.launch {
+            val result = repository.loadSessionAgents(
+                host = host,
+                sessionId = sessionId,
+                scope = scope,
+                limit = SESSION_AGENTS_PAGE_LIMIT,
+                cursor = if (append) cursor else null,
+            )
+            if (reqGen != agentsGeneration) return@launch
+            val error = result.exceptionOrNull()
+            if (error is UnauthorizedSessionException) {
+                purgeSensitiveArtifacts(
+                    hostKey = expectedHostKey,
+                    sessionId = sessionId,
+                    offline = hostOffline || wsDisconnected,
+                    revoked = true,
+                )
+                return@launch
+            }
+            if (error is SessionAgentsException && error.isCapabilityUnavailable) {
+                agentsAvailable = false
+                agentsGeneration += 1L
+                observedAgentsWsGen = 0L
+                observedAgentsWsRevision = null
+                reconciledAgentsWsGen = 0L
+                lastAgentsRevision = null
+                mutableState.update { prev ->
+                    if (prev.sessionId != sessionId || prev.hostKey != expectedHostKey) return@update prev
+                    prev.copy(
+                        agentsSheetOpen = false,
+                        agents = SessionAgentsUiState(available = false),
+                    )
+                }
+                return@launch
+            }
+            if (!canShowAndFetchHtml || !agentsAvailable) {
+                mutableState.update { prev ->
+                    if (prev.sessionId != sessionId || prev.hostKey != expectedHostKey) return@update prev
+                    prev.copy(agents = prev.agents.copy(isLoading = false, isLoadingMore = false))
+                }
+                return@launch
+            }
+            if (error is SessionAgentsException && append && error.isCursorStale && !retriedStale) {
+                loadSessionAgentsInternal(
+                    host = host,
+                    sessionId = sessionId,
+                    scope = scope,
+                    append = false,
+                    cursor = null,
+                    expectedHostKey = expectedHostKey,
+                    retriedStale = true,
+                    staleNotice = "목록이 바뀌어 처음부터 다시 불러왔어요.",
+                )
+                return@launch
+            }
+            val loadedPage = result.getOrNull()
+            if (loadedPage != null &&
+                append &&
+                expectedRevision != null &&
+                loadedPage.revision.isNotBlank() &&
+                loadedPage.revision != expectedRevision &&
+                !retriedStale
+            ) {
+                loadSessionAgentsInternal(
+                    host = host,
+                    sessionId = sessionId,
+                    scope = scope,
+                    append = false,
+                    cursor = null,
+                    expectedHostKey = expectedHostKey,
+                    retriedStale = true,
+                    staleNotice = "목록이 바뀌어 처음부터 다시 불러왔어요.",
+                )
+                return@launch
+            }
+            var appliedRevision: String? = null
+            mutableState.update { prev ->
+                if (prev.sessionId != sessionId || prev.hostKey != expectedHostKey || prev.isOffline || prev.isRevoked) {
+                    return@update prev
+                }
+                result.fold(
+                    onSuccess = { nextPage ->
+                        val rev = nextPage.revision.takeIf { it.isNotBlank() }
+                        lastAgentsRevision = rev
+                        appliedRevision = rev
+                        val mergedItems = if (append) {
+                            (prev.agents.items + nextPage.items).distinctBy { it.key }
+                        } else {
+                            nextPage.items
+                        }
+                        prev.copy(
+                            agents = prev.agents.copy(
+                                available = true,
+                                scope = scope,
+                                page = nextPage,
+                                items = mergedItems,
+                                isLoading = false,
+                                isLoadingMore = false,
+                                errorMessage = null,
+                                staleReloadNotice = staleNotice,
+                            ),
+                        )
+                    },
+                    onFailure = { err ->
+                        val agentsErr = err as? SessionAgentsException
+                        val clearedPage = if (agentsErr?.isInvalidCursor == true) {
+                            prev.agents.page?.copy(nextCursor = null)
+                        } else {
+                            prev.agents.page
+                        }
+                        prev.copy(
+                            agents = prev.agents.copy(
+                                page = clearedPage,
+                                isLoading = false,
+                                isLoadingMore = false,
+                                errorMessage = err.message ?: "에이전트 목록을 불러오지 못했어요.",
+                            ),
+                        )
+                    },
+                )
+            }
+            if (appliedRevision != null &&
+                observedAgentsWsGen > startWsGen &&
+                observedAgentsWsGen != reconciledAgentsWsGen &&
+                agentsAvailable &&
+                canShowAndFetchHtml
+            ) {
+                val latestWsRev = observedAgentsWsRevision
+                if (latestWsRev == null || appliedRevision != latestWsRev) {
+                    reconciledAgentsWsGen = observedAgentsWsGen
+                    loadSessionAgentsInternal(
+                        host = host,
+                        sessionId = sessionId,
+                        scope = scope,
+                        append = false,
+                        cursor = null,
+                        expectedHostKey = expectedHostKey,
+                    )
+                }
+            }
+        }
     }
 
     private fun fetch(
@@ -954,6 +1332,7 @@ class SessionOverviewViewModel @Inject constructor(
     }
 
     fun openAgentsSheet() {
+        if (!agentsAvailable) return
         mutableState.update {
             it.copy(
                 hostSwitcherOpen = false,
@@ -964,6 +1343,9 @@ class SessionOverviewViewModel @Inject constructor(
                 schedulesSheetOpen = false,
                 agentsSheetOpen = true,
             )
+        }
+        if (canShowAndFetchHtml && !mutableState.value.agents.isLoading) {
+            refreshSessionAgents()
         }
     }
 
@@ -1096,5 +1478,9 @@ class SessionOverviewViewModel @Inject constructor(
                 )
             }
         }
+    }
+
+    private companion object {
+        const val SESSION_AGENTS_PAGE_LIMIT = 50
     }
 }

@@ -3,7 +3,9 @@ package com.agentflow.mobile.viewmodel
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.agentflow.mobile.core.designsystem.components.nara.NaraModelHandoffHop
 import com.agentflow.mobile.core.designsystem.components.nara.NaraModelHandoffState
+import com.agentflow.mobile.core.designsystem.components.nara.NaraModelHandoffStatus
 import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionCheckFirstState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionDockCopy
 import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionOutcomeState
@@ -15,6 +17,11 @@ import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.CompactCommand
 import com.agentflow.mobile.core.model.CompletionCheck
+import com.agentflow.mobile.core.model.ContextHandoffEligibility
+import com.agentflow.mobile.core.model.ContextHandoffHop
+import com.agentflow.mobile.core.model.ContextHandoffRequest
+import com.agentflow.mobile.core.model.SessionContextHandoff
+import com.agentflow.mobile.core.model.SessionContextHandoffPolicy
 import com.agentflow.mobile.core.model.ConversationRecallApiException
 import com.agentflow.mobile.core.model.ConversationRecallBlockReason
 import com.agentflow.mobile.core.model.ConversationRecallContract
@@ -31,6 +38,7 @@ import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.ProviderDirectory
+import com.agentflow.mobile.core.model.SESSION_CONTEXT_HANDOFF_NOTICE_CODE
 import com.agentflow.mobile.core.model.SessionLimitState
 import com.agentflow.mobile.core.model.SessionMessageTurnState
 import com.agentflow.mobile.core.model.SessionSendException
@@ -61,6 +69,7 @@ import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
+import com.agentflow.mobile.domain.repository.SessionOverviewRepository
 import com.agentflow.mobile.domain.repository.SessionParityRepository
 import com.agentflow.mobile.domain.repository.SessionWorkItemsRepository
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
@@ -283,6 +292,7 @@ data class ProjectSessionUiState(
     val worktreeConflicts: ImmutableList<WorktreeConflictNotice> = persistentListOf(),
     val failoverNotice: SessionFailoverNotice? = null,
     val modelHandoffState: NaraModelHandoffState? = null,
+    val isContextHandoffInFlight: Boolean = false,
 ) {
     val lastSentMessageIndex: Int
         get() = messages.indexOfLast { it.turnState.isSent }
@@ -314,6 +324,7 @@ class ProjectSessionViewModel internal constructor(
     private val maxActivePolls: Int = MAX_ACTIVE_POLLS,
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val compactRepository: SessionParityRepository? = null,
+    private val sessionOverviewRepository: SessionOverviewRepository? = null,
 ) : ViewModel() {
 
     @Inject
@@ -326,6 +337,7 @@ class ProjectSessionViewModel internal constructor(
         starterIssuesRepository: StarterIssuesRepository,
         recallRepository: ConversationRecallRepository,
         compactRepository: SessionParityRepository,
+        sessionOverviewRepository: SessionOverviewRepository,
     ) : this(
         repository = repository,
         realtimeRepository = realtimeRepository,
@@ -339,6 +351,7 @@ class ProjectSessionViewModel internal constructor(
         maxActivePolls = MAX_ACTIVE_POLLS,
         clockMs = System::currentTimeMillis,
         compactRepository = compactRepository,
+        sessionOverviewRepository = sessionOverviewRepository,
     )
 
     private var requestedWorktreeConflictsKey: String? = null
@@ -443,8 +456,31 @@ class ProjectSessionViewModel internal constructor(
     private var recallVerifySeq: Long = 0L
     private var pendingCreateFingerprint: PendingCreateFingerprint? = null
     private var pendingCreateIdempotencyKey: String? = null
+    private data class FailedModelHandoffRetry(
+        val sessionId: String,
+        val text: String,
+        val attachments: List<ChatAttachmentDraft>,
+        val preservesDraft: Boolean,
+        val choiceMessageId: String?,
+        val quoteRefs: List<QuoteRef>,
+        val excludeMemoryIds: List<String>,
+        val clientMessageId: String,
+    )
+
+    private data class FailedContextHandoffRequest(
+        val sessionId: String,
+        val selection: ChatModelOption,
+        val note: String?,
+        val providers: ProviderDirectory,
+    )
+
     private var selectedModelBaseProvider: String? = null
     private var selectedModelBaseModel: String? = null
+    private var selectedModelBaseAccountId: String? = null
+    private val modelHandoffHistory = mutableListOf<NaraModelHandoffHop>()
+    private var failedModelHandoffRetry: FailedModelHandoffRetry? = null
+    private var failedContextHandoffRequest: FailedContextHandoffRequest? = null
+    private var contextHandoffJob: Job? = null
     private val pendingRecallSends = mutableMapOf<String, PendingRecallSend>()
     private val seenCancelledChoices = mutableMapOf<Pair<String, String>, MutableSet<String>>()
     private val choiceClientMessageIds = mutableMapOf<Triple<String, String, String>, String>()
@@ -978,6 +1014,11 @@ class ProjectSessionViewModel internal constructor(
         workItemsSessionEpoch += 1L
         pendingCreateFingerprint = null
         pendingCreateIdempotencyKey = null
+        contextHandoffJob?.cancel()
+        contextHandoffJob = null
+        failedContextHandoffRequest = null
+        failedModelHandoffRetry = null
+        modelHandoffHistory.clear()
         compactionBySession.clear()
         mutableState.value = ProjectSessionUiState()
     }
@@ -1108,6 +1149,12 @@ class ProjectSessionViewModel internal constructor(
             pendingCreateIdempotencyKey = null
             selectedModelBaseProvider = null
             selectedModelBaseModel = null
+            selectedModelBaseAccountId = null
+            modelHandoffHistory.clear()
+            failedModelHandoffRetry = null
+            failedContextHandoffRequest = null
+            contextHandoffJob?.cancel()
+            contextHandoffJob = null
             val restoredDraft = draftsBySessionId[sessionId] ?: SessionDraft()
             val restoredRecall = if (restoredDraft.recallHostKey == currentHostSessionKey(sessionId) &&
                 (restoredDraft.attachedQuotes.isNotEmpty() || restoredDraft.excludedMemoryIds.isNotEmpty())
@@ -1522,16 +1569,19 @@ class ProjectSessionViewModel internal constructor(
                                         existingProvider == eventProvider -> true
                                     else -> existing.hostLoginInUse
                                 }
+                                val nextContextHandoff = event.contextHandoff ?: existing.contextHandoff
                                 if (nextAutonomy != existing.autonomy ||
                                     nextEffective != existing.effectiveAutonomy ||
                                     nextPinnedAt != existing.pinnedAt ||
-                                    nextHostLoginInUse != existing.hostLoginInUse
+                                    nextHostLoginInUse != existing.hostLoginInUse ||
+                                    nextContextHandoff != existing.contextHandoff
                                 ) {
                                     existing.copy(
                                         autonomy = nextAutonomy,
                                         effectiveAutonomy = nextEffective,
                                         pinnedAt = nextPinnedAt,
                                         hostLoginInUse = nextHostLoginInUse,
+                                        contextHandoff = nextContextHandoff,
                                     )
                                 } else {
                                     existing
@@ -1737,25 +1787,307 @@ class ProjectSessionViewModel internal constructor(
         if (selection == null) {
             selectedModelBaseProvider = null
             selectedModelBaseModel = null
+            selectedModelBaseAccountId = null
         } else {
             selectedModelBaseProvider = current.session?.provider
             selectedModelBaseModel = current.session?.model
+            selectedModelBaseAccountId = current.session?.accountId
         }
+        failedModelHandoffRetry = null
+        failedContextHandoffRequest = null
+        val clearedFailed = current.modelHandoffState?.takeIf { it.status != NaraModelHandoffStatus.FAILED }
         mutableState.value = current.copy(
             selectedModel = selection,
+            modelHandoffState = clearedFailed,
         )
     }
 
+    fun evaluateContextHandoffEligibility(
+        sessionsHandoffAvailable: Boolean,
+        online: Boolean,
+        authExpired: Boolean,
+        scope: String?,
+        estopActive: Boolean = false,
+        projectArchived: Boolean = false,
+    ): ContextHandoffEligibility {
+        val current = mutableState.value
+        val isTurnRunning = current.isSending || !current.liveProgressLabel.isNullOrBlank()
+        return SessionContextHandoffPolicy.evaluate(
+            sessionsHandoffAvailable = sessionsHandoffAvailable,
+            online = online,
+            authExpired = authExpired,
+            scope = scope,
+            estopActive = estopActive,
+            session = current.session,
+            projectArchived = projectArchived,
+            isTurnRunning = isTurnRunning,
+            isSessionDeleted = current.isDeleted,
+            isInFlight = current.isContextHandoffInFlight,
+        )
+    }
+
+    fun selectModelOrContextHandoff(
+        selection: ChatModelOption?,
+        sessionsHandoffAvailable: Boolean,
+        online: Boolean,
+        authExpired: Boolean,
+        scope: String?,
+        estopActive: Boolean = false,
+        projectArchived: Boolean = false,
+        providers: ProviderDirectory = ProviderDirectory(),
+        note: String? = null,
+    ): Boolean {
+        val current = mutableState.value
+        val existingSession = current.session
+        val switchingTarget = selection != null &&
+            existingSession != null &&
+            isContextHandoffSelection(
+                selection = selection,
+                baseProvider = existingSession.provider,
+                baseModel = existingSession.model,
+                baseAccountId = existingSession.accountId,
+            )
+        if (switchingTarget && sessionsHandoffAvailable) {
+            val eligibility = evaluateContextHandoffEligibility(
+                sessionsHandoffAvailable = sessionsHandoffAvailable,
+                online = online,
+                authExpired = authExpired,
+                scope = scope,
+                estopActive = estopActive,
+                projectArchived = projectArchived,
+            )
+            if (eligibility.allowed && sessionOverviewRepository != null) {
+                performContextHandoff(selection = selection, note = note, providers = providers)
+                return true
+            }
+            val blockedMsg = eligibility.blockedReasonKo?.takeIf { it.isNotBlank() }
+            if (blockedMsg != null) {
+                effectChannel.trySend(blockedMsg)
+            }
+            return true
+        }
+        selectModel(selection)
+        return false
+    }
+
+    fun performContextHandoff(
+        selection: ChatModelOption,
+        note: String? = null,
+        providers: ProviderDirectory = ProviderDirectory(),
+    ) {
+        val repo = sessionOverviewRepository ?: return
+        val host = hostRepository?.activeProfile?.value ?: return
+        val current = mutableState.value
+        val sid = current.sessionId
+        if (sid.isBlank() || current.isDeleted || current.isContextHandoffInFlight) return
+        val anchorBeforeHandoff = current.messages.lastOrNull()?.messageId
+        val cleanAccountId = selection.accountId.trim().takeIf {
+            it.isNotEmpty() && !it.startsWith("host:") && it != "default"
+        }
+        val request = ContextHandoffRequest(
+            provider = selection.provider.trim(),
+            model = selection.model.trim().takeIf { it.isNotEmpty() },
+            accountId = cleanAccountId,
+            effort = selection.effort?.trim()?.takeIf { it.isNotEmpty() },
+            serviceTier = selection.serviceTier?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "standard" },
+            note = note?.takeIf { it.isNotBlank() },
+        )
+        failedContextHandoffRequest = null
+        failedModelHandoffRetry = null
+        contextHandoffJob?.cancel()
+        mutableState.value = current.copy(
+            isContextHandoffInFlight = true,
+            errorMessage = null,
+        )
+        contextHandoffJob = viewModelScope.launch {
+            val result = try {
+                repo.contextHandoff(host = host, sessionId = sid, request = request)
+            } catch (cancel: CancellationException) {
+                if (mutableState.value.sessionId == sid && mutableState.value.isContextHandoffInFlight) {
+                    mutableState.value = mutableState.value.copy(isContextHandoffInFlight = false)
+                }
+                throw cancel
+            }
+            if (mutableState.value.sessionId != sid || hostRepository?.activeProfile?.value != host) {
+                return@launch
+            }
+            result.onSuccess { outcome ->
+                selectedModelBaseProvider = null
+                selectedModelBaseModel = null
+                selectedModelBaseAccountId = null
+                failedContextHandoffRequest = null
+                failedModelHandoffRetry = null
+                val latest = mutableState.value
+                val mergedSession = outcome.session.copy(
+                    title = outcome.session.title.ifBlank { latest.session?.title ?: "프로젝트 대화" },
+                    linkedCardState = outcome.session.linkedCardState ?: latest.session?.linkedCardState,
+                )
+                val noticeMsg = outcome.noticeMessage
+                val updatedMessages = if (noticeMsg != null && latest.messages.none { it.messageId == noticeMsg.messageId }) {
+                    (latest.messages + noticeMsg).toImmutableList()
+                } else {
+                    latest.messages
+                }
+                val hasTimelineHandoff = updatedMessages.any {
+                    it.noticeCode?.equals(SESSION_CONTEXT_HANDOFF_NOTICE_CODE, ignoreCase = true) == true &&
+                        it.contextHandoff?.seqIndex == outcome.contextHandoff.seqIndex &&
+                        it.contextHandoff?.hasChain == true
+                }
+                val nextDividerState = if (hasTimelineHandoff) {
+                    null
+                } else {
+                    outcome.contextHandoff.toNaraModelHandoffState(
+                        providers = providers,
+                        status = NaraModelHandoffStatus.COMPLETED,
+                        afterMessageId = anchorBeforeHandoff,
+                    )
+                }
+                mutableState.value = latest.copy(
+                    session = mergedSession,
+                    messages = updatedMessages,
+                    selectedModel = null,
+                    modelHandoffState = nextDividerState,
+                    isContextHandoffInFlight = false,
+                    errorMessage = null,
+                    isConnectionLost = false,
+                )
+                if (visibleSessionId == sid) {
+                    loadInternal(
+                        sessionId = sid,
+                        forcePoll = false,
+                        suppressFailureUi = updatedMessages.isNotEmpty(),
+                    )
+                }
+            }.onFailure { error ->
+                if (error is UnauthorizedSessionException) {
+                    sessionExpiry?.expire(host)
+                }
+                val latest = mutableState.value
+                val priorHops = latest.session?.contextHandoff?.chain
+                    ?.map { it.toNaraModelHandoffHop(providers) }
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: listOf(
+                        ContextHandoffHop(
+                            provider = latest.session?.provider.orEmpty(),
+                            model = latest.session?.model,
+                            accountId = latest.session?.accountId,
+                        ).toNaraModelHandoffHop(providers),
+                    )
+                val targetHop = ContextHandoffHop(
+                    provider = selection.provider,
+                    model = selection.label.ifBlank { selection.model },
+                    accountId = cleanAccountId,
+                ).toNaraModelHandoffHop(providers)
+                failedContextHandoffRequest = FailedContextHandoffRequest(
+                    sessionId = sid,
+                    selection = selection,
+                    note = note,
+                    providers = providers,
+                )
+                val failureMessage = error.message?.takeIf { it.isNotBlank() }
+                    ?: "컨텍스트를 인계하지 못했어요."
+                mutableState.value = latest.copy(
+                    isContextHandoffInFlight = false,
+                    modelHandoffState = NaraModelHandoffState(
+                        hops = priorHops + targetHop,
+                        status = NaraModelHandoffStatus.FAILED,
+                        afterMessageId = anchorBeforeHandoff,
+                        failureReason = failureMessage,
+                    ),
+                )
+                effectChannel.trySend(failureMessage)
+            }
+        }
+    }
+
     fun cancelModelHandoff() {
+        contextHandoffJob?.cancel()
+        contextHandoffJob = null
+        failedContextHandoffRequest = null
+        failedModelHandoffRetry = null
         selectedModelBaseProvider = null
         selectedModelBaseModel = null
+        selectedModelBaseAccountId = null
         mutableState.value = mutableState.value.copy(
             selectedModel = null,
             modelHandoffState = null,
+            isContextHandoffInFlight = false,
             errorMessage = null,
         )
     }
 
+    fun retryModelHandoff(
+        sessionsHandoffAvailable: Boolean = true,
+        online: Boolean = true,
+        authExpired: Boolean = false,
+        scope: String? = hostRepository?.activeProfile?.value?.scope,
+        estopActive: Boolean = false,
+        projectArchived: Boolean = false,
+    ) {
+        val contextRetry = failedContextHandoffRequest
+        if (contextRetry != null) {
+            val current = mutableState.value
+            if (current.sessionId != contextRetry.sessionId) return
+            val eligibility = evaluateContextHandoffEligibility(
+                sessionsHandoffAvailable = sessionsHandoffAvailable,
+                online = online,
+                authExpired = authExpired,
+                scope = scope,
+                estopActive = estopActive,
+                projectArchived = projectArchived,
+            )
+            if (!eligibility.allowed) {
+                val blockedMsg = eligibility.blockedReasonKo?.takeIf { it.isNotBlank() }
+                    ?: "지금 상태에서는 컨텍스트를 인계할 수 없어요."
+                mutableState.value = current.copy(
+                    modelHandoffState = current.modelHandoffState?.copy(failureReason = blockedMsg),
+                )
+                effectChannel.trySend(blockedMsg)
+                return
+            }
+            failedContextHandoffRequest = null
+            performContextHandoff(
+                selection = contextRetry.selection,
+                note = contextRetry.note,
+                providers = contextRetry.providers,
+            )
+            return
+        }
+        val retry = failedModelHandoffRetry ?: return
+        val current = mutableState.value
+        if (current.sessionId != retry.sessionId || current.isSending || current.isDeleted) return
+        failedModelHandoffRetry = null
+        send(
+            sentText = retry.text,
+            sentAttachments = retry.attachments,
+            preservesDraft = retry.preservesDraft,
+            choiceMessageId = retry.choiceMessageId,
+            quoteRefs = retry.quoteRefs,
+            excludeMemoryIds = retry.excludeMemoryIds,
+            clientMessageId = retry.clientMessageId,
+        )
+    }
+
+    private fun normalizeHandoffAccountId(raw: String?): String? =
+        raw?.trim()?.takeIf {
+            it.isNotEmpty() &&
+                it != "default" &&
+                !it.startsWith("default:") &&
+                !it.startsWith("host:")
+        }
+
+    private fun isContextHandoffSelection(
+        selection: ChatModelOption?,
+        baseProvider: String?,
+        baseModel: String?,
+        baseAccountId: String?,
+    ): Boolean {
+        if (selection == null) return false
+        val sameProvider = selection.provider.equals(baseProvider.orEmpty(), ignoreCase = true)
+        val sameModel = selection.model.equals(baseModel.orEmpty(), ignoreCase = true)
+        val sameAccount = normalizeHandoffAccountId(selection.accountId) == normalizeHandoffAccountId(baseAccountId)
+        return !(sameProvider && sameModel && sameAccount)
+    }
     fun editInput(text: String) {
         val current = mutableState.value
         val nextStarter = current.starter.copy(
@@ -4469,6 +4801,11 @@ class ProjectSessionViewModel internal constructor(
                         if (shouldClearModel) {
                             selectedModelBaseProvider = null
                             selectedModelBaseModel = null
+                            selectedModelBaseAccountId = null
+                        }
+                        failedModelHandoffRetry = null
+                        val nextHandoffState = latest.modelHandoffState?.takeIf {
+                            it.status != NaraModelHandoffStatus.FAILED
                         }
                         val nextSession = if (shouldClearModel && latest.session != null) {
                             val sentTier = when {
@@ -4489,6 +4826,7 @@ class ProjectSessionViewModel internal constructor(
                             inputText = if (shouldClearInput) "" else latest.inputText,
                             attachments = latest.attachments.filterNot { it.id in pending.submittedAttachmentIds }.toImmutableList(),
                             selectedModel = if (shouldClearModel) null else latest.selectedModel,
+                            modelHandoffState = nextHandoffState,
                             isSending = false,
                             sendingAttachmentCount = 0,
                             submittedChoiceMessageId = choiceMessageId ?: latest.submittedChoiceMessageId,
@@ -4905,10 +5243,23 @@ class ProjectSessionViewModel internal constructor(
             }
             else -> existingCompaction
         }
+        val hasServerHandoffNotice = detail.messages.any {
+            it.noticeCode?.equals(SESSION_CONTEXT_HANDOFF_NOTICE_CODE, ignoreCase = true) == true &&
+                it.contextHandoff?.hasChain == true
+        }
+        val reconciledHandoffState = if (
+            hasServerHandoffNotice &&
+            current.modelHandoffState?.status == NaraModelHandoffStatus.COMPLETED
+        ) {
+            null
+        } else {
+            current.modelHandoffState
+        }
         mutableState.value = current.copy(
             historyEpoch = freshEpoch,
             session = mergedSession,
             messages = detail.messages,
+            modelHandoffState = reconciledHandoffState,
             compaction = nextCompaction,
             completionChecks = detail.completionChecks,
             automaticReturns = detail.automaticReturns,
@@ -5067,6 +5418,8 @@ class ProjectSessionViewModel internal constructor(
         cancelRecallJobs()
         pendingRecallSends.clear()
         cancelSubagentStopJobs()
+        contextHandoffJob?.cancel()
+        contextHandoffJob = null
         subagentCoordinator.reset("")
         starterRequestGuard.invalidate()
         super.onCleared()
@@ -5188,3 +5541,37 @@ internal fun isCompactionDoneSuperseded(
         else -> latestSentId != null && latestSentId != anchorId
     }
 }
+
+internal fun ContextHandoffHop.toNaraModelHandoffHop(
+    providers: ProviderDirectory = ProviderDirectory(),
+): NaraModelHandoffHop {
+    val cleanProvider = provider.trim()
+    val providerName = providers.entry(cleanProvider)?.displayName?.takeIf { it.isNotBlank() }
+        ?: cleanProvider
+    val cleanAlias = accountDisplayName?.trim()?.takeIf { it.isNotEmpty() }
+    val baseModel = model?.trim()?.takeIf { it.isNotEmpty() }
+        ?: providerName.ifBlank { cleanProvider.ifBlank { "모델" } }
+    val modelLabel = if (cleanAlias != null && !cleanAlias.equals(baseModel, ignoreCase = true)) {
+        "$baseModel ($cleanAlias)"
+    } else {
+        baseModel
+    }
+    return NaraModelHandoffHop(
+        providerId = cleanProvider,
+        providerName = providerName.ifBlank { cleanProvider },
+        modelLabel = modelLabel,
+        accountBadge = cleanAlias?.takeIf { !it.equals(baseModel, ignoreCase = true) }?.take(2),
+    )
+}
+
+internal fun SessionContextHandoff.toNaraModelHandoffState(
+    providers: ProviderDirectory = ProviderDirectory(),
+    status: NaraModelHandoffStatus = NaraModelHandoffStatus.COMPLETED,
+    afterMessageId: String? = null,
+    failureReason: String? = null,
+): NaraModelHandoffState = NaraModelHandoffState(
+    hops = chain.map { it.toNaraModelHandoffHop(providers) },
+    status = status,
+    afterMessageId = afterMessageId,
+    failureReason = failureReason,
+)

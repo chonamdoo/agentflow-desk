@@ -142,6 +142,7 @@ import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.GenUiAllowedKind
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
+import com.agentflow.mobile.core.model.SESSION_CONTEXT_HANDOFF_NOTICE_CODE
 import com.agentflow.mobile.core.model.SecretRequestLock
 import com.agentflow.mobile.core.model.SessionArtifactSummary
 import com.agentflow.mobile.core.model.SessionHtmlArtifacts
@@ -177,6 +178,7 @@ import com.agentflow.mobile.viewmodel.SecretRequestActions
 import com.agentflow.mobile.viewmodel.SecretRequestsUiState
 import com.agentflow.mobile.viewmodel.SessionParityUiState
 import com.agentflow.mobile.viewmodel.SessionWorkItemsActions
+import com.agentflow.mobile.viewmodel.toNaraModelHandoffState
 import kotlinx.collections.immutable.persistentListOf
 
 internal fun resolveVisibleCompactionPhase(
@@ -1767,7 +1769,7 @@ fun ProjectSessionScreen(
                 selectedModel = state.selectedModel,
                 currentServiceTier = session?.serviceTier,
                 showModelPicker = true,
-                modelEnabled = lockReason == null && !composerBusy && state.sessionId.isNotBlank(),
+                modelEnabled = lockReason == null && !composerBusy && !state.isContextHandoffInFlight && state.sessionId.isNotBlank(),
                 onLoadModels = onLoadModels,
                 onSelectModel = onSelectModel,
                 onRefreshModels = onRefreshModels.takeIf { canSendRole },
@@ -2216,21 +2218,31 @@ internal fun SessionMessageRow(
         }
         message.role == BotChatRole.SYSTEM && message.noticeCode != null -> {
             val code = message.noticeCode.orEmpty()
-            val noticeTitle = when (code.lowercase()) {
-                "team_result_missing" -> "팀 결과 확인 필요"
-                else -> if (message.noticeLevel == "warning") "주의 안내" else "알림"
+            val handoff = message.contextHandoff
+            if (code.equals(SESSION_CONTEXT_HANDOFF_NOTICE_CODE, ignoreCase = true) && handoff != null && handoff.hasChain) {
+                Box(modifier = Modifier.fillMaxWidth().testTag("session-notice-$code")) {
+                    NaraModelHandoffDivider(
+                        state = handoff.toNaraModelHandoffState(providers = LocalProviderDirectory.current),
+                    )
+                }
+            } else {
+                val noticeTitle = when (code.lowercase()) {
+                    "team_result_missing" -> "팀 결과 확인 필요"
+                    SESSION_CONTEXT_HANDOFF_NOTICE_CODE -> "컨텍스트 인계"
+                    else -> if (message.noticeLevel == "warning") "주의 안내" else "알림"
+                }
+                NaraNote(
+                    title = noticeTitle,
+                    reason = message.content,
+                    isError = message.isError,
+                    tone = when {
+                        message.isError -> NoticeTone.DANGER
+                        message.noticeLevel == "warning" -> NoticeTone.WARN
+                        else -> NoticeTone.INFO
+                    },
+                    modifier = Modifier.testTag("session-notice-$code"),
+                )
             }
-            NaraNote(
-                title = noticeTitle,
-                reason = message.content,
-                isError = message.isError,
-                tone = when {
-                    message.isError -> NoticeTone.DANGER
-                    message.noticeLevel == "warning" -> NoticeTone.WARN
-                    else -> NoticeTone.INFO
-                },
-                modifier = Modifier.testTag("session-notice-$code"),
-            )
         }
         message.isError -> {
             NaraNote(

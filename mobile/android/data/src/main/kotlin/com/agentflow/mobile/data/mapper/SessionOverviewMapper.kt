@@ -3,6 +3,16 @@ package com.agentflow.mobile.data.mapper
 import com.agentflow.mobile.core.model.ArtifactHtmlPreview
 import com.agentflow.mobile.core.model.HtmlPreviewNode
 import com.agentflow.mobile.core.model.HtmlResultPreview
+import com.agentflow.mobile.core.model.SESSION_AGENTS_CAPABILITY_ID
+import com.agentflow.mobile.core.model.SESSION_AGENTS_SCHEMA
+import com.agentflow.mobile.core.model.SessionAgentCounts
+import com.agentflow.mobile.core.model.SessionAgentItem
+import com.agentflow.mobile.core.model.SessionAgentKind
+import com.agentflow.mobile.core.model.SessionAgentStatus
+import com.agentflow.mobile.core.model.SessionAgentTarget
+import com.agentflow.mobile.core.model.SessionAgentsObservation
+import com.agentflow.mobile.core.model.SessionAgentsPage
+import com.agentflow.mobile.core.model.SessionAgentsScope
 import com.agentflow.mobile.core.model.SessionArtifactSummary
 import com.agentflow.mobile.core.model.SessionDiffSummary
 import com.agentflow.mobile.core.model.SessionFlowSnapshot
@@ -20,6 +30,9 @@ import com.agentflow.mobile.core.model.SessionSchedulesSnapshot
 import com.agentflow.mobile.core.network.dto.ArtifactResponseDto
 import com.agentflow.mobile.core.network.dto.CapabilitiesSnapshotDto
 import com.agentflow.mobile.core.network.dto.DiffResultDto
+import com.agentflow.mobile.core.network.dto.SessionAgentCountsDto
+import com.agentflow.mobile.core.network.dto.SessionAgentTargetDto
+import com.agentflow.mobile.core.network.dto.SessionAgentsResponseDto
 import com.agentflow.mobile.core.network.dto.SessionFlowResponseDto
 import com.agentflow.mobile.core.network.dto.SessionGithubResponseDto
 import com.agentflow.mobile.core.network.dto.SessionSchedulesResponseDto
@@ -557,5 +570,104 @@ object SessionOverviewMapper {
             json.decodeFromString(SessionGithubResponseDto.serializer(), rawJson)
         }.getOrNull()
         return mapGithub(dto)
+    }
+
+    fun isSessionAgentsAvailable(capabilities: CapabilitiesSnapshotDto?): Boolean =
+        capabilities?.takeIf { it.schema == 1 }
+            ?.items?.get(SESSION_AGENTS_CAPABILITY_ID)?.state == "available"
+
+    fun mapSessionAgents(dto: SessionAgentsResponseDto?): SessionAgentsPage {
+        if (dto == null) return SessionAgentsPage()
+        val observation = SessionAgentsObservation.fromWire(dto.observation)
+        val counts = if (observation == SessionAgentsObservation.OBSERVED) {
+            dto.counts?.let(::mapAgentCounts)
+        } else {
+            null
+        }
+        val taskCounts = dto.taskCounts?.let(::mapAgentCounts)
+        val items = dto.items.mapNotNull { item ->
+            val key = item.key.trim()
+            if (key.isEmpty()) return@mapNotNull null
+            SessionAgentItem(
+                key = key,
+                parentKey = item.parentKey?.trim()?.takeIf { it.isNotEmpty() },
+                kind = SessionAgentKind.fromWire(item.kind),
+                status = SessionAgentStatus.fromWire(item.status),
+                title = item.title.trim().ifEmpty { key },
+                role = item.role?.trim()?.takeIf { it.isNotEmpty() },
+                provider = item.provider.trim(),
+                model = item.model?.trim()?.takeIf { it.isNotEmpty() },
+                reason = item.reason?.trim()?.takeIf { it.isNotEmpty() },
+                detail = item.detail?.trim()?.takeIf { it.isNotEmpty() },
+                attempt = item.attempt?.takeIf { it > 0 },
+                startedAt = item.startedAt?.trim()?.takeIf { it.isNotEmpty() },
+                endedAt = item.endedAt?.trim()?.takeIf { it.isNotEmpty() },
+                unobserved = item.unobserved.map { it.trim() }.filter { it.isNotEmpty() },
+                target = mapAgentTarget(item.target),
+                accountLabel = item.accountLabel?.trim()?.takeIf { it.isNotEmpty() },
+            )
+        }
+        return SessionAgentsPage(
+            schema = dto.schema.trim().ifEmpty { SESSION_AGENTS_SCHEMA },
+            sessionId = dto.sessionId.trim(),
+            projectId = dto.projectId?.trim()?.takeIf { it.isNotEmpty() },
+            scope = SessionAgentsScope.fromWire(dto.scope),
+            revision = dto.revision.trim(),
+            observation = observation,
+            unobserved = dto.unobserved.map { it.trim() }.filter { it.isNotEmpty() },
+            counts = counts,
+            taskCounts = taskCounts,
+            items = items,
+            nextCursor = dto.nextCursor?.trim()?.takeIf { it.isNotEmpty() },
+        )
+    }
+
+    fun decodeSessionAgents(rawJson: String): SessionAgentsPage {
+        val dto = runCatching {
+            json.decodeFromString(SessionAgentsResponseDto.serializer(), rawJson)
+        }.getOrNull()
+        return mapSessionAgents(dto)
+    }
+
+    private fun mapAgentCounts(dto: SessionAgentCountsDto): SessionAgentCounts = SessionAgentCounts(
+        running = dto.running.coerceAtLeast(0),
+        waiting = dto.waiting.coerceAtLeast(0),
+        blocked = dto.blocked.coerceAtLeast(0),
+        done = dto.done.coerceAtLeast(0),
+        failed = dto.failed.coerceAtLeast(0),
+        cancelled = dto.cancelled.coerceAtLeast(0),
+        unconfirmed = dto.unconfirmed.coerceAtLeast(0),
+        active = dto.active.coerceAtLeast(0),
+        past = dto.past.coerceAtLeast(0),
+        total = dto.total.coerceAtLeast(0),
+    )
+
+    private fun mapAgentTarget(dto: SessionAgentTargetDto?): SessionAgentTarget? {
+        if (dto == null) return null
+        val type = dto.type.trim().lowercase(Locale.ROOT)
+        val sessionId = dto.sessionId?.trim()?.takeIf { it.isNotEmpty() }
+        val runId = dto.runId?.trim()?.takeIf { it.isNotEmpty() }
+        val taskId = dto.taskId?.trim()?.takeIf { it.isNotEmpty() }
+        val threadId = dto.threadId?.trim()?.takeIf { it.isNotEmpty() }
+        val turnId = dto.turnId?.trim()?.takeIf { it.isNotEmpty() }
+        val itemId = dto.itemId?.trim()?.takeIf { it.isNotEmpty() }
+        return when (type) {
+            "session" -> sessionId?.let { SessionAgentTarget.Session(it) }
+            "run" -> runId?.let { SessionAgentTarget.Run(it) }
+            "task" -> if (sessionId != null && taskId != null) {
+                SessionAgentTarget.Task(sessionId = sessionId, taskId = taskId)
+            } else {
+                null
+            }
+            "teammate" -> sessionId?.let {
+                SessionAgentTarget.Teammate(
+                    sessionId = it,
+                    threadId = threadId,
+                    turnId = turnId,
+                    itemId = itemId,
+                )
+            }
+            else -> null
+        }
     }
 }

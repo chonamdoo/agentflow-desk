@@ -21,9 +21,12 @@ import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
 import com.agentflow.mobile.data.repository.RoomOutbox
 import com.agentflow.mobile.data.repository.RoomRepositoryImpl
 import com.agentflow.mobile.data.repository.SessionDetailCache
+import com.agentflow.mobile.data.repository.SessionOverviewRepositoryImpl
 import com.agentflow.mobile.data.repository.SessionParityRepositoryImpl
 import com.agentflow.mobile.data.repository.SwarmBatchRepositoryImpl
 import com.agentflow.mobile.data.repository.UsageRepositoryImpl
+import com.agentflow.mobile.data.repository.WorkspaceNotes
+import com.agentflow.mobile.data.repository.WorkspaceRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import java.io.File
 import java.net.URI
@@ -106,6 +109,21 @@ abstract class WiringServerCase {
         val swarmBatches = SwarmBatchRepositoryImpl(
             hosts,
             NetworkModule.provideSwarmBatchApi(retrofit),
+            registry,
+            expiry,
+        )
+        val overview = SessionOverviewRepositoryImpl(
+            hosts,
+            api,
+            WorkspaceRepository(
+                hosts,
+                registry,
+                NetworkModule.provideWorkspaceApi(retrofit),
+                expiry,
+                object : dagger.Lazy<WorkspaceNotes> {
+                    override fun get(): WorkspaceNotes = error("unused")
+                },
+            ),
             registry,
             expiry,
         )

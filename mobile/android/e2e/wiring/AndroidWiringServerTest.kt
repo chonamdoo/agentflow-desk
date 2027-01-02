@@ -54,6 +54,10 @@ import com.agentflow.mobile.SoftwareAndroidKeyStore
 import com.agentflow.mobile.core.agui.AgUiConnectionStatus
 import com.agentflow.mobile.core.agui.AgUiStreamState
 import com.agentflow.mobile.core.designsystem.components.WorkingCopy
+import com.agentflow.mobile.core.designsystem.components.nara.NaraModelHandoffDivider
+import com.agentflow.mobile.core.designsystem.components.nara.NaraModelHandoffHop
+import com.agentflow.mobile.core.designsystem.components.nara.NaraModelHandoffState
+import com.agentflow.mobile.core.designsystem.components.nara.NaraModelHandoffStatus
 import com.agentflow.mobile.core.designsystem.components.nara.TurnJumpRailDefaults
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -70,6 +74,11 @@ import com.agentflow.mobile.core.model.ChatModelDroppedRegistry
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.CliInstallState
 import com.agentflow.mobile.core.model.CliUpdateCheckStatus
+import com.agentflow.mobile.core.model.ContextHandoffException
+import com.agentflow.mobile.core.model.ContextHandoffHop
+import com.agentflow.mobile.core.model.ContextHandoffRequest
+import com.agentflow.mobile.core.model.ContextHandoffResult
+import com.agentflow.mobile.core.model.HANDOFF_FORK_SUPPORTED_ON_MOBILE
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.DeviceCalendarOption
@@ -97,7 +106,25 @@ import com.agentflow.mobile.core.model.ProviderEntry
 import com.agentflow.mobile.core.model.ProviderFailoverSlice
 import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.RoomSummary
+import com.agentflow.mobile.core.model.SESSION_CONTEXT_HANDOFF_NOTICE_CODE
 import com.agentflow.mobile.core.model.ServerDeskUpdateStatus
+import com.agentflow.mobile.core.model.SessionAgentCounts
+import com.agentflow.mobile.core.model.SessionAgentItem
+import com.agentflow.mobile.core.model.SessionAgentKind
+import com.agentflow.mobile.core.model.SessionAgentStatus
+import com.agentflow.mobile.core.model.SessionAgentTarget
+import com.agentflow.mobile.core.model.SessionAgentsException
+import com.agentflow.mobile.core.model.SessionAgentsObservation
+import com.agentflow.mobile.core.model.SessionAgentsPage
+import com.agentflow.mobile.core.model.SessionAgentsScope
+import com.agentflow.mobile.core.model.SessionArtifactPreview
+import com.agentflow.mobile.core.model.SessionArtifactSummary
+import com.agentflow.mobile.core.model.SessionContextHandoff
+import com.agentflow.mobile.core.model.SessionContextHandoffPolicy
+import com.agentflow.mobile.core.model.SessionOverviewData
+import com.agentflow.mobile.core.model.SessionScheduleDraft
+import com.agentflow.mobile.core.model.SessionScheduleItem
+import com.agentflow.mobile.core.model.SessionScheduleMutationResult
 import com.agentflow.mobile.core.model.SessionOverviewFormatter
 import com.agentflow.mobile.core.model.SessionSchedulesSnapshot
 import com.agentflow.mobile.core.model.SubagentItem
@@ -183,6 +210,7 @@ import com.agentflow.mobile.domain.repository.NotificationReadStore
 import com.agentflow.mobile.domain.repository.PersonalAssistResult
 import com.agentflow.mobile.domain.repository.PmWorkTasksRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
+import com.agentflow.mobile.domain.repository.SessionOverviewRepository
 import com.agentflow.mobile.domain.repository.SwarmBatchRepository
 import com.agentflow.mobile.domain.subagent.SubagentControlCoordinator
 import com.agentflow.mobile.domain.subagent.SubagentStopBeginResult
@@ -207,6 +235,7 @@ import com.agentflow.mobile.ui.components.HostResourcesSheetBody
 import com.agentflow.mobile.ui.components.HostResourcesUiState
 import com.agentflow.mobile.ui.components.LocalFavoriteModels
 import com.agentflow.mobile.ui.components.NaraResponsiveNavPane
+import com.agentflow.mobile.ui.components.SessionAgentsSheetBody
 import com.agentflow.mobile.ui.components.SessionOverviewBindings
 import com.agentflow.mobile.ui.components.SessionSchedulesSheet
 import com.agentflow.mobile.ui.components.speechServiceStatusRes
@@ -2868,6 +2897,117 @@ class AndroidWiringServerTest : WiringServerCase() {
         }
         await { !pmVm.state.value.isLoading && pmVm.state.value.snapshot != null }
 
+        val liveSnapshot = runBlocking { device.snapshots.fetchSnapshot().getOrThrow() }
+        assertTrue(liveSnapshot.sessionsAgentsAvailable)
+        assertTrue(liveSnapshot.sessionsHandoffAvailable)
+
+        val liveAgentsActive = runBlocking {
+            device.overview.loadSessionAgents(device.host, parentId, SessionAgentsScope.ACTIVE).getOrThrow()
+        }
+        assertEquals("desk-session-agents/1", liveAgentsActive.schema)
+        assertEquals(parentId, liveAgentsActive.sessionId)
+        assertEquals(SessionAgentsScope.ACTIVE, liveAgentsActive.scope)
+        assertTrue(liveAgentsActive.revision.isNotBlank())
+        val liveAgentsPast = runBlocking {
+            device.overview.loadSessionAgents(device.host, parentId, SessionAgentsScope.PAST).getOrThrow()
+        }
+        assertEquals(SessionAgentsScope.PAST, liveAgentsPast.scope)
+        assertEquals(liveAgentsActive.revision, liveAgentsPast.revision)
+        val readonlyLiveAgents = runBlocking {
+            readonlyDevice.overview.loadSessionAgents(readonlyDevice.host, parentId, SessionAgentsScope.ACTIVE).getOrThrow()
+        }
+        assertEquals(parentId, readonlyLiveAgents.sessionId)
+        val badLiveCursor = runBlocking {
+            device.overview.loadSessionAgents(device.host, parentId, SessionAgentsScope.ACTIVE, cursor = "invalid-live-cursor")
+        }.exceptionOrNull() as SessionAgentsException
+        assertEquals(400, badLiveCursor.httpStatus)
+        assertTrue(badLiveCursor.isInvalidCursor)
+
+        val parentSessionDetail = runBlocking { device.sessions.loadSession(parentId).getOrThrow() }
+        val parentProvider = requireNotNull(parentSessionDetail.session.provider)
+        val origAllowlistJson = call("GET", "/api/settings")
+            .getValue("providers").jsonObject["allowlist"]?.toString() ?: "[]"
+        call(
+            "PATCH",
+            "/api/settings",
+            """{"providers":{"allowlist":[{"provider":"$parentProvider","model":"model-b","account":"default"},{"provider":"$parentProvider","model":"model-c","account":"default"},{"provider":"$parentProvider","model":"model-d","account":"default"}]}}""",
+        )
+        val readonlyHandoff = runBlocking {
+            readonlyDevice.overview.contextHandoff(
+                readonlyDevice.host,
+                parentId,
+                ContextHandoffRequest(provider = parentProvider, model = "model-b"),
+            )
+        }.exceptionOrNull() as ContextHandoffException
+        assertEquals(403, readonlyHandoff.httpStatus)
+        assertEquals("readonly_forbidden", readonlyHandoff.errorCode)
+
+        val sideChatHandoff = runBlocking {
+            device.overview.contextHandoff(
+                device.host,
+                child.sessionId,
+                ContextHandoffRequest(provider = parentProvider, model = "model-b"),
+            )
+        }.exceptionOrNull() as ContextHandoffException
+        assertEquals(409, sideChatHandoff.httpStatus)
+        assertEquals("session_read_only", sideChatHandoff.errorCode)
+
+        val liveHop1 = runBlocking {
+            device.overview.contextHandoff(
+                device.host,
+                parentId,
+                ContextHandoffRequest(provider = parentProvider, model = "model-b", note = "1단계 인계"),
+            ).getOrThrow()
+        }
+        assertEquals(parentId, liveHop1.session.sessionId)
+        assertEquals(1, liveHop1.contextHandoff.seqIndex)
+        assertEquals(1, liveHop1.contextHandoff.sources.size)
+        assertEquals("model-b", liveHop1.contextHandoff.target.model)
+        assertEquals(SESSION_CONTEXT_HANDOFF_NOTICE_CODE, liveHop1.noticeMessage?.noticeCode)
+
+        val noChangeHandoff = runBlocking {
+            device.overview.contextHandoff(
+                device.host,
+                parentId,
+                ContextHandoffRequest(provider = parentProvider, model = "model-b"),
+            )
+        }.exceptionOrNull() as ContextHandoffException
+        assertEquals(400, noChangeHandoff.httpStatus)
+        assertEquals("handoff_no_change", noChangeHandoff.errorCode)
+
+        val liveHop2 = runBlocking {
+            device.overview.contextHandoff(
+                device.host,
+                parentId,
+                ContextHandoffRequest(provider = parentProvider, model = "model-c"),
+            ).getOrThrow()
+        }
+        assertEquals(2, liveHop2.contextHandoff.seqIndex)
+        assertEquals(2, liveHop2.contextHandoff.sources.size)
+
+        val liveHop3 = runBlocking {
+            device.overview.contextHandoff(
+                device.host,
+                parentId,
+                ContextHandoffRequest(provider = parentProvider, model = "model-d"),
+            ).getOrThrow()
+        }
+        assertEquals(3, liveHop3.contextHandoff.seqIndex)
+        assertEquals(3, liveHop3.contextHandoff.sources.size)
+        assertEquals(4, liveHop3.contextHandoff.chain.size)
+        assertEquals("model-d", liveHop3.contextHandoff.target.model)
+        assertTrue(liveHop3.contextHandoff.chain.all { it.accountDisplayName == null })
+
+        val reloadedAfterHandoff = runBlocking { device.sessions.loadSession(parentId).getOrThrow() }
+        assertEquals(3, reloadedAfterHandoff.session.contextHandoff?.seqIndex)
+        assertEquals(4, reloadedAfterHandoff.session.contextHandoff?.chain?.size)
+        assertTrue(
+            reloadedAfterHandoff.messages.any {
+                it.noticeCode == SESSION_CONTEXT_HANDOFF_NOTICE_CODE && it.contextHandoff?.seqIndex == 3
+            },
+        )
+        call("PATCH", "/api/settings", """{"providers":{"allowlist":$origAllowlistJson}}""")
+
         val skillEvidence = WorkTaskSkillEvidence(
             status = WorkTaskSkillDeliveryStatus.DELIVERED,
             attempt = 1,
@@ -3727,9 +3867,97 @@ class AndroidWiringServerTest : WiringServerCase() {
         val recordedTaskResumes = mutableListOf<String>()
         val recordedWorkTasksRefreshes = AtomicInteger(0)
         val recordedUsageOpens = AtomicInteger(0)
+        var handoffCancelled = 0
+        var handoffRetried = 0
+        val selectedAgentScopes = mutableListOf<SessionAgentsScope>()
+        val openedAgentTargets = mutableListOf<SessionAgentTarget>()
+        var loadedMoreAgents = 0
+        val fourHopHandoff = SessionContextHandoff(
+            seqIndex = 3,
+            sources = listOf(
+                ContextHandoffHop(provider = "provider-a", model = "model-a", accountId = "acct-1", accountDisplayName = "업무용"),
+                ContextHandoffHop(provider = "provider-b", model = "model-b"),
+                ContextHandoffHop(provider = "provider-c", model = "model-c"),
+            ),
+            target = ContextHandoffHop(provider = "provider-d", model = "model-d", accountId = "acct-hidden"),
+        )
+        val unobservableAgentsPage = SessionAgentsPage(
+            sessionId = parentId,
+            projectId = projectId,
+            scope = SessionAgentsScope.ACTIVE,
+            revision = "rev-batch5",
+            observation = SessionAgentsObservation.UNOBSERVABLE,
+            unobserved = listOf("children"),
+            counts = null,
+            taskCounts = SessionAgentCounts(running = 1, done = 1, active = 1, past = 1, total = 2),
+            items = listOf(
+                SessionAgentItem(
+                    key = "task-clickable",
+                    kind = SessionAgentKind.TASK,
+                    status = SessionAgentStatus.RUNNING,
+                    title = "작업 조사",
+                    provider = "provider-a",
+                    model = "model-a",
+                    reason = "worker_permission",
+                    unobserved = listOf("children"),
+                    target = SessionAgentTarget.Task(sessionId = parentId, taskId = "slice-copy"),
+                    accountLabel = "업무용",
+                ),
+                SessionAgentItem(
+                    key = "task-run-disabled",
+                    kind = SessionAgentKind.TASK,
+                    status = SessionAgentStatus.BLOCKED,
+                    title = "미지원 실행 대상",
+                    provider = "provider-b",
+                    reason = "run_blocked",
+                    target = SessionAgentTarget.Run(runId = "run-unsupported-404"),
+                    accountLabel = null,
+                ),
+                SessionAgentItem(
+                    key = "task-unknown-target",
+                    kind = SessionAgentKind.TEAMMATE,
+                    status = SessionAgentStatus.WAITING,
+                    title = "미지원 이동 대상",
+                    provider = "provider-b",
+                    reason = "unknown_future_reason",
+                    target = null,
+                    accountLabel = null,
+                ),
+            ),
+            nextCursor = "cur-page-2",
+        )
+        assertEquals("확인할 수 없음", SessionOverviewFormatter.formatAgentsSummary(unobservableAgentsPage))
+        val observedPaginatedPage = SessionAgentsPage(
+            sessionId = parentId,
+            projectId = projectId,
+            scope = SessionAgentsScope.ACTIVE,
+            revision = "rev-batch5-50plus",
+            observation = SessionAgentsObservation.OBSERVED,
+            counts = SessionAgentCounts(running = 52, waiting = 1, done = 3, active = 53, past = 3, total = 56),
+            items = List(50) { idx ->
+                SessionAgentItem(
+                    key = "agent-active-$idx",
+                    kind = SessionAgentKind.TEAMMATE,
+                    status = SessionAgentStatus.RUNNING,
+                    title = "활성 팀원 #${idx + 1}",
+                    provider = "provider-a",
+                    model = "model-a",
+                )
+            },
+            nextCursor = "cur-active-page-2",
+        )
+        assertEquals("작업 중 50+ · 이전 3", SessionOverviewFormatter.formatAgentsSummary(observedPaginatedPage, 50))
         val evidenceDir = (
             System.getenv("AF_BATCH4_EVIDENCE_DIR")
                 ?: System.getProperty("af.batch4.evidence.dir")
+                ?: System.getenv("AF_EVIDENCE_DIR")
+                ?: System.getProperty("af.evidence.dir")
+            )
+            ?.takeIf { it.isNotBlank() }
+            ?.let(::File)
+        val batch5EvidenceDir = (
+            System.getenv("AF_BATCH5_EVIDENCE_DIR")
+                ?: System.getProperty("af.batch5.evidence.dir")
                 ?: System.getenv("AF_EVIDENCE_DIR")
                 ?: System.getProperty("af.evidence.dir")
             )
@@ -3741,6 +3969,7 @@ class AndroidWiringServerTest : WiringServerCase() {
         var backBarTask by mutableStateOf(needsReviewStoppedTask)
         var swarmCanEdit by mutableStateOf(true)
         var swarmArchived by mutableStateOf(false)
+        var batch5OverviewAgentsAvailable by mutableStateOf(true)
         var swarmWorkTasksOverride by mutableStateOf(
             PmWorkTasksUiState(
                 hostId = device.host.id,
@@ -3751,8 +3980,8 @@ class AndroidWiringServerTest : WiringServerCase() {
             ),
         )
 
-        fun captureBatch4Pair(baseName: String) {
-            val outDir = evidenceDir ?: return
+        fun capturePairTo(outDir: File?, baseName: String) {
+            if (outDir == null) return
             outDir.mkdirs()
             listOf(false to "light", true to "dark").forEach { (dark, suffix) ->
                 compose.runOnIdle { darkThemeMode = dark }
@@ -3781,6 +4010,10 @@ class AndroidWiringServerTest : WiringServerCase() {
             compose.runOnIdle { darkThemeMode = false }
             compose.waitForIdle()
         }
+
+        fun captureBatch4Pair(baseName: String) = capturePairTo(evidenceDir, baseName)
+
+        fun captureBatch5Pair(baseName: String) = capturePairTo(batch5EvidenceDir, baseName)
 
         compose.setContent {
             val livePmState by pmVm.state.collectAsState()
@@ -3846,6 +4079,19 @@ class AndroidWiringServerTest : WiringServerCase() {
                                 onOpenDrawer = {},
                                 onAllWork = {},
                                 lastReadEpochMs = 0L,
+                            )
+                        } else if (batch4Surface == "batch5_overview_agents") {
+                            HostResourcesSheetBody(
+                                state = HostResourcesUiState(sheetOpen = true),
+                                currentProjectId = projectId,
+                                overview = SessionOverviewBindings(
+                                    sessionStatusLabel = "대기 중",
+                                    data = SessionOverviewData(sessionId = parentId),
+                                    sessionAgentsAvailable = batch5OverviewAgentsAvailable,
+                                    sessionAgentsPage = observedPaginatedPage.takeIf { batch5OverviewAgentsAvailable },
+                                    sessionAgentsLoadedCount = if (batch5OverviewAgentsAvailable) 50 else 0,
+                                    onOpenAgents = if (batch5OverviewAgentsAvailable) ({}) else null,
+                                ),
                             )
                         } else {
                         Column(
@@ -4101,6 +4347,46 @@ class AndroidWiringServerTest : WiringServerCase() {
                                         onAnswer = { _, _ -> },
                                     )
                                 }
+                                "batch5_handoff" -> {
+                                    SessionMessageRow(
+                                        message = ProjectSessionMessage(
+                                            messageId = "notice-handoff-3",
+                                            role = BotChatRole.SYSTEM,
+                                            content = "컨텍스트 인계",
+                                            noticeCode = SESSION_CONTEXT_HANDOFF_NOTICE_CODE,
+                                            noticeLevel = "info",
+                                            contextHandoff = fourHopHandoff,
+                                        ),
+                                        onChoiceSubmit = null,
+                                    )
+                                    NaraModelHandoffDivider(
+                                        state = NaraModelHandoffState(
+                                            hops = listOf(
+                                                NaraModelHandoffHop("provider-a", "Provider A", "model-a"),
+                                                NaraModelHandoffHop("provider-d", "Provider D", "model-d"),
+                                            ),
+                                            status = NaraModelHandoffStatus.FAILED,
+                                            failureReason = "답변이 진행 중이에요. 끝난 뒤에 다시 전환해 주세요.",
+                                        ),
+                                        onCancelChange = { handoffCancelled += 1 },
+                                        onRetry = { handoffRetried += 1 },
+                                    )
+                                }
+                                "batch5_agents" -> {
+                                    SessionAgentsSheetBody(
+                                        scope = SessionAgentsScope.ACTIVE,
+                                        page = unobservableAgentsPage,
+                                        items = unobservableAgentsPage.items,
+                                        isLoading = false,
+                                        isLoadingMore = false,
+                                        errorMessage = null,
+                                        staleReloadNotice = "목록이 바뀌어 처음부터 다시 불러왔어요.",
+                                        onSelectScope = { selectedAgentScopes += it },
+                                        onLoadMore = { loadedMoreAgents += 1 },
+                                        onRetry = {},
+                                        onOpenTarget = { openedAgentTargets += it },
+                                    )
+                                }
                             }
                         }
                         }
@@ -4297,12 +4583,736 @@ class AndroidWiringServerTest : WiringServerCase() {
         compose.onNodeWithText("새 세션 기본값").assertIsDisplayed()
         compose.onNodeWithText("실행 권한").assertIsDisplayed()
 
+        compose.runOnIdle { batch4Surface = "batch5_handoff" }
+        compose.waitForIdle()
+        captureBatch5Pair("batch5-context-handoff")
+        compose.onNodeWithTag("session-notice-context_handoff").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("nara-model-handoff-divider").performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithText("model-a (업무용)", substring = true)[0].performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithText("model-d", substring = true)[0].performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithText("acct-hidden", substring = true).assertCountEquals(0)
+        compose.onNodeWithTag("nara-model-handoff-failed").performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithText("답변이 진행 중이에요. 끝난 뒤에 다시 전환해 주세요.")[0].performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("nara-model-handoff-cancel").performScrollTo().performClick()
+        compose.onNodeWithTag("nara-model-handoff-retry").performScrollTo().performClick()
+        assertEquals(1, handoffCancelled)
+        assertEquals(1, handoffRetried)
+
+        compose.runOnIdle { batch4Surface = "batch5_agents" }
+        compose.waitForIdle()
+        captureBatch5Pair("batch5-session-agents")
+        compose.onNodeWithTag("session-agents-unobservable-note").performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithText("확인할 수 없음", substring = true)[0].performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithText("작업 기록: 작업 중 1 · 이전 1 · 전체 2", substring = true)[0].performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("session-agents-stale-notice").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("session-agents-pagination-count").performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithText("3+건 표시 중", substring = true)[0].performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("session-agent-unobserved-task-clickable", useUnmergedTree = true).assertIsDisplayed()
+        compose.onAllNodesWithText("작업자 권한 필요", substring = true)[0].performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithText("실행 막힘", substring = true)[0].performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithText("unknown_future_reason", substring = true).assertCountEquals(0)
+        compose.onNodeWithTag("session-agents-tab-past").performScrollTo().performClick()
+        assertEquals(listOf(SessionAgentsScope.PAST), selectedAgentScopes)
+        compose.onNodeWithTag("session-agent-item-task-clickable").performScrollTo().performClick()
+        compose.onNodeWithTag("session-agent-item-task-run-disabled").performScrollTo().performClick()
+        compose.onNodeWithTag("session-agent-item-task-unknown-target").performScrollTo().performClick()
+        assertEquals(
+            listOf<SessionAgentTarget>(SessionAgentTarget.Task(sessionId = parentId, taskId = "slice-copy")),
+            openedAgentTargets,
+        )
+        compose.onNodeWithTag("session-agents-load-more").performScrollTo().performClick()
+        assertEquals(1, loadedMoreAgents)
+
+        compose.runOnIdle { batch4Surface = "batch5_overview_agents" }
+        compose.waitForIdle()
+        captureBatch5Pair("batch5-overview-agents")
+        compose.onNodeWithTag("overview-agents-row").performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithText("작업 중 50+ · 이전 3", substring = true)[0].performScrollTo().assertIsDisplayed()
+        compose.runOnIdle { batch5OverviewAgentsAvailable = false }
+        compose.waitForIdle()
+        compose.onAllNodesWithTag("overview-agents-row").assertCountEquals(0)
+
         assertEquals(
             listOf(WorkTaskUnblockTarget.PROJECT_PERMISSION, WorkTaskUnblockTarget.PERMISSION_LIMITS),
             clickedUnblocks,
         )
         assertFalse(TurnJumpRailDefaults.SHOW_ON_MOBILE)
         compose.onAllNodesWithTag("project-session-pin-toggle").assertCountEquals(0)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(sdk = [34], qualifiers = "w320dp-h740dp-xhdpi")
+    fun batch5SessionAgentsAndContextHandoffLiveServerAndNarrow320dp() {
+        val workDir = File(root, "work-b5-narrow").apply { mkdirs() }.canonicalFile
+        val projectId = call(
+            "POST",
+            "/api/projects",
+            """{"name":"batch5-live","source":{"type":"local","path":"${workDir.absolutePath}"}}""",
+        ).getValue("project").jsonObject.text("id")
+        val normalSessionId = call(
+            "POST",
+            "/api/sessions",
+            """{"provider":"claude","role":"agent","autonomy":"supervised","cwd":"${workDir.absolutePath}","projectId":"$projectId","title":"Batch5 Normal"}""",
+        ).text("sessionId")
+        val pmSessionId = call(
+            "POST",
+            "/api/orchestration/projects/$projectId/pm",
+            "{}",
+        ).getValue("session").jsonObject.text("id")
+
+        val standardDevice = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val readonlyToken = pairedToken(MobileScope.MOBILE_READONLY)
+        val readonlyDevice = Device(readonlyToken, MobileScope.MOBILE_READONLY.wire)
+        val staleReadonly = Device(readonlyToken, MobileScope.MOBILE_STANDARD.wire)
+
+        val snapshot = runBlocking { standardDevice.snapshots.fetchSnapshot().getOrThrow() }
+        assertTrue(snapshot.sessionsAgentsAvailable)
+        assertTrue(snapshot.sessionsHandoffAvailable)
+
+        val gatedDevice = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val gatedVm = SessionOverviewViewModel(gatedDevice.overview)
+        gatedVm.bindSession(
+            host = gatedDevice.host,
+            sessionId = normalSessionId,
+            offline = false,
+            revoked = false,
+            sessionsAgentsAvailable = false,
+        )
+        gatedVm.openAgentsSheet()
+        gatedVm.refreshSessionAgents()
+        gatedVm.loadMoreSessionAgents()
+        assertFalse(gatedVm.state.value.agents.available)
+        assertFalse(gatedVm.state.value.agentsSheetOpen)
+        assertTrue(gatedDevice.answered.none { it.contains("/agents") })
+
+        val threadId = "b5-thread-1"
+        val turnId = "b5-turn-1"
+        sqlite(
+            "INSERT INTO threads(session_id,id,parent_thread_id,title,created_at) VALUES " +
+                "('$normalSessionId','$threadId',NULL,'root','2027-01-02T00:00:00.000Z');" +
+                "INSERT INTO turns(session_id,id,thread_id,status,started_at,completed_at) VALUES " +
+                "('$normalSessionId','$turnId','$threadId','completed','2027-01-02T00:00:01.000Z','2027-01-02T00:01:00.000Z');",
+        )
+        val insertSubagentsSql = buildString {
+            for (i in 1..51) {
+                val sec = i.toString().padStart(2, '0')
+                val ts = "2027-01-02T01:00:$sec.000Z"
+                val dataJson = """{"id":"b5-sub-$i","kind":"subagent","childThreadId":"b5-child-$i","description":"팀원 #$i","agentType":"worker","model":"claude-sonnet-4-5","status":"completed"}"""
+                append(
+                    "INSERT INTO items(session_id,id,thread_id,turn_id,position,kind,status,data,created_at,updated_at) VALUES " +
+                        "('$normalSessionId','b5-sub-$i','$threadId','$turnId',${100 + i},'subagent','completed','$dataJson','$ts','$ts');",
+                )
+            }
+        }
+        sqlite(insertSubagentsSql)
+
+        val page1 = runBlocking {
+            standardDevice.overview.loadSessionAgents(
+                host = standardDevice.host,
+                sessionId = normalSessionId,
+                scope = SessionAgentsScope.PAST,
+                limit = 50,
+            ).getOrThrow()
+        }
+        assertEquals("desk-session-agents/1", page1.schema)
+        assertNull(page1.taskCounts)
+        assertEquals(50, page1.items.size)
+        assertTrue(!page1.nextCursor.isNullOrBlank())
+        assertEquals("이전 50+", page1.formatSummaryTrailing(50))
+        assertEquals("50+", page1.formatScopeCountBadge(SessionAgentsScope.PAST, 50))
+        assertTrue(page1.items.all { it.accountLabel == null })
+
+        val page2 = runBlocking {
+            standardDevice.overview.loadSessionAgents(
+                host = standardDevice.host,
+                sessionId = normalSessionId,
+                scope = SessionAgentsScope.PAST,
+                limit = 50,
+                cursor = page1.nextCursor,
+            ).getOrThrow()
+        }
+        assertEquals(1, page2.items.size)
+        assertNull(page2.nextCursor)
+        assertEquals(page1.revision, page2.revision)
+        assertEquals(51, (page1.items + page2.items).map { it.key }.distinct().size)
+
+        val readonlyAgents = runBlocking {
+            readonlyDevice.overview.loadSessionAgents(
+                host = readonlyDevice.host,
+                sessionId = normalSessionId,
+                scope = SessionAgentsScope.PAST,
+                limit = 50,
+            ).getOrThrow()
+        }
+        assertEquals(50, readonlyAgents.items.size)
+        assertTrue(readonlyAgents.items.all { it.accountLabel == null })
+
+        val pmAgents = runBlocking {
+            standardDevice.overview.loadSessionAgents(
+                host = standardDevice.host,
+                sessionId = pmSessionId,
+                scope = SessionAgentsScope.ACTIVE,
+                limit = 50,
+            ).getOrThrow()
+        }
+        assertEquals(pmSessionId, pmAgents.sessionId)
+        assertTrue(pmAgents.taskCounts != null)
+
+        val liveOverviewVm = SessionOverviewViewModel(standardDevice.overview)
+        liveOverviewVm.bindSession(
+            host = standardDevice.host,
+            sessionId = normalSessionId,
+            offline = false,
+            revoked = false,
+            sessionsAgentsAvailable = true,
+        )
+        await { !liveOverviewVm.state.value.agents.isLoading && liveOverviewVm.state.value.agents.page != null }
+        liveOverviewVm.selectAgentsScope(SessionAgentsScope.PAST)
+        await {
+            !liveOverviewVm.state.value.agents.isLoading &&
+                liveOverviewVm.state.value.agents.scope == SessionAgentsScope.PAST &&
+                liveOverviewVm.state.value.agents.items.size == 50
+        }
+        liveOverviewVm.loadMoreSessionAgents()
+        await {
+            !liveOverviewVm.state.value.agents.isLoadingMore &&
+                liveOverviewVm.state.value.agents.items.size == 51
+        }
+
+        val revBeforeItem52 = page1.revision
+        val ts52 = "2027-01-02T01:01:05.000Z"
+        val data52 = """{"id":"b5-sub-52","kind":"subagent","childThreadId":"b5-child-52","description":"팀원 #52","agentType":"worker","model":"claude-sonnet-4-5","status":"completed"}"""
+        sqlite(
+            "INSERT INTO items(session_id,id,thread_id,turn_id,position,kind,status,data,created_at,updated_at) VALUES " +
+                "('$normalSessionId','b5-sub-52','$threadId','$turnId',152,'subagent','completed','$data52','$ts52','$ts52');",
+        )
+        val staleErr = runBlocking {
+            standardDevice.overview.loadSessionAgents(
+                host = standardDevice.host,
+                sessionId = normalSessionId,
+                scope = SessionAgentsScope.PAST,
+                limit = 50,
+                cursor = page1.nextCursor,
+            )
+        }.exceptionOrNull() as SessionAgentsException
+        assertEquals(409, staleErr.httpStatus)
+        assertTrue(staleErr.isCursorStale)
+
+        val wsFrameJson =
+            """{"type":"session_agents","action":"updated","projectId":"$projectId","sessionId":"$normalSessionId","revision":"rev-ws-fresh","at":"2027-01-02T01:01:06.000Z"}"""
+        val parsedWs = DeskRealtimeEventParser.parseFrame(wsFrameJson)
+        assertEquals(1, parsedWs.size)
+        val wsAgentEvent = parsedWs.single() as DeskRealtimeEvent.SessionAgentsUpdated
+        assertEquals("updated", wsAgentEvent.action)
+        assertEquals(projectId, wsAgentEvent.projectId)
+        assertEquals(normalSessionId, wsAgentEvent.sessionId)
+        assertEquals("rev-ws-fresh", wsAgentEvent.revision)
+        assertTrue(
+            DeskRealtimeEventParser.parseFrame("""{"type":"session_agents","action":"updated","revision":"rev-no-sid"}""")
+                .isEmpty(),
+        )
+
+        val callsBeforeWs = standardDevice.answered.count { it.contains("/api/sessions/$normalSessionId/agents") }
+        liveOverviewVm.onRealtimeEvent(wsAgentEvent)
+        await {
+            standardDevice.answered.count { it.contains("/api/sessions/$normalSessionId/agents") } > callsBeforeWs &&
+                !liveOverviewVm.state.value.agents.isLoading &&
+                liveOverviewVm.state.value.agents.revision != revBeforeItem52
+        }
+        assertEquals(50, liveOverviewVm.state.value.agents.items.size)
+        assertTrue(liveOverviewVm.state.value.agents.nextCursor != null)
+
+        val firstFetchGate = CompletableDeferred<Unit>()
+        val firstFetchStarted = CompletableDeferred<Unit>()
+        val raceCalls = AtomicInteger(0)
+        val raceRepo = object : SessionOverviewRepository {
+            override suspend fun loadOverview(
+                host: HostProfile,
+                sessionId: String,
+                previous: SessionOverviewData?,
+                includeSchedules: Boolean,
+            ): Result<SessionOverviewData> = Result.success(SessionOverviewData(sessionId = sessionId))
+
+            override suspend fun loadSchedules(
+                host: HostProfile,
+                sessionId: String,
+            ): Result<SessionSchedulesSnapshot> = Result.success(SessionSchedulesSnapshot())
+
+            override suspend fun loadArtifactPreview(
+                host: HostProfile,
+                artifact: SessionArtifactSummary,
+            ): Result<SessionArtifactPreview> = Result.failure(UnsupportedOperationException())
+
+            override suspend fun loadArtifactHtmlPreview(
+                host: HostProfile,
+                artifact: SessionArtifactSummary,
+                sessionId: String,
+                itemId: String,
+            ): Result<com.agentflow.mobile.core.model.ArtifactHtmlPreview> = Result.failure(UnsupportedOperationException())
+
+            override suspend fun confirmScheduleDraft(
+                host: HostProfile,
+                sessionId: String,
+                draft: SessionScheduleDraft,
+            ): Result<SessionScheduleMutationResult> = Result.failure(UnsupportedOperationException())
+
+            override suspend fun cancelScheduleDraft(
+                host: HostProfile,
+                sessionId: String,
+                draft: SessionScheduleDraft,
+            ): Result<SessionScheduleMutationResult> = Result.failure(UnsupportedOperationException())
+
+            override suspend fun pauseSchedule(
+                host: HostProfile,
+                sessionId: String,
+                schedule: SessionScheduleItem,
+            ): Result<SessionScheduleMutationResult> = Result.failure(UnsupportedOperationException())
+
+            override suspend fun resumeSchedule(
+                host: HostProfile,
+                sessionId: String,
+                schedule: SessionScheduleItem,
+            ): Result<SessionScheduleMutationResult> = Result.failure(UnsupportedOperationException())
+
+            override suspend fun runScheduleNow(
+                host: HostProfile,
+                sessionId: String,
+                schedule: SessionScheduleItem,
+            ): Result<SessionScheduleMutationResult> = Result.failure(UnsupportedOperationException())
+
+            override suspend fun deleteSchedule(
+                host: HostProfile,
+                sessionId: String,
+                schedule: SessionScheduleItem,
+            ): Result<SessionScheduleMutationResult> = Result.failure(UnsupportedOperationException())
+
+            override suspend fun loadSessionAgents(
+                host: HostProfile,
+                sessionId: String,
+                scope: SessionAgentsScope,
+                limit: Int,
+                cursor: String?,
+            ): Result<SessionAgentsPage> {
+                val n = raceCalls.incrementAndGet()
+                return when (n) {
+                    1 -> {
+                        firstFetchStarted.complete(Unit)
+                        firstFetchGate.await()
+                        Result.success(
+                            SessionAgentsPage(
+                                sessionId = sessionId,
+                                scope = scope,
+                                revision = "rev-stale-slow",
+                                observation = SessionAgentsObservation.OBSERVED,
+                                counts = SessionAgentCounts(active = 1, total = 1),
+                            ),
+                        )
+                    }
+                    2 -> Result.success(
+                        SessionAgentsPage(
+                            sessionId = sessionId,
+                            scope = scope,
+                            revision = "rev-ws-new",
+                            observation = SessionAgentsObservation.OBSERVED,
+                            counts = SessionAgentCounts(active = 2, total = 2),
+                        ),
+                    )
+                    else -> Result.failure(
+                        SessionAgentsException(
+                            httpStatus = 503,
+                            errorCode = "capability_unavailable",
+                            message = "미지원",
+                        ),
+                    )
+                }
+            }
+
+            override suspend fun contextHandoff(
+                host: HostProfile,
+                sessionId: String,
+                request: ContextHandoffRequest,
+            ): Result<ContextHandoffResult> = Result.failure(UnsupportedOperationException())
+        }
+        val raceVm = SessionOverviewViewModel(raceRepo)
+        raceVm.bindSession(
+            host = standardDevice.host,
+            sessionId = normalSessionId,
+            offline = false,
+            revoked = false,
+            sessionsAgentsAvailable = true,
+        )
+        await { firstFetchStarted.isCompleted }
+        raceVm.onRealtimeEvent(
+            DeskRealtimeEvent.SessionAgentsUpdated(
+                action = "updated",
+                projectId = projectId,
+                sessionId = normalSessionId,
+                revision = "rev-ws-new",
+                at = "2027-01-02T01:02:00.000Z",
+                timestampEpochMs = 1L,
+            ),
+        )
+        firstFetchGate.complete(Unit)
+        await { !raceVm.state.value.agents.isLoading && raceVm.state.value.agents.revision == "rev-ws-new" }
+        assertEquals("rev-ws-new", raceVm.state.value.agents.revision)
+        raceVm.openAgentsSheet()
+        await { !raceVm.state.value.agents.available && !raceVm.state.value.agentsSheetOpen }
+        val callsAfterUnavailable = raceCalls.get()
+        raceVm.refreshSessionAgents()
+        raceVm.loadMoreSessionAgents()
+        assertEquals(callsAfterUnavailable, raceCalls.get())
+
+        val all32Reasons = listOf(
+            "superseded",
+            "turn",
+            "approval",
+            "usage_limit",
+            "declined",
+            "question",
+            "result",
+            "dependency",
+            "slot",
+            "host_hold",
+            "turn_failed",
+            "start_unknown",
+            "estop",
+            "user",
+            "server_restarted",
+            "turn_interrupted",
+            "no_result",
+            "run_needs_you",
+            "run_blocked",
+            "start_failed",
+            "run_failed",
+            "cancelled",
+            "send",
+            "send_check",
+            "provider_mcp_unsupported",
+            "worker_permission",
+            "worker_not_attached",
+            "provider_disabled",
+            "unknown_provider",
+            "unsupported_af_coding_provider",
+            "provider_not_selected",
+            "withdrawn",
+        )
+        val hangulRegex = Regex("[가-힣]")
+        all32Reasons.forEach { reasonCode ->
+            val label = SessionAgentItem(key = "k-$reasonCode", title = "t", reason = reasonCode).reasonLabelKo()
+            assertTrue("expected Korean label for $reasonCode, got $label", label != null && hangulRegex.containsMatchIn(label))
+            assertTrue("raw code leaked for $reasonCode: $label", label != reasonCode)
+        }
+        assertEquals("확인 필요", SessionAgentItem(key = "k-unknown", title = "t", reason = "totally_unknown_code").reasonLabelKo())
+        assertFalse(SessionAgentTarget.Run("run-1").isNavigable)
+        assertTrue(SessionAgentTarget.Session(normalSessionId).isNavigable)
+        assertTrue(SessionAgentTarget.Task(pmSessionId, "slice-1").isNavigable)
+        assertTrue(SessionAgentTarget.Teammate(normalSessionId, "child-1").isNavigable)
+        assertFalse(SessionAgentTarget.Teammate(normalSessionId, null).isNavigable)
+
+        val detailBeforeHandoff = runBlocking { standardDevice.sessions.loadSession(normalSessionId).getOrThrow() }
+        val baseProvider = requireNotNull(detailBeforeHandoff.session.provider)
+        call(
+            "PATCH",
+            "/api/settings",
+            """{"providers":{"allowlist":[{"provider":"$baseProvider","model":"model-b","account":"default"},{"provider":"$baseProvider","model":"model-c","account":"default"},{"provider":"$baseProvider","model":"model-d","account":"default"}]}}""",
+        )
+
+        val localReadonlyHandoff = runBlocking {
+            readonlyDevice.overview.contextHandoff(
+                readonlyDevice.host,
+                normalSessionId,
+                ContextHandoffRequest(provider = baseProvider, model = "model-b"),
+            )
+        }.exceptionOrNull() as ContextHandoffException
+        assertEquals(403, localReadonlyHandoff.httpStatus)
+        assertEquals("readonly_forbidden", localReadonlyHandoff.errorCode)
+        assertTrue(readonlyDevice.answered.none { it.contains("/context-handoff") })
+
+        val serverReadonlyHandoff = runBlocking {
+            staleReadonly.overview.contextHandoff(
+                staleReadonly.host,
+                normalSessionId,
+                ContextHandoffRequest(provider = baseProvider, model = "model-b"),
+            )
+        }.exceptionOrNull() as ContextHandoffException
+        assertEquals(403, serverReadonlyHandoff.httpStatus)
+        assertTrue(serverReadonlyHandoff.errorCode in setOf("readonly_forbidden", "forbidden"))
+        assertTrue(staleReadonly.answered.any { it == "403 /api/sessions/$normalSessionId/context-handoff" })
+
+        val syntheticSecret = listOf("sk", "ant", "api03", "TestSecretValue1234567890abcdefghij").joinToString("-")
+        val secretHandoffErr = runBlocking {
+            standardDevice.overview.contextHandoff(
+                standardDevice.host,
+                normalSessionId,
+                ContextHandoffRequest(provider = baseProvider, model = "model-b", note = "token=$syntheticSecret"),
+            )
+        }.exceptionOrNull() as ContextHandoffException
+        assertEquals(400, secretHandoffErr.httpStatus)
+        assertEquals("secret_detected", secretHandoffErr.errorCode)
+        assertTrue(secretHandoffErr.message.contains("민감"))
+
+        sqlite("UPDATE sessions SET status='running' WHERE id='$normalSessionId';")
+        val turnRunningErr = runBlocking {
+            standardDevice.overview.contextHandoff(
+                standardDevice.host,
+                normalSessionId,
+                ContextHandoffRequest(provider = baseProvider, model = "model-b"),
+            )
+        }.exceptionOrNull() as ContextHandoffException
+        assertEquals(409, turnRunningErr.httpStatus)
+        assertEquals("turn_running", turnRunningErr.errorCode)
+        sqlite("UPDATE sessions SET status='idle' WHERE id='$normalSessionId';")
+
+        val hop1 = runBlocking {
+            standardDevice.overview.contextHandoff(
+                standardDevice.host,
+                normalSessionId,
+                ContextHandoffRequest(provider = baseProvider, model = "model-b", note = "첫 인계 메모"),
+            ).getOrThrow()
+        }
+        val hop2 = runBlocking {
+            standardDevice.overview.contextHandoff(
+                standardDevice.host,
+                normalSessionId,
+                ContextHandoffRequest(provider = baseProvider, model = "model-c"),
+            ).getOrThrow()
+        }
+        val hop3 = runBlocking {
+            standardDevice.overview.contextHandoff(
+                standardDevice.host,
+                normalSessionId,
+                ContextHandoffRequest(provider = baseProvider, model = "model-d"),
+            ).getOrThrow()
+        }
+        assertEquals(1, hop1.contextHandoff.seqIndex)
+        assertEquals(2, hop2.contextHandoff.seqIndex)
+        assertEquals(3, hop3.contextHandoff.seqIndex)
+        assertEquals(4, hop3.contextHandoff.chain.size)
+        assertEquals("model-d", hop3.contextHandoff.target.model)
+        assertTrue(hop3.contextHandoff.chain.all { it.accountDisplayName == null })
+
+        val reloadedHandoff = runBlocking { standardDevice.sessions.loadSession(normalSessionId).getOrThrow() }
+        assertEquals(3, reloadedHandoff.session.contextHandoff?.seqIndex)
+        assertTrue(
+            reloadedHandoff.messages.any {
+                it.noticeCode == SESSION_CONTEXT_HANDOFF_NOTICE_CODE && it.contextHandoff?.seqIndex == 3
+            },
+        )
+
+        val liveSession = reloadedHandoff.session
+        assertFalse(HANDOFF_FORK_SUPPORTED_ON_MOBILE)
+        assertTrue(
+            SessionContextHandoffPolicy.evaluate(
+                sessionsHandoffAvailable = true,
+                online = true,
+                authExpired = false,
+                scope = MobileScope.MOBILE_STANDARD.wire,
+                session = liveSession,
+            ).let { it.allowed && !it.handoffForkSupported },
+        )
+        assertEquals(
+            "capability_unavailable",
+            SessionContextHandoffPolicy.evaluate(
+                sessionsHandoffAvailable = false,
+                online = true,
+                authExpired = false,
+                scope = MobileScope.MOBILE_STANDARD.wire,
+                session = liveSession,
+            ).blockedCode,
+        )
+        assertEquals(
+            "offline",
+            SessionContextHandoffPolicy.evaluate(
+                sessionsHandoffAvailable = true,
+                online = false,
+                authExpired = false,
+                scope = MobileScope.MOBILE_STANDARD.wire,
+                session = liveSession,
+            ).blockedCode,
+        )
+        assertEquals(
+            "readonly_forbidden",
+            SessionContextHandoffPolicy.evaluate(
+                sessionsHandoffAvailable = true,
+                online = true,
+                authExpired = false,
+                scope = MobileScope.MOBILE_READONLY.wire,
+                session = liveSession,
+            ).blockedCode,
+        )
+        listOf("queued", "starting", "running", "waiting").forEach { busyStatus ->
+            assertEquals(
+                "turn_running",
+                SessionContextHandoffPolicy.evaluate(
+                    sessionsHandoffAvailable = true,
+                    online = true,
+                    authExpired = false,
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    session = liveSession.copy(status = busyStatus),
+                ).blockedCode,
+            )
+        }
+
+        val evidenceDir = (
+            System.getenv("AF_BATCH5_EVIDENCE_DIR")
+                ?: System.getProperty("af.batch5.evidence.dir")
+                ?: System.getenv("AF_EVIDENCE_DIR")
+                ?: System.getProperty("af.evidence.dir")
+            )
+            ?.takeIf { it.isNotBlank() }
+            ?.let(::File)
+        var darkThemeMode by mutableStateOf(false)
+        var narrowSurface by mutableStateOf("handoff")
+        val narrowOpenedTargets = mutableListOf<SessionAgentTarget>()
+
+        fun captureNarrowPair(baseName: String) {
+            val outDir = evidenceDir ?: return
+            outDir.mkdirs()
+            listOf(false to "light", true to "dark").forEach { (dark, suffix) ->
+                compose.runOnIdle { darkThemeMode = dark }
+                compose.waitForIdle()
+                val bitmap = compose.runOnIdle {
+                    val views = WindowInspector.getGlobalWindowViews().filter { it.width > 0 && it.height > 0 }
+                    val rootView = views.first()
+                    val rootLoc = IntArray(2)
+                    rootView.getLocationOnScreen(rootLoc)
+                    Bitmap.createBitmap(rootView.width, rootView.height, Bitmap.Config.ARGB_8888).also { bmp ->
+                        val canvas = Canvas(bmp)
+                        views.forEach { view ->
+                            val loc = IntArray(2)
+                            view.getLocationOnScreen(loc)
+                            canvas.save()
+                            canvas.translate((loc[0] - rootLoc[0]).toFloat(), (loc[1] - rootLoc[1]).toFloat())
+                            view.draw(canvas)
+                            canvas.restore()
+                        }
+                    }
+                }
+                FileOutputStream(File(outDir, "$baseName-320dp-$suffix.png")).use { out ->
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+            }
+            compose.runOnIdle { darkThemeMode = false }
+            compose.waitForIdle()
+        }
+
+        val liveNotice = reloadedHandoff.messages.last {
+            it.noticeCode == SESSION_CONTEXT_HANDOFF_NOTICE_CODE && it.contextHandoff != null
+        }
+        val narrowAgentsPage = page1.copy(
+            items = listOf(
+                SessionAgentItem(
+                    key = "narrow-task-ok",
+                    kind = SessionAgentKind.TASK,
+                    status = SessionAgentStatus.RUNNING,
+                    title = "문서 요약 작업",
+                    provider = baseProvider,
+                    model = "model-d",
+                    reason = "approval",
+                    target = SessionAgentTarget.Task(pmSessionId, "slice-narrow"),
+                ),
+                SessionAgentItem(
+                    key = "narrow-run-disabled",
+                    kind = SessionAgentKind.TASK,
+                    status = SessionAgentStatus.BLOCKED,
+                    title = "실행기 미지원 항목",
+                    provider = baseProvider,
+                    reason = "unsupported_af_coding_provider",
+                    target = SessionAgentTarget.Run("run-disabled-320"),
+                ),
+            ),
+        )
+        compose.setContent {
+            AgentFlowTheme(darkTheme = darkThemeMode) {
+                CompositionLocalProvider(LocalCursorBlinkEnabled provides false) {
+                    Surface(
+                        modifier = Modifier.fillMaxSize(),
+                        color = AgentFlowTokens.colors.bg,
+                    ) {
+                        if (narrowSurface == "overview") {
+                            HostResourcesSheetBody(
+                                state = HostResourcesUiState(sheetOpen = true),
+                                currentProjectId = projectId,
+                                overview = SessionOverviewBindings(
+                                    sessionStatusLabel = "대기 중",
+                                    data = SessionOverviewData(sessionId = normalSessionId),
+                                    sessionAgentsAvailable = true,
+                                    sessionAgentsPage = page1,
+                                    sessionAgentsLoadedCount = 50,
+                                    onOpenAgents = {},
+                                ),
+                            )
+                        } else {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(AgentFlowSpacing.s3u),
+                                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+                            ) {
+                                when (narrowSurface) {
+                                    "handoff" -> {
+                                        SessionMessageRow(
+                                            message = liveNotice,
+                                            onChoiceSubmit = null,
+                                        )
+                                        NaraModelHandoffDivider(
+                                            state = NaraModelHandoffState(
+                                                hops = listOf(
+                                                    NaraModelHandoffHop(baseProvider, baseProvider, "model-c"),
+                                                    NaraModelHandoffHop(baseProvider, baseProvider, "model-d"),
+                                                ),
+                                                status = NaraModelHandoffStatus.FAILED,
+                                                failureReason = "인계 메모에 민감한 정보가 들어 있어 저장할 수 없어요.",
+                                            ),
+                                            onCancelChange = {},
+                                            onRetry = {},
+                                        )
+                                    }
+                                    else -> {
+                                        SessionAgentsSheetBody(
+                                            scope = SessionAgentsScope.PAST,
+                                            page = narrowAgentsPage,
+                                            items = narrowAgentsPage.items + page1.items.drop(2),
+                                            isLoading = false,
+                                            isLoadingMore = false,
+                                            errorMessage = null,
+                                            staleReloadNotice = "목록이 바뀌어 처음부터 다시 불러왔어요.",
+                                            onSelectScope = {},
+                                            onLoadMore = {},
+                                            onRetry = {},
+                                            onOpenTarget = { narrowOpenedTargets += it },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        compose.waitForIdle()
+        captureNarrowPair("batch5-context-handoff")
+        compose.onNodeWithTag("session-notice-context_handoff").assertIsDisplayed()
+        compose.onNodeWithTag("nara-model-handoff-divider").assertIsDisplayed()
+        compose.onNodeWithTag("nara-model-handoff-failed").assertIsDisplayed()
+
+        compose.runOnIdle { narrowSurface = "agents" }
+        compose.waitForIdle()
+        captureNarrowPair("batch5-session-agents")
+        compose.onNodeWithTag("session-agent-item-narrow-task-ok").performScrollTo().performClick()
+        compose.onNodeWithTag("session-agent-item-narrow-run-disabled").performScrollTo().performClick()
+        assertEquals(
+            listOf<SessionAgentTarget>(SessionAgentTarget.Task(pmSessionId, "slice-narrow")),
+            narrowOpenedTargets,
+        )
+
+        compose.runOnIdle { narrowSurface = "overview" }
+        compose.waitForIdle()
+        captureNarrowPair("batch5-overview-agents")
+        compose.onNodeWithTag("overview-agents-row").assertIsDisplayed()
+        compose.onAllNodesWithText("이전 50+", substring = true)[0].assertIsDisplayed()
     }
 }
 

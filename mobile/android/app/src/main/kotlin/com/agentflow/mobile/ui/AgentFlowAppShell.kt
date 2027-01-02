@@ -81,6 +81,7 @@ import com.agentflow.mobile.ui.components.HostResourcesSheet
 import com.agentflow.mobile.ui.components.HostResourcesSheetBody
 import com.agentflow.mobile.ui.components.NaraResponsiveNavPane
 import com.agentflow.mobile.ui.components.OverviewHostSwitcherSheet
+import com.agentflow.mobile.ui.components.SessionAgentsSheet
 import com.agentflow.mobile.ui.components.SessionArtifactsSheet
 import com.agentflow.mobile.ui.components.SessionFlowSheet
 import com.agentflow.mobile.ui.components.SessionGithubSheet
@@ -1086,6 +1087,7 @@ fun AgentFlowAppShell(
         liveSurfaceViewModel.openOverlay()
     }
     val sessionSchedulesAvailable = snapshot?.sessionSchedulesAvailable == true
+    val sessionsAgentsAvailable = snapshot?.sessionsAgentsAvailable == true
     LaunchedEffect(
         activeHost?.id,
         activeHost?.displayName,
@@ -1097,6 +1099,7 @@ fun AgentFlowAppShell(
         homeState.authExpired,
         hostResourcesOffline,
         sessionSchedulesAvailable,
+        sessionsAgentsAvailable,
     ) {
         sessionOverviewViewModel.bindSession(
             host = activeHost?.takeUnless { homeState.authExpired },
@@ -1104,6 +1107,7 @@ fun AgentFlowAppShell(
             offline = hostResourcesOffline,
             revoked = homeState.authExpired,
             schedulesAvailable = sessionSchedulesAvailable,
+            sessionsAgentsAvailable = sessionsAgentsAvailable,
         )
     }
     var overviewInitialSyncSkipped by remember(activeSessionId) { mutableStateOf(true) }
@@ -1177,6 +1181,34 @@ fun AgentFlowAppShell(
         runningAgentsCount = runningAgentsCount,
         totalAgentsCount = activeSessionSubagents.size,
         failedAgentsCount = failedAgentsCount,
+        sessionAgentsAvailable = sessionsAgentsAvailable && sessionOverviewState.agents.available,
+        sessionAgentsPage = sessionOverviewState.agents.page.takeIf {
+            sessionsAgentsAvailable &&
+                sessionOverviewState.agents.available &&
+                activeSessionId != null &&
+                sessionOverviewState.sessionId == activeSessionId
+        },
+        sessionAgentsLoadedCount = if (
+            sessionsAgentsAvailable &&
+            sessionOverviewState.agents.available &&
+            activeSessionId != null &&
+            sessionOverviewState.sessionId == activeSessionId
+        ) {
+            sessionOverviewState.agents.items.size
+        } else {
+            0
+        },
+        sessionAgentsLoading = sessionsAgentsAvailable &&
+            sessionOverviewState.agents.available &&
+            activeSessionId != null &&
+            sessionOverviewState.sessionId == activeSessionId &&
+            sessionOverviewState.agents.isLoading,
+        sessionAgentsError = sessionOverviewState.agents.errorMessage.takeIf {
+            sessionsAgentsAvailable &&
+                sessionOverviewState.agents.available &&
+                activeSessionId != null &&
+                sessionOverviewState.sessionId == activeSessionId
+        },
         backgroundWorkSummary = backgroundWorkSummary,
         liveSurfaceDeviceName = activeLiveSurfaceDeviceName,
         onSwitchHost = {
@@ -1217,7 +1249,7 @@ fun AgentFlowAppShell(
         } else {
             null
         },
-        onOpenAgents = if (activeSessionSubagents.isNotEmpty()) {
+        onOpenAgents = if (sessionsAgentsAvailable && sessionOverviewState.agents.available) {
             {
                 hostResourcesViewModel.closeSheet()
                 sessionOverviewViewModel.openAgentsSheet()
@@ -2540,8 +2572,17 @@ fun AgentFlowAppShell(
                                     nextSelection = selection,
                                 )
                                 val targetHost = activeHost
-                                projectSessionViewModel.selectModel(selection)
-                                if (allowEdit &&
+                                val handledByContextHandoff = projectSessionViewModel.selectModelOrContextHandoff(
+                                    selection = selection,
+                                    sessionsHandoffAvailable = snapshot?.sessionsHandoffAvailable == true,
+                                    online = !sessionOffline && sessionSynced,
+                                    authExpired = homeState.authExpired,
+                                    scope = sessionPermissionScope,
+                                    estopActive = snapshot?.estop?.active == true,
+                                    providers = providerDirectory,
+                                )
+                                if (!handledByContextHandoff &&
+                                    allowEdit &&
                                     targetHost != null &&
                                     transition.shouldPersist &&
                                     key.sessionId.isNotBlank()
@@ -2631,6 +2672,15 @@ fun AgentFlowAppShell(
                             followupsSendOnClick = snapshot?.followupsSendOnClick ?: false,
                             onSendFollowup = { projectSessionViewModel.sendFollowup(it, providerDirectory) },
                             onCancelModelHandoff = projectSessionViewModel::cancelModelHandoff,
+                            onRetryModelHandoff = {
+                                projectSessionViewModel.retryModelHandoff(
+                                    sessionsHandoffAvailable = snapshot?.sessionsHandoffAvailable == true,
+                                    online = !sessionOffline && sessionSynced,
+                                    authExpired = homeState.authExpired,
+                                    scope = sessionPermissionScope,
+                                    estopActive = snapshot?.estop?.active == true,
+                                )
+                            },
                             hostName = activeHost?.displayName.orEmpty(),
                             lastReceivedAt = snapshot?.generatedAt,
                             compactAction = {
@@ -3962,92 +4012,52 @@ fun AgentFlowAppShell(
                 onDismiss = sessionOverviewViewModel::closeSchedulesSheet,
             )
         }
-        if (sessionOverviewState.agentsSheetOpen && activeSessionId != null && activeSessionSubagents.isNotEmpty()) {
-            val sessionSynced = projectSessionState.sessionId == activeSessionId
-            val sessionOffline = homeState.isHostOffline ||
-                projectSessionState.isConnectionLost ||
-                (!homeState.authExpired && HomeBriefingHelpers.isConnectivityError(projectSessionState.errorMessage))
-            val sessionScope = homeState.hostPermissionScope(qaState.activeScope)
-            val canStopAgents = sessionSynced &&
-                com.agentflow.mobile.core.model.MobileScope.isMobileOwner(sessionScope) &&
-                projectSessionState.session?.isArchived != true
-            val agentRows = activeSessionSubagents.map { item ->
-                val isStopping = item.itemId in projectSessionState.subagents.stoppingItemIds
-                val isStopRequested = item.itemId in projectSessionState.subagents.stopRequestedItemIds
-                val isStopUnknown = item.itemId in projectSessionState.subagents.stopUnknownItemIds
-                val canStop = com.agentflow.mobile.core.model.SubagentControlPolicy.canShowStopControl(
-                    item = item,
-                    canWrite = canStopAgents,
-                    isOffline = sessionOffline,
-                    authExpired = homeState.authExpired,
-                    isArchived = projectSessionState.session?.isArchived == true,
-                    isStopping = isStopping,
-                    isStopRequested = isStopRequested,
-                    isStopUnknown = isStopUnknown,
-                    parentTurnActive = activeSessionParentTurnActive,
-                )
-                val effectivelyUnconfirmed = item.isEffectivelyUnconfirmed(activeSessionParentTurnActive)
-                val effectiveStatusLabel = item.effectiveStatusLabelKo(activeSessionParentTurnActive)
-                val status = when {
-                    effectivelyUnconfirmed ->
-                        com.agentflow.mobile.core.designsystem.components.nara.NaraAgentItemStatus.STOPPED
-                    item.status == com.agentflow.mobile.core.model.SubagentStatus.IN_PROGRESS && item.waiting != null ->
-                        com.agentflow.mobile.core.designsystem.components.nara.NaraAgentItemStatus.STOPPED
-                    item.status == com.agentflow.mobile.core.model.SubagentStatus.IN_PROGRESS ->
-                        com.agentflow.mobile.core.designsystem.components.nara.NaraAgentItemStatus.RUNNING
-                    item.status == com.agentflow.mobile.core.model.SubagentStatus.COMPLETED ->
-                        com.agentflow.mobile.core.designsystem.components.nara.NaraAgentItemStatus.DONE
-                    item.status == com.agentflow.mobile.core.model.SubagentStatus.CANCELLED ->
-                        com.agentflow.mobile.core.designsystem.components.nara.NaraAgentItemStatus.STOPPED
-                    item.status == com.agentflow.mobile.core.model.SubagentStatus.FAILED ->
-                        com.agentflow.mobile.core.designsystem.components.nara.NaraAgentItemStatus.FAILED
-                    else ->
-                        com.agentflow.mobile.core.designsystem.components.nara.NaraAgentItemStatus.STOPPED
-                }
-                val notice = projectSessionState.subagents.noticesByItemId[item.itemId]
-                val statusNote = when {
-                    isStopUnknown -> com.agentflow.mobile.ui.screens.NaraStoppedWorkCopy.STOP_UNKNOWN
-                    isStopRequested -> com.agentflow.mobile.ui.screens.NaraStoppedWorkCopy.STOP_REQUESTED
-                    item.isActivelyRunning(activeSessionParentTurnActive) &&
-                        !canStop && !isStopping -> "관찰 전용"
-                    else -> null
-                }
-                com.agentflow.mobile.core.designsystem.components.nara.NaraAgentRowItem(
-                    id = item.itemId,
-                    title = item.title,
-                    status = status,
-                    meta = listOfNotNull(
-                        effectiveStatusLabel,
-                        if (!effectivelyUnconfirmed && item.status != com.agentflow.mobile.core.model.SubagentStatus.IN_PROGRESS) {
-                            item.waiting?.labelKo
-                        } else {
-                            null
-                        },
-                        item.model?.takeIf { it.isNotBlank() },
-                        item.agentType?.takeIf { it.isNotBlank() },
-                    ).joinToString(" · "),
-                    detailFields = listOfNotNull(
-                        "상태" to effectiveStatusLabel,
-                        if (!effectivelyUnconfirmed) item.waiting?.let { "대기 사유" to it.labelKo } else null,
-                        if (effectivelyUnconfirmed) "확인 상태" to "확인할 수 없음" else null,
-                        item.model?.takeIf { it.isNotBlank() }?.let { "모델" to it },
-                        item.agentType?.takeIf { it.isNotBlank() }?.let { "유형" to it },
-                        item.summary?.takeIf { it.isNotBlank() }?.let { "요약" to it },
-                    ),
-                    canStop = canStop,
-                    isStopping = isStopping,
-                    statusNote = statusNote,
-                    noticeMessage = notice?.message,
-                    isNoticeError = notice?.isError == true,
-                )
-            }
-            com.agentflow.mobile.core.designsystem.components.nara.NaraAgentsSheet(
-                items = agentRows,
+        if (sessionOverviewState.agentsSheetOpen &&
+            activeSessionId != null &&
+            sessionsAgentsAvailable &&
+            sessionOverviewState.agents.available
+        ) {
+            val agentsState = sessionOverviewState.agents
+            SessionAgentsSheet(
+                scope = agentsState.scope,
+                page = agentsState.page,
+                items = agentsState.items,
+                isLoading = agentsState.isLoading,
+                isLoadingMore = agentsState.isLoadingMore,
+                errorMessage = agentsState.errorMessage,
+                staleReloadNotice = agentsState.staleReloadNotice,
+                onSelectScope = sessionOverviewViewModel::selectAgentsScope,
+                onLoadMore = sessionOverviewViewModel::loadMoreSessionAgents,
+                onRetry = sessionOverviewViewModel::refreshSessionAgents,
+                onOpenTarget = { target ->
+                    if (!target.isNavigable) return@SessionAgentsSheet
+                    sessionOverviewViewModel.closeAgentsSheet()
+                    when (target) {
+                        is com.agentflow.mobile.core.model.SessionAgentTarget.Session ->
+                            openSession(target.sessionId, "")
+                        is com.agentflow.mobile.core.model.SessionAgentTarget.Run -> Unit
+                        is com.agentflow.mobile.core.model.SessionAgentTarget.Task -> {
+                            val currentPmState = pmWorkTasksViewModel.state.value
+                            val matchedTask = currentPmState.tasks.firstOrNull { it.id == target.taskId }
+                            val taskSessionId = matchedTask?.sessionId?.takeIf { it.isNotBlank() }
+                            if (taskSessionId != null) {
+                                pmWorkTasksViewModel.openTask(target.taskId)
+                                openSession(taskSessionId, "")
+                            } else {
+                                openSession(target.sessionId, "")
+                            }
+                        }
+                        is com.agentflow.mobile.core.model.SessionAgentTarget.Teammate ->
+                            push(
+                                AppDestination.ProjectSession(
+                                    sessionId = target.sessionId,
+                                    projectName = "",
+                                    focusItemId = target.itemId,
+                                ),
+                            )
+                    }
+                },
                 onDismiss = sessionOverviewViewModel::closeAgentsSheet,
-                onStopAgent = projectSessionViewModel.subagentActions.onStopSubagent,
-                onDismissNotice = projectSessionViewModel.subagentActions.onDismissNotice,
-                sheetId = "overview-subagents:$activeSessionId",
-                listTestTag = "overview-subagents-sheet",
             )
         }
         if (sessionOverviewState.todoSheetOpen &&

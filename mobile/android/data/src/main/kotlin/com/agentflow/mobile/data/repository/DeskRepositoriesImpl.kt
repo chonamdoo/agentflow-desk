@@ -41,6 +41,7 @@ import com.agentflow.mobile.data.mapper.approvalsWithStoppedRuns
 import com.agentflow.mobile.data.mapper.ParallelReviewMapper
 import com.agentflow.mobile.data.mapper.PmWorkTasksMapper
 import com.agentflow.mobile.data.mapper.SessionDerivedActionMapper
+import com.agentflow.mobile.data.mapper.SessionOverviewMapper
 import com.agentflow.mobile.data.mapper.SideChatCapabilityMapper
 import com.agentflow.mobile.data.mapper.mapProviderDirectory
 import com.agentflow.mobile.domain.approval.ApprovalDispatchLedger
@@ -645,6 +646,8 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     projectlessSessions = DeskMappers.mapProjectlessSessions(snapBody.sessions, snapBody.af),
                     pmWorkTasksAvailable = PmWorkTasksMapper.isAvailable(snapBody.capabilities),
                     sessionSchedulesAvailable = com.agentflow.mobile.data.mapper.SessionOverviewMapper.isSessionSchedulesAvailable(snapBody.capabilities),
+                    sessionsHandoffAvailable = DeskMappers.isSessionsHandoffAvailable(snapBody.capabilities),
+                    sessionsAgentsAvailable = SessionOverviewMapper.isSessionAgentsAvailable(snapBody.capabilities),
                 ),
             )
         } catch (ce: CancellationException) {

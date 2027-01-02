@@ -301,6 +301,283 @@ data class SessionOverviewData(
     val artifactsRefreshFailed: Boolean = false,
 )
 
+const val SESSION_AGENTS_CAPABILITY_ID: String = "sessions.agents"
+const val SESSION_AGENTS_SCHEMA: String = "desk-session-agents/1"
+
+enum class SessionAgentsScope(
+    val wire: String,
+    val tabLabelKo: String,
+    val headingKo: String,
+) {
+    ACTIVE("active", "작업 중", "작업 중인 에이전트"),
+    PAST("past", "이전 실행", "이전 실행");
+
+    companion object {
+        fun fromWire(raw: String?): SessionAgentsScope = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+            "past" -> PAST
+            else -> ACTIVE
+        }
+    }
+}
+
+enum class SessionAgentsObservation(val wire: String) {
+    OBSERVED("observed"),
+    UNSUPPORTED("unsupported"),
+    UNOBSERVABLE("unobservable");
+
+    companion object {
+        fun fromWire(raw: String?): SessionAgentsObservation = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+            "observed" -> OBSERVED
+            "unsupported" -> UNSUPPORTED
+            else -> UNOBSERVABLE
+        }
+    }
+}
+
+enum class SessionAgentKind(
+    val wire: String,
+    val labelKo: String,
+) {
+    TEAMMATE("teammate", "팀원"),
+    TASK("task", "작업"),
+    UNKNOWN("unknown", "에이전트");
+
+    companion object {
+        fun fromWire(raw: String?): SessionAgentKind = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+            "teammate" -> TEAMMATE
+            "task" -> TASK
+            else -> UNKNOWN
+        }
+    }
+}
+
+enum class SessionAgentStatus(
+    val wire: String,
+    val labelKo: String,
+    val isActive: Boolean,
+    val tone: StatusTone,
+) {
+    RUNNING("running", "작업 중", true, StatusTone.RUNNING),
+    WAITING("waiting", "대기 중", true, StatusTone.NEEDS),
+    BLOCKED("blocked", "막힘", true, StatusTone.NEEDS),
+    DONE("done", "완료", false, StatusTone.DONE),
+    FAILED("failed", "실패", false, StatusTone.FAILED),
+    CANCELLED("cancelled", "취소됨", false, StatusTone.IDLE),
+    UNCONFIRMED("unconfirmed", "미확인", false, StatusTone.NEEDS),
+    UNKNOWN("unknown", "확인 필요", false, StatusTone.IDLE);
+
+    companion object {
+        fun fromWire(raw: String?): SessionAgentStatus = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+            "running" -> RUNNING
+            "waiting" -> WAITING
+            "blocked" -> BLOCKED
+            "done" -> DONE
+            "failed" -> FAILED
+            "cancelled", "canceled" -> CANCELLED
+            "unconfirmed" -> UNCONFIRMED
+            else -> UNKNOWN
+        }
+    }
+}
+
+@Immutable
+data class SessionAgentCounts(
+    val running: Int = 0,
+    val waiting: Int = 0,
+    val blocked: Int = 0,
+    val done: Int = 0,
+    val failed: Int = 0,
+    val cancelled: Int = 0,
+    val unconfirmed: Int = 0,
+    val active: Int = 0,
+    val past: Int = 0,
+    val total: Int = 0,
+)
+
+@Immutable
+sealed interface SessionAgentTarget {
+    val isNavigable: Boolean
+        get() = when (this) {
+            is Session -> sessionId.isNotBlank()
+            is Task -> sessionId.isNotBlank() && taskId.isNotBlank()
+            is Teammate -> sessionId.isNotBlank() && !threadId.isNullOrBlank()
+            is Run -> false
+        }
+
+    @Immutable
+    data class Session(val sessionId: String) : SessionAgentTarget
+
+    @Immutable
+    data class Run(val runId: String) : SessionAgentTarget
+
+    @Immutable
+    data class Task(
+        val sessionId: String,
+        val taskId: String,
+    ) : SessionAgentTarget
+
+    @Immutable
+    data class Teammate(
+        val sessionId: String,
+        val threadId: String? = null,
+        val turnId: String? = null,
+        val itemId: String? = null,
+    ) : SessionAgentTarget
+}
+
+@Immutable
+data class SessionAgentItem(
+    val key: String,
+    val parentKey: String? = null,
+    val kind: SessionAgentKind = SessionAgentKind.UNKNOWN,
+    val status: SessionAgentStatus = SessionAgentStatus.UNKNOWN,
+    val title: String,
+    val role: String? = null,
+    val provider: String = "",
+    val model: String? = null,
+    val reason: String? = null,
+    val detail: String? = null,
+    val attempt: Int? = null,
+    val startedAt: String? = null,
+    val endedAt: String? = null,
+    val unobserved: List<String> = emptyList(),
+    val target: SessionAgentTarget? = null,
+    val accountLabel: String? = null,
+) {
+    val hasUnobservedChildren: Boolean
+        get() = unobserved.any { it.equals("children", ignoreCase = true) }
+
+    val hasNavigableTarget: Boolean
+        get() = target?.isNavigable == true
+
+    fun reasonLabelKo(): String? = when (reason?.trim()?.lowercase(Locale.ROOT)) {
+        null, "" -> null
+        "superseded" -> "새 시도로 대체됨"
+        "turn" -> "차례 대기"
+        "approval" -> "승인 대기"
+        "usage_limit" -> "사용량 한도"
+        "declined" -> "거절됨"
+        "question" -> "질문 대기"
+        "result" -> "결과 확인 대기"
+        "dependency" -> "선행 작업 대기"
+        "slot" -> "실행 자리 대기"
+        "host_hold" -> "실행 대기"
+        "turn_failed" -> "실행 실패"
+        "start_unknown" -> "시작 미확인"
+        "estop" -> "긴급 중지"
+        "user" -> "사용자 일시 정지"
+        "server_restarted" -> "서버 재시작"
+        "turn_interrupted" -> "실행 중단됨"
+        "no_result" -> "제출된 결과 없음"
+        "run_needs_you" -> "사용자 확인 필요"
+        "run_blocked" -> "실행 막힘"
+        "start_failed" -> "시작 실패"
+        "run_failed" -> "작업 실패"
+        "cancelled" -> "취소됨"
+        "send" -> "전달 실패"
+        "send_check" -> "전달 확인 필요"
+        "provider_mcp_unsupported" -> "도구 연결 미지원"
+        "worker_permission" -> "작업자 권한 필요"
+        "worker_not_attached" -> "작업자 연결 끊김"
+        "provider_disabled" -> "프로바이더 비활성화"
+        "unknown_provider" -> "알 수 없는 프로바이더"
+        "unsupported_af_coding_provider" -> "코딩 실행기 미지원"
+        "provider_not_selected" -> "프로바이더 미선택"
+        "withdrawn" -> "철회됨"
+        else -> "확인 필요"
+    }
+}
+
+@Immutable
+data class SessionAgentsPage(
+    val schema: String = SESSION_AGENTS_SCHEMA,
+    val sessionId: String = "",
+    val projectId: String? = null,
+    val scope: SessionAgentsScope = SessionAgentsScope.ACTIVE,
+    val revision: String = "",
+    val observation: SessionAgentsObservation = SessionAgentsObservation.UNOBSERVABLE,
+    val unobserved: List<String> = emptyList(),
+    val counts: SessionAgentCounts? = null,
+    val taskCounts: SessionAgentCounts? = null,
+    val items: List<SessionAgentItem> = emptyList(),
+    val nextCursor: String? = null,
+) {
+    val isCountUnobservable: Boolean
+        get() = observation != SessionAgentsObservation.OBSERVED || counts == null
+
+    fun formatScopeCountBadge(
+        tabScope: SessionAgentsScope,
+        loadedItemsCount: Int = items.size,
+    ): String {
+        if (tabScope == scope && nextCursor != null && loadedItemsCount > 0) {
+            return "${loadedItemsCount}+"
+        }
+        val resolved = counts ?: return ""
+        if (isCountUnobservable) return ""
+        val count = if (tabScope == SessionAgentsScope.ACTIVE) resolved.active else resolved.past
+        return count.toString()
+    }
+
+    fun formatSummaryTrailing(loadedItemsCount: Int = items.size): String {
+        if (isCountUnobservable) return "확인할 수 없음"
+        val resolved = counts ?: return "확인할 수 없음"
+        val loadedCount = loadedItemsCount.coerceAtLeast(items.size)
+        if (nextCursor != null && loadedCount > 0) {
+            return if (scope == SessionAgentsScope.ACTIVE) {
+                if (resolved.past > 0) "작업 중 ${loadedCount}+ · 이전 ${resolved.past}" else "작업 중 ${loadedCount}+"
+            } else {
+                if (resolved.active > 0) "작업 중 ${resolved.active} · 이전 ${loadedCount}+" else "이전 ${loadedCount}+"
+            }
+        }
+        return when {
+            resolved.total <= 0 -> "없음"
+            resolved.active > 0 && resolved.past > 0 -> "작업 중 ${resolved.active} · 이전 ${resolved.past}"
+            resolved.active > 0 -> "작업 중 ${resolved.active}"
+            else -> "이전 ${resolved.past}"
+        }
+    }
+
+    fun formatSummarySubtitle(loadedItemsCount: Int = items.size): String? {
+        val loadedCount = loadedItemsCount.coerceAtLeast(items.size)
+        val parts = buildList {
+            if (counts != null && counts.failed > 0) {
+                add("실패 ${counts.failed}건")
+            }
+            if (isCountUnobservable && nextCursor != null && loadedCount > 0) {
+                add("표시 ${loadedCount}+")
+            }
+            if (isCountUnobservable && taskCounts != null) {
+                add("작업 ${taskCounts.active}/${taskCounts.total}")
+            }
+        }
+        return parts.joinToString(" · ").takeIf { it.isNotEmpty() }
+    }
+
+    fun unobservableBannerReasonKo(): String? = when (observation) {
+        SessionAgentsObservation.UNSUPPORTED ->
+            "이 제공자는 팀원 활동을 알려 주지 않아 전체 수를 확인할 수 없어요."
+        SessionAgentsObservation.UNOBSERVABLE ->
+            "지금은 일부 에이전트 상태를 읽을 수 없어 전체 수를 확인할 수 없어요."
+        SessionAgentsObservation.OBSERVED ->
+            if (counts == null) "일부 에이전트 상태를 확인할 수 없어요." else null
+    }
+}
+
+class SessionAgentsException(
+    val httpStatus: Int,
+    val errorCode: String? = null,
+    override val message: String,
+) : IllegalStateException(message) {
+    val isCursorStale: Boolean
+        get() = httpStatus == 409 && errorCode == "agents_cursor_stale"
+
+    val isInvalidCursor: Boolean
+        get() = httpStatus == 400 && errorCode == "invalid_cursor"
+
+    val isCapabilityUnavailable: Boolean
+        get() = errorCode.equals("capability_unavailable", ignoreCase = true)
+}
+
 object SessionOverviewFormatter {
     private val executableExtensions = setOf(
         "sh", "command", "app", "bash", "zsh", "csh", "ksh", "fish", "tool", "pkg", "dmg", "mpkg",
@@ -458,6 +735,9 @@ object SessionOverviewFormatter {
         }
         return text
     }
+
+    fun formatAgentsSummary(page: SessionAgentsPage?, loadedItemsCount: Int = page?.items?.size ?: 0): String =
+        page?.formatSummaryTrailing(loadedItemsCount) ?: "확인 중…"
 
     fun formatArtifactsCount(artifacts: List<SessionArtifactSummary>): String? {
         if (artifacts.isEmpty()) return null

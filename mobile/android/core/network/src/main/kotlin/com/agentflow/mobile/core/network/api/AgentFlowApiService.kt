@@ -2,6 +2,9 @@ package com.agentflow.mobile.core.network.api
 
 import com.agentflow.mobile.core.network.dto.AfActRequestDto
 import com.agentflow.mobile.core.network.dto.ArtifactResponseDto
+import com.agentflow.mobile.core.network.dto.ContextHandoffRequestDto
+import com.agentflow.mobile.core.network.dto.ContextHandoffResponseDto
+import com.agentflow.mobile.core.network.dto.SessionAgentsResponseDto
 import com.agentflow.mobile.core.network.dto.SessionFlowResponseDto
 import com.agentflow.mobile.core.network.dto.SessionScheduleActionRequestDto
 import com.agentflow.mobile.core.network.dto.SessionScheduleConfirmDraftRequestDto
@@ -345,6 +348,22 @@ interface AgentFlowApiService {
         @Tag host: HostBinding,
         @Path("id") sessionId: String,
     ): Response<SessionSchedulesResponseDto>
+
+    @GET("/api/sessions/{id}/agents")
+    suspend fun getSessionAgents(
+        @Tag host: HostBinding? = null,
+        @Path("id") sessionId: String,
+        @Query("scope") scope: String = "active",
+        @Query("limit") limit: Int = 50,
+        @Query("cursor") cursor: String? = null,
+    ): Response<SessionAgentsResponseDto>
+
+    @POST("/api/sessions/{id}/context-handoff")
+    suspend fun contextHandoffSession(
+        @Tag host: HostBinding? = null,
+        @Path("id") sessionId: String,
+        @Body request: ContextHandoffRequestDto,
+    ): Response<ContextHandoffResponseDto>
 
     @POST("/api/sessions/{id}/schedule-drafts/{draftId}/confirm")
     suspend fun confirmSessionScheduleDraft(

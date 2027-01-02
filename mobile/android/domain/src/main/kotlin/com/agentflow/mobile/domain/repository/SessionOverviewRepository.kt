@@ -1,7 +1,11 @@
 package com.agentflow.mobile.domain.repository
 
 import com.agentflow.mobile.core.model.ArtifactHtmlPreview
+import com.agentflow.mobile.core.model.ContextHandoffRequest
+import com.agentflow.mobile.core.model.ContextHandoffResult
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.SessionAgentsPage
+import com.agentflow.mobile.core.model.SessionAgentsScope
 import com.agentflow.mobile.core.model.SessionArtifactPreview
 import com.agentflow.mobile.core.model.SessionArtifactSummary
 import com.agentflow.mobile.core.model.SessionOverviewData
@@ -79,4 +83,20 @@ interface SessionOverviewRepository {
         schedule: SessionScheduleItem,
     ): Result<SessionScheduleMutationResult> =
         Result.failure(UnsupportedOperationException("스레드 자동화를 지원하지 않아요."))
+
+    suspend fun loadSessionAgents(
+        host: HostProfile,
+        sessionId: String,
+        scope: SessionAgentsScope = SessionAgentsScope.ACTIVE,
+        limit: Int = 50,
+        cursor: String? = null,
+    ): Result<SessionAgentsPage> =
+        Result.failure(UnsupportedOperationException("에이전트 목록을 지원하지 않아요."))
+
+    suspend fun contextHandoff(
+        host: HostProfile,
+        sessionId: String,
+        request: ContextHandoffRequest,
+    ): Result<ContextHandoffResult> =
+        Result.failure(UnsupportedOperationException("컨텍스트 인계를 지원하지 않아요."))
 }
