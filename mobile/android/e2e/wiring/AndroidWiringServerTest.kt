@@ -854,10 +854,17 @@ class AndroidWiringServerTest : WiringServerCase() {
             }
             val readonlyHosts = InMemoryHostRepository(listOf(readonlyDevice.host), readonlyToken)
             val readonlyExpiry = SessionExpiry()
-            val readonlyRetrofit = NetworkModule.provideRetrofit(
-                NetworkModule.provideOkHttpClient(DynamicHostInterceptor(readonlyRegistry)),
-                json,
-            )
+            val readonlyWriteStatuses = mutableListOf<Int>()
+            val readonlyClient = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(readonlyRegistry))
+                .newBuilder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val resp = chain.proceed(req)
+                    if (req.method != "GET") readonlyWriteStatuses += resp.code
+                    resp
+                }
+                .build()
+            val readonlyRetrofit = NetworkModule.provideRetrofit(readonlyClient, json)
             val readonlyApi = NetworkModule.provideApiService(readonlyRetrofit)
             val readonlyWorkspace = WorkspaceRepository(
                 readonlyHosts,
@@ -879,6 +886,7 @@ class AndroidWiringServerTest : WiringServerCase() {
                 readonlyOverviewRepo.confirmScheduleDraft(readonlyDevice.host, sessionId, createdDraft)
             }
             assertTrue(readonlyConfirm.isFailure)
+            assertEquals(listOf(403), readonlyWriteStatuses)
             assertEquals(1, call("GET", "/api/sessions/$sessionId/schedules").getValue("drafts").jsonArray.size)
             compose.onNodeWithTag("schedule-draft-autonomy-${createdDraft.id}").assertIsDisplayed()
             compose.onNodeWithText(createdDraft.autonomy, substring = true).assertIsDisplayed()
@@ -917,6 +925,7 @@ class AndroidWiringServerTest : WiringServerCase() {
                 readonlyOverviewRepo.deleteSchedule(readonlyDevice.host, sessionId, activeSchedule)
             }
             assertTrue(readonlyDelete.isFailure)
+            assertEquals(listOf(403, 403), readonlyWriteStatuses)
             assertEquals(1, call("GET", "/api/sessions/$sessionId/schedules").getValue("schedules").jsonArray.size)
 
             call("PATCH", "/api/settings", """{"automations":{"enabled":false}}""")
