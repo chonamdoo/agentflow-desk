@@ -1536,13 +1536,13 @@ gates:
 
 
 §30.1의 한도 정책 분리를 지원하지 않는 판으로 복귀할 때는 배포 도구가 기존 서버를 멈추고 아래의 DB 호환성과 §30.1의 설정 변환을 모두 확인한 뒤 구형 서버를 시작한다. 수동 복귀에도 같은 조건을 적용한다. 확인에 실패하면 구형 서버를 시작하지 않는다. 이 절차로 DB 복원 금지 조건을 완화하지 않는다.
-> **승인됨(2026-12-22). 구현 전이다.** 소유자가 `#2599`의 초안과 결정 6가지를 승인했다([승인 기록](https://github.com/chonamdoo/agentflow-desk/issues/2575#issuecomment-7946845525), `#2575#issuecomment-7946845525`). ① 이 절과 §38의 5번을 정식 계약으로 한다. ② DB를 바꾼 판을 확정한 뒤에는 옛 백업으로 되돌리지 않는다. ③ 서버가 멈춘 동안 모바일 알림이 오지 않는 것을 받아들인다. ④ GCP에 배포할 때마다 IAP SSH 방화벽 규칙을 잠깐 열고 끝나면 닫는다. ⑤ DB 구조가 같으면 `#2574`의 거절 기능이 없는 옛 판으로도 자동 복귀한다. ⑥ `deploy`는 `main`에서 만든 더 새 판만 받는다. 선행 `#2574`(모르는 DB 거절)는 PR `#2603`으로 병합됐다. `#2576`(호스트 명령), `#2577`(배포 결과 API), `#2578`(배포 결과 화면)은 아직 구현 전이다. 구현될 때까지 §38의 수동 배포가 그대로 적용된다.
+> **승인됨(2026-12-22). 구현됨. 실제 VM에서는 확인 전이다.** 소유자가 `#2599`의 초안과 결정 6가지를 승인했다([승인 기록](https://github.com/chonamdoo/agentflow-desk/issues/2575#issuecomment-7946845525), `#2575#issuecomment-7946845525`). ① 이 절과 §38의 5번을 정식 계약으로 한다. ② DB를 바꾼 판을 확정한 뒤에는 옛 백업으로 되돌리지 않는다. ③ 서버가 멈춘 동안 모바일 알림이 오지 않는 것을 받아들인다. ④ GCP에 배포할 때마다 IAP SSH 방화벽 규칙을 잠깐 열고 끝나면 닫는다. ⑤ DB 구조가 같으면 `#2574`의 거절 기능이 없는 옛 판으로도 자동 복귀한다. ⑥ `deploy`는 `main`에서 만든 더 새 판만 받는다. 선행 `#2574`(모르는 DB 거절)는 PR `#2603`으로 병합됐다. `#2576`(호스트 명령)은 PR `#3029`, `#2577`(배포 결과 API)은 PR `#3085`, `#2578`(배포 결과 화면)은 `#2577`에 합쳐져 PR `#3098`로 병합됐다. `[미확인]` 실제 VM과 실제 systemd에서 한 배포. 배포 결과의 표지 `updates.server_deployment`는 그 확인 전까지 꺼 둔다(§38의 5번).
 
 위의 배치는 `af`의 것이다. 이 절은 **Linux VM의 Desk 서버**(`af-desk-server`)만 다룬다. Mac 앱과 모바일 앱, `af` 자체의 판 교체는 다루지 않는다. 모델을 부르지 않으므로 어느 프로바이더를 써도 결과가 같다. 배포 코드는 프로바이더와 모델 이름을 읽지 않는다.
 
 **용어.** *고른 판*은 `current` 링크가 가리키는 판, *새 판*은 이번에 올리는 판이다. *돌아갈 판*은 기록의 `fallback.release`이고, *복귀*는 돌아갈 판을 다시 고르는 것이다. *확정*은 고른 판이 정상으로 답한다고 인정하는 것이다(§23.1.5). *멈춤*(`halted`)은 서버를 띄우지 않고 사람을 기다리는 상태다.
 
-#### 23.1.1 지금 설치 방법 (2026-12-22 코드로 확인)
+#### 23.1.1 이 계약 전의 설치 방법 (2026-12-22 코드로 확인)
 
 | 대상 | 사실 | 근거 |
 |---|---|---|
@@ -1551,7 +1551,7 @@ gates:
 | AWS VM | 설치 스크립트가 없다. 예행연습에서는 사람이 빌드해 넣었다 | `docs/evidence/135/ev3-aws-seoul-ubuntu2404.md:199` |
 | 이미 등록된 VM | `up`을 다시 불러도 상태만 확인하고 끝난다. 갱신 경로가 없다 | `deploy/vm/gcp/cloud-host.sh:393` |
 
-`[미확인]` 지금 켜져 있는 VM이 있는지, 그 VM에 어떤 파일이 있는지는 저장소에서 알 수 없다. `#2576`이 첫 전환 전에 그 VM에서 확인한다.
+`[미확인]` 지금 켜져 있는 VM이 있는지, 그 VM에 어떤 파일이 있는지는 저장소에서 알 수 없다. `#2576`은 확인하지 않고 끝났다. 첫 전환 전에 그 VM에서 확인한다.
 
 #### 23.1.2 배치
 
@@ -1569,7 +1569,7 @@ gates:
 - `afdesk-server.service`는 `/opt/afdesk/current/af-desk-server`를 실행하고 `--migrations-dir /opt/afdesk/current/drizzle`을 넘긴다. 넘기지 않으면 서버가 작업 폴더의 `drizzle/`을 먼저 찾는다. 유닛에 `ConditionPathExists=!/var/lib/afdesk/deploy/server-hold`를 더한다.
 - `server-hold`는 서버만 막는다. `/run/afdesk/start-ok`는 그대로 두므로 `afdesk-root.service`와 `afdesk-reconcile-all.timer`는 계속 돈다.
 - 판 디렉터리는 자동으로 지우지 않는다. 배포가 확정되면 기록이 가리키지 않는 백업을 지운다.
-- **첫 전환.** `current`가 없으면 `deploy`는 `layout_not_initialized`로 거절한다. `provision.sh`가 지금의 두 실행 파일과 `/usr/local/drizzle`을 첫 판으로 옮긴다. 서버를 멈추고 진행 중인 run이 0건일 때만 한다. `cloud-host.sh`도 `/usr/local/bin`에 직접 쓰지 않고 이 배치로 설치하게 바꾼다. 첫 판의 커밋을 모르면 `gitSha`는 `null`, `buildNumber`는 `0`이다. 이때 첫 `deploy`는 `release_not_newer`로 걸러지지 않으므로 사람이 더 새 판인지 확인한다. 유닛 교체는 `deploy/vm/README.md`의 유닛 갱신 규칙을 따른다.
+- **첫 전환.** `current`가 없으면 `deploy`는 `layout_not_initialized`로 거절한다. `provision.sh`가 지금의 두 실행 파일과 `/usr/local/drizzle`을 첫 판으로 옮긴다. 서버를 멈추고 진행 중인 run이 0건일 때만 한다. `cloud-host.sh up`도 서버의 두 실행 파일을 이 배치로 설치한다. 첫 판의 커밋을 모르면 `gitSha`는 `null`, `buildNumber`는 `0`이다. 이때 첫 `deploy`는 `release_not_newer`로 걸러지지 않으므로 사람이 더 새 판인지 확인한다. 유닛 교체는 `deploy/vm/README.md`의 유닛 갱신 규칙을 따른다.
 
 #### 23.1.3 명령과 권한
 
@@ -1584,10 +1584,10 @@ gates:
 - 앞의 네 명령은 **root 관리자만** 실행한다. `/etc/sudoers.d/afdesk-hostctl`에 넣지 않는다. 에이전트가 `afdesk`로 돌기 때문에, 넣으면 에이전트가 서버를 바꿀 수 있다.
 - **root는 DB와 `af`를 직접 열지 않는다.** `af status`, 백업(`VACUUM INTO`), 구조 지문, `host restore`는 `afdesk` 사용자로 실행한다. `HOME=/home/afdesk`, `XDG_RUNTIME_DIR=/run/user/<uid>`를 넘기고 DB 위치는 `/home/afdesk/.agentflow-desk`로 고정한다. root로 실행하면 `af`가 다른 원장(`/root/.local/state/agent-flow`)을 읽어 run을 0건으로 보고, root가 만든 DB·`-wal`·`-shm`을 서버가 열지 못한다.
 - 배포는 systemd 시스템 유닛으로 돈다. SSH가 끊겨도 계속된다. 그 프로세스가 비정상으로 끝나면 유닛이 `deploy-recover`를 부른다.
-- 부팅 가드와 `adopt-commit`은 **모드에 `boot-hold` 쓰기 → `deploy-recover` → `start-ok` 쓰기** 순서로 부른다(지금 두 쓰기는 `deploy/vm/afdesk-hostctl:276`과 `:393`에서 붙어 있다). 순서가 바뀌면 복구하지 않은 판이 뜬다. 부팅 가드 때는 `start-ok`도 user systemd도 없으므로 서버가 없다. 그래서 `MainPID`를 묻지 않고, 고른 판은 `start-ok` 뒤에 systemd가 띄운다.
+- 부팅 가드와 `adopt-commit`은 **모드에 `boot-hold` 쓰기 → `deploy-recover` → `start-ok` 쓰기** 순서로 부른다. 순서가 바뀌면 복구하지 않은 판이 뜬다. 부팅 가드 때는 `start-ok`도 user systemd도 없으므로 서버가 없다. 그래서 `MainPID`를 묻지 않고, 고른 판은 `start-ok` 뒤에 systemd가 띄운다.
 - 배포, 복귀, 복구, `resume`, `provision.sh`는 같은 `flock` 하나를 잡는다. 못 잡으면 `deploy_in_progress`로 거절한다. `resume`은 기록의 `phase`가 `settled`나 `halted`가 아닐 때도 `deploy_in_progress`로 거절한다. `hostctl`이 죽으면 잠금은 풀리지만 배포는 끝나지 않았기 때문이다. 기록 파일이 없으면 배포한 적이 없는 것이므로 `resume`과 복구는 지금처럼 동작한다.
 - 종료 코드: `0` 요청한 판을 골랐다(`deploy`의 확정, 사람이 부른 `rollback`의 성공), `1` 거절 또는 취소, `2` 사용법 오류, `3` 새 판이 실패해 자동 복귀, `4` 멈춤.
-- GCP VM에서 root로 들어가는 길은 `cloud-host.sh up`이 설치하는 동안만 여는 IAP 방화벽 규칙뿐이다(`deploy/vm/gcp/cloud-host.sh:36`). `#2576`은 이 규칙을 열고 닫으며 `deploy`를 부르는 하위 명령을 `cloud-host.sh`에 더한다.
+- GCP VM에서 root로 들어가는 길은 `cloud-host.sh up`과 `cloud-host.sh deploy`가 도는 동안만 여는 IAP 방화벽 규칙뿐이다(`deploy/vm/gcp/cloud-host.sh:388`). `cloud-host.sh deploy`는 이 규칙을 열고 `afdesk-hostctl deploy`를 부른 뒤 닫는다.
 
 #### 23.1.4 상태와 전이
 
@@ -1666,8 +1666,8 @@ gates:
 | 다르다 | 같거나 다르다 | 멈춤(`migration_present`) |
 
 - **구조 지문**은 `sqlite_master`의 `type`, `name`, `tbl_name`, `sql`(`sqlite_`로 시작하는 이름 제외), `PRAGMA user_version`, `__drizzle_migrations`의 이름과 해시를 정렬해 만든 SHA-256이다. 언제나 서버를 멈춘 뒤에 잰다.
-- 목록만 비교하면 부족하다. 서버는 마이그레이션 없이도 표와 열을 만든다(`server-rs/crates/af-desk-db/src/migrate.rs:357`의 `finish_schema`).
-- **알려진 한계.** 세 표는 기동할 때가 아니라 처음 쓸 때 생긴다: `conversation_recall_audit`(`server-rs/crates/af-desk-db-sessions/src/conversation_recall.rs:347`), `runner_stream_checkpoints`·`runner_stream_digests`(`server-rs/crates/af-desk-db-base/src/write_realtime.rs:80`). 새 판에서 처음 쓰이면 지문이 달라져 자동 복귀 대신 멈춘다. 안전한 쪽으로 틀린다. 비교에 예외를 두지 않는다. `#2576` 전에 세 표를 `finish_schema`에서 만들게 옮기면 없어진다.
+- 목록만 비교하면 부족하다. 서버는 마이그레이션 없이도 표와 열을 만든다(`server-rs/crates/af-desk-db/src/migrate.rs:839`의 `finish_schema`).
+- **알려진 한계.** 세 표는 기동할 때가 아니라 처음 쓸 때 생긴다: `conversation_recall_audit`(`server-rs/crates/af-desk-db-sessions/src/conversation_recall.rs:347`), `runner_stream_checkpoints`·`runner_stream_digests`(`server-rs/crates/af-desk-db-base/src/write_realtime.rs:80`). 새 판에서 처음 쓰이면 지문이 달라져 자동 복귀 대신 멈춘다. 안전한 쪽으로 틀린다. 비교에 예외를 두지 않는다. 세 표를 `finish_schema`에서 만들게 옮기면 없어진다. 아직 옮기지 않았다.
 - 자동 복귀는 배포 하나에 **한 번**이다. 돌아간 판도 120초 안에 확정되지 않으면 멈춘다(`return_failed`). 그래서 두 판을 오가지 않는다.
 - 자동으로 DB를 복원하지 않는다.
 - 확정한 뒤 생긴 문제는 자동으로 되돌리지 않는다. 사람이 `rollback`을 실행한다. 지문이 다르면 취소(`db_changed`)한다. 확정한 뒤의 복원은 거절한다. 그동안 쌓인 데이터를 잃기 때문이다. 이때는 고친 판을 올리거나 `deploy/vm/RESTORE-DRILL.md`를 따른다.
@@ -1691,7 +1691,7 @@ gates:
 - 5번 전에 끊기면 멈춤으로 돌아가고 `backup`이 남아 있다. 같은 명령을 다시 부르면 된다.
 - DB만 바뀐 채 끊긴 뒤 사람이 `resume`해도, 돌아갈 판은 다시 `boot-hold`로 뜬다. 고친 판의 `deploy`는 `normal`이 필요하므로 사람이 `resume`한 뒤에만 복원한 DB를 연다. 이 `deploy`는 막지 않는다. 막으면 `restore_mismatch`에서 나갈 길이 없다.
 - 복원은 §26.4의 정화를 그대로 적용한다: `estop` 유지, `estop_epoch` 상향, 미결 승인 무효, 루틴 일시정지, 잊은 기억의 철회 유지.
-- `[미확인]` 돌아갈 판의 `host restore`가 새 구조의 DB에서 철회 기억을 읽는지, 복원한 DB의 지문이 백업 때와 같은지는 `#2576`이 시험한다. 실패하면 멈춤을 유지한다.
+- 철회 표(`bot_memory_tombstones`)에 열이 더해진 DB 위에 백업을 복원하면, 돌아갈 판의 `host restore`가 철회 기억을 읽고 지문은 백업 때와 같다. `server-rs/crates/af-desk-server/tests/host_cli.rs`의 `restoring_the_deploy_backup_over_a_newer_schema_keeps_forgotten_notes_forgotten`이 이 경우를 시험한다. `[미확인]` 철회 표의 이름이 바뀌거나 표가 없어진 구조. 복원이 실패하거나 지문이 다르면 멈춤을 유지한다.
 
 **개발 규칙.** 앞 판이 읽지 못하는 데이터를 쓰는 변경은 구조가 그대로여도 마이그레이션을 하나 넣는다. 지문은 값의 형식이 바뀐 것을 알 수 없다.
 
@@ -1718,7 +1718,7 @@ gates:
 | 두 판이 동시에 뜸 | `P1`, `S1` | 멈춤 확인, `stop_failed`, `server-hold` |
 | 복귀 반복 | `R1` | 실패한 `returning`은 멈춤 |
 
-모델 밖: `fsync`와 `rename`의 내구성, systemd의 조건 검사, 지문 계산, 처음 쓸 때 생기는 표, 값 형식만 바뀐 데이터, 묶음 검사와 `buildNumber`의 정확성, `unknown_migration`, 복원 뒤의 재비교. `#2576`이 시험한다.
+모델 밖: `fsync`와 `rename`의 내구성, systemd의 조건 검사, 지문 계산, 처음 쓸 때 생기는 표, 값 형식만 바뀐 데이터, 묶음 검사와 `buildNumber`의 정확성, `unknown_migration`, 복원 뒤의 재비교. `deploy/vm/test-release.py`는 지문 계산, 묶음 검사, `buildNumber`의 비교와 기록을 시험한다. `unknown_migration`과 `restore_mismatch`의 처리는 가짜 `af-desk-host`로 시험한다. 실제 `af-desk-host`의 `unknown_migration` 판정과 복원 뒤의 지문 일치는 `server-rs/crates/af-desk-server/tests/host_cli.rs`가 시험한다. `cloud-host.sh`의 `buildNumber` 계산은 `deploy/vm/test-gcp.sh`가 시험한다. 처음 쓸 때 생기는 표와 값 형식만 바뀐 데이터는 시험하지 않는다. §23.1.6의 알려진 한계와 개발 규칙을 따른다. `[미확인]` 전원이 끊길 때 `fsync`와 `rename`의 내구성, 실제 systemd의 조건 검사.
 
 | 대상 | 부류 |
 |---|---|
@@ -3581,10 +3581,10 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
      - `error != null`이면 직전 캐시가 있어도 오류 상태를 우선 표시하고 설치/적용 버튼을 숨긴다. 진행 중 중복 요청은 차단하고 늦은 응답은 시퀀스/요청 ID로 버린다.
      - `checkConfigured`가 `false`면 결정 1의 예외를 따른다(`#3316`).
      - 상태 표시는 미확인(조회 전/미설정) · 조회 실패/오프라인 · 스토어 단계적 미배포 · 설치 완료(재기동·재로딩 뒤 실행 중 버전 재확인 후에만)를 구분한다. "나중에"는 현재 실행 세션의 해당 버전에만 숨기며 설정에서 즉시 해제할 수 있어야 한다.
-5. **Desk 서버의 배포 결과 (`#2575`, 2026-12-22 소유자 승인. 구현 전: `#2577`·`#2578`).**
+5. **Desk 서버의 배포 결과 (`#2575`, 2026-12-22 소유자 승인. 구현됨: `#2577`·`#2578`. 표지는 꺼짐).**
    - 배포와 복귀는 §23.1의 호스트 명령으로만 한다. `app.self_update`는 계속 `disabled`이고 `POST /api/updates/{install,restart,rollback}`은 계속 `503`이다. `canRollback`도 `false`를 유지한다. 웹에 설치와 되돌리기 버튼을 만들지 않는다.
    - 결과는 새 읽기 전용 경로 `GET /api/updates/deployment`가 준다. 결정 1의 `GET /api/updates` 21개 키는 바꾸지 않는다. 소유자 세션만 읽는다. 모바일과 `qa:node` 토큰은 `403 forbidden`이다.
-   - 표지 `updates.server_deployment`로 이 경로를 닫는다(§28의 정적 라우트 게이트). `#2577`이 기본 `disabled`(`503 capability_unavailable`)로 등록하고, `#2578`이 실제 VM의 기록부터 화면까지 이어진 것을 확인한 뒤 연다. 그 전에는 화면에서 숨긴다.
+   - 표지 `updates.server_deployment`로 이 경로를 닫는다(§28의 정적 라우트 게이트). 기본은 `disabled`(`503 capability_unavailable`)다. 실제 VM의 기록부터 화면까지 이어진 것을 확인한 뒤 연다. 그 전에는 화면에서 숨긴다. 화면은 이 확인 없이 병합됐고 배포 유닛은 아래 환경변수를 넣지 않는다. 알려진 결함: 멈춤에서 다시 배포하면 `in_progress` 응답의 `reason`에 앞 배포의 이유가 남는다(`#2577`의 댓글. 코드로 확인했고 재현은 하지 않았다).
    - 서버는 환경변수 `AFDESK_SERVER_DEPLOYMENT_ROOT`가 절대 경로일 때만 이 표지를 켠다. 값은 §23.1의 경로(`/opt/afdesk`, `/var/lib/afdesk` 등) 앞에 붙는 뿌리이고 운영 값은 `/`다. 값이 없거나 상대 경로면 `disabled`(`503 capability_unavailable`)다. 이 경로는 응답에 넣지 않는다.
    - 응답은 `{ "state", "kind", "currentRelease", "previousRelease", "targetRelease", "reason", "verified", "finishedAt" }`이다. 호스트 경로, 볼륨 일련번호, 구조 지문, 백업 정보는 넣지 않는다.
 
@@ -5685,6 +5685,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ---
 
 ## 변경 기록
+
+### 2027-01-02 · Desk 서버 배포와 자동 복귀의 구현 상태 문구 (`§23.1`·`§38`, #2575)
+
+`#2576`, `#2577`, `#2578`이 병합된 뒤에도 남아 있던 "구현 전" 문구를 지금 상태로 고쳤다. 시험이 확인한 것과 `[미확인]`을 나눠 적었다. 실제 VM에서 확인하기 전이므로 표지 `updates.server_deployment`는 계속 꺼 둔다. 표지를 여는 조건과 배포 규칙은 바뀌지 않는다. 제품 코드는 바꾸지 않았다.
 
 ### 2027-01-02 · 보드 `provider_block` 첨가·리뷰어 인증 경고·`baseOid` 자동 조회 (`§19`·`§20.3`·`§54`, #5201)
 

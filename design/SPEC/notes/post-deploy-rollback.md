@@ -1,6 +1,6 @@
 # 배포 뒤 문제 감지와 되돌리기 설계안
 
-- **상태**: 고객 쪽(§3)은 2026-12-22에 승인됐다(커밋 `27a4fde10`, [승인 기록](https://github.com/chonamdoo/agentflow-desk/issues/2566#issuecomment-7940914031)). 정본은 `CONTRACTS.md` §52이고 이 문서와 다르면 §52를 따른다. 권한, 자동 동작, 사람이 결정하는 범위가 달라지면 다시 승인을 받는다. Desk 자체(§4)의 계약도 2026-12-22에 승인됐다([승인 기록](https://github.com/chonamdoo/agentflow-desk/issues/2575#issuecomment-7946845525)). 정본은 `CONTRACTS.md` §23.1과 §38의 5번이고 이 문서와 다르면 그쪽을 따른다. `#2576`–`#2578`은 구현 전이다.
+- **상태**: 고객 쪽(§3)은 2026-12-22에 승인됐다(커밋 `27a4fde10`, [승인 기록](https://github.com/chonamdoo/agentflow-desk/issues/2566#issuecomment-7940914031)). 정본은 `CONTRACTS.md` §52이고 이 문서와 다르면 §52를 따른다. 권한, 자동 동작, 사람이 결정하는 범위가 달라지면 다시 승인을 받는다. Desk 자체(§4)의 계약도 2026-12-22에 승인됐다([승인 기록](https://github.com/chonamdoo/agentflow-desk/issues/2575#issuecomment-7946845525)). 정본은 `CONTRACTS.md` §23.1과 §38의 5번이고 이 문서와 다르면 그쪽을 따른다. `#2576`–`#2578`은 병합됐다. 실제 VM에서는 확인 전이고 표지 `updates.server_deployment`는 꺼져 있다.
 - **날짜**: 2026-12-22
 - **기준 커밋**: `ed60514`
 - **방법**: 소스 읽기와 임시 저장소의 git 실측(§3.4). 서버와 시험은 실행하지 않았다.
@@ -231,7 +231,7 @@ R5 때문에 필요한 GitHub 쓰기 하나(`gh pr revert --draft`)와 계약 §
 
 - `[미확인]` 고객 프로젝트가 GitHub Deployments를 실제로 쓰는지. C6 전에 대상 프로젝트로 확인한다.
 - `[미확인]` 충돌이나 rebase 병합에서 `gh pr revert`가 어떻게 끝나는지, 운영 기계의 `gh`에 이 명령이 있는지. C5 전에 시험용 저장소에서 확인한다.
-- `[미확인]` 지금 운영 중인 VM의 실행 파일 설치 방법. `provision.sh`에는 `af-desk-server` 설치 단계가 없다.
+- `[미확인]` 지금 운영 중인 VM에 실행 파일이 어떻게 설치돼 있는지.
 
 ## 9. 승인 뒤에 나온 제안
 
