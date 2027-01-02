@@ -1,5 +1,6 @@
 pub(crate) mod channel_text;
 pub mod executor;
+pub(crate) mod model;
 pub mod skills;
 pub mod telegram_receive;
 pub mod triggers;

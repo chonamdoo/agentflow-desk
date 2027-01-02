@@ -199,6 +199,17 @@ impl TrialOverlayFs {
                 }
             }
         }
+        let prefix = format!("{rel}/");
+        if rel
+            .match_indices('/')
+            .any(|(end, _)| self.overlay_writes.contains_key(&rel[..end]))
+            || self
+                .overlay_writes
+                .keys()
+                .any(|key| key.starts_with(&prefix))
+        {
+            return Err("E_WF_UNSAFE_PATH");
+        }
         let bytes = content.as_bytes().to_vec();
         if bytes.len() as u64 > MAX_SNAPSHOT_FILE_BYTES {
             return Err("E_WF_FILE_TOO_LARGE");

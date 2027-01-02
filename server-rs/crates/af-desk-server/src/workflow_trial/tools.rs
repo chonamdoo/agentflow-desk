@@ -2,7 +2,7 @@ use af_desk_db::workflow_trials::compute_canonical_sha256;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub const TOOL_CATALOG_VERSION: i64 = 1;
+pub const TOOL_CATALOG_VERSION: i64 = 2;
 
 pub struct ToolDescriptor {
     pub tool_id: &'static str,
@@ -39,7 +39,14 @@ pub const CLOSED_TOOL_CATALOG: &[ToolDescriptor] = &[
         action_class: Some("read_local"),
         base_decision: "allow",
         trial_mode: "assumed",
-        reason: Some("stage1_model_free_stub"),
+        reason: Some("real_no_tools_with_bot_turn"),
+    },
+    ToolDescriptor {
+        tool_id: "model.bot_turn",
+        action_class: Some("read_local"),
+        base_decision: "allow",
+        trial_mode: "real",
+        reason: Some("no_tools_only"),
     },
     ToolDescriptor {
         tool_id: "model.read",
@@ -125,7 +132,8 @@ pub fn required_tool_for_step(step: &Value) -> Option<&'static str> {
             _ => None,
         },
         "check" | "decide_rule" | "tabular_query" | "extract" | "code" => Some("data.compute"),
-        "ai" | "bot_turn" => Some("model.text"),
+        "ai" => Some("model.text"),
+        "bot_turn" => Some("model.bot_turn"),
         "review" => Some("model.review"),
         "ask_owner" => Some("owner.ask"),
         "delegate_af" => Some("af.delegate"),
@@ -151,6 +159,7 @@ pub enum EffectClass {
     FileWrite,
     DelegateAf,
     EffectSend,
+    ModelCall,
 }
 
 impl EffectClass {
@@ -159,15 +168,18 @@ impl EffectClass {
             Self::FileWrite => "write_scoped",
             Self::DelegateAf => "af_delegate",
             Self::EffectSend => "send",
+            Self::ModelCall => "model_call",
         }
     }
 }
 
-pub fn tool_effect_class(step: &Value) -> Option<EffectClass> {
+pub fn tool_effect_class(step: &Value, model_trial: bool) -> Option<EffectClass> {
     match step.get("kind")?.as_str()? {
         "file" if step.get("mode")?.as_str()? == "write" => Some(EffectClass::FileWrite),
         "delegate_af" => Some(EffectClass::DelegateAf),
         "effect_send" => Some(EffectClass::EffectSend),
+        "bot_turn" => Some(EffectClass::ModelCall),
+        "ai" if model_trial => Some(EffectClass::ModelCall),
         _ => None,
     }
 }
