@@ -89,7 +89,49 @@ pub(crate) const MAX_ACP_ERROR_CHARS: usize = 2000;
 const MAX_SEEN_TOOL_CALLS: usize = 256;
 const MAX_TOOL_CALL_ID_CHARS: usize = 256;
 const MAX_WAITING_APPROVALS: usize = 32;
-const MAX_WAITING_COMMAND_CHARS: usize = 120;
+const MAX_WAITING_COMMAND_CHARS: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveToolCall {
+    id: String,
+    kind_noun: &'static str,
+    summary: String,
+}
+
+fn tool_kind_noun(update: &Value) -> Option<&'static str> {
+    let raw = update
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)?;
+    Some(match raw.as_str() {
+        "execute" => "명령",
+        "read" | "search" | "fetch" | "web" | "think" => "조회 작업",
+        "edit" | "delete" | "move" => "편집 작업",
+        _ => "도구 작업",
+    })
+}
+
+fn is_terminal_tool_status(status: Option<&str>) -> bool {
+    matches!(
+        status,
+        Some(
+            "completed"
+                | "done"
+                | "succeeded"
+                | "failed"
+                | "errored"
+                | "error"
+                | "declined"
+                | "denied"
+                | "cancelled"
+                | "canceled"
+                | "interrupted"
+                | "stopped"
+                | "shutdown"
+        )
+    )
+}
 const ACP_STOP_REASONS: [&str; 5] = [
     "end_turn",
     "max_tokens",
@@ -2278,9 +2320,10 @@ struct TurnState<F> {
     post_tool_text_has_content: bool,
     diagnostics: Vec<String>,
     tool_events: Vec<Value>,
-    active_tool_calls: Vec<(String, String)>,
+    active_tool_calls: Vec<ActiveToolCall>,
+    finished_tool_calls: HashSet<String>,
     last_activity_label: Option<String>,
-    activity_sink: Option<crate::providers::drivers::ActivityLabelSink>,
+    activity_sink: Option<ClearingActivitySink>,
     file_sink: Option<FileEvidenceSink>,
     evidence_sink: Option<TurnExecutionEvidenceSink>,
     todo_reader: Option<AcpTodoReader>,
@@ -2360,6 +2403,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             diagnostics: Vec::new(),
             tool_events: Vec::new(),
             active_tool_calls: Vec::new(),
+            finished_tool_calls: HashSet::new(),
             last_activity_label: None,
             activity_sink: None,
             file_sink: None,
@@ -2417,14 +2461,24 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
     fn waiting_command_label(&self) -> Option<String> {
         let first = self.active_tool_calls.first()?;
         let count = self.active_tool_calls.len();
+        let noun = first.kind_noun;
+        let summary = &first.summary;
         let after_answer = self.text_has_content || self.post_tool_text_has_content;
         let label = match (after_answer, count) {
-            (true, 1) => format!("답변 후 남은 명령 완료 대기 중: {}", first.1),
-            (true, n) => format!("답변 후 남은 명령 {n}건 완료 대기 중: {}", first.1),
-            (false, 1) => format!("명령 완료 대기 중: {}", first.1),
-            (false, n) => format!("명령 {n}건 완료 대기 중: {}", first.1),
+            (true, 1) => format!("응답 출력 후 남은 {noun} 완료 대기 중: {summary}"),
+            (true, n) => format!("응답 출력 후 남은 {noun} 등 {n}건 완료 대기 중: {summary}"),
+            (false, 1) => format!("{noun} 완료 대기 중: {summary}"),
+            (false, n) => format!("{noun} 등 {n}건 완료 대기 중: {summary}"),
         };
         Some(label)
+    }
+
+    fn clear_activity_sink(&mut self) {
+        self.active_tool_calls.clear();
+        self.last_activity_label = None;
+        if let Some(sink) = &self.activity_sink {
+            sink.set(None);
+        }
     }
 
     fn sync_activity_sink(&mut self) -> bool {
@@ -2432,10 +2486,8 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         let changed = self.last_activity_label != next;
         if changed {
             self.last_activity_label = next.clone();
-            if let Some(sink) = &self.activity_sink
-                && let Ok(mut guard) = sink.lock()
-            {
-                *guard = next;
+            if let Some(sink) = &self.activity_sink {
+                sink.set(next);
             }
         }
         changed
@@ -2447,35 +2499,49 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             .and_then(Value::as_str)
             .map(str::trim)
             .map(str::to_ascii_lowercase);
-        let is_terminal = matches!(
-            status.as_deref(),
-            Some("completed" | "failed" | "cancelled" | "canceled" | "error")
-        ) || finished_exit_code(status.as_deref(), update).is_some();
+        let is_terminal = is_terminal_tool_status(status.as_deref())
+            || finished_exit_code(status.as_deref(), update).is_some();
         if is_terminal {
+            if self.finished_tool_calls.len() < MAX_SEEN_TOOL_CALLS {
+                self.finished_tool_calls.insert(bounded_id.to_string());
+            }
             let before = self.active_tool_calls.len();
-            self.active_tool_calls.retain(|(id, _)| id != bounded_id);
+            self.active_tool_calls.retain(|call| call.id != bounded_id);
             return self.active_tool_calls.len() != before;
         }
+        if self.finished_tool_calls.contains(bounded_id) {
+            return false;
+        }
+        let next_kind = tool_kind_noun(update);
         let summary = summarize_waiting_command(update);
-        if let Some((_, existing)) = self
+        if let Some(existing) = self
             .active_tool_calls
             .iter_mut()
-            .find(|(id, _)| id == bounded_id)
+            .find(|call| call.id == bounded_id)
         {
-            if let Some(next_summary) = summary
-                && *existing != next_summary
+            let mut changed = false;
+            if let Some(kind_noun) = next_kind
+                && existing.kind_noun != kind_noun
             {
-                *existing = next_summary;
-                return true;
+                existing.kind_noun = kind_noun;
+                changed = true;
             }
-            return false;
+            if let Some(next_summary) = summary
+                && existing.summary != next_summary
+            {
+                existing.summary = next_summary;
+                changed = true;
+            }
+            return changed;
         }
         if self.active_tool_calls.len() >= MAX_SEEN_TOOL_CALLS {
             return false;
         }
-        let fallback = summary.unwrap_or_else(|| "도구 실행".to_string());
-        self.active_tool_calls
-            .push((bounded_id.to_string(), fallback));
+        self.active_tool_calls.push(ActiveToolCall {
+            id: bounded_id.to_string(),
+            kind_noun: next_kind.unwrap_or("도구 작업"),
+            summary: summary.unwrap_or_else(|| "도구 실행".to_string()),
+        });
         true
     }
 
@@ -3411,6 +3477,18 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             return;
         };
         let bounded_id = truncate_utf8_chars(raw_id, MAX_TOOL_CALL_ID_CHARS);
+        let is_hidden_routing = self
+            .routing
+            .as_ref()
+            .is_some_and(|routing| is_any_routing_tool_call(update, &routing.hidden_tools));
+        if is_hidden_routing {
+            if !self.seen_tool_calls.contains(bounded_id)
+                && self.seen_tool_calls.len() < MAX_SEEN_TOOL_CALLS
+            {
+                self.seen_tool_calls.insert(bounded_id.to_string());
+            }
+            return;
+        }
         let active_changed = self.track_active_tool_call(bounded_id, update);
         if self.seen_tool_calls.contains(bounded_id) {
             let mut entry_changed = false;
@@ -3425,14 +3503,9 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             return;
         }
         if self.seen_tool_calls.len() >= MAX_SEEN_TOOL_CALLS {
-            return;
-        }
-        if self
-            .routing
-            .as_ref()
-            .is_some_and(|routing| is_any_routing_tool_call(update, &routing.hidden_tools))
-        {
-            self.seen_tool_calls.insert(bounded_id.to_string());
+            if active_changed {
+                self.emit_output_progress();
+            }
             return;
         }
         let Some(name) = update
@@ -3441,6 +3514,9 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             .filter(|title| !title.trim().is_empty())
             .or_else(|| update.get("kind").and_then(Value::as_str))
         else {
+            if active_changed {
+                self.emit_output_progress();
+            }
             return;
         };
         let mut detail = summarize_tool_input(update.get("rawInput"));
@@ -3640,6 +3716,22 @@ fn extract_tool_call_exit_code(update: &Value) -> Option<i64> {
         .or_else(|| update.pointer("/_meta/exitCode"))
         .or_else(|| update.pointer("/_meta/exit_code"))
         .and_then(Value::as_i64)
+}
+
+struct ClearingActivitySink(crate::providers::drivers::ActivityLabelSink);
+
+impl ClearingActivitySink {
+    fn set(&self, value: Option<String>) {
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = value;
+        }
+    }
+}
+
+impl Drop for ClearingActivitySink {
+    fn drop(&mut self) {
+        self.set(None);
+    }
 }
 
 fn summarize_waiting_command(update: &Value) -> Option<String> {
@@ -6556,7 +6648,7 @@ where
     state.has_attachments = !request.plan.attachments.is_empty()
         && !matches!(request.plan.routing, Some(RoutingToolset::Boxing));
     state.has_web_url = request.plan.web_url;
-    state.activity_sink = activity_sink;
+    state.activity_sink = activity_sink.map(ClearingActivitySink);
     state.file_sink = request.file_sink;
     state.evidence_sink = request.evidence_sink;
     if SupportedProvider::Agy
@@ -6686,6 +6778,7 @@ where
         Err(TurnInterrupt::Failure(_)) => {}
     }
     conn.close_stdin();
+    state.clear_activity_sink();
     match outcome {
         Ok(stop_reason) => {
             settle_child(&mut child, child_pgid, reap_grace).await;

@@ -6512,6 +6512,11 @@ async fn agy_inline_media_budget_recovery_and_waiting_child_command_progress() {
     fs::create_dir_all(&capture_dir).expect("capture");
     fs::create_dir_all(&agy_profile).expect("agy profile");
     fs::write(agy_profile.join("settings.json"), "{}").expect("marker");
+    fs::write(
+        data_dir.join(af_desk_server::provider_secrets_store::SECRETS_FILE_NAME),
+        r#"{"media_probe_secret":"violet-harbor-lantern"}"#,
+    )
+    .expect("write secret fixture");
 
     let png_bytes: Vec<u8> = vec![
         0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
@@ -6611,7 +6616,7 @@ for raw in sys.stdin:
                 "id": mid,
                 "error": {{
                     "code": -32000,
-                    "message": "RESOURCE_EXHAUSTED: Request Inline Media Budget Exceeded"
+                    "message": "HTTP 429 RESOURCE_EXHAUSTED: Request Inline Media Budget Exceeded"
                 }}
             }})
         else:
@@ -6637,7 +6642,7 @@ for raw in sys.stdin:
                         "kind": "execute",
                         "status": "in_progress",
                         "title": "Run long command",
-                        "rawInput": {{"command": "sleep 120 --token sk-ant-secret1234567890abcdef"}}
+                        "rawInput": {{"command": "sleep 120 -u violet-harbor-lantern --token sk-ant-secret1234567890abcdef"}}
                     }}
                 }}
             }})
@@ -6885,12 +6890,16 @@ for raw in sys.stdin:
     let snap3 = wait_for_session_idle(port, &sid, 3).await;
     let waiting_label = saw_waiting_label.expect("expected waiting child command progress event");
     assert!(
-        waiting_label.contains("답변 후 남은 명령 완료 대기 중"),
+        waiting_label.contains("응답 출력 후 남은 명령 완료 대기 중"),
         "expected post-answer waiting label, got: {waiting_label}"
     );
     assert!(
         !waiting_label.contains("sk-ant-secret1234567890abcdef"),
-        "waiting label must redact secrets: {waiting_label}"
+        "waiting label must redact syntax secrets: {waiting_label}"
+    );
+    assert!(
+        !waiting_label.contains("violet-harbor-lantern"),
+        "waiting label must redact KnownSecrets values: {waiting_label}"
     );
 
     let turn3_rec: Value =
@@ -6923,8 +6932,9 @@ for raw in sys.stdin:
     assert!(
         turn3_text.contains("첫번째 글 기록")
             && turn3_text.contains("첫번째 답변")
+            && turn3_text.contains("그림 더 보내기")
             && turn3_text.contains("Previous images were omitted"),
-        "turn 3 must carry text history and omission note: {turn3_text}"
+        "turn 3 must carry text history including failed turn 2 user text and omission note: {turn3_text}"
     );
     assert!(
         !turn3_text.contains("[Attachments:"),

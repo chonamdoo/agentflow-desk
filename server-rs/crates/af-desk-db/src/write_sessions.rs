@@ -862,6 +862,11 @@ pub fn is_resume_poisoning_failure_code(error_code: Option<&str>) -> bool {
     )
 }
 
+pub fn is_history_excluded_failure_code(error_code: Option<&str>) -> bool {
+    is_resume_poisoning_failure_code(error_code)
+        && error_code.map(str::trim) != Some("inline_media_budget_exceeded")
+}
+
 pub fn is_retryable_failure_code(error_code: &str) -> bool {
     !matches!(
         error_code.trim(),

@@ -3214,10 +3214,17 @@ async fn run_room_cli_pass(
             })
         };
     let evidence_sink = TurnExecutionEvidenceSink::default();
+    let progress_label_masker = crate::session_runner::load_bot_progress_label_masker(
+        &params.runtime.state,
+        &params.runtime.data_dir,
+        &transport,
+    )
+    .await;
     let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
     let mut acp_cancel_tx = Some(acp_cancel_tx);
     let pass_outcome = {
         let activity_for_progress = Arc::clone(&activity_sink);
+        let mask_label = Arc::clone(&progress_label_masker);
         if let Some(server) = &native_routing {
             server.decision_gate().open();
         }
@@ -3238,7 +3245,11 @@ async fn run_room_cli_pass(
             },
             Some(Arc::clone(&evidence_sink)),
             |signal| {
-                let active_label = activity_for_progress.lock().ok().and_then(|g| g.clone());
+                let active_label = activity_for_progress
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .map(|raw| mask_label(&raw));
                 emit_room_progress(
                     params.runtime,
                     &params.snapshot.room_id,

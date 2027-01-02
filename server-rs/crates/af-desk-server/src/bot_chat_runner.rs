@@ -5853,6 +5853,7 @@ fn is_rate_limit_turn_error(err: &CliTurnError) -> bool {
             | "turn_cancelled"
             | "estop_active"
             | "bot_not_active"
+            | "inline_media_budget_exceeded"
     ) {
         return false;
     }
