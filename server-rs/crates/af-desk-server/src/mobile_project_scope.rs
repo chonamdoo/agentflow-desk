@@ -1523,6 +1523,10 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
     event_policy("bot.run.created", RealtimeEventScopePolicy::BotOrRoomBound),
     event_policy("bot.run.failed", RealtimeEventScopePolicy::BotOrRoomBound),
     event_policy("bot.run.estopped", RealtimeEventScopePolicy::BotOrRoomBound),
+    event_policy(
+        "bot.run.needs_you",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
     event_policy("bot.run.started", RealtimeEventScopePolicy::BotOrRoomBound),
     event_policy("bot.run.updated", RealtimeEventScopePolicy::BotOrRoomBound),
     event_policy(
