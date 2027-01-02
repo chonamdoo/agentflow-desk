@@ -17,7 +17,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useCallback, useContext, useEffect, useMemo } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   getComposerDraftAuthEpoch,
@@ -449,19 +449,29 @@ export function useTranscript(
   return { transcript, focusedTranscript, isLoading: query.isLoading, error: query.error };
 }
 
-/** The root turns before a loaded transcript's earliest one, and loading them a page at a time. */
+export type EarlierTurnsStatus = "idle" | "loading" | "success" | "end" | "error";
+
 export interface EarlierTurns {
-  /** How many there are on the server (0 once the whole thread is loaded). */
   count: number;
   hasMore: boolean;
   loading: boolean;
-  /** Load the page before the earliest loaded turn into the session's transcript. */
+  status: EarlierTurnsStatus;
+  error: string | null;
   load: () => void;
 }
 
-/** Earlier root turns of a session's loaded transcript (scrolling up a long session). */
 export function useEarlierTurns(sessionId: string): EarlierTurns {
   const client = useClient();
+  const inFlightRef = useRef(false);
+  const [phase, setPhase] = useState<{
+    readonly sessionId: string;
+    readonly loadedOnce: boolean;
+    readonly error: string | null;
+  }>({ sessionId, loadedOnce: false, error: null });
+
+  const scopedPhase =
+    phase.sessionId === sessionId ? phase : { sessionId, loadedOnce: false, error: null };
+
   const count = useTranscriptsStore((s) => s.byId[sessionId]?.earlierTurns ?? 0);
   const hasMore = useTranscriptsStore((s) => {
     const transcript = s.byId[sessionId];
@@ -486,14 +496,48 @@ export function useEarlierTurns(sessionId: string): EarlierTurns {
       }
       useTranscriptsStore.getState().load(snap, { hostInstanceId: guard.hostInstanceId });
     },
-    onError: (error) => toast.error("Couldn't load earlier turns", { description: error.message }),
+    onSuccess: () => {
+      inFlightRef.current = false;
+      setPhase({ sessionId, loadedOnce: true, error: null });
+    },
+    onError: (error) => {
+      inFlightRef.current = false;
+      const message = error instanceof Error ? error.message : String(error);
+      setPhase((prev) => ({
+        sessionId,
+        loadedOnce: prev.sessionId === sessionId ? prev.loadedOnce : false,
+        error: message || "이전 턴을 불러오지 못했어요.",
+      }));
+      toast.error("Couldn't load earlier turns", { description: message });
+    },
   });
+
+  const loading = page.isPending;
+  const status: EarlierTurnsStatus = loading
+    ? "loading"
+    : scopedPhase.error
+      ? "error"
+      : !hasMore
+        ? "end"
+        : scopedPhase.loadedOnce
+          ? "success"
+          : "idle";
+
   return {
     count,
     hasMore,
-    loading: page.isPending,
+    loading,
+    status,
+    error: scopedPhase.error,
     load: () => {
-      if (!page.isPending) page.mutate();
+      if (inFlightRef.current || page.isPending || !hasMore) return;
+      inFlightRef.current = true;
+      setPhase((prev) => ({
+        sessionId,
+        loadedOnce: prev.sessionId === sessionId ? prev.loadedOnce : false,
+        error: null,
+      }));
+      page.mutate();
     },
   };
 }

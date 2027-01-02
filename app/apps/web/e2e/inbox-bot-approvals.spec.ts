@@ -1001,9 +1001,7 @@ test("#5102 approval, plan, toast, inbox, factory, triage, AF, and settled surfa
     const attentionToast = page.getByTestId("attention-toast");
     await expect(attentionToast).toBeVisible();
     await expect(attentionToast).toContainText("토스트 <U+202E>승인 알림");
-    await expect(
-      attentionToast.getByTestId("attention-toast-invisible-chars-warning"),
-    ).toBeVisible();
+    await expect(attentionToast.getByTestId("attention-toast-warning-summary")).toBeVisible();
     await page.screenshot({
       path: saveR2Shot("5102-attention-toast-1280-light.png"),
       animations: "disabled",
@@ -1225,14 +1223,16 @@ test("#5196 empty plan blocks approval and 3-way plan exit actions (approve, rev
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto(`${server.url}/inbox`);
     const inboxEmptyPlan = page.locator("#inbox-item-inbox-plan-empty");
-    await expect(inboxEmptyPlan.getByTestId("plan-approval-empty-blocked")).toBeVisible();
-    await expect(inboxEmptyPlan.getByTestId("plan-approval-approve-btn")).toBeDisabled();
+    await expect(inboxEmptyPlan).toBeVisible();
+    await inboxEmptyPlan.click();
+    const inboxDetail = page.getByTestId("approval-review-detail");
+    await expect(inboxDetail).toBeVisible();
+    await expect(inboxDetail.getByTestId("plan-approval-empty-blocked")).toBeVisible();
+    await expect(inboxDetail.getByTestId("plan-approval-approve-btn")).toBeDisabled();
     const inboxValidPlan = page.locator("#inbox-item-inbox-plan-valid");
-    await expect(inboxValidPlan.getByTestId("plan-approval-invisible-chars-warning")).toBeVisible();
-    await expect(inboxValidPlan).toContainText("<U+202E>");
+    await expect(inboxValidPlan).toBeVisible();
 
     await inboxValidPlan.click();
-    const inboxDetail = page.getByTestId("approval-review-detail");
     await expect(inboxDetail).toBeVisible();
     await expect(inboxDetail.getByTestId("plan-approval-empty-blocked")).toHaveCount(0);
     await expect(inboxDetail.getByTestId("plan-approval-body")).toContainText("<U+202E>");
@@ -1840,26 +1840,23 @@ for (;;) {
     await page.goto(`${server.url}/inbox`);
     const inboxLiveEntry = page.locator(`#inbox-item-tool-approval\\:${liveApproval?.approvalId}`);
     await expect(inboxLiveEntry).toBeVisible();
-    await expect(inboxLiveEntry.getByTestId("approval-security-warning-text")).toHaveText(
-      rawXssWarning,
-    );
-    const inboxLiveText = (await inboxLiveEntry.textContent()) ?? "";
-    expect(inboxLiveText.split(rawXssWarning).length - 1).toBe(1);
+    await expect(inboxLiveEntry.getByTestId("inbox-entry-warning-summary")).toBeVisible();
 
     const inboxPlainEntry = page.locator("#inbox-item-tool-approval\\:apr-5070-plain");
     await expect(inboxPlainEntry).toBeVisible();
-    await expect(inboxPlainEntry.getByTestId("approval-security-warning")).toHaveCount(0);
+    await expect(inboxPlainEntry.getByTestId("inbox-entry-warning-summary")).toHaveCount(0);
 
     const inboxBidiEntry = page.locator("#inbox-item-tool-approval\\:apr-5070-bidi");
     await expect(inboxBidiEntry).toBeVisible();
-    await expect(inboxBidiEntry.getByTestId("approval-invisible-chars-warning")).toContainText(
-      /1개|1 invisible/,
+    await expect(inboxBidiEntry.getByTestId("inbox-entry-warning-summary")).toContainText(
+      /숨은 문자|hidden chars/,
     );
 
     await inboxLiveEntry.click();
     const inboxInspector = page.getByTestId("inbox-inspector");
     const inboxDetail = page.getByTestId("approval-review-detail");
     await expect(inboxDetail).toBeVisible();
+    await expect(inboxDetail.locator('[data-slot="nara-approval-warning"]')).toHaveCount(1);
     await expect(inboxDetail.getByTestId("approval-security-warning-text")).toHaveText(
       rawXssWarning,
     );
@@ -1920,11 +1917,10 @@ for (;;) {
 
     const attentionToast = page.getByTestId("attention-toast");
     await expect(attentionToast).toBeVisible({ timeout: 20_000 });
-    const toastWarning = attentionToast.getByTestId("attention-toast-security-warning");
-    await expect(toastWarning).toBeVisible();
-    await expect(toastWarning.getByTestId("attention-toast-security-warning-text")).toHaveText(
-      longKoreanWarning,
-    );
+    const toastWarningSummary = attentionToast.getByTestId("attention-toast-warning-summary");
+    await expect(toastWarningSummary).toBeVisible();
+    const toastText = (await attentionToast.textContent()) ?? "";
+    expect(toastText).not.toContain(longKoreanWarning);
 
     const openBtn = attentionToast.getByTestId("attention-toast-open-btn");
     const dismissBtn = attentionToast.getByTestId("attention-toast-dismiss-btn");

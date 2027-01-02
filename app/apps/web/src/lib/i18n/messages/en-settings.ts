@@ -74,6 +74,9 @@ export const enSettings = {
   "settings.desc.schedules": "List, create, and manage bot schedules",
   "settings.nav.connections": "Connections",
   "settings.desc.connections": "MCP tools, messenger & email channels, and external bots",
+  "settings.nav.environments": "Environments",
+  "settings.desc.environments":
+    "Local & remote topology map, SSH, sharing & access, and project tasks",
   "settings.nav.devConfig": "Provider dev settings",
   "settings.nav.usage": "Usage & budgets",
   "settings.desc.usage": "Remaining limits and reset times by account",

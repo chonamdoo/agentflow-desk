@@ -16,8 +16,6 @@ import {
 } from "lucide-react";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
-import { InvisibleCharsWarning } from "@/components/common/invisible-chars-warning";
-import { SecurityWarningBanner } from "@/components/common/security-warning-banner";
 import { useNow } from "@/components/factory-view/hooks";
 import {
   ApprovalFileEvidenceList,
@@ -26,6 +24,7 @@ import {
   buildApprovalScopeKey,
   extractApprovalEvidence,
 } from "@/components/inbox/approval-review-model";
+import { buildApprovalWarningReasons, NaraApprovalWarningSlot } from "@/components/nara";
 import { AskCardActions, AskCardHeader, AskCardSurface } from "@/components/nara/nara-ask";
 import { Button } from "@/components/ui/button";
 import {
@@ -180,7 +179,8 @@ function ActionApprovalCard({
 }) {
   const client = useClient();
   const router = useRouter({ warn: false });
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const locale = lang === "ko" ? "ko" : "en";
   const queryClient = useQueryClient();
   const cachedSnapshot = queryClient.getQueryData<Snapshot>(snapshotKey);
   const session = cachedSnapshot?.sessions.find((s) => s.id === sessionId);
@@ -359,10 +359,17 @@ function ActionApprovalCard({
               : ""}
           </span>
         </div>
-        <SecurityWarningBanner
-          warning={securityWarning}
+        <NaraApprovalWarningSlot
+          requestId={item.requestId}
+          reasons={buildApprovalWarningReasons({
+            securityWarning,
+            securityLabel: t("approval.securityWarningLabel"),
+            lang: lang === "ko" ? "ko" : "en",
+            compact: true,
+            securityTestId: "approval-settled-security-warning",
+          })}
           compact
-          testId="approval-settled-security-warning"
+          testId="approval-settled-security-warning-slot"
         />
       </div>
     );
@@ -429,6 +436,24 @@ function ActionApprovalCard({
     ...confirmToolInputStrings,
   ]);
 
+  const mainWarningReasons = buildApprovalWarningReasons({
+    securityWarning,
+    invisibleCount: invisibleCharCount,
+    securityLabel: t("approval.securityWarningLabel"),
+    lang: locale,
+    compact,
+    securityTestId: "approval-security-warning",
+    invisibleTestId: "approval-invisible-chars-warning",
+  });
+  const confirmWarningReasons = buildApprovalWarningReasons({
+    securityWarning,
+    invisibleCount: confirmInvisibleCharCount,
+    securityLabel: t("approval.securityWarningLabel"),
+    lang: locale,
+    securityTestId: "approval-confirm-security-warning",
+    invisibleTestId: "approval-confirm-invisible-chars-warning",
+  });
+
   return (
     <AskCardSurface
       state="waiting"
@@ -458,11 +483,11 @@ function ActionApprovalCard({
           {visibleTitle}
         </p>
 
-        <SecurityWarningBanner warning={securityWarning} testId="approval-security-warning" />
-
-        <InvisibleCharsWarning
-          count={invisibleCharCount}
-          testId="approval-invisible-chars-warning"
+        <NaraApprovalWarningSlot
+          requestId={item.requestId}
+          reasons={mainWarningReasons}
+          compact={compact}
+          testId="approval-unified-warning"
         />
 
         {visibleOriginalRequest || evidence.executor || evidence.projectName ? (
@@ -569,7 +594,7 @@ function ActionApprovalCard({
 
         {blockedReason ? (
           <div
-            role="alert"
+            role="status"
             data-testid="approval-blocked-reason"
             className="rounded-lg bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-[var(--s3u)] py-[var(--s2u)] text-2xs text-[var(--failed,var(--status-failed))]"
           >
@@ -681,15 +706,10 @@ function ActionApprovalCard({
             </DialogDescription>
           </DialogHeader>
           <div className="min-w-0 max-w-full space-y-[var(--s2u)] overflow-hidden">
-            <SecurityWarningBanner
-              warning={securityWarning}
-              compact
-              testId="approval-confirm-security-warning"
-            />
-            <InvisibleCharsWarning
-              count={confirmInvisibleCharCount}
-              compact
-              testId="approval-confirm-invisible-chars-warning"
+            <NaraApprovalWarningSlot
+              requestId={item.requestId}
+              reasons={confirmWarningReasons}
+              testId="approval-confirm-unified-warning"
             />
             <div className="min-w-0 break-all text-2xs">
               <span className="font-semibold text-[var(--fg3,var(--muted-foreground))]">

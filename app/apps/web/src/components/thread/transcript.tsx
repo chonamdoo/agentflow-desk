@@ -566,8 +566,12 @@ export function Transcript({
             });
           }
           scheduleActiveTurnSync();
-          // Not while a search hit is being centred: it may sit near the top.
-          if (el.scrollTop < LOAD_EARLIER_PX && !focus && !suppressAutoloadRef.current) {
+          if (
+            el.scrollTop < LOAD_EARLIER_PX &&
+            !focus &&
+            !suppressAutoloadRef.current &&
+            earlier?.status !== "error"
+          ) {
             loadEarlier();
           }
         }}
@@ -581,13 +585,35 @@ export function Transcript({
           )}
         >
           {earlier && paged.current === threadKey && (
-            <div className="flex h-11 items-start justify-center">
-              {earlier.hasMore ? (
+            <div
+              data-testid="transcript-earlier-bar"
+              data-earlier-state={earlier.status}
+              className="flex min-h-11 flex-col items-center justify-center gap-1"
+            >
+              {earlier.status === "error" ? (
+                <div
+                  role="alert"
+                  data-testid="transcript-earlier-error"
+                  className="flex flex-wrap items-center justify-center gap-2 text-2xs text-[var(--failed)]"
+                >
+                  <span>{earlier.error}</span>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    onClick={loadEarlier}
+                    data-testid="transcript-earlier"
+                  >
+                    <ArrowUp />
+                    {t("inbox.tryAgain")}
+                  </Button>
+                </div>
+              ) : earlier.hasMore ? (
                 <Button
                   size="xs"
                   variant="ghost"
                   className="text-muted-foreground"
                   disabled={earlier.loading}
+                  aria-busy={earlier.loading || undefined}
                   onClick={loadEarlier}
                   data-testid="transcript-earlier"
                 >
@@ -601,7 +627,10 @@ export function Transcript({
                       : t("transcript.loadEarlier")}
                 </Button>
               ) : (
-                <span className="pt-1 text-3xs text-muted-foreground">
+                <span
+                  data-testid="transcript-earlier-end"
+                  className="pt-1 text-3xs text-muted-foreground"
+                >
                   {t("transcript.sessionStart")}
                 </span>
               )}

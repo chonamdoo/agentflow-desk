@@ -77,14 +77,25 @@ export interface ProviderAccountsApi {
   reorder(accountIds: string[]): Promise<ProviderAccountWithStatus[]>;
   probe(id: string, opts?: { refresh?: "manual" }): Promise<ProviderAccountWithStatus>;
   probeAll(): Promise<ProviderAccountsProbeAllResponse>;
-  loginCommand(id: string, opts?: { rebind?: boolean }): Promise<AccountLoginCommandResponse>;
+  loginCommand(
+    id: string,
+    opts?: { rebind?: boolean; signal?: AbortSignal },
+  ): Promise<AccountLoginCommandResponse>;
   startLoginSession(
     id: string,
     requestId: string,
-    opts?: { rebind?: boolean },
+    opts?: { rebind?: boolean; signal?: AbortSignal },
   ): Promise<ProviderLoginSessionResponse>;
-  getLoginSessionStatus(id: string, attemptId: string): Promise<ProviderLoginSessionResponse>;
-  cancelLoginSession(id: string, attemptId: string): Promise<ProviderLoginSessionResponse>;
+  getLoginSessionStatus(
+    id: string,
+    attemptId: string,
+    opts?: { signal?: AbortSignal },
+  ): Promise<ProviderLoginSessionResponse>;
+  cancelLoginSession(
+    id: string,
+    attemptId: string,
+    opts?: { signal?: AbortSignal },
+  ): Promise<ProviderLoginSessionResponse>;
   relayLoginCallback(
     attemptId: string,
     payload: { callbackUrl: string },
@@ -982,6 +993,7 @@ export function createHttpProviderAccountsApi(
         `/provider-accounts/${enc(id)}/login-command`,
         payload,
         decodeAccountLoginCommandResponse,
+        opts?.signal ? { signal: opts.signal } : undefined,
       );
     },
     startLoginSession: (id, requestId, opts) => {
@@ -994,9 +1006,10 @@ export function createHttpProviderAccountsApi(
         `/provider-accounts/${enc(id)}/login-command`,
         payload,
         decodeProviderLoginSessionResponse,
+        opts?.signal ? { signal: opts.signal } : undefined,
       );
     },
-    getLoginSessionStatus: (id, attemptId) => {
+    getLoginSessionStatus: (id, attemptId, opts) => {
       const payload = ProviderLoginStatusRequest.parse({
         action: "status",
         attemptId,
@@ -1005,9 +1018,10 @@ export function createHttpProviderAccountsApi(
         `/provider-accounts/${enc(id)}/login-command`,
         payload,
         decodeProviderLoginSessionResponse,
+        opts?.signal ? { signal: opts.signal } : undefined,
       );
     },
-    cancelLoginSession: (id, attemptId) => {
+    cancelLoginSession: (id, attemptId, opts) => {
       const payload = ProviderLoginCancelRequest.parse({
         action: "cancel",
         attemptId,
@@ -1016,6 +1030,7 @@ export function createHttpProviderAccountsApi(
         `/provider-accounts/${enc(id)}/login-command`,
         payload,
         decodeProviderLoginSessionResponse,
+        opts?.signal ? { signal: opts.signal } : undefined,
       );
     },
     relayLoginCallback: (attemptId, payload) =>

@@ -435,11 +435,15 @@ export function Sidebar({
           <span>
             {usageAlert.kind === "exhausted"
               ? lang === "ko"
-                ? "소진"
-                : "Limit"
+                ? usageAlert.warningCount > 0
+                  ? `${usageAlert.exhaustedCount}개 소진 · ${usageAlert.warningCount}개 임박`
+                  : `${usageAlert.exhaustedCount}개 소진`
+                : usageAlert.warningCount > 0
+                  ? `${usageAlert.exhaustedCount} exhausted · ${usageAlert.warningCount} low`
+                  : `${usageAlert.exhaustedCount} exhausted`
               : lang === "ko"
-                ? "임박"
-                : "Low"}
+                ? `${usageAlert.warningCount}개 임박`
+                : `${usageAlert.warningCount} low`}
           </span>
         </span>
       )}

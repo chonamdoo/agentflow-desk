@@ -18,6 +18,7 @@ import {
   type LucideIcon,
   RefreshCw,
   Search,
+  Server,
   Settings2,
   ShieldAlert,
   ShieldCheck,
@@ -46,6 +47,7 @@ import { AboutSettings } from "@/components/settings/about-settings";
 import { AutonomySettings } from "@/components/settings/autonomy-settings";
 import { BotBackupsSettings } from "@/components/settings/bot-backups";
 import { CodeReviewSettings } from "@/components/settings/code-review-settings";
+import { EnvironmentsSettings } from "@/components/settings/environments-settings";
 import { McpRemoteRegistryHostsSettings } from "@/components/settings/mcp-remote-registry-hosts-settings";
 import { PrivacySettings } from "@/components/settings/privacy-settings";
 import { RealtimeDiagnosticsSection } from "@/components/settings/realtime-diagnostics";
@@ -275,6 +277,16 @@ const SECTIONS: SettingsSectionDef[] = [
         onOpenExternalBotRoom={onOpenExternalBotRoom}
       />
     ),
+  },
+  {
+    id: "environments",
+    group: "more",
+    labelKey: "settings.nav.environments",
+    descKey: "settings.desc.environments",
+    keywords:
+      "환경 원격 접속 ssh e2ee 지도 목록 경로 권한 부하 분산 풀 리퀘스트 공유 공유 및 액세스 내 권한 프로젝트 작업 environments remote topology map",
+    icon: Server,
+    render: () => <EnvironmentsSettings />,
   },
   {
     id: "memory",
@@ -908,7 +920,10 @@ export function SettingsPage({
             <div
               className={cn(
                 "set-detail",
-                (active?.id === "connections" || active?.id === "providers") && "max-w-5xl",
+                (active?.id === "connections" ||
+                  active?.id === "providers" ||
+                  active?.id === "environments") &&
+                  "max-w-5xl",
               )}
             >
               {active?.render(

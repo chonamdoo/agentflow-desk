@@ -5,11 +5,12 @@ import type {
   WorkflowTrialStep,
   WorkflowTrialToolCatalog,
 } from "@codeden/contracts/bots";
+import { Ellipsis } from "lucide-react";
 import { useState } from "react";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useI18n } from "@/lib/i18n";
 import {
   AF_BTN_ACTION,
-  AF_BTN_DANGER,
   AF_BTN_SECONDARY,
   AF_INPUT_CLASS,
   ToneBadge,
@@ -548,6 +549,7 @@ export function WorkflowTrialPanel({
   const { lang } = useI18n();
   const isKo = lang === "ko";
   const [lookupId, setLookupId] = useState("");
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const isActive = trial ? ACTIVE_TRIAL_STATUSES.has(trial.status) : false;
   const canConfirm = Boolean(
     canMutate &&
@@ -732,7 +734,7 @@ export function WorkflowTrialPanel({
           data-testid="workflow-trial-panel"
           data-trial-id={trial.trialId}
           data-trial-status={trial.status}
-          className="flex flex-col gap-[var(--s2u)] rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-[var(--s2_5u)]"
+          className="flex flex-col gap-[var(--s2_5u)] border-t border-[var(--line,var(--border))] pt-[var(--s2_5u)]"
         >
           {(() => {
             const statusBadge = resolveTrialStatusBadge(trial.status, lang);
@@ -741,57 +743,184 @@ export function WorkflowTrialPanel({
             const sourceDef = trial.sourceWorkflowId
               ? definitions.find((d) => d.workflowId === trial.sourceWorkflowId)
               : undefined;
+            const showRerunPrimary = Boolean(!canConfirm && !canAdopt && sourceDef && !isActive);
+            const showRerunInMore = Boolean(sourceDef && !isActive && !showRerunPrimary);
+            const hasMoreMenu = Boolean(canDelete || showRerunInMore);
+            const summaryParts = [
+              sourceDef?.name,
+              isKo ? `호출 ${trial.usage.modelCalls}회` : `${trial.usage.modelCalls} calls`,
+              typeof trial.usage.elapsedMs === "number" ? `${trial.usage.elapsedMs}ms` : null,
+              receipt ? formatReceiptVerdict(receipt.verdict, lang) : null,
+            ].filter(Boolean);
+
             return (
               <>
-                <div className="flex flex-wrap items-center justify-between gap-[var(--s1_5u)]">
-                  <div className="flex min-w-0 flex-wrap items-center gap-[var(--s1_5u)]">
-                    <span className="font-mono font-semibold text-foreground">{trial.trialId}</span>
-                    <ToneBadge
-                      tone={statusBadge.tone}
-                      testId="workflow-trial-status-badge"
-                      dataAttr={{ "data-status": trial.status, "data-tone": statusBadge.tone }}
-                    >
-                      {statusBadge.label}
-                    </ToneBadge>
-                    <span className="font-mono text-[length:var(--t-3xs)] text-muted-foreground">
-                      r{trial.revision}
+                <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)]">
+                  <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <div className="flex min-w-0 flex-wrap items-center gap-[var(--s1_5u)]">
+                      <ToneBadge
+                        tone={statusBadge.tone}
+                        testId="workflow-trial-status-badge"
+                        dataAttr={{ "data-status": trial.status, "data-tone": statusBadge.tone }}
+                      >
+                        {statusBadge.label}
+                      </ToneBadge>
+                      <span className="min-w-0 truncate font-semibold text-foreground">
+                        {summaryParts.join(" · ") || trial.trialId}
+                      </span>
+                    </div>
+                    <span className="truncate font-mono text-[length:var(--t-3xs)] text-muted-foreground">
+                      {trial.trialId} · r{trial.revision}
+                      {typeof trial.usage.tokens === "number"
+                        ? isKo
+                          ? ` · 토큰 ${trial.usage.tokens}`
+                          : ` · ${trial.usage.tokens} tokens`
+                        : ""}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    data-testid="workflow-trial-close-btn"
-                    onClick={onClearTrial}
-                    className={`${AF_BTN_SECONDARY} px-[var(--s1_5u)] py-[var(--s0_5u)] text-[length:var(--t-3xs)]`}
-                  >
-                    {isKo ? "닫기" : "Close"}
-                  </button>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-[var(--s2u)] text-[length:var(--t-3xs)] text-muted-foreground">
-                  <span>
-                    {isKo
-                      ? `모델 호출 ${trial.usage.modelCalls}회`
-                      : `Model calls: ${trial.usage.modelCalls}`}
-                  </span>
-                  {typeof trial.usage.tokens === "number" ? (
-                    <span>
-                      {isKo ? `토큰 ${trial.usage.tokens}` : `Tokens: ${trial.usage.tokens}`}
-                    </span>
-                  ) : null}
-                  {typeof trial.usage.elapsedMs === "number" ? (
-                    <span>{trial.usage.elapsedMs}ms</span>
-                  ) : null}
-                  {sourceDef ? <span>{sourceDef.name}</span> : null}
+                  {canMutate ? (
+                    <div
+                      data-testid="workflow-trial-decision-actions"
+                      className="flex shrink-0 flex-wrap items-center gap-[var(--s1_5u)]"
+                    >
+                      {canConfirm ? (
+                        <button
+                          type="button"
+                          data-testid="workflow-trial-confirm-btn"
+                          data-emphasis="primary"
+                          disabled={busy || cancelling}
+                          onClick={onConfirmTrial}
+                          className={`${AF_BTN_ACTION} px-[var(--s2_5u)] py-[var(--s1u)] text-[length:var(--t-2xs)]`}
+                        >
+                          {isKo ? "시범 실행 확인" : "Confirm trial"}
+                        </button>
+                      ) : canAdopt ? (
+                        <button
+                          type="button"
+                          data-testid="workflow-trial-adopt-btn"
+                          data-emphasis="primary"
+                          disabled={busy || cancelling}
+                          onClick={onAdoptTrial}
+                          className={`${AF_BTN_ACTION} px-[var(--s2_5u)] py-[var(--s1u)] text-[length:var(--t-2xs)]`}
+                        >
+                          {isKo ? "워크플로우로 반영" : "Adopt workflow"}
+                        </button>
+                      ) : showRerunPrimary && sourceDef ? (
+                        <button
+                          type="button"
+                          data-testid="workflow-trial-rerun-btn"
+                          data-emphasis="primary"
+                          disabled={busy || cancelling || blockedByGuard}
+                          onClick={() => onStartTrial(sourceDef)}
+                          className={`${AF_BTN_ACTION} px-[var(--s2_5u)] py-[var(--s1u)] text-[length:var(--t-2xs)]`}
+                        >
+                          {isKo ? "새 시범 실행" : "New trial"}
+                        </button>
+                      ) : null}
+                      {canCancel ? (
+                        <button
+                          type="button"
+                          data-testid="workflow-trial-cancel-btn"
+                          disabled={cancelling}
+                          onClick={onCancelTrial}
+                          className={`${AF_BTN_SECONDARY} px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-2xs)]`}
+                        >
+                          {cancelling
+                            ? isKo
+                              ? "취소 중..."
+                              : "Cancelling..."
+                            : isKo
+                              ? "시범 취소"
+                              : "Cancel trial"}
+                        </button>
+                      ) : null}
+                      {hasMoreMenu ? (
+                        <Popover open={moreMenuOpen} onOpenChange={setMoreMenuOpen}>
+                          <PopoverTrigger asChild>
+                            <button
+                              type="button"
+                              data-testid="workflow-trial-more-btn"
+                              aria-label={isKo ? "더 보기" : "More actions"}
+                              className={`${AF_BTN_SECONDARY} px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-2xs)]`}
+                            >
+                              <Ellipsis className="size-3.5" aria-hidden="true" />
+                              <span>{isKo ? "더 보기" : "More"}</span>
+                            </button>
+                          </PopoverTrigger>
+                          <PopoverContent align="end" className="w-44 p-1">
+                            <div className="flex flex-col gap-0.5">
+                              {showRerunInMore && sourceDef ? (
+                                <button
+                                  type="button"
+                                  data-testid="workflow-trial-rerun-btn"
+                                  disabled={busy || cancelling || blockedByGuard}
+                                  onClick={() => {
+                                    setMoreMenuOpen(false);
+                                    onStartTrial(sourceDef);
+                                  }}
+                                  className="nara-focus-inset flex min-h-8 w-full items-center rounded-[var(--r-sm)] px-2.5 text-left text-2xs text-[var(--fg)] hover:bg-[var(--hov)] disabled:opacity-45"
+                                >
+                                  {isKo ? "새 시범 실행" : "New trial"}
+                                </button>
+                              ) : null}
+                              {canDelete ? (
+                                <button
+                                  type="button"
+                                  data-testid="workflow-trial-delete-btn"
+                                  disabled={busy || cancelling}
+                                  onClick={() => {
+                                    setMoreMenuOpen(false);
+                                    onDeleteTrial();
+                                  }}
+                                  className="nara-focus-inset flex min-h-8 w-full items-center rounded-[var(--r-sm)] px-2.5 text-left text-2xs text-[var(--failed)] hover:bg-[var(--hov)] disabled:opacity-45"
+                                >
+                                  {isKo ? "시범 기록 삭제" : "Delete trial"}
+                                </button>
+                              ) : null}
+                              <button
+                                type="button"
+                                data-testid="workflow-trial-close-btn"
+                                onClick={() => {
+                                  setMoreMenuOpen(false);
+                                  onClearTrial();
+                                }}
+                                className="nara-focus-inset flex min-h-8 w-full items-center rounded-[var(--r-sm)] px-2.5 text-left text-2xs text-[var(--fg2)] hover:bg-[var(--hov)]"
+                              >
+                                {isKo ? "시범 닫기" : "Close trial"}
+                              </button>
+                            </div>
+                          </PopoverContent>
+                        </Popover>
+                      ) : (
+                        <button
+                          type="button"
+                          data-testid="workflow-trial-close-btn"
+                          onClick={onClearTrial}
+                          className={`${AF_BTN_SECONDARY} px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-2xs)]`}
+                        >
+                          {isKo ? "닫기" : "Close"}
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid="workflow-trial-close-btn"
+                      onClick={onClearTrial}
+                      className={`${AF_BTN_SECONDARY} px-[var(--s1_5u)] py-[var(--s0_5u)] text-[length:var(--t-3xs)]`}
+                    >
+                      {isKo ? "닫기" : "Close"}
+                    </button>
+                  )}
                 </div>
 
                 {reasonText ? (
-                  <div
+                  <p
                     data-testid="workflow-trial-reason"
-                    style={toneSurfaceStyle()}
-                    className="rounded-[var(--r-md)] px-[var(--s2u)] py-[var(--s1_5u)] text-foreground"
+                    className="text-[length:var(--t-2xs)] text-[var(--fg2)]"
                   >
                     {reasonText}
-                  </div>
+                  </p>
                 ) : null}
 
                 {receipt && receiptBadge ? (
@@ -799,100 +928,34 @@ export function WorkflowTrialPanel({
                     data-testid="workflow-trial-receipt"
                     data-receipt-verdict={receipt.verdict}
                     data-receipt-status={receipt.status}
-                    className="flex flex-col gap-[var(--s1u)] rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-[var(--s2u)]"
+                    className="flex flex-wrap items-center justify-between gap-[var(--s1_5u)] border-t border-[var(--line,var(--border))] pt-[var(--s2u)]"
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-[var(--s1_5u)]">
+                    <div className="min-w-0 flex-1">
                       <span className="font-semibold text-foreground">
                         {formatReceiptVerdict(receipt.verdict, lang)}
                       </span>
-                      <ToneBadge
-                        tone={receiptBadge.tone}
-                        testId="workflow-trial-receipt-badge"
-                        dataAttr={{
-                          "data-verdict": receipt.verdict,
-                          "data-status": receipt.status,
-                        }}
-                      >
-                        {receiptBadge.label}
-                      </ToneBadge>
+                      <span className="ml-2 text-[length:var(--t-3xs)] text-muted-foreground">
+                        {isKo
+                          ? "시범 확인 기록 · 실제 운영 완료와 구분"
+                          : "Trial verification receipt only"}
+                      </span>
                     </div>
-                    <span className="text-[length:var(--t-3xs)] text-muted-foreground">
-                      {isKo
-                        ? "시범 확인 기록이며 실제 운영 완료와는 구분됩니다."
-                        : "Trial verification receipt only — separate from live production completion."}
-                    </span>
-                  </div>
-                ) : null}
-
-                {canMutate ? (
-                  <div className="flex flex-wrap gap-[var(--s1_5u)]">
-                    {canConfirm ? (
-                      <button
-                        type="button"
-                        data-testid="workflow-trial-confirm-btn"
-                        disabled={busy || cancelling}
-                        onClick={onConfirmTrial}
-                        className={`${AF_BTN_ACTION} px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-2xs)]`}
-                      >
-                        {isKo ? "시범 실행 확인" : "Confirm trial"}
-                      </button>
-                    ) : null}
-                    {canAdopt ? (
-                      <button
-                        type="button"
-                        data-testid="workflow-trial-adopt-btn"
-                        disabled={busy || cancelling}
-                        onClick={onAdoptTrial}
-                        className={`${AF_BTN_ACTION} px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-2xs)]`}
-                      >
-                        {isKo ? "워크플로우로 반영" : "Adopt workflow"}
-                      </button>
-                    ) : null}
-                    {canCancel ? (
-                      <button
-                        type="button"
-                        data-testid="workflow-trial-cancel-btn"
-                        disabled={cancelling}
-                        onClick={onCancelTrial}
-                        className={`${AF_BTN_DANGER} px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-2xs)]`}
-                      >
-                        {cancelling
-                          ? isKo
-                            ? "취소 중..."
-                            : "Cancelling..."
-                          : isKo
-                            ? "시범 취소"
-                            : "Cancel trial"}
-                      </button>
-                    ) : null}
-                    {canDelete ? (
-                      <button
-                        type="button"
-                        data-testid="workflow-trial-delete-btn"
-                        disabled={busy || cancelling}
-                        onClick={onDeleteTrial}
-                        className={`${AF_BTN_SECONDARY} px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-2xs)]`}
-                      >
-                        {isKo ? "시범 기록 삭제" : "Delete trial"}
-                      </button>
-                    ) : null}
-                    {sourceDef && !isActive ? (
-                      <button
-                        type="button"
-                        data-testid="workflow-trial-rerun-btn"
-                        disabled={busy || cancelling || blockedByGuard}
-                        onClick={() => onStartTrial(sourceDef)}
-                        className={`${AF_BTN_SECONDARY} px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-2xs)]`}
-                      >
-                        {isKo ? "새 시범 실행" : "New trial"}
-                      </button>
-                    ) : null}
+                    <ToneBadge
+                      tone={receiptBadge.tone}
+                      testId="workflow-trial-receipt-badge"
+                      dataAttr={{
+                        "data-verdict": receipt.verdict,
+                        "data-status": receipt.status,
+                      }}
+                    >
+                      {receiptBadge.label}
+                    </ToneBadge>
                   </div>
                 ) : null}
 
                 {trial.steps.length > 0 ? (
-                  <div className="flex flex-col gap-[var(--s1_5u)] border-t border-[var(--line,var(--border))] pt-[var(--s1_5u)]">
-                    <span className="font-semibold text-muted-foreground">
+                  <div className="flex flex-col divide-y divide-[var(--line,var(--border))] border-t border-[var(--line,var(--border))] pt-[var(--s1_5u)]">
+                    <span className="pb-[var(--s1_5u)] font-semibold text-muted-foreground">
                       {isKo
                         ? `시범 단계 (${trial.steps.length})`
                         : `Trial steps (${trial.steps.length})`}
@@ -923,7 +986,7 @@ export function WorkflowTrialPanel({
                           data-step-state={step.state}
                           data-input-role={step.inputRole}
                           data-evidence={step.evidence}
-                          className="flex flex-col gap-[var(--s1u)] rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-[var(--s2u)]"
+                          className="flex flex-col gap-[var(--s1u)] py-[var(--s2u)]"
                         >
                           <div className="flex flex-wrap items-center justify-between gap-[var(--s1_5u)]">
                             <div className="flex min-w-0 flex-wrap items-center gap-[var(--s1_5u)]">
@@ -934,17 +997,13 @@ export function WorkflowTrialPanel({
                                 {step.name || formatWorkflowStepKindLabel(step.kind, lang)}
                               </span>
                               <span className="text-[length:var(--t-3xs)] text-muted-foreground">
-                                {formatWorkflowStepKindLabel(step.kind, lang)}
+                                {formatWorkflowStepKindLabel(step.kind, lang)} ·{" "}
+                                {formatTrialEvidenceLabel(step.evidence, lang)}
                               </span>
                             </div>
-                            <div className="flex flex-wrap items-center gap-[var(--s1u)]">
-                              <ToneBadge tone="running">
-                                {formatTrialEvidenceLabel(step.evidence, lang)}
-                              </ToneBadge>
-                              <ToneBadge tone={stepTone}>
-                                {formatTrialStepStateLabel(step.state, lang)}
-                              </ToneBadge>
-                            </div>
+                            <ToneBadge tone={stepTone}>
+                              {formatTrialStepStateLabel(step.state, lang)}
+                            </ToneBadge>
                           </div>
                           {step.errorCode ? (
                             <span className="font-mono text-[length:var(--t-3xs)] text-[var(--failed,var(--status-failed))]">
@@ -971,15 +1030,14 @@ export function WorkflowTrialPanel({
                                       : "Simulated step · no live dispatch";
                                 return (
                                   <details
-                                    open
                                     data-testid={`workflow-trial-simulated-step-${step.index}`}
                                     data-trial-passed={trialPassed ? "true" : "false"}
-                                    className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-[var(--s2u)] py-[var(--s1_5u)]"
+                                    className="pl-4 text-[length:var(--t-3xs)] text-muted-foreground"
                                   >
-                                    <summary className="cursor-pointer font-semibold text-foreground">
+                                    <summary className="cursor-pointer font-medium text-[var(--fg2)]">
                                       {simulatedSummary}
                                     </summary>
-                                    <div className="mt-[var(--s1u)] flex flex-col gap-[var(--s1u)] text-[length:var(--t-3xs)] text-muted-foreground">
+                                    <div className="mt-[var(--s1u)] flex flex-col gap-[var(--s1u)]">
                                       {stepEffects.length > 0 ? (
                                         stepEffects.map((eff) => (
                                           <div
