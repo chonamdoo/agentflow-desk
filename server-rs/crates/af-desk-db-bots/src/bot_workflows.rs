@@ -2738,7 +2738,7 @@ pub fn execute_steps(
                         () if steps[rs.cur + 1..tgt].iter().any(|s| {
                             matches!(
                                 jstr(s, "kind"),
-                                "check" | "code" | "bounded_repair" | "effect_send" | "delegate_af"
+                                "check" | "code" | "bounded_repair" | "effect_send"
                             )
                         }) =>
                         {
