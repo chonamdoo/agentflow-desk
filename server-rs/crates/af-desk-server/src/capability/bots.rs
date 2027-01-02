@@ -50,7 +50,26 @@ fn memory_restore_review_state(probe: &ProbeCtx<'_>) -> State {
     }
 }
 
+pub const UNSHIP_TRIGGER: &str = "Remove bots.workflow_trial_repair, workflow_trial/assist.rs, the model.rs proposal branch, mod.rs TrialModel::context and assisted, workflow_trials.rs requiresHoldout and history, and the routes plan after owner approval if 50 trials show at least 90% first-pass success or less than 10 percentage points of repair lift, or four providers offer equivalent bounded repair (ADR-0002). After removal the behavior must equal AFDESK_B_OFF=1.";
+
+fn trial_repair_state(_: &ProbeCtx<'_>) -> State {
+    if std::env::var_os("AFDESK_WORKFLOW_TRIAL_REPAIR").as_deref() == Some("1".as_ref())
+        && !["AFDESK_B_OFF", "AF_B_OFF"]
+            .iter()
+            .any(|k| std::env::var_os(k).as_deref() == Some("1".as_ref()))
+    {
+        State::Available
+    } else {
+        State::Unavailable(Reason::Disabled)
+    }
+}
+
 pub(super) const ROWS: &[Row] = &[
+    Row {
+        capability: Capability::BotsWorkflowTrialRepair,
+        routes: &[],
+        state: trial_repair_state,
+    },
     Row {
         capability: Capability::BotsBrowser,
         routes: &[route(Verb::Any, "/api/bots/*/browser/**")],

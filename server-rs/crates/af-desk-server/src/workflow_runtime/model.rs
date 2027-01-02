@@ -47,6 +47,9 @@ pub(crate) struct TrialCaller {
     pub owner: String,
     pub id: String,
     pub generation: i64,
+    pub attempt: i64,
+    pub role: &'static str,
+    pub enabled: Option<fn() -> bool>,
 }
 
 struct Scratch(PathBuf);
@@ -111,7 +114,18 @@ fn reason(e: DbError) -> &'static str {
 }
 
 impl TrialModel for TrialCaller {
+    fn assisted(&self) -> bool {
+        self.enabled.is_some()
+    }
+    fn context(&mut self, attempt: i64, role: &'static str) {
+        self.attempt = attempt;
+        self.role = role;
+    }
+
     fn check(&self) -> Result<(), &'static str> {
+        if self.enabled.is_some_and(|enabled| !enabled()) {
+            return Err("capability_unavailable");
+        }
         self.runtime
             .db
             .with_conn(|c| Source::Trial(self).check_on_conn(c, false))
@@ -126,8 +140,8 @@ impl TrialModel for TrialCaller {
         remaining: Duration,
     ) -> Result<(Value, String, i64), &'static str> {
         let session = format!(
-            "wf-run-trial-{}-1-visible-{}-{idx}",
-            self.id, self.generation
+            "wf-run-trial-{}-{}-{}-{}-{idx}",
+            self.id, self.attempt, self.role, self.generation
         );
         let (out, cap) = tokio::runtime::Handle::current().block_on(call(
             &self.runtime,
@@ -211,6 +225,11 @@ async fn call(
         Source::Live(_) => parent["projectId"].as_str().map(str::to_owned),
     };
     let check_scope = || {
+        if let Source::Trial(t) = &source
+            && t.enabled.is_some_and(|enabled| !enabled())
+        {
+            return Err("capability_unavailable");
+        }
         enforce_stop_policy(
             db,
             rt.state.env.current_host_mode(),
@@ -283,7 +302,8 @@ async fn call(
         env: acc.env,
         env_remove: acc.env_remove,
     };
-    let response = if step["kind"] == "bot_turn" {
+    let proposal = matches!(&source, Source::Trial(t) if t.role=="proposal");
+    let response = if proposal || step["kind"] == "bot_turn" {
         "a single JSON object"
     } else {
         "a single JSON value"
@@ -293,10 +313,16 @@ async fn call(
         bot["role"],
         bot["instructionsMd"].as_str().unwrap_or("")
     );
-    let prompt =
+    let prompt = if proposal {
+        step["goalPrompt"]
+            .as_str()
+            .ok_or("workflow_invalid_input")?
+            .to_owned()
+    } else {
         json!({"goal":step["goalPrompt"],"outputSchema":step["outputSchema"],"input":inputs})
-            .to_string();
-    if step["kind"] == "bot_turn" && prompt.len() > MAX_HANDED_INPUT_BYTES {
+            .to_string()
+    };
+    if (proposal || step["kind"] == "bot_turn") && prompt.len() > MAX_HANDED_INPUT_BYTES {
         return Err("workflow_input_too_large");
     }
     let instructions = TurnInstructions::with_bot_identity(

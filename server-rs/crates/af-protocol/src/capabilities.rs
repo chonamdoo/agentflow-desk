@@ -135,6 +135,7 @@ define_capability_ids!(
     RemoteEncrypted => "remote.encrypted",
     NotificationsTurnCompletedCategory => "notifications.turn_completed_category",
     BotsWorkflowTrials => "bots.workflow_trials",
+    BotsWorkflowTrialRepair => "bots.workflow_trial_repair",
 );
 
 impl CapabilityId {

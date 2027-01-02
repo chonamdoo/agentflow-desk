@@ -1,4 +1,5 @@
 mod bots;
+pub use bots::UNSHIP_TRIGGER as WORKFLOW_TRIAL_REPAIR_UNSHIP_TRIGGER;
 mod channels;
 mod github;
 pub mod misc;

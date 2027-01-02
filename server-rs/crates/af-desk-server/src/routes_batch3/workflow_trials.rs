@@ -5,6 +5,7 @@ use std::sync::Arc;
 use af_desk_db::bot_workflows::{valid_id, valid_trigger, validate_skill_ids, validate_steps};
 use af_desk_db::workflow_trials::{
     AdoptTrialInput, CreateTrialInput, RecordTrialExecutionInput, compute_canonical_sha256,
+    trial_wall_cap,
 };
 use af_desk_db::{DbError, DeskDb};
 use bytes::Bytes;
@@ -15,6 +16,7 @@ use serde_json::{Map, Value, json};
 
 use crate::batch1_context::db_error_response;
 use crate::bot_chat_runner::BotChatRuntime;
+use crate::capability::{Capability, Reason, unavailable_response};
 use crate::event_hub::sync_db_events_and_notify;
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::{is_owner_approval_actor, run_db};
@@ -30,7 +32,7 @@ use crate::workflow_trial::fence::{
     validate_locked_spec_and_steps,
 };
 use crate::workflow_trial::tools::build_tool_catalog;
-use crate::workflow_trial::{TrialRunInput, run_trial};
+use crate::workflow_trial::{ResultSet, TrialRunInput, assist, run_trial};
 
 fn parse_trigger_profile_from_query(raw_query: Option<&str>) -> String {
     let Some(raw) = raw_query else {
@@ -197,6 +199,8 @@ fn redact_trial_for_mobile(mut payload: Value) -> Value {
                 if let Some(obj) = att.as_object_mut() {
                     obj.remove("steps");
                     obj.remove("observation");
+                    obj.remove("acceptance");
+                    obj.remove("evidence");
                 }
             }
         }
@@ -228,10 +232,18 @@ async fn spawn_and_await_trial_execution(
     stubs: Map<String, Value>,
     workspace_root: PathBuf,
     protected_login_dirs: Vec<String>,
+    plan: Option<assist::Plan>,
 ) -> Result<Value, DbError> {
     let db = Arc::clone(ctx.db);
     let realtime = Arc::clone(ctx.realtime);
-    let caller = TrialCaller {
+    let mut caller = TrialCaller {
+        attempt: 1,
+        role: if plan.is_some() {
+            "proposal"
+        } else {
+            "visible"
+        },
+        enabled: plan.as_ref().map(|_| assist::enabled as fn() -> bool),
         runtime: BotChatRuntime {
             db: Arc::clone(ctx.db),
             state: Arc::clone(&ctx.state.bot),
@@ -242,32 +254,39 @@ async fn spawn_and_await_trial_execution(
         id: trial_id.clone(),
         generation,
     };
-    let steps_json = draft_def.get("steps").cloned().unwrap_or_else(|| json!([]));
     let handle = tokio::spawn(async move {
         let exec_res = tokio::task::spawn_blocking(move || {
-            run_trial(
-                TrialRunInput {
-                    workspace_root: Some(workspace_root),
-                    protected_login_dirs,
-                    definition: draft_def,
-                    locked_spec,
-                    initial_state,
-                    stubs,
+            let input = TrialRunInput {
+                workspace_root: Some(workspace_root),
+                protected_login_dirs,
+                definition: draft_def,
+                locked_spec,
+                initial_state,
+                stubs,
+            };
+            match plan {
+                Some(plan) => assist::execute(input, &mut caller, plan),
+                None => ResultSet {
+                    history: Vec::new(),
+                    attempt: 1,
+                    steps: input.definition["steps"].clone(),
+                    output: run_trial(input, &caller, None),
                 },
-                &caller,
-            )
+            }
         })
         .await;
         let db_for_write = Arc::clone(&db);
         let result = match exec_res {
-            Ok(output) => {
+            Ok(batch) => {
+                let output = batch.output;
                 let record_input = RecordTrialExecutionInput {
+                    history: batch.history,
                     bot_id: canonical_bot_id.clone(),
                     trial_id: trial_id.clone(),
                     expected_generation: generation,
-                    attempt: 1,
+                    attempt: batch.attempt,
                     input_role: "visible".into(),
-                    steps_json,
+                    steps_json: batch.steps,
                     behavior_sha256: output.behavior_sha256,
                     attempt_status: output.attempt_status,
                     final_status: output.final_status,
@@ -444,6 +463,15 @@ async fn handle_create_trial(
     requested_project: Option<String>,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
+    let assisted = body.get("assist").is_some_and(|v| !v.is_null());
+    if assisted && !assist::enabled() {
+        return unavailable_response(
+            Capability::BotsWorkflowTrialRepair,
+            Reason::Disabled,
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
     let request_id = match body
         .get("requestId")
         .and_then(Value::as_str)
@@ -493,6 +521,27 @@ async fn handle_create_trial(
         Err(msg) => return ctx.err(StatusCode::BAD_REQUEST, "invalid_workflow_trial", msg),
     };
 
+    let request = if assisted {
+        match assist::Request::parse(&body, &initial_state) {
+            Ok(req) => Some(req),
+            Err(assist::Invalid::Expectation) => {
+                return ctx.err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invariant_violation",
+                    "Require valid, distinct hidden expectations keyed by acceptance id",
+                );
+            }
+            Err(assist::Invalid::Request) => {
+                return ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_workflow_trial",
+                    "Require intent, locked acceptance and distinct hidden input",
+                );
+            }
+        }
+    } else {
+        None
+    };
     let request_base_locked = match body.get("baseLockedSpec") {
         None => None,
         Some(val) if val.is_object() => Some(val.clone()),
@@ -712,17 +761,26 @@ async fn handle_create_trial(
             "A branch cannot skip a workflow check",
         );
     }
-    if let Err(e) = validate_steps(&steps) {
+    let drafting = request.as_ref().is_some_and(assist::Request::is_draft);
+    let allow_empty_draft = drafting && steps.is_empty() && stored_steps.is_none();
+    let wall_cap = request
+        .as_ref()
+        .map_or_else(|| trial_wall_cap(&steps), assist::Request::wall_cap);
+    if !allow_empty_draft && let Err(e) = validate_steps(&steps) {
         return db_error_response(e, &ctx.as_batch1());
     }
 
     let stored_base_lock = stored_steps.as_deref().map(|saved| {
-        default_locked_spec(
+        let mut base = default_locked_spec(
             &steps,
             &trigger_profile,
             effective_project.as_deref(),
             Some(saved),
-        )
+        );
+        if let Some(req) = &request {
+            req.set_base_limits(&mut base);
+        }
+        base
     });
     let locked_spec = body.get("lockedSpec").cloned().unwrap_or_else(|| {
         let mut lock =
@@ -744,6 +802,8 @@ async fn handle_create_trial(
         effective_project.as_deref(),
         stored_steps.as_deref(),
         &base_refs,
+        wall_cap,
+        allow_empty_draft,
     ) {
         Ok(sha) => sha,
         Err(v) => {
@@ -777,7 +837,18 @@ async fn handle_create_trial(
         .get("runImmediately")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let wall_ms = locked_spec_wall_ms(&locked_spec, &steps);
+    let plan = request.map(|request| assist::Plan {
+        request,
+        project: effective_project.clone(),
+        stored: stored_steps,
+        locked_sha: locked_spec_sha256.clone(),
+        bases: base_refs.into_iter().cloned().collect(),
+    });
+    let wall_ms = if assisted {
+        locked_spec["limits"]["wallMs"].as_i64().unwrap_or(wall_cap)
+    } else {
+        locked_spec_wall_ms(&locked_spec, &steps)
+    };
     let create_input = CreateTrialInput {
         bot_id: canonical_bot_id.clone(),
         project_id: effective_project,
@@ -796,6 +867,7 @@ async fn handle_create_trial(
         locked_spec_sha256,
         wall_ms,
         start_immediately: run_immediately,
+        requires_holdout: assisted,
     };
 
     let created = run_db(ctx.db, move |db| db.create_workflow_trial(&create_input)).await;
@@ -825,6 +897,7 @@ async fn handle_create_trial(
         stubs,
         workspace_root_for_bot(ctx, &canonical_bot_id),
         protected_dirs_for_ctx(ctx),
+        plan,
     )
     .await;
     match recorded {
@@ -1004,6 +1077,7 @@ async fn handle_confirm_trial(
         ready.stubs,
         workspace_root_for_bot(ctx, &canonical_bot_id),
         protected_dirs_for_ctx(ctx),
+        None,
     )
     .await;
     match recorded {

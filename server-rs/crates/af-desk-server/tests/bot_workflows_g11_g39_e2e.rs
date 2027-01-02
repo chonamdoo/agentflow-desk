@@ -12268,3 +12268,389 @@ printf '%s\n' '{{"type":"result","subtype":"success","result":"{{\"ok\":true}}",
     );
     h.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn u18_pr5_assist_is_bounded_and_requires_both_inputs() {
+    let Ok(mode) = std::env::var("WF_ASSIST_TEST_MODE") else {
+        for mode in ["default", "AFDESK_B_OFF", "AF_B_OFF", "enabled"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "u18_pr5_assist_is_bounded_and_requires_both_inputs",
+                    "--nocapture",
+                ])
+                .env("WF_ASSIST_TEST_MODE", mode)
+                .env(
+                    "AFDESK_WORKFLOW_TRIAL_REPAIR",
+                    if mode == "default" { "0" } else { "1" },
+                );
+            if mode.ends_with("_OFF") {
+                child.env(mode, "1");
+            }
+            assert!(child.status().unwrap().success(), "{mode}");
+        }
+        return;
+    };
+    let h = TestHarness::start("u18-pr5", HostMode::Normal).await;
+    let db = h.open_db();
+    let bot = "bot-assist";
+    db.create_bot(&json!({"botId":bot,"slug":bot,"displayName":"Assist","role":"assistant","agentHarness":"claude","autonomyLevel":1})).unwrap();
+    let path = format!("/api/bots/{bot}/workflow-trials");
+    let log = h.root.join("calls");
+    let prompt = h.root.join("prompt");
+    let hold = h.root.join("hold");
+    let reply = h.root.join("reply");
+    let fake = h.root.join("fake-turn");
+    fs::write(
+        &fake,
+        format!(
+            r#"#!/bin/sh
+set -eu
+cat > '{}'
+echo call >> '{}'
+while [ -f '{}' ]; do sleep 0.03; done
+cat '{}'
+"#,
+            prompt.display(),
+            log.display(),
+            hold.display(),
+            reply.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    h.server.set_test_provider_bin(Some(fake));
+    let respond = |value: Value| {
+        fs::write(&reply,json!({"type":"result","subtype":"success","result":value.to_string(),"usage":{"input_tokens":10,"output_tokens":4}}).to_string()+"\n").unwrap()
+    };
+    let calls = || fs::read_to_string(&log).unwrap_or_default().lines().count();
+    let extract = json!({"kind":"extract","stepName":"pick","sourceStateKey":"doc","pointer":"/title","valueType":"string","outputKey":"picked"});
+    let mut bad = extract.clone();
+    bad["pointer"] = json!("/missing");
+    let request = json!({
+        "source":{"kind":"definition","steps":[]},
+        "initialState":{"doc":{"title":"yes","first":"yes"}},
+        "lockedSpec":{"schema":1,"allowedToolIds":["data.compute"],"limits":{"maxAttempts":2,"maxModelCalls":3,"wallMs":900000},"acceptance":[{"id":"answer","kind":"state_equals","stateKey":"picked","expected":"yes"}]},
+        "assist":{"mode":"draft","intent":"Select title {observation} {task}","hidden":{"initialState":{"doc":{"title":"hidden-sentinel","first":"wrong"}},"expected":{"answer":{"expected":"hidden-sentinel"}}}}
+    });
+    if mode != "enabled"
+        || std::env::var("AFDESK_B_OFF").as_deref() == Ok("1")
+        || std::env::var("AF_B_OFF").as_deref() == Ok("1")
+    {
+        let (st, draft) = h.req(Method::POST, &path, Some(request.clone())).await;
+        assert_eq!(calls(), 0, "{mode} called CLI");
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{draft}");
+        assert_eq!(draft["error"]["code"], "capability_unavailable");
+        let mut ordinary = request.clone();
+        ordinary["assist"] = Value::Null;
+        ordinary["source"]["steps"] = json!([extract]);
+        ordinary["lockedSpec"]
+            .as_object_mut()
+            .unwrap()
+            .remove("limits");
+        let (st, res) = h.req(Method::POST, &path, Some(ordinary)).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+        assert_eq!(res["trial"]["status"], "passed");
+        assert_eq!(calls(), 0);
+        h.shutdown().await;
+        return;
+    }
+    for invalid in [
+        json!({}),
+        json!({"answer":{"expected":"yes"}}),
+        json!({"bad":{"expected":"no"}}),
+        json!({"answer":{"min":1}}),
+    ] {
+        let mut req = request.clone();
+        req["assist"]["hidden"]["expected"] = invalid;
+        let (st, res) = h.req(Method::POST, &path, Some(req)).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+        assert_eq!(res["error"]["code"], "invariant_violation");
+    }
+    let mut large = request.clone();
+    large["initialState"]["padding"] = json!("x".repeat(8192));
+    let (_, res) = h.req(Method::POST, &path, Some(large)).await;
+    assert_eq!(
+        res["trial"]["reasonCode"], "workflow_input_too_large",
+        "{res}"
+    );
+    assert_eq!(calls(), 0);
+
+    let mut constant = request.clone();
+    constant["initialState"]["csv"] = json!("title\nyes");
+    constant["assist"]["hidden"]["initialState"]["csv"] = json!("title\nhidden-sentinel");
+    let query = json!({"kind":"tabular_query","stepName":"constant","sourceStateKey":"csv","inputFormat":"csv","sql":"SELECT 'yes' AS v FROM rows","outputKey":"table"});
+    let mut cell = extract.clone();
+    cell["sourceStateKey"] = json!("table");
+    cell["pointer"] = json!("/rows/0/v");
+    respond(json!({"steps":[query,cell]}));
+    let (st, res) = h.req(Method::POST, &path, Some(constant)).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    assert_eq!(res["trial"]["reasonCode"], "holdout_failed", "{res}");
+    assert!(res["trial"]["verifiedTrialReceipt"].is_null());
+    assert_eq!(res["trial"]["usage"]["modelCalls"], 1);
+    assert!(
+        !fs::read_to_string(&prompt)
+            .unwrap()
+            .contains("hidden-sentinel")
+    );
+    respond(json!({"steps":[extract]}));
+    let (st, draft) = h.req(Method::POST, &path, Some(request.clone())).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{draft}");
+    assert_eq!(draft["trial"]["status"], "passed", "{draft}");
+    assert_eq!(
+        draft["trial"]["verifiedTrialReceipt"]["inputCoverage"],
+        "visible_and_hidden"
+    );
+    assert_eq!(draft["trial"]["attempts"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        draft["trial"]["verifiedTrialReceipt"]["evidence"]["taint"],
+        1
+    );
+    assert_eq!(
+        draft["trial"]["verifiedTrialReceipt"]["evidence"]["authorityCeiling"],
+        1
+    );
+    assert_eq!(calls(), 2);
+    let sent = fs::read_to_string(&prompt).unwrap();
+    assert!(
+        sent.contains("{observation} {task}") && !sent.contains("hidden-sentinel"),
+        "{sent}"
+    );
+    let mut repair = request.clone();
+    repair["assist"]["mode"] = json!("repair");
+    repair["source"]["steps"] = json!([bad]);
+    let (_, fixed) = h.req(Method::POST, &path, Some(repair.clone())).await;
+    assert_eq!(fixed["trial"]["status"], "passed", "{fixed}");
+    assert_eq!(fixed["trial"]["attempt"], 2);
+    assert_eq!(fixed["trial"]["usage"]["modelCalls"], 1);
+    assert_eq!(fixed["trial"]["draftDefinition"]["steps"], json!([extract]));
+    assert_eq!(calls(), 3);
+    let sent = fs::read_to_string(&prompt).unwrap();
+    assert!(
+        !sent.contains("hidden-sentinel")
+            && sent.find("Failure observation").unwrap()
+                < sent.find("E_EXTRACT_PATH_MISSING").unwrap(),
+        "{sent}"
+    );
+    let mut already = repair.clone();
+    already["source"]["steps"] = json!([extract]);
+    let (_, done) = h.req(Method::POST, &path, Some(already)).await;
+    assert_eq!(done["trial"]["status"], "passed", "{done}");
+    assert_eq!(calls(), 3);
+    let mut decoy = extract.clone();
+    decoy["pointer"] = json!("/first");
+    respond(json!({"steps":[decoy]}));
+    let (_, failed) = h.req(Method::POST, &path, Some(request.clone())).await;
+    assert_eq!(failed["trial"]["reasonCode"], "holdout_failed", "{failed}");
+    assert!(failed["trial"]["verifiedTrialReceipt"].is_null());
+    assert!(!failed.to_string().contains("hidden-sentinel"));
+    assert_eq!(calls(), 4);
+    respond(json!({"steps":[bad]}));
+    let (_, exhausted) = h.req(Method::POST, &path, Some(request.clone())).await;
+    assert_eq!(exhausted["trial"]["status"], "exhausted", "{exhausted}");
+    assert_eq!(calls(), 6);
+    let branch = json!({"kind":"decide_rule","stepName":"branch","predicate":{"op":"equals","stateKey":"skip","expected":true},"thenNextIndex":2,"elseNextIndex":1});
+    let turn = json!({"kind":"bot_turn","stepName":"turn","assigneeBotId":bot,"goalPrompt":"Return JSON","inputStateKeys":[],"outputKey":"turnOutput"});
+    let ask =
+        json!({"kind":"ask_owner","stepName":"ask","question":"Approve?","outputKey":"approval"});
+    let mut conditional = request.clone();
+    conditional["lockedSpec"]["allowedToolIds"] =
+        json!(["data.compute", "owner.ask", "model.bot_turn"]);
+    conditional["initialState"]["skip"] = json!(true);
+    conditional["assist"]["hidden"]["initialState"]["skip"] = json!(true);
+    for protected in [&turn, &ask] {
+        conditional["source"]["steps"] = json!([protected, extract]);
+        respond(json!({"steps":[branch,protected,extract]}));
+        let (_, res) = h.req(Method::POST, &path, Some(conditional.clone())).await;
+        assert_eq!(res["trial"]["reasonCode"], "invariant_violation", "{res}");
+        assert!(res["trial"]["verifiedTrialReceipt"].is_null());
+    }
+    conditional["source"]["steps"] = json!([branch, ask, extract]);
+    let (_, res) = h.req(Method::POST, &path, Some(conditional.clone())).await;
+    assert_eq!(res["trial"]["status"], "passed", "{res}");
+    let mut changed = branch.clone();
+    changed["predicate"]["expected"] = json!(false);
+    respond(json!({"steps":[changed,ask,extract]}));
+    let (_, res) = h.req(Method::POST, &path, Some(conditional.clone())).await;
+    assert_eq!(res["trial"]["reasonCode"], "invariant_violation", "{res}");
+    conditional["assist"]["mode"] = json!("repair");
+    conditional["assist"]["hidden"]["initialState"]["skip"] = json!(false);
+    conditional["source"]["steps"] = json!([branch, turn, extract]);
+    respond(json!({"ok":true}));
+    let (_, res) = h.req(Method::POST, &path, Some(conditional)).await;
+    let receipt = &res["trial"]["verifiedTrialReceipt"];
+    assert_eq!(res["trial"]["status"], "passed", "{res}");
+    assert_eq!(res["trial"]["usage"]["modelCalls"], 1);
+    assert_eq!(receipt["evidence"]["taint"], 1);
+    assert_eq!(receipt["evidence"]["authorityCeiling"], 1);
+    assert_eq!(receipt["verdict"], "passed_with_simulation");
+    let mut guarded = repair.clone();
+    guarded["lockedSpec"]["allowedToolIds"] = json!(["data.compute", "owner.ask"]);
+    let mut flag = extract.clone();
+    flag["stepName"] = json!("setFlag");
+    flag["outputKey"] = json!("flag");
+    let mut skip = flag.clone();
+    skip["outputKey"] = json!("skip");
+    let mut edited = skip.clone();
+    edited["pointer"] = json!("/first");
+    let guard = json!({"kind":"decide_rule","stepName":"guard","predicate":{"op":"exists","stateKey":"skip"},"thenNextIndex":3,"elseNextIndex":2});
+    let noop = json!({"kind":"decide_rule","stepName":"next","predicate":{"op":"exists","stateKey":"doc"},"thenNextIndex":1,"elseNextIndex":1});
+    for (old, new) in [(&flag, &skip), (&noop, &skip), (&skip, &edited)] {
+        guarded["source"]["steps"] = json!([old, guard, ask, bad]);
+        respond(json!({"steps":[new,guard,ask,extract]}));
+        let (_, res) = h.req(Method::POST, &path, Some(guarded.clone())).await;
+        assert_eq!(res["trial"]["reasonCode"], "invariant_violation", "{res}");
+        assert!(res["trial"]["verifiedTrialReceipt"].is_null());
+    }
+    let mut unrelated = flag.clone();
+    unrelated["pointer"] = json!("/first");
+    guarded["source"]["steps"] = json!([flag, guard, ask, bad]);
+    respond(json!({"steps":[unrelated,guard,ask,extract]}));
+    let (_, res) = h.req(Method::POST, &path, Some(guarded.clone())).await;
+    assert_eq!(res["trial"]["status"], "passed", "{res}");
+    assert_eq!(res["trial"]["attempt"], 2);
+
+    let mut later = guard.clone();
+    later["thenNextIndex"] = json!(4);
+    later["elseNextIndex"] = json!(3);
+    let mut source = json!({"kind":"extract","stepName":"getData","sourceStateKey":"input","pointer":"/safe","valueType":"object","outputKey":"config"});
+    let mut derived = skip.clone();
+    derived["sourceStateKey"] = json!("config");
+    derived["valueType"] = json!("boolean");
+    derived["pointer"] = json!("/enabled");
+    let mut inserted = skip.clone();
+    inserted["stepName"] = json!("newWriter");
+    respond(json!({"steps":[flag,inserted,later,ask,extract]}));
+    let (_, res) = h.req(Method::POST, &path, Some(guarded.clone())).await;
+    assert_eq!(res["trial"]["reasonCode"], "invariant_violation", "{res}");
+    assert!(res["trial"]["verifiedTrialReceipt"].is_null());
+    later["predicate"] = json!({"op":"equals","stateKey":"skip","expected":true});
+    guarded["initialState"]["input"] = json!({"safe":{"enabled":false},"other":{"enabled":true}});
+    guarded["assist"]["hidden"]["initialState"]["input"] = guarded["initialState"]["input"].clone();
+    guarded["source"]["steps"] = json!([source, derived, later, ask, bad]);
+    source["pointer"] = json!("/other");
+    respond(json!({"steps":[source,derived,later,ask,extract]}));
+    let (_, res) = h.req(Method::POST, &path, Some(guarded)).await;
+    assert_eq!(res["trial"]["reasonCode"], "invariant_violation", "{res}");
+    assert!(res["trial"]["verifiedTrialReceipt"].is_null());
+
+    let mut ranges = repair.clone();
+    ranges["initialState"] = json!({"doc":{"n":1,"rows":[1]}});
+    ranges["assist"]["hidden"] = json!({
+        "initialState":{"doc":{"n":2.5,"rows":[1,2]}},
+        "expected":{"number":{"min":2,"max":3},"count":{"min":2,"max":2}}
+    });
+    ranges["lockedSpec"]["acceptance"] = json!([
+        {"id":"number","kind":"state_number_range","stateKey":"n","min":1,"max":1},
+        {"id":"count","kind":"state_row_count","stateKey":"rows","min":1,"max":1}
+    ]);
+    ranges["source"]["steps"] = json!([
+        {"kind":"extract","stepName":"number","sourceStateKey":"doc","pointer":"/n","valueType":"number","outputKey":"n"},
+        {"kind":"extract","stepName":"count","sourceStateKey":"doc","pointer":"/rows","valueType":"array","outputKey":"rows"}
+    ]);
+    let (_, res) = h.req(Method::POST, &path, Some(ranges.clone())).await;
+    assert_eq!(res["trial"]["status"], "passed", "{res}");
+    assert_eq!(res["trial"]["usage"]["modelCalls"], 0);
+    for (idx, id) in [(0, "number"), (1, "count")] {
+        let mut one = ranges.clone();
+        one["lockedSpec"]["acceptance"] = json!([ranges["lockedSpec"]["acceptance"][idx]]);
+        one["assist"]["hidden"]["expected"] = json!({id:{"min":2,"max":3}});
+        let (_, res) = h.req(Method::POST, &path, Some(one.clone())).await;
+        assert_eq!(res["trial"]["status"], "passed", "{res}");
+        one["assist"]["hidden"]["initialState"] = json!({"doc":{"n":1,"rows":[1],"other":true}});
+        for min in [0, 1] {
+            one["assist"]["hidden"]["expected"][id] = json!({"min":min,"max":2});
+            let (st, res) = h.req(Method::POST, &path, Some(one.clone())).await;
+            assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+            assert_eq!(res["error"]["code"], "invariant_violation");
+        }
+    }
+    ranges["assist"]["hidden"]["expected"]["count"]["min"] = json!(1.5);
+    let (st, res) = h.req(Method::POST, &path, Some(ranges)).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    let mut locked = repair.clone();
+    let check =
+        json!({"kind":"check","stepName":"check","predicate":{"op":"exists","stateKey":"doc"}});
+    locked["source"]["steps"] = json!([check, bad]);
+    locked["lockedSpec"]["protectedSteps"] = json!([{"kind":"check","stepSha256":af_desk_db::workflow_trials::compute_canonical_sha256(&check)}]);
+    for proposal in [
+        json!({"steps":[extract]}),
+        json!({"steps":[check,extract],"lockedSpec":{}}),
+    ] {
+        respond(proposal);
+        let (_, res) = h.req(Method::POST, &path, Some(locked.clone())).await;
+        assert_eq!(res["trial"]["reasonCode"], "invariant_violation", "{res}");
+        assert!(res["trial"]["verifiedTrialReceipt"].is_null());
+    }
+    let mut limited = request.clone();
+    limited["lockedSpec"]["limits"]["maxModelCalls"] = json!(0);
+    let before = calls();
+    let (_, budget) = h.req(Method::POST, &path, Some(limited)).await;
+    assert_eq!(
+        budget["trial"]["reasonCode"], "workflow_model_limit",
+        "{budget}"
+    );
+    assert_eq!(calls(), before);
+    assert!(db.list_bot_workflow_definitions(bot).unwrap().is_empty());
+    let id = fixed["trial"]["trialId"].as_str().unwrap();
+    let (st, adopted) = h
+        .req(
+            Method::POST,
+            &format!("{path}/{id}/adopt"),
+            Some(json!({"expectedRevision":fixed["trial"]["revision"],"name":"Verified"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{adopted}");
+    assert_eq!(adopted["workflow"]["definition"]["steps"], json!([extract]));
+
+    for stop in ["cancel", "estop"] {
+        fs::write(&hold, "block").unwrap();
+        let before = calls();
+        let mut req = request.clone();
+        req["requestId"] = json!(stop);
+        let action = async {
+            while calls() == before {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let id: String = db
+                .with_conn(|c| {
+                    Ok(c.query_row(
+                        "SELECT trial_id FROM workflow_trials WHERE request_id=?1",
+                        [stop],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap();
+            let endpoint = if stop == "cancel" {
+                format!("{path}/{id}/cancel")
+            } else {
+                "/api/bots/estop".to_string()
+            };
+            let (status, res) = h
+                .req(Method::POST, &endpoint, Some(json!({"enabled":true})))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{res}");
+        };
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(h.req(Method::POST, &path, Some(req)), action)
+        })
+        .await;
+        fs::remove_file(&hold).unwrap();
+        let ((_, res), ()) = result.unwrap();
+        assert_eq!(
+            res["trial"]["reasonCode"],
+            if stop == "cancel" {
+                "cancelled_by_owner"
+            } else {
+                "estop_active"
+            },
+            "{res}"
+        );
+        assert!(res["trial"]["verifiedTrialReceipt"].is_null());
+        assert_eq!(calls(), before + 1);
+    }
+    h.shutdown().await;
+}
