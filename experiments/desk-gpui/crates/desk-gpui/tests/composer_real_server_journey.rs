@@ -309,7 +309,7 @@ fn hydrate_from_real_server(
             .expect("DeskClient");
 
         let bots_status = client.get_bots_status().await.expect("get_bots_status");
-        assert!(!bots_status.estop, "fresh server should not be estopped");
+        assert_eq!(bots_status.estop, Some(false));
 
         let created_bot = client
             .create_bot(&CreateBotRequest {
@@ -2504,7 +2504,11 @@ fn settings_stop_and_release_preserve_individual_pause_without_new_runs() {
             (Some(false), false, "paused"),
         ] {
             match global_stop {
-                Some(active) => backend.toggle_bots_estop(active),
+                Some(true) => {
+                    client.set_bots_estop(true).await.expect("legacy stop");
+                    backend.refresh_bots();
+                }
+                Some(false) => backend.release_legacy_bots_stop(),
                 None => backend.toggle_bot_state(bot_id.clone(), "paused".to_string()),
             }
             tokio::time::timeout(Duration::from_secs(15), async {
@@ -2517,12 +2521,15 @@ fn settings_stop_and_release_preserve_individual_pause_without_new_runs() {
                         .for_connection(backend.connection_generation())
                     {
                         Some(BackendMsg::BotsLoaded { estop, bots, .. }) => {
-                            assert_eq!(estop, expected_stop);
+                            assert_eq!(estop, Some(expected_stop));
                             let bot = bots
                                 .iter()
                                 .find(|b| b.bot_id == bot_id)
                                 .expect("existing bot");
                             assert_eq!(bot.state, expected_state);
+                            if global_stop == Some(true) {
+                                break;
+                            }
                             refreshed = true;
                         }
                         Some(BackendMsg::BotsActionResult(result)) => {
@@ -2538,7 +2545,7 @@ fn settings_stop_and_release_preserve_individual_pause_without_new_runs() {
             .expect("desktop stop result");
             assert_eq!(
                 client.get_bots_status().await.expect("stop status").estop,
-                expected_stop
+                Some(expected_stop)
             );
             assert!(
                 client

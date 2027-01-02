@@ -108,8 +108,8 @@ where
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotsStatus {
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub estop: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estop: Option<bool>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub estop_epoch: u64,
     #[serde(default)]

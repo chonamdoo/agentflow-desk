@@ -1178,7 +1178,7 @@ pub enum BackendMsg {
     },
     BotsLoaded {
         connection: u64,
-        estop: bool,
+        estop: Option<bool>,
         bots: Vec<BotSummary>,
         requested_at: Instant,
     },
@@ -11587,7 +11587,7 @@ impl BackendController {
         });
     }
 
-    pub fn toggle_bots_estop(&self, active: bool) {
+    pub fn release_legacy_bots_stop(&self) {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
@@ -11599,7 +11599,7 @@ impl BackendController {
         let active_bot_conversations = self.active_bot_conversations.clone();
         self.runtime.spawn(async move {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
-            let result = match client.set_bots_estop(active).await {
+            let result = match client.set_bots_estop(false).await {
                 Ok(_) => {
                     let _ = tx.refresh_connectors(&client).await;
                     fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
@@ -24514,7 +24514,7 @@ Idle: 2
         vec![
             BackendMsg::BotsLoaded {
                 connection: 0,
-                estop: false,
+                estop: Some(false),
                 bots: Vec::new(),
                 requested_at: now,
             },
@@ -24806,7 +24806,7 @@ Idle: 2
             assert!(old_tx.try_send(msg).is_ok());
         }
         backend.delete_bot("bot-1".to_string());
-        backend.toggle_bots_estop(true);
+        backend.release_legacy_bots_stop();
         backend.patch_bot_model("bot-1".to_string(), None, None);
         backend.create_room(CreateRoomRequest {
             room_id: None,

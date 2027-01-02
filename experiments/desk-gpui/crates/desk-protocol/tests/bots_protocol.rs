@@ -519,7 +519,7 @@ async fn bots_protocol_round_trip_all_nine_endpoints() {
     let client = make_client(&base_url, TEST_TOKEN);
 
     let status = client.get_bots_status().await.unwrap();
-    assert!(!status.estop);
+    assert_eq!(status.estop, Some(false));
     assert_eq!(status.estop_epoch, 0);
     assert_eq!(status.policy_epoch, Some(3));
     assert!(status.run_driver_running);
@@ -595,11 +595,11 @@ async fn bots_protocol_round_trip_all_nine_endpoints() {
     assert_eq!(patched.autonomy_level, 2);
 
     let estop_on = client.set_bots_estop(true).await.unwrap();
-    assert!(estop_on.estop);
+    assert_eq!(estop_on.estop, Some(true));
     assert_eq!(estop_on.estop_epoch, 1);
 
     let estop_off = client.set_bots_estop(false).await.unwrap();
-    assert!(!estop_off.estop);
+    assert_eq!(estop_off.estop, Some(false));
     assert_eq!(estop_off.estop_epoch, 1);
 
     let approvals = client.list_bot_approvals().await.unwrap();
@@ -774,8 +774,11 @@ async fn bots_protocol_maps_http_errors_and_missing_envelopes() {
 
 #[test]
 fn bots_types_deserialize_defensively_with_missing_and_null_fields() {
+    let retired: BotsStatus = serde_json::from_value(json!({"ok": true, "botCount": 2})).unwrap();
+    assert_eq!(retired.estop, None);
+    assert!(serde_json::to_value(retired).unwrap().get("estop").is_none());
     let minimal_status: BotsStatus = serde_json::from_value(json!({ "estop": true })).unwrap();
-    assert!(minimal_status.estop);
+    assert_eq!(minimal_status.estop, Some(true));
     assert_eq!(minimal_status.estop_epoch, 0);
     assert!(!minimal_status.run_driver_running);
     assert!(minimal_status.loaded_extensions.is_empty());
