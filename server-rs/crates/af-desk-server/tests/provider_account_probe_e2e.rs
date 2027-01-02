@@ -525,6 +525,10 @@ esac
         ("third", "echo 'HTTP 402 Payment Required' >&2"),
         ("fourth", r#"echo '{"status":402}'"#),
         ("message", r#"echo '{"error":"402 Payment Required"}'"#),
+        (
+            "nested",
+            r#"echo '{"error":{"message":"HTTP 402 Payment Required"}}'"#,
+        ),
         ("plain", "echo 'HTTP 402'"),
     ] {
         set_identity(id);

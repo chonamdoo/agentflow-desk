@@ -376,8 +376,53 @@ pub struct ModelDiscoveryCache {
     isolated_bin_dir: Option<PathBuf>,
 }
 
+struct AccountUpdate {
+    id: String,
+    generation: Option<i64>,
+    entry: CachedProviderModels,
+}
+
+#[derive(Default)]
+struct AccountBatch {
+    accounts: Vec<AccountUpdate>,
+    replace_accounts: bool,
+    active: Option<ActiveProfiles>,
+    invalidation: u64,
+}
+
+type ActiveProfiles = HashMap<String, (&'static str, Option<i64>)>;
+
+impl AccountUpdate {
+    fn is_current(&self, active: &ActiveProfiles) -> bool {
+        active.get(&self.id).is_some_and(|(kind, current)| {
+            *kind == self.entry.provider && self.generation.is_none_or(|g| Some(g) == *current)
+        })
+    }
+}
+
+fn active_profiles(accounts: &[Value]) -> ActiveProfiles {
+    SupportedProvider::ALL
+        .into_iter()
+        .flat_map(|provider| {
+            subscription_profiles(provider, accounts)
+                .into_iter()
+                .map(move |(id, row)| {
+                    (
+                        id,
+                        (
+                            provider.id(),
+                            row.and_then(|a| a["authGeneration"].as_i64()),
+                        ),
+                    )
+                })
+        })
+        .collect()
+}
+
 #[derive(Default)]
 struct ModelCatalog {
+    account_db: std::sync::OnceLock<std::sync::Weak<af_desk_db::DeskDb>>,
+    invalidation: std::sync::atomic::AtomicU64,
     state: Mutex<PersistedModelCacheFile>,
     writer: Mutex<()>,
     revision: std::sync::atomic::AtomicU64,
@@ -404,13 +449,29 @@ impl ModelCatalog {
         data_dir: &Path,
         provider: SupportedProvider,
         primary: Option<(CachedProviderModels, &'static str)>,
-        accounts: Vec<(String, CachedProviderModels)>,
+        mut accounts: Vec<AccountUpdate>,
         replace_accounts: bool,
     ) {
+        let invalidation = self.invalidation.load(Ordering::Acquire);
+        let active = if let Some(db) = self.account_db.get().and_then(std::sync::Weak::upgrade) {
+            let rows =
+                match crate::http_primitives::run_db(&db, |d| d.list_provider_accounts()).await {
+                    Ok(rows) => rows,
+                    Err(err) => {
+                        eprintln!("model cache account reconciliation failed: {err}");
+                        return;
+                    }
+                };
+            let active = active_profiles(&rows);
+            accounts.retain(|update| update.is_current(&active));
+            Some(active)
+        } else {
+            None
+        };
         let updates = primary
             .iter()
             .map(|(entry, _)| entry)
-            .chain(accounts.iter().map(|(_, entry)| entry));
+            .chain(accounts.iter().map(|update| &update.entry));
         for (id, ids) in live_model_ids(updates) {
             self.notify_models_discovered(id, ids).await;
         }
@@ -427,8 +488,12 @@ impl ModelCatalog {
             data_dir,
             provider,
             primary.map(|(entry, _)| entry),
-            accounts,
-            replace_accounts,
+            AccountBatch {
+                accounts,
+                replace_accounts,
+                active,
+                invalidation,
+            },
         );
         let notifier = self.on_updated.lock().ok().and_then(|guard| guard.clone());
         if let (Some(cb), Some(event)) = (notifier, event) {
@@ -441,9 +506,74 @@ impl ModelCatalog {
         data_dir: &Path,
         provider: SupportedProvider,
         primary: Option<CachedProviderModels>,
-        accounts: Vec<(String, CachedProviderModels)>,
-        replace_accounts: bool,
+        batch: AccountBatch,
     ) {
+        self.update(data_dir, |state| {
+            let AccountBatch {
+                mut accounts,
+                replace_accounts,
+                mut active,
+                invalidation,
+            } = batch;
+            if self.invalidation.load(Ordering::Acquire) != invalidation {
+                let Some(db) = self.account_db.get().and_then(std::sync::Weak::upgrade) else {
+                    return false;
+                };
+                let Ok(rows) = db.list_provider_accounts() else {
+                    return false;
+                };
+                let latest = active_profiles(&rows);
+                accounts.retain(|update| update.is_current(&latest));
+                active = Some(latest);
+            }
+            if let Some(active) = active {
+                self.prune(state, &active);
+            }
+            if let Some(entry) = primary {
+                state.providers.insert(entry.provider.clone(), entry);
+            }
+            if replace_accounts {
+                state.accounts.retain(|id, entry| {
+                    entry.provider != provider.id()
+                        || accounts.iter().any(|update| &update.id == id)
+                });
+            }
+            for AccountUpdate { id, entry, .. } in accounts {
+                let key = format!("account:{id}");
+                if entry.status == "live" {
+                    self.clear_failed_revalidation(&key);
+                } else {
+                    self.record_failed_revalidation(&key);
+                    if entry.failure_kind != Some(DiscoveryFailureKind::AuthRequired)
+                        && state.accounts.get(&id).is_some_and(|prev| {
+                            is_live_provider_entry(prev, provider)
+                                && prev.fingerprint == entry.fingerprint
+                        })
+                    {
+                        continue;
+                    }
+                }
+                state.accounts.insert(id, entry);
+            }
+            true
+        });
+    }
+
+    fn prune(&self, state: &mut PersistedModelCacheFile, active: &ActiveProfiles) -> bool {
+        let before = state.accounts.len();
+        state.accounts.retain(|id, entry| {
+            let keep = active
+                .get(id)
+                .is_some_and(|(kind, _)| *kind == entry.provider);
+            if !keep {
+                self.clear_failed_revalidation(&format!("account:{id}"));
+            }
+            keep
+        });
+        before != state.accounts.len()
+    }
+
+    fn update(&self, data_dir: &Path, change: impl FnOnce(&mut PersistedModelCacheFile) -> bool) {
         let Ok(_writer) = self.writer.lock() else {
             return;
         };
@@ -451,30 +581,10 @@ impl ModelCatalog {
             let Ok(mut state) = self.state.lock() else {
                 return;
             };
+            if !change(&mut state) {
+                return;
+            }
             state.version = CACHE_SCHEMA_VERSION;
-            if let Some(entry) = primary {
-                state.providers.insert(entry.provider.clone(), entry);
-            }
-            if replace_accounts {
-                state.accounts.retain(|id, entry| {
-                    entry.provider != provider.id() || accounts.iter().any(|(key, _)| key == id)
-                });
-            }
-            for (id, entry) in accounts {
-                let key = format!("account:{id}");
-                if entry.status == "live" {
-                    self.clear_failed_revalidation(&key);
-                } else {
-                    self.record_failed_revalidation(&key);
-                    if state.accounts.get(&id).is_some_and(|prev| {
-                        is_live_provider_entry(prev, provider)
-                            && prev.fingerprint == entry.fingerprint
-                    }) {
-                        continue;
-                    }
-                }
-                state.accounts.insert(id, entry);
-            }
             self.revision.fetch_add(1, Ordering::Release);
             if let Ok(mut guard) = self.cli_fingerprint_cache.lock() {
                 guard.clear();
@@ -708,6 +818,27 @@ impl ModelDiscoveryCache {
         &self.provider_locks[provider.ordinal()]
     }
 
+    pub fn remove_account(&self, data_dir: &Path, account_id: &str) {
+        self.catalog.update(data_dir, |state| {
+            self.catalog.invalidation.fetch_add(1, Ordering::Release);
+            self.catalog
+                .clear_failed_revalidation(&format!("account:{account_id}"));
+            state.accounts.remove(account_id).is_some()
+        });
+    }
+
+    pub fn bind_account_db(
+        &self,
+        data_dir: &Path,
+        db: &Arc<af_desk_db::DeskDb>,
+        accounts: &[Value],
+    ) {
+        let _ = self.catalog.account_db.set(Arc::downgrade(db));
+        let active = active_profiles(accounts);
+        self.catalog
+            .update(data_dir, |state| self.catalog.prune(state, &active));
+    }
+
     pub fn get_cached(&self, provider: &str) -> Option<CachedProviderModels> {
         self.catalog
             .state
@@ -753,7 +884,11 @@ impl ModelDiscoveryCache {
                 data_dir,
                 provider,
                 None,
-                vec![(account_id.to_owned(), entry)],
+                vec![AccountUpdate {
+                    id: account_id.to_owned(),
+                    generation: None,
+                    entry,
+                }],
                 false,
             )
             .await;
@@ -948,7 +1083,8 @@ impl ModelDiscoveryCache {
         )
         .await;
         if entry.status != "live" {
-            if let Some(prev) = existing
+            if entry.failure_kind != Some(DiscoveryFailureKind::AuthRequired)
+                && let Some(prev) = existing
                 && prev.status == "live"
                 && prev.fingerprint == entry.fingerprint
                 && !prev.models.is_empty()
@@ -1211,9 +1347,8 @@ impl ModelDiscoveryCache {
             state
                 .accounts
                 .get(&key)
-                .into_iter()
-                .chain(state.providers.get(provider.id()))
-                .any(|e| is_live_provider_entry(e, provider))
+                .or_else(|| state.providers.get(provider.id()))
+                .is_some_and(|e| is_live_provider_entry(e, provider))
         })
     }
 
@@ -1400,6 +1535,7 @@ impl ModelDiscoveryCache {
         let fingerprint = compute_fingerprint(&binary, active_home, provider, &child_env)?;
         let extra_env = agy_env.map(|(_, env)| env);
         Some(AccountDiscovery {
+            generation: account.and_then(|a| a["authGeneration"].as_i64()),
             binary,
             fingerprint,
             child_env,
@@ -1413,18 +1549,23 @@ impl ModelDiscoveryCache {
         provider: SupportedProvider,
         accounts: &[Value],
         primary: &CachedProviderModels,
-    ) -> Vec<(String, CachedProviderModels)> {
+    ) -> Vec<AccountUpdate> {
         let mut refreshed = Vec::new();
         for (id, account) in subscription_profiles(provider, accounts) {
             let Some(scope) = self.account_discovery(data_dir, account, provider) else {
                 continue;
             };
+            let generation = scope.generation;
             let entry = if scope.fingerprint == primary.fingerprint {
                 primary.clone()
             } else {
                 scope.discover(provider).await
             };
-            refreshed.push((id, entry));
+            refreshed.push(AccountUpdate {
+                id,
+                generation,
+                entry,
+            });
         }
         refreshed
     }
@@ -1435,12 +1576,20 @@ impl ModelDiscoveryCache {
         provider: SupportedProvider,
         fingerprint: &BinaryFingerprint,
     ) -> Option<CachedProviderModels> {
-        self.catalog
-            .state
-            .lock()
-            .ok()?
+        let state = self.catalog.state.lock().ok()?;
+        state
             .accounts
             .get(id)
+            .or_else(|| {
+                if provider.descriptor().models.refresh == ModelRefreshPolicy::ManualOnly {
+                    state
+                        .providers
+                        .get(provider.id())
+                        .filter(|entry| is_live_provider_entry(entry, provider))
+                } else {
+                    None
+                }
+            })
             .filter(|entry| entry.provider == provider.id() && &entry.fingerprint == fingerprint)
             .cloned()
     }
@@ -1481,17 +1630,27 @@ impl ModelDiscoveryCache {
             {
                 cached
             } else {
+                let fingerprint = scope.fingerprint.clone();
+                let generation = scope.generation;
                 let entry = scope.discover(provider).await;
                 self.catalog
                     .commit_entries(
                         data_dir,
                         provider,
                         None,
-                        vec![(account_id.to_owned(), entry.clone())],
+                        vec![AccountUpdate {
+                            id: account_id.to_owned(),
+                            generation,
+                            entry,
+                        }],
                         false,
                     )
                     .await;
-                entry
+                let Some(committed) = self.cached_account(account_id, provider, &fingerprint)
+                else {
+                    return Vec::new();
+                };
+                committed
             }
         };
         let account_label = account
@@ -1586,9 +1745,20 @@ impl ModelDiscoveryCache {
         handle.spawn(async move {
             let _guard = guard;
             let _lock = provider_locks[provider.ordinal()].lock().await;
+            let generation = scope.generation;
             let entry = scope.discover(provider).await;
             catalog
-                .commit_entries(&data_dir, provider, None, vec![(account_id, entry)], false)
+                .commit_entries(
+                    &data_dir,
+                    provider,
+                    None,
+                    vec![AccountUpdate {
+                        id: account_id,
+                        generation,
+                        entry,
+                    }],
+                    false,
+                )
                 .await;
         });
     }
@@ -1977,6 +2147,7 @@ pub fn isolated_child_discovery_env(home_dir: &Path, bin_dir: &Path) -> ChildDis
 }
 
 struct AccountDiscovery {
+    generation: Option<i64>,
     binary: PathBuf,
     fingerprint: BinaryFingerprint,
     child_env: ChildDiscoveryEnv,
@@ -2149,35 +2320,6 @@ pub(crate) fn resolve_discovery_binary(
 
 fn env_scope_hash(provider: SupportedProvider, child: &ChildDiscoveryEnv) -> String {
     let spec = provider.descriptor().account_env;
-    let relevant = |key: &str| {
-        spec.subscription_env_removals.contains(&key)
-            || key == spec.profile_dir.env_var_name()
-            || key == spec.api_key.api_key_var
-            || Some(key) == spec.api_key.base_url_var
-            || spec.api_key.clear_vars_without_endpoint.contains(&key)
-            || spec.api_key.always_clear_vars.contains(&key)
-            || ([
-                "OPENAI_",
-                "CODEX_",
-                "ANTHROPIC_",
-                "CLAUDE_",
-                "GROK_",
-                "XAI_",
-                "GEMINI_",
-                "AGY_",
-            ]
-            .iter()
-            .any(|prefix| key.starts_with(prefix))
-                && [
-                    "_API_KEY",
-                    "_AUTH_TOKEN",
-                    "_ACCESS_TOKEN",
-                    "_BASE_URL",
-                    "_ENDPOINT",
-                ]
-                .iter()
-                .any(|suffix| key.ends_with(suffix)))
-    };
     let mut vars = BTreeMap::new();
     #[cfg(any(test, feature = "test-support"))]
     let inherit = !child.clear_env;
@@ -2186,14 +2328,14 @@ fn env_scope_hash(provider: SupportedProvider, child: &ChildDiscoveryEnv) -> Str
     if inherit {
         for (key, value) in std::env::vars_os() {
             if let Ok(key) = key.into_string()
-                && relevant(&key)
+                && spec.is_catalog_env(&key)
             {
                 vars.insert(key, value);
             }
         }
     }
     for (key, value) in &child.extra {
-        if relevant(key) {
+        if spec.is_catalog_env(key) {
             vars.insert(key.clone(), value.into());
         }
     }
@@ -3993,6 +4135,12 @@ mod tests {
             1
         );
 
+        let revalidated = cache
+            .subscription_models(&data_dir, &[], Some("host:codex"))
+            .await;
+        assert_eq!(revalidated.len(), 1);
+        assert_eq!(revalidated[0].model, first[0].model);
+
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -4176,8 +4324,7 @@ mod tests {
                 omitted_model_reasons: Vec::new(),
                 failure_kind: None,
             }),
-            Vec::new(),
-            false,
+            super::AccountBatch::default(),
         );
         let (d_after_rev, hit_after_rev) = cache.cli_fingerprint_digest_with_hit(&data_dir, &[]);
         assert!(!hit_after_rev);

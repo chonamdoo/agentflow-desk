@@ -1698,6 +1698,9 @@ fn contains_payment_status(text: &str) -> bool {
 
 fn payment_required(value: &Value) -> bool {
     value["error"].as_str().is_some_and(contains_payment_status)
+        || value["error"]["message"]
+            .as_str()
+            .is_some_and(contains_payment_status)
         || [value, &value["error"]].into_iter().any(|part| {
             ["status", "statusCode", "code"]
                 .into_iter()
@@ -1924,11 +1927,14 @@ impl QuotaProbe for GrokAdapter {
         ctx: &AccountIdentityProbeContext<'_>,
         subject: &str,
         org: Option<&str>,
-    ) -> Result<Option<Vec<CliRateLimitWindow>>, ()> {
+    ) -> super::ManualQuotaResult {
+        use super::DiscardQuota;
+
         if crate::mcp_schema_compat::is_class_b_off() {
             return Ok(None);
         }
-        let bin = find_executable(Self::DESCRIPTOR.binary_name, ctx.probe_env).ok_or(())?;
+        let bin =
+            find_executable(Self::DESCRIPTOR.binary_name, ctx.probe_env).ok_or(DiscardQuota)?;
         let (mut extra, remove) = grok_account_cmd_env(ctx.data_dir, ctx.profile_dir);
         for key in OTHER_TOOLS_MCP_ENVS {
             extra.insert(key.to_owned(), "false".to_owned());
@@ -1940,20 +1946,21 @@ impl QuotaProbe for GrokAdapter {
             "json".to_owned(),
         ];
         let mut usage_args = vec!["usage".to_owned(), "--json".to_owned()];
-        append_leader_socket(&mut identity_args, ctx.profile_dir).map_err(|_| ())?;
-        append_leader_socket(&mut usage_args, ctx.profile_dir).map_err(|_| ())?;
+        append_leader_socket(&mut identity_args, ctx.profile_dir).map_err(|_| DiscardQuota)?;
+        append_leader_socket(&mut usage_args, ctx.profile_dir).map_err(|_| DiscardQuota)?;
         let verify = || async {
             let run =
                 run_grok_account_command(&bin, &identity_args, ctx.probe_env, &extra, &remove)
                     .await;
-            let status = parse_grok_whoami_json(&run.stdout).ok_or(())?;
+            let status = parse_grok_whoami_json(&run.stdout).ok_or(DiscardQuota)?;
             if run.code != Some(0)
                 || !status.authenticated
                 || status.api_key_auth
                 || status.org_id.as_deref() != org
-                || grok_sha256_prefixed("acct", status.account_id.as_deref().ok_or(())?) != subject
+                || grok_sha256_prefixed("acct", status.account_id.as_deref().ok_or(DiscardQuota)?)
+                    != subject
             {
-                return Err(());
+                return Err(DiscardQuota);
             }
             Ok(())
         };
@@ -1969,7 +1976,7 @@ impl QuotaProbe for GrokAdapter {
             |v| payment_required(&v),
         ) || (run.code != Some(0) && contains_payment_status(&run.stderr))
         {
-            return Err(());
+            return Err(DiscardQuota);
         }
         if run.code != Some(0) || !run.stdout.trim_start().starts_with('{') {
             return Ok(None);

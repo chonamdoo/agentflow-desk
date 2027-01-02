@@ -1365,6 +1365,13 @@ pub async fn handle(
                             if invalidate_probe {
                                 remove_probe_entry(ctx.data_dir, &patch_id);
                             }
+                            if (profile_dir_updated
+                                || acc["enabled"] == false
+                                || !acc["archivedAt"].is_null())
+                                && let Some(cache) = ctx.model_discovery
+                            {
+                                cache.remove_account(ctx.data_dir, &patch_id);
+                            }
                             if profile_dir_updated {
                                 let pkind = acc
                                     .get("providerKind")
@@ -1587,8 +1594,13 @@ pub async fn handle(
                                 ctx.skip_csp,
                             )
                         }
-                        Ok(Some(secret_key)) => {
-                            if remove_secret_entry(ctx, &secret_key).is_err() {
+                        Ok(secret_key) => {
+                            if let Some(cache) = ctx.model_discovery {
+                                cache.remove_account(ctx.data_dir, &delete_id);
+                            }
+                            if let Some(key) = secret_key
+                                && remove_secret_entry(ctx, &key).is_err()
+                            {
                                 return Some(json_error_opts(
                                     StatusCode::INTERNAL_SERVER_ERROR,
                                     "write_failed",
@@ -1597,23 +1609,6 @@ pub async fn handle(
                                     ctx.skip_csp,
                                 ));
                             }
-                            ctx.state
-                                .auth_checks
-                                .invalidate_account(&delete_id, next_gen);
-                            ctx.state.usage_cache.invalidate_account(&delete_id);
-                            remove_probe_entry_for_provider(
-                                ctx.data_dir,
-                                &delete_id,
-                                delete_provider,
-                            );
-                            json_response_opts(
-                                StatusCode::OK,
-                                &json!({ "ok": true }),
-                                ctx.csp_host,
-                                ctx.skip_csp,
-                            )
-                        }
-                        Ok(None) => {
                             ctx.state
                                 .auth_checks
                                 .invalidate_account(&delete_id, next_gen);
@@ -2374,6 +2369,9 @@ pub async fn handle(
                                 );
                                 ctx.state.auth_checks.invalidate_account(&acc_id, db_gen);
                                 ctx.state.usage_cache.invalidate_account(&acc_id);
+                                if let Some(cache) = ctx.model_discovery {
+                                    cache.remove_account(ctx.data_dir, &acc_id);
+                                }
                                 clear_probe_bound_identity(ctx.data_dir, &acc_id, db_gen);
                             }
                             let Some(payload) = build_login_command_payload(
@@ -5637,20 +5635,22 @@ async fn read_manual_quota(
     account: &Value,
     snapshot: &AccountProbeSnapshot,
 ) -> crate::providers::ManualQuotaResult {
-    let profile = ensure_isolated_profile_dir(ctx.data_dir, account).map_err(|_| ())?;
+    use crate::providers::DiscardQuota;
+
+    let profile = ensure_isolated_profile_dir(ctx.data_dir, account).map_err(|_| DiscardQuota)?;
     let probe_env = ctx.state.setup_status_cache.probe_env(ctx.data_dir);
     let probe = crate::providers::AccountIdentityProbeContext {
         account,
-        account_id: account["id"].as_str().ok_or(())?,
+        account_id: account["id"].as_str().ok_or(DiscardQuota)?,
         data_dir: ctx.data_dir,
-        auth_generation: snapshot.auth_generation.ok_or(())?,
+        auth_generation: snapshot.auth_generation.ok_or(DiscardQuota)?,
         profile_dir: profile.as_deref(),
         probe_env: &probe_env,
     };
     provider
         .probe_manual_quota(
             &probe,
-            snapshot.bound_subject.as_deref().ok_or(())?,
+            snapshot.bound_subject.as_deref().ok_or(DiscardQuota)?,
             snapshot.bound_org.as_deref(),
         )
         .await
@@ -5744,7 +5744,7 @@ pub async fn probe_account_quota(
                     (Some(acc), Some(snap)) => {
                         match read_manual_quota(provider, ctx, acc, snap).await {
                             Ok(value) => value,
-                            Err(()) => {
+                            Err(crate::providers::DiscardQuota) => {
                                 let key = account_id.clone();
                                 if let Err(err) = run_db(ctx.db, move |db| {
                                     db.discard_account_quota(&key, auth_generation)
@@ -7303,6 +7303,9 @@ async fn handle_provider_account_logout(
     };
     ctx.state.auth_checks.invalidate_account(&id, next_gen);
     ctx.state.usage_cache.invalidate_account(&id);
+    if let Some(cache) = ctx.model_discovery {
+        cache.remove_account(ctx.data_dir, &id);
+    }
     logged_out_snapshot.auth_generation = Some(next_gen);
     persist_probe_entry(ctx.data_dir, &id, &logged_out_snapshot);
     json_response_opts(

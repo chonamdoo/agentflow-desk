@@ -1685,6 +1685,13 @@ async fn re_enroll_cached_live_models(
     data_dir: &Path,
     model_discovery: &ModelDiscoveryCache,
 ) {
+    match crate::routes_batch1::run_db(db, |d| d.list_provider_accounts()).await {
+        Ok(accounts) => model_discovery.bind_account_db(data_dir, db, &accounts),
+        Err(err) => {
+            eprintln!("model cache account reconciliation failed: {err}");
+            return;
+        }
+    }
     let entries = model_discovery.cached_live_model_ids_by_provider();
     let mut changed = false;
     for (provider, model_ids) in entries {

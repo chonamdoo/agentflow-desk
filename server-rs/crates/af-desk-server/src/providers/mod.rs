@@ -1750,6 +1750,36 @@ pub enum SubscriptionGuard {
 }
 
 impl AccountEnvSpec {
+    pub(crate) fn is_catalog_env(self, key: &str) -> bool {
+        self.subscription_env_removals.contains(&key)
+            || key == self.profile_dir.env_var_name()
+            || key == self.api_key.api_key_var
+            || Some(key) == self.api_key.base_url_var
+            || self.api_key.clear_vars_without_endpoint.contains(&key)
+            || self.api_key.always_clear_vars.contains(&key)
+            || ([
+                "OPENAI_",
+                "CODEX_",
+                "ANTHROPIC_",
+                "CLAUDE_",
+                "GROK_",
+                "XAI_",
+                "GEMINI_",
+                "AGY_",
+            ]
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+                && [
+                    "_API_KEY",
+                    "_AUTH_TOKEN",
+                    "_ACCESS_TOKEN",
+                    "_BASE_URL",
+                    "_ENDPOINT",
+                ]
+                .iter()
+                .any(|suffix| key.ends_with(suffix)))
+    }
+
     /// Returns subscription-auth environment keys to strip for host-default or isolated runs.
     pub fn subscription_removals(self, isolated: bool) -> Vec<String> {
         self.subscription_env_removals
@@ -2365,7 +2395,11 @@ pub trait ModelDiscoverer {
     > + Send;
 }
 
-pub type ManualQuotaResult = Result<Option<Vec<crate::cli_turn_types::CliRateLimitWindow>>, ()>;
+#[derive(Debug)]
+pub struct DiscardQuota;
+
+pub type ManualQuotaResult =
+    Result<Option<Vec<crate::cli_turn_types::CliRateLimitWindow>>, DiscardQuota>;
 
 /// Probes live quota / rate-limit windows for a provider account when supported.
 pub trait QuotaProbe {
