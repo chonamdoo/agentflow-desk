@@ -325,7 +325,10 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
         .iter()
         .filter_map(|v| v.as_str().map(ToString::to_string))
         .collect();
-    assert!(argv.windows(2).any(|w| w == ["--tools", "Read,Grep,Glob"]));
+    assert!(
+        argv.windows(2)
+            .any(|w| w == ["--tools", "Read,Grep,Glob,WebSearch,WebFetch"])
+    );
     assert!(
         argv.windows(2)
             .any(|w| w == ["--permission-mode", "dontAsk"]),
@@ -348,7 +351,13 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
             "expected {expected_repo_rule} in {allowed}"
         );
     }
-    for forbidden in ["Edit", "Write", "Bash", "WebSearch", "WebFetch"] {
+    for required in ["WebSearch", "WebFetch"] {
+        assert!(
+            allowed.split(',').any(|r| r == required),
+            "expected {required} in {allowed}"
+        );
+    }
+    for forbidden in ["Edit", "Write", "Bash"] {
         assert!(
             !allowed.contains(forbidden),
             "Claude pm allowedTools must forbid {forbidden}: {allowed}"
