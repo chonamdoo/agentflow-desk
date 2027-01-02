@@ -9,6 +9,16 @@ import {
   useLocalStt,
 } from "@/components/settings/local-whisper";
 import { useSettings } from "@/components/settings/settings-ui";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useI18n } from "@/lib/i18n";
@@ -71,18 +81,13 @@ export function useDictationTargetNotice(visible: boolean): DictationTargetHint 
 }
 
 export function DictationTargetNotice({ notice }: { notice: DictationTargetHint | null }) {
-  if (!notice) return null;
+  if (!notice?.warning) return null;
   return (
     <div
       data-testid="dictation-target-notice"
-      data-tone={notice.warning ? "warning" : "info"}
+      data-tone="warning"
       title={notice.text}
-      className={cn(
-        "text-2xs leading-tight wrap-anywhere",
-        notice.warning
-          ? "mb-[var(--s1u)] rounded-[var(--r-sm)] bg-status-waiting/10 px-2 py-0.5 text-status-waiting"
-          : "px-1 pb-0.5 text-muted-foreground",
-      )}
+      className="mb-[var(--s1u)] rounded-[var(--r-sm)] bg-status-waiting/10 px-2 py-0.5 text-2xs leading-tight wrap-anywhere text-status-waiting"
     >
       {notice.text}
     </div>
@@ -98,6 +103,7 @@ export function VoiceButton({ dictation, disabled }: { dictation: Dictation; dis
   const { t } = useI18n();
   const { engine, phase, combo, pushToTalk, toggle } = dictation;
   const recording = phase === "listening";
+  const confirmation = dictation.confirmation;
   const finishing = phase === "finishing";
   const targetHint = useDictationTargetNotice(
     !disabled && engine.supported && !recording && !finishing,
@@ -128,6 +134,7 @@ export function VoiceButton({ dictation, disabled }: { dictation: Dictation; dis
               disabled={disabled || !engine.supported || finishing}
               onClick={toggle}
               aria-label={label}
+              aria-description={targetHint}
               aria-pressed={recording}
               className={cn(
                 "relative text-muted-foreground",
@@ -153,6 +160,32 @@ export function VoiceButton({ dictation, disabled }: { dictation: Dictation; dis
           {targetHint && <div className="text-2xs opacity-80">{targetHint}</div>}
         </TooltipContent>
       </Tooltip>
+      {confirmation && targetHint && (
+        <AlertDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) confirmation.dismiss();
+          }}
+        >
+          <AlertDialogContent size="sm" data-testid="voice-before-recording">
+            <AlertDialogHeader>
+              <AlertDialogTitle>{t("settings.voice.targetNoteTitle")}</AlertDialogTitle>
+              <AlertDialogDescription className="wrap-anywhere">
+                {targetHint}
+                {confirmation.hold && (
+                  <span className="mt-[var(--s2u)] block">{t("composer.voice.holdAgain")}</span>
+                )}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel variant="ghost">{t("ambient.cancel")}</AlertDialogCancel>
+              <AlertDialogAction data-testid="voice-accept-target" onClick={confirmation.accept}>
+                {t(confirmation.hold ? "composer.voice.acknowledge" : "composer.voice.start")}
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      )}
     </TooltipProvider>
   );
 }

@@ -1122,6 +1122,7 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
       expect(micBtn).not.toBeNull();
       if (!micBtn) throw new Error("expected voice button");
       fireEvent.click(micBtn);
+      fireEvent.click(screen.getByTestId("voice-accept-target"));
 
       const voiceTaskBtn = view.container.querySelector(
         "button[data-voice-task]",

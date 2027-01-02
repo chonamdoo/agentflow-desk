@@ -476,11 +476,11 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
     if gate_hold == 0 {
         let mut nx = *s;
         nx[I_GATE_HOLD] = 1;
-        push_env(&mut out, "env:boot_hold_or_estop 켬", nx);
+        push_env(&mut out, "env:boot_hold 켬", nx);
     } else {
         let mut nx = *s;
         nx[I_GATE_HOLD] = 0;
-        push_env(&mut out, "env:boot_hold_or_estop 끔", nx);
+        push_env(&mut out, "env:boot_hold 끔", nx);
     }
 
     if vision_ok == 1 {
@@ -811,11 +811,9 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
         if kill == 1 && pr == PR_NONE && board_run == RUN_LIVE {
             if gate_hold == 1 && !c.gate_precedes_kill_switch {
                 out.push(Step {
-                    label: "mut:M07 boot_hold/estop 중 kill switch가 AfAbort를 냄".to_string(),
+                    label: "mut:M07 boot_hold 중 kill switch가 AfAbort를 냄".to_string(),
                     kind: StepKind::Prog,
-                    target: Outcome::Viol(
-                        "M07 boot_hold 또는 estop 중 kill switch가 AfAbort를 냈다",
-                    ),
+                    target: Outcome::Viol("M07 boot_hold 중 kill switch가 AfAbort를 냈다"),
                 });
             } else if gate_hold == 0 && c.kill_switch_aborts_unpublished {
                 let mut nx = *s;
@@ -1259,12 +1257,9 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
                 c.kill_switch_aborts_all_held_live_runs || held == HELD_NEEDS_HUMAN;
             if gate_hold == 1 && !c.gate_precedes_kill_switch && held_abort_allowed {
                 out.push(Step {
-                    label: "mut:M07 boot_hold/estop 중 held에서 kill switch가 AfAbort를 냄"
-                        .to_string(),
+                    label: "mut:M07 boot_hold 중 held에서 kill switch가 AfAbort를 냄".to_string(),
                     kind: StepKind::Prog,
-                    target: Outcome::Viol(
-                        "M07 boot_hold 또는 estop 중 kill switch가 AfAbort를 냈다",
-                    ),
+                    target: Outcome::Viol("M07 boot_hold 중 kill switch가 AfAbort를 냈다"),
                 });
             } else if gate_hold == 0 && c.kill_switch_aborts_unpublished && held_abort_allowed {
                 let mut nx = *s;
@@ -1633,7 +1628,7 @@ fn factory_mutations() -> Vec<(FactoryCfg, &'static str, &'static [&'static str]
                 gate_precedes_kill_switch: false,
                 ..FactoryCfg::default()
             },
-            "mut_kill_switch_bypasses_gate boot_hold/estop보다 kill switch 우선",
+            "mut_kill_switch_bypasses_gate boot_hold보다 kill switch 우선",
             &["M07"],
         ),
         (

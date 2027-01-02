@@ -14,7 +14,6 @@ const STOP_SAVE_FAILED: i32 = 3;
 const NOBODY: i32 = 0;
 const ANSWER: i32 = 1;
 const WITH_TASKS: i32 = 2;
-const EVERYTHING: i32 = 3;
 
 const PARENT: usize = 0;
 const TASK: usize = 1;
@@ -40,7 +39,6 @@ const INIT_S: StateS = [
 #[derive(Clone, Copy)]
 struct CfgS {
     save_before_kill: bool,
-    save_estop_before_kill: bool,
     kill_when_save_fails: bool,
     stop_closes_waiting: bool,
     helper_follows_parent: bool,
@@ -55,7 +53,6 @@ impl Default for CfgS {
     fn default() -> Self {
         Self {
             save_before_kill: true,
-            save_estop_before_kill: true,
             kill_when_save_fails: true,
             stop_closes_waiting: true,
             helper_follows_parent: true,
@@ -91,19 +88,13 @@ fn saved_stop(s: &StateS, c: &CfgS) -> StateS {
             next[TASK] = STOPPED;
         }
     }
-    if s[SCOPE] == EVERYTHING && s[HELPER] != DONE {
-        next[HELPER] = STOPPED;
-    }
     next
 }
 
 fn stop_steps(s: &StateS, c: &CfgS, out: &mut Vec<Step<StateS>>) {
     if s[STOP] == STOP_NONE && matches!(s[PARENT], RUNNING | CUT) {
-        for (scope, label) in [
-            (ANSWER, "PM의 답만 정지"),
-            (WITH_TASKS, "작업까지 정지"),
-            (EVERYTHING, "비상 정지"),
-        ] {
+        for (scope, label) in [(ANSWER, "PM의 답만 정지"), (WITH_TASKS, "작업까지 정지")]
+        {
             let mut next = *s;
             next[STOP] = STOP_ASKED;
             next[SCOPE] = scope;
@@ -116,15 +107,10 @@ fn stop_steps(s: &StateS, c: &CfgS, out: &mut Vec<Step<StateS>>) {
         failed[STOP] = STOP_SAVE_FAILED;
         out.push(step(StepKind::Env, "정지 저장 실패", failed));
     }
-    let saves_first = if s[SCOPE] == EVERYTHING {
-        c.save_estop_before_kill
-    } else {
-        c.save_before_kill
-    };
     let may_kill = match s[STOP] {
         STOP_SAVED => true,
-        STOP_ASKED => !saves_first,
-        STOP_SAVE_FAILED => s[SCOPE] != EVERYTHING && c.kill_when_save_fails,
+        STOP_ASKED => !c.save_before_kill,
+        STOP_SAVE_FAILED => c.kill_when_save_fails,
         _ => false,
     };
     if may_kill && s[CLI] == 1 {
@@ -251,15 +237,14 @@ fn trans_s(s: &StateS, c: &CfgS) -> Vec<Step<StateS>> {
         let mut next = *s;
         next[STOP] = STOP_NONE;
         next[SCOPE] = NOBODY;
-        out.push(step(StepKind::Env, "멈춤·보관·비상 정지 해제", next));
+        out.push(step(StepKind::Env, "멈춤·보관 해제", next));
     }
     out
 }
 
 fn sinks_s(s: &StateS) -> Vec<&'static str> {
     let mut bad = Vec::new();
-    let stop_answered =
-        s[STOP] == STOP_SAVED || (s[STOP] == STOP_SAVE_FAILED && s[SCOPE] != EVERYTHING);
+    let stop_answered = matches!(s[STOP], STOP_SAVED | STOP_SAVE_FAILED);
     if s[CLI] == 1 && stop_answered {
         bad.push("S3");
     }
@@ -306,15 +291,10 @@ pub fn check(show: bool) -> bool {
     let design = CfgS::default();
     let mut ok = check_s("설계(정지를 먼저 저장)", &design, &[], show);
     println!("-- 변이: 지정한 성질의 반례가 나와야 한다");
-    let mutations: [(fn(&mut CfgS), &str, &str); 10] = [
+    let mutations: [(fn(&mut CfgS), &str, &str); 9] = [
         (
             |c| c.save_before_kill = false,
             "실행을 끊은 뒤에 정지를 저장",
-            "S1",
-        ),
-        (
-            |c| c.save_estop_before_kill = false,
-            "실행을 끊은 뒤에 비상 정지를 저장",
             "S1",
         ),
         (

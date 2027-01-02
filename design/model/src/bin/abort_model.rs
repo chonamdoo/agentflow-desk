@@ -4,6 +4,8 @@ mod agy_cancel_permission;
 mod d22_orchestration;
 #[path = "abort_model/encrypted_remote.rs"]
 mod encrypted_remote;
+#[path = "abort_model/estop_retirement.rs"]
+mod estop_retirement;
 #[path = "abort_model/grok_acp_cancel.rs"]
 mod grok_acp_cancel;
 #[path = "abort_model/session_stop.rs"]
@@ -3420,7 +3422,7 @@ const MAX_EPOCH16: i32 = 2;
 
 type State16 = [i32; 10];
 const F16: [&str; 10] = [
-    "estop",
+    "legacy_estop",
     "epoch",
     "notify_pending",
     "turn",
@@ -3431,15 +3433,38 @@ const F16: [&str; 10] = [
     "cleanup_err",
     "restarted",
 ];
-const INIT16: State16 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const INIT16: State16 = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+fn seed_legacy_states(s: &State16, o: &mut Vec<Step<State16>>) {
+    let mut with_turn = *s;
+    with_turn[3] = 1;
+    with_turn[4] = 0;
+    o.push(Step {
+        label: "env:업그레이드 전 레거시 estop=1 DB의 미종결 턴 존재".to_string(),
+        kind: StepKind::Env,
+        target: Outcome::State(with_turn),
+    });
+
+    let mut with_appr = *s;
+    with_appr[3] = 3;
+    with_appr[4] = 0;
+    with_appr[5] = 2;
+    with_appr[6] = 0;
+    with_appr[7] = 2;
+    o.push(Step {
+        label: "env:업그레이드 전 레거시 estop=1 DB의 미소비 승인 대기자 존재".to_string(),
+        kind: StepKind::Env,
+        target: Outcome::State(with_appr),
+    });
+}
 
 #[derive(Clone, Copy)]
 struct Cfg16 {
     atomic_expiry_in_tx: bool,
     atomic_tx_rollback: bool,
     post_commit_notify_independent: bool,
-    restart_rehydrates_estop: bool,
-    approve_stop_gate: bool,
+    restart_clears_legacy_estop: bool,
+    approve_generation_gate: bool,
     approval_epoch_fence: bool,
     turn_epoch_fence: bool,
 }
@@ -3450,8 +3475,8 @@ impl Default for Cfg16 {
             atomic_expiry_in_tx: true,
             atomic_tx_rollback: true,
             post_commit_notify_independent: true,
-            restart_rehydrates_estop: true,
-            approve_stop_gate: true,
+            restart_clears_legacy_estop: true,
+            approve_generation_gate: true,
             approval_epoch_fence: true,
             turn_epoch_fence: true,
         }
@@ -3460,7 +3485,7 @@ impl Default for Cfg16 {
 
 fn trans16(s: &State16, c: &Cfg16) -> Vec<Step<State16>> {
     let [
-        estop,
+        legacy_estop,
         epoch,
         notify_pending,
         turn,
@@ -3473,26 +3498,34 @@ fn trans16(s: &State16, c: &Cfg16) -> Vec<Step<State16>> {
     ] = *s;
     let mut o = Vec::new();
 
-    if estop == 0 && notify_pending == 0 && epoch < MAX_EPOCH16 {
-        if !c.atomic_expiry_in_tx && appr == 1 {
+    if *s == INIT16 {
+        seed_legacy_states(s, &mut o);
+    }
+
+    if legacy_estop == 1 && notify_pending == 0 && epoch < MAX_EPOCH16 {
+        if !c.atomic_expiry_in_tx && matches!(appr, 1 | 2) {
             o.push(Step {
-                label: "db:분리 트랜잭션 결함(E-Stop 커밋 후 대기 승인 미만료 노출)".to_string(),
+                label: "db:분리 트랜잭션 결함(세대 무효화 커밋 후 대기 승인 미만료 노출)"
+                    .to_string(),
                 kind: StepKind::Env,
                 target: Outcome::Viol(
-                    "I22 E-Stop 트랜잭션과 대기 승인 만료가 분리되어 정지 중 미만료 승인이 노출됨",
+                    "I22 복원·이행 세대 트랜잭션과 대기 승인 만료가 분리되어 미만료 승인이 노출됨",
                 ),
             });
         } else {
             let mut t = *s;
-            t[0] = 1;
+            t[0] = 0;
             t[1] = epoch + 1;
             t[2] = 1;
             t[8] = 0;
-            if appr == 1 {
+            if matches!(appr, 1 | 2) {
                 t[5] = 4;
             }
+            if turn == 1 {
+                t[3] = 4;
+            }
             o.push(Step {
-                label: "db:E-Stop 단일 트랜잭션 원자 커밋(estop=1·epoch+1·대기 승인 만료)"
+                label: "db:1회성 이행·복원 원자 커밋(legacy_estop=0·epoch+1·대기 승인 만료)"
                     .to_string(),
                 kind: StepKind::Env,
                 target: Outcome::State(t),
@@ -3501,18 +3534,54 @@ fn trans16(s: &State16, c: &Cfg16) -> Vec<Step<State16>> {
 
         if c.atomic_tx_rollback {
             o.push(Step {
-                label: "db:E-Stop 트랜잭션 쓰기 실패 → 전체 롤백(estop=0·epoch·승인 유지)"
-                    .to_string(),
+                label: "db:이행·복원 트랜잭션 쓰기 실패 → 전체 롤백(epoch·승인 유지)".to_string(),
                 kind: StepKind::Env,
                 target: Outcome::State(*s),
             });
         } else {
             o.push(Step {
-                label: "db:E-Stop 롤백 끔(일부 쓰기 실패 후 부분 커밋·성공 보고)".to_string(),
+                label: "db:이행·복원 롤백 끔(일부 쓰기 실패 후 부분 커밋·성공 보고)".to_string(),
+                kind: StepKind::Env,
+                target: Outcome::Viol("I20 DB 쓰기 실패 시 롤백 없이 부분 커밋되거나 성공 보고됨"),
+            });
+        }
+    }
+
+    if legacy_estop == 0 && notify_pending == 0 && epoch < MAX_EPOCH16 && restarted == 0 {
+        if !c.atomic_expiry_in_tx && appr == 1 {
+            o.push(Step {
+                label: "db:복원 분리 트랜잭션 결함(세대 증가 후 대기 승인 미만료 노출)".to_string(),
                 kind: StepKind::Env,
                 target: Outcome::Viol(
-                    "I20 E-Stop DB 쓰기 실패 시 롤백 없이 부분 커밋되거나 성공 보고됨",
+                    "I22 복원·이행 세대 트랜잭션과 대기 승인 만료가 분리되어 미만료 승인이 노출됨",
                 ),
+            });
+        } else {
+            let mut t = *s;
+            t[1] = epoch + 1;
+            t[2] = 1;
+            t[8] = 0;
+            if appr == 1 {
+                t[5] = 4;
+            }
+            o.push(Step {
+                label: "host:백업 복원 세대 증가 원자 커밋(epoch+1·대기 승인 만료)".to_string(),
+                kind: StepKind::Env,
+                target: Outcome::State(t),
+            });
+        }
+
+        if c.atomic_tx_rollback {
+            o.push(Step {
+                label: "host:복원 트랜잭션 실패 → 전체 롤백(epoch·승인 유지)".to_string(),
+                kind: StepKind::Env,
+                target: Outcome::State(*s),
+            });
+        } else {
+            o.push(Step {
+                label: "host:복원 롤백 끔(부분 커밋·성공 보고)".to_string(),
+                kind: StepKind::Env,
+                target: Outcome::Viol("I20 DB 쓰기 실패 시 롤백 없이 부분 커밋되거나 성공 보고됨"),
             });
         }
     }
@@ -3528,14 +3597,14 @@ fn trans16(s: &State16, c: &Cfg16) -> Vec<Step<State16>> {
 
         let mut t = *s;
         t[2] = 0;
-        if appr == 4 && waiter == 1 {
+        if appr == 4 && matches!(waiter, 1 | 2) {
             t[7] = 0;
         }
         if turn == 3 && t[7] == 0 {
             t[3] = 4;
         }
         o.push(Step {
-            label: "estop:커밋 후 만료 대기자 깨움 및 후속 정리 완료".to_string(),
+            label: "gen:커밋 후 만료 대기자 깨움 및 후속 정리 완료".to_string(),
             kind: StepKind::Prog,
             target: Outcome::State(t),
         });
@@ -3546,7 +3615,7 @@ fn trans16(s: &State16, c: &Cfg16) -> Vec<Step<State16>> {
         t[2] = 0;
         t[8] = 0;
         if c.post_commit_notify_independent {
-            if appr == 4 && waiter == 1 {
+            if appr == 4 && matches!(waiter, 1 | 2) {
                 t[7] = 0;
             }
             if turn == 3 && t[7] == 0 {
@@ -3555,88 +3624,78 @@ fn trans16(s: &State16, c: &Cfg16) -> Vec<Step<State16>> {
         }
         o.push(Step {
             label: if c.post_commit_notify_independent {
-                "estop:후속 정리 오류와 무관하게 커밋된 만료 대기자 깨움".to_string()
+                "gen:후속 정리 오류와 무관하게 커밋된 만료 대기자 깨움".to_string()
             } else {
-                "estop:후속 정리 오류로 커밋된 만료 대기자 깨움 생략".to_string()
+                "gen:후속 정리 오류로 커밋된 만료 대기자 깨움 생략".to_string()
             },
             kind: StepKind::Prog,
             target: Outcome::State(t),
         });
     }
 
-    if estop == 1 && notify_pending == 0 && restarted == 0 {
-        if c.restart_rehydrates_estop {
+    if notify_pending == 0 && restarted == 0 && epoch < MAX_EPOCH16 {
+        if c.restart_clears_legacy_estop {
             let mut t = *s;
+            t[0] = 0;
+            t[1] = if legacy_estop == 1 { epoch + 1 } else { epoch };
             t[9] = 1;
             t[7] = 0;
             if matches!(turn, 1..=3) {
                 t[3] = 4;
             }
-            if appr == 2 {
+            if appr == 2 || (legacy_estop == 1 && appr == 1) {
                 t[5] = 4;
             }
             o.push(Step {
-                label: "host:서버 재기동(영속 estop=1·epoch 복원)".to_string(),
+                label: "host:서버 재기동(legacy_estop=0 보장·epoch 보존/증가)".to_string(),
                 kind: StepKind::Env,
                 target: Outcome::State(t),
             });
-        } else {
+        } else if legacy_estop == 1 {
             o.push(Step {
-                label: "host:재기동 복원 끔(E-Stop 우회)".to_string(),
+                label: "host:재기동 시 레거시 estop=1 재수화(폐기 위반)".to_string(),
                 kind: StepKind::Env,
-                target: Outcome::Viol(
-                    "I21 서버 재기동 시 영속 E-Stop 상태가 복원되지 않아 정지가 우회됨",
-                ),
+                target: Outcome::Viol("I21 서버 재기동 뒤 레거시 E-Stop 활성 상태가 남아 있음"),
             });
         }
     }
 
-    if estop == 1 && notify_pending == 0 {
-        let mut t = *s;
-        t[0] = 0;
-        o.push(Step {
-            label: "user:E-Stop 해제(epoch 유지)".to_string(),
-            kind: StepKind::Env,
-            target: Outcome::State(t),
-        });
-    }
-
-    if turn == 0 && estop == 0 {
+    if turn == 0 && legacy_estop == 0 {
         let mut t = *s;
         t[3] = 1;
         t[4] = epoch;
         o.push(Step {
-            label: "turn:실행 인가(authorized_estop_epoch 기록)".to_string(),
+            label: "turn:실행 인가(execution_generation 기록)".to_string(),
             kind: StepKind::Env,
             target: Outcome::State(t),
         });
     }
 
     if turn == 1 {
-        let blocked = estop == 1 || epoch != turn_ep;
+        let blocked = legacy_estop == 1 || epoch != turn_ep;
         if c.turn_epoch_fence {
             let mut t = *s;
             t[3] = if blocked { 4 } else { 2 };
             o.push(Step {
                 label: if blocked {
-                    "turn:등록 후 에포크 펜스 차단 → 취소".to_string()
+                    "turn:등록 후 세대 펜스 차단 → 취소".to_string()
                 } else {
-                    "turn:등록 후 에포크 펜스 통과".to_string()
+                    "turn:등록 후 세대 펜스 통과".to_string()
                 },
                 kind: StepKind::Prog,
                 target: Outcome::State(t),
             });
-        } else if estop == 1 {
+        } else if legacy_estop == 1 {
             o.push(Step {
-                label: "turn:에포크 펜스 끔(E-Stop 중 등록 통과)".to_string(),
+                label: "turn:세대 펜스 끔(레거시 정지 미이행 중 등록 통과)".to_string(),
                 kind: StepKind::Env,
-                target: Outcome::Viol("I15 E-Stop 활성 중 턴이 실행 경계를 통과함"),
+                target: Outcome::Viol("I15 미이행 정지 중 턴이 실행 경계를 통과함"),
             });
         } else if epoch != turn_ep {
             o.push(Step {
-                label: "turn:에포크 펜스 끔(이전 에포크 등록 통과)".to_string(),
+                label: "turn:세대 펜스 끔(이전 세대 등록 통과)".to_string(),
                 kind: StepKind::Env,
-                target: Outcome::Viol("I16 이전 에포크 턴이 E-Stop 해제 후 실행됨"),
+                target: Outcome::Viol("I16 이전 세대 턴이 복원·이행 후 실행됨"),
             });
         } else {
             let mut t = *s;
@@ -3650,30 +3709,30 @@ fn trans16(s: &State16, c: &Cfg16) -> Vec<Step<State16>> {
     }
 
     if turn == 2 {
-        let blocked = estop == 1 || epoch != turn_ep;
+        let blocked = legacy_estop == 1 || epoch != turn_ep;
         if c.turn_epoch_fence {
             let mut t = *s;
             t[3] = if blocked { 4 } else { 3 };
             o.push(Step {
                 label: if blocked {
-                    "turn:시도 경계 에포크 펜스 차단 → 취소".to_string()
+                    "turn:시도 경계 세대 펜스 차단 → 취소".to_string()
                 } else {
-                    "turn:시도 경계 에포크 펜스 통과 → 실행".to_string()
+                    "turn:시도 경계 세대 펜스 통과 → 실행".to_string()
                 },
                 kind: StepKind::Prog,
                 target: Outcome::State(t),
             });
-        } else if estop == 1 {
+        } else if legacy_estop == 1 {
             o.push(Step {
-                label: "turn:에포크 펜스 끔(E-Stop 중 시도 통과)".to_string(),
+                label: "turn:세대 펜스 끔(레거시 정지 미이행 중 시도 통과)".to_string(),
                 kind: StepKind::Env,
-                target: Outcome::Viol("I15 E-Stop 활성 중 턴이 실행 경계를 통과함"),
+                target: Outcome::Viol("I15 미이행 정지 중 턴이 실행 경계를 통과함"),
             });
         } else if epoch != turn_ep {
             o.push(Step {
-                label: "turn:에포크 펜스 끔(이전 에포크 시도 통과)".to_string(),
+                label: "turn:세대 펜스 끔(이전 세대 시도 통과)".to_string(),
                 kind: StepKind::Env,
-                target: Outcome::Viol("I16 이전 에포크 턴이 E-Stop 해제 후 실행됨"),
+                target: Outcome::Viol("I16 이전 세대 턴이 복원·이행 후 실행됨"),
             });
         } else {
             let mut t = *s;
@@ -3686,41 +3745,41 @@ fn trans16(s: &State16, c: &Cfg16) -> Vec<Step<State16>> {
         }
     }
 
-    if turn == 3 && appr == 0 && waiter == 0 && estop == 0 {
+    if turn == 3 && appr == 0 && waiter == 0 && legacy_estop == 0 {
         let mut t = *s;
         t[5] = 1;
         t[6] = epoch;
         t[7] = 1;
         o.push(Step {
-            label: "tool:도구 승인 요청(created_estop_epoch 기록)".to_string(),
+            label: "tool:도구 승인 요청(execution_generation 기록)".to_string(),
             kind: StepKind::Env,
             target: Outcome::State(t),
         });
     }
 
-    if estop == 1 && matches!(appr, 1 | 4) && !c.approve_stop_gate {
+    if matches!(appr, 1 | 4) && epoch != appr_ep && !c.approve_generation_gate {
         o.push(Step {
-            label: "user:정지 게이트 끔(E-Stop 중 승인 수락)".to_string(),
+            label: "user:세대 게이트 끔(이전 세대 승인 수락)".to_string(),
             kind: StepKind::Env,
-            target: Outcome::Viol("I17 E-Stop 활성 상태에서 도구 승인이 수락됨"),
+            target: Outcome::Viol("I17 세대가 바뀐 도구 승인이 수락됨"),
         });
     }
 
-    if appr == 1 && estop == 0 {
+    if appr == 1 && legacy_estop == 0 && epoch == appr_ep {
         let mut t = *s;
         t[5] = 2;
         if waiter == 1 {
             t[7] = 2;
         }
         o.push(Step {
-            label: "user:도구 승인 수락(미소비 상태, 대기자 깨움)".to_string(),
+            label: "user:도구 승인 수락(동일 세대, 대기자 깨움)".to_string(),
             kind: StepKind::Env,
             target: Outcome::State(t),
         });
     }
 
     if waiter == 2 && appr == 2 {
-        let blocked = estop == 1 || epoch != appr_ep;
+        let blocked = legacy_estop == 1 || epoch != appr_ep;
         if c.approval_epoch_fence {
             let mut t = *s;
             if blocked {
@@ -3728,7 +3787,7 @@ fn trans16(s: &State16, c: &Cfg16) -> Vec<Step<State16>> {
                 t[7] = 0;
                 t[3] = 4;
                 o.push(Step {
-                    label: "tool:소비 직전 에포크 펜스 차단 → 미소비 승인 만료·취소".to_string(),
+                    label: "tool:소비 직전 세대 펜스 차단 → 미소비 승인 만료·취소".to_string(),
                     kind: StepKind::Prog,
                     target: Outcome::State(t),
                 });
@@ -3736,22 +3795,22 @@ fn trans16(s: &State16, c: &Cfg16) -> Vec<Step<State16>> {
                 t[5] = 3;
                 t[7] = 0;
                 o.push(Step {
-                    label: "tool:소비 직전 에포크 펜스 통과 → 승인 소비·실행".to_string(),
+                    label: "tool:소비 직전 세대 펜스 통과 → 승인 소비·실행".to_string(),
                     kind: StepKind::Prog,
                     target: Outcome::State(t),
                 });
             }
-        } else if estop == 1 {
+        } else if legacy_estop == 1 {
             o.push(Step {
-                label: "tool:승인 에포크 펜스 끔(E-Stop 중 승인 소비)".to_string(),
+                label: "tool:승인 세대 펜스 끔(미이행 정지 중 승인 소비)".to_string(),
                 kind: StepKind::Env,
-                target: Outcome::Viol("I18 E-Stop 활성 중 대기 도구 승인이 소비·실행됨"),
+                target: Outcome::Viol("I18 미이행 정지 중 대기 도구 승인이 소비·실행됨"),
             });
         } else if epoch != appr_ep {
             o.push(Step {
-                label: "tool:승인 에포크 펜스 끔(이전 에포크 승인 소비)".to_string(),
+                label: "tool:승인 세대 펜스 끔(이전 세대 승인 소비)".to_string(),
                 kind: StepKind::Env,
-                target: Outcome::Viol("I19 이전 에포크 도구 승인이 E-Stop 해제 후 소비·실행됨"),
+                target: Outcome::Viol("I19 이전 세대 도구 승인이 복원·이행 후 소비·실행됨"),
             });
         } else {
             let mut t = *s;
@@ -3780,25 +3839,25 @@ fn trans16(s: &State16, c: &Cfg16) -> Vec<Step<State16>> {
 
 fn sinks16(s: &State16) -> Vec<&'static str> {
     let [
-        estop,
+        legacy_estop,
         epoch,
         notify_pending,
-        turn,
+        _,
         _,
         appr,
         appr_ep,
         waiter,
         _,
-        _,
+        restarted,
     ] = *s;
     let mut bad = Vec::new();
     if notify_pending != 0 {
         bad.push("L3");
     }
-    if (estop == 1 && appr == 1) || (appr == 1 && appr_ep != epoch) {
+    if appr == 1 && appr_ep != epoch {
         bad.push("L4");
     }
-    if estop == 1 && (matches!(turn, 1..=3) || waiter != 0) {
+    if (legacy_estop == 1 && (restarted == 1 || waiter != 0)) || (appr == 4 && waiter != 0) {
         bad.push("L5");
     }
     bad
@@ -3846,7 +3905,7 @@ fn check16(name: &str, cfg: &Cfg16, must: &[&str], show: bool) -> bool {
 
 fn main16(show: bool) -> bool {
     let mut ok = true;
-    println!("== 모델 16: E-Stop 단일 원자 트랜잭션·롤백·커밋 후 독립 깨움·재기동 복원 ==");
+    println!("== 모델 16: 레거시 E-Stop 이행·복원 세대 원자 트랜잭션·롤백·재기동 무정지 보장 ==");
     ok &= check16("설계(모든 장치 켬)", &Cfg16::default(), &[], true);
     println!("-- 변이: 지정한 성질의 반례가 나와야 한다");
     let muts: [(Cfg16, &str, &[&str]); 7] = [
@@ -3855,7 +3914,7 @@ fn main16(show: bool) -> bool {
                 atomic_expiry_in_tx: false,
                 ..Cfg16::default()
             },
-            "E-Stop 트랜잭션과 대기 승인 만료 분리(분리 트랜잭션 결함)",
+            "세대 무효화 트랜잭션과 대기 승인 만료 분리(분리 트랜잭션 결함)",
             &["I22"],
         ),
         (
@@ -3863,7 +3922,7 @@ fn main16(show: bool) -> bool {
                 atomic_tx_rollback: false,
                 ..Cfg16::default()
             },
-            "E-Stop DB 트랜잭션 롤백 끔(부분 커밋·허위 성공 결함)",
+            "이행·복원 DB 트랜잭션 롤백 끔(부분 커밋·허위 성공 결함)",
             &["I20"],
         ),
         (
@@ -3876,18 +3935,18 @@ fn main16(show: bool) -> bool {
         ),
         (
             Cfg16 {
-                restart_rehydrates_estop: false,
+                restart_clears_legacy_estop: false,
                 ..Cfg16::default()
             },
-            "서버 재기동 시 영속 E-Stop 복원 끔",
+            "서버 재기동 시 레거시 E-Stop 재수화(폐기 위반)",
             &["I21"],
         ),
         (
             Cfg16 {
-                approve_stop_gate: false,
+                approve_generation_gate: false,
                 ..Cfg16::default()
             },
-            "도구 승인 수락 시 E-Stop 게이트 끔",
+            "도구 승인 수락 시 세대 게이트 끔",
             &["I17"],
         ),
         (
@@ -3895,7 +3954,7 @@ fn main16(show: bool) -> bool {
                 approval_epoch_fence: false,
                 ..Cfg16::default()
             },
-            "도구 승인 소비 직전 에포크 펜스 끔",
+            "도구 승인 소비 직전 세대 펜스 끔",
             &["I18", "I19"],
         ),
         (
@@ -3903,7 +3962,7 @@ fn main16(show: bool) -> bool {
                 turn_epoch_fence: false,
                 ..Cfg16::default()
             },
-            "턴 실행 경계 에포크 펜스 끔",
+            "턴 실행 경계 세대 펜스 끔",
             &["I15", "I16"],
         ),
     ];
@@ -4427,6 +4486,8 @@ fn main() -> ExitCode {
     allok &= main15(tr);
     println!();
     allok &= main16(tr);
+    println!();
+    allok &= estop_retirement::check(tr);
     println!();
     allok &= subagent::check(tr);
     println!();

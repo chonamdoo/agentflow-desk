@@ -3,7 +3,13 @@ import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useTapTooltip } from "@/components/common/tap-tooltip";
 import { ComposerBox, type DraftComposerBoxProps } from "@/components/composer/composer-box";
-import { Tooltip, TooltipContent, TooltipDisabledProvider, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipDisabledProvider,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { createBrowserStt, type SpeechToText } from "@/lib/voice/engines";
 import { getDraft, useComposerStore } from "@/stores/composer";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
@@ -74,6 +80,8 @@ describe("dictation toolbar", () => {
       </Switchable>,
     );
     fireEvent.click(mic());
+    expect(runs).toHaveLength(0);
+    fireEvent.click(screen.getByTestId("voice-accept-target"));
     const run = runs[0];
     if (!run) throw new Error("No active dictation");
     return { run, runs, stop, cancel, send, stopWork, onKeyDown, view };
@@ -258,6 +266,7 @@ describe("browser speech recognition in the composer", () => {
       </ComposerBox>,
     );
     fireEvent.click(mic());
+    fireEvent.click(screen.getByTestId("voice-accept-target"));
     const rec = FakeRecognition.last;
     act(() =>
       rec?.onresult?.({
@@ -288,6 +297,7 @@ describe("browser speech recognition in the composer", () => {
       </ComposerBox>,
     );
     fireEvent.click(mic());
+    fireEvent.click(screen.getByTestId("voice-accept-target"));
     const rec = FakeRecognition.last;
     act(() => {
       rec?.onerror?.({ error: "not-allowed" });
@@ -325,6 +335,11 @@ describe("browser speech recognition in the composer", () => {
     fireEvent.focus(micButton);
     expect(document.querySelector('[data-slot="tooltip-content"]')).not.toBeNull();
     fireEvent.keyDown(window, { key: "m", code: "KeyM", ctrlKey: true, shiftKey: true });
+    expect(screen.getByTestId("voice-before-recording").textContent).toContain("Browser speech");
+    expect(screen.queryByTestId("dictation-toolbar")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.keyDown(window, { key: "m", code: "KeyM", ctrlKey: true, shiftKey: true });
+    fireEvent.click(screen.getByTestId("voice-accept-target"));
     expect(screen.getByTestId("dictation-toolbar")).toBeTruthy();
     expect(document.querySelector('[data-slot="tooltip-content"]')).toBeNull();
   });
