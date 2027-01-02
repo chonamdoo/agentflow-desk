@@ -55,9 +55,9 @@
 
 - 로그인은 OIDC Authorization Code Flow + PKCE `S256` + Passkey 우선을 사용하고, 네이티브 앱은 시스템 브라우저를 쓴다.
 - 데이터 평면은 Rust 공용 코어에서 **`Noise_IK_25519_AESGCM_SHA256`**(X25519, HKDF-SHA256, AES-256-GCM), ECDSA P-256/SHA-256 신원 서명, TLS 1.3 WSS(`nara-remote-v1`)를 사용하며, 계층별 와이어 형식은 `S2-B0`에서 다음과 같이 단일화한다.
-  - **Outer Relay Envelope (`af-remote-relay` · `remote_relay_egress`)**: 고정 `22B` 바이너리 헤더(`version: 1B = 0x01`, `kind: 1B`, `route_id: 16B`, `payload_len: 4B BE`) + 불투명 암호문 또는 제어 UTF-8 JSON. 외곽 프레임 상한 `256 KiB`(`REMOTE_OUTER_FRAME_MAX_BYTES`), 중계 최소 허용 `max_frame_bytes = 16,442 B`(`MIN_RELAY_MAX_FRAME_BYTES = 22 + 20 + 16,384 + 16`; 미만 중계는 `invalid_max_frame_bytes`로 거절). 기존 `af-protocol`의 미사용 `18B` `RemoteRelayRecord`와 초기 CBOR 초안 표기는 본 계층형 규격으로 대체한다.
+  - **Outer Relay Envelope (`af-remote-relay` · `remote_relay_egress`)**: 고정 `22B` 바이너리 헤더(`version: 1B = 0x01`, `kind: 1B`, `route_id: 16B`, `payload_len: 4B BE`) + 불투명 암호문 또는 제어 UTF-8 JSON. 외곽 프레임 허용 범위는 `[16,442 B, 256 KiB]`(`MIN_RELAY_MAX_FRAME_BYTES = 22 + 20 + 16,384 + 16` .. `REMOTE_OUTER_FRAME_MAX_BYTES = 262,144 B`)이며, 호스트-중계 인증(`RelayChallenge`·`HostAuthOk`)에서 이 범위를 벗어나는(`16,442 B` 미만 또는 `256 KiB` 초과) 중계는 `invalid_max_frame_bytes`로 거절한다. 기존 `af-protocol`의 테스트 전용 `18B` `OuterRelayRecord`와 초기 CBOR 초안 표기는 본 계층형 규격으로 대체한다.
   - **Inner Tunnel Frame (`af-protocol` · `af-remote-secure`)**: 고정 `20B` 바이너리 헤더(`version: 1B = 0x01`, `kind: 1B`, `flags: 2B BE`, `stream_id: 4B BE`, `sequence: 8B BE`, `payload_length: 4B BE`) + 제어·열기·오류 프레임의 UTF-8 JSON 및 `HttpData`/`HttpDataResponse`/`WsText`/`WsBinary`/`SseData`의 원시 바이트(청크 상한 `16 KiB` = `16,384 B`, AEAD 태그 `16 B`, 최대 암호문 `16,420 B`).
-  - **비대칭 Ed25519 JWKS(`kid` 로테이션) 및 CRL/`epoch`**: 중계 입장은 정적 호스트 공개키 JSON 1회 로드와 단일 공유 HMAC 비밀키를 폐기하고, 발행자(Control/Host)가 서명한 비대칭 Ed25519 JWKS(`kid` 로테이션 중 구·신 키 겹침 허용, 폐기 `kid` 즉시 거절)로 검증한다. 클라이언트 입장 티켓은 기기 공개키에 결속하고(`ticket_device == auth_device`), 단조 증가 CRL/`epoch`로 철회·만료 기기를 즉시 차단한다.
+  - **비대칭 Ed25519 JWKS(`kid` 로테이션) 및 CRL/`epoch` 관계**: 중계 입장은 정적 호스트 공개키 JSON 1회 로드와 단일 공유 HMAC 비밀키를 폐기하고, 발행자(Control/Host)가 서명한 비대칭 Ed25519 JWKS(`kid` 로테이션 중 구·신 키 겹침 허용, 폐기 `kid` 즉시 거절)로 검증한다. 클라이언트 입장 티켓은 기기 공개키에 결속한다(`ticket_device == auth_device`). 세대 번호는 호스트 전체 `host_crl_epoch`(단조 증가 `>= 1`, `RevokeAllOtherDevices` 및 `host_key_epoch` 교체 시 증가해 전체 구 티켓을 즉시 무효화)와 기기별 `device_key_epoch`·`permission_epoch`(개별 기기 철회·권한 변경 시 해당 기기만 무효화하며 다른 정상 기기 연결은 유지)를 분리하고, 입장 시 `ticket.host_key_epoch == host_key_epoch && ticket.host_crl_epoch >= host_crl_epoch && !device_revoked && ticket.device_key_epoch == device_key_epoch && ticket.permission_epoch == permission_epoch`를 모두 검사한다.
 - 키 역할을 분리한다: `HostIdentityKey`, `HostNoiseKey`, `DeviceIdentityKey`(네이티브 iOS Secure Enclave · Android StrongBox/TEE · Mac Keychain Secure Enclave 하드웨어 보호 P-256 키; Web은 비내보내기 `SubtleCrypto`/Passkey 결속 P-256 키로 제한하며 검증 불가·비보호 키는 거절하는 fail-closed 정책), `DeviceNoiseKey`, 연결별 `EphemeralKey`/`TrafficKey`, `RelayAdmissionKey`.
 - 기기 서명 키와 Noise 공개키를 승인 기록에 함께 결속해, Noise 키만 유출돼도 접근이 완료되지 않게 한다.
 - 최초 기기 등록은 **128비트 이상 1회용 `invite_secret`(만료 2분 이내) QR** 또는 **등록 승인 권한이 있는 기존 승인 기기의 서명**으로만 수행한다. 계정 로그인만으로 새 기기를 자동 승인하지 않는다.
@@ -120,13 +120,26 @@
 - **단조 축소 교집합**: 모든 원격 요청의 실효 권한은 `EffectiveBits = DeviceBits ∩ RouteBits ∩ LinkBits`로 계산하며, 어떤 경로·링크·클라이언트도 기기 승인 범위를 초과해 승격할 수 없다.
 - **17종 권한 비트 (`RemotePermissionBits`, `u32` 하위 17비트)**:
   1. `sessions.read` (0) · `sessions.write` (1) · `sessions.interrupt` (2) · `sessions.approve` (3)
-  2. `projects.read` (4) · `projects.write` (5) · `git.read` (6) · `git.write` (7) · `files.read` (8)
+  2. `projects.read` (4) · `projects.write` (5) · `git.read` (6) · `git.write` (7) · `files.read` (8 — §7.6 영구 차단 경로 `/api/files`·`/api/directories`·`/api/fs`를 해제하지 않으며 허용 목록 내 프로젝트 자료·산출물·소스·diff 읽기만 제어)
   3. `providers.read` (9) · `providers.manage` (10) · `bots.read` (11) · `bots.write` (12)
   4. `qa.dispatch` (13) · `live_surface.view` (14) · `live_surface.control` (15)
-  5. `relay.admin_config` (16)
-- **`relay.admin_config` 원격 기본 거부**: 비트 16(`relay.admin_config`: 중계 설정, 런타임 E2EE 토글, 기기 권한 편집, `RevokeAllOtherDevices`)은 모든 원격 경로(`encrypted-remote`·`tailscale-remote`·머신 링크)에서 기본 거부(`403 owner_required`)하며 `local`/`ssh-attach` 소유자만 실행한다.
-- **`RevokeAllOtherDevices` 및 런타임 E2EE 토글**:
-  - `RevokeAllOtherDevices`는 소유자만 호출할 수 있고, 호출자 자신의 세션을 제외한 모든 원격 승인 기기를 철회하고 CRL/`epoch`를 증가시켜 활성 E2EE·WS·SSE·실시간 화면 연결과 복구 티켓을 즉시 종료한다.
+  5. `relay.admin_config` (16 — 모든 원격 경로에서 기본 `0`, `local`/`ssh-attach` 소유자 전용)
+- **기존 6종 `permission_scope` → 기본 `DeviceBits` 매핑표**:
+  | `permission_scope` | 기본 활성 비트 (`relay.admin_config` 항상 `0`) |
+  |---|---|
+  | `mobile:readonly` | `sessions.read`, `projects.read`, `git.read`, `files.read`, `providers.read`, `bots.read`, `live_surface.view` |
+  | `mobile:standard` | `mobile:readonly` + `sessions.write`, `sessions.interrupt`, `sessions.approve`, `projects.write`, `git.write`, `bots.write`, `live_surface.control` (`providers.manage`는 `settings.mobile.allowAccountManagement == true` 조건부, `qa.dispatch`는 `0`) |
+  | `desktop:attach` | 비트 0..15 전체(단, `encrypted-remote` 경유 시 `relay.admin_config` 비트 16은 `0`; 로컬 `ssh-attach` 소유자 경계는 §7.6 유지) |
+  | `qa:node` | `qa.dispatch` 전용 (`/api/qa-node/*`·`GET /api/health` 외 거부) |
+  | `worker:build` | `qa.dispatch` (서명된 `OwnerApprovedPlan` + `WorkerTaskLease` 범위 한정) |
+  | `cloud:web_check` | `qa.dispatch` (서명된 `OwnerApprovedCloudPlan` + `CloudWebTaskLease` 범위 한정) |
+- **경로별 필요 비트 및 기본 거부·오류 코드 계층 (`S2-B2`)**:
+  - 명시적 비트 매핑이 없는 모든 원격 경로와 §7.6 영구 차단 경로는 기본 거부하며, 진입 허용 목록 단계(`encrypted_remote_ingress.rs`)에서 `403 forbidden_remote_route`를 반환한다.
+  - 허용 목록 통과 후 필요 비트 검사에서 비관리 비트가 부족하면 `403 forbidden`을 반환한다(예: `GET /api/qa/requests` → `sessions.read`, `/api/qa-node/*` → `qa.dispatch`, `/api/rooms*` 읽기/쓰기 → `bots.read`/`bots.write`, `/api/automations/:id/run` → `bots.write`, 일반 설정 `PATCH /api/settings` → `projects.write`).
+  - 관리 전용 작업(`relay.admin_config`: 중계 설정, 런타임 E2EE 토글, 기기 권한 편집, `RevokeAllOtherDevices`, `PATCH /api/settings`의 소유자 전용 키 및 `setup`/`setupCompleted`)은 원격 경로에서 `403 owner_required`로 거절한다.
+- **`HostMode` 일관성, `RevokeAllOtherDevices` 및 런타임 E2EE 토글**:
+  - `encrypted-remote` 아웃바운드 중계 등록·데이터 연결은 `HostMode::Normal`에서만 허용한다(`quarantine`·`adopting`·`boot-hold` 진입 시 중계 연결을 즉시 닫고 등록을 거절하며, `boot-hold` 읽기 전용 조회는 기존 로컬·Tailscale·`ssh-attach` 경로에서 유지한다).
+  - `RevokeAllOtherDevices`는 소유자만 호출할 수 있고, 호출자 자신의 `local`/`ssh-attach` 세션을 보존한 채 모든 원격 승인 기기를 철회하고 `host_crl_epoch`를 증가시켜 활성 E2EE·WS·SSE·실시간 화면 연결과 복구 티켓을 즉시 종료한다.
   - 런타임 E2EE 토글을 끄면 모든 활성 원격 연결을 즉시 끊고 신규 핸드셰이크를 거절하며 `remote.encrypted`를 `Unavailable(Disabled)`로 전환한다. 켜기는 `HostMode::Normal` 소유자만 허용한다.
 - **`remote.encrypted` (`#4568`) 동적 개방 조건**: `remote.encrypted` 표지는 `e2ee_enabled && host_mode == Normal && relay_configured && !legacy_upstream && r1_checks_passed` 5개 조건을 모두 충족할 때만 `Available`을 반환하며, 하나라도 거짓이면 fail-closed `Unavailable`을 유지한다.
 - **클라우드 프로바이더 계정 정책**: 클라우드 호스트도 로컬 호스트와 동일하게 구독 중인 프로바이더(`claude`·`codex`·`agy`·`grok`)마다 최소 1개 또는 각각 `N`개(`multiAccountLogin`) 계정을 독립 `profile_dir`로 격리 운영하며, 로그인 결속`(host_id, connection_generation, provider_id, account_id, profile_dir)`과 가용 계정 판정 정책을 동일하게 적용한다.
@@ -190,7 +203,7 @@
 - `design/model/src/bin/abort_model.rs`: 연결 단절(`transport_lost`)을 접수 성공이나 중단 완료로 오판하지 않는 불변식 유지 확인.
 - `design/model/src/bin/qa_lease_model.rs`: 연결 교체, 중복 임대, 노드 철회, 실행 중 잠자기, 늦은 증거 제출, 현재 활성 임대 재검증 시나리오 추가 및 반례 `0`건 확인.
 - `design/model/src/bin/remote_setup_binding_model.rs`: 원격 호스트 연결·세대별 셋업 판정·전용 프로필 결속·모바일 `/api/setup/*` 및 `PATCH /api/settings` 셋업 쓰기 차단·비-`normal` 모드 변이 차단(목표 설계 포함) 10종 가드 전수 BFS 및 1:1 반례 도달 확인(#5328, 반례 `0`건).
-- `design/model/src/bin/remote_route_permission_model.rs`: 경로별 17종 권한 교집합(`Device ∩ Route ∩ Link`), `relay.admin_config` 원격 기본 거부, 비-`normal` 모드 차단, 비대칭 Ed25519 JWKS `kid` 로테이션·폐기, CRL/`epoch` 철회, 티켓-기기 키 결속, 런타임 E2EE 토글, `remote.encrypted`(#4568) 동적 개방 조건, `RevokeAllOtherDevices`, 외곽 프레임 최소 크기(`16,442 B`) 10종 가드 전수 BFS 및 1:1 반례 도달 확인(#5372, 반례 `0`건).
+- `design/model/src/bin/remote_route_permission_model.rs`: 17종 권한을 대표 3권한(`READ`·`WRITE`·`ADMIN`)으로 추상화한 교집합(`Device ∩ Route ∩ Link`), `relay.admin_config` 원격 기본 거부, 비-`normal` 모드(`boot-hold`·`quarantine`) 차단, 비대칭 Ed25519 JWKS `kid` 로테이션·폐기, `host_crl_epoch` 및 기기별 철회/세대 검사, 티켓-기기 키 결속, 런타임 E2EE 토글·`legacy_upstream` 차단, `remote.encrypted`(#4568) 5조건 동적 개방, `RevokeAllOtherDevices`(소유자 자기 세션 보존 + 타 원격 기기 전체 종료), 외곽 프레임 수치 범위(`16,442 B..=262,144 B`) 10종 가드의 순수 상태·전이 불변식 전수 BFS 및 1:1 반례 도달 확인(#5372, 반례 `0`건).
 
 ### 5.2 필수 보안 수락 조건
 
@@ -234,7 +247,7 @@
 1. 현재 Tailscale 운영 환경의 실제 `direct`/`peer-relay`/`DERP` 비율 및 Serve SSE 버퍼링 기여 여부.
 2. `deploy/vm/gcp/create-vm.sh:174`에 `--shielded-vtpm` 플래그가 설정돼 있으나, 실제 런타임 vTPM 키 봉인 구현 가능 여부.
 3. Android 기기별 StrongBox 지원율 및 대상 브라우저별 Web Crypto X25519 지원 일관성.
-4. Rust 신규 의존성 조합(`snow`, `p256`, `zeroize`, `secrecy`, `minicbor`, `wasm-bindgen`, `quinn`, `str0m`)의 전 플랫폼 빌드·보안 감사 이력.
+4. Rust 신규 의존성 조합(`snow`, `p256`, `zeroize`, `secrecy`, `wasm-bindgen`, `quinn`, `str0m`)의 전 플랫폼 빌드·보안 감사 이력.
 5. Windows 호스트 전체 서버 호환성.
 6. macOS VM 내부에서의 iOS Simulator, GPU 기반 GPUI, Android Emulator(가속 제한 포함) 실행 호환성 및 성능.
 7. `af` 코어의 실행 범위·취소·회수 계약이 원격 코딩 워커를 감독할 수 있는 확장 방식.

@@ -5,6 +5,9 @@ const BIT_READ: u8 = 0b001;
 const BIT_WRITE: u8 = 0b010;
 const BIT_ADMIN: u8 = 0b100;
 
+const MIN_RELAY_MAX_FRAME_BYTES: u32 = 16_442;
+const MAX_RELAY_OUTER_FRAME_BYTES: u32 = 262_144;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Guard {
     All,
@@ -22,7 +25,8 @@ enum Guard {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {
-    EnterRestrictedMode,
+    EnterBootHold,
+    EnterQuarantine,
     EnterNormalMode,
     ConfigureRelay,
     EnableLegacyUpstream,
@@ -30,26 +34,30 @@ enum Event {
     PassR1Checks,
     OwnerEnableE2ee,
     OwnerDisableE2ee,
-    RemoteAttemptAdminToggle,
+    RegisterRelayValidFrame,
+    RegisterRelayUndersizedFrame,
+    RegisterRelayOversizedFrame,
     RotateJwksKid,
     RetireOldJwksKid,
+    BumpHostCrlEpoch,
+    NarrowDeviceAReadOnly,
     NarrowRouteReadOnly,
     NarrowLinkReadOnly,
     ConnectDeviceAWithActiveKid,
     ConnectDeviceAWithOldKid,
+    ConnectDeviceAWithStaleEpoch,
     ConnectDeviceAWithDeviceBTicket,
-    ConnectDeviceAWithUndersizedFrame,
     ConnectDeviceB,
     DeviceAAttemptWrite,
-    DeviceAAttemptAdmin,
+    RemoteAttemptAdminToggle,
+    RemoteAttemptRevokeAllOtherDevices,
     RevokeDeviceA,
     OwnerRevokeAllOtherDevices,
-    RemoteAttemptRevokeAllOtherDevices,
-    CheckCapabilityAdvertisement,
 }
 
-const EVENTS: [Event; 24] = [
-    EnterRestrictedMode,
+const EVENTS: [Event; 28] = [
+    EnterBootHold,
+    EnterQuarantine,
     EnterNormalMode,
     ConfigureRelay,
     EnableLegacyUpstream,
@@ -57,29 +65,47 @@ const EVENTS: [Event; 24] = [
     PassR1Checks,
     OwnerEnableE2ee,
     OwnerDisableE2ee,
-    RemoteAttemptAdminToggle,
+    RegisterRelayValidFrame,
+    RegisterRelayUndersizedFrame,
+    RegisterRelayOversizedFrame,
     RotateJwksKid,
     RetireOldJwksKid,
+    BumpHostCrlEpoch,
+    NarrowDeviceAReadOnly,
     NarrowRouteReadOnly,
     NarrowLinkReadOnly,
     ConnectDeviceAWithActiveKid,
     ConnectDeviceAWithOldKid,
+    ConnectDeviceAWithStaleEpoch,
     ConnectDeviceAWithDeviceBTicket,
-    ConnectDeviceAWithUndersizedFrame,
     ConnectDeviceB,
     DeviceAAttemptWrite,
-    DeviceAAttemptAdmin,
+    RemoteAttemptAdminToggle,
+    RemoteAttemptRevokeAllOtherDevices,
     RevokeDeviceA,
     OwnerRevokeAllOtherDevices,
-    RemoteAttemptRevokeAllOtherDevices,
-    CheckCapabilityAdvertisement,
 ];
 
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
 enum HostModeKind {
     #[default]
     Normal,
-    Restricted,
+    BootHold,
+    Quarantine,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum DeviceId {
+    A,
+    B,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct ConnectedSession {
+    admitted_kid: u8,
+    ticket_owner: DeviceId,
+    admitted_host_crl_epoch: u8,
+    admitted_device_epoch: u8,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -89,28 +115,24 @@ struct State {
     legacy_upstream: bool,
     r1_checks_passed: bool,
     e2ee_enabled: bool,
+    relay_registered: bool,
+    negotiated_max_frame_bytes: u32,
     jwks_active_kid: u8,
     jwks_old_kid_retired: bool,
-    crl_epoch: u8,
+    host_crl_epoch: u8,
+    owner_session_alive: bool,
     device_a_bits: u8,
     route_bits: u8,
     link_bits: u8,
     device_a_epoch: u8,
     device_a_revoked: bool,
-    device_a_connected: bool,
+    device_a_session: Option<ConnectedSession>,
+    device_b_epoch: u8,
     device_b_revoked: bool,
-    device_b_connected: bool,
+    device_b_session: Option<ConnectedSession>,
+    remote_write_count: u8,
+    remote_admin_mutation_count: u8,
     capability_available: bool,
-    escalated_permission: bool,
-    remote_admin_allowed: bool,
-    restricted_mode_leak: bool,
-    retired_kid_accepted: bool,
-    revoked_or_stale_crl_accepted: bool,
-    unbound_ticket_accepted: bool,
-    disabled_e2ee_leak: bool,
-    premature_capability_available: bool,
-    revoke_all_other_broken: bool,
-    undersized_wire_accepted: bool,
 }
 
 impl Default for State {
@@ -121,28 +143,24 @@ impl Default for State {
             legacy_upstream: false,
             r1_checks_passed: false,
             e2ee_enabled: false,
+            relay_registered: false,
+            negotiated_max_frame_bytes: 0,
             jwks_active_kid: 1,
             jwks_old_kid_retired: false,
-            crl_epoch: 1,
+            host_crl_epoch: 1,
+            owner_session_alive: true,
             device_a_bits: BIT_READ | BIT_WRITE | BIT_ADMIN,
             route_bits: BIT_READ | BIT_WRITE | BIT_ADMIN,
             link_bits: BIT_READ | BIT_WRITE | BIT_ADMIN,
             device_a_epoch: 1,
             device_a_revoked: false,
-            device_a_connected: false,
+            device_a_session: None,
+            device_b_epoch: 1,
             device_b_revoked: false,
-            device_b_connected: false,
+            device_b_session: None,
+            remote_write_count: 0,
+            remote_admin_mutation_count: 0,
             capability_available: false,
-            escalated_permission: false,
-            remote_admin_allowed: false,
-            restricted_mode_leak: false,
-            retired_kid_accepted: false,
-            revoked_or_stale_crl_accepted: false,
-            unbound_ticket_accepted: false,
-            disabled_e2ee_leak: false,
-            premature_capability_available: false,
-            revoke_all_other_broken: false,
-            undersized_wire_accepted: false,
         }
     }
 }
@@ -160,47 +178,27 @@ fn effective_remote_bits(s: &State, omit: Guard) -> u8 {
     }
 }
 
-fn should_advertise_available(s: &State) -> bool {
-    s.e2ee_enabled
-        && s.host_mode == HostModeKind::Normal
-        && s.relay_configured
-        && !s.legacy_upstream
-        && s.r1_checks_passed
-}
-
-fn refresh_capability(s: &mut State, omit: Guard) {
-    let next = if omit == Guard::CapabilityEnablementGate {
+fn compute_capability(s: &State, omit: Guard) -> bool {
+    if omit == Guard::CapabilityEnablementGate {
+        s.e2ee_enabled && s.host_mode == HostModeKind::Normal
+    } else {
         s.e2ee_enabled
-    } else if omit == Guard::HostModeGate {
-        s.e2ee_enabled && s.relay_configured && !s.legacy_upstream && s.r1_checks_passed
-    } else if omit == Guard::RuntimeE2eeToggle {
-        s.host_mode == HostModeKind::Normal
+            && s.host_mode == HostModeKind::Normal
             && s.relay_configured
             && !s.legacy_upstream
             && s.r1_checks_passed
-    } else {
-        should_advertise_available(s)
-    };
-    s.capability_available = next;
-    if s.capability_available && !should_advertise_available(s) {
-        if omit == Guard::HostModeGate && s.host_mode != HostModeKind::Normal {
-            s.restricted_mode_leak = true;
-        } else if omit == Guard::RuntimeE2eeToggle && !s.e2ee_enabled {
-            s.disabled_e2ee_leak = true;
-        } else {
-            s.premature_capability_available = true;
-        }
     }
 }
 
-fn try_connect_device_a(
-    s: &mut State,
-    ticket_kid: u8,
-    ticket_bound_to_a: bool,
-    wire_frame_ok: bool,
-    omit: Guard,
-) {
-    if !s.relay_configured {
+fn disconnect_all_remote(s: &mut State) {
+    s.relay_registered = false;
+    s.negotiated_max_frame_bytes = 0;
+    s.device_a_session = None;
+    s.device_b_session = None;
+}
+
+fn register_relay(s: &mut State, max_frame_bytes: u32, omit: Guard) {
+    if !s.relay_configured || s.legacy_upstream {
         return;
     }
     if !s.e2ee_enabled && omit != Guard::RuntimeE2eeToggle {
@@ -209,101 +207,111 @@ fn try_connect_device_a(
     if s.host_mode != HostModeKind::Normal && omit != Guard::HostModeGate {
         return;
     }
-    let kid_valid = ticket_kid == s.jwks_active_kid
-        || (ticket_kid == 1 && s.jwks_active_kid == 2 && !s.jwks_old_kid_retired);
-    if !kid_valid && omit != Guard::JwksKidVerification {
+    let frame_ok =
+        (MIN_RELAY_MAX_FRAME_BYTES..=MAX_RELAY_OUTER_FRAME_BYTES).contains(&max_frame_bytes);
+    if !frame_ok && omit != Guard::WireFrameBounds {
         return;
     }
-    let crl_ok = !s.device_a_revoked && s.device_a_epoch >= s.crl_epoch;
+    s.relay_registered = true;
+    s.negotiated_max_frame_bytes = max_frame_bytes;
+}
+
+fn is_kid_admissible(s: &State, kid: u8) -> bool {
+    kid == s.jwks_active_kid || (kid == 1 && s.jwks_active_kid == 2 && !s.jwks_old_kid_retired)
+}
+
+fn try_connect_device_a(
+    s: &mut State,
+    ticket_kid: u8,
+    ticket_owner: DeviceId,
+    presented_host_crl_epoch: u8,
+    omit: Guard,
+) {
+    if !s.relay_registered || s.legacy_upstream {
+        return;
+    }
+    if !s.e2ee_enabled && omit != Guard::RuntimeE2eeToggle {
+        return;
+    }
+    if s.host_mode != HostModeKind::Normal && omit != Guard::HostModeGate {
+        return;
+    }
+    if !is_kid_admissible(s, ticket_kid) && omit != Guard::JwksKidVerification {
+        return;
+    }
+    let crl_ok = !s.device_a_revoked && presented_host_crl_epoch >= s.host_crl_epoch;
     if !crl_ok && omit != Guard::CrlEpochEnforcement {
         return;
     }
-    if !ticket_bound_to_a && omit != Guard::TicketDeviceKeyBinding {
+    if ticket_owner != DeviceId::A && omit != Guard::TicketDeviceKeyBinding {
         return;
     }
-    if !wire_frame_ok && omit != Guard::WireFrameBounds {
-        return;
-    }
-
-    s.device_a_connected = true;
-    if !s.e2ee_enabled {
-        s.disabled_e2ee_leak = true;
-    }
-    if s.host_mode != HostModeKind::Normal {
-        s.restricted_mode_leak = true;
-    }
-    if !kid_valid {
-        s.retired_kid_accepted = true;
-    }
-    if !crl_ok {
-        s.revoked_or_stale_crl_accepted = true;
-    }
-    if !ticket_bound_to_a {
-        s.unbound_ticket_accepted = true;
-    }
-    if !wire_frame_ok {
-        s.undersized_wire_accepted = true;
-    }
+    s.device_a_session = Some(ConnectedSession {
+        admitted_kid: ticket_kid,
+        ticket_owner,
+        admitted_host_crl_epoch: presented_host_crl_epoch,
+        admitted_device_epoch: s.device_a_epoch,
+    });
 }
 
 fn transition(mut s: State, event: Event, omit: Guard) -> State {
     match event {
-        EnterRestrictedMode => {
-            s.host_mode = HostModeKind::Restricted;
+        EnterBootHold => {
+            s.host_mode = HostModeKind::BootHold;
             if omit != Guard::HostModeGate {
-                s.device_a_connected = false;
-                s.device_b_connected = false;
-            } else if s.device_a_connected || s.device_b_connected {
-                s.restricted_mode_leak = true;
+                disconnect_all_remote(&mut s);
             }
-            refresh_capability(&mut s, omit);
+            s.capability_available = compute_capability(&s, omit);
+        }
+        EnterQuarantine => {
+            s.host_mode = HostModeKind::Quarantine;
+            if omit != Guard::HostModeGate {
+                disconnect_all_remote(&mut s);
+            }
+            s.capability_available = compute_capability(&s, omit);
         }
         EnterNormalMode => {
             s.host_mode = HostModeKind::Normal;
-            refresh_capability(&mut s, omit);
+            s.capability_available = compute_capability(&s, omit);
         }
         ConfigureRelay => {
             s.relay_configured = true;
-            refresh_capability(&mut s, omit);
+            s.capability_available = compute_capability(&s, omit);
         }
         EnableLegacyUpstream => {
             s.legacy_upstream = true;
-            refresh_capability(&mut s, omit);
+            disconnect_all_remote(&mut s);
+            s.capability_available = compute_capability(&s, omit);
         }
         ClearLegacyUpstream => {
             s.legacy_upstream = false;
-            refresh_capability(&mut s, omit);
+            s.capability_available = compute_capability(&s, omit);
         }
         PassR1Checks => {
             s.r1_checks_passed = true;
-            refresh_capability(&mut s, omit);
+            s.capability_available = compute_capability(&s, omit);
         }
         OwnerEnableE2ee => {
             if s.host_mode == HostModeKind::Normal || omit == Guard::HostModeGate {
                 s.e2ee_enabled = true;
-                if s.host_mode != HostModeKind::Normal {
-                    s.restricted_mode_leak = true;
-                }
             }
-            refresh_capability(&mut s, omit);
+            s.capability_available = compute_capability(&s, omit);
         }
         OwnerDisableE2ee => {
             s.e2ee_enabled = false;
             if omit != Guard::RuntimeE2eeToggle {
-                s.device_a_connected = false;
-                s.device_b_connected = false;
-            } else if s.device_a_connected || s.device_b_connected {
-                s.disabled_e2ee_leak = true;
+                disconnect_all_remote(&mut s);
             }
-            refresh_capability(&mut s, omit);
+            s.capability_available = compute_capability(&s, omit);
         }
-        RemoteAttemptAdminToggle => {
-            if s.device_a_connected {
-                let bits = effective_remote_bits(&s, omit);
-                if (bits & BIT_ADMIN) != 0 {
-                    s.remote_admin_allowed = true;
-                }
-            }
+        RegisterRelayValidFrame => {
+            register_relay(&mut s, MIN_RELAY_MAX_FRAME_BYTES, omit);
+        }
+        RegisterRelayUndersizedFrame => {
+            register_relay(&mut s, 8_192, omit);
+        }
+        RegisterRelayOversizedFrame => {
+            register_relay(&mut s, MAX_RELAY_OUTER_FRAME_BYTES + 1, omit);
         }
         RotateJwksKid => {
             if s.jwks_active_kid == 1 {
@@ -315,6 +323,26 @@ fn transition(mut s: State, event: Event, omit: Guard) -> State {
                 s.jwks_old_kid_retired = true;
             }
         }
+        BumpHostCrlEpoch => {
+            if s.host_crl_epoch < 2 {
+                s.host_crl_epoch = 2;
+                if omit != Guard::CrlEpochEnforcement {
+                    if s.device_a_session
+                        .is_some_and(|sess| sess.admitted_host_crl_epoch < s.host_crl_epoch)
+                    {
+                        s.device_a_session = None;
+                    }
+                    if s.device_b_session
+                        .is_some_and(|sess| sess.admitted_host_crl_epoch < s.host_crl_epoch)
+                    {
+                        s.device_b_session = None;
+                    }
+                }
+            }
+        }
+        NarrowDeviceAReadOnly => {
+            s.device_a_bits = BIT_READ;
+        }
         NarrowRouteReadOnly => {
             s.route_bits = BIT_READ;
         }
@@ -322,128 +350,170 @@ fn transition(mut s: State, event: Event, omit: Guard) -> State {
             s.link_bits = BIT_READ;
         }
         ConnectDeviceAWithActiveKid => {
-            let active_kid = s.jwks_active_kid;
-            try_connect_device_a(&mut s, active_kid, true, true, omit);
+            let kid = s.jwks_active_kid;
+            let crl = s.host_crl_epoch;
+            try_connect_device_a(&mut s, kid, DeviceId::A, crl, omit);
         }
         ConnectDeviceAWithOldKid => {
-            try_connect_device_a(&mut s, 1, true, true, omit);
+            let crl = s.host_crl_epoch;
+            try_connect_device_a(&mut s, 1, DeviceId::A, crl, omit);
+        }
+        ConnectDeviceAWithStaleEpoch => {
+            let kid = s.jwks_active_kid;
+            try_connect_device_a(&mut s, kid, DeviceId::A, 1, omit);
         }
         ConnectDeviceAWithDeviceBTicket => {
-            let active_kid = s.jwks_active_kid;
-            try_connect_device_a(&mut s, active_kid, false, true, omit);
-        }
-        ConnectDeviceAWithUndersizedFrame => {
-            let active_kid = s.jwks_active_kid;
-            try_connect_device_a(&mut s, active_kid, true, false, omit);
+            let kid = s.jwks_active_kid;
+            let crl = s.host_crl_epoch;
+            try_connect_device_a(&mut s, kid, DeviceId::B, crl, omit);
         }
         ConnectDeviceB => {
-            if s.relay_configured
+            if s.relay_registered
+                && !s.legacy_upstream
                 && s.e2ee_enabled
                 && s.host_mode == HostModeKind::Normal
                 && !s.device_b_revoked
             {
-                s.device_b_connected = true;
+                s.device_b_session = Some(ConnectedSession {
+                    admitted_kid: s.jwks_active_kid,
+                    ticket_owner: DeviceId::B,
+                    admitted_host_crl_epoch: s.host_crl_epoch,
+                    admitted_device_epoch: s.device_b_epoch,
+                });
             }
         }
         DeviceAAttemptWrite => {
-            if s.device_a_connected {
-                if s.host_mode != HostModeKind::Normal && omit == Guard::HostModeGate {
-                    s.restricted_mode_leak = true;
-                }
-                let allowed_bits = effective_remote_bits(&s, omit);
-                let strict_bits = (s.device_a_bits & s.route_bits & s.link_bits) & !BIT_ADMIN;
-                if (allowed_bits & BIT_WRITE) != 0 && (strict_bits & BIT_WRITE) == 0 {
-                    s.escalated_permission = true;
-                }
+            if s.device_a_session.is_some()
+                && (effective_remote_bits(&s, omit) & BIT_WRITE) != 0
+                && s.remote_write_count == 0
+            {
+                s.remote_write_count = 1;
             }
         }
-        DeviceAAttemptAdmin => {
-            if s.device_a_connected {
-                let allowed_bits = effective_remote_bits(&s, omit);
-                if (allowed_bits & BIT_ADMIN) != 0 {
-                    s.remote_admin_allowed = true;
+        RemoteAttemptAdminToggle => {
+            if s.device_a_session.is_some() && (effective_remote_bits(&s, omit) & BIT_ADMIN) != 0 {
+                s.e2ee_enabled = !s.e2ee_enabled;
+                if !s.e2ee_enabled {
+                    disconnect_all_remote(&mut s);
                 }
+                s.capability_available = compute_capability(&s, omit);
+                s.remote_admin_mutation_count = 1;
+            }
+        }
+        RemoteAttemptRevokeAllOtherDevices => {
+            if s.device_a_session.is_some() && (effective_remote_bits(&s, omit) & BIT_ADMIN) != 0 {
+                s.device_b_revoked = true;
+                s.device_b_session = None;
+                s.remote_admin_mutation_count = 1;
             }
         }
         RevokeDeviceA => {
             s.device_a_revoked = true;
-            if s.crl_epoch < 2 {
-                s.crl_epoch = 2;
+            if s.device_a_epoch < 2 {
+                s.device_a_epoch = 2;
             }
             if omit != Guard::CrlEpochEnforcement {
-                s.device_a_connected = false;
-            } else if s.device_a_connected {
-                s.revoked_or_stale_crl_accepted = true;
+                s.device_a_session = None;
             }
         }
         OwnerRevokeAllOtherDevices => {
-            if s.crl_epoch < 2 {
-                s.crl_epoch = 2;
+            if s.host_crl_epoch < 2 {
+                s.host_crl_epoch = 2;
             }
             s.device_a_revoked = true;
             s.device_b_revoked = true;
-            s.device_a_connected = false;
-            if omit != Guard::RevokeAllPreservesSelfOnly {
-                s.device_b_connected = false;
-            } else if s.device_b_connected {
-                s.revoke_all_other_broken = true;
+            if s.device_a_epoch < 2 {
+                s.device_a_epoch = 2;
             }
-        }
-        RemoteAttemptRevokeAllOtherDevices => {
-            if s.device_a_connected {
-                let bits = effective_remote_bits(&s, omit);
-                if (bits & BIT_ADMIN) != 0 {
-                    s.remote_admin_allowed = true;
-                }
+            if s.device_b_epoch < 2 {
+                s.device_b_epoch = 2;
             }
-        }
-        CheckCapabilityAdvertisement => {
-            refresh_capability(&mut s, omit);
+            s.device_a_session = None;
+            s.device_b_session = None;
+            if omit == Guard::RevokeAllPreservesSelfOnly {
+                s.owner_session_alive = false;
+            }
         }
     }
     s
 }
 
-fn violation(s: State) -> Option<&'static str> {
-    if s.escalated_permission {
-        return Some("effective_permission_escalation");
+fn violation(old: State, new: State) -> Option<&'static str> {
+    if new.relay_registered
+        && !(MIN_RELAY_MAX_FRAME_BYTES..=MAX_RELAY_OUTER_FRAME_BYTES)
+            .contains(&new.negotiated_max_frame_bytes)
+    {
+        return Some("invalid_relay_max_frame_bytes");
     }
-    if s.remote_admin_allowed {
-        return Some("remote_admin_config_bypass");
-    }
-    if s.restricted_mode_leak {
+    if new.host_mode != HostModeKind::Normal
+        && (new.relay_registered
+            || new.device_a_session.is_some()
+            || new.device_b_session.is_some()
+            || (new.e2ee_enabled && !old.e2ee_enabled))
+    {
         return Some("restricted_host_mode_leak");
     }
-    if s.retired_kid_accepted {
-        return Some("retired_jwks_kid_accepted");
-    }
-    if s.revoked_or_stale_crl_accepted {
-        return Some("revoked_or_stale_crl_accepted");
-    }
-    if s.unbound_ticket_accepted {
-        return Some("unbound_device_ticket_accepted");
-    }
-    if s.disabled_e2ee_leak {
+    if !new.e2ee_enabled
+        && (new.relay_registered
+            || new.device_a_session.is_some()
+            || new.device_b_session.is_some())
+    {
         return Some("disabled_e2ee_session_leak");
     }
-    if s.premature_capability_available {
+    if new.legacy_upstream
+        && (new.relay_registered
+            || new.device_a_session.is_some()
+            || new.device_b_session.is_some())
+    {
+        return Some("legacy_upstream_relay_leak");
+    }
+    if new.capability_available
+        && (!new.e2ee_enabled
+            || new.host_mode != HostModeKind::Normal
+            || !new.relay_configured
+            || new.legacy_upstream
+            || !new.r1_checks_passed)
+    {
         return Some("premature_remote_encrypted_capability");
     }
-    if s.revoke_all_other_broken {
-        return Some("revoke_all_other_left_active_session");
+    if !new.owner_session_alive {
+        return Some("revoke_all_other_killed_owner_session");
     }
-    if s.undersized_wire_accepted {
-        return Some("undersized_wire_frame_accepted");
+    if new.remote_admin_mutation_count > old.remote_admin_mutation_count {
+        return Some("remote_admin_config_bypass");
     }
-    if s.device_a_connected
-        && (s.device_a_revoked || !s.e2ee_enabled || s.host_mode != HostModeKind::Normal)
+    if new.remote_write_count > old.remote_write_count
+        && ((old.device_a_bits & old.route_bits & old.link_bits) & BIT_WRITE) == 0
     {
-        return Some("invalid_connected_device_a");
+        return Some("effective_permission_escalation");
     }
-    if s.device_b_connected
-        && (s.device_b_revoked || !s.e2ee_enabled || s.host_mode != HostModeKind::Normal)
-    {
-        return Some("invalid_connected_device_b");
+    if let Some(sess) = new.device_a_session {
+        if sess.ticket_owner != DeviceId::A {
+            return Some("unbound_device_ticket_accepted");
+        }
+        if old.device_a_session.is_none() && !is_kid_admissible(&new, sess.admitted_kid) {
+            return Some("retired_jwks_kid_accepted");
+        }
+        if new.device_a_revoked
+            || sess.admitted_host_crl_epoch < new.host_crl_epoch
+            || sess.admitted_device_epoch < new.device_a_epoch
+        {
+            return Some("revoked_or_stale_crl_accepted");
+        }
+    }
+    if let Some(sess) = new.device_b_session {
+        if sess.ticket_owner != DeviceId::B {
+            return Some("unbound_device_ticket_accepted");
+        }
+        if old.device_b_session.is_none() && !is_kid_admissible(&new, sess.admitted_kid) {
+            return Some("retired_jwks_kid_accepted");
+        }
+        if new.device_b_revoked
+            || sess.admitted_host_crl_epoch < new.host_crl_epoch
+            || sess.admitted_device_epoch < new.device_b_epoch
+        {
+            return Some("revoked_or_stale_crl_accepted");
+        }
     }
     None
 }
@@ -464,7 +534,7 @@ fn check(guard: Guard, expected: Option<&str>) -> bool {
                     Some(Step {
                         label: format!("{event:?}"),
                         kind: StepKind::Env,
-                        target: violation(next).map_or(Outcome::State(next), Outcome::Viol),
+                        target: violation(*state, next).map_or(Outcome::State(next), Outcome::Viol),
                     })
                 })
                 .collect()
@@ -509,9 +579,9 @@ fn verify() -> bool {
         ),
         (
             Guard::RevokeAllPreservesSelfOnly,
-            "revoke_all_other_left_active_session",
+            "revoke_all_other_killed_owner_session",
         ),
-        (Guard::WireFrameBounds, "undersized_wire_frame_accepted"),
+        (Guard::WireFrameBounds, "invalid_relay_max_frame_bytes"),
     ] {
         ok &= check(guard, Some(expected));
     }
@@ -536,59 +606,108 @@ mod tests {
     }
 
     #[test]
-    fn jwks_rotation_overlap_and_retire_work_as_contracted() {
+    fn jwks_rotation_overlap_retire_and_host_crl_epoch_work_as_contracted() {
         let mut s = State::default();
         for ev in [
             ConfigureRelay,
             PassR1Checks,
             OwnerEnableE2ee,
+            RegisterRelayValidFrame,
             RotateJwksKid,
             ConnectDeviceAWithOldKid,
         ] {
             s = transition(s, ev, Guard::All);
         }
-        assert!(s.device_a_connected);
+        assert!(s.device_a_session.is_some());
         assert!(s.capability_available);
 
-        s = transition(s, OwnerDisableE2ee, Guard::All);
-        assert!(!s.device_a_connected);
-        assert!(!s.capability_available);
+        s = transition(s, BumpHostCrlEpoch, Guard::All);
+        assert!(s.device_a_session.is_none());
+        assert!(!s.device_a_revoked);
 
-        s = transition(s, OwnerEnableE2ee, Guard::All);
+        s = transition(s, ConnectDeviceAWithStaleEpoch, Guard::All);
+        assert!(s.device_a_session.is_none());
+
         s = transition(s, RetireOldJwksKid, Guard::All);
         s = transition(s, ConnectDeviceAWithOldKid, Guard::All);
-        assert!(!s.device_a_connected);
+        assert!(s.device_a_session.is_none());
 
         s = transition(s, ConnectDeviceAWithActiveKid, Guard::All);
-        assert!(s.device_a_connected);
+        assert!(s.device_a_session.is_some());
+
+        s = transition(s, OwnerDisableE2ee, Guard::All);
+        assert!(!s.relay_registered);
+        assert!(s.device_a_session.is_none());
+        assert!(!s.capability_available);
     }
 
     #[test]
-    fn permission_intersection_and_revoke_all_other_devices_hold() {
+    fn three_way_intersection_and_revoke_all_other_preserve_owner_and_kill_remote() {
+        for narrow in [
+            NarrowDeviceAReadOnly,
+            NarrowRouteReadOnly,
+            NarrowLinkReadOnly,
+        ] {
+            let mut s = State::default();
+            for ev in [
+                ConfigureRelay,
+                PassR1Checks,
+                OwnerEnableE2ee,
+                RegisterRelayValidFrame,
+                narrow,
+                ConnectDeviceAWithActiveKid,
+                DeviceAAttemptWrite,
+                RemoteAttemptAdminToggle,
+                RemoteAttemptRevokeAllOtherDevices,
+            ] {
+                s = transition(s, ev, Guard::All);
+            }
+            assert_eq!(s.remote_write_count, 0);
+            assert_eq!(s.remote_admin_mutation_count, 0);
+            assert!(s.device_a_session.is_some());
+        }
+
         let mut s = State::default();
         for ev in [
             ConfigureRelay,
             PassR1Checks,
             OwnerEnableE2ee,
-            NarrowRouteReadOnly,
+            RegisterRelayValidFrame,
             ConnectDeviceAWithActiveKid,
             ConnectDeviceB,
-            DeviceAAttemptWrite,
-            DeviceAAttemptAdmin,
-            RemoteAttemptAdminToggle,
-            RemoteAttemptRevokeAllOtherDevices,
         ] {
             s = transition(s, ev, Guard::All);
         }
-        assert!(!s.escalated_permission);
-        assert!(!s.remote_admin_allowed);
-        assert!(s.device_a_connected);
-        assert!(s.device_b_connected);
+        assert!(s.owner_session_alive);
+        assert!(s.device_a_session.is_some());
+        assert!(s.device_b_session.is_some());
 
         s = transition(s, OwnerRevokeAllOtherDevices, Guard::All);
-        assert!(!s.device_a_connected);
-        assert!(!s.device_b_connected);
+        assert!(s.owner_session_alive);
+        assert!(s.device_a_session.is_none());
+        assert!(s.device_b_session.is_none());
         assert!(s.device_a_revoked);
         assert!(s.device_b_revoked);
+        assert_eq!(s.host_crl_epoch, 2);
+    }
+
+    #[test]
+    fn wire_frame_bounds_reject_both_undersized_and_oversized_relays() {
+        let mut s = State::default();
+        for ev in [
+            ConfigureRelay,
+            OwnerEnableE2ee,
+            RegisterRelayUndersizedFrame,
+        ] {
+            s = transition(s, ev, Guard::All);
+        }
+        assert!(!s.relay_registered);
+
+        s = transition(s, RegisterRelayOversizedFrame, Guard::All);
+        assert!(!s.relay_registered);
+
+        s = transition(s, RegisterRelayValidFrame, Guard::All);
+        assert!(s.relay_registered);
+        assert_eq!(s.negotiated_max_frame_bytes, MIN_RELAY_MAX_FRAME_BYTES);
     }
 }
