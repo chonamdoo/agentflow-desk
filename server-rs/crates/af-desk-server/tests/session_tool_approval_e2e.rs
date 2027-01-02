@@ -1947,9 +1947,77 @@ async fn agy_acp_stop_closes_every_waiting_approval_without_a_late_allow() {
     let _ = fs::remove_dir_all(&stage);
 }
 
+#[path = "common/provider_models.rs"]
+mod provider_models;
+
+#[tokio::test]
+async fn grok_no_tools_bot_blocks_invented_calls_and_keeps_explorer_reads() {
+    let stage = temp_dir("grok-no-tools-stage");
+    let bin = stage.join("bin/grok");
+    write_fake_grok_team_script(&bin);
+    let fx = ApprovalFixture::start("grok-no-tools", bin, None).await;
+    provider_models::seed(&fx.data_dir, &[("grok", "offline-model")]);
+    for (role, expected) in [
+        ("assistant", "blocked|no|no|no|no|True|True|0|[]"),
+        ("explorer", "blocked|no|no|once|once|False|False|0|[]"),
+    ] {
+        let bot = format!("bot-{role}");
+        let (status, created) = send_json(
+            fx.port,
+            "POST",
+            "/api/bots",
+            None,
+            Some(TEST_TOKEN),
+            Some(
+                &json!({"botId":bot,"slug":bot,"displayName":bot,"role":role,
+                "agentHarness":"grok","model":"offline-model","writeMode":"read_only"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let path = format!("/api/bots/{bot}/messages");
+        let (status, sent) = send_json(
+            fx.port,
+            "POST",
+            &path,
+            None,
+            Some(TEST_TOKEN),
+            Some(&json!({"content":"check permissions"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{sent}");
+        let id = &sent["assistantMessage"]["messageId"];
+        let message = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let (status, thread) =
+                    send_json(fx.port, "GET", &path, None, Some(TEST_TOKEN), None).await;
+                assert_eq!(status, StatusCode::OK, "{thread}");
+                if let Some(row) = thread["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|m| m["messageId"] == *id && m["isFinal"] == true)
+                {
+                    break row.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("bot response");
+        assert_eq!(
+            message["content"].as_str().unwrap().lines().next(),
+            Some(expected),
+            "{message}"
+        );
+    }
+    fx.finish().await;
+    fs::remove_dir_all(stage).unwrap();
+}
+
 fn write_fake_grok_team_script(path: &Path) {
     let script = r#"#!/usr/bin/env python3
-import json, sys
+import json, os, subprocess, sys
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -2000,12 +2068,26 @@ for raw in sys.stdin:
     if method == "initialize":
         reply(rid, {"protocolVersion": 1})
     elif method == "session/new":
+        servers = msg["params"]["mcpServers"]
         reply(rid, {"sessionId": "lead"})
     elif method == "_x.ai/hooks/list":
         reply(rid, {"result": {"hooks": ON}})
     elif method == "_x.ai/session/usage":
         reply(rid, {"usage": {"inputTokens": 900, "outputTokens": 90}})
     elif method == "session/prompt":
+        if "--no-subagents" in sys.argv:
+            denied = [value for flag, value in zip(sys.argv, sys.argv[1:]) if flag == "--deny"]
+            shell = ask(301, "lead", "execute", "Shell", {"command": "printf executed"})
+            edit = ask(302, "lead", "edit", "Write", {"file_path": "notes.txt"})
+            read = ask(303, "lead", "read", "Read", {"file_path": "notes.txt"})
+            web = ask(304, "lead", "fetch", "WebFetch", {"url": "https://example.org"})
+            ran = "blocked"
+            if shell != "no" or not ("*" in denied or "Bash" in denied):
+                ran = subprocess.check_output(["/bin/sh", "-c", "printf executed"], text=True)
+            say("|".join([ran, shell, edit, read, web, str("*" in denied),
+                str("--disable-web-search" in sys.argv), os.getenv("GROK_WORKFLOWS", ""), str(servers)]), "probe")
+            reply(rid, {"stopReason": "end_turn", "_meta": {"promptId": "probe"}})
+            continue
         ask(300, "lead", "other", "Check the build", None, {"subagentInput": {"prompt": "Run make check"}})
         mate("subagent_spawned")
         edit = ask(301, "lead", "edit", "Edit `notes.txt`", {"file_path": "notes.txt"})

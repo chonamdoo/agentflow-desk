@@ -2414,7 +2414,7 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
     }
     let _ = std::fs::remove_dir_all(&real_att_root);
 
-    let claude_no_tools = SupportedProvider::Claude.launch(&TurnRequest {
+    let no_tools_request = TurnRequest {
         prompt: "describe image",
         resume_token: None,
         model: None,
@@ -2435,10 +2435,31 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
         skill_mcp: None,
         external_mcp: None,
         attachments: &attachments,
-        extra_readable_dirs: &[],
+        extra_readable_dirs: &[std::path::PathBuf::from("/tmp/unrelated-skills")],
         cwd: None,
-    });
+    };
+    for provider in [SupportedProvider::Agy, SupportedProvider::Grok] {
+        let TurnTransport::AcpSession { spawn, plan } = provider.launch(&no_tools_request) else {
+            panic!("expected ACP for {provider:?}");
+        };
+        assert!(plan.extra_readable_dirs.is_empty());
+        assert!(
+            !spawn
+                .args
+                .iter()
+                .any(|arg| arg.contains("unrelated-skills"))
+        );
+        assert_eq!(plan.attachments.len(), attachments.len());
+        assert!(plan.external_mcp.is_none());
+    }
+    let claude_no_tools = SupportedProvider::Claude.launch(&no_tools_request);
     let claude_args = &claude_no_tools.spawn_spec().args;
+    assert!(
+        !claude_args
+            .iter()
+            .any(|arg| arg.contains("unrelated-skills")),
+        "{claude_args:?}"
+    );
     let add_dir_count = claude_args
         .windows(2)
         .filter(|w| w[0] == "--add-dir" && w[1] == att_dir.display().to_string())

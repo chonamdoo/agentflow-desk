@@ -3964,6 +3964,15 @@ pub struct TurnRequest<'a> {
     pub cwd: Option<&'a Path>,
 }
 
+impl TurnRequest<'_> {
+    fn allowed_extra_readable_dirs(&self) -> &[PathBuf] {
+        match self.permission.profile() {
+            ToolProfile::NoTools => &[],
+            ToolProfile::ReadOnlyExplorer | ToolProfile::WriteWorker => self.extra_readable_dirs,
+        }
+    }
+}
+
 /// Concrete arguments and environment overrides for spawning a provider child process.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ProcessSpec {

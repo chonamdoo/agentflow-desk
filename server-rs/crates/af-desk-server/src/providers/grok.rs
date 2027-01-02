@@ -1265,7 +1265,7 @@ impl TurnLauncher for GrokAdapter {
                 })
                 .flatten(),
                 attachments: request.attachments.to_vec(),
-                extra_readable_dirs: request.extra_readable_dirs.to_vec(),
+                extra_readable_dirs: request.allowed_extra_readable_dirs().to_vec(),
                 extra_attachment_roots: Vec::new(),
                 require_inline_image: false,
             }),
