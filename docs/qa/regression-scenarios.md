@@ -274,3 +274,13 @@ macOS 릴리스 직전과 직후에 순서대로 확인한다.
 | **G5230-6** | 시각을 추정하지 않음 | `schedule_text.rs` `stated_clocks` → `read_repeating_schedule`, `session_schedules.rs` `says_whole` | 시각이 둘 이상이거나, 읽지 못하거나, 간격 주기와 함께 있으면 `unsupported_cycle`이다. 날짜만 있으면 `missing_time`이다. 빈 원문, 잘린 숫자, 잘린 `시간`은 `schedule_source_unverified`다. 일상 대화에는 `propose_schedule`만 붙는다. |
 
 실행: `python3 tools/dev-check.py --parallel --wait 240 server -p af-desk-server --test s8_bundle_1 session_schedules_e2e`
+
+## 17. 같은 대화 내 컨텍스트 인계 및 누적 체인 연관 경로 회귀 (#5272)
+
+| ID | 점검 항목 | 호출자·공유 경로 | 합격 기준 |
+|---|---|---|---|
+| **G5272-1** | 다중 전환 누적 체인과 동일 `session_id` 유지 | `POST /api/sessions/:id/context-handoff` → `context_handoff.rs` → `session_context_handoffs` → `GET /api/sessions/:id/snapshot` | `A → B → C → D` 전환 시 새 세션을 만들지 않고 같은 `session_id`를 유지하며, 누적 체인이 각각 `[A]→B`, `[A, B]→C`, `[A, B, C]→D`로 저장되고 재시작 후 `session.contextHandoff`와 `code: "context_handoff"` `notice` 구분선이 그대로 복원된다. |
+| **G5272-2** | 스레드 분리·컨텍스트 주입·무변경 거절 | `session_runner.rs` `resolve_handoff_context_for_session_with_gen` → `context_handoff_note` | `provider` 또는 `account_id` 변경 시 `resume_token`이 `NULL`로 초기화되고 `session_account_reseed`가 설정되어 다음 턴에 `[Previous Conversation Handoff]`(및 `note` 존재 시 `[Context Handoff Note]`)가 주입된다. 동일 `(provider, model, accountId)` 전환은 `400 handoff_no_change`로 중복 홉을 막는다. |
+| **G5272-3** | 기존 포크 하위 호환 및 권한·정책 경계 | `derived_sessions.rs` `run_handoff_or_review` / `run_context_handoff`, `policy_shadow`, `mobile_project_scope` | 기존 `POST /api/sessions/:id/handoff`는 새 세션 포크 동작을 유지한다. 비인증 `401`, `mobile:readonly` `403`, 타 프로젝트 `404`, 진행 중 턴 `409 turn_running`, 비허용 모델 `policy_shadow` 거절, `note` 비밀 탐지 `400 secret_detected`가 모두 유지된다. |
+
+실행: `python3 tools/dev-check.py --parallel --wait 240 server -p af-desk-server --test derived_sessions_e2e checkpoints_restore_handoff_and_review_real_server_journey`

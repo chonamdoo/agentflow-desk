@@ -7044,3 +7044,28 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 |---|---|---|---|
 | 1 | §54.8의 `children`, `team`, `unobserved`, `childItems`를 구현됨으로 바꾸고 세는 범위, 중복 제거, `0`과 `null`의 뜻을 적었다. 선택 필드라 모르는 앱의 동작은 바뀌지 않는다. | 작업이 없는 PM 대화에서는 팀이 보이지 않았고, 화면마다 따로 세면 수가 달라진다. | `af-desk-db-sessions`, `af-desk-db`, `af-desk-server` |
 | 2 | 팀 키와 상한이 생기기 전(`#4990`)의 `usedTokens`, `limitTokens`, `budget`의 한계를 적었다. | 아직 집행하지 않는 상한을 집행하는 것처럼 읽히면 안 된다. | 문서만 |
+
+### 2027-01-02 · 같은 대화 내 컨텍스트 인계 및 누적 인계 체인 (#5272)
+
+- **하위 호환**: 기존 `POST /api/sessions/:id/handoff`(새 세션 포크 `DerivedKind::Handoff`)는 그대로 유지한다. 기존 4앱 파서(`Session`, `NoticeItem`, `EventEnvelope`)는 수정하지 않고 선택 필드(`contextHandoff`)와 기존 `kind: "notice"` 타임라인 항목(`code: "context_handoff"`)만 쓴다.
+- **요청 `POST /api/sessions/:id/context-handoff`**:
+  - 기능 표지: 기존 `sessions.handoff` 아래 배선한다. 암호화 원격 허용 목록(`is_standard_remote_route`)에 `POST /api/sessions/:sid/context-handoff`를 포함한다.
+  - 권한: 비인증 `401 unauthorized`, `mobile:readonly` `403 readonly_forbidden`, 소유자·`mobile:standard` 외 `403 forbidden`, 타 프로젝트 범위 세션 `404 session_not_found`.
+  - 본문: `{ provider, model?, accountId?, effort?, note? }`. `note`는 최대 4,000자이며 `inspect_text_for_persistence` 비밀 검사 실패 시 `400 secret_detected`.
+  - 선행 검사(세션 잠금 안): 진행 중 턴 `409 turn_running`, 보관된 세션 `409 session_archived`, 보관된 프로젝트 `409 project_archived`, 읽기 전용(`review`/`side_chat`) `409 session_read_only`, `af run` 관리 세션 `409 af_session_unsupported`, 비활성 프로바이더 `409 provider_disabled`, 동일 `(provider, model, accountId)` 무변경 `400 handoff_no_change`, 대상 계정 미존재 `404 provider_account_not_found`, 프로바이더 불일치 `400 account_provider_mismatch`, 계정 비활성·보관 `409 account_unavailable`, `policy_shadow` 비허용 모델·프로바이더 거절(`403`/`409`).
+- **저장 (`agentflow.db`, §20.2)**:
+  - 새 테이블 `session_context_handoffs (id, session_id ON DELETE CASCADE, turn_id, item_id, seq_index, sources_json, target_json, note, summary_hash, created_at, UNIQUE(session_id, seq_index))`.
+  - 영구 삭제(`session_purge.rs`)의 `SESSION_OWNED_TABLES`에 `session_context_handoffs`, `SESSION_FLAG_NAMES`에 `context_handoff_note`를 포함한다.
+  - 누적 체인 규칙: 1회(`A → B`) `sources: [A], target: B` (`seqIndex: 1`), 2회(`B → C`) `sources: [A, B], target: C` (`seqIndex: 2`), 3회(`C → D`) `sources: [A, B, C], target: D` (`seqIndex: 3`). 이전 전환 대상과 현재 세션 상태가 어긋난 경우(중간 `PATCH` 등) 현재 상태도 `sources`에 이어 붙여 누락을 막는다.
+  - 홉 스키마(`ContextHandoffHop`): `{ provider, model?, accountId?, accountDisplayName?, switchedAt }`. `accountDisplayName`은 `provider_accounts`의 `display_alias`/`label`에서 비밀·이메일(`@`)·URL(`://`)·로컬 경로(`/`, `~`, 드라이브 문자) 검사를 통과한 값만 쓰고, 통과하지 못하면 `default_display_number` 기반 기본 라벨(`계정 N`)로 대체한다.
+- **세션 갱신·스레드 분리·컨텍스트 주입**:
+  - 새 세션을 만들지 않고 같은 `session_id`의 `provider`, `account_id`, `model`, `effort`, `service_tier`만 원자적으로 갱신한다.
+  - `provider` 또는 `account_id`가 바뀌면 `resume_token`을 `NULL`로 비우고 `session_resume_anchor`·`session_resume_account`·`agy_session_identity`·`pm_delegation_isolated_v1` 플래그를 삭제한 뒤 `session_account_reseed:<sid> = 'pending'`을 적는다. 다음 턴은 기존 `resolve_handoff_context_for_session_with_gen` 경로로 `[Previous Conversation Handoff]`를 받으며, `note`가 있으면 `[Context Handoff Note]`를 앞에 붙여 1회 소비한다.
+- **응답·스냅숏·WS**:
+  - `POST /api/sessions/:id/context-handoff` 응답(`200`): `{ session, contextHandoff, item }`.
+  - `GET /api/sessions/:id`, `GET /api/sessions/:id/snapshot`, `GET /api/snapshot`은 인계 이력이 있는 세션에 선택 필드 `contextHandoff: { seqIndex, sources, target, updatedAt }`를 싣고, 타임라인 `items`에 `kind: "notice"`, `code: "context_handoff"`, `message: "⇄ 컨텍스트 인계 [A], [B], [C] → [D]"`, `data: { seqIndex, sources, target, note? }` 구분선 항목을 보존한다.
+  - 같은 트랜잭션에서 `agent.item.completed`(`type: "item.completed"`)와 `session.updated`(`session.contextHandoff` 포함) 이벤트를 남긴다.
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `POST /api/sessions/:id/context-handoff`, `session_context_handoffs`, 누적 `contextHandoff` 체인, `notice` 구분선(`code: "context_handoff"`) 계약을 추가했다. | 같은 대화 내 다중 전환(`A → B → C → D`)의 컨텍스트 인계와 누적 출처를 서버·DB에 영속 보존하고 기존 4앱 파서를 깨뜨리지 않기 위함이다(`#5272`). | `af-desk-db`, `af-desk-db-sessions`, `af-desk-server` |

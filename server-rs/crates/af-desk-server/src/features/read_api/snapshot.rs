@@ -507,6 +507,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                             }),
                             sessions_val,
                         );
+                        db.enrich_sessions_array_context_handoff(sessions_val)?;
                     }
                     if let Some(af) = af_state {
                         obj.insert("af".to_string(), af);

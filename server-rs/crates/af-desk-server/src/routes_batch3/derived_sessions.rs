@@ -5181,6 +5181,417 @@ async fn run_restore(
     ))
 }
 
+fn safe_account_display_name_for_handoff(db: &DeskDb, account_id: Option<&str>) -> Option<String> {
+    let id = account_id.map(str::trim).filter(|s| !s.is_empty())?;
+    let (display_alias, label, default_num) = db.read_account_display_fields(id).ok().flatten()?;
+    let is_safe_label = |raw: &str| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty()
+            && !trimmed.contains('@')
+            && !trimmed.contains("://")
+            && !trimmed.contains('/')
+            && !trimmed.contains('\\')
+            && !trimmed.starts_with('~')
+            && !(trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':')
+            && inspect_text_for_persistence(trimmed) == SecretVerdict::Clean
+    };
+    if let Some(alias) = display_alias.as_deref().filter(|s| is_safe_label(s)) {
+        return Some(alias.trim().to_string());
+    }
+    if let Some(lbl) = label.as_deref().filter(|s| is_safe_label(s)) {
+        return Some(lbl.trim().to_string());
+    }
+    Some(af_desk_db::multi_account::default_account_display_label(
+        default_num,
+    ))
+}
+
+async fn run_context_handoff(
+    ctx: &Batch3Context<'_>,
+    sid: &str,
+) -> Result<Response<Full<Bytes>>, RouteErr> {
+    let actor = ctx.actor;
+    if actor == "anonymous" || actor.trim().is_empty() {
+        return Err(RouteErr::json(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Authentication required",
+        ));
+    }
+    if actor == crate::http_primitives::SCOPE_MOBILE_READONLY
+        || actor.starts_with("mobile:readonly:")
+    {
+        return Err(RouteErr::json(
+            StatusCode::FORBIDDEN,
+            "readonly_forbidden",
+            "Read-only sessions cannot perform context handoff",
+        ));
+    }
+    let is_standard = actor == crate::http_primitives::SCOPE_MOBILE_STANDARD
+        || actor.starts_with("mobile:standard:");
+    if !crate::http_primitives::is_owner_approval_actor(actor) && !is_standard {
+        return Err(RouteErr::json(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "This actor cannot perform context handoff",
+        ));
+    }
+    let scope = crate::routes_batch3::recall_scope_for_request(ctx)
+        .map_err(|err| RouteErr::Raw(Box::new(err.into_response(ctx.csp_host, ctx.skip_csp))))?;
+
+    let body = ctx.parse_json().map_err(RouteErr::Raw)?;
+    let raw_provider = parse_optional_str(&body, "provider", None, true)?.ok_or_else(|| {
+        RouteErr::json(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "provider is required",
+        )
+    })?;
+    let target_provider = SupportedProvider::from_id(&raw_provider).map_err(|_| {
+        RouteErr::json(
+            StatusCode::BAD_REQUEST,
+            "unknown_provider",
+            format!("Provider {raw_provider} is not available"),
+        )
+    })?;
+    if is_provider_disabled(target_provider.id(), &read_disabled_providers(ctx.data_dir)) {
+        return Err(RouteErr::json(
+            StatusCode::CONFLICT,
+            "provider_disabled",
+            format!(
+                "Provider '{}' is disabled in Settings -> Providers",
+                target_provider.id()
+            ),
+        ));
+    }
+    let explicit_account = match body.get("accountId").or_else(|| body.get("account_id")) {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(bad_req("invalid_request", "accountId cannot be empty"));
+            }
+            Some(Some(trimmed.to_string()))
+        }
+        Some(_) => return Err(bad_req("invalid_request", "accountId must be a string")),
+    };
+    let explicit_model = match body.get("model") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(bad_req("invalid_request", "model cannot be empty"));
+            }
+            Some(Some(trimmed.to_string()))
+        }
+        Some(_) => return Err(bad_req("invalid_request", "model must be a string")),
+    };
+    let note = parse_optional_str(&body, "note", Some(HANDOFF_NOTE_MAX), true)?;
+    if let Some(ref txt) = note
+        && inspect_text_for_persistence(txt) != SecretVerdict::Clean
+    {
+        return Err(RouteErr::json(
+            StatusCode::BAD_REQUEST,
+            "secret_detected",
+            "Note contains credentials or secrets and cannot be saved",
+        ));
+    }
+
+    let _session_guard = ctx.state.session_lock(sid).lock_owned().await;
+    if ctx
+        .state
+        .session
+        .active_turns
+        .lock()
+        .ok()
+        .is_some_and(|guard| guard.contains_key(sid))
+    {
+        return Err(conflict_err(
+            "turn_running",
+            "Wait for the running or waiting turn to finish first",
+        ));
+    }
+
+    let sid_pre = sid.to_string();
+    let scope_pre = scope.clone();
+    let (source, snapshot) = run_db(ctx.db, move |db| {
+        if scope_pre.is_restricted() {
+            let aliases = Registry::aliases(db)?;
+            if !crate::mobile_project_scope::session_in_scope(db, &aliases, &scope_pre, &sid_pre)? {
+                return Err(DbError::NotFound {
+                    code: "session_not_found",
+                    message: format!("No such session {sid_pre}"),
+                });
+            }
+        }
+        let source = db.get_session(&sid_pre)?;
+        source.validate_wire_role()?;
+        let snapshot = db.load_derived_source_snapshot(&sid_pre)?;
+        Ok((source, snapshot))
+    })
+    .await
+    .map_err(|e| RouteErr::db(e, ctx))?;
+
+    if is_af_run_session(&source) {
+        return Err(conflict_err(
+            "af_session_unsupported",
+            "Session is managed by af run and cannot switch context directly",
+        ));
+    }
+    if af_desk_db::models::is_read_only_chat(source.forked_from.as_ref()) {
+        return Err(conflict_err(
+            "session_read_only",
+            "Review and side chats are read-only",
+        ));
+    }
+    if is_session_archived(&source) {
+        return Err(conflict_err(
+            "session_archived",
+            "Cannot hand off context on an archived session",
+        ));
+    }
+    if source.status == "waiting" || source.status == "running" || snapshot.has_active_turn {
+        return Err(conflict_err(
+            "turn_running",
+            "Wait for the running or waiting turn to finish first",
+        ));
+    }
+
+    let same_provider = target_provider.id() == source.provider;
+    let resolved_model = match explicit_model {
+        Some(m) => m,
+        None => same_provider.then(|| source.model.clone()).flatten(),
+    };
+    let resolved_account_id = match explicit_account {
+        Some(a) => a,
+        None => same_provider.then(|| source.account_id.clone()).flatten(),
+    };
+
+    let effort_probe = json!({
+        "provider": target_provider.id(),
+        "model": resolved_model,
+        "effort": body.get("effort").cloned().unwrap_or_else(|| {
+            if same_provider {
+                source.effort.clone().map(Value::String).unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            }
+        }),
+    });
+    let (resolved_effort, clear_effort) = match body.get("effort") {
+        Some(Value::Null) => (None, true),
+        Some(_) => {
+            match validate_and_normalize_session_create_effort(ctx.model_discovery, &effort_probe)
+                .map_err(|e| RouteErr::db(e, ctx))?
+            {
+                af_desk_db::write_sessions::TurnEffortPatch::Set(v) => (Some(v), false),
+                af_desk_db::write_sessions::TurnEffortPatch::Clear => (None, true),
+                af_desk_db::write_sessions::TurnEffortPatch::Unchanged => (None, false),
+            }
+        }
+        None if same_provider && resolved_model == source.model => (None, false),
+        None => match source.effort.as_deref() {
+            Some(_) => match validate_and_normalize_session_create_effort(
+                ctx.model_discovery,
+                &effort_probe,
+            ) {
+                Ok(af_desk_db::write_sessions::TurnEffortPatch::Set(v)) => (Some(v), false),
+                _ => (None, true),
+            },
+            None => (None, false),
+        },
+    };
+    let clear_service_tier = if same_provider && resolved_model == source.model {
+        false
+    } else if let Some(existing_tier) = source.service_tier.as_deref() {
+        let probe = Value::String(existing_tier.to_string());
+        crate::session_runner::validate_provider_service_tier_patch(
+            ctx.model_discovery,
+            target_provider.id(),
+            resolved_model.as_deref(),
+            Some(&probe),
+        )
+        .is_err()
+    } else {
+        false
+    };
+
+    let summary_hash = {
+        let last_reply = snapshot.root_items.iter().rev().find_map(|item| {
+            (item.get("kind").and_then(Value::as_str) == Some("assistant_message"))
+                .then(|| item.get("text").and_then(Value::as_str))
+                .flatten()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| sanitize_redacted_text(s, ctx.install_token))
+        });
+        if let Some(reply) = last_reply {
+            let settings = af_desk_db::read_settings_json(ctx.data_dir);
+            let turn_label = snapshot
+                .last_turn
+                .as_ref()
+                .map(|t| t.id.clone())
+                .unwrap_or_else(|| "none".to_string());
+            let dedup_key = format!(
+                "handoff:in_thread:{}:{turn_label}:{}",
+                source.id,
+                crate::utility_model::digest_hex(&reply)
+            );
+            let exec = crate::utility_model::make_utility_executor(
+                Arc::clone(ctx.db),
+                Arc::clone(&ctx.state.session),
+                ctx.data_dir.to_path_buf(),
+            );
+            crate::utility_model::resolve_handoff_summary_with_executor(
+                &settings,
+                &dedup_key,
+                &reply,
+                None,
+                Some(&exec),
+            )
+            .await
+            .map(|summary| crate::utility_model::digest_hex(&summary))
+        } else {
+            None
+        }
+    };
+
+    let sid_commit = sid.to_string();
+    let target_provider_id = target_provider.id().to_string();
+    let resolved_model_commit = resolved_model.clone();
+    let resolved_account_commit = resolved_account_id.clone();
+    let data_dir_commit = ctx.data_dir.to_path_buf();
+    let host_mode = ctx.host_state.current_mode();
+    let provenance = crate::policy_shadow::TurnProvenance::for_actor(actor);
+    let provider_update = Arc::clone(&ctx.state.env.provider_update);
+    let checks_enabled = crate::completion_checks::is_feature_enabled(&ctx.state.session);
+    let commit = run_db(ctx.db, move |db| {
+        let current = db.get_session(&sid_commit)?;
+        current.validate_wire_role()?;
+        let settings = af_desk_db::read_settings_json(&data_dir_commit);
+        let raw_autonomy =
+            crate::session_runner::resolve_raw_session_autonomy_on_db(db, &settings, &current);
+        let autonomy = crate::policy_shadow::build_session_autonomy_input(
+            db,
+            &settings,
+            &current,
+            &raw_autonomy,
+            resolved_model_commit.as_deref(),
+            Some(provenance),
+        );
+        let (clamped, _) = af_protocol::policy::effective_autonomy(&autonomy);
+        if crate::providers::is_agy_read_only_session_input(
+            &data_dir_commit,
+            &target_provider_id,
+            &current.role,
+            Some(clamped.as_str()),
+            current.plan_mode,
+        ) {
+            return Err(DbError::Conflict {
+                code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                message: crate::providers::agy_read_only_unavailable_message(),
+            });
+        }
+        let write_targets =
+            crate::policy_shadow::resolve_session_write_targets_on_db(db, &current, &autonomy);
+        let policy_account = crate::policy_shadow::precheck_account(
+            db,
+            &target_provider_id,
+            resolved_account_commit.as_deref(),
+        );
+        let enforced = crate::policy_shadow::enforce_provider_policy(
+            crate::policy_shadow::ProviderPolicyParams {
+                db,
+                data_dir: &data_dir_commit,
+                host_mode,
+                scope_paused: false,
+                project_paused: false,
+                requested_provider: &target_provider_id,
+                requested_model: resolved_model_commit.as_deref(),
+                requested_account: policy_account,
+                account_ready: true,
+                backup_accounts: Vec::new(),
+                write_targets,
+                autonomy,
+            },
+        )
+        .map_err(|reason| {
+            crate::policy_shadow::stop_deny_db_error_for_account(
+                db,
+                &target_provider_id,
+                policy_account,
+                reason,
+            )
+        })?;
+        if provider_update.is_provider_id_updating(&enforced.resolved_model.provider) {
+            return Err(crate::provider_update::provider_update_in_progress_db_error());
+        }
+
+        let current_label =
+            safe_account_display_name_for_handoff(db, current.account_id.as_deref());
+        let target_label =
+            safe_account_display_name_for_handoff(db, resolved_account_commit.as_deref());
+        let committed = db.commit_session_context_handoff(
+            af_desk_db::context_handoff::ContextHandoffCommitInput {
+                session_id: &sid_commit,
+                target_provider: &target_provider_id,
+                target_model: resolved_model_commit.as_deref(),
+                target_account_id: resolved_account_commit.as_deref(),
+                target_effort: resolved_effort.as_deref(),
+                target_account_display_name: target_label.as_deref(),
+                current_account_display_name: current_label.as_deref(),
+                note: note.as_deref(),
+                summary_hash: summary_hash.as_deref(),
+                clear_effort,
+                clear_service_tier,
+            },
+            |_, _, _, _| Ok(()),
+        )?;
+        let mut session = crate::completion_checks::show_approved_commands_on_db(
+            db,
+            checks_enabled,
+            &data_dir_commit,
+            committed.session,
+        );
+        crate::policy_shadow::populate_session_effective_autonomy_on_db(
+            db,
+            &data_dir_commit,
+            &mut session,
+        );
+        let registry = Registry::aliases(db)?;
+        registry.session(&mut session);
+        let mut session_val = serde_json::to_value(&session)?;
+        crate::policy_shadow::enrich_session_host_login_in_use_on_db(
+            db,
+            &session,
+            &mut session_val,
+        );
+        if let Some(obj) = session_val.as_object_mut() {
+            obj.insert(
+                "contextHandoff".to_string(),
+                serde_json::to_value(&committed.context_handoff)?,
+            );
+        }
+        Ok((session_val, committed.context_handoff, committed.item))
+    })
+    .await
+    .map_err(|e| map_derived_db_err(e, ctx))?;
+
+    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+    Ok(json_response_opts(
+        StatusCode::OK,
+        &json!({
+            "session": commit.0,
+            "contextHandoff": commit.1,
+            "item": commit.2,
+        }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    ))
+}
+
 pub(crate) async fn handle(
     method: &Method,
     path: &str,
@@ -5202,6 +5613,7 @@ pub(crate) async fn handle(
     }
     let res = match (method, action) {
         (&Method::POST, "handoff") => run_handoff_or_review(ctx, &sid, DerivedKind::Handoff).await,
+        (&Method::POST, "context-handoff") => run_context_handoff(ctx, &sid).await,
         (&Method::POST, "review") => run_handoff_or_review(ctx, &sid, DerivedKind::Review).await,
         (&Method::POST, "promote") => run_promote(ctx, &sid).await,
         (&Method::GET, "checkpoints") => run_get_checkpoints(ctx, &sid).await,

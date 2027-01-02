@@ -7329,11 +7329,28 @@ async fn resolve_handoff_context_for_session_with_gen(
             return Ok((combined, floor, focus_gen));
         }
     }
-    Ok((
-        join_summary_and_recent(summary_block, context),
-        floor,
-        focus_gen,
-    ))
+    let combined = join_summary_and_recent(summary_block, context);
+    let combined = if session.resume_token.is_none() {
+        let sid_note = session.id.clone();
+        let pending_note = run_db(db, move |d| d.read_pending_context_handoff_note(&sid_note))
+            .await
+            .ok()
+            .flatten();
+        if let Some(note) = pending_note
+            .as_deref()
+            .and_then(crate::prompt_compaction::sanitize_compact_focus_for_handoff)
+        {
+            match combined {
+                Some(rest) => Some(format!("[Context Handoff Note]\n{note}\n\n{rest}")),
+                None => Some(format!("[Context Handoff Note]\n{note}")),
+            }
+        } else {
+            combined
+        }
+    } else {
+        combined
+    };
+    Ok((combined, floor, focus_gen))
 }
 
 type TurnsAndItems = (Vec<Value>, Vec<Value>);
@@ -16935,6 +16952,16 @@ pub fn spawn_session_turn_holding_workspace(
                         }
                         if committed && identity_matches {
                             reseed_guard.disarm();
+                            if handoff_context
+                                .as_deref()
+                                .is_some_and(|ctx| ctx.contains("[Context Handoff Note]"))
+                            {
+                                let sid_note = session.id.clone();
+                                let _ = run_db(&db, move |d| {
+                                    d.take_pending_context_handoff_note(&sid_note)
+                                })
+                                .await;
+                            }
                             let utility_settings = read_settings_json(&data_dir);
                             crate::utility_model::spawn_post_turn_utility_jobs(
                                 crate::utility_model::PostTurnRuntime {

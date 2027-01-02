@@ -62,6 +62,7 @@ fn with_limit_resume(
     if !views.limit_notification.is_null() {
         detail["limitNotification"] = views.limit_notification;
     }
+    db.enrich_session_value_context_handoff(&session.id, &mut detail)?;
     crate::session_cli_process::StopState::of(&db.list_stopping_cli_processes(&session.id)?)
         .describe(&mut detail);
     Ok(detail)
