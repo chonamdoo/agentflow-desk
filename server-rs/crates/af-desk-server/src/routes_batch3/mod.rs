@@ -769,6 +769,7 @@ impl crate::orchestration::pm_work::WorkTaskActions for RouteWorkTaskActions {
         project_id: &'a str,
         session_id: &'a str,
         text: String,
+        only_failures: bool,
     ) -> crate::orchestration::role_wake::InboxDeliveryFuture<'a> {
         Box::pin(async move {
             let port = sessions_inbox_orch::EnvRoleWakePort {
@@ -784,6 +785,7 @@ impl crate::orchestration::pm_work::WorkTaskActions for RouteWorkTaskActions {
                 binding_id: None,
                 raw_sha256: None,
                 shared_turn: false,
+                pm_wake_only_failures: only_failures,
                 body: json!({ "input": { "text": text } }),
             };
             crate::orchestration::role_wake::wake_role(&port, db, request)

@@ -2002,8 +2002,14 @@ pub fn try_build_cli_turn_invocation(
         cwd: None,
     })?;
     Ok(match transport {
-        TurnTransport::OneShotCli { spawn, .. } => CliInvocation {
-            input: spawn.input,
+        TurnTransport::OneShotCli {
+            spawn,
+            interactive_control,
+            ..
+        } => CliInvocation {
+            input: spawn
+                .input
+                .or_else(|| interactive_control.map(|control| control.initial_user_message)),
             args: spawn.args,
             env: spawn.env,
             env_remove: spawn.env_remove,
@@ -5802,6 +5808,7 @@ async fn session_host_counter(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     session: &SessionRecord,
+    turn_id: &str,
 ) -> Option<String> {
     if session.role == "pm" {
         let host = state.work_tasks_host.get()?;
@@ -5809,6 +5816,7 @@ async fn session_host_counter(
             db,
             data_dir,
             &session.id,
+            turn_id,
             state.current_host_mode() != af_protocol::host_mode::HostMode::Normal,
         )
         .await
@@ -9940,7 +9948,14 @@ async fn refresh_session_skill_mcp_for_retry(
         );
         return false;
     };
-    let host_counter = session_host_counter(args.state, args.db, args.data_dir, args.session).await;
+    let host_counter = session_host_counter(
+        args.state,
+        args.db,
+        args.data_dir,
+        args.session,
+        args.turn_id,
+    )
+    .await;
     let home_dir = Some(resolve_turn_home_dir(&args.state.env, args.data_dir));
     let refreshed = prepare_session_turn_context_with_options(
         args.db,
@@ -13593,7 +13608,7 @@ pub fn spawn_session_turn_holding_workspace(
             chrono::Utc::now().date_naive(),
             permission_turn_options(
                 permission,
-                session_host_counter(&state, &db, &data_dir, &session).await,
+                session_host_counter(&state, &db, &data_dir, &session, &turn_id).await,
                 turn_home_dir,
                 Some(turn_id.clone()),
             ),
@@ -14714,6 +14729,7 @@ pub fn spawn_session_turn_holding_workspace(
                 public_project_id,
                 cwd: Some(cli.cwd.clone()),
                 execution_cwd: None,
+                shell_sandboxed: matches!(permission.policy(), TurnPermissionPolicy::Supervised),
                 redact_for_record: record_redactor(Arc::default()),
             });
         let first_output_recorder =
@@ -15074,7 +15090,7 @@ pub fn spawn_session_turn_holding_workspace(
                     chrono::Utc::now().date_naive(),
                     permission_turn_options(
                         permission,
-                        session_host_counter(&state, &db, &data_dir, &session).await,
+                        session_host_counter(&state, &db, &data_dir, &session, &turn_id).await,
                         reseed_home_dir,
                         Some(turn_id.clone()),
                     ),
@@ -22765,7 +22781,13 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             claude_auto
                 .args
                 .windows(2)
-                .any(|w| w == ["--permission-mode", "auto"])
+                .any(|w| w == ["--permission-mode", "acceptEdits"])
+        );
+        assert!(
+            claude_auto
+                .args
+                .windows(2)
+                .any(|w| w == ["--permission-prompt-tool", "stdio"])
         );
         assert!(
             !claude_auto
@@ -23086,7 +23108,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             claude_default
                 .args
                 .windows(2)
-                .any(|w| w == ["--permission-mode", "auto"])
+                .any(|w| w == ["--permission-mode", "acceptEdits"])
         );
         let codex_default = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: "codex",
@@ -23865,8 +23887,9 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .expect("chmod v1");
 
         let migrations = af_desk_db::test_support::migrations_dir();
-        let db =
-            std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"));
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("db"),
+        );
         let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
             std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
                 std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
@@ -23887,6 +23910,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     "projectId": proj.id,
                     "provider": "claude",
                     "role": "worker",
+                    "autonomy": "auto",
                     "cwd": dir.display().to_string(),
                 }),
                 af_desk_db::UsageInitiatorKind::Unknown,
@@ -23909,19 +23933,25 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     TurnOrigin::Host,
                 )
                 .expect("append turn");
-            super::spawn_session_turn(super::SpawnTurnParams {
-                db: std::sync::Arc::clone(&db),
-                state: std::sync::Arc::clone(&state),
-                realtime: std::sync::Arc::clone(&realtime),
-                data_dir: dir.clone(),
-                session: current,
-                thread_id: turn_val["threadId"].as_str().expect("tid").to_string(),
-                turn_id: turn_val["turnId"].as_str().expect("trid").to_string(),
-                prompt: text.to_string(),
-                attachments: Vec::new(),
-                is_queued_recovery: false,
-                turn_wake: None,
-            });
+            super::spawn_session_turn_with_provenance(
+                super::SpawnTurnParams {
+                    db: std::sync::Arc::clone(&db),
+                    state: std::sync::Arc::clone(&state),
+                    realtime: std::sync::Arc::clone(&realtime),
+                    data_dir: dir.clone(),
+                    session: current,
+                    thread_id: turn_val["threadId"].as_str().expect("tid").to_string(),
+                    turn_id: turn_val["turnId"].as_str().expect("trid").to_string(),
+                    prompt: text.to_string(),
+                    attachments: Vec::new(),
+                    is_queued_recovery: false,
+                    turn_wake: None,
+                },
+                crate::policy_shadow::TurnProvenance {
+                    grant: af_protocol::policy::ElevationGrant::Owner,
+                    attended: false,
+                },
+            );
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
             while !wait_completed(&db, &sess.id, idx) {
                 assert!(
@@ -23969,19 +23999,25 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 TurnOrigin::Host,
             )
             .expect("append turn 3");
-        super::spawn_session_turn(super::SpawnTurnParams {
-            db: std::sync::Arc::clone(&db),
-            state: std::sync::Arc::clone(&state),
-            realtime: std::sync::Arc::clone(&realtime),
-            data_dir: dir.clone(),
-            session: current,
-            thread_id: turn_val["threadId"].as_str().expect("tid").to_string(),
-            turn_id: turn_val["turnId"].as_str().expect("trid").to_string(),
-            prompt: "turn 3".to_string(),
-            attachments: Vec::new(),
-            is_queued_recovery: false,
-            turn_wake: None,
-        });
+        super::spawn_session_turn_with_provenance(
+            super::SpawnTurnParams {
+                db: std::sync::Arc::clone(&db),
+                state: std::sync::Arc::clone(&state),
+                realtime: std::sync::Arc::clone(&realtime),
+                data_dir: dir.clone(),
+                session: current,
+                thread_id: turn_val["threadId"].as_str().expect("tid").to_string(),
+                turn_id: turn_val["turnId"].as_str().expect("trid").to_string(),
+                prompt: "turn 3".to_string(),
+                attachments: Vec::new(),
+                is_queued_recovery: false,
+                turn_wake: None,
+            },
+            crate::policy_shadow::TurnProvenance {
+                grant: af_protocol::policy::ElevationGrant::Owner,
+                attended: false,
+            },
+        );
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         while !wait_completed(&db, &sess.id, 3) {
             assert!(
@@ -24059,7 +24095,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
             let migrations = af_desk_db::test_support::migrations_dir();
             let db = std::sync::Arc::new(
-                af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"),
+                af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("db"),
             );
             let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
                 std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
@@ -24080,6 +24116,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                         "projectId": proj.id,
                         "provider": "claude",
                         "role": "worker",
+                        "autonomy": "auto",
                         "cwd": dir.display().to_string(),
                     }),
                     af_desk_db::UsageInitiatorKind::Unknown,
@@ -24107,19 +24144,25 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 )
                 .expect("append turn");
             let turn_id = turn_val["turnId"].as_str().expect("trid").to_string();
-            super::spawn_session_turn(super::SpawnTurnParams {
-                db: std::sync::Arc::clone(&self.db),
-                state: std::sync::Arc::clone(&self.state),
-                realtime: std::sync::Arc::clone(&self.realtime),
-                data_dir: self.dir.clone(),
-                session: current,
-                thread_id: turn_val["threadId"].as_str().expect("tid").to_string(),
-                turn_id: turn_id.clone(),
-                prompt: text.to_string(),
-                attachments: Vec::new(),
-                is_queued_recovery: false,
-                turn_wake: None,
-            });
+            super::spawn_session_turn_with_provenance(
+                super::SpawnTurnParams {
+                    db: std::sync::Arc::clone(&self.db),
+                    state: std::sync::Arc::clone(&self.state),
+                    realtime: std::sync::Arc::clone(&self.realtime),
+                    data_dir: self.dir.clone(),
+                    session: current,
+                    thread_id: turn_val["threadId"].as_str().expect("tid").to_string(),
+                    turn_id: turn_id.clone(),
+                    prompt: text.to_string(),
+                    attachments: Vec::new(),
+                    is_queued_recovery: false,
+                    turn_wake: None,
+                },
+                crate::policy_shadow::TurnProvenance {
+                    grant: af_protocol::policy::ElevationGrant::Owner,
+                    attended: false,
+                },
+            );
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
                 let turn = self
@@ -27887,8 +27930,16 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             SupportedProvider::Agy,
             supervised_unattended
         ));
-        assert!(!super::is_live_tool_approval_enabled(
+        assert!(super::is_live_tool_approval_enabled(
             SupportedProvider::Claude,
+            workspace_auto
+        ));
+        assert!(super::is_live_tool_approval_enabled(
+            SupportedProvider::Agy,
+            workspace_auto
+        ));
+        assert!(!super::is_live_tool_approval_enabled(
+            SupportedProvider::Codex,
             workspace_auto
         ));
         assert!(super::is_live_tool_approval_enabled(
@@ -30667,7 +30718,11 @@ sys.stdout.flush()
         )
         .expect("rebuilt fallback transport");
         match rebuilt {
-            crate::providers::TurnTransport::OneShotCli { spawn, .. } => {
+            crate::providers::TurnTransport::OneShotCli {
+                spawn,
+                interactive_control: Some(control),
+                ..
+            } => {
                 assert!(
                     spawn.args.iter().any(|arg| arg == &fresh_path),
                     "missing fresh config path: {:?}",
@@ -30686,12 +30741,13 @@ sys.stdout.flush()
                     "expected acceptEdits fallback mode: {:?}",
                     spawn.args
                 );
-                assert_eq!(spawn.input.as_deref(), Some(memory_free_prompt));
+                assert!(spawn.input.is_none());
+                let message: serde_json::Value =
+                    serde_json::from_str(&control.initial_user_message).expect("stdio message");
+                assert_eq!(message["message"]["content"], memory_free_prompt);
                 assert!(
-                    !spawn
-                        .input
-                        .as_deref()
-                        .unwrap_or_default()
+                    !control
+                        .initial_user_message
                         .contains("SECRET_RECALLED_MEMORY")
                 );
             }

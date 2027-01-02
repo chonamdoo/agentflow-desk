@@ -399,7 +399,7 @@ impl Fixture {
         assert_eq!(st, StatusCode::OK, "send message: {resp}");
     }
 
-    async fn deny_pending_write(&self, session_id: &str) -> Value {
+    async fn decide_pending_write(&self, session_id: &str, decision: &str) -> Value {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
         let card = loop {
             let (st, body) = send_json(
@@ -419,7 +419,7 @@ impl Fixture {
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "supervised agy write must reach the owner approval queue, last={body}"
+                "agy write must reach the owner approval queue, last={body}"
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         };
@@ -431,13 +431,17 @@ impl Fixture {
                 card["approvalId"].as_str().unwrap()
             ),
             Some(&json!({
-                "decision": "deny",
+                "decision": decision,
                 "actionHash": card["actionHash"].as_str().unwrap()
             })),
         )
         .await;
-        assert_eq!(st, StatusCode::OK, "deny write: {dec}");
+        assert_eq!(st, StatusCode::OK, "{decision} write: {dec}");
         card
+    }
+
+    async fn deny_pending_write(&self, session_id: &str) -> Value {
+        self.decide_pending_write(session_id, "deny").await
     }
 
     async fn wait_turns_done(&self, session_id: &str, count: usize) -> Value {
@@ -537,10 +541,10 @@ async fn supervised_agy_turn_runs_in_server_review_home_and_asks_owner_before_wr
 }
 
 #[tokio::test]
-async fn auto_agy_turn_keeps_the_user_agy_home() {
+async fn full_agy_turn_keeps_the_user_agy_home() {
     let stage = Stage::new("auto");
     let fx = Fixture::start("auto", stage.fake_agy.clone()).await;
-    let sid = fx.create_session("auto").await;
+    let sid = fx.create_session("full").await;
     fx.send_message(&sid, "write one file").await;
 
     let snap = fx.wait_turns_done(&sid, 1).await;
@@ -561,10 +565,10 @@ async fn auto_agy_turn_keeps_the_user_agy_home() {
 }
 
 #[tokio::test]
-async fn switching_auto_to_supervised_reseeds_a_new_review_session() {
+async fn switching_full_to_supervised_reseeds_a_new_review_session() {
     let stage = Stage::new("switch");
     let fx = Fixture::start("switch", stage.fake_agy.clone()).await;
-    let sid = fx.create_session("auto").await;
+    let sid = fx.create_session("full").await;
     fx.send_message(&sid, "first turn marker AUTO_ONE").await;
     let first = fx.wait_turns_done(&sid, 1).await;
     assert_eq!(first["turns"][0]["status"], "completed", "{first}");
@@ -690,6 +694,8 @@ async fn isolated_accounts_use_their_own_login_in_auto_and_supervised_turns() {
             fx.send_message(&sid, "write one file").await;
             if mode == "supervised" {
                 fx.deny_pending_write(&sid).await;
+            } else {
+                fx.decide_pending_write(&sid, "approve").await;
             }
             let snap = fx.wait_turns_done(&sid, 1).await;
             assert_eq!(snap["turns"][0]["status"], "completed", "{snap}");

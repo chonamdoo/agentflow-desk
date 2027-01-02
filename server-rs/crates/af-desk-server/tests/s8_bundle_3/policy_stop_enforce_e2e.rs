@@ -2310,6 +2310,7 @@ mod c19_estop_hold_resume {
             public_project_id: None,
             cwd: Some(repo_dir.clone()),
             execution_cwd: None,
+            shell_sandboxed: true,
             redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
         };
         let tool_input = json!({ "file_path": "src/main.rs" });
@@ -2419,6 +2420,7 @@ mod c19_estop_hold_resume {
             public_project_id: None,
             cwd: Some(repo_dir.clone()),
             execution_cwd: None,
+            shell_sandboxed: true,
             redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
         };
         let tool_input = json!({ "file_path": "src/main.rs" });
@@ -2742,6 +2744,7 @@ mod c19_estop_hold_resume {
             public_project_id: None,
             cwd: Some(repo_dir.clone()),
             execution_cwd: None,
+            shell_sandboxed: true,
             redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
         };
         let tool_input = json!({ "command": "echo rollback" });
@@ -2891,6 +2894,7 @@ mod c19_estop_hold_resume {
             public_project_id: None,
             cwd: Some(repo_dir.clone()),
             execution_cwd: None,
+            shell_sandboxed: true,
             redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
         };
         let tool_input = json!({ "command": "echo wake" });

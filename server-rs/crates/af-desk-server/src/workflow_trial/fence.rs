@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use af_desk_db::bot_workflows::MAX_WORKFLOW_STEPS;
-use af_desk_db::workflow_trials::{STAGE1_WALL_TIMEOUT_MS, compute_canonical_sha256};
+use af_desk_db::bot_workflows::{MAX_WORKFLOW_STEPS, workflow_has_model};
+use af_desk_db::workflow_trials::{
+    MODEL_CALL_LIMIT, MODEL_WALL_TIMEOUT_MS, compute_canonical_sha256, trial_wall_cap,
+};
 use serde_json::{Map, Value, from_value, json};
 
 use crate::workflow_trial::effects::TrialOverlayFs;
@@ -119,19 +121,22 @@ fn conditional_approval(steps: &[Value], pos: usize) -> bool {
         && skip_rules(steps, pos).next().is_some()
 }
 
-fn effect_counts(steps: &[Value]) -> BTreeMap<EffectClass, usize> {
+fn effect_counts(steps: &[Value], pos: usize, model_trial: bool) -> BTreeMap<EffectClass, usize> {
     let mut counts = BTreeMap::new();
-    for class in steps.iter().filter_map(tool_effect_class) {
+    for class in steps[..pos]
+        .iter()
+        .filter_map(|s| tool_effect_class(s, model_trial))
+    {
         *counts.entry(class).or_default() += 1;
     }
     counts
 }
 
-fn later_classes(steps: &[Value], pos: usize) -> BTreeSet<EffectClass> {
-    let prior = effect_counts(&steps[..pos]);
+fn later_classes(steps: &[Value], pos: usize, model_trial: bool) -> BTreeSet<EffectClass> {
+    let prior = effect_counts(steps, pos, model_trial);
     steps[pos + 1..]
         .iter()
-        .filter_map(tool_effect_class)
+        .filter_map(|s| tool_effect_class(s, model_trial))
         .filter(|class| !prior.contains_key(class))
         .collect()
 }
@@ -142,6 +147,7 @@ fn validate_stored_order(
     protections: &[Protection<'_>],
 ) -> Result<(), FenceViolation> {
     let mut used = BTreeSet::new();
+    let model_trial = workflow_has_model(draft);
     for (pos, step) in stored.iter().enumerate() {
         if !matches!(
             step["kind"].as_str(),
@@ -165,8 +171,8 @@ fn validate_stored_order(
                 .ok_or_else(|| FenceViolation::invariant("Stored protected step missing"))?
         };
         used.insert(current);
-        let prior = effect_counts(&stored[..pos]);
-        if effect_counts(&draft[..current])
+        let prior = effect_counts(stored, pos, model_trial);
+        if effect_counts(draft, current, model_trial)
             .iter()
             .any(|(class, count)| *count > prior.get(class).copied().unwrap_or_default())
         {
@@ -182,8 +188,12 @@ pub fn default_locked_spec(
     steps: &[Value],
     trigger_profile: &str,
     project_id: Option<&str>,
-    from_workflow: bool,
+    stored: Option<&[Value]>,
 ) -> Value {
+    let wall_cap = trial_wall_cap(steps);
+    let model_trial = workflow_has_model(steps);
+    let from_workflow = stored.is_some();
+    let steps = stored.unwrap_or(steps);
     let mut allowed = BTreeSet::new();
     let mut protected = Vec::new();
     for (idx, step) in steps.iter().enumerate() {
@@ -197,11 +207,14 @@ pub fn default_locked_spec(
             protected.push(json!({
                 "stepSha256": compute_canonical_sha256(step),
                 "kind": kind,
-                "beforeEffectClasses": later_classes(steps, idx),
+                "beforeEffectClasses": later_classes(steps, idx, model_trial),
             }));
         }
     }
     if from_workflow {
+        if model_trial && allowed.contains("model.text") {
+            allowed.insert("model.bot_turn".to_string());
+        }
         allowed.extend(["data.compute", "owner.ask", "model.review"].map(str::to_string));
     }
     if allowed.is_empty() {
@@ -222,8 +235,8 @@ pub fn default_locked_spec(
         "triggerProfile": trigger_profile,
         "limits": {
             "maxAttempts": 3,
-            "maxModelCalls": 0,
-            "wallMs": STAGE1_WALL_TIMEOUT_MS,
+            "maxModelCalls": if model_trial { MODEL_CALL_LIMIT } else { 0 },
+            "wallMs": wall_cap,
         },
     })
 }
@@ -311,9 +324,9 @@ fn validate_scope_object(
     Ok(())
 }
 
-fn validate_limits_object(obj: &Map<String, Value>) -> Result<i64, FenceViolation> {
+fn validate_limits_object(obj: &Map<String, Value>, cap: i64) -> Result<i64, FenceViolation> {
     let Some(limits_val) = obj.get("limits") else {
-        return Ok(STAGE1_WALL_TIMEOUT_MS);
+        return Ok(cap);
     };
     let limits = limits_val
         .as_object()
@@ -349,11 +362,11 @@ fn validate_limits_object(obj: &Map<String, Value>) -> Result<i64, FenceViolatio
     let wall_ms = match limits.get("wallMs") {
         Some(w) => w
             .as_i64()
-            .filter(|&n| (1..=STAGE1_WALL_TIMEOUT_MS).contains(&n))
+            .filter(|&n| (1..=cap).contains(&n))
             .ok_or_else(|| {
-                FenceViolation::invariant("lockedSpec.limits.wallMs must be in 1..=25000")
+                FenceViolation::invariant("lockedSpec.limits.wallMs exceeds stage timeout")
             })?,
-        None => STAGE1_WALL_TIMEOUT_MS,
+        None => cap,
     };
     Ok(wall_ms)
 }
@@ -374,10 +387,11 @@ impl ProtectedStepOrder {
         }
     }
 
-    fn permits(&self, preceding: &[Value]) -> bool {
-        !preceding
+    fn permits(&self, steps: &[Value], pos: usize) -> bool {
+        let model_trial = workflow_has_model(steps);
+        !steps[..pos]
             .iter()
-            .filter_map(tool_effect_class)
+            .filter_map(|s| tool_effect_class(s, model_trial))
             .any(|class| match self {
                 Self::AllEffects => true,
                 Self::EffectClasses(classes) => classes.contains(&class),
@@ -478,7 +492,7 @@ fn protected_positions<'a>(
             ));
         }
         guard.kind = guard.kind.or(actual_kind);
-        if !guard.order.permits(&steps[..position]) {
+        if !guard.order.permits(steps, position) {
             return Err(FenceViolation::invariant("Protected step is out of order"));
         }
         used.insert(position);
@@ -496,12 +510,13 @@ pub(super) fn protected_steps_ran(
         .is_ok_and(|guards| guards.iter().all(|g| executed.contains(&g.position)))
 }
 
-pub fn locked_spec_wall_ms(locked_spec: &Value) -> i64 {
+pub fn locked_spec_wall_ms(locked_spec: &Value, steps: &[Value]) -> i64 {
+    let cap = trial_wall_cap(steps);
     locked_spec
         .pointer("/limits/wallMs")
         .and_then(Value::as_i64)
-        .filter(|&n| (1..=STAGE1_WALL_TIMEOUT_MS).contains(&n))
-        .unwrap_or(STAGE1_WALL_TIMEOUT_MS)
+        .filter(|&n| (1..=cap).contains(&n))
+        .unwrap_or(cap)
 }
 
 pub fn locked_spec_scope_paths(locked_spec: &Value, key: &str) -> Option<BTreeSet<String>> {
@@ -537,7 +552,7 @@ fn check_against_base_locked_spec(
         return Err(FenceViolation::invariant("Unknown baseLockedSpec field"));
     }
     validate_scope_object(base_obj, None)?;
-    validate_limits_object(base_obj)?;
+    validate_limits_object(base_obj, MODEL_WALL_TIMEOUT_MS)?;
     let base_allowed = require_string_array(base_obj, "allowedToolIds", false)?.unwrap_or_default();
     if base_obj.contains_key("allowedToolIds") && !allowed_tools.is_subset(&base_allowed) {
         return Err(FenceViolation::invariant(
@@ -676,7 +691,7 @@ pub fn validate_locked_spec_and_steps(
         }
     }
     validate_scope_object(obj, expected_project_id)?;
-    let _ = validate_limits_object(obj)?;
+    let _ = validate_limits_object(obj, trial_wall_cap(steps))?;
 
     let computed_sha = compute_canonical_sha256(locked_spec);
     if let Some(claimed) = claimed_locked_sha256
@@ -793,7 +808,8 @@ pub fn validate_locked_spec_and_steps(
             )));
         }
 
-        if let Some(eff_class) = tool_effect_class(step).map(EffectClass::action)
+        if let Some(eff_class) =
+            tool_effect_class(step, workflow_has_model(steps)).map(EffectClass::action)
             && forbidden_effects.contains(eff_class)
         {
             return Err(FenceViolation::invariant(format!(

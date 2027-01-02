@@ -204,6 +204,7 @@ pub struct RoleTurnGuard {
     pub estop_epoch: i64,
     pub binding: Option<(String, String)>,
     pub pm_wake: bool,
+    pub pm_wake_only_failures: bool,
 }
 
 pub enum Committed<T> {

@@ -1408,11 +1408,18 @@ mod tests {
     #[test]
     fn terminate_pgrp_quiescent_reaps_child_and_background_grandchild() {
         let marker = std::env::temp_dir().join(format!("af-pgrp-gc-{}", std::process::id()));
+        let marker_tmp = marker.with_extension("tmp");
         let _ = std::fs::remove_file(&marker);
+        let _ = std::fs::remove_file(&marker_tmp);
         let mut cmd = Command::new("/bin/sh");
         cmd.args([
             "-c",
-            &format!("/bin/sleep 30 & echo $! > '{}' && wait", marker.display()),
+            &format!(
+                "/bin/sleep 30 & echo $! > '{}' && mv '{}' '{}' && wait",
+                marker_tmp.display(),
+                marker_tmp.display(),
+                marker.display(),
+            ),
         ]);
         let mut spawned = spawn_pgrp_piped(cmd).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

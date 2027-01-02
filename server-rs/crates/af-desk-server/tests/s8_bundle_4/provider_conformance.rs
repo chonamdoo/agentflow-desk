@@ -578,11 +578,24 @@ fn assert_provider_permission_flags(
                     );
                 }
                 TurnPermissionPolicy::WorkspaceAutoEdit => {
-                    assert!(
-                        spec.args
-                            .windows(2)
-                            .any(|w| w == ["--permission-mode", "auto"])
-                    );
+                    if isolation == IsolationScope::Session {
+                        assert!(
+                            spec.args
+                                .windows(2)
+                                .any(|w| w == ["--permission-mode", "acceptEdits"])
+                        );
+                        assert!(
+                            spec.args
+                                .windows(2)
+                                .any(|w| w == ["--permission-prompt-tool", "stdio"])
+                        );
+                    } else {
+                        assert!(
+                            spec.args
+                                .windows(2)
+                                .any(|w| w == ["--permission-mode", "auto"])
+                        );
+                    }
                 }
                 TurnPermissionPolicy::BotWorkspaceWrite => {
                     assert!(

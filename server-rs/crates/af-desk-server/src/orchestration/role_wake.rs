@@ -136,6 +136,7 @@ pub fn authorize_session_turn_with_host_mode(
         estop_epoch: current_estop_epoch(db, host_mode)?,
         binding: None,
         pm_wake: false,
+        pm_wake_only_failures: false,
     }))
 }
 
@@ -200,6 +201,12 @@ pub trait RoleWakePort {
     fn is_role_session_archived_error(_err: &Self::Error) -> bool {
         false
     }
+
+    fn wake_error_pair(_err: &Self::Error) -> Option<(String, String)> {
+        None
+    }
+
+    fn notify_db_changed(&self) {}
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -216,6 +223,7 @@ pub struct WakeRequest {
     pub binding_id: Option<String>,
     pub raw_sha256: Option<String>,
     pub shared_turn: bool,
+    pub pm_wake_only_failures: bool,
     pub body: Value,
 }
 
@@ -231,6 +239,7 @@ pub async fn wake_role<P: RoleWakePort + Sync>(
         binding_id,
         raw_sha256,
         shared_turn,
+        pm_wake_only_failures,
         body,
     } = request;
     let wake_host_mode = port.host_mode();
@@ -249,7 +258,8 @@ pub async fn wake_role<P: RoleWakePort + Sync>(
             _ => WakeOrigin::Direct,
         };
         let grant =
-            authorize_role_wake_with_host_mode(db, wake_host_mode, target, provenance, origin)?;
+            authorize_role_wake_with_host_mode(db, wake_host_mode, target, provenance, origin)?
+                .with_pm_wake_only_failures(pm_wake_only_failures);
         let resolved_session_id = match session_id {
             Some(sid) => {
                 let session = db.get_session(&sid)?;

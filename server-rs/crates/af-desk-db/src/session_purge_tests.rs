@@ -331,6 +331,7 @@ fn deleted_conversation_leaves_none_of_its_flags_behind() {
         "last_turn_prov:s-gone",
         "work_items_compact_pending:s-gone",
         "agy_session_identity:s-gone",
+        "pm_pending_wake_keys:s-gone",
         "session_login:s-gone:never-seen-provider",
         "home_bound_turn:s-gone:turn-1",
         "queued_turn_prov:s-gone:turn-1",
@@ -344,6 +345,7 @@ fn deleted_conversation_leaves_none_of_its_flags_behind() {
         "session_worktree_identity:s-gone",
         "session_resume_account:s-gone2",
         "agy_session_identity:s-gone2",
+        "pm_pending_wake_keys:s-gone2",
         "session_login:s-gone2:never-seen-provider",
         "session_login:s-gone:kept:never-seen-provider",
         "turn_sender:s-gone:kept:turn-1",
@@ -372,6 +374,30 @@ fn deleted_conversation_leaves_none_of_its_flags_behind() {
         })
         .expect("read flag")
     };
+    let seed_claims = || {
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT OR IGNORE INTO pm_board_wake_claims VALUES
+        ('s-gone','t','p','a','board:a:blocked:r'),
+        ('s-gone2','t','p','b','board:b:blocked:r')",
+            )?;
+            Ok(())
+        })
+        .expect("seed claims")
+    };
+    let check_claims = || {
+        let remaining: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT group_concat(session_id) FROM pm_board_wake_claims",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("remaining claims");
+        assert_eq!(remaining, "s-gone2");
+    };
+    seed_claims();
     write(&gone);
     write(&until_purge);
     write(&kept);
@@ -379,6 +405,7 @@ fn deleted_conversation_leaves_none_of_its_flags_behind() {
     db.with_conn(|conn| hide_deleted_session_on_conn(conn, "s-gone", 1_767_225_600_000))
         .expect("delete conversation");
 
+    check_claims();
     for key in gone {
         assert!(!present(key), "{key} outlived the delete");
     }
@@ -386,10 +413,12 @@ fn deleted_conversation_leaves_none_of_its_flags_behind() {
         assert!(present(key), "{key} did not survive the delete");
     }
 
+    seed_claims();
     write(&gone);
     db.with_conn(|conn| purge_session_batch_on_conn(conn, "s-gone", 10, 1))
         .expect("finish the background purge");
 
+    check_claims();
     for key in gone.into_iter().chain(until_purge) {
         assert!(!present(key), "{key} outlived the purge");
     }

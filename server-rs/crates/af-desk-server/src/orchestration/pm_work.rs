@@ -177,6 +177,7 @@ pub trait WorkTaskActions: Send + Sync {
         project_id: &'a str,
         session_id: &'a str,
         text: String,
+        only_failures: bool,
     ) -> InboxDeliveryFuture<'a>;
     fn send_approved_work_message<'a>(
         &'a self,
@@ -199,6 +200,7 @@ pub(super) const RETRY_LATER: [&str; 9] = [
 ];
 
 struct ProjectRuns {
+    read_epoch: Option<i64>,
     read_at: Instant,
     runs: HashMap<String, RunFacts>,
 }
@@ -338,21 +340,27 @@ impl WorkTasks {
         data_dir: &Path,
         tasks: &[PmWorkTask],
         max_age: Duration,
-    ) -> HashMap<String, RunFacts> {
+    ) -> (HashMap<String, RunFacts>, Option<i64>) {
         let mut known = self.finished_runs();
         let open: Vec<&PmWorkTask> = tasks
             .iter()
             .filter(|task| {
+                let done_without_notices = known
+                    .get(&task.slice.slice_id)
+                    .is_some_and(|facts| facts.board_notices.is_empty());
                 !task.runs_in_session()
-                    && !known.contains_key(&task.slice.slice_id)
+                    && !done_without_notices
                     && matches!(
                         task.slice.state,
                         SliceState::Submitted | SliceState::Unknown
                     )
             })
             .collect();
+        for facts in known.values_mut() {
+            facts.board_notices.clear();
+        }
         let Some(project_id) = open.first().map(|task| task.slice.project_id.clone()) else {
-            return known;
+            return (known, None);
         };
         let mut boards = self.boards.lock().await;
         let fresh = boards.get(&project_id).is_some_and(|board| {
@@ -361,30 +369,40 @@ impl WorkTasks {
                     .iter()
                     .all(|task| board.runs.contains_key(&task.slice.slice_id))
         });
-        if !fresh && let Ok(runs) = read_run_facts(db, data_dir, &project_id).await {
-            let mut finished = self.finished.lock().unwrap_or_else(PoisonError::into_inner);
-            for (slice_id, facts) in &runs {
-                if facts.status == RunStatus::Done {
-                    finished.insert(slice_id.clone(), facts.clone());
+        let mut epoch = None;
+        if !fresh {
+            let lookup = project_id.clone();
+            let read_epoch = run_db(db, move |db| db.get_board_epoch(&lookup)).await.ok();
+            if let Ok(runs) = read_run_facts(db, data_dir, &project_id).await {
+                epoch = read_epoch;
+                let mut finished = self.finished.lock().unwrap_or_else(PoisonError::into_inner);
+                for (slice_id, facts) in &runs {
+                    if facts.status == RunStatus::Done {
+                        finished.insert(slice_id.clone(), facts.clone());
+                    }
                 }
+                boards.insert(
+                    project_id.clone(),
+                    ProjectRuns {
+                        read_at: Instant::now(),
+                        read_epoch,
+                        runs,
+                    },
+                );
             }
-            boards.insert(
-                project_id.clone(),
-                ProjectRuns {
-                    read_at: Instant::now(),
-                    runs,
-                },
-            );
+        } else {
+            epoch = boards.get(&project_id).and_then(|board| board.read_epoch);
         }
         if let Some(board) = boards.get(&project_id) {
-            known.extend(
-                board
-                    .runs
-                    .iter()
-                    .map(|(slice_id, facts)| (slice_id.clone(), facts.clone())),
-            );
+            known.extend(board.runs.iter().map(|(slice_id, facts)| {
+                let mut facts = facts.clone();
+                if !fresh && epoch.is_none() {
+                    facts.board_notices.clear();
+                }
+                (slice_id.clone(), facts)
+            }));
         }
-        known
+        (known, epoch)
     }
 
     pub async fn load(
@@ -459,6 +477,7 @@ impl WorkTasks {
                 provider_refusals: HashMap::new(),
                 read_only_blocked_providers: HashSet::new(),
                 runs: HashMap::new(),
+                board_read_epoch: None,
                 blocks: HashMap::new(),
                 answers: db.pm_answer_summary(&parent)?,
                 teams,
@@ -510,7 +529,9 @@ impl WorkTasks {
                     .insert(task.slice.slice_id.clone(), refusal);
             }
         }
-        snapshot.runs = self.runs(db, data_dir, &snapshot.tasks, max_age).await;
+        let (runs, board_read_epoch) = self.runs(db, data_dir, &snapshot.tasks, max_age).await;
+        snapshot.runs = runs;
+        snapshot.board_read_epoch = board_read_epoch;
         snapshot.blocks = self.blocks(db, data_dir, &snapshot).await;
         snapshot
     }
@@ -547,9 +568,12 @@ impl WorkTasksHost for WorkTasks {
         db: &'a Arc<DeskDb>,
         data_dir: &'a Path,
         session_id: &'a str,
+        turn_id: &'a str,
         host_hold: bool,
     ) -> WorkDigestFuture<'a> {
-        Box::pin(work_digest(self, host_hold, db, data_dir, session_id))
+        Box::pin(work_digest(
+            self, host_hold, db, data_dir, session_id, turn_id,
+        ))
     }
 }
 
@@ -1324,12 +1348,13 @@ pub async fn work_digest(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     session_id: &str,
+    turn_id: &str,
 ) -> Option<String> {
     if !crate::capability::pm_work_tasks_enabled_for_data_dir(Some(data_dir)) {
         return None;
     }
     let snapshot = work_tasks
-        .load(db, data_dir, session_id, host_hold, READ_BOARD_MAX_AGE)
+        .load(db, data_dir, session_id, host_hold, Duration::ZERO)
         .await
         .ok()
         .flatten()?;
@@ -1338,7 +1363,7 @@ pub async fn work_digest(
     }
     work_tasks
         .wakes
-        .carried_by_turn(db, session_id, &snapshot)
+        .carried_by_turn(db, session_id, turn_id, &snapshot)
         .await;
     let lines = run_db(db, move |db| {
         Ok(snapshot.digest(|session, limit| db.recent_session_owner_messages(session, limit)))

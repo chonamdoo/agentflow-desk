@@ -213,6 +213,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         sessions_val,
                     );
                     db.enrich_sessions_array_context_handoff(sessions_val, is_owner)?;
+                    db.enrich_sessions_array_pm_pending_wake(sessions_val)?;
                 }
                 Ok(body)
             })

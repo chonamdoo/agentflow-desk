@@ -61,6 +61,7 @@ use crate::providers::{
 };
 use crate::tool_approvals::{
     CliPatience, LiveToolApprovalInput, ToolApprovalVerdict, TurnToolApprovalContext,
+    check_tool_hard_deny,
 };
 
 mod grok_ask_hook;
@@ -203,7 +204,9 @@ const RPC_ERROR_REASON_KEYS: [&str; 7] = [
 /// Which agent's session rules an ACP turn follows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AcpDialect {
-    Antigravity,
+    Antigravity {
+        asks_user: bool,
+    },
     Grok {
         system_prompt: Option<String>,
         asks_user: bool,
@@ -211,17 +214,28 @@ pub enum AcpDialect {
 }
 
 impl AcpDialect {
+    pub const fn asks_user(&self) -> bool {
+        match self {
+            Self::Antigravity { asks_user } | Self::Grok { asks_user, .. } => *asks_user,
+        }
+    }
+
     pub const fn allows_interactive_prompts(
         &self,
         policy: crate::cli_turn_types::TurnPermissionPolicy,
         tool_profile: crate::cli_turn_types::ToolProfile,
     ) -> bool {
         match self {
-            Self::Antigravity => {
-                matches!(
-                    policy,
-                    crate::cli_turn_types::TurnPermissionPolicy::Supervised
-                ) && !matches!(tool_profile, crate::cli_turn_types::ToolProfile::NoTools)
+            Self::Antigravity { asks_user } => {
+                !matches!(tool_profile, crate::cli_turn_types::ToolProfile::NoTools)
+                    && (matches!(
+                        policy,
+                        crate::cli_turn_types::TurnPermissionPolicy::Supervised
+                    ) || (*asks_user
+                        && matches!(
+                            policy,
+                            crate::cli_turn_types::TurnPermissionPolicy::WorkspaceAutoEdit
+                        )))
             }
             Self::Grok { asks_user, .. } => {
                 *asks_user
@@ -241,6 +255,10 @@ impl AcpDialect {
 }
 
 impl AcpTurnPlan {
+    pub const fn asks_user(&self) -> bool {
+        self.dialect.asks_user()
+    }
+
     pub const fn allows_interactive_prompts(&self) -> bool {
         self.dialect
             .allows_interactive_prompts(self.permission_policy, self.tool_profile)
@@ -1004,6 +1022,28 @@ fn select_permission_option<'a>(options: &'a [Value], kinds: &[&str]) -> Option<
     })
 }
 
+fn outcome_allows_once(params: &Value, outcome: &Value) -> bool {
+    if outcome.get("outcome").and_then(Value::as_str) != Some("selected") {
+        return false;
+    }
+    let Some(selected_id) = outcome
+        .get("optionId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+    else {
+        return false;
+    };
+    params
+        .get("options")
+        .and_then(Value::as_array)
+        .is_some_and(|options| {
+            options.iter().any(|option| {
+                option.get("optionId").and_then(Value::as_str) == Some(selected_id)
+                    && option.get("kind").and_then(Value::as_str) == Some("allow_once")
+            })
+        })
+}
+
 fn select_permission(params: &Value, kinds: &[&str]) -> Value {
     let options: &[Value] = params
         .get("options")
@@ -1690,8 +1730,14 @@ fn extract_acp_tool_approval_fields(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let name = tool_call
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let tool_name = mcp_tool
         .or(title)
+        .or(name)
         .or(acp_kind.as_deref())
         .unwrap_or("")
         .to_string();
@@ -2304,6 +2350,7 @@ struct TurnState<F> {
     asked_for: AskedFor,
     tool_profile: ToolProfile,
     permission_policy: TurnPermissionPolicy,
+    asks_user: bool,
     cwd: Option<PathBuf>,
     readable_dirs: Vec<PathBuf>,
     allowed_attachment_roots: Vec<PathBuf>,
@@ -2389,6 +2436,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             asked_for: AskedFor::Answer,
             tool_profile,
             permission_policy: default_policy_for_profile(tool_profile),
+            asks_user: false,
             cwd: None,
             readable_dirs: Vec::new(),
             allowed_attachment_roots: Vec::new(),
@@ -2822,6 +2870,17 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         })
     }
 
+    fn is_desk_mcp_permission(&self, params: &Value) -> bool {
+        self.is_routing_permission(params)
+            || self.is_role_or_brief_mcp_permission(params)
+            || self.is_session_work_items_mcp_permission(params)
+            || self.is_lsp_bridge_mcp_permission(params)
+            || self.is_inline_report_mcp_permission(params)
+            || self.is_fallback_todo_mcp_permission(params)
+            || self.is_secret_request_mcp_permission(params)
+            || self.is_skill_mcp_permission(params)
+    }
+
     fn is_external_readonly_bot_mcp_permission(&self, params: &Value) -> bool {
         if self.permission_policy != TurnPermissionPolicy::BotWorkspaceWrite
             || self.tool_profile == ToolProfile::NoTools
@@ -3200,6 +3259,40 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             .collect()
     }
 
+    fn allows_workspace_auto_edit(&self, request_id: &Value, params: &Value) -> Option<Value> {
+        if !self.asks_user
+            || self.permission_policy != TurnPermissionPolicy::WorkspaceAutoEdit
+            || self.tool_profile != ToolProfile::WriteWorker
+        {
+            return None;
+        }
+        let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+        let kind = tool_call.get("kind").and_then(Value::as_str);
+        if !matches!(kind, Some("edit" | "write" | "read" | "search" | "think"))
+            || is_interaction_tool_call(tool_call)
+            || tool_call
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return None;
+        }
+        let (_, tool_name, _, tool_input) = extract_acp_tool_approval_fields(request_id, tool_call);
+        if check_tool_hard_deny(&tool_name, &tool_input, self.cwd.as_deref()).is_some() {
+            return None;
+        }
+        let outcome = permission_outcome_for_policy_with_context(
+            self.tool_profile,
+            TurnPermissionPolicy::BotWorkspaceWrite,
+            params,
+            self.cwd.as_deref(),
+            &self.readable_dirs,
+            self.has_attachments,
+            self.has_web_url,
+        );
+        outcome_allows_once(params, &outcome).then_some(outcome)
+    }
+
     fn answer_or_wait(
         &mut self,
         request_id: &Value,
@@ -3207,8 +3300,10 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         params: &Value,
     ) -> Option<String> {
         let supervised_request = method == "session/request_permission"
-            && AcpDialect::Antigravity
-                .allows_interactive_prompts(self.permission_policy, self.tool_profile)
+            && AcpDialect::Antigravity {
+                asks_user: self.asks_user,
+            }
+            .allows_interactive_prompts(self.permission_policy, self.tool_profile)
             && !self.cancelling
             && self.capture_updates
             && self.matches_active_session(params);
@@ -3217,19 +3312,15 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         }
         if supervised_request
             && !self.touches_closed_login_dir(params)
-            && !self.is_routing_permission(params)
-            && !self.is_role_or_brief_mcp_permission(params)
-            && !self.is_session_work_items_mcp_permission(params)
-            && !self.is_lsp_bridge_mcp_permission(params)
-            && !self.is_inline_report_mcp_permission(params)
-            && !self.is_fallback_todo_mcp_permission(params)
-            && !self.is_secret_request_mcp_permission(params)
-            && !self.is_skill_mcp_permission(params)
+            && !self.is_desk_mcp_permission(params)
             && !self.is_readable_dir_read_permission(params)
         {
             self.record_evidence(|ev| {
                 ev.permission_requests = ev.permission_requests.saturating_add(1);
             });
+            if let Some(outcome) = self.allows_workspace_auto_edit(request_id, params) {
+                return Some(permission_reply(request_id, &outcome));
+            }
             let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
             let outcome = if is_interaction_tool_call(tool_call) {
                 json!({ "outcome": "cancelled" })
@@ -3315,15 +3406,18 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     }
                 } else if self.touches_closed_login_dir(params) {
                     select_permission(params, &REJECT_ONCE_ONLY)
-                } else if self.is_routing_permission(params)
-                    || self.is_role_or_brief_mcp_permission(params)
-                    || self.is_session_work_items_mcp_permission(params)
-                    || self.is_lsp_bridge_mcp_permission(params)
-                    || self.is_inline_report_mcp_permission(params)
-                    || self.is_fallback_todo_mcp_permission(params)
-                    || self.is_secret_request_mcp_permission(params)
-                    || self.is_skill_mcp_permission(params)
-                    || self.is_external_readonly_bot_mcp_permission(params)
+                } else if self.is_desk_mcp_permission(params) {
+                    select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE)
+                } else if self.permission_policy == TurnPermissionPolicy::WorkspaceAutoEdit
+                    && !is_interaction_tool_call(tool_call)
+                    && {
+                        let (_, tool_name, _, tool_input) =
+                            extract_acp_tool_approval_fields(request_id, tool_call);
+                        check_tool_hard_deny(&tool_name, &tool_input, self.cwd.as_deref()).is_some()
+                    }
+                {
+                    select_permission(params, &REJECT_ONCE_ONLY)
+                } else if self.is_external_readonly_bot_mcp_permission(params)
                     || self.is_readable_dir_read_permission(params)
                 {
                     select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE)
@@ -5277,7 +5371,9 @@ where
     let requires_non_escalated = matches!(
         state.permission_policy,
         TurnPermissionPolicy::Supervised | TurnPermissionPolicy::BotWorkspaceWrite
-    );
+    ) || (state.permission_policy
+        == TurnPermissionPolicy::WorkspaceAutoEdit
+        && state.asks_user);
     let stuck_in_plan = opened.is_resumed() && is_plan_acp_mode(state.active_mode.as_deref());
     if !stuck_in_plan
         && (!requires_non_escalated || is_supervised_safe_acp_mode(state.active_mode.as_deref()))
@@ -5932,7 +6028,7 @@ where
     F: FnMut(CliProgressSignal),
 {
     match &request.plan.dialect {
-        AcpDialect::Antigravity => {
+        AcpDialect::Antigravity { .. } => {
             let support = crate::providers::agy_sandbox_profile::agy_pm_sandbox_support_for_desk(
                 request
                     .sandbox_host
@@ -5979,11 +6075,15 @@ where
     run_agy_acp_turn_with_sandbox(command, request, None, support, on_progress).await
 }
 
-fn needs_server_review_home(policy: TurnPermissionPolicy) -> bool {
-    !matches!(
-        policy,
-        TurnPermissionPolicy::WorkspaceAutoEdit | TurnPermissionPolicy::FullBypass
-    )
+fn needs_server_review_home(policy: TurnPermissionPolicy, asks_user: bool) -> bool {
+    match policy {
+        TurnPermissionPolicy::FullBypass => false,
+        TurnPermissionPolicy::WorkspaceAutoEdit => asks_user,
+        TurnPermissionPolicy::ReadOnly
+        | TurnPermissionPolicy::UnattendedReject
+        | TurnPermissionPolicy::Supervised
+        | TurnPermissionPolicy::BotWorkspaceWrite => true,
+    }
 }
 
 fn child_home(command: &Command, clear_inherited_env: bool) -> Option<PathBuf> {
@@ -6646,17 +6746,19 @@ where
     }
     let _ephemeral_private_store_guard = if sandbox_session.is_none() && request.plan.private_store
     {
-        let settings = if needs_server_review_home(request.plan.permission_policy) {
-            let data_dir = sandbox_data_dir.ok_or_else(|| {
-                CliTurnError::new(
-                    crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-                    "Antigravity 승인 관문용 서버 데이터 폴더가 없어 실행하지 않습니다".to_string(),
-                )
-            })?;
-            Some(review_settings(&review_login_dirs(data_dir, None)))
-        } else {
-            None
-        };
+        let settings =
+            if needs_server_review_home(request.plan.permission_policy, request.plan.asks_user()) {
+                let data_dir = sandbox_data_dir.ok_or_else(|| {
+                    CliTurnError::new(
+                        crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                        "Antigravity 승인 관문용 서버 데이터 폴더가 없어 실행하지 않습니다"
+                            .to_string(),
+                    )
+                })?;
+                Some(review_settings(&review_login_dirs(data_dir, None)))
+            } else {
+                None
+            };
         let guard = crate::providers::agy_sandbox_profile::SandboxLeaderTmpGuard::create()
             .map_err(|err| {
                 CliTurnError::new(
@@ -6681,7 +6783,7 @@ where
     };
     if sandbox_session.is_none()
         && _ephemeral_private_store_guard.is_none()
-        && needs_server_review_home(request.plan.permission_policy)
+        && needs_server_review_home(request.plan.permission_policy, request.plan.asks_user())
     {
         let review_home = request
             .sandbox_host
@@ -6738,6 +6840,7 @@ where
         on_progress,
     );
     state.permission_policy = request.plan.permission_policy;
+    state.asks_user = request.plan.asks_user();
     state.cwd = Some(abs_cwd.clone());
     let mut readable_dirs = collect_attachment_parent_dirs(&request.plan.attachments);
     for extra in &request.plan.extra_readable_dirs {
@@ -6759,7 +6862,7 @@ where
     state.login_dirs = request
         .sandbox_host
         .and_then(|host| host.data_dir.as_deref())
-        .filter(|_| needs_server_review_home(request.plan.permission_policy))
+        .filter(|_| request.plan.permission_policy != TurnPermissionPolicy::FullBypass)
         .map(|data_dir| review_login_dirs(data_dir, profile.as_deref()));
     state.child_home = child_home;
     state.has_attachments = !request.plan.attachments.is_empty()
@@ -7092,7 +7195,7 @@ mod tests {
 
     pub(super) fn plan(profile: ToolProfile) -> AcpTurnPlan {
         AcpTurnPlan {
-            dialect: AcpDialect::Antigravity,
+            dialect: AcpDialect::Antigravity { asks_user: false },
             private_store: false,
             provider: SupportedProvider::Agy,
             prompt: "hello".to_string(),
@@ -7187,7 +7290,9 @@ mod tests {
                 .iter()
                 .any(|removed| removed == "AGY_ACP_FORCE_FILE_STORAGE")
         );
-        assert_eq!(write_plan, plan(ToolProfile::WriteWorker));
+        let mut expected_plan = plan(ToolProfile::WriteWorker);
+        expected_plan.dialect = AcpDialect::Antigravity { asks_user: true };
+        assert_eq!(write_plan, expected_plan);
 
         for ro_profile in [ToolProfile::NoTools, ToolProfile::ReadOnlyExplorer] {
             let (ro_inv, _) = launch_agy(ro_profile, BTreeMap::new(), &[]);
@@ -7828,7 +7933,7 @@ mod tests {
         );
         let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(30));
         let turn_plan = AcpTurnPlan {
-            dialect: AcpDialect::Antigravity,
+            dialect: AcpDialect::Antigravity { asks_user: false },
             private_store: false,
             provider: SupportedProvider::Agy,
             prompt: "후속 질문".to_string(),
@@ -8925,6 +9030,7 @@ done
             public_project_id: None,
             cwd: Some(cwd.to_path_buf()),
             execution_cwd: Some(cwd.to_path_buf()),
+            shell_sandboxed: true,
             redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
         };
         (db, ctx, sess.id)
@@ -9384,6 +9490,7 @@ done
             public_project_id: None,
             cwd: Some(dir.clone()),
             execution_cwd: Some(dir.clone()),
+            shell_sandboxed: true,
             redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
         };
 
@@ -9800,6 +9907,7 @@ done
 
     async fn run_review_home_turn(
         policy: TurnPermissionPolicy,
+        asks_user: bool,
         data_dir: Option<PathBuf>,
     ) -> (
         Result<ProviderCliOutput, CliTurnError>,
@@ -9841,6 +9949,7 @@ done
         let mut cmd = Command::new(&script);
         cmd.args(AGY_ACP_ARGS);
         let mut turn_plan = plan(ToolProfile::WriteWorker);
+        turn_plan.dialect = AcpDialect::Antigravity { asks_user };
         turn_plan.permission_policy = policy;
         let host = crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext {
             data_dir,
@@ -9879,10 +9988,12 @@ done
         for policy in [
             TurnPermissionPolicy::Supervised,
             TurnPermissionPolicy::BotWorkspaceWrite,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
         ] {
             let data_dir =
                 std::env::temp_dir().join(format!("af-acp-review-data-{}", uuid::Uuid::new_v4()));
-            let (result, dir, argv) = run_review_home_turn(policy, Some(data_dir.clone())).await;
+            let (result, dir, argv) =
+                run_review_home_turn(policy, true, Some(data_dir.clone())).await;
             assert!(
                 result.is_ok(),
                 "{policy:?}: {:?}",
@@ -9932,13 +10043,14 @@ done
 
     #[tokio::test]
     async fn auto_policies_keep_the_user_agy_home() {
-        for policy in [
-            TurnPermissionPolicy::WorkspaceAutoEdit,
-            TurnPermissionPolicy::FullBypass,
+        for (policy, asks_user) in [
+            (TurnPermissionPolicy::FullBypass, true),
+            (TurnPermissionPolicy::WorkspaceAutoEdit, false),
         ] {
             let data_dir =
                 std::env::temp_dir().join(format!("af-acp-review-data-{}", uuid::Uuid::new_v4()));
-            let (result, dir, argv) = run_review_home_turn(policy, Some(data_dir.clone())).await;
+            let (result, dir, argv) =
+                run_review_home_turn(policy, asks_user, Some(data_dir.clone())).await;
             assert!(
                 result.is_ok(),
                 "{policy:?}: {:?}",
@@ -9952,12 +10064,85 @@ done
             assert!(!data_dir.join(REVIEW_HOME_DIR).exists(), "{policy:?}");
             std::fs::remove_dir_all(dir).expect("cleanup");
         }
+        let mut state = TurnState::new(
+            ToolProfile::WriteWorker,
+            UsageSnapshotSink::default(),
+            Duration::from_secs(5),
+            |_| {},
+        );
+        state.permission_policy = TurnPermissionPolicy::WorkspaceAutoEdit;
+        state.asks_user = false;
+        state.capture_updates = true;
+        state.session_id = Some("s-1".into());
+        state.inline_report_mcp = Some(crate::inline_report_mcp::InlineReportMcpAttachment {
+            url: String::new(),
+            token: String::new(),
+            server_name: "afdesk_report".into(),
+            token_env_var: String::new(),
+            allowed_tool_names: vec!["render_report".into()],
+            mcp_config_path: None,
+        });
+        let decide = |state: &TurnState<_>, call: Value| {
+            let mut params = permission_params("", "");
+            params["toolCall"] = call;
+            let reply: Value = serde_json::from_str(&state.answer_request(
+                &json!(77),
+                "session/request_permission",
+                &params,
+            ))
+            .expect("reply json");
+            reply["result"]["outcome"].clone()
+        };
+        assert_eq!(
+            decide(
+                &state,
+                json!({
+                    "toolCallId": "report",
+                    "_meta": {"is_mcp_tool_call": true, "mcp": {"server": "afdesk_report", "tool": "render_report"}},
+                    "rawInput": {"title": "Check ~/.ssh/id_rsa"}
+                })
+            )["optionId"],
+            "allow-1"
+        );
+        let named = json!({"toolCallId": "named", "name": "mcp_afdesk_report_render_report"});
+        assert_eq!(
+            extract_acp_tool_approval_fields(&json!(77), &named).1,
+            "mcp_afdesk_report_render_report"
+        );
+        assert_eq!(decide(&state, named)["optionId"], "allow-1");
+        assert_eq!(
+            decide(
+                &state,
+                json!({"toolCallId": "interaction_question", "rawInput": {"text": "~/.ssh/id_rsa"}})
+            ),
+            json!({"outcome": "cancelled"})
+        );
+        assert_eq!(
+            decide(
+                &state,
+                json!({"toolCallId": "tc-ssh-read", "kind": "read", "title": "Read",
+                "rawInput": {"file_path": "~/.ssh/id_rsa"}})
+            )["optionId"],
+            "reject-1"
+        );
+        state.permission_policy = TurnPermissionPolicy::BotWorkspaceWrite;
+        state.cwd = Some(std::env::current_dir().expect("cwd"));
+        assert_eq!(
+            decide(
+                &state,
+                json!({
+                    "toolCallId": "bot-note", "kind": "edit",
+                    "rawInput": {"file_path": "note.txt", "content": "Check /etc/passwd"}
+                })
+            )["optionId"],
+            "allow-1"
+        );
     }
 
     #[tokio::test]
     async fn supervised_turn_without_server_data_dir_fails_closed_before_spawn() {
         let (result, dir, argv) =
-            run_review_home_turn(TurnPermissionPolicy::Supervised, None).await;
+            run_review_home_turn(TurnPermissionPolicy::Supervised, true, None).await;
         let err = result.err().expect("missing data dir must fail closed");
         assert_eq!(err.code, crate::providers::CAPABILITY_UNAVAILABLE_CODE);
         assert!(argv.is_none(), "agy must not be spawned: {argv:?}");
@@ -10021,6 +10206,7 @@ done
     async fn relative_server_data_dir_fails_closed_before_spawn() {
         let (result, dir, argv) = run_review_home_turn(
             TurnPermissionPolicy::Supervised,
+            true,
             Some(PathBuf::from("relative-data")),
         )
         .await;
@@ -15222,7 +15408,7 @@ for line in sys.stdin:
             |_| {},
         );
         let plan = AcpTurnPlan {
-            dialect: AcpDialect::Antigravity,
+            dialect: AcpDialect::Antigravity { asks_user: false },
             private_store: false,
             provider: SupportedProvider::Agy,
             prompt: "hi".to_string(),

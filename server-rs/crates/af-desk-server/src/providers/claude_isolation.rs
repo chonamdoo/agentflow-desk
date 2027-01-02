@@ -473,16 +473,28 @@ fn push_unique_path(out: &mut Vec<PathBuf>, candidate: PathBuf) {
     }
 }
 
+pub(crate) fn escape_claude_glob_path(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | '*' | '?' | '[' | ']') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn format_abs_deny_rule(tool: &str, abs_path: &Path, is_dir: bool) -> Option<String> {
     let raw = abs_path.display().to_string();
     let trimmed = raw.trim_end_matches('/');
     if trimmed.is_empty() {
         return None;
     }
-    let prefixed = if trimmed.starts_with('/') {
-        format!("/{trimmed}")
+    let escaped = escape_claude_glob_path(trimmed);
+    let prefixed = if escaped.starts_with('/') {
+        format!("/{escaped}")
     } else {
-        format!("//{trimmed}")
+        format!("//{escaped}")
     };
     if is_dir {
         Some(format!("{tool}({prefixed}/**)"))
@@ -606,6 +618,69 @@ fn extend_string_list(object: &mut Value, key: &str, items: impl IntoIterator<It
     }
 }
 
+pub(crate) fn deny_add_dir_edits(
+    args: &mut Vec<String>,
+    value_at: &mut Option<usize>,
+    effective_cwd: Option<&Path>,
+    dirs: &[PathBuf],
+) {
+    let canon_cwd = effective_cwd.map(canonicalize_dir_or_clone);
+    let mut rules = Vec::new();
+    for dir in dirs {
+        let canon_dir = canonicalize_dir_or_clone(dir);
+        if canon_cwd
+            .as_ref()
+            .is_some_and(|cwd| cwd == &canon_dir || cwd.starts_with(&canon_dir))
+        {
+            continue;
+        }
+        if let Some(rule) = format_abs_deny_rule("Edit", dir, true) {
+            push_unique_string(&mut rules, rule);
+        }
+        if canon_dir != *dir
+            && let Some(rule) = format_abs_deny_rule("Edit", &canon_dir, true)
+        {
+            push_unique_string(&mut rules, rule);
+        }
+    }
+    if rules.is_empty() {
+        return;
+    }
+    let mut settings = match *value_at {
+        Some(at) => match args.get(at).map(|raw| serde_json::from_str::<Value>(raw)) {
+            Some(Ok(settings)) if settings.is_object() => settings,
+            _ => return,
+        },
+        None => json!({}),
+    };
+    let existing: Vec<String> = settings["permissions"]["deny"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let new_rules: Vec<String> = rules
+        .into_iter()
+        .filter(|rule| !existing.iter().any(|cur| cur == rule))
+        .collect();
+    if new_rules.is_empty() {
+        return;
+    }
+    extend_string_list(&mut settings["permissions"], "deny", new_rules);
+    let serialized = settings.to_string();
+    match *value_at {
+        Some(at) => args[at] = serialized,
+        None => {
+            args.extend(["--settings".to_string(), serialized]);
+            *value_at = Some(args.len() - 1);
+        }
+    }
+}
+
 pub(crate) fn deny_login_dirs(
     args: &mut Vec<String>,
     value_at: Option<usize>,
@@ -705,12 +780,20 @@ pub fn validate_and_build_claude_session_isolation(
         canonical_extra_readable_dirs.push(canon_dir);
     }
 
-    let ask_tools: &[&str] =
-        if request.permission.policy() == crate::cli_turn_types::TurnPermissionPolicy::Supervised {
+    let ask_tools: &[&str] = match request.permission.policy() {
+        crate::cli_turn_types::TurnPermissionPolicy::Supervised => {
             crate::tool_approvals::CLAUDE_SUPERVISED_ASK_TOOLS
-        } else {
-            &[]
-        };
+        }
+        crate::cli_turn_types::TurnPermissionPolicy::WorkspaceAutoEdit
+            if super::claude::ClaudeAdapter::uses_interactive_stdio(
+                request.permission,
+                request.isolation,
+            ) =>
+        {
+            crate::turn_control_wire::CLAUDE_AUTO_EDIT_ASK_TOOLS
+        }
+        _ => &[],
+    };
     let settings_json = build_claude_session_isolation_settings_json_for_env_with_ask(
         synthetic_home.as_deref(),
         claude_config_dir.as_deref(),

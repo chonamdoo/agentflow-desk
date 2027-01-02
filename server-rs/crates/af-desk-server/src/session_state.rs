@@ -69,6 +69,7 @@ pub trait WorkTasksHost: Send + Sync {
         db: &'a Arc<DeskDb>,
         data_dir: &'a Path,
         session_id: &'a str,
+        turn_id: &'a str,
         host_hold: bool,
     ) -> WorkDigestFuture<'a>;
 }

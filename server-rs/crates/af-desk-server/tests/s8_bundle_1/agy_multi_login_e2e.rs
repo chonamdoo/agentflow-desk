@@ -97,7 +97,7 @@ fn minimal_acp_plan(
     profile: ToolProfile,
 ) -> AcpTurnPlan {
     AcpTurnPlan {
-        dialect: af_desk_server::agy_acp::AcpDialect::Antigravity,
+        dialect: af_desk_server::agy_acp::AcpDialect::Antigravity { asks_user: false },
         private_store: false,
         provider: SupportedProvider::Agy,
         prompt: prompt.to_string(),

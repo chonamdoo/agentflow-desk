@@ -682,6 +682,7 @@ fn board_of(session_id: &str, project_id: &str, work: &WorkFacts, host_hold: boo
         provider_refusals: HashMap::new(),
         read_only_blocked_providers: HashSet::new(),
         runs: HashMap::new(),
+        board_read_epoch: None,
         blocks: HashMap::new(),
         answers: PmAnswerSummary::default(),
         teams: WorkTeams::default(),
@@ -740,7 +741,7 @@ pub async fn load_session_agents(
             .iter()
             .map(|prior| prior.task.clone())
             .collect();
-        let runs = work_tasks.runs(db, data_dir, &earlier, max_age).await;
+        let (runs, _) = work_tasks.runs(db, data_dir, &earlier, max_age).await;
         for prior in &work.earlier {
             let session = TaskSession::of(&prior.task, &work.sessions);
             tasks_seen = tasks_seen.max(session.observation());

@@ -289,6 +289,11 @@ for raw in sys.stdin:
         silent = False
         for idx, step in enumerate(steps, start=100):
             perm_req_id = idx
+            options = step.get("options", [
+                {"optionId": "opt-allow-once", "kind": "allow_once"},
+                {"optionId": "opt-allow-always", "kind": "allow_always"},
+                {"optionId": "opt-reject-once", "kind": "reject_once"},
+            ])
             send({
                 "jsonrpc": "2.0",
                 "id": perm_req_id,
@@ -301,11 +306,7 @@ for raw in sys.stdin:
                         "kind": step["kind"],
                         "rawInput": step["input"],
                     },
-                    "options": [
-                        {"optionId": "opt-allow-once", "kind": "allow_once"},
-                        {"optionId": "opt-allow-always", "kind": "allow_always"},
-                        {"optionId": "opt-reject-once", "kind": "reject_once"},
-                    ],
+                    "options": options,
                 },
             })
             reply_raw = sys.stdin.readline()
@@ -313,10 +314,15 @@ for raw in sys.stdin:
                 outcomes.append(f"{step['tool_call_id']}:eof")
                 continue
             reply = json.loads(reply_raw)
-            opt_id = reply.get("result", {}).get("outcome", {}).get("optionId", "")
+            outcome = reply.get("result", {}).get("outcome", {})
+            opt_id = outcome.get("optionId", "") if isinstance(outcome.get("optionId"), str) else ""
+            chosen_kind = next(
+                (o.get("kind") for o in options if o.get("optionId") == opt_id and opt_id),
+                None,
+            )
             silent = step.get("silent_on") == opt_id
             marker = step.get("marker_file")
-            if opt_id == "opt-allow-once":
+            if outcome.get("outcome") == "selected" and chosen_kind == "allow_once":
                 if marker:
                     with open(marker, "w", encoding="utf-8") as mf:
                         mf.write("executed:" + step["tool_call_id"])
@@ -1444,6 +1450,259 @@ async fn agy_acp_supervised_approve_executes_once_and_deny_blocks() {
     );
     assert!(approved_marker.exists(), "approved agy tool must execute");
     assert!(!denied_marker.exists(), "denied agy tool must NOT execute");
+
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage);
+}
+
+#[tokio::test]
+async fn claude_auto_edit_stdio_approve_executes_once_and_deny_blocks_with_scoped_ask_rules() {
+    let stage = temp_dir("claude-auto-edit-stage");
+    let approved_marker = stage.join("auto_approved.marker");
+    let denied_marker = stage.join("auto_denied.marker");
+    let argv_log = stage.join("argv.json");
+    let fake_claude = stage.join("bin/claude");
+
+    write_fake_claude_stdio_script(
+        &fake_claude,
+        &argv_log,
+        &json!([
+            {
+                "request_id": "req-auto-bash-1",
+                "tool_name": "Bash",
+                "input": { "command": "echo allow-me" },
+                "marker_file": approved_marker.to_str().unwrap(),
+            },
+            {
+                "request_id": "req-auto-bash-2",
+                "tool_name": "Bash",
+                "input": { "command": "echo block-me" },
+                "marker_file": denied_marker.to_str().unwrap(),
+            }
+        ]),
+    );
+
+    let fx = ApprovalFixture::start("claude-auto-edit", fake_claude, None).await;
+    let sid = fx.create_session("claude", "auto", None).await;
+    fx.send_message(&sid, "run two commands in auto edit").await;
+
+    let first_card = fx.wait_pending_approval(&sid, "Bash").await;
+    assert_eq!(first_card["provider"], "claude");
+    let process: Value = serde_json::from_slice(&fs::read(&argv_log).unwrap()).unwrap();
+    let argv: Vec<String> = serde_json::from_value(process["argv"].clone()).unwrap();
+    assert!(
+        argv.windows(2)
+            .any(|w| w == ["--permission-mode", "acceptEdits"]),
+        "{argv:?}"
+    );
+    assert!(
+        argv.windows(2)
+            .any(|w| w == ["--input-format", "stream-json"]),
+        "{argv:?}"
+    );
+    assert!(
+        argv.windows(2)
+            .any(|w| w == ["--permission-prompt-tool", "stdio"]),
+        "{argv:?}"
+    );
+    assert_eq!(
+        process["settings"].pointer("/permissions/ask"),
+        Some(&json!(["Bash(rm *)", "Bash(rmdir *)", "Bash(mv *)"])),
+        "{process}"
+    );
+    let (st_ok, _) = send_json(
+        fx.port,
+        "POST",
+        &format!(
+            "/api/sessions/{sid}/tool-approvals/{}/decision",
+            first_card["approvalId"].as_str().unwrap()
+        ),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "decision": "approve",
+            "actionHash": first_card["actionHash"].as_str().unwrap()
+        })),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK);
+
+    let second_card = fx.wait_pending_approval(&sid, "Bash").await;
+    assert_ne!(second_card["approvalId"], first_card["approvalId"]);
+    let (st_deny, _) = send_json(
+        fx.port,
+        "POST",
+        &format!(
+            "/api/sessions/{sid}/tool-approvals/{}/decision",
+            second_card["approvalId"].as_str().unwrap()
+        ),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "decision": "deny",
+            "actionHash": second_card["actionHash"].as_str().unwrap()
+        })),
+    )
+    .await;
+    assert_eq!(st_deny, StatusCode::OK);
+
+    let snap = fx.wait_turn_done(&sid).await;
+    assert_eq!(snap["turns"][0]["status"], "completed", "{snap}");
+    assert!(
+        snap["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row["item"]["text"] == "req-auto-bash-1:allow,req-auto-bash-2:deny" }),
+        "{snap}"
+    );
+    assert!(
+        approved_marker.exists(),
+        "approved auto-edit command must execute"
+    );
+    assert!(
+        !denied_marker.exists(),
+        "denied auto-edit command must NOT execute"
+    );
+
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage);
+}
+
+#[tokio::test]
+async fn agy_acp_auto_edit_allows_workspace_edit_and_gates_command_and_outside_edit() {
+    let stage = temp_dir("agy-auto-edit-stage");
+    let approved_marker = stage.join("agy_auto_exec.marker");
+    let denied_marker = stage.join("agy_auto_outside.marker");
+    let null_bypass_marker = stage.join("agy_null_bypass.marker");
+    let fake_agy = stage.join("bin/agy");
+
+    write_fake_agy_acp_script(
+        &fake_agy,
+        &json!([
+            {
+                "tool_call_id": "tc-inside-1",
+                "title": "Edit",
+                "kind": "edit",
+                "input": { "file_path": "inside.txt" },
+            },
+            {
+                "tool_call_id": "tc-read-2",
+                "title": "Read",
+                "kind": "read",
+                "input": { "file_path": "inside.txt" },
+            },
+            {
+                "tool_call_id": "tc-exec-3",
+                "title": "Bash",
+                "kind": "execute",
+                "input": { "command": "echo allow-cmd" },
+                "marker_file": approved_marker.to_str().unwrap(),
+            },
+            {
+                "tool_call_id": "tc-outside-4",
+                "title": "Edit",
+                "kind": "edit",
+                "input": { "file_path": denied_marker.to_str().unwrap() },
+                "marker_file": denied_marker.to_str().unwrap(),
+            },
+            {
+                "tool_call_id": "tc-null-bypass-5",
+                "title": "Edit",
+                "kind": "edit",
+                "input": { "file_path": null_bypass_marker.to_str().unwrap() },
+                "marker_file": null_bypass_marker.to_str().unwrap(),
+                "options": [
+                    { "optionId": "allow-1", "kind": "allow_once" },
+                    { "kind": "allow_once" }
+                ],
+            }
+        ]),
+    );
+
+    let fx = ApprovalFixture::start("agy-auto-edit", fake_agy, None).await;
+    let sid = fx.create_session("agy", "auto", None).await;
+    fx.send_message(&sid, "edit inside then run command and edit outside")
+        .await;
+
+    let exec_card = fx.wait_pending_approval(&sid, "Bash").await;
+    assert_eq!(exec_card["provider"], "agy");
+    assert!(exec_card.get("notice").is_none(), "{exec_card}");
+    let (st_ok, _) = send_json(
+        fx.port,
+        "POST",
+        &format!(
+            "/api/sessions/{sid}/tool-approvals/{}/decision",
+            exec_card["approvalId"].as_str().unwrap()
+        ),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "decision": "approve",
+            "actionHash": exec_card["actionHash"].as_str().unwrap()
+        })),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK);
+
+    let outside_card = fx.wait_pending_approval(&sid, "Edit").await;
+    let (st_deny, _) = send_json(
+        fx.port,
+        "POST",
+        &format!(
+            "/api/sessions/{sid}/tool-approvals/{}/decision",
+            outside_card["approvalId"].as_str().unwrap()
+        ),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "decision": "deny",
+            "actionHash": outside_card["actionHash"].as_str().unwrap()
+        })),
+    )
+    .await;
+    assert_eq!(st_deny, StatusCode::OK);
+
+    let null_bypass_card = fx.wait_pending_approval(&sid, "Edit").await;
+    assert_ne!(null_bypass_card["approvalId"], outside_card["approvalId"]);
+    let (st_deny2, _) = send_json(
+        fx.port,
+        "POST",
+        &format!(
+            "/api/sessions/{sid}/tool-approvals/{}/decision",
+            null_bypass_card["approvalId"].as_str().unwrap()
+        ),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "decision": "deny",
+            "actionHash": null_bypass_card["actionHash"].as_str().unwrap()
+        })),
+    )
+    .await;
+    assert_eq!(st_deny2, StatusCode::OK);
+
+    let snap = fx.wait_turn_done(&sid).await;
+    assert_eq!(snap["turns"][0]["status"], "completed", "{snap}");
+    assert!(
+        snap["items"].as_array().unwrap().iter().any(|row| {
+            row["item"]["text"]
+                == "tc-inside-1:allow_once,tc-read-2:allow_once,tc-exec-3:allow_once,tc-outside-4:opt-reject-once,tc-null-bypass-5:rejected"
+        }),
+        "{snap}"
+    );
+    assert!(
+        approved_marker.exists(),
+        "approved agy auto-edit command must execute"
+    );
+    assert!(
+        !denied_marker.exists(),
+        "denied agy outside edit must NOT execute"
+    );
+    assert!(
+        !null_bypass_marker.exists(),
+        "outside edit without reject_once option must NOT auto-allow"
+    );
 
     fx.finish().await;
     let _ = fs::remove_dir_all(&stage);

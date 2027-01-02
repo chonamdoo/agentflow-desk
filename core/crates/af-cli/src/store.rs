@@ -217,9 +217,17 @@ pub struct RunDir {
     reported_appends: Option<Arc<Mutex<Vec<u64>>>>,
 }
 
+struct FlockFileGuard(File);
+
+impl Drop for FlockFileGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// The held run lock. Dropping it releases the lock.
 pub struct RunLock {
-    _file: File,
+    _file: FlockFileGuard,
     owner_dir: Option<OwnedFd>,
 }
 
@@ -239,7 +247,7 @@ impl Drop for RunLock {
 /// The held `commit.gate` flock serializing `abort.intent` publication with
 /// ledger commits (CONTRACTS.md §2.3). Dropping it releases the lock.
 pub struct CommitGateLock {
-    _file: File,
+    _file: FlockFileGuard,
     dir: OwnedFd,
     dev: i128,
     ino: i128,
@@ -326,7 +334,9 @@ fn lock_commit_gate_inner(
         }
         Ok((File::from(fd), held))
     };
-    let finish_gate = |file: File, held: rustix::fs::Stat| -> io::Result<CommitGateLock> {
+    let finish_gate = |file: FlockFileGuard,
+                       held: rustix::fs::Stat|
+     -> io::Result<CommitGateLock> {
         let now = statat(dir_fd, COMMIT_GATE, AtFlags::SYMLINK_NOFOLLOW)?;
         if now.st_dev != held.st_dev || now.st_ino != held.st_ino {
             return Err(io::Error::other(
@@ -349,7 +359,7 @@ fn lock_commit_gate_inner(
     let timeout_or_final_try = || -> io::Result<Option<CommitGateLock>> {
         let (file, held) = open_verified()?;
         match file.try_lock() {
-            Ok(()) => return finish_gate(file, held).map(Some),
+            Ok(()) => return finish_gate(FlockFileGuard(file), held).map(Some),
             Err(std::fs::TryLockError::WouldBlock) => {}
             Err(std::fs::TryLockError::Error(e)) => return Err(e),
         }
@@ -370,7 +380,7 @@ fn lock_commit_gate_inner(
             .saturating_duration_since(Instant::now())
             .min(Duration::from_millis(100));
         if af_sandbox::flock_exclusive_slice(&file, slice)? {
-            return finish_gate(file, held).map(Some);
+            return finish_gate(FlockFileGuard(file), held).map(Some);
         }
         let now = Instant::now();
         if now >= phase_dl {
@@ -415,7 +425,7 @@ fn lock_commit_gate_inner(
                 return timeout_or_final_try();
             }
             if file.try_lock().is_ok() {
-                return finish_gate(file, held).map(Some);
+                return finish_gate(FlockFileGuard(file), held).map(Some);
             }
             phase_dl = overall_dl.min(Instant::now() + timeout);
         }
@@ -871,6 +881,7 @@ impl RunDir {
         }
         let file = File::from(fd);
         file.lock()?;
+        let file = FlockFileGuard(file);
         if !(same(LOCK) && same(LOCK_ANCHOR)) {
             return Err(replaced("was replaced while waiting for it"));
         }
@@ -930,6 +941,7 @@ impl RunDir {
                 .saturating_duration_since(now)
                 .min(Duration::from_millis(200));
             if af_sandbox::flock_exclusive_slice(&file, slice)? {
+                let file = FlockFileGuard(file);
                 if std::time::Instant::now() >= deadline {
                     drop(file);
                     return Err(timed_out());
@@ -973,7 +985,7 @@ impl RunDir {
                         && let Ok((f2, h2)) = self.open_verified_run_lock()
                         && f2.try_lock().is_ok()
                     {
-                        let lock = self.finish_run_lock(f2, &h2)?;
+                        let lock = self.finish_run_lock(FlockFileGuard(f2), &h2)?;
                         if std::time::Instant::now() < deadline {
                             return Ok(lock);
                         }
@@ -1027,7 +1039,11 @@ impl RunDir {
         Ok((File::from(fd), held))
     }
 
-    fn finish_run_lock(&self, file: File, held: &rustix::fs::Stat) -> io::Result<RunLock> {
+    fn finish_run_lock(
+        &self,
+        file: FlockFileGuard,
+        held: &rustix::fs::Stat,
+    ) -> io::Result<RunLock> {
         let same = |name: &str| {
             statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW)
                 .is_ok_and(|now| now.st_dev == held.st_dev && now.st_ino == held.st_ino)
@@ -1109,7 +1125,7 @@ impl RunDir {
                 .saturating_duration_since(now)
                 .min(Duration::from_millis(200));
             if af_sandbox::flock_exclusive_slice(&file, slice)? {
-                return self.finish_run_lock(file, &held).map(Some);
+                return self.finish_run_lock(FlockFileGuard(file), &held).map(Some);
             }
             if af_sandbox::interrupted() {
                 return Err(io::Error::new(
@@ -1170,7 +1186,7 @@ impl RunDir {
                     if let Ok((f2, h2)) = self.open_verified_run_lock()
                         && f2.try_lock().is_ok()
                     {
-                        return self.finish_run_lock(f2, &h2).map(Some);
+                        return self.finish_run_lock(FlockFileGuard(f2), &h2).map(Some);
                     }
                     // CONTRACTS.md §12: at most one verified kill + second `min(wait, rem)` phase.
                     phase_dl = deadline.min(Instant::now() + wait);
@@ -1212,7 +1228,7 @@ impl RunDir {
                         if let Ok((f2, h2)) = self.open_verified_run_lock()
                             && f2.try_lock().is_ok()
                         {
-                            return self.finish_run_lock(f2, &h2).map(Some);
+                            return self.finish_run_lock(FlockFileGuard(f2), &h2).map(Some);
                         }
                         continue;
                     }
@@ -1229,7 +1245,7 @@ impl RunDir {
     fn try_run_lock_timeout_fallback(&self, msg: &str) -> io::Result<RunLock> {
         let (file, held) = self.open_verified_run_lock()?;
         match file.try_lock() {
-            Ok(()) => return self.finish_run_lock(file, &held),
+            Ok(()) => return self.finish_run_lock(FlockFileGuard(file), &held),
             Err(std::fs::TryLockError::WouldBlock) => {}
             Err(std::fs::TryLockError::Error(e)) => return Err(e),
         }
@@ -1257,7 +1273,7 @@ impl RunDir {
             self.ensure_lock_names(false)?;
             let (file, held) = self.open_verified_run_lock()?;
             if file.try_lock().is_ok() {
-                return self.finish_run_lock(file, &held);
+                return self.finish_run_lock(FlockFileGuard(file), &held);
             }
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -1287,7 +1303,7 @@ impl RunDir {
                 .saturating_duration_since(now)
                 .min(Duration::from_millis(200));
             if af_sandbox::flock_exclusive_slice(&file, slice)? {
-                return self.finish_run_lock(file, &held);
+                return self.finish_run_lock(FlockFileGuard(file), &held);
             }
             if check_interrupted && af_sandbox::interrupted() {
                 return Err(io::Error::new(
@@ -1320,7 +1336,7 @@ impl RunDir {
                     if let Ok((f2, h2)) = self.open_verified_run_lock()
                         && f2.try_lock().is_ok()
                     {
-                        return self.finish_run_lock(f2, &h2);
+                        return self.finish_run_lock(FlockFileGuard(f2), &h2);
                     }
                     continue;
                 }
@@ -1339,7 +1355,7 @@ impl RunDir {
         loop {
             let (file, held) = self.open_verified_run_lock()?;
             match file.try_lock() {
-                Ok(()) => return self.finish_run_lock(file, &held),
+                Ok(()) => return self.finish_run_lock(FlockFileGuard(file), &held),
                 Err(std::fs::TryLockError::WouldBlock) => {}
                 Err(std::fs::TryLockError::Error(e)) => return Err(e),
             }
@@ -1359,7 +1375,7 @@ impl RunDir {
                 ));
             }
             if af_sandbox::flock_exclusive_slice(&file, slice)? {
-                return self.finish_run_lock(file, &held);
+                return self.finish_run_lock(FlockFileGuard(file), &held);
             }
             if af_sandbox::interrupted() {
                 return Err(io::Error::new(

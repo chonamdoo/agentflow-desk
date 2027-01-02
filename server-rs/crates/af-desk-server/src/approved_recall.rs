@@ -1446,7 +1446,7 @@ mod tests {
         crate::providers::ResolvedPermission::from_parts(
             crate::session_runner::ToolProfile::WriteWorker,
             crate::session_runner::TurnPermissionPolicy::WorkspaceAutoEdit,
-            false,
+            true,
         )
     }
 
@@ -1712,14 +1712,15 @@ mod tests {
         session_id: &str,
         text: &str,
         plan_recall: bool,
+        attended: bool,
     ) -> Vec<String> {
+        let origin = if attended {
+            af_desk_db::write_sessions::TurnOrigin::Owner
+        } else {
+            af_desk_db::write_sessions::TurnOrigin::Host
+        };
         let turn = db
-            .append_session_turn_message(
-                session_id,
-                "messages",
-                &json!({ "text": text }),
-                af_desk_db::write_sessions::TurnOrigin::Owner,
-            )
+            .append_session_turn_message(session_id, "messages", &json!({ "text": text }), origin)
             .expect("turn");
         let thread_id = turn["threadId"].as_str().expect("thread").to_string();
         let turn_id = turn["turnId"].as_str().expect("turn id").to_string();
@@ -1740,19 +1741,25 @@ mod tests {
         } else {
             Vec::new()
         };
-        crate::session_runner::spawn_session_turn(crate::session_runner::SpawnTurnParams {
-            db: std::sync::Arc::clone(db),
-            state: std::sync::Arc::clone(state),
-            realtime: std::sync::Arc::new(crate::event_hub::Batch4State::default()),
-            data_dir: dir.to_path_buf(),
-            session: db.get_session(session_id).expect("load"),
-            thread_id,
-            turn_id: turn_id.clone(),
-            prompt: text.to_string(),
-            attachments: Vec::new(),
-            is_queued_recovery: false,
-            turn_wake: None,
-        });
+        crate::session_runner::spawn_session_turn_with_provenance(
+            crate::session_runner::SpawnTurnParams {
+                db: std::sync::Arc::clone(db),
+                state: std::sync::Arc::clone(state),
+                realtime: std::sync::Arc::new(crate::event_hub::Batch4State::default()),
+                data_dir: dir.to_path_buf(),
+                session: db.get_session(session_id).expect("load"),
+                thread_id,
+                turn_id: turn_id.clone(),
+                prompt: text.to_string(),
+                attachments: Vec::new(),
+                is_queued_recovery: false,
+                turn_wake: None,
+            },
+            crate::policy_shadow::TurnProvenance {
+                grant: af_protocol::policy::ElevationGrant::Owner,
+                attended,
+            },
+        );
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let finished = db
@@ -1782,7 +1789,7 @@ mod tests {
         let calls = dir.join("claude-calls.log");
         let cli = dir.join("claude");
         let script = format!(
-            "#!/bin/sh\nmode=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--permission-mode' ]; then mode=\"$arg\"; fi\n  prev=\"$arg\"\ndone\ncase \"$*\" in *--input-format*) input='' ;; *) input=$(/bin/cat) ;; esac\ncase \" $* \" in *--input-format*) ;; \" -p \"*) if [ -z \"$input\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi ;; esac\nprintf 'MODE=%s ARGS=%s %s' \"$mode\" \"$*\" \"$input\" | tr '\\n' ' ' >> \"{log}\"\nprintf '\\n' >> \"{log}\"\nif [ \"$mode\" = 'auto' ]; then\n  echo \"error: option '--permission-mode <mode>' argument 'auto' is invalid choice. Allowed choices are acceptEdits, bypassPermissions, dontAsk, plan.\" >&2\n  exit 1\nfi\nprintf '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cli-cr2\"}}\\n'\nprintf '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cli-cr2\",\"result\":\"ok\"}}\\n'\n",
+            "#!/bin/sh\nmode=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--permission-mode' ]; then mode=\"$arg\"; fi\n  prev=\"$arg\"\ndone\ncase \"$*\" in *--input-format*) IFS= read -r input ;; *) input=$(/bin/cat) ;; esac\ncase \" $* \" in *--input-format*) ;; \" -p \"*) if [ -z \"$input\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi ;; esac\nprintf 'MODE=%s ARGS=%s %s' \"$mode\" \"$*\" \"$input\" | tr '\\n' ' ' >> \"{log}\"\nprintf '\\n' >> \"{log}\"\nif [ \"$mode\" = 'auto' ]; then\n  echo \"error: option '--permission-mode <mode>' argument 'auto' is invalid choice. Allowed choices are acceptEdits, bypassPermissions, dontAsk, plan.\" >&2\n  exit 1\nfi\nprintf '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cli-cr2\"}}\\n'\nprintf '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cli-cr2\",\"result\":\"ok\"}}\\n'\n",
             log = calls.display(),
         );
         std::fs::write(&cli, script).expect("script");
@@ -1841,7 +1848,7 @@ mod tests {
         *state.env.test_provider_bin.lock().expect("bin") = Some(cli);
 
         let warm = new_session();
-        run_owner_turn_to_idle(&db, &state, &dir, &warm, "warm the cache", false).await;
+        run_owner_turn_to_idle(&db, &state, &dir, &warm, "warm the cache", false, false).await;
         let warm_log = std::fs::read_to_string(&calls).expect("log");
         assert!(
             warm_log.contains("MODE=auto") && warm_log.contains("MODE=acceptEdits"),
@@ -1851,7 +1858,8 @@ mod tests {
 
         let recall = new_session();
         let planned =
-            run_owner_turn_to_idle(&db, &state, &dir, &recall, "start with recall", true).await;
+            run_owner_turn_to_idle(&db, &state, &dir, &recall, "start with recall", true, false)
+                .await;
         assert_eq!(planned, vec![memory.memory_id.clone()]);
         let full_log = std::fs::read_to_string(&calls).expect("log");
         let recall_calls: Vec<&str> = full_log.lines().skip(warm_log.lines().count()).collect();
@@ -1871,10 +1879,52 @@ mod tests {
             })
             .collect();
         assert!(audits.len() > audit_before);
-        assert!(!deliveries.is_empty());
-        assert!(deliveries.iter().all(|a| a.decision == "deny"
-            && a.reason_code.as_deref() == Some(ERR_MEMORY_FALLBACK_WITHHELD)
-            && a.memory_id.as_deref() == Some(memory.memory_id.as_str())));
+        assert!(!deliveries.is_empty(), "{audits:?}");
+        assert!(deliveries.iter().all(|a| {
+            a.decision == "deny"
+                && a.reason_code.as_deref() == Some(ERR_MEMORY_FALLBACK_WITHHELD)
+                && a.memory_id.as_deref() == Some(memory.memory_id.as_str())
+        }));
+
+        let attended_recall = new_session();
+        let before_attended = full_log.lines().count();
+        let attended_planned = run_owner_turn_to_idle(
+            &db,
+            &state,
+            &dir,
+            &attended_recall,
+            "start interactive with recall",
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(attended_planned, vec![memory.memory_id.clone()]);
+        let after_attended_log = std::fs::read_to_string(&calls).expect("log");
+        let attended_calls: Vec<&str> = after_attended_log.lines().skip(before_attended).collect();
+        assert_eq!(attended_calls.len(), 1, "{after_attended_log}");
+        assert!(
+            attended_calls[0].starts_with("MODE=acceptEdits")
+                && attended_calls[0].contains("--permission-prompt-tool stdio"),
+            "{after_attended_log}"
+        );
+        assert!(
+            attended_calls[0].contains(memory_text),
+            "{after_attended_log}"
+        );
+        let attended_audits = db.list_recall_audit(1000).expect("audit");
+        let attended_deliveries: Vec<_> = attended_audits
+            .iter()
+            .filter(|a| {
+                a.action == "memory_recall_deliver"
+                    && a.target_session_id.as_deref() == Some(attended_recall.as_str())
+            })
+            .collect();
+        assert_eq!(attended_deliveries.len(), 1, "{attended_deliveries:?}");
+        assert_eq!(attended_deliveries[0].decision, "allow");
+        assert_eq!(
+            attended_deliveries[0].memory_id.as_deref(),
+            Some(memory.memory_id.as_str())
+        );
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

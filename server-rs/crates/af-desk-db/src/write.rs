@@ -1100,6 +1100,7 @@ impl DeskDb {
                         code_scope_globs_json,
                     ],
                 )?;
+                crate::pm_wake::set_pm_board_wake_baseline_on_conn(tx, &id)?;
                 let proj = get_project_on_conn(tx, &id)?;
                 append_event_on_conn(tx, None, "project.created", &json!({ "project": proj }))?;
                 Ok(Some((proj, true)))
@@ -1371,6 +1372,7 @@ impl DeskDb {
                     crate::limit_resume::LimitResumeReason::Stopped,
                 )?;
                 if !already_archived {
+                    crate::pm_wake::retire_board_wakes(tx, &pid)?;
                     let parents =
                         af_desk_db_sessions::pm_swarm::work::pm_work_archived_parents_for_project_on_conn(
                             tx, &pid,

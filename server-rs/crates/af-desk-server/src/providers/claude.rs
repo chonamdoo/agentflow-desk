@@ -1094,6 +1094,7 @@ mod auto_mode_fallback {
             if class_b_off
                 || req.provider != SupportedProvider::Claude
                 || req.permission.policy() != TurnPermissionPolicy::WorkspaceAutoEdit
+                || ClaudeAdapter::uses_interactive_stdio(req.permission, IsolationScope::Session)
             {
                 return None;
             }
@@ -1144,7 +1145,10 @@ mod auto_mode_fallback {
         ) -> ClaudeAutoCompletion {
             let requested_auto = !self.used_cached_fallback
                 && transport_with_claude_accept_edits_fallback(attempted).is_some();
-            if !requested_auto || !observation.silently_downgraded() {
+            if !requested_auto {
+                return ClaudeAutoCompletion::Completed;
+            }
+            if !observation.silently_downgraded() {
                 self.on_success();
                 return ClaudeAutoCompletion::Completed;
             }
@@ -1412,7 +1416,7 @@ impl ProviderAdapter for ClaudeAdapter {
             live_todo_stream: crate::providers::StructuredProgressSupport::Supported,
             live_subagent_stream: crate::providers::StructuredProgressSupport::Supported,
             live_tool_approval: true,
-            auto_edit_tool_approval: false,
+            auto_edit_tool_approval: true,
             interactive_question: true,
             subagents: true,
             fork_handoff: true,
@@ -1903,11 +1907,25 @@ fn claude_protected_name_deny_rules(dir: &Path) -> Vec<String> {
 }
 
 impl ClaudeAdapter {
+    pub(super) const fn uses_interactive_stdio(
+        permission: ResolvedPermission,
+        isolation: IsolationScope,
+    ) -> bool {
+        matches!(isolation, IsolationScope::Session)
+            && !permission.rejects_interactive_prompts()
+            && !matches!(permission.profile(), ToolProfile::NoTools)
+            && matches!(
+                permission.policy(),
+                TurnPermissionPolicy::Supervised | TurnPermissionPolicy::WorkspaceAutoEdit
+            )
+    }
+
     fn permission_plan_for_scope(
         &self,
         permission: ResolvedPermission,
         isolation: IsolationScope,
     ) -> Vec<String> {
+        let interactive_stdio = Self::uses_interactive_stdio(permission, isolation);
         let mut args = if permission.policy() == TurnPermissionPolicy::BotWorkspaceWrite {
             vec![
                 "--tools".to_string(),
@@ -1920,7 +1938,14 @@ impl ClaudeAdapter {
             match permission.policy() {
                 TurnPermissionPolicy::WorkspaceAutoEdit => {
                     inner.push("--permission-mode".to_string());
-                    inner.push("auto".to_string());
+                    inner.push(
+                        if interactive_stdio {
+                            "acceptEdits"
+                        } else {
+                            "auto"
+                        }
+                        .to_string(),
+                    );
                 }
                 TurnPermissionPolicy::FullBypass => {
                     inner.push("--dangerously-skip-permissions".to_string());
@@ -1929,17 +1954,15 @@ impl ClaudeAdapter {
                     inner.push("--permission-mode".to_string());
                     inner.push("dontAsk".to_string());
                 }
-                TurnPermissionPolicy::BotWorkspaceWrite | TurnPermissionPolicy::ReadOnly => {}
-                TurnPermissionPolicy::Supervised => {
-                    if isolation == IsolationScope::Session
-                        && !permission.rejects_interactive_prompts()
-                    {
-                        inner.push("--input-format".to_string());
-                        inner.push("stream-json".to_string());
-                        inner.push("--permission-prompt-tool".to_string());
-                        inner.push("stdio".to_string());
-                    }
-                }
+                TurnPermissionPolicy::BotWorkspaceWrite
+                | TurnPermissionPolicy::ReadOnly
+                | TurnPermissionPolicy::Supervised => {}
+            }
+            if interactive_stdio {
+                inner.push("--input-format".to_string());
+                inner.push("stream-json".to_string());
+                inner.push("--permission-prompt-tool".to_string());
+                inner.push("stdio".to_string());
             }
             inner
         };
@@ -2203,9 +2226,11 @@ impl ClaudeAdapter {
             request.attachments,
         );
         let framed_prompt = frame_prompt(&effective_prompt, None, handoff_context);
-        let supervised_stdio = request.isolation == IsolationScope::Session
-            && request.permission.policy() == TurnPermissionPolicy::Supervised
-            && !request.permission.rejects_interactive_prompts();
+        let interactive_stdio = Self::uses_interactive_stdio(request.permission, request.isolation);
+        let supervised_stdio =
+            interactive_stdio && request.permission.policy() == TurnPermissionPolicy::Supervised;
+        let auto_edit_stdio = interactive_stdio
+            && request.permission.policy() == TurnPermissionPolicy::WorkspaceAutoEdit;
         args.push("-p".to_string());
         args.push("--output-format".to_string());
         args.push("stream-json".to_string());
@@ -2218,14 +2243,19 @@ impl ClaudeAdapter {
         args.extend(isolation_args.iter().map(|arg| (*arg).to_string()));
         let settings = match isolation_plan.as_ref() {
             Some(plan) => Some(plan.settings_json.clone()),
-            None => supervised_stdio.then(|| {
-                serde_json::json!({
-                    "permissions": {
-                        "ask": crate::tool_approvals::CLAUDE_SUPERVISED_ASK_TOOLS,
-                    }
+            None => supervised_stdio
+                .then_some(crate::tool_approvals::CLAUDE_SUPERVISED_ASK_TOOLS)
+                .or_else(|| {
+                    auto_edit_stdio.then_some(crate::turn_control_wire::CLAUDE_AUTO_EDIT_ASK_TOOLS)
                 })
-                .to_string()
-            }),
+                .map(|ask_tools| {
+                    serde_json::json!({
+                        "permissions": {
+                            "ask": ask_tools,
+                        }
+                    })
+                    .to_string()
+                }),
         };
         let wants_fast_mode = request
             .service_tier
@@ -2244,7 +2274,7 @@ impl ClaudeAdapter {
         } else {
             settings
         };
-        let settings_at = settings.map(|settings| {
+        let mut settings_at = settings.map(|settings| {
             args.push("--settings".to_string());
             args.push(settings);
             args.len() - 1
@@ -2313,6 +2343,22 @@ impl ClaudeAdapter {
         for dir in &readable_dirs {
             args.push("--add-dir".to_string());
             args.push(dir.display().to_string());
+        }
+        if auto_edit_stdio {
+            let mut deny_candidates = readable_dirs.clone();
+            for dir in &rule_dirs {
+                if !deny_candidates.iter().any(|existing| existing == dir) {
+                    deny_candidates.push(dir.clone());
+                }
+            }
+            if !deny_candidates.is_empty() {
+                super::claude_isolation::deny_add_dir_edits(
+                    &mut args,
+                    &mut settings_at,
+                    effective_cwd,
+                    &deny_candidates,
+                );
+            }
         }
         let has_attachments = !request.attachments.is_empty();
         let has_web_url = request.permission.grants_web_url(request.prompt);
@@ -2590,7 +2636,7 @@ impl ClaudeAdapter {
             }
         }
 
-        let interactive_control = supervised_stdio.then(|| ClaudeControlStdioSpec {
+        let interactive_control = interactive_stdio.then(|| ClaudeControlStdioSpec {
             initial_user_message: serde_json::json!({
                 "type": "user",
                 "message": {
@@ -2625,7 +2671,7 @@ impl ClaudeAdapter {
         }
         Ok(TurnTransport::OneShotCli {
             spawn: ProcessSpec {
-                input: (!supervised_stdio).then_some(framed_prompt),
+                input: (!interactive_stdio).then_some(framed_prompt),
                 args,
                 env,
                 env_remove,
@@ -4177,6 +4223,18 @@ mod tests {
                 TurnPermissionPolicy::WorkspaceAutoEdit,
                 IsolationScope::Session,
                 false,
+                true,
+            ),
+            (
+                TurnPermissionPolicy::WorkspaceAutoEdit,
+                IsolationScope::Session,
+                true,
+                false,
+            ),
+            (
+                TurnPermissionPolicy::WorkspaceAutoEdit,
+                IsolationScope::AfWorker,
+                false,
                 false,
             ),
             (
@@ -4669,6 +4727,101 @@ mod tests {
             );
         }
 
+        let real_extra = root.join("real[id],dir");
+        std::fs::create_dir_all(&real_extra).expect("real extra dir");
+        let canon_real_extra = std::fs::canonicalize(&real_extra).expect("canon real extra");
+        let att_path = ws_dir.join("spec.png");
+        std::fs::write(&att_path, b"png").expect("att file");
+        let canon_ws = std::fs::canonicalize(&ws_dir).expect("canon ws");
+        let attachment = crate::chat_attachments::SavedChatAttachment {
+            id: "att-1".to_string(),
+            name: "spec.png".to_string(),
+            mime_type: "image/png".to_string(),
+            size_bytes: 3,
+            path: att_path,
+            is_image: true,
+            image_number: Some(1),
+        };
+        let auto_edit = SupportedProvider::Claude.launch(&TurnRequest {
+            prompt: "edit workspace",
+            resume_token: None,
+            model: Some("claude-opus-5-5"),
+            effort: None,
+            service_tier: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: ResolvedPermission::from_parts(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::WorkspaceAutoEdit,
+                false,
+            ),
+            isolation: IsolationScope::Session,
+            account_env: &account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
+            inline_report_mcp: None,
+            fallback_todo_mcp: None,
+            secret_request_mcp: None,
+            skill_mcp: None,
+            external_mcp: None,
+            attachments: std::slice::from_ref(&attachment),
+            extra_readable_dirs: std::slice::from_ref(&real_extra),
+            cwd: Some(ws_dir.as_path()),
+        });
+        let auto_args = &auto_edit.spawn_spec().args;
+        assert!(
+            !auto_args.iter().any(|a| a == "--disallowedTools"),
+            "auto-edit add-dir denies must live in settings permissions.deny: {auto_args:?}"
+        );
+        let settings_idx = auto_args
+            .iter()
+            .position(|a| a == "--settings")
+            .expect("auto-edit settings arg");
+        let settings_val: serde_json::Value =
+            serde_json::from_str(&auto_args[settings_idx + 1]).expect("settings json");
+        assert_eq!(
+            settings_val["permissions"]["ask"],
+            serde_json::json!(["Bash(rm *)", "Bash(rmdir *)", "Bash(mv *)"])
+        );
+        let deny_list: Vec<&str> = settings_val["permissions"]["deny"]
+            .as_array()
+            .expect("deny array")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        let expected_canon_deny = format!(
+            "Edit(/{}/**)",
+            super::super::claude_isolation::escape_claude_glob_path(
+                &canon_real_extra.display().to_string()
+            )
+        );
+        let expected_raw_deny = format!(
+            "Edit(/{}/**)",
+            super::super::claude_isolation::escape_claude_glob_path(
+                &real_extra.display().to_string()
+            )
+        );
+        assert!(
+            deny_list.contains(&expected_canon_deny.as_str()),
+            "missing canonical deny {expected_canon_deny} in {deny_list:?}"
+        );
+        assert!(
+            deny_list.contains(&expected_raw_deny.as_str()),
+            "missing original deny {expected_raw_deny} in {deny_list:?}"
+        );
+        let ws_deny = format!(
+            "Edit(/{}/**)",
+            super::super::claude_isolation::escape_claude_glob_path(
+                &canon_ws.display().to_string()
+            )
+        );
+        assert!(
+            !deny_list.contains(&ws_deny.as_str()),
+            "cwd attachment must not deny cwd edits ({ws_deny}): {deny_list:?}"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -4683,7 +4836,7 @@ mod tests {
             permission: crate::providers::ResolvedPermission::from_parts(
                 crate::cli_turn_types::ToolProfile::WriteWorker,
                 crate::cli_turn_types::TurnPermissionPolicy::WorkspaceAutoEdit,
-                false,
+                true,
             ),
             resolved_account_id: Some(account),
             account_env: env,

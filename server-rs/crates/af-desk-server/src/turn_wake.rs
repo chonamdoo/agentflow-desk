@@ -88,6 +88,8 @@ pub struct WakeGrant {
     pending_consume: Option<String>,
     turn_index: i64,
     may_start_sessions: bool,
+    #[serde(default)]
+    pm_wake_only_failures: bool,
 }
 
 impl WakeGrant {
@@ -109,7 +111,13 @@ impl WakeGrant {
             pending_consume,
             turn_index,
             may_start_sessions,
+            pm_wake_only_failures: false,
         }
+    }
+
+    pub fn with_pm_wake_only_failures(mut self, only_failures: bool) -> Self {
+        self.pm_wake_only_failures = only_failures;
+        self
     }
 
     pub fn with_home_relay(mut self, home_relay: af_desk_db::pm_swarm::HomeRelay) -> Self {
@@ -152,7 +160,11 @@ impl WakeGrant {
             home_relay: self.home_relay.clone(),
             estop_epoch: self.estop_epoch,
             binding: self.binding_id.clone().zip(self.pending_consume.clone()),
-            pm_wake: self.provenance == WakeProvenance::TaskChange,
+            pm_wake: matches!(
+                self.provenance,
+                WakeProvenance::TaskChange | WakeProvenance::TransitionNotice
+            ),
+            pm_wake_only_failures: self.pm_wake_only_failures,
         }
     }
 

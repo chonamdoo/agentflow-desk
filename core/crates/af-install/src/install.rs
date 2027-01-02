@@ -2956,34 +2956,38 @@ mod tests {
         out
     }
 
+    const ORIGIN_A: &[u8] = b"#!/bin/sh\n# origin-A\n";
+    const ORIGIN_B: &[u8] = b"#!/bin/sh\n# origin-B\n";
+    const ORIGIN_C: &[u8] = b"#!/bin/sh\n# origin-C\n";
+
     /// A crash before each durable mutation, first install and upgrade:
     /// the next install (by a different origin) resumes and converges.
     #[test]
     fn every_crash_point_resumes_on_the_next_install() {
         let reference = repo("reference");
         faults::arm(None);
-        assert_eq!(run(&reference, b"origin-C").code, 0);
+        assert_eq!(run(&reference, ORIGIN_C).code, 0);
         let expected = snapshot(&reference);
         for upgrade in [false, true] {
             let leader = repo(if upgrade { "count-up" } else { "count-first" });
             if upgrade {
-                assert_eq!(run(&leader, b"origin-A").code, 0);
+                assert_eq!(run(&leader, ORIGIN_A).code, 0);
             }
             faults::arm(None);
-            assert_eq!(run(&leader, b"origin-B").code, 0);
+            assert_eq!(run(&leader, ORIGIN_B).code, 0);
             let total = faults::count();
             assert!(total > 10);
             for n in 1..=total {
                 let leader = repo(&format!("crash-{upgrade}-{n}"));
                 faults::arm(None);
                 if upgrade {
-                    assert_eq!(run(&leader, b"origin-A").code, 0);
+                    assert_eq!(run(&leader, ORIGIN_A).code, 0);
                 }
                 faults::arm(Some(n));
-                let crashed = run(&leader, b"origin-B");
+                let crashed = run(&leader, ORIGIN_B);
                 assert_ne!(crashed.code, 0, "crash point {n} did not interrupt");
                 faults::arm(None);
-                let resumed = run(&leader, b"origin-C");
+                let resumed = run(&leader, ORIGIN_C);
                 assert_eq!(
                     resumed.code, 0,
                     "upgrade={upgrade} crash point {n}: {}",
@@ -3024,27 +3028,27 @@ mod tests {
     fn every_recover_crash_point_resumes_the_same_recovery() {
         let reference = repo("rec-reference");
         faults::arm(None);
-        assert_eq!(run(&reference, b"origin-C").code, 0);
+        assert_eq!(run(&reference, ORIGIN_C).code, 0);
         let expected = snapshot(&reference);
         let damaged = b"{damaged".to_vec();
         let setup = |name: &str| {
             let leader = repo(name);
             faults::arm(None);
-            assert_eq!(run(&leader, b"origin-A").code, 0);
+            assert_eq!(run(&leader, ORIGIN_A).code, 0);
             fs::write(leader.join(KIT_JSON), &damaged).unwrap();
             leader
         };
         let counting = setup("rec-count");
         faults::arm(None);
-        assert_eq!(recover(&counting, b"origin-B").code, 0, "clean recover");
+        assert_eq!(recover(&counting, ORIGIN_B).code, 0, "clean recover");
         let total = faults::count();
         fs::remove_dir_all(&counting).unwrap();
         for n in 1..=total {
             let leader = setup(&format!("rec-crash-{n}"));
             faults::arm(Some(n));
-            assert_ne!(recover(&leader, b"origin-B").code, 0, "crash point {n}");
+            assert_ne!(recover(&leader, ORIGIN_B).code, 0, "crash point {n}");
             faults::arm(None);
-            let plain = run(&leader, b"origin-C");
+            let plain = run(&leader, ORIGIN_C);
             let committed = !leader.join(RECOVER).exists()
                 && Journal::parse(&fs::read(leader.join(JOURNAL)).unwrap_or_default())
                     .is_ok_and(|j| j.committed);
@@ -3052,7 +3056,7 @@ mod tests {
                 committed || plain.code == 2,
                 "crash point {n}: plain install must not skip the recovery"
             );
-            let resumed = recover(&leader, b"origin-C");
+            let resumed = recover(&leader, ORIGIN_C);
             assert_eq!(resumed.code, 0, "crash point {n}: {}", resumed.stderr);
             assert_eq!(snapshot(&leader), expected, "crash point {n}");
             assert!(!leader.join(RECOVER).exists(), "crash point {n}");
@@ -3109,7 +3113,7 @@ mod tests {
         };
         assert!(init.success());
         faults::arm(None);
-        assert_eq!(run(&leader, b"origin-A").code, 0);
+        assert_eq!(run(&leader, ORIGIN_A).code, 0);
         fs::write(
             leader.join(".agent-flow/skills/agent-flow/SKILL.md"),
             USER_SKILL,
@@ -3174,7 +3178,7 @@ mod tests {
     fn every_maintenance_crash_point_resumes_without_losing_bytes() {
         let reference = maint_setup("maint-reference");
         faults::arm(None);
-        let clean = run_with(&reference, b"origin-C", &maint_opts());
+        let clean = run_with(&reference, ORIGIN_C, &maint_opts());
         assert_eq!(clean.code, 0, "{}", clean.stderr);
         let expected = maint_state(&reference);
         assert!(!reference.join(RETIRED_OWNED).exists());
@@ -3185,14 +3189,14 @@ mod tests {
         );
         let counting = maint_setup("maint-count");
         faults::arm(None);
-        assert_eq!(run_with(&counting, b"origin-B", &maint_opts()).code, 0);
+        assert_eq!(run_with(&counting, ORIGIN_B, &maint_opts()).code, 0);
         let total = faults::count();
         fs::remove_dir_all(&counting).unwrap();
         let kept = |leader: &Path, bytes: &[u8]| maint_state(leader).0.values().any(|v| v == bytes);
         for n in 1..=total {
             let leader = maint_setup(&format!("maint-crash-{n}"));
             faults::arm(Some(n));
-            let crashed = run_with(&leader, b"origin-B", &maint_opts());
+            let crashed = run_with(&leader, ORIGIN_B, &maint_opts());
             assert_ne!(crashed.code, 0, "crash point {n} did not interrupt");
             faults::arm(None);
             for bytes in [
@@ -3203,7 +3207,7 @@ mod tests {
             ] {
                 assert!(kept(&leader, bytes), "crash point {n} lost {bytes:?}");
             }
-            let resumed = run_with(&leader, b"origin-C", &maint_opts());
+            let resumed = run_with(&leader, ORIGIN_C, &maint_opts());
             assert_eq!(resumed.code, 0, "crash point {n}: {}", resumed.stderr);
             assert_eq!(maint_state(&leader), expected, "crash point {n}");
             fs::remove_dir_all(&leader).unwrap();
@@ -3298,20 +3302,20 @@ mod tests {
     fn every_v1_removal_crash_point_resumes_without_losing_bytes() {
         let (reference, _, _) = v1_setup("v1-reference");
         faults::arm(None);
-        let clean = run_with(&reference, b"origin-C", &v1_opts());
+        let clean = run_with(&reference, ORIGIN_C, &v1_opts());
         assert_eq!(clean.code, 0, "{}", clean.stderr);
         let expected = v1_state(&reference);
         assert!(!reference.join(".codex/hooks.json").exists());
         let (counting, _, _) = v1_setup("v1-count");
         faults::arm(None);
-        assert_eq!(run_with(&counting, b"origin-B", &v1_opts()).code, 0);
+        assert_eq!(run_with(&counting, ORIGIN_B, &v1_opts()).code, 0);
         let total = faults::count();
         fs::remove_dir_all(&counting).unwrap();
         for n in 1..=total {
             let (leader, settings, codex) = v1_setup(&format!("v1-crash-{n}"));
             faults::arm(Some(n));
             assert_ne!(
-                run_with(&leader, b"origin-B", &v1_opts()).code,
+                run_with(&leader, ORIGIN_B, &v1_opts()).code,
                 0,
                 "crash point {n} did not interrupt"
             );
@@ -3330,7 +3334,7 @@ mod tests {
                 "crash point {n} lost settings.json"
             );
             assert!(kept.contains(&codex), "crash point {n} lost hooks.json");
-            let resumed = run_with(&leader, b"origin-C", &v1_opts());
+            let resumed = run_with(&leader, ORIGIN_C, &v1_opts());
             assert_eq!(resumed.code, 0, "crash point {n}: {}", resumed.stderr);
             assert_eq!(v1_state(&leader), expected, "crash point {n}");
             fs::remove_dir_all(&leader).unwrap();
