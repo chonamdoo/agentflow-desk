@@ -2308,6 +2308,7 @@ fun AgentFlowAppShell(
                                 offline = sessionOffline,
                                 estopActive = estopActiveNow,
                                 hostMode = effectiveHostMode,
+                                isSessionArchived = sessionArchived,
                                 onMutated = swarmPlanViewModel::refresh,
                             )
                         }
@@ -2392,6 +2393,7 @@ fun AgentFlowAppShell(
                                                     offline = sessionOffline,
                                                     estopActive = estopActiveNow,
                                                     hostMode = effectiveHostMode,
+                                                    isSessionArchived = sessionArchived,
                                                     onMutated = swarmPlanViewModel::refresh,
                                                 )
                                             }
@@ -2403,6 +2405,7 @@ fun AgentFlowAppShell(
                                                     offline = sessionOffline,
                                                     estopActive = estopActiveNow,
                                                     hostMode = effectiveHostMode,
+                                                    isSessionArchived = sessionArchived,
                                                     onMutated = swarmPlanViewModel::refresh,
                                                 )
                                             }
@@ -2687,7 +2690,7 @@ fun AgentFlowAppShell(
                                     }
                                     SwarmPlanSection(
                                         state = swarmPlanState,
-                                        canEdit = allowEdit && sessionSynced,
+                                        canEdit = allowEdit && sessionSynced && !sessionArchived,
                                         authExpired = homeState.authExpired,
                                         isOffline = sessionOffline,
                                         estopActive = snapshot?.estop?.active == true,
@@ -2733,11 +2736,12 @@ fun AgentFlowAppShell(
                                         } else {
                                             null
                                         },
-                                        onResumeWorkTask = if (activeWorkTasksForSwarm != null) {
+                                        onResumeWorkTask = if (activeWorkTasksForSwarm != null && !sessionArchived) {
                                             onResumeWorkTaskNow
                                         } else {
                                             null
                                         },
+                                        isArchived = sessionArchived,
                                     )
                                 }
                             } else {

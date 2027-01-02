@@ -98,6 +98,7 @@ import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.UpdateAccessPolicy
 import com.agentflow.mobile.core.model.UpdatesUiState
 import com.agentflow.mobile.core.model.UsageSnapshot
+import com.agentflow.mobile.core.model.autonomyLabelKo
 import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.domain.repository.DeskGeneralSettings
 import com.agentflow.mobile.domain.repository.ResponseStylePreset
@@ -387,6 +388,13 @@ fun SettingsScreen(
             )
         }
         if (current == SettingsPage.ACCESS) {
+            item {
+                PermissionLimitsSettingsSection(
+                    host = host,
+                    workspace = workspace,
+                    onOpenUsage = onOpenUsage,
+                )
+            }
             item {
                 SettingsRow("권한 범위", subtitle = host?.scope?.let { PrimaryUiLabels.mobileScopeLabelKo(it) }, onClick = onOpenScope)
                 SettingsRow(
@@ -1161,6 +1169,93 @@ private fun IncidentCard(row: IncidentDraftRow) {
         }
         Text(row.formatMetaLabel(), style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
         row.linkedIssue?.let { Text(it, style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.fg3) }
+    }
+}
+
+@Composable
+private fun PermissionLimitsSettingsSection(
+    host: HostProfile?,
+    workspace: WorkspaceViewModel,
+    onOpenUsage: () -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    var retry by remember(host?.id) { mutableStateOf(0) }
+    var loaded by remember(host?.id) { mutableStateOf<Loadable<DeskGeneralSettings>>(Loadable.Idle) }
+
+    LaunchedEffect(host, retry) {
+        if (host == null) {
+            loaded = Loadable.Idle
+            return@LaunchedEffect
+        }
+        loaded = Loadable.Loading
+        workspace.generalSettings(host)
+            .onSuccess { loaded = Loadable.Loaded(it) }
+            .onFailure { loaded = Loadable.Failed(it.message ?: "권한 상한을 불러오지 못했습니다.") }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("settings-permission-limits-section"),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+    ) {
+        SectionLabel("권한 상한")
+        when (val state = loaded) {
+            Loadable.Idle -> {
+                Text(
+                    text = "호스트에 연결하면 권한 상한을 확인할 수 있어요.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.fg3,
+                )
+            }
+            Loadable.Loading -> {
+                NaraRow(title = "권한 상한", state = NaraLoadState.LOADING)
+            }
+            is Loadable.Failed -> {
+                NaraNote(
+                    title = "권한 상한을 불러오지 못했어요",
+                    reason = state.message,
+                    actionLabel = "다시 시도",
+                    onAction = { retry++ },
+                    isError = true,
+                )
+            }
+            is Loadable.Loaded -> {
+                val settings = state.value
+                SettingsRow(
+                    title = "직접 실행 상한",
+                    modifier = Modifier.testTag("settings-permission-owner-cap"),
+                    subtitle = autonomyLabelKo(settings.ownerAutonomyCap) ?: "확인할 수 없음",
+                    leading = DsIcons.Shield,
+                    locked = true,
+                )
+                SettingsRow(
+                    title = "자동·위임 상한",
+                    modifier = Modifier.testTag("settings-permission-unattended-cap"),
+                    subtitle = autonomyLabelKo(settings.unattendedAutonomyCap) ?: "확인할 수 없음",
+                    leading = DsIcons.Shield,
+                    locked = true,
+                )
+                SettingsRow(
+                    title = "새 대화 기본 권한",
+                    modifier = Modifier.testTag("settings-permission-default-autonomy"),
+                    subtitle = autonomyLabelKo(settings.defaultAutonomy) ?: "확인할 수 없음",
+                    leading = DsIcons.Shield,
+                    locked = true,
+                )
+                Text(
+                    text = NaraPhoneLock.DESKTOP_ONLY_NOTICE,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = tokens.fg3,
+                )
+            }
+        }
+        SettingsRow(
+            title = "사용량 · 예산 한도",
+            modifier = Modifier.testTag("settings-permission-usage-limits"),
+            subtitle = "일일 알림 한도와 사용량 확인",
+            onClick = onOpenUsage,
+        )
     }
 }
 

@@ -16,8 +16,9 @@ import com.agentflow.mobile.core.model.WorkTaskDetailSnapshot
 import com.agentflow.mobile.core.model.WorkTaskItem
 import com.agentflow.mobile.core.model.WorkTaskListSnapshot
 import com.agentflow.mobile.core.model.WorkTaskResultBucket
+import com.agentflow.mobile.core.model.WorkTaskResultVerification
 import com.agentflow.mobile.core.model.WorkTaskStatus
-import com.agentflow.mobile.core.model.isWorkTaskDetailResultMissing
+import com.agentflow.mobile.core.model.resolveWorkTaskDetailResultVerification
 import com.agentflow.mobile.core.model.resolveWorkTaskResultBucket
 import com.agentflow.mobile.core.model.workTaskScopeKey
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
@@ -81,7 +82,7 @@ data class PmWorkTasksUiState(
     val actionNotice: String? = null,
     val isContinuingPmTeam: Boolean = false,
     val pmTeamContinueError: String? = null,
-    val resultMissingByTaskKey: ImmutableMap<String, Boolean> = persistentMapOf(),
+    val resultVerificationByTaskKey: ImmutableMap<String, WorkTaskResultVerification> = persistentMapOf(),
     val detailRefreshPendingAfterReconnect: Boolean = false,
 ) {
     val tasks: ImmutableList<WorkTaskItem>
@@ -90,15 +91,27 @@ data class PmWorkTasksUiState(
     val hasVisibleContent: Boolean
         get() = snapshot != null && (tasks.isNotEmpty() || snapshot.pm.hasTeamInfo)
 
-    fun isTaskResultMissing(task: WorkTaskItem): Boolean {
+    fun taskResultVerification(task: WorkTaskItem): WorkTaskResultVerification {
+        if (task.status != WorkTaskStatus.DONE ||
+            task.completion == WorkTaskCompletion.CHECKS ||
+            task.completion == WorkTaskCompletion.UNKNOWN
+        ) {
+            return WorkTaskResultVerification.PRESENT
+        }
         val key = workTaskScopeKey(task)
-        resultMissingByTaskKey[key]?.let { return it }
-        val detail = activeDetail ?: return false
-        return isWorkTaskDetailResultMissing(task, detail)
+        resultVerificationByTaskKey[key]?.let { return it }
+        val detail = activeDetail
+        if (detail != null && workTaskScopeKey(detail.task) == key) {
+            return resolveWorkTaskDetailResultVerification(task, detail)
+        }
+        return WorkTaskResultVerification.PENDING
     }
 
+    fun isTaskResultMissing(task: WorkTaskItem): Boolean =
+        taskResultVerification(task) == WorkTaskResultVerification.MISSING
+
     val filteredTasks: List<WorkTaskItem>
-        get() = filterWorkTasks(tasks, filter, ::isTaskResultMissing)
+        get() = filterWorkTasks(tasks, filter, ::taskResultVerification)
 
     val activeTask: WorkTaskItem?
         get() = activeTaskId?.let { id -> tasks.firstOrNull { it.id == id } } ?: activeDetail?.task
@@ -110,22 +123,22 @@ data class PmWorkTasksUiState(
 fun filterWorkTasks(
     tasks: List<WorkTaskItem>,
     filter: WorkTaskListFilter,
-    isResultMissing: (WorkTaskItem) -> Boolean = { false },
+    resultVerification: (WorkTaskItem) -> WorkTaskResultVerification = { WorkTaskResultVerification.PRESENT },
 ): List<WorkTaskItem> = when (filter) {
     WorkTaskListFilter.ALL -> tasks
     WorkTaskListFilter.NEEDS_REVIEW -> tasks.filter { it.displayStatusTone == StatusTone.NEEDS }
     WorkTaskListFilter.RUNNING -> tasks.filter { it.displayStatusTone == StatusTone.RUNNING }
     WorkTaskListFilter.SUCCEEDED -> tasks.filter {
-        resolveWorkTaskResultBucket(it, isResultMissing(it)) == WorkTaskResultBucket.SUCCEEDED
+        resolveWorkTaskResultBucket(it, resultVerification(it)) == WorkTaskResultBucket.SUCCEEDED
     }
     WorkTaskListFilter.FAILED -> tasks.filter {
-        resolveWorkTaskResultBucket(it, isResultMissing(it)) == WorkTaskResultBucket.FAILED
+        resolveWorkTaskResultBucket(it, resultVerification(it)) == WorkTaskResultBucket.FAILED
     }
     WorkTaskListFilter.DEFERRED -> tasks.filter {
-        resolveWorkTaskResultBucket(it, isResultMissing(it)) == WorkTaskResultBucket.DEFERRED
+        resolveWorkTaskResultBucket(it, resultVerification(it)) == WorkTaskResultBucket.DEFERRED
     }
     WorkTaskListFilter.MISSING -> tasks.filter {
-        resolveWorkTaskResultBucket(it, isResultMissing(it)) == WorkTaskResultBucket.MISSING
+        resolveWorkTaskResultBucket(it, resultVerification(it)) == WorkTaskResultBucket.MISSING
     }
 }
 
@@ -143,10 +156,12 @@ fun canMutateWorkTask(
     isPastAttempt: Boolean,
     inFlight: Boolean,
     taskFlag: Boolean,
+    isSessionArchived: Boolean = false,
 ): Boolean = writable &&
     !offline &&
     !authExpired &&
     !estopActive &&
+    !isSessionArchived &&
     hostMode == HostMode.NORMAL &&
     !isPastAttempt &&
     !inFlight &&
@@ -530,7 +545,7 @@ class PmWorkTasksViewModel @Inject constructor(
         if (!boundAvailable && !requestedAvailable) return
         _state.update { current ->
             current.copy(
-                resultMissingByTaskKey = persistentMapOf(),
+                resultVerificationByTaskKey = persistentMapOf(),
                 detailRefreshPendingAfterReconnect = current.activeTaskId != null || current.detailRefreshPendingAfterReconnect,
             )
         }
@@ -622,13 +637,17 @@ class PmWorkTasksViewModel @Inject constructor(
             }
             result.onSuccess { detail ->
                 val detailKey = workTaskScopeKey(detail.task)
-                val missingResult = isWorkTaskDetailResultMissing(detail.task, detail)
+                val verification = resolveWorkTaskDetailResultVerification(detail.task, detail)
                 _state.update { current ->
-                    val nextMissingMap = (current.resultMissingByTaskKey + (detailKey to missingResult)).toImmutableMap()
+                    val nextVerificationMap = if (detail.task.status == WorkTaskStatus.DONE) {
+                        (current.resultVerificationByTaskKey + (detailKey to verification)).toImmutableMap()
+                    } else {
+                        current.resultVerificationByTaskKey
+                    }
                     if (current.activeTaskId != cleanTaskId) {
                         current.copy(
                             isLoadingDetail = false,
-                            resultMissingByTaskKey = nextMissingMap,
+                            resultVerificationByTaskKey = nextVerificationMap,
                             detailRefreshPendingAfterReconnect = false,
                         )
                     } else {
@@ -636,7 +655,7 @@ class PmWorkTasksViewModel @Inject constructor(
                             isLoadingDetail = false,
                             activeDetail = detail,
                             detailError = null,
-                            resultMissingByTaskKey = nextMissingMap,
+                            resultVerificationByTaskKey = nextVerificationMap,
                             detailRefreshPendingAfterReconnect = false,
                         )
                     }
@@ -646,10 +665,17 @@ class PmWorkTasksViewModel @Inject constructor(
                     clearForAuthExpiry(error.message)
                     return@onFailure
                 }
-                _state.update {
-                    it.copy(
+                _state.update { current ->
+                    val failedTask = current.tasks.firstOrNull { it.id == cleanTaskId }
+                    val nextVerificationMap = if (failedTask != null && failedTask.status == WorkTaskStatus.DONE) {
+                        (current.resultVerificationByTaskKey + (workTaskScopeKey(failedTask) to WorkTaskResultVerification.FAILED)).toImmutableMap()
+                    } else {
+                        current.resultVerificationByTaskKey
+                    }
+                    current.copy(
                         isLoadingDetail = false,
                         detailError = userMessageForError(error),
+                        resultVerificationByTaskKey = nextVerificationMap,
                         detailRefreshPendingAfterReconnect = false,
                     )
                 }
@@ -662,6 +688,7 @@ class PmWorkTasksViewModel @Inject constructor(
         offline: Boolean,
         estopActive: Boolean,
         hostMode: HostMode,
+        isSessionArchived: Boolean = false,
         onMutated: (() -> Unit)? = null,
     ) {
         mutateTaskPause(
@@ -670,6 +697,7 @@ class PmWorkTasksViewModel @Inject constructor(
             offline = offline,
             estopActive = estopActive,
             hostMode = hostMode,
+            isSessionArchived = isSessionArchived,
             onMutated = onMutated,
         )
     }
@@ -679,6 +707,7 @@ class PmWorkTasksViewModel @Inject constructor(
         offline: Boolean,
         estopActive: Boolean,
         hostMode: HostMode,
+        isSessionArchived: Boolean = false,
         onMutated: (() -> Unit)? = null,
     ) {
         mutateTaskPause(
@@ -687,6 +716,7 @@ class PmWorkTasksViewModel @Inject constructor(
             offline = offline,
             estopActive = estopActive,
             hostMode = hostMode,
+            isSessionArchived = isSessionArchived,
             onMutated = onMutated,
         )
     }
@@ -755,13 +785,14 @@ class PmWorkTasksViewModel @Inject constructor(
         offline: Boolean,
         estopActive: Boolean,
         hostMode: HostMode,
+        isSessionArchived: Boolean = false,
         onMutated: (() -> Unit)? = null,
     ) {
         val host = boundHost ?: return
         val parent = boundParentSessionId ?: return
         val project = boundProjectId ?: return
         val cleanTaskId = taskId.trim()
-        if (cleanTaskId.isEmpty()) return
+        if (cleanTaskId.isEmpty() || isSessionArchived) return
         val current = _state.value
         val task = current.tasks.firstOrNull { it.id == cleanTaskId }
             ?: current.activeDetail?.task?.takeIf { it.id == cleanTaskId }
@@ -777,6 +808,7 @@ class PmWorkTasksViewModel @Inject constructor(
                 isPastAttempt = current.isViewingPastAttempt,
                 inFlight = cleanTaskId in current.inFlightTaskIds,
                 taskFlag = taskFlag,
+                isSessionArchived = isSessionArchived,
             )
         ) {
             return
@@ -916,10 +948,10 @@ class PmWorkTasksViewModel @Inject constructor(
         _state.update { current ->
             val currentActiveId = current.activeTaskId
             val stillExists = currentActiveId != null && snapshot.tasks.any { it.id == currentActiveId }
-            val retainedMissing = if (clearVerifiedResults) {
+            val retainedVerification = if (clearVerifiedResults) {
                 persistentMapOf()
             } else {
-                current.resultMissingByTaskKey.filterKeys { it in activeScopeKeys }.toImmutableMap()
+                current.resultVerificationByTaskKey.filterKeys { it in activeScopeKeys }.toImmutableMap()
             }
             current.copy(
                 available = true,
@@ -932,14 +964,19 @@ class PmWorkTasksViewModel @Inject constructor(
                 loadError = null,
                 loadErrorCode = null,
                 loadErrorHttpStatus = null,
-                resultMissingByTaskKey = retainedMissing,
+                resultVerificationByTaskKey = retainedVerification,
             )
         }
         val pendingVerifyTasks = snapshot.tasks.filter { task ->
-            task.status == WorkTaskStatus.DONE &&
-                (task.completion == WorkTaskCompletion.HUMAN_APPROVAL ||
-                    task.completion == WorkTaskCompletion.HUMAN_CHOICE) &&
-                workTaskScopeKey(task) !in _state.value.resultMissingByTaskKey
+            if (task.status != WorkTaskStatus.DONE) return@filter false
+            if (task.completion != WorkTaskCompletion.HUMAN_APPROVAL &&
+                task.completion != WorkTaskCompletion.HUMAN_CHOICE
+            ) {
+                return@filter false
+            }
+            val currentVerification = _state.value.resultVerificationByTaskKey[workTaskScopeKey(task)]
+            currentVerification != WorkTaskResultVerification.PRESENT &&
+                currentVerification != WorkTaskResultVerification.MISSING
         }
         if (pendingVerifyTasks.isNotEmpty() && project.isNotBlank()) {
             val ctxGen = contextGeneration
@@ -948,18 +985,34 @@ class PmWorkTasksViewModel @Inject constructor(
                 for (task in pendingVerifyTasks) {
                     if (!isSameContext(host, parent, project, ctxGen)) return@launch
                     val scopeKey = workTaskScopeKey(task)
-                    if (scopeKey in _state.value.resultMissingByTaskKey) continue
-                    repository.getWorkTask(parent, task.id).onSuccess { detail ->
-                        if (!isSameContext(host, parent, project, ctxGen)) return@onSuccess
-                        if (workTaskScopeKey(detail.task) == scopeKey) {
-                            val missing = isWorkTaskDetailResultMissing(detail.task, detail)
+                    val existing = _state.value.resultVerificationByTaskKey[scopeKey]
+                    if (existing == WorkTaskResultVerification.PRESENT || existing == WorkTaskResultVerification.MISSING) {
+                        continue
+                    }
+                    repository.getWorkTask(parent, task.id)
+                        .onSuccess { detail ->
+                            if (!isSameContext(host, parent, project, ctxGen)) return@onSuccess
+                            if (workTaskScopeKey(detail.task) == scopeKey) {
+                                val verification = resolveWorkTaskDetailResultVerification(detail.task, detail)
+                                _state.update { cur ->
+                                    cur.copy(
+                                        resultVerificationByTaskKey = (cur.resultVerificationByTaskKey + (scopeKey to verification)).toImmutableMap(),
+                                    )
+                                }
+                            }
+                        }
+                        .onFailure { error ->
+                            if (!isSameContext(host, parent, project, ctxGen)) return@onFailure
+                            if (error is UnauthorizedSessionException) {
+                                clearForAuthExpiry(error.message)
+                                return@onFailure
+                            }
                             _state.update { cur ->
                                 cur.copy(
-                                    resultMissingByTaskKey = (cur.resultMissingByTaskKey + (scopeKey to missing)).toImmutableMap(),
+                                    resultVerificationByTaskKey = (cur.resultVerificationByTaskKey + (scopeKey to WorkTaskResultVerification.FAILED)).toImmutableMap(),
                                 )
                             }
                         }
-                    }
                 }
             }
         }

@@ -32,6 +32,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
@@ -129,6 +130,7 @@ import com.agentflow.mobile.core.model.WorkTaskRequestContent
 import com.agentflow.mobile.core.model.WorkTaskRequestType
 import com.agentflow.mobile.core.model.WorkTaskResult
 import com.agentflow.mobile.core.model.WorkTaskResultBucket
+import com.agentflow.mobile.core.model.WorkTaskResultVerification
 import com.agentflow.mobile.core.model.WorkTaskSkillDeliveryChannel
 import com.agentflow.mobile.core.model.WorkTaskSkillDeliveryStatus
 import com.agentflow.mobile.core.model.WorkTaskSkillEvidence
@@ -144,6 +146,7 @@ import com.agentflow.mobile.core.model.isWorkTaskDetailResultMissing
 import com.agentflow.mobile.core.model.resolveWorkTaskResultBucket
 import com.agentflow.mobile.core.model.sanitizeWorkTaskEvidenceText
 import com.agentflow.mobile.core.model.summarizeWorkTaskResults
+import com.agentflow.mobile.core.model.workTaskScopeKey
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.dto.CapabilitiesSnapshotDto
@@ -223,6 +226,7 @@ import com.agentflow.mobile.ui.screens.PmWorkTasksBackBar
 import com.agentflow.mobile.ui.screens.PmWorkTasksListContent
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.ProjectSubagentsSection
+import com.agentflow.mobile.ui.screens.ProjectTab
 import com.agentflow.mobile.ui.screens.ProviderCliUpdatesReadOnlySection
 import com.agentflow.mobile.ui.screens.RegisteredHostsCard
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
@@ -2761,7 +2765,22 @@ class AndroidWiringServerTest : WiringServerCase() {
             "/api/sessions",
             """{"provider":"claude","role":"worker","autonomy":"supervised","cwd":"${workDir.absolutePath}","projectId":"$projectId","title":"Parent Session"}""",
         ).text("sessionId")
-        val device = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val deviceToken = pairedToken(MobileScope.MOBILE_STANDARD)
+        val device = Device(deviceToken, MobileScope.MOBILE_STANDARD.wire)
+        val deviceRegistry = ActiveHostRegistry().apply {
+            update(device.host.baseUrl, deviceToken, device.host.id, device.host.pairedAtEpochMs)
+        }
+        val deviceRetrofit = NetworkModule.provideRetrofit(
+            NetworkModule.provideOkHttpClient(DynamicHostInterceptor(deviceRegistry)),
+            json,
+        )
+        val deviceWorkspaceRepo = WorkspaceRepository(
+            InMemoryHostRepository(listOf(device.host), deviceToken),
+            deviceRegistry,
+            NetworkModule.provideWorkspaceApi(deviceRetrofit),
+            SessionExpiry(),
+        ) { error("unused") }
+        val deviceWorkspaceVm = WorkspaceViewModel(deviceWorkspaceRepo, DevicePrefs(RuntimeEnvironment.getApplication()))
         val child = runBlocking {
             device.sessions.createSideChat(parentId, "잠깐 질문").getOrThrow()
         }
@@ -3252,20 +3271,42 @@ class AndroidWiringServerTest : WiringServerCase() {
         )
 
         assertEquals("[경로 숨김]", sanitizeWorkTaskEvidenceText("/Users/alice/Acme Corp/Private/Plan.pdf"))
+        assertEquals("[경로 숨김]", sanitizeWorkTaskEvidenceText("/Users/alice/Acme Corp (KR)/Private/Plan.pdf"))
         assertEquals("[경로 숨김]", sanitizeWorkTaskEvidenceText("""C:\Users\Dev User\Private\Plan.pdf"""))
+        assertEquals("[경로 숨김]", sanitizeWorkTaskEvidenceText("""C:\Users\Dev User\Acme (KR)\Private\Plan.pdf"""))
+        assertEquals("[경로 숨김]", sanitizeWorkTaskEvidenceText("/Users/alice/Acme Corp/Private/Business Plan"))
         assertEquals("[경로 숨김]", sanitizeWorkTaskEvidenceText("/data/user/0/sample/files/Plan.pdf"))
+        assertEquals("[경로 숨김]", sanitizeWorkTaskEvidenceText("C:/Users/Dev User/Private/Plan.pdf"))
+        assertEquals(
+            "경로 [경로 숨김] 진행 1/3",
+            sanitizeWorkTaskEvidenceText("경로 /Users/alice/a.txt 진행 1/3"),
+        )
+        assertEquals(
+            "확인 [경로 숨김] 후 README.md 열기",
+            sanitizeWorkTaskEvidenceText("확인 /Users/alice/notes.md 후 README.md 열기"),
+        )
         assertEquals(
             "문서 [경로 숨김] 확인",
             sanitizeWorkTaskEvidenceText("문서 /Users/alice/Acme Corp/Private/Plan.pdf 확인"),
         )
+        assertEquals(
+            "실패 ([경로 숨김])",
+            sanitizeWorkTaskEvidenceText("실패 (/Users/alice/Acme Corp (KR)/Private/Plan.pdf)"),
+        )
 
         val noticeEvents = DeskRealtimeEventParser.parseFrame(
-            """{"type":"agent.item.completed","sessionId":"$pmSessionId","payload":{"sessionId":"$pmSessionId","item":{"id":"notice-1","kind":"notice","noticeCode":"team_result_missing","level":"warning","text":"팀 결과가 빠졌을 수 있어요."}}}""",
+            """{"type":"agent.item.completed","sessionId":"$pmSessionId","payload":{"sessionId":"$pmSessionId","item":{"id":"notice-1","kind":"notice","code":"team_result_missing","level":"warning","message":"팀 결과가 빠졌을 수 있어요."}}}""",
         )
         assertEquals(1, noticeEvents.size)
         val parsedNotice = noticeEvents.single() as DeskRealtimeEvent.SessionUpdated
         assertEquals(pmSessionId, parsedNotice.sessionId)
 
+        call(
+            "PATCH",
+            "/api/settings",
+            """{"autonomy":{"ownerCap":"supervised","unattendedCap":"read_only","default":"supervised"}}""",
+        )
+        val liveDeskSnapshot = runBlocking { device.snapshots.fetchSnapshot().getOrThrow() }
         val projectPermissionDest = AppDestination.Projects(
             start = ProjectStart.MANAGE,
             projectId = projectId,
@@ -3369,9 +3410,32 @@ class AndroidWiringServerTest : WiringServerCase() {
             resolveWorkTaskResultBucket(doneWithoutResultTask, resultMissing = true),
         )
 
+        val pendingUnverifiedState = PmWorkTasksUiState(
+            hostId = device.host.id,
+            projectId = projectId,
+            parentSessionId = pmSessionId,
+            available = true,
+            snapshot = liveWorkTasks.copy(tasks = persistentListOf(doneWithoutResultTask)),
+        )
+        assertEquals(
+            WorkTaskResultVerification.PENDING,
+            pendingUnverifiedState.taskResultVerification(doneWithoutResultTask),
+        )
+        val pendingSummary = summarizeWorkTaskResults(
+            pendingUnverifiedState.tasks,
+            resultVerification = pendingUnverifiedState::taskResultVerification,
+        )
+        assertEquals(0, pendingSummary.succeeded)
+        assertEquals(1, pendingSummary.deferred)
+        assertFalse(pendingSummary.allComplete)
+
         val stubListCalls = AtomicInteger(0)
         val stubDetailCalls = AtomicInteger(0)
+        val stubResumeCalls = AtomicInteger(0)
         val stubFailWith503 = AtomicBoolean(true)
+        val stubDetailFails = AtomicBoolean(false)
+        val stubTaskInRunning = AtomicBoolean(false)
+        val stubReturnPresentResult = AtomicBoolean(false)
         val stubPmRepo = object : PmWorkTasksRepository {
             override suspend fun ensureProjectPm(projectId: String): Result<EnsureProjectPmResult> =
                 Result.failure(UnsupportedOperationException())
@@ -3387,24 +3451,49 @@ class AndroidWiringServerTest : WiringServerCase() {
                         ),
                     )
                 }
+                val listedTask = if (stubTaskInRunning.get()) {
+                    doneWithoutResultTask.copy(status = WorkTaskStatus.RUNNING, rawStatus = "running")
+                } else {
+                    doneWithoutResultTask
+                }
                 return Result.success(
                     liveWorkTasks.copy(
                         revision = "rev-same",
-                        tasks = persistentListOf(doneWithoutResultTask),
+                        tasks = persistentListOf(listedTask),
                     ),
                 )
             }
 
             override suspend fun getWorkTask(sessionId: String, taskId: String): Result<WorkTaskDetailSnapshot> {
                 stubDetailCalls.incrementAndGet()
-                return Result.success(doneWithoutResultDetail)
+                if (stubDetailFails.get()) {
+                    return Result.failure(IOException("detail read failed"))
+                }
+                val detailTask = if (stubTaskInRunning.get()) {
+                    doneWithoutResultTask.copy(status = WorkTaskStatus.RUNNING, rawStatus = "running")
+                } else {
+                    doneWithoutResultTask
+                }
+                val detailResult = if (stubReturnPresentResult.get()) {
+                    WorkTaskResult(
+                        type = WorkTaskRequestType.RESULT,
+                        rawType = "result",
+                        title = "승인 완료",
+                        content = WorkTaskRequestContent.Approval(content = "확정본"),
+                    )
+                } else {
+                    null
+                }
+                return Result.success(doneWithoutResultDetail.copy(task = detailTask, result = detailResult))
             }
 
             override suspend fun pauseWorkTask(sessionId: String, taskId: String): Result<WorkTaskItem> =
                 Result.success(doneWithoutResultTask)
 
-            override suspend fun resumeWorkTask(sessionId: String, taskId: String): Result<WorkTaskItem> =
-                Result.success(doneWithoutResultTask)
+            override suspend fun resumeWorkTask(sessionId: String, taskId: String): Result<WorkTaskItem> {
+                stubResumeCalls.incrementAndGet()
+                return Result.success(doneWithoutResultTask)
+            }
 
             override suspend fun answerWorkRequest(
                 sessionId: String,
@@ -3426,8 +3515,45 @@ class AndroidWiringServerTest : WiringServerCase() {
         await { !stubPmVm.state.value.isLoading && stubPmVm.state.value.loadErrorHttpStatus == 503 }
         assertFalse(stubPmVm.state.value.available)
         val stateAfter503 = stubPmVm.state.value
+
         stubFailWith503.set(false)
+        stubDetailFails.set(true)
         stubPmVm.refresh()
+        await {
+            stubPmVm.state.value.available &&
+                stubPmVm.state.value.taskResultVerification(doneWithoutResultTask) == WorkTaskResultVerification.FAILED
+        }
+        val failedDetailSummary = summarizeWorkTaskResults(
+            stubPmVm.state.value.tasks,
+            resultVerification = stubPmVm.state.value::taskResultVerification,
+        )
+        assertEquals(0, failedDetailSummary.succeeded)
+        assertEquals(1, failedDetailSummary.deferred)
+        assertFalse(failedDetailSummary.allComplete)
+
+        stubDetailFails.set(false)
+        stubTaskInRunning.set(true)
+        stubPmVm.refresh()
+        await { stubPmVm.state.value.tasks.singleOrNull()?.status == WorkTaskStatus.RUNNING }
+        stubPmVm.openTask(doneWithoutResultTask.id)
+        await { stubPmVm.state.value.activeDetail?.task?.status == WorkTaskStatus.RUNNING && !stubPmVm.state.value.isLoadingDetail }
+        val detailCountBeforeDoneTransition = stubDetailCalls.get()
+        stubTaskInRunning.set(false)
+        stubReturnPresentResult.set(true)
+        stubPmVm.refresh()
+        await {
+            stubDetailCalls.get() > detailCountBeforeDoneTransition &&
+                stubPmVm.state.value.taskResultVerification(doneWithoutResultTask) == WorkTaskResultVerification.PRESENT
+        }
+        val verifiedDoneSummary = summarizeWorkTaskResults(
+            stubPmVm.state.value.tasks,
+            resultVerification = stubPmVm.state.value::taskResultVerification,
+        )
+        assertEquals(1, verifiedDoneSummary.succeeded)
+        assertTrue(verifiedDoneSummary.allComplete)
+
+        stubReturnPresentResult.set(false)
+        stubPmVm.forceRefreshAfterReconnect()
         await {
             stubPmVm.state.value.available &&
                 stubPmVm.state.value.loadError == null &&
@@ -3436,7 +3562,7 @@ class AndroidWiringServerTest : WiringServerCase() {
         }
         val missingSummary = summarizeWorkTaskResults(
             stubPmVm.state.value.tasks,
-            isResultMissing = stubPmVm.state.value::isTaskResultMissing,
+            resultVerification = stubPmVm.state.value::taskResultVerification,
         )
         assertEquals(0, missingSummary.succeeded)
         assertEquals(1, missingSummary.missing)
@@ -3466,9 +3592,20 @@ class AndroidWiringServerTest : WiringServerCase() {
             offline = false,
             estopActive = false,
             hostMode = HostMode.NORMAL,
+            isSessionArchived = true,
             onMutated = { pmCrossRefreshCount.incrementAndGet() },
         )
-        await { pmCrossRefreshCount.get() == 1 }
+        assertEquals(0, stubResumeCalls.get())
+        assertEquals(0, pmCrossRefreshCount.get())
+        stubPmVm.resumeTask(
+            taskId = doneWithoutResultTask.id,
+            offline = false,
+            estopActive = false,
+            hostMode = HostMode.NORMAL,
+            isSessionArchived = false,
+            onMutated = { pmCrossRefreshCount.incrementAndGet() },
+        )
+        await { pmCrossRefreshCount.get() == 1 && stubResumeCalls.get() == 1 }
 
         val recordedVmRetryCalls = mutableListOf<Pair<String, List<String>?>>()
         val stubSwarmRepo = object : SwarmBatchRepository {
@@ -3541,6 +3678,7 @@ class AndroidWiringServerTest : WiringServerCase() {
         val recordedBulkRetries = mutableListOf<Pair<String, List<String>?>>()
         val recordedTaskResumes = mutableListOf<String>()
         val recordedWorkTasksRefreshes = AtomicInteger(0)
+        val recordedUsageOpens = AtomicInteger(0)
         val evidenceDir = (
             System.getenv("AF_BATCH4_EVIDENCE_DIR")
                 ?: System.getProperty("af.batch4.evidence.dir")
@@ -3554,6 +3692,7 @@ class AndroidWiringServerTest : WiringServerCase() {
         var pmCanContinue by mutableStateOf(false)
         var backBarTask by mutableStateOf(needsReviewStoppedTask)
         var swarmCanEdit by mutableStateOf(true)
+        var swarmArchived by mutableStateOf(false)
         var swarmWorkTasksOverride by mutableStateOf(
             PmWorkTasksUiState(
                 hostId = device.host.id,
@@ -3604,6 +3743,63 @@ class AndroidWiringServerTest : WiringServerCase() {
                         color = AgentFlowTokens.colors.bg,
                     ) {
                         key(batch4Surface) {
+                        if (batch4Surface == "unblock_permission_limits") {
+                            SettingsScreen(
+                                start = SettingsStart.ACCESS,
+                                host = device.host,
+                                serverVersion = liveDeskSnapshot.serverVersion,
+                                reachable = true,
+                                prefs = DevicePrefsState(),
+                                onNotifications = {},
+                                onReadAloud = {},
+                                onQuietHours = {},
+                                onQuietRange = { _, _ -> },
+                                onDisplayMode = {},
+                                onFollowUps = {},
+                                onProjects = {},
+                                onSchedules = {},
+                                onBots = {},
+                                writable = true,
+                                workspace = deviceWorkspaceVm,
+                                onOpenScope = {},
+                                onOpenUsage = { recordedUsageOpens.incrementAndGet() },
+                                onOpenIncidents = {},
+                                onOpenReference = {},
+                                onOpenPairing = {},
+                                onSignOut = {},
+                                devices = Loadable.Loaded(DeviceOverview(emptyList(), apnsEnabled = false, fcmEnabled = false)),
+                                nowMs = System.currentTimeMillis(),
+                                onLoadDevices = {},
+                                onRevokeCurrentDevice = {},
+                                onRegisterBiometric = {},
+                                onBack = {},
+                                updatesState = UpdatesUiState(),
+                                onRefreshUpdates = {},
+                            )
+                        } else if (batch4Surface == "unblock_project_permission") {
+                            WorkspaceScreen(
+                                host = device.host,
+                                snapshot = liveDeskSnapshot,
+                                splitProjects = false,
+                                selected = projectId,
+                                onSelectProject = {},
+                                online = true,
+                                scope = device.host.scope,
+                                workspace = deviceWorkspaceVm,
+                                onRefresh = {},
+                                onSearch = {},
+                                onRequest = {},
+                                onSession = { _, _ -> },
+                                onEvidence = {},
+                                onModels = { Result.success(emptyList()) },
+                                start = ProjectStart.MANAGE,
+                                initialTab = ProjectTab.ENV,
+                                onBack = {},
+                                onOpenDrawer = {},
+                                onAllWork = {},
+                                lastReadEpochMs = 0L,
+                            )
+                        } else {
                         Column(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -3675,6 +3871,9 @@ class AndroidWiringServerTest : WiringServerCase() {
                                             parentSessionId = pmSessionId,
                                             available = true,
                                             snapshot = batch4TasksSnapshot,
+                                            resultVerificationByTaskKey = persistentMapOf(
+                                                workTaskScopeKey(doneTask) to WorkTaskResultVerification.PRESENT,
+                                            ),
                                         ),
                                         activeSessionId = pmSessionId,
                                         showHeader = true,
@@ -3778,7 +3977,7 @@ class AndroidWiringServerTest : WiringServerCase() {
                                             canEdit = swarmCanEdit,
                                             batches = persistentListOf(ssotBatch),
                                         ),
-                                        canEdit = swarmCanEdit,
+                                        canEdit = swarmCanEdit && !swarmArchived,
                                         authExpired = false,
                                         isOffline = false,
                                         estopActive = false,
@@ -3791,7 +3990,12 @@ class AndroidWiringServerTest : WiringServerCase() {
                                         onUnblock = { clickedUnblocks += it },
                                         workTasksState = swarmWorkTasksOverride,
                                         onRefreshWorkTasks = { recordedWorkTasksRefreshes.incrementAndGet() },
-                                        onResumeWorkTask = { recordedTaskResumes += it.id },
+                                        onResumeWorkTask = if (!swarmArchived) {
+                                            { recordedTaskResumes += it.id }
+                                        } else {
+                                            null
+                                        },
+                                        isArchived = swarmArchived,
                                     )
                                 }
                                 "swarm_ssot_review_and_missing" -> {
@@ -3850,6 +4054,7 @@ class AndroidWiringServerTest : WiringServerCase() {
                                     )
                                 }
                             }
+                        }
                         }
                         }
                     }
@@ -3995,6 +4200,16 @@ class AndroidWiringServerTest : WiringServerCase() {
 
         compose.runOnIdle {
             swarmCanEdit = true
+            swarmArchived = true
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("swarm-plan-blocked-note").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("swarm-plan-retry-batch-ssot").performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithTag("swarm-slice-retry-s-failed").performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithTag("swarm-slice-retry-s-no-result").performScrollTo().assertIsNotEnabled()
+
+        compose.runOnIdle {
+            swarmArchived = false
             batch4Surface = "swarm_ssot_review_and_missing"
         }
         compose.waitForIdle()
@@ -4012,6 +4227,27 @@ class AndroidWiringServerTest : WiringServerCase() {
         compose.onNode(
             hasTestTag("pm-task-child-status-mate-priority-team-stopped") and hasText("확인할 수 없음"),
         ).performScrollTo().assertIsDisplayed()
+
+        compose.runOnIdle { batch4Surface = "unblock_permission_limits" }
+        compose.waitForIdle()
+        compose.waitUntil(5_000L) {
+            compose.onAllNodesWithTag("settings-permission-owner-cap").fetchSemanticsNodes().isNotEmpty()
+        }
+        captureBatch4Pair("batch4-permission-limits")
+        compose.onNodeWithTag("settings-permission-limits-section").assertIsDisplayed()
+        compose.onNode(
+            hasTestTag("settings-permission-owner-cap") and hasAnyDescendant(hasText("승인 후 수정")),
+        ).assertIsDisplayed()
+        compose.onNode(
+            hasTestTag("settings-permission-unattended-cap") and hasAnyDescendant(hasText("읽기 전용")),
+        ).assertIsDisplayed()
+        compose.onNodeWithTag("settings-permission-usage-limits").performClick()
+        assertEquals(1, recordedUsageOpens.get())
+
+        compose.runOnIdle { batch4Surface = "unblock_project_permission" }
+        compose.waitForIdle()
+        compose.onNodeWithText("새 세션 기본값").assertIsDisplayed()
+        compose.onNodeWithText("실행 권한").assertIsDisplayed()
 
         assertEquals(
             listOf(WorkTaskUnblockTarget.PROJECT_PERMISSION, WorkTaskUnblockTarget.PERMISSION_LIMITS),

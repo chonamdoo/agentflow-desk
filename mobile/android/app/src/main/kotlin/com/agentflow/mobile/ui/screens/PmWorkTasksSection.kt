@@ -81,6 +81,7 @@ import com.agentflow.mobile.core.model.WorkTaskPmSummary
 import com.agentflow.mobile.core.model.WorkTaskRequestContent
 import com.agentflow.mobile.core.model.WorkTaskRequestDetail
 import com.agentflow.mobile.core.model.WorkTaskRequestType
+import com.agentflow.mobile.core.model.WorkTaskResultVerification
 import com.agentflow.mobile.core.model.WorkTaskSkillDeliveryChannel
 import com.agentflow.mobile.core.model.WorkTaskSkillDeliveryStatus
 import com.agentflow.mobile.core.model.WorkTaskSkillEvidence
@@ -89,8 +90,8 @@ import com.agentflow.mobile.core.model.WorkTaskTeamState
 import com.agentflow.mobile.core.model.WorkTaskTeamSummary
 import com.agentflow.mobile.core.model.WorkTaskTodoProgress
 import com.agentflow.mobile.core.model.WorkTaskUnblockTarget
-import com.agentflow.mobile.core.model.isWorkTaskDetailResultMissing
 import com.agentflow.mobile.core.model.resolveScopedSkillEvidence
+import com.agentflow.mobile.core.model.resolveWorkTaskDetailResultVerification
 import com.agentflow.mobile.core.model.resolveWorkTaskEvidence
 import com.agentflow.mobile.core.model.sanitizeWorkTaskEvidenceText
 import com.agentflow.mobile.core.model.splitApprovedWorkTaskPlans
@@ -353,14 +354,14 @@ fun PmWorkTasksBackBar(
 @Composable
 private fun PmWorkTaskResultsSummaryCard(
     tasks: List<WorkTaskItem>,
-    isResultMissing: (WorkTaskItem) -> Boolean = { false },
+    resultVerification: (WorkTaskItem) -> WorkTaskResultVerification = { WorkTaskResultVerification.PRESENT },
     modifier: Modifier = Modifier,
 ) {
     val (current, earlier) = splitApprovedWorkTaskPlans(tasks)
     if (current.isEmpty()) return
     val tokens = AgentFlowTokens.colors
-    val counts = summarizeWorkTaskResults(current, isResultMissing)
-    val earlierCounts = summarizeWorkTaskResults(earlier, isResultMissing)
+    val counts = summarizeWorkTaskResults(current, resultVerification)
+    val earlierCounts = summarizeWorkTaskResults(earlier, resultVerification)
     val hasEarlier = earlier.isNotEmpty()
     val gateLabel = if (hasEarlier) "최근 계획 완료" else "전체 완료"
     val shape = RoundedCornerShape(AgentFlowRadius.md)
@@ -589,7 +590,7 @@ fun PmWorkTasksListContent(
     val pmSummary = state.snapshot?.pm
     val needsCount = tasks.count { it.displayStatusTone == StatusTone.NEEDS }
     val runningCount = tasks.count { it.displayStatusTone == StatusTone.RUNNING }
-    val buckets = summarizeWorkTaskResults(tasks, state::isTaskResultMissing)
+    val buckets = summarizeWorkTaskResults(tasks, state::taskResultVerification)
     val filtered = state.filteredTasks
 
     Column(
@@ -632,7 +633,7 @@ fun PmWorkTasksListContent(
         if (tasks.isNotEmpty()) {
             PmWorkTaskResultsSummaryCard(
                 tasks = tasks,
-                isResultMissing = state::isTaskResultMissing,
+                resultVerification = state::taskResultVerification,
             )
             Row(
                 modifier = Modifier
@@ -704,7 +705,10 @@ fun PmWorkTasksListContent(
                     filtered.forEach { task ->
                         val isActive = task.id == state.activeTaskId ||
                             (activeSessionId != null && task.sessionId == activeSessionId)
-                        val evidence = resolveWorkTaskEvidence(task, resultMissing = state.isTaskResultMissing(task))
+                        val evidence = resolveWorkTaskEvidence(
+                            task = task,
+                            resultVerification = state.taskResultVerification(task),
+                        )
                         val taskBusy = task.id in state.inFlightTaskIds
                         val limitStopped = task.team?.isLimitStopped == true
                         val continueBlockedReason = if (limitStopped) {
@@ -1168,8 +1172,12 @@ private fun WorkTaskEvidenceSection(
 ) {
     val tokens = AgentFlowTokens.colors
     val detailUnverified = !scopeMatches || readError || detail == null
-    val resultMissing = !detailUnverified && isWorkTaskDetailResultMissing(task, detail)
-    val evidence = resolveWorkTaskEvidence(task, resultMissing = resultMissing)
+    val resultVerification = when {
+        readError -> WorkTaskResultVerification.FAILED
+        detailUnverified -> WorkTaskResultVerification.PENDING
+        else -> resolveWorkTaskDetailResultVerification(task, detail)
+    }
+    val evidence = resolveWorkTaskEvidence(task, resultVerification = resultVerification)
     val isChecks = task.completion == WorkTaskCompletion.CHECKS
     val scopedSkillEvidence = resolveScopedSkillEvidence(
         evidence = task.skillEvidence,

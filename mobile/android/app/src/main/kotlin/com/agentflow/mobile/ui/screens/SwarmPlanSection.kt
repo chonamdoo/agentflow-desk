@@ -74,9 +74,11 @@ internal fun swarmPlanBlockedReason(
     isOffline: Boolean,
     estopActive: Boolean,
     hostMode: HostMode,
+    isArchived: Boolean = false,
 ): String? = when {
     authExpired -> "기기 인증이 만료되어 계획을 변경할 수 없습니다."
     isOffline -> "오프라인 상태에서는 계획을 변경할 수 없습니다."
+    isArchived -> "보관된 대화에서는 계획을 변경하거나 재시도할 수 없습니다."
     hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING ->
         "호스트 점검 중에는 계획을 변경할 수 없습니다."
     !canEdit -> "보기만 권한(mobile:readonly)에서는 계획 조회만 가능합니다."
@@ -174,6 +176,7 @@ internal fun SwarmPlanSection(
     workTasksState: PmWorkTasksUiState? = null,
     onRefreshWorkTasks: (() -> Unit)? = null,
     onResumeWorkTask: ((WorkTaskItem) -> Unit)? = null,
+    isArchived: Boolean = false,
 ) {
     val activeWorkTasks = workTasksState?.takeIf { it.available || it.loadError != null }
     val sharedTasks = activeWorkTasks?.takeIf { it.available }?.snapshot?.tasks
@@ -193,18 +196,20 @@ internal fun SwarmPlanSection(
     var rejectingBatch by remember(state.hostId, state.projectId) { mutableStateOf<SwarmBatch?>(null) }
     var activeRejectAlertSpec by remember { mutableStateOf<NaraAlertSpec?>(null) }
 
-    val effectiveCanEdit = canEdit && state.canEdit
+    val effectiveCanEdit = canEdit && state.canEdit && !isArchived
     val blockedReason = swarmPlanBlockedReason(
         canEdit = effectiveCanEdit,
         authExpired = authExpired,
         isOffline = isOffline,
         estopActive = estopActive,
         hostMode = hostMode,
+        isArchived = isArchived,
     )
     val canMutateNormal = blockedReason == null && hostMode == HostMode.NORMAL
     val canReject = effectiveCanEdit &&
         !authExpired &&
         !isOffline &&
+        !isArchived &&
         (hostMode == HostMode.NORMAL || hostMode == HostMode.BOOT_HOLD)
 
     val latestBatches by rememberUpdatedState(state.batches)

@@ -666,9 +666,17 @@ data class ModelsSettingsDto(
 )
 
 @Serializable
+data class AutonomySettingsDto(
+    val ownerCap: String? = null,
+    val unattendedCap: String? = null,
+    val default: String? = null,
+)
+
+@Serializable
 data class DeskSettingsDto(
     val providers: ProvidersSettingsDto = ProvidersSettingsDto(),
     val mobile: MobileSettingsDto = MobileSettingsDto(),
+    val autonomy: AutonomySettingsDto? = null,
     val responseStyle: ResponseStyleSettingsDto? = null,
     val compaction: CompactionSettingsDto? = null,
     val autoCompactThresholdPercent: Int? = null,

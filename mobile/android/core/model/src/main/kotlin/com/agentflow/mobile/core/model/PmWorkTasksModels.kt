@@ -715,34 +715,213 @@ private val PM_WORK_TASKS_REFRESH_ERROR_CODES = setOf(
     "estop_epoch_changed",
 )
 
-private val FILE_URL_REGEX = Regex(
-    """file:\x2F\x2F/?(?:[^\s"'`)\]|,;:/]+(?:[ \t]+[^\s"'`)\]|,;:/]+){0,4}/)*[^\s"'`)\]|,;:/]+(?:(?:[ \t]+[^\s"'`)\]|,;:/]+){1,4}\.[A-Za-z0-9]{1,8})?""",
-    RegexOption.IGNORE_CASE,
-)
-private val UNIX_PATH_REGEX = Regex(
-    """(^|[^\w./-])/(?:Users|home|tmp|var|etc|opt|private|Volumes|root|usr|srv|mnt|workspaces?|Applications|Library|data|storage|sdcard|System|run)/(?:[^\s"'`)\]|,;:/]+(?:[ \t]+[^\s"'`)\]|,;:/]+){0,4}/)*[^\s"'`)\]|,;:/]+(?:(?:[ \t]+[^\s"'`)\]|,;:/]+){1,4}\.[A-Za-z0-9]{1,8})?""",
-)
-private val HOME_PATH_REGEX = Regex(
-    """(^|[^\w./-])~/(?:[^\s"'`)\]|,;:/]+(?:[ \t]+[^\s"'`)\]|,;:/]+){0,4}/)*[^\s"'`)\]|,;:/]+(?:(?:[ \t]+[^\s"'`)\]|,;:/]+){1,4}\.[A-Za-z0-9]{1,8})?""",
-)
-private val WIN_PATH_REGEX = Regex(
-    """(^|[^\w])[A-Za-z]:[\\/](?:[^\s"'`)\]|,;:<>\\/]+(?:[ \t]+[^\s"'`)\]|,;:<>\\/]+){0,4}[\\/])*[^\s"'`)\]|,;:<>\\/]+(?:(?:[ \t]+[^\s"'`)\]|,;:<>\\/]+){1,4}\.[A-Za-z0-9]{1,8})?""",
-)
 private val EMAIL_REGEX = Regex("""[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}""")
 private val SECRET_TOKEN_REGEX = Regex(
     """\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|Bearer\s+[A-Za-z0-9._-]{16,})\b""",
 )
+private val UNIX_PATH_ROOTS = setOf(
+    "Users", "home", "tmp", "var", "etc", "opt", "private", "Volumes",
+    "root", "usr", "srv", "mnt", "workspace", "workspaces", "Applications",
+    "Library", "data", "storage", "sdcard", "System", "run",
+)
+private val PATH_TRAILING_STOPWORDS = setOf(
+    "and", "or", "to", "from", "in", "with", "for", "by", "at", "on", "of",
+    "is", "was", "are", "be", "not", "no", "if", "as", "than", "then",
+    "because", "failed", "error", "ok", "done", "after", "before", "into",
+    "via", "but", "so", "the", "a", "an",
+)
+private val PATH_KOREAN_BREAK_TOKENS = setOf(
+    "후", "전", "및", "또는", "와", "과", "을", "를", "이", "가", "은", "는",
+    "에서", "으로", "로", "의", "확인", "열기", "진행", "완료", "실패", "오류",
+)
+private val FILE_EXTENSION_REGEX = Regex("""^.+\.[A-Za-z][A-Za-z0-9]{0,7}$""")
+private val ASCII_FILENAME_TOKEN_REGEX = Regex("""^(?:[A-Za-z0-9._-]+|\([^()\r\n/\\]{1,24}\))+$""")
 
-fun sanitizeWorkTaskEvidenceText(raw: String): String = raw
-    .replace(SECRET_TOKEN_REGEX, "[비밀 숨김]")
-    .replace(FILE_URL_REGEX, "[경로 숨김]")
-    .replace(UNIX_PATH_REGEX, "$1[경로 숨김]")
-    .replace(HOME_PATH_REGEX, "$1[경로 숨김]")
-    .replace(WIN_PATH_REGEX, "$1[경로 숨김]")
-    .replace(EMAIL_REGEX, "[계정 숨김]")
+private fun isUnixBoundaryChar(ch: Char): Boolean =
+    ch.isLetterOrDigit() || ch == '_' || ch == '.' || ch == '/' || ch == '-'
+
+private fun isWinBoundaryChar(ch: Char): Boolean =
+    ch.isLetterOrDigit() || ch == '_'
+
+private fun isPathDelimiterChar(ch: Char, sep: Char): Boolean =
+    ch.isWhitespace() ||
+        ch == sep ||
+        ch == '"' ||
+        ch == '\'' ||
+        ch == '`' ||
+        ch == ')' ||
+        ch == ']' ||
+        ch == '|' ||
+        ch == ',' ||
+        ch == ';' ||
+        ch == ':' ||
+        ch == '<' ||
+        ch == '>'
+
+private fun scanPathTokenEnd(raw: String, pos: Int, sep: Char): Int {
+    var i = pos
+    while (i < raw.length) {
+        val ch = raw[i]
+        if (ch == '(') {
+            val closeLimit = minOf(raw.length, i + 26)
+            var closeIdx = -1
+            var j = i + 1
+            while (j < closeLimit) {
+                val inner = raw[j]
+                if (inner == ')' && j > i + 1) {
+                    closeIdx = j
+                    break
+                }
+                if (inner == '\r' || inner == '\n' || inner == sep || inner == '(') {
+                    break
+                }
+                j++
+            }
+            if (closeIdx > i) {
+                i = closeIdx + 1
+                continue
+            }
+            break
+        }
+        if (isPathDelimiterChar(ch, sep)) break
+        i++
+    }
+    return i
+}
+
+private fun isNumericRatioAcrossSep(raw: String, token: String, sepIdx: Int, sep: Char): Boolean {
+    if (token.isEmpty() || !token.all(Char::isDigit)) return false
+    val afterStart = sepIdx + 1
+    val afterEnd = scanPathTokenEnd(raw, afterStart, sep)
+    if (afterEnd <= afterStart) return false
+    return raw.substring(afterStart, afterEnd).all(Char::isDigit)
+}
+
+private fun scanLocalPathBody(raw: String, bodyStart: Int, sep: Char): Int {
+    var segStart = bodyStart
+    var lastCommitted = -1
+    while (segStart < raw.length) {
+        val firstEnd = scanPathTokenEnd(raw, segStart, sep)
+        if (firstEnd <= segStart) break
+        lastCommitted = firstEnd
+        val firstToken = raw.substring(segStart, firstEnd)
+        if (firstEnd < raw.length && raw[firstEnd] == sep) {
+            segStart = firstEnd + 1
+            continue
+        }
+        if (FILE_EXTENSION_REGEX.matches(firstToken)) {
+            return lastCommitted
+        }
+        var cursor = firstEnd
+        var foundDirSep = -1
+        var extEnd = -1
+        var asciiTailEnd = -1
+        var asciiChainOpen = ASCII_FILENAME_TOKEN_REGEX.matches(firstToken)
+        var words = 0
+        while (words < 4 && cursor < raw.length && (raw[cursor] == ' ' || raw[cursor] == '\t')) {
+            var nextStart = cursor
+            while (nextStart < raw.length && (raw[nextStart] == ' ' || raw[nextStart] == '\t')) {
+                nextStart++
+            }
+            val nextEnd = scanPathTokenEnd(raw, nextStart, sep)
+            if (nextEnd <= nextStart) break
+            val token = raw.substring(nextStart, nextEnd)
+            if (token in PATH_KOREAN_BREAK_TOKENS) break
+            if (nextEnd < raw.length && raw[nextEnd] == sep) {
+                if (isNumericRatioAcrossSep(raw, token, nextEnd, sep)) break
+                foundDirSep = nextEnd
+                break
+            }
+            if (FILE_EXTENSION_REGEX.matches(token)) {
+                extEnd = nextEnd
+                break
+            }
+            if (asciiChainOpen &&
+                ASCII_FILENAME_TOKEN_REGEX.matches(token) &&
+                token.lowercase() !in PATH_TRAILING_STOPWORDS &&
+                !token.all(Char::isDigit)
+            ) {
+                asciiTailEnd = nextEnd
+            } else {
+                asciiChainOpen = false
+            }
+            cursor = nextEnd
+            words++
+        }
+        if (foundDirSep >= 0) {
+            lastCommitted = foundDirSep
+            segStart = foundDirSep + 1
+            continue
+        }
+        if (extEnd > lastCommitted) return extEnd
+        if (asciiTailEnd > lastCommitted) return asciiTailEnd
+        return lastCommitted
+    }
+    return lastCommitted
+}
+
+private fun matchLocalPathEnd(raw: String, i: Int): Int {
+    if (raw.regionMatches(i, "file://", 0, 7, ignoreCase = true)) {
+        var bodyStart = i + 7
+        if (bodyStart < raw.length && raw[bodyStart] == '/') bodyStart++
+        return scanLocalPathBody(raw, bodyStart, '/')
+    }
+    if (i + 2 < raw.length &&
+        raw[i].isLetter() &&
+        raw[i + 1] == ':' &&
+        (raw[i + 2] == '\\' || raw[i + 2] == '/') &&
+        (i == 0 || !isWinBoundaryChar(raw[i - 1]))
+    ) {
+        return scanLocalPathBody(raw, i + 3, raw[i + 2])
+    }
+    if (i + 1 < raw.length &&
+        raw[i] == '~' &&
+        raw[i + 1] == '/' &&
+        (i == 0 || !isUnixBoundaryChar(raw[i - 1]))
+    ) {
+        return scanLocalPathBody(raw, i + 2, '/')
+    }
+    if (raw[i] == '/' && (i == 0 || !isUnixBoundaryChar(raw[i - 1]))) {
+        val slashAfterRoot = raw.indexOf('/', i + 1)
+        if (slashAfterRoot > i + 1) {
+            val rootName = raw.substring(i + 1, slashAfterRoot)
+            if (rootName in UNIX_PATH_ROOTS) {
+                return scanLocalPathBody(raw, slashAfterRoot + 1, '/')
+            }
+        }
+    }
+    return -1
+}
+
+private fun redactLocalPaths(raw: String): String {
+    val out = StringBuilder(raw.length)
+    var i = 0
+    while (i < raw.length) {
+        val pathEnd = matchLocalPathEnd(raw, i)
+        if (pathEnd > i) {
+            out.append("[경로 숨김]")
+            i = pathEnd
+        } else {
+            out.append(raw[i])
+            i++
+        }
+    }
+    return out.toString()
+}
+
+fun sanitizeWorkTaskEvidenceText(raw: String): String =
+    redactLocalPaths(raw.replace(SECRET_TOKEN_REGEX, "[비밀 숨김]"))
+        .replace(EMAIL_REGEX, "[계정 숨김]")
+
+enum class WorkTaskResultVerification {
+    PENDING,
+    FAILED,
+    PRESENT,
+    MISSING,
+}
 
 fun workTaskScopeKey(task: WorkTaskItem): String =
-    "${task.id}|${task.batchId}|${task.attempt}|${task.sessionId.orEmpty()}"
+    "${task.id}|${task.batchId}|${task.attempt}|${task.sessionId.orEmpty()}|${task.status.wire}"
 
 fun isWorkTaskDetailResultMissing(
     task: WorkTaskItem,
@@ -758,9 +937,23 @@ fun isWorkTaskDetailResultMissing(
             result.choice == null)
 }
 
+fun resolveWorkTaskDetailResultVerification(
+    task: WorkTaskItem,
+    detail: WorkTaskDetailSnapshot?,
+): WorkTaskResultVerification {
+    if (detail == null || workTaskScopeKey(detail.task) != workTaskScopeKey(task)) {
+        return WorkTaskResultVerification.PENDING
+    }
+    return if (isWorkTaskDetailResultMissing(task, detail)) {
+        WorkTaskResultVerification.MISSING
+    } else {
+        WorkTaskResultVerification.PRESENT
+    }
+}
+
 fun resolveWorkTaskResultBucket(
     task: WorkTaskItem,
-    resultMissing: Boolean = false,
+    resultVerification: WorkTaskResultVerification = WorkTaskResultVerification.PRESENT,
 ): WorkTaskResultBucket {
     val tone = task.displayStatusTone
     if (tone == StatusTone.FAILED || task.status == WorkTaskStatus.FAILED) {
@@ -772,20 +965,29 @@ fun resolveWorkTaskResultBucket(
     }
     if (tone == StatusTone.DONE) {
         if (task.completion == WorkTaskCompletion.UNKNOWN) return WorkTaskResultBucket.DEFERRED
-        if (task.completion == WorkTaskCompletion.CHECKS && task.runId.isNullOrBlank()) {
-            return WorkTaskResultBucket.MISSING
+        if (task.completion == WorkTaskCompletion.CHECKS) {
+            return if (task.runId.isNullOrBlank()) WorkTaskResultBucket.MISSING else WorkTaskResultBucket.SUCCEEDED
         }
-        if (resultMissing && task.completion != WorkTaskCompletion.CHECKS) {
-            return WorkTaskResultBucket.MISSING
+        return when (resultVerification) {
+            WorkTaskResultVerification.PRESENT -> WorkTaskResultBucket.SUCCEEDED
+            WorkTaskResultVerification.MISSING -> WorkTaskResultBucket.MISSING
+            WorkTaskResultVerification.PENDING, WorkTaskResultVerification.FAILED -> WorkTaskResultBucket.DEFERRED
         }
-        return WorkTaskResultBucket.SUCCEEDED
     }
     return WorkTaskResultBucket.DEFERRED
 }
 
+fun resolveWorkTaskResultBucket(
+    task: WorkTaskItem,
+    resultMissing: Boolean,
+): WorkTaskResultBucket = resolveWorkTaskResultBucket(
+    task = task,
+    resultVerification = if (resultMissing) WorkTaskResultVerification.MISSING else WorkTaskResultVerification.PRESENT,
+)
+
 fun resolveWorkTaskEvidence(
     task: WorkTaskItem,
-    resultMissing: Boolean = false,
+    resultVerification: WorkTaskResultVerification = WorkTaskResultVerification.PRESENT,
 ): WorkTaskEvidenceSummary {
     val tone = task.displayStatusTone
     val reason = task.reason?.trim()?.lowercase()
@@ -793,8 +995,10 @@ fun resolveWorkTaskEvidence(
     val isChoice = task.completion == WorkTaskCompletion.HUMAN_CHOICE
     val isApproval = task.completion == WorkTaskCompletion.HUMAN_APPROVAL
     val isSend = reason == "send" || reason == "send_check"
-    val doneWithoutResult = resultMissing && tone == StatusTone.DONE && !isChecks
-    val bucket = resolveWorkTaskResultBucket(task, resultMissing = resultMissing)
+    val doneWithoutResult = resultVerification == WorkTaskResultVerification.MISSING && tone == StatusTone.DONE && !isChecks
+    val doneResultUnverified = (resultVerification == WorkTaskResultVerification.PENDING ||
+        resultVerification == WorkTaskResultVerification.FAILED) && tone == StatusTone.DONE && !isChecks
+    val bucket = resolveWorkTaskResultBucket(task, resultVerification = resultVerification)
 
     val workKindLabel = when {
         isChecks -> "코드 작업"
@@ -817,6 +1021,8 @@ fun resolveWorkTaskEvidence(
         }
         isChoice || isApproval -> when {
             doneWithoutResult -> "결과 없음"
+            doneResultUnverified ->
+                if (resultVerification == WorkTaskResultVerification.FAILED) "결과 확인 실패" else "결과 확인 대기"
             tone == StatusTone.DONE -> if (isChoice) "선택 완료" else "승인 완료"
             reason == "provider_mcp_unsupported" -> "제출 불가"
             reason == "no_result" -> "결과 없음"
@@ -833,13 +1039,15 @@ fun resolveWorkTaskEvidence(
         reason == "unsupported_af_coding_provider" -> "실행기 미지원" to StatusTone.FAILED
         reason in setOf("provider_disabled", "unknown_provider", "provider_not_selected") ->
             "실행기 확인 필요" to StatusTone.NEEDS
-        (isChoice || isApproval) && (reason == "result" || (tone == StatusTone.DONE && !doneWithoutResult)) ->
+        (isChoice || isApproval) && (reason == "result" || (tone == StatusTone.DONE && !doneWithoutResult && !doneResultUnverified)) ->
             "지원함" to StatusTone.DONE
         else -> "미확인" to StatusTone.IDLE
     }
 
     val nextAction = when {
         doneWithoutResult -> "결과 없음 · 직접 확인 필요"
+        doneResultUnverified ->
+            if (resultVerification == WorkTaskResultVerification.FAILED) "최신 결과를 다시 확인해 주세요." else "상세 결과를 확인하는 중이에요."
         bucket == WorkTaskResultBucket.FAILED ->
             if (task.canResume) "실패한 작업만 다시 시도" else "재시도 불가 · 사유 확인 필요"
         reason == "provider_mcp_unsupported" -> "결과 제출 불가 · 지원 실행기 필요"
@@ -921,14 +1129,14 @@ fun splitApprovedWorkTaskPlans(
 
 fun summarizeWorkTaskResults(
     tasks: List<WorkTaskItem>,
-    isResultMissing: (WorkTaskItem) -> Boolean = { false },
+    resultVerification: (WorkTaskItem) -> WorkTaskResultVerification = { WorkTaskResultVerification.PRESENT },
 ): WorkTaskResultsSummary {
     var succeeded = 0
     var failed = 0
     var deferred = 0
     var missing = 0
     tasks.forEach { task ->
-        when (resolveWorkTaskResultBucket(task, resultMissing = isResultMissing(task))) {
+        when (resolveWorkTaskResultBucket(task, resultVerification = resultVerification(task))) {
             WorkTaskResultBucket.SUCCEEDED -> succeeded += 1
             WorkTaskResultBucket.FAILED -> failed += 1
             WorkTaskResultBucket.DEFERRED -> deferred += 1
