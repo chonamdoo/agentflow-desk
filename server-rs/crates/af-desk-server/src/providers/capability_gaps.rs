@@ -790,6 +790,17 @@ async fn check_capability_wiring<A: ProviderAdapter + Sync>(
             let cfg_path = data_dir.join("probe-ro-mcp.json");
             let cfg_text = cfg_path.display().to_string();
             let mut req = req_with(env.read_only, IsolationScope::Bot);
+            req.routing = Some(crate::agy_routing::RoutingToolset::Room(
+                crate::agy_routing::RoomRouteSpec {
+                    enable_room_route: true,
+                    handoff_targets: Vec::new(),
+                    allow_complete: true,
+                    allow_summary: true,
+                    allow_readonly_lookup: true,
+                    allow_action_proposal: true,
+                    grounding: None,
+                },
+            ));
             req.readonly_mcp = Some(ReadOnlyMcpAttachment {
                 url: "http://127.0.0.1:9/ro".to_string(),
                 token: "probe-token".to_string(),
@@ -806,14 +817,14 @@ async fn check_capability_wiring<A: ProviderAdapter + Sync>(
                     transport_contains_needle(&transport, "af_probe_ro")
                         || transport_contains_needle(&transport, &cfg_text)
                 }
-                TurnTransport::AcpSession { plan, .. } => plan.readonly_mcp.is_some(),
+                TurnTransport::AcpSession { plan, .. } => plan.routing == req.routing,
             };
             if !wired {
                 record_unwired(
                     problems,
                     id,
                     key.as_str(),
-                    "bot launch dropped readonly_mcp",
+                    "bot launch dropped room MCP tools",
                 );
             }
         }

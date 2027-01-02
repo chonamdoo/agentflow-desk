@@ -496,6 +496,7 @@ pub(crate) fn deny_login_dirs(args: &mut Vec<String>, run: &LoginDenyRun<'_>) ->
 }
 
 impl ProviderAdapter for GrokAdapter {
+    const ROOM_MCP_REQUIRES_TOOLS: bool = true;
     const QUESTION_MCP: Option<super::question_mcp::Channel> =
         Some(super::question_mcp::Channel::Acp);
     const TEXT_ONLY_ONE_SHOT_EFFORT: Option<&'static str> = Some("low");
@@ -605,7 +606,7 @@ impl ProviderAdapter for GrokAdapter {
             output: TurnOutput::AcpEvents,
         },
         capabilities: Capabilities {
-            room_routing: BotRouting::ResponseTags,
+            room_routing: BotRouting::DeskMcpTools,
             bot_routing: BotRouting::ResponseTags,
             auto_fallback: true,
             auto_fallback_priority: Some(4),
@@ -1120,6 +1121,11 @@ impl TurnLauncher for GrokAdapter {
         let plan = self.permission_plan(request.permission);
         let no_tools = request.permission.profile() == ToolProfile::NoTools
             || request.permission.policy() == TurnPermissionPolicy::UnattendedReject;
+        let routing = request.routing.as_ref().filter(|tools| {
+            !no_tools
+                && request.isolation == IsolationScope::Bot
+                && matches!(tools, crate::agy_routing::RoutingToolset::Room(_))
+        });
         let clean_resume = (!no_tools)
             .then_some(request.resume_token)
             .flatten()
@@ -1139,6 +1145,9 @@ impl TurnLauncher for GrokAdapter {
             env.insert(key.to_string(), "false".to_string());
         }
         for tool in plan.denied_tools {
+            if routing.is_some() && *tool == "MCPTool" {
+                continue;
+            }
             args.extend(["--deny".to_string(), (*tool).to_string()]);
         }
         let is_bot_write = request.permission.policy() == TurnPermissionPolicy::BotWorkspaceWrite;
@@ -1228,7 +1237,7 @@ impl TurnLauncher for GrokAdapter {
                 tool_profile: request.permission.profile(),
                 permission_policy: request.permission.policy(),
                 web_url: false,
-                routing: None,
+                routing: routing.cloned(),
                 readonly_mcp: None,
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,

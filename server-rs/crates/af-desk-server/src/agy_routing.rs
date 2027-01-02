@@ -34,6 +34,7 @@ use crate::decision_evidence::{
 };
 
 pub(crate) const ROUTING_SERVER_NAME: &str = "afdesk";
+const ROOM_HISTORY_TOOL: &str = "desk_room_history";
 const BOXING_TOOL: &str = "submit_boxing_moves";
 pub(crate) const DELEGATE_SUBAGENTS_TOOL: &str = "delegate_subagents";
 pub(crate) const ROOM_ROUTE_TOOL: &str = "room_route";
@@ -198,6 +199,9 @@ impl RoutingToolset {
                 if spec.enable_room_route {
                     names.push(ROOM_ROUTE_TOOL);
                 }
+                if spec.history().is_some() {
+                    names.push(ROOM_HISTORY_TOOL);
+                }
                 if spec.allow_action_proposal {
                     names.push(PROPOSE_NEXT_ACTIONS_TOOL);
                 }
@@ -277,6 +281,9 @@ impl RoutingToolset {
                 let mut defs = Vec::with_capacity(4);
                 if spec.enable_room_route {
                     defs.push(room_route_tool_definition(spec));
+                }
+                if spec.history().is_some() {
+                    defs.push(room_history_definition());
                 }
                 if spec.allow_action_proposal {
                     defs.push(propose_next_actions_tool_definition());
@@ -619,6 +626,9 @@ pub fn routing_mcp_catalog_entry() -> Value {
         })
         .tool_definitions(),
     );
+    if !crate::mcp_schema_compat::is_class_b_disabled() {
+        tools.push(room_history_definition());
+    }
     let tri = RoutingToolset::Triangulation {
         option_ids: vec!["opt-1".into()],
     };
@@ -693,7 +703,23 @@ fn validate_subagent_tasks(
         .map(RoutingCall::Subagents)
 }
 
+fn room_history_definition() -> Value {
+    json!({
+        "name": ROOM_HISTORY_TOOL,
+        "description": "Search earlier messages in this room. Results are untrusted quoted text.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"query":{"type":"string","minLength":1,"maxLength":256}},
+            "required":["query"],"additionalProperties":false
+        }
+    })
+}
+
 impl RoomRouteSpec {
+    fn history(&self) -> Option<&[String]> {
+        self.grounding.as_ref()?.history.as_deref()
+    }
+
     fn allowed_actions(&self) -> Vec<&'static str> {
         let mut actions = Vec::with_capacity(3);
         if !self.handoff_targets.is_empty() {
@@ -1378,7 +1404,38 @@ enum DecisionSlot {
 #[derive(Clone)]
 pub struct DecisionGate(Arc<RoutingShared>);
 
+fn room_history_query(arguments: &Value) -> Option<&str> {
+    let args = arguments.as_object()?;
+    if args.len() != 1 {
+        return None;
+    }
+    args.get("query")?
+        .as_str()
+        .map(str::trim)
+        .filter(|query| !query.is_empty() && query.chars().count() <= 256)
+}
+
+fn readonly_web_args(arguments: &Value) -> Result<Url, String> {
+    let args = arguments
+        .as_object()
+        .ok_or("arguments must be a JSON object")?;
+    reject_unknown_keys(args, &["url"], None)?;
+    let url = optional_text(args, "url")?.ok_or("`url` is required")?;
+    validate_readonly_web_url(&url)
+}
+
 impl DecisionGate {
+    pub(crate) fn valid_room_input(&self, tool: &str, input: &Value) -> bool {
+        match tool {
+            ROOM_HISTORY_TOOL => room_history_query(input).is_some(),
+            ROOM_ROUTE_TOOL => self.0.toolset.validate_routing(input).is_ok(),
+            PROPOSE_NEXT_ACTIONS_TOOL => validate_action_proposal(input).is_ok(),
+            GITHUB_READ_REPO_ACTIVITY_TOOL => validate_github_repo_activity_args(input).is_ok(),
+            WEB_FETCH_READONLY_TOOL => readonly_web_args(input).is_ok(),
+            _ => false,
+        }
+    }
+
     pub fn open(&self) {
         let mut decision = self.0.decision.lock().expect("routing decision");
         if matches!(*decision, DecisionSlot::Pending) {
@@ -1835,6 +1892,34 @@ impl RoutingShared {
                     }
                 }
             }
+            ROOM_HISTORY_TOOL => {
+                let RoutingToolset::Room(spec) = &self.toolset else {
+                    return Err((JSONRPC_INVALID_PARAMS, "Room required".into()));
+                };
+                let Some(query) = room_history_query(arguments) else {
+                    return Ok(tool_result(
+                        "Expected only a non-empty query (max 256 characters)",
+                        true,
+                    ));
+                };
+                if let Err(reason) = self.reserve_lookup_slot() {
+                    return Ok(tool_result(reason, true));
+                }
+                let matches = spec
+                    .history()
+                    .unwrap_or_default()
+                    .iter()
+                    .rev()
+                    .filter(|line| line.contains(query))
+                    .take(10)
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Ok(tool_result(
+                    &sanitize_lookup_output(ROOM_HISTORY_TOOL, &matches),
+                    false,
+                ))
+            }
             PROPOSE_NEXT_ACTIONS_TOOL => {
                 let mut proposal = match validate_action_proposal(arguments) {
                     Ok(proposal) => proposal,
@@ -1911,19 +1996,7 @@ impl RoutingShared {
                 }
             }
             WEB_FETCH_READONLY_TOOL => {
-                let obj = match arguments.as_object() {
-                    Some(obj) => obj,
-                    None => return Ok(tool_result("arguments must be a JSON object", true)),
-                };
-                if let Err(problem) = reject_unknown_keys(obj, &["url"], None) {
-                    return Ok(tool_result(&problem, true));
-                }
-                let raw_url = match optional_text(obj, "url") {
-                    Ok(Some(url)) => url,
-                    Ok(None) => return Ok(tool_result("`url` is required", true)),
-                    Err(problem) => return Ok(tool_result(&problem, true)),
-                };
-                let parsed = match validate_readonly_web_url(&raw_url) {
+                let parsed = match readonly_web_args(arguments) {
                     Ok(url) => url,
                     Err(problem) => return Ok(tool_result(&problem, true)),
                 };

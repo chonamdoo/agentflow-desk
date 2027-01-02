@@ -1514,8 +1514,6 @@ mod tests {
     };
     use serde_json::json;
 
-    use crate::providers::BotRouting;
-
     use super::*;
 
     fn standard_facts() -> TodoDecisionFacts<'static> {
@@ -1583,10 +1581,7 @@ mod tests {
         );
 
         for provider in SupportedProvider::ALL {
-            let caps = provider.descriptor().capabilities;
-            let expected_scoped = matches!(caps.room_routing, BotRouting::DeskMcpTools)
-                || matches!(caps.bot_routing, BotRouting::DeskMcpTools)
-                || provider.supports_session_work_tools_mcp();
+            let expected_scoped = provider.supports_session_work_tools_mcp();
             assert_eq!(
                 todo_tracking_capability_for_provider(provider.id()).scoped_mcp,
                 expected_scoped,

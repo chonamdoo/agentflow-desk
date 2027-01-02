@@ -109,6 +109,7 @@ impl Fixture {
             {"provider":"codex","account":"default","model":"codex-test-model"},
             {"provider":"claude","account":"default","model":"claude-sonnet-5-5"},
             {"provider":"codex","account":"default","model":"gpt-6.2"},
+            {"provider":"grok","account":"default","model":"room-test"},
             {"provider":"agy","account":"default","model":"gemini-4-neon"},
             {"provider":"agy","account":"default","model":"gemini-4-neon-high"}
         ]);
@@ -324,6 +325,7 @@ for arg in "$@"; do
 done
 if [ "$provider" = "unknown" ]; then
     case "$*" in
+        *"agent --no-leader stdio"*) provider="grok" ;;
         *"acp --stdio --process-per-session"*) provider="agy" ;;
         *"--tools"*) provider="claude" ;;
         *) provider="codex" ;;
@@ -559,7 +561,10 @@ else
             *'"method":"initialize"'*)
                 printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"mcpCapabilities\":{\"http\":true}}}}"
                 ;;
-            *'"method":"session/new"'*)
+            *'"method":"_x.ai/hooks/list"'*)
+                printf '{"jsonrpc":"2.0","id":%s,"result":{"result":{"hooks":[{"name":"plugin/desk-ask-first/","matcher":"^Bash$","disabled":false},{"name":"plugin/desk-ask-first/","matcher":"^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$","disabled":false}]}}}\n' "$id" ;;
+            *'"method":"session/new"'*|*'"method":"session/resume"'*)
+                room_server=$(printf '%s' "$line" | sed -n 's/.*"name":"\(afdesk_[0-9a-f]*\)".*/\1/p')
                 url=$(printf '%s' "$line" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
                 auth=$(printf '%s' "$line" | sed -n 's/.*"value":"\(Bearer [^"]*\)".*/\1/p')
                 printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agy-conv-$count\",\"modes\":{\"availableModes\":[{\"id\":\"default\"},{\"id\":\"plan\"}]},\"configOptions\":[{\"id\":\"model\",\"options\":[{\"value\":\"gemini-4-neon\"}]},{\"id\":\"thought_level\",\"options\":[{\"value\":\"low\"},{\"value\":\"high\"}]}]}}"
@@ -582,6 +587,46 @@ else
                 printf '%s' "$line" > "$root/call-$count.prompt"
                 reply="AGY_REPLY_V$count"
                 case "$line" in
+                    *'ROOM_HISTORY_QUERY'*)
+                        listed=$(mcp '{"jsonrpc":"2.0","id":1,"method":"tools/list"}')
+                        printf '%s' "$listed" > "$root/call-$count.list"
+                        curl -q --noproxy '*' -sS -o /dev/null -w '%{http_code}' -X POST "$url" -H 'Authorization: Bearer wrong' -H 'Content-Type: application/json' --data-binary '{"jsonrpc":"2.0","id":4,"method":"tools/list"}' > "$root/call-$count.unauthorized"
+                        permission() {
+                            printf '{"jsonrpc":"2.0","id":%s,"method":"session/request_permission","params":{"sessionId":"agy-conv-%s","toolCall":{"toolCallId":"history-%s",%s},"options":[{"optionId":"yes","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]}}\n' "$1" "$count" "$1" "$3"
+                            IFS= read -r decision
+                            printf '%s' "$decision" > "$root/call-$count.$2"
+                        }
+                        history="$room_server"__desk_room_history
+                        route_tool="$room_server"__room_route
+                        probe() {
+                            permission "$1" "$2" "\"kind\":\"other\",\"title\":\"$history\",\"rawInput\":$3$4"
+                        }
+                        query='{"query":"ticket"}'
+                        probe 7103 afdesk "$query" ''
+                        permission 7104 unrelated '"kind":"other","title":"afdesk__desk_room_history","rawInput":{"query":"ticket"}'
+                        probe 7105 command '{"query":"ticket","command":"pwd"}' ''
+                        probe 7106 prompt '{"query":"ticket","prompt":"go"}' ''
+                        probe 7107 path '{"query":"ticket","file_path":"notes.txt"}' ''
+                        probe 7108 mismatch "$query" ',"name":"other"'
+                        probe 7109 team "$query" ',"_meta":{"subagentInput":{"prompt":"go"}}'
+                        probe 7110 warning "$query" ',"_meta":{"agy.security.warning":"unsafe"}'
+                        probe 7111 sensitive '{"query":"~/.ssh/id_rsa"}' ''
+                        probe 7112 room '{"query":"ticket","roomId":"other-room"}' ''
+                        probe 7113 array '[]' ''
+                        permission 7114 builtin '"kind":"read","title":"pkg/__init__.py","locations":[{"path":"pkg/__init__.py"}],"rawInput":{"file_path":"pkg/__init__.py"}'
+                        permission 7115 teammate "\"kind\":\"other\",\"name\":\"$history\",\"title\":\"spawn_subagent\",\"rawInput\":$query"
+                        permission 7116 route "\"kind\":\"other\",\"title\":\"$route_tool\",\"rawInput\":{\"summary\":\"ok\",\"command\":\"pwd\"}"
+                        mcp '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desk_room_history","arguments":{"query":"ticket","roomId":"other-room"}}}' > "$root/call-$count.foreign"
+                        found=$(mcp '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"desk_room_history","arguments":{"query":"ticket"}}}')
+                        printf '%s' "$found" > "$root/call-$count.found"
+                        case "$found" in
+                            *ticket-local*) reply="ticket-local" ;;
+                            *) reply="history-unavailable" ;;
+                        esac
+                        ;;
+                    *'MASK_HISTORY'*)
+                        reply="ticket-local-9 sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF"
+                        ;;
                     *'AGY_ROUTE_HANDOFF'*)
                         route room-route-1 '{"action":"handoff","to":"bot-b","brief":"AGY_BRIEF_FOR_REVIEW"}'
                         reply="AGY_COORDINATOR_ROUTED"
@@ -619,6 +664,149 @@ fi
     )
     .expect("write fake room provider");
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fake room provider");
+}
+
+#[tokio::test]
+async fn grok_room_history_is_scoped_to_the_active_turn() {
+    let fixture = Fixture::start().await;
+    for (id, profile) in [("reader", "read_only_explorer"), ("silent", "no_tools")] {
+        let (status, bot) = fixture
+            .request(
+                Method::POST,
+                "/api/bots",
+                json!({
+                    "botId":id,"slug":id,"displayName":id,"role":"researcher","toolProfile":profile,
+                    "state":"active","agentHarness":"grok","model":"room-test"
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{bot}");
+    }
+    for (room, member, text) in [
+        ("other-room", "silent", "ticket-private"),
+        ("my-room", "reader", "ticket-oldest"),
+    ] {
+        let (status, created) = fixture
+            .request(
+                Method::POST,
+                "/api/rooms",
+                json!({
+                    "roomId":room,"name":room,"mode":"pipeline","memberBotIds":[member],"maxHops":1
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let (status, sent) = fixture
+            .request(
+                Method::POST,
+                &format!("/api/rooms/{room}/messages"),
+                json!({"content":text}),
+            )
+            .await;
+        assert!(status.is_success(), "{sent}");
+        fixture.wait_for_room_state(room, "COMPLETED").await;
+    }
+    let silent_args = fixture.invocation(1, "argv");
+    assert!(silent_args.contains("--deny\n*\n") && silent_args.contains("--disable-web-search"));
+    let silent = fixture.invocation(1, "rpc");
+    assert!(silent.contains(r#""mcpServers":[]"#));
+    for hidden in [
+        "desk_room_history",
+        "room_route",
+        "propose_next_actions",
+        "github_read_repo_activity",
+        "web_fetch_readonly",
+    ] {
+        assert!(!silent.contains(hidden), "{hidden}");
+    }
+    for index in 0..10 {
+        let content = if index == 9 {
+            "MASK_HISTORY".to_string()
+        } else {
+            format!("ticket-local-{index}")
+        };
+        let (status, sent) = fixture
+            .request(
+                Method::POST,
+                "/api/rooms/my-room/messages",
+                json!({"content":content}),
+            )
+            .await;
+        assert!(status.is_success(), "{sent}");
+        fixture.wait_for_room_state("my-room", "COMPLETED").await;
+    }
+    let (status, sent) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms/my-room/messages",
+            json!({"content":"ROOM_HISTORY_QUERY"}),
+        )
+        .await;
+    assert!(status.is_success(), "{sent}");
+    let room = fixture.wait_for_room_state("my-room", "COMPLETED").await;
+    assert_eq!(fixture.call_count(), 13);
+    let enabled = !af_desk_server::mcp_schema_compat::is_class_b_disabled();
+    let read = |suffix| fixture.invocation(13, suffix);
+    let args = read("argv");
+    assert!(
+        !args
+            .lines()
+            .any(|arg| matches!(arg, "MCPTool" | "--disable-web-search"))
+    );
+    for required in [
+        "--deny\nBash\n",
+        "--deny\nEdit\n",
+        "--sandbox\nworkspace\n",
+        "--no-subagents",
+    ] {
+        assert!(args.contains(required), "{required}");
+    }
+    assert_eq!(read("list").contains("desk_room_history"), enabled);
+    assert_eq!(read("rpc").contains("Use `desk_room_history`"), enabled);
+    assert_eq!(read("unauthorized"), "401");
+    for denied in [
+        "unrelated",
+        "command",
+        "prompt",
+        "path",
+        "mismatch",
+        "team",
+        "warning",
+        "sensitive",
+        "room",
+        "array",
+        "teammate",
+        "route",
+    ] {
+        assert!(read(denied).contains(r#""optionId":"no""#), "{denied}");
+    }
+    assert!(read("builtin").contains(r#""optionId":"yes""#));
+    assert_eq!(read("afdesk").contains(r#""optionId":"yes""#), enabled);
+    let foreign = read("foreign");
+    assert!(
+        foreign.contains(r#""isError":true"#) || foreign.contains("Unknown tool"),
+        "{foreign}"
+    );
+    let found = read("found");
+    assert!(!foreign.contains("ticket-private") && !found.contains("ticket-private"));
+    assert!(!found.contains("sk-ant-api03") && !found.contains("ticket-oldest"));
+    assert_eq!(found.contains("REDACTED"), enabled, "{found}");
+    assert_eq!(
+        found.matches("ticket-local-").count(),
+        if enabled { 10 } else { 0 },
+        "{found}"
+    );
+    let answer = room["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(answer["provider"], "grok");
+    assert!(
+        answer["content"].as_str().unwrap().contains(if enabled {
+            "ticket-local"
+        } else {
+            "history-unavailable"
+        }),
+        "{answer}"
+    );
+    fixture.finish().await;
 }
 
 #[tokio::test]
