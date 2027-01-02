@@ -819,6 +819,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 | `encrypted-remote` (옵트인, 기본 비활성, `ADR-0044`) | 기존 Desk HTTP 서버 루프백 유지(가짜 루프백 생성·`127.0.0.1:4317` 직접 프록시 금지) | 승인된 Web·Mac GPUI·iOS·Android 및 원격 실행/QA 노드(기존 `tailscale-remote`·`ssh-attach` 유지) | 호스트가 시작한 서울(`asia-northeast3`) 아웃바운드 E2EE 연결(`Noise_IK_25519_AESGCM_SHA256`), 고정 호스트 공개키 + P-256 기기 키(네이티브: iOS Secure Enclave·Android StrongBox/TEE·Mac Keychain Secure Enclave 하드웨어 보호 키; Web: 비내보내기 `SubtleCrypto`/Passkey 결속 키; 검증 불가·비보호 키 거절; QR 1회용 128비트/2분 또는 승인 기기 서명), 연결별 임시 키; 설치 토큰 호스트 외부 전달·내부 주입 금지 | 기본 `mobile:readonly`(호스트 명시 승인 시 `desktop:attach`·`mobile:standard`·`qa:node`·범위 제한 worker lease 분리 부여), 허용 프로젝트 범위의 REST·WS·SSE 다중화(`nara-remote-v1`), `normal` 모드 정책 범위 허용(`boot-hold`에서는 읽기 전용 조회만 유지하고 신규 등록·변경 거절), `clientMessageId` 멱등성·저장 커서(`seq` / `Last-Event-ID`) 재생 | 공인 인바운드 포트 개방(0개 유지), `quarantine`·`adopting` 상태의 중계 등록 및 데이터 연결, `boot-hold` 중 신규 중계 등록·변경 요청(fail-closed, `normal` 복귀 전 거절), 검증 불가·비보호 기기 키 수락, 기존 원격 거절 목록(`/mcp`, `/runner/*`, `/api/shutdown`, `/api/secrets`, `/api/network` 관리, `/api/files`, `/api/directories`, `/api/fs`, `/api/lsp/*`, `/ws/pty`, 미등록 신규 경로), 클라이언트 지정 `Host`/`Origin`/`Cookie`/`Authorization`/`Forwarded`/`X-Forwarded-*`/`Connection`/`Transfer-Encoding`·절대 URL·`CONNECT`, 암호화 협상 실패 시 평문·무인증 폴백, 업무 데이터 0-RTT |
 | `desk-skills` (옵트인 `--listen-local`) | 루프백 IP 리터럴의 `<포트>`만(비루프백 거절) | Desk 동기화기(`af-skills-sync`) | bearer 토큰: 서버는 `DESK_SKILLS_TOKEN`, 동기화기는 `<home>/skills-sync.json`의 `tokenEnv`가 가리키는 환경 변수. `Host` 루프백, `Origin` 거절, `MCP-Protocol-Version: 2026-07-28`·`Mcp-Method`·`Mcp-Name` 대조 | `server/discover`, `skills/list`, `skills/get`, `resources/read`, `resources/list`, `ping`(읽기 전용) | QA 조회·실행, 게시·삭제, Desk DB, 봇 토큰, 그 밖의 모든 메서드 |
 | `af_skills` (`af skill mcp --pin-manifest`, stdio) | 자식 프로세스 stdio 전용(네트워크 바인딩 0) | 등록부에서 격리와 조회를 검증한 `Session`·`Bot` 어댑터만 | `tools.lock.json`/`AF_BIN` 잠금 `af` + 턴별 `0600` 핀 매니페스트 SHA-256 검증(`O_NOFOLLOW`). 아래 #4794의 접근 조건을 모두 적용한다 | `skills_list`, `skills_get` 읽기 전용. 필수 본문은 기존 전체 인라인 유지 | 원장·파일 쓰기, 네트워크, 호스트 스킬 폴더 탐색, `AfWorker` 런 번들 우회, 요청 전 선택형 파일 읽기·복사·전송 |
+| `afdesk_attachments` (`#5165`, §11) | `af-desk-server attachment-mcp` 자식 프로세스의 표준 입출력 | `codex` 어댑터 전용. `NoTools`에서 첨부가 있는 턴만 허용. `UnattendedReject` 제외 | 턴마다 `--allow-file`로 지정한 비이미지 일반 파일 | `read_attachment_file`로 UTF-8 텍스트와 PDF·DOCX·XLSX·PPTX 본문 읽기 | 셸·`--add-dir`·임의 파일·심볼릭 링크·상위 경로 탐색 금지 |
 | `afdesk_lsp` (외부 LSP 읽기 전용 브리지, §36, `#1015`) | 자식 프로세스 stdio 또는 턴 결속 루프백 전용(외부 네트워크 바인딩 0; `ssh-attach`·모바일 비노출) | Desk 단일 에이전트 세션 프로바이더(`claude`, `codex`, `agy`); 1차 `AfWorker` 미첨부 | 세션 `(project_id, canonical_worktree_root)` 강제 결속, 보호 경로(`.git`/`.agent-flow`/자격증명)·심볼릭 탈출 차단. `AFDESK_B_OFF=1`·`AFDESK_LSP_OFF=1`·`NoTools`·`UnattendedReject`·`estop=1` 시 미첨부·즉시 거절 | 읽기 전용 LSP 질의(정의·참조·호버·진단·심볼 조회) | 파일 쓰기(`workspace/applyEdit`·rename)·명령 실행·무인 설치·원격 노출·`af` 원장 간섭·모델 출력 카드 기반 설치 |
 | `afdesk_report` (턴 결속 인라인 보고서 MCP, §37 제9~10항, D17 S0) | 턴 결속 루프백(`127.0.0.1:<포트>`) 전용(외부 네트워크·`ssh-attach`·모바일 비노출) | 사용자가 직접 시작한 일반·프로젝트 세션의 프로바이더(`claude`, `codex`, `agy`). `NoTools`·`UnattendedReject`·`AfWorker`·자동화 턴은 미첨부 | 기존 `mcp_http` 규칙: 단일 루프백 `Host`, `Origin` 거절, 턴별 bearer 토큰, 열린 턴 `(session_id, turn_id, attempt_id)` 서버 결속 | `render_report` (`version: 1`, `local_write(true)`, 턴당 성공 1회·검증 실패 후 수정 1회; 임시 보고서 보관) | 외부 네트워크, 파일 읽기·쓰기, 다른 세션 지정, `bot_approvals` 생성, `af` 원장·실행 상태 변경 |
 
@@ -991,6 +992,25 @@ card_state(req, run):
 `POST /api/prs/:id/merge`는 본문에 비어 있지 않은 `sha` 또는 `headSha`를 필수로 요구한다(둘 다 주면 대소문자를 구분하지 않고 일치해야 한다). 형식 오류·비문자열·불일치는 `400 invalid_request`다. 프로젝트 범위·권한과 PR 조회를 통과한 뒤 두 값이 모두 없거나 `null`·빈 문자열·공백이면 `gh`를 호출하지 않고 `400 missing_head_sha`로 거절한다. 실시간 PR head SHA가 다르면 `409 head_sha_mismatch`, PR이 열려 있지 않으면 `409 github_merge_conflict`다. 병합 실행 시에는 검증된 SHA를 `--match-head-commit`으로 그대로 전달한다.
 
 **전역 E-Stop 폐기 응답 (`#5237`, PR 3~4 전환 기간).** `POST /api/bots/estop` 및 `POST /api/bots/estop/release-challenge`는 인증 뒤 본문(`active`·`estopEpoch`·빈 본문)과 무관하게 HTTP **`410 Gone`**과 `{"error":{"code":"estop_retired","message":"전체 봇 멈춤은 없어졌어요. 이 요청으로 멈춘 것은 없어요. 봇이나 대화를 하나씩 멈춰 주세요."}}`를 반환하며 어떤 상태도 바꾸지 않는다. PR 5에서 임시 `410` 스텁 라우트와 함께 제거한다.
+
+**첨부 읽기 오류 (`#5165`).** `read_attachment_file`은 등록한 절대 경로 또는 하나로 결정되는 파일명을 받는다. 성공하면 `byteLen`은 원본 바이트 수다. `offset`·`limit`·`totalChars`·`nextOffset`은 추출한 본문의 유니코드 문자 단위다. 한 번에 최대 200,000자를 반환한다. 실패하면 `isError: true`와 같은 오류를 `structuredContent.error.code`와 `content[0].text`의 JSON에 담는다. 경로나 파서의 진단문은 오류에 넣지 않는다.
+
+| 코드 | 조건 |
+|---|---|
+| `ATTACHMENT_BOUNDARY_DENIED` | 허용 목록 밖 경로, 상위 경로 탐색, 심볼릭 링크, 일반 파일 교체, 열기 권한 거부, 문서 내부의 위험한 경로 또는 링크 |
+| `ATTACHMENT_INVALID_ARGUMENTS` | 필수 인자 누락, 빈 경로, 이름 중복, 잘못된 자료형·범위·추가 인자 |
+| `ATTACHMENT_UNSUPPORTED_FORMAT` | 지원하지 않는 확장자, 암호화한 ZIP 엔트리, 미지원 압축 방식 또는 추출 도구 부재 |
+| `ATTACHMENT_TOO_LARGE` | 원본이 8 MiB를 초과 |
+| `ATTACHMENT_LIMIT_EXCEEDED` | 압축률·해제량·엔트리·XML·본문·메모리·시간 한도 초과 |
+| `ATTACHMENT_PARSE_FAILED` | 읽기 실패, 잘못된 UTF-8, 손상된 PDF·ZIP·XML, 문서 본문 부재 또는 XML 문서 형식 선언 |
+
+`--allow-file`에는 정규화한 경로를 넘긴다. 프롬프트의 등록 경로가 다르면 `--registered-path`로 함께 넘겨 같은 파일인지 확인한다. 두 경로와 고유 파일명에 해당하지 않는 요청은 파일 시스템을 조회하기 전에 거절한다. UTF-8 `.rtf`는 서식 코드를 포함한 원문을 읽는다.
+
+Office(DOCX/XLSX/PPTX)는 서버 내장 순수 Rust 파서로 처리하며, PDF만 시스템 `pdftotext`가 필요하다. DOCX는 본문, XLSX는 공유 문자열·인라인 문자열과 저장된 셀 값, PPTX는 슬라이드의 텍스트를 읽는다. 시트와 슬라이드는 파일 번호순이다. 관계 파일의 링크, 매크로, 수식은 실행하지 않는다.
+
+- 본문은 2 MiB, 추출 시간은 5초로 제한한다.
+- PDF는 앞 1,024바이트 안의 %PDF-를 확인하고 텍스트 층만 읽는다. OCR은 수행하지 않는다. /opt/homebrew/bin, /usr/local/bin, /usr/bin 순으로 실행 파일을 찾는다. 검증한 바이트만 표준 입력으로 넘긴다. 추출기 프로세스 그룹의 상주 메모리 합계가 384 MiB를 초과하거나 조회에 연속 3회 실패하면 그룹을 종료한다. 시간 초과 시에도 그룹을 종료한다.
+- Office 문서는 중앙 디렉터리 512 KiB, 엔트리 512개까지 허용한다. 해제 크기가 100 KiB를 넘는 엔트리는 압축 크기의 100배까지만 허용한다. 실제로 읽을 XML 파일의 해제 크기 합계는 16 MiB로 제한한다. 헤더에 적힌 크기보다 더 많은 바이트가 나오면 즉시 중단한다. XML 깊이는 64단계, 전체 요소는 250,000개까지다. 디스크에 압축을 풀지 않는다.
 
 ---
 

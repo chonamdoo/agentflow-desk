@@ -3699,14 +3699,17 @@ mod tests {
             }),
             "attachment MCP tool must be enabled: {plain_args:?}"
         );
+        let mut expected = vec![
+            "attachment-mcp",
+            "--allow-file",
+            canonical_doc.to_str().unwrap(),
+        ];
+        if canonical_doc != doc_path {
+            expected.extend(["--registered-path", doc_path.to_str().unwrap()]);
+        }
         let expected_args_cfg = format!(
             "mcp_servers.afdesk_attachments.args={}",
-            serde_json::to_string(&[
-                "attachment-mcp",
-                "--allow-file",
-                &canonical_doc.display().to_string(),
-            ])
-            .expect("serialize args")
+            serde_json::to_string(&expected).expect("serialize args")
         );
         assert!(
             plain_args

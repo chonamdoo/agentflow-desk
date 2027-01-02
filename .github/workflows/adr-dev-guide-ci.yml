@@ -513,6 +513,11 @@ jobs:
         with:
           fetch-depth: 1
 
+      - name: Install document test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils zip
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:

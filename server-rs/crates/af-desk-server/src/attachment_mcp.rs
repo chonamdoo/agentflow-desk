@@ -1,3 +1,6 @@
+mod document;
+mod office;
+
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -17,6 +20,7 @@ use crate::mcp_http::{LATEST_PROTOCOL_VERSION, PROTOCOL_VERSIONS};
 pub const SUBCOMMAND: &str = "attachment-mcp";
 pub const SERVER_NAME: &str = "afdesk_attachments";
 pub const TOOL_READ_ATTACHMENT_FILE: &str = "read_attachment_file";
+const REGISTERED_PATH_FLAG: &str = "--registered-path";
 const ALLOW_FILE_FLAG: &str = "--allow-file";
 const BOUNDARY_DENIED_MSG: &str = "path outside allowed attachments is rejected";
 const MAX_REQUEST_LINE_BYTES: u64 = 1024 * 1024;
@@ -35,7 +39,7 @@ pub struct AttachmentMcpSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AllowedAttachment {
     canonical_path: PathBuf,
-    canonical_parent: PathBuf,
+    registered_path: PathBuf,
     file_name: String,
     #[cfg(unix)]
     dev: u64,
@@ -90,6 +94,10 @@ pub fn codex_mcp_spec(attachments: &[SavedChatAttachment]) -> Option<AttachmentM
     for entry in allowed {
         args.push(ALLOW_FILE_FLAG.to_string());
         args.push(entry.canonical_path.display().to_string());
+        if entry.registered_path != entry.canonical_path {
+            args.push(REGISTERED_PATH_FLAG.to_string());
+            args.push(entry.registered_path.display().to_string());
+        }
     }
     Some(AttachmentMcpSpec {
         server_name: SERVER_NAME.to_string(),
@@ -135,10 +143,6 @@ fn validate_allowed_file(path: &Path) -> Result<AllowedAttachment, String> {
     if !opened_meta.file_type().is_file() {
         return Err("attachment target must be a regular file".to_string());
     }
-    let canonical_parent = canonical_path
-        .parent()
-        .ok_or_else(|| "attachment file has no parent directory".to_string())?
-        .to_path_buf();
     let file_name = canonical_path
         .file_name()
         .and_then(|name| name.to_str())
@@ -151,7 +155,7 @@ fn validate_allowed_file(path: &Path) -> Result<AllowedAttachment, String> {
     };
     Ok(AllowedAttachment {
         canonical_path,
-        canonical_parent,
+        registered_path: path.to_path_buf(),
         file_name,
         #[cfg(unix)]
         dev,
@@ -172,7 +176,21 @@ fn parse_allow_file_args(args: &[String]) -> Result<Vec<AllowedAttachment>, Stri
             .get(i)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("missing value for {ALLOW_FILE_FLAG}"))?;
-        let entry = validate_allowed_file(Path::new(raw))?;
+        let mut entry = validate_allowed_file(Path::new(raw))?;
+        if args
+            .get(i + 1)
+            .is_some_and(|arg| arg == REGISTERED_PATH_FLAG)
+        {
+            i += 2;
+            let path = args
+                .get(i)
+                .ok_or_else(|| format!("missing value for {REGISTERED_PATH_FLAG}"))?;
+            let registered = validate_allowed_file(Path::new(path))?;
+            if registered.canonical_path != entry.canonical_path {
+                return Err(BOUNDARY_DENIED_MSG.to_string());
+            }
+            entry.registered_path = registered.registered_path;
+        }
         if !allowed
             .iter()
             .any(|existing: &AllowedAttachment| existing.canonical_path == entry.canonical_path)
@@ -187,21 +205,65 @@ fn parse_allow_file_args(args: &[String]) -> Result<Vec<AllowedAttachment>, Stri
     Ok(allowed)
 }
 
-fn classify_non_utf8_error(path: &Path, bytes: &[u8]) -> &'static str {
-    let ext = path
+#[derive(Debug, PartialEq, Eq)]
+enum ReadError {
+    Boundary,
+    Invalid,
+    Unsupported,
+    TooLarge,
+    Limit,
+    Parse,
+}
+
+impl ReadError {
+    fn result(self, name: &str) -> Value {
+        let (code, message) = match self {
+            Self::Boundary => ("ATTACHMENT_BOUNDARY_DENIED", BOUNDARY_DENIED_MSG),
+            Self::Invalid => ("ATTACHMENT_INVALID_ARGUMENTS", "invalid tool arguments"),
+            Self::Unsupported => (
+                "ATTACHMENT_UNSUPPORTED_FORMAT",
+                "attachment format or decoder is unavailable",
+            ),
+            Self::TooLarge => (
+                "ATTACHMENT_TOO_LARGE",
+                "attachment exceeds maximum readable size",
+            ),
+            Self::Limit => (
+                "ATTACHMENT_LIMIT_EXCEEDED",
+                "attachment extraction exceeded a resource limit",
+            ),
+            Self::Parse => ("ATTACHMENT_PARSE_FAILED", "attachment could not be decoded"),
+        };
+        err_tool_call_result(name, code, message)
+    }
+}
+
+fn decode(entry: &AllowedAttachment, bytes: Vec<u8>) -> Result<String, ReadError> {
+    let ext = entry
+        .canonical_path
         .extension()
         .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    if bytes.starts_with(b"%PDF-") || ext.as_deref() == Some("pdf") {
-        return "PDF text extraction is not supported in attachment-mcp (no PDF parser dependency in server build)";
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "pdf"
+            if !bytes[..bytes.len().min(1024)]
+                .windows(5)
+                .any(|window| window == b"%PDF-") =>
+        {
+            Err(ReadError::Parse)
+        }
+        "pdf" => document::extract(&bytes),
+        "docx" | "xlsx" | "pptx" => office::extract(&ext, &bytes),
+        _ if !ext.is_empty()
+            && ext != "rtf"
+            && crate::chat_attachments::infer_text_ext_from_name(&entry.file_name).is_none() =>
+        {
+            Err(ReadError::Unsupported)
+        }
+        _ if bytes.contains(&0) => Err(ReadError::Parse),
+        _ => String::from_utf8(bytes).map_err(|_| ReadError::Parse),
     }
-    if bytes.starts_with(b"PK\x03\x04")
-        || bytes.starts_with(b"PK\x05\x06")
-        || matches!(ext.as_deref(), Some("docx" | "xlsx" | "pptx" | "zip"))
-    {
-        return "binary Office/ZIP document extraction is not supported in attachment-mcp (no archive decompression dependency in server build)";
-    }
-    "attachment is not valid UTF-8 text"
 }
 
 fn read_allowed_attachment(
@@ -209,31 +271,24 @@ fn read_allowed_attachment(
     requested: &str,
     offset: usize,
     limit: usize,
-) -> Result<AttachmentReadOutput, String> {
+) -> Result<AttachmentReadOutput, ReadError> {
     let trimmed = requested.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
-        return Err(BOUNDARY_DENIED_MSG.to_string());
+        return Err(ReadError::Invalid);
     }
     let req_path = Path::new(trimmed);
     if req_path
         .components()
         .any(|component| matches!(component, Component::ParentDir))
     {
-        return Err(BOUNDARY_DENIED_MSG.to_string());
+        return Err(ReadError::Boundary);
     }
 
     let matched = if req_path.is_absolute() {
-        let leaf_meta =
-            fs::symlink_metadata(req_path).map_err(|_| BOUNDARY_DENIED_MSG.to_string())?;
-        if !leaf_meta.file_type().is_file() {
-            return Err(BOUNDARY_DENIED_MSG.to_string());
-        }
-        let canonical_req =
-            fs::canonicalize(req_path).map_err(|_| BOUNDARY_DENIED_MSG.to_string())?;
         allowed
             .iter()
-            .find(|entry| entry.canonical_path == canonical_req)
-            .ok_or_else(|| BOUNDARY_DENIED_MSG.to_string())?
+            .find(|entry| entry.canonical_path == req_path || entry.registered_path == req_path)
+            .ok_or(ReadError::Boundary)?
     } else {
         let mut components = req_path.components();
         let single_normal = matches!(
@@ -241,7 +296,7 @@ fn read_allowed_attachment(
             (Some(Component::Normal(_)), None)
         );
         if !single_normal || trimmed.contains('/') || trimmed.contains('\\') {
-            return Err(BOUNDARY_DENIED_MSG.to_string());
+            return Err(ReadError::Boundary);
         }
         let matches: Vec<&AllowedAttachment> = allowed
             .iter()
@@ -249,47 +304,42 @@ fn read_allowed_attachment(
             .collect();
         match matches.as_slice() {
             [only] => *only,
-            [] => return Err(BOUNDARY_DENIED_MSG.to_string()),
-            _ => return Err("attachment filename is ambiguous; pass the full path".to_string()),
+            [] => return Err(ReadError::Boundary),
+            _ => return Err(ReadError::Invalid),
         }
     };
 
-    if !matched
-        .canonical_path
-        .starts_with(&matched.canonical_parent)
+    if !fs::symlink_metadata(&matched.registered_path).is_ok_and(|meta| meta.is_file())
+        || fs::canonicalize(&matched.registered_path).as_ref().ok() != Some(&matched.canonical_path)
     {
-        return Err(BOUNDARY_DENIED_MSG.to_string());
+        return Err(ReadError::Boundary);
     }
-    let file = open_regular_file_openat(&matched.canonical_path)
-        .ok_or_else(|| BOUNDARY_DENIED_MSG.to_string())?;
-    let opened_meta = file
-        .metadata()
-        .map_err(|_| BOUNDARY_DENIED_MSG.to_string())?;
+    let file = open_regular_file_openat(&matched.canonical_path).ok_or(ReadError::Boundary)?;
+    let opened_meta = file.metadata().map_err(|_| ReadError::Boundary)?;
     if !opened_meta.file_type().is_file() {
-        return Err(BOUNDARY_DENIED_MSG.to_string());
+        return Err(ReadError::Boundary);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if opened_meta.dev() != matched.dev || opened_meta.ino() != matched.ino {
-            return Err(BOUNDARY_DENIED_MSG.to_string());
+            return Err(ReadError::Boundary);
         }
     }
     let max_bytes = MAX_SINGLE_ATTACHMENT_BYTES as u64;
     if opened_meta.len() > max_bytes {
-        return Err("attachment exceeds maximum readable size".to_string());
+        return Err(ReadError::TooLarge);
     }
 
     let mut bytes = Vec::new();
     file.take(max_bytes + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| "failed to read attachment file".to_string())?;
+        .map_err(|_| ReadError::Parse)?;
     if bytes.len() as u64 > max_bytes {
-        return Err("attachment exceeds maximum readable size".to_string());
+        return Err(ReadError::TooLarge);
     }
-    let text = std::str::from_utf8(&bytes)
-        .map_err(|_| classify_non_utf8_error(&matched.canonical_path, &bytes).to_string())?;
-
+    let byte_len = bytes.len();
+    let text = decode(matched, bytes)?;
     let effective_limit = limit.clamp(1, MAX_RESPONSE_CHARS);
     let total_chars = text.chars().count();
     let clamped_offset = offset.min(total_chars);
@@ -319,7 +369,7 @@ fn read_allowed_attachment(
     Ok(AttachmentReadOutput {
         path: matched.canonical_path.display().to_string(),
         content: text[byte_start..byte_end].to_string(),
-        byte_len: bytes.len(),
+        byte_len,
         total_chars,
         offset: clamped_offset,
         returned_chars,
@@ -331,7 +381,7 @@ fn read_allowed_attachment(
 fn tool_descriptor() -> Value {
     json!({
         "name": TOOL_READ_ATTACHMENT_FILE,
-        "description": "Read a UTF-8 text file attached to the current turn. Only exact files listed under [Attached files] are readable; parent traversal, symlinks, and other files are denied. Use offset and limit (characters) to read large files in chunks.",
+        "description": "Read UTF-8 text or extract PDF, DOCX, XLSX or PPTX text from an attachment to the current turn. Only exact files listed under [Attached files] are readable; parent traversal, symlinks, and other files are denied. Use offset and limit (characters) to read large files in chunks.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -363,14 +413,12 @@ fn tool_descriptor() -> Value {
     })
 }
 
-fn parse_paging_arg(args: &Value, key: &str, default: usize) -> Result<usize, String> {
+fn parse_paging_arg(args: &Value, key: &str, default: usize) -> Result<usize, ReadError> {
     let Some(val) = args.get(key) else {
         return Ok(default);
     };
-    let raw = val
-        .as_u64()
-        .ok_or_else(|| "invalid tool arguments".to_string())?;
-    usize::try_from(raw).map_err(|_| "invalid tool arguments".to_string())
+    let raw = val.as_u64().ok_or(ReadError::Invalid)?;
+    usize::try_from(raw).map_err(|_| ReadError::Invalid)
 }
 
 fn dispatch(allowed: &[AllowedAttachment], request: &Value) -> Option<Value> {
@@ -412,11 +460,11 @@ fn dispatch(allowed: &[AllowedAttachment], request: &Value) -> Option<Value> {
                         let offset = parse_paging_arg(args, "offset", 0)?;
                         let limit = parse_paging_arg(args, "limit", MAX_RESPONSE_CHARS)?;
                         if limit == 0 || limit > MAX_RESPONSE_CHARS {
-                            return Err("invalid tool arguments".to_string());
+                            return Err(ReadError::Invalid);
                         }
                         read_allowed_attachment(allowed, requested, offset, limit)
                     })(),
-                    Err(_) => Err("invalid tool arguments".to_string()),
+                    Err(_) => Err(ReadError::Invalid),
                 };
             match outcome {
                 Ok(out) => ok_tool_call_result(
@@ -432,7 +480,7 @@ fn dispatch(allowed: &[AllowedAttachment], request: &Value) -> Option<Value> {
                         "nextOffset": out.next_offset,
                     }),
                 ),
-                Err(msg) => err_tool_call_result(name, "ATTACHMENT_BOUNDARY_DENIED", &msg),
+                Err(err) => err.result(name),
             }
         }
         _ => {
@@ -551,7 +599,7 @@ mod tests {
         ] {
             let err = read_allowed_attachment(&allowed, &blocked, 0, MAX_RESPONSE_CHARS)
                 .expect_err("must be rejected");
-            assert_eq!(err, BOUNDARY_DENIED_MSG, "uniform error for {blocked}");
+            assert_eq!(err, ReadError::Boundary, "uniform error for {blocked}");
         }
 
         #[cfg(unix)]
@@ -603,13 +651,13 @@ mod tests {
         fs::write(&attached, "replaced inode").expect("write new file");
         let err_inode = read_allowed_attachment(&allowed, "doc.txt", 0, MAX_RESPONSE_CHARS)
             .expect_err("replaced inode must be rejected");
-        assert_eq!(err_inode, BOUNDARY_DENIED_MSG);
+        assert_eq!(err_inode, ReadError::Boundary);
 
         fs::remove_file(&attached).expect("remove replaced");
         std::os::unix::fs::symlink(&secret, &attached).expect("symlink replace");
         let err_link = read_allowed_attachment(&allowed, "doc.txt", 0, MAX_RESPONSE_CHARS)
             .expect_err("symlink replacement must be rejected");
-        assert_eq!(err_link, BOUNDARY_DENIED_MSG);
+        assert_eq!(err_link, ReadError::Boundary);
 
         let fifo_path = attach_dir.join("pipe.txt");
         assert!(open_regular_file_openat(&fifo_path).is_none());
@@ -629,18 +677,18 @@ mod tests {
             MAX_RESPONSE_CHARS,
         )
         .expect_err("fifo must be rejected without blocking");
-        assert_eq!(err_fifo, BOUNDARY_DENIED_MSG);
+        assert_eq!(err_fifo, ReadError::Boundary);
     }
 
     #[test]
-    fn supports_offset_limit_paging_and_reports_pdf_and_office_binary_limits() {
+    fn supports_offset_limit_paging_and_rejects_corrupt_documents() {
         let dir = TempDir::new("paging");
         let large_path = dir.0.join("large.txt");
         let large_text = "가".repeat(MAX_RESPONSE_CHARS + 25);
         fs::write(&large_path, &large_text).expect("write large");
 
         let pdf_path = dir.0.join("spec.pdf");
-        fs::write(&pdf_path, b"%PDF-1.7\n\xff\xfe").expect("write pdf");
+        fs::write(&pdf_path, b"not a PDF").expect("write pdf");
 
         let docx_path = dir.0.join("memo.docx");
         fs::write(&docx_path, b"PK\x03\x04\x14\x00\xff\xfe").expect("write docx");
@@ -675,11 +723,11 @@ mod tests {
         assert_eq!(format!("{}{}", page1.content, page2.content), large_text);
 
         let pdf_err =
-            read_allowed_attachment(&allowed, "spec.pdf", 0, 100).expect_err("pdf unsupported");
-        assert!(pdf_err.contains("PDF text extraction is not supported"));
+            read_allowed_attachment(&allowed, "spec.pdf", 0, 100).expect_err("corrupt pdf");
+        assert_eq!(pdf_err, ReadError::Parse);
 
         let docx_err =
-            read_allowed_attachment(&allowed, "memo.docx", 0, 100).expect_err("docx unsupported");
-        assert!(docx_err.contains("Office/ZIP document extraction is not supported"));
+            read_allowed_attachment(&allowed, "memo.docx", 0, 100).expect_err("corrupt docx");
+        assert_eq!(docx_err, ReadError::Parse);
     }
 }

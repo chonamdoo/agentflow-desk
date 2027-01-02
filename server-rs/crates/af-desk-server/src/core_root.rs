@@ -60,6 +60,7 @@ pub mod proxy;
 pub mod pty_registry;
 pub mod publish_credential;
 pub mod qa_tooling;
+pub mod raw_deflate;
 pub mod recall_scope;
 pub mod registered_repo;
 pub mod routes_wave0;
