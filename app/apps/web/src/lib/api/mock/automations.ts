@@ -31,7 +31,7 @@ const template = (
   trigger,
   action:
     id === "issue-triage"
-      ? { type: "triage" }
+      ? AutomationAction.parse({ type: "triage", policy: { comment: false } })
       : { type: "start_session", prompt: `Run the ${name.toLowerCase()} of {{project.name}}.` },
   guards: AutomationGuards.parse({ maxPerDay: 1 }),
   workKey: `automation:${id}`,
@@ -59,7 +59,7 @@ const TEMPLATES: AutomationTemplate[] = [
     "Test coverage gaps",
     "Add tests where they matter.",
     cron("0 4 * * 3"),
-    true,
+    false,
   ),
   template("refactor-sweep", "Refactor sweep", "Small, safe cleanups.", cron("0 3 * * 6"), false),
   template(
@@ -271,7 +271,30 @@ export function mockAutomationsApi(world: MockWorld): AutomationsApi {
     templates: () => delay(TEMPLATES),
     reload: () => delay({ automations: world.snapshot.automations.map(item), errors: [] }),
     async starterSet(projectId, enable) {
-      const automations = TEMPLATES.filter((t) => t.starter).map((t) => {
+      const project = world.snapshot.projects.find((p) => p.id === projectId);
+      const isGithub = project?.kind === "github";
+      const automations = TEMPLATES.filter(
+        (t) => t.starter && (!t.requiresGithub || isGithub),
+      ).map((t) => {
+        const existing = world.snapshot.automations.find(
+          (a) => a.templateId === t.id && projectOf(a) === projectId,
+        );
+        if (existing) {
+          if (enable && !existing.enabled) {
+            const updated = {
+              ...existing,
+              enabled: true,
+              updatedAt: new Date().toISOString(),
+            };
+            world.emitDomain({
+              type: "automation.saved",
+              sessionId: null,
+              payload: { automation: updated },
+            });
+            return updated;
+          }
+          return existing;
+        }
         const a = fromTemplate(t.id, projectId, enable);
         world.emitDomain({ type: "automation.saved", sessionId: null, payload: { automation: a } });
         return a;

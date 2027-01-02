@@ -458,15 +458,6 @@ export function ThreadHeader({
               </div>
             )}
             <DropdownMenuSeparator />
-            {actions.canPin && (
-              <DropdownMenuItem
-                data-testid="thread-pin-session"
-                disabled={actions.pinPending}
-                onSelect={actions.togglePin}
-              >
-                {actions.pinned ? t("sessionMenu.unpin") : t("sessionMenu.pin")}
-              </DropdownMenuItem>
-            )}
             {session.branch && (
               <DropdownMenuItem
                 onSelect={() =>

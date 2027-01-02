@@ -568,6 +568,7 @@ export function ProviderAccountsSettings({
     "providers.multi_account_login",
   );
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
+  const [focusedProviderId, setFocusedProviderId] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [addProvider, setAddProvider] = useState<ProviderKind | undefined>(undefined);
   const [detailAccountId, setDetailAccountId] = useState<string | null>(null);
@@ -1289,7 +1290,51 @@ export function ProviderAccountsSettings({
               ) : accounts.length === 0 && providerIdsOrdered.length === 0 ? (
                 <p className="text-xs text-muted-foreground">등록된 프로바이더 계정이 없습니다.</p>
               ) : (
-                <div className="space-y-[var(--s4u)]" data-testid="provider-accounts-list">
+                <div className="grid grid-cols-1 gap-[var(--s4u)] lg:grid-cols-[220px_minmax(0,1fr)] lg:items-start">
+                  <nav
+                    aria-label="프로바이더 목록"
+                    data-testid="provider-accounts-index"
+                    className="hidden lg:sticky lg:top-0 lg:flex lg:flex-col lg:gap-1 lg:rounded-[var(--r-lg)] lg:border lg:border-border lg:bg-[var(--s1)] lg:p-2"
+                  >
+                    {providerIdsOrdered.map((providerId) => {
+                      const group = accountsByProvider(providerId);
+                      const isActive = (focusedProviderId ?? providerIdsOrdered[0]) === providerId;
+                      const readyCount = group.filter((entry) => entry.account.enabled).length;
+                      return (
+                        <button
+                          key={providerId}
+                          type="button"
+                          data-testid={`provider-index-item-${providerId}`}
+                          aria-current={isActive ? "true" : undefined}
+                          onClick={() => {
+                            setFocusedProviderId(providerId);
+                            document
+                              .querySelector(`[data-testid="provider-account-group-${providerId}"]`)
+                              ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                          }}
+                          className={cn(
+                            "nara-focus-inset flex min-h-10 w-full items-center gap-2.5 rounded-[var(--r-md)] px-2.5 py-2 text-left text-xs transition-colors",
+                            isActive
+                              ? "bg-[var(--sel)] font-medium text-[var(--fg)]"
+                              : "text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",
+                          )}
+                        >
+                          <ProviderMark provider={providerId} className="size-5 shrink-0" />
+                          <span className="min-w-0 flex-1 truncate">{providerLabel(providerId)}</span>
+                          <span className="inline-flex shrink-0 items-center gap-1 text-[length:var(--t-2xs)] text-[var(--fg3)] tabular-nums">
+                            {readyCount > 0 && (
+                              <span
+                                aria-hidden="true"
+                                className="size-1.5 rounded-full bg-[var(--done)]"
+                              />
+                            )}
+                            <span>{group.length}개</span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </nav>
+                  <div className="min-w-0 space-y-[var(--s4u)]" data-testid="provider-accounts-list">
                   {providerIdsOrdered.map((providerId) => {
                     const group = accountsByProvider(providerId);
                     const descriptor = descriptorFor(providerId);
@@ -1644,6 +1689,7 @@ export function ProviderAccountsSettings({
                       </section>
                     );
                   })}
+                  </div>
                 </div>
               )}
               <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)] border-t border-border pt-[var(--s3u)] text-xs text-muted-foreground">

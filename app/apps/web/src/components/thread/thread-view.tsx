@@ -72,6 +72,7 @@ import {
 } from "@/lib/offline-guard";
 import { isWorkTaskSession } from "@/lib/pm-work-tasks";
 import {
+  useCachedProviders,
   snapshotKey,
   useEarlierTurns,
   useProjectArchived,
@@ -98,6 +99,7 @@ import { useLiveSurfaceStore } from "@/stores/live-surface";
 import { useNewSessionStore } from "@/stores/new-session";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { useUiStore } from "@/stores/ui";
+import { ContextHandoffLine, deriveSessionHandoffSteps } from "./context-handoff-line";
 import { FailoverTimelineLine } from "./failover-timeline-line";
 import { FirstMessage } from "./first-message";
 import { McpNotice } from "./mcp-notice";
@@ -669,6 +671,12 @@ export function ThreadView({
   const archived = useProjectArchived(session?.projectId);
   const sessionArchived = Boolean(session?.archivedAt);
   const failover = useSessionFailover(sessionId, sessionArchived || session === undefined);
+  const allSessions = useSnapshotData((s) => s.sessions, []);
+  const cachedProviders = useCachedProviders();
+  const handoffSteps = useMemo(
+    () => (session ? deriveSessionHandoffSteps(session, allSessions, cachedProviders) : []),
+    [session, allSessions, cachedProviders],
+  );
 
   const activeRespondQuestion =
     pendingQuestion && !closedRequestIds.has(pendingQuestion.requestId) ? pendingQuestion : null;
@@ -1103,6 +1111,11 @@ export function ThreadView({
         className="flex min-h-0 flex-1 flex-col"
       >
       {belowHeader}
+      {handoffSteps.length >= 2 && (
+        <div className="mx-auto w-full max-w-[680px] shrink-0 px-6 pt-2 max-md:px-4">
+          <ContextHandoffLine sources={handoffSteps} />
+        </div>
+      )}
       <McpNotice session={session} />
       <WorktreeConflictNotice
         projectId={session.projectId}
@@ -1138,7 +1151,18 @@ export function ThreadView({
             failover && !history
               ? {
                   afterItemId: failover.afterItemId,
-                  node: <FailoverTimelineLine payload={failover.payload} />,
+                  node: (
+                    <FailoverTimelineLine
+                      payload={failover.payload}
+                      history={failover.history}
+                      onCancel={failover.payload.to === null ? failover.dismiss : undefined}
+                      onRetry={
+                        failover.payload.to === null
+                          ? () => useUiStore.getState().setHandoff({ sessionId, provider: null })
+                          : undefined
+                      }
+                    />
+                  ),
                 }
               : undefined
           }

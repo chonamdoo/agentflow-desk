@@ -10,6 +10,11 @@ import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useCachedProviders } from "@/lib/queries";
 import { limitResetLabel } from "@/lib/usage-limit";
 import { cn } from "@/lib/utils";
+import {
+  ContextHandoffLine,
+  type ContextHandoffStep,
+  endpointToHandoffStep,
+} from "./context-handoff-line";
 
 const CAUSES: Record<string, MessageKey> = {
   usage_limit: "thread.failover.limit",
@@ -39,7 +44,17 @@ function isSameAccount(from: ProviderFailoverEndpoint, to: ProviderFailoverEndpo
         (from.accountLabel ?? null) === (to.accountLabel ?? null);
 }
 
-export function FailoverTimelineLine({ payload }: { payload: ProviderFailoverPayload }) {
+export function FailoverTimelineLine({
+  payload,
+  history,
+  onCancel,
+  onRetry,
+}: {
+  payload: ProviderFailoverPayload;
+  history?: readonly ProviderFailoverPayload[];
+  onCancel?: () => void;
+  onRetry?: () => void;
+}) {
   const { lang, t } = useI18n();
   const providers = useCachedProviders();
   const nameOf = (endpoint: ProviderFailoverEndpoint) =>
@@ -72,6 +87,37 @@ export function FailoverTimelineLine({ payload }: { payload: ProviderFailoverPay
           ]
             .filter(Boolean)
             .join(" · ");
+
+  const chain = history && history.length > 0 ? history : [payload];
+  if (payload.to === null && (onCancel || onRetry)) {
+    const failedTarget = endpointToHandoffStep(payload.from, providers);
+    return (
+      <div data-testid="failover-timeline-line" data-reason={payload.reason}>
+        <ContextHandoffLine
+          sources={[failedTarget]}
+          target={failedTarget}
+          failed
+          failureTitle={`${from}${cause} · ${outcome}`}
+          onCancel={onCancel}
+          onRetry={onRetry}
+        />
+      </div>
+    );
+  }
+
+  if (chain.length >= 2) {
+    const sources: ContextHandoffStep[] = [];
+    for (const item of chain) {
+      sources.push(endpointToHandoffStep(item.from, providers));
+    }
+    const targetStep = payload.to ? endpointToHandoffStep(payload.to, providers) : null;
+    return (
+      <div data-testid="failover-timeline-line" data-reason={payload.reason}>
+        <ContextHandoffLine sources={sources} target={targetStep} />
+      </div>
+    );
+  }
+
   return (
     <div
       role="status"

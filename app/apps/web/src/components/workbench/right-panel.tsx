@@ -1,7 +1,8 @@
-import type { DiffScope } from "@codeden/contracts";
+import type { DiffScope, ItemOf } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
 import {
   Bot,
+  CalendarClock,
   FileDiff,
   FileOutput,
   Files,
@@ -14,6 +15,7 @@ import {
   PictureInPicture2,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
 import { useLiveSurfaceSession } from "@/components/live-surface/live-surface-mirror";
 import {
   NaraDock,
@@ -54,6 +56,7 @@ import { useWindowWidth } from "@/lib/viewport";
 import { useConnectionStore } from "@/stores/connection";
 import { useShownHostResources } from "@/stores/host-alert-mute";
 import { type RightTab, useLayoutStore } from "@/stores/layout";
+import { useTranscriptsStore } from "@/stores/transcripts";
 import { ArtifactsPanel } from "./artifacts-panel";
 import { BrowserPanel } from "./browser-panel";
 import { ChildThreadPanel } from "./child-thread-panel";
@@ -68,6 +71,8 @@ import {
   sessionArtifactsKey,
   sessionFlowKey,
 } from "./overview-api";
+import { listSessionSchedules, sessionSchedulesKey } from "./session-schedules-api";
+import { SessionSchedulesPanel } from "./session-schedules-panel";
 import { SideChatPanel } from "./side-chat-panel";
 import { listSessionWorkItems, sessionWorkItemsKey } from "./work-items-api";
 import { WorkItemsPanel } from "./work-items-panel";
@@ -205,10 +210,14 @@ export function SessionRightStack({
   const client = useClient();
   const session = useSession(sessionId);
   const project = useProject(session?.projectId);
-  const pmWorkTasksAvailable = isCapabilityAvailable(useCapabilities(), "sessions.pm_work_tasks");
+  const capabilities = useCapabilities();
+  const pmWorkTasksAvailable = isCapabilityAvailable(capabilities, "sessions.pm_work_tasks");
+  const schedulesCapable = isCapabilityAvailable(capabilities, "sessions.schedules");
   const pmWorkParentId = pmWorkTasksAvailable ? resolvePmWorkTasksParentId(session) : null;
   const hasWorkbench = hasRightPanel(session);
   const openRightTab = useLayoutStore((s) => s.openRightTab);
+  const openChildThread = useLayoutStore((s) => s.openChildThread);
+  const transcript = useTranscriptsStore((s) => s.byId[sessionId]);
   const offline = useClientDisconnected();
   const viewOnly = useConnectionStore((s) => s.viewOnly);
   const hostResources = useShownHostResources();
@@ -291,6 +300,47 @@ export function SessionRightStack({
     staleTime: 30_000,
     retry: false,
   });
+  const schedulesEnabled = Boolean(
+    showOverview && sessionId && schedulesCapable && client.kind === "http" && !hostOriginExpired,
+  );
+  const schedulesQuery = useQuery({
+    queryKey: sessionSchedulesKey(sessionId),
+    queryFn: ({ signal }) => listSessionSchedules(sessionId, undefined, signal),
+    enabled: schedulesEnabled,
+    staleTime: 10_000,
+    retry: false,
+  });
+
+  const subagentItems = useMemo(() => {
+    const rootThreadId = transcript?.rootThreadId ?? session?.rootThreadId ?? null;
+    if (!transcript || !rootThreadId) return [] as ItemOf<"subagent">[];
+    const ids = transcript.threads[rootThreadId]?.itemIds ?? [];
+    const running: ItemOf<"subagent">[] = [];
+    const finished: ItemOf<"subagent">[] = [];
+    for (const id of ids) {
+      const item = transcript.items[id]?.item;
+      if (item?.kind !== "subagent") continue;
+      if (item.status === "in_progress") running.push(item);
+      else finished.push(item);
+    }
+    return [...running, ...finished.reverse()];
+  }, [transcript, session?.rootThreadId]);
+  const runningSubagentsCount = useMemo(
+    () => subagentItems.filter((item) => item.status === "in_progress").length,
+    [subagentItems],
+  );
+  const scheduleDrafts = schedulesQuery.data?.drafts ?? [];
+  const sessionSchedules = schedulesQuery.data?.schedules ?? [];
+  const activeSchedulesCount = useMemo(
+    () => sessionSchedules.filter((item) => item.state === "active").length,
+    [sessionSchedules],
+  );
+  const activeBackgroundRunsCount = useMemo(
+    () =>
+      runningSubagentsCount +
+      sessionSchedules.filter((item) => item.activeRun?.status === "running").length,
+    [runningSubagentsCount, sessionSchedules],
+  );
 
   const flowSteps = flowQuery.data?.steps ?? [];
   const artifactsCount = artifactsQuery.data?.length ?? 0;
@@ -380,6 +430,61 @@ export function SessionRightStack({
     }
 
     const summaryItems: NaraOverviewRow[] = [];
+    if (schedulesCapable && schedulesQuery.data) {
+      const totalSchedules = sessionSchedules.length + scheduleDrafts.length;
+      const statusText =
+        scheduleDrafts.length > 0
+          ? locale === "ko"
+            ? `확인 대기 ${scheduleDrafts.length}`
+            : `${scheduleDrafts.length} pending`
+          : activeSchedulesCount > 0
+            ? locale === "ko"
+              ? `켜짐 ${activeSchedulesCount}`
+              : `${activeSchedulesCount} active`
+            : totalSchedules > 0
+              ? locale === "ko"
+                ? `일시정지 ${totalSchedules}`
+                : `${totalSchedules} paused`
+              : locale === "ko"
+                ? "추가"
+                : "Add";
+      summaryItems.push({
+        id: "schedules",
+        testId: "overview-row-schedules",
+        label: locale === "ko" ? "스레드 자동화" : "Thread schedules",
+        statusLabel: statusText,
+        statusTone: scheduleDrafts.length > 0 ? "warn" : activeSchedulesCount > 0 ? "go" : "default",
+        onSelect: () => openRightTab("schedules", sessionId),
+      });
+    }
+    if (subagentItems.length > 0) {
+      out.push({
+        id: "agents",
+        title: locale === "ko" ? "실행 중인 에이전트" : "Active agents",
+        initialCount: 3,
+        items: subagentItems.map((sub) => ({
+          id: sub.id,
+          testId: `overview-agent-${sub.id}`,
+          label: sub.prompt || sub.agentType || (locale === "ko" ? "서브에이전트" : "Subagent"),
+          meta: sub.agentType || undefined,
+          statusLabel:
+            sub.status === "in_progress"
+              ? locale === "ko"
+                ? "진행 중"
+                : "Running"
+              : sub.status === "failed"
+                ? locale === "ko"
+                  ? "실패"
+                  : "Failed"
+                : locale === "ko"
+                  ? "완료"
+                  : "Done",
+          statusTone:
+            sub.status === "in_progress" ? "go" : sub.status === "failed" ? "warn" : "done",
+          onSelect: () => openChildThread(sessionId, sub.childThreadId),
+        })),
+      });
+    }
     if (artifactsCount > 0) {
       summaryItems.push({
         id: "results",
@@ -406,7 +511,7 @@ export function SessionRightStack({
       summaryItems.push({
         id: "diff",
         testId: "overview-row-diff",
-        label: "Diff",
+        label: locale === "ko" ? "변경 파일" : "Changed files",
         statusContent: (
           <span className="inline-flex items-center gap-1 font-mono text-[length:var(--t-2xs)] tabular-nums">
             <span className="text-[var(--diff-add)]">+{totalAdditions}</span>
@@ -419,7 +524,7 @@ export function SessionRightStack({
       summaryItems.push({
         id: "diff",
         testId: "overview-row-diff",
-        label: "Diff",
+        label: locale === "ko" ? "변경 파일" : "Changed files",
         statusLabel:
           locale === "ko"
             ? `${files.length}개 파일`
@@ -445,6 +550,48 @@ export function SessionRightStack({
         onSelect: liveSurfaces.openDefault,
       });
     }
+    if (activeBackgroundRunsCount > 0) {
+      summaryItems.push({
+        id: "background-jobs",
+        testId: "overview-row-background-jobs",
+        label: locale === "ko" ? "백그라운드 작업" : "Background jobs",
+        statusLabel:
+          locale === "ko"
+            ? `${activeBackgroundRunsCount}개 진행 중`
+            : `${activeBackgroundRunsCount} running`,
+        statusTone: "go",
+        onSelect: () => {
+          const runningSub = subagentItems.find((item) => item.status === "in_progress");
+          if (runningSub) openChildThread(sessionId, runningSub.childThreadId);
+          else if (schedulesCapable) openRightTab("schedules", sessionId);
+          else openRightTab("details", sessionId);
+        },
+      });
+    }
+    if (session) {
+      summaryItems.push({
+        id: "continue-other-device",
+        testId: "overview-row-continue-device",
+        label: locale === "ko" ? "다른 기기에서 이어보기" : "Continue on another device",
+        onSelect: () => {
+          const shareUrl = `${window.location.origin}/sessions/${encodeURIComponent(sessionId)}`;
+          if (navigator.clipboard?.writeText) {
+            void navigator.clipboard
+              .writeText(shareUrl)
+              .then(() =>
+                toast.success(
+                  locale === "ko"
+                    ? "다른 기기에서 열 수 있는 대화 주소를 복사했어요"
+                    : "Copied conversation link for another device",
+                ),
+              )
+              .catch(() => openRightTab("details", sessionId));
+          } else {
+            openRightTab("details", sessionId);
+          }
+        },
+      });
+    }
     if (summaryItems.length > 0) {
       out.push({
         id: "summary",
@@ -457,7 +604,7 @@ export function SessionRightStack({
     if (files.length > 0) {
       out.push({
         id: "changes",
-        title: locale === "ko" ? "바뀐 파일" : "Changed files",
+        title: locale === "ko" ? "변경 파일" : "Changed files",
         initialCount: 3,
         items: files.map((file) => {
           const { label, meta } = splitFileLabel(file.path);
@@ -475,6 +622,14 @@ export function SessionRightStack({
     return out;
   }, [
     flowSteps,
+    schedulesCapable,
+    schedulesQuery.data,
+    sessionSchedules.length,
+    scheduleDrafts.length,
+    activeSchedulesCount,
+    subagentItems,
+    openChildThread,
+    sessionId,
     artifactsCount,
     workItemsDone,
     workItemsTotal,
@@ -485,6 +640,8 @@ export function SessionRightStack({
     githubCount,
     activeLiveSurface,
     liveSurfaces.openDefault,
+    activeBackgroundRunsCount,
+    session,
     git.data?.files,
     openRightTab,
     locale,
@@ -641,7 +798,9 @@ export function RightPanel({
   const setPip = useNaraPipStore((s) => s.setPip);
   const { session: openedSideChat } = useSessionLookup(sideChat?.sessionId);
   const session = useSession(sessionId);
-  const pmWorkTasksAvailable = isCapabilityAvailable(useCapabilities(), "sessions.pm_work_tasks");
+  const capabilities = useCapabilities();
+  const pmWorkTasksAvailable = isCapabilityAvailable(capabilities, "sessions.pm_work_tasks");
+  const schedulesCapable = isCapabilityAvailable(capabilities, "sessions.schedules");
   const pmWorkParentId = pmWorkTasksAvailable ? resolvePmWorkTasksParentId(session) : null;
   const hasWorkbench = hasRightPanel(session);
   const hasDiffAndDetails = hasWorkbench || (allowSessionTabs && hasSessionPanel(session));
@@ -683,6 +842,15 @@ export function RightPanel({
     staleTime: 10_000,
     retry: false,
   });
+  const schedulesQuery = useQuery({
+    queryKey: sessionSchedulesKey(sessionId),
+    queryFn: ({ signal }) => listSessionSchedules(sessionId, undefined, signal),
+    enabled: Boolean(sessionId && schedulesCapable && client.kind === "http"),
+    staleTime: 10_000,
+    retry: false,
+  });
+  const schedulesBadgeCount =
+    (schedulesQuery.data?.schedules.length ?? 0) + (schedulesQuery.data?.drafts.length ?? 0);
   const artifactsCount = artifactsQuery.data?.length ?? 0;
   const openWorkItemsCount = useMemo(
     () =>
@@ -703,9 +871,19 @@ export function RightPanel({
           },
         ]
       : []),
+    ...(schedulesCapable && client.kind === "http"
+      ? [
+          {
+            id: "schedules" as const,
+            label: locale === "ko" ? "스레드 자동화" : "Schedules",
+            icon: CalendarClock,
+            ...(schedulesBadgeCount > 0 ? { count: formatTabCount(schedulesBadgeCount) } : {}),
+          },
+        ]
+      : []),
     {
       id: "diff",
-      label: locale === "ko" ? "변경" : "Diff",
+      label: locale === "ko" ? "변경 파일" : "Changed files",
       icon: FileDiff,
       ...(modifiedCount > 0 ? { count: formatTabCount(modifiedCount) } : {}),
     },
@@ -733,17 +911,24 @@ export function RightPanel({
     ? tabs
     : showSessionTabs
       ? tabs.filter(
-          (item) => item.id === "work-tasks" || item.id === "diff" || item.id === "details",
+          (item) =>
+            item.id === "work-tasks" ||
+            item.id === "schedules" ||
+            item.id === "diff" ||
+            item.id === "details",
         )
       : hasPmWorkTasksTab
         ? tabs.filter(
             (item) =>
               item.id === "work-tasks" ||
+              item.id === "schedules" ||
               (item.id === "details" &&
                 session?.role === "pm" &&
                 Boolean(session.branch || session.scope.paths?.length)),
           )
-        : [];
+        : schedulesCapable && client.kind === "http"
+          ? tabs.filter((item) => item.id === "schedules")
+          : [];
   const explicitTabSelected =
     rightTabSelectedForSessionId === sessionId ||
     (pendingExternalRightTab && activeRightSessionId === null);
@@ -1042,6 +1227,9 @@ export function RightPanel({
                 hideHeading
               />
             </div>
+          )}
+          {active === "schedules" && schedulesCapable && (
+            <SessionSchedulesPanel key={sessionId} sessionId={sessionId} />
           )}
           {active === "diff" && hasDiffAndDetails && <DiffPanel sessionId={sessionId} />}
           {active === "files" && hasWorkbench && <FilesPanel sessionId={sessionId} />}

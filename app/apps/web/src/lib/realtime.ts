@@ -964,6 +964,15 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       void queryClient.invalidateQueries({ queryKey: ["github"] });
       return;
     }
+    if (raw.type === "session_schedules") {
+      const targetSessionId = typeof raw.sessionId === "string" ? raw.sessionId : null;
+      if (targetSessionId) {
+        void queryClient.invalidateQueries({ queryKey: ["session-schedules", targetSessionId] });
+      } else {
+        void queryClient.invalidateQueries({ queryKey: ["session-schedules"] });
+      }
+      return;
+    }
     const parsed = EventEnvelopeSchema.safeParse(raw);
     if (!parsed.success) {
       if (isAutomationEvent(raw.type) || isScheduleCalendarEvent(raw.type)) {

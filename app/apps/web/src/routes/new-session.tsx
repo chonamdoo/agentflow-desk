@@ -45,10 +45,9 @@ import { HostLocationRow } from "@/components/shell/host-location-row";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { WorktreeConflictNotice } from "@/components/thread/worktree-conflict-notice";
 import { Button } from "@/components/ui/button";
-import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { isBillingInactive } from "@/lib/account-rotation";
-import { useClient } from "@/lib/api";
+import { useApiOrigin, useClient } from "@/lib/api";
 import { useProviderAccountsList } from "@/lib/api/provider-accounts-api";
 import { useCapNote, useOwnerCap } from "@/lib/autonomy-cap";
 import { useI18n } from "@/lib/i18n";
@@ -124,8 +123,6 @@ export function ProjectlessNewSessionPage() {
   const threadLabel = t("newChat.thread");
   const panelLabel = t("newChat.workPanel");
   const panelDisabledReason = t("newChat.workPanelDisabled");
-  const pinLabel = t("newChat.pin");
-  const pinDisabledReason = t("newChat.pinDisabled");
 
   const threadColumn = (
     <aside
@@ -162,23 +159,6 @@ export function ProjectlessNewSessionPage() {
           </span>
         </div>
         <p className="text-[length:var(--t-ui)] text-[var(--fg3)]">{t("newChat.tasksEmpty")}</p>
-      </div>
-
-      <div className="flex items-center justify-between gap-[var(--s2u)] border-t border-[var(--line)] p-[var(--s4u)]">
-        <label
-          htmlFor="new-chat-pin-switch"
-          className="text-[length:var(--t-body)] text-[var(--fg3)]"
-        >
-          {pinLabel}
-        </label>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <span className="inline-flex rounded-full" title={pinDisabledReason}>
-              <Switch id="new-chat-pin-switch" checked={false} disabled aria-label={pinLabel} />
-            </span>
-          </TooltipTrigger>
-          <TooltipContent>{pinDisabledReason}</TooltipContent>
-        </Tooltip>
       </div>
     </aside>
   );
@@ -274,6 +254,8 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const checkingDrafts = useConnectionStore((s) => s.checkingDrafts);
   const draftEpoch = useComposerDraftAuthEpoch();
   const hostMode = useConnectionStore((s) => s.hostMode);
+  const hostInstanceId = useConnectionStore((s) => s.hostInstanceId ?? "");
+  const apiOrigin = useApiOrigin();
   const capNote = useCapNote(useOwnerCap());
   const defaultAutonomy = useSnapshotData<AutonomyLevel>(
     (s) => s.settings.autonomy.default,
@@ -986,6 +968,8 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
       {details && details.projectId === projectId && details.epoch === draftEpoch && (
         <DraftPolicyDetails
           details={details}
+          scopeKey={`${projectId}:${draftEpoch}:${apiOrigin}:${hostInstanceId}`}
+          onRecovered={() => policy.refresh()}
           focusTarget={() =>
             detailsButton.current ??
             draftRoot.current?.querySelector<HTMLElement>("[data-composer-editor]") ??

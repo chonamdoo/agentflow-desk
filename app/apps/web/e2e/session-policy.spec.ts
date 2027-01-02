@@ -276,3 +276,196 @@ test("blocked draft keeps the reason and actions reachable and preserves input t
     await server.stop();
   }
 });
+
+test("owner install-origin recovery confirms expectedGeneration once and preserves draft without auto-sending", async ({
+  page,
+}, testInfo) => {
+  const server = await startE2eServer({ useAfStub: true });
+  const auth = { authorization: `Bearer ${server.token}` };
+  const starts: string[] = [];
+  const recoveryPosts: { confirm?: unknown; expectedGeneration?: unknown }[] = [];
+  const reason = "설치 출처를 확인할 수 없어 확인 복구가 필요합니다.";
+  let blocked = true;
+  let recoveryMode: "forbidden" | "stale_once" | "ready" = "forbidden";
+  let generation = 3;
+  try {
+    await page.goto(server.launchUrl);
+    const post = async (path: string, data: unknown) => {
+      const res = await page.request.post(server.url + path, { headers: auth, data });
+      expect(res.ok(), path).toBe(true);
+      return res.json();
+    };
+    await post("/api/setup/complete", {});
+    const { project } = await post("/api/projects", {
+      source: { type: "local", path: server.repo },
+    });
+
+    await page.route("**/api/policy/evaluate", async (route) => {
+      if (!blocked) {
+        await route.continue();
+        return;
+      }
+      await route.fulfill({
+        json: { allowed: false, code: "install_origin_unknown", reason, effectiveAutonomy: null },
+      });
+    });
+
+    await page.route("**/api/settings/install-origin/recovery", async (route) => {
+      if (route.request().method() === "GET") {
+        if (recoveryMode === "forbidden") {
+          await route.fulfill({
+            status: 403,
+            json: {
+              error: {
+                code: "owner_required",
+                message: "Only the Nara owner can inspect or confirm installation origin recovery.",
+              },
+            },
+          });
+          return;
+        }
+        await route.fulfill({
+          json: {
+            origin: "legacy_migrated",
+            markerState: "missing",
+            rollbackState: "none",
+            settingsReadable: true,
+            allowlistKeyAbsent: true,
+            currentLimitResumeMode: null,
+            effectiveLimitResumeMode: null,
+            settingsGeneration: generation,
+            counts: {
+              sessions: 2,
+              pendingLimitResumes: 0,
+              pendingLimitNotifications: 0,
+              pendingRestartContinues: 0,
+              pendingBotRestartContinues: 0,
+              enabledAutomations: 1,
+            },
+            canConfirm: true,
+            blockedCode: null,
+            blockedReason: null,
+          },
+        });
+        return;
+      }
+      const body = route.request().postDataJSON() as {
+        confirm?: unknown;
+        expectedGeneration?: unknown;
+      };
+      recoveryPosts.push(body);
+      if (recoveryMode === "stale_once") {
+        recoveryMode = "ready";
+        generation = 4;
+        await route.fulfill({
+          status: 409,
+          json: {
+            error: {
+              code: "settings_generation_conflict",
+              message: "Settings generation changed.",
+            },
+          },
+        });
+        return;
+      }
+      blocked = false;
+      await route.fulfill({
+        json: {
+          ok: true,
+          previousMarkerState: "missing",
+          origin: "legacy_migrated",
+          previousLimitResumeMode: null,
+          savedLimitResumeMode: "notify_only",
+          seededAllowlist: true,
+          closedResumes: 0,
+          closedNotifications: 0,
+          closedRestartContinues: 0,
+          closedBotRestartContinues: 0,
+          settingsGeneration: generation + 1,
+          counts: {
+            sessions: 2,
+            pendingLimitResumes: 0,
+            pendingLimitNotifications: 0,
+            pendingRestartContinues: 0,
+            pendingBotRestartContinues: 0,
+            enabledAutomations: 1,
+          },
+        },
+      });
+    });
+
+    page.on("request", (request) => {
+      if (request.method() === "POST" && request.url() === `${server.url}/api/sessions`) {
+        starts.push(request.url());
+      }
+    });
+
+    await page.goto(`${server.url}/projects/${project.id}/new`);
+    const draft = page.getByTestId("new-session");
+    const input = draft.locator(COMPOSER_EDITOR_SELECTOR).first();
+    const notice = draft.getByTestId("draft-policy");
+    const details = notice.getByRole("button", { name: "복구 방법" });
+    await expect(notice).toContainText("설치 출처");
+
+    await input.fill("설치 출처 복구 후 유지할 초안");
+    await draft
+      .locator('input[type="file"]')
+      .first()
+      .setInputFiles({ name: "recovery.txt", mimeType: "text/plain", buffer: Buffer.from("draft") });
+    await expect(draft.getByText("recovery.txt", { exact: true }).first()).toBeVisible();
+
+    await details.click();
+    await expect(page.getByTestId("install-origin-recovery-forbidden")).toBeVisible();
+    await expect(page.getByTestId("install-origin-confirm-btn")).toHaveCount(0);
+    expect(recoveryPosts).toEqual([]);
+    await page.keyboard.press("Escape");
+    await expect(details).toBeFocused();
+
+    recoveryMode = "stale_once";
+    await details.click();
+    await expect(page.getByTestId("install-origin-generation")).toHaveText("3");
+    const checkbox = page.getByTestId("install-origin-confirm-checkbox");
+    const confirmBtn = page.getByTestId("install-origin-confirm-btn");
+    await expect(confirmBtn).toBeDisabled();
+    await checkbox.check();
+    await expect(confirmBtn).toBeEnabled();
+    await confirmBtn.click();
+
+    await expect(page.getByTestId("install-origin-submit-error")).toBeVisible();
+    await expect(page.getByTestId("install-origin-generation")).toHaveText("4");
+    await expect(checkbox).not.toBeChecked();
+    await expect(confirmBtn).toBeDisabled();
+    expect(recoveryPosts).toEqual([{ confirm: true, expectedGeneration: 3 }]);
+
+    await checkbox.check();
+    for (const [label, width, height] of [
+      ["1280-dark", 1280, 800],
+      ["320-dark", 320, 568],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      await page.screenshot({ path: testInfo.outputPath(`recovery-${label}.png`) });
+    }
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await confirmBtn.click();
+    await expect(page.getByRole("dialog", { name: "복구 방법" })).toBeHidden();
+    await expect(notice).toBeHidden();
+    await expectComposerValue(input, "설치 출처 복구 후 유지할 초안");
+    await expect(draft.getByText("recovery.txt", { exact: true }).first()).toBeVisible();
+    await expect(draft.locator("[data-composer-submit]").first()).toBeEnabled();
+    await page.screenshot({ path: testInfo.outputPath("recovered-1280-dark.png") });
+    await page.request.patch(`${server.url}/api/settings`, {
+      headers: auth,
+      data: { appearance: { theme: "light" } },
+    });
+    await page.reload();
+    await page.setViewportSize({ width: 320, height: 568 });
+    await page.screenshot({ path: testInfo.outputPath("recovered-320-light.png") });
+    expect(recoveryPosts).toEqual([
+      { confirm: true, expectedGeneration: 3 },
+      { confirm: true, expectedGeneration: 4 },
+    ]);
+    expect(starts).toEqual([]);
+  } finally {
+    await server.stop();
+  }
+});

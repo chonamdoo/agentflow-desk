@@ -8685,7 +8685,10 @@ export function BotWorkspace({
                           </>
                         }
                         options={
-                          <div className="relative min-w-24 flex-1">
+                          <div
+                            data-reply-target-options="true"
+                            className="relative flex min-w-0 flex-1 items-center justify-start"
+                          >
                             <button
                               ref={roomReplyTriggerRef}
                               type="button"
@@ -8694,9 +8697,9 @@ export function BotWorkspace({
                               aria-expanded={roomReplyMenuOpen && !draftLocked}
                               disabled={draftLocked}
                               onClick={() => setRoomReplyMenuOpen((open) => !open)}
-                              className="flex max-w-full min-w-0 items-center gap-[var(--s1u)] rounded-2xl bg-[var(--s2,var(--secondary))] px-[var(--s2_5u)] py-[var(--s1u)] text-[var(--t-3xs)] font-medium text-foreground transition-colors hover:bg-[var(--s3,var(--accent))] disabled:opacity-45"
+                              className="inline-flex min-h-8 max-w-full min-w-0 items-center gap-[var(--s1u)] rounded-[var(--r-pill)] bg-[var(--s2,var(--secondary))] px-[var(--s3u)] py-[var(--s1u)] text-[var(--t-3xs)] font-medium text-foreground transition-colors hover:bg-[var(--s3,var(--accent))] disabled:opacity-45"
                             >
-                              <span className="min-w-0 text-left break-all">
+                              <span className="min-w-0 truncate text-left">
                                 {replyTargetLabel}
                               </span>
                               <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />

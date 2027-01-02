@@ -627,44 +627,73 @@ export function BotTemplatesModal({
                         </ol>
                       </div>
 
-                      <div
-                        data-testid="template-bundle-disclosure"
-                        className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[length:var(--t-2xs)] font-semibold tracking-wider text-muted-foreground uppercase">
-                            함께 설치됩니다
-                          </span>
-                          <span className="text-[length:var(--t-2xs)] text-muted-foreground">
-                            자동화는 꺼진 채로 추가
-                          </span>
-                        </div>
-                        <div className="mt-2 flex flex-wrap gap-1.5 text-[length:var(--t-2xs)]">
-                          {activeTemplate.integrations.map((conn) => {
-                            const connected = conn.state === "connected";
-                            return (
-                              <ToneBadge
-                                key={conn.slot}
-                                tone={connected ? "done" : "needs"}
-                                glyph={connected ? "done" : "branch"}
+                      {(() => {
+                        const scheduledTriggers = activeTemplate.defaultTriggers.filter(
+                          (tr) => Boolean(tr.routineId),
+                        );
+                        const hasScheduledRoutine = scheduledTriggers.length > 0;
+                        return (
+                          <div
+                            data-testid="template-bundle-disclosure"
+                            data-has-schedule={hasScheduledRoutine ? "true" : "false"}
+                            className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[length:var(--t-2xs)] font-semibold tracking-wider text-muted-foreground uppercase">
+                                함께 설치됩니다
+                              </span>
+                              <span
+                                data-testid="template-schedule-summary"
+                                className="text-[length:var(--t-2xs)] text-muted-foreground"
                               >
-                                {conn.displayName} ({REQUIREMENT_LABELS[conn.requirement]}
-                                {connected ? " · 연결됨" : " · 연결 안 됨"})
-                              </ToneBadge>
-                            );
-                          })}
-                          {activeTemplate.bundledSkills.map((skill) => (
-                            <ToneBadge key={skill.skillId} tone="idle" glyph="idle">
-                              {skill.nameKo} · 포함
-                            </ToneBadge>
-                          ))}
-                          {activeTemplate.defaultTriggers.map((tr) => (
-                            <ToneBadge key={`${tr.label}:${tr.whenKo}`} tone="idle" glyph="paused">
-                              {tr.whenKo} (꺼진 채로)
-                            </ToneBadge>
-                          ))}
-                        </div>
-                      </div>
+                                {hasScheduledRoutine
+                                  ? "첫 대화 뒤 일시정지 예약 제안"
+                                  : "기본 반복 예약 없음"}
+                              </span>
+                            </div>
+                            <div className="mt-2 flex flex-wrap gap-1.5 text-[length:var(--t-2xs)]">
+                              {activeTemplate.integrations.map((conn) => {
+                                const connected = conn.state === "connected";
+                                return (
+                                  <ToneBadge
+                                    key={conn.slot}
+                                    tone={connected ? "done" : "needs"}
+                                    glyph={connected ? "done" : "branch"}
+                                  >
+                                    {conn.displayName} ({REQUIREMENT_LABELS[conn.requirement]}
+                                    {connected ? " · 연결됨" : " · 연결 안 됨"})
+                                  </ToneBadge>
+                                );
+                              })}
+                              {activeTemplate.bundledSkills.map((skill) => (
+                                <ToneBadge key={skill.skillId} tone="idle" glyph="idle">
+                                  {skill.nameKo} · 포함
+                                </ToneBadge>
+                              ))}
+                              {hasScheduledRoutine ? (
+                                scheduledTriggers.map((tr) => (
+                                  <ToneBadge
+                                    key={`${tr.label}:${tr.routineId}:${tr.whenKo}`}
+                                    tone="idle"
+                                    glyph="paused"
+                                    testId="template-scheduled-trigger-badge"
+                                  >
+                                    첫 대화 뒤 제안 · {tr.whenKo}
+                                  </ToneBadge>
+                                ))
+                              ) : (
+                                <ToneBadge
+                                  tone="idle"
+                                  glyph="idle"
+                                  testId="template-no-schedule-badge"
+                                >
+                                  예약 없음 · 대화할 때 실행
+                                </ToneBadge>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })()}
                     </div>
 
                     <div className="flex flex-col gap-2 pt-3">
