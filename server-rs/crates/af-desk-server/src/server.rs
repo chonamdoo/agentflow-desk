@@ -4537,6 +4537,22 @@ impl EncryptedRemoteWsSession {
             .map_err(|_| crate::encrypted_remote_ingress::RemoteIngressError::SessionClosed)
     }
 
+    pub async fn send_binary(
+        &mut self,
+        bytes: Vec<u8>,
+    ) -> Result<(), crate::encrypted_remote_ingress::RemoteIngressError> {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        if self.closed || !self.subscription.is_active() {
+            return Err(crate::encrypted_remote_ingress::RemoteIngressError::SessionClosed);
+        }
+        self.ws
+            .send(Message::Binary(bytes.into()))
+            .await
+            .map_err(|_| crate::encrypted_remote_ingress::RemoteIngressError::SessionClosed)
+    }
+
     async fn drain_close_event(&mut self) -> Option<EncryptedRemoteWsEvent> {
         use futures_util::StreamExt;
         use tokio_tungstenite::tungstenite::Message;

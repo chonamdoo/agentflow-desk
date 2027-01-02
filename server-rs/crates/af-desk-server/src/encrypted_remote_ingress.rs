@@ -38,9 +38,11 @@ pub use af_remote_secure::{
     DeviceApprovalRegistry as RemoteDeviceApprovalRegistry, HostPin, HostRelaySigningKey,
     IdentityKeypair, IdentityPublicKey as RemoteIdentityPublicKey, NoiseInitiator,
     NoiseStaticKeypair as RemoteNoiseStaticKeypair, RELAY_ED25519_SEED_LEN,
-    RekeyPolicy as RemoteRekeyPolicy, ResumptionTicketIssuer as RemoteResumptionTicketIssuer,
+    RekeyPolicy as RemoteRekeyPolicy, ResumeOkExpectation as RemoteResumeOkExpectation,
+    ResumptionTicketIssuer as RemoteResumptionTicketIssuer,
     ResumptionTicketKey as RemoteResumptionTicketKey, SecureTransport as RemoteSecureTransport,
     auth_signing_transcript as remote_auth_signing_transcript, build_relay_host_proof_message,
+    resume_signing_transcript as remote_resume_signing_transcript,
 };
 
 pub const ENCRYPTED_REMOTE_CAPABILITY_ID: &str = "remote.encrypted";
@@ -1410,6 +1412,23 @@ pub enum SseResumeCursor {
     },
 }
 
+impl SseResumeCursor {
+    pub fn to_last_event_id(self) -> Option<String> {
+        match self {
+            Self::Global { global_seq } => (global_seq > 0).then(|| format!("g:{global_seq}")),
+            Self::AgUi {
+                run_rowid,
+                global_seq,
+            } => match (run_rowid, global_seq) {
+                (Some(r), Some(g)) => Some(format!("r:{r},g:{g}")),
+                (Some(r), None) => Some(format!("r:{r}")),
+                (None, Some(g)) => Some(format!("g:{g}")),
+                (None, None) => None,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ValidatedTunnelFrame {
     HttpOpen {
@@ -1551,6 +1570,24 @@ impl RemoteChannelHandle {
         }
     }
 
+    pub fn encrypt_frame_auto_rekey(
+        &self,
+        kind: RemoteFrameKind,
+        flags: u16,
+        stream_id: u32,
+        payload: &[u8],
+        now_secs: u64,
+    ) -> Result<(Option<Vec<u8>>, Vec<u8>), RemoteIngressError> {
+        let mut guard = self
+            .transport
+            .lock()
+            .map_err(|_| RemoteIngressError::SessionClosed)?;
+        let transport = guard.as_mut().ok_or(RemoteIngressError::SessionClosed)?;
+        transport
+            .encrypt_frame_auto_rekey(kind, flags, stream_id, payload, now_secs)
+            .map_err(RemoteIngressError::from)
+    }
+
     pub fn encrypt_frame(
         &self,
         kind: RemoteFrameKind,
@@ -1609,7 +1646,39 @@ enum StreamKind {
 struct StreamState {
     kind: StreamKind,
     allows_body: bool,
+    request_ended: bool,
     closed: bool,
+    cancelled_by_client: bool,
+}
+
+pub enum CompletedHandshake {
+    Auth {
+        handle: RemoteChannelHandle,
+        session: VerifiedRemoteSession,
+        server_seq: u64,
+        cancellation: ChannelCancellation,
+    },
+    Resume {
+        handle: RemoteChannelHandle,
+        session: VerifiedRemoteSession,
+        acked_client_seq: u64,
+        server_seq: u64,
+        resync_required: bool,
+        previous_generation: Option<u64>,
+        ticket: VerifiedResumptionTicket,
+        cancellation: ChannelCancellation,
+    },
+}
+
+struct ResumeCompletionOutcome {
+    handle: RemoteChannelHandle,
+    session: VerifiedRemoteSession,
+    acked_client_seq: u64,
+    server_seq: u64,
+    resync_required: bool,
+    previous_generation: Option<u64>,
+    ticket: VerifiedResumptionTicket,
+    cancellation: ChannelCancellation,
 }
 
 pub struct PendingRemoteHandshake {
@@ -1708,6 +1777,38 @@ impl ActiveSessionEntry {
         }
         Ok(())
     }
+
+    fn cancel_stream(&mut self, stream_id: u32) -> Result<(), RemoteIngressError> {
+        self.close_stream(stream_id, None)?;
+        if let Some(state) = self.streams.get_mut(&stream_id) {
+            state.request_ended = true;
+            state.cancelled_by_client = true;
+        }
+        Ok(())
+    }
+
+    fn end_stream_request(&mut self, stream_id: u32) -> Result<(), RemoteIngressError> {
+        let Some(state) = self.streams.get_mut(&stream_id) else {
+            return Err(RemoteIngressError::InvalidFrame(
+                "stream_not_open".to_owned(),
+            ));
+        };
+        match state.kind {
+            StreamKind::Ws => self.close_stream(stream_id, Some(StreamKind::Ws)),
+            StreamKind::Http | StreamKind::Sse => {
+                if state.request_ended
+                    || state.cancelled_by_client
+                    || (state.closed && state.allows_body)
+                {
+                    return Err(RemoteIngressError::InvalidFrame(
+                        "invalid_stream_state".to_owned(),
+                    ));
+                }
+                state.request_ended = true;
+                Ok(())
+            }
+        }
+    }
 }
 
 pub const WORKER_HEARTBEAT_TIMEOUT_MS: u64 =
@@ -1776,6 +1877,7 @@ pub struct EncryptedRemoteSessionHub {
     revoked_ticket_hashes: BTreeMap<String, u64>,
     worker_capabilities: BTreeMap<String, RegisteredWorkerCapability>,
     cloud_capabilities: BTreeMap<String, RegisteredCloudCapability>,
+    session_change_tx: watch::Sender<u64>,
 }
 
 impl EncryptedRemoteSessionHub {
@@ -1784,6 +1886,7 @@ impl EncryptedRemoteSessionHub {
         registry: DeviceApprovalRegistry,
         ticket_issuer: ResumptionTicketIssuer,
     ) -> Self {
+        let (session_change_tx, _) = watch::channel(0u64);
         Self {
             config,
             registry,
@@ -1797,7 +1900,17 @@ impl EncryptedRemoteSessionHub {
             revoked_ticket_hashes: BTreeMap::new(),
             worker_capabilities: BTreeMap::new(),
             cloud_capabilities: BTreeMap::new(),
+            session_change_tx,
         }
+    }
+
+    pub fn subscribe_session_changes(&self) -> watch::Receiver<u64> {
+        self.session_change_tx.subscribe()
+    }
+
+    fn notify_session_change(&self) {
+        let next = self.session_change_tx.borrow().wrapping_add(1);
+        let _ = self.session_change_tx.send(next);
     }
 
     fn prune_expired_tickets(&mut self, now_ms: u64) {
@@ -1852,6 +1965,43 @@ impl EncryptedRemoteSessionHub {
         self.device_coordinators
             .get(device_id)
             .map(HandoverCoordinator::active_generation)
+    }
+
+    pub fn device_cursor(&self, device_id: &str) -> af_remote_secure::CursorState {
+        self.device_coordinators.get(device_id).map_or(
+            af_remote_secure::CursorState {
+                client_seq: 0,
+                server_seq: 0,
+            },
+            HandoverCoordinator::cursor,
+        )
+    }
+
+    pub fn record_server_frame_sent(&mut self, session: &VerifiedRemoteSession) {
+        if let Some(coord) = self.device_coordinators.get_mut(session.device_id())
+            && coord.is_write_allowed(session.connection_generation())
+        {
+            let next = coord.cursor().server_seq.saturating_add(1);
+            let _ = coord.advance_server_seq(session.connection_generation(), next);
+        }
+    }
+
+    pub fn seed_device_cursor_floor(
+        &mut self,
+        session: &VerifiedRemoteSession,
+        client_seq: u64,
+        server_seq: u64,
+    ) {
+        if let Some(coord) = self.device_coordinators.get_mut(session.device_id())
+            && coord.is_write_allowed(session.connection_generation())
+        {
+            if client_seq > coord.cursor().client_seq {
+                let _ = coord.advance_client_seq(session.connection_generation(), client_seq);
+            }
+            if server_seq > coord.cursor().server_seq {
+                let _ = coord.advance_server_seq(session.connection_generation(), server_seq);
+            }
+        }
     }
 
     pub fn next_expected_generation(&self, device_id: &str) -> u64 {
@@ -2023,6 +2173,90 @@ impl EncryptedRemoteSessionHub {
             host_key_epoch: self.config.host_key_epoch,
             connection_id,
         })
+    }
+
+    pub fn finish_encrypted_auth_or_resume_frame(
+        &mut self,
+        durable_db: Option<&af_desk_db::migrate::DeskDb>,
+        host_mode: HostMode,
+        mut pending: PendingRemoteHandshake,
+        encrypted_frame: &[u8],
+        challenge: &[u8; REMOTE_CHALLENGE_LEN],
+        activate_immediately: bool,
+        now_ms: u64,
+    ) -> Result<CompletedHandshake, RemoteIngressError> {
+        if !self.config.enabled {
+            return Err(RemoteIngressError::Disabled);
+        }
+        check_host_mode_for_relay_registration(host_mode)?;
+        if self.active_session_count() >= self.config.max_active_connections {
+            return Err(RemoteIngressError::ConnectionLimitReached);
+        }
+        if self.sessions.contains_key(&pending.connection_id) {
+            return Err(RemoteIngressError::InvalidFrame(
+                "duplicate_connection_id".to_owned(),
+            ));
+        }
+        let frame = pending
+            .transport
+            .decrypt_control_frame(encrypted_frame)
+            .map_err(RemoteIngressError::from)?;
+        match frame.header.kind {
+            RemoteFrameKind::Auth => {
+                let auth_payload =
+                    RemoteAuthPayload::decode_and_validate(&frame.payload).map_err(|err| {
+                        pending.transport.close();
+                        RemoteIngressError::InvalidFrame(err.to_string())
+                    })?;
+                let (handle, session, cancellation) = self.finish_auth_handshake(
+                    host_mode,
+                    pending,
+                    &auth_payload,
+                    challenge,
+                    now_ms,
+                )?;
+                let server_seq = self.device_cursor(session.device_id()).server_seq;
+                Ok(CompletedHandshake::Auth {
+                    handle,
+                    session,
+                    server_seq,
+                    cancellation,
+                })
+            }
+            RemoteFrameKind::Resume => {
+                let resume_payload = af_protocol::RemoteResumePayload::decode_and_validate(
+                    &frame.payload,
+                )
+                .map_err(|err| {
+                    pending.transport.close();
+                    RemoteIngressError::InvalidFrame(err.to_string())
+                })?;
+                let outcome = self.finish_resume_payload_inner(
+                    durable_db,
+                    host_mode,
+                    pending,
+                    resume_payload,
+                    activate_immediately,
+                    now_ms,
+                )?;
+                Ok(CompletedHandshake::Resume {
+                    handle: outcome.handle,
+                    session: outcome.session,
+                    acked_client_seq: outcome.acked_client_seq,
+                    server_seq: outcome.server_seq,
+                    resync_required: outcome.resync_required,
+                    previous_generation: outcome.previous_generation,
+                    ticket: outcome.ticket,
+                    cancellation: outcome.cancellation,
+                })
+            }
+            _ => {
+                pending.transport.close();
+                Err(RemoteIngressError::HandshakeFailed(
+                    "expected_auth_or_resume_frame".to_owned(),
+                ))
+            }
+        }
     }
 
     pub fn finish_encrypted_auth_frame(
@@ -2212,7 +2446,7 @@ impl EncryptedRemoteSessionHub {
         &mut self,
         durable_db: Option<&af_desk_db::migrate::DeskDb>,
         host_mode: HostMode,
-        pending: PendingRemoteHandshake,
+        mut pending: PendingRemoteHandshake,
         ciphertext: &[u8],
         activate_immediately: bool,
         now_ms: u64,
@@ -2238,6 +2472,59 @@ impl EncryptedRemoteSessionHub {
                 "duplicate_connection_id".to_owned(),
             ));
         }
+        let frame = pending
+            .transport
+            .decrypt_control_frame(ciphertext)
+            .map_err(RemoteIngressError::from)?;
+        if frame.header.kind != RemoteFrameKind::Resume {
+            pending.transport.close();
+            return Err(RemoteIngressError::from(
+                af_remote_secure::SecureError::FrameTypeMismatch,
+            ));
+        }
+        let resume_payload = af_protocol::RemoteResumePayload::decode_and_validate(&frame.payload)
+            .map_err(|err| {
+                pending.transport.close();
+                RemoteIngressError::from(af_remote_secure::SecureError::Wire(err))
+            })?;
+        let outcome = self.finish_resume_payload_inner(
+            durable_db,
+            host_mode,
+            pending,
+            resume_payload,
+            activate_immediately,
+            now_ms,
+        )?;
+        Ok((
+            outcome.handle,
+            outcome.session,
+            outcome.ticket,
+            outcome.cancellation,
+        ))
+    }
+
+    fn finish_resume_payload_inner(
+        &mut self,
+        durable_db: Option<&af_desk_db::migrate::DeskDb>,
+        host_mode: HostMode,
+        pending: PendingRemoteHandshake,
+        resume_payload: af_protocol::RemoteResumePayload,
+        activate_immediately: bool,
+        now_ms: u64,
+    ) -> Result<ResumeCompletionOutcome, RemoteIngressError> {
+        if !self.config.enabled {
+            return Err(RemoteIngressError::Disabled);
+        }
+        check_host_mode_for_relay_registration(host_mode)?;
+        self.prune_expired_tickets(now_ms);
+        if self.active_session_count() >= self.config.max_active_connections {
+            return Err(RemoteIngressError::ConnectionLimitReached);
+        }
+        if self.sessions.contains_key(&pending.connection_id) {
+            return Err(RemoteIngressError::InvalidFrame(
+                "duplicate_connection_id".to_owned(),
+            ));
+        }
         let record = self
             .registry
             .verify_resume_allowed(
@@ -2248,14 +2535,37 @@ impl EncryptedRemoteSessionHub {
             .clone();
         let role = role_from_permission_scope(&record.permission_scope)
             .ok_or(RemoteIngressError::InvalidScope)?;
-        let (secure_transport, _resume_payload, ticket) = pending.transport.complete_resume(
-            ciphertext,
-            &self.config.host_id,
-            pending.host_key_epoch,
-            &pending.peer.device,
-            &mut self.ticket_issuer,
-            now_ms,
-        )?;
+        let claimed_client_seq = resume_payload.last_client_seq;
+        let claimed_server_seq = resume_payload.last_server_seq;
+        let (secure_transport, _resume_payload, ticket) =
+            pending.transport.complete_resume_payload(
+                resume_payload,
+                &self.config.host_id,
+                pending.host_key_epoch,
+                &pending.peer.device,
+                &mut self.ticket_issuer,
+                now_ms,
+            )?;
+        let (acked_client_seq, server_seq, resync_required, previous_generation) =
+            if let Some(coord) = self.device_coordinators.get_mut(&record.device_id) {
+                let resync_required =
+                    coord.apply_resumed_cursor(&ticket, claimed_client_seq, claimed_server_seq)?;
+                let cursor = coord.cursor();
+                (
+                    cursor.client_seq,
+                    cursor.server_seq,
+                    resync_required,
+                    Some(coord.active_generation()),
+                )
+            } else {
+                if claimed_client_seq < ticket.client_seq || claimed_server_seq < ticket.server_seq
+                {
+                    return Err(RemoteIngressError::from(
+                        af_remote_secure::SecureError::SequenceOutOfWindow,
+                    ));
+                }
+                (ticket.client_seq, ticket.server_seq, true, None)
+            };
         let ticket_hash = af_desk_db::remote_trust::ticket_id_sha256_hex(&ticket.ticket_id);
         if self.revoked_ticket_ids.contains_key(&ticket.ticket_id)
             || self.revoked_ticket_hashes.contains_key(&ticket_hash)
@@ -2312,20 +2622,31 @@ impl EncryptedRemoteSessionHub {
         });
         let handle = RemoteChannelHandle::new(secure_transport);
         let cancel = self.register_session(session.clone(), handle.clone())?;
-        if activate_immediately
-            && let Err(err) =
+        if activate_immediately {
+            if let Err(err) =
                 self.activate_device_generation(&record.device_id, candidate_generation)
-        {
-            self.sessions.remove(session.connection_id());
-            handle.close();
-            return Err(err);
+            {
+                self.sessions.remove(session.connection_id());
+                handle.close();
+                return Err(err);
+            }
+            self.seed_device_cursor_floor(&session, acked_client_seq, server_seq);
         }
         self.revoked_ticket_hashes
             .insert(ticket_hash, ticket.expires_at_ms);
         if let Some(issued) = self.issued_ticket_ids_by_device.get_mut(&record.device_id) {
             issued.retain(|(id, _)| id != &ticket.ticket_id);
         }
-        Ok((handle, session, ticket, cancel))
+        Ok(ResumeCompletionOutcome {
+            handle,
+            session,
+            acked_client_seq,
+            server_seq,
+            resync_required,
+            previous_generation,
+            ticket,
+            cancellation: cancel,
+        })
     }
 
     fn cancel_superseded_device_subscriptions(&mut self, device_id: &str, active_generation: u64) {
@@ -2548,6 +2869,16 @@ impl EncryptedRemoteSessionHub {
         self.prune_expired_tickets(now_ms);
         self.verify_session_trust(session, now_ms)?;
         let permission_epoch = self.device_permission_epoch(session.device_id());
+        if let Some(coord) = self.device_coordinators.get_mut(session.device_id())
+            && coord.is_write_allowed(session.connection_generation())
+        {
+            if client_seq > coord.cursor().client_seq {
+                let _ = coord.advance_client_seq(session.connection_generation(), client_seq);
+            }
+            if server_seq > coord.cursor().server_seq {
+                let _ = coord.advance_server_seq(session.connection_generation(), server_seq);
+            }
+        }
         let ticket = self.ticket_issuer.issue_ticket(TicketIssueRequest {
             device_id: session.device_id(),
             host_key_epoch: session.host_key_epoch(),
@@ -2828,7 +3159,7 @@ impl EncryptedRemoteSessionHub {
             .accept(frame.header.sequence)
             .map_err(|err| RemoteIngressError::InvalidFrame(err.to_string()))?;
         let stream_id = frame.header.stream_id;
-        match frame.header.kind {
+        let validated = match frame.header.kind {
             RemoteFrameKind::HttpOpen => {
                 entry.ensure_can_open_stream(stream_id)?;
                 let open: TunnelHttpOpen = serde_json::from_slice(&frame.payload)
@@ -2842,17 +3173,19 @@ impl EncryptedRemoteSessionHub {
                         StreamState {
                             kind: StreamKind::Http,
                             allows_body,
+                            request_ended: false,
                             closed: false,
+                            cancelled_by_client: false,
                         },
                     );
                 }
-                Ok(ValidatedTunnelFrame::HttpOpen {
+                ValidatedTunnelFrame::HttpOpen {
                     stream_id,
                     method,
                     path,
                     query,
                     sanitized_headers,
-                })
+                }
             }
             RemoteFrameKind::WsOpen => {
                 entry.ensure_can_open_stream(stream_id)?;
@@ -2866,17 +3199,19 @@ impl EncryptedRemoteSessionHub {
                         StreamState {
                             kind: StreamKind::Ws,
                             allows_body: false,
+                            request_ended: false,
                             closed: false,
+                            cancelled_by_client: false,
                         },
                     );
                 }
-                Ok(ValidatedTunnelFrame::WsOpen {
+                ValidatedTunnelFrame::WsOpen {
                     stream_id,
                     path,
                     query,
                     sanitized_headers,
                     from_seq,
-                })
+                }
             }
             RemoteFrameKind::SseOpen => {
                 entry.ensure_can_open_stream(stream_id)?;
@@ -2890,17 +3225,19 @@ impl EncryptedRemoteSessionHub {
                         StreamState {
                             kind: StreamKind::Sse,
                             allows_body: false,
+                            request_ended: false,
                             closed: false,
+                            cancelled_by_client: false,
                         },
                     );
                 }
-                Ok(ValidatedTunnelFrame::SseOpen {
+                ValidatedTunnelFrame::SseOpen {
                     stream_id,
                     path,
                     query,
                     sanitized_headers,
                     cursor,
-                })
+                }
             }
             RemoteFrameKind::HttpData => {
                 let Some(state) = entry.streams.get(&stream_id) else {
@@ -2908,7 +3245,11 @@ impl EncryptedRemoteSessionHub {
                         "stream_not_open".to_owned(),
                     ));
                 };
-                if state.closed || state.kind != StreamKind::Http || !state.allows_body {
+                if state.closed
+                    || state.request_ended
+                    || state.kind != StreamKind::Http
+                    || !state.allows_body
+                {
                     return Err(RemoteIngressError::InvalidFrame(
                         "invalid_stream_state".to_owned(),
                     ));
@@ -2917,11 +3258,11 @@ impl EncryptedRemoteSessionHub {
                     return Err(RemoteIngressError::HostBootHold);
                 }
                 self.check_write_generation(session)?;
-                Ok(ValidatedTunnelFrame::DataWrite {
+                ValidatedTunnelFrame::DataWrite {
                     stream_id,
                     kind: frame.header.kind,
                     len: frame.payload.len(),
-                })
+                }
             }
             RemoteFrameKind::WsText | RemoteFrameKind::WsBinary => {
                 let Some(state) = entry.streams.get(&stream_id) else {
@@ -2938,31 +3279,38 @@ impl EncryptedRemoteSessionHub {
                     return Err(RemoteIngressError::HostBootHold);
                 }
                 self.check_write_generation(session)?;
-                Ok(ValidatedTunnelFrame::DataWrite {
+                ValidatedTunnelFrame::DataWrite {
                     stream_id,
                     kind: frame.header.kind,
                     len: frame.payload.len(),
-                })
+                }
             }
             RemoteFrameKind::WsClose => {
                 entry.close_stream(stream_id, Some(StreamKind::Ws))?;
-                Ok(ValidatedTunnelFrame::StreamControl {
+                ValidatedTunnelFrame::StreamControl {
                     stream_id,
                     kind: frame.header.kind,
-                })
+                }
             }
-            RemoteFrameKind::Cancel | RemoteFrameKind::End => {
-                entry.close_stream(stream_id, None)?;
-                Ok(ValidatedTunnelFrame::StreamControl {
+            RemoteFrameKind::End => {
+                entry.end_stream_request(stream_id)?;
+                ValidatedTunnelFrame::StreamControl {
                     stream_id,
                     kind: frame.header.kind,
-                })
+                }
             }
-            RemoteFrameKind::Ping | RemoteFrameKind::GoAway => {
-                Ok(ValidatedTunnelFrame::StreamControl {
+            RemoteFrameKind::Cancel => {
+                entry.cancel_stream(stream_id)?;
+                ValidatedTunnelFrame::StreamControl {
                     stream_id,
                     kind: frame.header.kind,
-                })
+                }
+            }
+            RemoteFrameKind::Ping | RemoteFrameKind::GoAway | RemoteFrameKind::Rekey => {
+                ValidatedTunnelFrame::StreamControl {
+                    stream_id,
+                    kind: frame.header.kind,
+                }
             }
             RemoteFrameKind::WindowUpdate => {
                 if stream_id != 0 {
@@ -2977,13 +3325,21 @@ impl EncryptedRemoteSessionHub {
                         ));
                     }
                 }
-                Ok(ValidatedTunnelFrame::StreamControl {
+                ValidatedTunnelFrame::StreamControl {
                     stream_id,
                     kind: frame.header.kind,
-                })
+                }
             }
-            other => Err(RemoteIngressError::UnsupportedFrameKind(other)),
+            other => return Err(RemoteIngressError::UnsupportedFrameKind(other)),
+        };
+        if frame.header.kind != RemoteFrameKind::Rekey
+            && let Some(coord) = self.device_coordinators.get_mut(session.device_id())
+            && coord.is_write_allowed(session.connection_generation())
+        {
+            let next = coord.cursor().client_seq.saturating_add(1);
+            let _ = coord.advance_client_seq(session.connection_generation(), next);
         }
+        Ok(validated)
     }
 
     pub fn revoke_device(
@@ -3050,6 +3406,7 @@ impl EncryptedRemoteSessionHub {
             })
             .unwrap_or(0);
         self.prune_expired_tickets(revoked_at_ms);
+        self.notify_session_change();
         let transport_closed = expected_transports > 0 && closed_transports == expected_transports;
         Ok(DeviceRevocationReport {
             invalidation,
@@ -3234,6 +3591,7 @@ impl EncryptedRemoteSessionHub {
             db.hold_mobile_device_queued_work(&[device_id])
                 .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
         }
+        self.notify_session_change();
         Ok((row, invalidated))
     }
 
@@ -3290,6 +3648,7 @@ impl EncryptedRemoteSessionHub {
             }
         }
         self.hydrate_from_durable_store(db, now_ms)?;
+        self.notify_session_change();
         Ok((row, invalidated))
     }
 
@@ -4249,6 +4608,7 @@ impl EncryptedRemoteSessionHub {
             ch.cancel();
             dropped_channels = dropped_channels.saturating_add(1);
         }
+        self.notify_session_change();
         Ok(TransportLostReport {
             connection_id: connection_id.to_owned(),
             device_id: entry.session.device_id().to_owned(),
@@ -6524,6 +6884,7 @@ mod tests {
                     1_000,
                 )
                 .unwrap();
+            assert!(fx.hub.close_tunnel_stream("conn-bounds", stream_id));
             seq += 1;
         }
 
@@ -6560,8 +6921,65 @@ mod tests {
                     1_000,
                 )
                 .unwrap();
+            assert!(fx.hub.close_tunnel_stream("conn-bounds", stream_id));
             seq += 1;
         }
+        let half_closed_stream = 9_999;
+        fx.hub
+            .parse_and_validate_inner_frame(
+                &session,
+                HostMode::Normal,
+                &RemoteInnerFrame::new(
+                    RemoteFrameKind::HttpOpen,
+                    0,
+                    half_closed_stream,
+                    seq,
+                    open_get.clone(),
+                )
+                .unwrap(),
+                1_000,
+            )
+            .unwrap();
+        seq += 1;
+        fx.hub
+            .parse_and_validate_inner_frame(
+                &session,
+                HostMode::Normal,
+                &RemoteInnerFrame::new(RemoteFrameKind::End, 0, half_closed_stream, seq, vec![])
+                    .unwrap(),
+                1_000,
+            )
+            .unwrap();
+        seq += 1;
+        assert_eq!(fx.hub.open_stream_count(&session), 1);
+        assert!(
+            fx.hub
+                .parse_and_validate_inner_frame(
+                    &session,
+                    HostMode::Normal,
+                    &RemoteInnerFrame::new(
+                        RemoteFrameKind::End,
+                        0,
+                        half_closed_stream,
+                        seq,
+                        vec![],
+                    )
+                    .unwrap(),
+                    1_000,
+                )
+                .is_err()
+        );
+        seq += 1;
+        fx.hub
+            .parse_and_validate_inner_frame(
+                &session,
+                HostMode::Normal,
+                &RemoteInnerFrame::new(RemoteFrameKind::Cancel, 0, half_closed_stream, seq, vec![])
+                    .unwrap(),
+                1_000,
+            )
+            .unwrap();
+        seq += 1;
         let entry = fx.hub.sessions.get("conn-bounds").unwrap();
         assert_eq!(entry.open_stream_count(), 0);
         assert_eq!(entry.streams.len(), MAX_CLOSED_STREAMS_PER_SESSION);
@@ -7233,6 +7651,9 @@ mod tests {
         let ticket_to_revoke = hub1
             .issue_resume_ticket_durable(&db, &session1, 2, 3, now_ms + 1_100)
             .unwrap();
+        let ticket_cold_restart = hub1
+            .issue_resume_ticket_durable(&db, &session1, 5, 7, now_ms + 1_200)
+            .unwrap();
 
         let make_resume = |hub: &EncryptedRemoteSessionHub,
                            conn_id: &str,
@@ -7314,12 +7735,140 @@ mod tests {
             Err(RemoteIngressError::DeviceRevoked)
         ));
 
+        let make_resume_with_cursor = |hub: &EncryptedRemoteSessionHub,
+                                       conn_id: &str,
+                                       sid_byte: u8,
+                                       tkt: RemoteResumptionTicketEnvelope,
+                                       c_seq: u64,
+                                       s_seq: u64,
+                                       ts: u64| {
+            let mut init = NoiseInitiator::new(&device_noise, pin.clone()).unwrap();
+            let msg1 = init.write_msg1().unwrap();
+            let sid = [sid_byte; REMOTE_SESSION_ID_LEN];
+            let pending = hub
+                .begin_handshake(
+                    HostMode::Normal,
+                    &host_noise,
+                    &msg1,
+                    sid,
+                    conn_id.to_owned(),
+                    ts / 1_000,
+                    RekeyPolicy::default(),
+                )
+                .unwrap();
+            let (mut client, hash) = init
+                .read_msg2(&pending.msg2, sid, 1, ts / 1_000, RekeyPolicy::default())
+                .unwrap();
+            let mut payload = RemoteResumePayload {
+                protocol_version: REMOTE_PROTOCOL_VERSION,
+                host_id: host_id.to_owned(),
+                host_key_epoch: 1,
+                device_id: device_id.to_owned(),
+                device_key_epoch: 1,
+                permission_epoch: 1,
+                role: RemoteRole::MobileStandard,
+                ticket: tkt,
+                last_client_seq: c_seq,
+                last_server_seq: s_seq,
+                noise_handshake_hash: RedactedArray(hash),
+                signature: RedactedBytes(Vec::new()),
+            };
+            let tx = resume_signing_transcript(&payload).unwrap();
+            payload.signature = RedactedBytes(device_identity.sign(&tx).unwrap().to_vec());
+            let ct = client
+                .encrypt_control_frame(
+                    RemoteFrameKind::Resume,
+                    &payload.encode().unwrap(),
+                    ts / 1_000,
+                )
+                .unwrap();
+            (pending, ct)
+        };
+        let (cold_pending, cold_ct) = make_resume_with_cursor(
+            &hub2,
+            "conn-cold-1",
+            0x45,
+            ticket_cold_restart,
+            5,
+            7,
+            now_ms + 3_100,
+        );
+        let cold_completed = hub2
+            .finish_encrypted_auth_or_resume_frame(
+                Some(&db),
+                HostMode::Normal,
+                cold_pending,
+                &cold_ct,
+                &challenge,
+                false,
+                now_ms + 3_100,
+            )
+            .unwrap();
+        let CompletedHandshake::Resume {
+            session: cold_sess,
+            acked_client_seq: cold_c,
+            server_seq: cold_s,
+            resync_required: cold_resync,
+            previous_generation: cold_prev_gen,
+            ..
+        } = cold_completed
+        else {
+            panic!("expected cold Resume completion");
+        };
+        assert!(cold_resync);
+        assert_eq!((cold_c, cold_s), (5, 7));
+        assert_eq!(cold_prev_gen, None);
+        let next_cold_ticket = hub2
+            .issue_resume_ticket_durable(&db, &cold_sess, cold_c, cold_s, now_ms + 3_100)
+            .unwrap();
+        hub2.activate_candidate_generation(&cold_sess, cold_prev_gen.unwrap_or(0), now_ms + 3_150)
+            .unwrap();
+        hub2.seed_device_cursor_floor(&cold_sess, cold_c, cold_s);
+        assert_eq!(
+            hub2.device_cursor(device_id),
+            af_remote_secure::CursorState {
+                client_seq: 5,
+                server_seq: 7,
+            }
+        );
+        let (cold_next_pending, cold_next_ct) = make_resume_with_cursor(
+            &hub2,
+            "conn-cold-2",
+            0x46,
+            next_cold_ticket,
+            5,
+            7,
+            now_ms + 3_200,
+        );
+        let cold_next = hub2
+            .finish_encrypted_auth_or_resume_frame(
+                Some(&db),
+                HostMode::Normal,
+                cold_next_pending,
+                &cold_next_ct,
+                &challenge,
+                true,
+                now_ms + 3_200,
+            )
+            .unwrap();
+        let CompletedHandshake::Resume {
+            acked_client_seq: next_c,
+            server_seq: next_s,
+            resync_required: next_resync,
+            ..
+        } = cold_next
+        else {
+            panic!("expected follow-up Resume after cold restart");
+        };
+        assert_eq!((next_c, next_s), (5, 7));
+        assert!(!next_resync);
+
         let (db_rev, hub_rev) = hub1
             .revoke_device_durable(&db, device_id, "owner-local", now_ms + 4_000)
             .unwrap();
         assert_eq!(db_rev.new_device_key_epoch, 2);
         assert!(hub_rev.transport_closed);
-        assert_eq!(hub_rev.invalidated_tickets, 1);
+        assert_eq!(hub_rev.invalidated_tickets, 2);
 
         let mut hub3 = make_hub();
         assert_eq!(

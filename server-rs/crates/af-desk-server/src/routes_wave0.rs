@@ -236,24 +236,32 @@ pub fn command_resume_handler_with_budgets(
 #[derive(Clone)]
 pub struct HostModeHandle {
     mode: Arc<RwLock<HostMode>>,
+    mode_tx: Arc<tokio::sync::watch::Sender<HostMode>>,
 }
 
 impl HostModeHandle {
     pub fn current_mode(&self) -> HostMode {
         self.mode.read().map(|g| *g).unwrap_or(HostMode::Normal)
     }
+
+    pub fn subscribe_mode(&self) -> tokio::sync::watch::Receiver<HostMode> {
+        self.mode_tx.subscribe()
+    }
 }
 
 pub struct HostRuntimeState {
     mode: Arc<RwLock<HostMode>>,
+    mode_tx: Arc<tokio::sync::watch::Sender<HostMode>>,
     resuming: AtomicBool,
     host_id: Option<String>,
 }
 
 impl HostRuntimeState {
     pub fn new(initial_mode: HostMode) -> Self {
+        let (mode_tx, _) = tokio::sync::watch::channel(initial_mode);
         Self {
             mode: Arc::new(RwLock::new(initial_mode)),
+            mode_tx: Arc::new(mode_tx),
             resuming: AtomicBool::new(false),
             host_id: None,
         }
@@ -272,12 +280,14 @@ impl HostRuntimeState {
     pub fn mode_handle(&self) -> HostModeHandle {
         HostModeHandle {
             mode: Arc::clone(&self.mode),
+            mode_tx: Arc::clone(&self.mode_tx),
         }
     }
 
     pub fn from_mode_handle(handle: HostModeHandle) -> Self {
         Self {
             mode: handle.mode,
+            mode_tx: handle.mode_tx,
             resuming: AtomicBool::new(false),
             host_id: None,
         }
@@ -287,9 +297,14 @@ impl HostRuntimeState {
         self.mode.read().map(|g| *g).unwrap_or(HostMode::Normal)
     }
 
+    pub fn subscribe_mode(&self) -> tokio::sync::watch::Receiver<HostMode> {
+        self.mode_tx.subscribe()
+    }
+
     pub fn mark_resumed(&self, new_mode: HostMode) {
         if let Ok(mut guard) = self.mode.write() {
             *guard = new_mode;
+            self.mode_tx.send_replace(new_mode);
         }
         self.resuming.store(false, Ordering::SeqCst);
     }

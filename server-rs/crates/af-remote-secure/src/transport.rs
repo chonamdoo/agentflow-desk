@@ -399,9 +399,9 @@ impl UnauthenticatedTransport {
         Ok(inner)
     }
 
-    pub fn complete_resume(
+    pub fn complete_resume_payload(
         mut self,
-        ciphertext: &[u8],
+        payload: RemoteResumePayload,
         expected_host_id: &str,
         expected_host_key_epoch: u64,
         peer_device: &PairedDeviceRecord,
@@ -422,18 +422,6 @@ impl UnauthenticatedTransport {
             self.close();
             return Err(SecureError::AuthBindingMismatch("role"));
         }
-        let frame = self.decrypt_control_frame(ciphertext)?;
-        if frame.header.kind != RemoteFrameKind::Resume {
-            self.close();
-            return Err(SecureError::FrameTypeMismatch);
-        }
-        let payload = match RemoteResumePayload::decode_and_validate(&frame.payload) {
-            Ok(payload) => payload,
-            Err(err) => {
-                self.close();
-                return Err(SecureError::Wire(err));
-            }
-        };
         if let Err(err) = verify_resume_signature(
             &payload,
             expected_host_id,
@@ -500,6 +488,51 @@ impl UnauthenticatedTransport {
         self.handshake_hash.zeroize();
         let inner = std::mem::replace(&mut self.inner, SecureTransport::new_closed());
         Ok((inner, payload, ticket))
+    }
+
+    pub fn complete_resume(
+        mut self,
+        ciphertext: &[u8],
+        expected_host_id: &str,
+        expected_host_key_epoch: u64,
+        peer_device: &PairedDeviceRecord,
+        issuer: &mut ResumptionTicketIssuer,
+        now_ms: u64,
+    ) -> Result<
+        (
+            SecureTransport,
+            RemoteResumePayload,
+            VerifiedResumptionTicket,
+        ),
+        SecureError,
+    > {
+        if self.inner.is_closed() {
+            return Err(SecureError::SessionClosed);
+        }
+        if self.inner.is_initiator {
+            self.close();
+            return Err(SecureError::AuthBindingMismatch("role"));
+        }
+        let frame = self.decrypt_control_frame(ciphertext)?;
+        if frame.header.kind != RemoteFrameKind::Resume {
+            self.close();
+            return Err(SecureError::FrameTypeMismatch);
+        }
+        let payload = match RemoteResumePayload::decode_and_validate(&frame.payload) {
+            Ok(payload) => payload,
+            Err(err) => {
+                self.close();
+                return Err(SecureError::Wire(err));
+            }
+        };
+        self.complete_resume_payload(
+            payload,
+            expected_host_id,
+            expected_host_key_epoch,
+            peer_device,
+            issuer,
+            now_ms,
+        )
     }
 
     pub fn complete_initiator_auth_ok(
@@ -1028,6 +1061,81 @@ impl SecureTransport {
         let mut out = Vec::new();
         self.encrypt_frame_into(kind, flags, stream_id, payload, now_secs, &mut out)?;
         Ok(out)
+    }
+
+    pub fn encrypt_frame_auto_rekey(
+        &mut self,
+        kind: RemoteFrameKind,
+        flags: u16,
+        stream_id: u32,
+        payload: &[u8],
+        now_secs: u64,
+    ) -> Result<(Option<Vec<u8>>, Vec<u8>), SecureError> {
+        if self.closed || self.inner.is_none() {
+            return Err(SecureError::SessionClosed);
+        }
+        if kind == RemoteFrameKind::Rekey {
+            return Err(SecureError::FrameTypeMismatch);
+        }
+        let payload_length = u32::try_from(payload.len()).map_err(|_| {
+            SecureError::Wire(af_protocol::RemoteWireError::FrameTooLarge {
+                kind: if kind.is_control() {
+                    "control_frame"
+                } else {
+                    "inner_chunk"
+                },
+                len: payload.len(),
+                max: kind.max_payload_bytes(),
+            })
+        })?;
+        let probe_header = RemoteInnerHeader {
+            version: REMOTE_PROTOCOL_VERSION,
+            kind,
+            flags,
+            stream_id,
+            sequence: 1,
+            payload_length,
+        };
+        probe_header.validate().map_err(SecureError::Wire)?;
+        let plain_len = REMOTE_INNER_HEADER_LEN.saturating_add(payload.len());
+        let cipher_len = plain_len.saturating_add(REMOTE_AEAD_TAG_LEN);
+        if cipher_len > REMOTE_RELAY_RECORD_MAX_CIPHERTEXT_BYTES
+            || cipher_len > REMOTE_NOISE_MAX_MESSAGE_BYTES
+        {
+            return Err(SecureError::Wire(
+                af_protocol::RemoteWireError::FrameTooLarge {
+                    kind: "relay_record",
+                    len: cipher_len,
+                    max: REMOTE_RELAY_RECORD_MAX_CIPHERTEXT_BYTES,
+                },
+            ));
+        }
+        let needs_rekey = self.needs_send_rekey(now_secs, payload.len());
+        if needs_rekey {
+            if self.send_epoch.checked_add(1).is_none() || self.send_seq.checked_add(2).is_none() {
+                return Err(SecureError::CounterExhausted);
+            }
+            if (payload.len() as u64) > self.rekey_policy.max_bytes {
+                return Err(SecureError::RekeyRequired);
+            }
+        } else if self.send_seq.checked_add(1).is_none() {
+            return Err(SecureError::CounterExhausted);
+        }
+        let rekey_frame = if needs_rekey {
+            Some(self.initiate_rekey(now_secs)?.0)
+        } else {
+            None
+        };
+        let mut out = Vec::new();
+        if let Err(err) =
+            self.encrypt_frame_into(kind, flags, stream_id, payload, now_secs, &mut out)
+        {
+            if rekey_frame.is_some() {
+                self.zeroize_secrets();
+            }
+            return Err(err);
+        }
+        Ok((rekey_frame, out))
     }
 
     pub fn decrypt_frame_slice(
