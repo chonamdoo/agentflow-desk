@@ -74,6 +74,8 @@ pub struct SessionToolApprovalRecord {
     pub expires_at: String,
     pub decided_at: Option<String>,
     pub consumed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub security_warning: Option<String>,
 }
 
 pub struct CreateSessionToolApprovalInput<'a> {
@@ -85,6 +87,7 @@ pub struct CreateSessionToolApprovalInput<'a> {
     pub tool_name: &'a str,
     pub tool_input: &'a Value,
     pub risk_level: ToolApprovalRiskLevel,
+    pub security_warning: Option<&'a str>,
     pub action_hash: &'a str,
     pub created_at: &'a str,
     pub expires_at: &'a str,
@@ -183,12 +186,15 @@ fn map_row(row: &rusqlite::Row<'_>) -> Result<SessionToolApprovalRecord, rusqlit
         expires_at: row.get(14)?,
         decided_at: row.get(15)?,
         consumed_at: row.get(16)?,
+        security_warning: row
+            .get::<_, Option<String>>(17)?
+            .filter(|warning| !warning.trim().is_empty()),
     })
 }
 
 const SELECT_COLUMNS: &str = "approval_id, session_id, turn_id, provider, request_id, tool_name, \
     tool_input_json, risk_level, action_hash, status, decision, decision_reason, decided_by, \
-    created_at, expires_at, decided_at, consumed_at";
+    created_at, expires_at, decided_at, consumed_at, security_warning";
 
 fn select_by_id(
     conn: &Connection,
@@ -241,12 +247,17 @@ impl SessionsDb<'_> {
             });
         }
         let tool_input_json = serde_json::to_string(&canonicalize_json(input.tool_input))?;
+        let security_warning = input
+            .security_warning
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO session_tool_approvals \
                  (approval_id, session_id, turn_id, provider, request_id, tool_name, \
-                  tool_input_json, risk_level, action_hash, status, created_at, expires_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                  tool_input_json, risk_level, action_hash, status, created_at, expires_at, \
+                  security_warning) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     input.approval_id.trim(),
                     input.session_id.trim(),
@@ -260,6 +271,7 @@ impl SessionsDb<'_> {
                     TOOL_APPROVAL_STATUS_PENDING,
                     input.created_at,
                     input.expires_at,
+                    security_warning,
                 ],
             )?;
             select_by_id(conn, input.approval_id.trim())?.ok_or_else(|| DbError::NotFound {
@@ -326,11 +338,16 @@ impl SessionsDb<'_> {
                 message: "Archived session cannot create tool approvals".to_string(),
             });
         }
+        let security_warning = input
+            .security_warning
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         tx.execute(
             "INSERT INTO session_tool_approvals \
              (approval_id, session_id, turn_id, provider, request_id, tool_name, \
-              tool_input_json, risk_level, action_hash, status, created_at, expires_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+              tool_input_json, risk_level, action_hash, status, created_at, expires_at, \
+              security_warning) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 approval_id,
                 session_id,
@@ -344,6 +361,7 @@ impl SessionsDb<'_> {
                 TOOL_APPROVAL_STATUS_PENDING,
                 input.created_at,
                 input.expires_at,
+                security_warning,
             ],
         )?;
         let rec = select_by_id(&tx, approval_id)?.ok_or_else(|| DbError::NotFound {
@@ -357,24 +375,28 @@ impl SessionsDb<'_> {
             "session.tool_approval.requested",
             &payload,
         )?;
+        let mut needs_input_payload = json!({
+            "sessionId": session_id,
+            "projectId": session.project_id,
+            "turnId": turn_id,
+            "approvalId": rec.approval_id,
+            "toolName": rec.tool_name,
+            "riskLevel": rec.risk_level.as_str(),
+            "dedupKey": format!("session.needs_input:{session_id}:{}", rec.approval_id),
+            "session": {
+                "id": session_id,
+                "purpose": session.purpose,
+                "workKey": session.work_key
+            }
+        });
+        if let Some(warning) = rec.security_warning.as_deref() {
+            needs_input_payload["securityWarning"] = Value::String(warning.to_string());
+        }
         af_desk_db_core::append_event_on_conn(
             &tx,
             Some(session_id),
             "session.needs_input",
-            &json!({
-                "sessionId": session_id,
-                "projectId": session.project_id,
-                "turnId": turn_id,
-                "approvalId": rec.approval_id,
-                "toolName": rec.tool_name,
-                "riskLevel": rec.risk_level.as_str(),
-                "dedupKey": format!("session.needs_input:{session_id}:{}", rec.approval_id),
-                "session": {
-                    "id": session_id,
-                    "purpose": session.purpose,
-                    "workKey": session.work_key
-                }
-            }),
+            &needs_input_payload,
         )?;
         tx.commit()?;
         Ok((rec, created_estop_epoch))
@@ -665,7 +687,7 @@ impl SessionsDb<'_> {
 }
 
 fn session_tool_approval_requested_event_payload(rec: &SessionToolApprovalRecord) -> Value {
-    json!({
+    let mut payload = json!({
         "approvalId": rec.approval_id,
         "sessionId": rec.session_id,
         "turnId": rec.turn_id,
@@ -679,11 +701,15 @@ fn session_tool_approval_requested_event_payload(rec: &SessionToolApprovalRecord
         "status": rec.status,
         "createdAt": rec.created_at,
         "expiresAt": rec.expires_at,
-    })
+    });
+    if let Some(warning) = rec.security_warning.as_deref() {
+        payload["securityWarning"] = Value::String(warning.to_string());
+    }
+    payload
 }
 
 pub fn session_tool_approval_resolved_event_payload(rec: &SessionToolApprovalRecord) -> Value {
-    json!({
+    let mut payload = json!({
         "approvalId": rec.approval_id,
         "sessionId": rec.session_id,
         "turnId": rec.turn_id,
@@ -698,7 +724,11 @@ pub fn session_tool_approval_resolved_event_payload(rec: &SessionToolApprovalRec
         "reason": rec.decision_reason,
         "decidedBy": rec.decided_by,
         "decidedAt": rec.decided_at,
-    })
+    });
+    if let Some(warning) = rec.security_warning.as_deref() {
+        payload["securityWarning"] = Value::String(warning.to_string());
+    }
+    payload
 }
 
 pub fn expire_pending_session_tool_approvals_on_conn(

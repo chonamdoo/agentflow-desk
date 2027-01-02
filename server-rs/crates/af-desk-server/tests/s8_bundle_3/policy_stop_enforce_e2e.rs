@@ -1334,7 +1334,7 @@ mod c19_estop_hold_resume {
     use af_desk_server::schedule::{RoutineSchedulerState, collect_due_routine_slots};
     use af_desk_server::server::{ServerState, ShutdownSignals, serve_with_signals};
     use af_desk_server::tool_approvals::{
-        LiveToolApprovalInput, ToolApprovalVerdict, TurnToolApprovalContext,
+        LiveToolApprovalInput, ToolApprovalOrigin, ToolApprovalVerdict, TurnToolApprovalContext,
     };
     use af_policy::ElevationGrant;
     use http::StatusCode;
@@ -1751,6 +1751,7 @@ mod c19_estop_hold_resume {
             tool_name: "Bash",
             tool_input: &json!({ "command": "echo hi" }),
             risk_level: ToolApprovalRiskLevel::Medium,
+            security_warning: None,
             action_hash: &tool_hash,
             created_at: &now_utc.to_rfc3339(),
             expires_at: &(now_utc + chrono::Duration::minutes(5)).to_rfc3339(),
@@ -1773,6 +1774,7 @@ mod c19_estop_hold_resume {
             tool_name: "Edit",
             tool_input: &json!({ "file_path": "a.rs" }),
             risk_level: ToolApprovalRiskLevel::Medium,
+            security_warning: None,
             action_hash: &approved_hash,
             created_at: &now_utc.to_rfc3339(),
             expires_at: &(now_utc + chrono::Duration::minutes(5)).to_rfc3339(),
@@ -2236,6 +2238,7 @@ mod c19_estop_hold_resume {
             tool_name: "Edit",
             tool_input: &json!({ "path": "a.txt" }),
             risk_level: ToolApprovalRiskLevel::Low,
+            security_warning: None,
             action_hash: &hash,
             created_at: &now_utc.to_rfc3339(),
             expires_at: &(now_utc + chrono::Duration::minutes(5)).to_rfc3339(),
@@ -2324,6 +2327,8 @@ mod c19_estop_hold_resume {
                         tool_name: "Edit",
                         acp_kind: None,
                         tool_input: &tool_input,
+                        security_warning: None,
+                        origin: ToolApprovalOrigin::Standard,
                     },
                     None,
                 )
@@ -2434,6 +2439,8 @@ mod c19_estop_hold_resume {
                         tool_name: "Edit",
                         acp_kind: None,
                         tool_input: &tool_input,
+                        security_warning: None,
+                        origin: ToolApprovalOrigin::Standard,
                     },
                     None,
                 )
@@ -2758,6 +2765,8 @@ mod c19_estop_hold_resume {
                         tool_name: "Bash",
                         acp_kind: None,
                         tool_input: &tool_input,
+                        security_warning: None,
+                        origin: ToolApprovalOrigin::Standard,
                     },
                     None,
                 )
@@ -2908,6 +2917,8 @@ mod c19_estop_hold_resume {
                         tool_name: "Bash",
                         acp_kind: None,
                         tool_input: &tool_input,
+                        security_warning: None,
+                        origin: ToolApprovalOrigin::Standard,
                     },
                     None,
                 )

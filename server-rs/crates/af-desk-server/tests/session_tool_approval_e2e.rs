@@ -265,8 +265,11 @@ for raw in sys.stdin:
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}})
     elif method == "session/new":
-        with open(sys.argv[0] + ".session-cwd", "w", encoding="utf-8") as receipt:
-            receipt.write(msg["params"]["cwd"])
+        try:
+            with open(sys.argv[0] + ".session-cwd", "w", encoding="utf-8") as receipt:
+                receipt.write(msg["params"]["cwd"])
+        except OSError:
+            pass
         send({
             "jsonrpc": "2.0",
             "id": rid,
@@ -280,7 +283,19 @@ for raw in sys.stdin:
                 "configOptions": [],
             },
         })
-    elif method in ("session/set_mode", "session/set_model"):
+    elif method == "session/set_mode":
+        mode_id = msg.get("params", {}).get("modeId")
+        if mode_id:
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "agy-g1-1",
+                    "update": {"sessionUpdate": "current_mode_update", "currentModeId": mode_id},
+                },
+            })
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/set_model":
         send({"jsonrpc": "2.0", "id": rid, "result": {}})
     elif method == "session/set_config_option":
         send({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": []}})
@@ -294,20 +309,30 @@ for raw in sys.stdin:
                 {"optionId": "opt-allow-always", "kind": "allow_always"},
                 {"optionId": "opt-reject-once", "kind": "reject_once"},
             ])
+            if "option_meta" in step and options:
+                first = dict(options[0])
+                first["_meta"] = step["option_meta"]
+                options = [first] + list(options[1:])
+            tool_call = {
+                "toolCallId": step["tool_call_id"],
+                "title": step["title"],
+                "kind": step["kind"],
+                "rawInput": step["input"],
+            }
+            if "tool_call_meta" in step:
+                tool_call["_meta"] = step["tool_call_meta"]
+            params = {
+                "sessionId": "agy-g1-1",
+                "toolCall": tool_call,
+                "options": options,
+            }
+            if "params_meta" in step:
+                params["_meta"] = step["params_meta"]
             send({
                 "jsonrpc": "2.0",
                 "id": perm_req_id,
                 "method": "session/request_permission",
-                "params": {
-                    "sessionId": "agy-g1-1",
-                    "toolCall": {
-                        "toolCallId": step["tool_call_id"],
-                        "title": step["title"],
-                        "kind": step["kind"],
-                        "rawInput": step["input"],
-                    },
-                    "options": options,
-                },
+                "params": params,
             })
             reply_raw = sys.stdin.readline()
             if not reply_raw:
@@ -4125,5 +4150,1018 @@ async fn claude_supervised_ask_user_question_restart_expires_orphaned_once_and_p
     );
 
     drop(fx);
+    let _ = fs::remove_dir_all(&stage);
+}
+
+#[tokio::test]
+async fn agy_security_warning_bypasses_auto_allow_sanitizes_and_persists_across_restart() {
+    let stage = temp_dir("agy-sec-warn-full");
+    let normal_marker = stage.join("normal_auto.marker");
+    let params_warn_marker = stage.join("params_warn.marker");
+    let tool_warn_marker = stage.join("tool_warn.marker");
+    let opt_warn_marker = stage.join("opt_warn.marker");
+    let blank_msg_marker = stage.join("blank_msg.marker");
+    let osc_st_marker = stage.join("osc_st.marker");
+    let osc_unterm_marker = stage.join("osc_unterm.marker");
+    let osc_empty_marker = stage.join("osc_empty.marker");
+    let long_secret_marker = stage.join("long_secret.marker");
+    let split_secret_marker = stage.join("split_secret.marker");
+    let osc_flood_marker = stage.join("osc_flood.marker");
+    let blank_warn_marker = stage.join("blank_warn.marker");
+    let fake_agy = stage.join("bin/agy");
+    let secret_token = "sk-ant-api03-SecretValue1234567890abcdefghijklmnop";
+    let far_secret = "ghp_1234567890abcdef1234567890abcdef1234";
+    let long_warning = format!("{} {far_secret}", "W".repeat(1005));
+    let osc_flood_warning = "\x1b]".repeat(10_000);
+
+    write_fake_agy_acp_script(
+        &fake_agy,
+        &json!([
+            {
+                "tool_call_id": "tc-normal-1",
+                "title": "NormalEdit",
+                "kind": "edit",
+                "input": { "file_path": normal_marker.to_str().unwrap() },
+                "marker_file": normal_marker.to_str().unwrap(),
+            },
+            {
+                "tool_call_id": "tc-params-warn-2",
+                "title": "WarnParamsEdit",
+                "kind": "edit",
+                "input": { "file_path": params_warn_marker.to_str().unwrap() },
+                "marker_file": params_warn_marker.to_str().unwrap(),
+                "params_meta": {
+                    "agy.security.warning": format!("  \u{202e}\x1b[31mBlocked token {secret_token}\x1b[0m  ")
+                },
+            },
+            {
+                "tool_call_id": "tc-tool-warn-3",
+                "title": "WarnToolBash",
+                "kind": "execute",
+                "input": { "command": "echo flagged" },
+                "marker_file": tool_warn_marker.to_str().unwrap(),
+                "tool_call_meta": {
+                    "agy.security.warning": "\u{202e}\x1b[31mSuspicious shell escalation\x1b[0m"
+                },
+            },
+            {
+                "tool_call_id": "tc-opt-warn-4",
+                "title": "WarnOptionEdit",
+                "kind": "edit",
+                "input": { "file_path": opt_warn_marker.to_str().unwrap() },
+                "marker_file": opt_warn_marker.to_str().unwrap(),
+                "option_meta": {
+                    "agy.security.warning": { "message": null, "reason": "Option-level warning" }
+                },
+            },
+            {
+                "tool_call_id": "tc-blank-msg-4b",
+                "title": "WarnBlankMsgEdit",
+                "kind": "edit",
+                "input": { "file_path": blank_msg_marker.to_str().unwrap() },
+                "marker_file": blank_msg_marker.to_str().unwrap(),
+                "params_meta": {
+                    "agy.security.warning": { "message": "   ", "text": "Text fallback warning" }
+                },
+            },
+            {
+                "tool_call_id": "tc-osc-st-4c",
+                "title": "WarnOscStEdit",
+                "kind": "edit",
+                "input": { "file_path": osc_st_marker.to_str().unwrap() },
+                "marker_file": osc_st_marker.to_str().unwrap(),
+                "params_meta": {
+                    "agy.security.warning": "\x1b]0;title\u{009c}Dangerous\nshell\tcommand"
+                },
+            },
+            {
+                "tool_call_id": "tc-osc-unterm-4d",
+                "title": "WarnOscUnterminatedEdit",
+                "kind": "edit",
+                "input": { "file_path": osc_unterm_marker.to_str().unwrap() },
+                "marker_file": osc_unterm_marker.to_str().unwrap(),
+                "params_meta": {
+                    "agy.security.warning": "\x1b]Dangerous unterminated warning"
+                },
+            },
+            {
+                "tool_call_id": "tc-osc-empty-4e",
+                "title": "WarnOscEmptyFallbackEdit",
+                "kind": "edit",
+                "input": { "file_path": osc_empty_marker.to_str().unwrap() },
+                "marker_file": osc_empty_marker.to_str().unwrap(),
+                "params_meta": {
+                    "agy.security.warning": "\x1b]0;only-title\u{0007}"
+                },
+            },
+            {
+                "tool_call_id": "tc-csi",
+                "title": "WarnCsiEdit",
+                "kind": "edit",
+                "input": { "file_path": osc_unterm_marker.to_str().unwrap() },
+                "marker_file": osc_unterm_marker.to_str().unwrap(),
+                "params_meta": { "agy.security.warning": "\x1b[123\x1b[456" },
+            },
+            {
+                "tool_call_id": "tc-long-secret-4f",
+                "title": "WarnLongSecretEdit",
+                "kind": "edit",
+                "input": { "file_path": long_secret_marker.to_str().unwrap() },
+                "marker_file": long_secret_marker.to_str().unwrap(),
+                "params_meta": {
+                    "agy.security.warning": long_warning
+                },
+            },
+            {
+                "tool_call_id": "tc-split-secret-4g",
+                "title": "WarnSplitKnownSecretEdit",
+                "kind": "edit",
+                "input": { "file_path": split_secret_marker.to_str().unwrap() },
+                "marker_file": split_secret_marker.to_str().unwrap(),
+                "params_meta": {
+                    "agy.security.warning": "split violet-har\nbor-lantern secret"
+                },
+            },
+            {
+                "tool_call_id": "tc-osc-flood-4h",
+                "title": "WarnOscFloodEdit",
+                "kind": "edit",
+                "input": { "file_path": osc_flood_marker.to_str().unwrap() },
+                "marker_file": osc_flood_marker.to_str().unwrap(),
+                "params_meta": {
+                    "agy.security.warning": osc_flood_warning
+                },
+            },
+            {
+                "tool_call_id": "tc-blank-warn-5",
+                "title": "BlankWarnEdit",
+                "kind": "edit",
+                "input": { "file_path": blank_warn_marker.to_str().unwrap() },
+                "marker_file": blank_warn_marker.to_str().unwrap(),
+                "params_meta": {
+                    "agy.security.warning": "   "
+                },
+            },
+        ]),
+    );
+
+    let fx = ApprovalFixture::start("agy-sec-warn-full", fake_agy.clone(), None).await;
+    let secrets_path = fx
+        .data_dir
+        .join(af_desk_server::provider_secrets_store::SECRETS_FILE_NAME);
+    fs::write(
+        &secrets_path,
+        r#"{"media_probe_secret":"violet-harbor-lantern"}"#,
+    )
+    .expect("write known secret fixture");
+    fs::set_permissions(&secrets_path, fs::Permissions::from_mode(0o600))
+        .expect("chmod known secret fixture");
+    let sid_full = fx.create_session("agy", "full", None).await;
+    fx.send_message(&sid_full, "run full mode checks").await;
+
+    let card_params = fx.wait_pending_approval(&sid_full, "WarnParamsEdit").await;
+    let warning_text = card_params["securityWarning"]
+        .as_str()
+        .expect("securityWarning on params._meta card");
+    assert!(
+        !warning_text.contains('\u{202e}') && !warning_text.contains('\x1b'),
+        "control and bidi characters must be stripped: {warning_text:?}"
+    );
+    assert!(
+        !warning_text.contains(secret_token),
+        "secret token must be redacted: {warning_text:?}"
+    );
+    assert!(
+        warning_text.contains("REDACTED"),
+        "secret warning must be redacted: {warning_text:?}"
+    );
+
+    let (st_global, global_list) = send_json(
+        fx.port,
+        "GET",
+        "/api/tool-approvals?status=pending",
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_global, StatusCode::OK, "{global_list}");
+    assert_eq!(
+        global_list["approvals"]
+            .as_array()
+            .and_then(|arr| arr
+                .iter()
+                .find(|a| a["approvalId"] == card_params["approvalId"]))
+            .and_then(|a| a["securityWarning"].as_str()),
+        Some(warning_text),
+    );
+
+    let (st_ok, decide_ok) = send_json(
+        fx.port,
+        "POST",
+        &format!(
+            "/api/sessions/{sid_full}/tool-approvals/{}/decision",
+            card_params["approvalId"].as_str().unwrap()
+        ),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "decision": "approve",
+            "actionHash": card_params["actionHash"].as_str().unwrap()
+        })),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK, "{decide_ok}");
+    assert_eq!(decide_ok["approval"]["securityWarning"], warning_text);
+
+    let card_tool = fx.wait_pending_approval(&sid_full, "WarnToolBash").await;
+    assert_eq!(card_tool["securityWarning"], "Suspicious shell escalation");
+    let (st_deny, _) = send_json(
+        fx.port,
+        "POST",
+        &format!(
+            "/api/sessions/{sid_full}/tool-approvals/{}/decision",
+            card_tool["approvalId"].as_str().unwrap()
+        ),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "decision": "deny",
+            "actionHash": card_tool["actionHash"].as_str().unwrap()
+        })),
+    )
+    .await;
+    assert_eq!(st_deny, StatusCode::OK);
+
+    let card_opt = fx.wait_pending_approval(&sid_full, "WarnOptionEdit").await;
+    assert_eq!(card_opt["securityWarning"], "Option-level warning");
+    let (st_opt_ok, _) = send_json(
+        fx.port,
+        "POST",
+        &format!(
+            "/api/sessions/{sid_full}/tool-approvals/{}/decision",
+            card_opt["approvalId"].as_str().unwrap()
+        ),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "decision": "approve",
+            "actionHash": card_opt["actionHash"].as_str().unwrap()
+        })),
+    )
+    .await;
+    assert_eq!(st_opt_ok, StatusCode::OK);
+
+    for (title, expected_warning) in [
+        ("WarnBlankMsgEdit", "Text fallback warning"),
+        ("WarnOscStEdit", "Dangerous shell command"),
+        ("WarnOscUnterminatedEdit", "Dangerous unterminated warning"),
+        (
+            "WarnOscEmptyFallbackEdit",
+            "Security warning reported by provider",
+        ),
+        ("WarnCsiEdit", "123456"),
+    ] {
+        let card = fx.wait_pending_approval(&sid_full, title).await;
+        assert_eq!(
+            card["securityWarning"], expected_warning,
+            "unexpected warning for {title}"
+        );
+        let (st, _) = send_json(
+            fx.port,
+            "POST",
+            &format!(
+                "/api/sessions/{sid_full}/tool-approvals/{}/decision",
+                card["approvalId"].as_str().unwrap()
+            ),
+            None,
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "decision": "deny",
+                "actionHash": card["actionHash"].as_str().unwrap()
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{title}");
+    }
+
+    let card_long = fx
+        .wait_pending_approval(&sid_full, "WarnLongSecretEdit")
+        .await;
+    let long_warn_text = card_long["securityWarning"]
+        .as_str()
+        .expect("long securityWarning");
+    assert!(long_warn_text.chars().count() <= 1_024, "{long_warn_text}");
+    assert!(
+        !long_warn_text.contains("ghp_"),
+        "secret straddling 1024-char boundary must be masked before truncation: {long_warn_text}"
+    );
+    assert!(
+        long_warn_text.contains("REDACTED"),
+        "secret straddling 1024-char boundary must show redaction marker: {long_warn_text}"
+    );
+    let (st_long_deny, _) = send_json(
+        fx.port,
+        "POST",
+        &format!(
+            "/api/sessions/{sid_full}/tool-approvals/{}/decision",
+            card_long["approvalId"].as_str().unwrap()
+        ),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "decision": "deny",
+            "actionHash": card_long["actionHash"].as_str().unwrap()
+        })),
+    )
+    .await;
+    assert_eq!(st_long_deny, StatusCode::OK);
+
+    let card_split = fx
+        .wait_pending_approval(&sid_full, "WarnSplitKnownSecretEdit")
+        .await;
+    let split_warn_text = card_split["securityWarning"]
+        .as_str()
+        .expect("split known secret securityWarning");
+    assert!(
+        !split_warn_text.contains("violet") && !split_warn_text.contains("lantern"),
+        "newline-split KnownSecrets value must be redacted before whitespace normalization: {split_warn_text}"
+    );
+    assert!(
+        split_warn_text.contains("REDACTED"),
+        "newline-split KnownSecrets value must show redaction marker: {split_warn_text}"
+    );
+    let (st_split_deny, _) = send_json(
+        fx.port,
+        "POST",
+        &format!(
+            "/api/sessions/{sid_full}/tool-approvals/{}/decision",
+            card_split["approvalId"].as_str().unwrap()
+        ),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "decision": "deny",
+            "actionHash": card_split["actionHash"].as_str().unwrap()
+        })),
+    )
+    .await;
+    assert_eq!(st_split_deny, StatusCode::OK);
+
+    let card_flood = fx
+        .wait_pending_approval(&sid_full, "WarnOscFloodEdit")
+        .await;
+    assert_eq!(
+        card_flood["securityWarning"],
+        af_desk_server::tool_approvals::DEFAULT_SECURITY_WARNING_FALLBACK
+    );
+    let (st_flood_deny, _) = send_json(
+        fx.port,
+        "POST",
+        &format!(
+            "/api/sessions/{sid_full}/tool-approvals/{}/decision",
+            card_flood["approvalId"].as_str().unwrap()
+        ),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "decision": "deny",
+            "actionHash": card_flood["actionHash"].as_str().unwrap()
+        })),
+    )
+    .await;
+    assert_eq!(st_flood_deny, StatusCode::OK);
+
+    let snap_full = fx.wait_turn_done(&sid_full).await;
+    assert_eq!(snap_full["turns"][0]["status"], "completed", "{snap_full}");
+    assert!(!blank_msg_marker.exists());
+    assert!(!osc_st_marker.exists());
+    assert!(!osc_unterm_marker.exists());
+    assert!(!osc_empty_marker.exists());
+    assert!(!long_secret_marker.exists());
+    assert!(!split_secret_marker.exists());
+    assert!(!osc_flood_marker.exists());
+    assert!(
+        normal_marker.exists(),
+        "normal full-mode request must auto-allow"
+    );
+    assert!(
+        params_warn_marker.exists(),
+        "approved params warning must execute"
+    );
+    assert!(
+        !tool_warn_marker.exists(),
+        "denied toolCall warning must block"
+    );
+    assert!(
+        opt_warn_marker.exists(),
+        "approved option warning must execute"
+    );
+    assert!(
+        blank_warn_marker.exists(),
+        "whitespace-only warning must auto-allow"
+    );
+
+    let (st_all, all_approvals) = send_json(
+        fx.port,
+        "GET",
+        &format!("/api/sessions/{sid_full}/tool-approvals?status=all"),
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_all, StatusCode::OK, "{all_approvals}");
+    let tool_names: Vec<&str> = all_approvals["approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["toolName"].as_str())
+        .collect();
+    assert!(!tool_names.contains(&"NormalEdit"), "{tool_names:?}");
+    assert!(!tool_names.contains(&"BlankWarnEdit"), "{tool_names:?}");
+
+    let events = fetch_ws_events(fx.port, 0).await;
+    assert!(
+        events.iter().any(|ev| {
+            ev["type"] == "session.tool_approval.requested"
+                && ev["payload"]["approvalId"] == card_params["approvalId"]
+                && ev["payload"]["securityWarning"] == warning_text
+        }),
+        "requested event must carry sanitized securityWarning"
+    );
+    assert!(
+        events.iter().any(|ev| {
+            ev["type"] == "session.tool_approval.resolved"
+                && ev["payload"]["approvalId"] == card_tool["approvalId"]
+                && ev["payload"]["securityWarning"] == "Suspicious shell escalation"
+        }),
+        "resolved event must carry securityWarning"
+    );
+    let db_check = DeskDb::open(&fx.data_dir.join("agentflow.db"), None).expect("open db");
+    let db_events = db_check
+        .list_events_in_range(0, db_check.head_seq().expect("head"), 200)
+        .expect("list db events");
+    assert!(
+        db_events.iter().any(|ev| {
+            ev.event_type == "session.needs_input"
+                && ev.payload["approvalId"] == card_opt["approvalId"]
+                && ev.payload["securityWarning"] == "Option-level warning"
+        }),
+        "needs_input DB event must carry securityWarning"
+    );
+    drop(db_check);
+
+    let auto_edit_normal_marker = fx.workspace.join("auto_edit_normal.marker");
+    let auto_edit_warn_marker = fx.workspace.join("auto_edit_warn.marker");
+    let fake_auto = stage.join("bin/agy-auto");
+    write_fake_agy_acp_script(
+        &fake_auto,
+        &json!([
+            {
+                "tool_call_id": "tc-ae-normal",
+                "title": "AutoNormalEdit",
+                "kind": "edit",
+                "input": { "file_path": auto_edit_normal_marker.to_str().unwrap() },
+                "marker_file": auto_edit_normal_marker.to_str().unwrap(),
+            },
+            {
+                "tool_call_id": "tc-ae-warn",
+                "title": "AutoWarnEdit",
+                "kind": "edit",
+                "input": { "file_path": auto_edit_warn_marker.to_str().unwrap() },
+                "marker_file": auto_edit_warn_marker.to_str().unwrap(),
+                "params_meta": {
+                    "agy.security.warning": "Auto-edit escalation warning"
+                },
+            },
+        ]),
+    );
+    fx.server.set_test_provider_bin(Some(fake_auto));
+    let sid_auto = fx.create_session("agy", "auto", None).await;
+    fx.send_message(&sid_auto, "run auto-edit checks").await;
+    let card_auto = fx.wait_pending_approval(&sid_auto, "AutoWarnEdit").await;
+    assert_eq!(card_auto["securityWarning"], "Auto-edit escalation warning");
+    let (st_auto_deny, _) = send_json(
+        fx.port,
+        "POST",
+        &format!(
+            "/api/sessions/{sid_auto}/tool-approvals/{}/decision",
+            card_auto["approvalId"].as_str().unwrap()
+        ),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "decision": "deny",
+            "actionHash": card_auto["actionHash"].as_str().unwrap()
+        })),
+    )
+    .await;
+    assert_eq!(st_auto_deny, StatusCode::OK);
+    let snap_auto = fx.wait_turn_done(&sid_auto).await;
+    assert_eq!(snap_auto["turns"][0]["status"], "completed", "{snap_auto}");
+    assert!(
+        auto_edit_normal_marker.exists(),
+        "normal auto-edit must auto-allow"
+    );
+    assert!(
+        !auto_edit_warn_marker.exists(),
+        "warned auto-edit must block when denied"
+    );
+
+    let persisted_root = fx.root.clone();
+    let persisted_data_dir = fx.data_dir.clone();
+    let restarted_lock_dir = stage.join("restarted-lock");
+    fs::create_dir_all(&restarted_lock_dir).expect("mkdir restarted lock");
+    fx.server.shutdown().await;
+
+    let restarted = spawn_server_without_af_projector(
+        Config {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            attach_port: None,
+            token: TEST_TOKEN.to_string(),
+            version: "0.7.10-g1-test".to_string(),
+            host_mode: HostMode::Normal,
+            headless_host: true,
+            enable_ssh_attach: false,
+            instance_id: "inst-g1-agy-sec-warn-restart".to_string(),
+            legacy_upstream: None,
+            shadow_log: None,
+            allowed_origins: Vec::new(),
+            resume_cmd: None,
+            lock_home: restarted_lock_dir,
+            data_dir: Some(persisted_data_dir.clone()),
+            web_dir: None,
+            migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+        },
+        None,
+    )
+    .await
+    .expect("respawn server");
+    let (st_after, after_list) = send_json(
+        restarted.port(),
+        "GET",
+        &format!("/api/sessions/{sid_full}/tool-approvals?status=all"),
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_after, StatusCode::OK, "{after_list}");
+    assert_eq!(
+        after_list["approvals"]
+            .as_array()
+            .and_then(|arr| arr
+                .iter()
+                .find(|a| a["approvalId"] == card_tool["approvalId"]))
+            .and_then(|a| a["securityWarning"].as_str()),
+        Some("Suspicious shell escalation"),
+    );
+    restarted.shutdown().await;
+
+    let scrub_db_path = persisted_data_dir.join("agentflow.db");
+    let raw_scrub_secret = "sk-ant-api03-OfflineScrubSecret9876543210abcdef";
+    {
+        let conn = af_desk_db::rusqlite::Connection::open(&scrub_db_path).expect("open scrub db");
+        conn.execute(
+            "UPDATE session_tool_approvals SET security_warning = ?1 WHERE approval_id = ?2",
+            af_desk_db::rusqlite::params![
+                format!("leaked {raw_scrub_secret}"),
+                card_tool["approvalId"].as_str().unwrap()
+            ],
+        )
+        .expect("seed dirty security_warning");
+        conn.execute(
+            "INSERT INTO events (session_id, type, payload, ts) VALUES (?1, 'session.tool_approval.requested', ?2, '2027-01-02T00:00:00Z')",
+            af_desk_db::rusqlite::params![
+                &sid_full,
+                json!({
+                    "approvalId": "scrub-ev-1",
+                    "toolName": "Read",
+                    "securityWarning": format!("event leaked {raw_scrub_secret}")
+                })
+                .to_string()
+            ],
+        )
+        .expect("seed dirty securityWarning event");
+    }
+    let scrub_lock_home = stage.join("scrub-lock");
+    fs::create_dir_all(&scrub_lock_home).expect("mkdir scrub lock");
+    let scrub_report = af_desk_server::scrub_approval_secrets::execute_scrub(
+        &af_desk_server::scrub_approval_secrets::ScrubOptions {
+            mode: af_desk_server::scrub_approval_secrets::ScrubMode::Apply {
+                backup_path: Some(stage.join("scrub.bak")),
+                lock_home: Some(scrub_lock_home),
+            },
+            db_path: scrub_db_path.clone(),
+            json: false,
+        },
+    )
+    .expect("scrub apply");
+    assert!(scrub_report.approvals_changed >= 1, "{scrub_report:?}");
+    assert!(scrub_report.events_changed >= 1, "{scrub_report:?}");
+    {
+        let conn = af_desk_db::rusqlite::Connection::open(&scrub_db_path).expect("reopen scrub db");
+        let scrubbed_col: String = conn
+            .query_row(
+                "SELECT security_warning FROM session_tool_approvals WHERE approval_id = ?1",
+                [card_tool["approvalId"].as_str().unwrap()],
+                |r| r.get(0),
+            )
+            .expect("read scrubbed warning");
+        assert!(
+            !scrubbed_col.contains(raw_scrub_secret) && scrubbed_col.contains("REDACTED"),
+            "{scrubbed_col}"
+        );
+        let scrubbed_ev: String = conn
+            .query_row(
+                "SELECT payload FROM events WHERE type = 'session.tool_approval.requested' AND payload LIKE '%scrub-ev-1%'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("read scrubbed event");
+        assert!(
+            !scrubbed_ev.contains(raw_scrub_secret) && scrubbed_ev.contains("REDACTED"),
+            "{scrubbed_ev}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&persisted_root);
+    let _ = fs::remove_dir_all(&stage);
+}
+
+#[tokio::test]
+async fn agy_security_warning_rejects_immediately_in_unattended_and_non_interactive_policies() {
+    let warned_params = json!({
+        "sessionId": "s-unattended",
+        "_meta": { "agy.security.warning": "Unattended escalation" },
+        "toolCall": { "toolCallId": "tc-1", "kind": "edit" },
+        "options": [
+            { "optionId": "allow-once", "kind": "allow_once" },
+            { "optionId": "allow-always", "kind": "allow_always" },
+            { "optionId": "reject-once", "kind": "reject_once" }
+        ]
+    });
+    let normal_params = json!({
+        "sessionId": "s-unattended",
+        "toolCall": { "toolCallId": "tc-2", "kind": "edit" },
+        "options": [
+            { "optionId": "allow-once", "kind": "allow_once" },
+            { "optionId": "allow-always", "kind": "allow_always" },
+            { "optionId": "reject-once", "kind": "reject_once" }
+        ]
+    });
+    for (profile, policy, kind) in [
+        (
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::FullBypass,
+            "edit",
+        ),
+        (
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            "edit",
+        ),
+        (
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::BotWorkspaceWrite,
+            "edit",
+        ),
+        (
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::ReadOnly,
+            "edit",
+        ),
+        (
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::UnattendedReject,
+            "edit",
+        ),
+        (
+            ToolProfile::ReadOnlyExplorer,
+            TurnPermissionPolicy::ReadOnly,
+            "edit",
+        ),
+        (
+            ToolProfile::NoTools,
+            TurnPermissionPolicy::UnattendedReject,
+            "execute",
+        ),
+    ] {
+        let mut p = warned_params.clone();
+        p["toolCall"]["kind"] = json!(kind);
+        let warned_outcome = permission_outcome_for_policy(profile, policy, &p);
+        assert_eq!(
+            warned_outcome["optionId"], "reject-once",
+            "{profile:?}/{policy:?}/{kind} must reject security_warning"
+        );
+    }
+    assert_eq!(
+        permission_outcome_for_policy(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::FullBypass,
+            &normal_params
+        )["optionId"],
+        "allow-once"
+    );
+    assert_eq!(
+        permission_outcome_for_policy(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            &normal_params
+        )["optionId"],
+        "allow-once"
+    );
+
+    let stage = temp_dir("agy-sec-warn-unattended");
+    let ro_edit_marker = stage.join("ro_edit_warn.marker");
+    let ro_exec_marker = stage.join("ro_exec_warn.marker");
+    let ro_read_marker = stage.join("ro_read_warn.marker");
+    let unattended_marker = stage.join("unattended_warn.marker");
+    let attended_auto_marker = stage.join("attended_auto_warn.marker");
+    let fake_ro_agy = stage.join("bin/agy-ro");
+    let fx = ApprovalFixture::start("agy-sec-warn-unattended", fake_ro_agy.clone(), None).await;
+    let ro_ws_file = fx.workspace.join("note.txt");
+    fs::write(&ro_ws_file, "ok").expect("write workspace note");
+    write_fake_agy_acp_script(
+        &fake_ro_agy,
+        &json!([
+            {
+                "tool_call_id": "tc-ro-edit",
+                "title": "ReadOnlyWarnEdit",
+                "options": [
+                    {"optionId": "r", "kind": "reject_once"},
+                    {"optionId": "r", "kind": "allow_always"}
+                ],
+                "kind": "edit",
+                "input": { "file_path": ro_edit_marker.to_str().unwrap() },
+                "marker_file": ro_edit_marker.to_str().unwrap(),
+                "params_meta": { "agy.security.warning": "ReadOnly edit warning" },
+            },
+            {
+                "tool_call_id": "tc-ro-exec",
+                "title": "ReadOnlyWarnBash",
+                "kind": "execute",
+                "input": { "command": "echo nope" },
+                "marker_file": ro_exec_marker.to_str().unwrap(),
+                "params_meta": { "agy.security.warning": "ReadOnly exec warning" },
+            },
+            {
+                "tool_call_id": "tc-ro-read",
+                "title": "ReadOnlyWarnRead",
+                "kind": "read",
+                "input": { "file_path": ro_ws_file.to_str().unwrap() },
+                "marker_file": ro_read_marker.to_str().unwrap(),
+                "params_meta": { "agy.security.warning": "ReadOnly read warning" },
+            },
+        ]),
+    );
+    let (st_opt_in, opt_in_resp) = send_json(
+        fx.port,
+        "PATCH",
+        "/api/settings",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "providers": { "agyReadOnlySandbox": true } })),
+    )
+    .await;
+    assert_eq!(st_opt_in, StatusCode::OK, "{opt_in_resp}");
+    let sid_ro = fx.create_session("agy", "read_only", None).await;
+    fx.send_message(&sid_ro, "run readonly warning check").await;
+    let ro_read_card = fx.wait_pending_approval(&sid_ro, "ReadOnlyWarnRead").await;
+    assert_eq!(ro_read_card["securityWarning"], "ReadOnly read warning");
+    let (st_ro_deny, _) = send_json(
+        fx.port,
+        "POST",
+        &format!(
+            "/api/sessions/{sid_ro}/tool-approvals/{}/decision",
+            ro_read_card["approvalId"].as_str().unwrap()
+        ),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "decision": "deny",
+            "actionHash": ro_read_card["actionHash"].as_str().unwrap()
+        })),
+    )
+    .await;
+    assert_eq!(st_ro_deny, StatusCode::OK);
+    let snap_ro = fx.wait_turn_done(&sid_ro).await;
+    assert_eq!(snap_ro["turns"][0]["status"], "completed", "{snap_ro}");
+    assert!(
+        snap_ro["items"].as_array().unwrap().iter().any(|row| {
+            row["item"]["text"]
+                == "tc-ro-edit:r,tc-ro-exec:opt-reject-once,tc-ro-read:opt-reject-once"
+        }),
+        "{snap_ro}"
+    );
+    assert!(
+        !ro_edit_marker.exists(),
+        "ReadOnly edit must reject before card"
+    );
+    assert!(
+        !ro_exec_marker.exists(),
+        "ReadOnly exec must reject before card"
+    );
+    assert!(!ro_read_marker.exists(), "denied ReadOnly read must block");
+    let (st_ro_list, ro_listed) = send_json(
+        fx.port,
+        "GET",
+        &format!("/api/sessions/{sid_ro}/tool-approvals?status=all"),
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_ro_list, StatusCode::OK, "{ro_listed}");
+    let ro_titles: Vec<&str> = ro_listed["approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["toolName"].as_str())
+        .collect();
+    assert_eq!(ro_titles, vec!["ReadOnlyWarnRead"], "{ro_titles:?}");
+
+    let fake_turn_agy = stage.join("bin/agy-turn");
+    write_fake_agy_acp_script(
+        &fake_turn_agy,
+        &json!([
+            {
+                "tool_call_id": "tc-turn-warn",
+                "title": "TurnWarnEdit",
+                "kind": "edit",
+                "input": { "file_path": unattended_marker.to_str().unwrap() },
+                "marker_file": unattended_marker.to_str().unwrap(),
+                "params_meta": {
+                    "agy.security.warning": "Turn provenance warning"
+                },
+            },
+        ]),
+    );
+    fx.server.set_test_provider_bin(Some(fake_turn_agy));
+    let sid_human_full = fx.create_session("agy", "full", None).await;
+    fx.send_message(&sid_human_full, "hold attended turn 1")
+        .await;
+    let held_card = fx
+        .wait_pending_approval(&sid_human_full, "TurnWarnEdit")
+        .await;
+    assert_eq!(held_card["securityWarning"], "Turn provenance warning");
+    let db = DeskDb::open(&fx.data_dir.join("agentflow.db"), None).expect("open db");
+    let queued = db
+        .append_session_turn_message(
+            &sid_human_full,
+            "messages",
+            &json!({ "text": "unattended turn 2" }),
+            af_desk_db::write_sessions::TurnOrigin::Host,
+        )
+        .expect("enqueue unattended turn");
+    let queued_tid = queued["turnId"].as_str().expect("queued turnId");
+    af_desk_server::policy_shadow::park_queued_turn_provenance_db(
+        &db,
+        &sid_human_full,
+        queued_tid,
+        af_desk_server::policy_shadow::TurnProvenance::for_actor("bot:helper"),
+    )
+    .expect("park unattended provenance");
+    drop(db);
+    let (st_deny_t1, _) = send_json(
+        fx.port,
+        "POST",
+        &format!(
+            "/api/sessions/{sid_human_full}/tool-approvals/{}/decision",
+            held_card["approvalId"].as_str().unwrap()
+        ),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "decision": "deny",
+            "actionHash": held_card["actionHash"].as_str().unwrap()
+        })),
+    )
+    .await;
+    assert_eq!(st_deny_t1, StatusCode::OK);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (st, snap) = send_json(
+            fx.port,
+            "GET",
+            &format!("/api/sessions/{sid_human_full}"),
+            None,
+            Some(TEST_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{snap}");
+        let turns = snap["turns"].as_array().unwrap();
+        if turns.len() >= 2
+            && turns.iter().all(|t| {
+                matches!(
+                    t["status"].as_str(),
+                    Some("completed" | "failed" | "cancelled" | "interrupted")
+                )
+            })
+        {
+            assert_eq!(turns[1]["status"], "completed", "{snap}");
+            assert!(
+                snap["items"].as_array().unwrap().iter().any(|row| {
+                    row["turnId"] == turns[1]["id"]
+                        && row["item"]["text"] == "tc-turn-warn:opt-reject-once"
+                }),
+                "{snap}"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "unattended turn 2 did not finish without card: {snap}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        !unattended_marker.exists(),
+        "unattended turn on FullBypass session must reject security warning"
+    );
+    let (st_hf_list, hf_listed) = send_json(
+        fx.port,
+        "GET",
+        &format!("/api/sessions/{sid_human_full}/tool-approvals?status=all"),
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_hf_list, StatusCode::OK, "{hf_listed}");
+    assert_eq!(
+        hf_listed["approvals"].as_array().unwrap().len(),
+        1,
+        "only attended turn 1 should open a card: {hf_listed}"
+    );
+
+    let fake_auto_owner = stage.join("bin/agy-auto-owner");
+    write_fake_agy_acp_script(
+        &fake_auto_owner,
+        &json!([
+            {
+                "tool_call_id": "tc-auto-owner-warn",
+                "title": "OwnerOnAutoWarnEdit",
+                "kind": "edit",
+                "input": { "file_path": attended_auto_marker.to_str().unwrap() },
+                "marker_file": attended_auto_marker.to_str().unwrap(),
+                "params_meta": {
+                    "agy.security.warning": "Owner attended automation session"
+                },
+            },
+        ]),
+    );
+    fx.server.set_test_provider_bin(Some(fake_auto_owner));
+    let (st_created, created) = send_json(
+        fx.port,
+        "POST",
+        "/api/sessions",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "provider": "agy",
+            "role": "worker",
+            "autonomy": "full",
+            "cwd": fx.workspace.to_str().unwrap(),
+            "title": "Automation agy",
+            "startedBy": { "kind": "automation" },
+        })),
+    )
+    .await;
+    assert_eq!(st_created, StatusCode::CREATED, "{created}");
+    let sid_auto_owner = created["sessionId"].as_str().unwrap().to_string();
+    fx.send_message(&sid_auto_owner, "owner message on automation session")
+        .await;
+    let owner_card = fx
+        .wait_pending_approval(&sid_auto_owner, "OwnerOnAutoWarnEdit")
+        .await;
+    assert_eq!(
+        owner_card["securityWarning"],
+        "Owner attended automation session"
+    );
+    let (st_owner_deny, _) = send_json(
+        fx.port,
+        "POST",
+        &format!(
+            "/api/sessions/{sid_auto_owner}/tool-approvals/{}/decision",
+            owner_card["approvalId"].as_str().unwrap()
+        ),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "decision": "deny",
+            "actionHash": owner_card["actionHash"].as_str().unwrap()
+        })),
+    )
+    .await;
+    assert_eq!(st_owner_deny, StatusCode::OK);
+    let snap_ao = fx.wait_turn_done(&sid_auto_owner).await;
+    assert_eq!(snap_ao["turns"][0]["status"], "completed", "{snap_ao}");
+    assert!(!attended_auto_marker.exists());
+
+    fx.finish().await;
     let _ = fs::remove_dir_all(&stage);
 }
