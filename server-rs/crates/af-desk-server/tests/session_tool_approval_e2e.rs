@@ -595,6 +595,20 @@ mod codex_app;
 
 #[tokio::test]
 async fn codex_app_two_processes_answer_zero_independently() {
+    if std::env::var("AFDESK_INACTIVITY_TIMEOUT_SECS").as_deref() != Ok("1") {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("codex_app_two_processes_answer_zero_independently")
+            .env("AFDESK_INACTIVITY_TIMEOUT_SECS", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
     let stage = temp_dir("dual-approvals");
     let cli = stage.join("bin/codex");
     write_executable(&cli, &codex_app::script(None));
@@ -685,6 +699,7 @@ async fn codex_app_two_processes_answer_zero_independently() {
         }
     };
     steer(&a).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
     let keys = [record(&a).request_id, record(&b).request_id];
     assert_ne!(keys[0], keys[1], "two processes reused approval zero");
     assert!(keys.iter().all(|key| key.ends_with(":0")));

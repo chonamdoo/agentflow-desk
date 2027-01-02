@@ -121,6 +121,7 @@ for line in sys.stdin:
         blocked=True
     elif r.get("id")==0:
         assert blocked
+        time.sleep(0.1)
         answer(r["result"]["decision"])
         end("leader","t","completed")
         break

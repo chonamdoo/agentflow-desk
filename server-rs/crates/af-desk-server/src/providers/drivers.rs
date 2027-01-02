@@ -3782,7 +3782,11 @@ where
                 signal_child_cancel(child_pid,child_pgid,"TERM");
                 cancel_kill_deadline=Some(tokio::time::Instant::now()+reap_grace);
             }
-            _ = codex_app::Connection::drive(&mut app), if app.is_some() && !cancelled && exit_status.is_none() => {}
+            sent = codex_app::Connection::drive(&mut app), if app.is_some() && !cancelled && exit_status.is_none() => {
+                if sent {
+                    inactivity_deadline = inactivity_timeout.map(|d| tokio::time::Instant::now() + d);
+                }
+            }
             res = &mut wait_fut, if exit_status.is_none() => {
                 match res {
                     Ok(status) => {
@@ -4117,11 +4121,6 @@ where
             usage,
             answer_flushed,
         });
-    }
-    if app.is_some_and(|a| a.waiting())
-        && let Some(ctx) = &tool_approval
-    {
-        ctx.expire_all_pending_for_turn("turn_ended").await;
     }
     if let Ok(record) = serde_json::from_slice::<Value>(&control_line_buf) {
         team_stdin_hold.observe(&record, tokio::time::Instant::now());

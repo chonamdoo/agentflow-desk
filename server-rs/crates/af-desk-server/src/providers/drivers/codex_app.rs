@@ -187,18 +187,21 @@ impl Connection {
         !self.approvals.is_empty()
     }
 
-    pub(super) async fn drive(connection: &mut Option<Self>) {
+    pub(super) async fn drive(connection: &mut Option<Self>) -> bool {
         let Some(this) = connection.as_mut().filter(|c| !c.done) else {
             return std::future::pending().await;
         };
         tokio::select! {
             Some(_) = this.writer.join_next(), if !this.writer.is_empty() => {
                 this.output.take();
+                false
             }
             Some((id, allow)) = this.approvals.next(), if !this.approvals.is_empty() => {
                 if this.decide(id, allow).is_err() {
                     this.finish();
+                    return false;
                 }
+                true
             }
             Some(command) = async { this.steering.as_mut()?.recv().await }, if this.steering.is_some() => {
                 let turn = this.threads.get(&this.leader).and_then(|t| t.turn.as_ref());
@@ -207,12 +210,13 @@ impl Connection {
                     let params = json!({"threadId":this.leader,"expectedTurnId":turn,"input":[{"type":"text","text":command.text}]});
                     if this.send(json!({"id":id,"method":"turn/steer","params":params})).is_ok() {
                         this.pending.insert(id, command.reply);
-                        return;
+                        return true;
                     }
                 }
                 let _ = command.reply.send(false);
+                false
             }
-            _ = std::future::pending::<()>() => {}
+            else => std::future::pending().await,
         }
     }
 
