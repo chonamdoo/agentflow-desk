@@ -1927,8 +1927,43 @@ fn render_question_card_with_origin<V: 'static>(
                         .text_size(px(type_scale::legacy::T12))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
-                        .child(meta.title.clone()),
+                        .child(desk_protocol::format_visible_bidi_and_invisible(
+                            &meta.title,
+                        )),
                 ),
+        )
+        .when(
+            desk_protocol::contains_visible_bidi_or_invisible(&meta.title)
+                || meta.questions.iter().any(|q| {
+                    q.header
+                        .as_deref()
+                        .is_some_and(desk_protocol::contains_visible_bidi_or_invisible)
+                        || desk_protocol::contains_visible_bidi_or_invisible(&q.question)
+                        || q.options.iter().any(|opt| {
+                            desk_protocol::contains_visible_bidi_or_invisible(&opt.label)
+                                || opt
+                                    .description
+                                    .as_deref()
+                                    .is_some_and(desk_protocol::contains_visible_bidi_or_invisible)
+                        })
+                }),
+            |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                        .flex_shrink_0()
+                        .px(px(space::S2_5U))
+                        .py(px(space::S1_5U))
+                        .rounded(px(radius::SM))
+                        .bg(palette.tint_bg(palette.needs))
+                        .border_1()
+                        .border_color(palette.tint_border(palette.needs))
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.needs))
+                        .child(crate::thread_pane::session_tool_approvals::HIDDEN_BIDI_NOTICE),
+                )
+            },
         );
 
     if let Err(err) = verification {
@@ -1985,7 +2020,7 @@ fn render_question_card_with_origin<V: 'static>(
         if let Some(header) = question
             .header
             .as_deref()
-            .map(str::trim)
+            .map(desk_protocol::trim_ascii_whitespace)
             .filter(|s| !s.is_empty())
         {
             q_section = q_section.child(
@@ -1993,7 +2028,7 @@ fn render_question_card_with_origin<V: 'static>(
                     .text_size(px(type_scale::XS3))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(palette.fg3))
-                    .child(header.to_string()),
+                    .child(desk_protocol::format_visible_bidi_and_invisible(header)),
             );
         }
 
@@ -2004,7 +2039,9 @@ fn render_question_card_with_origin<V: 'static>(
                 .font_weight(FontWeight::SEMIBOLD)
                 .line_height(px(type_scale::LH_UI))
                 .text_color(rgb(palette.fg))
-                .child(question.question.clone()),
+                .child(desk_protocol::format_visible_bidi_and_invisible(
+                    &question.question,
+                )),
         );
 
         let opt_handles: Rc<[FocusHandle]> = (0..question.options.len())
@@ -2137,13 +2174,15 @@ fn render_question_card_with_origin<V: 'static>(
                                     FontWeight::MEDIUM
                                 })
                                 .text_color(rgb(palette.fg))
-                                .child(opt.label.clone()),
+                                .child(desk_protocol::format_visible_bidi_and_invisible(
+                                    &opt.label,
+                                )),
                         ),
                 );
             if let Some(desc) = opt
                 .description
                 .as_deref()
-                .map(str::trim)
+                .map(desk_protocol::trim_ascii_whitespace)
                 .filter(|s| !s.is_empty())
             {
                 opt_btn = opt_btn.child(
@@ -2151,7 +2190,7 @@ fn render_question_card_with_origin<V: 'static>(
                         .pl(px(space::S4U))
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg3))
-                        .child(desc.to_string()),
+                        .child(desk_protocol::format_visible_bidi_and_invisible(desc)),
                 );
             }
             options_col = options_col.child(wrap_scroll_reveal(
@@ -2314,8 +2353,9 @@ fn render_question_card_with_origin<V: 'static>(
                         ),
                         focus_handle: input_focus,
                         external_value: q_draft.custom_text.clone(),
-                        placeholder: crate::ui_components::nara::QUESTION_PLACEHOLDER_WITH_OPTIONS_KO
-                            .to_string(),
+                        placeholder:
+                            crate::ui_components::nara::QUESTION_PLACEHOLDER_WITH_OPTIONS_KO
+                                .to_string(),
                         palette,
                         on_change,
                         on_submit,
@@ -3551,7 +3591,11 @@ mod tests {
 
         let mut store = SessionQuestionDraftStore::default();
         let key = meta.draft_key();
-        store.set_custom_text(&key, &meta.questions[0], "대전으로 조사해 주세요".to_string());
+        store.set_custom_text(
+            &key,
+            &meta.questions[0],
+            "대전으로 조사해 주세요".to_string(),
+        );
         assert_eq!(
             store.build_validated_answer_for_origin(&meta, &origin),
             Ok(RuntimeResponse::Answer {

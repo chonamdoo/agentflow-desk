@@ -12,6 +12,7 @@ all = { level = "warn", priority = -1 }
 
 [dependencies]
 anyhow = "1"
+desk-protocol = { path = "../desk-protocol" }
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 serde = { version = "1", features = ["derive"] }

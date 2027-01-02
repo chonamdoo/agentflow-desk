@@ -17771,6 +17771,28 @@ impl Render for ThreadPane {
                             palette,
                             explain_inbox_approval_reason_ko(&item.kind, &item.title, &item.body),
                         ));
+                    let (shown_title, title_has_hidden) =
+                        desk_protocol::visualize_bidi_and_invisible_chars(&item.title);
+                    let is_tool = is_tool_approval_item(&item.id);
+                    let raw_body_text = if is_tool {
+                        item.body.clone()
+                    } else {
+                        humanize_approval_reason_ko(&item.body)
+                    };
+                    let (shown_body_text, body_has_hidden) =
+                        desk_protocol::visualize_bidi_and_invisible_chars(&raw_body_text);
+                    if card_state.has_hidden_bidi || title_has_hidden || body_has_hidden {
+                        ask_body = ask_body.child(
+                            div()
+                                .id(("thread-inline-approval-bidi-warning", ix))
+                                .w_full()
+                                .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                                .flex_shrink_0()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.needs))
+                                .child(session_tool_approvals::HIDDEN_BIDI_NOTICE),
+                        );
+                    }
                     if let Some(notice) = card_state.notice {
                         ask_body = ask_body.child(
                             div()
@@ -17782,7 +17804,7 @@ impl Render for ThreadPane {
                                 .child(notice),
                         );
                     }
-                    if is_tool_approval_item(&item.id) && card_state.show_truncated_notice {
+                    if is_tool && card_state.show_truncated_notice {
                         ask_body = ask_body.child(
                             div()
                                 .w_full()
@@ -17793,13 +17815,7 @@ impl Render for ThreadPane {
                                 .child(session_tool_approvals::TRUNCATED_NOTICE),
                         );
                     }
-                    if !item.body.trim().is_empty() {
-                        let is_tool = is_tool_approval_item(&item.id);
-                        let body_text = if is_tool {
-                            item.body.clone()
-                        } else {
-                            humanize_approval_reason_ko(&item.body)
-                        };
+                    if !desk_protocol::trim_ascii_whitespace(&item.body).is_empty() {
                         ask_body = ask_body.child(
                             div()
                                 .w_full()
@@ -17808,7 +17824,7 @@ impl Render for ThreadPane {
                                 .text_size(px(type_scale::legacy::T12))
                                 .line_height(px(type_scale::LH_UI))
                                 .text_color(rgb(palette.fg2))
-                                .child(body_text),
+                                .child(shown_body_text),
                         );
                         if is_tool && card_state.preview_state.shows_toggle() {
                             let toggle_id = item.id.clone();
@@ -17893,7 +17909,7 @@ impl Render for ThreadPane {
                         );
                     let card = crate::ui_components::nara::nara_ask(
                         crate::ui_components::nara::NaraAskCard {
-                            question: format!("승인 필요 · {}", item.title),
+                            question: format!("승인 필요 · {shown_title}"),
                             body: String::new(),
                             progress: [
                                 card_state.expires_at.as_deref().and_then(|at| {
@@ -22750,6 +22766,20 @@ fn render_other_row(
                         explain_inbox_approval_reason_ko("approval", &item.badge, &item.body),
                     ))
                 })
+                .when(
+                    (is_approval || resolved_approval_spec.is_some())
+                        && desk_protocol::contains_visible_bidi_or_invisible(&item.body),
+                    |d| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.needs))
+                                .child(session_tool_approvals::HIDDEN_BIDI_NOTICE),
+                        )
+                    },
+                )
                 .child(
                     div()
                         .w_full()
@@ -22762,7 +22792,11 @@ fn render_other_row(
                         })
                         .child(SelectableText::new(
                             make_block_id(ix, 5, 0),
-                            StyledText::new(item.body.clone()),
+                            StyledText::new(if is_approval || resolved_approval_spec.is_some() {
+                                desk_protocol::format_visible_bidi_and_invisible(&item.body)
+                            } else {
+                                item.body.clone()
+                            }),
                             selection,
                             focus_handle,
                             palette.mode,
@@ -22794,11 +22828,12 @@ fn render_folded_approval_row(
     };
     let summary_text = {
         let outcome = record.person_outcome_text();
-        if record.title.trim().is_empty() {
+        let raw = if desk_protocol::trim_ascii_whitespace(&record.title).is_empty() {
             outcome
         } else {
             format!("{} · {outcome}", record.title)
-        }
+        };
+        desk_protocol::format_visible_bidi_and_invisible(&raw)
     };
 
     div()
@@ -22918,7 +22953,7 @@ pub(crate) fn resolve_relogin_provider_id(
 pub fn humanize_approval_reason_ko(text: &str) -> String {
     text.split('\n')
         .map(|line| {
-            let trimmed = line.trim();
+            let trimmed = desk_protocol::trim_ascii_whitespace(line);
             if trimmed.starts_with('$') {
                 return line.to_string();
             }

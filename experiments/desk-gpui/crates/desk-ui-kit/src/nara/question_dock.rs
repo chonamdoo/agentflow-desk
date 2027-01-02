@@ -30,8 +30,10 @@ pub const QUESTION_STILL_OPEN_NOTICE_KO: &str =
     "확인했어요. 아직 답이 반영되지 않았어요. 내용을 확인한 뒤 다시 보내 주세요.";
 pub const QUESTION_UNKNOWN_OUTCOME_NOTICE_KO: &str =
     "답이 전달됐는지 확인하지 못했어요. 다시 보내지 말고 먼저 확인해 주세요.";
-pub const QUESTION_CHECKING_NOTICE_KO: &str = "처리 결과를 확인하는 중이에요. 답을 다시 보내지 않아요.";
-pub const QUESTION_CHECK_FAILED_NOTICE_KO: &str = "처리 결과를 확인하지 못했어요. 다시 확인해 주세요.";
+pub const QUESTION_CHECKING_NOTICE_KO: &str =
+    "처리 결과를 확인하는 중이에요. 답을 다시 보내지 않아요.";
+pub const QUESTION_CHECK_FAILED_NOTICE_KO: &str =
+    "처리 결과를 확인하지 못했어요. 다시 확인해 주세요.";
 pub const QUESTION_CHECK_FIRST_LABEL_KO: &str = "먼저 확인하기";
 pub const QUESTION_CHECKING_LABEL_KO: &str = "확인 중…";
 pub const QUESTION_MISSING_CARD_NOTICE_KO: &str =
@@ -229,7 +231,7 @@ impl QuestionDockDraft {
 }
 
 pub fn strip_recommended_marker(raw_label: &str) -> (String, bool) {
-    let trimmed = raw_label.trim();
+    let trimmed = desk_protocol::trim_ascii_whitespace(raw_label);
     let lower = trimmed.to_lowercase();
     for marker in RECOMMENDED_PREFIXES {
         if lower.starts_with(marker) {
@@ -237,10 +239,14 @@ pub fn strip_recommended_marker(raw_label: &str) -> (String, bool) {
             let rest = trimmed
                 .char_indices()
                 .nth(marker.chars().count())
-                .map(|(idx, _)| trimmed[idx..].trim_start())
+                .map(|(idx, _)| {
+                    trimmed[idx..]
+                        .trim_start_matches(|ch: char| matches!(ch, ' ' | '\t' | '\r' | '\n'))
+                })
                 .unwrap_or_else(|| {
                     if trimmed.len() >= after_len {
-                        trimmed[after_len..].trim_start()
+                        trimmed[after_len..]
+                            .trim_start_matches(|ch: char| matches!(ch, ' ' | '\t' | '\r' | '\n'))
                     } else {
                         ""
                     }
@@ -252,7 +258,12 @@ pub fn strip_recommended_marker(raw_label: &str) -> (String, bool) {
             let total_chars = trimmed.chars().count();
             let keep_chars = total_chars.saturating_sub(marker_chars);
             let clean: String = trimmed.chars().take(keep_chars).collect();
-            return (clean.trim_end().to_string(), true);
+            return (
+                clean
+                    .trim_end_matches(|ch: char| matches!(ch, ' ' | '\t' | '\r' | '\n'))
+                    .to_string(),
+                true,
+            );
         }
     }
     (trimmed.to_string(), false)
@@ -335,7 +346,7 @@ pub fn parse_flat_a2ui_express_question(
         let text = children[0]
             .get("text")
             .and_then(Value::as_str)
-            .map(str::trim)
+            .map(desk_protocol::trim_ascii_whitespace)
             .filter(|s| !s.is_empty());
         title = text.map(ToOwned::to_owned);
         start = 1;
@@ -358,7 +369,7 @@ pub fn parse_flat_a2ui_express_question(
         let label = node
             .get("label")
             .and_then(Value::as_str)
-            .map(str::trim)
+            .map(desk_protocol::trim_ascii_whitespace)
             .filter(|s| !s.is_empty())?;
         let path_key = node
             .pointer("/value/@path")
@@ -389,7 +400,7 @@ pub fn parse_flat_a2ui_express_question(
             let description = raw_opt
                 .get("description")
                 .and_then(Value::as_str)
-                .map(str::trim)
+                .map(desk_protocol::trim_ascii_whitespace)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
             options.push(QuestionDockOption {
@@ -501,9 +512,11 @@ pub fn format_question_side_chat_prompt(
         question_index.min(payload.questions.len() - 1)
     };
     let mut lines = vec!["[원래 질문]".to_string()];
-    if let Some(title) = payload.title.as_deref().map(str::trim)
-        && !title.is_empty()
-        && title != "질문"
+    if let Some(title) = payload
+        .title
+        .as_deref()
+        .map(desk_protocol::trim_ascii_whitespace)
+        .filter(|s| !s.is_empty() && *s != "질문")
     {
         lines.push(title.to_string());
     }
@@ -708,7 +721,7 @@ pub fn build_submit_payload(
             if let Some(title) = payload
                 .title
                 .as_deref()
-                .map(str::trim)
+                .map(desk_protocol::trim_ascii_whitespace)
                 .filter(|s| !s.is_empty())
             {
                 lines.push(title.to_string());
@@ -777,7 +790,7 @@ pub fn classify_respond_close(
 
 pub fn matches_a2ui_express_reply(payload: &QuestionDockPayload, user_text: &str) -> bool {
     let normalized = user_text.replace("\r\n", "\n");
-    let normalized = normalized.trim();
+    let normalized = desk_protocol::trim_ascii_whitespace(&normalized);
     if normalized.is_empty() || payload.questions.is_empty() {
         return false;
     }
@@ -785,13 +798,13 @@ pub fn matches_a2ui_express_reply(payload: &QuestionDockPayload, user_text: &str
     if let Some(title) = payload
         .title
         .as_deref()
-        .map(str::trim)
+        .map(desk_protocol::trim_ascii_whitespace)
         .filter(|s| !s.is_empty())
     {
         let Some((first_line, rest)) = normalized.split_once('\n') else {
             return false;
         };
-        if first_line.trim() != title {
+        if desk_protocol::trim_ascii_whitespace(first_line) != title {
             return false;
         }
         body = rest;
@@ -988,6 +1001,30 @@ fn option_indicator(selected: bool, multi: bool, palette: &ThemePalette) -> Div 
         .when(!selected, |el| {
             el.border(px(border::FOCUS)).border_color(rgb(palette.fg4))
         })
+}
+
+pub fn question_dock_display_has_hidden_bidi(
+    payload: &QuestionDockPayload,
+    current_index: usize,
+) -> bool {
+    let total = payload.questions.len();
+    let idx = current_index.min(total.saturating_sub(1));
+    let title_hidden = idx == 0
+        && payload
+            .title
+            .as_deref()
+            .is_some_and(desk_protocol::contains_visible_bidi_or_invisible);
+    let prompt_hidden = payload.questions.get(idx).is_some_and(|q| {
+        desk_protocol::contains_visible_bidi_or_invisible(&q.question)
+            || q.options.iter().any(|opt| {
+                desk_protocol::contains_visible_bidi_or_invisible(&opt.label)
+                    || opt
+                        .description
+                        .as_deref()
+                        .is_some_and(desk_protocol::contains_visible_bidi_or_invisible)
+            })
+    });
+    title_hidden || prompt_hidden
 }
 
 pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
@@ -1222,7 +1259,9 @@ pub fn render_question_dock_with_outcome(
                                 .text_size(px(type_scale::UI))
                                 .line_height(px(type_scale::LH_UI))
                                 .text_color(rgb(palette.fg3))
-                                .child(q.question.clone()),
+                                .child(desk_protocol::format_visible_bidi_and_invisible(
+                                    &q.question,
+                                )),
                         )
                         .child(icon_svg(
                             IconName::ChevronDown,
@@ -1316,7 +1355,7 @@ pub fn render_question_dock_with_outcome(
                             } else {
                                 palette.fg2
                             }))
-                            .child(opt.label.clone()),
+                            .child(desk_protocol::format_visible_bidi_and_invisible(&opt.label)),
                     );
                 if opt.recommended {
                     label_row = label_row.child(
@@ -1346,7 +1385,7 @@ pub fn render_question_dock_with_outcome(
                             .text_size(px(type_scale::XS2))
                             .line_height(px(type_scale::LH_XS2))
                             .text_color(rgb(palette.fg3))
-                            .child(desc.clone()),
+                            .child(desk_protocol::format_visible_bidi_and_invisible(desc)),
                     );
                 }
 
@@ -1448,6 +1487,7 @@ pub fn render_question_dock_with_outcome(
                     .flex_col()
                     .gap(px(space::S2U))
             };
+            let has_hidden_bidi = question_dock_display_has_hidden_bidi(payload, current_index);
             let mut body_col = body_col
                 .when(current_index == 0, |col| {
                     col.when_some(payload.title.as_ref(), |c, title| {
@@ -1456,7 +1496,7 @@ pub fn render_question_dock_with_outcome(
                                 .text_size(px(type_scale::XS2))
                                 .line_height(px(type_scale::LH_XS2))
                                 .text_color(rgb(palette.fg3))
-                                .child(title.clone()),
+                                .child(desk_protocol::format_visible_bidi_and_invisible(title)),
                         )
                     })
                 })
@@ -1467,8 +1507,29 @@ pub fn render_question_dock_with_outcome(
                         .line_height(px(type_scale::LH_BODY))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
-                        .child(q.question.clone()),
-                );
+                        .child(desk_protocol::format_visible_bidi_and_invisible(
+                            &q.question,
+                        )),
+                )
+                .when(has_hidden_bidi, |col| {
+                    col.child(
+                        div()
+                            .id(ElementId::Name(format!("qdock-bidi-warning-{slug}").into()))
+                            .w_full()
+                            .min_w(px(nara_layout::ZERO_PX))
+                            .flex_shrink_0()
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1_5U))
+                            .rounded(px(radius::SM))
+                            .bg(palette.tint_bg(palette.needs))
+                            .border_1()
+                            .border_color(palette.tint_border(palette.needs))
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(rgb(palette.needs))
+                            .child(desk_protocol::HIDDEN_BIDI_NOTICE_KO),
+                    )
+                });
             if !q.options.is_empty() {
                 body_col = body_col.child(options_col);
             }
@@ -1481,11 +1542,12 @@ pub fn render_question_dock_with_outcome(
             } else {
                 None
             }) {
-                let notice_color = if unknown_outcome && check_first_state == QuestionCheckFirstState::Error {
-                    palette.failed
-                } else {
-                    palette.fg2
-                };
+                let notice_color =
+                    if unknown_outcome && check_first_state == QuestionCheckFirstState::Error {
+                        palette.failed
+                    } else {
+                        palette.fg2
+                    };
                 body_col = body_col.child(
                     div()
                         .id(ElementId::Name(format!("qdock-outcome-{slug}").into()))
@@ -1579,13 +1641,16 @@ pub fn render_question_dock_with_outcome(
                             palette,
                         )
                         .when(card_scroll, |el| el.min_h(px(component_size::CONTROL_SM)))
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                            cx.stop_propagation();
-                            if let Some(fh) = &fh {
-                                fh.focus(window);
-                            }
-                            on_next(1);
-                        }),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            move |_, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(fh) = &fh {
+                                    fh.focus(window);
+                                }
+                                on_next(1);
+                            },
+                        ),
                     )
                 })
                 .children(stop_btn)
@@ -2077,5 +2142,91 @@ mod tests {
         assert!(prompt.contains("선택지: 웹 / Mac"));
         assert!(prompt.contains("[추가 질문]\n추가 질문\n둘째 줄"));
         assert!(!prompt.contains("기타 답변"));
+        assert!(!question_dock_display_has_hidden_bidi(&payload, 0));
+
+        let bidi_payload = QuestionDockPayload {
+            key: QuestionDockKey::A2UiExpress {
+                session_id: "s1".into(),
+                message_id: "m1".into(),
+                block_id: "b1".into(),
+            },
+            source: QuestionDockSource::A2UiExpress {
+                message_id: "m1".into(),
+                block_id: "b1".into(),
+                title: Some("\u{2028}배포 확인\u{2029}".into()),
+            },
+            title: Some("\u{2028}배포 확인\u{2029}".into()),
+            questions: vec![QuestionDockPrompt {
+                id: "q-bidi".into(),
+                question: "실행할 대상을 \u{202E}txt.exe 골라 주세요".into(),
+                multi_select: false,
+                allow_free_text: true,
+                options: vec![QuestionDockOption {
+                    id: "opt-raw".into(),
+                    label: "안전\u{200B}실행".into(),
+                    description: Some("설명 ★\u{200D}★ 확인".into()),
+                    recommended: false,
+                }],
+            }],
+            turn_active: true,
+        };
+        assert!(question_dock_display_has_hidden_bidi(&bidi_payload, 0));
+        assert_eq!(
+            desk_protocol::format_visible_bidi_and_invisible(
+                bidi_payload.title.as_deref().unwrap()
+            ),
+            "<U+2028>배포 확인<U+2029>"
+        );
+        assert_eq!(
+            desk_protocol::format_visible_bidi_and_invisible(&bidi_payload.questions[0].question),
+            "실행할 대상을 <U+202E>txt.exe 골라 주세요"
+        );
+        assert_eq!(
+            desk_protocol::format_visible_bidi_and_invisible(
+                &bidi_payload.questions[0].options[0].label
+            ),
+            "안전<U+200B>실행"
+        );
+        assert_eq!(
+            desk_protocol::format_visible_bidi_and_invisible(
+                bidi_payload.questions[0].options[0]
+                    .description
+                    .as_deref()
+                    .unwrap()
+            ),
+            "설명 ★<U+200D>★ 확인"
+        );
+        let mut bidi_draft = QuestionDockDraft::default();
+        toggle_option(
+            &mut bidi_draft,
+            &bidi_payload.questions[0],
+            "opt-raw",
+            QuestionDockEditLock::Open,
+        )
+        .expect("pick bidi opt");
+        assert_eq!(
+            build_submit_payload(&bidi_payload, &bidi_draft),
+            QuestionDockSubmitPayload::Messages {
+                text: "\u{2028}배포 확인\u{2029}\n실행할 대상을 \u{202E}txt.exe 골라 주세요: 안전\u{200B}실행"
+                    .to_string(),
+            }
+        );
+        let side_prompt = format_question_side_chat_prompt(&bidi_payload, 0, "확인");
+        assert!(side_prompt.contains("실행할 대상을 \u{202E}txt.exe 골라 주세요"));
+        assert!(side_prompt.contains("선택지: 안전\u{200B}실행"));
+        assert!(!side_prompt.contains("<U+202E>"));
+        assert!(!side_prompt.contains("<U+200B>"));
+
+        let mut a2ui_sep = sample_multi_a2ui();
+        a2ui_sep["components"][2]["text"] = json!("\u{2028}앱 화면\u{2029}");
+        a2ui_sep["components"][3]["options"][0]["description"] = json!("\u{2028}설명\u{2029}");
+        let parsed_sep =
+            parse_flat_a2ui_express_question(&a2ui_sep, "m2", "b2", "s1").expect("parsed sep");
+        assert_eq!(parsed_sep.title.as_deref(), Some("\u{2028}앱 화면\u{2029}"));
+        assert_eq!(
+            parsed_sep.questions[0].options[0].description.as_deref(),
+            Some("\u{2028}설명\u{2029}")
+        );
+        assert!(question_dock_display_has_hidden_bidi(&parsed_sep, 0));
     }
 }

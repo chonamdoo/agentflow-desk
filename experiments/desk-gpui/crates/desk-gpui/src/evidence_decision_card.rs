@@ -201,19 +201,6 @@ impl RoomDecisionEvidenceContext {
     }
 }
 
-fn is_hidden(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-            | '\u{E0000}'..='\u{E007F}'
-    )
-}
-
 fn clean_chars(raw: &str, nl_space: bool) -> String {
     raw.chars()
         .map(|c| {
@@ -223,7 +210,7 @@ fn clean_chars(raw: &str, nl_space: bool) -> String {
                 c
             }
         })
-        .filter(|&c| !c.is_control() && !is_hidden(c))
+        .filter(|&c| !c.is_control() && !desk_protocol::is_bidi_or_invisible_control(c))
         .collect()
 }
 

@@ -90,16 +90,19 @@ pub enum NaraStalledReason {
 
 impl NaraStalledReason {
     pub fn parse_code_and_detail(raw: &str) -> Option<(Self, Option<&str>)> {
-        let trimmed = raw.trim();
+        let trimmed = desk_protocol::trim_ascii_whitespace(raw);
         if trimmed.is_empty() {
             return None;
         }
         let (token, detail) = if let Some(idx) = trimmed.find([':', '|']) {
-            let head = trimmed[..idx].trim();
-            let tail = trimmed[idx + 1..].trim();
+            let head = desk_protocol::trim_ascii_whitespace(&trimmed[..idx]);
+            let tail = desk_protocol::trim_ascii_whitespace(&trimmed[idx + 1..]);
             (head, (!tail.is_empty()).then_some(tail))
         } else {
-            (trimmed.trim_end_matches('.').trim(), None)
+            (
+                desk_protocol::trim_ascii_whitespace(trimmed.trim_end_matches('.')),
+                None,
+            )
         };
         let kind = match token.to_ascii_lowercase().as_str() {
             "no_scope" | "no scope" | "unscoped" => Self::NoScope,
@@ -227,7 +230,7 @@ pub fn humanize_stalled_reason(raw: &str, lang: NaraDisplayLang) -> String {
             None => format!("{} {}", kind.reason(lang), kind.next_step(lang)),
         };
     }
-    raw.trim().to_string()
+    desk_protocol::trim_ascii_whitespace(raw).to_string()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -403,10 +406,7 @@ mod tests {
             .iter()
             .map(|level| level.label(NaraDisplayLang::Ko))
             .collect();
-        assert_eq!(
-            labels,
-            vec!["읽기 전용", "먼저 묻기", "자동", "전체 허용"]
-        );
+        assert_eq!(labels, vec!["읽기 전용", "먼저 묻기", "자동", "전체 허용"]);
         for level in NaraAutonomyLevel::ALL {
             assert_eq!(NaraAutonomyLevel::from_wire(level.slug()), Some(level));
             assert!(!level.hint(NaraDisplayLang::Ko).is_empty());

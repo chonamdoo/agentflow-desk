@@ -225,9 +225,9 @@ pub use connectors::{
 };
 pub use decision_evidence::{
     CardEvidence, CardTriangulation, EVIDENCE_OUTPUT_DISPLAY_LINES, EVIDENCE_REJECTED_TEXT,
-    EvidenceClaim, EvidenceItem, EvidenceNormalizationSummary, MAX_AGENT_UNVERIFIED_ITEMS,
-    MAX_BLOCK_CLAIMS, MAX_BLOCK_EVIDENCE_BYTES, MAX_CLAIM_TEXT_CHARS, MAX_CLAIMS_PER_LIST,
-    MAX_EVIDENCE_COMMAND_CHARS, MAX_EVIDENCE_JSON_BYTES, MAX_EVIDENCE_LINE,
+    EvidenceClaim, EvidenceItem, EvidenceNormalizationSummary, HIDDEN_BIDI_NOTICE_KO,
+    MAX_AGENT_UNVERIFIED_ITEMS, MAX_BLOCK_CLAIMS, MAX_BLOCK_EVIDENCE_BYTES, MAX_CLAIM_TEXT_CHARS,
+    MAX_CLAIMS_PER_LIST, MAX_EVIDENCE_COMMAND_CHARS, MAX_EVIDENCE_JSON_BYTES, MAX_EVIDENCE_LINE,
     MAX_EVIDENCE_METRIC_CHARS, MAX_EVIDENCE_NOTE_CHARS, MAX_EVIDENCE_OUTPUT_CHARS,
     MAX_EVIDENCE_PATH_CHARS, MAX_EVIDENCE_PER_CLAIM, MAX_EVIDENCE_TITLE_CHARS,
     MAX_EVIDENCE_URL_CHARS, MAX_EVIDENCE_VALUE_CHARS, MAX_OPTIONS_JSON_BYTES,
@@ -235,11 +235,12 @@ pub use decision_evidence::{
     NormalizedDecisionEvidence, OptionClaims, Recommendation, RecommendationOutcome,
     TRIANGULATION_BUTTON_LABEL, TRIANGULATION_FORBIDDEN_WORDS, TriangulationEvidenceCheck,
     TriangulationIndependence, TriangulationMode, TriangulationOutcome, TriangulationVote,
-    UnverifiedItem, contains_forbidden_triangulation_wording, evidence_rejected_card,
+    UnverifiedItem, contains_forbidden_triangulation_wording, contains_visible_bidi_or_invisible,
+    evidence_rejected_card, format_visible_bidi_and_invisible, is_bidi_or_invisible_control,
     is_valid_stored_evidence_item, normalize_genui_block_agent_input,
     normalize_genui_container_in_place, normalize_room_evidence_agent_input,
-    normalize_stored_decision, parse_claims_lossy, validate_file_line_path,
-    validate_readonly_web_url,
+    normalize_stored_decision, parse_claims_lossy, trim_ascii_whitespace, validate_file_line_path,
+    validate_readonly_web_url, visualize_bidi_and_invisible_chars,
 };
 pub use diff::{
     DiffHunk, DiffLine, DiffLineKind, ParsedFilePatch, VirtualDiffRow, flatten_diff,

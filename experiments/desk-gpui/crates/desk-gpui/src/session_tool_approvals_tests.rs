@@ -90,6 +90,65 @@ fn a_pending_request_is_a_card_that_can_be_answered_once() {
     );
     assert!(load.is_some());
     assert!(approvals.cards().is_empty());
+
+    let mut bidi_rec = record("bidi", "pending");
+    bidi_rec.tool_name = "sh\u{200B}ell".to_string();
+    bidi_rec.tool_input = json!({ "command": "echo \u{202E}fdp.exe && echo 👨‍👩‍👧‍👦 🏴󠁧󠁢󠁥󠁮󠁧󠁿" });
+    let mut bidi_approvals = opened(vec![bidi_rec]);
+    let bidi_card = only_card(&bidi_approvals);
+    assert!(bidi_card.has_hidden_bidi);
+    assert!(bidi_card.item.title.contains("sh<U+200B>ell"));
+    assert!(bidi_card.item.body.contains("<U+202E>fdp.exe"));
+    assert!(bidi_card.item.body.contains("👨‍👩‍👧‍👦"));
+    assert!(bidi_card.item.body.contains("🏴󠁧󠁢󠁥󠁮󠁧󠁿"));
+    let submitted = bidi_approvals
+        .begin(&item("bidi"), true)
+        .expect("raw payload submit");
+    assert_eq!(submitted.tool_name, "sh\u{200B}ell");
+    assert_eq!(
+        submitted.tool_input["command"].as_str(),
+        Some("echo \u{202E}fdp.exe && echo 👨‍👩‍👧‍👦 🏴󠁧󠁢󠁥󠁮󠁧󠁿")
+    );
+
+    for (raw_cmd, expected_fragment) in [
+        ("echo ★\u{200D}★", "echo ★<U+200D>★"),
+        (
+            "echo x\u{FE0F}\u{200D}\u{FE0F}y",
+            "echo x\u{FE0F}<U+200D>\u{FE0F}y",
+        ),
+        ("echo 🜀\u{200D}🜀", "echo 🜀<U+200D>🜀"),
+        ("echo 🜀\u{200D}🔥", "echo 🜀<U+200D>🔥"),
+        ("rm 🡒\u{200D}🡒", "rm 🡒<U+200D>🡒"),
+        ("\u{2028}echo x\u{2029}", "<U+2028>echo x<U+2029>"),
+    ] {
+        let mut spoof = record("spoof", "pending");
+        spoof.tool_input = json!({ "command": raw_cmd });
+        let spoof_approvals = opened(vec![spoof]);
+        let spoof_card = only_card(&spoof_approvals);
+        assert!(spoof_card.has_hidden_bidi, "{raw_cmd:?}");
+        assert!(
+            spoof_card.item.body.contains(expected_fragment),
+            "{raw_cmd:?} -> {}",
+            spoof_card.item.body
+        );
+    }
+
+    let trimmed_sep = desk_protocol::trim_ascii_whitespace("\u{2028}echo x\u{2029}");
+    let humanized_sep = crate::thread_pane::humanize_approval_reason_ko(trimmed_sep);
+    let (vis_sep, sep_changed) = desk_protocol::visualize_bidi_and_invisible_chars(&humanized_sep);
+    assert!(sep_changed);
+    assert_eq!(vis_sep, "<U+2028>echo x<U+2029>");
+
+    let mut clean_intl = record("intl", "pending");
+    clean_intl.tool_input = json!({
+        "command": "echo 한글 مرحبا שלום 👨‍👩‍👧‍👦 🏴󠁧󠁢󠁥󠁮󠁧󠁿"
+    });
+    let clean_approvals = opened(vec![clean_intl]);
+    let clean_card = only_card(&clean_approvals);
+    assert!(!clean_card.has_hidden_bidi);
+    assert!(clean_card.item.body.contains("🏴󠁧󠁢󠁥󠁮󠁧󠁿"));
+    assert!(clean_card.item.body.contains("👨‍👩‍👧‍👦"));
+    assert!(clean_card.item.body.contains("한글 مرحبا שלום"));
 }
 
 #[test]
@@ -630,10 +689,7 @@ fn a_long_request_says_how_much_is_hidden_and_requires_expand_before_approve() {
         "command": format!("TOKEN=\"{}\" make test", "s".repeat(BODY_CHAR_LIMIT + 100)),
     });
     assert!(body_of(&secret_long, false, false).1.is_truncated());
-    assert_eq!(
-        body_of(&secret_long, true, true).1,
-        BodyPreviewState::Full
-    );
+    assert_eq!(body_of(&secret_long, true, true).1, BodyPreviewState::Full);
 
     assert!(approvals.toggle_expanded(&item("a")));
     let expanded = only_card(&approvals);
@@ -701,7 +757,11 @@ fn non_pending_and_read_only_titles_hide_secret_tool_names() {
     let mut settled = opened(vec![pending.clone()]);
     let reload = settled.reload_for(SID).expect("reload");
     let folded_list = settled.loaded(&reload, Ok(vec![masked_saved]));
-    assert!(folded_list[0].title.contains("[REDACTED sha256:0123456789ab]"));
+    assert!(
+        folded_list[0]
+            .title
+            .contains("[REDACTED sha256:0123456789ab]")
+    );
     assert!(!folded_list[0].title.contains(secret));
 
     let mut vanished = opened(vec![pending]);

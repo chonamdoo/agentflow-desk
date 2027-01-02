@@ -29,6 +29,7 @@ const MOBILE_RISK: &str = "이 기기에서는 위험한 요청을 승인할 수
 const DECIDE_FAILED: &str = "답을 저장하지 못했어요. 상태를 확인한 뒤 다시 눌러 주세요.";
 pub(crate) const TRUNCATED_NOTICE: &str =
     "내용이 길어 일부를 줄였어요. 전체 보기를 눌러 끝까지 확인한 뒤 승인할 수 있어요.";
+pub(crate) const HIDDEN_BIDI_NOTICE: &str = desk_protocol::HIDDEN_BIDI_NOTICE_KO;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ToolApprovalGate {
@@ -408,6 +409,7 @@ impl ToolApprovals {
                     .then_some(OUTCOME_UNKNOWN);
                 let expanded = self.expanded.contains(&record.approval_id);
                 let (item, preview_state) = view_of(record, read_only, expanded);
+                let has_hidden_bidi = has_hidden_bidi_chars(record, read_only);
                 let unblocked = blocked.is_none() && stop_reason.is_none();
                 ToolApprovalCard {
                     item,
@@ -420,6 +422,7 @@ impl ToolApprovals {
                         .or(unconfirmed),
                     preview_state,
                     show_truncated_notice: unblocked && preview_state.is_truncated(),
+                    has_hidden_bidi,
                 }
             })
             .collect()
@@ -500,10 +503,13 @@ pub struct ToolApprovalCard {
     pub notice: Option<&'static str>,
     pub preview_state: BodyPreviewState,
     pub show_truncated_notice: bool,
+    pub has_hidden_bidi: bool,
 }
 
 impl ToolApprovalCard {
     pub fn from_inbox(item: InboxItemView, notice: Option<&'static str>) -> Self {
+        let has_hidden_bidi = desk_protocol::contains_visible_bidi_or_invisible(&item.title)
+            || desk_protocol::contains_visible_bidi_or_invisible(&item.body);
         Self {
             item,
             expires_at: None,
@@ -512,6 +518,7 @@ impl ToolApprovalCard {
             notice,
             preview_state: BodyPreviewState::Full,
             show_truncated_notice: false,
+            has_hidden_bidi,
         }
     }
 }
@@ -611,11 +618,12 @@ fn settled_without_answer(
 }
 
 pub(crate) fn displayed_tool_name(record: &SessionToolApprovalRecord, read_only: bool) -> String {
-    if should_show_server_text(record, read_only) {
+    let raw = if should_show_server_text(record, read_only) {
         record.tool_name.clone()
     } else {
         mask_secrets(&record.tool_name)
-    }
+    };
+    desk_protocol::format_visible_bidi_and_invisible(&raw)
 }
 
 fn title_of(record: &SessionToolApprovalRecord, read_only: bool) -> String {
@@ -720,11 +728,7 @@ fn should_show_server_text(record: &SessionToolApprovalRecord, read_only: bool) 
     record.status == ToolApprovalStatus::Pending && !read_only
 }
 
-pub(crate) fn body_of(
-    record: &SessionToolApprovalRecord,
-    read_only: bool,
-    expanded: bool,
-) -> (String, BodyPreviewState) {
+fn raw_body_text(record: &SessionToolApprovalRecord, read_only: bool) -> String {
     let mut lines: Vec<String> = record.notice.iter().cloned().collect();
     let masked;
     let input = if should_show_server_text(record, read_only) {
@@ -766,7 +770,27 @@ pub(crate) fn body_of(
     if let Some(cwd) = record.execution_cwd.as_deref() {
         lines.push(format!("실행 폴더: {}", mask_secrets(cwd)));
     }
-    preview_with_limit(&lines.join("\n"), expanded)
+    lines.join("\n")
+}
+
+pub(crate) fn has_hidden_bidi_chars(record: &SessionToolApprovalRecord, read_only: bool) -> bool {
+    let raw_name = if should_show_server_text(record, read_only) {
+        record.tool_name.clone()
+    } else {
+        mask_secrets(&record.tool_name)
+    };
+    desk_protocol::contains_visible_bidi_or_invisible(&raw_name)
+        || desk_protocol::contains_visible_bidi_or_invisible(&raw_body_text(record, read_only))
+}
+
+pub(crate) fn body_of(
+    record: &SessionToolApprovalRecord,
+    read_only: bool,
+    expanded: bool,
+) -> (String, BodyPreviewState) {
+    let visible =
+        desk_protocol::format_visible_bidi_and_invisible(&raw_body_text(record, read_only));
+    preview_with_limit(&visible, expanded)
 }
 
 #[cfg(test)]
