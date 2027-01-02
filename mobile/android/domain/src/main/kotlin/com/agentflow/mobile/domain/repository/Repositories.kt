@@ -520,6 +520,23 @@ interface DeskRealtimeRepository {
     fun observeSessionEvents(): Flow<DeskRealtimeEvent> = observeEvents()
 }
 
+class RoomEditConflict : IllegalStateException("편집 중 그룹 대화가 바뀌었어요.")
+
+class RoomDetailObserver(onDetail: (RoomSummary) -> Unit) :
+    kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    companion object Key : kotlin.coroutines.CoroutineContext.Key<RoomDetailObserver>
+
+    var received: RoomSummary? = null
+        private set
+
+    val receive: (RoomSummary) -> Unit = { room ->
+        if (received == null) {
+            received = room
+            onDetail(room)
+        }
+    }
+}
+
 interface RoomRepository {
     suspend fun checkHeldExecution(context: RoomDeliveryContext, id: String, resumeToken: String?): Result<HeldExecutionState>
 
@@ -545,16 +562,8 @@ interface RoomRepository {
         mode: String? = null,
         maxHops: Int? = null,
         coordinatorBotId: String? = null,
+        turnSeq: Int,
     ): Result<RoomSummary>
-    suspend fun updateRoom(
-        roomId: String,
-        name: String? = null,
-        botIds: List<String>? = null,
-        mode: String? = null,
-        maxHops: Int? = null,
-        coordinatorBotId: String? = null,
-        turnSeq: Int?,
-    ): Result<RoomSummary> = updateRoom(roomId, name, botIds, mode, maxHops, coordinatorBotId)
     suspend fun openThread(roomId: String): Result<RoomThreadSnapshot>
     fun isCurrentDelivery(context: RoomDeliveryContext): Boolean
     suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult>

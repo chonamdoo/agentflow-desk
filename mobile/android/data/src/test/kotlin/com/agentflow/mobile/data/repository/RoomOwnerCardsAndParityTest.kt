@@ -18,8 +18,11 @@ import com.agentflow.mobile.core.network.dto.StopRoomRequestDto
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeEventParser
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
+import com.agentflow.mobile.domain.repository.RoomDetailObserver
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -47,6 +50,7 @@ class RoomOwnerCardsAndParityTest {
     fun replyProgressRequiresAnAuthorizedReadOfTheSameChain() = runTest {
         val evidence = """{"chainId":"c","complete":true,"pairs":[{"originMessageId":"q","recipientId":"b","executed":true,"handedOff":false,"replyMessageId":"a"}]}"""
         val requests = mutableListOf<Pair<String, String>>()
+        var observedId: String? = null
         val api = object : StubApiService() {
             override suspend fun getRoom(roomId: String, binding: HostBinding): Response<JsonObject> {
                 val base = """{"roomId":"$roomId","name":"readable","activeChainId":"c","replyProgress":$evidence}"""
@@ -54,6 +58,7 @@ class RoomOwnerCardsAndParityTest {
             }
 
             override suspend fun getRoomReplyProgress(roomId: String, chainId: String, binding: HostBinding): Response<JsonObject> {
+                assertEquals(roomId, observedId)
                 requests += roomId to chainId
                 val body = when (roomId) {
                     "denied" -> return Response.error(404, "{}".toResponseBody("application/json".toMediaType()))
@@ -70,7 +75,9 @@ class RoomOwnerCardsAndParityTest {
         val repo = directory.roomRepository(FakeHostRepository(), api, realtime)
         val ids = listOf("ok", "denied", "other", "missing")
         for (id in ids) {
-            val room = repo.openThread(id).getOrThrow().room
+            val room = kotlinx.coroutines.withContext(RoomDetailObserver { observedId = it.roomId }) {
+                repo.openThread(id).getOrThrow().room
+            }
             assertEquals("readable", room.name)
             assertEquals(if (id == "ok") "답장 완료 1/1" else null, room.replyProgress?.label)
         }
@@ -277,13 +284,27 @@ class RoomOwnerCardsAndParityTest {
         val repo = directory.roomRepository(FakeHostRepository(), api, realtime)
 
         val delivery = requireNotNull(repo.openThread("room-1").getOrThrow().context)
-        repo.submit(delivery, RoomSubmission("조향 지시", 2, sendMode = RoomSendMode.STEER)).getOrThrow()
+        val caller = Thread.currentThread()
+        var observed: Pair<String, Thread>? = null
+        kotlinx.coroutines.withContext(RoomDetailObserver { observed = it.roomId to Thread.currentThread() }) {
+            repo.submit(delivery, RoomSubmission("조향 지시", 2, sendMode = RoomSendMode.STEER)).getOrThrow()
+        }
+        assertEquals("room-1" to caller, observed)
         repo.submit(delivery, RoomSubmission("이어서 진행", null, resume = true)).getOrThrow()
         assertEquals("steer", sentMessages[0].sendMode)
         assertEquals("a".repeat(64), sentMessages[0].roomSendScope)
         assertTrue(sentMessages[0].clientMessageId != sentMessages[1].clientMessageId)
         assertEquals(null, sentMessages[0].resume)
         assertEquals(true, sentMessages[1].resume)
+        val abandoned = launch {
+            val owner = coroutineContext.job
+            kotlinx.coroutines.withContext(RoomDetailObserver { owner.cancel() }) {
+                repo.submit(delivery, RoomSubmission("성공 직후 닫기", 2)).getOrThrow()
+            }
+        }
+        abandoned.join()
+        assertTrue(abandoned.isCancelled)
+        assertNull(repo.openThread("room-1").getOrThrow().pending)
 
         repo.stopRoom(roomId = "room-1", reason = "owner_stop", botId = "bot-a").getOrThrow()
         assertEquals("bot-a", haltedReq?.botId)

@@ -113,14 +113,14 @@ fun GlobalHaltScreen(
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             ) {
                 BotAvatar(
-                    seed = "agentflow-halt",
+                    seed = "global-halt",
                     state = if (active) BotCharacterState.ESTOPPED else BotCharacterState.IDLE,
                     size = AgentFlowSpacing.s9u + AgentFlowSpacing.s3u,
                     ground = tokens.bg,
                 )
                 if (active) {
                     Text(
-                        "캐릭터의 빈 눈이 정지 상태를 그대로 말합니다.",
+                        "전체 정지 상태입니다.",
                         style = MaterialTheme.typography.labelMedium,
                         color = tokens.fg3,
                     )

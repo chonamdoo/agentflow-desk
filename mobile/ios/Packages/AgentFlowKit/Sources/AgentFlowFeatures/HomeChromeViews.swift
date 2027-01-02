@@ -666,6 +666,7 @@ struct HomeAttentionCardsSection: View {
     let cards: [BoardCard]
     let totalAttentionCount: Int
     let estopActive: Bool
+    var bots: BotsStore? = nil
     @Binding var isExpanded: Bool
     let onOpenCard: (BoardCard) -> Void
     let onOpenConfirmations: () -> Void
@@ -673,6 +674,7 @@ struct HomeAttentionCardsSection: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let previewCards = Array(cards.prefix(3))
+        let botsById = Dictionary((bots?.state.bots ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let hasNeedsYou = previewCards.contains { $0.cardState == .needsYou }
 
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
@@ -718,6 +720,7 @@ struct HomeAttentionCardsSection: View {
                             HStack(spacing: AgentFlowSpace.u3) {
                                 BotCharacterView(
                                     seed: card.characterSeed,
+                                    preset: botsById[card.characterSeed]?.resolvedAvatarPreset,
                                     state: estopActive ? .estopped : card.botCharacterState,
                                     size: 28,
                                     groundColor: palette.s1
@@ -911,6 +914,7 @@ struct HomeQuickAccessSheet: View {
     var unreadCount = 0
     var confirmationsCount = 0
     var estopActive = false
+    var groupScope: MobileScope? = nil
     var onOpenBot: ((BotSummary) -> Void)?
     var onCreateBot: (() -> Void)?
     var onCreateGroup: (() -> Void)?
@@ -1347,11 +1351,10 @@ struct HomeQuickAccessSheet: View {
                             ZStack(alignment: .topTrailing) {
                                 BotCharacterView(
                                     identity: bot.visualIdentity,
-                                    preset: bot.avatarPreset,
+                                    preset: bot.resolvedAvatarPreset,
                                     state: estopActive ? .estopped : bot.state,
                                     size: 36,
-                                    groundColor: palette.drawerSurface,
-                                    showPip: false
+                                    groundColor: palette.drawerSurface
                                 )
                                 if bot.pendingApprovals > 0 {
                                     Circle()
@@ -1415,6 +1418,7 @@ struct HomeQuickAccessSheet: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("그룹 대화 만들기")
+                .disabled(onCreateGroup != nil && !MobileBotActionGate.canMutateRoom(scope: groupScope, estopActive: estopActive))
                 .accessibilityIdentifier("home-drawer-new-group")
             }
             .padding(.top, AgentFlowSpace.u1)

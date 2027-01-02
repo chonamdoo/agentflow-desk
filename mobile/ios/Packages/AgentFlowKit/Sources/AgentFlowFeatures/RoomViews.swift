@@ -33,12 +33,43 @@ private func isRoomEligibleBot(_ bot: BotSummary) -> Bool {
     return !isScheduleOnly
 }
 
+extension ConnectionState {
+    var roomActionScope: MobileScope? { requiresRepair ? nil : activeProfile?.scope }
+}
+
+struct RoomBotDisplay {
+    let state: BotCharacterState
+    let isSpeaking: Bool
+
+    init(id: String, bot: BotSummary?, room: RoomSummary?, estopActive: Bool) {
+        let member = room?.memberDetails.first { $0.botId == id }
+        let rawStates = [member?.state, bot?.serverState].compactMap {
+            $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        let stopped = estopActive || bot?.state == .estopped || rawStates.contains("estopped")
+        let paused = bot?.state == .paused || bot?.cardState == .paused ||
+            rawStates.contains { ["paused", "archived", "disabled"].contains($0) }
+        isSpeaking = !stopped && !paused && room?.isActive == true && room?.turnOwner == id
+        if stopped {
+            state = .estopped
+        } else if paused {
+            state = .paused
+        } else if isSpeaking {
+            state = .working
+        } else {
+            state = bot?.state ?? .idle
+        }
+    }
+}
+
 /// Modal sheet for creating a multi-bot group room with at least two selected bots.
 public struct CreateRoomSheetView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
     private let bots: [BotSummary]
     private let isCreating: Bool
+    private let estopActive: Bool
+    private let scope: MobileScope?
     private let errorMessage: String?
     private let onCreate: (String, String, [String], String?) -> Void
 
@@ -51,16 +82,21 @@ public struct CreateRoomSheetView: View {
         bots: [BotSummary],
         isCreating: Bool,
         errorMessage: String?,
+        estopActive: Bool,
+        scope: MobileScope?,
         onCreate: @escaping (String, String, [String], String?) -> Void
     ) {
         self.bots = bots.filter(isRoomEligibleBot)
         self.isCreating = isCreating
+        self.estopActive = estopActive
+        self.scope = scope
         self.errorMessage = errorMessage
         self.onCreate = onCreate
     }
 
     private var canSubmit: Bool {
-        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        MobileBotActionGate.canMutateRoom(scope: scope, estopActive: estopActive)
+            && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && selectedBotIds.count >= 2
             && !isCreating
     }
@@ -153,20 +189,21 @@ public struct CreateRoomSheetView: View {
                         VStack(spacing: AgentFlowSpace.u1) {
                             ForEach(bots) { bot in
                                 let isSelected = selectedBotIds.contains(bot.id)
+                                let display = RoomBotDisplay(id: bot.id, bot: bot, room: nil, estopActive: estopActive)
                                 NaraRow(
                                     title: bot.displayName,
-                                    subtitle: UserFacingCopy.botRoleLabelKo(bot.role),
+                                    subtitle: "\(display.state.localizedLabelKo) · \(UserFacingCopy.botRoleLabelKo(bot.role))",
                                     trailingText: isSelected ? "선택됨" : nil,
                                     state: isSelected ? .selected : .normal,
                                     action: { toggleSelection(bot.id) }
                                 ) {
                                     NaraRemoteBotFace(
                                         url: bot.avatarURL,
-                                        seed: NaraBotFaceMapper.canonicalSeed(slug: bot.slug, id: bot.id),
-                                        preset: bot.avatarPreset,
-                                        state: bot.state,
+                                        seed: bot.id,
+                                        preset: bot.resolvedAvatarPreset,
+                                        state: display.state,
                                         size: AgentFlowComponentSize.avatarMd,
-                                        groundColor: isSelected ? palette.sel : palette.sheetBg
+                                        groundColor: .clear
                                     )
                                 }
                                 .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -196,6 +233,7 @@ public struct CreateRoomSheetView: View {
             VStack(spacing: 0) {
                 Divider().overlay(palette.line)
                 Button {
+                    guard canSubmit else { return }
                     let prompt = starterPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
                     onCreate(
                         name.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -237,20 +275,42 @@ public struct EditRoomMembersSheetView: View {
     private let room: RoomSummary
     private let allBots: [BotSummary]
     private let isUpdating: Bool
+    private let liveRoom: RoomSummary
+    private let saveRevision: Int?
+    private let refreshingMembers: Bool
+    private let estopActive: Bool
+    private let scope: MobileScope?
     private let errorMessage: String?
     private let onSave: (String?, [String], String?, Int) -> Void
 
     @State private var name: String
     @State private var selectedBotIds: [String]
     @State private var selectedMode: RoomMode
-    @State private var expectedTurnSeq: Int
+    @State private var finishingSave = false
     @State private var preservedMemberIds: Set<String>
-    @State private var didSubmitSave = false
+    @State private var submittedDraft: Draft?
+    @State private var openingSaveRevision: Int?
+
+    private struct Draft: Equatable {
+        let name: String
+        let members: [String]
+        let mode: RoomMode
+    }
+
+    private var currentDraft: Draft {
+        Draft(name: name, members: selectedBotIds, mode: selectedMode)
+    }
+
+    nonisolated static func changedSinceOpening(_ original: RoomSummary, live: RoomSummary) -> Bool {
+        !live.matchesMemberEdit(original)
+    }
+
+    private var needsRefresh: Bool {
+        refreshingMembers || Self.changedSinceOpening(room, live: liveRoom)
+    }
 
     nonisolated public static func initialMemberIds(for room: RoomSummary) -> [String] {
-        let raw = room.members.isEmpty ? room.memberDetails.map(\.botId) : room.members
-        var seen = Set<String>()
-        return raw.filter { !$0.isEmpty && seen.insert($0).inserted }
+        room.editableMemberIds
     }
 
     nonisolated public static func selectableBots(
@@ -265,18 +325,28 @@ public struct EditRoomMembersSheetView: View {
         allBots: [BotSummary],
         isUpdating: Bool,
         errorMessage: String? = nil,
+        liveRoom: RoomSummary? = nil,
+        saveRevision: Int? = nil,
+        refreshingMembers: Bool = false,
+        estopActive: Bool,
+        scope: MobileScope?,
         onSave: @escaping (String?, [String], String?, Int) -> Void
     ) {
         self.room = room
         self.allBots = allBots
         self.isUpdating = isUpdating
+        self.liveRoom = liveRoom.flatMap { $0.id == room.id ? $0 : nil } ?? room
+        self.estopActive = estopActive
+        self.scope = scope
         self.errorMessage = errorMessage
         self.onSave = onSave
         let initialMembers = Self.initialMemberIds(for: room)
         self._name = State(initialValue: room.name)
         self._selectedBotIds = State(initialValue: initialMembers)
         self._selectedMode = State(initialValue: room.roomMode)
-        self._expectedTurnSeq = State(initialValue: room.turnSeq)
+        self.saveRevision = saveRevision
+        self._openingSaveRevision = State(initialValue: saveRevision)
+        self.refreshingMembers = refreshingMembers
         self._preservedMemberIds = State(initialValue: Set(initialMembers))
     }
 
@@ -285,6 +355,8 @@ public struct EditRoomMembersSheetView: View {
         allBots: [BotSummary],
         isUpdating: Bool,
         errorMessage: String? = nil,
+        estopActive: Bool,
+        scope: MobileScope?,
         onSave: @escaping (String?, [String], String?) -> Void
     ) {
         self.init(
@@ -292,6 +364,8 @@ public struct EditRoomMembersSheetView: View {
             allBots: allBots,
             isUpdating: isUpdating,
             errorMessage: errorMessage,
+            estopActive: estopActive,
+            scope: scope,
             onSave: { name, botIds, mode, _ in
                 onSave(name, botIds, mode)
             }
@@ -299,9 +373,10 @@ public struct EditRoomMembersSheetView: View {
     }
 
     private var canSave: Bool {
-        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        MobileBotActionGate.canMutateRoom(scope: scope, estopActive: estopActive)
+            && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && selectedBotIds.count >= 2
-            && !isUpdating
+            && !isUpdating && !finishingSave && !needsRefresh
     }
 
     public var body: some View {
@@ -325,7 +400,12 @@ public struct EditRoomMembersSheetView: View {
             )
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                    if let errorMessage {
+                    if !isUpdating && !finishingSave && submittedDraft == nil && needsRefresh {
+                        RefusalNoticeBanner(
+                            title: "편집 중 그룹 대화가 바뀌었어요",
+                            detail: "입력한 내용은 이 창에 남아 있어요. 필요한 내용을 복사한 뒤 닫고 다시 열어 최신 내용을 확인해 주세요."
+                        )
+                    } else if let errorMessage, saveRevision == nil || saveRevision != openingSaveRevision {
                         RefusalNoticeBanner(title: "그룹 대화를 저장하지 못했어요", detail: errorMessage)
                     }
                     Text("그룹 이름")
@@ -366,20 +446,21 @@ public struct EditRoomMembersSheetView: View {
                     VStack(spacing: AgentFlowSpace.u1) {
                         ForEach(displayedBots) { bot in
                             let isSelected = selectedBotIds.contains(bot.id)
+                            let display = RoomBotDisplay(id: bot.id, bot: bot, room: liveRoom, estopActive: estopActive)
                             NaraRow(
                                 title: bot.displayName,
-                                subtitle: UserFacingCopy.botRoleLabelKo(bot.role),
+                                subtitle: "\(display.state.localizedLabelKo) · \(UserFacingCopy.botRoleLabelKo(bot.role))",
                                 trailingText: isSelected ? "선택됨" : nil,
                                 state: isSelected ? .selected : .normal,
                                 action: { toggleSelection(bot.id) }
                             ) {
                                 NaraRemoteBotFace(
                                     url: bot.avatarURL,
-                                    seed: NaraBotFaceMapper.canonicalSeed(slug: bot.slug, id: bot.id),
-                                    preset: bot.avatarPreset,
-                                    state: bot.state,
+                                    seed: bot.id,
+                                    preset: bot.resolvedAvatarPreset,
+                                    state: display.state,
                                     size: AgentFlowComponentSize.avatarMd,
-                                    groundColor: isSelected ? palette.sel : palette.sheetBg
+                                    groundColor: .clear
                                 )
                             }
                             .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -396,12 +477,13 @@ public struct EditRoomMembersSheetView: View {
             VStack(spacing: 0) {
                 Divider().overlay(palette.line)
                 Button {
-                    didSubmitSave = true
+                    guard canSave else { return }
+                    submittedDraft = currentDraft
                     onSave(
                         name.trimmingCharacters(in: .whitespacesAndNewlines),
                         selectedBotIds,
                         selectedMode.rawValue,
-                        expectedTurnSeq
+                        room.turnSeq
                     )
                 } label: {
                     Text(isUpdating ? "저장 중…" : "구성원 저장")
@@ -418,15 +500,22 @@ public struct EditRoomMembersSheetView: View {
         }
         .background(palette.sheetBg.ignoresSafeArea())
         .presentationCornerRadius(AgentFlowRadius.xl2)
+        .onChange(of: saveRevision) { _, _ in
+            finishSubmittedEdit()
+        }
         .onChange(of: isUpdating) { wasUpdating, nowUpdating in
-            if didSubmitSave && wasUpdating && !nowUpdating {
-                didSubmitSave = false
-                if errorMessage == nil {
-                    dismiss()
-                }
-            }
+            if saveRevision == nil && wasUpdating && !nowUpdating { finishSubmittedEdit() }
         }
         .presentationDragIndicator(.hidden)
+    }
+
+    private func finishSubmittedEdit() {
+        guard let submitted = submittedDraft else { return }
+        submittedDraft = nil
+        if errorMessage == nil && submitted == currentDraft {
+            finishingSave = true
+            dismiss()
+        }
     }
 
     private func toggleSelection(_ botId: String) {
@@ -461,8 +550,8 @@ public struct RoomDetailView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
-    @State private var editSheetPresented = false
-    @State private var editSheetDraftRoom: RoomSummary?
+    @State private var memberSheetRequest: UUID?
+    @State private var memberNoticeHeight = AgentFlowComponentSize.controlMd
     @State private var choosingMaterial = false
     @State private var scrollToEnd = ScrollToEndTracker()
     @State private var isReconnecting = false
@@ -514,7 +603,7 @@ public struct RoomDetailView: View {
     }
 
     private var botById: [String: BotSummary] {
-        Dictionary(uniqueKeysWithValues: allBots.map { ($0.id, $0) })
+        Dictionary(allBots.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
     static func turnJumpRailItems(
@@ -576,6 +665,69 @@ public struct RoomDetailView: View {
         }
     }
 
+    private func presentMemberEditor() {
+        guard memberSheetRequest == nil, store.state.room?.id == roomId, canMutate, !requiresRepair else { return }
+        guard sheetCoordinator?.presentSheet(id: "room-edit-members-\(roomId)") ?? true else { return }
+        readMembers()
+    }
+
+    private func readMembers() {
+        guard canMutate, !requiresRepair, store.state.room?.id == roomId else { return }
+        let request = UUID()
+        memberSheetRequest = request
+        store.send(.readMembers(roomId: roomId, request: request))
+    }
+
+    private func closeMemberEditor() {
+        guard let request = memberSheetRequest else { return }
+        memberSheetRequest = nil
+        store.send(.closeMembers(request: request))
+    }
+
+    @ViewBuilder private var memberEditor: some View {
+        let state = store.state
+        if let read = state.memberRead, read.id == memberSheetRequest {
+            if let draft = read.source {
+                EditRoomMembersSheetView(
+                    room: draft,
+                    allBots: allBots,
+                    isUpdating: state.isUpdatingMembers,
+                    errorMessage: state.memberSaveError,
+                    liveRoom: state.room,
+                    saveRevision: state.memberSaveRevision,
+                    refreshingMembers: read.changed || state.needsMemberRefresh || state.room?.id != draft.id,
+                    estopActive: estopActive,
+                    scope: requiresRepair ? nil : sessionScope
+                ) { name, botIds, mode, _ in
+                    guard canMutate, !requiresRepair else { return }
+                    store.send(.updateMembers(name: name, botIds: botIds, mode: mode, request: read.id))
+                }
+                .id(read.id)
+            } else {
+                NaraSheet(title: UserFacingCopy.editRoomMembersTitle, onClose: closeMemberEditor) {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                        Text(read.failed ? "멤버를 불러오지 못했어요." : "최신 멤버를 확인하고 있어요.")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if read.failed {
+                            Button(action: readMembers) {
+                                Text(NaraCopy.retryAction)
+                                    .frame(minWidth: AgentFlowComponentSize.controlLg, minHeight: AgentFlowComponentSize.controlLg)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!canMutate || requiresRepair)
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                        }
+                    }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                        memberNoticeHeight = max(height, AgentFlowComponentSize.controlMd)
+                    }
+                }
+                .presentationDetents([.height(AgentFlowLayout.phoneHeaderHeight + AgentFlowSpace.u3 + memberNoticeHeight + AgentFlowSpace.u4)])
+            }
+        }
+    }
+
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = store.state
@@ -618,8 +770,7 @@ public struct RoomDetailView: View {
                         accessibilityLabel: UserFacingCopy.editRoomMembersTitle,
                         accessibilityIdentifier: "room-edit-members-button"
                     ) {
-                        guard sheetCoordinator?.presentSheet(id: "room-edit-members-\(roomId)") ?? true else { return }
-                        editSheetPresented = true
+                        presentMemberEditor()
                     }
                 } else {
                     Color.clear.frame(width: 44, height: 44)
@@ -812,6 +963,7 @@ public struct RoomDetailView: View {
                         WorkingCardView(
                             model: roomWorkingCardModel(
                                 progress: progress,
+                                room: room,
                                 elapsedSeconds: elapsed,
                                 silenceSeconds: silence
                             ),
@@ -972,10 +1124,7 @@ public struct RoomDetailView: View {
             } else if canMutate, room != nil {
                 ToolbarItem(placement: .primaryAction) {
                     Button(UserFacingCopy.editRoomMembersTitle) {
-                        guard let currentRoom = room else { return }
-                        guard sheetCoordinator?.presentSheet(id: "room-edit-members-\(roomId)") ?? true else { return }
-                        editSheetDraftRoom = currentRoom
-                        editSheetPresented = true
+                        presentMemberEditor()
                     }
                     .accessibilityIdentifier("room-edit-members-button")
                 }
@@ -986,35 +1135,20 @@ public struct RoomDetailView: View {
             composerBar(room: room, candidates: candidates, palette: palette)
         }
         .sheet(
-            isPresented: $editSheetPresented,
-            onDismiss: {
-                editSheetDraftRoom = nil
-                sheetCoordinator?.dismissSheet(id: "room-edit-members-\(roomId)")
-            }
+            isPresented: Binding(
+                get: { memberSheetRequest != nil },
+                set: { if !$0 { closeMemberEditor() } }
+            ),
+            onDismiss: { sheetCoordinator?.dismissSheet(id: "room-edit-members-\(roomId)") }
         ) {
-            if let draftRoom = editSheetDraftRoom ?? room {
-                EditRoomMembersSheetView(
-                    room: draftRoom,
-                    allBots: allBots,
-                    isUpdating: state.isUpdatingMembers,
-                    errorMessage: state.errorMessage
-                ) { nextName, nextBotIds, nextMode, expectedTurnSeq in
-                    store.send(
-                        .updateMembers(
-                            name: nextName,
-                            botIds: nextBotIds,
-                            mode: nextMode,
-                            expectedTurnSeq: expectedTurnSeq
-                        )
-                    )
-                }
+            VStack(spacing: 0) { memberEditor }
                 .onDisappear { sheetCoordinator?.dismissSheet(id: "room-edit-members-\(roomId)") }
-            }
         }
         .onAppear {
             store.send(.open(roomId: roomId))
         }
         .onChange(of: store.state.roomId) { previous, current in
+            if current != roomId { closeMemberEditor() }
             if previous == roomId, current == nil {
                 store.send(.open(roomId: roomId))
             }
@@ -1074,15 +1208,18 @@ public struct RoomDetailView: View {
                 AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
                     ForEach(details) { member in
                         let resolvedName = member.displayName ?? botById[member.botId]?.displayName ?? member.botId
-                        let isSpeaking = room.isActive && room.turnOwner == member.botId
+                        let display = RoomBotDisplay(
+                            id: member.botId,
+                            bot: botById[member.botId],
+                            room: room,
+                            estopActive: estopActive
+                        )
                         HStack(spacing: AgentFlowLegacySpace.v5) {
-                            NaraBotFace(
-                                seed: NaraBotFaceMapper.canonicalSeed(
-                                    slug: member.slug ?? botById[member.botId]?.slug ?? "",
-                                    id: member.botId
-                                ),
-                                preset: botById[member.botId]?.avatarPreset,
-                                state: memberCharacterState(for: member, in: room),
+                            BotCharacterView(
+                                seed: member.botId,
+                                preset: botById[member.botId]?.resolvedAvatarPreset
+                                    ?? BotProfilePreset.resolve(avatarSeed: member.avatarSeed, fallbackKey: member.botId),
+                                state: display.state,
                                 size: AgentFlowComponentSize.avatarSm,
                                 groundColor: palette.s2
                             )
@@ -1100,7 +1237,7 @@ public struct RoomDetailView: View {
                         .background(Capsule(style: .continuous).fill(palette.s2))
                         .overlay(
                             Capsule(style: .continuous)
-                                .strokeBorder(isSpeaking ? palette.running : palette.line, lineWidth: AgentFlowBorder.hairline)
+                                .strokeBorder(display.isSpeaking ? palette.running : palette.line, lineWidth: AgentFlowBorder.hairline)
                         )
                     }
                 }
@@ -1186,11 +1323,9 @@ public struct RoomDetailView: View {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                 HStack(spacing: AgentFlowSpace.u2) {
                     NaraBotFace(
-                        seed: NaraBotFaceMapper.canonicalSeed(
-                            slug: memberDetail?.slug ?? matchedBot?.slug ?? "",
-                            id: botId
-                        ),
-                        preset: matchedBot?.avatarPreset,
+                        seed: botId,
+                        preset: matchedBot?.resolvedAvatarPreset
+                            ?? BotProfilePreset.resolve(avatarSeed: memberDetail?.avatarSeed, fallbackKey: botId),
                         state: message.isFailed ? .blocked : .idle,
                         size: AgentFlowComponentSize.avatarSm,
                         groundColor: palette.s1
@@ -1742,10 +1877,7 @@ public struct RoomDetailView: View {
                         id: "room-edit-members-button",
                         title: UserFacingCopy.editRoomMembersTitle,
                         systemImage: "person.2",
-                        action: {
-                            guard sheetCoordinator?.presentSheet(id: "room-edit-members-\(roomId)") ?? true else { return }
-                            editSheetPresented = true
-                        }
+                        action: { presentMemberEditor() }
                     )
                 )
             }
@@ -2054,23 +2186,9 @@ public struct RoomDetailView: View {
         }
     }
 
-    private func memberCharacterState(for member: RoomMemberDetail, in room: RoomSummary) -> BotCharacterState {
-        let botState = botById[member.botId]?.state
-        let rawState = member.state?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if botState == .estopped || rawState == "estopped" {
-            return .estopped
-        }
-        if botState == .paused || rawState == "paused" {
-            return .paused
-        }
-        if room.turnOwner == member.botId && room.isActive {
-            return .working
-        }
-        return .idle
-    }
-
     private func roomWorkingCardModel(
         progress: RoomProgressEvent,
+        room: RoomSummary?,
         elapsedSeconds: Double,
         silenceSeconds: Double
     ) -> WorkingCardModel {
@@ -2078,6 +2196,9 @@ public struct RoomDetailView: View {
         let cardState: WorkingCardState = isLate ? .late : .running
         let stage = WorkingCardMapper.stage(forProgressPhase: progress.phase)
         let botName = progress.displayName ?? botById[progress.botId]?.displayName ?? progress.botId
+        let memberSeed = room?.memberDetails.first { $0.botId == progress.botId }?.avatarSeed
+        let resolvedPreset = botById[progress.botId]?.resolvedAvatarPreset
+            ?? BotProfilePreset.resolve(avatarSeed: memberSeed, fallbackKey: progress.botId)
         let detailText = [progress.provider.map { ComposerModelFormatters.providerDisplayName($0, providers: providers) }, progress.model]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -2089,13 +2210,8 @@ public struct RoomDetailView: View {
             id: "\(progress.roomId)-\(progress.botId)",
             isPlain: false,
             botName: botName,
-            botIdentity: NaraBotFaceMapper.identity(
-                for: NaraBotFaceMapper.canonicalSeed(
-                    slug: botById[progress.botId]?.slug ?? "",
-                    id: progress.botId
-                ),
-                preset: botById[progress.botId]?.avatarPreset
-            ),
+            botIdentity: NaraBotFaceMapper.identity(for: progress.botId, preset: resolvedPreset),
+            botPreset: resolvedPreset,
             stage: stage,
             state: cardState,
             elapsedSeconds: elapsedSeconds,

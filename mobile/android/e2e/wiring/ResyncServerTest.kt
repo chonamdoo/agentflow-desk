@@ -102,7 +102,7 @@ class ResyncServerTest : WiringServerCase() {
                     onSendMessage = {},
                     onRetryDelivery = {},
                     onDiscardDelivery = {},
-                    onUpdateRoom = { _, _, _ -> },
+                    onUpdateRoom = {},
                     onStopRoom = {},
                     onStopBot = {},
                     onRetry = {},

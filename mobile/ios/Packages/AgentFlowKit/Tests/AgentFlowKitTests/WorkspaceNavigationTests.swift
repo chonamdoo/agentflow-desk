@@ -604,20 +604,49 @@ final class WorkspaceNavigationTests: XCTestCase {
         XCTAssertNil(reset.state.lastReadAt)
     }
 
-    func testNaraBotFaceMapperUsesFourSilhouettesAndCanonicalSeed() {
-        let allowed = Set(NaraBotFaceMapper.allowedSilhouettes)
-        XCTAssertEqual(allowed, Set([.circle, .drop, .tri, .cloud]))
-        for seed in ["alpha", "beta", "gamma", "delta", "ops", "qa", "review", "release"] {
-            let identity = NaraBotFaceMapper.identity(for: seed)
-            XCTAssertTrue(allowed.contains(identity.silhouette))
-            XCTAssertTrue([1, 3, 4, 5].contains(identity.hueIndex))
-        }
+    func testNaraBotFaceMapperResolvesPresetsAndCanonicalIdSeed() {
+        XCTAssertEqual(BotProfilePreset.resolve(avatarSeed: "preset:4", fallbackKey: "bot-1role"), .cloud)
         for preset in BotProfilePreset.allCases {
-            let identity = NaraBotFaceMapper.identity(for: "seed-\(preset.rawValue)", preset: preset)
-            XCTAssertTrue(allowed.contains(identity.silhouette))
+            let resolved = NaraBotFaceMapper.preset(for: "seed-\(preset.rawValue)", preset: preset)
+            XCTAssertEqual(resolved, preset)
+            XCTAssertEqual(BotProfilePreset.resolve(avatarSeed: "preset:\(preset.rawValue)", fallbackKey: "bot-1role"), preset)
         }
-        XCTAssertEqual(NaraBotFaceMapper.canonicalSeed(slug: "planner", id: "b-1"), "planner")
+        XCTAssertEqual(BotProfilePreset.resolve(avatarSeed: "preset:16", fallbackKey: "bot-1role"), .drop)
+        let fallback = BotProfilePreset.resolve(avatarSeed: nil, fallbackKey: "bot-alpha")
+        XCTAssertEqual(fallback, BotProfilePreset.resolve(avatarSeed: "img:../etc/passwd.png", fallbackKey: "bot-alpha"))
+        XCTAssertEqual(fallback, BotProfilePreset.resolve(avatarSeed: "preset:bad", fallbackKey: "bot-alpha"))
+        XCTAssertEqual(fallback, BotProfilePreset.resolve(avatarSeed: "  ", fallbackKey: "bot-alpha"))
+        XCTAssertEqual(fallback, .shield)
+        XCTAssertEqual(BotProfilePreset.resolve(avatarSeed: "preset:+8", fallbackKey: "bot-alpha"), .cat)
+        XCTAssertEqual(BotProfilePreset(seed: "preset:08"), .cat)
+        XCTAssertEqual(BotVisualIdentity(silhouette: .egg, hueIndex: 4).profilePreset, .egg)
+        XCTAssertEqual(NaraBotFaceMapper.canonicalSeed(slug: "planner", id: "b-1"), "b-1")
         XCTAssertEqual(NaraBotFaceMapper.canonicalSeed(slug: "  ", id: "b-1"), "b-1")
+    }
+
+    func testRoomDisplayResolvesConflictsBeforeHighlightingTheCurrentSpeaker() {
+        let bot = BotSummary(
+            id: "b1", slug: "writer", displayName: "작성 봇", role: "worker", state: .idle,
+            cardState: .idle, autonomyLevel: 1, policyEpoch: 1, pendingApprovals: 0
+        )
+        func display(_ state: String, installed: BotSummary?, halted: Bool = false) -> RoomBotDisplay {
+            let room = RoomSummary(
+                id: "room", name: "점검", mode: "pipeline", state: "RUNNING", memberCount: 2, maxHops: 2,
+                turnOwner: bot.id, members: [bot.id, "b2"],
+                memberDetails: [RoomMemberDetail(botId: bot.id, state: state)]
+            )
+            return RoomBotDisplay(id: bot.id, bot: installed, room: room, estopActive: halted)
+        }
+        let stopped = display("estopped", installed: bot)
+        XCTAssertEqual(stopped.state, .estopped)
+        XCTAssertFalse(stopped.isSpeaking)
+        let missing = display("paused", installed: nil)
+        XCTAssertEqual(missing.state, .paused)
+        XCTAssertFalse(missing.isSpeaking)
+        XCTAssertEqual(display("paused", installed: bot, halted: true).state, .estopped)
+        let active = display("idle", installed: bot)
+        XCTAssertEqual(active.state, .working)
+        XCTAssertTrue(active.isSpeaking)
     }
 
     @MainActor
@@ -648,7 +677,7 @@ final class WorkspaceNavigationTests: XCTestCase {
             members: ["bot-1", "bot-2"]
         )
         let createScreen = HostedScreen(
-            CreateRoomSheetView(bots: bots, isCreating: false, errorMessage: nil) { _, _, _, _ in },
+            CreateRoomSheetView(bots: bots, isCreating: false, errorMessage: nil, estopActive: false, scope: .standard) { _, _, _, _ in },
             width: 390,
             height: 640
         )
@@ -658,7 +687,7 @@ final class WorkspaceNavigationTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(createFrame?.height ?? 0, AgentFlowComponentSize.controlMd)
 
         let editScreen = HostedScreen(
-            EditRoomMembersSheetView(room: room, allBots: bots, isUpdating: false) { _, _, _ in },
+            EditRoomMembersSheetView(room: room, allBots: bots, isUpdating: false, estopActive: false, scope: .standard) { _, _, _ in },
             width: 390,
             height: 640
         )
@@ -716,6 +745,10 @@ final class WorkspaceNavigationTests: XCTestCase {
         defer { screen.close() }
         XCTAssertNotNil(screen.element("threads-estop-note"))
         XCTAssertFalse(screen.isEnabled("threads-create-room-button"))
+        XCTAssertEqual(connection.state.roomActionScope, .standard)
+        connection.send(.sessionUnauthorized)
+        XCTAssertTrue(connection.state.requiresRepair)
+        XCTAssertNil(connection.state.roomActionScope)
         #endif
     }
 

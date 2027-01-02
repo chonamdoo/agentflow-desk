@@ -43,6 +43,8 @@ import com.agentflow.mobile.core.model.WorkflowRunSummary
 import com.agentflow.mobile.domain.mvi.HomeReducer
 import com.agentflow.mobile.domain.mvi.HomeUiIntent
 import com.agentflow.mobile.domain.mvi.HomeUiState
+import com.agentflow.mobile.domain.mvi.RoomMemberEdit
+import com.agentflow.mobile.domain.mvi.editSource
 import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.repository.BotBrowserRepository
 import com.agentflow.mobile.domain.repository.BotChatRepository
@@ -567,9 +569,16 @@ class MobileParityViewModelsAndWorkingCardTest {
             ),
         )
 
+        var fetchedRoom = initialRoom
+        var nextRead: CompletableDeferred<RoomSummary>? = null
+        var updates = 0
         val repo = object : TestRoomRepository {
             override suspend fun listRooms() = Result.success(listOf(initialRoom))
-            override suspend fun getRoom(roomId: String) = Result.success(initialRoom.copy(roomId = roomId))
+            override suspend fun getRoom(roomId: String): Result<RoomSummary> {
+                val gate = nextRead
+                nextRead = null
+                return Result.success((gate?.await() ?: fetchedRoom).copy(roomId = roomId))
+            }
             override suspend fun createRoom(
                 name: String,
                 botIds: List<String>,
@@ -599,11 +608,14 @@ class MobileParityViewModelsAndWorkingCardTest {
                 mode: String?,
                 maxHops: Int?,
                 coordinatorBotId: String?,
+                turnSeq: Int,
             ): Result<RoomSummary> {
+                updates++
                 lastUpdatedMembers = botIds
                 return Result.success(
                     initialRoom.copy(
                         roomId = roomId,
+                        turnSeq = turnSeq + 1,
                         name = name ?: initialRoom.name,
                         members = botIds ?: initialRoom.members,
                         memberCount = botIds?.size ?: initialRoom.memberCount,
@@ -740,8 +752,86 @@ class MobileParityViewModelsAndWorkingCardTest {
         runCurrent()
         assertNull(vm.state.value.activeProgress)
 
-        vm.updateRoom(name = "멤버 추가 방", botIds = listOf("bot-a", "bot-b", "bot-c"))
+        val beforeEdit = requireNotNull(vm.state.value.room)
+        fetchedRoom = beforeEdit
+        vm.editMembers(true)
         runCurrent()
+        val request = requireNotNull(vm.state.value.memberRead).request
+        val edit = RoomMemberEdit(beforeEdit.editSource(), request, name = "멤버 추가 방", botIds = listOf("bot-a", "bot-b", "bot-c"))
+        fetchedRoom = beforeEdit.copy(members = beforeEdit.members + "bot-other", memberCount = 3)
+        vm.updateRoom(edit)
+        runCurrent()
+        assertNull(lastUpdatedMembers)
+        assertTrue(requireNotNull(vm.state.value.memberRead).changed)
+        assertEquals(fetchedRoom.members, vm.state.value.room?.members)
+        fetchedRoom = beforeEdit
+        vm.editMembers(true)
+        runCurrent()
+        vm.updateRoom(edit)
+        runCurrent()
+        assertNull(lastUpdatedMembers)
+        val delayed = CompletableDeferred<RoomSummary>()
+        nextRead = delayed
+        vm.updateRoom(edit.copy(request = requireNotNull(vm.state.value.memberRead).request))
+        runCurrent()
+        assertTrue(vm.state.value.isUpdating)
+        realtimeFlow.emit(
+            DeskRealtimeEvent.RoomUpdated(
+                roomId = beforeEdit.roomId,
+                members = beforeEdit.members + "bot-other",
+                timestampEpochMs = 180_000L,
+            ),
+        )
+        runCurrent()
+        assertTrue(requireNotNull(vm.state.value.memberRead).changed)
+        vm.editMembers(false)
+        delayed.complete(beforeEdit)
+        runCurrent()
+        assertEquals(0, updates)
+        assertFalse(vm.state.value.isUpdating)
+
+        vm.editMembers(true)
+        runCurrent()
+        val waitingForList = CompletableDeferred<RoomSummary>()
+        nextRead = waitingForList
+        vm.updateRoom(edit.copy(request = requireNotNull(vm.state.value.memberRead).request))
+        runCurrent()
+        vm.editMembers(false)
+        vm.observeRoomList(listOf(beforeEdit.copy(members = beforeEdit.members + "bot-other", memberCount = 3)), vm.beginRead())
+        vm.observeRoomList(listOf(beforeEdit), vm.beginRead())
+        waitingForList.complete(beforeEdit)
+        runCurrent()
+        assertEquals(0, updates)
+        assertFalse(vm.state.value.isUpdating)
+
+        vm.editMembers(true)
+        runCurrent()
+        val previousCheck = CompletableDeferred<RoomSummary>()
+        nextRead = previousCheck
+        vm.updateRoom(edit.copy(request = requireNotNull(vm.state.value.memberRead).request))
+        runCurrent()
+        vm.editMembers(false)
+        vm.editMembers(true)
+        runCurrent()
+        assertEquals(beforeEdit, vm.state.value.memberRead?.source)
+        previousCheck.complete(beforeEdit.copy(members = beforeEdit.members + "bot-other", memberCount = 3))
+        runCurrent()
+        assertEquals(0, updates)
+        assertFalse(vm.state.value.isUpdating)
+        assertTrue(requireNotNull(vm.state.value.memberRead).changed)
+        assertNull(vm.state.value.memberSaveError)
+        vm.editMembers(true)
+        runCurrent()
+        val closing = CompletableDeferred<RoomSummary>()
+        nextRead = closing
+        vm.updateRoom(edit.copy(request = requireNotNull(vm.state.value.memberRead).request))
+        runCurrent()
+        vm.editMembers(false)
+        assertEquals(0, updates)
+        vm.observeRoomList(listOf(beforeEdit, beforeEdit.copy(roomId = "unrelated", memberCount = 4)), vm.beginRead())
+        closing.complete(beforeEdit)
+        runCurrent()
+        assertEquals(1, updates)
         assertEquals(listOf("bot-a", "bot-b", "bot-c"), lastUpdatedMembers)
         assertEquals(3, vm.state.value.room!!.members.size)
 
@@ -750,6 +840,8 @@ class MobileParityViewModelsAndWorkingCardTest {
         vm.stopRoom("owner_stopped")
         runCurrent()
         assertTrue(stopRequested)
+        assertEquals(lastUpdatedMembers, vm.state.value.room!!.members)
+        assertEquals(beforeEdit.turnSeq + 1, vm.state.value.room!!.turnSeq)
         assertTrue(vm.state.value.room!!.isHalted)
         assertEquals(StatusTone.FAILED, vm.state.value.room!!.stateTone)
         assertFalse(vm.state.value.room!!.canSendMessage)
@@ -1114,6 +1206,7 @@ class MobileParityViewModelsAndWorkingCardTest {
                 mode: String?,
                 maxHops: Int?,
                 coordinatorBotId: String?,
+                turnSeq: Int,
             ) = Result.failure<RoomSummary>(UnsupportedOperationException())
             override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission) =
                 Result.failure<RoomSendResult>(UnsupportedOperationException())

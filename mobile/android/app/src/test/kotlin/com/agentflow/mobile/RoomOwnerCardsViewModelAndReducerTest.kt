@@ -27,12 +27,15 @@ import com.agentflow.mobile.core.model.RoomMessagesPage
 import com.agentflow.mobile.core.model.RoomOwnerCard
 import com.agentflow.mobile.core.model.RoomOwnerCardKind
 import com.agentflow.mobile.core.model.RoomOwnerCardStatus
+import com.agentflow.mobile.core.model.RoomProgressState
 import com.agentflow.mobile.core.model.RoomReplyTarget
 import com.agentflow.mobile.core.model.RoomSendMode
 import com.agentflow.mobile.core.model.RoomSendResult
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.WorkflowRunSummary
 import com.agentflow.mobile.core.model.formatRoomDurationBadgeKo
+import com.agentflow.mobile.domain.mvi.RoomMemberEdit
+import com.agentflow.mobile.domain.mvi.editSource
 import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.repository.BotBrowserRepository
 import com.agentflow.mobile.domain.repository.BotChatRepository
@@ -41,6 +44,7 @@ import com.agentflow.mobile.domain.repository.BotStreamRepository
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.GenUiRepository
 import com.agentflow.mobile.domain.repository.HeldExecutionState
+import com.agentflow.mobile.domain.repository.RoomDetailObserver
 import com.agentflow.mobile.domain.repository.RoomRepository
 import com.agentflow.mobile.domain.repository.RoomDeliveryContext
 import com.agentflow.mobile.domain.repository.RoomSubmission
@@ -153,7 +157,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
             }
             override suspend fun listRooms() = Result.success(listOf(room))
             override suspend fun createRoom(name: String, botIds: List<String>, mode: String, maxHops: Int?, coordinatorBotId: String?, starterPrompt: String?) = error("createRoom")
-            override suspend fun updateRoom(roomId: String, name: String?, botIds: List<String>?, mode: String?, maxHops: Int?, coordinatorBotId: String?) = error("updateRoom")
+            override suspend fun updateRoom(roomId: String, name: String?, botIds: List<String>?, mode: String?, maxHops: Int?, coordinatorBotId: String?, turnSeq: Int) = error("updateRoom")
             override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission) = error("submit")
             override suspend fun stopRoom(roomId: String, reason: String?) = error("stopRoom")
             override fun observeRealtimeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
@@ -248,7 +252,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
 
             override suspend fun listRooms() = Result.success(listOf(room))
             override suspend fun createRoom(name: String, botIds: List<String>, mode: String, maxHops: Int?, coordinatorBotId: String?, starterPrompt: String?) = error("createRoom")
-            override suspend fun updateRoom(roomId: String, name: String?, botIds: List<String>?, mode: String?, maxHops: Int?, coordinatorBotId: String?) = error("updateRoom")
+            override suspend fun updateRoom(roomId: String, name: String?, botIds: List<String>?, mode: String?, maxHops: Int?, coordinatorBotId: String?, turnSeq: Int) = error("updateRoom")
             override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission) = error("submit")
             override suspend fun stopRoom(roomId: String, reason: String?) = error("stopRoom")
             override fun observeRealtimeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
@@ -339,7 +343,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
 
             override suspend fun listRooms() = Result.success(listOf(room))
             override suspend fun createRoom(name: String, botIds: List<String>, mode: String, maxHops: Int?, coordinatorBotId: String?, starterPrompt: String?) = error("createRoom")
-            override suspend fun updateRoom(roomId: String, name: String?, botIds: List<String>?, mode: String?, maxHops: Int?, coordinatorBotId: String?) = error("updateRoom")
+            override suspend fun updateRoom(roomId: String, name: String?, botIds: List<String>?, mode: String?, maxHops: Int?, coordinatorBotId: String?, turnSeq: Int) = error("updateRoom")
             override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission) = error("submit")
             override suspend fun stopRoom(roomId: String, reason: String?) = error("stopRoom")
             override fun observeRealtimeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
@@ -452,6 +456,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 mode: String?,
                 maxHops: Int?,
                 coordinatorBotId: String?,
+                turnSeq: Int,
             ): Result<RoomSummary> = Result.success(activeRoom)
             override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> {
                 lastSendMode = submission.sendMode
@@ -733,6 +738,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 mode: String?,
                 maxHops: Int?,
                 coordinatorBotId: String?,
+                turnSeq: Int,
             ): Result<RoomSummary> = Result.success(room1)
             override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> {
                 sentReplyTargets += submission.replyTarget
@@ -921,6 +927,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 mode: String?,
                 maxHops: Int?,
                 coordinatorBotId: String?,
+                turnSeq: Int,
             ): Result<RoomSummary> = Result.success(roomBig)
             override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission) =
                 Result.success(RoomSendResult(room = roomBig))
@@ -1004,6 +1011,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 mode: String?,
                 maxHops: Int?,
                 coordinatorBotId: String?,
+                turnSeq: Int,
             ): Result<RoomSummary> = Result.success(room1)
             override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> {
                 val roomId = context.roomId
@@ -1138,6 +1146,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 mode: String?,
                 maxHops: Int?,
                 coordinatorBotId: String?,
+                turnSeq: Int,
             ): Result<RoomSummary> = Result.success(roomA)
             override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> {
                 val roomId = context.roomId
@@ -1334,6 +1343,120 @@ class RoomOwnerCardsViewModelAndReducerTest {
     }
 
     @Test
+    fun olderResponseDoesNotReplaceNewMembersOrRestoreProcessedCards() {
+        val pending = RoomOwnerCard(cardId = "x", roomId = "r")
+        val base = RoomSummary(
+            roomId = "r", name = "방", mode = "normal", memberCount = 2, turnSeq = 7,
+            maxHops = 6, chainStatus = "running", state = "ACTIVE", members = listOf("a", "b"), ownerCards = listOf(pending),
+        )
+        val extra = base.copy(memberCount = 3, members = base.members + "c")
+        val start = RoomThreadReducer.opening("r", base)
+        val list = RoomThreadReducer.observeRoomList(
+            RoomThreadReducer.receiveDetail(start, base.copy(ownerCards = emptyList()), stamp = start.readStamp(1)),
+            listOf(extra),
+            start.readStamp(3),
+        )
+        val projected = RoomThreadReducer.receiveDetail(list, base, stamp = list.readStamp(2))
+        val restored = RoomThreadReducer.displayRoom(projected, base)
+        assertEquals(extra.members, restored.members)
+        assertEquals(base.ownerCards, restored.ownerCards)
+        val received = RoomThreadReducer.receiveDetail(start, extra, stamp = start.readStamp(3))
+        val stopped = RoomThreadReducer.stopSucceeded(
+            received, base.copy(state = "HALTED"), requested = base, stamp = start.readStamp(1),
+        )
+        assertEquals(extra.members, stopped.room?.members)
+        assertEquals("HALTED", stopped.room?.state)
+        val delayed = RoomThreadReducer.observeRoomList(received, listOf(base), start.readStamp(1))
+        assertEquals(extra.members, RoomThreadReducer.displayDetail(delayed, extra).room?.members)
+        val slow = RoomThreadReducer.startMemberRead(start, 6)
+        val fresh = RoomThreadReducer.receiveDetail(slow, extra, stamp = start.readStamp(3))
+        val old = RoomThreadReducer.receiveDetail(fresh, base, stamp = start.readStamp(2))
+        assertNull(RoomThreadReducer.finishMemberRead(old, 6, base, detailObserved = true).memberRead?.source)
+        assertEquals(extra.members, RoomThreadReducer.displayDetail(old, base).room?.members)
+        val reading = RoomThreadReducer.startMemberRead(RoomThreadReducer.cardCommitStarted(received, "x"), 9)
+        val settled = RoomThreadReducer.cardCommitSucceeded(reading, "x", RoomCardCommitResult(extra))
+        val late = RoomThreadReducer.finishMemberRead(settled, 9, extra)
+        val message = DeskRealtimeEvent.RoomMessageReceived(
+            roomId = "r", turnSeq = 7, message = RoomMessage("latest", "r", senderRole = "user"),
+            timestampEpochMs = 1_000L,
+        )
+        val displayed = RoomThreadReducer.applyRealtime(late.copy(memberRead = null), message)
+        assertFalse(displayed.room?.ownerCards?.any { it.cardId == "x" && !it.status.isSettled } == true)
+        val away = RoomThreadReducer.switchRoom(RoomThreadReducer.sendStarted(displayed), "elsewhere")
+        val delivered = RoomThreadReducer.sendSucceeded(away, extra.copy(turnSeq = 8), null)
+        val returned = RoomThreadReducer.switchRoom(delivered, "r", base)
+        assertEquals(extra.members, returned.room?.members)
+        assertEquals(8, returned.room?.turnSeq)
+    }
+
+    @Test
+    fun terminalMessageDuringRefreshReconcilesRecipientAndProgressWithoutLosingDraft() {
+        val base = RoomSummary(
+            roomId = "r", name = "방", mode = "normal", memberCount = 3, turnSeq = 7,
+            maxHops = 6, chainStatus = "running", state = "ACTIVE", members = listOf("a", "b", "c"),
+        )
+        val current = RoomThreadReducer.selectReplyTarget(
+            RoomThreadReducer.opening("r", base).copy(
+                composerInput = "수정 중",
+                activeProgress = RoomProgressState(roomId = "r", botId = "a", displayName = "A"),
+                awaitingReplySinceMs = 123,
+            ),
+            RoomReplyTarget.Bot("c", "C"),
+        )
+        val removed = base.copy(turnSeq = 8, members = listOf("a", "b"), memberCount = 2)
+        val received = RoomThreadReducer.receiveDetail(current, removed)
+        for (seq in listOf(8, 7)) {
+            val next = RoomThreadReducer.applyRealtime(
+                received,
+                DeskRealtimeEvent.RoomMessageReceived(
+                    roomId = "r", turnSeq = seq, timestampEpochMs = 2_000L,
+                    message = RoomMessage("done", "r", senderRole = "assistant", senderBotId = "a"),
+                ),
+            )
+            assertEquals(removed.members, next.room?.members)
+            assertEquals(removed.turnSeq, next.room?.turnSeq)
+            assertEquals(RoomReplyTarget.Auto, next.replyTarget)
+            assertEquals(RoomReplyTarget.Auto, next.draftsByRoomId["r"]?.replyTarget)
+            assertEquals("수정 중", next.draftsByRoomId["r"]?.composerInput)
+            assertNull(next.activeProgress)
+            assertNull(next.awaitingReplySinceMs)
+            assertTrue("done" in next.terminalMessageIds)
+        }
+    }
+
+    @Test
+    fun realtimeMessageKeepsNewMembersAndNextCardWhileCommitWaitsForProgress() {
+        val room1 = RoomSummary(
+            roomId = "r", name = "방", mode = "normal", memberCount = 2, turnSeq = 1,
+            maxHops = 6, chainStatus = "idle", state = "IDLE", members = listOf("bot-a", "bot-b"),
+        )
+        val pending = RoomOwnerCard(cardId = "approval", roomId = room1.roomId)
+        val nextCard = pending.copy(cardId = "next")
+        val raw = room1.copy(turnSeq = 2, members = room1.members + "bot-c", memberCount = 3, ownerCards = listOf(nextCard))
+        val beforeMessage = RoomThreadReducer.receiveDetail(
+            RoomThreadReducer.opening(room1.roomId, room1.copy(ownerCards = listOf(pending))),
+            raw,
+        )
+        val withMessage = RoomThreadReducer.applyRealtime(
+            beforeMessage,
+            DeskRealtimeEvent.RoomMessageReceived(
+                roomId = room1.roomId,
+                turnSeq = raw.turnSeq,
+                message = RoomMessage("latest", room1.roomId, senderRole = "user"),
+                timestampEpochMs = 2_000L,
+            ),
+        )
+        val withResult = RoomThreadReducer.cardCommitSucceeded(
+            withMessage, pending.cardId, RoomCardCommitResult(raw), detailObserved = true,
+        )
+        assertEquals(raw.members, withResult.room?.members)
+        assertEquals(listOf(nextCard), withResult.room?.ownerCards)
+        assertTrue(withResult.room?.messages?.any { it.messageId == "latest" } == true)
+        val canceled = RoomThreadReducer.receiveDetail(withResult, raw.copy(members = room1.members), forDisplay = false)
+        assertEquals(raw.members, RoomThreadReducer.displayDetail(canceled, raw).room?.members)
+    }
+
+    @Test
     fun round3FixesPreserveNewlyTypedDraftAttachmentsAndInFlightFlagsAcrossLoaded() = runTest(mainDispatcher) {
         val sendGate = CompletableDeferred<RoomSendResult>()
         val attNew = ChatAttachmentDraft(
@@ -1354,9 +1477,24 @@ class RoomOwnerCardsViewModelAndReducerTest {
             state = "IDLE",
             members = listOf("bot-a", "bot-b"),
         )
+        val incoming = CompletableDeferred<RoomSummary>()
+        val progress = CompletableDeferred<Unit>()
+        val preflight = CompletableDeferred<RoomSummary>()
+        var overlap = false
+        var checking = false
+        var updates = 0
         val repo = object : TestRoomRepository {
+            override suspend fun openThread(roomId: String): Result<RoomThreadSnapshot> =
+                if (!overlap) super.openThread(roomId)
+                else {
+                    val detail = incoming.await()
+                    requireNotNull(kotlin.coroutines.coroutineContext[RoomDetailObserver]).receive(detail)
+                    progress.await()
+                    Result.success(RoomThreadSnapshot(detail, RoomDeliveryContext(roomId, "scope", roomId), null))
+                }
             override suspend fun listRooms(): Result<List<RoomSummary>> = Result.success(listOf(room1))
-            override suspend fun getRoom(roomId: String): Result<RoomSummary> = Result.success(room1)
+            override suspend fun getRoom(roomId: String): Result<RoomSummary> =
+                Result.success(if (checking) preflight.await() else room1)
             override suspend fun createRoom(
                 name: String,
                 botIds: List<String>,
@@ -1372,7 +1510,11 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 mode: String?,
                 maxHops: Int?,
                 coordinatorBotId: String?,
-            ): Result<RoomSummary> = Result.success(room1)
+                turnSeq: Int,
+            ): Result<RoomSummary> {
+                updates++
+                return Result.success(room1)
+            }
             override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> = Result.success(sendGate.await())
             override suspend fun stopRoom(roomId: String, reason: String?): Result<RoomSummary> =
                 Result.success(room1)
@@ -1408,12 +1550,164 @@ class RoomOwnerCardsViewModelAndReducerTest {
         assertTrue("room-1" in afterConcurrentLoaded.updatingRoomIds)
         assertTrue("room-1" in afterConcurrentLoaded.stoppingRoomIds)
 
+        val saved = room1.copy(turnSeq = room1.turnSeq + 1, members = listOf("bot-a", "bot-b"), memberCount = 2)
+        val otherDevice = saved.copy(members = saved.members + "bot-c", memberCount = 3)
+        val editing = RoomThreadReducer.finishMemberRead(RoomThreadReducer.startMemberRead(vm.state.value, 11), 11, room1)
+        val submitted = RoomThreadReducer.updateStarted(editing)
+        val reopened = RoomThreadReducer.startMemberRead(submitted, 12)
+        val newer = otherDevice.copy(turnSeq = otherDevice.turnSeq + 1)
+        val advanced = RoomThreadReducer.loaded(reopened, newer)
+        val stopped = RoomThreadReducer.stopSucceeded(advanced, room1)
+        val outOfOrder = RoomThreadReducer.finishMemberRead(stopped, 12, otherDevice)
+        assertNull(outOfOrder.memberRead?.source)
+        assertEquals(newer.turnSeq, outOfOrder.room?.turnSeq)
+        val edit = RoomMemberEdit(room1.editSource(), 11, botIds = listOf("bot-a", "bot-b", "bot-d"))
+        val away = RoomThreadReducer.switchRoom(submitted.copy(memberRead = null), "room-2")
+        val sameTurn = room1.copy(members = room1.members + "bot-c", memberCount = 3)
+        val card = RoomThreadReducer.cardCommitSucceeded(away, "approval", RoomCardCommitResult(sameTurn))
+        assertEquals(away.room, card.room)
+        assertFalse(card.canReplaceMembers(edit, room1))
+        val listed = RoomThreadReducer.observeRoomList(away, listOf(sameTurn))
+        assertFalse(listed.canReplaceMembers(edit, room1))
+        val duringRead = RoomThreadReducer.observeRoomList(reopened, listOf(sameTurn))
+        val reconnect = RoomThreadReducer.applyRealtime(
+            duringRead,
+            DeskRealtimeEvent.Reconnected(reason = "ws", timestampEpochMs = 1_000L),
+        )
+        val latestRead = RoomThreadReducer.finishMemberRead(reconnect, 12, sameTurn)
+        assertEquals(sameTurn, latestRead.memberRead?.source)
+        val slowPage = RoomThreadReducer.displayDetail(latestRead, room1)
+        assertFalse(requireNotNull(slowPage.memberRead).changed)
+        assertEquals(sameTurn.members, slowPage.room?.members)
+        val lateCard = RoomThreadReducer.cardCommitSucceeded(
+            latestRead,
+            "approval",
+            RoomCardCommitResult(room1),
+            detailObserved = true,
+        )
+        assertEquals(sameTurn.members, lateCard.room?.members)
+        assertFalse(requireNotNull(lateCard.memberRead).changed)
+        val retry = RoomThreadReducer.sendSucceeded(latestRead, room1, null, detailObserved = true)
+        assertEquals(sameTurn.members, retry.room?.members)
+        assertFalse(requireNotNull(retry.memberRead).changed)
+        val freshSave = RoomThreadReducer.updateStarted(latestRead)
+        val movedAway = RoomThreadReducer.switchRoom(freshSave, "room-2")
+        val staleCard = RoomThreadReducer.cardCommitSucceeded(
+            movedAway,
+            "approval",
+            RoomCardCommitResult(room1),
+            detailObserved = true,
+        )
+        val freshEdit = edit.copy(source = sameTurn.editSource(), request = 12)
+        assertTrue(staleCard.canReplaceMembers(freshEdit, sameTurn))
+        val returned = RoomThreadReducer.switchRoom(movedAway, room1.roomId)
+        val afterCard = RoomThreadReducer.cardCommitSucceeded(
+            returned, "approval", RoomCardCommitResult(room1), detailObserved = true,
+        )
+        assertTrue(afterCard.canReplaceMembers(freshEdit, sameTurn))
+        val afterSend = RoomThreadReducer.sendSucceeded(afterCard, room1, null, detailObserved = true)
+        assertTrue(afterSend.canReplaceMembers(freshEdit, sameTurn))
+        assertEquals(sameTurn.members, afterSend.room?.members)
+        val failedRead = RoomThreadReducer.finishMemberRead(
+            RoomThreadReducer.startMemberRead(vm.state.value, 13), 13, null,
+        )
+        val gotMembers = RoomThreadReducer.receiveDetail(failedRead, sameTurn)
+        val afterFailedRead = RoomThreadReducer.sendSucceeded(gotMembers, sameTurn, null, detailObserved = true)
+        assertEquals(sameTurn.members, afterFailedRead.room?.members)
+        assertTrue(requireNotNull(afterFailedRead.memberRead).failed)
+        val pending = RoomOwnerCard(cardId = "approval", roomId = room1.roomId)
+        val completed = newer.copy(ownerCards = listOf(pending))
+        val lateSuccess = RoomThreadReducer.cardCommitSucceeded(
+            RoomThreadReducer.loaded(afterFailedRead, completed),
+            pending.cardId,
+            RoomCardCommitResult(room1.copy(ownerCards = listOf(pending.copy(status = RoomOwnerCardStatus.COMMITTED)))),
+        )
+        assertEquals(completed.turnSeq, lateSuccess.room?.turnSeq)
+        assertEquals(RoomOwnerCardStatus.COMMITTED, lateSuccess.room?.ownerCards?.single()?.status)
+        val latePost = RoomThreadReducer.sendSucceeded(lateSuccess, completed, null, detailObserved = true)
+        assertEquals(RoomOwnerCardStatus.COMMITTED, latePost.room?.ownerCards?.single()?.status)
+        val nextCard = pending.copy(cardId = "next")
+        val laterRead = RoomThreadReducer.loaded(lateSuccess, completed.copy(ownerCards = listOf(nextCard)))
+        val oldDelivery = RoomThreadReducer.sendSucceeded(laterRead, completed, null, detailObserved = true)
+        assertEquals(listOf(nextCard), oldDelivery.room?.ownerCards)
+        val listedDuringRead = RoomThreadReducer.observeRoomList(reopened, listOf(newer))
+        assertNull(RoomThreadReducer.finishMemberRead(listedDuringRead, 12, saved).memberRead?.source)
+        assertEquals(newer, RoomThreadReducer.finishMemberRead(listedDuringRead, 12, newer).memberRead?.source)
+        val fromCache = RoomThreadReducer.switchRoom(movedAway, room1.roomId, room1)
+        assertTrue(fromCache.canReplaceMembers(freshEdit, sameTurn))
+        assertEquals(sameTurn.members, fromCache.room?.members)
+        val reloaded = RoomThreadReducer.switchRoom(
+            RoomThreadReducer.updateSucceeded(away, sameTurn),
+            room1.roomId,
+            sameTurn,
+        )
+        assertEquals(sameTurn.members, reloaded.room?.members)
+        val back = RoomThreadReducer.switchRoom(listed, room1.roomId, sameTurn)
+        assertEquals(sameTurn.members, back.room?.members)
+        val awayAgain = RoomThreadReducer.switchRoom(back, "room-2")
+        assertFalse(awayAgain.canReplaceMembers(edit, room1))
+        val moved = RoomThreadReducer.loaded(reopened, otherDevice)
+        val ready = RoomThreadReducer.finishMemberRead(moved, 12, newer)
+        val oldConflict = RoomThreadReducer.updateFailed(ready, "이전 저장", conflictingTurnSeq = room1.turnSeq)
+        assertEquals(newer, oldConflict.memberRead?.source)
+        assertFalse(requireNotNull(oldConflict.memberRead).changed)
+        assertNull(oldConflict.memberSaveError)
+        assertNull(oldConflict.conflictingTurnSeq)
+        assertFalse(oldConflict.isUpdating)
+        val olderSuccess = RoomThreadReducer.updateSucceeded(ready, saved)
+        assertEquals(ready.memberRead, olderSuccess.memberRead)
+        assertFalse(olderSuccess.needsMemberRefresh)
+        assertEquals(newer.members, olderSuccess.room?.members)
+        val received = RoomThreadReducer.loaded(afterConcurrentLoaded, otherDevice)
+        val delayed = RoomThreadReducer.updateSucceeded(received, saved)
+        assertEquals(otherDevice.members, delayed.room?.members)
+        assertTrue(delayed.needsMemberRefresh)
+        assertFalse(RoomThreadReducer.loaded(delayed, otherDevice).needsMemberRefresh)
+        assertFalse(delayed.isUpdating)
+        assertTrue(delayed.isStopping)
+        assertEquals("전송 중 새로 입력한 초안", delayed.composerInput)
+
         val afterUpdateDone = RoomThreadReducer.updateSucceeded(afterConcurrentLoaded, room1, roomId = "room-1")
         assertFalse(afterUpdateDone.isUpdating)
         assertTrue(afterUpdateDone.isStopping)
 
         val afterStopDone = RoomThreadReducer.stopSucceeded(afterUpdateDone, room1, roomId = "room-1")
         assertFalse(afterStopDone.isStopping)
+
+        overlap = true
+        vm.refresh()
+        runCurrent()
+        vm.editMembers(true)
+        runCurrent()
+        checking = true
+        vm.updateRoom(edit.copy(request = requireNotNull(vm.state.value.memberRead).request))
+        runCurrent()
+        val detail = room1.copy(
+            members = room1.members + "bot-c", memberCount = 3,
+            messages = listOf(RoomMessage("new-detail", room1.roomId)),
+            ownerCards = listOf(RoomOwnerCard(cardId = "approval", roomId = room1.roomId)),
+        )
+        incoming.complete(detail)
+        runCurrent()
+        assertTrue(requireNotNull(vm.state.value.memberSaves[room1.roomId]).changed)
+        assertTrue(vm.state.value.room?.ownerCards.isNullOrEmpty())
+        progress.complete(Unit)
+        runCurrent()
+        assertEquals(detail.ownerCards, vm.state.value.room?.ownerCards)
+        assertTrue(vm.state.value.room?.messages.orEmpty().any { it.messageId == "new-detail" })
+        preflight.complete(room1)
+        runCurrent()
+        assertEquals(0, updates)
+        assertTrue(requireNotNull(vm.state.value.memberRead).changed)
+        assertEquals("전송 중 새로 입력한 초안", vm.state.value.composerInput)
+        assertEquals(listOf(attNew), vm.state.value.attachments)
+
+        val older = room1.copy(turnSeq = room1.turnSeq - 1, members = listOf("old"))
+        assertTrue(RoomThreadReducer.observeRoomList(away, listOf(older)).canReplaceMembers(edit, room1))
+        val observedSave = RoomThreadReducer.observeRoomList(submitted.copy(memberRead = null), listOf(otherDevice))
+        val afterList = RoomThreadReducer.updateSucceeded(observedSave, saved)
+        assertTrue(afterList.needsMemberRefresh)
+        assertEquals(room1.members, afterList.room?.members)
     }
 
     @Test
@@ -1450,6 +1744,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 mode: String?,
                 maxHops: Int?,
                 coordinatorBotId: String?,
+                turnSeq: Int,
             ): Result<RoomSummary> = Result.success(room1)
             override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> =
                 Result.success(RoomSendResult(room = room1))
@@ -1551,6 +1846,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 mode: String?,
                 maxHops: Int?,
                 coordinatorBotId: String?,
+                turnSeq: Int,
             ): Result<RoomSummary> = Result.failure(IOException("Failed to connect"))
             override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> =
                 Result.success(RoomSendResult(room = room1))
@@ -1571,7 +1867,9 @@ class RoomOwnerCardsViewModelAndReducerTest {
         runCurrent()
         assertFalse(vm.state.value.isConnectionLost)
 
-        vm.updateRoom(name = "변경 이름")
+        vm.editMembers(true)
+        runCurrent()
+        vm.updateRoom(RoomMemberEdit(room1.editSource(), requireNotNull(vm.state.value.memberRead).request, name = "변경 이름"))
         runCurrent()
         assertTrue(vm.state.value.isConnectionLost)
         vm.editInput("업데이트 실패 후 입력")
@@ -1638,6 +1936,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
                 mode: String?,
                 maxHops: Int?,
                 coordinatorBotId: String?,
+                turnSeq: Int,
             ): Result<RoomSummary> = nextError?.let { Result.failure(it) } ?: Result.success(room1)
             override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> =
                 Result.success(RoomSendResult(room = room1))
@@ -1660,8 +1959,11 @@ class RoomOwnerCardsViewModelAndReducerTest {
         runCurrent()
         assertFalse(vm.state.value.isConnectionLost)
 
+        vm.editMembers(true)
+        runCurrent()
+        val request = requireNotNull(vm.state.value.memberRead).request
         nextError = IllegalStateException("요청 시간 초과가 발생했습니다")
-        vm.updateRoom(name = "시간 초과 확인")
+        vm.updateRoom(RoomMemberEdit(room1.editSource(), request, name = "시간 초과 확인"))
         runCurrent()
         assertTrue(vm.state.value.isConnectionLost)
 
@@ -1671,7 +1973,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
         assertFalse(vm.state.value.isConnectionLost)
 
         nextError = IllegalStateException("연결 끊김")
-        vm.updateRoom(name = "연결 끊김 확인")
+        vm.updateRoom(RoomMemberEdit(room1.editSource(), request, name = "연결 끊김 확인"))
         runCurrent()
         assertTrue(vm.state.value.isConnectionLost)
 
@@ -1681,7 +1983,7 @@ class RoomOwnerCardsViewModelAndReducerTest {
         assertFalse(vm.state.value.isConnectionLost)
 
         nextError = IllegalStateException("권한이 없습니다")
-        vm.updateRoom(name = "비연결 오류")
+        vm.updateRoom(RoomMemberEdit(room1.editSource(), request, name = "비연결 오류"))
         runCurrent()
         assertFalse(vm.state.value.isConnectionLost)
     }

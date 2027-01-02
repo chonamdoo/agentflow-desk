@@ -674,6 +674,14 @@ fun AgentFlowAppShell(
     LaunchedEffect(healthStudioViewModel) {
         healthStudioViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
     }
+    DisposableEffect(homeViewModel, roomThreadViewModel) {
+        homeViewModel.beginRoomList = roomThreadViewModel::beginRead
+        homeViewModel.onRoomsLoaded = roomThreadViewModel::observeRoomList
+        onDispose {
+            homeViewModel.beginRoomList = { null }
+            homeViewModel.onRoomsLoaded = { rooms, _ -> rooms }
+        }
+    }
     LaunchedEffect(roomThreadViewModel) {
         roomThreadViewModel.roomMutated.collect { homeViewModel.refresh() }
     }
@@ -2797,9 +2805,8 @@ fun AgentFlowAppShell(
                             roomThreadViewModel.commitOwnerCard(card, actionKind, optionId, params)
                         },
                         onDismissCommitHandoff = roomThreadViewModel::dismissCommitHandoff,
-                        onUpdateRoom = { nextName, nextBotIds, nextMode ->
-                            roomThreadViewModel.updateRoom(nextName, nextBotIds, nextMode)
-                        },
+                        onEditMembers = roomThreadViewModel::editMembers,
+                        onUpdateRoom = roomThreadViewModel::updateRoom,
                         onStopRoom = { roomThreadViewModel.stopRoom() },
                         onStopBot = { botId -> roomThreadViewModel.stopRoom(botId = botId) },
                         onLoadOlderMessages = roomThreadViewModel::loadOlderMessages,
@@ -3693,6 +3700,8 @@ fun AgentFlowAppShell(
             CreateRoomSheet(
                 installedBots = installedBots,
                 isCreating = roomThreadState.isCreating,
+                allowEdit = allowEdit,
+                estopActive = snapshot?.estop?.active == true,
                 onDismiss = { showCreateRoomSheet = false },
                 onCreate = { name, botIds, mode ->
                     roomThreadViewModel.createRoom(name = name, botIds = botIds, mode = mode)

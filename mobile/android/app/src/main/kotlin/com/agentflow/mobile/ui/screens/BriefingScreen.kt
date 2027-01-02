@@ -150,6 +150,7 @@ import com.agentflow.mobile.domain.mvi.StarterDraftApplyMode
 import com.agentflow.mobile.domain.repository.RecentSessionLogin
 import com.agentflow.mobile.navigation.ProjectStart
 import com.agentflow.mobile.navigation.SettingsStart
+import com.agentflow.mobile.ui.components.BotAvatar
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
 import com.agentflow.mobile.ui.components.ChatRunPermission
 import com.agentflow.mobile.ui.components.ChatScreenList
@@ -2349,7 +2350,7 @@ internal fun MobileQuickMenuSheet(
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                                 ) {
-                                    NaraBotFace(
+                                    BotAvatar(
                                         seed = bot.identitySeed,
                                         state = bot.characterState,
                                         size = 36.dp,

@@ -368,6 +368,7 @@ final class RoomOutboxRedesignTests: XCTestCase {
         try await profileStore.saveProfile(profile, bearerToken: "tok-main")
         _ = try await profileStore.selectProfile(id: profile.id)
         let evidence = #"{"chainId":"c","complete":true,"pairs":[{"originMessageId":"q","recipientId":"b","executed":true,"handedOff":false,"replyMessageId":"a"}]}"#
+        let observed = LockedBox<String?>(nil)
         OutboxRedesignMockURLProtocol.configure { request in
             let url = try XCTUnwrap(request.url)
             XCTAssertEqual(request.httpMethod, "GET")
@@ -380,7 +381,9 @@ final class RoomOutboxRedesignTests: XCTestCase {
             } else {
                 XCTAssertEqual(url.path, "/api/bots/rooms/\(room)/chains/c/reply-progress")
                 switch room {
-                case "offline": throw URLError(.timedOut)
+                case "offline":
+                    XCTAssertEqual(observed.withLock { $0 }, room)
+                    throw URLError(.timedOut)
                 case "cancel": throw CancellationError()
                 case "expired":
                     status = 401
@@ -396,7 +399,9 @@ final class RoomOutboxRedesignTests: XCTestCase {
             return (try XCTUnwrap(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)), Data(body.utf8))
         }
         do {
-            _ = try await repo.loadRoom(roomId: "offline", isCompletionRefresh: true)
+            _ = try await repo.loadRoom(roomId: "offline", isCompletionRefresh: true) { summary in
+                observed.withLock { $0 = summary.id }
+            }
             XCTFail("An interrupted refresh cannot invalidate previously verified evidence")
         } catch DomainError.transportFailure {}
         do {
@@ -1121,13 +1126,18 @@ final class RoomOutboxRedesignTests: XCTestCase {
 
         for blockedMode in ["fail", "scope_changed", "unknown", "reserved"] {
             getMode.withLock { $0 = blockedMode }
+            let read = LockedBox<String?>(nil)
             do {
-                _ = try await repo.deliverRoomMessage(context, retry: pending1)
+                _ = try await repo.deliverRoomMessage(context, retry: pending1) { room in
+                    read.withLock { $0 = room.id }
+                }
                 XCTFail("Expected fail-closed defer for \(blockedMode)")
             } catch let deferred as RoomDeliveryDeferred {
                 XCTAssertEqual(deferred.record, pending1)
             }
             XCTAssertEqual(postCalls.withLock { $0 }, 1)
+            let valid = blockedMode == "unknown" || blockedMode == "reserved"
+            XCTAssertEqual(read.withLock { $0 }, valid ? "room-rec" : nil)
             let stillPending = try await repo.pendingRoomMessage(context)
             XCTAssertEqual(stillPending, pending1)
         }

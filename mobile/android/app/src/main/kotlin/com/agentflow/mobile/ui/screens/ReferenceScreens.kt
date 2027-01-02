@@ -49,6 +49,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.BoardProjection
 import com.agentflow.mobile.core.model.BotCharacterState
+import com.agentflow.mobile.core.model.BotIdentity
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.WaitingKind
@@ -226,7 +227,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.characters() {
     item { ScreenTitle("봇 캐릭터") }
     item {
         Text(
-            "상태는 눈이 말합니다. path 3개, 색 2개. 눈은 올라앉은 표면의 색으로 뚫립니다.",
+            "캐릭터 오른쪽 아래 점으로 봇의 상태를 표시합니다.",
             style = MaterialTheme.typography.bodyMedium,
             color = AgentFlowTokens.colors.fg2,
         )
@@ -255,6 +256,18 @@ private fun androidx.compose.foundation.lazy.LazyListScope.characters() {
         Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u)) {
             BotCharacterState.entries.forEach { state ->
                 BotAvatar(seed = "reference-${state.name}", state = state, size = AgentFlowSpacing.s4u, ground = AgentFlowTokens.colors.bg)
+            }
+        }
+    }
+    item { SectionLabel("기본 아바타 ${BotIdentity.PRESET_COUNT}종") }
+    item {
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
+        ) {
+            repeat(BotIdentity.PRESET_COUNT) { index ->
+                BotAvatar(seed = "preset:$index", state = BotCharacterState.IDLE, ground = AgentFlowTokens.colors.bg)
             }
         }
     }

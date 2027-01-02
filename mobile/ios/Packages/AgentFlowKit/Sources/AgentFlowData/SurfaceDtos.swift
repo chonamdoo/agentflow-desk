@@ -378,6 +378,7 @@ public struct RoomMemberDetailDTO: Decodable, Sendable {
     public let provider: String?
     public let model: String?
     public let state: String?
+    public let avatarSeed: String?
 }
 
 public struct RoomMessageDTO: Decodable, Sendable {
@@ -1478,7 +1479,8 @@ enum SurfaceMapper {
             role: dto.role,
             provider: dto.provider,
             model: dto.model,
-            state: dto.state
+            state: dto.state,
+            avatarSeed: dto.avatarSeed
         )
     }
 

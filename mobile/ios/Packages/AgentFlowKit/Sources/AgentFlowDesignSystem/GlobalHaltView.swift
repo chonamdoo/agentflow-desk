@@ -29,7 +29,7 @@ public struct GlobalHaltView: View {
                         Spacer()
                         VStack(spacing: AgentFlowSpace.u3) {
                             BotCharacterView(seed: "global-halt", state: .estopped, size: 76, groundColor: palette.bg)
-                            Text("캐릭터의 빈 눈이 정지 상태를 보여 줍니다.")
+                            Text("전체 정지 상태입니다.")
                                 .font(AgentFlowFont.xxs)
                                 .foregroundStyle(palette.fg3)
                                 .multilineTextAlignment(.center)

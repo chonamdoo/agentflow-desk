@@ -19,14 +19,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalCursorBlinkEnabled
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -40,6 +44,7 @@ import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheetController
@@ -53,7 +58,6 @@ import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotIdentity
-import com.agentflow.mobile.core.model.BotSilhouette
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.DeskSnapshot
@@ -66,8 +70,10 @@ import com.agentflow.mobile.core.model.NotificationEntry
 import com.agentflow.mobile.core.model.ProjectMode
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
+import com.agentflow.mobile.core.model.RoomMemberDetail
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.mvi.RoomThreadUiState
 import com.agentflow.mobile.domain.repository.ImageEngine
 import com.agentflow.mobile.domain.repository.ProjectQuery
@@ -89,8 +95,6 @@ import com.agentflow.mobile.ui.screens.ProjectTab
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
 import com.agentflow.mobile.ui.screens.TranscriptSearchScreen
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
-import com.agentflow.mobile.ui.screens.naraBotHueSlot
-import com.agentflow.mobile.ui.screens.naraBotSilhouette
 import com.agentflow.mobile.ui.screens.projectWorkspaceSessions
 import com.agentflow.mobile.ui.screens.resolveProjectTabAccess
 import com.agentflow.mobile.viewmodel.BotCatalogUiState
@@ -420,34 +424,24 @@ class NaraProjectsAndBotsTest {
     }
 
     @Test
-    fun botFacesMapSharedBotIdentityIntoOnlyFourNaraSilhouettesAndHues() {
-        val allowedSilhouettes = setOf(
-            BotSilhouette.CIRCLE,
-            BotSilhouette.DROP,
-            BotSilhouette.TRI,
-            BotSilhouette.CLOUD,
-        )
-        val allowedHues = setOf(
-            AgentHueSlot.SLOT_1,
-            AgentHueSlot.SLOT_3,
-            AgentHueSlot.SLOT_4,
-            AgentHueSlot.SLOT_5,
-        )
-        val seeds = (0..64).map { "nara-bot-seed-$it" }
-        val seenSilhouettes = seeds.map(::naraBotSilhouette).toSet()
-        val seenHues = seeds.map(::naraBotHueSlot).toSet()
-        assertEquals(allowedSilhouettes, seenSilhouettes)
-        assertTrue(allowedHues.containsAll(seenHues))
-        seeds.forEach { seed ->
-            val expectedBase = BotIdentity.of(seed).silhouette
-            val actual = naraBotSilhouette(seed)
-            when (expectedBase) {
-                BotSilhouette.CIRCLE, BotSilhouette.HEX -> assertEquals(BotSilhouette.CIRCLE, actual)
-                BotSilhouette.DROP, BotSilhouette.EGG -> assertEquals(BotSilhouette.DROP, actual)
-                BotSilhouette.TRI, BotSilhouette.SHIELD -> assertEquals(BotSilhouette.TRI, actual)
-                BotSilhouette.CLOUD -> assertEquals(BotSilhouette.CLOUD, actual)
-            }
+    fun botFacesResolvePresetsAndFallbackHashLikeMac() {
+        assertEquals(4, BotIdentity.resolvePreset("preset:4", "bot-1role"))
+        for (i in 0..15) {
+            assertEquals(i, BotIdentity.resolvePreset("preset:$i", "bot-1role"))
         }
+        assertEquals(2, BotIdentity.resolvePreset("preset:16", "bot-1role"))
+        val fallback = BotIdentity.resolvePreset(null, "bot-alpha")
+        assertEquals(fallback, BotIdentity.resolvePreset("img:../etc/passwd.png", "bot-alpha"))
+        assertEquals(fallback, BotIdentity.resolvePreset("preset:not-a-number", "bot-alpha"))
+        assertEquals(fallback, BotIdentity.resolvePreset("  ", "bot-alpha"))
+        assertEquals(5, fallback)
+        assertEquals(8, BotIdentity.resolvePreset("preset:+8", "bot-alpha"))
+        assertEquals(8, BotIdentity.resolvePreset("preset:08", "bot-alpha"))
+        val identity = BotIdentity.of("preset:6")
+        assertEquals(6, BotIdentity(identity.silhouette, identity.hue).preset)
+        assertEquals("preset:4", BotIdentity.resolveSeed(" preset:4 ", "bot-alpha"))
+        assertEquals("bot-alpha", BotIdentity.resolveSeed("img:custom.png", "bot-alpha"))
+        assertEquals("bot-alpha", BotIdentity.resolveSeed(null, "bot-alpha"))
     }
 
     @Test
@@ -481,6 +475,10 @@ class NaraProjectsAndBotsTest {
         compose.onNodeWithTag("nara-part-head").assertIsDisplayed()
         compose.onNodeWithText("정산 봇").assertIsDisplayed()
         compose.onAllNodesWithText(CardState.IDLE.labelKo).assertCountEquals(1)
+        compose.onNode(
+            SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, BotCharacterState.ESTOPPED.labelKo),
+            useUnmergedTree = true,
+        ).assertExists()
         compose.onNodeWithText("전체 봇 멈춤이 켜져 있습니다").assertIsDisplayed()
         compose.onNodeWithText("이 봇 멈추기").assertDoesNotExist()
         compose.onNodeWithText("삭제").assertDoesNotExist()
@@ -499,17 +497,22 @@ class NaraProjectsAndBotsTest {
             memberCount = 12,
             turnSeq = 1,
             maxHops = 4,
-            chainStatus = "idle",
-            state = "IDLE",
+            chainStatus = "running",
+            turnOwner = "b1",
+            memberDetails = listOf(RoomMemberDetail(botId = "b1", state = "estopped"), RoomMemberDetail(botId = "b12", state = "paused")),
             members = bots.map { it.botId },
         )
+        var stopped by mutableStateOf(false)
+        var thread by mutableStateOf(RoomThreadUiState(roomId = "r1", room = room))
+        var request = 0L
+        var delayed = false
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
                 RoomThreadScreen(
-                    state = RoomThreadUiState(roomId = "r1", room = room),
-                    installedBots = bots,
+                    state = thread,
+                    installedBots = bots.dropLast(1).toImmutableList(),
                     scope = MobileScope.MOBILE_STANDARD.wire,
-                    estopActive = false,
+                    estopActive = stopped,
                     hostMode = HostMode.NORMAL,
                     nowMs = 1_000L,
                     onEditInput = {},
@@ -517,7 +520,22 @@ class NaraProjectsAndBotsTest {
                     onSendMessage = {},
                     onRetryDelivery = {},
                     onDiscardDelivery = {},
-                    onUpdateRoom = { _, _, _ -> },
+                    onEditMembers = { open ->
+                        thread = if (open) {
+                            val started = RoomThreadReducer.startMemberRead(thread, ++request)
+                            if (delayed) started else RoomThreadReducer.finishMemberRead(started, request, thread.room)
+                        } else {
+                            thread.copy(memberRead = null)
+                        }
+                    },
+                    onUpdateRoom = { edit ->
+                        assertEquals(thread.memberRead?.request, edit.request)
+                        assertEquals(thread.room!!.roomId, edit.source.roomId)
+                        assertEquals(thread.room!!.turnSeq, edit.source.turnSeq)
+                        assertEquals(thread.room!!.members, edit.source.members)
+                        assertEquals(null, edit.botIds)
+                        thread = RoomThreadReducer.updateStarted(thread)
+                    },
                     onStopRoom = {},
                     onRetry = {},
                     onBack = {},
@@ -525,13 +543,112 @@ class NaraProjectsAndBotsTest {
             }
         }
 
+        for (state in listOf(BotCharacterState.ESTOPPED, BotCharacterState.PAUSED)) {
+            compose.onNode(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, state.labelKo), useUnmergedTree = true)
+                .assertExists()
+        }
         compose.onAllNodesWithText("영상 편집 방").assertCountEquals(1)
         compose.onNodeWithContentDescription("멤버 편집").performClick()
         compose.onNodeWithTag("nara-part-sheet").assertIsDisplayed()
         compose.onNodeWithText("그룹 멤버 편집").assertIsDisplayed()
-        val bounds = compose.onNode(hasText("변경 사항 저장") and hasClickAction()).assertIsDisplayed().getUnclippedBoundsInRoot()
+        compose.onNode(
+            SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, BotCharacterState.ESTOPPED.labelKo)
+                and hasAnyAncestor(hasTestTag("nara-part-sheet")),
+            useUnmergedTree = true,
+        ).assertExists()
+        val submit = compose.onNode(hasText("변경 사항 저장") and hasClickAction())
+        compose.runOnIdle { stopped = true }
+        submit.assertIsNotEnabled()
+        compose.runOnIdle { stopped = false }
+        val bounds = submit.assertIsEnabled().assertIsDisplayed().getUnclippedBoundsInRoot()
         val height = bounds.bottom - bounds.top
         assertTrue("Expected submit button >= 44.dp tall, got $height", height >= 44.dp)
+        val draft = compose.onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("nara-part-sheet")))
+        draft.performTextReplacement("이름 초안")
+        val changed = room.copy(members = room.members.dropLast(1), memberCount = 11)
+        compose.runOnIdle { thread = RoomThreadReducer.loaded(thread, changed) }
+        submit.assertIsNotEnabled()
+        compose.onNodeWithText("이름 초안").assertIsDisplayed()
+        compose.onNodeWithText("편집 중 그룹 대화가 바뀌었어요").assertIsDisplayed()
+        compose.runOnIdle { thread = RoomThreadReducer.loaded(thread, room) }
+        submit.assertIsNotEnabled()
+        compose.onNodeWithContentDescription("닫기").performSemanticsAction(SemanticsActions.OnClick)
+        compose.onNodeWithContentDescription("멤버 편집").performClick()
+        draft.performTextReplacement("이름 초안")
+        submit.assertIsDisplayed().assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
+        compose.runOnIdle { assertTrue(thread.isUpdating) }
+        val updated = room.copy(name = "다른 이름", turnSeq = 2, members = room.members + "cron-13", memberCount = 13)
+        compose.runOnIdle {
+            thread = RoomThreadReducer.updateFailed(thread, "다른 기기에서 먼저 변경했어요", conflictingTurnSeq = room.turnSeq)
+            thread = RoomThreadReducer.loadFailed(thread, "다시 확인해 주세요")
+            thread = RoomThreadReducer.editInput(thread, "전송 전 초안")
+        }
+        compose.runOnIdle { assertEquals("다른 기기에서 먼저 변경했어요", thread.memberSaveError) }
+        compose.onNodeWithText("그룹 대화를 저장하지 못했어요").assertExists().assertIsDisplayed()
+        compose.onNodeWithText("이름 초안").assertIsDisplayed()
+        submit.assertIsNotEnabled()
+        fun reopen() {
+            compose.onNodeWithContentDescription("닫기").assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
+            compose.onNodeWithTag("nara-part-sheet").assertDoesNotExist()
+            compose.onNodeWithContentDescription("멤버 편집").performSemanticsAction(SemanticsActions.OnClick)
+        }
+        delayed = true
+        reopen()
+        compose.onNodeWithText("최신 멤버를 확인하고 있어요.").assertIsDisplayed()
+        val previous = request
+        compose.runOnIdle {
+            thread = RoomThreadReducer.loaded(thread, updated)
+            thread = RoomThreadReducer.stopSucceeded(thread, room)
+        }
+        submit.assertDoesNotExist()
+        compose.runOnIdle { thread = RoomThreadReducer.finishMemberRead(thread, request, null) }
+        compose.onNodeWithText("멤버를 불러오지 못했어요.").assertIsDisplayed()
+        val retry = compose.onNode(hasText("다시 시도") and hasClickAction() and hasAnyAncestor(hasTestTag("nara-part-sheet")))
+        val retryBox = retry.assertIsEnabled().assertIsDisplayed().getUnclippedBoundsInRoot()
+        val panel = compose.onNodeWithTag("nara-part-sheet").getUnclippedBoundsInRoot()
+        assertTrue("retry $retryBox, panel $panel", retryBox.right <= panel.right && retryBox.left >= panel.left)
+        assertTrue("retry $retryBox", retryBox.right - retryBox.left >= 48.dp && retryBox.bottom - retryBox.top >= 48.dp)
+        retry.performSemanticsAction(SemanticsActions.OnClick)
+        compose.runOnIdle {
+            assertTrue("retry $retryBox, panel $panel, request $request after $previous", request > previous)
+            thread = RoomThreadReducer.finishMemberRead(thread, previous, room)
+        }
+        submit.assertDoesNotExist()
+        compose.runOnIdle {
+            thread = RoomThreadReducer.finishMemberRead(thread, request, updated)
+            assertEquals(updated, thread.memberRead?.source)
+        }
+        delayed = false
+        compose.onNodeWithText("참여 봇 선택 (13명 선택됨 · 최소 2명)").assertExists()
+        compose.onNode(hasText("cron-13") and hasAnyAncestor(hasTestTag("nara-part-sheet"))).assertExists()
+        draft.performTextReplacement("이름 초안")
+        submit.assertIsDisplayed().assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
+        compose.runOnIdle { assertTrue(thread.isUpdating) }
+        reopen()
+        draft.assertIsDisplayed().performTextReplacement("새 창 초안")
+        compose.onNodeWithText("새 창 초안").assertIsDisplayed()
+        val saved = updated.copy(name = "이름 초안", turnSeq = 3)
+        compose.runOnIdle { thread = RoomThreadReducer.updateSucceeded(thread, saved) }
+        compose.onNodeWithText("새 창 초안").assertIsDisplayed()
+        submit.assertIsNotEnabled()
+        reopen()
+        draft.performTextReplacement("새 창 초안")
+        submit.assertIsDisplayed().assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
+        compose.runOnIdle { assertTrue(thread.isUpdating) }
+        draft.performTextReplacement("저장 뒤 추가한 내용")
+        val next = saved.copy(name = "새 창 초안", turnSeq = 4)
+        compose.runOnIdle { thread = RoomThreadReducer.updateSucceeded(thread, next) }
+        compose.onNodeWithText("저장 뒤 추가한 내용").assertIsDisplayed()
+        submit.assertIsNotEnabled()
+        reopen()
+        draft.performTextReplacement("저장 뒤 추가한 내용")
+        submit.assertIsDisplayed().assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
+        compose.runOnIdle {
+            assertTrue(thread.isUpdating)
+            stopped = true
+            thread = RoomThreadReducer.updateSucceeded(thread, next.copy(name = "저장 뒤 추가한 내용", turnSeq = 5))
+        }
+        compose.onNodeWithTag("nara-part-sheet").assertDoesNotExist()
     }
 
     @Test
@@ -541,6 +658,7 @@ class NaraProjectsAndBotsTest {
             BotSummary("b2", "bot-2", "검토 봇", "worker", CardState.IDLE, BotCharacterState.IDLE, AgentHueSlot.SLOT_3, 1),
         ).toImmutableList()
         var bots by mutableStateOf(initialBots)
+        var halted by mutableStateOf(false)
         var showSheet by mutableStateOf(true)
         var authExpired by mutableStateOf(false)
         var reconnectClicks = 0
@@ -554,6 +672,8 @@ class NaraProjectsAndBotsTest {
                         CreateRoomSheet(
                             installedBots = bots,
                             isCreating = false,
+                            allowEdit = true,
+                            estopActive = halted,
                             onDismiss = { showSheet = false },
                             onCreate = { _, _, _ -> createClicks++ },
                             authExpired = authExpired,
@@ -568,8 +688,20 @@ class NaraProjectsAndBotsTest {
         }
 
         compose.onNode(hasSetTextAction()).performTextInput("주간 릴리스 검토")
+        val submit = compose.onNode(hasText("그룹 대화 만들기") and hasClickAction())
+        submit.assertIsEnabled()
+        compose.runOnIdle { halted = true }
+        submit.assertIsNotEnabled()
+        compose.onNodeWithText("주간 릴리스 검토").assertIsDisplayed()
+        compose.runOnIdle { halted = false }
+        submit.assertIsEnabled()
         compose.onNodeWithText("참여 봇 선택 (2명 선택됨 · 최소 2명)").assertIsDisplayed()
         compose.onNodeWithTag("nara-reconnection-note").assertDoesNotExist()
+        compose.runOnIdle { bots = initialBots.take(1).toImmutableList() }
+        compose.onNodeWithText("참여 봇 선택 (1명 선택됨 · 최소 2명)").assertExists()
+        submit.assertIsNotEnabled()
+        compose.runOnIdle { bots = initialBots }
+        submit.assertIsEnabled()
 
         compose.runOnIdle {
             authExpired = true

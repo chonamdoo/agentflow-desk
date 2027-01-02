@@ -790,23 +790,29 @@ final class MviReducersTests: XCTestCase {
             turnSeq: 7,
             members: ["bot-1", "bot-2"]
         )
-        let state = RoomDetailState(roomId: "room-1", room: room)
+        let initial = RoomDetailState(roomId: "room-1", room: room)
+        let request = UUID()
+        let pending = reducer.reduce(state: initial, intent: .readMembers(roomId: room.id, request: request))
+        XCTAssertEqual(pending.effects, [.fetchMembers(roomId: room.id, request: request)])
+        let loading = reducer.reduce(state: pending.state, intent: .loaded(room))
+        XCTAssertNil(loading.state.memberRead?.source)
+        let state = reducer.reduce(state: loading.state, intent: .receivedMembers(request: request, room: room)).state
         let kept = reducer.reduce(
             state: state,
-            intent: .updateMembers(name: "새 이름", botIds: ["bot-1", "bot-2"], mode: "coordinator")
+            intent: .updateMembers(name: "새 이름", botIds: ["bot-1", "bot-2"], mode: "coordinator", request: request)
         )
         XCTAssertEqual(
             kept.effects,
-            [.patchRoom(roomId: "room-1", name: "새 이름", botIds: ["bot-1", "bot-2"], mode: "coordinator", turnSeq: 7, coordinatorBotId: "bot-2")]
+            [.patchRoom(request: request, source: room, name: "새 이름", botIds: nil, mode: nil, coordinatorBotId: nil)]
         )
 
         let replaced = reducer.reduce(
             state: state,
-            intent: .updateMembers(name: "새 이름", botIds: ["bot-1", "bot-3"], mode: "coordinator")
+            intent: .updateMembers(name: "새 이름", botIds: ["bot-1", "bot-3"], mode: "coordinator", request: request)
         )
         XCTAssertEqual(
             replaced.effects,
-            [.patchRoom(roomId: "room-1", name: "새 이름", botIds: ["bot-1", "bot-3"], mode: "coordinator", turnSeq: 7, coordinatorBotId: "bot-1")]
+            [.patchRoom(request: request, source: room, name: "새 이름", botIds: ["bot-1", "bot-3"], mode: nil, coordinatorBotId: "bot-1")]
         )
 
         let realtimeBumpedRoom = RoomSummary(
@@ -820,15 +826,141 @@ final class MviReducersTests: XCTestCase {
             turnSeq: 12,
             members: ["bot-1", "bot-2"]
         )
-        let bumpedState = RoomDetailState(roomId: "room-1", room: realtimeBumpedRoom)
-        let snapshotSave = reducer.reduce(
-            state: bumpedState,
-            intent: .updateMembers(name: "옛 초안", botIds: ["bot-1", "bot-2"], mode: "coordinator", expectedTurnSeq: 7)
+        let otherDevice = RoomSummary(
+            id: room.id, name: realtimeBumpedRoom.name, mode: "coordinator", state: "IDLE",
+            memberCount: 3, maxHops: 4, coordinatorBotId: "bot-2", turnSeq: 12,
+            members: ["bot-1", "bot-2", "bot-3"]
         )
-        XCTAssertEqual(
-            snapshotSave.effects,
-            [.patchRoom(roomId: "room-1", name: "옛 초안", botIds: ["bot-1", "bot-2"], mode: "coordinator", turnSeq: 7, coordinatorBotId: "bot-2")]
+        let received = reducer.reduce(state: kept.state, intent: .loaded(otherDevice))
+        let delayed = reducer.reduce(state: received.state, intent: .roomUpdated(realtimeBumpedRoom, request: request))
+        XCTAssertEqual(delayed.state.room?.members, otherDevice.members)
+        XCTAssertFalse(delayed.state.isUpdatingMembers)
+        XCTAssertEqual(delayed.effects, [.fetchRoom(roomId: room.id)])
+        let conflict = reducer.reduce(state: kept.state, intent: .updateFailed("다시 확인", request: request, conflict: true))
+        XCTAssertTrue(conflict.state.needsMemberRefresh)
+        XCTAssertEqual(conflict.effects, [.fetchRoom(roomId: room.id)])
+        let fresh = reducer.reduce(state: conflict.state, intent: .loaded(otherDevice))
+        XCTAssertFalse(fresh.state.needsMemberRefresh)
+        let reopenedAfterConflict = reducer.reduce(state: fresh.state, intent: .readMembers(roomId: room.id, request: UUID()))
+        XCTAssertNil(reopenedAfterConflict.state.memberSaveError)
+        for original in [room, realtimeBumpedRoom] {
+            let begin = reducer.reduce(
+                state: RoomDetailState(roomId: room.id, room: original),
+                intent: .readMembers(roomId: room.id, request: request)
+            )
+            let ready = reducer.reduce(state: begin.state, intent: .receivedMembers(request: request, room: original))
+            let changed = reducer.reduce(state: ready.state, intent: .loaded(otherDevice))
+            let stale = reducer.reduce(
+                state: changed.state,
+                intent: .updateMembers(name: "옛 초안", botIds: ["bot-1", "bot-2"], mode: "coordinator", request: request)
+            )
+            XCTAssertEqual(stale.effects, [.fetchRoom(roomId: room.id)])
+            XCTAssertNotNil(stale.state.memberSaveError)
+            XCTAssertEqual(stale.state.room?.members, otherDevice.members)
+        }
+        let dismissed = reducer.reduce(state: replaced.state, intent: .closeMembers(request: request))
+        XCTAssertTrue(dismissed.state.canReplaceMembers(request: request, snapshot: room))
+        let elsewhere = reducer.reduce(state: dismissed.state, intent: .open(roomId: "room-2"))
+        XCTAssertTrue(elsewhere.state.canReplaceMembers(request: request, snapshot: room))
+        let extra = RoomSummary(
+            id: room.id, name: room.name, mode: room.mode, state: "IDLE",
+            memberCount: 3, maxHops: 4, coordinatorBotId: "bot-2", turnSeq: room.turnSeq,
+            members: room.members + ["bot-4"]
         )
+        let card = reducer.reduce(
+            state: elsewhere.state,
+            intent: .ownerCardCommitted(cardId: "approval", result: RoomCardCommitResult(room: extra))
+        )
+        XCTAssertEqual(card.state.room, elsewhere.state.room)
+        XCTAssertFalse(card.state.canReplaceMembers(request: request, snapshot: room))
+        let closedConflict = reducer.reduce(state: dismissed.state, intent: .updateFailed("다시 확인", request: request, conflict: true))
+        XCTAssertTrue(closedConflict.state.needsMemberRefresh)
+        XCTAssertEqual(closedConflict.effects, [.fetchRoom(roomId: room.id)])
+        let listed = reducer.reduce(state: elsewhere.state, intent: .observedRooms([extra]))
+        let staleList = reducer.reduce(state: listed.state, intent: .observedRooms([room]))
+        XCTAssertFalse(staleList.state.canReplaceMembers(request: request, snapshot: room))
+        let unchanged = reducer.reduce(state: elsewhere.state, intent: .observedRooms([room]))
+        XCTAssertTrue(unchanged.state.canReplaceMembers(request: request, snapshot: room))
+        let older = extra.applying(RoomSummaryPatch(roomId: room.id, turnSeq: room.turnSeq - 1))
+        let ignoredList = reducer.reduce(state: elsewhere.state, intent: .observedRooms([older]))
+        XCTAssertTrue(ignoredList.state.canReplaceMembers(request: request, snapshot: room))
+        let observedLater = reducer.reduce(state: dismissed.state, intent: .observedRooms([otherDevice]))
+        let overtaken = reducer.reduce(state: observedLater.state, intent: .roomUpdated(realtimeBumpedRoom, request: request))
+        XCTAssertEqual(overtaken.state.room, dismissed.state.room)
+        XCTAssertEqual(overtaken.effects, [.fetchRoom(roomId: room.id)])
+        XCTAssertTrue(overtaken.state.needsMemberRefresh)
+        let confirmed = reducer.reduce(state: dismissed.state, intent: .roomUpdated(otherDevice, request: request))
+        XCTAssertEqual(confirmed.state.room?.members, otherDevice.members)
+        XCTAssertNil(confirmed.state.memberRead)
+        XCTAssertTrue(confirmed.effects.isEmpty)
+        let observed = reducer.reduce(state: dismissed.state, intent: .loaded(otherDevice))
+        let rewound = reducer.reduce(state: observed.state, intent: .roomStopped(room))
+        XCTAssertFalse(rewound.state.canReplaceMembers(request: request, snapshot: room))
+        let left = reducer.reduce(state: kept.state, intent: .open(roomId: "room-2"))
+        let returned = reducer.reduce(state: left.state, intent: .open(roomId: room.id))
+        let current = reducer.reduce(state: returned.state, intent: .loaded(otherDevice))
+        let late = reducer.reduce(state: current.state, intent: .roomUpdated(realtimeBumpedRoom, request: request))
+        XCTAssertEqual(late.state.room, current.state.room)
+        XCTAssertEqual(late.state.memberSaveRevision, current.state.memberSaveRevision)
+        XCTAssertFalse(late.state.isUpdatingMembers)
+        XCTAssertTrue(late.state.memberSaves.isEmpty)
+        XCTAssertEqual(late.effects, [.fetchRoom(roomId: room.id)])
+        let retry = UUID()
+        let opening = reducer.reduce(state: current.state, intent: .readMembers(roomId: room.id, request: retry))
+        let reopenedDuringSave = reducer.reduce(state: opening.state, intent: .receivedMembers(request: retry, room: otherDevice))
+        let earlier = realtimeBumpedRoom.applying(RoomSummaryPatch(roomId: room.id, turnSeq: otherDevice.turnSeq - 1))
+        let olderSuccess = reducer.reduce(state: reopenedDuringSave.state, intent: .roomUpdated(earlier, request: request))
+        XCTAssertEqual(olderSuccess.state.memberRead, reopenedDuringSave.state.memberRead)
+        XCTAssertFalse(olderSuccess.state.needsMemberRefresh)
+        XCTAssertEqual(olderSuccess.state.room?.members, otherDevice.members)
+        let oldFailure = reducer.reduce(state: reopenedDuringSave.state, intent: .updateFailed("지난 저장", request: request, conflict: true))
+        XCTAssertFalse(oldFailure.state.isUpdatingMembers)
+        XCTAssertNil(oldFailure.state.memberSaveError)
+        XCTAssertNil(oldFailure.state.errorMessage)
+        XCTAssertEqual(oldFailure.state.memberRead, reopenedDuringSave.state.memberRead)
+        XCTAssertEqual(oldFailure.state.memberSaveRevision, reopenedDuringSave.state.memberSaveRevision)
+        XCTAssertEqual(oldFailure.effects, [.fetchRoom(roomId: room.id)])
+        let offline = reducer.reduce(state: oldFailure.state, intent: .loadFailed("연결 끊김", roomId: room.id))
+        XCTAssertFalse(offline.state.needsMemberRefresh)
+        let afterRetry = reducer.reduce(
+            state: offline.state,
+            intent: .updateMembers(name: "최신 초안", botIds: otherDevice.members, mode: otherDevice.mode, request: retry)
+        )
+        XCTAssertTrue(afterRetry.state.canReplaceMembers(request: retry, snapshot: otherDevice))
+        let failed = reducer.reduce(state: pending.state, intent: .receivedMembers(request: request, room: nil))
+        XCTAssertEqual(failed.state.memberRead?.failed, true)
+        let reopened = reducer.reduce(state: failed.state, intent: .readMembers(roomId: room.id, request: retry))
+        let ignored = reducer.reduce(state: reopened.state, intent: .receivedMembers(request: request, room: room))
+        XCTAssertNil(ignored.state.memberRead?.source)
+        let closed = reducer.reduce(state: reopened.state, intent: .closeMembers(request: retry))
+        let cancelled = reducer.reduce(state: closed.state, intent: .receivedMembers(request: retry, room: otherDevice))
+        XCTAssertEqual(cancelled.state, closed.state)
+        let racing = reducer.reduce(state: reopened.state, intent: .loaded(otherDevice))
+        let stopped = reducer.reduce(state: racing.state, intent: .roomStopped(room))
+        let intermediate = RoomSummary(
+            id: room.id, name: room.name, mode: room.mode, state: "IDLE",
+            memberCount: 2, maxHops: 4, coordinatorBotId: "bot-2", turnSeq: 8, members: room.members
+        )
+        let outOfOrder = reducer.reduce(state: stopped.state, intent: .receivedMembers(request: retry, room: intermediate))
+        XCTAssertNil(outOfOrder.state.memberRead?.source)
+        XCTAssertEqual(outOfOrder.state.room?.turnSeq, otherDevice.turnSeq)
+        let listedDuringRead = reducer.reduce(state: reopened.state, intent: .observedRooms([otherDevice]))
+        let lower = reducer.reduce(state: listedDuringRead.state, intent: .receivedMembers(request: retry, room: intermediate))
+        XCTAssertNil(lower.state.memberRead?.source)
+        let same = reducer.reduce(state: listedDuringRead.state, intent: .receivedMembers(request: retry, room: otherDevice))
+        XCTAssertEqual(same.state.memberRead?.source, otherDevice)
+        let staleRead = reducer.reduce(state: racing.state, intent: .receivedMembers(request: retry, room: realtimeBumpedRoom))
+        XCTAssertEqual(staleRead.state.room?.members, otherDevice.members)
+        XCTAssertNil(staleRead.state.memberRead?.source)
+        let latest = reducer.reduce(state: reopened.state, intent: .receivedMembers(request: retry, room: otherDevice))
+        XCTAssertEqual(latest.state.memberRead?.source, otherDevice)
+        let valid = reducer.reduce(
+            state: latest.state,
+            intent: .updateMembers(name: nil, botIds: ["bot-1", "bot-2"], mode: "coordinator", request: retry)
+        )
+        XCTAssertEqual(valid.effects, [.patchRoom(request: retry, source: otherDevice, name: nil, botIds: ["bot-1", "bot-2"], mode: nil, coordinatorBotId: "bot-2")])
+        let superseded = reducer.reduce(state: valid.state, intent: .updateFailed("늦은 응답", request: request, conflict: true))
+        XCTAssertEqual(superseded.state, valid.state)
     }
 
     func testEditRoomMembersPreservesExistingMembersWhileFilteringNewCandidates() {
@@ -889,6 +1021,13 @@ final class MviReducersTests: XCTestCase {
         )
         let initialIds = EditRoomMembersSheetView.initialMemberIds(for: room)
         XCTAssertEqual(initialIds, ["bot-a", "bot-sched-existing"])
+        let changed = RoomSummary(
+            id: room.id, name: room.name, mode: room.mode, state: room.state, memberCount: 2,
+            maxHops: room.maxHops, coordinatorBotId: room.coordinatorBotId, turnSeq: room.turnSeq,
+            members: ["bot-a", "bot-b"]
+        )
+        XCTAssertFalse(EditRoomMembersSheetView.changedSinceOpening(room, live: room))
+        XCTAssertTrue(EditRoomMembersSheetView.changedSinceOpening(room, live: changed))
 
         let selectable = EditRoomMembersSheetView.selectableBots(
             from: [existingScheduleBot, newScheduleBot, regularBotA, regularBotB],

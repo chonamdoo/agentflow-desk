@@ -39,12 +39,16 @@ import com.agentflow.mobile.domain.repository.AccessForbiddenException
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
+import com.agentflow.mobile.domain.repository.RoomEditConflict
+import com.agentflow.mobile.domain.repository.RoomDetailObserver
 import com.agentflow.mobile.domain.repository.RoomRepository
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.domain.repository.isForbiddenScopeCode
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
@@ -54,6 +58,7 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @Singleton
@@ -389,6 +394,7 @@ class RoomRepositoryImpl @Inject constructor(
         }
         val room = DeskMappers.decodeRoomPayload(body)
         require(room.roomId == roomId) { "다른 방의 응답입니다" }
+        kotlin.coroutines.coroutineContext[RoomDetailObserver]?.receive?.invoke(room)
         val scope = ((body["roomSendScope"] ?: (body["room"] as? JsonObject)?.get("roomSendScope")) as? JsonPrimitive)
             ?.content?.takeIf { it.length == 64 && !endpoint.bearerToken.isNullOrBlank() }
         val key = scope?.let { RoomDeliveryKey(host, endpoint, roomId, it) }
@@ -489,16 +495,7 @@ class RoomRepositoryImpl @Inject constructor(
         mode: String?,
         maxHops: Int?,
         coordinatorBotId: String?,
-    ): Result<RoomSummary> = updateRoom(roomId, name, botIds, mode, maxHops, coordinatorBotId, null)
-
-    override suspend fun updateRoom(
-        roomId: String,
-        name: String?,
-        botIds: List<String>?,
-        mode: String?,
-        maxHops: Int?,
-        coordinatorBotId: String?,
-        turnSeq: Int?,
+        turnSeq: Int,
     ): Result<RoomSummary> = runSuspendCatching {
         val (active, snap) = requireMutableSession()
         val cleanMembers = botIds?.map { it.trim() }?.filter { it.isNotEmpty() }?.distinct()
@@ -525,6 +522,7 @@ class RoomRepositoryImpl @Inject constructor(
         val body = response.body()
         if (!response.isSuccessful || body == null) {
             val err = parseApiError(response.errorBody()?.string())
+            if (err?.code == "turn_seq_conflict") throw RoomEditConflict()
             throw IllegalStateException(
                 mapRoomError(response.code(), err?.code, err?.message, "그룹 대화 설정을 변경하지 못했습니다"),
             )
@@ -558,7 +556,20 @@ class RoomRepositoryImpl @Inject constructor(
             deepDrill = deepDrill,
             replyTarget = toReplyTargetDto(replyTarget),
         )
-        outbox.deliver(key(context), request, null) { post(context, it) }
+        val caller = kotlin.coroutines.coroutineContext
+        val observer = caller[RoomDetailObserver]
+        outbox.deliver(key(context), request, null) { body ->
+            val result = post(context, body)
+            val room = result.room
+            if (room != null && observer != null) {
+                withContext(NonCancellable) {
+                    withContext(caller.minusKey(Job)) {
+                        if (isCurrentDelivery(context)) observer.receive(room)
+                    }
+                }
+            }
+            result
+        }
     }
 
     override suspend fun retry(context: RoomDeliveryContext, pending: PendingRoomDelivery) = runSuspendCatching {

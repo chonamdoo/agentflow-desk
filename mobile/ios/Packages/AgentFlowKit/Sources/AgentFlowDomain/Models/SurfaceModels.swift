@@ -1051,6 +1051,7 @@ public struct RoomMemberDetail: Identifiable, Codable, Sendable, Equatable, Hash
     public let provider: String?
     public let model: String?
     public let state: String?
+    public let avatarSeed: String?
 
     public var id: String { botId }
 
@@ -1062,7 +1063,8 @@ public struct RoomMemberDetail: Identifiable, Codable, Sendable, Equatable, Hash
         role: String? = nil,
         provider: String? = nil,
         model: String? = nil,
-        state: String? = nil
+        state: String? = nil,
+        avatarSeed: String? = nil
     ) {
         self.botId = botId
         self.ordinal = ordinal
@@ -1072,6 +1074,7 @@ public struct RoomMemberDetail: Identifiable, Codable, Sendable, Equatable, Hash
         self.provider = provider
         self.model = model
         self.state = state
+        self.avatarSeed = avatarSeed
     }
 
     public var providerModelBadge: String? {
@@ -2021,14 +2024,63 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
     }
 
     public func withMessages(_ nextMessages: [RoomMessage]) -> RoomSummary {
+        copying(messages: nextMessages, membership: self)
+    }
+
+    public func preservingMembers(from source: RoomSummary) -> RoomSummary {
+        guard id == source.id, turnSeq == source.turnSeq else { return self }
+        return copying(messages: messages, membership: source)
+    }
+
+    func preservingDetail(from latest: RoomSummary) -> RoomSummary {
+        guard id == latest.id, turnSeq == latest.turnSeq else { return self }
+        return copying(messages: messages, membership: latest, cards: latest.ownerCards)
+    }
+
+    func settling(cardId: String, status settledStatus: RoomOwnerCardStatus) -> RoomSummary {
+        let updatedCards = ownerCards.map { card in
+            guard card.cardId == cardId else { return card }
+            return RoomOwnerCard(
+                cardId: card.cardId,
+                kind: card.kind,
+                roomId: card.roomId,
+                chainId: card.chainId,
+                reason: card.reason,
+                botId: card.botId,
+                prompt: card.prompt,
+                status: settledStatus,
+                optionsJson: card.optionsJson,
+                options: card.options,
+                evidenceJson: card.evidenceJson,
+                decisionEvidence: card.decisionEvidence,
+                evidenceState: card.evidenceState,
+                expiresAt: card.expiresAt,
+                committedAction: card.committedAction,
+                committedRef: card.committedRef,
+                createdAt: card.createdAt,
+                seqOrder: card.seqOrder
+            )
+        }
+        return copying(messages: messages, membership: self, cards: updatedCards)
+    }
+
+    func settling(cardId: String, from response: RoomSummary? = nil) -> RoomSummary {
+        if let response, response.id != id { return self }
+        guard ownerCards.contains(where: { $0.cardId == cardId && !$0.status.isSettled }) else { return self }
+        let settled = response?.ownerCards.first { $0.cardId == cardId && $0.status.isSettled }
+        let cards = ownerCards.compactMap { $0.cardId == cardId ? settled : $0 }
+        return copying(messages: messages, membership: self, cards: cards)
+    }
+
+    private func copying(messages nextMessages: [RoomMessage], membership: RoomSummary, cards: [RoomOwnerCard]? = nil) -> RoomSummary {
         var updated = RoomSummary(
             id: id,
-            name: name,
-            mode: mode,
+            name: membership.name,
+            mode: membership.mode,
             state: state,
-            memberCount: memberCount,
+            memberCount: membership.memberCount,
             maxHops: maxHops,
-            coordinatorBotId: coordinatorBotId,
+            coordinatorBotId: membership.coordinatorBotId,
             turnOwner: turnOwner,
             turnSeq: turnSeq,
             hopCount: hopCount,
@@ -2040,12 +2092,12 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
             activeChainId: activeChainId,
             interruptRequested: interruptRequested,
             inRoomHandoff: inRoomHandoff,
-            members: members,
-            memberDetails: memberDetails,
+            members: membership.members,
+            memberDetails: membership.memberDetails,
             messages: nextMessages,
             activeChainTokensUsed: activeChainTokensUsed,
             activeChainTokenBudget: activeChainTokenBudget,
-            ownerCards: ownerCards,
+            ownerCards: cards ?? ownerCards,
             workspacePath: workspacePath,
             workspaceLabel: workspaceLabel
         )
@@ -2111,34 +2163,7 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
             if lDate != rDate { return lDate < rDate }
             return lhs.messageId < rhs.messageId
         }
-        return RoomSummary(
-            id: id,
-            name: name,
-            mode: mode,
-            state: state,
-            memberCount: memberCount,
-            maxHops: maxHops,
-            coordinatorBotId: coordinatorBotId,
-            turnOwner: turnOwner,
-            turnSeq: turnSeq,
-            hopCount: hopCount,
-            standupNextIndex: standupNextIndex,
-            policyEpoch: policyEpoch,
-            taint: taint,
-            starterPrompt: starterPrompt,
-            haltReason: haltReason,
-            activeChainId: activeChainId,
-            interruptRequested: interruptRequested,
-            inRoomHandoff: inRoomHandoff,
-            members: members,
-            memberDetails: memberDetails,
-            messages: merged,
-            activeChainTokensUsed: activeChainTokensUsed,
-            activeChainTokenBudget: activeChainTokenBudget,
-            ownerCards: ownerCards,
-            workspacePath: workspacePath,
-            workspaceLabel: workspaceLabel
-        )
+        return withMessages(merged)
     }
 }
 

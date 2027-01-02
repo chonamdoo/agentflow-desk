@@ -1,5 +1,6 @@
 package com.agentflow.mobile.e2e
 
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -7,6 +8,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnyAncestor
@@ -24,6 +26,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheetController
@@ -41,7 +44,7 @@ import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.data.repository.WorkspaceRepository
-import com.agentflow.mobile.domain.mvi.RoomThreadUiState
+import com.agentflow.mobile.domain.repository.RoomEditConflict
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.prefs.DevicePrefs
@@ -53,6 +56,7 @@ import com.agentflow.mobile.ui.screens.TranscriptSearchScreen
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.viewmodel.BotCatalogUiState
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
+import com.agentflow.mobile.viewmodel.RoomThreadViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import java.io.File
 import kotlinx.collections.immutable.toImmutableList
@@ -140,6 +144,7 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
         val workspaceVm = WorkspaceViewModel(ownerRepo, DevicePrefs(RuntimeEnvironment.getApplication()))
         var selectedProject by mutableStateOf<String?>(null)
         var lastReadEpochMs by mutableLongStateOf(0L)
+        val roomVm = RoomThreadViewModel(device.rooms)
         var screenMode by mutableStateOf("projects")
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
@@ -176,7 +181,7 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
                         nowMs = nowMs,
                     )
                     else -> RoomThreadScreen(
-                        state = RoomThreadUiState(roomId = createdRoom.roomId, room = createdRoom),
+                        state = roomVm.state.collectAsState().value,
                         installedBots = snapshot.bots.toImmutableList(),
                         scope = device.host.scope,
                         estopActive = snapshot.estop.active,
@@ -187,7 +192,8 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
                         onSendMessage = {},
                         onRetryDelivery = {},
                         onDiscardDelivery = {},
-                        onUpdateRoom = { _, _, _ -> },
+                        onEditMembers = roomVm::editMembers,
+                        onUpdateRoom = roomVm::updateRoom,
                         onStopRoom = {},
                         onRetry = {},
                         onBack = {},
@@ -235,13 +241,84 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
         compose.onNodeWithText("Nara session 3567").assertIsDisplayed()
         compose.onNodeWithText("Control session 3567").assertIsDisplayed()
 
+        compose.runOnIdle { roomVm.openRoom(createdRoom.roomId) }
+        await { roomVm.state.value.room?.roomId == createdRoom.roomId && !roomVm.state.value.isLoading }
         compose.runOnIdle { screenMode = "room" }
         compose.onAllNodesWithText("영상 편집 방").assertCountEquals(1)
         compose.onNodeWithContentDescription("멤버 편집").performClick()
+        await { roomVm.state.value.memberRead?.source != null }
         compose.onNodeWithTag("nara-part-sheet").assertIsDisplayed()
         val submitBounds = compose.onNode(hasText("변경 사항 저장") and hasClickAction()).assertIsDisplayed().getUnclippedBoundsInRoot()
         val submitHeight = submitBounds.bottom - submitBounds.top
         assertTrue("Expected submit button >= 44.dp tall, got $submitHeight", submitHeight >= 44.dp)
+        val draft = compose.onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("nara-part-sheet")))
+        val save = compose.onNode(hasText("변경 사항 저장") and hasClickAction())
+        draft.performTextReplacement("내 기기의 초안")
+        save.assertIsEnabled()
+        call("POST", "/api/bots", """{"botId":"bot-gamma","slug":"bot-gamma","displayName":"추가한 봇","role":"ops","agentHarness":"claude"}""")
+        val other = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val refreshed = runBlocking {
+            other.rooms.updateRoom(
+                roomId = createdRoom.roomId,
+                name = "공동 작업",
+                botIds = listOf(alphaId, betaId, "bot-gamma"),
+                turnSeq = createdRoom.turnSeq,
+            ).getOrThrow()
+        }
+        assertTrue(refreshed.turnSeq > createdRoom.turnSeq)
+        val conflict = runBlocking {
+            device.rooms.updateRoom(
+                roomId = createdRoom.roomId,
+                name = "내 기기의 초안",
+                botIds = createdRoom.members,
+                turnSeq = createdRoom.turnSeq,
+            ).exceptionOrNull()
+        }
+        assertTrue("Expected version conflict, got $conflict", conflict is RoomEditConflict)
+        compose.runOnIdle { roomVm.refresh() }
+        await { roomVm.state.value.room?.turnSeq == refreshed.turnSeq }
+        compose.onNodeWithText("내 기기의 초안").assertIsDisplayed()
+        compose.onNodeWithText("편집 중 그룹 대화가 바뀌었어요").assertIsDisplayed()
+        save.assertIsNotEnabled()
+        compose.onNodeWithContentDescription("닫기").performSemanticsAction(SemanticsActions.OnClick)
+        compose.onNodeWithContentDescription("멤버 편집").performSemanticsAction(SemanticsActions.OnClick)
+        await { roomVm.state.value.memberRead?.source != null }
+        compose.onNodeWithText("참여 봇 선택 (3명 선택됨 · 최소 2명)").assertExists()
+        draft.performTextReplacement("확인 후 저장")
+        save.assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
+        await { roomVm.state.value.room?.name == "확인 후 저장" }
+        compose.onNodeWithTag("nara-part-sheet").assertDoesNotExist()
+        val result = runBlocking { other.rooms.getRoom(createdRoom.roomId).getOrThrow() }
+        assertEquals(listOf(alphaId, betaId, "bot-gamma"), result.members)
+        assertEquals("확인 후 저장", result.name)
+
+        compose.onNodeWithContentDescription("멤버 편집").performClick()
+        await { roomVm.state.value.memberRead?.source != null }
+        draft.performTextReplacement("저장 직전 초안")
+        val submitEdit = requireNotNull(save.assertIsEnabled().fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+        val concurrent = compose.runOnIdle {
+            val changed = runBlocking {
+                other.rooms.updateRoom(
+                    roomId = result.roomId,
+                    name = "다른 기기에서 수정",
+                    botIds = listOf(alphaId, "bot-gamma"),
+                    turnSeq = result.turnSeq,
+                ).getOrThrow()
+            }
+            assertTrue(submitEdit())
+            changed
+        }
+        await {
+            roomVm.state.value.conflictingTurnSeq == result.turnSeq &&
+                roomVm.state.value.room?.turnSeq == concurrent.turnSeq
+        }
+        compose.onNodeWithText("저장 직전 초안").assertIsDisplayed()
+        compose.onNodeWithText("그룹 대화를 저장하지 못했어요").assertIsDisplayed()
+        save.assertIsNotEnabled()
+        val preserved = runBlocking { other.rooms.getRoom(result.roomId).getOrThrow() }
+        assertEquals(concurrent.members, preserved.members)
+        assertEquals(concurrent.name, preserved.name)
+        compose.runOnIdle { roomVm.resetConnection() }
     }
 
     @Test
@@ -326,6 +403,7 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
         val snapshot = runBlocking { device.snapshots.fetchSnapshot().getOrThrow() }
         assertTrue(snapshot.bots.size >= 2)
 
+        var halted by mutableStateOf(false)
         var showSheet by mutableStateOf(true)
         var authExpired by mutableStateOf(false)
         var reconnectClicks = 0
@@ -337,6 +415,8 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
                         CreateRoomSheet(
                             installedBots = snapshot.bots.toImmutableList(),
                             isCreating = false,
+                            allowEdit = true,
+                            estopActive = halted,
                             onDismiss = { showSheet = false },
                             onCreate = { _, _, _ -> error("must not submit while expired") },
                             authExpired = authExpired,
@@ -351,6 +431,13 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
         }
 
         compose.onNode(hasSetTextAction()).performTextInput("초안 보존 확인")
+        val submit = compose.onNode(hasText("그룹 대화 만들기") and hasClickAction())
+        submit.assertIsEnabled()
+        compose.runOnIdle { halted = true }
+        submit.assertIsNotEnabled()
+        compose.onNodeWithText("초안 보존 확인").assertIsDisplayed()
+        compose.runOnIdle { halted = false }
+        submit.assertIsEnabled()
         call("DELETE", "/api/mobile/devices/$deviceId")
         val expiredResult = runBlocking { device.snapshots.fetchSnapshot() }
         assertTrue(expiredResult.isFailure)

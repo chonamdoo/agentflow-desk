@@ -266,7 +266,13 @@ class MobileParityRepositoriesAndMappersTest {
         assertTrue(fetched.isCompleted)
         assertTrue(fetched.canSendMessage)
 
-        val updated = repo.updateRoom("room-new", name = "확장 리뷰", botIds = listOf("bot-a", "bot-b", "bot-c")).getOrThrow()
+        val updated = repo.updateRoom(
+            "room-new",
+            name = "확장 리뷰",
+            botIds = listOf("bot-a", "bot-b", "bot-c"),
+            turnSeq = fetched.turnSeq,
+        ).getOrThrow()
+        assertEquals(fetched.turnSeq, patchedReq?.turnSeq)
         assertEquals(3, updated.members.size)
         assertEquals("확장 리뷰", patchedReq?.name)
 

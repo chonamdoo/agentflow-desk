@@ -294,6 +294,14 @@ public protocol BotRepository: Sendable {
         optionId: String?,
         params: [String: String]?
     ) async throws -> RoomCardCommitResult
+    func commitRoomCard(
+        roomId: String,
+        cardId: String,
+        actionKind: RoomCardActionKind,
+        optionId: String?,
+        params: [String: String]?,
+        onDetail: @escaping @MainActor @Sendable (RoomSummary) -> Void
+    ) async throws -> RoomCardCommitResult
 }
 
 public extension BotRepository {
@@ -673,6 +681,17 @@ public extension BotRepository {
             throw DomainError.invalidInput("개별 봇 중단 기능을 지원하지 않는 저장소입니다.")
         }
         return try await stopRoom(roomId: roomId)
+    }
+
+    func commitRoomCard(
+        roomId: String,
+        cardId: String,
+        actionKind: RoomCardActionKind,
+        optionId: String?,
+        params: [String: String]?,
+        onDetail: @escaping @MainActor @Sendable (RoomSummary) -> Void
+    ) async throws -> RoomCardCommitResult {
+        try await commitRoomCard(roomId: roomId, cardId: cardId, actionKind: actionKind, optionId: optionId, params: params)
     }
 
     func commitRoomCard(
