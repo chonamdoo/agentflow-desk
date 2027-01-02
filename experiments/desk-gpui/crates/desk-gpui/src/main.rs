@@ -10232,6 +10232,7 @@ impl DeskApp {
                     discovery_status: None,
                     discovery_error: None,
                     models: Vec::new(),
+                    dropped_models: Default::default(),
                 });
             }
         }
@@ -21437,11 +21438,7 @@ impl DeskApp {
                     .project_defaults
                     .get(&project_id)
                     .and_then(|d| d.provider.clone())
-                    .filter(|p| {
-                        self.provider_registry
-                            .resolve(p)
-                            .is_some_and(|d| d.enabled && d.capabilities.af_coding_delegation)
-                    })
+                    .filter(|p| !p.trim().is_empty())
                     .or_else(|| {
                         self.provider_registry
                             .descriptors()
@@ -24193,10 +24190,20 @@ impl DeskApp {
                 self.settings_pane.update(cx, |p, cx| {
                     match res {
                         Ok(info) => {
-                            p.notice = Some((
-                                format!("{} 모델 목록 새로고침 완료 ({})", info.id, info.status),
-                                info.status == "failed",
-                            ));
+                            let dropped = info.dropped_models_summary();
+                            let msg = if let Some(dropped_line) =
+                                crate::model_picker::format_dropped_models_notice(
+                                    &dropped,
+                                    p.display_lang,
+                                ) {
+                                format!(
+                                    "{} 모델 목록 새로고침 완료 ({}) · {dropped_line}",
+                                    info.id, info.status
+                                )
+                            } else {
+                                format!("{} 모델 목록 새로고침 완료 ({})", info.id, info.status)
+                            };
+                            p.notice = Some((msg, info.status == "failed"));
                         }
                         Err(err) => p.notice = Some((err, true)),
                     }
@@ -42083,6 +42090,7 @@ mod tests {
                     default_effort: Some("medium".to_string()),
                     is_default: true,
                 }],
+                dropped_models: Default::default(),
             },
             PickerProvider {
                 id: "agy".to_string(),
@@ -42100,6 +42108,7 @@ mod tests {
                     default_effort: None,
                     is_default: true,
                 }],
+                dropped_models: Default::default(),
             },
         ];
         let make_desc =
@@ -43366,6 +43375,7 @@ mod tests {
                 default_effort: Some("medium".to_string()),
                 is_default: true,
             }],
+            dropped_models: Default::default(),
         }];
         let sel = ModelSelection {
             service_tier: None,
@@ -43550,6 +43560,7 @@ mod tests {
                 default_effort: None,
                 is_default: true,
             }],
+            dropped_models: Default::default(),
         }];
         let acme_sel = ModelSelection {
             service_tier: None,
@@ -47053,6 +47064,7 @@ mod tests {
                 }],
                 is_default: true,
             }],
+            dropped_models: Default::default(),
         }];
         let ctx = SessionModelContext {
             provider: "acme".to_string(),

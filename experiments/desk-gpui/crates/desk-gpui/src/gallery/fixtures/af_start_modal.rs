@@ -71,6 +71,7 @@ pub(super) fn sample_providers() -> Vec<PickerProvider> {
         }],
         discovery_status: Some("live".into()),
         discovery_error: None,
+        dropped_models: Default::default(),
     }]
 }
 
@@ -196,6 +197,7 @@ fn capability_hidden(fx: &mut FixtureCx) -> GalleryView {
             ],
             discovery_status: Some("live".into()),
             discovery_error: None,
+            dropped_models: Default::default(),
         }]);
         m.state.apply_compositions(sample_list(Vec::new()));
         let def = AfWorkflowModelDefault {
@@ -251,6 +253,7 @@ fn review_enabled(fx: &mut FixtureCx) -> GalleryView {
             ],
             discovery_status: Some("live".into()),
             discovery_error: None,
+            dropped_models: Default::default(),
         }]);
         m.state.apply_compositions(sample_list(Vec::new()));
         let def = AfWorkflowModelDefault {

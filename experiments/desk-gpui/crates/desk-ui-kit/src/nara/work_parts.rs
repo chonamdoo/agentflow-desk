@@ -1,9 +1,10 @@
 use gpui::{
-    AnyElement, Div, FontWeight, Hsla, IntoElement, ParentElement, Styled, div, px, rgb, rgba,
+    AnyElement, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
+    SharedString, Stateful, Styled, div, px, rgb, rgba,
 };
 
 use crate::icons::{IconName, icon_svg};
-use crate::theme::{ThemePalette, component_size, nara_layout, radius, space, type_scale};
+use crate::theme::{ThemePalette, component_size, nara_layout, opacity, radius, space, type_scale};
 
 use super::{
     NaraDisplayLang, PartState, RowState, apply_nara_row_style, render_action_button,
@@ -31,11 +32,7 @@ pub fn nara_row(row: NaraRow, palette: &ThemePalette) -> Div {
     nara_row_with_leading(row, NaraRowLeading::StatusDot, palette)
 }
 
-pub fn nara_row_with_leading(
-    row: NaraRow,
-    leading: NaraRowLeading,
-    palette: &ThemePalette,
-) -> Div {
+pub fn nara_row_with_leading(row: NaraRow, leading: NaraRowLeading, palette: &ThemePalette) -> Div {
     if row.part_state == PartState::Loading {
         return div()
             .w_full()
@@ -1136,6 +1133,98 @@ pub fn nara_stop_inline(stop: NaraStopControl, focused: bool, palette: &ThemePal
         row = row.child(slot);
     }
     row
+}
+
+pub fn nara_unavailable_feature_row(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    reason: impl Into<SharedString>,
+    palette: &ThemePalette,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w_full()
+        .min_w(px(nara_layout::ZERO_PX))
+        .px(px(space::S2_5U))
+        .py(px(space::S2U))
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .flex_col()
+        .gap(px(space::S1U))
+        .child(
+            div()
+                .w_full()
+                .min_w(px(nara_layout::ZERO_PX))
+                .flex()
+                .items_center()
+                .gap(px(space::S1_5U))
+                .opacity(opacity::MUTED)
+                .child(icon_svg(
+                    IconName::Alert,
+                    component_size::ICON_SM,
+                    Hsla::from(rgb(palette.fg3)),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(nara_layout::ZERO_PX))
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg2))
+                        .child(title.into()),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w(px(nara_layout::ZERO_PX))
+                .text_size(px(type_scale::XS3))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg3))
+                .child(reason.into()),
+        )
+}
+
+pub fn nara_unavailable_feature_chip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    reason: impl Into<SharedString>,
+    palette: &ThemePalette,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .max_w_full()
+        .min_w(px(nara_layout::ZERO_PX))
+        .px(px(space::S2U))
+        .py(px(space::S1U))
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .opacity(opacity::MUTED)
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(space::S1U))
+        .child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg3))
+                .child(label.into()),
+        )
+        .child(
+            div()
+                .text_size(px(type_scale::XS3))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg4))
+                .child(format!("· {}", reason.into())),
+        )
 }
 
 #[cfg(test)]

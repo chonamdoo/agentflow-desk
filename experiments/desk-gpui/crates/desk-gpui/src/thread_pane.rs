@@ -25940,6 +25940,7 @@ mod tests {
                     default_effort: Some("medium".to_string()),
                     is_default: true,
                 }],
+                dropped_models: Default::default(),
             },
             PickerProvider {
                 id: "codex".to_string(),
@@ -25957,6 +25958,7 @@ mod tests {
                     default_effort: Some("medium".to_string()),
                     is_default: true,
                 }],
+                dropped_models: Default::default(),
             },
             PickerProvider {
                 id: "agy".to_string(),
@@ -25974,6 +25976,7 @@ mod tests {
                     default_effort: None,
                     is_default: true,
                 }],
+                dropped_models: Default::default(),
             },
         ]
     }
@@ -26199,6 +26202,7 @@ mod tests {
                     description: None,
                 }],
             }],
+            dropped_models: Default::default(),
         }];
 
         controller.scope = PickerScope::Session("s-a".to_string());

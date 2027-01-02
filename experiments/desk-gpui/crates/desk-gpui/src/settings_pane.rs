@@ -3416,7 +3416,7 @@ impl SettingsPane {
         if let Some(app_ver) = self.app_update.sidebar_notice_version(notice_enabled) {
             return Some(app_ver);
         }
-        if !notice_enabled {
+        if !notice_enabled || !self.server_connected {
             return None;
         }
         self.updates.as_ref().and_then(|u| {
@@ -7332,6 +7332,23 @@ impl SettingsPane {
                     cx,
                 ),
             ));
+            for (u_idx, unsupported) in self
+                .enabled_raw_providers()
+                .into_iter()
+                .filter(|p| !self.one_shot_provider_ids.contains(&p.id))
+                .enumerate()
+            {
+                util_card =
+                    util_card.child(crate::ui_components::nara::nara_unavailable_feature_row(
+                        ("settings-utility-unsupported", u_idx),
+                        unsupported.display_name.clone(),
+                        lang.text(
+                            "단발 글 호출을 지원하지 않아 보조 모델로 고를 수 없어요.",
+                            "Doesn't support one-shot text calls, so it can't be chosen as a utility model.",
+                        ),
+                        palette,
+                    ));
+            }
             let jobs = self.settings.utility_model.jobs.clone();
             for (job_key, job_label, job_help, checked) in [
                 (
@@ -9735,7 +9752,21 @@ impl SettingsPane {
             lang.text("개발 도구 CLI 업데이트", "Developer tool CLI updates"),
             Some(lang.text("나라 앱 업데이트와 별도로 표시합니다. 설치와 재시작 영향은 도구별 화면에서 확인한 뒤 실행합니다.", "Shown separately from Nara app updates. Review install and restart impact on the tool screen before running.")),
         );
-        if let Some(summary) = self
+        if !self.server_connected {
+            cli_updates_entry = cli_updates_entry.child(
+                div()
+                    .id("settings-updates-cli-offline")
+                    .w_full()
+                    .min_w_0()
+                    .py(px(space::S1U))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.needs))
+                    .child(lang.text(
+                        "서버 연결이 끊겨 CLI 새 버전을 확인할 수 없어요. 연결된 뒤 다시 확인해 주세요.",
+                        "Disconnected from the server, so CLI updates can't be checked right now. Check again after reconnecting.",
+                    )),
+            );
+        } else if let Some(summary) = self
             .updates
             .as_ref()
             .map(|u| u.cli_update_summary.as_slice())
@@ -11018,6 +11049,7 @@ pub fn measure_settings_pane_layout_in_window(
                     "defaultEffort": "medium"
                 }),
             ],
+            dropped_models: None,
         },
         ProviderInfo {
             id: "codex".to_string(),
@@ -11030,6 +11062,7 @@ pub fn measure_settings_pane_layout_in_window(
                 "defaultEffort": "high",
                 "isDefault": true
             })],
+            dropped_models: None,
         },
     ];
     let sample_projects = vec![Project {
@@ -11887,6 +11920,7 @@ mod tests {
             discovery_error: None,
             supports_effort: true,
             models: vec![model("first", false), model("default", true)],
+            dropped_models: Default::default(),
         };
         let choice = |id| SettingsPane::role_choice(&[&provider], "alpha", id);
         assert_eq!(choice(None).unwrap().model.as_deref(), Some("default"));
@@ -12482,6 +12516,7 @@ mod tests {
                 json!({ "id": "large", "label": "Large" }),
                 json!({ "id": "small", "label": "Small" }),
             ],
+            dropped_models: None,
         };
         let infos = [
             info("future-c", json!({})),

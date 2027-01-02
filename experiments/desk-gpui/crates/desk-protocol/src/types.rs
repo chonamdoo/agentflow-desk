@@ -1286,6 +1286,136 @@ impl LiveStreamSupport {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DroppedModelsSummary {
+    #[serde(default)]
+    pub count: usize,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+}
+
+impl DroppedModelsSummary {
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn push_reason(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self.reasons.iter().any(|existing| existing == trimmed) {
+            self.reasons.push(trimmed.to_string());
+        }
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.count = self.count.saturating_add(other.count);
+        for reason in other.reasons {
+            self.push_reason(&reason);
+        }
+    }
+}
+
+fn parse_dropped_models_value(value: &Value) -> DroppedModelsSummary {
+    let mut out = DroppedModelsSummary::default();
+    match value {
+        Value::Array(items) => {
+            out.count = items.len();
+            for item in items {
+                match item {
+                    Value::String(s) => out.push_reason(s),
+                    Value::Object(obj) => {
+                        for key in ["reason", "message", "error", "code"] {
+                            if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                                out.push_reason(s);
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Value::Object(map) => {
+            let mut items_len = 0usize;
+            for key in ["items", "models", "entries"] {
+                if let Some(arr) = map.get(key).and_then(Value::as_array) {
+                    items_len = items_len.max(arr.len());
+                    for item in arr {
+                        match item {
+                            Value::String(s) => out.push_reason(s),
+                            Value::Object(obj) => {
+                                for rkey in ["reason", "message", "error", "code"] {
+                                    if let Some(s) = obj.get(rkey).and_then(Value::as_str) {
+                                        out.push_reason(s);
+                                        break;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if let Some(arr) = map.get("reasons").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        out.push_reason(s);
+                    }
+                }
+            }
+            for key in ["reason", "message", "error"] {
+                if let Some(s) = map.get(key).and_then(Value::as_str) {
+                    out.push_reason(s);
+                }
+            }
+            let explicit_count = ["count", "droppedCount", "omittedCount", "skippedCount"]
+                .iter()
+                .find_map(|key| map.get(*key).and_then(Value::as_u64))
+                .map(|n| n as usize)
+                .unwrap_or(0);
+            out.count = explicit_count.max(items_len);
+        }
+        Value::Number(num) => {
+            out.count = num.as_u64().unwrap_or(0) as usize;
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn extract_dropped_models_summary(
+    top_level: Option<&Value>,
+    capabilities: Option<&Value>,
+) -> DroppedModelsSummary {
+    if let Some(value) = top_level {
+        let parsed = parse_dropped_models_value(value);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    if let Some(caps) = capabilities.and_then(Value::as_object) {
+        for key in [
+            "droppedModels",
+            "omittedModels",
+            "skippedModels",
+            "dropped_models",
+            "omitted_models",
+            "skipped_models",
+        ] {
+            if let Some(value) = caps.get(key) {
+                let parsed = parse_dropped_models_value(value);
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+        }
+    }
+    DroppedModelsSummary::default()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderInfo {
@@ -1295,9 +1425,23 @@ pub struct ProviderInfo {
     pub capabilities: Value,
     #[serde(default)]
     pub models: Vec<Value>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "omittedModels",
+        alias = "skippedModels",
+        alias = "dropped_models",
+        alias = "omitted_models",
+        alias = "skipped_models"
+    )]
+    pub dropped_models: Option<Value>,
 }
 
 impl ProviderInfo {
+    pub fn dropped_models_summary(&self) -> DroppedModelsSummary {
+        extract_dropped_models_summary(self.dropped_models.as_ref(), Some(&self.capabilities))
+    }
+
     pub fn subagents_capability(&self) -> Option<bool> {
         self.capabilities.get("subagents").and_then(Value::as_bool)
     }

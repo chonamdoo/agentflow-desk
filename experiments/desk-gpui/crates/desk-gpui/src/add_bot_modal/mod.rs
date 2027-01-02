@@ -1622,6 +1622,7 @@ impl AddBotModalState {
                 discovery_status: None,
                 discovery_error: None,
                 models: Vec::new(),
+                dropped_models: Default::default(),
             })
             .collect()
     }
@@ -9728,6 +9729,7 @@ mod tests {
                     default_effort: Some("high".to_string()),
                     is_default: true,
                 }],
+                dropped_models: Default::default(),
             },
             PickerProvider {
                 id: "agy".to_string(),
@@ -9736,6 +9738,7 @@ mod tests {
                 discovery_status: Some("pending".to_string()),
                 discovery_error: None,
                 models: Vec::new(),
+                dropped_models: Default::default(),
             },
         ]);
 
@@ -9788,6 +9791,7 @@ mod tests {
                     default_effort: Some("high".to_string()),
                     is_default: true,
                 }],
+                dropped_models: Default::default(),
             },
             PickerProvider {
                 id: "agy".to_string(),
@@ -9817,6 +9821,7 @@ mod tests {
                         is_default: false,
                     },
                 ],
+                dropped_models: Default::default(),
             },
         ]);
 
@@ -9842,6 +9847,7 @@ mod tests {
             discovery_status: Some("failed".to_string()),
             discovery_error: Some("agy cli error".to_string()),
             models: Vec::new(),
+            dropped_models: Default::default(),
         }]);
         assert_eq!(state.pending_model_refresh_provider_id("agy"), None);
         assert_eq!(
@@ -9871,6 +9877,7 @@ mod tests {
             discovery_status: Some("live".to_string()),
             discovery_error: None,
             models: Vec::new(),
+            dropped_models: Default::default(),
         }]));
         assert!(!state.is_subagent_provider_refreshing("agy"));
 
@@ -9895,6 +9902,7 @@ mod tests {
                     default_effort: Some("medium".to_string()),
                     is_default: true,
                 }],
+                dropped_models: Default::default(),
             },
             PickerProvider {
                 id: "agy".to_string(),
@@ -9903,6 +9911,7 @@ mod tests {
                 discovery_status: Some("pending".to_string()),
                 discovery_error: None,
                 models: Vec::new(),
+                dropped_models: Default::default(),
             },
         ]);
         let saved_cfg = BotSubagentConfig {

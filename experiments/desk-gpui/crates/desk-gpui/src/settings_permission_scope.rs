@@ -2692,6 +2692,7 @@ mod tests {
             discovery_status: None,
             discovery_error: None,
             models: Vec::new(),
+            dropped_models: Default::default(),
         }]
     }
 

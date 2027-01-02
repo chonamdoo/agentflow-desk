@@ -6124,6 +6124,7 @@ mod tests {
                     "defaultEffort": "medium",
                     "isDefault": true
                 })],
+                dropped_models: None,
             },
             desk_protocol::ProviderInfo {
                 id: "agy".to_string(),
@@ -6139,6 +6140,7 @@ mod tests {
                     "defaultEffort": "high",
                     "isDefault": true
                 })],
+                dropped_models: None,
             },
         ]);
         state.set_picker_providers(providers);
@@ -6783,6 +6785,7 @@ routes:
                     "efforts": ["low", "medium", "high", "max"],
                     "defaultEffort": "medium"
                 })],
+                dropped_models: None,
             },
         ]));
         state.clone_builtin_template("core-stage1");
@@ -6909,6 +6912,7 @@ routes:
                     "efforts": ["medium", "high", "max"],
                     "defaultEffort": "medium"
                 })],
+                dropped_models: None,
             },
         ]));
         state.clone_builtin_template("core-stage1");

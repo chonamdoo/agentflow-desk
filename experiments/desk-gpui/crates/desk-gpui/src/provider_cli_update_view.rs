@@ -639,11 +639,19 @@ pub fn render_provider_cli_update_row(
     let lookup_supported = state.provider_supports_cli_lookup(provider_id);
     let auto_update_supported =
         state.cli_auto_update_available && state.provider_supports_cli_auto_update(provider_id);
+    let error_text = state.cli_update_errors.get(provider_id).map(String::as_str);
+    let check_failed = !is_updating && error_text.is_some();
     let (check_label, check_tone) = if !lookup_supported {
         (
             lang.text("최신 버전 조회 미지원", "Latest version lookup unsupported")
                 .to_string(),
             StatusTone::Idle,
+        )
+    } else if check_failed {
+        (
+            lang.text("버전 확인 실패", "Version check failed")
+                .to_string(),
+            StatusTone::Failed,
         )
     } else {
         check_status_label_and_tone(check_status, status.latest_version.as_deref(), lang)
@@ -656,7 +664,6 @@ pub fn render_provider_cli_update_row(
     let auto_saving = state.cli_auto_update_saving.contains(provider_id);
     let install_confirm_pending = state.cli_update_pending_confirm.as_deref() == Some(provider_id);
     let consent_pending = state.cli_auto_update_pending_consent.as_deref() == Some(provider_id);
-    let error_text = state.cli_update_errors.get(provider_id).map(String::as_str);
     let reinstalling_root = state.cli_reinstalling_root.as_deref();
 
     let mut title_group = div()
@@ -696,10 +703,13 @@ pub fn render_provider_cli_update_row(
         );
     }
 
-    if matches!(
-        check_status,
-        ProviderCliUpdateCheckStatus::Unavailable | ProviderCliUpdateCheckStatus::Unknown
-    ) {
+    if !lookup_supported
+        || (!check_failed
+            && matches!(
+                check_status,
+                ProviderCliUpdateCheckStatus::Unavailable | ProviderCliUpdateCheckStatus::Unknown
+            ))
+    {
         title_group = title_group.child(
             div()
                 .text_size(px(type_scale::XS3))
@@ -1512,12 +1522,14 @@ mod tests {
                     display_name: "Claude".into(),
                     capabilities: Default::default(),
                     models: Vec::new(),
+                    dropped_models: None,
                 },
                 ProviderInfo {
                     id: "codex".into(),
                     display_name: "Codex".into(),
                     capabilities: Default::default(),
                     models: Vec::new(),
+                    dropped_models: None,
                 },
             ],
             cli_update_available: true,
@@ -1650,6 +1662,7 @@ mod tests {
                 display_name: "Codex".into(),
                 capabilities: Default::default(),
                 models: Vec::new(),
+                dropped_models: None,
             }],
             cli_update_available: true,
             cli_auto_update_available: true,

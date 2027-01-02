@@ -989,6 +989,7 @@ mod tests {
             discovery_status: Some(status.into()),
             discovery_error: None,
             models: vec![model("first", false), model("default", true)],
+            dropped_models: Default::default(),
         }
     }
 

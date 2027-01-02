@@ -5215,12 +5215,14 @@ mod tests {
                     display_name: "Claude".to_string(),
                     capabilities: Value::Null,
                     models: vec![json!({ "id": "opus" })],
+                    dropped_models: None,
                 },
                 ProviderInfo {
                     id: "codex".to_string(),
                     display_name: "Codex".to_string(),
                     capabilities: Value::Null,
                     models: Vec::new(),
+                    dropped_models: None,
                 },
             ],
             accounts: vec![
@@ -6524,12 +6526,14 @@ exit 1
                     display_name: "Claude".to_string(),
                     capabilities: Default::default(),
                     models: Vec::new(),
+                    dropped_models: None,
                 },
                 ProviderInfo {
                     id: "codex".to_string(),
                     display_name: "Codex".to_string(),
                     capabilities: Default::default(),
                     models: Vec::new(),
+                    dropped_models: None,
                 },
             ],
             ..Default::default()
@@ -7058,12 +7062,14 @@ exit 1
                     display_name: "Acme AI".to_string(),
                     capabilities: Default::default(),
                     models: Vec::new(),
+                    dropped_models: None,
                 },
                 ProviderInfo {
                     id: "unregistered".to_string(),
                     display_name: "Unregistered".to_string(),
                     capabilities: Default::default(),
                     models: Vec::new(),
+                    dropped_models: None,
                 },
             ],
             ..Default::default()
