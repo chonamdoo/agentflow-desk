@@ -100,7 +100,7 @@ public struct AppUpdateView: View {
                 )
 
                 if let connection {
-                    ProviderCliUpdateReadOnlySection(connection: connection)
+                    ProviderCliUpdateReadOnlySection(connection: connection, isOnline: isOnline)
                         .accessibilityIdentifier("app-update-host-cli-readonly-card")
                 } else {
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {

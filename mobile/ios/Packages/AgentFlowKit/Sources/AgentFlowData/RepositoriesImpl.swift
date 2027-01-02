@@ -1424,6 +1424,10 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     }
 
     public func fetchComposerModels(for target: ComposerModelTarget) async throws -> [ComposerModel] {
+        try await fetchComposerModelCatalog(for: target).models
+    }
+
+    public func fetchComposerModelCatalog(for target: ComposerModelTarget) async throws -> ComposerModelCatalog {
         let (profile, token) = try await activeContext()
         let path: String
         switch target {
@@ -1431,7 +1435,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         case .session(let id): path = "/api/sessions/\(try encodedSegment(id, field: "sessionId"))/chat-models"
         }
         let catalog: ComposerCatalogDTO = try await apiClient.get(baseURL: profile.baseURL, path: path, bearerToken: token)
-        return catalog.models
+        return catalog.catalog
     }
 
     public func fetchModelPreferences() async throws -> ModelPreferences {

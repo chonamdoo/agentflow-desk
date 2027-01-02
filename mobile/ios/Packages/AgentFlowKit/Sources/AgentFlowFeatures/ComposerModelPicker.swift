@@ -1041,7 +1041,12 @@ struct ComposerModelPreferenceCache: Equatable {
 
 enum ComposerModelLoadOutcome: Equatable {
     case ignored
-    case success(models: [ComposerModel], preferences: ModelPreferences?, reconciledSelection: ComposerModel?)
+    case success(
+        models: [ComposerModel],
+        omitted: ComposerOmittedModelsInfo?,
+        preferences: ModelPreferences?,
+        reconciledSelection: ComposerModel?
+    )
     case notFound
     case failure(message: String)
 }
@@ -1050,18 +1055,21 @@ struct ComposerModelLoadState: Equatable {
     private(set) var activeScope: ProviderDirectoryScope?
     private(set) var activeTarget: ComposerModelTarget?
     private(set) var models: [ComposerModel]?
+    private(set) var omitted: ComposerOmittedModelsInfo?
     private(set) var error: String?
 
     mutating func reset() {
         activeScope = nil
         activeTarget = nil
         models = nil
+        omitted = nil
         error = nil
     }
 
     mutating func beginLoad(scope: ProviderDirectoryScope?, target: ComposerModelTarget? = nil) {
         if activeScope != scope || activeTarget != target {
             models = nil
+            omitted = nil
         }
         activeScope = scope
         activeTarget = target
@@ -1069,9 +1077,15 @@ struct ComposerModelLoadState: Equatable {
     }
 
     @discardableResult
-    mutating func applySuccess(scope: ProviderDirectoryScope?, target: ComposerModelTarget? = nil, models: [ComposerModel]) -> Bool {
+    mutating func applySuccess(
+        scope: ProviderDirectoryScope?,
+        target: ComposerModelTarget? = nil,
+        models: [ComposerModel],
+        omitted: ComposerOmittedModelsInfo? = nil
+    ) -> Bool {
         guard activeScope == scope, activeTarget == target else { return false }
         self.models = models
+        self.omitted = omitted
         self.error = nil
         return true
     }
@@ -1080,6 +1094,7 @@ struct ComposerModelLoadState: Equatable {
     mutating func applyNotFound(scope: ProviderDirectoryScope?, target: ComposerModelTarget? = nil) -> Bool {
         guard activeScope == scope, activeTarget == target else { return false }
         self.models = []
+        self.omitted = nil
         self.error = nil
         return true
     }
@@ -1096,8 +1111,8 @@ struct ComposerModelLoadState: Equatable {
         switch outcome {
         case .ignored:
             return false
-        case .success(let models, _, _):
-            return applySuccess(scope: scope, target: target, models: models)
+        case .success(let models, let omitted, _, _):
+            return applySuccess(scope: scope, target: target, models: models, omitted: omitted)
         case .notFound:
             return applyNotFound(scope: scope, target: target)
         case .failure(let message):
@@ -1147,7 +1162,7 @@ struct ComposerModelPicker: View {
         isCurrent: () -> Bool
     ) async -> ComposerModelLoadOutcome {
         do {
-            async let modelsTask = repository.fetchComposerModels(for: target)
+            async let catalogTask = repository.fetchComposerModelCatalog(for: target)
             async let preferencesTask: ModelPreferences? = {
                 do {
                     return try await repository.fetchModelPreferences()
@@ -1155,7 +1170,8 @@ struct ComposerModelPicker: View {
                     return nil
                 }
             }()
-            let loaded = try await modelsTask
+            let catalog = try await catalogTask
+            let loaded = catalog.models
             let fetchedPreferences = await preferencesTask
             guard !Task.isCancelled, isCurrent() else { return .ignored }
             let activePreferences = fetchedPreferences ?? cachedPreferences
@@ -1167,7 +1183,12 @@ struct ComposerModelPicker: View {
                 currentAccountId: currentAccountId
             )
             let reconciled = ComposerModelFormatters.reconcileSelection(selection, catalog: loaded)
-            return .success(models: visible, preferences: fetchedPreferences, reconciledSelection: reconciled)
+            return .success(
+                models: visible,
+                omitted: catalog.omitted,
+                preferences: fetchedPreferences,
+                reconciledSelection: reconciled
+            )
         } catch DomainError.serverRefused(let code, _) where code == "http_404" {
             guard !Task.isCancelled, isCurrent() else { return .ignored }
             return .notFound
@@ -1250,6 +1271,7 @@ struct ComposerModelPicker: View {
                 autonomy: autonomy,
                 selection: $selection,
                 models: loadState.models,
+                omittedModels: loadState.omitted,
                 error: loadState.error,
                 accountDirectory: effectiveDirectory,
                 onClose: { presented = false }
@@ -1282,7 +1304,7 @@ struct ComposerModelPicker: View {
                     isCurrent: { connectionScope == requestScope && target == requestTarget }
                 )
                 guard loadState.apply(outcome, scope: requestScope, target: requestTarget) else { return }
-                if case .success(_, let fetchedPreferences, let reconciled) = outcome {
+                if case .success(_, _, let fetchedPreferences, let reconciled) = outcome {
                     if let fetchedPreferences {
                         preferenceCache.store(fetchedPreferences, for: requestScope)
                     }
@@ -1411,6 +1433,7 @@ struct ComposerModelSheet: View {
     let autonomy: SessionAutonomy?
     @Binding var selection: ComposerModel?
     let models: [ComposerModel]?
+    var omittedModels: ComposerOmittedModelsInfo? = nil
     let error: String?
     var accountDirectory: ComposerAccountDirectory = .unloaded
     let onClose: () -> Void
@@ -1425,6 +1448,7 @@ struct ComposerModelSheet: View {
         autonomy: SessionAutonomy?,
         selection: Binding<ComposerModel?>,
         models: [ComposerModel]?,
+        omittedModels: ComposerOmittedModelsInfo? = nil,
         error: String?,
         accountDirectory: ComposerAccountDirectory = .unloaded,
         onClose: @escaping () -> Void
@@ -1438,6 +1462,7 @@ struct ComposerModelSheet: View {
         self.autonomy = autonomy
         self._selection = selection
         self.models = models
+        self.omittedModels = omittedModels
         self.error = error
         self.accountDirectory = accountDirectory
         self.onClose = onClose
@@ -1881,9 +1906,19 @@ struct ComposerModelSheet: View {
                     Text(emptyMessage(tab: tab))
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
+                        .fixedSize(horizontal: false, vertical: true)
                         .padding(AgentFlowSpace.u3)
                         .accessibilityIdentifier("composer-model-empty")
                 }
+            }
+            if let omittedNotice = omittedModels?.noticeTextKo {
+                Text(verbatim: omittedNotice)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, AgentFlowSpace.u2)
+                    .padding(.vertical, AgentFlowSpace.u1)
+                    .accessibilityIdentifier("composer-model-omitted-notice")
             }
             ForEach(Array(shown.enumerated()), id: \.element.id) { index, group in
                 let dedupedModels = group.models.filter { model in
@@ -2174,6 +2209,13 @@ struct ComposerModelSheet: View {
                         .accessibilityElement(children: .contain)
                         .accessibilityIdentifier("composer-option-speed-list")
                     }
+                } else if hasPickedModel {
+                    NaraUnavailableFeatureRow(
+                        title: "속도",
+                        reason: "이 모델은 응답 속도 선택을 지원하지 않아요.",
+                        systemImage: "bolt"
+                    )
+                    .accessibilityIdentifier("composer-option-speed-unavailable")
                 }
                 Button {
                     showsPermissionDetail.toggle()

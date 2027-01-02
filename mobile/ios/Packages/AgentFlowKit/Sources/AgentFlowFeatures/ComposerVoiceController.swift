@@ -50,10 +50,27 @@ public enum VoiceProcessingLocationNotice {
     }
 
     public static func text(for locale: Locale = .autoupdatingCurrent) -> String {
+        let koreanSupported = isKoreanSpeechSupported()
         if isEnglish(locale: locale) {
-            return "Processing location: iOS speech recognition (on-device-only mode is not set; audio may leave this device)."
+            let koreanNote = koreanSupported
+                ? "Korean recognition is supported."
+                : "Korean recognition may be unavailable on this device."
+            return "Processing location: iOS speech recognition (on-device-only mode is not set; audio may leave this device). \(koreanNote)"
         }
-        return "처리 위치: iOS 음성 인식 (기기 내 전용 미설정 · 기기 밖 전송 가능)"
+        let koreanNote = koreanSupported
+            ? "한국어 인식을 지원합니다."
+            : "이 기기에서는 한국어 인식이 지원되지 않을 수 있어요."
+        return "처리 위치: iOS 음성 인식 (기기 내 전용 미설정 · 기기 밖 전송 가능) · \(koreanNote)"
+    }
+
+    public static func isKoreanSpeechSupported() -> Bool {
+        #if os(iOS)
+        return SFSpeechRecognizer.supportedLocales().contains {
+            $0.language.languageCode == .korean
+        }
+        #else
+        return true
+        #endif
     }
 
     private static func isEnglish(locale: Locale) -> Bool {

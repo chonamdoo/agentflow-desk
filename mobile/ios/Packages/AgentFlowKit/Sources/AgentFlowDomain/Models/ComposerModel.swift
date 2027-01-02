@@ -489,3 +489,65 @@ public protocol SessionCompactionPolicyRepository: Sendable {
     ) async throws
     func compactSessionNow(for scope: ComposerUsageScope) async throws
 }
+
+public struct ComposerOmittedModelsInfo: Hashable, Sendable {
+    public let count: Int
+    public let reasons: [String]
+
+    public init(count: Int, reasons: [String] = []) {
+        self.count = max(0, count)
+        var unique: [String] = []
+        for raw in reasons {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !unique.contains(trimmed) {
+                unique.append(trimmed)
+            }
+        }
+        self.reasons = unique
+    }
+
+    public var noticeTextKo: String? {
+        guard count > 0 else { return nil }
+        let labels = reasons.map(Self.reasonLabelKo).filter { !$0.isEmpty }
+        if labels.isEmpty {
+            return "모델 \(count)개를 목록에서 제외했어요 · 사유를 받지 못했어요"
+        }
+        return "모델 \(count)개를 목록에서 제외했어요 · \(labels.joined(separator: ", "))"
+    }
+
+    public static func reasonLabelKo(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch trimmed.lowercased() {
+        case "invalid_id", "invalid_model_id", "placeholder", "malformed":
+            return "형식 오류"
+        case "unsupported", "not_supported":
+            return "지원하지 않는 모델"
+        case "deprecated", "retired":
+            return "종료된 모델"
+        case "requires_login", "needs_login", "unauthorized":
+            return "로그인 필요"
+        case "billing_inactive":
+            return "결제 중단"
+        case "quota_exhausted", "limit_reached":
+            return "한도 도달"
+        case "disabled", "hidden":
+            return "비활성화됨"
+        default:
+            return trimmed
+        }
+    }
+}
+
+public struct ComposerModelCatalog: Hashable, Sendable {
+    public let models: [ComposerModel]
+    public let omitted: ComposerOmittedModelsInfo?
+
+    public init(models: [ComposerModel], omitted: ComposerOmittedModelsInfo? = nil) {
+        self.models = models
+        if let omitted, omitted.count > 0 {
+            self.omitted = omitted
+        } else {
+            self.omitted = nil
+        }
+    }
+}

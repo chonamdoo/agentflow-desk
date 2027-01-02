@@ -7,18 +7,44 @@ public struct ProviderCliUpdateReadOnlySection: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.providerDirectory) private var providers
     let connection: ConnectionStore
+    let isOnline: Bool
     @State private var result: MobileCliUpdateSummaryResult?
     @State private var isLoading = false
     @State private var loadedHostId: String?
+    @State private var refreshNonce = 0
 
-    public init(connection: ConnectionStore) {
+    public init(connection: ConnectionStore, isOnline: Bool = true) {
         self.connection = connection
+        self.isOnline = isOnline
     }
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-            SectionHeading(text: "제공자 CLI 업데이트 (읽기 전용)")
+            HStack(spacing: AgentFlowSpace.u2) {
+                SectionHeading(text: "제공자 CLI 업데이트 (읽기 전용)")
+                Spacer(minLength: 0)
+                if connection.state.activeProfile != nil {
+                    Button {
+                        refreshNonce &+= 1
+                    } label: {
+                        if isLoading {
+                            ProgressView()
+                                .controlSize(.small)
+                                .frame(width: AgentFlowComponentSize.controlMd, height: AgentFlowComponentSize.controlMd)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
+                                .foregroundStyle(isOnline ? palette.fg2 : palette.fg4)
+                                .frame(width: AgentFlowComponentSize.controlMd, height: AgentFlowComponentSize.controlMd)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!isOnline || isLoading)
+                    .accessibilityLabel("CLI 버전 새로고침")
+                    .accessibilityIdentifier("ios-cli-update-refresh")
+                }
+            }
             NaraNote(
                 message: "컴퓨터에서 관리합니다",
                 reason: ProviderCliUpdateCopy.readOnlyNoticeKo,
@@ -33,6 +59,13 @@ public struct ProviderCliUpdateReadOnlySection: View {
                     tone: .neutral
                 )
                 .accessibilityIdentifier("ios-cli-update-check-on-host")
+            } else if !isOnline {
+                NaraNote(
+                    message: "연결이 끊겨 버전 상태를 확인할 수 없어요",
+                    reason: "연결이 복구되면 다시 확인할 수 있습니다. 확인 실패나 단절 상태를 최신으로 표시하지 않습니다.",
+                    tone: .offline
+                )
+                .accessibilityIdentifier("ios-cli-update-offline")
             } else if isLoading && result == nil {
                 ProgressView("CLI 업데이트 요약 읽는 중")
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -58,20 +91,20 @@ public struct ProviderCliUpdateReadOnlySection: View {
                 case .unsupportedCheckOnHost, nil:
                     NaraNote(
                         message: "컴퓨터에서 확인",
-                        reason: "이 서버에서는 모바일용 CLI 업데이트 요약을 아직 제공하지 않습니다. 연결된 컴퓨터의 설정 → 모델·계정 → CLI 업데이트에서 확인하세요.",
+                        reason: "이 서버에서는 모바일용 CLI 업데이트 요약을 아직 제공하지 않습니다. 연결된 컴퓨터의 설정 → 프로바이더와 계정 → CLI 업데이트에서 확인하세요.",
                         tone: .neutral
                     )
                     .accessibilityIdentifier("ios-cli-update-check-on-host")
                 }
             }
         }
-        .task(id: SummaryRequest(hostId: connection.state.activeProfile?.id, providers: providers)) {
+        .task(id: SummaryRequest(hostId: connection.state.activeProfile?.id, providers: providers, isOnline: isOnline, refreshNonce: refreshNonce)) {
             await loadSummary()
         }
         .onChange(of: connection.state.activeProfile?.id) { _, nextId in
             if nextId != loadedHostId {
                 result = nil
-                isLoading = nextId != nil
+                isLoading = nextId != nil && isOnline
             }
         }
         .foregroundStyle(palette.fg)
@@ -80,15 +113,22 @@ public struct ProviderCliUpdateReadOnlySection: View {
     private struct SummaryRequest: Equatable {
         let hostId: String?
         let providers: ProviderDirectory
+        let isOnline: Bool
+        let refreshNonce: Int
     }
 
     @MainActor
     private func loadSummary() async {
-        guard let activeId = connection.state.activeProfile?.id,
+        guard isOnline,
+              let activeId = connection.state.activeProfile?.id,
               let client = connection.state.workspace else {
-            result = nil
-            loadedHostId = nil
-            isLoading = false
+            if !isOnline {
+                isLoading = false
+            } else {
+                result = nil
+                loadedHostId = nil
+                isLoading = false
+            }
             return
         }
         isLoading = true

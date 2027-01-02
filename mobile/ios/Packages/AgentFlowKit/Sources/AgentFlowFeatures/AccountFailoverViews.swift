@@ -457,6 +457,23 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
                     .buttonStyle(SurfaceSecondaryButtonStyle())
                     .frame(minHeight: AgentFlowComponentSize.composerButton)
                     .accessibilityIdentifier("connected-account-add-\(slice.provider.wire)")
+            } else if !slice.usesLogin {
+                NaraUnavailableFeatureRow(
+                    title: "계정 추가",
+                    reason: ProviderDirectory.noLoginNotice,
+                    systemImage: "person.badge.plus"
+                )
+                .accessibilityIdentifier("connected-account-add-unavailable-\(slice.provider.wire)")
+            } else if canManageAccounts,
+                      slice.hasReportedCapabilities,
+                      !(multiAccountLoginAvailable && slice.capabilities.supportsMultiAccount),
+                      !accounts.isEmpty {
+                NaraUnavailableFeatureRow(
+                    title: "계정 추가",
+                    reason: "단일 로그인만 지원해 추가 계정을 등록할 수 없어요.",
+                    systemImage: "person.badge.plus"
+                )
+                .accessibilityIdentifier("connected-account-add-unavailable-\(slice.provider.wire)")
             }
         }
         .padding(AgentFlowSpace.u3)

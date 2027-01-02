@@ -1091,8 +1091,53 @@ public struct SendSessionMessageResponseDTO: Decodable, Sendable {
     public let duplicate: Bool?
 }
 
+struct ComposerOmittedModelEntryDTO: Decodable {
+    let reason: String?
+    let code: String?
+    let message: String?
+
+    var bestReason: String? {
+        [message, reason, code]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+    }
+}
+
 struct ComposerCatalogDTO: Decodable {
     let models: [ComposerModel]
+    let omittedModels: [ComposerOmittedModelEntryDTO]?
+    let skippedModels: [ComposerOmittedModelEntryDTO]?
+    let droppedModels: [ComposerOmittedModelEntryDTO]?
+    let omittedCount: Int?
+    let skippedCount: Int?
+    let droppedCount: Int?
+    let omittedReason: String?
+    let skippedReason: String?
+    let droppedReason: String?
+    let omittedReasons: [String]?
+    let skippedReasons: [String]?
+    let droppedReasons: [String]?
+
+    var catalog: ComposerModelCatalog {
+        let entries = (omittedModels ?? []) + (skippedModels ?? []) + (droppedModels ?? [])
+        let explicitCount = max(omittedCount ?? 0, max(skippedCount ?? 0, droppedCount ?? 0))
+        let totalCount = max(explicitCount, entries.count)
+        guard totalCount > 0 else {
+            return ComposerModelCatalog(models: models, omitted: nil)
+        }
+        var reasons: [String] = []
+        if let omittedReason, !omittedReason.isEmpty { reasons.append(omittedReason) }
+        if let skippedReason, !skippedReason.isEmpty { reasons.append(skippedReason) }
+        if let droppedReason, !droppedReason.isEmpty { reasons.append(droppedReason) }
+        if let omittedReasons { reasons.append(contentsOf: omittedReasons) }
+        if let skippedReasons { reasons.append(contentsOf: skippedReasons) }
+        if let droppedReasons { reasons.append(contentsOf: droppedReasons) }
+        reasons.append(contentsOf: entries.compactMap(\.bestReason))
+        return ComposerModelCatalog(
+            models: models,
+            omitted: ComposerOmittedModelsInfo(count: totalCount, reasons: reasons)
+        )
+    }
 }
 
 public struct ComposerSelectionDTO: Encodable, Sendable {
