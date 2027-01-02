@@ -588,3 +588,71 @@ remove_when = "AI 작성 PR의 소스 grep·상수 자기비교 시험이 세 �
 [rules.fixtures]
 positive = ".agent-flow/checks/fixtures/no-test-source-antipattern/positive"
 negative = ".agent-flow/checks/fixtures/no-test-source-antipattern/negative"
+
+[[rules]]
+id = "workflow-trial-no-live-dispatch-or-af"
+kind = "graph_adapter"
+mode = "blocking"
+enabled = true
+description = "U18 workflow_trial 모듈은 운영 발송, 외부 커넥터, 라이브 워크플로 실행기 및 af 위임 모듈에 의존하지 않는다 (#5286)"
+command = [".agent-flow/checks/rust-module-graph.sh"]
+timeout_sec = 30
+graph_policy = "layer_deny"
+from_modules = [
+    "af_desk_server::workflow_trial",
+    "af_desk_server::workflow_trial::*",
+    "af_desk_routes::workflow_trial",
+    "af_desk_routes::workflow_trial::*",
+]
+deny_targets = [
+    "af_desk_server::features::af_cli",
+    "af_desk_server::features::af_cli::*",
+    "af_desk_routes::features::af_cli",
+    "af_desk_routes::features::af_cli::*",
+    "af_desk_server::af_exec",
+    "af_desk_server::af_exec::*",
+    "af_desk_routes::af_exec",
+    "af_desk_routes::af_exec::*",
+    "af_desk_server::send_execute",
+    "af_desk_server::send_execute::*",
+    "af_desk_routes::send_execute",
+    "af_desk_routes::send_execute::*",
+    "af_desk_server::phone_send",
+    "af_desk_server::phone_send::*",
+    "af_desk_routes::phone_send",
+    "af_desk_routes::phone_send::*",
+    "af_desk_server::routes_batch3::outbound_delivery",
+    "af_desk_server::routes_batch3::outbound_delivery::*",
+    "af_desk_routes::routes_batch3::outbound_delivery",
+    "af_desk_routes::routes_batch3::outbound_delivery::*",
+    "af_desk_server::personal_connections",
+    "af_desk_server::personal_connections::*",
+    "af_desk_routes::personal_connections",
+    "af_desk_routes::personal_connections::*",
+    "af_desk_server::routes_batch3::channels_connectors",
+    "af_desk_server::routes_batch3::channels_connectors::*",
+    "af_desk_routes::routes_batch3::channels_connectors",
+    "af_desk_routes::routes_batch3::channels_connectors::*",
+    "af_desk_server::routes_batch3::connectors_runtime",
+    "af_desk_server::routes_batch3::connectors_runtime::*",
+    "af_desk_routes::routes_batch3::connectors_runtime",
+    "af_desk_routes::routes_batch3::connectors_runtime::*",
+    "af_desk_server::routes_batch3::channels_ops",
+    "af_desk_server::routes_batch3::channels_ops::*",
+    "af_desk_routes::routes_batch3::channels_ops",
+    "af_desk_routes::routes_batch3::channels_ops::*",
+    "af_desk_server::workflow_runtime::executor",
+    "af_desk_server::workflow_runtime::executor::*",
+    "af_desk_routes::workflow_runtime::executor",
+    "af_desk_routes::workflow_runtime::executor::*",
+    "af_desk_server::workflow_runtime::triggers",
+    "af_desk_server::workflow_runtime::triggers::*",
+    "af_desk_routes::workflow_runtime::triggers",
+    "af_desk_routes::workflow_runtime::triggers::*",
+]
+transitive = true
+origin = "issue-5286"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/workflow-trial-no-live-dispatch-or-af/positive"
+negative = ".agent-flow/checks/fixtures/workflow-trial-no-live-dispatch-or-af/negative"
