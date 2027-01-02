@@ -95,8 +95,9 @@ cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpu
 | **RT-7** | 라이브 모델 탐색 후 `GET /api/snapshot` 계약 파싱 | 백그라운드 라이브 모델 탐색 완료 후(Codex raw `ultra` 등 신규 effort 값, 홈 러너 미연결 `responsive`/`capabilities`, `claude`/`codex` agent-config root 포함) Web 클라이언트 로드 | `app/packages/contracts` `Snapshot.safeParse`와 `agent-config` 파싱이 오류 없이 통과하고 UI 설정 변경·저장이 정상 동작한다. |
 | **RT-8** | 팀 결과가 빠진 채 끝난 턴의 알림과 작업 요청 (#5062) | 화면을 연 채 팀원을 띄운 작업 턴이 결과를 낸 뒤, ① 후속 답 없이 끝남 ② 실패하거나 멈춤 ③ 줄 선 다음 턴에서만 팀 결과가 빠짐 (`pm_work_tasks_e2e`의 `a_result_handed_in_without_its_team_is_told_and_not_counted`, `only_the_turn_that_lost_its_team_loses_its_request`) | ①은 새로고침 없이 답 **아래**에 `팀 결과가 빠졌을 수 있어요`가 보이고 그 턴의 요청을 거둔다. ②도 요청을 거두며, 팀이 없던 턴의 요청은 남는다. ③에서 앞 턴의 요청은 그대로 승인할 수 있다. 팀이 도는 턴의 요청은 `409 team_still_working`이다. |
 | **RT-9** | 팀원까지 합친 사용량과 끊긴 턴 (#4988) | 팀원을 띄운 턴에서 대화의 사용량을 연 채 ① 도는 중에 본다 ② 정상으로 끝난다 ③ 도는 중에 서버를 강제로 끄고 다시 켠 뒤 이어 한다 ④ 멈춘다 ⑤ `agy` 봇이 답하는 방을 멈춘다 (`pm_team_usage_e2e`) | ① 도는 값에 `약`이 붙고 까닭이 한 줄 보인다. ② 확정값 하나로 바뀌고 `약`이 사라진다. 팀원 몫을 두 번 더하지 않는다. ③ 꺼지기 전의 몫이 남고, 다음 턴은 늘어난 만큼만 더하며, `약`은 남는다. ④·⑤ 그때까지 쓴 값이 `0`으로 바뀌지 않고 `약`이 붙는다. |
+| **RT-10** | 보드와 PM 요약의 팀원 수와 팀 상태 (#4991) | ① 작업이 0개인 PM 대화에서 팀원을 띄운다 ② 같은 팀원이 다음 턴에 다시 나온다 ③ 끝난 팀원의 늦은 진행이 온다 ④ 작업 세션이 팀원을 띄운다 ⑤ 팀이 없는 대화를 연다 (`pm_work_tasks_e2e`의 `one_team_count_reaches_the_list_the_summary_and_the_notice_even_without_tasks`) | ①·④ 목록, 대화 상세, PM 요약의 수와 상태가 같고 알림의 `revision`이 목록과 같다. ② 한 번만 센다. ③ 끝난 팀원이 일하는 중으로 돌아가지 않는다. ⑤ `team`은 `null`이고 PM 요약에 팀 줄이 없다. 다른 프로젝트의 휴대폰은 `404`, 잘못된 토큰은 `401`이다. |
 
-- [ ] **RT-1 ~ RT-9** GPUI, Web, Server 실시간 동기화 회귀 검증 통과
+- [ ] **RT-1 ~ RT-10** GPUI, Web, Server 실시간 동기화 회귀 검증 통과
 
 ---
 
@@ -259,3 +260,16 @@ macOS 릴리스 직전과 직후에 순서대로 확인한다.
 |---|---|---|---|
 | **G5015-1** | `read_only` 세션·봇·방·PM에서 웹 검색 허용 및 쓰기 거절 | `ResolvedPermission::allows_read_only_web_search` → `providers/{claude,codex,grok}.rs`, `agy_acp.rs`, `agy_acp/grok_session.rs` | Claude는 `--tools Read,Grep,Glob,WebSearch,WebFetch`, `--allowedTools`에 `WebSearch,WebFetch`를 포함하고 `Edit|Write|Bash`를 제외하며, `--permission-mode dontAsk`는 세션·PM·`AfWorker`, 그리고 MCP가 붙은 봇·룸(및 무인 거절 실행)에 적용된다. Codex는 `--search`와 `--sandbox read-only`를 유지한다. Grok은 `allows_read_only_web_search()`를 통해 `--disable-web-search`와 `WebSearch`/`WebFetch` 거부를 내리고 `--deny Bash|Edit|MCPTool`, `--no-subagents`, `--sandbox workspace`를 유지한다(단 Grok CLI 기본값은 `features.web_fetch = false`, 실측은 `web_search`만 수행하고 `web_fetch`는 `[미확인]`). AGY는 `plan` 모드와 `READ_ONLY_TOOL_KINDS`에서 `fetch`/`web`을 허용하고 쓰기·실행을 거절한다(`agy` 실CLI는 호스트 미로그인으로 `[미확인]`). |
 | **G5015-2** | `no_tools` 및 `UnattendedReject` 웹 검색 차단 유지 | `ResolvedPermission::allows_read_only_web_search`, `providers/{claude,codex,grok}.rs`, `agy_acp/grok_session.rs` | `NoTools`·`UnattendedReject`에서는 웹 검색 포함 모든 도구가 계속 차단된다(기존 `T3`의 비-`UnattendedReject` HTTP URL 예외 계약만 유지). |
+
+## 16. 대화 예약 연관 경로 회귀 (#5230)
+
+| ID | 점검 항목 | 호출자·공유 경로 | 합격 기준 |
+|---|---|---|---|
+| **G5230-1** | 확인 전 실행 0회와 회차당 턴 1개 | `propose_schedule`·`POST .../schedule-drafts` → `confirm` → `session_schedules.rs` 5초 틱 → `append_host_turn_if_idle` | 제안만으로는 예약이 0개다. 같은 확인을 두 번 보내도 예약은 1개다. 재시작한 뒤 같은 회차가 다시 와도 턴은 늘지 않는다. 놓친 회차는 `missed`로 적고 실행하지 않는다. |
+| **G5230-2** | 권한과 겹침 | `running_auto_turn_origin_autonomy` → `policy_shadow.rs`, `limit_resume.rs`, `restart_continue.rs`, `workspace_isolation.rs` | 확인한 뒤 대화 권한을 넓혀도 예약 턴은 확인 때 권한으로 돈다. 다른 턴이 돌면 정기 회차는 `skipped`, 지금 실행은 `rejected`다. `automations.enabled=false`면 `automations_paused`로 쉰다. 보호 경로 대화도 `read_only`로 확인했으면 돈다. 완료 검사의 `origin_autonomy`도 확인 때 권한이다. 같은 폴더의 두 회차는 하나만 돌고 하나는 `workspace_busy`다. |
+| **G5230-3** | 보관·삭제·복원 | `sessions`·`projects`의 `archived_at` 트리거, `session_delete.rs`, `host_adopt.rs` | 보관하면 멈추고 보관을 풀어도 켜지지 않는다. 켜진 예약이 있는 대화 삭제는 `409`이고, 확인한 `schedulesRevision`이 맞을 때만 함께 지운다. 실행 기록과 `automations`는 남는다. 백업을 되돌리면 `host_restored`로 멈춘다. |
+| **G5230-4** | 대화 사이 분리와 휴대폰 권한 | `session_schedule_routes.rs`, `mobile_project_scope.rs`, `encrypted_remote_ingress.rs` | 다른 대화의 예약 id는 `404`다. `mobile:readonly`는 읽기 `200`, 쓰기 `403`이고 비인증은 `401`이다. |
+| **G5230-5** | 한도 예약 보존과 동시 실행 | `append_host_turn_if_idle`의 `LimitReservation::KeepPending`, `session_schedule_routes.rs` `run_now` | 대기 중인 `session_limit_resumes`·`session_limit_notifications`가 있으면 `limit_resume_waiting`으로 넘기고 행은 남는다. 같은 `지금 실행`을 동시에 두 번 보내면 실행 id가 같고 하나만 재생이다. 옛 `expectedRevision`은 `409`와 `current`다. |
+| **G5230-6** | 시각을 추정하지 않음 | `schedule_text.rs` `stated_clocks` → `read_repeating_schedule`, `session_schedules.rs` `says_whole` | 시각이 둘 이상이거나, 읽지 못하거나, 간격 주기와 함께 있으면 `unsupported_cycle`이다. 날짜만 있으면 `missing_time`이다. 빈 원문, 잘린 숫자, 잘린 `시간`은 `schedule_source_unverified`다. 일상 대화에는 `propose_schedule`만 붙는다. |
+
+실행: `python3 tools/dev-check.py --parallel --wait 240 server -p af-desk-server --test s8_bundle_1 session_schedules_e2e`

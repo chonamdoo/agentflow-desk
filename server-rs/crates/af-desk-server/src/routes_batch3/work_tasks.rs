@@ -253,6 +253,7 @@ async fn task_detail(ctx: &Batch3Context<'_>, snapshot: &WorkSnapshot, task: &Pm
             "request": request,
             "result": task.result,
             "attempts": attempts,
+            "childItems": snapshot.team_members_json(task),
         }),
         ctx.csp_host,
         ctx.skip_csp,
@@ -851,6 +852,34 @@ mod tests {
             body
         }
 
+        fn seed_teammates(&self, session_id: &str, mates: &Value) {
+            self.db
+                .with_conn(|conn| {
+                    for mate in mates.as_array().expect("mates") {
+                        let mut card = mate.clone();
+                        card["kind"] = json!("subagent");
+                        card["childThreadId"] = mate["id"].clone();
+                        let added = conn.execute(
+                            "INSERT INTO items (session_id, id, thread_id, turn_id, position, \
+                             kind, status, data, created_at, updated_at) \
+                             SELECT session_id, ?2, thread_id, id, (SELECT MAX(position) + 1 \
+                             FROM items WHERE session_id = ?1), 'subagent', ?3, ?4, ?5, ?5 \
+                             FROM turns WHERE session_id = ?1 AND status = 'running'",
+                            af_desk_db::rusqlite::params![
+                                session_id,
+                                mate["id"].as_str(),
+                                mate["status"].as_str(),
+                                card.to_string(),
+                                FIXED_TIME
+                            ],
+                        )?;
+                        assert_eq!(added, 1, "{mate}");
+                    }
+                    Ok(())
+                })
+                .expect("teammates");
+        }
+
         fn connect_channels(&self) {
             self.db
                 .create_bot(&json!({
@@ -1410,6 +1439,30 @@ mod tests {
         ] {
             bench.use_tool(&sessions[name], tool, args).await;
         }
+
+        bench
+            .db
+            .append_session_turn_message(
+                &bench.pm,
+                "messages",
+                &json!({ "input": { "text": "팀으로 해 줘" }, "clientMessageId": "team" }),
+                TurnOrigin::Host,
+            )
+            .expect("team turn");
+        bench.seed_teammates(&bench.pm, &json!([
+            { "id": "mate-plan", "description": "자료 나누기", "status": "completed", "summary": "두 묶음으로 나눴어요", "stats": { "totalTokens": 16237 } },
+            { "id": "mate-read", "description": "후기 읽기", "status": "in_progress" },
+        ]));
+        bench.seed_teammates(&sessions["survey"], &json!([
+            { "id": "mate-lead", "description": "조사 진행", "agentType": "coordinator", "status": "in_progress" },
+            { "id": "mate-price", "description": "가격 조사", "agentType": "research", "model": "model", "status": "completed", "summary": "세 곳의 가격을 모았어요", "stats": { "totalTokens": 17959 } },
+            { "id": "mate-review", "description": "후기 조사", "status": "in_progress" },
+            { "id": "mate-visit", "description": "매장 조사", "status": "in_progress", "waiting": "approval" },
+            { "id": "mate-photo", "description": "사진 조사", "status": "in_progress", "waiting": "usage_limit" },
+            { "id": "mate-news", "description": "기사 조사", "status": "failed", "summary": "기사를 열지 못했어요" },
+            { "id": "mate-blog", "description": "블로그 조사", "status": "cancelled" },
+            { "id": "mate-forum", "description": "모임 조사", "status": "cancelled", "unconfirmed": true },
+        ]));
 
         let list_path = format!("/api/sessions/{}/work-tasks", bench.pm);
         let list = bench.read(&list_path).await;

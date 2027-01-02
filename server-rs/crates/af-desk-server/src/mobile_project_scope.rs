@@ -856,6 +856,11 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
         MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
+        "/api/session-schedules",
+        "/api/session-schedules",
+        MobileReadScopePolicy::ProjectScopedFilter,
+    ),
+    route_policy(
         "/api/studios",
         "/api/studios",
         MobileReadScopePolicy::GlobalSafeNoProjectData,
@@ -1856,6 +1861,10 @@ pub const REALTIME_FRAME_POLICIES: &[RealtimeFramePolicyEntry] = &[
     },
     RealtimeFramePolicyEntry {
         frame_type: "work_tasks",
+        policy: RealtimeFrameScopePolicy::PayloadProjectId("/projectId"),
+    },
+    RealtimeFramePolicyEntry {
+        frame_type: "session_schedules",
         policy: RealtimeFrameScopePolicy::PayloadProjectId("/projectId"),
     },
     RealtimeFramePolicyEntry {

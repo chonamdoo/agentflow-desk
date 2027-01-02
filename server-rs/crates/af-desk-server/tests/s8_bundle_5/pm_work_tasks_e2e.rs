@@ -2133,6 +2133,381 @@ fn team(members: &[&str]) -> Value {
     json!({ "type": "system", "subtype": "background_tasks_changed", "tasks": tasks })
 }
 
+fn counts(running: u64, done: u64) -> Value {
+    json!({
+        "running": running, "waiting": 0, "blocked": 0, "done": done,
+        "failed": 0, "cancelled": 0, "unconfirmed": 0,
+    })
+}
+
+#[tokio::test]
+async fn one_team_count_reaches_the_list_the_summary_and_the_notice_even_without_tasks() {
+    let recorded: Value =
+        serde_json::from_str(include_str!("../fixtures/recorded_teams.json")).expect("recording");
+    let recorded = recorded["claude_agents"]["stream"]
+        .as_array()
+        .expect("stream")
+        .clone();
+    let at = |subtype: &str, mate: &str| {
+        let is_row = |row: &Value| row["subtype"] == subtype && row["description"] == mate;
+        recorded.iter().position(is_row).expect("recorded row") + 1
+    };
+    let both_started = at("task_started", "blue");
+    let red_done = at("task_notification", "red");
+    let result_at = recorded
+        .iter()
+        .position(|row| row["type"] == "result")
+        .expect("recorded result");
+    let usage = recorded[result_at]["usage"].clone();
+    let late_red = recorded
+        .iter()
+        .find(|row| row["subtype"] == "task_progress" && row["task_id"] == recorded[5]["task_id"])
+        .expect("recorded progress");
+
+    let fx = Fx::start("team-counts").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let other = fx.project("beta").await;
+    let conversation = format!("/api/sessions/{}", desk.pm);
+    let mut request = format!("ws://127.0.0.1:{}/ws", fx.port())
+        .into_client_request()
+        .expect("ws request");
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {TEST_TOKEN}").parse().expect("header"),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(request).await.expect("ws");
+
+    let alone = fx.tasks(&other).await;
+    assert_eq!(
+        alone["pm"],
+        json!({
+            "answerCount": 0, "latestAnswerAt": null,
+            "children": counts(0, 0), "team": null, "unobserved": [],
+        })
+    );
+
+    fx.rule_with(json!({
+        "when": "둘로 나눠 세어 줘",
+        "steps": [
+            { "emit": recorded[..both_started] },
+            { "hold": "started" },
+            { "emit": recorded[both_started..red_done] },
+            { "emit": [late_red] },
+            { "hold": "red" },
+            { "emit": recorded[red_done..result_at] },
+        ],
+        "usage": usage,
+    }));
+    fx.say(&desk.pm, "둘로 나눠 세어 줘").await;
+    fx.held("started").await;
+    let working = fx
+        .until(&desk, "two teammates work", |view| {
+            view["pm"]["children"] == counts(2, 0)
+        })
+        .await;
+    assert_eq!(working["tasks"], json!([]), "{working}");
+    assert_eq!(working["pm"]["team"]["state"], "running", "{working}");
+    assert_eq!(working["pm"]["team"]["limitTokens"], 1_000_000, "{working}");
+    fx.release("started");
+    fx.held("red").await;
+    fx.until(&desk, "a finished teammate stays finished", |view| {
+        view["pm"]["children"] == counts(1, 1)
+    })
+    .await;
+    fx.release("red");
+    let finished = fx
+        .until(&desk, "the team finished", |view| {
+            view["pm"]["team"]["state"] == "finished"
+        })
+        .await;
+    let spent = |key: &str| usage[key].as_i64().expect("tokens");
+    let used = spent("input_tokens")
+        + spent("output_tokens")
+        + spent("cache_creation_input_tokens")
+        + spent("cache_read_input_tokens") / 10;
+    assert_eq!(finished["pm"]["children"], counts(0, 2), "{finished}");
+    assert_eq!(
+        finished["pm"]["team"],
+        json!({
+            "state": "finished", "stopReason": null, "usedTokens": used,
+            "limitTokens": 1_000_000, "usageComplete": false,
+        })
+    );
+    let ledger = format!("/api/usage/sessions/{}", desk.pm);
+    let ledger = fx.ok(Method::GET, &ledger, None).await;
+    assert_eq!(ledger["usageComplete"], false, "{ledger}");
+    let detail = fx.ok(Method::GET, &conversation, None).await;
+    assert_eq!(detail["workTasks"], finished);
+    let noticed = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let message = ws.next().await.expect("open socket").expect("message");
+            if let Message::Text(text) = message
+                && let Ok(frame) = serde_json::from_str::<Value>(&text)
+                && frame["type"] == "work_tasks"
+                && frame["revision"] == finished["revision"]
+            {
+                return frame;
+            }
+        }
+    })
+    .await
+    .expect("the notice carries the revision of the list");
+    assert_eq!(noticed["sessionId"], desk.pm, "{noticed}");
+    assert!(
+        ["pm", "children", "team", "tasks"]
+            .iter()
+            .all(|key| noticed.get(key).is_none()),
+        "{noticed}"
+    );
+
+    fx.rule_with(json!({
+        "when": "한 번 더 세어 줘",
+        "steps": [
+            { "emit": recorded[..both_started] },
+            { "hold": "again" },
+            { "emit": recorded[both_started..red_done] },
+            { "emit": [team(&[])] },
+        ],
+    }));
+    fx.say(&desk.pm, "한 번 더 세어 줘").await;
+    fx.held("again").await;
+    fx.until(&desk, "the same teammates are counted once", |view| {
+        view["pm"]["children"] == counts(2, 0)
+    })
+    .await;
+    fx.release("again");
+    let summary = "- this conversation: team=finished teammates=\"done 2\"";
+    let again = fx.turn("한 번 더 세어 줘").await;
+    let prompt = again["prompt"].as_str().expect("prompt");
+    assert!(prompt.contains(summary), "{prompt}");
+    let ended = fx
+        .until(&desk, "the second team finished", |view| {
+            view["pm"]["team"]["state"] == "finished"
+        })
+        .await;
+    let mut lost_blue = counts(0, 1);
+    lost_blue["unconfirmed"] = json!(1);
+    assert_eq!(ended["pm"]["children"], lost_blue, "{ended}");
+
+    fx.rule_with(json!({
+        "when": "# survey",
+        "steps": [
+            { "emit": recorded[..red_done] },
+            { "hold": "survey" },
+            { "emit": recorded[red_done..result_at] },
+        ],
+        "usage": usage,
+    }));
+    let plan = fx
+        .plan(
+            &desk,
+            json!([
+                slice(
+                    "survey",
+                    "claude",
+                    json!({ "completion": "human_approval" })
+                ),
+                slice("plain", "claude", json!({ "completion": "human_approval" })),
+            ]),
+        )
+        .await;
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    fx.held("survey").await;
+    let view = fx
+        .until(&desk, "the task shows its team", |view| {
+            task(view, "survey")["children"] == counts(1, 1)
+        })
+        .await;
+    let survey = task(&view, "survey");
+    assert_eq!(survey["team"]["state"], "running", "{survey}");
+    assert_eq!(survey["unobserved"], json!([]), "{survey}");
+    let plain = fx
+        .until_status(&desk, &[("plain", "needs_review", Some("no_result"))])
+        .await;
+    let plain = task(&plain, "plain");
+    assert_eq!(plain["children"], counts(0, 0), "{plain}");
+    assert_eq!(plain["team"], Value::Null, "{plain}");
+    assert_eq!(view["pm"]["team"], Value::Null, "{view}");
+    assert_eq!(view["pm"]["children"], counts(0, 0), "{view}");
+    let one = format!(
+        "{}/{}",
+        desk.tasks_path(),
+        survey["id"].as_str().expect("task id")
+    );
+    let opened = fx.ok(Method::GET, &one, None).await;
+    assert_eq!(opened["task"]["children"], survey["children"], "{opened}");
+    let mates: Vec<(&str, &str)> = opened["childItems"]
+        .as_array()
+        .expect("teammates")
+        .iter()
+        .map(|mate| {
+            (
+                mate["title"].as_str().expect("title"),
+                mate["status"].as_str().expect("status"),
+            )
+        })
+        .collect();
+    assert_eq!(mates, [("red", "completed"), ("blue", "in_progress")]);
+    fx.rule("지금 어때", json!([]));
+    fx.say(&desk.pm, "지금 어때").await;
+    let asked = fx.turn("지금 어때").await;
+    let prompt = asked["prompt"].as_str().expect("prompt");
+    assert!(
+        prompt.contains("team=running teammates=\"running 1, done 1\""),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("- this conversation: team="), "{prompt}");
+
+    let stranger = fx.phone("mobile:standard", &other.project_id).await;
+    for path in [&desk.tasks_path(), &one] {
+        let (status, denied) = fx.call_as("wrong", Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{denied}");
+        fx.hides(&stranger, Method::GET, path, &desk.pm, None).await;
+    }
+    let reader = fx.phone("mobile:readonly", &desk.project_id).await;
+    let (status, read) = fx.call_as(&reader, Method::GET, &one, None).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["childItems"], opened["childItems"], "{read}");
+    for action in ["pause", "resume"] {
+        let path = desk.action(&survey, action);
+        let (status, denied) = fx.call_as(&reader, Method::POST, &path, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    }
+    fx.refused(
+        Method::GET,
+        &one.replace(&desk.pm, &other.pm),
+        None,
+        (StatusCode::NOT_FOUND, "work_task_not_found"),
+    )
+    .await;
+
+    fx.rule("안녕", json!([]));
+    fx.say(&other.pm, "안녕").await;
+    let hello = fx.turn("안녕").await;
+    let prompt = hello["prompt"].as_str().expect("prompt");
+    assert!(!prompt.contains("team="), "{prompt}");
+    assert_eq!(
+        fx.tasks(&other).await["pm"]["children"],
+        alone["pm"]["children"]
+    );
+    fx.release("survey");
+    let last = fx
+        .until(&desk, "the task team finished", |view| {
+            task(view, "survey")["team"]["state"] == "finished"
+        })
+        .await;
+    let survey = task(&last, "survey");
+    assert_eq!(survey["children"], counts(0, 2), "{survey}");
+    assert_eq!(survey["team"]["usedTokens"], used, "{survey}");
+
+    fx.rule(
+        "같은 팀으로 다시 봐 줘",
+        json!([
+            { "emit": recorded[..both_started] },
+            { "hold": "survey again" },
+            { "emit": recorded[both_started..red_done] },
+            { "emit": [team(&[])] },
+        ]),
+    );
+    fx.say(
+        survey["sessionId"].as_str().expect("session"),
+        "같은 팀으로 다시 봐 줘",
+    )
+    .await;
+    fx.held("survey again").await;
+    fx.until(&desk, "one row for each teammate", |view| {
+        task(view, "survey")["children"] == counts(2, 0)
+    })
+    .await;
+    fx.release("survey again");
+    fx.until(&desk, "a lost end does not undo a known one", |view| {
+        task(view, "survey")["children"] == counts(0, 2)
+    })
+    .await;
+
+    fx.rule_with(json!({
+        "when": "한 번만 더 봐 줘",
+        "steps": [{ "emit": recorded[..both_started] }],
+        "fail": true,
+    }));
+    let survey_session = survey["sessionId"].as_str().expect("session");
+    fx.say(survey_session, "한 번만 더 봐 줘").await;
+    let team_is = |state: &'static str, reason: Option<&'static str>| {
+        move |view: &Value| {
+            let team = &task(view, "survey")["team"];
+            team["state"] == state && team["stopReason"].as_str() == reason
+        }
+    };
+    let broken = fx
+        .until(&desk, "a failed team is stopped", team_is("stopped", None))
+        .await;
+    let broken = task(&broken, "survey");
+    assert_eq!(broken["status"], "failed", "{broken}");
+    let mut both_failed = counts(0, 0);
+    both_failed["failed"] = json!(2);
+    assert_eq!(broken["children"], both_failed, "{broken}");
+    let db = fx.db();
+    let change = |sql: &str| {
+        let changed = db
+            .with_conn(|conn| Ok(conn.execute(sql, [survey_session])?))
+            .expect("change the last turn");
+        assert_eq!(changed, 1, "{sql}");
+    };
+    let code: Option<String> = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT json_extract(error, '$.code') FROM turns \
+                 WHERE session_id = ?1 AND status = 'failed'",
+                [survey_session],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("failed turn");
+    assert_eq!(code.as_deref(), Some("cli_exit_nonzero"));
+    change(
+        "INSERT INTO session_cli_processes (session_id, turn_id, cli_pid, cli_pgid, \
+         unverified_at, created_at, updated_at) SELECT session_id, id, 999999999, 999999999, \
+         completed_at, completed_at, completed_at FROM turns \
+         WHERE session_id = ?1 AND status = 'failed'",
+    );
+    fx.until(
+        &desk,
+        "an unchecked process is stopping",
+        team_is("stopping", None),
+    )
+    .await;
+    change("DELETE FROM session_cli_processes WHERE session_id = ?1");
+    fx.until(
+        &desk,
+        "the process is known to be gone",
+        team_is("stopped", None),
+    )
+    .await;
+    change(
+        "UPDATE turns SET status = 'interrupted', stop_reason = 'policy_stop', \
+         error = json_set(error, '$.code', 'estop_active') \
+         WHERE session_id = ?1 AND status = 'failed'",
+    );
+    fx.until(
+        &desk,
+        "the stop switch is named",
+        team_is("stopped", Some("estop")),
+    )
+    .await;
+    change(
+        "UPDATE turns SET error = json_set(error, '$.code', 'host_boot_hold') \
+         WHERE session_id = ?1 AND stop_reason = 'policy_stop'",
+    );
+    fx.until(
+        &desk,
+        "another hold is not the stop switch",
+        team_is("stopped", None),
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn a_result_handed_in_without_its_team_is_told_and_not_counted() {
     let fx = Fx::start("team-missing").await;

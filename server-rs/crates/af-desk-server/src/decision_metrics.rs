@@ -506,6 +506,82 @@ pub fn record_session_selection(
     )
 }
 
+const SESSION_DECISION_ITEMS_SQL: &str = "SELECT id, data FROM items
+     WHERE session_id = ?1 AND kind = 'assistant_message'
+     ORDER BY position DESC
+     LIMIT 200";
+
+fn session_decision_card_keys(db: &DeskDb, session_id: &str) -> Vec<String> {
+    let rows = db.with_conn(|conn| {
+        let mut stmt = conn.prepare(SESSION_DECISION_ITEMS_SQL)?;
+        let rows = stmt
+            .query_map([session_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    });
+    let Ok(rows) = rows else {
+        return Vec::new();
+    };
+    let mut keys = Vec::new();
+    for (item_id, raw) in rows {
+        let Ok(item) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(entries) = item.get("genuiBlocks").and_then(Value::as_array) else {
+            continue;
+        };
+        for entry in entries {
+            let Some(fence_index) = entry.get("fenceIndex").and_then(Value::as_u64) else {
+                continue;
+            };
+            let Some(block) = entry.get("block") else {
+                continue;
+            };
+            if block_decision_kind(block).is_some() {
+                keys.push(decision_card_key(
+                    SURFACE_SESSION,
+                    session_id,
+                    &format!("{item_id}:{fence_index}"),
+                ));
+            }
+        }
+    }
+    keys
+}
+
+pub fn record_session_revert(
+    db: &DeskDb,
+    enabled: bool,
+    session_id: &str,
+    target_cp_ms: i64,
+) -> bool {
+    if !enabled {
+        return false;
+    }
+    let card_keys = session_decision_card_keys(db, session_id);
+    let (card_key, already_reverted) =
+        match db.latest_selected_decision_card_since(&card_keys, target_cp_ms) {
+            Ok(Some(found)) => found,
+            Ok(None) => return false,
+            Err(err) => {
+                eprintln!("decision metrics: revert lookup failed: {err}");
+                return false;
+            }
+        };
+    if already_reverted {
+        return false;
+    }
+    match db.record_decision_card_revert(&card_key, now_millis()) {
+        Ok(updated) => updated,
+        Err(err) => {
+            eprintln!("decision metrics: revert record failed: {err}");
+            false
+        }
+    }
+}
+
 pub fn record_room_selection(
     db: &DeskDb,
     enabled: bool,

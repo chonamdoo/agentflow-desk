@@ -2,6 +2,7 @@
   "details": {
     "approvalDone": {
       "attempts": [],
+      "childItems": [],
       "request": null,
       "result": {
         "choice": null,
@@ -20,6 +21,15 @@
         "canPause": false,
         "canResume": false,
         "changedFiles": 0,
+        "children": {
+          "blocked": 0,
+          "cancelled": 0,
+          "done": 0,
+          "failed": 0,
+          "running": 0,
+          "unconfirmed": 0,
+          "waiting": 0
+        },
         "completion": "human_approval",
         "effort": null,
         "elapsedMs": 60000,
@@ -35,14 +45,17 @@
         "sessionId": "session-copy",
         "startedAt": "2026-12-23T05:00:00.000000+00:00",
         "status": "done",
+        "team": null,
         "title": "광고 문구",
         "todo": null,
         "unblock": null,
+        "unobserved": [],
         "waitingFor": []
       }
     },
     "approvalOpen": {
       "attempts": [],
+      "childItems": [],
       "request": {
         "content": {
           "content": "**내일** 신청하세요",
@@ -64,6 +77,15 @@
         "canPause": true,
         "canResume": false,
         "changedFiles": 0,
+        "children": {
+          "blocked": 0,
+          "cancelled": 0,
+          "done": 0,
+          "failed": 0,
+          "running": 0,
+          "unconfirmed": 0,
+          "waiting": 0
+        },
         "completion": "human_approval",
         "effort": null,
         "elapsedMs": 60000,
@@ -86,14 +108,17 @@
         "sessionId": "session-copy",
         "startedAt": "2026-12-23T05:00:00.000000+00:00",
         "status": "needs_review",
+        "team": null,
         "title": "광고 문구",
         "todo": null,
         "unblock": null,
+        "unobserved": [],
         "waitingFor": []
       }
     },
     "choiceDone": {
       "attempts": [],
+      "childItems": [],
       "request": null,
       "result": {
         "choice": {
@@ -127,6 +152,15 @@
         "canPause": false,
         "canResume": false,
         "changedFiles": 0,
+        "children": {
+          "blocked": 0,
+          "cancelled": 0,
+          "done": 0,
+          "failed": 0,
+          "running": 0,
+          "unconfirmed": 0,
+          "waiting": 0
+        },
         "completion": "human_choice",
         "effort": null,
         "elapsedMs": 60000,
@@ -142,14 +176,17 @@
         "sessionId": "session-poster",
         "startedAt": "2026-12-23T05:00:00.000000+00:00",
         "status": "done",
+        "team": null,
         "title": "포스터 시안",
         "todo": null,
         "unblock": null,
+        "unobserved": [],
         "waitingFor": []
       }
     },
     "choiceOpen": {
       "attempts": [],
+      "childItems": [],
       "request": {
         "content": {
           "options": [
@@ -192,6 +229,15 @@
         "canPause": true,
         "canResume": false,
         "changedFiles": 0,
+        "children": {
+          "blocked": 0,
+          "cancelled": 0,
+          "done": 0,
+          "failed": 0,
+          "running": 0,
+          "unconfirmed": 0,
+          "waiting": 0
+        },
         "completion": "human_choice",
         "effort": null,
         "elapsedMs": 60000,
@@ -223,14 +269,130 @@
         "sessionId": "session-poster",
         "startedAt": "2026-12-23T05:00:00.000000+00:00",
         "status": "needs_review",
+        "team": null,
         "title": "포스터 시안",
         "todo": null,
         "unblock": null,
+        "unobserved": [],
         "waitingFor": []
       }
     },
     "questionOpen": {
       "attempts": [],
+      "childItems": [
+        {
+          "endedAt": null,
+          "id": "mate-lead",
+          "model": null,
+          "parentId": null,
+          "role": "coordinator",
+          "startedAt": "2026-12-23T05:00:00.000000+00:00",
+          "status": "in_progress",
+          "summary": null,
+          "title": "조사 진행",
+          "totalTokens": null,
+          "unconfirmed": false,
+          "waiting": null
+        },
+        {
+          "endedAt": "2026-12-23T05:00:00.000000+00:00",
+          "id": "mate-price",
+          "model": "model",
+          "parentId": null,
+          "role": "research",
+          "startedAt": "2026-12-23T05:00:00.000000+00:00",
+          "status": "completed",
+          "summary": "세 곳의 가격을 모았어요",
+          "title": "가격 조사",
+          "totalTokens": 17959,
+          "unconfirmed": false,
+          "waiting": null
+        },
+        {
+          "endedAt": null,
+          "id": "mate-review",
+          "model": null,
+          "parentId": null,
+          "role": null,
+          "startedAt": "2026-12-23T05:00:00.000000+00:00",
+          "status": "in_progress",
+          "summary": null,
+          "title": "후기 조사",
+          "totalTokens": null,
+          "unconfirmed": false,
+          "waiting": null
+        },
+        {
+          "endedAt": null,
+          "id": "mate-visit",
+          "model": null,
+          "parentId": null,
+          "role": null,
+          "startedAt": "2026-12-23T05:00:00.000000+00:00",
+          "status": "in_progress",
+          "summary": null,
+          "title": "매장 조사",
+          "totalTokens": null,
+          "unconfirmed": false,
+          "waiting": "approval"
+        },
+        {
+          "endedAt": null,
+          "id": "mate-photo",
+          "model": null,
+          "parentId": null,
+          "role": null,
+          "startedAt": "2026-12-23T05:00:00.000000+00:00",
+          "status": "in_progress",
+          "summary": null,
+          "title": "사진 조사",
+          "totalTokens": null,
+          "unconfirmed": false,
+          "waiting": "usage_limit"
+        },
+        {
+          "endedAt": "2026-12-23T05:00:00.000000+00:00",
+          "id": "mate-news",
+          "model": null,
+          "parentId": null,
+          "role": null,
+          "startedAt": "2026-12-23T05:00:00.000000+00:00",
+          "status": "failed",
+          "summary": "기사를 열지 못했어요",
+          "title": "기사 조사",
+          "totalTokens": null,
+          "unconfirmed": false,
+          "waiting": null
+        },
+        {
+          "endedAt": "2026-12-23T05:00:00.000000+00:00",
+          "id": "mate-blog",
+          "model": null,
+          "parentId": null,
+          "role": null,
+          "startedAt": "2026-12-23T05:00:00.000000+00:00",
+          "status": "cancelled",
+          "summary": null,
+          "title": "블로그 조사",
+          "totalTokens": null,
+          "unconfirmed": false,
+          "waiting": null
+        },
+        {
+          "endedAt": "2026-12-23T05:00:00.000000+00:00",
+          "id": "mate-forum",
+          "model": null,
+          "parentId": null,
+          "role": null,
+          "startedAt": "2026-12-23T05:00:00.000000+00:00",
+          "status": "cancelled",
+          "summary": null,
+          "title": "모임 조사",
+          "totalTokens": null,
+          "unconfirmed": true,
+          "waiting": null
+        }
+      ],
       "request": {
         "content": {
           "context": "두 곳의 자료가 있어요"
@@ -259,6 +421,15 @@
         "canPause": true,
         "canResume": false,
         "changedFiles": 0,
+        "children": {
+          "blocked": 1,
+          "cancelled": 1,
+          "done": 1,
+          "failed": 1,
+          "running": 1,
+          "unconfirmed": 1,
+          "waiting": 1
+        },
         "completion": "human_approval",
         "effort": null,
         "elapsedMs": 60000,
@@ -290,9 +461,17 @@
         "sessionId": "session-survey",
         "startedAt": "2026-12-23T05:00:00.000000+00:00",
         "status": "needs_review",
+        "team": {
+          "limitTokens": 1000000,
+          "state": "running",
+          "stopReason": null,
+          "usageComplete": false,
+          "usedTokens": 0
+        },
         "title": "경쟁 상품 조사",
         "todo": null,
         "unblock": null,
+        "unobserved": [],
         "waitingFor": []
       }
     },
@@ -315,6 +494,7 @@
           "status": "failed"
         }
       ],
+      "childItems": [],
       "request": null,
       "result": {
         "choice": null,
@@ -333,6 +513,15 @@
         "canPause": false,
         "canResume": false,
         "changedFiles": 0,
+        "children": {
+          "blocked": 0,
+          "cancelled": 0,
+          "done": 0,
+          "failed": 0,
+          "running": 0,
+          "unconfirmed": 0,
+          "waiting": 0
+        },
         "completion": "human_approval",
         "effort": null,
         "elapsedMs": 60000,
@@ -348,14 +537,17 @@
         "sessionId": "session-copy-3",
         "startedAt": "2026-12-23T05:00:00.000000+00:00",
         "status": "done",
+        "team": null,
         "title": "광고 문구",
         "todo": null,
         "unblock": null,
+        "unobserved": [],
         "waitingFor": []
       }
     },
     "sendCheckDone": {
       "attempts": [],
+      "childItems": [],
       "request": null,
       "result": {
         "choice": null,
@@ -381,6 +573,15 @@
         "canPause": false,
         "canResume": false,
         "changedFiles": 0,
+        "children": {
+          "blocked": 0,
+          "cancelled": 0,
+          "done": 0,
+          "failed": 0,
+          "running": 0,
+          "unconfirmed": 0,
+          "waiting": 0
+        },
         "completion": "human_approval",
         "effort": null,
         "elapsedMs": 60000,
@@ -396,14 +597,17 @@
         "sessionId": "session-notice",
         "startedAt": "2026-12-23T05:00:00.000000+00:00",
         "status": "done",
+        "team": null,
         "title": "채널 공지",
         "todo": null,
         "unblock": null,
+        "unobserved": [],
         "waitingFor": []
       }
     },
     "sendCheckOpen": {
       "attempts": [],
+      "childItems": [],
       "request": {
         "content": {
           "accountLabel": "홍보 채널",
@@ -441,6 +645,15 @@
         "canPause": true,
         "canResume": false,
         "changedFiles": 0,
+        "children": {
+          "blocked": 0,
+          "cancelled": 0,
+          "done": 0,
+          "failed": 0,
+          "running": 0,
+          "unconfirmed": 0,
+          "waiting": 0
+        },
         "completion": "human_approval",
         "effort": null,
         "elapsedMs": 60000,
@@ -472,14 +685,17 @@
         "sessionId": "session-notice",
         "startedAt": "2026-12-23T05:00:00.000000+00:00",
         "status": "needs_review",
+        "team": null,
         "title": "채널 공지",
         "todo": null,
         "unblock": null,
+        "unobserved": [],
         "waitingFor": []
       }
     },
     "sendDone": {
       "attempts": [],
+      "childItems": [],
       "request": null,
       "result": {
         "choice": null,
@@ -506,6 +722,15 @@
         "canPause": false,
         "canResume": false,
         "changedFiles": 0,
+        "children": {
+          "blocked": 0,
+          "cancelled": 0,
+          "done": 0,
+          "failed": 0,
+          "running": 0,
+          "unconfirmed": 0,
+          "waiting": 0
+        },
         "completion": "human_approval",
         "effort": null,
         "elapsedMs": 60000,
@@ -521,14 +746,17 @@
         "sessionId": "session-mail",
         "startedAt": "2026-12-23T05:00:00.000000+00:00",
         "status": "done",
+        "team": null,
         "title": "안내 메일",
         "todo": null,
         "unblock": null,
+        "unobserved": [],
         "waitingFor": []
       }
     },
     "sendOpen": {
       "attempts": [],
+      "childItems": [],
       "request": {
         "content": {
           "accountLabel": "홍보 메일",
@@ -558,6 +786,15 @@
         "canPause": true,
         "canResume": false,
         "changedFiles": 0,
+        "children": {
+          "blocked": 0,
+          "cancelled": 0,
+          "done": 0,
+          "failed": 0,
+          "running": 0,
+          "unconfirmed": 0,
+          "waiting": 0
+        },
         "completion": "human_approval",
         "effort": null,
         "elapsedMs": 60000,
@@ -580,9 +817,11 @@
         "sessionId": "session-mail",
         "startedAt": "2026-12-23T05:00:00.000000+00:00",
         "status": "needs_review",
+        "team": null,
         "title": "안내 메일",
         "todo": null,
         "unblock": null,
+        "unobserved": [],
         "waitingFor": []
       }
     }
@@ -598,7 +837,24 @@
   "list": {
     "pm": {
       "answerCount": 0,
-      "latestAnswerAt": null
+      "children": {
+        "blocked": 0,
+        "cancelled": 0,
+        "done": 1,
+        "failed": 0,
+        "running": 1,
+        "unconfirmed": 0,
+        "waiting": 0
+      },
+      "latestAnswerAt": null,
+      "team": {
+        "limitTokens": 1000000,
+        "state": "running",
+        "stopReason": null,
+        "usageComplete": false,
+        "usedTokens": 0
+      },
+      "unobserved": []
     },
     "projectId": "project-1",
     "revision": "0123456789abcdef",
@@ -612,6 +868,15 @@
         "canPause": true,
         "canResume": false,
         "changedFiles": 0,
+        "children": {
+          "blocked": 0,
+          "cancelled": 0,
+          "done": 0,
+          "failed": 0,
+          "running": 0,
+          "unconfirmed": 0,
+          "waiting": 0
+        },
         "completion": "human_choice",
         "effort": null,
         "elapsedMs": 60000,
@@ -643,9 +908,11 @@
         "sessionId": "session-poster",
         "startedAt": "2026-12-23T05:00:00.000000+00:00",
         "status": "needs_review",
+        "team": null,
         "title": "포스터 시안",
         "todo": null,
         "unblock": null,
+        "unobserved": [],
         "waitingFor": []
       },
       {
@@ -655,6 +922,15 @@
         "canPause": true,
         "canResume": false,
         "changedFiles": 0,
+        "children": {
+          "blocked": 0,
+          "cancelled": 0,
+          "done": 0,
+          "failed": 0,
+          "running": 0,
+          "unconfirmed": 0,
+          "waiting": 0
+        },
         "completion": "human_approval",
         "effort": null,
         "elapsedMs": 60000,
@@ -677,9 +953,11 @@
         "sessionId": "session-copy",
         "startedAt": "2026-12-23T05:00:00.000000+00:00",
         "status": "needs_review",
+        "team": null,
         "title": "광고 문구",
         "todo": null,
         "unblock": null,
+        "unobserved": [],
         "waitingFor": []
       },
       {
@@ -689,6 +967,15 @@
         "canPause": true,
         "canResume": false,
         "changedFiles": 0,
+        "children": {
+          "blocked": 1,
+          "cancelled": 1,
+          "done": 1,
+          "failed": 1,
+          "running": 1,
+          "unconfirmed": 1,
+          "waiting": 1
+        },
         "completion": "human_approval",
         "effort": null,
         "elapsedMs": 60000,
@@ -720,9 +1007,17 @@
         "sessionId": "session-survey",
         "startedAt": "2026-12-23T05:00:00.000000+00:00",
         "status": "needs_review",
+        "team": {
+          "limitTokens": 1000000,
+          "state": "running",
+          "stopReason": null,
+          "usageComplete": false,
+          "usedTokens": 0
+        },
         "title": "경쟁 상품 조사",
         "todo": null,
         "unblock": null,
+        "unobserved": [],
         "waitingFor": []
       },
       {
@@ -732,6 +1027,15 @@
         "canPause": true,
         "canResume": false,
         "changedFiles": 0,
+        "children": {
+          "blocked": 0,
+          "cancelled": 0,
+          "done": 0,
+          "failed": 0,
+          "running": 0,
+          "unconfirmed": 0,
+          "waiting": 0
+        },
         "completion": "human_approval",
         "effort": null,
         "elapsedMs": 60000,
@@ -754,9 +1058,11 @@
         "sessionId": "session-mail",
         "startedAt": "2026-12-23T05:00:00.000000+00:00",
         "status": "needs_review",
+        "team": null,
         "title": "안내 메일",
         "todo": null,
         "unblock": null,
+        "unobserved": [],
         "waitingFor": []
       },
       {
@@ -766,6 +1072,15 @@
         "canPause": true,
         "canResume": false,
         "changedFiles": 0,
+        "children": {
+          "blocked": 0,
+          "cancelled": 0,
+          "done": 0,
+          "failed": 0,
+          "running": 0,
+          "unconfirmed": 0,
+          "waiting": 0
+        },
         "completion": "human_approval",
         "effort": null,
         "elapsedMs": 60000,
@@ -788,9 +1103,11 @@
         "sessionId": "session-notice",
         "startedAt": "2026-12-23T05:00:00.000000+00:00",
         "status": "needs_review",
+        "team": null,
         "title": "채널 공지",
         "todo": null,
         "unblock": null,
+        "unobserved": [],
         "waitingFor": []
       },
       {
@@ -800,6 +1117,7 @@
         "canPause": true,
         "canResume": false,
         "changedFiles": null,
+        "children": null,
         "completion": "checks",
         "effort": null,
         "elapsedMs": null,
@@ -815,9 +1133,11 @@
         "sessionId": null,
         "startedAt": null,
         "status": "waiting",
+        "team": null,
         "title": "신청 화면",
         "todo": null,
         "unblock": null,
+        "unobserved": [],
         "waitingFor": [
           {
             "ref": "poster",

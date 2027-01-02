@@ -59,6 +59,7 @@ pub struct DecisionMetricsSummary {
     pub selected_index_counts: BTreeMap<i64, i64>,
     pub recommended_selected_count: i64,
     pub recommended_match_count: i64,
+    pub reverted_count: i64,
 }
 
 fn invalid(code: &'static str, message: String) -> DbError {
@@ -198,6 +199,16 @@ pub trait DecisionMetricsExt {
         selected_index: Option<i64>,
         selected_is_recommended: Option<bool>,
     ) -> Result<bool, DbError>;
+    fn latest_selected_decision_card_since(
+        &self,
+        card_keys: &[String],
+        since_ms: i64,
+    ) -> Result<Option<(String, bool)>, DbError>;
+    fn record_decision_card_revert(
+        &self,
+        card_key: &str,
+        reverted_at: i64,
+    ) -> Result<bool, DbError>;
     fn decision_metrics_summary(
         &self,
         since_ms: Option<i64>,
@@ -273,6 +284,56 @@ impl DecisionMetricsExt for DbHandle {
         })
     }
 
+    fn latest_selected_decision_card_since(
+        &self,
+        card_keys: &[String],
+        since_ms: i64,
+    ) -> Result<Option<(String, bool)>, DbError> {
+        if card_keys.is_empty() {
+            return Ok(None);
+        }
+        let keys_json = serde_json::to_string(card_keys)?;
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT card_key, (reverted_at IS NOT NULL)
+                 FROM decision_card_metrics
+                 WHERE card_key IN (SELECT value FROM json_each(?1))
+                   AND selected_at IS NOT NULL
+                   AND selected_at >= ?2
+                 ORDER BY selected_at DESC, rowid DESC
+                 LIMIT 1",
+            )?;
+            let mut rows = stmt.query_map(params![keys_json, since_ms], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+            })?;
+            Ok(rows.next().transpose()?)
+        })
+    }
+
+    fn record_decision_card_revert(
+        &self,
+        card_key: &str,
+        reverted_at: i64,
+    ) -> Result<bool, DbError> {
+        if card_key.trim().is_empty() {
+            return Err(invalid(
+                "invalid_card_key",
+                "card_key must not be empty".to_string(),
+            ));
+        }
+        self.with_conn(|conn| {
+            let updated = conn.execute(
+                "UPDATE decision_card_metrics
+                 SET reverted_at = ?2
+                 WHERE card_key = ?1
+                   AND selected_at IS NOT NULL
+                   AND reverted_at IS NULL",
+                params![card_key, reverted_at],
+            )?;
+            Ok(updated == 1)
+        })
+    }
+
     fn decision_metrics_summary(
         &self,
         since_ms: Option<i64>,
@@ -300,7 +361,8 @@ impl DecisionMetricsExt for DbHandle {
                         COALESCE(SUM(m.recommendation_state = 'removed'), 0),
                         COALESCE(SUM(m.selected_at IS NOT NULL), 0),
                         COALESCE(SUM(m.selected_is_recommended IS NOT NULL), 0),
-                        COALESCE(SUM(m.selected_is_recommended = 1), 0)
+                        COALESCE(SUM(m.selected_is_recommended = 1), 0),
+                        COALESCE(SUM(m.reverted_at IS NOT NULL), 0)
                  FROM decision_card_metrics m
                  WHERE (?1 IS NULL OR m.created_at >= ?1)
                    AND (?2 IS NULL OR m.surface = ?2)",
@@ -320,6 +382,7 @@ impl DecisionMetricsExt for DbHandle {
                         selected_count: r.get(10)?,
                         recommended_selected_count: r.get(11)?,
                         recommended_match_count: r.get(12)?,
+                        reverted_count: r.get(13)?,
                         ..DecisionMetricsSummary::default()
                     })
                 },
@@ -356,7 +419,8 @@ mod tests {
                 kinds_json TEXT NOT NULL,
                 selected_at INTEGER,
                 selected_index INTEGER,
-                selected_is_recommended INTEGER
+                selected_is_recommended INTEGER,
+                reverted_at INTEGER
             );",
         )
         .expect("schema");

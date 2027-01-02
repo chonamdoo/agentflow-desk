@@ -753,6 +753,12 @@ impl ProviderAdapter for CodexAdapter {
         Ok(())
     }
 
+    fn headless_worker_session_id(&self, event: &Value) -> Option<String> {
+        (event["type"] == "thread.started")
+            .then(|| non_empty_trimmed(event.get("thread_id")))
+            .flatten()
+    }
+
     async fn check_post_update_account_auth(
         &self,
         input: super::PostUpdateAuthCheckInput,
