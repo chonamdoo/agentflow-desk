@@ -12,6 +12,8 @@ mod encrypted_remote;
 mod estop_retirement;
 #[path = "abort_model/grok_acp_cancel.rs"]
 mod grok_acp_cancel;
+#[path = "abort_model/parallel.rs"]
+mod parallel;
 #[path = "abort_model/session_stop.rs"]
 mod session_stop;
 #[path = "abort_model/stop_check.rs"]
@@ -4650,6 +4652,7 @@ fn main() -> ExitCode {
     allok &= workflow_trial_stop::check(tr);
     allok &= bounded_repair::check();
     allok &= effect_send::check();
+    allok &= parallel::check();
     println!();
     println!(
         "결과: {}",
