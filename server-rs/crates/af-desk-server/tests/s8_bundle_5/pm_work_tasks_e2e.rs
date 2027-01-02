@@ -9040,10 +9040,16 @@ async fn checks_failure_during_restart_wakes_pm_once_and_never_duplicates_on_sec
             "origin": format!("card:{app_id}"),
             "desired": "done",
             "waiting": { "kind": "none" },
-            "card_state": "DONE",
+            "card_state": "CONFLICT",
         }],
         "requests": [],
         "prs": [{
+            "run": &run_id,
+            "sha": "abc122",
+            "url": "https://example.invalid/pr/2",
+            "number": 2,
+            "merged": true,
+        }, {
             "run": &run_id,
             "sha": "abc123",
             "url": "https://example.invalid/pr/1",
@@ -9072,19 +9078,24 @@ async fn checks_failure_during_restart_wakes_pm_once_and_never_duplicates_on_sec
                     "card_state": "DONE",
                 }],
                 "requests": [],
-                "prs": [{
-                    "run": &run_id,
-                    "sha": "abc123",
-                    "url": "https://example.invalid/pr/1",
-                    "number": 1,
-                    "merged": false,
-                }],
+                "prs": done_with_pr["prs"],
             },
         }],
     });
     fs::write(&all_board_part, done_all.to_string()).expect("all board done+pr");
     fs::rename(&all_board_part, &all_board).expect("publish all board done+pr");
     let done_view = fx.until_status(&desk, &[("app", "done", None)]).await;
+    let wakes = fx.woken(&desk, 5, "completed").await;
+    assert!(wakes[4].1.contains("conflict+ready_to_merge"), "{wakes:#?}");
+    for label in ["conflict", "ready_to_merge"] {
+        wait_for_board_key(
+            &fx,
+            &desk,
+            &format!("board:{app_id}:{label}:{run_id}"),
+            true,
+        )
+        .await;
+    }
     assert!(
         fx.server
             .as_ref()
@@ -9450,6 +9461,65 @@ async fn mixed_dev_and_non_dev_wakes_share_cap_six_and_track_pending_count_with_
         );
     }
 
+    use af_desk_db::write_sessions::TurnOrigin;
+    let busy = fx
+        .db()
+        .append_session_turn_message(
+            &desk.pm,
+            "messages",
+            &json!({"text":"상태 점검"}),
+            TurnOrigin::Host,
+        )
+        .expect("host turn");
+    assert_eq!(busy["status"], "running");
+    assert_eq!(
+        fx.db().pm_wake_readiness(&desk.pm, false).expect("busy PM"),
+        af_desk_db::pm_wake::PmWakeReadiness::Blocked
+    );
+    assert!(
+        !fx.db()
+            .record_pm_pending_wake_keys(&desk.pm, &["busy".to_string()])
+            .expect("defer while active")
+    );
+    let queued = fx
+        .db()
+        .append_session_turn_message(
+            &desk.pm,
+            "messages",
+            &json!({"text":"취소할 메시지"}),
+            TurnOrigin::Owner,
+        )
+        .expect("queue owner input");
+    assert_eq!(queued["status"], "queued");
+    check_pending(&fx, 2).await;
+    fx.db()
+        .change_queued_owner_turn_checked(&desk.pm, queued["turnId"].as_str().unwrap(), None, true)
+        .expect("delete queued input");
+    check_pending(&fx, 2).await;
+    fx.db()
+        .claim_board_wake_keys(
+            &desk.project_id,
+            &desk.pm,
+            busy["turnId"].as_str().unwrap(),
+            None,
+            &[af_desk_db::pm_wake::PmWakeMark {
+                task_id: d1_id.clone(),
+                keys: vec![d1_key.clone()],
+            }],
+        )
+        .expect("pending board key carried by active turn");
+    fx.db()
+        .complete_session_turn(
+            &desk.pm,
+            busy["threadId"].as_str().unwrap(),
+            busy["turnId"].as_str().unwrap(),
+            "확인",
+            None,
+            None,
+        )
+        .expect("complete host turn");
+    wait_for_board_key(&fx, &desk, &d1_key, true).await;
+    check_pending(&fx, 1).await;
     let queued_id = "q-owner-reset-5112";
     let queued_at = chrono::Utc::now().to_rfc3339();
     let queued_input = json!({ "text": "대기열 확인했어", "attachments": [] }).to_string();
@@ -9499,13 +9569,10 @@ async fn mixed_dev_and_non_dev_wakes_share_cap_six_and_track_pending_count_with_
             },
         )
         .expect("promote queued owner message");
-    assert!(
-        matches!(
-            promoted,
-            af_desk_db::write_sessions::PromoteQueuedOutcome::Promoted(_)
-        ),
-        "expected Promoted"
-    );
+    let af_desk_db::write_sessions::PromoteQueuedOutcome::Promoted((thread, turn, _, _)) = promoted
+    else {
+        panic!("expected Promoted");
+    };
     fx.server
         .as_ref()
         .expect("server")
@@ -9533,12 +9600,15 @@ async fn mixed_dev_and_non_dev_wakes_share_cap_six_and_track_pending_count_with_
         json!(0),
         "{after_reset}"
     );
+    fx.db()
+        .complete_session_turn(&desk.pm, &thread, &turn, "확인", None, None)
+        .expect("complete promoted turn");
 
     fx.db()
         .with_conn(|conn| {
             conn.execute_batch(&format!(
                 "INSERT OR REPLACE INTO desk_flags (key, value, updated_at) \
-                 VALUES ('pm_pending_wake_keys:{}', '[\"board:run:blocked:run-direct-reset\"]', 0)",
+                 VALUES ('pm_pending_wake_keys:{}', '[\"direct-reset\"]', 0)",
                 desk.pm
             ))?;
             Ok(())

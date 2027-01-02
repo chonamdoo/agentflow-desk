@@ -220,7 +220,7 @@ pub fn project_snapshot_from_board(
             run.waiting == WaitingKind::Human,
             &run.card_state,
             run.is_done(),
-            board.pr_for_run(&run.run).is_some_and(|pr| !pr.merged),
+            board.prs.iter().any(|pr| pr.run == run.run && !pr.merged),
         ) {
             let (category, summary) = match label {
                 "needs_you" => (
@@ -491,6 +491,14 @@ struct TransitionDetector {
 }
 
 impl TransitionDetector {
+    fn retry_unowned(&mut self, project: &str, ids: Vec<NoticeId>) {
+        if let Some(seen) = self.unowned_seen.get_mut(project) {
+            for id in ids {
+                seen.remove(&id);
+            }
+        }
+    }
+
     fn requests(
         &mut self,
         snapshot: &ProjectBoardSnapshot,
@@ -761,37 +769,55 @@ fn wake_notices(wake: &CoalescedWake) -> Vec<BoardNotice> {
 fn group_notices(
     wake: &CoalescedWake,
     active_pm: Option<String>,
-    mut eligible: BoardWakes,
+    eligible: BoardWakes,
 ) -> BTreeMap<String, RecipientNoticeGroup> {
     let mut groups = BTreeMap::<String, RecipientNoticeGroup>::new();
+    let mut by_run = BTreeMap::<String, Vec<_>>::new();
+    let submitted: BTreeSet<_> = wake
+        .events
+        .iter()
+        .chain(&wake.latest_events)
+        .chain(wake.overflow_latest.values())
+        .map(|e| (&e.run_id, &e.to_state))
+        .collect();
+    for ((label, run), board) in eligible {
+        if board.owner.is_some() || submitted.contains(&(&run, &label)) {
+            by_run.entry(run).or_default().push((label, board));
+        }
+    }
     for event in wake
         .latest_events
         .iter()
         .chain(wake.overflow_latest.values())
     {
-        let id = (event.to_state.clone(), event.run_id.clone());
-        let Some(board) = eligible.remove(&id) else {
+        let Some(notices) = by_run.remove(&event.run_id) else {
             continue;
         };
-        let Some(parent) = board
-            .owner
-            .as_ref()
+        let mut labels = Vec::new();
+        let Some(parent) = notices
+            .first()
+            .and_then(|(_, board)| board.owner.as_ref())
             .map(|(_, parent)| parent)
             .or(active_pm.as_ref())
         else {
             continue;
         };
         let group = groups.entry(parent.clone()).or_default();
-        if let Some((slice, _)) = board.owner {
-            group.marks.push(PmWakeMark {
-                task_id: slice,
-                keys: vec![board.key.clone()],
-            });
-        } else {
-            group.unowned.push(id);
+        for (label, board) in notices {
+            group.ready_to_merge |= label == "ready_to_merge";
+            if let Some((slice, _)) = board.owner {
+                group.marks.push(PmWakeMark {
+                    task_id: slice,
+                    keys: vec![board.key.clone()],
+                });
+            } else {
+                group.unowned.push((label.clone(), event.run_id.clone()));
+            }
+            group.pending.push(board.key);
+            labels.push(label);
         }
-        group.pending.push(board.key);
-        group.ready_to_merge |= event.to_state == "ready_to_merge";
+        let mut event = event.clone();
+        event.to_state = labels.join("+");
         group.transition_count = group.transition_count.saturating_add(
             wake.run_event_counts
                 .get(&event.run_id)
@@ -801,7 +827,7 @@ fn group_notices(
         if wake.overflow_latest.contains_key(&event.run_id) {
             group.overflow_runs.push(event.run_id.clone());
         } else {
-            group.events.push(event.clone());
+            group.events.push(event);
         }
     }
     if wake.latest_events.is_empty()
@@ -849,7 +875,19 @@ where
 {
     let project = &wake.project_id;
     let id = project.clone();
-    let notices = wake_notices(&wake);
+    let notices = fleet
+        .and_then(|f| {
+            f.with_projector(|p| {
+                let snapshot = p.project_state(project)?.snapshot.as_ref()?;
+                Some(
+                    snapshot_notices(snapshot)
+                        .into_iter()
+                        .filter(|notice| wake.run_event_counts.contains_key(&notice.run_id))
+                        .collect(),
+                )
+            })
+        })
+        .unwrap_or_else(|| wake_notices(&wake));
     let loaded = run_db(db, move |db| {
         let enabled = crate::capability::pm_work_tasks_enabled_for_data_dir(db.data_dir());
         Ok((
@@ -859,15 +897,15 @@ where
     })
     .await;
     let Ok((active, eligible)) = loaded else {
-        if let Some(seen) = detector.unowned_seen.get_mut(project) {
-            for event in wake
-                .latest_events
+        detector.retry_unowned(
+            project,
+            wake.events
                 .iter()
+                .chain(&wake.latest_events)
                 .chain(wake.overflow_latest.values())
-            {
-                seen.remove(&(event.to_state.clone(), event.run_id.clone()));
-            }
-        }
+                .map(|e| (e.to_state.clone(), e.run_id.clone()))
+                .collect(),
+        );
         return (0, true);
     };
     let mut delivered = 0;
@@ -877,6 +915,7 @@ where
         let only_failures = !group.ready_to_merge;
         let readiness = run_db(db, move |db| db.pm_wake_readiness(&sid, only_failures)).await;
         if fleet.is_some_and(|f| !healthy(f, project)) {
+            detector.retry_unowned(project, group.unowned);
             continue;
         }
         let mut capped = matches!(readiness, Ok(PmWakeReadiness::Capped));
@@ -965,11 +1004,7 @@ where
                 Err(_) => transient = true,
             }
         }
-        if let Some(previous) = detector.unowned_seen.get_mut(project) {
-            for id in group.unowned {
-                previous.remove(&id);
-            }
-        }
+        detector.retry_unowned(project, group.unowned);
     }
     (delivered, transient)
 }

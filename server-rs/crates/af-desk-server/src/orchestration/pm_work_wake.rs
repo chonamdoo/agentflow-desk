@@ -183,12 +183,14 @@ impl PmWakes {
 
         let carried = marks(&changes);
         let mut board = Vec::new();
+        let mut board_project = None;
         if snapshot.board_read_epoch.is_some() {
             for task in snapshot.tasks.iter().filter(|task| !task.runs_in_session()) {
                 let id = &task.slice.slice_id;
                 if let Some(facts) = snapshot.runs.get(id)
                     && !facts.board_notices.is_empty()
                 {
+                    board_project.get_or_insert_with(|| task.slice.project_id.clone());
                     board.push(PmWakeMark {
                         task_id: id.clone(),
                         keys: facts
@@ -203,9 +205,8 @@ impl PmWakes {
         if !carried.is_empty() {
             self.expect(session_id, turn_id.to_owned(), carried);
         }
-        if !board.is_empty() {
+        if let Some(project) = board_project {
             let turn_id = turn_id.to_owned();
-            let project = snapshot.project_id.clone();
             let epoch = snapshot.board_read_epoch;
             let parent = session_id.to_string();
             if let Err(err) = run_db(db, move |db| {
@@ -218,11 +219,14 @@ impl PmWakes {
         }
     }
 
-    async fn settle(&self, db: &Arc<DeskDb>, session_id: &str) {
+    async fn settle(&self, db: &Arc<DeskDb>, session_id: &str) -> bool {
         let parent = session_id.to_string();
-        if let Err(err) = run_db(db, move |db| db.settle_board_wake_claims(&parent)).await {
-            eprintln!("PM claim settlement failed: {err}");
-        }
+        let mut changed = run_db(db, move |db| db.settle_board_wake_claims(&parent))
+            .await
+            .unwrap_or_else(|err| {
+                eprintln!("PM claim settlement failed: {err}");
+                false
+            });
         let waiting = self
             .telling
             .lock()
@@ -233,16 +237,16 @@ impl PmWakes {
             let (lookup, turn, heard) = (session_id.to_string(), turn_id.clone(), marks.clone());
             let hearing = run_db(db, move |db| {
                 let hearing = db.pm_turn_hearing(&lookup, &turn)?;
-                if hearing == PmTurnHearing::Heard {
-                    db.mark_pm_wake_seen(&heard)?;
-                }
-                Ok(hearing)
+                let updated = hearing == PmTurnHearing::Heard && db.mark_pm_wake_seen(&heard)?;
+                Ok((hearing, updated))
             })
             .await;
-            if !matches!(hearing, Ok(PmTurnHearing::Heard | PmTurnHearing::Missed)) {
-                self.expect(session_id, turn_id, marks);
+            match hearing {
+                Ok((PmTurnHearing::Heard | PmTurnHearing::Missed, updated)) => changed |= updated,
+                _ => self.expect(session_id, turn_id, marks),
             }
         }
+        changed
     }
 
     fn is_telling(&self, session_id: &str) -> bool {
@@ -281,7 +285,9 @@ impl WorkSupervisor {
         let Some(first) = snapshot.tasks.first() else {
             return false;
         };
-        wakes.settle(&self.db, parent).await;
+        if wakes.settle(&self.db, parent).await {
+            sync_db_events_and_notify(&self.db, &self.realtime).await;
+        }
         if config.class_b_off {
             return false;
         }
@@ -289,35 +295,16 @@ impl WorkSupervisor {
         let Ok(state) = run_db(&self.db, move |db| db.pm_wake_state(&lookup)).await else {
             return false;
         };
-        let baseline_project = first.slice.project_id.clone();
-        let board_baseline_ready = run_db(&self.db, move |db| {
-            db.has_pm_board_wake_baseline(&baseline_project)
-        })
-        .await
-        .unwrap_or(false);
-        let checks_ids: HashSet<&str> = snapshot
-            .tasks
-            .iter()
-            .filter(|task| !task.runs_in_session())
-            .map(|task| task.slice.slice_id.as_str())
-            .collect();
         let (known, fresh): (Vec<WorkChange>, Vec<WorkChange>) =
             work_changes(snapshot, &state.stopped_by_user, &state.pending_restart)
                 .into_iter()
                 .filter(|change| !state.seen.contains(&change.key))
-                .filter(|change| {
-                    board_baseline_ready
-                        || state.archived
-                        || !checks_ids.contains(change.task_id.as_str())
-                        || !state.unobserved.contains(&change.task_id)
-                })
                 .partition(|change| state.archived || state.unobserved.contains(&change.task_id));
         let mut quiet = marks(&known);
         quiet.extend(
             snapshot
                 .tasks
                 .iter()
-                .filter(|task| task.runs_in_session() || board_baseline_ready)
                 .map(|task| &task.slice.slice_id)
                 .filter(|task_id| state.unobserved.contains(*task_id))
                 .map(|task_id| PmWakeMark {
@@ -325,8 +312,12 @@ impl WorkSupervisor {
                     keys: Vec::new(),
                 }),
         );
-        if !quiet.is_empty() {
-            let _ = run_db(&self.db, move |db| db.mark_pm_wake_seen(&quiet)).await;
+        if !quiet.is_empty()
+            && run_db(&self.db, move |db| db.mark_pm_wake_seen(&quiet))
+                .await
+                .unwrap_or(false)
+        {
+            sync_db_events_and_notify(&self.db, &self.realtime).await;
         }
         if fresh.is_empty() {
             wakes.stop_gathering(parent);

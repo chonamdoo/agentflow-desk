@@ -17,6 +17,7 @@ pub const PM_WAKE_NOT_NOW: &str = "pm_wake_not_now";
 pub const MAX_PM_WAKES: i64 = 6;
 pub const MAX_PENDING_WAKE_KEYS: usize = 256;
 pub const PM_PENDING_WAKE_COUNT_FIELD: &str = "pmPendingWakeCount";
+const UNOBSERVED: &str = "unobserved";
 const PM_PENDING_WAKE_KEYS_PREFIX: &str = "pm_pending_wake_keys:";
 const PM_BOARD_WAKE_BASELINE_PREFIX: &str = "pm_board_wake_baseline:";
 
@@ -51,7 +52,9 @@ pub enum PmTurnHearing {
 
 const OWNER_SPOKE_AT_SQL: &str = "COALESCE((SELECT created_at FROM items \
      WHERE session_id = ?1 AND kind = 'user_message' \
-     AND json_extract(data, '$.input.origin') = 'owner' \
+     AND status <> 'cancelled' AND json_extract(data, '$.input.origin') = 'owner' \
+     AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id = ?1 \
+         AND t.id = items.turn_id AND t.status = 'queued') \
      ORDER BY position DESC LIMIT 1), '')";
 
 fn seen_keys(raw: Option<&str>) -> Vec<String> {
@@ -143,31 +146,66 @@ fn mark_pm_wake_seen_on_tx(
     task_id: &str,
     keys: &[&String],
     parent_session_id: Option<&str>,
-) -> Result<(), DbError> {
-    let stored: Option<Option<String>> = tx
+) -> Result<bool, DbError> {
+    let stored = tx
         .query_row(
-            "SELECT wake_seen FROM pm_swarm_slices WHERE slice_id = ?1
-            AND (?2 IS NULL OR parent_session_id = ?2)",
+            "SELECT wake_seen, parent_session_id FROM pm_swarm_slices WHERE slice_id = ?1
+             AND (?2 IS NULL OR parent_session_id = ?2)",
             params![task_id, parent_session_id],
-            |r| r.get(0),
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                ))
+            },
         )
         .optional()?;
-    let Some(stored) = stored else {
-        return Ok(());
+    let Some((stored, parent)) = stored else {
+        return Ok(false);
     };
     let mut seen = seen_keys(stored.as_deref());
-    let before = seen.len();
+    let mut changed = stored.is_none();
+    if keys.is_empty() || keys.iter().any(|k| !k.starts_with("board:")) {
+        let before = seen.len();
+        seen.retain(|k| k != UNOBSERVED);
+        changed |= before != seen.len();
+    } else if stored.is_none() {
+        seen.push(UNOBSERVED.to_owned());
+    }
     for key in keys {
         if !seen.contains(*key) {
             seen.push((*key).clone());
+            changed = true;
         }
     }
-    if stored.is_some() && before == seen.len() {
-        return Ok(());
+    if changed {
+        tx.execute(
+            "UPDATE pm_swarm_slices SET wake_seen = ?2 WHERE slice_id = ?1",
+            params![task_id, serde_json::to_string(&seen)?],
+        )?;
     }
+    if let Some(parent) = parent
+        && !keys.is_empty()
+    {
+        let mut pending = read_pending_wake_keys_on_conn(tx, &parent)?;
+        let before = pending.len();
+        pending.retain(|key| !keys.contains(&key));
+        if pending.len() != before {
+            save_pending_on_tx(tx, &parent, &pending)?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn retire_session_wakes_on_tx(tx: &Connection, session_id: &str) -> Result<(), DbError> {
     tx.execute(
-        "UPDATE pm_swarm_slices SET wake_seen = ?2 WHERE slice_id = ?1",
-        params![task_id, serde_json::to_string(&seen)?],
+        "DELETE FROM pm_board_wake_claims WHERE session_id=?1",
+        [session_id],
+    )?;
+    tx.execute(
+        "DELETE FROM desk_flags WHERE key=?1",
+        [pm_pending_wake_flag_key(session_id)],
     )?;
     Ok(())
 }
@@ -187,14 +225,14 @@ pub(crate) fn clear_pm_pending_wake_keys_on_conn(
             by_slice.entry(slice_id.to_string()).or_default().push(key);
         }
     }
-    for (slice_id, keys) in &by_slice {
-        let refs: Vec<&String> = keys.iter().collect();
-        mark_pm_wake_seen_on_tx(tx, slice_id, &refs, Some(session_id))?;
-    }
     tx.execute(
         "DELETE FROM desk_flags WHERE key = ?1",
         [pm_pending_wake_flag_key(session_id)],
     )?;
+    for (slice_id, keys) in &by_slice {
+        let refs: Vec<&String> = keys.iter().collect();
+        mark_pm_wake_seen_on_tx(tx, slice_id, &refs, Some(session_id))?;
+    }
     Ok(())
 }
 
@@ -223,11 +261,15 @@ pub(crate) fn enrich_session_value_pm_pending_wake_on_conn(
     Ok(())
 }
 
-fn is_ready_on_conn(conn: &Connection, session_id: &str) -> Result<bool, DbError> {
+fn readiness_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    only_failures: bool,
+) -> Result<PmWakeReadiness, DbError> {
     if is_archived_on_conn(conn, session_id)?
         || crate::held_queue::has_held_messages_in_session_on_conn(conn, session_id)?
     {
-        return Ok(false);
+        return Ok(PmWakeReadiness::Blocked);
     }
     let blocked: bool = conn.query_row(
         &format!(
@@ -237,19 +279,21 @@ fn is_ready_on_conn(conn: &Connection, session_id: &str) -> Result<bool, DbError
                 AND (status <> 'queued' OR COALESCE(held_state, '') <> ?2)) \
              OR EXISTS(SELECT 1 FROM session_limit_resumes \
                 WHERE session_id = ?1 AND resume_at IS NOT NULL) \
-             OR (SELECT COUNT(*) FROM turns WHERE session_id = ?1 AND kind = ?3 \
-                AND started_at > {OWNER_SPOKE_AT_SQL}) >= ?4 \
              FROM sessions WHERE id = ?1"
         ),
-        params![
-            session_id,
-            crate::held_queue::HELD_STATE_ARCHIVED_LEFTOVER,
-            PM_WAKE_TURN_KIND,
-            MAX_PM_WAKES
-        ],
+        params![session_id, crate::held_queue::HELD_STATE_ARCHIVED_LEFTOVER],
         |r| r.get(0),
     )?;
-    Ok(!blocked)
+    if blocked {
+        return Ok(PmWakeReadiness::Blocked);
+    }
+    if pm_wake_count_on_conn(conn, session_id)? >= MAX_PM_WAKES {
+        return Ok(PmWakeReadiness::Capped);
+    }
+    if only_failures && has_failed_wake_on_conn(conn, session_id)? {
+        return Ok(PmWakeReadiness::Blocked);
+    }
+    Ok(PmWakeReadiness::Ready)
 }
 
 fn has_failed_wake_on_conn(conn: &Connection, session_id: &str) -> Result<bool, DbError> {
@@ -270,9 +314,7 @@ pub(crate) fn require_ready_on_conn(
     session_id: &str,
     only_failures: bool,
 ) -> Result<(), DbError> {
-    if is_ready_on_conn(conn, session_id)?
-        && !(only_failures && has_failed_wake_on_conn(conn, session_id)?)
-    {
+    if readiness_on_conn(conn, session_id, only_failures)? == PmWakeReadiness::Ready {
         return Ok(());
     }
     Err(DbError::Conflict {
@@ -291,20 +333,7 @@ impl DeskDb {
         session_id: &str,
         only_failures: bool,
     ) -> Result<PmWakeReadiness, DbError> {
-        self.with_conn(|conn| {
-            if is_archived_on_conn(conn, session_id)? {
-                return Ok(PmWakeReadiness::Blocked);
-            }
-            if pm_wake_count_on_conn(conn, session_id)? >= MAX_PM_WAKES {
-                return Ok(PmWakeReadiness::Capped);
-            }
-            if !is_ready_on_conn(conn, session_id)?
-                || (only_failures && has_failed_wake_on_conn(conn, session_id)?)
-            {
-                return Ok(PmWakeReadiness::Blocked);
-            }
-            Ok(PmWakeReadiness::Ready)
-        })
+        self.with_conn(|conn| readiness_on_conn(conn, session_id, only_failures))
     }
 
     pub fn record_pm_pending_wake_keys(
@@ -316,9 +345,7 @@ impl DeskDb {
             return Ok(false);
         }
         self.with_write_tx(|tx| {
-            if is_archived_on_conn(tx, session_id)?
-                || pm_wake_count_on_conn(tx, session_id)? < MAX_PM_WAKES
-            {
+            if readiness_on_conn(tx, session_id, false)? != PmWakeReadiness::Capped {
                 return Ok(false);
             }
             let mut stored = read_pending_wake_keys_on_conn(tx, session_id)?;
@@ -399,16 +426,6 @@ impl DeskDb {
         Ok(())
     }
 
-    pub fn has_pm_board_wake_baseline(&self, project_id: &str) -> Result<bool, DbError> {
-        self.with_conn(|conn| {
-            Ok(conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM desk_flags WHERE key = ?1)",
-                [pm_board_wake_baseline_key(project_id)],
-                |r| r.get(0),
-            )?)
-        })
-    }
-
     pub fn pm_wake_state(&self, session_id: &str) -> Result<PmWakeState, DbError> {
         self.with_conn(|conn| {
             let mut state = PmWakeState {
@@ -447,10 +464,13 @@ impl DeskDb {
             )?;
             for row in rows {
                 let (task_id, seen, stopped_by_user, pending_restart) = row?;
-                if seen.is_none() {
+                let keys = seen_keys(seen.as_deref());
+                if seen.is_none() || keys.iter().any(|key| key == UNOBSERVED) {
                     state.unobserved.insert(task_id.clone());
                 }
-                state.seen.extend(seen_keys(seen.as_deref()));
+                state
+                    .seen
+                    .extend(keys.into_iter().filter(|k| k != UNOBSERVED));
                 if stopped_by_user {
                     state.stopped_by_user.insert(task_id.clone());
                 }
@@ -462,16 +482,17 @@ impl DeskDb {
         })
     }
 
-    pub fn mark_pm_wake_seen(&self, marks: &[PmWakeMark]) -> Result<(), DbError> {
+    pub fn mark_pm_wake_seen(&self, marks: &[PmWakeMark]) -> Result<bool, DbError> {
         let mut by_task: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
         for mark in marks {
             by_task.entry(&mark.task_id).or_default().extend(&mark.keys);
         }
         self.with_write_tx(|tx| {
+            let mut pending_changed = false;
             for (task_id, keys) in &by_task {
-                mark_pm_wake_seen_on_tx(tx, task_id, keys, None)?;
+                pending_changed |= mark_pm_wake_seen_on_tx(tx, task_id, keys, None)?;
             }
-            Ok(())
+            Ok(pending_changed)
         })
     }
 
@@ -504,7 +525,7 @@ impl DeskDb {
         message: &str,
     ) -> Result<bool, DbError> {
         self.with_write_tx(|tx| {
-            if !is_ready_on_conn(tx, session_id)? {
+            if readiness_on_conn(tx, session_id, false)? != PmWakeReadiness::Ready {
                 return Ok(false);
             }
             let now = now_iso();

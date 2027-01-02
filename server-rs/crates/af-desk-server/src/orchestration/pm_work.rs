@@ -345,6 +345,9 @@ impl WorkTasks {
                     )
             })
             .collect();
+        for facts in known.values_mut() {
+            facts.board_notices.clear();
+        }
         let Some(project_id) = open.first().map(|task| task.slice.project_id.clone()) else {
             return (known, None);
         };
@@ -380,12 +383,13 @@ impl WorkTasks {
             epoch = boards.get(&project_id).and_then(|board| board.read_epoch);
         }
         if let Some(board) = boards.get(&project_id) {
-            known.extend(
-                board
-                    .runs
-                    .iter()
-                    .map(|(slice_id, facts)| (slice_id.clone(), facts.clone())),
-            );
+            known.extend(board.runs.iter().map(|(slice_id, facts)| {
+                let mut facts = facts.clone();
+                if !fresh && epoch.is_none() {
+                    facts.board_notices.clear();
+                }
+                (slice_id.clone(), facts)
+            }));
         }
         (known, epoch)
     }
