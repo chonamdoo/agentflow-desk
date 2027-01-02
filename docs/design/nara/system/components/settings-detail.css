@@ -1,0 +1,105 @@
+.settingsDetail {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.settingsDetail .naraAboutPhone {
+  padding: 0;
+  overflow: visible;
+}
+.settingsDetail .naraAboutDetail {
+  max-width: none;
+}
+.settingsDetail .naraLimitAccessRoot {
+  min-width: 0;
+}
+.settingsDetail[data-part="limitCard"] {
+  margin-block: var(--s3u);
+}
+.phonebody > .settingsDetail {
+  padding: var(--s4u);
+}
+
+.preferenceHub,
+.compactSettings {
+  width: min(100%, var(--sz-compact-content));
+  margin-inline: auto;
+  padding: var(--s4u);
+}
+.compactSettings .split {
+  display: block;
+}
+.compactSettings .split.detailopen .master {
+  display: none;
+}
+.compactSettings .accountDetail {
+  padding: 0;
+  border: 0;
+}
+.compactSettings .provider .lucide-chevron-right {
+  display: block;
+}
+.compactSettings .provider .grow {
+  min-width: 0;
+  text-align: start;
+}
+.compactSettings .provider .state {
+  flex: none;
+}
+.preferenceHub > section {
+  margin-block: var(--s5u);
+}
+.preferenceHub .row {
+  min-height: var(--hit);
+  border-radius: var(--s2u);
+  padding: var(--s3u) var(--s2u);
+}
+.preferenceHub .search {
+  display: flex;
+  align-items: center;
+  gap: var(--s2u);
+}
+.preferenceHub .search input {
+  min-width: 0;
+  flex: 1;
+}
+.preferenceHub .row .grow,
+.compactSettings .row .grow {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.compactSettings .row {
+  flex-wrap: wrap;
+}
+.compactSettings .row .select {
+  max-width: 100%;
+}
+
+.setcontent {
+  container-type: inline-size;
+}
+@container (width < 490px) {
+  .setcontent .row:has(.segment),
+  .setcontent .row:has(.select):has(small) {
+    flex-wrap: wrap;
+  }
+  .setcontent .row:has(.segment) > .grow,
+  .setcontent .row:has(.select):has(small) > .grow {
+    flex-basis: 100%;
+  }
+  .setcontent .segment {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 6.5rem), 1fr));
+    width: 100%;
+    gap: var(--s1u);
+  }
+  .setcontent .segment button {
+    padding-inline: var(--s1u);
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .setcontent .select {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}

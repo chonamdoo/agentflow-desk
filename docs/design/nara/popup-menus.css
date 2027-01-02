@@ -1,96 +1,3 @@
-.naraMenuDemoRoot {
-  position: fixed;
-  inset: 0;
-  display: grid;
-  grid-template-columns: 248px minmax(0, 1fr);
-  background: var(--bg);
-  color: var(--fg);
-  z-index: 40;
-  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
-}
-
-.naraMenuDemoSide {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 12px 10px;
-  background: var(--base);
-  border-right: 1px solid var(--line);
-  min-width: 0;
-  overflow-y: auto;
-}
-
-.naraMenuDemoHead {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 2px 6px;
-}
-
-.naraMenuDemoTitle {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--fg3);
-  margin: 0;
-}
-
-.naraMenuDemoPlus {
-  width: 28px;
-  height: 28px;
-  min-width: 28px;
-  min-height: 28px;
-  padding: 0;
-  display: grid;
-  place-items: center;
-  border-radius: 6px;
-  color: var(--fg2);
-  font-size: 18px;
-  line-height: 1;
-}
-
-.naraMenuDemoRow {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 4px 8px;
-  border-radius: 8px;
-  min-height: 34px;
-  min-width: 0;
-  color: var(--fg2);
-}
-
-.naraMenuDemoRow[data-active="true"] {
-  background: var(--sel);
-  color: var(--fg);
-}
-
-.naraMenuDemoRowMain {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  flex: 1;
-}
-
-.naraMenuDemoRowName {
-  font-size: 14px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.naraMenuDemoBadge {
-  font-size: 11px;
-  line-height: 1.2;
-  padding: 2px 6px;
-  border-radius: 999px;
-  background: var(--s2);
-  color: var(--fg3);
-  flex: none;
-}
-
 .naraMenuTrigger {
   width: 28px;
   height: 28px;
@@ -109,49 +16,6 @@
 .naraMenuTrigger:hover,
 .naraMenuTrigger[aria-expanded="true"] {
   background: var(--hov);
-  color: var(--fg);
-}
-
-.naraMenuDemoMain {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 18px 24px;
-  gap: 14px;
-}
-
-.naraMenuMsgCard {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 10px;
-  max-width: 680px;
-  width: 100%;
-  padding: 12px 14px;
-  border-radius: var(--r3);
-  background: var(--s1);
-  border: 1px solid var(--line);
-}
-
-.naraMenuMsgBody {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.naraMenuMsgBody strong {
-  font-size: 13px;
-  color: var(--fg3);
-  font-weight: 600;
-}
-
-.naraMenuMsgBody p {
-  margin: 0;
-  font-size: 14px;
-  line-height: 1.5;
   color: var(--fg);
 }
 
@@ -180,33 +44,6 @@
   font-size: 14px;
   line-height: 1.5;
   color: var(--fg3);
-}
-
-.naraFirstProjectActions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 8px;
-  margin-top: 6px;
-}
-
-.naraFirstProjectBtn {
-  min-height: 36px;
-  padding: 0 14px;
-  border-radius: 9px;
-  font-size: 13px;
-  font-weight: 600;
-  background: var(--s2);
-  color: var(--fg);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  white-space: nowrap;
-}
-
-.naraFirstProjectBtn.primary {
-  background: var(--solid);
-  color: var(--ink);
 }
 
 .naraPopupBackdrop {
@@ -305,53 +142,46 @@
   white-space: nowrap;
 }
 
+
+.naraFirstProjectCenter {
+  min-width: 0;
+  max-height: 100%;
+  overflow: auto;
+  flex: 1 1 auto;
+  justify-content: safe center;
+}
+.naraFirstProjectCenter > * { flex-shrink: 0; }
+.naraFirstProjectCenter .projectCaption { width: 100%; }
+.firstProjectForm { width: min(100%, 320px); display: grid; gap: var(--s3u); }
+.firstProjectForm label { display: grid; text-align: left; gap: var(--s2u); }
+.firstProjectForm input { width: 100%; min-width: 0; }
+.naraFirstProjectCenter .naraActions { display: flex; flex-wrap: wrap; justify-content: center; }
+.menuBotStatus { color: var(--fg3); flex: none; margin-inline-start: auto; }
 .naraPopupStatus {
+  position: fixed;
+  z-index: 110;
+  inset: auto auto 16px 50%;
+  transform: translateX(-50%);
+  max-width: calc(100% - 32px);
+  padding: 8px 12px;
+  width: max-content;
+  text-align: center;
   font-size: 12px;
-  color: var(--fg3);
-  margin-top: auto;
-  min-height: 18px;
+  border-radius: var(--r2);
+  background: var(--fg);
+  color: var(--bg);
+  pointer-events: none;
 }
-
-@media (max-width: 599px) {
-  .naraMenuDemoRoot {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto minmax(0, 1fr);
-  }
-
-  .naraMenuDemoSide {
-    border-right: 0;
-    border-bottom: 1px solid var(--line);
-    padding: 8px 10px;
-    max-height: 46vh;
-  }
-
-  .naraMenuDemoMain {
-    padding: 12px;
-  }
-}
-
-.naraMenuDemoRoot[data-phone="1"] .naraMenuTrigger,
-.naraMenuDemoRoot[data-phone="1"] .naraMenuDemoPlus,
-.naraMenuDemoRoot[data-phone="1"] .naraFirstProjectBtn {
-  min-width: 44px;
-  min-height: 44px;
-}
-
-.naraMenuDemoRoot[data-android="1"] .naraMenuTrigger,
-.naraMenuDemoRoot[data-android="1"] .naraMenuDemoPlus,
-.naraMenuDemoRoot[data-android="1"] .naraFirstProjectBtn {
-  min-width: 48px;
-  min-height: 48px;
-}
+.naraPopupStatus:empty { display: none; }
 
 .naraPopupMenu[data-phone="1"] .naraPopupItem {
-  min-height: 44px;
+  min-height: var(--control-hit, var(--sz-touch-ios));
   height: auto;
   padding-block: 10px;
 }
 
 .naraPopupMenu[data-android="1"] .naraPopupItem {
-  min-height: 48px;
+  min-height: var(--sz-touch-android);
   height: auto;
   padding-block: 12px;
 }
@@ -376,8 +206,8 @@
 .phoneheader.naraBotHeaderHost .naraBotHeaderSlot .naraBotOffline {
   width: auto;
   height: auto;
-  min-width: 0;
-  min-height: 20px;
+  min-width: var(--hit);
+  min-height: var(--hit);
   padding: 0 4px;
   border-radius: var(--r1);
   background: transparent;
@@ -550,7 +380,7 @@
   align-items: center;
   gap: 5px;
   flex: none;
-  min-height: 24px;
+  min-height: var(--control-hit,var(--sz-button-min));
   padding: 0 4px;
   border-radius: var(--r1);
   font-size: var(--t1);
@@ -655,7 +485,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  min-height: 24px;
+  min-height: var(--control-hit,var(--sz-button-min));
   padding: 0 4px;
   border-radius: var(--r1);
   color: var(--fg3);
@@ -751,27 +581,27 @@
 
 .naraBotHeaderHost .naraBotHeaderSlot[data-phone="1"] .naraBotAction,
 .naraBotHeaderHost .naraBotHeaderSlot[data-phone="1"] .naraBotBack {
-  width: 44px;
-  height: 44px;
-  min-width: 44px;
-  min-height: 44px;
+  width: var(--control-hit, var(--sz-touch-ios));
+  height: var(--control-hit, var(--sz-touch-ios));
+  min-width: var(--control-hit, var(--sz-touch-ios));
+  min-height: var(--control-hit, var(--sz-touch-ios));
 }
 
 .naraBotHeaderHost .naraBotHeaderSlot[data-android="1"] .naraBotAction,
 .naraBotHeaderHost .naraBotHeaderSlot[data-android="1"] .naraBotBack {
-  width: 48px;
-  height: 48px;
-  min-width: 48px;
-  min-height: 48px;
+  width: var(--sz-touch-android);
+  height: var(--sz-touch-android);
+  min-width: var(--sz-touch-android);
+  min-height: var(--sz-touch-android);
 }
 
 @media (max-width: 653px) {
   .naraBotHeaderHost .naraBotHeaderSlot .naraBotAction,
   .naraBotHeaderHost .naraBotHeaderSlot .naraBotBack {
-    width: 44px;
-    height: 44px;
-    min-width: 44px;
-    min-height: 44px;
+    width: var(--control-hit, var(--sz-touch-ios));
+    height: var(--control-hit, var(--sz-touch-ios));
+    min-width: var(--control-hit, var(--sz-touch-ios));
+    min-height: var(--control-hit, var(--sz-touch-ios));
   }
 
   .naraBotEvents {
@@ -812,8 +642,7 @@
   .naraBotEvents button {
     white-space: nowrap;
     flex: none;
-    min-height: 24px !important;
-    height: 24px !important;
+    min-height: var(--control-hit, var(--sz-button-min));
     padding: 0 4px !important;
   }
 

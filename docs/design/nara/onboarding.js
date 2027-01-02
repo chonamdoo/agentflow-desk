@@ -142,7 +142,7 @@
   };
   const extrasStep = () => {
     const icon = name => `<i class="ld">${NaraIcons.icon(name, 20)}</i>`;
-    const toggle = (key, name) => `<button type="button" class="switch" role="switch" aria-checked="${state[key]}" aria-label="${name}" data-action="${key}"><i></i></button>`;
+    const toggle = (key, name) => switchMarkup({ label: name, on: state[key], "data-action": key });
     return list([
       item({ lead: icon("mic"), title: "음성 받아쓰기", sub: "이 브라우저에서 쓸 수 있어요", tone: "good", action: "<small>사용 가능</small>" }),
       item({ lead: icon("say"), title: "답변 읽어 주기", sub: "다른 탭에 있을 때 끝난 답변을 읽어요", action: toggle("readAloud", "답변 읽어 주기") }),

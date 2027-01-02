@@ -19,8 +19,12 @@
   let statusEl = null;
   let longPressTimer = null;
 
+  let statusTimer;
   const setStatus = text => {
-    if (statusEl) statusEl.textContent = text;
+    if (!statusEl) return;
+    clearTimeout(statusTimer);
+    statusEl.textContent = text;
+    statusTimer=setTimeout(()=>{ statusEl.textContent=""; },3000);
   };
 
   const closeMenu = restoreFocus => {
@@ -45,8 +49,12 @@
     const effectiveReadOnly = Boolean(opts?.readOnly ?? botReadOnly);
     const effectivePaused = Boolean(opts?.paused ?? botPaused);
     const effectiveApproval = parseApproval(opts?.approval ?? botApproval);
+    q.delete("originRow");
     q.set("screen", "action579");
-    q.set("botName", botName || "beta-sheet-bot");
+    if (!botName || !opts?.id) return setStatus("봇을 다시 선택해 주세요.");
+    q.set("botName", botName);
+    q.set("botId",opts.id);
+    if(Number.isInteger(opts.preset))q.set("botPreset",opts.preset);
     q.set("botPaused", effectivePaused ? "1" : "0");
     q.set("botApproval", effectiveApproval);
     if (effectiveReadOnly) q.set("readOnly", "1");
@@ -68,7 +76,7 @@
         const boardCount = Number.isFinite(activeMenuOpts.boardCount) ? activeMenuOpts.boardCount : 0;
         return [
           { type: "item", id: "bot-settings", label: "봇 설정" },
-          { type: "item", id: "bot-board", label: "작업 보드", meta: `${boardCount}건` },
+          { type: "item", id: "bot-board", onClick:activeMenuOpts.onBoard, label: "작업 보드", meta: `${boardCount}건` },
           { type: "sep" },
           { type: "group", label: "확인 기준" },
           { type: "radio", id: "mode-always", label: "매번 확인", checked: approval === "always", value: "always", disabled: readOnly || archived },
@@ -76,7 +84,7 @@
           { type: "radio", id: "mode-direct", label: "바로 실행", checked: approval === "direct", value: "direct", disabled: readOnly || archived },
           { type: "sep" },
           { type: "item", id: "bot-toggle-pause", label: paused ? "봇 재개" : "봇 일시 정지", disabled: readOnly || archived },
-          { type: "item", id: "bot-copy-id", label: "봇 ID 복사" },
+          { type: "item", id: "bot-copy-id", label: "봇 ID 복사", onClick:activeMenuOpts.onCopy },
           ...extras.map(item => ({ type: "item", id: item.id, label: item.label, disabled: Boolean(item.disabled), onClick: item.onClick })),
           { type: "sep" },
           { type: "item", id: "bot-delete", label: "봇 삭제", destructive: true, disabled: readOnly || archived },
@@ -101,7 +109,7 @@
     if (kind === "thread") {
       return [
         { type: "item", id: "thr-open", label: "열기" },
-        { type: "item", id: "thr-pin", label: "고정하기" },
+        { type:"item", id:"thr-pin", label:activeMenuOpts.pinned?"고정 해제":"고정하기", meta:isPhone?"":"⇧⌘P", disabled:activeMenuOpts.blocked },
         { type: "item", id: "thr-rename", label: "이름 바꾸기…" },
         { type: "sep" },
         { type: "item", id: "thr-link", label: "링크 복사" },
@@ -109,41 +117,23 @@
         { type: "item", id: "thr-md-dl", label: "Markdown으로 내려받기" },
         { type: "item", id: "thr-json-copy", label: "JSON으로 복사" },
         { type: "item", id: "thr-json-dl", label: "JSON으로 내려받기" },
-        { type: "item", id: "thr-stop", label: "멈추기" },
         { type: "sep" },
-        { type: "item", id: "thr-archive", label: "보관" },
-        { type: "item", id: "thr-delete", label: "영구 삭제…", destructive: true },
+        { type:"item", id:"thr-archive", label:"보관", disabled:activeMenuOpts.locked },
+        ...activeMenuOpts.canDelete?[{type:"item",id:"thr-delete",label:"영구 삭제…",destructive:true,
+          disabled:activeMenuOpts.locked,meta:activeMenuOpts.locked?(activeMenuOpts.blocked?"연결 끊김":"남은 작업 있음"):""}]:[],
       ];
     }
     if (kind === "project") {
       return [
-        { type: "item", id: "prj-pin", label: "고정" },
+        { type:"item", id:"prj-pin", label:activeMenuOpts.pinned?"고정 해제":"고정" },
         { type: "sep" },
-        { type: "item", id: "prj-up", label: "위로 이동", disabled: true },
-        { type: "item", id: "prj-down", label: "아래로 이동" },
+        { type: "item", id: "prj-up", label: "위로 이동", disabled: activeMenuOpts.first },
+        { type: "item", id: "prj-down", label: "아래로 이동", disabled: activeMenuOpts.last },
         { type: "sep" },
         { type: "item", id: "prj-delete", label: "프로젝트 삭제…", destructive: true },
       ];
     }
-    return [
-      { type: "group", label: "이어서 하기" },
-      { type: "item", id: "msg-quote", label: "이 답변으로 이어 묻기" },
-      { type: "item", id: "msg-aside", label: "하던 일은 두고 잠깐 물어보기" },
-      { type: "item", id: "msg-task", label: "새 작업으로 맡기기" },
-      { type: "sep" },
-      { type: "group", label: "복사하기" },
-      { type: "item", id: "msg-sel", label: "선택 영역 복사" },
-      { type: "item", id: "msg-this", label: "이 답변" },
-      { type: "item", id: "msg-copy", label: "메시지 복사" },
-      { type: "item", id: "msg-find", label: "대화에서 찾기…" },
-      { type: "item", id: "msg-md", label: "대화 전체 · Markdown" },
-      { type: "item", id: "msg-json", label: "대화 전체 · JSON" },
-      { type: "item", id: "msg-id", label: "대화 번호" },
-      { type: "sep" },
-      { type: "group", label: "봇" },
-      { type: "item", id: "msg-bot-settings", label: "봇 설정 열기" },
-      { type: "item", id: "msg-bot-id", label: "봇 ID 복사" },
-    ];
+    return [];
   };
 
   const clampPosition = (menu, anchorX, anchorY, keepBelowY = null) => {
@@ -180,6 +170,11 @@
 
   const openMenu = (kind, trigger, point, opts = null) => {
     closeMenu(false);
+    opts = opts || NaraNavigation.targets.get(trigger);
+    if(!opts?.name || !opts.id){
+      setStatus("대상을 찾을 수 없어요. 목록에서 다시 선택해 주세요.");
+      return;
+    }
     activeMenuOpts = opts;
     lastTriggerEl = trigger || null;
     if (lastTriggerEl) lastTriggerEl.setAttribute("aria-expanded", "true");
@@ -215,9 +210,11 @@
         btn.className = "naraPopupItem";
         btn.setAttribute("role", entry.type === "radio" ? "menuitemradio" : "menuitem");
         if (entry.type === "radio") btn.setAttribute("aria-checked", String(Boolean(entry.checked)));
-        if (entry.disabled) btn.disabled = true;
+        if (entry.disabled || opts.blocked && kind==="project") btn.disabled = true;
         if (entry.destructive) btn.dataset.destructive = "true";
         btn.dataset.itemId = entry.id;
+        if (entry.id === "bot-board") btn.dataset.testid = "bot-header-board-item";
+        if (entry.id === "bot-settings") btn.dataset.testid = "toggle-inspector-btn";
 
         const labelSpan = document.createElement("span");
         labelSpan.className = "naraPopupLabel";
@@ -239,7 +236,16 @@
         btn.addEventListener("click", () => {
           const opts = activeMenuOpts;
           const isReadOnly = Boolean(opts?.readOnly ?? botReadOnly);
-          if (entry.disabled) return;
+          if (btn.disabled) return;
+          if (opts.choose) {
+            closeMenu(true);
+            if (!trigger.isConnected || NaraNavigation.targets.get(trigger)?.id!==opts.id) {
+              setStatus("대상이 바뀌었어요. 목록에서 다시 선택해 주세요.");
+              return;
+            }
+            NaraNavigation.targets.get(trigger).choose(entry.id,setStatus);
+            return;
+          }
           if (entry.type === "radio" && entry.value) {
             if (isReadOnly) return;
             if (opts?.onApproval) {
@@ -257,6 +263,16 @@
             entry.onClick();
             return;
           }
+          if (entry.id === "bot-copy-id") {
+            closeMenu(true);
+            SentMessage.copy(opts.id).then(result=>setStatus(result.message));
+            return;
+          }
+          if (entry.id === "bot-open") {
+            closeMenu(false);
+            routeStandaloneBot(opts.name, {screen:"botHeader",botView:"normal",botState:"online"},opts);
+            return;
+          }
           if (entry.id === "bot-settings") {
             if (opts?.onSettings) {
               closeMenu(true);
@@ -264,7 +280,7 @@
               return;
             }
             closeMenu(false);
-            routeStandaloneBot(opts?.name || "beta-sheet-bot", { botOpen: "settings" }, opts);
+            routeStandaloneBot(opts.name, { botOpen: "settings" }, opts);
             return;
           }
           if (entry.id === "bot-toggle-pause") {
@@ -276,12 +292,12 @@
             }
             if (!botPaused) {
               closeMenu(false);
-              routeStandaloneBot(opts?.name || "beta-sheet-bot", { botConfirm: "pause" }, opts);
+              routeStandaloneBot(opts.name, { botConfirm: "pause" }, opts);
               return;
             }
             botPaused = false;
             if (botRowBadgeEl) botRowBadgeEl.textContent = "활성";
-            setStatus(`선택함: ${entry.label}`);
+            setStatus("봇을 재개했어요.");
             closeMenu(true);
             return;
           }
@@ -293,10 +309,10 @@
               return;
             }
             closeMenu(false);
-            routeStandaloneBot(opts?.name || "beta-sheet-bot", { botConfirm: "delete" }, opts);
+            routeStandaloneBot(opts.name, { botConfirm: "delete" }, opts);
             return;
           }
-          setStatus(`선택함: ${entry.label}`);
+          if (entry.type==="radio") setStatus("확인 기준을 ‘"+entry.label+"’로 바꿨어요.");
           closeMenu(true);
         });
         menu.append(btn);
@@ -357,6 +373,12 @@
       if ((event.shiftKey && event.key === "F10") || event.key === "ContextMenu") {
         event.preventDefault();
         openMenu(kind, trigger, null);
+      } else if (kind === "thread" && event.shiftKey && event.metaKey && event.key.toLowerCase() === "p") {
+        const opts = NaraNavigation.targets.get(trigger);
+        if (opts && !opts.blocked && opts.choose) {
+          event.preventDefault();
+          opts.choose("thr-pin", setStatus);
+        }
       }
     });
     row.addEventListener("touchstart", event => {
@@ -378,41 +400,9 @@
     row.addEventListener("touchcancel", clearLP, { passive: true });
   };
 
-  const makeRow = (kind, name, badge, active, testId) => {
-    const row = document.createElement("div");
-    row.className = "naraMenuDemoRow";
-    row.dataset.active = String(Boolean(active));
-
-    const main = document.createElement("div");
-    main.className = "naraMenuDemoRowMain";
-    const span = document.createElement("span");
-    span.className = "naraMenuDemoRowName";
-    span.textContent = name;
-    main.append(span);
-    if (badge) {
-      const b = document.createElement("span");
-      b.className = "naraMenuDemoBadge";
-      b.textContent = badge;
-      main.append(b);
-    }
-
-    const trigger = document.createElement("button");
-    trigger.type = "button";
-    trigger.className = "naraMenuTrigger";
-    trigger.setAttribute("aria-label", `${name} 메뉴`);
-    trigger.setAttribute("aria-haspopup", "menu");
-    trigger.setAttribute("aria-expanded", "false");
-    trigger.dataset.testid = testId;
-    trigger.textContent = "⋯";
-
-    row.append(main, trigger);
-    attachOpenHandlers(row, trigger, kind);
-    return { row, trigger };
-  };
-
   const boot = () => {
     const params = new URLSearchParams(window.naraParams || location.search);
-    screen = params.get("screen") || "";
+    screen = params.get("menuExample") || params.get("screen") || "";
     const phoneKind = params.get("phone") || "";
     isPhone = Boolean(phoneKind);
     isAndroid = phoneKind === "android";
@@ -429,7 +419,7 @@
     const mountBotHeader = () => {
       const icon = (name, size = 18) => NaraIcons.icon(name, size);
       const botName = params.get("botName") || "딥 드릴";
-      const initialView = params.get("botView") || "normal";
+      const initialView = params.get("botOpen") === "1" ? "menu" : params.get("botView") || "normal";
       const scrollDemo = params.get("botDemo") === "scroll";
       const initialQuery = params.get("botQuery") ?? (initialView === "searching" ? (scrollDemo ? "위치" : "점검") : "");
       const initialDraft = params.get("botDraft") ?? "이번 주 변경 사항도 포함해 줘.";
@@ -440,7 +430,10 @@
         warning: params.get("botWarning") !== "0",
         running: params.get("botRunning") === "1",
         pending: params.get("botPending") === "1",
-        boardCount: Number.isFinite(parsedBoard) && parsedBoard >= 0 ? parsedBoard : 0,
+        boardCount: Math.max(Number.isFinite(parsedBoard) && parsedBoard >= 0 ? Math.min(40,parsedBoard) : 0,
+          Number(params.get("botRunning")==="1")+Number(params.get("botPending")==="1")),
+        folders:["검색 개선"],
+        copies:[],
         paused: params.get("botPaused") === "1",
         archived: false,
         readOnly: botReadOnly,
@@ -599,11 +592,15 @@
 
       statusEl = document.createElement("div");
       statusEl.className = "naraBotStatus";
+      statusEl.dataset.testid = "bot-header-connection-status";
       statusEl.setAttribute("role", "status");
       statusEl.setAttribute("aria-live", "polite");
       statusEl.hidden = true;
 
       const showToast = msg => {
+        const input = getComposer();
+        const bottom = input?.getBoundingClientRect().top;
+        if (bottom > 45) statusEl.style.bottom = Math.ceil(innerHeight - bottom + 8) + "px";
         statusEl.textContent = msg;
         statusEl.hidden = false;
         if (!statusEl.isConnected) document.body.append(statusEl);
@@ -633,9 +630,11 @@
         headOfflineBtn.hidden = !state.offline || state.searching;
         eventsOfflineBtn.hidden = !state.offline || !state.searching;
         noticeBtn.hidden = !state.warning;
+        events.dataset.busy = String(state.running && state.pending);
         runningBtn.hidden = !state.running;
         pendingBtn.hidden = !state.pending;
         events.hidden = noticeBtn.hidden && runningBtn.hidden && pendingBtn.hidden;
+        statusEl.dataset.connection = state.offline ? "offline" : "online";
         if (state.archived) {
           stateBadge.textContent = "보관됨";
           stateBadge.hidden = false;
@@ -786,6 +785,7 @@
           searchInput.focus({ preventScroll: true });
         } else {
           state.searching = false;
+          searchInput.value = "";
           state.activeHit = 0;
           syncChrome();
           renderMatches(0, false);
@@ -794,6 +794,24 @@
         }
       };
 
+      const navigate = name => {
+        const page = window.parent;
+        const target = new URL(page.location.href);
+        for (const key of Array.from(target.searchParams.keys())) {
+          if (key.startsWith("bot") || key==="originRow") target.searchParams.delete(key);
+        }
+        target.searchParams.set("screen","botHeader");
+        target.searchParams.set("botName",name);
+        target.searchParams.set("botState","online");
+        target.searchParams.set("botWarning","0");
+        target.searchParams.set("botDraft","");
+        page.location.assign(target.href);
+      };
+      const openPanel = (page, trigger=menuBtn) => {
+        closeMenu(true);
+        closeConfirm(false);
+        BotWorkspace.open(page,{name:botName,trigger,state,announce:showToast,sync:syncChrome,navigate});
+      };
       const openHeaderMenu = point => {
         if (state.confirm) closeConfirm(false);
         const r = menuBtn.getBoundingClientRect();
@@ -805,15 +823,15 @@
           headerMode: true,
           keepBelowY,
           name: botName,
+          id: params.get("botId") || "bot-drill",
           paused: state.paused,
           approval: state.approval,
           readOnly: state.readOnly,
           archived: state.archived,
           boardCount: state.boardCount,
-          onSettings: () => {
-            closeMenu(false);
-            routeStandaloneBot(botName, { botOpen: "settings" }, { readOnly: state.readOnly, paused: state.paused, approval: state.approval });
-          },
+          onSettings: () => openPanel("settings"),
+          onBoard: () => openPanel("board"),
+          onCopy: async () => showToast((await SentMessage.copy(params.get("botId") || "bot-drill")).message),
           onApproval: next => {
             if (state.readOnly || state.archived) return;
             state.approval = next;
@@ -835,28 +853,11 @@
             openConfirm("archive");
           },
           extraItems: [
-            { id: "bot-clone", label: "복제", disabled: state.readOnly || state.archived, onClick: () => showToast(`${botName} 복제 (시안 · 제품 연결 대상)`) },
-            { id: "bot-workdirs", label: "작업 폴더 관리", disabled: state.readOnly || state.archived, onClick: () => showToast("작업 폴더 관리 (시안 · 제품 연결 대상)") },
+            { id: "bot-clone", label: "복제", disabled: state.readOnly || state.archived, onClick: () => openPanel("clone") },
+            { id: "bot-workdirs", label: "작업 폴더 관리", disabled: state.readOnly || state.archived, onClick: () => openPanel("folders") },
           ],
         });
-        if (openMenuEl) {
-          const boardItem = openMenuEl.querySelector("[data-item-id=bot-board]");
-          if (boardItem) {
-            boardItem.addEventListener("click", ev => {
-              ev.stopImmediatePropagation();
-              closeMenu(true);
-              showToast(state.boardCount ? `작업 보드 ${state.boardCount}건 (시안 · 제품 연결 대상)` : "작업 보드 0건 · 메뉴에만 표시");
-            }, true);
-          }
-          const copyItem = openMenuEl.querySelector("[data-item-id=bot-copy-id]");
-          if (copyItem) {
-            copyItem.addEventListener("click", ev => {
-              ev.stopImmediatePropagation();
-              closeMenu(true);
-              showToast("봇 ID 복사 (시안 · 제품 연결 대상)");
-            }, true);
-          }
-        }
+
       };
 
       const recoverOffline = () => {
@@ -867,14 +868,10 @@
 
       headOfflineBtn.addEventListener("click", recoverOffline);
       eventsOfflineBtn.addEventListener("click", recoverOffline);
-      noticeBtn.addEventListener("click", () => {
-        state.warning = false;
-        syncChrome();
-        showToast("기기 상태를 확인하고 경고를 해제했어요 (시안).");
-      });
-      runningBtn.addEventListener("click", () => showToast("진행 중 1건 (시안)"));
-      pendingBtn.addEventListener("click", () => showToast("확인 필요 1건 (시안)"));
-      backBtn.addEventListener("click", () => showToast("봇 목록으로 이동 (시안)"));
+      noticeBtn.addEventListener("click", () => openPanel("device",noticeBtn));
+      runningBtn.addEventListener("click", () => openPanel("running",runningBtn));
+      pendingBtn.addEventListener("click", () => openPanel("pending",pendingBtn));
+      backBtn.addEventListener("click", () => openPanel("bots",backBtn));
       findBtn.addEventListener("click", () => setSearch(true));
       exitBtn.addEventListener("click", () => setSearch(false));
       prevBtn.addEventListener("click", () => renderMatches(-1, true));
@@ -923,6 +920,7 @@
       normalRow.addEventListener("touchcancel", clearHeadLP, { passive: true });
 
       document.addEventListener("keydown", event => {
+        if (event.target.closest?.("dialog[open]")) return;
         if (event.key === "Escape" && !event.isComposing) {
           if (state.confirm) {
             event.preventDefault();
@@ -1005,9 +1003,7 @@
             sample.className = "turnPair";
             sample.tabIndex = -1;
             sample.dataset.botSample = "1";
-            const mine = document.createElement("div");
-            mine.className = "mine";
-            mine.textContent = "이번 주 점검할 항목을 정리해 줘.";
+            SentMessage.mount(sample, "이번 주 점검할 항목을 정리해 줘.", "10:32");
             const resp = document.createElement("div");
             resp.className = "response";
             const spk = document.createElement("div");
@@ -1016,14 +1012,19 @@
             if (av) spk.append(av.cloneNode(true));
             const nm = document.createElement("span");
             nm.textContent = botName;
-            spk.append(nm);
+            nm.className = "cut";
+            nm.title = botName;
+            const at = document.createElement("time");
+            at.dateTime = "10:33";
+            at.textContent = SentMessage.time(at.dateTime).label;
+            spk.append(nm, at);
             const prose = document.createElement("div");
             prose.className = "prose";
             const body = document.createElement("p");
             body.textContent = "먼저 변경 파일을 확인하고 점검하겠습니다.";
             prose.append(body);
             resp.append(spk, prose);
-            sample.append(mine, resp);
+            sample.append(resp);
             article.append(sample);
             state.sampleMounted = true;
           }
@@ -1045,6 +1046,7 @@
           }
         }
         syncChrome();
+        if (!state.initialOpened && !state.searching && !scrollDemo) requestAnimationFrame(() => { log.scrollTop=0; });
         if (state.boundLog !== log || !state.initialOpened) {
           state.boundLog = log;
           state.savedScrollTop = log.scrollTop;
@@ -1052,7 +1054,9 @@
         }
         if (!state.initialOpened) {
           state.initialOpened = true;
-          if (initialView === "searching") requestAnimationFrame(() => searchInput.focus({ preventScroll: true }));
+          const panel=params.get("botOpen");
+          if (["board","settings","bots","device"].includes(panel)) requestAnimationFrame(()=>openPanel(panel));
+          else if (initialView === "searching") requestAnimationFrame(() => searchInput.focus({ preventScroll: true }));
           else if (initialView === "menu") requestAnimationFrame(() => openHeaderMenu(null));
         }
         return true;
@@ -1080,147 +1084,49 @@
       return;
     }
 
-    const root = document.createElement("div");
-    root.className = "naraMenuDemoRoot";
-    root.dataset.testid = `screen-${screen}`;
-    if (isPhone) root.dataset.phone = "1";
-    if (isAndroid) root.dataset.android = "1";
-
-    const side = document.createElement("aside");
-    side.className = "naraMenuDemoSide";
-    side.setAttribute("aria-label", "왼쪽 목록");
-
-    const main = document.createElement("main");
-    main.className = "naraMenuDemoMain";
-
-    const triggers = {};
-
-    if (screen === "firstProject") {
-      const head = document.createElement("div");
-      head.className = "naraMenuDemoHead";
-      const title = document.createElement("h2");
-      title.className = "naraMenuDemoTitle";
-      title.textContent = "프로젝트";
-      const plus = document.createElement("button");
-      plus.type = "button";
-      plus.className = "naraMenuDemoPlus";
-      plus.setAttribute("aria-label", "프로젝트 추가");
-      plus.dataset.testid = "sidebar-add-project";
-      plus.textContent = "+";
-      plus.addEventListener("click", () => setStatus("프로젝트 추가 열림"));
-      head.append(title, plus);
-      side.append(head);
-
-      const center = document.createElement("section");
-      center.className = "naraFirstProjectCenter";
-      center.dataset.testid = "first-project-empty";
-      const h1 = document.createElement("h1");
-      h1.textContent = "첫 프로젝트를 추가하세요";
-      const p = document.createElement("p");
-      p.textContent = "프로젝트마다 대화와 작업이 따로 모여요.";
-      const acts = document.createElement("div");
-      acts.className = "naraFirstProjectActions";
-      const addBtn = document.createElement("button");
-      addBtn.type = "button";
-      addBtn.className = "naraFirstProjectBtn primary";
-      addBtn.textContent = "프로젝트 추가";
-      addBtn.addEventListener("click", () => setStatus("프로젝트 추가 열림"));
-      const skipBtn = document.createElement("button");
-      skipBtn.type = "button";
-      skipBtn.className = "naraFirstProjectBtn";
-      skipBtn.textContent = "프로젝트 없이 시작";
-      skipBtn.addEventListener("click", () => setStatus("프로젝트 없이 대화 시작"));
-      acts.append(addBtn, skipBtn);
-      center.append(h1, p, acts);
-      main.append(center);
-    } else {
-      const botHead = document.createElement("div");
-      botHead.className = "naraMenuDemoHead";
-      const botTitle = document.createElement("h2");
-      botTitle.className = "naraMenuDemoTitle";
-      botTitle.textContent = "봇";
-      botHead.append(botTitle);
-      side.append(botHead);
-
-      const botRow = makeRow("bot", "beta-sheet-bot", botPaused ? "멈춤" : "활성", screen === "menuBot", "trigger-bot");
-      botRowBadgeEl = botRow.row.querySelector(".naraMenuDemoBadge");
-      side.append(botRow.row);
-      triggers.menuBot = botRow.trigger;
-
-      const projHead = document.createElement("div");
-      projHead.className = "naraMenuDemoHead";
-      const projTitle = document.createElement("h2");
-      projTitle.className = "naraMenuDemoTitle";
-      projTitle.textContent = "프로젝트";
-      const plus = document.createElement("button");
-      plus.type = "button";
-      plus.className = "naraMenuDemoPlus";
-      plus.setAttribute("aria-label", "프로젝트 추가");
-      plus.textContent = "+";
-      projHead.append(projTitle, plus);
-      side.append(projHead);
-
-      const projRow = makeRow("project", "agentflow-desk", "", screen === "menuProject", "trigger-project");
-      side.append(projRow.row);
-      triggers.menuProject = projRow.trigger;
-
-      const thrHead = document.createElement("div");
-      thrHead.className = "naraMenuDemoHead";
-      const thrTitle = document.createElement("h2");
-      thrTitle.className = "naraMenuDemoTitle";
-      thrTitle.textContent = "대화";
-      thrHead.append(thrTitle);
-      side.append(thrHead);
-
-      const thrRow = makeRow("thread", "대화 검색 속도 개선", "", screen === "menuThread", "trigger-thread");
-      side.append(thrRow.row);
-      triggers.menuThread = thrRow.trigger;
-
-      const msgCard = document.createElement("article");
-      msgCard.className = "naraMenuMsgCard";
-      const msgBody = document.createElement("div");
-      msgBody.className = "naraMenuMsgBody";
-      const speaker = document.createElement("strong");
-      speaker.textContent = "한결";
-      const text = document.createElement("p");
-      text.textContent = "메시지를 저장할 때 색인도 같이 갱신해요. 삭제한 메시지는 결과에서 빠져요.";
-      msgBody.append(speaker, text);
-
-      const msgTrigger = document.createElement("button");
-      msgTrigger.type = "button";
-      msgTrigger.className = "naraMenuTrigger";
-      msgTrigger.setAttribute("aria-label", "답변 더 보기");
-      msgTrigger.setAttribute("aria-haspopup", "menu");
-      msgTrigger.setAttribute("aria-expanded", "false");
-      msgTrigger.dataset.testid = "trigger-message";
-      msgTrigger.textContent = "⋯";
-      msgCard.append(msgBody, msgTrigger);
-      attachOpenHandlers(msgCard, msgTrigger, "message");
-      triggers.menuMessage = msgTrigger;
-
-      main.append(msgCard);
-    }
-
+    const kind = { menuBot:"bot", menuThread:"thread", menuProject:"project", menuMessage:"message" }[screen];
+    if (!kind) return;
     statusEl = document.createElement("div");
     statusEl.className = "naraPopupStatus";
     statusEl.setAttribute("role", "status");
-    statusEl.setAttribute("aria-live", "polite");
-    main.append(statusEl);
-
-    root.append(side, main);
-    document.body.append(root);
-
-    window.addEventListener("resize", () => {
-      if (openMenuEl && lastTriggerEl) {
-        const r = lastTriggerEl.getBoundingClientRect();
-        clampPosition(openMenuEl, r.right + 4, r.top);
+    document.body.append(statusEl);
+    const bound = new WeakSet();
+    let launched = false;
+    const launch = () => {
+      const answer = kind === "message";
+      const trigger = answer
+        ? [...document.querySelectorAll(".historyLog .response,.mobilechat .say0,.historyLog .say0")].at(-1)
+        : document.querySelector('[data-menu-anchor="' + kind + '"]');
+      if (!trigger || !trigger.isConnected || !trigger.getBoundingClientRect().width || (answer && !window.naraAnswerMenu)) return false;
+      if (bound.has(trigger)) return true;
+      bound.add(trigger);
+      if (answer) {
+        trigger.dataset.testid = "trigger-message";
+        trigger.setAttribute("aria-haspopup","menu");
+        trigger.tabIndex = 0;
+        trigger.addEventListener("click", event => {
+          if (!event.target.closest("button,a,input,textarea")) window.naraAnswerMenu(trigger);
+        });
+      } else {
+        botRowBadgeEl = document.querySelector("[data-part=bot-status]");
+        attachOpenHandlers(trigger, trigger, kind);
       }
+      if (launched) return true;
+      launched=true;
+      trigger.scrollIntoView({ block:"nearest", inline:"nearest" });
+      requestAnimationFrame(() => {
+        if (answer) window.naraAnswerMenu(trigger);
+        else openMenu(kind, trigger, null);
+      });
+      return true;
+    };
+    new MutationObserver(launch).observe(document.getElementById("root"), {childList:true,subtree:true});
+    launch();
+    window.addEventListener("resize", () => {
+      if (!openMenuEl || !lastTriggerEl) return;
+      const r = lastTriggerEl.getBoundingClientRect();
+      clampPosition(openMenuEl, r.right + 4, r.top);
     });
-
-    if (triggers[screen]) {
-      const kindMap = { menuBot: "bot", menuThread: "thread", menuProject: "project", menuMessage: "message" };
-      requestAnimationFrame(() => openMenu(kindMap[screen], triggers[screen], null));
-    }
   };
 
   if (document.readyState === "loading") {

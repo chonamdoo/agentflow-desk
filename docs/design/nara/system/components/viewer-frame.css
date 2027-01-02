@@ -1,0 +1,157 @@
+.vfShowcase, .vfSection, .vfStack {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--s3u);
+  min-inline-size: 0;
+}
+.vfBetween {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2u);
+  flex-wrap: wrap;
+}
+.vfInline {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s1_5u);
+}
+.vfPills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s1_5u);
+}
+.vfPills button {
+  padding-inline: var(--s2_5u);
+  min-block-size: var(--sz-button-min);
+  border-radius: var(--r2);
+  background: var(--lift);
+  color: var(--fg2);
+  font-size: var(--t2);
+}
+.vfPills button[aria-pressed="true"] {
+  background: var(--sel);
+  color: var(--fg);
+  font-weight: 600;
+}
+.vfFrame {
+  border-radius: var(--r4);
+  border: var(--border-hairline) solid var(--line);
+  background: var(--lift);
+  overflow: hidden;
+  min-inline-size: 0;
+}
+.vfHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2u);
+  flex-wrap: wrap;
+  padding: var(--s2u) var(--s3u);
+  border-block-end: var(--border-hairline) solid var(--line);
+  font-size: var(--t2);
+}
+.vfTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s2u);
+  min-inline-size: 0;
+}
+.vfTools {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s1u);
+  flex-wrap: wrap;
+}
+.vfBody {
+  padding: var(--s4u);
+  min-inline-size: 0;
+}
+.vfEmpty {
+  display: grid;
+  justify-items: center;
+  text-align: center;
+  gap: var(--s2u);
+  padding: var(--s6u) var(--s4u);
+  color: var(--fg2);
+}
+.vfTable {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--t2);
+  font-variant-numeric: tabular-nums;
+}
+.vfTable :is(th, td) {
+  padding: var(--s2u) 0;
+  text-align: end;
+}
+.vfTable :is(th, td):first-child {
+  text-align: start;
+}
+.vfTable tbody tr {
+  border-block-start: var(--border-hairline) solid var(--line);
+}
+.vfCode, .vfWell {
+  margin: 0;
+  padding: var(--s2_5u) var(--s3u);
+  border-radius: var(--r2);
+  background: var(--well);
+  font-size: var(--t2);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.vfAdd { color: var(--green); }
+.vfDel { color: var(--red); }
+.vfAsset, .vfDocPage {
+  display: grid;
+  justify-items: center;
+  gap: var(--s2u);
+  padding: var(--s4u);
+  border-radius: var(--r3);
+  background: var(--well);
+}
+.vfCards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  gap: var(--s3u);
+}
+.vfCard {
+  display: grid;
+  align-content: start;
+  gap: var(--s2_5u);
+  padding: var(--s4u);
+  border-radius: var(--r4);
+  background: var(--lift);
+  border: var(--border-hairline) solid var(--line);
+}
+.vfOpt {
+  display: flex;
+  align-items: center;
+  gap: var(--s2u);
+}
+.vfCatalog {
+  display: grid;
+  gap: var(--s2u);
+  padding: var(--s4u);
+  border-radius: var(--r4);
+  background: var(--lift);
+}
+.vfCatalogRow {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr);
+  gap: var(--s2u);
+  font-size: var(--t2);
+}
+.vfCatalogRow[data-forbidden="1"] b { color: var(--red); }
+.vfHint {
+  margin: 0;
+  color: var(--fg3);
+  font-size: var(--t2);
+}
+.vfList {
+  margin: 0;
+  padding-inline-start: var(--s5u);
+  display: grid;
+  gap: var(--s1u);
+}

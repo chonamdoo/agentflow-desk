@@ -134,17 +134,8 @@
     toastTimer = setTimeout(() => toastEl.remove(), 2200);
   };
 
-  const copyReal = async (text) => {
-    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
-      return { ok: false, message: "이 화면에서는 복사할 수 없어요." };
-    }
-    try {
-      await navigator.clipboard.writeText(text);
-      return { ok: true, message: "복사했어요." };
-    } catch {
-      return { ok: false, message: "복사하지 못했어요. 권한을 확인해 주세요." };
-    }
-  };
+  const copyReal = SentMessage.copy;
+  document.addEventListener("nara-copy-result", ({ detail }) => showToast(detail.message, detail.ok ? "ok" : "error"));
 
   const syncRail = () => {
     const wrap = document.querySelector(".historyWrap"), log = document.querySelector(".historyLog");
@@ -168,51 +159,21 @@
     return (c.textContent || "").trim();
   };
 
-  const setCopyBtn = (btn, copied) => {
-    btn.dataset.copied = copied ? "true" : "false";
-    btn.setAttribute("aria-label", copied ? "복사됨" : "보낸 메시지 복사");
-    btn.innerHTML = icon(copied ? "ok" : "copy", 14);
-  };
-
   const makeChip = (name) => {
     const chip = el("span", "naraMsgAttChip");
     chip.innerHTML = `${icon("card", 12)}<span>${name}</span>`;
     return chip;
   };
 
-  const bindMobileCopy = () => {
-    if (!isPhone()) return;
-    document.querySelectorAll(".naraMineCopyRow").forEach(row => {
-      if (!row.previousElementSibling?.classList.contains("mine")) row.remove();
-    });
-    const mines = [...document.querySelectorAll(".mine")].filter(n => !n.closest(".wq,.naraSideChatPanel"));
+  const bindAttachmentSample = () => {
+    if (params.get("attachDemo") !== "1") return;
+    const mines = getConversationMines();
     if (params.get("attachDemo") === "1" && mines.length && !attachDone) {
       const target = mines.at(-1);
       const atts = el("div", "naraMsgAtts", { "data-testid": "nara-msg-attachments", "aria-label": "첨부 파일" });
       ["검색_지연_로그.csv", "재현_화면.png"].forEach(f => atts.append(makeChip(f)));
       target.insertAdjacentElement("beforebegin", atts);
       attachDone = true;
-    }
-    for (const mine of mines) {
-      if (mine.dataset.naraCopyBound === "1" && mine.nextElementSibling?.classList.contains("naraMineCopyRow")) continue;
-      mine.dataset.naraCopyBound = "1";
-      const row = el("div", "naraMineCopyRow");
-      const btn = el("button", "naraMineCopyBtn", { type: "button", "data-testid": "sent-msg-copy-btn" });
-      setCopyBtn(btn, false);
-      let timer;
-      btn.addEventListener("click", async (e) => {
-        e.stopPropagation();
-        const body = getMineBody(mine);
-        if (!body) return;
-        const result = await copyReal(body);
-        showToast(result.message, result.ok ? "ok" : "error");
-        if (!result.ok) return;
-        setCopyBtn(btn, true);
-        clearTimeout(timer);
-        timer = setTimeout(() => setCopyBtn(btn, false), 2000);
-      });
-      row.append(btn);
-      mine.insertAdjacentElement("afterend", row);
     }
     if (params.get("attachDemo") === "1" && !demoDone && mines.length) {
       requestAnimationFrame(() => mines.at(-1).scrollIntoView({ block: "center" }));
@@ -508,7 +469,7 @@
   const collectTranscript = () => {
     const items = [];
     const container = getTranscriptContainer();
-    const pushMine = n => { const t = getMineBody(n); if (t) items.push({ role: "user", speaker: "나", time: "", text: t }); };
+    const pushMine = n => { const t = getMineBody(n); if (t) items.push({ role: "user", speaker: "나", time: n.nextElementSibling?.querySelector("time")?.textContent ?? "", text: t }); };
     const pushResp = n => {
       const sp = n.querySelector(".speaker");
       const speaker = (sp ? [...sp.childNodes].filter(c => c.nodeType === 3).map(c => c.textContent.trim()).join(" ") : "") || "어시스턴트";
@@ -558,11 +519,15 @@
       { type: "group", label: "이어서 하기" },
       { id: "msg-quote", label: "이 답변으로 이어 묻기", run: () => insertQuote(active || full) },
       { id: "msg-aside", label: "사이드 채팅에서 질문", run: () => openSide(active || full, resp) },
+      ...AssistantExamples.menuItems(resp, full, showToast),
       { id: "msg-task", label: "새 작업으로 맡기기", run: () => showToast("새 작업 화면에 고른 내용을 넘겼어요.") },
       { type: "sep" },
       { type: "group", label: "복사하기" },
       { id: "msg-sel", label: "선택 영역 복사", disabled: !active, run: () => copyResult(active) },
       { id: "msg-copy", label: "답변 복사", run: () => copyResult(full) },
+      { id: "msg-fork", label: "여기서 새 대화로 갈라내기", run: () => window.naraOpenForkConfirm("turn_restore", document.activeElement) },
+      { id: "msg-find", label: "대화에서 찾기…", run: () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", metaKey: true, bubbles: true })) },
+      { id: "msg-id", label: "대화 번호 복사", run: () => copyResult("thread-search-01") },
       { id: "msg-md", label: "대화 전체 · Markdown", run: () => copyResult(formatMarkdown()) },
       { id: "msg-json", label: "대화 전체 · JSON", run: () => copyResult(formatJson()) }
     ];
@@ -578,7 +543,7 @@
     const bg = el("div", "naraPopupBackdrop", { "data-menu-kind": "answer" });
     tagPlatform(bg);
     bg.addEventListener("pointerdown", e => { e.preventDefault(); closeMenu(true); });
-    const menu = el("div", "naraPopupMenu", { role: "menu", "aria-label": "답변 메뉴", "data-menu-kind": "answer", "data-testid": "answer-context-menu" });
+    const menu = el("div", "naraPopupMenu", { role: "menu", "aria-label": "답변 메뉴", "data-menu-kind": "answer", "data-testid": params.get("menuExample") === "menuMessage" ? "popup-menu-message" : "answer-context-menu" });
     tagPlatform(menu);
     if (phoneMode) menu.append(el("div", "naraSheetHandle", { "aria-hidden": "true" }));
     for (const item of entries) {
@@ -748,7 +713,7 @@
     }
   };
 
-  const refresh = () => { syncRail(); syncConversation(); bindMobileCopy(); bindAnswerMenus(); seedDemo(); syncViewportVars(); };
+  const refresh = () => { syncRail(); syncConversation(); bindAttachmentSample(); bindAnswerMenus(); seedDemo(); syncViewportVars(); };
   const schedule = () => { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; refresh(); }); } };
 
   document.addEventListener("click", e => {
@@ -818,6 +783,7 @@
   window.visualViewport?.addEventListener("resize", syncViewportVars);
   window.visualViewport?.addEventListener("scroll", syncViewportVars);
 
+  window.naraAnswerMenu = answer => openMenu(answer, null);
   const boot = () => { refresh(); new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true }); };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot, { once: true }); else boot();
 })();

@@ -1,6 +1,27 @@
-# 공통 컴포넌트 21개 (버전 5)
+# Nara 공통 부품과 상태
 
-사람이 대화로 AI에게 일을 맡기는 제품의 화면 부품이다. 화면은 이것으로만 만든다. `늘`은 언제나 보이는 모양이고, `그럴 때만`은 그 일이 생겼을 때만 보인다.
+[디자인 시스템](design-system.html)에서 모양과 동작을 확인한다. [크기표](design-system.html?part=sizes)는 보이는 크기와 누를 수 있는 영역을 구분한다. [글자 규칙](design-system.html?part=text)은 이름 한 줄, 미리보기 두 줄, 비용·승인·실패 설명 전체를 적용한다. [모델별 모드](MODEL-MODES.md)는 입력창과 선택 목록에 함께 적용한다. [대화 뷰어 · A2UI](design-system.html?part=viewerFrame)와 [왼쪽 목록 · 고정](design-system.html?part=leftPanel)에서 최신 통합 조합을 확인한다.
+
+이전 21개 분류는 부품의 역할을 찾는 색인이다. 한 분류가 여러 부품과 상태를 포함할 수 있다. `늘`은 언제나 보이는 모양이고, `그럴 때만`은 그 일이 생겼을 때만 보인다.
+
+## 공통 부품 정본 대조표 (`design/tokens/shared-parts.json`)
+
+디자인 역할은 21개(`PARTS.md`), 시안 치수·상태 규칙은 `system/tokens/components.js`에서 관리하며, 네 플랫폼 코드에서 정적 가드(`af-adr-lint`)가 실제 마운트를 강제하는 구현 부품 12개는 [shared-parts.json](../../../design/tokens/shared-parts.json)을 단일 정본으로 따른다.
+
+| 등록 ID | 역할 | 웹 (`app/apps/web`) | Mac GPUI (`experiments/desk-gpui`) | Android (`mobile/android`) | iOS (`mobile/ios`) |
+| --- | --- | --- | --- | --- | --- |
+| `composer` | 입력창 틀 | `ComposerFrame` (`composer-frame.tsx`) | `composer_chrome` (`composer.rs`) | `NaraComposerContainer` (`NaraConversationParts.kt`) | `UnifiedChatComposer` (`UnifiedChatComposer.swift`) |
+| `ask_card` | 질문·확인 카드 | `AskCardSurface` (`nara-ask.tsx`) | `NaraAskCard` (`chat_parts.rs`) | `NaraAskCard` (`NaraConversationParts.kt`) | `SessionQuestionCard` (`SessionQuestionCard.swift`) |
+| `model_picker` | 모델·옵션 선택기 | `ModelPicker` (`model-picker.tsx`) | `render_model_picker_popover_full` (`model_picker.rs`) | `ChatModelPickerSheet` (`ChatModelPickerSheet.kt`) | `ComposerModelPicker` (`ComposerModelPicker.swift`) |
+| `usage_overlay` | 사용량 오버레이·시트 | `NaraUsageOverlayHost` (`nara-usage-overlay.tsx`) | `render_usage_overlay` (`usage_overlay.rs`) | `NaraUsageSheet` (`NaraUsageSheet.kt`) | `UsageSheetHostView` (`NaraUsageSheetView.swift`) |
+| `brand_logo` | 앱 로고 | `BrandLogo` (`brand-logo.tsx`) | `brand_logo_with_ring` (`icons.rs`) | `BrandLogo` (`BrandLogo.kt`) | `BrandLogoView` (`BrandLogoView.swift`) |
+| `turn_jump_rail` | 대화 본문 좌측 눈금 바로가기 (Mac·넓은 웹 전용, 모바일 비노출) | `TurnJumpRail` (`turn-jump-rail.tsx`) | `render_turn_jump_rail` (`ui_components/turn_jump_rail.rs`) | `NaraTurnJumpRail` (`NaraTurnJumpRail.kt`, 비노출 유지) | `TurnJumpRail` (`TurnJumpRail.swift`, 비노출 유지) |
+| `file_viewer` | 파일 보기 | `FileViewer` (`file-viewer.tsx`) | `render_file_viewer` (`ui_components/file_viewer.rs`) | `NaraFileViewer` (`NaraFileViewer.kt`) | `FileViewer` (`FileViewer.swift`) |
+| `media_lightbox` | 미디어 크게 보기 | `MediaLightbox` (`media-lightbox.tsx`) | `render_media_lightbox` (`ui_components/media_lightbox.rs`) | `NaraMediaLightbox` (`NaraMediaLightbox.kt`) | `MediaLightbox` (`MediaLightbox.swift`) |
+| `update_notice_dot` | 업데이트 점 알림 | `UpdateNoticeDot` (`update-notice-dot.tsx`) | `render_update_notice_dot` (`app_updates.rs`) | `NaraUpdateNoticeDot` (`NaraUpdateNoticeDot.kt`) | `NaraUpdateNoticeDot` (`NaraUpdateNoticeDot.swift`) |
+| `page_steps` | 단계 표시 | `NaraSteps` (`nara-steps.tsx`) | `render_page_steps` (`ui_components/page.rs`) | 미등록 | 미등록 |
+| `page_item` | 상태 표시가 있는 줄 | `NaraItem` (`nara-list.tsx`) | `render_page_item` (`ui_components/page.rs`) | 미등록 | 미등록 |
+| `page_frame` | 전체 화면 틀 | `NaraPage` (`nara-page.tsx`) | `render_page` (`ui_components/page.rs`) | 미등록 | 미등록 |
 
 ## 기기별 공통 부품 적용표
 
@@ -69,6 +90,7 @@
 ## 옆 칸 (`dock`)
 - 하는 일: 대화를 가리지 않고 보기 하나를 옆에 연다
 - 늘: 보기 하나만 연다. 기능을 바꾸면 그 자리에서 바뀐다
+- 우측 스레드 패널 통합 구성: 맨 위 대화 제목·상태와 실행 컴퓨터 줄 아래에 워크플로우/작업 흐름 카드(`호환성 검사 3 / 4 >`)를 두고, 그 아래 1줄 리듬 목록으로 `스레드 자동화(이 대화의 예약)` · `실행 중인 에이전트` · `실행 중인 서버` · `결과` · `할 일(Todo)` · `변경 파일` · `이슈 · PR` · `실행 화면` · `백그라운드 작업` · `다른 기기에서 이어보기`를 배치한다. 각 항목을 누르면 패널 안에서 상세로 전환한다. 우측 스레드 패널(데스크톱·모바일 모두)에는 `대화 고정` 토글을 두지 않는다.
 - 그럴 때만: 실행 컴퓨터는 맨 위 줄 하나에 둔다. 로컬 · 이 Mac이나 원격 · {컴퓨터}로 적고, 누르면 컴퓨터를 고른다. 새 대화와 시작한 대화가 같고, 휴대폰은 개요 시트의 맨 위 줄이다. 연결 상태를 색으로 칠하지 않는다; 떠 있는 목록은 남은 높이까지 늘어나고, 넘치면 안에서 스크롤하며 더 있는 쪽 끝을 흐리게 한다; 종류마다 전체 수를 적고 앞의 2~3개만 보인 뒤 더 보기와 접기를 둔다; 떠 있는 작은 화면이 있으면 그 위에 쌓고 겹치지 않는다; 실행 컴퓨터 줄 바로 아래에 자원 부족 알림과 실행 중인 서버를 두고, 그 아래에 진행과 결과를 둔다; 폭 1180 미만에서는 대화 위에 덮어서 열고, 창을 좁히면 접었다가 다시 넓히면 돌려놓는다
 - 상태: 비었음=열 것이 없으면 줄을 숨긴다; 불러오는 중=보기의 상태를 따른다; 실패=보기의 상태를 따른다; 끊김=보기의 상태를 따른다
 - 컴퓨터: 오른쪽 떠 있는 목록 → 옆 칸 / 휴대폰: 대화 위로 올라오는 덮는 화면
@@ -99,7 +121,9 @@
 [공통 입력창](composer.js)은 [공용 스타일](composer.css)과 기존 버튼을 사용한다. 화면별로 색상·치수·버튼을 다시 정의하지 않는다. 창이 좁아지면 같은 동작의 배치만 바꾼다. [녹음 중](Nara-설정-비교.html?platform=phone&layout=a&screen=listen&recording=1&size=390x844)에는 상태와 경과 시간, 예시 파형, 취소와 녹음 완료를 표시한다. 동작 줄이기를 켜면 파형이 멈춘다. 녹음 완료 후 받아쓴 글을 확인하고 직접 초안에 붙인다. 취소하면 기존 글만 남긴다. 말하기를 다시 열면 권한 안내부터 보여 준다. 낮은 가로 창에서는 파형 옆에 취소와 녹음 완료를 둔다. 전송 실패와 연결 끊김에도 같은 입력창 안에 쓰던 글을 유지한다.
 
 - 하는 일: 일을 맡기고, 덧붙이고, 받는 이와 모델을 고르고, 멈춘다
-- 늘: 적는 칸 하나. 아랫줄 왼쪽은 붙이기, 오른쪽은 받는 이와 모델, 말하기, 보내기나 멈추기
+- 늘: 적는 칸 하나. 아랫줄 왼쪽은 붙이기(`+`)와 봇·그룹 대화의 답장 대상(`답장: 모든 봇`, `+` 버튼 바로 우측 · 가로 여백 `12px`=`s3u`), 오른쪽은 모델, 말하기, 보내기나 멈추기
+- **봇·그룹 답장 대상 (`reply-target`)**: `답장: 모든 봇` 버튼은 마이크 좌측에 두지 않고 **`+` 버튼 바로 우측**에 배치하며 좌우 안쪽 여백은 `12px`(`s3u`, Android `12dp`)를 적용한다. 좁은 휴대폰 폭에서 공간이 부족하면 `+` 입력 도구 시트로 접는다.
+- **다중 컨텍스트 인계 (`model-handoff`)**: 단일 `from → to`뿐 아니라 누적 체인(`⇄ 컨텍스트 인계 [로고+계정배지] A, B, C → D`)을 구분선 가운데에 표시한다. 전달 실패 시에는 배경 없는 글자 버튼 `변경 취소`와 `다시 시도`를 표시하고 작성 중인 초안과 이전 대화를 유지한다.
 - 그럴 때만: 상자는 공통 면(`--lift`)과 안쪽 선 하나(`--border-hairline`, `--line`)로 구분한다. 입력 중에도 선은 그대로다. 글자 커서가 초점을 알린다; 실행 권한은 입력창에 글로 적지 않는다. 읽기 전용, 요청, 제한 적용 같은 배지나 줄을 두지 않는다. 전체 허용일 때만 모델 버튼 끝에 작은 방패 그림을 둔다; 모델, 생각하는 정도, 실행 권한은 모델 버튼 하나로 연 창에서 함께 고른다. 새 대화와 시작한 대화가 같다. 컴퓨터는 AI 줄, 모델 목록, 생각하는 정도를 세 칸으로 놓고 맨 아래 줄에 받는 이와 실행 권한을 둔다. 휴대폰은 왼쪽 AI 줄, 위 모델 찾기, 모델 목록, 맨 아래 옵션 카드로 놓는다; 보낼 수 없을 때만 적는 칸을 잠그고 그 자리에 이유를 적는다; 붙인 파일은 적는 칸 위 한 줄에 둔다. 넘치면 그 줄만 옆으로 민다. 긴 이름은 끝을 줄이고 전체 이름은 title에 넣는다; 적는 칸은 글만큼 늘어나고, 컴퓨터는 200, 휴대폰은 132에서 멈춘 뒤 안에서 스크롤한다. 폭이 좁으면 모델 이름부터 숨기고 버튼은 줄이지 않는다; 앱마다 입력창 컴포넌트는 하나다. 새 대화, 대화, 봇, 그룹 대화, 사이드 챗이 같은 것을 쓰고, 화면마다 상자나 아랫줄을 다시 그리지 않는다; 진행 중에 적은 말은 지금 보내기, 끝난 뒤, 취소 가운데 고른다; 기다리는 말 N을 누르면 컴퓨터와 휴대폰 모두 대기열 시트를 연다. 맨 위에 지금 보내면 하던 답을 멈춰요를 한 번만 적고, 줄마다 글 두 줄까지와 무채색 지금 보내기, 취소를 둔다. 고치기는 컴퓨터에만 두고 휴대폰에는 두지 않는다; 답이 끝나면 입력창 위에 추천 문구 행을 흐리게 하나 보인다; 문구를 누르거나 Tab으로 넣고 자동으로 보내지 않는다; 큰 파일은 올라간 비율을 보이고 끊기면 이어서 올린다; 붙인 사진과 파일마다 못 읽을 이유를 바로 적고, 그것만 바꿔 넣는다; 사진마다 감과 안 감을 적고, 이어지면 자동으로 마저 올린다; 실행 컴퓨터는 입력창에 두지 않는다. 옆 칸 맨 위 줄에서 보고 바꾸고, 휴대폰의 새 대화는 프로젝트 아래 줄에서 고른다; 로그인된 계정이 없는 컴퓨터를 고르면 쓰던 글은 두고 보내기만 잠근다. 강조는 지금 로그인 하나다; 질문 카드가 열려도 일반 메시지와 붙이기를 유지한다. 직접 답하는 칸과 이전·다음·답변 보내기는 카드 안에 둔다. 두 초안은 별도로 보존한다
 - 상태: 비었음=예시 셋까지; 진행 중=보내기가 멈추기로 바뀜. 더 적으면 줄을 선다; 답 기다림=묻는 카드 바로 아래; 실패=적은 글을 지킨다; 끊김=적은 글을 지킨다. 보내기 버튼과 컴퓨터의 Enter 전송을 막는다. 휴대폰의 Enter는 줄을 바꾼다; 끝남=추천 문구 하나를 흐리게 보인다
 - 컴퓨터: 대화 아래 / 휴대폰: 대화 아래, 도구는 시트
@@ -154,6 +178,11 @@
 
 ### 대화 고정
 
+**2027-01-02 최신 결정 — 좌측 패널(사이드바·모바일 서랍) 우클릭·길게 누르기 메뉴 일원화:**
+- **우측 스레드 패널에서 `대화 고정` 토글을 제거한다**(데스크톱 우측 스레드·모바일 스레드 모두). 기존 규칙 16·`#4275`의 스레드 내 토글 동기화를 대체한다.
+- **`고정` / `고정 해제`는 좌측 패널(사이드바·모바일 서랍)의 프로젝트·일반 대화 항목 우클릭(모바일 길게 누르기, 단축키 `⇧⌘P`) 글자 중심 메뉴로 일원화한다.**
+- 고정된 대화는 좌측 목록 행에 핀 아이콘을 표시하고, 상단 `고정됨 · N` 영역과 프로젝트 상세에서도 먼저 보인다.
+
 **C안을 쓴다.** 옆 목록과 서랍에서 프로젝트 대화와 일반 대화를 한곳에 모은다. 프로젝트를 열어도 그 안에서 고정한 대화가 먼저 보인다.
 
 | 안 | 찾는 방법 | 장점 | 단점 |
@@ -167,14 +196,14 @@
 - 옆 목록에서는 원래 줄을 빼고 프로젝트 폴더는 남긴다. 프로젝트 상세에서는 핀을 채우고 위로 올린다. 해제하면 기존 순서로 돌아간다.
 - 휴대폰의 프로젝트 탭에는 프로젝트에 속한 고정 대화만 모은다. 폴더 자체를 고정하는 `고정한 프로젝트`와 구분한다.
 - 검색 결과는 기존 순서를 유지하고 핀만 표시한다. 상태와 프로젝트 조건을 먼저 적용한다. 같은 ID는 한 번만 센다.
-- 제목을 누르면 대화가 열린다. 옆의 핀을 누르면 현재 대화와 초안을 유지한 채 고정 상태만 바뀐다. `이 대화` 메뉴에도 `고정하기` 또는 `고정 해제`를 둔다.
+- 제목을 누르면 대화가 열린다. 대화 행을 우클릭(모바일 길게 누르기)하거나 `⇧⌘P`로 현재 대화와 초안을 유지한 채 고정 상태만 바꾼다.
 
 | 플랫폼 | 목록에서 조작하는 방법 |
 | --- | --- |
-| 웹 | 마우스를 올리거나 Tab으로 이동하면 핀이 보인다. Enter나 Space로 누른다. 터치 화면에서는 핀을 항상 보인다. |
-| Mac GPUI | 포인터나 키보드 초점으로 핀을 드러낸다. 보조 클릭 메뉴에서도 같은 명령을 쓴다. |
-| iOS | 서랍의 핀과 대화 관리 시트를 쓴다. 누르는 영역은 44pt 이상이다. |
-| Android | 서랍의 핀과 하단 시트를 쓴다. 누르는 영역은 48dp 이상이다. |
+| 웹 | 좌측 목록 대화 항목 우클릭·`Shift+F10` 글자 중심 메뉴 또는 `⇧⌘P`로 `고정하기`/`고정 해제`를 실행한다. 고정된 대화 행에 핀 아이콘을 표시한다. |
+| Mac GPUI | 좌측 목록 대화 항목 보조 클릭 메뉴 또는 `⇧⌘P`로 `고정하기`/`고정 해제`를 실행한다. 고정된 대화 행에 핀 아이콘을 표시한다. |
+| iOS | 서랍의 대화 항목 길게 누르기 메뉴로 `고정하기`/`고정 해제`를 실행한다. 고정된 대화 행에 핀 아이콘을 표시한다. 누르는 영역은 44pt 이상이다. |
+| Android | 서랍의 대화 항목 길게 누르기 메뉴로 `고정하기`/`고정 해제`를 실행한다. 고정된 대화 행에 핀 아이콘을 표시한다. 누르는 영역은 48dp 이상이다. |
 
 #### 후속 구현을 위한 서버 계약 제안
 
@@ -255,7 +284,7 @@
 
 ## 함께 쓰는 기본 조각
 
-소유자가 2026-12-30에 승인한 온보딩 기준 화면을 그리려고 더했다. 부품 21개의 ID는 그대로다. 원본은 [common-parts.js](common-parts.js)의 `NaraParts`와 [common-parts.css](common-parts.css) 하나다. 메인 시안과 `components.html`이 같은 파일을 읽는다. 아이콘 원본은 [icons.js](icons.js)의 `NaraIcons` 하나다. 화면마다 비슷한 조각이나 전용 CSS를 새로 만들지 않는다.
+소유자가 2026-12-30에 승인한 온보딩 기준 화면을 그리려고 더했다. 부품 21개의 ID는 그대로다. 원본은 [common-parts.js](common-parts.js)의 `NaraParts`와 [common-parts.css](common-parts.css) 하나다. 공식 시안과 부품 확인 화면은 같은 파일을 읽는다. 아이콘 원본은 [system/icons.js](system/icons.js)의 `NaraIcons` 하나다. 화면마다 비슷한 조각이나 전용 CSS를 새로 만들지 않는다.
 
 | 조각 | 원본 | 규칙 | 지금 쓰는 곳 | 다시 쓸 곳 |
 | --- | --- | --- | --- | --- |
@@ -278,11 +307,11 @@
 - 숨긴 화면의 단축키는 온보딩 동안 받지 않는다.
 
 ## 멈춤 (`stop`)
-- 하는 일: 답 하나, 작업 하나, 또는 전부를 멈추고 다시 켠다
-- 늘: 무엇이 멈추는지 적힌 버튼
-- 그럴 때만: 전부 멈추기만 한 번 더 묻는다; 예약 하나도 멈춘다; 멈춘 뒤에는 끝난 것, 하지 않은 것, 이미 나간 것을 수와 함께 적고 이어서 할 시각을 고른다; 지금 멈추면 위험한 일은 그렇게 적고, 안전한 지점까지 마치고 멈추기를 함께 내놓는다; 날짜를 정해 끄면 꺼진 동안 하지 않을 일과 다시 켤 때 밀린 것을 어떻게 할지 적는다; 만들다 만 파일의 자리와 크기, 지울지 남길지를 적는다; 멈춘 뒤 결과 모름 수를 따로 적는다; 이어서 할 때는 시각 말고도 확인이 끝난 뒤 또는 내가 누를 때를 고른다
+- 하는 일: 답 하나, 작업 하나, 개별 봇이나 프로젝트 자동 작업을 멈추고 다시 켠다 (전체 봇 멈춤·전역 E-Stop 신규 UI는 `#5237`로 폐기·제외)
+- 늘: 무엇이 멈추는지 적힌 버튼 (`답변 멈추기`, `작업 끝내기`, 개별 봇 `이 봇 멈추기`/`다시 켜기`, 프로젝트 `자동 작업 잠김` 해제)
+- 그럴 때만: 개별 봇 삭제(보관)와 위험 중단만 한 번 더 묻는다; 예약 하나도 멈춘다; 멈춘 뒤에는 끝난 것, 하지 않은 것, 이미 나간 것을 수와 함께 적고 이어서 할 시각을 고른다; 지금 멈추면 위험한 일은 그렇게 적고, 안전한 지점까지 마치고 멈추기를 함께 내놓는다; 날짜를 정해 끄면 꺼진 동안 하지 않을 일과 다시 켤 때 밀린 것을 어떻게 할지 적는다; 만들다 만 파일의 자리와 크기, 지울지 남길지를 적는다; 멈춘 뒤 결과 모름 수를 따로 적는다; 이어서 할 때는 시각 말고도 확인이 끝난 뒤 또는 내가 누를 때를 고른다
 - 상태: 진행 중=멈추는 중; 실패=멈추지 못한 것의 이름; 끊김=다른 기기에서 멈출 방법; 끝남=멈춤과 다시 켜기
-- 컴퓨터: 입력창, 진행 줄, 상태줄 / 휴대폰: 같음
+- 컴퓨터: 입력창, 진행 줄, 개별 봇 설정·메뉴 / 휴대폰: 같음
 
 ## 보기의 종류
 - 글: 문단과 제목. 고른 문장을 인용해 말하기
@@ -301,8 +330,12 @@
 - 지도: 구간과 위치, 두 안 겹쳐 보기, 거리와 확인한 시각. 고른 곳에 점
 - 악보: 소리를 틀면 그 마디가 칠해진다. 고른 곳을 마디 번호로 인용
 
-## AI가 조합하는 것
-`묻는 카드`의 몸통과 읽기만 하는 대화 카드만 AI가 조합한다. 쓸 수 있는 조각: Text, Image, Icon, Video, AudioPlayer, Row, Column, List, Card, Divider, Button, TextField, CheckBox, ChoicePicker, Slider, DateTimeInput, ProgressBar. 승인, 머지, 보내기 확인은 앱만 그린다. 카드가 제목, `ChoicePicker`, `choice.submit` 버튼으로만 되어 있으면 앱이 입력창에 붙은 질문 카드로 그린다. 적는 법과 보내는 값은 [README의 질문 카드](README.md#질문-카드)에 있다.
+## AI가 조합하는 것 (A2UI Express v1.0 · 10종 대화 뷰어 공통 프레임)
+`묻는 카드`의 몸통과 읽기만 하는 대화 카드만 AI가 조합한다([대화 뷰어 · A2UI 견본](design-system.html?part=viewerFrame)).
+- **허용 카탈로그(표준 16 + 확장 1)**: 컨테이너(`Row`, `Column`, `List`, `Card`), 입력(`TextField`, `CheckBox`, `Slider`, `ChoicePicker`, `DateTimeInput`), 동작(`Button`), 표시(`Text`, `Image`, `Icon`, `Video`, `AudioPlayer`, `Divider`), 확장(`ProgressBar`).
+- **금지 부품 6종**: `Tabs`, `Modal`, `Map`, `Favicon`, `LinkCard`, `Citation`. 탭과 확대 창은 뷰어 바깥에서 앱이 제공한다.
+- **앱 전용 경계**: 승인, 머지, 보내기 확인과 비밀값 요청은 앱만 그린다. 모델이 만든 카드에는 승인 버튼이나 비밀값 입력칸을 넣을 수 없다. 카드가 제목, `ChoicePicker`, `choice.submit` 버튼으로만 되어 있으면 앱이 입력창에 붙은 질문 카드로 그린다. 적는 법과 보내는 값은 [README의 질문 카드](README.md#질문-카드)에 있다.
+- **10종 대화 뷰어 공통 프레임**: `HTML`, `Markdown`, `코드 · 파일`, `Diff`, `노트북(ipynb)`, `CSV · TSV`, `JSON`, `이미지 · SVG`, `PDF · 오디오 · 비디오`, `터미널 · 로그`(`ViewerKind` 12종: `image`, `svg`, `markdown`, `html`, `code`, `json`, `csv`, `pdf`, `audio`, `video`, `binary`, `executable`)를 하나의 공통 헤더(`미리 보기`/`원문`/`복사`/`확대`/`옆 칸`)와 8개 표시 상태(`정상`, `Binary`, `Executable`, `미귀속 HTML`, `크기 초과`, `로딩`, `빈 상태`, `오류`)로 통일한다.
 
 ## 대화 안 보고서 (`report.v1`)
 에이전트가 `render_report`로 만든 읽기 전용 시각 보고서다. 기존 `num`, `view` 부품을 재사용하며 Web·Mac GPUI·Android·iOS 네 앱이 같은 데이터(`presentation: "report.v1"`, `a2ui.dataModel.report`)로 기본 UI를 그린다. 세부 계약은 [`CONTRACTS.md`](../../../design/SPEC/CONTRACTS.md) §37 제5~6항과 [`ADR-0040`](../../adr/0040-inline-visual-reports.md)을 따른다.
