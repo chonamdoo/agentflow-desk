@@ -1680,10 +1680,9 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
         let desc = provider.descriptor();
         let (expected_routing, expected_room_routing) = match provider {
             SupportedProvider::Agy => (BotRouting::DeskMcpTools, BotRouting::DeskMcpTools),
-            SupportedProvider::Claude | SupportedProvider::Codex => {
+            SupportedProvider::Claude | SupportedProvider::Codex | SupportedProvider::Grok => {
                 (BotRouting::ResponseTags, BotRouting::DeskMcpTools)
             }
-            SupportedProvider::Grok => (BotRouting::ResponseTags, BotRouting::ResponseTags),
             #[cfg(feature = "synthetic-provider")]
             SupportedProvider::Synthetic | SupportedProvider::SyntheticLocal => {
                 (BotRouting::ResponseTags, BotRouting::ResponseTags)

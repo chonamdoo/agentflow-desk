@@ -693,6 +693,57 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
         call.get("name").unwrap_or(&call["title"]).as_str() == Some(expected.as_str())
     }
 
+    fn room_permission(&self, params: &Value) -> Option<PermissionDecision> {
+        let routing = self.state.routing.as_ref()?;
+        let call = &params["toolCall"];
+        let meta = &call["_meta"];
+        let server = routing.server_entry["name"].as_str()?;
+        let name = call
+            .get("name")
+            .unwrap_or(&call["title"])
+            .as_str()
+            .unwrap_or_default();
+        let tool = if meta.get("mcp").is_some() || meta.get("is_mcp_tool_call").is_some() {
+            if meta["is_mcp_tool_call"] != true || meta["mcp"]["server"] != server {
+                return Some(PermissionDecision::reject(params));
+            }
+            meta["mcp"]["tool"].as_str()
+        } else if let Some(tool) = name
+            .strip_prefix(server)
+            .and_then(|rest| rest.strip_prefix("__"))
+        {
+            Some(tool)
+        } else if name.contains("__") {
+            return Some(PermissionDecision::reject(params));
+        } else {
+            return None;
+        };
+        let allowed = tool.is_some_and(|tool| {
+            routing.control_tools.contains(&tool)
+                || (self.state.tool_profile == ToolProfile::ReadOnlyExplorer
+                    && routing.lookup_tools.contains(&tool))
+        });
+        Some(
+            if allowed
+                && self.state.matches_active_session(params)
+                && meta
+                    .get("x.ai/requestingSessionId")
+                    .is_none_or(|id| id == &params["sessionId"])
+                && params.pointer("/_meta/subagentInput").is_none()
+                && meta.get("subagentInput").is_none()
+                && call["kind"] == "other"
+                && call["rawInput"].is_object()
+                && call
+                    .get("locations")
+                    .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+            {
+                PermissionDecision::allow_once(params)
+            } else {
+                PermissionDecision::reject(params)
+            },
+        )
+    }
+
     fn judge_permission(&mut self, request_id: &Value, params: &Value) -> Option<Value> {
         self.state.record_evidence(|evidence| {
             evidence.permission_requests = evidence.permission_requests.saturating_add(1);
@@ -713,6 +764,8 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
             || text_field(tool_call, "toolCallId").is_none();
         let baseline = if refused {
             PermissionDecision::reject(params)
+        } else if let Some(decision) = self.room_permission(params) {
+            decision
         } else if self.asks_user
             && writes
             && !matches!(
@@ -959,7 +1012,11 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
                 resume_token: self.state.session_id,
                 tool_events: self.state.tool_events,
             },
-            routing_call: None,
+            routing_call: self
+                .state
+                .routing
+                .and_then(|routing| routing.decision)
+                .map(Box::new),
             observed_account_identity: None,
             team_results,
         })
@@ -1292,9 +1349,28 @@ where
     if let Some(mcp) = turn.state.active_question_mcp() {
         mcp_servers.push(mcp.acp_server_entry());
     }
+    if let Some(routing) = &turn.state.routing {
+        if !http_supported
+            || mcp_servers
+                .iter()
+                .any(|entry| entry["name"] == routing.server_entry["name"])
+        {
+            return Err(AcpFailure::Protocol(format!(
+                "{LABEL} 방 도구를 안전하게 연결할 수 없습니다."
+            ))
+            .into());
+        }
+        mcp_servers.push(routing.server_entry.clone());
+    }
     let mut params = json!({ "cwd": opening.cwd, "mcpServers": mcp_servers });
     if let Some(system_prompt) = opening.system_prompt {
-        params["_meta"]["systemPromptOverride"] = json!(system_prompt);
+        params["_meta"]["systemPromptOverride"] = match &turn.state.routing {
+            Some(routing) => json!(format!(
+                "{system_prompt}\nFor this turn the afdesk room MCP server is named {}.",
+                routing.server_entry["name"]
+            )),
+            None => json!(system_prompt),
+        };
     }
     if let Some(dir) = opening.ask_hook_dir {
         params["_meta"]["pluginDirs"] = json!([dir]);
@@ -1506,7 +1582,12 @@ where
     turn.state.prompt_dispatched = true;
     turn.state
         .record_evidence(|evidence| evidence.prompt_dispatched = true);
-    let result = await_reply(conn, turn, prompt_id).await?;
+    if let Some(routing) = &turn.state.routing {
+        routing.gate.open();
+    }
+    let result = await_reply(conn, turn, prompt_id).await;
+    turn.state.seal_routing_decision();
+    let result = result?;
     turn.running_prompt = None;
     turn.absorb_result(&result);
     let named = result
@@ -1711,6 +1792,14 @@ where
             ));
         }
     }
+    let routing_server = match plan.routing.clone() {
+        Some(tools) => Some(
+            super::RoutingMcpServer::start(tools)
+                .await
+                .map_err(|err| CliTurnError::new("room_routing_unavailable", err.to_string()))?,
+        ),
+        None => None,
+    };
     let reap_grace = pgid_reap_grace_duration();
     let AcpProcess {
         mut child,
@@ -1735,6 +1824,14 @@ where
         turn_request.heartbeat_interval,
         on_progress,
     );
+    state.routing = routing_server.as_ref().map(|server| {
+        let mut attachment = super::RoutingAttachment::new(server);
+        attachment.server_entry["name"] = json!(format!(
+            "afdesk_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..20]
+        ));
+        attachment
+    });
     state.permission_policy = plan.permission_policy;
     state.cwd = Some(cwd.clone());
     state.login_dirs = login_dirs;

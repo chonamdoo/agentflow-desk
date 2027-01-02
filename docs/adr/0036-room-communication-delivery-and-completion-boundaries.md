@@ -19,7 +19,7 @@
 | pipeline 인계는 상한 외에도 같은 방향 간선(`duplicate_edge`), 방문 초과, 같은 요약(`duplicate_brief`)을 거절한다 | `server-rs/crates/af-desk-db/src/rooms.rs`의 `duplicate_edge`, `duplicate_brief` |
 | 발신 역할과 봇 ID는 인증 주체로 확정한다. 본문 값이 인증 결과와 다르면 인증된 값으로 저장하고 자동 실행을 닫는다 | `server-rs/crates/af-desk-db/src/room_sender.rs`의 `VerifiedPost`, `CONTRACTS.md` §26.9 |
 | 답장은 원문 ID와 수신자 ID의 쌍으로 기록한다 | `server-rs/crates/af-desk-db/src/room_reply.rs`, 표 `p4_room_reply_pairs`, `CONTRACTS.md` §39.7 |
-| claude·codex·agy의 방 라우팅은 `BotRouting::DeskMcpTools`다. 나중에 더한 grok은 아직 `ResponseTags`다 | `server-rs/crates/af-desk-server/src/providers/`의 `room_routing` |
+| 등록된 네 제공자의 방 라우팅은 `BotRouting::DeskMcpTools`다 (#5013) | `server-rs/crates/af-desk-server/src/providers/`의 `room_routing` |
 | 1:1 봇 라우팅은 agy만 MCP고 나머지는 응답 태그다 | 같은 곳의 `bot_routing` |
 | 전달 도구 이름은 `room_route`다 | `server-rs/crates/af-desk-server/src/agy_routing.rs`의 `ROOM_ROUTE_TOOL` |
 | 끼어들기(`Steer`)는 다음 봇 턴 프롬프트로만 들어간다. 모델 탐색이 알리는 값도 `steer: false`다 | `server-rs/crates/af-desk-server/src/room_runner.rs`의 "Latest owner steering note", `server-rs/crates/af-desk-server/src/model_discovery.rs`의 `runner_provider_capabilities_from_caps` |
@@ -30,6 +30,8 @@
 
 - 본문 기반 판정은 **자동 실행 시작 분기**에 한한다. 실행 권한과 카드 확정의 소유자 판정은 다른 코드다. 본문 값만으로 권한 상승이 일어난다는 증거는 없다.
 - `room_route` 호출 기록은 메모리 안의 라우팅 결정이다. 전달이나 완료의 증거가 아니다.
+
+방 기록 검색 보완(#5013, Class B)은 방 실행기가 현재 방의 인용문만 턴 전용 MCP에 넘긴다. `AFDESK_B_OFF=1`이면 검색을 제외하고 전달은 유지한다. 모든 제공자가 같은 방 경계와 비밀값 가림을 보장하는 기록 검색을 제공하면 검색 도구와 안내, 인용문 전달을 함께 제거한다.
 
 ## 2. 외부 6종에서 얻은 것 (요약)
 

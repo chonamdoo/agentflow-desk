@@ -475,6 +475,7 @@ pub struct RoomGroundingScope {
     db: Arc<DeskDb>,
     data_dir: PathBuf,
     room_id: String,
+    pub history: Option<Arc<[String]>>,
 }
 
 impl std::fmt::Debug for RoomGroundingScope {
@@ -499,6 +500,7 @@ impl RoomGroundingScope {
             db,
             data_dir,
             room_id,
+            history: None,
         }
     }
 
