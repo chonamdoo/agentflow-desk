@@ -5689,116 +5689,116 @@ export function BotWorkspace({
   const botHeaderRow =
     selectedView === "bot" && activeBot && !renderBotChrome
       ? (() => {
-            const guaranteeGradeLabel = activeBotGuaranteeGradeLabel;
-            const modeAndStatusLabel = activeBotModeAndStatusLabel;
-            const botRoleLabel = sanitizeBotSummaryDisplay(activeBot.role);
-            return (
-              <>
-                <div className="flex min-w-0 flex-1 basis-0 items-center gap-[var(--s2u)]">
-                  <BotAvatar
-                    bot={activeBot}
-                    state={deriveBotCharacterState(activeBot.status, activeBot.computerState)}
-                    size={28}
-                    ground="var(--bg)"
-                    className="shrink-0 max-[360px]:hidden"
-                    testId={`bot-header-avatar-${activeBot.botId}`}
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex min-w-0 items-center gap-[var(--s1_5u)]">
-                      <h2
-                        title={activeBotDisplayName}
-                        className="min-w-0 truncate text-[length:var(--t-body)] font-semibold text-fg"
-                      >
-                        {activeBotDisplayName}
-                      </h2>
-                      {activeBotPackCopy?.packId &&
-                      activeBotPackCopy.title !== activeBotDisplayName ? (
-                        <span
-                          data-testid="bot-thread-localized-title"
-                          title={activeBotPackCopy.title}
-                          className="hidden shrink-0 truncate text-[length:var(--t-2xs)] font-medium text-fg3 xl:inline"
-                        >
-                          {activeBotPackCopy.title}
-                        </span>
-                      ) : null}
-                    </div>
-                    <p
-                      title={botRoleLabel}
-                      className="hidden truncate text-[length:var(--t-2xs)] text-fg3 md:block"
+          const guaranteeGradeLabel = activeBotGuaranteeGradeLabel;
+          const modeAndStatusLabel = activeBotModeAndStatusLabel;
+          const botRoleLabel = sanitizeBotSummaryDisplay(activeBot.role);
+          return (
+            <>
+              <div className="flex min-w-0 flex-1 basis-0 items-center gap-[var(--s2u)]">
+                <BotAvatar
+                  bot={activeBot}
+                  state={deriveBotCharacterState(activeBot.status, activeBot.computerState)}
+                  size={28}
+                  ground="var(--bg)"
+                  className="shrink-0 max-[360px]:hidden"
+                  testId={`bot-header-avatar-${activeBot.botId}`}
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="flex min-w-0 items-center gap-[var(--s1_5u)]">
+                    <h2
+                      title={activeBotDisplayName}
+                      className="min-w-0 truncate text-[length:var(--t-body)] font-semibold text-fg"
                     >
-                      {botRoleLabel}
-                    </p>
+                      {activeBotDisplayName}
+                    </h2>
+                    {activeBotPackCopy?.packId &&
+                    activeBotPackCopy.title !== activeBotDisplayName ? (
+                      <span
+                        data-testid="bot-thread-localized-title"
+                        title={activeBotPackCopy.title}
+                        className="hidden shrink-0 truncate text-[length:var(--t-2xs)] font-medium text-fg3 xl:inline"
+                      >
+                        {activeBotPackCopy.title}
+                      </span>
+                    ) : null}
                   </div>
-                </div>
-                <BotMessageSearch
-                  ref={messageSearchRef}
-                  key={messageSearchKey}
-                  botId={activeBot.botId}
-                  conversationId={activeBotConversationId}
-                  messages={chronologicalMessages}
-                  feed={botRunsListRef}
-                  hasOlder={Boolean(hasOlderMessages)}
-                  triggerClassName="max-md:hidden"
-                  returnFocusTo={searchReturnFocusRef}
-                  onBeforeOpen={closeInspectorOnCompact}
-                  badges={
-                    <>
-                      <span
-                        data-testid="m4-guarantee-grade"
-                        title={guaranteeGradeLabel}
-                        className="hidden shrink-0 whitespace-nowrap text-[length:var(--t-2xs)] text-fg3 min-[1400px]:inline"
-                      >
-                        {guaranteeGradeLabel}
-                      </span>
-                      <span
-                        aria-hidden="true"
-                        className="hidden shrink-0 text-[length:var(--t-2xs)] text-fg4 min-[1400px]:inline"
-                      >
-                        ·
-                      </span>
-                      <span
-                        title={modeAndStatusLabel}
-                        className="hidden shrink-0 whitespace-nowrap text-[length:var(--t-2xs)] font-medium text-fg2 xl:inline"
-                      >
-                        {modeAndStatusLabel}
-                      </span>
-                    </>
-                  }
-                >
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    data-testid="toggle-inspector-btn"
-                    aria-expanded={inspectorOpen}
-                    onClick={() => {
-                      setInspectorOpen((prev) => !prev);
-                    }}
-                    className="shrink-0 whitespace-nowrap px-[var(--s2_5u)] max-md:min-h-[var(--sz-control-lg)]"
+                  <p
+                    title={botRoleLabel}
+                    className="hidden truncate text-[length:var(--t-2xs)] text-fg3 md:block"
                   >
-                    {inspectorOpen ? "설정 닫기" : "설정"}
-                  </Button>
-                  <DropdownMenu>
-                    <DropdownMenuTrigger asChild>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-sm"
-                        data-testid="bot-header-more-btn"
-                        aria-label="봇 더 보기"
-                        className="shrink-0 max-md:size-[var(--sz-control-lg)]"
-                      >
-                        <MoreHorizontal aria-hidden="true" />
-                      </Button>
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent align="end" className="w-56">
-                      {botMenuItemsNode}
-                    </DropdownMenuContent>
-                  </DropdownMenu>
-                </BotMessageSearch>
-              </>
-            );
-          })()
+                    {botRoleLabel}
+                  </p>
+                </div>
+              </div>
+              <BotMessageSearch
+                ref={messageSearchRef}
+                key={messageSearchKey}
+                botId={activeBot.botId}
+                conversationId={activeBotConversationId}
+                messages={chronologicalMessages}
+                feed={botRunsListRef}
+                hasOlder={Boolean(hasOlderMessages)}
+                triggerClassName="max-md:hidden"
+                returnFocusTo={searchReturnFocusRef}
+                onBeforeOpen={closeInspectorOnCompact}
+                badges={
+                  <>
+                    <span
+                      data-testid="m4-guarantee-grade"
+                      title={guaranteeGradeLabel}
+                      className="hidden shrink-0 whitespace-nowrap text-[length:var(--t-2xs)] text-fg3 min-[1400px]:inline"
+                    >
+                      {guaranteeGradeLabel}
+                    </span>
+                    <span
+                      aria-hidden="true"
+                      className="hidden shrink-0 text-[length:var(--t-2xs)] text-fg4 min-[1400px]:inline"
+                    >
+                      ·
+                    </span>
+                    <span
+                      title={modeAndStatusLabel}
+                      className="hidden shrink-0 whitespace-nowrap text-[length:var(--t-2xs)] font-medium text-fg2 xl:inline"
+                    >
+                      {modeAndStatusLabel}
+                    </span>
+                  </>
+                }
+              >
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid="toggle-inspector-btn"
+                  aria-expanded={inspectorOpen}
+                  onClick={() => {
+                    setInspectorOpen((prev) => !prev);
+                  }}
+                  className="shrink-0 whitespace-nowrap px-[var(--s2_5u)] max-md:min-h-[var(--sz-control-lg)]"
+                >
+                  {inspectorOpen ? "설정 닫기" : "설정"}
+                </Button>
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-sm"
+                      data-testid="bot-header-more-btn"
+                      aria-label="봇 더 보기"
+                      className="shrink-0 max-md:size-[var(--sz-control-lg)]"
+                    >
+                      <MoreHorizontal aria-hidden="true" />
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="w-56">
+                    {botMenuItemsNode}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </BotMessageSearch>
+            </>
+          );
+        })()
       : null;
 
   const emptySectionNode =
@@ -6785,9 +6785,7 @@ export function BotWorkspace({
                           ? "writing"
                           : "thinking"
                       }
-                      status={
-                        liveBotProgress.phase === "waiting_workspace" ? "waiting" : undefined
-                      }
+                      status={liveBotProgress.phase === "waiting_workspace" ? "waiting" : undefined}
                       startedAt={liveBotProgress.startedAt ?? runBusyStartedAt ?? roomStartedAt}
                       lastActivityAt={liveBotProgress.updatedAt}
                       liveText={liveBotProgress.label}
@@ -8685,7 +8683,10 @@ export function BotWorkspace({
                           </>
                         }
                         options={
-                          <div className="relative min-w-24 flex-1">
+                          <div
+                            data-reply-target-options="true"
+                            className="relative flex min-w-0 flex-1 items-center justify-start"
+                          >
                             <button
                               ref={roomReplyTriggerRef}
                               type="button"
@@ -8694,11 +8695,9 @@ export function BotWorkspace({
                               aria-expanded={roomReplyMenuOpen && !draftLocked}
                               disabled={draftLocked}
                               onClick={() => setRoomReplyMenuOpen((open) => !open)}
-                              className="flex max-w-full min-w-0 items-center gap-[var(--s1u)] rounded-2xl bg-[var(--s2,var(--secondary))] px-[var(--s2_5u)] py-[var(--s1u)] text-[var(--t-3xs)] font-medium text-foreground transition-colors hover:bg-[var(--s3,var(--accent))] disabled:opacity-45"
+                              className="inline-flex min-h-8 max-w-full min-w-0 items-center gap-[var(--s1u)] rounded-[var(--r-pill)] bg-[var(--s2,var(--secondary))] px-[var(--s3u)] py-[var(--s1u)] text-[var(--t-3xs)] font-medium text-foreground transition-colors hover:bg-[var(--s3,var(--accent))] disabled:opacity-45"
                             >
-                              <span className="min-w-0 text-left break-all">
-                                {replyTargetLabel}
-                              </span>
+                              <span className="min-w-0 truncate text-left">{replyTargetLabel}</span>
                               <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
                             </button>
                             <ActionSheetDialog

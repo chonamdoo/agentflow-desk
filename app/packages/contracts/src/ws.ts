@@ -458,6 +458,16 @@ export const WorkTasksEventMessage = z.object({
 });
 export type WorkTasksEventMessage = z.infer<typeof WorkTasksEventMessage>;
 
+export const SessionSchedulesEventMessage = z.object({
+  type: z.literal("session_schedules"),
+  action: z.literal("updated"),
+  projectId: Id.nullable().optional(),
+  sessionId: Id,
+  revision: z.string(),
+  at: Timestamp,
+});
+export type SessionSchedulesEventMessage = z.infer<typeof SessionSchedulesEventMessage>;
+
 export const ServerToClientMessage = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("hello"),
@@ -497,6 +507,7 @@ export const ServerToClientMessage = z.discriminatedUnion("type", [
   }),
   BotEventMessage,
   WorkTasksEventMessage,
+  SessionSchedulesEventMessage,
   z.object({ type: z.literal("pong"), id: z.string() }),
   z.object({ type: z.literal("error"), error: ErrorInfo }),
 ]);

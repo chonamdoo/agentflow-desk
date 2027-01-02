@@ -78,6 +78,46 @@ import {
 } from "@codeden/contracts";
 import { BotAnswerChangeSchema, ProviderBindingSchema } from "@codeden/contracts/bots";
 import { z } from "zod";
+
+const InstallOriginRecoveryCountsSchema = z.object({
+  sessions: z.number().int().nonnegative(),
+  pendingLimitResumes: z.number().int().nonnegative(),
+  pendingLimitNotifications: z.number().int().nonnegative(),
+  pendingRestartContinues: z.number().int().nonnegative(),
+  pendingBotRestartContinues: z.number().int().nonnegative(),
+  enabledAutomations: z.number().int().nonnegative(),
+});
+
+const InstallOriginRecoveryInspectionSchema = z.object({
+  origin: z.string(),
+  markerState: z.string(),
+  rollbackState: z.string(),
+  settingsReadable: z.boolean(),
+  allowlistKeyAbsent: z.boolean(),
+  currentLimitResumeMode: z.string().nullable(),
+  effectiveLimitResumeMode: z.string().nullable(),
+  settingsGeneration: z.number().int().nonnegative(),
+  counts: InstallOriginRecoveryCountsSchema,
+  canConfirm: z.boolean(),
+  blockedCode: z.string().nullable(),
+  blockedReason: z.string().nullable(),
+});
+
+const InstallOriginRecoveryReportSchema = z.object({
+  ok: z.boolean(),
+  previousMarkerState: z.string(),
+  origin: z.string(),
+  previousLimitResumeMode: z.string().nullable(),
+  savedLimitResumeMode: z.string(),
+  seededAllowlist: z.boolean(),
+  closedResumes: z.number().int().nonnegative(),
+  closedNotifications: z.number().int().nonnegative(),
+  closedRestartContinues: z.number().int().nonnegative(),
+  closedBotRestartContinues: z.number().int().nonnegative(),
+  settingsGeneration: z.number().int().nonnegative(),
+  counts: InstallOriginRecoveryCountsSchema,
+});
+
 import { resolveClientMessageId } from "@/lib/client-message-id";
 import { parseCommentPolicyBoundary } from "@/lib/decision-queries";
 import { RemoteContinuityLifecycle } from "@/lib/remote/remote-continuity-lifecycle";
@@ -516,6 +556,18 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
               })
               .parse(v).providers.allowlist,
         ),
+      installOriginRecovery: {
+        inspect: (callOpts) =>
+          get(
+            "/settings/install-origin/recovery",
+            (v) => InstallOriginRecoveryInspectionSchema.parse(v),
+            callOpts?.signal ? { signal: callOpts.signal } : undefined,
+          ),
+        confirm: (input) =>
+          post("/settings/install-origin/recovery", input, (v) =>
+            InstallOriginRecoveryReportSchema.parse(v),
+          ),
+      },
     },
     starterIssues: {
       list: (projectId, opts = {}) => {

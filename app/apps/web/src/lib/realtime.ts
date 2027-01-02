@@ -1007,6 +1007,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         env.payload.type === "turn.interrupted"
       ) {
         void queryClient.invalidateQueries({ queryKey: usageKeys.session(env.sessionId) });
+        void queryClient.invalidateQueries({ queryKey: ["session-schedules", env.sessionId] });
       }
     } else {
       const targetSessionId =
@@ -1015,6 +1016,9 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           : env.type === "session.deleted"
             ? env.payload.sessionId
             : undefined;
+      if (targetSessionId) {
+        void queryClient.invalidateQueries({ queryKey: ["session-schedules", targetSessionId] });
+      }
       const prevSession = targetSessionId
         ? queryClient
             .getQueryData<Snapshot>(snapshotKey)
@@ -1560,6 +1564,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
             void queryClient.invalidateQueries({ queryKey: ["session"] });
             void queryClient.invalidateQueries({ queryKey: ["host", "status"] });
             void queryClient.invalidateQueries({ queryKey: ["pm-work-tasks"] });
+            void queryClient.invalidateQueries({ queryKey: ["session-schedules"] });
           }
           break;
         }
@@ -1592,6 +1597,10 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           if (!cached || cached.revision !== msg.revision) {
             void queryClient.invalidateQueries({ queryKey: pmWorkTasksKeys.all(msg.sessionId) });
           }
+          break;
+        }
+        case "session_schedules": {
+          void queryClient.invalidateQueries({ queryKey: ["session-schedules", msg.sessionId] });
           break;
         }
         case "events":

@@ -1,6 +1,6 @@
 import {
   type Automation,
-  type AutomationAction,
+  AutomationAction,
   type AutomationTrigger,
   defaultSettings,
   FactoryLimits,
@@ -162,7 +162,7 @@ export const automations: Automation[] = [
     "Classify and label new issues",
     on("issue.opened"),
     true,
-    { type: "triage" },
+    AutomationAction.parse({ type: "triage", policy: { comment: false } }),
   ),
   automation(
     "a-sf-test-coverage",
@@ -203,7 +203,7 @@ export const automations: Automation[] = [
     "Classify and label new issues",
     on("issue.opened"),
     false,
-    { type: "triage" },
+    AutomationAction.parse({ type: "triage", policy: { comment: false } }),
   ),
   automation(
     "a-nt-dependency-updates",

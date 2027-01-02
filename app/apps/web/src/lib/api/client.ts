@@ -150,6 +150,45 @@ import type { WorktreeConflictsApi } from "./worktree-conflicts-api";
 
 export type { AfCompositionsApi, SaveAfCompositionBody };
 
+export interface InstallOriginRecoveryCounts {
+  readonly sessions: number;
+  readonly pendingLimitResumes: number;
+  readonly pendingLimitNotifications: number;
+  readonly pendingRestartContinues: number;
+  readonly pendingBotRestartContinues: number;
+  readonly enabledAutomations: number;
+}
+
+export interface InstallOriginRecoveryInspection {
+  readonly origin: string;
+  readonly markerState: string;
+  readonly rollbackState: string;
+  readonly settingsReadable: boolean;
+  readonly allowlistKeyAbsent: boolean;
+  readonly currentLimitResumeMode: string | null;
+  readonly effectiveLimitResumeMode: string | null;
+  readonly settingsGeneration: number;
+  readonly counts: InstallOriginRecoveryCounts;
+  readonly canConfirm: boolean;
+  readonly blockedCode: string | null;
+  readonly blockedReason: string | null;
+}
+
+export interface InstallOriginRecoveryReport {
+  readonly ok: boolean;
+  readonly previousMarkerState: string;
+  readonly origin: string;
+  readonly previousLimitResumeMode: string | null;
+  readonly savedLimitResumeMode: string;
+  readonly seededAllowlist: boolean;
+  readonly closedResumes: number;
+  readonly closedNotifications: number;
+  readonly closedRestartContinues: number;
+  readonly closedBotRestartContinues: number;
+  readonly settingsGeneration: number;
+  readonly counts: InstallOriginRecoveryCounts;
+}
+
 export type ArchiveWorktreeCleanupOutcome =
   | ArchiveSessionResponse["worktree"]
   | {
@@ -355,6 +394,13 @@ export interface CodeDenClient extends AfCompositionsApi {
       opts?: { signal?: AbortSignal },
     ): Promise<ExecutionDecision>;
     candidates(): Promise<{ provider: string; model: string; account: string }[]>;
+    installOriginRecovery?: {
+      inspect(opts?: { signal?: AbortSignal }): Promise<InstallOriginRecoveryInspection>;
+      confirm(input: {
+        confirm: true;
+        expectedGeneration: number;
+      }): Promise<InstallOriginRecoveryReport>;
+    };
   };
   starterIssues?: {
     list(projectId: string, opts?: { limit?: number }): Promise<StarterIssuesListResponse>;
@@ -428,7 +474,10 @@ export interface CodeDenClient extends AfCompositionsApi {
     sessionId: string,
   ): Promise<import("@codeden/contracts").WorkTasksView | null>;
   unarchiveSession(sessionId: string): Promise<Session>;
-  deleteSession(sessionId: string): Promise<DeleteSessionResponse>;
+  deleteSession(
+    sessionId: string,
+    opts?: { cascadeSchedules?: boolean; expectedSchedulesRevision?: string },
+  ): Promise<DeleteSessionResponse>;
   getSessionWorktreeRemoval(sessionId: string): Promise<WorktreeRemovalTarget>;
   removeSessionWorktree(
     sessionId: string,
