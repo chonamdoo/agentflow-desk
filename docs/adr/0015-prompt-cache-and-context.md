@@ -137,7 +137,7 @@ baseline: main@4dd916d2
 #### 2.2.2 영수증의 뜻
 
 - 영수증 한 줄은 **"Desk가 이 턴의 요청에, 이 채널로, 이 바이트를 내보냈다"**는 기록이다. 모델이 읽었다는 증명이 아니고 완료 증거도 아니다(코어의 `render.emitted`와 같은 등급).
-- **쓰는 시점:** 프로세스에 프롬프트가 넘어간 뒤(`TurnExecutionEvidence.prompt_dispatched == true`)다. spawn 실패·취소·e-stop으로 내보내지 못한 턴은 영수증을 쓰지 않고 "보낸 집합"도 올리지 않는다. 다음 턴이 다시 보낸다.
+- **쓰는 시점:** 프로세스에 프롬프트가 넘어간 뒤(`TurnExecutionEvidence.prompt_dispatched == true`)다. spawn 실패·취소·정지로 내보내지 못한 턴은 영수증을 쓰지 않고 "보낸 집합"도 올리지 않는다. 다음 턴이 다시 보낸다. *(과거 문서의 e-stop 언급은 `#5237`·`ADR-0035 §11`으로 전역 E-Stop이 폐기된 뒤 3단계 정지 `host_boot_hold` > `scope_paused` > `project_paused` 및 개별 중단으로 대체된다.)*
 - **줄 형식(기존 JSONL에 필드 추가, 옛 줄은 그대로 읽힌다):** 기존 `slug, version, sha256, pinnedRef, source, batchFingerprint`에 `kind`(`skill`|`projects`|`static`, 없으면 `skill`), `turnId`, `channel`(`user_message`), `mode`(`full`|`reminder`), `renderedSha256`(내보낸 구간 바이트의 SHA-256)을 더한다. 프로젝트 목록과 지침 갱신본의 "마지막으로 보낸 것"도 같은 로그의 줄이다. 재개 턴의 변경 판정은 이 로그를 접어서 얻는다. 저장소가 하나다.
 - **불변식:** `mode == full`인 영수증의 `renderedSha256`은 그 턴 CLI 인자의 user 블록에 들어 있는 해당 구간의 해시와 같다. system 인자에는 `AUTO_SKILLS_SECTION_HEADER`가 없다.
 - 프롬프트 원문·스킬 본문은 영수증에 넣지 않는다. 해시와 식별자만 넣는다.
@@ -320,7 +320,7 @@ CREATE TABLE usage_turn_detail (
 | PC-8 | 체크포인트 저장본에 승인·위임 연결 메시지의 본문과 그 상태가 없다. 상태는 렌더 때 읽은 값이다 |
 | PC-9 | 홉 상한·slot 검증·도구 프로필은 턴 층과 무관하게 서버가 강제한다 |
 
-지키는 기존 불변식: 상태를 바꾸는 것은 `af` 동사뿐(이 ADR은 `af`를 부르지 않고 `.agent-flow/`를 읽지도 쓰지도 않는다), 완료는 `run.done`뿐, DB 원문 불변(ADR-0009·0012), 호출부의 프로바이더 문자열 분기 금지와 사후 인자 패치 금지(ADR-0013), 봇 격리·`ToolProfile` 상한, B-2의 pre-clear·`is_side_effect_free`일 때만의 1회 재시도·e-stop 동작, resume 토큰의 비노출.
+지키는 기존 불변식: 상태를 바꾸는 것은 `af` 동사뿐(이 ADR은 `af`를 부르지 않고 `.agent-flow/`를 읽지도 쓰지도 않는다), 완료는 `run.done`뿐, DB 원문 불변(ADR-0009·0012), 호출부의 프로바이더 문자열 분기 금지와 사후 인자 패치 금지(ADR-0013), 봇 격리·`ToolProfile` 상한, B-2의 pre-clear·`is_side_effect_free`일 때만의 1회 재시도·e-stop 동작*(과거 기록: `#5237`로 전역 E-Stop 폐기)*, resume 토큰의 비노출.
 
 ### 3.2 무엇이 바뀌는가
 
@@ -365,7 +365,7 @@ CREATE TABLE usage_turn_detail (
 | id | 시험 | 지금 | 끄면 실패 |
 | --- | --- | --- | --- |
 | T-R1 | resume 토큰이 있는 Claude 세션에서 스킬 집합이 바뀐 턴: mock CLI가 받은 argv의 `-p`에 새 스킬 구간이 있고 system 인자에는 없다. 영수증의 `renderedSha256`이 그 구간의 SHA-256과 같다 | 실패(system에만 있음) | 스킬을 system으로 되돌리면 실패 |
-| T-R2 | spawn이 실패한 턴(없는 바이너리)과 e-stop으로 막힌 턴: 영수증 로그가 0바이트 늘고, 다음 턴이 본문 전체를 싣는다 | 실패(spawn 전에 기록) | 기록 시점을 앞으로 되돌리면 실패 |
+| T-R2 | spawn이 실패한 턴(없는 바이너리)과 e-stop*(과거 기록: `#5237`로 전역 E-Stop 폐기, 현행 `scope_paused`·`project_paused`·개별 중단)*으로 막힌 턴: 영수증 로그가 0바이트 늘고, 다음 턴이 본문 전체를 싣는다 | 실패(spawn 전에 기록) | 기록 시점을 앞으로 되돌리면 실패 |
 | T-R3 | mock 스트림에 압축 경계 이벤트를 넣으면 다음 턴이 본문 전체를 다시 싣고 `full` 영수증을 쓴다. 이벤트가 없으면 reminder만 싣는다 | 실패 | 이벤트 처리를 끄면 실패 |
 | T-R4 | `Task kind`가 A→B→A로 바뀌는 세 턴: A의 본문은 한 번만 나간다(차분 전달). 영수증은 처음 나간 턴에만 `full`이다 | 실패 | 보낸 집합 추적을 끄면 실패 |
 | T-R5 | 기존 `skills_auto_loader_e2e`의 재개·압축·영수증 상한 시험이 Claude를 포함해 통과한다 | Claude 미포함 | — |
@@ -392,7 +392,7 @@ CREATE TABLE usage_turn_detail (
 | T-S5 | `b05_all_ten_binding_fields_individually_change_hash`와 `b05_e2e_instruction_change_forces_clean_reseed`가 **고치지 않고** 통과한다 | 통과 | 지침을 해시에서 빼면 실패 |
 | T-S6 | e2e: agy 1:1 두 턴 사이에 `rate_limit_windows`로 보조 slot 하나를 제한 상태로 만든다 → 둘째 턴 `rpc`에 `session/resume`이 있고 프롬프트에 `Unavailable sub-agent slots` 줄이 있다. 날짜 쪽은 시계 이음매를 새로 만들지 않고 T-L2·T-S4의 단위 시험으로 고정한다 | 실패(한도 변화로 재시드) | 한도 필터를 결속 입력에 되돌리면 실패 |
 | T-S7 | 판 올림: `/1`로 저장된 해시는 `/2` 기대값과 달라 한 번 재시드하고, 그 뒤로 resume한다 | 새 시험 | — |
-| T-S8 | 기존 `b01`–`b14`, `g6a`가 그대로 통과한다(pre-clear, 회전 CAS, 1회 재시도 조건, e-stop, 비노출) | 통과 | — |
+| T-S8 | 기존 `b01`–`b14`, `g6a`가 그대로 통과한다(pre-clear, 회전 CAS, 1회 재시도 조건, e-stop*(과거 기록: `#5237`로 전역 E-Stop 폐기)*, 비노출) | 통과 | — |
 
 ### 4.5 체크포인트
 
@@ -407,7 +407,7 @@ CREATE TABLE usage_turn_detail (
 | T-C5 | 실패 이벤트의 오류 코드와 `file:line`이 있고 출력 본문은 없다 | — |
 | T-C6 | 상한을 넘기는 입력에서 버려지는 순서가 R4→R3→R2→R1이고 R0은 남는다. seq 3의 사용자 문장은 R3이 다 버려지기 전까지 남는다 | 등급을 무시하고 오래된 순으로만 버리면 실패 |
 | T-C7 | 저장 요약이 8,192 B 이하이고 비밀 모양 문자열이 0건이다. 표지 없는 옛 요약은 `[Earlier Summary]`로 실린다 | — |
-| T-C8 | e-stop 중에는 체크포인트를 쓰지 않는다(기존 동작) | — |
+| T-C8 | 정지 중에는 체크포인트를 쓰지 않는다 *(과거 기록의 e-stop은 `#5237`·`ADR-0035 §11`으로 전역 E-Stop 폐기)* | — |
 
 ## 5. 측정 계획 — 우리 판단이 아니라 바깥 증거로
 
