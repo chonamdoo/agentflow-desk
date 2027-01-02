@@ -132,34 +132,40 @@ fn sanitize_security_warning(raw: &str) -> String {
 
 pub fn parse_security_warning_value(value: &Value) -> Option<String> {
     match value {
-        Value::Null | Value::Bool(false) | Value::Number(_) => None,
-        Value::Bool(true) => Some(DEFAULT_SECURITY_WARNING_FALLBACK.to_string()),
-        Value::String(s) => (!s.trim().is_empty()).then(|| s.clone()),
-        Value::Object(map) => {
-            if map.is_empty() {
-                return None;
+        Value::Null | Value::Bool(false) => None,
+        Value::Bool(true) | Value::Number(_) => Some(DEFAULT_SECURITY_WARNING_FALLBACK.to_string()),
+        Value::String(s) => {
+            if s.trim().is_empty() {
+                Some(DEFAULT_SECURITY_WARNING_FALLBACK.to_string())
+            } else {
+                Some(s.clone())
             }
-            ["message", "reason", "text"]
-                .into_iter()
-                .find_map(|key| {
-                    map.get(key)
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .map(str::to_string)
-                })
-                .or_else(|| Some(DEFAULT_SECURITY_WARNING_FALLBACK.to_string()))
         }
+        Value::Object(map) => ["message", "reason", "text"]
+            .into_iter()
+            .find_map(|key| {
+                map.get(key)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| Some(DEFAULT_SECURITY_WARNING_FALLBACK.to_string())),
         Value::Array(items) => {
             let mut parts = Vec::new();
             let mut seen = HashSet::new();
             for item in items {
                 if let Some(warning) = parse_security_warning_value(item)
+                    && warning != DEFAULT_SECURITY_WARNING_FALLBACK
                     && seen.insert(warning.clone())
                 {
                     parts.push(warning);
                 }
             }
-            (!parts.is_empty()).then(|| parts.join("; "))
+            if parts.is_empty() {
+                Some(DEFAULT_SECURITY_WARNING_FALLBACK.to_string())
+            } else {
+                Some(parts.join("; "))
+            }
         }
     }
 }
@@ -610,10 +616,13 @@ impl TurnToolApprovalContext {
             shown_cell.clone(),
         );
 
-        let raw_warning = input
-            .security_warning
-            .filter(|warning| !warning.trim().is_empty())
-            .map(str::to_string);
+        let raw_warning = input.security_warning.map(|warning| {
+            if warning.trim().is_empty() {
+                DEFAULT_SECURITY_WARNING_FALLBACK.to_string()
+            } else {
+                warning.to_string()
+            }
+        });
         let (aid_c, sid_c, tid_c, prov_c, req_c, tname_c, tinput_c, hash_c, cat_c, eat_c, warn_c) = (
             approval_id.clone(),
             self.session_id.clone(),

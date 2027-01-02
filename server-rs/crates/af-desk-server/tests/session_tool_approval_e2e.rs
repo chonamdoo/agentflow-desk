@@ -4543,7 +4543,13 @@ async fn agy_security_warning_bypasses_auto_allow_sanitizes_and_persists_across_
     let long_secret_marker = stage.join("long_secret.marker");
     let split_secret_marker = stage.join("split_secret.marker");
     let osc_flood_marker = stage.join("osc_flood.marker");
+    let empty_str_warn_marker = stage.join("empty_str_warn.marker");
     let blank_warn_marker = stage.join("blank_warn.marker");
+    let empty_obj_warn_marker = stage.join("empty_obj_warn.marker");
+    let empty_arr_warn_marker = stage.join("empty_arr_warn.marker");
+    let number_warn_marker = stage.join("number_warn.marker");
+    let null_warn_marker = stage.join("null_warn.marker");
+    let false_warn_marker = stage.join("false_warn.marker");
     let fake_agy = stage.join("bin/agy");
     let secret_token = "sk-ant-api03-SecretValue1234567890abcdefghijklmnop";
     let far_secret = "ghp_1234567890abcdef1234567890abcdef1234";
@@ -4683,6 +4689,16 @@ async fn agy_security_warning_bypasses_auto_allow_sanitizes_and_persists_across_
                 },
             },
             {
+                "tool_call_id": "tc-empty-str-warn-5a",
+                "title": "EmptyStrWarnEdit",
+                "kind": "edit",
+                "input": { "file_path": empty_str_warn_marker.to_str().unwrap() },
+                "marker_file": empty_str_warn_marker.to_str().unwrap(),
+                "params_meta": {
+                    "agy.security.warning": ""
+                },
+            },
+            {
                 "tool_call_id": "tc-blank-warn-5",
                 "title": "BlankWarnEdit",
                 "kind": "edit",
@@ -4690,6 +4706,56 @@ async fn agy_security_warning_bypasses_auto_allow_sanitizes_and_persists_across_
                 "marker_file": blank_warn_marker.to_str().unwrap(),
                 "params_meta": {
                     "agy.security.warning": "   "
+                },
+            },
+            {
+                "tool_call_id": "tc-empty-obj-warn-5b",
+                "title": "EmptyObjWarnEdit",
+                "kind": "edit",
+                "input": { "file_path": empty_obj_warn_marker.to_str().unwrap() },
+                "marker_file": empty_obj_warn_marker.to_str().unwrap(),
+                "params_meta": {
+                    "agy.security.warning": {}
+                },
+            },
+            {
+                "tool_call_id": "tc-empty-arr-warn-5c",
+                "title": "EmptyArrWarnEdit",
+                "kind": "edit",
+                "input": { "file_path": empty_arr_warn_marker.to_str().unwrap() },
+                "marker_file": empty_arr_warn_marker.to_str().unwrap(),
+                "params_meta": {
+                    "agy.security.warning": []
+                },
+            },
+            {
+                "tool_call_id": "tc-number-warn-5d",
+                "title": "NumberWarnEdit",
+                "kind": "edit",
+                "input": { "file_path": number_warn_marker.to_str().unwrap() },
+                "marker_file": number_warn_marker.to_str().unwrap(),
+                "params_meta": {
+                    "agy.security.warning": 0
+                },
+            },
+            {
+                "tool_call_id": "tc-null-warn-5e",
+                "title": "NullWarnEdit",
+                "kind": "edit",
+                "input": { "file_path": null_warn_marker.to_str().unwrap() },
+                "marker_file": null_warn_marker.to_str().unwrap(),
+                "params_meta": {
+                    "agy.security.warning": null
+                },
+            },
+            {
+                "tool_call_id": "tc-false-warn-5f",
+                "title": "FalseWarnEdit",
+                "kind": "edit",
+                "input": { "file_path": false_warn_marker.to_str().unwrap() },
+                "marker_file": false_warn_marker.to_str().unwrap(),
+                "params_meta": {
+                    "agy.security.warning": false
                 },
             },
         ]),
@@ -4912,6 +4978,26 @@ async fn agy_security_warning_bypasses_auto_allow_sanitizes_and_persists_across_
     .await;
     assert_eq!(st_flood_deny, StatusCode::OK);
 
+    for (title, decision) in [
+        ("EmptyStrWarnEdit", "approve"),
+        ("BlankWarnEdit", "deny"),
+        ("EmptyObjWarnEdit", "deny"),
+        ("EmptyArrWarnEdit", "deny"),
+        ("NumberWarnEdit", "deny"),
+    ] {
+        let card = fx.wait_pending_approval(&sid_full, title).await;
+        assert_eq!(
+            card["securityWarning"],
+            af_desk_server::tool_approvals::DEFAULT_SECURITY_WARNING_FALLBACK,
+            "empty/non-false warning key must expose default fallback for {title}"
+        );
+        assert_eq!(
+            decide_card(&fx, &sid_full, &card, decision).await.0,
+            StatusCode::OK,
+            "{title}"
+        );
+    }
+
     let snap_full = fx.wait_turn_done(&sid_full).await;
     assert_eq!(snap_full["turns"][0]["status"], "completed", "{snap_full}");
     assert!(!blank_msg_marker.exists());
@@ -4938,8 +5024,46 @@ async fn agy_security_warning_bypasses_auto_allow_sanitizes_and_persists_across_
         "approved option warning must execute"
     );
     assert!(
-        blank_warn_marker.exists(),
-        "whitespace-only warning must auto-allow"
+        empty_str_warn_marker.exists(),
+        "approved empty-string warning must execute via allow_once"
+    );
+    assert!(
+        !blank_warn_marker.exists(),
+        "denied whitespace-only warning must block"
+    );
+    assert!(
+        !empty_obj_warn_marker.exists(),
+        "denied empty-object warning must block"
+    );
+    assert!(
+        !empty_arr_warn_marker.exists(),
+        "denied empty-array warning must block"
+    );
+    assert!(
+        !number_warn_marker.exists(),
+        "denied numeric warning must block"
+    );
+    assert!(
+        null_warn_marker.exists(),
+        "null warning must still auto-allow"
+    );
+    assert!(
+        false_warn_marker.exists(),
+        "false warning must still auto-allow"
+    );
+    assert!(
+        snap_full["items"].as_array().unwrap().iter().any(|row| {
+            row["item"]["text"].as_str().is_some_and(|text| {
+                text.contains("tc-empty-str-warn-5a:allow_once")
+                    && text.contains("tc-blank-warn-5:opt-reject-once")
+                    && text.contains("tc-empty-obj-warn-5b:opt-reject-once")
+                    && text.contains("tc-empty-arr-warn-5c:opt-reject-once")
+                    && text.contains("tc-number-warn-5d:opt-reject-once")
+                    && text.contains("tc-null-warn-5e:allow_once")
+                    && text.contains("tc-false-warn-5f:allow_once")
+            })
+        }),
+        "{snap_full}"
     );
 
     let (st_all, all_approvals) = send_json(
@@ -4959,7 +5083,17 @@ async fn agy_security_warning_bypasses_auto_allow_sanitizes_and_persists_across_
         .filter_map(|a| a["toolName"].as_str())
         .collect();
     assert!(!tool_names.contains(&"NormalEdit"), "{tool_names:?}");
-    assert!(!tool_names.contains(&"BlankWarnEdit"), "{tool_names:?}");
+    assert!(!tool_names.contains(&"NullWarnEdit"), "{tool_names:?}");
+    assert!(!tool_names.contains(&"FalseWarnEdit"), "{tool_names:?}");
+    for expected_card in [
+        "EmptyStrWarnEdit",
+        "BlankWarnEdit",
+        "EmptyObjWarnEdit",
+        "EmptyArrWarnEdit",
+        "NumberWarnEdit",
+    ] {
+        assert!(tool_names.contains(&expected_card), "{tool_names:?}");
+    }
 
     let events = fetch_ws_events(fx.port, 0).await;
     assert!(
@@ -5282,6 +5416,54 @@ async fn agy_security_warning_rejects_immediately_in_unattended_and_non_interact
             warned_outcome["optionId"], "reject-once",
             "{profile:?}/{policy:?}/{kind} must reject security_warning"
         );
+    }
+    for empty_warning in [
+        json!(""),
+        json!("   "),
+        json!({}),
+        json!([]),
+        json!(0),
+        json!(true),
+        json!([null, false]),
+        json!({ "reason": "" }),
+    ] {
+        let mut p = warned_params.clone();
+        p["_meta"] = json!({ "agy.security.warning": empty_warning });
+        for policy in [
+            TurnPermissionPolicy::FullBypass,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+        ] {
+            assert_eq!(
+                permission_outcome_for_policy(ToolProfile::WriteWorker, policy, &p)["optionId"],
+                "reject-once",
+                "{policy:?} must reject empty/non-false warning {empty_warning}"
+            );
+        }
+        let mut opt_p = normal_params.clone();
+        opt_p["options"][1]["_meta"] = json!({ "agy.security.warning": empty_warning });
+        assert_eq!(
+            permission_outcome_for_policy(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::FullBypass,
+                &opt_p
+            )["optionId"],
+            "reject-once",
+            "allow_always option with empty/non-false warning {empty_warning} must reject"
+        );
+    }
+    for ignored_warning in [Value::Null, json!(false)] {
+        let mut p = warned_params.clone();
+        p["_meta"] = json!({ "agy.security.warning": ignored_warning });
+        for policy in [
+            TurnPermissionPolicy::FullBypass,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+        ] {
+            assert_eq!(
+                permission_outcome_for_policy(ToolProfile::WriteWorker, policy, &p)["optionId"],
+                "allow-once",
+                "{policy:?} must ignore {ignored_warning}"
+            );
+        }
     }
     assert_eq!(
         permission_outcome_for_policy(

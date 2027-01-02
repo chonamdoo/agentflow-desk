@@ -2385,7 +2385,7 @@ gates:
 
 - **요청의 종류와 그 턴의 요청 글 (#5045).** 대기 중인 요청의 목록 조회는 `toolKind`와 `requestText`를 함께 돌려준다. 읽는 권한은 `projectId`, `executionCwd`와 같다. `toolKind`는 `edit`, `delete`, `move`, `execute`, `read`, `search`, `fetch`, `think`, `other` 가운데 하나다. ACP는 요청의 `kind`를, Claude의 stdio 요청은 어댑터가 아는 도구의 종류를 쓰고, 나머지는 모두 `other`다. 화면은 도구나 제공자의 이름이 아니라 `toolKind`로 파일 변경을 알아본다. `other`이거나 값이 없으면 안전한 도구로 보지 않고, 모든 인수를 펼친 확인 창을 거쳐야 허용할 수 있다. 내용을 읽는 법을 모르는 파일 변경은 인수를 그대로 보여 준다. `requestText`는 그 턴의 첫 사용자 글이고 1,000자를 넘으면 잘라 `…`를 붙인다. 저장 글, 이벤트, 결정 응답에는 두 값을 넣지 않는다. 하드 거절, 위험도 분류 규칙, `action_hash`는 바뀌지 않는다.
 
-- **도구 승인 요청의 보안 경고 (`#5070`).** 어댑터는 경고를 공통 필드 `security_warning: Option<String>`으로 전달한다. 두 ACP 어댑터(`agy`, `grok`)는 `params`, `params.toolCall`, `params.options[*]`에서 `_meta["agy.security.warning"]`을 읽는다. 실제 인증 세션의 키와 위치는 `[미확인]`이다. 문자열이 비었거나 공백뿐이면 무시한다. `null`·`false`·숫자·빈 객체도 무시한다. 배열은 유효한 경고를 합친다. 객체에서는 `message`, `reason`, `text` 순서로 첫 유효 문자열을 쓴다. 비어 있지 않은 객체에 유효한 문자열이 없거나 값이 `true`면 기본 문구를 쓴다.
+- **도구 승인 요청의 보안 경고 (`#5070`).** 어댑터는 경고를 공통 필드 `security_warning: Option<String>`으로 전달한다. 두 ACP 어댑터(`agy`, `grok`)는 `params`, `params.toolCall`, `params.options[*]`에서 `_meta["agy.security.warning"]`을 읽는다. 실제 인증 세션의 키와 위치는 `[미확인]`이다. `null`·`false`만 무시한다. 빈 문자열 `""`, 공백 문자열, 빈 객체 `{}`, 빈 배열 `[]`, 숫자, `true`, 유효 문자열이 없는 객체 등 `null`·`false`가 아닌 값은 모두 경고가 있는 것으로 판정하고 기본 문구 `Security warning reported by provider`를 쓴다. 배열은 유효한 경고를 합치며 유효한 경고가 없으면 기본 문구를 쓴다. 객체에서는 `message`, `reason`, `text` 순서로 첫 유효 문자열을 쓰고, 없으면 기본 문구를 쓴다. 어댑터가 `security_warning`에 빈 문자열이나 공백 문자열을 직접 넘겨도 기본 문구로 기록해 차단한다.
   - **기본 거절이 우선한다.** 서버는 경고를 적용하기 전에 허용·질문·거절을 판정한다. 읽기 전용 정책과 `NoTools`, 로그인 폴더 보호, 하드 거절, `interaction` 등으로 거절한 요청은 응답을 그대로 돌려준다. `optionId`를 다시 조회해 판정을 바꾸지 않는다. 어댑터가 검증한 Desk MCP만 `ToolApprovalOrigin::VerifiedDeskMcp`로 전달한다. 이때 브로커는 본문에 포함된 경로 때문에 다시 거절하지 않는다.
   - **경고가 있으면 자동 허용하지 않는다.** 기본 판정이 허용 또는 질문이면 `FullBypass`, `WorkspaceAutoEdit`, 내부·외부 허용 목록도 승인 카드를 거친다. 대화형 턴(`session_autonomy_input.attended`)에서만 묻는다. 한 번 승인(`allow_once`) 또는 한 번 거절(`reject_once`)만 선택한다. 무인 턴, `UnattendedReject`, `BotWorkspaceWrite`, 브로커 부재, 대기 한도 초과 시 즉시 거절한다. 거절 선택지가 없거나 ID가 겹치면 취소한다. 승인과 거절 모두 선택할 `optionId`가 없거나 공백뿐이면 `cancelled`를 반환한다.
   - **경고는 신뢰하지 않는 평문이다.** 먼저 원문에서 줄바꿈으로 나뉜 세션 비밀(`KnownSecrets`)과 비밀 패턴을 가린다. ANSI CSI·OSC를 선형 시간에 제거한다. 미종결 구간은 접두사만 제거하고 본문을 보존한다. 줄바꿈과 탭을 남겨 둔 채 나머지 제어 문자와 양방향 제어 문자를 제거하고 비밀을 다시 가린다. 그 다음 줄바꿈과 탭을 공백으로 바꾼다. 정제 후 비면 기본 문구 `Security warning reported by provider`를 쓴다. 다시 비밀을 가린 뒤 말줄임표를 포함해 최대 1,024자로 한 번만 자른다.
@@ -7324,6 +7324,7 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | # | 무엇을 | 왜 | 닿는 패키지 |
 |---|---|---|---|
 | 1 | §26.7에 `securityWarning`의 처리 순서와 저장 형식을 추가했다. | 기본 거절을 유지하고 경고가 있는 도구의 자동 실행을 막는다. | `af-desk-db`, `af-desk-db-sessions`, `af-desk-core`, `af-desk-providers`, `af-desk-server` |
+| 2 | §26.7에서 `null`·`false` 외의 빈/공백 보안 경고 값(`""`, `"   "`, `{}`, `[]`, 숫자)을 fail-closed로 기본 문구 처리하도록 보강했다. | 빈 경고 키가 있어도 자동 허용과 `allow_session`에서 제외한다. | `af-desk-server` |
 
 ### 2027-01-03 · ADR·CONTRACTS 잔여 불일치 코드 정합 (#5024)
 

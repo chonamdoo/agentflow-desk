@@ -164,14 +164,17 @@ const AGY_SECURITY_WARNING_META_KEY: &str = "agy.security.warning";
 pub(crate) fn extract_acp_security_warning(params: &Value) -> Option<String> {
     let mut parts = Vec::new();
     let mut seen = HashSet::new();
+    let mut saw_fallback = false;
     let mut push_meta = |meta: Option<&Value>| {
         let Some(raw) = meta.and_then(|m| m.get(AGY_SECURITY_WARNING_META_KEY)) else {
             return;
         };
-        if let Some(warning) = crate::tool_approvals::parse_security_warning_value(raw)
-            && seen.insert(warning.clone())
-        {
-            parts.push(warning);
+        if let Some(warning) = crate::tool_approvals::parse_security_warning_value(raw) {
+            if warning == crate::tool_approvals::DEFAULT_SECURITY_WARNING_FALLBACK {
+                saw_fallback = true;
+            } else if seen.insert(warning.clone()) {
+                parts.push(warning);
+            }
         }
     };
     push_meta(params.get("_meta"));
@@ -181,7 +184,13 @@ pub(crate) fn extract_acp_security_warning(params: &Value) -> Option<String> {
             push_meta(option.get("_meta"));
         }
     }
-    (!parts.is_empty()).then(|| parts.join("; "))
+    if !parts.is_empty() {
+        Some(parts.join("; "))
+    } else if saw_fallback {
+        Some(crate::tool_approvals::DEFAULT_SECURITY_WARNING_FALLBACK.to_string())
+    } else {
+        None
+    }
 }
 
 const MAX_EXECUTOR_ERROR_TAIL_BYTES: usize = 16 * 1024;
