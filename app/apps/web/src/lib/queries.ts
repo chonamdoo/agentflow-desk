@@ -19,6 +19,7 @@ import {
 } from "@tanstack/react-query";
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
+import { t as translate } from "@/lib/i18n";
 import {
   getComposerDraftAuthEpoch,
   useComposerDraftAuthEpoch,
@@ -462,7 +463,7 @@ export interface EarlierTurns {
 
 export function useEarlierTurns(sessionId: string): EarlierTurns {
   const client = useClient();
-  const inFlightRef = useRef(false);
+  const inFlightSessionsRef = useRef<Set<string>>(new Set());
   const [phase, setPhase] = useState<{
     readonly sessionId: string;
     readonly loadedOnce: boolean;
@@ -478,41 +479,50 @@ export function useEarlierTurns(sessionId: string): EarlierTurns {
     return transcript ? hasEarlierTurns(transcript) : false;
   });
   const page = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (targetSessionId: string) => {
       const guard = captureConnectionResponseGuard();
-      const t = useTranscriptsStore.getState().byId[sessionId];
+      const t = useTranscriptsStore.getState().byId[targetSessionId];
       const before = t?.rootThreadId ? t.threads[t.rootThreadId]?.turnIds[0] : undefined;
       if (!t || !before || !hasEarlierTurns(t)) return;
-      const snap = await client.getSessionSnapshot(sessionId, {
+      const snap = await client.getSessionSnapshot(targetSessionId, {
         turns: TRANSCRIPT_PAGE_TURNS,
         before,
         countEarlier: false,
       });
       if (
         !isConnectionResponseGuardCurrent(guard) ||
-        !useTranscriptsStore.getState().byId[sessionId]
+        !useTranscriptsStore.getState().byId[targetSessionId]
       ) {
         return;
       }
       useTranscriptsStore.getState().load(snap, { hostInstanceId: guard.hostInstanceId });
     },
-    onSuccess: () => {
-      inFlightRef.current = false;
-      setPhase({ sessionId, loadedOnce: true, error: null });
+    onSuccess: (_data, targetSessionId) => {
+      inFlightSessionsRef.current.delete(targetSessionId);
+      setPhase((prev) =>
+        prev.sessionId === targetSessionId
+          ? { sessionId: targetSessionId, loadedOnce: true, error: null }
+          : prev,
+      );
     },
-    onError: (error) => {
-      inFlightRef.current = false;
+    onError: (error, targetSessionId) => {
+      inFlightSessionsRef.current.delete(targetSessionId);
       const message = error instanceof Error ? error.message : String(error);
-      setPhase((prev) => ({
-        sessionId,
-        loadedOnce: prev.sessionId === sessionId ? prev.loadedOnce : false,
-        error: message || "이전 턴을 불러오지 못했어요.",
-      }));
-      toast.error("Couldn't load earlier turns", { description: message });
+      const fallbackMsg = translate("transcript.earlierError");
+      setPhase((prev) =>
+        prev.sessionId === targetSessionId
+          ? {
+              sessionId: targetSessionId,
+              loadedOnce: prev.loadedOnce,
+              error: message || fallbackMsg,
+            }
+          : prev,
+      );
+      toast.error(fallbackMsg, { description: message });
     },
   });
 
-  const loading = page.isPending;
+  const loading = page.isPending && page.variables === sessionId;
   const status: EarlierTurnsStatus = loading
     ? "loading"
     : scopedPhase.error
@@ -530,14 +540,14 @@ export function useEarlierTurns(sessionId: string): EarlierTurns {
     status,
     error: scopedPhase.error,
     load: () => {
-      if (inFlightRef.current || page.isPending || !hasMore) return;
-      inFlightRef.current = true;
+      if (inFlightSessionsRef.current.has(sessionId) || loading || !hasMore) return;
+      inFlightSessionsRef.current.add(sessionId);
       setPhase((prev) => ({
         sessionId,
         loadedOnce: prev.sessionId === sessionId ? prev.loadedOnce : false,
         error: null,
       }));
-      page.mutate();
+      page.mutate(sessionId);
     },
   };
 }

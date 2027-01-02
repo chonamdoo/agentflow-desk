@@ -314,7 +314,7 @@ function InboxInspector({
         }
       }}
       className={cn(
-        "ds-drawer-enter space-y-4 rounded-[var(--r-xl)] bg-[var(--card)] p-4 xl:sticky xl:top-5",
+        "ds-drawer-enter min-w-0 max-w-full space-y-4 rounded-[var(--r-xl)] bg-[var(--card)] p-4 xl:sticky xl:top-5",
         isNeedsAttention ? "shadow-[var(--lift-2)]" : "shadow-[var(--lift-1)]",
         mobileDetailOpen ? "block" : "hidden xl:block",
       )}
@@ -333,7 +333,7 @@ function InboxInspector({
       </div>
 
       {item && spec ? (
-        <div key={item.id} className="ds-card-enter space-y-3">
+        <div key={item.id} className="ds-card-enter min-w-0 max-w-full space-y-3">
           {item.kind === "approval" && item.status === "open" && (
             <InboxApprovalInspectorDetail
               item={item}
@@ -389,21 +389,25 @@ function InboxInspector({
             const inspectorInvisibleCount = countInvisibleControlChars(
               showsApprovalDetail ? [inspectorBody] : [inspectorBody, inspectorSecurityWarning],
             );
-            const inspectorWarningReasons = buildApprovalWarningReasons({
-              securityWarning: showsApprovalDetail ? null : inspectorSecurityWarning,
-              invisibleCount: inspectorInvisibleCount,
-              securityLabel: t("approval.securityWarningLabel"),
-              lang: locale,
-              securityTestId: "inbox-inspector-security-warning",
-              invisibleTestId: "inbox-inspector-invisible-chars-warning",
-            });
+            const inspectorWarningReasons = showsApprovalDetail
+              ? []
+              : buildApprovalWarningReasons({
+                  securityWarning: inspectorSecurityWarning,
+                  invisibleCount: inspectorInvisibleCount,
+                  securityLabel: t("approval.securityWarningLabel"),
+                  lang: locale,
+                  securityTestId: "inbox-inspector-security-warning",
+                  invisibleTestId: "inbox-inspector-invisible-chars-warning",
+                });
             return (
               <>
-                <NaraApprovalWarningSlot
-                  requestId={item.id}
-                  reasons={inspectorWarningReasons}
-                  testId="inbox-inspector-unified-warning"
-                />
+                {!showsApprovalDetail ? (
+                  <NaraApprovalWarningSlot
+                    requestId={item.id}
+                    reasons={inspectorWarningReasons}
+                    testId="inbox-inspector-unified-warning"
+                  />
+                ) : null}
 
                 {!showsApprovalDetail || inspectorBody ? (
                   <div
@@ -755,7 +759,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
         >
           <div
             className={cn(
-              "grid flex-1 gap-6",
+              "grid min-w-0 grid-cols-1 flex-1 gap-6",
               showInspector && "xl:grid-cols-[340px_minmax(0,1fr)] xl:items-start",
             )}
           >

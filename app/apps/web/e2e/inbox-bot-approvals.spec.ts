@@ -883,7 +883,13 @@ test("#5102 approval, plan, toast, inbox, factory, triage, AF, and settled surfa
     const inspector = page.getByTestId("inbox-inspector");
     await expect(inspector).toContainText("<U+202E>");
     await expect(inspector).toContainText("<U+2066>");
-    await expect(inspector.getByTestId("inbox-inspector-invisible-chars-warning")).toBeVisible();
+    await expect(inspector.locator('[data-slot="nara-approval-warning"]')).toHaveCount(1);
+    await expect(
+      inspector.locator(
+        '[data-testid="approval-invisible-chars-warning"], [data-testid="approval-review-fallback-invisible-chars-warning"]',
+      ),
+    ).toBeVisible();
+    await expect(inspector.getByTestId("inbox-inspector-invisible-chars-warning")).toHaveCount(0);
 
     const specCard = page.locator("#inbox-item-factory\\:spec-bidi");
     await expect(specCard).toBeVisible();
@@ -1970,6 +1976,29 @@ for (;;) {
         }
         await openBtn.click({ trial: true });
         await dismissBtn.click({ trial: true });
+        const toastBox = await attentionToast.boundingBox();
+        const detailBtns = page.locator('[data-testid="approval-review-detail"] button');
+        const detailBtnCount = await detailBtns.count();
+        if (toastBox && detailBtnCount > 0) {
+          for (let i = 0; i < detailBtnCount; i += 1) {
+            const btnBox = await detailBtns.nth(i).boundingBox();
+            if (!btnBox) continue;
+            const overlapW = Math.max(
+              0,
+              Math.min(toastBox.x + toastBox.width, btnBox.x + btnBox.width) -
+                Math.max(toastBox.x, btnBox.x),
+            );
+            const overlapH = Math.max(
+              0,
+              Math.min(toastBox.y + toastBox.height, btnBox.y + btnBox.height) -
+                Math.max(toastBox.y, btnBox.y),
+            );
+            expect(
+              overlapW * overlapH,
+              `toast overlap with approval button #${i} at ${width}x${height} ${theme}`,
+            ).toBe(0);
+          }
+        }
         expect(
           await page.evaluate(
             () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,

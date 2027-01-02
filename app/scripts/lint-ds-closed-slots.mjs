@@ -23,6 +23,9 @@ const FORBIDDEN_SLOT_TYPE_NAMES = new Set([
   "Element",
   "ComponentType",
   "JSX",
+  "ReactPortal",
+  "FunctionComponent",
+  "FC",
 ]);
 
 const PROTECTED_RULES = [
@@ -212,30 +215,73 @@ function walkNode(node, visitor) {
   }
 }
 
-function getJsxTagName(nameNode) {
-  if (!nameNode) return null;
-  if (nameNode.type === "JSXIdentifier") return nameNode.name;
+function getJsxTagParts(nameNode) {
+  if (!nameNode) return [];
+  if (nameNode.type === "JSXIdentifier") return [nameNode.name];
   if (nameNode.type === "JSXMemberExpression") {
-    const left = getJsxTagName(nameNode.object);
-    const right = getJsxTagName(nameNode.property);
-    return left && right ? `${left}.${right}` : right;
+    return [...getJsxTagParts(nameNode.object), ...getJsxTagParts(nameNode.property)];
   }
+  return [];
+}
+
+function getJsxTagName(nameNode) {
+  const parts = getJsxTagParts(nameNode);
+  return parts.length > 0 ? parts.join(".") : null;
+}
+
+function getStaticPropName(keyNode) {
+  if (!keyNode) return null;
+  if (keyNode.type === "Identifier") return keyNode.name;
+  if (keyNode.type === "Literal" && typeof keyNode.value === "string") return keyNode.value;
   return null;
 }
 
-function getStaticAttrString(attr) {
-  if (attr?.type !== "JSXAttribute") return null;
-  const val = attr.value;
-  if (!val) return null;
-  if (val.type === "Literal" && typeof val.value === "string") return val.value;
-  if (val.type === "JSXExpressionContainer") {
-    const expr = val.expression;
-    if (expr?.type === "Literal" && typeof expr.value === "string") return expr.value;
-    if (expr?.type === "TemplateLiteral" && expr.expressions.length === 0) {
-      return expr.quasis.map((q) => q.value?.cooked ?? "").join("");
+function exprContainsStringLiteral(node, target) {
+  let found = false;
+  walkNode(node, (n) => {
+    if (n.type === "Literal" && n.value === target) {
+      found = true;
+      return false;
+    }
+    if (
+      n.type === "TemplateLiteral" &&
+      n.expressions.length === 0 &&
+      n.quasis.map((q) => q.value?.cooked ?? "").join("") === target
+    ) {
+      found = true;
+      return false;
+    }
+    return true;
+  });
+  return found;
+}
+
+function objectExprDefinesAlertRole(expr) {
+  if (expr?.type !== "ObjectExpression") return false;
+  for (const prop of expr.properties ?? []) {
+    if (prop.type === "Property") {
+      const key = getStaticPropName(prop.key);
+      if (key === "role") {
+        if (exprContainsStringLiteral(prop.value, "alert") || prop.value?.type !== "Literal") {
+          return true;
+        }
+      }
     }
   }
-  return null;
+  return false;
+}
+
+function collectAlertRoleVars(program) {
+  const alertVars = new Set();
+  walkNode(program, (node) => {
+    if (node.type === "VariableDeclarator" && node.id?.type === "Identifier" && node.init) {
+      if (objectExprDefinesAlertRole(node.init)) {
+        alertVars.add(node.id.name);
+      }
+    }
+    return true;
+  });
+  return alertVars;
 }
 
 function collectTypeReferenceNames(typeNode, out) {
@@ -266,52 +312,134 @@ function checkClosedSlotsContract(violations) {
     });
     return;
   }
-  const foundInterfaces = new Set();
+
+  const localTypes = new Map();
   walkNode(parsed.program, (node) => {
-    if (node.type !== "TSInterfaceDeclaration") return true;
-    const ifaceName = node.id?.name;
-    if (!ifaceName || !REQUIRED_CLOSED_SLOT_INTERFACES.includes(ifaceName)) return true;
-    foundInterfaces.add(ifaceName);
-    for (const member of node.body?.body ?? []) {
-      if (member.type !== "TSPropertySignature") continue;
-      const propName =
-        member.key?.type === "Identifier"
-          ? member.key.name
-          : member.key?.type === "Literal"
-            ? String(member.key.value)
-            : null;
-      if (propName && FORBIDDEN_SLOT_PROP_NAMES.has(propName)) {
-        const loc = offsetToLocation(parsed.lineStarts, member.start);
+    if (
+      (node.type === "TSInterfaceDeclaration" || node.type === "TSTypeAliasDeclaration") &&
+      node.id?.name
+    ) {
+      localTypes.set(node.id.name, node);
+    }
+    return true;
+  });
+
+  const visited = new Set();
+  const inspectTypeDecl = (declName, ownerLabel) => {
+    if (visited.has(declName)) return;
+    visited.add(declName);
+    const decl = localTypes.get(declName);
+    if (!decl) return;
+
+    if (decl.type === "TSInterfaceDeclaration") {
+      if (Array.isArray(decl.extends) && decl.extends.length > 0) {
+        const firstExt = decl.extends[0];
+        const loc = offsetToLocation(parsed.lineStarts, firstExt?.start ?? decl.start);
         violations.push({
           ruleId: "closed-slot-no-escape-hatch",
           file: CLOSED_SLOTS_FILE,
           line: loc.line,
           column: loc.column,
-          message: `${ifaceName} forbids open escape-hatch prop "${propName}".`,
+          message: `${declName} forbids interface extends clauses in closed-slot contracts.`,
         });
       }
-      if (member.typeAnnotation) {
-        const refs = [];
-        collectTypeReferenceNames(member.typeAnnotation, refs);
-        for (const ref of refs) {
-          if (FORBIDDEN_SLOT_TYPE_NAMES.has(ref.name)) {
-            const loc = offsetToLocation(parsed.lineStarts, ref.start);
+      for (const member of decl.body?.body ?? []) {
+        if (member.type === "TSIndexSignature") {
+          const loc = offsetToLocation(parsed.lineStarts, member.start);
+          violations.push({
+            ruleId: "closed-slot-no-escape-hatch",
+            file: CLOSED_SLOTS_FILE,
+            line: loc.line,
+            column: loc.column,
+            message: `${declName} forbids index signatures in closed-slot contracts.`,
+          });
+          continue;
+        }
+        if (member.type === "TSPropertySignature" || member.type === "TSMethodSignature") {
+          const propName = getStaticPropName(member.key);
+          if (propName && FORBIDDEN_SLOT_PROP_NAMES.has(propName)) {
+            const loc = offsetToLocation(parsed.lineStarts, member.start);
             violations.push({
               ruleId: "closed-slot-no-escape-hatch",
               file: CLOSED_SLOTS_FILE,
               line: loc.line,
               column: loc.column,
-              message: `${ifaceName}.${propName ?? "?"} forbids open render type "${ref.name}".`,
+              message: `${declName} forbids open escape-hatch prop "${propName}".`,
             });
+          }
+          const refs = [];
+          if (member.typeAnnotation) collectTypeReferenceNames(member.typeAnnotation, refs);
+          if (member.returnType) collectTypeReferenceNames(member.returnType, refs);
+          for (const param of member.params ?? []) {
+            if (param.typeAnnotation) collectTypeReferenceNames(param.typeAnnotation, refs);
+          }
+          for (const ref of refs) {
+            if (FORBIDDEN_SLOT_TYPE_NAMES.has(ref.name)) {
+              const loc = offsetToLocation(parsed.lineStarts, ref.start);
+              violations.push({
+                ruleId: "closed-slot-no-escape-hatch",
+                file: CLOSED_SLOTS_FILE,
+                line: loc.line,
+                column: loc.column,
+                message: `${ownerLabel}.${propName ?? "?"} forbids open render type "${ref.name}".`,
+              });
+            } else if (localTypes.has(ref.name)) {
+              inspectTypeDecl(ref.name, `${ownerLabel}.${propName ?? ref.name}`);
+            }
           }
         }
       }
+      return;
     }
-    return true;
-  });
+
+    if (decl.type === "TSTypeAliasDeclaration" && decl.typeAnnotation) {
+      walkNode(decl.typeAnnotation, (sub) => {
+        if (sub.type === "TSIndexSignature") {
+          const loc = offsetToLocation(parsed.lineStarts, sub.start);
+          violations.push({
+            ruleId: "closed-slot-no-escape-hatch",
+            file: CLOSED_SLOTS_FILE,
+            line: loc.line,
+            column: loc.column,
+            message: `${declName} forbids index signatures in closed-slot contracts.`,
+          });
+        }
+        if (sub.type === "TSPropertySignature" || sub.type === "TSMethodSignature") {
+          const propName = getStaticPropName(sub.key);
+          if (propName && FORBIDDEN_SLOT_PROP_NAMES.has(propName)) {
+            const loc = offsetToLocation(parsed.lineStarts, sub.start);
+            violations.push({
+              ruleId: "closed-slot-no-escape-hatch",
+              file: CLOSED_SLOTS_FILE,
+              line: loc.line,
+              column: loc.column,
+              message: `${declName} forbids open escape-hatch prop "${propName}".`,
+            });
+          }
+        }
+        return true;
+      });
+      const refs = [];
+      collectTypeReferenceNames(decl.typeAnnotation, refs);
+      for (const ref of refs) {
+        if (FORBIDDEN_SLOT_TYPE_NAMES.has(ref.name)) {
+          const loc = offsetToLocation(parsed.lineStarts, ref.start);
+          violations.push({
+            ruleId: "closed-slot-no-escape-hatch",
+            file: CLOSED_SLOTS_FILE,
+            line: loc.line,
+            column: loc.column,
+            message: `${ownerLabel} (via ${declName}) forbids open render type "${ref.name}".`,
+          });
+        } else if (localTypes.has(ref.name)) {
+          inspectTypeDecl(ref.name, `${ownerLabel}->${ref.name}`);
+        }
+      }
+    }
+  };
 
   for (const required of REQUIRED_CLOSED_SLOT_INTERFACES) {
-    if (!foundInterfaces.has(required)) {
+    if (!localTypes.has(required)) {
       violations.push({
         ruleId: "closed-slot-contract-missing",
         file: CLOSED_SLOTS_FILE,
@@ -319,24 +447,52 @@ function checkClosedSlotsContract(violations) {
         column: 1,
         message: `Missing required closed-slot interface "${required}".`,
       });
+    } else {
+      inspectTypeDecl(required, required);
     }
   }
 }
 
-function getJsxTextContent(jsxElement) {
-  let text = "";
+function collectExprStrings(expr, out) {
+  if (!expr || typeof expr !== "object") return;
+  if (expr.type === "Literal" && typeof expr.value === "string") {
+    out.push(expr.value);
+    return;
+  }
+  if (expr.type === "TemplateLiteral" && expr.expressions.length === 0) {
+    out.push(expr.quasis.map((q) => q.value?.cooked ?? "").join(""));
+    return;
+  }
+  if (expr.type === "ConditionalExpression") {
+    collectExprStrings(expr.consequent, out);
+    collectExprStrings(expr.alternate, out);
+    return;
+  }
+  if (expr.type === "LogicalExpression") {
+    collectExprStrings(expr.left, out);
+    collectExprStrings(expr.right, out);
+  }
+}
+
+function getJsxHeadingTexts(jsxElement) {
+  const branches = [];
+  let staticText = "";
   for (const child of jsxElement.children ?? []) {
     if (child.type === "JSXText") {
-      text += child.value;
-    } else if (
-      child.type === "JSXExpressionContainer" &&
-      child.expression?.type === "Literal" &&
-      typeof child.expression.value === "string"
-    ) {
-      text += child.expression.value;
+      staticText += child.value;
+    } else if (child.type === "JSXExpressionContainer") {
+      const exprStrings = [];
+      collectExprStrings(child.expression, exprStrings);
+      for (const s of exprStrings) {
+        branches.push(s.trim());
+      }
+      if (exprStrings.length === 1) {
+        staticText += exprStrings[0];
+      }
     }
   }
-  return text.trim();
+  if (staticText.trim()) branches.push(staticText.trim());
+  return branches;
 }
 
 function checkProtectedRule(rule, violations) {
@@ -354,6 +510,7 @@ function checkProtectedRule(rule, violations) {
     }
 
     const importedBindings = new Map();
+    const alertRoleVars = collectAlertRoleVars(parsed.program);
     let sawRequiredSlotJsx = false;
 
     for (const stmt of parsed.program.body ?? []) {
@@ -383,8 +540,11 @@ function checkProtectedRule(rule, violations) {
       let localRequiredSeen = false;
       walkNode(rootNode, (node) => {
         if (node.type === "JSXOpeningElement") {
-          const rawTag = getJsxTagName(node.name);
-          const resolvedTag = rawTag ? (importedBindings.get(rawTag) ?? rawTag) : null;
+          const parts = getJsxTagParts(node.name);
+          const rawTag = parts.join(".");
+          const leafTag = parts[parts.length - 1] ?? null;
+          const resolvedTag =
+            parts.length === 1 && leafTag ? (importedBindings.get(leafTag) ?? leafTag) : leafTag;
           if (resolvedTag === opts.requiredSlot) {
             localRequiredSeen = true;
           }
@@ -395,14 +555,18 @@ function checkProtectedRule(rule, violations) {
               file: fileSpec.path,
               line: loc.line,
               column: loc.column,
-              message: `Forbidden primitive <${resolvedTag}> in protected ${rule.role} screen; route through ${opts.requiredSlot}.`,
+              message: `Forbidden primitive <${rawTag}> in protected ${rule.role} screen; route through ${opts.requiredSlot}.`,
             });
           }
           if (opts.forbidRawRoleAlert) {
             for (const attr of node.attributes ?? []) {
               if (attr.type === "JSXAttribute" && attr.name?.name === "role") {
-                const roleVal = getStaticAttrString(attr);
-                if (roleVal === "alert") {
+                const val = attr.value;
+                const isAlertLiteral = val?.type === "Literal" && val.value === "alert";
+                const isAlertExpr =
+                  val?.type === "JSXExpressionContainer" &&
+                  exprContainsStringLiteral(val.expression, "alert");
+                if (isAlertLiteral || isAlertExpr) {
                   const loc = offsetToLocation(parsed.lineStarts, attr.start);
                   violations.push({
                     ruleId: `${rule.role}-raw-role-alert`,
@@ -412,6 +576,20 @@ function checkProtectedRule(rule, violations) {
                     message: `Direct role="alert" surface is forbidden in protected ${rule.role} screen; use ${opts.requiredSlot}.`,
                   });
                 }
+              } else if (attr.type === "JSXSpreadAttribute") {
+                const arg = attr.argument;
+                const inlineAlert = objectExprDefinesAlertRole(arg);
+                const varAlert = arg?.type === "Identifier" && alertRoleVars.has(arg.name);
+                if (inlineAlert || varAlert) {
+                  const loc = offsetToLocation(parsed.lineStarts, attr.start);
+                  violations.push({
+                    ruleId: `${rule.role}-raw-role-alert`,
+                    file: fileSpec.path,
+                    line: loc.line,
+                    column: loc.column,
+                    message: `Spread role="alert" surface is forbidden in protected ${rule.role} screen; use ${opts.requiredSlot}.`,
+                  });
+                }
               }
             }
           }
@@ -419,8 +597,8 @@ function checkProtectedRule(rule, violations) {
         if (opts.forbidDuplicateHeading && node.type === "JSXElement") {
           const tag = getJsxTagName(node.openingElement?.name);
           if (tag === "h2" || tag === "h3") {
-            const headingText = getJsxTextContent(node);
-            if (headingText === opts.forbidDuplicateHeading) {
+            const headingTexts = getJsxHeadingTexts(node);
+            if (headingTexts.includes(opts.forbidDuplicateHeading)) {
               const loc = offsetToLocation(parsed.lineStarts, node.start);
               violations.push({
                 ruleId: `${rule.role}-duplicate-heading`,

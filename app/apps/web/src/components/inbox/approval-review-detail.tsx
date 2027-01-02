@@ -156,7 +156,10 @@ export function ApprovalReviewDetail({
   }
 
   return (
-    <div data-testid="approval-review-detail" className="flex flex-col gap-[var(--s3u)]">
+    <div
+      data-testid="approval-review-detail"
+      className="flex min-w-0 max-w-full flex-col gap-[var(--s3u)]"
+    >
       <ApprovalCard
         key={`${safeTarget.sessionId}:${approvalItem.requestId}:${inboxItem?.updatedAt ?? "v0"}`}
         item={approvalItem}

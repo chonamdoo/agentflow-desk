@@ -17,8 +17,10 @@ import {
   resumeSessionSchedule,
   runSessionScheduleNow,
   type SessionScheduleDraft,
+  type SessionScheduleEditPreview,
   type SessionScheduleItem,
   sessionSchedulesKey,
+  updateSessionSchedule,
 } from "./session-schedules-api";
 
 function formatAutonomyLabel(autonomy: string | null | undefined, isKo: boolean): string {
@@ -140,6 +142,11 @@ export function SessionSchedulesPanel({ sessionId }: { sessionId: string }) {
   const viewOnly = useConnectionStore((s) => s.viewOnly);
   const [composerOpen, setComposerOpen] = useState(false);
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [editingItem, setEditingItem] = useState<SessionScheduleItem | null>(null);
+  const [editTitle, setEditTitle] = useState("");
+  const [editScheduleText, setEditScheduleText] = useState("");
+  const [editPromptMd, setEditPromptMd] = useState("");
+  const [editPreview, setEditPreview] = useState<SessionScheduleEditPreview | null>(null);
   const [feedbackById, setFeedbackById] = useState<
     Record<string, { readonly tone: "info" | "warning" | "failed"; readonly text: string }>
   >({});
@@ -292,6 +299,53 @@ export function SessionSchedulesPanel({ sessionId }: { sessionId: string }) {
     },
   });
 
+  const saveEdit = useMutation({
+    mutationFn: (opts: { readonly confirm?: boolean }) => {
+      if (!editingItem) {
+        return Promise.reject(new Error("No schedule selected"));
+      }
+      const trimmedTitle = editTitle.trim();
+      const trimmedPrompt = editPromptMd.trim();
+      const trimmedSchedule = editScheduleText.trim();
+      return updateSessionSchedule(sessionId, editingItem.id, {
+        expectedRevision: editingItem.revision,
+        ...(trimmedTitle ? { title: trimmedTitle } : {}),
+        ...(trimmedPrompt !== editingItem.promptMd ? { promptMd: trimmedPrompt } : {}),
+        ...(trimmedSchedule
+          ? {
+              scheduleText: trimmedSchedule,
+              timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || undefined,
+            }
+          : {}),
+        ...(opts.confirm && editPreview
+          ? {
+              confirmedNextRunsMs: editPreview.nextRunsMs,
+              confirmedAutonomy: editPreview.autonomy,
+            }
+          : {}),
+      });
+    },
+    onSuccess: (result) => {
+      if (result.kind === "needs_confirmation") {
+        setEditPreview(result.preview);
+        return;
+      }
+      const updatedId = result.schedule.id;
+      setEditingItem(null);
+      setEditPreview(null);
+      invalidate();
+      const msg = isKo ? "스레드 자동화를 수정했어요." : "Schedule updated.";
+      setFeedbackById((prev) => ({ ...prev, [updatedId]: { tone: "info", text: msg } }));
+      toast.success(msg);
+    },
+    onError: (err) => {
+      invalidate();
+      toast.error(isKo ? "예약을 수정하지 못했어요" : "Couldn't update schedule", {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    },
+  });
+
   const data = query.data;
   const canManage = Boolean(data?.access.canManage && !offline && !viewOnly);
   const busy =
@@ -300,13 +354,16 @@ export function SessionSchedulesPanel({ sessionId }: { sessionId: string }) {
     cancelDraft.isPending ||
     togglePause.isPending ||
     runNow.isPending ||
-    removeSchedule.isPending;
+    removeSchedule.isPending ||
+    saveEdit.isPending;
 
   const openEditComposer = (item: SessionScheduleItem) => {
-    setTitle(item.title);
-    setPromptMd(item.promptMd);
-    setScheduleText("");
-    setComposerOpen(true);
+    setComposerOpen(false);
+    setEditingItem(item);
+    setEditTitle(item.title);
+    setEditPromptMd(item.promptMd);
+    setEditScheduleText("");
+    setEditPreview(null);
   };
 
   return (
@@ -322,12 +379,115 @@ export function SessionSchedulesPanel({ sessionId }: { sessionId: string }) {
             size="sm"
             variant="outline"
             data-testid="session-schedule-new-btn"
-            onClick={() => setComposerOpen((prev) => !prev)}
+            onClick={() => {
+              setEditingItem(null);
+              setEditPreview(null);
+              setComposerOpen((prev) => !prev);
+            }}
           >
             <Plus className="mr-1 size-3.5" aria-hidden="true" />
             {isKo ? "새 예약" : "New schedule"}
           </Button>
         </div>
+      ) : null}
+
+      {editingItem && canManage ? (
+        <form
+          data-testid="session-schedule-edit-form"
+          className="flex flex-col gap-2 border-y border-[var(--line)] py-3 text-xs"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!editPromptMd.trim() || busy) return;
+            saveEdit.mutate({ confirm: Boolean(editPreview) });
+          }}
+        >
+          <div className="font-medium text-[var(--fg)]">{isKo ? "예약 수정" : "Edit schedule"}</div>
+          <input
+            type="text"
+            value={editTitle}
+            onChange={(e) => {
+              setEditTitle(e.target.value);
+              setEditPreview(null);
+            }}
+            placeholder={isKo ? "예약 이름" : "Title"}
+            data-testid="session-schedule-edit-title-input"
+            className="nara-focus-inset h-8 rounded-[var(--r-sm)] border border-[var(--line-2)] bg-[var(--bg)] px-2.5 text-xs text-[var(--fg)]"
+          />
+          <input
+            type="text"
+            value={editScheduleText}
+            onChange={(e) => {
+              setEditScheduleText(e.target.value);
+              setEditPreview(null);
+            }}
+            placeholder={
+              isKo
+                ? "새 반복 주기 (비우면 기존 주기 유지)"
+                : "New cadence (leave empty to keep current)"
+            }
+            data-testid="session-schedule-edit-cadence-input"
+            className="nara-focus-inset h-8 rounded-[var(--r-sm)] border border-[var(--line-2)] bg-[var(--bg)] px-2.5 text-xs text-[var(--fg)]"
+          />
+          <textarea
+            rows={2}
+            value={editPromptMd}
+            onChange={(e) => {
+              setEditPromptMd(e.target.value);
+              setEditPreview(null);
+            }}
+            placeholder={isKo ? "실행할 요청" : "Prompt"}
+            data-testid="session-schedule-edit-prompt-input"
+            required
+            className="nara-focus-inset rounded-[var(--r-sm)] border border-[var(--line-2)] bg-[var(--bg)] p-2 text-xs text-[var(--fg)]"
+          />
+          {editPreview ? (
+            <div
+              data-testid="session-schedule-edit-preview"
+              className="space-y-1 border-t border-[var(--line)] pt-2 text-[length:var(--t-2xs)] text-[var(--fg2)]"
+            >
+              <div>
+                {isKo ? "적용 권한: " : "Autonomy: "}
+                <strong className="text-[var(--fg)]">
+                  {formatAutonomyLabel(editPreview.autonomy, isKo)}
+                </strong>
+              </div>
+              <ol className="space-y-0.5 pl-4 list-decimal tabular-nums text-[var(--fg3)]">
+                {editPreview.nextRunsMs.slice(0, 3).map((ms) => (
+                  <li key={ms}>{formatRunInstant(ms, locale)}</li>
+                ))}
+              </ol>
+            </div>
+          ) : null}
+          <div className="flex justify-end gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={busy}
+              onClick={() => {
+                setEditingItem(null);
+                setEditPreview(null);
+              }}
+            >
+              {isKo ? "취소" : "Cancel"}
+            </Button>
+            <Button
+              type="submit"
+              size="sm"
+              variant="action"
+              disabled={busy || !editPromptMd.trim()}
+              data-testid="session-schedule-save-edit-btn"
+            >
+              {editPreview
+                ? isKo
+                  ? "변경 확인 및 저장"
+                  : "Confirm & save"
+                : isKo
+                  ? "수정 저장"
+                  : "Save changes"}
+            </Button>
+          </div>
+        </form>
       ) : null}
 
       {data && !data.automationsEnabled ? (

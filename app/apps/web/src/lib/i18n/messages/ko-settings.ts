@@ -73,8 +73,6 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.desc.schedules": "봇 예약 일정 목록, 새 일정 등록과 상태 관리",
   "settings.nav.connections": "연결",
   "settings.desc.connections": "도구 MCP, 메신저·이메일 채널, 외부 봇 연결",
-  "settings.nav.environments": "환경",
-  "settings.desc.environments": "로컬·원격 환경 지도와 목록, SSH, 공유·액세스와 프로젝트 작업",
   "settings.nav.devConfig": "프로바이더별 개발 설정",
   "settings.nav.usage": "사용량 · 예산",
   "settings.desc.usage": "계정별 잔여 한도와 초기화 시각",

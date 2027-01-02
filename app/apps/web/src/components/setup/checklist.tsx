@@ -207,7 +207,6 @@ export function SetupChecklist() {
 
   if (syncedHostKey !== hostScopeKey) {
     setSyncedHostKey(hostScopeKey);
-    recheckSeqRef.current += 1;
     if (fixing !== null) setFixing(null);
     if (openId !== null) setOpenId(null);
     if (rechecking) setRechecking(false);

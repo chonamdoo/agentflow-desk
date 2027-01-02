@@ -459,7 +459,7 @@ function ActionApprovalCard({
       state="waiting"
       data-testid={`approval-card-${item.requestId}`}
       data-approval-id={approvalId}
-      className="ds-card-enter"
+      className="ds-card-enter min-w-0 max-w-full"
     >
       <AskCardHeader>
         <ShieldAlert className="size-4 text-[var(--needs)]" />
@@ -552,7 +552,7 @@ function ActionApprovalCard({
         {visibleCommand ? (
           <pre
             data-testid="approval-command"
-            className="shrink-0 overflow-x-auto rounded-lg bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] font-mono text-2xs text-[var(--fg,var(--foreground))]/90 scroll-thin"
+            className="max-w-full shrink-0 overflow-x-auto rounded-lg bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] font-mono text-2xs text-[var(--fg,var(--foreground))]/90 scroll-thin"
           >
             <span className="text-[var(--fg4,var(--muted-foreground))] select-none">$ </span>
             {visibleCommand}

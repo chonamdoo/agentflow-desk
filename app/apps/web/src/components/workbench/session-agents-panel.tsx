@@ -315,9 +315,11 @@ function SessionAgentLiveDetail({
   >([]);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [openedAt] = useState(() => Date.now());
+  const parsedStartedAt = item.startedAt ? Date.parse(item.startedAt) : Number.NaN;
+  const elapsedOriginMs = Number.isFinite(parsedStartedAt) ? parsedStartedAt : openedAt;
   const isRunning = item.status === "running" || item.status === "waiting";
   const now = useSecondClock(isRunning);
-  const elapsedLabel = formatWorkingElapsed(Math.max(0, now - openedAt));
+  const elapsedLabel = formatWorkingElapsed(Math.max(0, now - elapsedOriginMs));
   const st = agentStatusMeta(item.status, locale);
   const reason = agentReasonLabel(item.reason, locale);
 
@@ -484,7 +486,7 @@ function SessionAgentLiveDetail({
           </div>
           <div className="truncate text-[length:var(--t-2xs)] text-[var(--fg3)] tabular-nums">
             {isRunning
-              ? `${isKo ? "실행 중" : "Running"} · ${elapsedLabel}`
+              ? `${st.label}${reason ? ` · ${reason}` : ""} · ${elapsedLabel}`
               : `${st.label}${reason ? ` · ${reason}` : ""}`}
           </div>
         </div>

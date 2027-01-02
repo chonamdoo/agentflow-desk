@@ -461,9 +461,7 @@ export function NaraConfirmModalSlot({
           </p>
         ) : null}
         <AlertDialogFooter>
-          <AlertDialogCancel disabled={cancelDisabled} onClick={onCancel}>
-            {cancelLabel}
-          </AlertDialogCancel>
+          <AlertDialogCancel disabled={cancelDisabled}>{cancelLabel}</AlertDialogCancel>
           <AlertDialogAction
             data-testid={
               confirmTestId === "confirm-permanent-delete-btn"

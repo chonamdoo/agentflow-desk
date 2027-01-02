@@ -108,8 +108,8 @@ export function DeleteSessionDialog({
 
   const scheduleNotice = buildScheduleNotice(liveSchedules, cascadeInfo !== null, isKo);
   const retainedNote = isKo
-    ? "작업 폴더의 파일과 이미 내보낸 결과물은 디스크에 그대로 남아요."
-    : "Workspace files on disk and previously exported artifacts are kept.";
+    ? "이미 내보낸 결과물과 외부 PR·커밋 기록은 그대로 남아요."
+    : "Previously exported artifacts, commits, and pull requests remain intact.";
 
   return (
     <NaraConfirmModalSlot
