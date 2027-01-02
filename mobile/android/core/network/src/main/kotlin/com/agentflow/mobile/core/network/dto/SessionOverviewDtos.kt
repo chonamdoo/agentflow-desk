@@ -71,6 +71,12 @@ data class SessionSchedulesAccessDto(
 )
 
 @Serializable
+data class SessionScheduleQuestionDto(
+    val field: String = "",
+    val reason: String = "",
+)
+
+@Serializable
 data class SessionScheduleDraftDto(
     val id: String = "",
     val sessionId: String = "",
@@ -82,6 +88,7 @@ data class SessionScheduleDraftDto(
     val promptMd: String = "",
     val nextRunsMs: List<Long> = emptyList(),
     val schedule: JsonElement? = null,
+    val questions: List<SessionScheduleQuestionDto> = emptyList(),
     val autonomy: String? = null,
     val scheduleId: String? = null,
 )

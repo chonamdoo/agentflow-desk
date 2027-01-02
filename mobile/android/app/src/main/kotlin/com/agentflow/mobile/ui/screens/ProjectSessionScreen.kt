@@ -333,8 +333,6 @@ fun ProjectSessionScreen(
     liveSurfaceChipSlot: (@Composable () -> Unit)? = null,
     liveSurfaceState: LiveSurfaceUiState? = null,
     onOpenLiveSurface: (() -> Unit)? = null,
-    onTogglePin: (() -> Unit)? = null,
-    isSessionPinned: Boolean? = null,
     onCancelModelHandoff: (() -> Unit)? = null,
     onRetryModelHandoff: (() -> Unit)? = null,
     liveSurfaceOverlaySlot: (@Composable () -> Unit)? = null,

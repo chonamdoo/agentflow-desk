@@ -180,7 +180,11 @@ fun HostResourcesSheetBody(
 private fun SessionOverviewSection(overview: SessionOverviewBindings) {
     val tokens = AgentFlowTokens.colors
     val data = overview.data
-    val schedulesSummary = SessionOverviewFormatter.formatSchedulesSummary(data.schedules)
+    val schedulesSummary = if (data.schedulesLoadError != null && data.schedules.totalCount == 0) {
+        "불러오기 실패"
+    } else {
+        SessionOverviewFormatter.formatSchedulesSummary(data.schedules)
+    }
     val agentsTrailing = when {
         overview.totalAgentsCount > 0 -> "${overview.runningAgentsCount}/${overview.totalAgentsCount}"
         else -> "없음"
@@ -232,7 +236,7 @@ private fun SessionOverviewSection(overview: SessionOverviewBindings) {
         }
     }
 
-    if (overview.onOpenSchedules != null || data.schedules.totalCount > 0) {
+    if (overview.onOpenSchedules != null) {
         NaraRow(
             title = "스레드 자동화",
             trailing = schedulesSummary,

@@ -386,6 +386,14 @@ interface AgentFlowApiService {
         @Body request: SessionScheduleActionRequestDto,
     ): Response<JsonObject>
 
+    @retrofit2.http.HTTP(method = "DELETE", path = "/api/sessions/{id}/schedules/{scheduleId}", hasBody = true)
+    suspend fun deleteSessionSchedule(
+        @Tag host: HostBinding,
+        @Path("id") sessionId: String,
+        @Path("scheduleId") scheduleId: String,
+        @Body request: SessionScheduleActionRequestDto,
+    ): Response<JsonObject>
+
     @Headers("Cache-Control: no-store")
     @GET("/api/artifacts")
     suspend fun getTurnArtifacts(

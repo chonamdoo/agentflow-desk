@@ -3,9 +3,7 @@ package com.agentflow.mobile.viewmodel
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.agentflow.mobile.core.designsystem.components.nara.NaraModelHandoffHop
 import com.agentflow.mobile.core.designsystem.components.nara.NaraModelHandoffState
-import com.agentflow.mobile.core.designsystem.components.nara.NaraModelHandoffStatus
 import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionCheckFirstState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionDockCopy
 import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionOutcomeState
@@ -445,22 +443,8 @@ class ProjectSessionViewModel internal constructor(
     private var recallVerifySeq: Long = 0L
     private var pendingCreateFingerprint: PendingCreateFingerprint? = null
     private var pendingCreateIdempotencyKey: String? = null
-    private data class FailedModelHandoffRetry(
-        val sessionId: String,
-        val text: String,
-        val attachments: List<ChatAttachmentDraft>,
-        val preservesDraft: Boolean,
-        val choiceMessageId: String?,
-        val quoteRefs: List<QuoteRef>,
-        val excludeMemoryIds: List<String>,
-        val clientMessageId: String,
-    )
-
     private var selectedModelBaseProvider: String? = null
     private var selectedModelBaseModel: String? = null
-    private var selectedModelBaseAccountId: String? = null
-    private val modelHandoffHistory = mutableListOf<NaraModelHandoffHop>()
-    private var failedModelHandoffRetry: FailedModelHandoffRetry? = null
     private val pendingRecallSends = mutableMapOf<String, PendingRecallSend>()
     private val seenCancelledChoices = mutableMapOf<Pair<String, String>, MutableSet<String>>()
     private val choiceClientMessageIds = mutableMapOf<Triple<String, String, String>, String>()
@@ -1124,9 +1108,6 @@ class ProjectSessionViewModel internal constructor(
             pendingCreateIdempotencyKey = null
             selectedModelBaseProvider = null
             selectedModelBaseModel = null
-            selectedModelBaseAccountId = null
-            modelHandoffHistory.clear()
-            failedModelHandoffRetry = null
             val restoredDraft = draftsBySessionId[sessionId] ?: SessionDraft()
             val restoredRecall = if (restoredDraft.recallHostKey == currentHostSessionKey(sessionId) &&
                 (restoredDraft.attachedQuotes.isNotEmpty() || restoredDraft.excludedMemoryIds.isNotEmpty())
@@ -1756,89 +1737,26 @@ class ProjectSessionViewModel internal constructor(
         if (selection == null) {
             selectedModelBaseProvider = null
             selectedModelBaseModel = null
-            selectedModelBaseAccountId = null
         } else {
             selectedModelBaseProvider = current.session?.provider
             selectedModelBaseModel = current.session?.model
-            selectedModelBaseAccountId = current.session?.accountId
         }
-        failedModelHandoffRetry = null
-        val clearedFailed = current.modelHandoffState?.takeIf { it.status != NaraModelHandoffStatus.FAILED }
         mutableState.value = current.copy(
             selectedModel = selection,
-            modelHandoffState = clearedFailed,
         )
     }
 
     fun cancelModelHandoff() {
-        failedModelHandoffRetry = null
         selectedModelBaseProvider = null
         selectedModelBaseModel = null
-        selectedModelBaseAccountId = null
-        val restored = if (modelHandoffHistory.size >= 2) {
-            NaraModelHandoffState(
-                hops = modelHandoffHistory.toList(),
-                status = NaraModelHandoffStatus.COMPLETED,
-                afterMessageId = mutableState.value.modelHandoffState?.afterMessageId,
-            )
-        } else {
-            null
-        }
         mutableState.value = mutableState.value.copy(
             selectedModel = null,
-            modelHandoffState = restored,
+            modelHandoffState = null,
             errorMessage = null,
         )
     }
 
-    fun retryModelHandoff() {
-        val retry = failedModelHandoffRetry ?: return
-        val current = mutableState.value
-        if (current.sessionId != retry.sessionId || current.isSending || current.isDeleted) return
-        failedModelHandoffRetry = null
-        send(
-            sentText = retry.text,
-            sentAttachments = retry.attachments,
-            preservesDraft = retry.preservesDraft,
-            choiceMessageId = retry.choiceMessageId,
-            quoteRefs = retry.quoteRefs,
-            excludeMemoryIds = retry.excludeMemoryIds,
-            clientMessageId = retry.clientMessageId,
-        )
-    }
-
-    private fun buildModelHandoffHop(
-        providerId: String?,
-        providerLabel: String?,
-        modelId: String?,
-        accountId: String?,
-    ): NaraModelHandoffHop {
-        val cleanProvider = providerId?.trim().orEmpty()
-        val cleanModel = modelId?.trim()?.takeIf { it.isNotEmpty() } ?: cleanProvider.ifEmpty { "모델" }
-        val cleanAccount = accountId?.trim()?.takeIf { it.isNotEmpty() && it != "default" && !it.startsWith("default:") && !it.startsWith("host:") }
-        val badge = cleanAccount?.take(2)?.uppercase()
-        return NaraModelHandoffHop(
-            providerId = cleanProvider,
-            providerName = providerLabel?.trim()?.takeIf { it.isNotEmpty() } ?: cleanProvider,
-            modelLabel = cleanModel,
-            accountBadge = badge,
-        )
-    }
-
-    private fun isModelSwitchSelection(
-        selection: ChatModelOption?,
-        baseProvider: String?,
-        baseModel: String?,
-        baseAccountId: String?,
-    ): Boolean {
-        if (selection == null) return false
-        val sameProvider = selection.provider.equals(baseProvider.orEmpty(), ignoreCase = true)
-        val sameModel = selection.model.equals(baseModel.orEmpty(), ignoreCase = true)
-        val sameAccount = selection.accountId.isBlank() ||
-            baseAccountId.isNullOrBlank() ||
-            selection.accountId == baseAccountId
-        return !(sameProvider && sameModel && sameAccount)
-    }
+    fun retryModelHandoff() = Unit
 
     fun editInput(text: String) {
         val current = mutableState.value
@@ -4495,11 +4413,6 @@ class ProjectSessionViewModel internal constructor(
         val current = mutableState.value
         val sentSessionId = current.sessionId
         val sentSelection = current.selectedModel
-        val sentBaseProvider = selectedModelBaseProvider ?: current.session?.provider
-        val sentBaseModel = selectedModelBaseModel ?: current.session?.model
-        val sentBaseAccountId = selectedModelBaseAccountId ?: current.session?.accountId
-        val switchedModel = isModelSwitchSelection(sentSelection, sentBaseProvider, sentBaseModel, sentBaseAccountId)
-        val anchorBeforeSend = current.messages.lastOrNull()?.messageId
         if (sentSessionId.isBlank() || (sentText.isEmpty() && sentAttachments.isEmpty()) || current.isSending || current.isDeleted) return
 
         val sentAttachmentIds = sentAttachments.mapTo(mutableSetOf()) { it.id }
@@ -4558,33 +4471,6 @@ class ProjectSessionViewModel internal constructor(
                         if (shouldClearModel) {
                             selectedModelBaseProvider = null
                             selectedModelBaseModel = null
-                            selectedModelBaseAccountId = null
-                        }
-                        failedModelHandoffRetry = null
-                        val nextHandoffState = if (switchedModel && sentSelection != null) {
-                            val fromHop = buildModelHandoffHop(
-                                providerId = sentBaseProvider,
-                                providerLabel = sentBaseProvider,
-                                modelId = sentBaseModel,
-                                accountId = sentBaseAccountId,
-                            )
-                            val toHop = buildModelHandoffHop(
-                                providerId = sentSelection.provider,
-                                providerLabel = sentSelection.providerLabel,
-                                modelId = sentSelection.label.ifBlank { sentSelection.model },
-                                accountId = sentSelection.accountId,
-                            )
-                            if (modelHandoffHistory.isEmpty()) {
-                                modelHandoffHistory.add(fromHop)
-                            }
-                            modelHandoffHistory.add(toHop)
-                            NaraModelHandoffState(
-                                hops = modelHandoffHistory.toList(),
-                                status = NaraModelHandoffStatus.COMPLETED,
-                                afterMessageId = anchorBeforeSend,
-                            )
-                        } else {
-                            latest.modelHandoffState?.takeIf { it.status != NaraModelHandoffStatus.FAILED }
                         }
                         val nextSession = if (shouldClearModel && latest.session != null) {
                             val sentTier = when {
@@ -4605,7 +4491,6 @@ class ProjectSessionViewModel internal constructor(
                             inputText = if (shouldClearInput) "" else latest.inputText,
                             attachments = latest.attachments.filterNot { it.id in pending.submittedAttachmentIds }.toImmutableList(),
                             selectedModel = if (shouldClearModel) null else latest.selectedModel,
-                            modelHandoffState = nextHandoffState,
                             isSending = false,
                             sendingAttachmentCount = 0,
                             submittedChoiceMessageId = choiceMessageId ?: latest.submittedChoiceMessageId,
@@ -4738,48 +4623,11 @@ class ProjectSessionViewModel internal constructor(
                             if (uncertainChoice && choiceMessageId != null) {
                                 unconfirmedExpressReplies[choiceMessageId] = pending.sessionId to pending.submittedText
                             }
-                            val failedHandoff = if (switchedModel && sentSelection != null) {
-                                val fromHop = buildModelHandoffHop(
-                                    providerId = sentBaseProvider,
-                                    providerLabel = sentBaseProvider,
-                                    modelId = sentBaseModel,
-                                    accountId = sentBaseAccountId,
-                                )
-                                val toHop = buildModelHandoffHop(
-                                    providerId = sentSelection.provider,
-                                    providerLabel = sentSelection.providerLabel,
-                                    modelId = sentSelection.label.ifBlank { sentSelection.model },
-                                    accountId = sentSelection.accountId,
-                                )
-                                val hops = if (modelHandoffHistory.isEmpty()) {
-                                    listOf(fromHop, toHop)
-                                } else {
-                                    modelHandoffHistory + toHop
-                                }
-                                failedModelHandoffRetry = FailedModelHandoffRetry(
-                                    sessionId = pending.sessionId,
-                                    text = pending.submittedText,
-                                    attachments = sentAttachments,
-                                    preservesDraft = pending.preservesDraft,
-                                    choiceMessageId = choiceMessageId,
-                                    quoteRefs = quoteRefs,
-                                    excludeMemoryIds = excludeMemoryIds,
-                                    clientMessageId = clientMessageId,
-                                )
-                                NaraModelHandoffState(
-                                    hops = hops,
-                                    status = NaraModelHandoffStatus.FAILED,
-                                    afterMessageId = anchorBeforeSend,
-                                )
-                            } else {
-                                latest.modelHandoffState
-                            }
                             mutableState.value = latest.copy(
                                 isSending = false,
                                 sendingAttachmentCount = 0,
-                                errorMessage = if (uncertainChoice || failedHandoff?.status == NaraModelHandoffStatus.FAILED) null else msg,
+                                errorMessage = if (uncertainChoice) null else msg,
                                 isConnectionLost = offlineError,
-                                modelHandoffState = failedHandoff,
                                 choiceOutcomeStates = if (uncertainChoice && choiceMessageId != null) {
                                     (latest.choiceOutcomeStates + (
                                         choiceMessageId to NaraQuestionOutcomeState(

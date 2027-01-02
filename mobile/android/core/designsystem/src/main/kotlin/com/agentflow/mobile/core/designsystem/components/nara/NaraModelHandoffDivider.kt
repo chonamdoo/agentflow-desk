@@ -31,7 +31,6 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.ProviderAccountBadge
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
@@ -189,7 +188,7 @@ fun NaraModelHandoffDivider(
                     imageVector = DsIcons.Swap,
                     contentDescription = null,
                     tint = tokens.fg3,
-                    modifier = Modifier.size(16.dp),
+                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
                 )
                 Text(
                     text = "컨텍스트 인계",
@@ -244,7 +243,7 @@ private fun HandoffHopItem(
                 displayName = hop.providerName.ifBlank { hop.providerId },
                 accountBadge = hop.accountBadge,
                 isUnknownAccount = hop.isUnknownAccount,
-                size = 16.dp,
+                size = AgentFlowComponentSize.iconMd,
                 showTile = false,
                 ringColor = tokens.bg,
             )

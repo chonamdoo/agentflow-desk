@@ -703,6 +703,7 @@ data class DeskSnapshot(
     val everydaySessions: List<ProjectSessionSummary> = emptyList(),
     val projectlessSessions: List<ProjectSessionSummary> = emptyList(),
     val pmWorkTasksAvailable: Boolean = false,
+    val sessionSchedulesAvailable: Boolean = false,
 ) {
     val isApprovalFeedAuthoritative: Boolean
         get() = approvalFeedState is ApprovalFeedState.Loaded

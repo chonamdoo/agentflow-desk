@@ -12,8 +12,10 @@ import com.agentflow.mobile.core.model.SessionHtmlArtifacts
 import com.agentflow.mobile.core.model.SessionHtmlPreviewError
 import com.agentflow.mobile.core.model.SessionOverviewData
 import com.agentflow.mobile.core.model.SessionOverviewFormatter
+import com.agentflow.mobile.core.model.SessionScheduleConflictException
 import com.agentflow.mobile.core.model.SessionScheduleDraft
 import com.agentflow.mobile.core.model.SessionScheduleItem
+import com.agentflow.mobile.core.model.SessionScheduleMutationResult
 import com.agentflow.mobile.core.model.SessionSchedulesSnapshot
 import com.agentflow.mobile.domain.repository.SessionOverviewRepository
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
@@ -56,8 +58,13 @@ data class SessionOverviewUiState(
     val todoSheetOpen: Boolean = false,
     val schedulesSheetOpen: Boolean = false,
     val agentsSheetOpen: Boolean = false,
+    val schedulesAvailable: Boolean = false,
+    val schedulesLoading: Boolean = false,
+    val schedulesLoadError: String? = null,
     val scheduleBusyId: String? = null,
+    val scheduleErrorTitle: String? = null,
     val scheduleError: String? = null,
+    val scheduleReloadFailed: Boolean = false,
     val artifactPreview: SessionArtifactPreview? = null,
     val artifactPreviewLoading: Boolean = false,
     val artifactPreviewError: String? = null,
@@ -73,6 +80,7 @@ class SessionOverviewViewModel @Inject constructor(
     val state: StateFlow<SessionOverviewUiState> = mutableState.asStateFlow()
 
     private var loadJob: Job? = null
+    private var schedulesLoadJob: Job? = null
     private var previewJob: Job? = null
     private val htmlPreviewJobs = mutableMapOf<String, Job>()
     private val htmlPreviewJobSeqs = mutableMapOf<String, Long>()
@@ -85,7 +93,9 @@ class SessionOverviewViewModel @Inject constructor(
     private var wsDisconnected: Boolean = false
     private var isForeground: Boolean = true
     private var isSessionAccessible: Boolean = true
+    private var schedulesAvailableFlag: Boolean = false
     private var generation: Long = 0L
+    private var schedulesGeneration: Long = 0L
     private var previewGeneration: Long = 0L
     private var htmlPreviewEpoch: Long = 0L
     private var htmlPreviewSeq: Long = 0L
@@ -171,9 +181,11 @@ class SessionOverviewViewModel @Inject constructor(
         revoked: Boolean,
     ) {
         loadJob?.cancel()
+        schedulesLoadJob?.cancel()
         previewJob?.cancel()
         cancelHtmlPreviewJobs()
         generation += 1L
+        schedulesGeneration += 1L
         previewGeneration += 1L
         val nextEpoch = htmlPreviewEpoch + 1L
         htmlPreviewEpoch = nextEpoch
@@ -184,6 +196,7 @@ class SessionOverviewViewModel @Inject constructor(
             isLoading = false,
             isOffline = offline,
             isRevoked = revoked,
+            schedulesAvailable = schedulesAvailableFlag,
             htmlPreviewsByArtifactId = emptyMap(),
             htmlPreviewEpoch = nextEpoch,
         )
@@ -195,11 +208,14 @@ class SessionOverviewViewModel @Inject constructor(
         offline: Boolean = false,
         revoked: Boolean = false,
         accountKey: String? = null,
+        schedulesAvailable: Boolean = false,
     ) {
         val nextHostKey = hostScopeKey(host, accountKey)
         val nextSessionId = sessionId?.trim()?.takeIf { it.isNotEmpty() }
         val prevState = mutableState.value
         val identityChanged = nextHostKey != prevState.hostKey || nextSessionId != prevState.sessionId
+        val schedulesCapabilityChanged = schedulesAvailable != schedulesAvailableFlag
+        schedulesAvailableFlag = schedulesAvailable
         val wasHostOffline = hostOffline
         hostOffline = offline
         if (identityChanged || (wasHostOffline && !offline)) {
@@ -213,7 +229,7 @@ class SessionOverviewViewModel @Inject constructor(
         activeHost = host
         activeSessionId = nextSessionId
         activeAccountKey = accountKey
-        if (!identityChanged && !availabilityChanged) {
+        if (!identityChanged && !availabilityChanged && !schedulesCapabilityChanged) {
             return
         }
         if (host == null || nextSessionId == null || revoked) {
@@ -234,15 +250,26 @@ class SessionOverviewViewModel @Inject constructor(
                     revoked = false,
                 )
             } else {
+                schedulesLoadJob?.cancel()
+                schedulesGeneration += 1L
                 purgeHtmlPreviews(offline = true, revoked = false, cancelOverview = true)
+                mutableState.update { prev ->
+                    prev.copy(
+                        schedulesAvailable = schedulesAvailable,
+                        schedulesLoading = false,
+                        schedulesSheetOpen = if (schedulesAvailable) prev.schedulesSheetOpen else false,
+                    )
+                }
             }
             return
         }
         if (identityChanged) {
             loadJob?.cancel()
+            schedulesLoadJob?.cancel()
             previewJob?.cancel()
             cancelHtmlPreviewJobs()
             generation += 1L
+            schedulesGeneration += 1L
             previewGeneration += 1L
             val nextEpoch = htmlPreviewEpoch + 1L
             htmlPreviewEpoch = nextEpoch
@@ -254,6 +281,7 @@ class SessionOverviewViewModel @Inject constructor(
                 isLoading = canLoadNow,
                 isOffline = false,
                 isRevoked = false,
+                schedulesAvailable = schedulesAvailable,
                 htmlPreviewsByArtifactId = emptyMap(),
                 htmlPreviewEpoch = nextEpoch,
             )
@@ -262,13 +290,33 @@ class SessionOverviewViewModel @Inject constructor(
             }
             return
         }
+        if (!schedulesAvailable) {
+            schedulesLoadJob?.cancel()
+            schedulesGeneration += 1L
+        }
         mutableState.update { prev ->
             prev.copy(
                 isOffline = false,
                 isRevoked = false,
+                schedulesAvailable = schedulesAvailable,
+                schedulesSheetOpen = if (schedulesAvailable) prev.schedulesSheetOpen else false,
+                schedulesLoading = if (schedulesAvailable) prev.schedulesLoading else false,
+                schedulesLoadError = if (schedulesAvailable) prev.schedulesLoadError else null,
+                scheduleError = if (schedulesAvailable) prev.scheduleError else null,
+                scheduleErrorTitle = if (schedulesAvailable) prev.scheduleErrorTitle else null,
+                scheduleReloadFailed = if (schedulesAvailable) prev.scheduleReloadFailed else false,
+                data = if (schedulesAvailable) {
+                    prev.data
+                } else {
+                    prev.data.copy(schedules = SessionSchedulesSnapshot(), schedulesLoadError = null)
+                },
             )
         }
-        seedLoadingAndRefresh()
+        if (availabilityChanged) {
+            seedLoadingAndRefresh()
+        } else if (schedulesCapabilityChanged && schedulesAvailable) {
+            refreshSchedules()
+        }
     }
 
     fun setForeground(foreground: Boolean) {
@@ -346,9 +394,9 @@ class SessionOverviewViewModel @Inject constructor(
             }
             is DeskRealtimeEvent.SessionSchedulesUpdated -> {
                 val currentSessionId = activeSessionId ?: return
-                if (!canShowAndFetchHtml) return
+                if (!canShowAndFetchHtml || !schedulesAvailableFlag) return
                 if (event.sessionId == null || event.sessionId == currentSessionId) {
-                    refresh()
+                    refreshSchedules()
                 }
             }
             else -> Unit
@@ -377,7 +425,8 @@ class SessionOverviewViewModel @Inject constructor(
         expectedHostKey: String?,
     ) {
         loadJob = viewModelScope.launch {
-            val result = repository.loadOverview(host, sessionId, previous)
+            val includeSchedules = schedulesAvailableFlag
+            val result = repository.loadOverview(host, sessionId, previous, includeSchedules = includeSchedules)
             if (requestGen != generation) return@launch
             if (requestEpoch != htmlPreviewEpoch) {
                 mutableState.update { current ->
@@ -468,6 +517,8 @@ class SessionOverviewViewModel @Inject constructor(
                     prev.copy(
                         data = nextData,
                         isLoading = false,
+                        schedulesLoadError = if (schedulesAvailableFlag) nextData.schedulesLoadError else null,
+                        scheduleReloadFailed = if (nextData.schedulesLoadError == null) false else prev.scheduleReloadFailed,
                         htmlPreviewsByArtifactId = nextPreviews,
                     )
                 }
@@ -504,6 +555,8 @@ class SessionOverviewViewModel @Inject constructor(
                 prev.copy(
                     data = nextData,
                     isLoading = false,
+                    schedulesLoadError = if (schedulesAvailableFlag) nextData.schedulesLoadError else null,
+                    scheduleReloadFailed = if (nextData.schedulesLoadError == null) false else prev.scheduleReloadFailed,
                     htmlPreviewsByArtifactId = retained,
                 )
             }
@@ -785,6 +838,7 @@ class SessionOverviewViewModel @Inject constructor(
     }
 
     fun openSchedulesSheet() {
+        if (!schedulesAvailableFlag) return
         mutableState.update {
             it.copy(
                 hostSwitcherOpen = false,
@@ -795,12 +849,87 @@ class SessionOverviewViewModel @Inject constructor(
                 schedulesSheetOpen = true,
                 agentsSheetOpen = false,
                 scheduleError = null,
+                scheduleErrorTitle = null,
+                scheduleReloadFailed = false,
+            )
+        }
+        refreshSchedules()
+    }
+
+    fun closeSchedulesSheet() {
+        mutableState.update {
+            it.copy(
+                schedulesSheetOpen = false,
+                scheduleError = null,
+                scheduleErrorTitle = null,
+                scheduleReloadFailed = false,
             )
         }
     }
 
-    fun closeSchedulesSheet() {
-        mutableState.update { it.copy(schedulesSheetOpen = false, scheduleError = null) }
+    fun refreshSchedules() {
+        if (!schedulesAvailableFlag) return
+        val host = activeHost ?: return
+        val sessionId = activeSessionId ?: return
+        if (!canShowAndFetchHtml) return
+        val expectedHostKey = hostScopeKey(host, activeAccountKey)
+        schedulesLoadJob?.cancel()
+        schedulesGeneration += 1L
+        val reqGen = schedulesGeneration
+        mutableState.update { prev ->
+            if (prev.sessionId != sessionId || prev.hostKey != expectedHostKey) return@update prev
+            prev.copy(
+                schedulesLoading = true,
+                schedulesLoadError = null,
+                scheduleReloadFailed = false,
+            )
+        }
+        schedulesLoadJob = viewModelScope.launch {
+            val result = repository.loadSchedules(host, sessionId)
+            if (reqGen != schedulesGeneration) return@launch
+            val error = result.exceptionOrNull()
+            if (error is UnauthorizedSessionException) {
+                purgeSensitiveArtifacts(
+                    hostKey = expectedHostKey,
+                    sessionId = sessionId,
+                    offline = hostOffline || wsDisconnected,
+                    revoked = true,
+                )
+                return@launch
+            }
+            if (!schedulesAvailableFlag || !canShowAndFetchHtml) {
+                mutableState.update { prev ->
+                    if (prev.sessionId != sessionId || prev.hostKey != expectedHostKey) return@update prev
+                    prev.copy(schedulesLoading = false)
+                }
+                return@launch
+            }
+            mutableState.update { prev ->
+                if (prev.sessionId != sessionId || prev.hostKey != expectedHostKey || prev.isOffline || prev.isRevoked) {
+                    return@update prev
+                }
+                result.fold(
+                    onSuccess = { nextSchedules ->
+                        prev.copy(
+                            data = prev.data.copy(schedules = nextSchedules, schedulesLoadError = null),
+                            schedulesLoading = false,
+                            schedulesLoadError = null,
+                            scheduleReloadFailed = false,
+                        )
+                    },
+                    onFailure = { err ->
+                        val msg = err.message?.takeIf { it.isNotBlank() }
+                            ?: "스레드 자동화 목록을 불러오지 못했어요."
+                        prev.copy(
+                            data = prev.data.copy(schedulesLoadError = msg),
+                            schedulesLoading = false,
+                            schedulesLoadError = msg,
+                            scheduleReloadFailed = false,
+                        )
+                    },
+                )
+            }
+        }
     }
 
     fun openAgentsSheet() {
@@ -841,18 +970,31 @@ class SessionOverviewViewModel @Inject constructor(
         mutateSchedule(schedule.id) { host, sid -> repository.runScheduleNow(host, sid, schedule) }
     }
 
+    fun deleteSchedule(schedule: SessionScheduleItem) {
+        mutateSchedule(schedule.id) { host, sid -> repository.deleteSchedule(host, sid, schedule) }
+    }
+
     private fun mutateSchedule(
         itemId: String,
-        action: suspend (HostProfile, String) -> Result<SessionSchedulesSnapshot>,
+        action: suspend (HostProfile, String) -> Result<SessionScheduleMutationResult>,
     ) {
+        if (!schedulesAvailableFlag) return
         val host = activeHost ?: return
         val sessionId = activeSessionId ?: return
         if (mutableState.value.isOffline || mutableState.value.isRevoked || mutableState.value.scheduleBusyId != null) return
         val expectedHostKey = hostScopeKey(host, activeAccountKey)
-        mutableState.update { it.copy(scheduleBusyId = itemId, scheduleError = null) }
+        mutableState.update {
+            it.copy(
+                scheduleBusyId = itemId,
+                scheduleError = null,
+                scheduleErrorTitle = null,
+                scheduleReloadFailed = false,
+            )
+        }
         viewModelScope.launch {
             val result = action(host, sessionId)
-            if (result.exceptionOrNull() is UnauthorizedSessionException) {
+            val failure = result.exceptionOrNull()
+            if (failure is UnauthorizedSessionException) {
                 purgeSensitiveArtifacts(
                     hostKey = expectedHostKey,
                     sessionId = sessionId,
@@ -864,18 +1006,53 @@ class SessionOverviewViewModel @Inject constructor(
             mutableState.update { prev ->
                 if (prev.sessionId != sessionId || prev.hostKey != expectedHostKey) return@update prev
                 result.fold(
-                    onSuccess = { nextSchedules ->
+                    onSuccess = { outcome ->
+                        val nextSnapshot = outcome.snapshot
+                        val updatedData = if (nextSnapshot != null) {
+                            prev.data.copy(schedules = nextSnapshot, schedulesLoadError = null)
+                        } else if (outcome.reloadFailed) {
+                            prev.data.copy(schedulesLoadError = outcome.noticeMessage)
+                        } else {
+                            prev.data
+                        }
                         prev.copy(
-                            data = prev.data.copy(schedules = nextSchedules),
+                            data = updatedData,
+                            schedulesLoading = false,
+                            schedulesLoadError = when {
+                                outcome.reloadFailed -> outcome.noticeMessage
+                                nextSnapshot != null -> null
+                                else -> prev.schedulesLoadError
+                            },
                             scheduleBusyId = null,
-                            scheduleError = null,
+                            scheduleErrorTitle = if (outcome.reloadFailed) null else outcome.noticeTitle,
+                            scheduleError = if (outcome.reloadFailed) null else outcome.noticeMessage,
+                            scheduleReloadFailed = outcome.reloadFailed,
                         )
                     },
                     onFailure = { err ->
-                        prev.copy(
-                            scheduleBusyId = null,
-                            scheduleError = err.message ?: "자동화 상태를 변경하지 못했어요.",
-                        )
+                        if (err is SessionScheduleConflictException) {
+                            val refreshed = err.refreshedSnapshot
+                            val updatedData = if (refreshed != null) {
+                                prev.data.copy(schedules = refreshed, schedulesLoadError = null)
+                            } else {
+                                prev.data
+                            }
+                            prev.copy(
+                                data = updatedData,
+                                schedulesLoadError = if (refreshed != null) null else prev.schedulesLoadError,
+                                scheduleBusyId = null,
+                                scheduleErrorTitle = if (refreshed != null) "최신 상태로 새로고침했어요" else "자동화 요청을 처리하지 못했어요",
+                                scheduleError = err.message ?: "다른 곳에서 예약이 바뀌었어요. 다시 확인해 주세요.",
+                                scheduleReloadFailed = false,
+                            )
+                        } else {
+                            prev.copy(
+                                scheduleBusyId = null,
+                                scheduleErrorTitle = null,
+                                scheduleError = err.message ?: "자동화 상태를 변경하지 못했어요.",
+                                scheduleReloadFailed = false,
+                            )
+                        }
                     },
                 )
             }

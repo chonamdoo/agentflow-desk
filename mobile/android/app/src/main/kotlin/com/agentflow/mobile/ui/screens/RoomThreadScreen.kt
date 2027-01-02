@@ -267,7 +267,7 @@ fun RoomThreadScreen(
     val composerFocusRequester = remember(room?.roomId) { FocusRequester() }
 
     val botsById = remember(installedBots) { installedBots.associateBy { it.botId } }
-    val memberBots = remember(room?.members, room?.memberDetails, room?.isRunning, room?.turnOwner, installedBots) {
+    val memberBots = remember(room?.members, room?.memberDetails, room?.isRunning, room?.isHalted, room?.turnOwner, installedBots, estopActive) {
         val memberIds = room?.members.orEmpty().ifEmpty {
             room?.memberDetails.orEmpty().map { it.botId }
         }
@@ -283,7 +283,7 @@ fun RoomThreadScreen(
                 displayName = installed?.displayName ?: detail?.displayName ?: id,
                 handle = installed?.slug?.takeIf { it.isNotBlank() } ?: id,
                 avatarSeed = BotIdentity.resolveSeed(installed?.identitySeed ?: detail?.avatarSeed, id),
-                characterState = roomMemberState(id, installed, room),
+                characterState = roomMemberState(id, installed, room, estopActive = estopActive),
                 providerModelBadge = detail?.providerModelBadge
                     ?: formatProviderModelBadge(installed?.provider, installed?.model),
                 isActiveMember = active,
@@ -834,17 +834,23 @@ internal data class RoomParticipantInfo(
     val isActiveMember: Boolean = true,
 )
 
-private fun roomMemberState(
+internal fun roomMemberState(
     id: String,
     installed: BotSummary?,
     room: RoomSummary?,
+    estopActive: Boolean = false,
 ): BotCharacterState {
     val detail = room?.memberDetails?.firstOrNull { it.botId == id }
     val states = listOfNotNull(detail?.state, installed?.stateRaw).map { it.trim().lowercase() }
     return when {
+        estopActive || installed?.characterState == BotCharacterState.ESTOPPED ||
+            states.any { it == "estopped" } -> BotCharacterState.ESTOPPED
+        installed?.characterState == BotCharacterState.CANCELLED ||
+            states.any { it == "cancelled" || it == "canceled" || it == "stopped" || it == "aborting" || it == "interrupted" } ->
+            BotCharacterState.CANCELLED
         installed?.characterState == BotCharacterState.PAUSED || installed?.isPaused == true ||
             states.any { it == "paused" || it == "archived" || it == "disabled" } -> BotCharacterState.PAUSED
-        room?.isRunning == true && room.turnOwner == id -> BotCharacterState.WORKING
+        room?.isRunning == true && !room.isHalted && room.turnOwner == id -> BotCharacterState.WORKING
         else -> installed?.characterState ?: BotCharacterState.IDLE
     }
 }

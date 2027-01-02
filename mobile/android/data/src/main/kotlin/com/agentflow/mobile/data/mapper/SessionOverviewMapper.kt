@@ -14,13 +14,16 @@ import com.agentflow.mobile.core.model.SessionGithubPrSummary
 import com.agentflow.mobile.core.model.SessionHtmlArtifacts
 import com.agentflow.mobile.core.model.SessionOverviewFormatter
 import com.agentflow.mobile.core.model.SessionScheduleDraft
+import com.agentflow.mobile.core.model.SessionScheduleDraftQuestion
 import com.agentflow.mobile.core.model.SessionScheduleItem
 import com.agentflow.mobile.core.model.SessionSchedulesSnapshot
 import com.agentflow.mobile.core.network.dto.ArtifactResponseDto
+import com.agentflow.mobile.core.network.dto.CapabilitiesSnapshotDto
 import com.agentflow.mobile.core.network.dto.DiffResultDto
 import com.agentflow.mobile.core.network.dto.SessionFlowResponseDto
 import com.agentflow.mobile.core.network.dto.SessionGithubResponseDto
 import com.agentflow.mobile.core.network.dto.SessionSchedulesResponseDto
+import java.util.Locale
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -28,6 +31,8 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 
 object SessionOverviewMapper {
     private val json = Json {
@@ -288,12 +293,25 @@ object SessionOverviewMapper {
         )
     }
 
+    const val SESSION_SCHEDULES_CAPABILITY = "sessions.schedules"
+
+    fun isSessionSchedulesAvailable(capabilities: CapabilitiesSnapshotDto?): Boolean =
+        capabilities?.takeIf { it.schema == 1 }?.items?.get(SESSION_SCHEDULES_CAPABILITY)?.state == "available"
+
     fun mapSchedules(dto: SessionSchedulesResponseDto?): SessionSchedulesSnapshot {
         if (dto == null) return SessionSchedulesSnapshot()
         val drafts = dto.drafts.mapNotNull { draft ->
             val id = draft.id.trim()
             if (id.isEmpty()) return@mapNotNull null
             val (cadence, timezone) = describeSchedule(draft.schedule)
+            val questions = draft.questions.mapNotNull { q ->
+                val reason = q.reason.trim()
+                if (reason.isEmpty()) return@mapNotNull null
+                SessionScheduleDraftQuestion(
+                    field = q.field.trim().ifEmpty { "schedule" },
+                    reason = reason,
+                )
+            }
             SessionScheduleDraft(
                 id = id,
                 revision = draft.revision.trim(),
@@ -304,6 +322,7 @@ object SessionOverviewMapper {
                 timezone = timezone,
                 nextRunsMs = draft.nextRunsMs,
                 autonomy = draft.autonomy?.trim().orEmpty(),
+                questions = questions,
             )
         }
         val schedules = dto.schedules.mapNotNull { item ->
@@ -334,34 +353,188 @@ object SessionOverviewMapper {
         )
     }
 
-    private fun describeSchedule(element: JsonElement?): Pair<String, String> {
+    fun describeSchedule(element: JsonElement?): Pair<String, String> {
         val obj = element as? JsonObject ?: return "" to ""
-        val kind = (obj["kind"] as? JsonPrimitive)?.content?.trim().orEmpty()
-        val tz = (obj["timezone"] as? JsonPrimitive)?.content?.trim().orEmpty()
-        val time = (obj["time"] as? JsonPrimitive)?.content?.trim().orEmpty()
-        val minutes = (obj["everyMinutes"] as? JsonPrimitive)?.content?.toIntOrNull()
-        val hours = (obj["everyHours"] as? JsonPrimitive)?.content?.toIntOrNull()
-        val expr = (obj["expr"] as? JsonPrimitive)?.content?.trim()
-            ?: (obj["cron"] as? JsonPrimitive)?.content?.trim().orEmpty()
-        val label = when (kind.lowercase()) {
-            "hourly" -> "매시간"
-            "daily" -> if (time.isNotEmpty()) "매일 $time" else "매일"
-            "weekly" -> if (time.isNotEmpty()) "매주 $time" else "매주"
-            "weekdays" -> if (time.isNotEmpty()) "평일 $time" else "평일"
-            "interval" -> when {
-                hours != null && hours > 0 -> "${hours}시간마다"
-                minutes != null && minutes > 0 -> "${minutes}분마다"
-                else -> "반복 실행"
+        val tz = obj.textField("timezone")
+        val mode = obj.textField("scheduleMode").lowercase(Locale.ROOT)
+        val timeOfDay = obj.textField("timeOfDay")
+        val daysOfWeek = parseDaysOfWeek(obj["daysOfWeek"])
+        val dayOfMonth = obj.intField("dayOfMonth")?.takeIf { it in 1..31 }
+        val intervalMinutes = obj.intField("intervalMinutes")?.takeIf { it > 0 }
+        val intervalHours = obj.intField("intervalHours")?.takeIf { it > 0 }
+        val cron = obj.textField("cron")
+        val label = when (mode) {
+            "daily" -> if (timeOfDay.isNotEmpty()) "매일 $timeOfDay" else "매일"
+            "weekdays" -> if (timeOfDay.isNotEmpty()) "평일 $timeOfDay" else "평일"
+            "weekly" -> {
+                val dayText = when {
+                    daysOfWeek == listOf(1, 2, 3, 4, 5) -> "평일"
+                    daysOfWeek.isNotEmpty() -> "매주 ${formatDaysKo(daysOfWeek)}"
+                    else -> "매주"
+                }
+                if (timeOfDay.isNotEmpty()) "$dayText $timeOfDay" else dayText
             }
-            "once" -> "1회 실행"
-            "cron" -> expr.ifEmpty { "예약 주기" }
+            "monthly" -> {
+                val base = if (dayOfMonth != null) "매월 ${dayOfMonth}일" else "매월"
+                if (timeOfDay.isNotEmpty()) "$base $timeOfDay" else base
+            }
+            "interval" -> {
+                val totalMinutes = (intervalHours ?: 0) * 60 + (intervalMinutes ?: 0)
+                when {
+                    totalMinutes >= 60 && totalMinutes % 60 == 0 -> "${totalMinutes / 60}시간마다"
+                    totalMinutes > 0 -> "${totalMinutes}분마다"
+                    else -> "반복 실행"
+                }
+            }
+            "custom" -> describeCustomCron(cron)
             else -> when {
-                expr.isNotEmpty() -> expr
-                time.isNotEmpty() -> time
+                timeOfDay.isNotEmpty() -> "반복 $timeOfDay"
+                cron.isNotEmpty() -> describeCustomCron(cron)
+                obj.isNotEmpty() -> "반복 실행"
                 else -> ""
             }
         }
         return label to tz
+    }
+
+    private fun JsonObject.textField(key: String): String =
+        (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim().orEmpty()
+
+    private fun JsonObject.intField(key: String): Int? =
+        (this[key] as? JsonPrimitive)?.let { it.intOrNull ?: it.contentOrNull?.trim()?.toIntOrNull() }
+
+    private fun parseDaysOfWeek(element: JsonElement?): List<Int> {
+        val arr = element as? JsonArray ?: return emptyList()
+        val parsed = mutableListOf<Int>()
+        for (item in arr) {
+            val primitive = item as? JsonPrimitive ?: continue
+            val token = primitive.contentOrNull?.trim()?.lowercase(Locale.ROOT) ?: continue
+            val day = parseDayToken(token) ?: continue
+            if (day !in parsed) parsed.add(day)
+        }
+        parsed.sort()
+        return parsed
+    }
+
+    private fun parseDayToken(token: String): Int? = when (token) {
+        "0", "7", "sun", "sunday", "일" -> 0
+        "1", "mon", "monday", "월" -> 1
+        "2", "tue", "tues", "tuesday", "화" -> 2
+        "3", "wed", "wednesday", "수" -> 3
+        "4", "thu", "thur", "thurs", "thursday", "목" -> 4
+        "5", "fri", "friday", "금" -> 5
+        "6", "sat", "saturday", "토" -> 6
+        else -> null
+    }
+
+    private fun formatDaysKo(days: List<Int>): String = days.mapNotNull { day ->
+        when (day) {
+            0 -> "일"
+            1 -> "월"
+            2 -> "화"
+            3 -> "수"
+            4 -> "목"
+            5 -> "금"
+            6 -> "토"
+            else -> null
+        }
+    }.joinToString("·")
+
+    private fun parseCronDayList(field: String): List<Int>? {
+        if (field == "*") return emptyList()
+        val result = mutableListOf<Int>()
+        for (part in field.split(',')) {
+            val clean = part.trim()
+            if (clean.isEmpty()) return null
+            if ('-' in clean) {
+                val bounds = clean.split('-')
+                if (bounds.size != 2) return null
+                val start = parseDayToken(bounds[0].trim().lowercase(Locale.ROOT)) ?: return null
+                val end = parseDayToken(bounds[1].trim().lowercase(Locale.ROOT)) ?: return null
+                if (start > end) return null
+                for (d in start..end) {
+                    if (d !in result) result.add(d)
+                }
+            } else {
+                val day = parseDayToken(clean.lowercase(Locale.ROOT)) ?: return null
+                if (day !in result) result.add(day)
+            }
+        }
+        result.sort()
+        return result
+    }
+
+    private fun parseCronDomList(field: String): List<Int>? {
+        val result = mutableListOf<Int>()
+        for (part in field.split(',')) {
+            val clean = part.trim()
+            if (clean.isEmpty()) return null
+            if ('-' in clean) {
+                val bounds = clean.split('-')
+                if (bounds.size != 2) return null
+                val start = bounds[0].trim().toIntOrNull()?.takeIf { it in 1..31 } ?: return null
+                val end = bounds[1].trim().toIntOrNull()?.takeIf { it in 1..31 } ?: return null
+                if (start > end) return null
+                for (d in start..end) {
+                    if (d !in result) result.add(d)
+                }
+            } else {
+                val day = clean.toIntOrNull()?.takeIf { it in 1..31 } ?: return null
+                if (day !in result) result.add(day)
+            }
+        }
+        return result.takeIf { it.isNotEmpty() }
+    }
+
+    private fun describeCustomCron(cron: String): String {
+        val fields = cron.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (fields.size != 5) return "사용자 지정 반복"
+        val (minField, hourField, domField, monthField, dowField) = fields
+        val dowPrefix = when (val days = parseCronDayList(dowField)) {
+            null -> return "사용자 지정 반복"
+            emptyList<Int>() -> ""
+            listOf(1, 2, 3, 4, 5) -> "평일 "
+            else -> "매주 ${formatDaysKo(days)} "
+        }
+        if (minField == "0" && hourField == "*" && domField == "*" && monthField == "*") {
+            return if (dowPrefix.isEmpty()) "매시간" else "${dowPrefix}매시간"
+        }
+        if (minField.startsWith("*/") && hourField == "*" && domField == "*" && monthField == "*") {
+            val step = minField.removePrefix("*/").toIntOrNull()
+            if (step != null && step > 0) {
+                val unit = if (step >= 60 && step % 60 == 0) "${step / 60}시간마다" else "${step}분마다"
+                return "$dowPrefix$unit"
+            }
+        }
+        if (minField == "0" && hourField.startsWith("*/") && domField == "*" && monthField == "*") {
+            val step = hourField.removePrefix("*/").toIntOrNull()
+            if (step != null && step > 0) {
+                return "${dowPrefix}${step}시간마다"
+            }
+        }
+        val minute = minField.toIntOrNull()?.takeIf { it in 0..59 }
+        val hour = hourField.toIntOrNull()?.takeIf { it in 0..23 }
+        if (minute != null && hourField == "*" && domField == "*" && monthField == "*" && dowField == "*") {
+            return "매시간 ${minute}분"
+        }
+        if (minute != null && hour != null) {
+            val clock = "%02d:%02d".format(Locale.ROOT, hour, minute)
+            if (domField == "*" && monthField == "*") {
+                return if (dowPrefix.isEmpty()) "매일 $clock" else "$dowPrefix$clock"
+            }
+            if (monthField == "*" && dowField == "*") {
+                val domDays = parseCronDomList(domField)
+                if (domDays != null) {
+                    return "매월 ${domDays.joinToString("·")}일 $clock"
+                }
+            }
+            val domSingle = domField.toIntOrNull()?.takeIf { it in 1..31 }
+            val monthSingle = monthField.toIntOrNull()?.takeIf { it in 1..12 }
+            if (domSingle != null && monthSingle != null && dowField == "*") {
+                return "매년 ${monthSingle}월 ${domSingle}일 $clock"
+            }
+        }
+        return "사용자 지정 반복"
     }
 
     fun decodeFlow(rawJson: String): SessionFlowSnapshot {

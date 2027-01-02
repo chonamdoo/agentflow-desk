@@ -1,6 +1,9 @@
 package com.agentflow.mobile.e2e
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.net.Uri
+import android.view.inspector.WindowInspector
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -26,6 +29,10 @@ import com.agentflow.mobile.SoftwareAndroidKeyStore
 import com.agentflow.mobile.core.designsystem.components.WorkingCopy
 import com.agentflow.mobile.core.designsystem.components.nara.TurnJumpRailDefaults
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.AgentHueSlot
+import com.agentflow.mobile.core.model.BotCharacterState
+import com.agentflow.mobile.core.model.BotSummary
+import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.DeskSnapshot
@@ -43,13 +50,19 @@ import com.agentflow.mobile.core.model.PersonalActionSummaryModel
 import com.agentflow.mobile.core.model.PersonalContactField
 import com.agentflow.mobile.core.model.PersonalWebHandoffState
 import com.agentflow.mobile.core.model.ProjectSessionDetail
+import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.SessionOverviewFormatter
+import com.agentflow.mobile.core.model.SessionSchedulesSnapshot
 import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.di.NetworkModule
+import com.agentflow.mobile.core.network.dto.CapabilitiesSnapshotDto
+import com.agentflow.mobile.core.network.dto.CapabilityEntryDto
 import com.agentflow.mobile.core.network.dto.SessionScheduleActionRequestDto
-import com.agentflow.mobile.core.network.dto.SessionScheduleConfirmDraftRequestDto
+import com.agentflow.mobile.core.network.dto.SessionSchedulesResponseDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
 import com.agentflow.mobile.core.network.storage.EncryptedHostProfileStore
 import com.agentflow.mobile.core.network.storage.KeystoreTokenCipher
@@ -58,6 +71,8 @@ import com.agentflow.mobile.data.mapper.SessionOverviewMapper
 import com.agentflow.mobile.data.repository.DeskRealtimeRepositoryImpl
 import com.agentflow.mobile.data.repository.HostConnectionRepositoryImpl
 import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
+import com.agentflow.mobile.data.repository.SessionOverviewRepositoryImpl
+import com.agentflow.mobile.data.repository.WorkspaceRepository
 import com.agentflow.mobile.domain.repository.BiometricKeyProvider
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.NotificationReadStore
@@ -68,19 +83,27 @@ import com.agentflow.mobile.personal.CalendarBusyReadResult
 import com.agentflow.mobile.personal.DeviceCalendarBusyProvider
 import com.agentflow.mobile.personal.DeviceSelectedContactReader
 import com.agentflow.mobile.personal.SelectedContactReadResult
+import com.agentflow.mobile.ui.components.HostResourcesSheetBody
+import com.agentflow.mobile.ui.components.HostResourcesUiState
+import com.agentflow.mobile.ui.components.SessionOverviewBindings
+import com.agentflow.mobile.ui.components.SessionSchedulesSheet
 import com.agentflow.mobile.ui.screens.NotificationsScreen
 import com.agentflow.mobile.ui.screens.PersonalAssistantScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.RegisteredHostsCard
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
+import com.agentflow.mobile.ui.screens.roomMemberState
 import com.agentflow.mobile.viewmodel.ConnectionViewModel
 import com.agentflow.mobile.viewmodel.NotificationsViewModel
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
+import com.agentflow.mobile.viewmodel.SessionOverviewViewModel
 import com.agentflow.mobile.viewmodel.SessionParityViewModel
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 import java.security.Security
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.collections.immutable.persistentListOf
@@ -89,15 +112,20 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import retrofit2.Response
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h1400dp-xhdpi")
@@ -445,6 +473,7 @@ class AndroidWiringServerTest : WiringServerCase() {
     }
 
     @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun remoteSessionChangesAndArchiveUpdateWithoutRefreshAndInboxResolvePersistsOnServer() {
         val sessionId = createSession("처음 제목")
         call(
@@ -464,11 +493,20 @@ class AndroidWiringServerTest : WiringServerCase() {
         val registry = ActiveHostRegistry().apply {
             update(owner.host.baseUrl, token, owner.host.id, owner.host.pairedAtEpochMs)
         }
+        val hostsRepo = InMemoryHostRepository(listOf(owner.host), token)
+        val sessionExpiry = SessionExpiry()
+        val overviewHttp = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+        val overviewRetrofit = NetworkModule.provideRetrofit(overviewHttp, json)
+        val overviewApi = NetworkModule.provideApiService(overviewRetrofit)
+        val workspaceApi = NetworkModule.provideWorkspaceApi(overviewRetrofit)
+        val workspace = WorkspaceRepository(hostsRepo, registry, workspaceApi, sessionExpiry) { error("unused") }
+        val overviewRepo = SessionOverviewRepositoryImpl(hostsRepo, overviewApi, workspace, registry, sessionExpiry)
+        val overviewVm = SessionOverviewViewModel(overviewRepo)
         val baseRealtime = DeskRealtimeRepositoryImpl(
-            InMemoryHostRepository(listOf(owner.host), token),
-            DeskRealtimeClient(NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))),
+            hostsRepo,
+            DeskRealtimeClient(overviewHttp),
             registry,
-            SessionExpiry(),
+            sessionExpiry,
         )
         val wsConnected = AtomicBoolean(false)
         val realtime = object : DeskRealtimeRepository {
@@ -494,48 +532,123 @@ class AndroidWiringServerTest : WiringServerCase() {
         val notificationsVm = NotificationsViewModel(readStore, owner.snapshots)
         val snapshot = runBlocking { owner.snapshots.fetchSnapshot().getOrThrow() }
         assertTrue(snapshot.notifications.any { it.id == "ib-3375" && it.isOpen })
-        var showInbox by mutableStateOf(false)
+        assertTrue(snapshot.sessionSchedulesAvailable)
+        var screenMode by mutableStateOf("session")
+        var darkThemeMode by mutableStateOf(false)
+        var stopOnlySnapshotOverride by mutableStateOf<SessionSchedulesSnapshot?>(null)
         var inboxResolved by mutableStateOf(false)
+        val evidenceDir = (System.getenv("AF_EVIDENCE_DIR") ?: System.getProperty("af.evidence.dir"))
+            ?.takeIf { it.isNotBlank() }
+            ?.let(::File)
+
+        fun captureThemePair(baseName: String) {
+            val outDir = evidenceDir ?: return
+            outDir.mkdirs()
+            listOf(false to "light", true to "dark").forEach { (dark, suffix) ->
+                compose.runOnIdle { darkThemeMode = dark }
+                compose.waitForIdle()
+                val bitmap = compose.runOnIdle {
+                    val view = WindowInspector.getGlobalWindowViews().last { it.width > 0 && it.height > 0 }
+                    Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888).also { bmp ->
+                        view.draw(Canvas(bmp))
+                    }
+                }
+                FileOutputStream(File(outDir, "$baseName-$suffix.png")).use { out ->
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+            }
+            compose.runOnIdle { darkThemeMode = false }
+            compose.waitForIdle()
+        }
 
         try {
             compose.setContent {
-                AgentFlowTheme {
+                AgentFlowTheme(darkTheme = darkThemeMode) {
                     CompositionLocalProvider(LocalCursorBlinkEnabled provides false) {
-                        if (showInbox) {
-                            val notifState by notificationsVm.state.collectAsState()
-                            val lastRead by notificationsVm.lastReadEpochMs.collectAsState()
-                            NotificationsScreen(
-                                entries = snapshot.notifications,
-                                connected = true,
-                                filter = notifState.filter,
-                                lastReadEpochMs = lastRead,
-                                nowMs = System.currentTimeMillis(),
-                                onSelectFilter = notificationsVm::selectFilter,
-                                onMarkAllRead = notificationsVm::markAllRead,
-                                routeFor = { null },
-                                onOpenRoute = {},
-                                onBack = {},
-                                writable = true,
-                                busyIds = notifState.busyIds,
-                                actionError = notifState.actionError,
-                                onResolve = { id, status ->
-                                    notificationsVm.resolveItem(id, status) { inboxResolved = true }
-                                },
-                            )
-                        } else {
-                            val sessionState by conversation.state.collectAsState()
-                            ProjectSessionScreen(
-                                state = sessionState,
-                                scope = owner.host.scope,
-                                estopActive = false,
-                                hostMode = HostMode.NORMAL,
-                                onEditInput = conversation::editInput,
-                                onSendMessage = conversation::sendMessage,
-                                onLoadModels = { Result.success(emptyList()) },
-                                onSelectModel = conversation::selectModel,
-                                onRetry = {},
-                                onBack = {},
-                            )
+                        when (screenMode) {
+                            "inbox" -> {
+                                val notifState by notificationsVm.state.collectAsState()
+                                val lastRead by notificationsVm.lastReadEpochMs.collectAsState()
+                                NotificationsScreen(
+                                    entries = snapshot.notifications,
+                                    connected = true,
+                                    filter = notifState.filter,
+                                    lastReadEpochMs = lastRead,
+                                    nowMs = System.currentTimeMillis(),
+                                    onSelectFilter = notificationsVm::selectFilter,
+                                    onMarkAllRead = notificationsVm::markAllRead,
+                                    routeFor = { null },
+                                    onOpenRoute = {},
+                                    onBack = {},
+                                    writable = true,
+                                    busyIds = notifState.busyIds,
+                                    actionError = notifState.actionError,
+                                    onResolve = { id, status ->
+                                        notificationsVm.resolveItem(id, status) { inboxResolved = true }
+                                    },
+                                )
+                            }
+                            "overview_disabled" -> {
+                                val ovState by overviewVm.state.collectAsState()
+                                HostResourcesSheetBody(
+                                    state = HostResourcesUiState(sheetOpen = true),
+                                    currentProjectId = null,
+                                    overview = SessionOverviewBindings(
+                                        data = ovState.data,
+                                        onOpenSchedules = null,
+                                    ),
+                                )
+                            }
+                            "schedules_sheet" -> {
+                                val ovState by overviewVm.state.collectAsState()
+                                SessionSchedulesSheet(
+                                    snapshot = ovState.data.schedules,
+                                    busyId = ovState.scheduleBusyId,
+                                    errorMessage = ovState.scheduleError,
+                                    errorTitle = ovState.scheduleErrorTitle,
+                                    isLoading = ovState.schedulesLoading,
+                                    loadError = ovState.schedulesLoadError ?: ovState.data.schedulesLoadError,
+                                    reloadFailedAfterWrite = ovState.scheduleReloadFailed,
+                                    onRetryLoad = overviewVm::refreshSchedules,
+                                    onConfirmDraft = overviewVm::confirmScheduleDraft,
+                                    onCancelDraft = overviewVm::cancelScheduleDraft,
+                                    onPauseSchedule = overviewVm::pauseSchedule,
+                                    onResumeSchedule = overviewVm::resumeSchedule,
+                                    onRunScheduleNow = overviewVm::runScheduleNow,
+                                    onDeleteSchedule = overviewVm::deleteSchedule,
+                                    onDismiss = overviewVm::closeSchedulesSheet,
+                                )
+                            }
+                            "schedules_stop_only" -> {
+                                val customSnapshot = stopOnlySnapshotOverride ?: SessionSchedulesSnapshot()
+                                SessionSchedulesSheet(
+                                    snapshot = customSnapshot,
+                                    busyId = null,
+                                    errorMessage = null,
+                                    onConfirmDraft = {},
+                                    onCancelDraft = {},
+                                    onPauseSchedule = {},
+                                    onResumeSchedule = {},
+                                    onRunScheduleNow = {},
+                                    onDeleteSchedule = {},
+                                    onDismiss = {},
+                                )
+                            }
+                            else -> {
+                                val sessionState by conversation.state.collectAsState()
+                                ProjectSessionScreen(
+                                    state = sessionState,
+                                    scope = owner.host.scope,
+                                    estopActive = false,
+                                    hostMode = HostMode.NORMAL,
+                                    onEditInput = conversation::editInput,
+                                    onSendMessage = conversation::sendMessage,
+                                    onLoadModels = { Result.success(emptyList()) },
+                                    onSelectModel = conversation::selectModel,
+                                    onRetry = {},
+                                    onBack = {},
+                                )
+                            }
                         }
                     }
                 }
@@ -568,74 +681,287 @@ class AndroidWiringServerTest : WiringServerCase() {
             compose.onAllNodesWithText("원격에서 바꾼 제목")[0].assertIsDisplayed()
             compose.onAllNodesWithText("claude-remote-model")[0].assertIsDisplayed()
             assertEquals("보낼 초안", conversation.state.value.inputText)
+            assertNull(conversation.state.value.modelHandoffState)
             assertFalse(TurnJumpRailDefaults.SHOW_ON_MOBILE)
             compose.onAllNodesWithTag("nara-turn-jump-rail").assertCountEquals(0)
             compose.onAllNodesWithTag("project-session-pin-toggle").assertCountEquals(0)
 
-            val overviewApi = NetworkModule.provideApiService(
-                NetworkModule.provideRetrofit(NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry)), json),
+            assertFalse(SessionOverviewMapper.isSessionSchedulesAvailable(null))
+            assertFalse(
+                SessionOverviewMapper.isSessionSchedulesAvailable(
+                    CapabilitiesSnapshotDto(
+                        schema = 1,
+                        items = mapOf("sessions.schedules" to CapabilityEntryDto(state = "unavailable", reason = "disabled")),
+                    ),
+                ),
             )
-            val binding = requireNotNull(registry.snapshot()).binding
-            val emptySchedulesResp = runBlocking { overviewApi.getSessionSchedules(binding, sessionId) }
-            assertTrue(emptySchedulesResp.isSuccessful)
-            val initialSchedules = SessionOverviewMapper.mapSchedules(emptySchedulesResp.body())
-            assertTrue(initialSchedules.drafts.isEmpty() && initialSchedules.schedules.isEmpty())
-            assertEquals("없음", SessionOverviewFormatter.formatSchedulesSummary(initialSchedules))
+            assertFalse(
+                SessionOverviewMapper.isSessionSchedulesAvailable(
+                    CapabilitiesSnapshotDto(
+                        schema = 2,
+                        items = mapOf("sessions.schedules" to CapabilityEntryDto(state = "available")),
+                    ),
+                ),
+            )
+            compose.runOnIdle {
+                overviewVm.bindSession(owner.host, sessionId, schedulesAvailable = false)
+                overviewVm.openSchedulesSheet()
+                screenMode = "overview_disabled"
+            }
+            compose.waitForIdle()
+            assertFalse(overviewVm.state.value.schedulesSheetOpen)
+            compose.onAllNodesWithTag("overview-schedules-row").assertCountEquals(0)
+
+            val missingLoadResult = runBlocking { overviewRepo.loadSchedules(owner.host, "missing-session-r2") }
+            assertTrue(missingLoadResult.isFailure)
+            compose.runOnIdle {
+                overviewVm.bindSession(owner.host, "missing-session-r2", schedulesAvailable = true)
+                overviewVm.openSchedulesSheet()
+                screenMode = "schedules_sheet"
+            }
+            await { !overviewVm.state.value.schedulesLoading && overviewVm.state.value.schedulesLoadError != null }
+            compose.onNodeWithTag("overview-schedules-load-error").assertIsDisplayed()
+            compose.onNodeWithTag("overview-schedules-retry").assertIsDisplayed()
+            compose.onAllNodesWithText("이 스레드에 예약된 자동화가 없어요.").assertCountEquals(0)
+            captureThemePair("schedules-load-error")
+
+            compose.runOnIdle {
+                overviewVm.bindSession(owner.host, sessionId, schedulesAvailable = true)
+            }
+            await { !overviewVm.state.value.isLoading && overviewVm.state.value.schedulesLoadError == null }
+            assertTrue(overviewVm.state.value.data.schedules.drafts.isEmpty() && overviewVm.state.value.data.schedules.schedules.isEmpty())
+            assertEquals("없음", SessionOverviewFormatter.formatSchedulesSummary(overviewVm.state.value.data.schedules))
+
+            call(
+                "POST",
+                "/api/sessions/$sessionId/schedule-drafts",
+                """{"requestId":"and-e2e-needs-input","title":"시각 미정 예약","promptMd":"주기 확인","scheduleText":"매일","timezone":"Asia/Seoul"}""",
+            )
+            compose.runOnIdle { overviewVm.openSchedulesSheet() }
+            await { !overviewVm.state.value.schedulesLoading && overviewVm.state.value.data.schedules.drafts.size == 1 }
+            val needsInputDraft = overviewVm.state.value.data.schedules.drafts.single()
+            assertEquals("needs_input", needsInputDraft.state)
+            assertTrue(needsInputDraft.questions.any { it.reason == "missing_time" })
+            assertFalse(needsInputDraft.isReady)
+            compose.onNodeWithTag("schedule-draft-questions-${needsInputDraft.id}").assertIsDisplayed()
+            compose.onAllNodesWithTag("schedule-draft-confirm-${needsInputDraft.id}").assertCountEquals(0)
+            captureThemePair("schedules-needs-input")
+            compose.onNodeWithTag("schedule-draft-cancel-${needsInputDraft.id}").performScrollTo().performClick()
+            await { overviewVm.state.value.scheduleBusyId == null && overviewVm.state.value.data.schedules.drafts.isEmpty() }
 
             call(
                 "POST",
                 "/api/sessions/$sessionId/schedule-drafts",
                 """{"requestId":"and-e2e-draft-1","title":"검색 점검","promptMd":"검색 상태를 점검해 줘","scheduleText":"매일 오전 9시","timezone":"Asia/Seoul"}""",
             )
-            val draftSchedulesResp = runBlocking { overviewApi.getSessionSchedules(binding, sessionId) }
-            assertTrue(draftSchedulesResp.isSuccessful)
-            val afterDraft = SessionOverviewMapper.mapSchedules(draftSchedulesResp.body())
-            assertEquals(1, afterDraft.drafts.size)
-            val createdDraft = afterDraft.drafts.single()
+            compose.runOnIdle {
+                overviewVm.closeSchedulesSheet()
+                overviewVm.openSchedulesSheet()
+            }
+            await { !overviewVm.state.value.schedulesLoading && overviewVm.state.value.data.schedules.drafts.size == 1 }
+            val createdDraft = overviewVm.state.value.data.schedules.drafts.single()
             assertEquals("검색 점검", createdDraft.title)
+            assertEquals("매일 09:00", createdDraft.cadenceSummary)
+            assertEquals("Asia/Seoul", createdDraft.timezone)
+            assertEquals(3, createdDraft.nextRunsMs.size)
+            assertTrue(createdDraft.autonomy.isNotBlank())
+            assertTrue(createdDraft.revision.isNotBlank())
             assertTrue(createdDraft.isReady)
-            assertEquals("초안 1", SessionOverviewFormatter.formatSchedulesSummary(afterDraft))
+            assertEquals("초안 1", SessionOverviewFormatter.formatSchedulesSummary(overviewVm.state.value.data.schedules))
+            assertFalse(createdDraft.copy(autonomy = "").isReady)
+            assertFalse(createdDraft.copy(revision = "").isReady)
+            assertFalse(createdDraft.copy(nextRunsMs = createdDraft.nextRunsMs.take(2)).isReady)
+            assertFalse(createdDraft.copy(timezone = "Invalid/Timezone").isReady)
+            assertTrue(runBlocking { overviewRepo.confirmScheduleDraft(owner.host, sessionId, createdDraft.copy(autonomy = "")) }.isFailure)
+            assertTrue(runBlocking { overviewRepo.confirmScheduleDraft(owner.host, sessionId, createdDraft.copy(nextRunsMs = createdDraft.nextRunsMs.take(2))) }.isFailure)
+            assertEquals(
+                "사용자 지정 반복",
+                SessionOverviewMapper.describeSchedule(json.parseToJsonElement("""{"scheduleMode":"custom","cron":"*/15 2 * * *","timezone":"Asia/Seoul"}""")).first,
+            )
+            assertEquals(
+                "매주 월·수·금 14:00",
+                SessionOverviewMapper.describeSchedule(json.parseToJsonElement("""{"scheduleMode":"weekly","daysOfWeek":["1","3","5"],"timeOfDay":"14:00","timezone":"Asia/Seoul"}""")).first,
+            )
+            assertEquals(
+                "매월 15일 08:30",
+                SessionOverviewMapper.describeSchedule(json.parseToJsonElement("""{"scheduleMode":"monthly","dayOfMonth":15,"timeOfDay":"08:30","timezone":"Asia/Seoul"}""")).first,
+            )
+            assertEquals(
+                "30분마다",
+                SessionOverviewMapper.describeSchedule(json.parseToJsonElement("""{"scheduleMode":"interval","intervalMinutes":30,"timezone":"Asia/Seoul"}""")).first,
+            )
+            assertEquals(
+                "2시간마다",
+                SessionOverviewMapper.describeSchedule(json.parseToJsonElement("""{"scheduleMode":"interval","intervalHours":2,"timezone":"Asia/Seoul"}""")).first,
+            )
+            compose.onNodeWithTag("schedule-draft-autonomy-${createdDraft.id}").assertIsDisplayed()
+            compose.onNodeWithText(createdDraft.autonomy, substring = true).assertIsDisplayed()
+            compose.onNodeWithText("매일 09:00", substring = true).assertIsDisplayed()
+            captureThemePair("schedules-draft")
 
-            val confirmResp = runBlocking {
-                overviewApi.confirmSessionScheduleDraft(
-                    host = binding,
-                    sessionId = sessionId,
-                    draftId = createdDraft.id,
-                    request = SessionScheduleConfirmDraftRequestDto(
-                        requestId = "and-e2e-confirm-1",
-                        expectedRevision = createdDraft.revision,
-                        confirmedNextRunsMs = createdDraft.nextRunsMs,
-                        confirmedAutonomy = createdDraft.autonomy.ifBlank { "auto" },
-                    ),
-                )
+            call(
+                "PATCH",
+                "/api/sessions/$sessionId/schedule-drafts/${createdDraft.id}",
+                """{"requestId":"and-e2e-patch-1","expectedRevision":"${createdDraft.revision}","title":"검색 점검 v2"}""",
+            )
+            compose.onNodeWithTag("schedule-draft-confirm-${createdDraft.id}").performScrollTo().performClick()
+            await {
+                overviewVm.state.value.scheduleBusyId == null &&
+                    overviewVm.state.value.data.schedules.drafts.singleOrNull()?.title == "검색 점검 v2"
             }
-            assertTrue(confirmResp.isSuccessful)
-            val confirmedSchedulesResp = runBlocking { overviewApi.getSessionSchedules(binding, sessionId) }
-            assertTrue(confirmedSchedulesResp.isSuccessful)
-            val afterConfirm = SessionOverviewMapper.mapSchedules(confirmedSchedulesResp.body())
-            assertTrue(afterConfirm.drafts.isEmpty())
-            assertEquals(1, afterConfirm.schedules.size)
-            val activeSchedule = afterConfirm.schedules.single()
+            val refreshedDraft = overviewVm.state.value.data.schedules.drafts.single()
+            assertTrue(refreshedDraft.revision != createdDraft.revision)
+            compose.onNodeWithTag("overview-schedules-error").assertIsDisplayed()
+
+            compose.onNodeWithTag("schedule-draft-confirm-${refreshedDraft.id}").performScrollTo().performClick()
+            await {
+                overviewVm.state.value.scheduleBusyId == null &&
+                    overviewVm.state.value.data.schedules.drafts.isEmpty() &&
+                    overviewVm.state.value.data.schedules.schedules.size == 1
+            }
+            val activeSchedule = overviewVm.state.value.data.schedules.schedules.single()
             assertTrue(activeSchedule.isActive)
-            assertEquals("1개 활성", SessionOverviewFormatter.formatSchedulesSummary(afterConfirm))
+            assertTrue("delete" in activeSchedule.allowedActions)
+            assertEquals("1개 활성", SessionOverviewFormatter.formatSchedulesSummary(overviewVm.state.value.data.schedules))
 
-            val pauseResp = runBlocking {
-                overviewApi.pauseSessionSchedule(
-                    host = binding,
-                    sessionId = sessionId,
-                    scheduleId = activeSchedule.id,
-                    request = SessionScheduleActionRequestDto(
-                        requestId = "and-e2e-pause-1",
-                        expectedRevision = activeSchedule.revision,
-                    ),
-                )
+            call("PATCH", "/api/settings", """{"automations":{"enabled":false}}""")
+            compose.onNodeWithTag("schedule-run-${activeSchedule.id}").performScrollTo().performClick()
+            await {
+                overviewVm.state.value.scheduleBusyId == null &&
+                    overviewVm.state.value.scheduleError == "전체 자동화가 일시중지 상태라 지금 실행하지 않았어요."
             }
-            assertTrue(pauseResp.isSuccessful)
-            val pausedSchedulesResp = runBlocking { overviewApi.getSessionSchedules(binding, sessionId) }
-            assertTrue(pausedSchedulesResp.isSuccessful)
-            val afterPause = SessionOverviewMapper.mapSchedules(pausedSchedulesResp.body())
-            assertTrue(afterPause.schedules.single().isPaused)
-            assertEquals("1개 일시정지", SessionOverviewFormatter.formatSchedulesSummary(afterPause))
+            compose.onNodeWithTag("overview-schedules-error").assertIsDisplayed()
+            compose.onNodeWithText("전체 자동화가 일시중지 상태라 지금 실행하지 않았어요.", substring = true).assertIsDisplayed()
+            captureThemePair("schedules-active-rejected")
+            call("PATCH", "/api/settings", """{"automations":{"enabled":true}}""")
+
+            compose.onNodeWithTag("schedule-pause-${activeSchedule.id}").performScrollTo().performClick()
+            await {
+                overviewVm.state.value.scheduleBusyId == null &&
+                    overviewVm.state.value.data.schedules.schedules.singleOrNull()?.isPaused == true
+            }
+            assertEquals("1개 일시정지", SessionOverviewFormatter.formatSchedulesSummary(overviewVm.state.value.data.schedules))
+
+            compose.onNodeWithTag("schedule-resume-${activeSchedule.id}").performScrollTo().performClick()
+            await {
+                overviewVm.state.value.scheduleBusyId == null &&
+                    overviewVm.state.value.data.schedules.schedules.singleOrNull()?.isActive == true
+            }
+
+            val resumedSchedule = overviewVm.state.value.data.schedules.schedules.single()
+            val seenPauseRequestIds = mutableListOf<String>()
+            var failNextPause = true
+            var failNextScheduleReload = false
+            val flakyScheduleApi = object : AgentFlowApiService by overviewApi {
+                override suspend fun pauseSessionSchedule(
+                    host: HostBinding,
+                    sessionId: String,
+                    scheduleId: String,
+                    request: SessionScheduleActionRequestDto,
+                ): Response<JsonObject> {
+                    seenPauseRequestIds += request.requestId
+                    if (failNextPause) {
+                        failNextPause = false
+                        throw IOException("transient timeout")
+                    }
+                    return overviewApi.pauseSessionSchedule(host, sessionId, scheduleId, request)
+                }
+
+                override suspend fun getSessionSchedules(
+                    host: HostBinding,
+                    sessionId: String,
+                ): Response<SessionSchedulesResponseDto> {
+                    if (failNextScheduleReload) {
+                        failNextScheduleReload = false
+                        throw IOException("reload failed")
+                    }
+                    return overviewApi.getSessionSchedules(host, sessionId)
+                }
+            }
+            val flakyOverviewRepo = SessionOverviewRepositoryImpl(hostsRepo, flakyScheduleApi, workspace, registry, sessionExpiry)
+            val firstPauseAttempt = runBlocking { flakyOverviewRepo.pauseSchedule(owner.host, sessionId, resumedSchedule) }
+            assertTrue(firstPauseAttempt.isFailure)
+            failNextScheduleReload = true
+            val secondPauseAttempt = runBlocking { flakyOverviewRepo.pauseSchedule(owner.host, sessionId, resumedSchedule) }
+            assertTrue(secondPauseAttempt.isSuccess)
+            assertEquals(2, seenPauseRequestIds.size)
+            assertEquals(seenPauseRequestIds[0], seenPauseRequestIds[1])
+            val partialOutcome = secondPauseAttempt.getOrThrow()
+            assertTrue(partialOutcome.reloadFailed)
+            assertNull(partialOutcome.snapshot)
+            compose.runOnIdle { overviewVm.refreshSchedules() }
+            await {
+                !overviewVm.state.value.schedulesLoading &&
+                    overviewVm.state.value.data.schedules.schedules.singleOrNull()?.isPaused == true
+            }
+            val pausedAfterRetry = overviewVm.state.value.data.schedules.schedules.single()
+            compose.onNodeWithTag("schedule-resume-${pausedAfterRetry.id}").performScrollTo().performClick()
+            await {
+                overviewVm.state.value.scheduleBusyId == null &&
+                    overviewVm.state.value.data.schedules.schedules.singleOrNull()?.isActive == true
+            }
+
+            compose.runOnIdle {
+                stopOnlySnapshotOverride = overviewVm.state.value.data.schedules.copy(
+                    canManage = false,
+                    schedules = overviewVm.state.value.data.schedules.schedules.map {
+                        it.copy(allowedActions = setOf("pause", "delete"))
+                    },
+                )
+                screenMode = "schedules_stop_only"
+            }
+            compose.waitForIdle()
+            compose.onNodeWithText("일시정지·삭제만 가능해요", substring = true).assertIsDisplayed()
+            compose.onNodeWithTag("schedule-delete-${activeSchedule.id}").assertIsDisplayed()
+
+            compose.runOnIdle { screenMode = "schedules_sheet" }
+            compose.waitForIdle()
+            compose.onNodeWithTag("schedule-delete-${activeSchedule.id}").performScrollTo().performClick()
+            await {
+                overviewVm.state.value.scheduleBusyId == null &&
+                    overviewVm.state.value.data.schedules.schedules.isEmpty()
+            }
+            val serverSchedulesAfterDelete = call("GET", "/api/sessions/$sessionId/schedules").getValue("schedules").jsonArray
+            assertTrue(serverSchedulesAfterDelete.isEmpty())
+
+            val runningRoom = RoomSummary(
+                roomId = "room-m9",
+                name = "방",
+                mode = "standup",
+                memberCount = 2,
+                turnSeq = 1,
+                maxHops = 5,
+                chainStatus = "running",
+                members = listOf("bot-c", "bot-e"),
+                turnOwner = "bot-c",
+            )
+            val cancelledBot = BotSummary(
+                botId = "bot-c",
+                slug = "bot-c",
+                displayName = "봇C",
+                role = "reviewer",
+                cardState = CardState.CANCELLED,
+                characterState = BotCharacterState.CANCELLED,
+                hueSlot = AgentHueSlot.SLOT_1,
+                policyEpoch = 1,
+                stateRaw = "cancelled",
+            )
+            val estoppedBot = cancelledBot.copy(
+                botId = "bot-e",
+                characterState = BotCharacterState.ESTOPPED,
+                stateRaw = "estopped",
+            )
+            assertEquals(BotCharacterState.CANCELLED, roomMemberState("bot-c", cancelledBot, runningRoom))
+            assertEquals(
+                BotCharacterState.ESTOPPED,
+                roomMemberState("bot-e", estoppedBot, runningRoom.copy(turnOwner = "bot-e")),
+            )
+
+            compose.runOnIdle {
+                overviewVm.closeSchedulesSheet()
+                screenMode = "session"
+            }
+            compose.waitForIdle()
 
             call("POST", "/api/sessions/$sessionId/archive", "{}")
             await { conversation.state.value.session?.isArchived == true }
@@ -655,7 +981,7 @@ class AndroidWiringServerTest : WiringServerCase() {
 
             compose.runOnIdle {
                 conversation.closeSession(sessionId)
-                showInbox = true
+                screenMode = "inbox"
             }
             compose.onNodeWithText("질문 알림").performScrollTo().assertIsDisplayed()
             compose.onAllNodesWithTag("inbox-resolve-ib-3375-q").assertCountEquals(0)

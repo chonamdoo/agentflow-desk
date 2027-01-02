@@ -1045,6 +1045,7 @@ fun AgentFlowAppShell(
         mirrorReturnOverviewTarget = reopenTarget
         liveSurfaceViewModel.openOverlay()
     }
+    val sessionSchedulesAvailable = snapshot?.sessionSchedulesAvailable == true
     LaunchedEffect(
         activeHost?.id,
         activeHost?.displayName,
@@ -1055,12 +1056,14 @@ fun AgentFlowAppShell(
         activeSessionId,
         homeState.authExpired,
         hostResourcesOffline,
+        sessionSchedulesAvailable,
     ) {
         sessionOverviewViewModel.bindSession(
             host = activeHost?.takeUnless { homeState.authExpired },
             sessionId = activeSessionId,
             offline = hostResourcesOffline,
             revoked = homeState.authExpired,
+            schedulesAvailable = sessionSchedulesAvailable,
         )
     }
     var overviewInitialSyncSkipped by remember(activeSessionId) { mutableStateOf(true) }
@@ -1161,11 +1164,13 @@ fun AgentFlowAppShell(
             hostResourcesViewModel.closeSheet()
             sessionOverviewViewModel.openFlowSheet()
         },
-        onOpenSchedules = activeSessionId?.let {
+        onOpenSchedules = if (activeSessionId != null && sessionSchedulesAvailable) {
             {
                 hostResourcesViewModel.closeSheet()
                 sessionOverviewViewModel.openSchedulesSheet()
             }
+        } else {
+            null
         },
         onOpenAgents = if (activeSessionSubagents.isNotEmpty()) {
             {
@@ -3687,16 +3692,22 @@ fun AgentFlowAppShell(
                 onDismiss = sessionOverviewViewModel::closeGithubSheet,
             )
         }
-        if (sessionOverviewState.schedulesSheetOpen && activeSessionId != null) {
+        if (sessionOverviewState.schedulesSheetOpen && activeSessionId != null && sessionSchedulesAvailable) {
             SessionSchedulesSheet(
                 snapshot = overviewBindings.data.schedules,
                 busyId = sessionOverviewState.scheduleBusyId,
                 errorMessage = sessionOverviewState.scheduleError,
+                errorTitle = sessionOverviewState.scheduleErrorTitle,
+                isLoading = sessionOverviewState.schedulesLoading,
+                loadError = sessionOverviewState.schedulesLoadError ?: overviewBindings.data.schedulesLoadError,
+                reloadFailedAfterWrite = sessionOverviewState.scheduleReloadFailed,
+                onRetryLoad = sessionOverviewViewModel::refreshSchedules,
                 onConfirmDraft = sessionOverviewViewModel::confirmScheduleDraft,
                 onCancelDraft = sessionOverviewViewModel::cancelScheduleDraft,
                 onPauseSchedule = sessionOverviewViewModel::pauseSchedule,
                 onResumeSchedule = sessionOverviewViewModel::resumeSchedule,
                 onRunScheduleNow = sessionOverviewViewModel::runScheduleNow,
+                onDeleteSchedule = sessionOverviewViewModel::deleteSchedule,
                 onDismiss = sessionOverviewViewModel::closeSchedulesSheet,
             )
         }
