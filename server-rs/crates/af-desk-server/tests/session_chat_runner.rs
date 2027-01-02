@@ -6662,6 +6662,38 @@ for raw in sys.stdin:
                     }}
                 }}
             }})
+            long_url = "https://example.com/" + ("x" * 88) + "/violet-harbor-lantern"
+            emit({{
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {{
+                    "sessionId": session_id,
+                    "update": {{
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "fetch-wait-2",
+                        "kind": "fetch",
+                        "status": "in_progress",
+                        "title": "Fetch documentation",
+                        "rawInput": {{"url": long_url}}
+                    }}
+                }}
+            }})
+            url_release = release_file + ".url"
+            deadline = time.monotonic() + 5.0
+            while not os.path.exists(url_release) and time.monotonic() < deadline:
+                time.sleep(0.03)
+            emit({{
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {{
+                    "sessionId": session_id,
+                    "update": {{
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "fetch-wait-2",
+                        "status": "completed"
+                    }}
+                }}
+            }})
             emit({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}})
     elif method == "session/close":
         emit({{"jsonrpc": "2.0", "id": mid, "result": {{}}}})
@@ -6863,8 +6895,12 @@ for raw in sys.stdin:
     assert!(st.is_success(), "{st} {msg3}");
 
     let mut saw_waiting_label: Option<String> = None;
+    let mut saw_url_waiting_label: Option<String> = None;
+    let url_release_file = format!("{}.url", release_file.display());
     let ws_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while tokio::time::Instant::now() < ws_deadline && saw_waiting_label.is_none() {
+    while tokio::time::Instant::now() < ws_deadline
+        && (saw_waiting_label.is_none() || saw_url_waiting_label.is_none())
+    {
         let Ok(Some(Ok(Message::Text(text)))) =
             tokio::time::timeout(Duration::from_millis(200), ws.next()).await
         else {
@@ -6877,15 +6913,26 @@ for raw in sys.stdin:
             if ev["type"] == "agent.turn.progress"
                 && ev["payload"]["sessionId"] == sid
                 && let Some(label) = ev["payload"]["label"].as_str()
-                && label.contains("대기")
-                && label.contains("sleep 120")
             {
-                saw_waiting_label = Some(label.to_string());
-                break;
+                if saw_waiting_label.is_none()
+                    && label.contains("대기")
+                    && label.contains("sleep 120")
+                {
+                    saw_waiting_label = Some(label.to_string());
+                    fs::write(&release_file, "ok").expect("release cmd-wait-1");
+                } else if saw_waiting_label.is_some()
+                    && saw_url_waiting_label.is_none()
+                    && label.contains("조회 작업")
+                    && label.contains("https://example.com/")
+                {
+                    saw_url_waiting_label = Some(label.to_string());
+                    fs::write(&url_release_file, "ok").expect("release fetch-wait-2");
+                }
             }
         }
     }
-    fs::write(&release_file, "ok").expect("release turn 3");
+    let _ = fs::write(&release_file, "ok");
+    let _ = fs::write(&url_release_file, "ok");
 
     let snap3 = wait_for_session_idle(port, &sid, 3).await;
     let waiting_label = saw_waiting_label.expect("expected waiting child command progress event");
@@ -6900,6 +6947,17 @@ for raw in sys.stdin:
     assert!(
         !waiting_label.contains("violet-harbor-lantern"),
         "waiting label must redact KnownSecrets values: {waiting_label}"
+    );
+    let url_waiting_label =
+        saw_url_waiting_label.expect("expected waiting fetch url progress event");
+    assert!(
+        url_waiting_label.contains("응답 출력 후 남은 조회 작업 완료 대기 중"),
+        "expected post-answer fetch waiting label, got: {url_waiting_label}"
+    );
+    assert!(
+        !url_waiting_label.contains("violet-harbor-lantern")
+            && !url_waiting_label.contains("violet-har"),
+        "url waiting label must redact secret spanning char 120 before truncation: {url_waiting_label}"
     );
 
     let turn3_rec: Value =

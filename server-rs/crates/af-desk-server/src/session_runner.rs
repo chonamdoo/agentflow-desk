@@ -7024,6 +7024,28 @@ fn evaluate_idle_compaction_record(
 
 const MAX_PROGRESS_LABEL_CHARS: usize = 240;
 
+const INLINE_MEDIA_OMITTED_NOTE: &str = "[Note: Previous images were omitted because inline media budget was exceeded. Continuing with text history only; original files and records remain preserved.]";
+
+fn prepend_inline_media_omitted_note(
+    handoff_context: &mut Option<String>,
+    handoff_attachment_mode: HandoffAttachmentMode,
+    is_fresh_session: bool,
+) {
+    if handoff_attachment_mode != HandoffAttachmentMode::OmitAll || !is_fresh_session {
+        return;
+    }
+    if handoff_context
+        .as_deref()
+        .is_some_and(|ctx| ctx.contains(INLINE_MEDIA_OMITTED_NOTE))
+    {
+        return;
+    }
+    *handoff_context = Some(match handoff_context.take() {
+        Some(ctx) if !ctx.trim().is_empty() => format!("{INLINE_MEDIA_OMITTED_NOTE}\n\n{ctx}"),
+        _ => INLINE_MEDIA_OMITTED_NOTE.to_string(),
+    });
+}
+
 fn mask_progress_label_with_secrets(known: &KnownSecrets, raw: &str) -> String {
     let hidden = known.hide(raw);
     let redacted = redact_sensitive_text_untruncated(&hidden);
@@ -13597,12 +13619,10 @@ pub fn spawn_session_turn_holding_workspace(
                     return;
                 }
             };
-        if handoff_attachment_mode == HandoffAttachmentMode::OmitAll {
-            let note = "[Note: Previous images were omitted because inline media budget was exceeded. Continuing with text history only; original files and records remain preserved.]";
-            handoff_context = Some(match handoff_context {
-                Some(ctx) if !ctx.trim().is_empty() => format!("{note}\n\n{ctx}"),
-                _ => note.to_string(),
-            });
+        if handoff_attachment_mode == HandoffAttachmentMode::OmitAll
+            && session.resume_token.is_none()
+        {
+            prepend_inline_media_omitted_note(&mut handoff_context, handoff_attachment_mode, true);
             let sid_notice = session.id.clone();
             let tid_notice = turn_id.clone();
             let thid_notice = thread_id.clone();
@@ -15069,6 +15089,11 @@ pub fn spawn_session_turn_holding_workspace(
                         .await
                         .unwrap_or((None, 0, None));
                     handoff_context = reseed_handoff;
+                    prepend_inline_media_omitted_note(
+                        &mut handoff_context,
+                        handoff_attachment_mode,
+                        true,
+                    );
                     apply_handoff_note_block(
                         context_handoff_note_block.as_deref(),
                         true,
@@ -16030,6 +16055,11 @@ pub fn spawn_session_turn_holding_workspace(
                                 true,
                                 &mut handoff_context,
                                 &mut effective_prompt,
+                            );
+                            prepend_inline_media_omitted_note(
+                                &mut handoff_context,
+                                handoff_attachment_mode,
+                                true,
                             );
                             let prev_prompt_dispatched = prev_backup_prompt_dispatched
                                 .unwrap_or_else(|| {

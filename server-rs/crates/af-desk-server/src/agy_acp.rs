@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
@@ -11,7 +11,6 @@ use af_protocol::pm_delegation::{
 };
 use af_redact::{
     is_sensitive_json_key, redact_sensitive_text_untruncated, redacted_marker, scan_secret_spans,
-    strip_untrusted_control_and_bidi_chars,
 };
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
@@ -2322,6 +2321,8 @@ struct TurnState<F> {
     tool_events: Vec<Value>,
     active_tool_calls: Vec<ActiveToolCall>,
     finished_tool_calls: HashSet<String>,
+    finished_tool_call_order: VecDeque<String>,
+    hidden_tool_calls: HashSet<String>,
     last_activity_label: Option<String>,
     activity_sink: Option<ClearingActivitySink>,
     file_sink: Option<FileEvidenceSink>,
@@ -2404,6 +2405,8 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             tool_events: Vec::new(),
             active_tool_calls: Vec::new(),
             finished_tool_calls: HashSet::new(),
+            finished_tool_call_order: VecDeque::new(),
+            hidden_tool_calls: HashSet::new(),
             last_activity_label: None,
             activity_sink: None,
             file_sink: None,
@@ -2493,6 +2496,18 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         changed
     }
 
+    fn record_finished_tool_call(&mut self, bounded_id: &str) {
+        if self.finished_tool_calls.insert(bounded_id.to_string()) {
+            self.finished_tool_call_order
+                .push_back(bounded_id.to_string());
+            while self.finished_tool_call_order.len() > MAX_SEEN_TOOL_CALLS {
+                if let Some(evicted) = self.finished_tool_call_order.pop_front() {
+                    self.finished_tool_calls.remove(&evicted);
+                }
+            }
+        }
+    }
+
     fn track_active_tool_call(&mut self, bounded_id: &str, update: &Value) -> bool {
         let status = update
             .get("status")
@@ -2502,9 +2517,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         let is_terminal = is_terminal_tool_status(status.as_deref())
             || finished_exit_code(status.as_deref(), update).is_some();
         if is_terminal {
-            if self.finished_tool_calls.len() < MAX_SEEN_TOOL_CALLS {
-                self.finished_tool_calls.insert(bounded_id.to_string());
-            }
+            self.record_finished_tool_call(bounded_id);
             let before = self.active_tool_calls.len();
             self.active_tool_calls.retain(|call| call.id != bounded_id);
             return self.active_tool_calls.len() != before;
@@ -3477,15 +3490,26 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             return;
         };
         let bounded_id = truncate_utf8_chars(raw_id, MAX_TOOL_CALL_ID_CHARS);
+        if self.hidden_tool_calls.contains(bounded_id) {
+            return;
+        }
         let is_hidden_routing = self
             .routing
             .as_ref()
             .is_some_and(|routing| is_any_routing_tool_call(update, &routing.hidden_tools));
         if is_hidden_routing {
+            if self.hidden_tool_calls.len() < MAX_SEEN_TOOL_CALLS {
+                self.hidden_tool_calls.insert(bounded_id.to_string());
+            }
             if !self.seen_tool_calls.contains(bounded_id)
                 && self.seen_tool_calls.len() < MAX_SEEN_TOOL_CALLS
             {
                 self.seen_tool_calls.insert(bounded_id.to_string());
+            }
+            let before = self.active_tool_calls.len();
+            self.active_tool_calls.retain(|call| call.id != bounded_id);
+            if self.active_tool_calls.len() != before {
+                self.emit_output_progress();
             }
             return;
         }
@@ -3736,7 +3760,10 @@ impl Drop for ClearingActivitySink {
 
 fn summarize_waiting_command(update: &Value) -> Option<String> {
     let raw_input = update.get("rawInput");
-    let command_from_input = raw_input.and_then(|input| {
+    let raw_from_input = raw_input.and_then(|input| {
+        if let Some(text) = input.as_str().filter(|s| !s.trim().is_empty()) {
+            return Some(text.to_string());
+        }
         if let Some(words) = input.get("command").and_then(Value::as_array) {
             let joined = words
                 .iter()
@@ -3752,43 +3779,55 @@ fn summarize_waiting_command(update: &Value) -> Option<String> {
             "CommandLine",
             "command_line",
             "commandLine",
+            "query",
+            "file_path",
+            "path",
+            "pattern",
+            "url",
+            "skill",
+            "tool",
+            "prompt",
         ]
         .into_iter()
         .find_map(|key| {
             input
                 .get(key)
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string)
+        })
+        .or_else(|| {
+            input
+                .pointer("/changes/0/path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
                 .map(ToString::to_string)
         })
     });
-    let candidate = command_from_input
+    let candidate = raw_from_input
         .or_else(|| {
-            let summary = summarize_tool_input(raw_input);
-            (!summary.trim().is_empty()).then_some(summary)
+            update
+                .pointer("/locations/0/path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string)
         })
         .or_else(|| {
             update
                 .get("title")
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.trim().is_empty())
                 .map(ToString::to_string)
         })
         .or_else(|| {
             update
                 .get("kind")
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.trim().is_empty())
                 .map(ToString::to_string)
         })?;
-    let redacted = redact_sensitive_text_untruncated(&candidate);
-    let cleaned = strip_untrusted_control_and_bidi_chars(&redacted, false);
-    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!collapsed.is_empty())
-        .then(|| truncate_utf8_chars(&collapsed, MAX_WAITING_COMMAND_CHARS).to_string())
+    (!candidate.trim().is_empty())
+        .then(|| truncate_utf8_chars(&candidate, MAX_WAITING_COMMAND_CHARS).to_string())
 }
 
 pub(crate) fn finished_exit_code(status: Option<&str>, update: &Value) -> Option<i64> {
