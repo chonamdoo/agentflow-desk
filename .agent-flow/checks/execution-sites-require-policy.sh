@@ -98,68 +98,86 @@ bare_path_prefix_re = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_]*::|[A-Za-z_][A-Za-z
 discard_suffix_re = re.compile(
     r"^\s*(?:\.\s*await\b)?\s*(?:\.\s*(?:ok|err|is_ok|is_err|unwrap_or_default)\s*\(\s*\))?\s*;"
 )
+attr_open_re = re.compile(r"\s*#\s*\[")
+run_db_brace_tail_re = re.compile(r"\brun_db\s*\([^;{}]*$")
+run_db_paren_tail_re = re.compile(r"\brun_db\s*$")
+block_tok_re = re.compile(r"/\*|\*/")
+strip_tok_re = re.compile(
+    r"//[^\n]*"
+    r"|/\*"
+    r"|(?<![A-Za-z0-9_])(?:b|c)?r(#*)\""
+    r"|\"(?:\\[\s\S]|[^\"\\])*(?:\"|$)"
+    r"|'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'"
+)
+
+
+def _blank_keep_nl(seg):
+    if "\n" not in seg:
+        return " " * len(seg)
+    return "\n".join(" " * len(part) for part in seg.split("\n"))
 
 
 def strip_code(text, keep_strings=False):
-    out = list(text)
+    out = []
+    pos = 0
     n = len(text)
-    i = 0
-
-    def wipe(a, b):
-        for k in range(a, b):
-            if out[k] != "\n":
-                out[k] = " "
-
-    while i < n:
-        c = text[i]
-        nx = text[i + 1] if i + 1 < n else ""
-        if c == "/" and nx == "/":
-            j = text.find("\n", i)
-            j = n if j < 0 else j
-            wipe(i, j)
-            i = j
-            continue
-        if c == "/" and nx == "*":
+    while pos < n:
+        m = strip_tok_re.search(text, pos)
+        if m is None:
+            out.append(text[pos:])
+            break
+        start = m.start()
+        if start > pos:
+            out.append(text[pos:start])
+        tok = m.group(0)
+        if tok.startswith("//"):
+            out.append(" " * len(tok))
+            pos = m.end()
+        elif tok == "/*":
             depth = 1
-            j = i + 2
-            while j < n and depth > 0:
-                if text.startswith("/*", j):
+            j = m.end()
+            while depth > 0:
+                bm = block_tok_re.search(text, j)
+                if bm is None:
+                    j = n
+                    break
+                if bm.group(0) == "/*":
                     depth += 1
-                    j += 2
-                elif text.startswith("*/", j):
-                    depth -= 1
-                    j += 2
                 else:
-                    j += 1
-            wipe(i, j)
-            i = j
-            continue
-        m = re.compile(r"(?:b|c)?r(#*)\"").match(text, i)
-        if m and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
-            close = "\"" + m.group(1)
+                    depth -= 1
+                j = bm.end()
+            out.append(_blank_keep_nl(text[start:j]))
+            pos = j
+        elif m.group(1) is not None:
+            hashes = m.group(1)
+            qpos = m.end() - 1
+            close = "\"" + hashes
             j = text.find(close, m.end())
             j = n if j < 0 else j + len(close)
-            if not keep_strings:
-                wipe(m.end() - 1, j)
-            i = j
-            continue
-        if c == "\"":
-            j = i + 1
-            while j < n and text[j] != "\"":
-                j += 2 if text[j] == "\\" else 1
-            j = min(j + 1, n)
-            if not keep_strings:
-                wipe(i + 1, j - 1)
-            i = j
-            continue
-        if c == "'":
-            m = re.compile(r"'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'").match(text, i)
-            if m:
-                if not keep_strings:
-                    wipe(i + 1, m.end() - 1)
-                i = m.end()
-                continue
-        i += 1
+            if keep_strings:
+                out.append(text[start:j])
+            else:
+                out.append(text[start:qpos])
+                out.append(_blank_keep_nl(text[qpos:j]))
+            pos = j
+        elif tok.startswith("\""):
+            if keep_strings:
+                out.append(tok)
+            else:
+                inner_end = m.end() - 1 if tok.endswith("\"") and len(tok) > 1 else m.end()
+                out.append("\"")
+                out.append(_blank_keep_nl(text[start + 1 : inner_end]))
+                if inner_end < m.end():
+                    out.append("\"")
+            pos = m.end()
+        else:
+            if keep_strings:
+                out.append(tok)
+            else:
+                out.append("'")
+                out.append(" " * (m.end() - start - 2))
+                out.append("'")
+            pos = m.end()
     return "".join(out)
 
 
@@ -198,7 +216,7 @@ def test_spans(code):
     for m in cfg_test_re.finditer(code):
         k = m.end()
         while True:
-            m2 = re.compile(r"\s*#\s*\[").match(code, k)
+            m2 = attr_open_re.match(code, k)
             if not m2:
                 break
             depth = 0
@@ -295,7 +313,7 @@ def is_discarded_gate(body, rel_pos):
                 before_brace = prefix[:idx]
                 if discard_run_db_brace_re.search(before_brace):
                     return True
-                m_run = re.search(r"\brun_db\s*\([^;{}]*$", before_brace)
+                m_run = run_db_brace_tail_re.search(before_brace)
                 if m_run:
                     run_paren = before_brace.find("(", m_run.start())
                     if run_paren >= 0 and is_bare_stmt_discarded(body, m_run.start(), run_paren):
@@ -309,7 +327,7 @@ def is_discarded_gate(body, rel_pos):
                 before_paren = prefix[:idx]
                 if discard_run_db_paren_re.search(before_paren):
                     return True
-                m_run = re.search(r"\brun_db\s*$", before_paren)
+                m_run = run_db_paren_tail_re.search(before_paren)
                 if m_run and is_bare_stmt_discarded(body, m_run.start(), idx):
                     return True
             else:
@@ -347,8 +365,19 @@ if os.path.isdir(base):
                 continue
             with open(full, encoding="utf-8", errors="replace") as fh:
                 raw = fh.read()
+            has_direct = any(tok in raw for tok in direct_launch_tokens)
+            has_af = af_invoke_token in raw
+            has_cmd = rel not in exempt_provider_cmd_files and "Command::new(" in raw
+            has_wake = rel == src_rel + "/orchestration/role_wake.rs" and "deliver_wake(" in raw
+            if not (has_direct or has_af or has_cmd or has_wake):
+                continue
             code = strip_code(raw, keep_strings=False)
-            code_with_str = strip_code(raw, keep_strings=True)
+            need_str = (
+                "create_automation_run_with_details(" in raw
+                or has_af
+                or has_cmd
+            )
+            code_with_str = strip_code(raw, keep_strings=True) if need_str else ""
             skips = test_spans(code)
 
             def live(pos):

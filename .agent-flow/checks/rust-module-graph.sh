@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 export LC_ALL=C
+if [ -n "${AF_ARCH_LINT_BIN:-}" ] && [ -x "$AF_ARCH_LINT_BIN" ]; then
+  exec "$AF_ARCH_LINT_BIN" rust-module-graph "$@"
+fi
 exec python3 -I - "$@" <<'PYEOF'
 import bisect
 import json
@@ -759,7 +762,7 @@ def main() -> int:
         target_dir = Path(os.environ.get("AF_ARCH_TARGET_DIR", ".")).resolve()
         extra_roots = []
     payload = build_graph(target_dir, extra_roots)
-    sys.stdout.write(json.dumps(payload, sort_keys=True) + "\n")
+    sys.stdout.write(json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n")
     return 0
 
 

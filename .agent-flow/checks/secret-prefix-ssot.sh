@@ -15,14 +15,33 @@ fi
 prefix_pat='"(sk-|sk-ant-|sk-proj-|sk-live-|sk-test-|sk_live_|sk_test_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-|xox[abepr]-|xoxe[.]xox[abepr]-|AKIA|ASIA|akia|asia|AIza|aiza|npm_|pypi-|-----BEGIN( [A-Z0-9 ]*PRIVATE KEY-----)? ?)"'
 symbols='SECRET_TOKEN_PREFIXES|SECRET_KEY_NAMES|is_mcp_sensitive_key'
 
-candidates="$(find server-rs/crates -type f -name '*.rs' \
-  ! -path 'server-rs/crates/af-redact/*' \
-  ! -path 'server-rs/crates/*/tests/*' \
-  ! -path 'server-rs/crates/*/benches/*' \
-  ! -path 'server-rs/crates/*/examples/*' \
-  -exec awk -v pat="$prefix_pat|$symbols" '
-    FILENAME != hit && $0 ~ pat { hit = FILENAME; print hit }
-  ' {} +)"
+if command -v rg >/dev/null 2>&1; then
+  rg_rc=0
+  rg_raw="$(rg -a -l --no-config --hidden --no-ignore -g '*.rs' -e "$prefix_pat|$symbols" server-rs/crates)" || rg_rc=$?
+  if [ "$rg_rc" -ne 0 ] && [ "$rg_rc" -ne 1 ]; then
+    exit "$rg_rc"
+  fi
+  candidates="$(printf '%s\n' "$rg_raw" | awk '
+    $0 == "" { next }
+    $0 ~ /^server-rs\/crates\/af-redact\// { next }
+    $0 ~ /^server-rs\/crates\/[^\/]+\/.*\/tests\// { next }
+    $0 ~ /^server-rs\/crates\/[^\/]+\/tests\// { next }
+    $0 ~ /^server-rs\/crates\/[^\/]+\/.*\/benches\// { next }
+    $0 ~ /^server-rs\/crates\/[^\/]+\/benches\// { next }
+    $0 ~ /^server-rs\/crates\/[^\/]+\/.*\/examples\// { next }
+    $0 ~ /^server-rs\/crates\/[^\/]+\/examples\// { next }
+    { print }
+  ')"
+else
+  candidates="$(find server-rs/crates -type f -name '*.rs' \
+    ! -path 'server-rs/crates/af-redact/*' \
+    ! -path 'server-rs/crates/*/tests/*' \
+    ! -path 'server-rs/crates/*/benches/*' \
+    ! -path 'server-rs/crates/*/examples/*' \
+    -exec awk -v pat="$prefix_pat|$symbols" '
+      FILENAME != hit && $0 ~ pat { hit = FILENAME; print hit }
+    ' {} +)"
+fi
 
 printf '%s\n' "$candidates" \
   | sort \
@@ -117,6 +136,18 @@ function try_char_lit_end(line, pos, n,    j, c1) {
 }
 
 function strip_code(line, state,    out, i, n, c, nextc, raw_info, raw_end, ch_end) {
+  if (state["block_comment"] == 0 && state["in_raw"] == 0 && state["in_str"] == 0) {
+    if (index(line, "/") == 0 && index(line, "\"") == 0 && index(line, "'"'"'") == 0) {
+      return line
+    }
+  } else if (state["in_raw"] > 0 && index(line, "\"") == 0) {
+    return ""
+  } else if (state["in_str"] > 0 && index(line, "\"") == 0) {
+    state["str_esc"] = 0
+    return ""
+  } else if (state["block_comment"] > 0 && index(line, "/*") == 0 && index(line, "*/") == 0) {
+    return ""
+  }
   out = ""
   n = length(line)
   for (i = 1; i <= n; i++) {

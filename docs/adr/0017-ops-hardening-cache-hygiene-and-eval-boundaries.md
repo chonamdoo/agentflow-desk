@@ -72,7 +72,8 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
     9. `no-rust-dead-code-allow` (`diff_token_ratchet`, `ratchet_diff`, `net_delta=false`): `server-rs/crates/**/*.rs`에 `#[allow(dead_code)]`·`#![allow(dead_code)]` 신규 추가 차단(기존 예외 경로 `af-skills-sync/tests/common/mod.rs`는 제거 시 `exclude_globs` 삭제).
     10. `no-rust-clippy-allow` (`diff_token_ratchet`, `ratchet_diff`, `net_delta=false`): `server-rs/crates/**/*.rs`에 `#[allow(clippy::`·`#![allow(clippy::` 신규 추가 차단(기존 예외 경로 `room_runner.rs`·`rooms.rs`는 정리 시 `exclude_globs` 삭제).
   - **지금 규칙 목록:** 위 10개는 도입 당시 규칙이다. 지금 목록과 예외 경로의 정본은 `.agent-flow/arch-rules.toml`이다.
-  - **CI Stage 9 강제 (`tools/check-adr-ci.sh`)**: Stage 9에 `af-arch-lint check --repo-root "$REPO_ROOT" --config "$REPO_ROOT/.agent-flow/arch-rules.toml"`을 연결해 실행할 때마다 모든 규칙의 쌍 픽스처 증명과 규칙 검사를 fail-closed로 강제한다.
+  - **CI Stage 9 강제 (`tools/check-adr-ci.sh`)**: Stage 9는 `tools/arch-lint.sh` 캐시 실행기를 통해 `af-arch-lint check --repo-root "$REPO_ROOT" --config "$REPO_ROOT/.agent-flow/arch-rules.toml"`을 실행해 모든 규칙의 쌍 픽스처 증명과 규칙 검사를 fail-closed로 강제한다.
+  - **내장 그래프 추출기 가속 (`#157`)**: `af-arch-lint rust-module-graph`가 병렬 스캔과 압축 JSON(`,`/`:`, `MAX_ADAPTER_STDOUT_BYTES` 8 MiB 상한 유지) 출력을 제공한다. `.agent-flow/checks/rust-module-graph.sh`는 `$AF_ARCH_LINT_BIN`이 있으면 Rust 경로를 호출하고, 없으면 기존 Python 구현으로 폴백한다. 단독 실행 경로가 은퇴되면 Python 폴백을 제거한다.
   - **후속 구조 이동 분할**: `desk-gpui` 미사용 코드 정리, `desk-gpui` 기능별 디렉터리 이동, `routes_batch1..4` 도메인 이동은 규칙 도입 PR과 분리된 순수 구조 PR로 후속 진행한다.
 - **불변식**:
   - 어댑터는 `AF_ARCH_MODE` 같은 모드 분기를 두지 않으며, 쌍 픽스처 중 하나라도 실패하면 `exit 2`로 즉시 차단된다.

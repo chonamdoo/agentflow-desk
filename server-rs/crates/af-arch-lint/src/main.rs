@@ -21,6 +21,7 @@ use af_arch_lint::check::{
 };
 use af_arch_lint::glob::normalize_posix_path;
 use af_arch_lint::routing_boundary::{ROUTING_BOUNDARY_RULE_ID, run_routing_boundary_check};
+use af_arch_lint::rust_module_graph::{build_rust_module_graph, format_graph_payload_sorted_json};
 use af_arch_lint::schema::validate_config;
 use af_arch_lint::toml_io::parse_rules_toml;
 use serde_json::json;
@@ -40,6 +41,7 @@ fn main() -> ExitCode {
         "agy-check" => cmd_agy_check(&args[1..]),
         "gpui-modal-ids" if args.len() == 1 => modal_close::run(),
         "routing-check" => cmd_routing_check(&args[1..]),
+        "rust-module-graph" => cmd_rust_module_graph(&args[1..]),
         other => {
             eprintln!("af-arch-lint: unknown subcommand '{other}'");
             print_usage();
@@ -746,6 +748,28 @@ fn cmd_routing_check(args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_rust_module_graph(args: &[String]) -> ExitCode {
+    let (target_dir, extra_roots) = if let Some((last, rest)) = args.split_last() {
+        (PathBuf::from(last), rest.to_vec())
+    } else {
+        let dir = env::var("AF_ARCH_TARGET_DIR")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| ".".to_string());
+        (PathBuf::from(dir), Vec::new())
+    };
+    match build_rust_module_graph(&target_dir, &extra_roots) {
+        Ok(payload) => {
+            println!("{}", format_graph_payload_sorted_json(&payload));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("af-arch-lint rust-module-graph: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn print_usage() {
     eprintln!("Usage:");
     eprintln!(
@@ -763,4 +787,5 @@ fn print_usage() {
     );
     eprintln!("  af-arch-lint gpui-modal-ids < sources.json");
     eprintln!("  af-arch-lint routing-check [--rule <id>] [--strict] [<target_dir>]");
+    eprintln!("  af-arch-lint rust-module-graph [<extra_root>...] [<target_dir>]");
 }

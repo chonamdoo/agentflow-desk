@@ -33,6 +33,30 @@ UPPER_CONST_RE = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Z][A-Z0-9]*_[A-Z0
 WEB_COUNT_RE = re.compile(r"(?:expect\(\s*totalVarRefs\s*\)\s*\.toBe\(\s*[1-9]\d*\s*,?\s*\)|totalVarRefs\s*===\s*[1-9]\d*)")
 MACRO_OPEN_RE = re.compile(r"\s*!\s*[(\[{]")
 RUST_CHAR_LIT_RE = re.compile(r"b?'(?:\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f_]+\}|.)|[^'\\\n])'")
+BLOCK_TOK_RE = re.compile(r"/\*|\*/")
+RUST_STRIP_RE = re.compile(
+    r"//[^\n]*"
+    r"|/\*"
+    r"|(?<![A-Za-z0-9_])b?'(?:\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f_]+\}|.)|[^'\\\n])'"
+    r"|(?<![A-Za-z0-9_])(?:b|c)?r(#*)\""
+    r"|\"(?:\\[\s\S]|[^\"\\])*(?:\"|$)"
+)
+RUST_MACRO_SCAN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:b?'(?:\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f_]+\}|.)|[^'\\\n])'|(?:b|c)?r(#*)\"|(include_str|assert_eq)(?=\s*!\s*[(\[{]))"
+    r"|\"(?:\\[\s\S]|[^\"\\])*(?:\"|$)"
+)
+RUST_INNER_SKIP_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:b?'(?:\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f_]+\}|.)|[^'\\\n])'|(?:b|c)?r(#*)\")"
+    r"|\"(?:\\[\s\S]|[^\"\\])*(?:\"|$)"
+    r"|[(\[{)\]}]"
+)
+JS_COMMENT_RE = re.compile(r"//[^\n\u2028\u2029]*|/\*[\s\S]*?(?:\*/|$)")
+LINE_BREAK_RE = re.compile(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
+
+def _blank_keep_nl(seg: str) -> str:
+    if "\n" not in seg:
+        return " " * len(seg)
+    return "\n".join(" " * len(part) for part in seg.split("\n"))
 
 def is_fixture_path_literal(s: str) -> bool:
     norm = posixpath.normpath(s.replace("\\", "/")).lower()
@@ -50,152 +74,94 @@ def match_rust_char_literal(src: str, i: int) -> int:
     return -1
 
 def strip_rust_comments_keep_lines(src: str) -> str:
+    if "//" not in src and "/*" not in src:
+        return src
     out = []
-    i, n = 0, len(src)
-    while i < n:
-        c = src[i]
-        if c == "/" and i + 1 < n and src[i + 1] == "/":
-            while i < n and src[i] != "\n":
-                out.append(" ")
-                i += 1
-            continue
-        if c == "/" and i + 1 < n and src[i + 1] == "*":
+    pos = 0
+    n = len(src)
+    while pos < n:
+        m = RUST_STRIP_RE.search(src, pos)
+        if m is None:
+            out.append(src[pos:])
+            break
+        start = m.start()
+        if start > pos:
+            out.append(src[pos:start])
+        tok = m.group(0)
+        if tok.startswith("//"):
+            out.append(" " * len(tok))
+            pos = m.end()
+        elif tok == "/*":
             depth = 1
-            out.append("  ")
-            i += 2
-            while i < n and depth > 0:
-                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
-                    depth += 1
-                    out.append("  ")
-                    i += 2
-                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
-                    depth -= 1
-                    out.append("  ")
-                    i += 2
-                else:
-                    out.append("\n" if src[i] == "\n" else " ")
-                    i += 1
-            continue
-        char_end = match_rust_char_literal(src, i)
-        if char_end != -1:
-            out.append(src[i:char_end])
-            i = char_end
-            continue
-        if c in ("r", "b", "c") and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
-            j = i + 1 if c == "r" else (i + 2 if i + 1 < n and src[i + 1] == "r" else -1)
-            if j != -1 and j < n:
-                hashes = 0
-                while j < n and src[j] == "#":
-                    hashes += 1
-                    j += 1
-                if j < n and src[j] == '"':
-                    end_delim = '"' + "#" * hashes
-                    k = src.find(end_delim, j + 1)
-                    if k == -1:
-                        out.append(src[i:])
-                        break
-                    out.append(src[i : k + len(end_delim)])
-                    i = k + len(end_delim)
-                    continue
-        if c == '"':
-            out.append(c)
-            i += 1
-            while i < n:
-                ch = src[i]
-                out.append(ch)
-                i += 1
-                if ch == "\\" and i < n:
-                    out.append(src[i])
-                    i += 1
-                elif ch == '"':
+            j = m.end()
+            while depth > 0:
+                bm = BLOCK_TOK_RE.search(src, j)
+                if bm is None:
+                    j = n
                     break
-            continue
-        out.append(c)
-        i += 1
+                if bm.group(0) == "/*":
+                    depth += 1
+                else:
+                    depth -= 1
+                j = bm.end()
+            out.append(_blank_keep_nl(src[start:j]))
+            pos = j
+        elif m.group(1) is not None:
+            hashes = m.group(1)
+            end_delim = '"' + "#" * len(hashes)
+            k = src.find(end_delim, m.end())
+            j = n if k == -1 else k + len(end_delim)
+            out.append(src[start:j])
+            pos = j
+        else:
+            out.append(tok)
+            pos = m.end()
     return "".join(out)
 
 def iter_rust_macro_calls(cleaned: str, macro_names):
     n = len(cleaned)
-    i = 0
-    while i < n:
-        c = cleaned[i]
-        char_end = match_rust_char_literal(cleaned, i)
-        if char_end != -1:
-            i = char_end
+    pos = 0
+    while pos < n:
+        m = RUST_MACRO_SCAN_RE.search(cleaned, pos)
+        if m is None:
+            break
+        if m.group(1) is not None:
+            end_delim = '"' + "#" * len(m.group(1))
+            k = cleaned.find(end_delim, m.end())
+            pos = n if k == -1 else k + len(end_delim)
             continue
-        if c in ("r", "b", "c") and (i == 0 or not (cleaned[i - 1].isalnum() or cleaned[i - 1] == "_")):
-            j = i + 1 if c == "r" else (i + 2 if i + 1 < n and cleaned[i + 1] == "r" else -1)
-            if j != -1 and j < n:
-                hashes = 0
-                while j < n and cleaned[j] == "#":
-                    hashes += 1
-                    j += 1
-                if j < n and cleaned[j] == '"':
-                    end_delim = '"' + "#" * hashes
-                    k = cleaned.find(end_delim, j + 1)
-                    i = n if k == -1 else k + len(end_delim)
-                    continue
-        if c == '"':
-            i += 1
-            while i < n:
-                ch = cleaned[i]
-                i += 1
-                if ch == "\\" and i < n:
-                    i += 1
-                elif ch == '"':
-                    break
+        name = m.group(2)
+        if name is None:
+            pos = m.end()
             continue
-        matched = None
-        if i == 0 or not (cleaned[i - 1].isalnum() or cleaned[i - 1] == "_"):
-            for name in macro_names:
-                if cleaned.startswith(name, i):
-                    opened = MACRO_OPEN_RE.match(cleaned, i + len(name))
-                    if opened:
-                        matched = (name, opened.end())
-                        break
-        if matched is not None:
-            name, start = matched
-            depth = 1
-            j = start
-            while j < n and depth > 0:
-                ch = cleaned[j]
-                inner_char_end = match_rust_char_literal(cleaned, j)
-                if inner_char_end != -1:
-                    j = inner_char_end
-                    continue
-                if ch in ("r", "b", "c") and (j == 0 or not (cleaned[j - 1].isalnum() or cleaned[j - 1] == "_")):
-                    k = j + 1 if ch == "r" else (j + 2 if j + 1 < n and cleaned[j + 1] == "r" else -1)
-                    if k != -1 and k < n:
-                        hashes = 0
-                        while k < n and cleaned[k] == "#":
-                            hashes += 1
-                            k += 1
-                        if k < n and cleaned[k] == '"':
-                            end_delim = '"' + "#" * hashes
-                            m = cleaned.find(end_delim, k + 1)
-                            j = n if m == -1 else m + len(end_delim)
-                            continue
-                if ch == '"':
-                    j += 1
-                    while j < n:
-                        sc = cleaned[j]
-                        j += 1
-                        if sc == "\\" and j < n:
-                            j += 1
-                        elif sc == '"':
-                            break
-                    continue
-                if ch in "([{":
-                    depth += 1
-                elif ch in ")]}":
-                    depth -= 1
-                j += 1
-            if depth == 0:
-                line_no = cleaned.count("\n", 0, i) + 1
-                yield name, line_no, cleaned[start : j - 1]
-                i = j
+        opened = MACRO_OPEN_RE.match(cleaned, m.end())
+        if opened is None:
+            pos = m.end()
+            continue
+        start = opened.end()
+        depth = 1
+        j = start
+        while j < n and depth > 0:
+            im = RUST_INNER_SKIP_RE.search(cleaned, j)
+            if im is None:
+                j = n
+                break
+            if im.group(1) is not None:
+                end_delim = '"' + "#" * len(im.group(1))
+                k = cleaned.find(end_delim, im.end())
+                j = n if k == -1 else k + len(end_delim)
                 continue
-        i += 1
+            itok = im.group(0)
+            if itok in ("(", "[", "{"):
+                depth += 1
+            elif itok in (")", "]", "}"):
+                depth -= 1
+            j = im.end()
+        if depth == 0:
+            yield name, m.start(), cleaned[start : j - 1]
+            pos = j
+        else:
+            pos = m.end()
 
 def extract_rust_string_literals(expr: str):
     lits = []
@@ -341,11 +307,12 @@ for root_rel in ("server-rs/crates", "experiments/desk-gpui/crates"):
         if "include_str" not in raw and "assert_eq" not in raw:
             continue
         cleaned = strip_rust_comments_keep_lines(raw)
-        for name, line_no, inner in iter_rust_macro_calls(cleaned, ("include_str", "assert_eq")):
+        for name, macro_pos, inner in iter_rust_macro_calls(cleaned, ("include_str", "assert_eq")):
             if name == "include_str":
                 lits = extract_rust_string_literals(inner)
                 joined = "".join(lits)
                 if any(lit.endswith(SRC_EXTS) for lit in lits) and not is_fixture_path_literal(joined):
+                    line_no = cleaned.count("\n", 0, macro_pos) + 1
                     norm = " ".join(inner.split())
                     add(
                         rel,
@@ -355,6 +322,8 @@ for root_rel in ("server-rs/crates", "experiments/desk-gpui/crates"):
                         "source-file include_str! in test belongs in af-arch-lint rather than a unit/integration test",
                     )
             else:
+                if '"' not in inner:
+                    continue
                 args = split_top_level_args(inner)
                 if len(args) < 2:
                     continue
@@ -362,6 +331,7 @@ for root_rel in ("server-rs/crates", "experiments/desk-gpui/crates"):
                 if (UPPER_CONST_RE.match(lhs) and is_rust_string_literal_expr(rhs)) or (
                     is_rust_string_literal_expr(lhs) and UPPER_CONST_RE.match(rhs)
                 ):
+                    line_no = cleaned.count("\n", 0, macro_pos) + 1
                     norm = f"{lhs}=={rhs}"
                     add(
                         rel,
@@ -381,33 +351,11 @@ if web_root.is_dir():
             raw = path.read_text("utf-8", errors="ignore")
             if "totalVarRefs" not in raw:
                 continue
-            in_block = False
-            code_lines = []
-            for line in raw.splitlines():
-                code_chars = []
-                i, n = 0, len(line)
-                while i < n:
-                    if in_block:
-                        if line[i : i + 2] == "*/":
-                            in_block = False
-                            i += 2
-                        else:
-                            i += 1
-                        continue
-                    if line[i : i + 2] == "//":
-                        break
-                    if line[i : i + 2] == "/*":
-                        in_block = True
-                        i += 2
-                        continue
-                    code_chars.append(line[i])
-                    i += 1
-                code_lines.append("".join(code_chars))
-            code = "\n".join(code_lines)
+            code = JS_COMMENT_RE.sub(lambda m: "".join(LINE_BREAK_RE.findall(m.group(0))), raw)
             for m in WEB_COUNT_RE.finditer(code):
                 add(
                     rel,
-                    code.count("\n", 0, m.start()) + 1,
+                    len(LINE_BREAK_RE.findall(code, 0, m.start())) + 1,
                     "total-var-refs",
                     " ".join(m.group(0).split()),
                     "brittle totalVarRefs exact-count snapshot is forbidden",
