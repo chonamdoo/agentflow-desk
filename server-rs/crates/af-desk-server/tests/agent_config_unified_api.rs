@@ -486,7 +486,7 @@ async fn unified_instructions_crud_files_diff_and_sync_cli() {
     assert_eq!(st, StatusCode::OK, "sync-cli: {sync_resp}");
     assert_eq!(sync_resp["ok"], false);
     let outcomes = sync_resp["outcomes"].as_array().expect("outcomes");
-    assert_eq!(outcomes.len(), 3);
+    assert_eq!(outcomes.len(), 4);
     let claude_out = outcomes
         .iter()
         .find(|o| o["root"] == "claude")
@@ -540,11 +540,10 @@ async fn unified_instructions_crud_files_diff_and_sync_cli() {
         "DO_NOT_OVERWRITE"
     );
 
-    let agy_out = outcomes
-        .iter()
-        .find(|o| o["root"] == "agy")
-        .expect("agy outcome");
-    assert_eq!(agy_out["status"], "skipped");
+    for root in ["agy", "grok"] {
+        let outcome = outcomes.iter().find(|o| o["root"] == root).unwrap();
+        assert_eq!(outcome["status"], "skipped", "{outcome}");
+    }
 
     let (st, del_proj) = http_req(
         port,
