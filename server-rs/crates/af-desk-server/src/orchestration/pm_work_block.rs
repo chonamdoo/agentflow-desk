@@ -383,6 +383,21 @@ pub fn reviewer_warnings_from_report(report: &Value) -> Vec<Value> {
     warnings
 }
 
+const PROVIDER_RETRY_CMD: &str = "`af policy override provider_retry.max <n> --worktree <경로> --run <id>`·`af continue --worktree <경로>`";
+const PROVIDER_RETRY_RECOVERY_GUIDE: &str = "`af policy override provider_retry.max <n> --worktree <경로> --run <id>`·`af continue --worktree <경로>`(<n>: 현재 제외·오류 수 이상·override_max 이하).";
+const MAX_REVIEW_EVIDENCE_CHARS: usize = 44;
+
+fn clip_chars(text: &str, max: usize) -> String {
+    let mut iter = text.chars();
+    let clipped: String = iter.by_ref().take(max).collect();
+    if iter.next().is_some() {
+        let head: String = clipped.chars().take(max.saturating_sub(1)).collect();
+        format!("{head}…")
+    } else {
+        clipped
+    }
+}
+
 pub fn review_unavailable_block(diagnosis: &ReviewUnavailableDiagnosis) -> WorkBlock {
     let reviewer = redact_diagnostic_text(diagnosis.reviewer.trim());
     let reviewer = if reviewer.is_empty() {
@@ -390,20 +405,30 @@ pub fn review_unavailable_block(diagnosis: &ReviewUnavailableDiagnosis) -> WorkB
     } else {
         reviewer
     };
-    let detail = diagnosis
+    let evidence = diagnosis
         .evidence
         .as_deref()
         .map(str::trim)
         .filter(|text| !text.is_empty())
-        .map(|text| format!(" ({})", redact_diagnostic_text(text)))
-        .unwrap_or_default();
+        .map(|text| clip_chars(&redact_diagnostic_text(text), MAX_REVIEW_EVIDENCE_CHARS));
     let text = if diagnosis.cause == "not_authenticated" {
+        let detail = evidence
+            .as_deref()
+            .map(|text| format!(" ({text})"))
+            .unwrap_or_default();
         format!(
-            "{reviewer} 리뷰어 인증이 필요해요. 인증 해결 후 `af policy override provider_retry.max <n>` 및 `af continue`를 실행해 주세요. 리뷰어는 로그인 파일이 없는 격리된 HOME에서 실행됩니다.{detail}"
+            "{reviewer} 리뷰어 인증이 필요해요(호스트 로그인 파일 미사용). 인증 해결 후 {PROVIDER_RETRY_RECOVERY_GUIDE}{detail}"
         )
     } else {
         let cause = redact_diagnostic_text(diagnosis.cause.trim());
-        format!("{reviewer} 리뷰어가 결과를 내지 못해 막혔어요({cause}).{detail}")
+        match evidence {
+            Some(detail) => format!(
+                "{reviewer} 리뷰어 막힘({cause}: {detail}). 원인 해결 후 {PROVIDER_RETRY_CMD}."
+            ),
+            None => format!(
+                "{reviewer} 리뷰어가 결과를 내지 못해 막혔어요({cause}). 원인 해결 후 {PROVIDER_RETRY_RECOVERY_GUIDE}"
+            ),
+        }
     };
     WorkBlock {
         reason: RUN_BLOCKED,
@@ -420,15 +445,14 @@ pub fn provider_block_to_work_block(
         return review_unavailable_block(diag);
     }
     let text = match block.category.as_str() {
-        "auth" => {
-            "제공자 또는 리뷰어 인증이 필요해요. 인증 해결 후 `af policy override provider_retry.max <n>` 및 `af continue`를 실행해 주세요. 리뷰어는 로그인 파일이 없는 격리된 HOME에서 실행됩니다."
-                .to_string()
-        }
-        "model_not_found" => {
-            "지정한 모델을 찾을 수 없어 실행이 막혔어요. 모델 설정을 확인해 주세요.".to_string()
-        }
+        "auth" => format!(
+            "제공자·리뷰어 인증이 필요해요(호스트 로그인 파일 미사용). 인증 해결 후 {PROVIDER_RETRY_RECOVERY_GUIDE}"
+        ),
+        "model_not_found" => format!(
+            "지정한 모델을 찾을 수 없어 막혔어요. 원인 해결 후 모델 확인 뒤 {PROVIDER_RETRY_RECOVERY_GUIDE}"
+        ),
         other => format!(
-            "제공자를 사용할 수 없어 실행이 막혔어요({}). 인증 해결 후 `af policy override provider_retry.max <n>` 및 `af continue`를 실행해 주세요.",
+            "제공자를 사용할 수 없어 막혔어요({}). 원인 해결 후 {PROVIDER_RETRY_RECOVERY_GUIDE}",
             redact_diagnostic_text(other)
         ),
     };
