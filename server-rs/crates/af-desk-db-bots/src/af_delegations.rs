@@ -1741,6 +1741,81 @@ impl BotsDb<'_> {
         })
     }
 
+    pub fn mark_cancelled_af_delegation_abort_unknown(
+        &self,
+        delegation_id: &str,
+        reason: &str,
+    ) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let changed = tx.execute(
+                    "UPDATE af_delegations
+                     SET receipt_json = json_set(
+                             COALESCE(receipt_json, '{}'),
+                             '$.afAbort', 'unknown',
+                             '$.afAbortReason', ?2,
+                             '$.verificationPending', json('false'),
+                             '$.terminalStatus', 'cancelled'
+                         )
+                     WHERE delegation_id = ?1
+                       AND status = 'CANCELLED'
+                       AND COALESCE(json_extract(receipt_json, '$.afAbort'), '') NOT IN ('ok', 'failed', 'unknown', 'pending')",
+                    params![delegation_id, reason],
+                )?;
+                if changed == 1 {
+                    let record = load_af_delegation_by_id(tx, delegation_id)?;
+                    append_event_on_conn(
+                        tx,
+                        Some(&record.repo_id),
+                        "af.delegation.updated",
+                        &json!({
+                            "delegationId": record.delegation_id,
+                            "requestId": record.request_id,
+                            "botId": record.bot_id,
+                            "repoId": record.repo_id,
+                            "afRunId": record.af_run_id,
+                            "status": record.status,
+                            "afAbort": "unknown",
+                        }),
+                    )?;
+                }
+                Ok(changed == 1)
+            })
+        })
+    }
+
+    pub fn list_cancelled_workflow_af_delegations_needing_abort(
+        &self,
+    ) -> Result<Vec<AfDelegationRecord>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT d.delegation_id, d.request_id, d.bot_id, d.run_id,
+                        d.step_id, d.repo_id, d.task_sha256,
+                        d.repeat_failed_task_key, d.taint, d.af_run_id,
+                        d.status, d.observed_at, d.run_done_event_sha256,
+                        d.tamper_verdict_sha256, d.receipt_json
+                 FROM workflow_af_delegations AS l
+                 JOIN workflow_runs AS r
+                   ON r.workflow_run_id = l.workflow_run_id
+                 JOIN af_delegations AS d
+                   ON d.delegation_id = l.delegation_id
+                  AND d.bot_id = r.bot_id
+                 WHERE r.status = 'CANCELLED'
+                   AND d.status IN ('PENDING', 'SUBMITTED', 'RUNNING', 'NEEDS_YOU', 'CANCELLED')
+                   AND COALESCE(json_extract(d.receipt_json, '$.afAbort'), '') NOT IN ('ok', 'failed', 'unknown')
+                   AND (
+                       (d.af_run_id IS NOT NULL AND trim(d.af_run_id) != '')
+                       OR d.start_attempted = 1
+                   )
+                 ORDER BY l.created_at ASC, l.delegation_id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], map_af_delegation_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
     pub fn list_af_delegations_pending_abort(&self) -> Result<Vec<AfDelegationRecord>, DbError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(

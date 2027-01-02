@@ -1923,6 +1923,7 @@ gates:
   - 위임 단계는 §26.2 위임 완료 검증의 조건 1–3을 통과한 동일 `af_run_id`, 저장소, 단계의 `DONE_VERIFIED`와 유효한 `af_run_seals`를 같은 트랜잭션에서 확인할 때만 한 번 완료한다. 이후 다음 단계를 실행하거나 마지막 단계이면 `SUCCEEDED`로 전이한다. 다른 실행·저장소·단계·이전 세대에서 도착한 늦은 증거는 무시하고 현재 실행의 `RUNNING` 상태를 유지한다. 현재 실행의 완료 증거 누락·변조 판정 실패·봉인 해시 불일치·봉인 누락은 `FAILED`로 종결한다.
   - 정의 변경·상태 손상으로 무효화된 `NEEDS_YOU` 실행은 소유자 취소만 허용하고 늦게 도착한 `DONE_VERIFIED`·봉인은 무시한다. 종결 이후 도착한 응답은 실행 상태를 변경하지 않는다. 과거 `SUCCEEDED` 기록은 재작성하지 않는다.
 - **놓친 워크플로 예약 건너뛰기(#5216, 소유자 결정 2027-01-02).** 봇 워크플로 예약(`type: "schedule"`)은 예정 시각에서 10분 넘게 지난 회차를 실행하지 않고 건너뛴다. 정확히 10분 늦은 회차는 실행하고, 그보다 늦으면 건너뛴다. 이 규칙은 봇 루틴의 `missedPolicy`와 자동화의 `catchUpMissed`에는 적용하지 않는다.
+- **워크플로 취소 뒤 `af abort` 완결(#5220).** 워크플로 취소 라우트가 `workflow_runs.status = 'CANCELLED'`를 커밋한 뒤의 연결 위임 중단 처리는 `tokio::spawn`으로 떼어 내어 요청 연결이 끊겨도 끝까지 실행하고, 라우트는 그 결과를 기다린 뒤 같은 응답을 돌려준다. 부팅 시 한 조회로 `workflow_runs.status = 'CANCELLED'`이고 위임이 중단되지 않은 행(`af_run_id`가 있거나 `start_attempted = 1`, `afAbort`가 `ok`·`failed`·`unknown`이 아님, `DONE_VERIFIED`·`FAILED` 제외)을 찾아 중단한다. `af_run_id`가 없으면 `af status --board`로 먼저 실행 ID를 찾고, 찾지 못하거나 프로젝트 경로가 없으면 `afAbort = 'unknown'`으로 남긴다. 부팅 중 `af status --board` 조회가 취소와 겹쳐 `transitioned = false`와 `CANCELLED`를 받으면 즉시 같은 중단 경로를 탄다. 취소되지 않은 워크플로, 봇이 직접 시작한 위임, 이미 `afAbort = 'ok'`인 위임은 건드리지 않으며, 같은 위임에 `af abort`를 동시에 두 번 부르지 않는다.
 
 ### 26.3 Desk 봇 `estop`과 코딩 `af` 중단의 비침범 (`M-07`, `F-05`, `F-06`)
 
@@ -6849,3 +6850,9 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | 2 | §54.10에 팀원 몫을 합치는 곳, Claude의 리더 몫과 팀원 몫을 가르는 법, 끊긴 턴을 되찾는 표시와 한계를 적었다. | `agy`와 Codex의 팀원 몫이 빠졌고, 끊긴 턴의 사용량은 이어 해도 오지 않는다. | `af-desk-server`(`af-desk-providers`, `af-desk-sessions`) |
 | 3 | §54.10의 Codex 누적 규칙에 늦은 값을 버리는 칸과 가르는 기준을 더했다. 스레드 ID를 읽지 못한 턴의 규칙을 적었다. | 늦은 작은 값을 다시 센 것으로 보면 같은 사용량을 두 번 센다. | `af-desk-db-usage` |
 | 4 | Codex 팀원 기록과 Grok `_x.ai/session/usage`의 `[미확인]`을 잰 값으로 바꿨다. | 모델을 부르지 않고 확인했다. | 문서만 |
+
+### 2027-01-02 · 워크플로 취소 뒤 `af abort` 완결 (#5220)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §26.2에 취소 라우트의 `tokio::spawn` 분리, 부팅 시 `workflow_runs = 'CANCELLED'` 미중단 위임 단일 조회 회수(`af_run_id` 미저장 `start_attempted = 1` 조회 포함), 부팅 조회 중 취소 경쟁(`transitioned = false && CANCELLED`) 즉시 중단 규칙을 적었다. | 취소 커밋 뒤 재시작, 요청 연결 끊김, 실행 ID 미저장·조회 경쟁에서 `af abort`가 빠지는 결함을 막기 위함이다(`abort_model.rs` 반례 0, 변이 4/4 검출). | `af-desk-db-bots`, `af-desk-db`, `af-desk-server` |

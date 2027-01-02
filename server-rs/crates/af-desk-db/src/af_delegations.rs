@@ -146,6 +146,22 @@ impl DeskDb {
         self.bots().list_active_af_delegations_for_resume()
     }
 
+    pub fn mark_cancelled_af_delegation_abort_unknown(
+        &self,
+        delegation_id: &str,
+        reason: &str,
+    ) -> Result<bool, DbError> {
+        self.bots()
+            .mark_cancelled_af_delegation_abort_unknown(delegation_id, reason)
+    }
+
+    pub fn list_cancelled_workflow_af_delegations_needing_abort(
+        &self,
+    ) -> Result<Vec<AfDelegationRecord>, DbError> {
+        self.bots()
+            .list_cancelled_workflow_af_delegations_needing_abort()
+    }
+
     pub fn list_af_delegations_pending_abort(&self) -> Result<Vec<AfDelegationRecord>, DbError> {
         self.bots().list_af_delegations_pending_abort()
     }

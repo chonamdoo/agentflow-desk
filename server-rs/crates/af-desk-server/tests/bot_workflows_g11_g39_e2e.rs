@@ -6057,7 +6057,8 @@ exit 0
             .first()
             .and_then(|d| d.af_run_id.as_deref())
             .is_some_and(|rid| rid == "af-run-cancel-abort")
-            && count_lines(&h.root.join("af-status.log")) > 0
+            && fs::read_to_string(h.root.join("af-status.log"))
+                .is_ok_and(|log| log.contains("--run af-run-cancel-abort"))
         {
             break;
         }
@@ -6262,6 +6263,863 @@ exit 0
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn workflow_cancel_boot_recovery_aborts_only_cancelled_unaborted_delegations() {
+    let h = TestHarness::start("wf-cancel-boot-rec", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-wf-cancel-boot").await;
+    let (repo, _head) = h.init_git_repo("repo-cancel-boot");
+    h.register_project("proj-wf-cancel-boot", "WF Cancel Boot", &repo)
+        .await;
+    let fake_af = format!(
+        r#"#!/bin/sh
+set -eu
+ROOT="{root}"
+cmd="${{1:-}}"
+shift || true
+if [ "$cmd" = "host" ] && [ "${{1:-}}" = "id" ]; then
+  printf '%s\n' '0190a1b2-c3d4-7e5f-8a9b-00000000f00d'
+  exit 0
+fi
+if [ "$cmd" = "state-root" ]; then
+  printf '{{"resolved":"{root}/state-root","source":"env"}}\n'
+  exit 0
+fi
+if [ "$cmd" = "start" ]; then
+  seq_file="$ROOT/start-seq"
+  seq=1
+  if [ -f "$seq_file" ]; then
+    seq=$(( $(cat "$seq_file") + 1 ))
+  fi
+  printf '%s' "$seq" > "$seq_file"
+  rid="af-run-boot-$seq"
+  printf '{{"run":"%s","branch":"af/%s","worktree":"{root}/wt-%s"}}\n' "$rid" "$rid" "$rid"
+  exit 0
+fi
+if [ "$cmd" = "abort" ]; then
+  printf '%s\n' "$*" >> "$ROOT/af-abort-boot.log"
+  exit 0
+fi
+if [ "$cmd" = "status" ]; then
+  run_arg=""
+  prev=""
+  for a in "$@"; do
+    if [ "$prev" = "--run" ]; then
+      run_arg="$a"
+      break
+    fi
+    prev="$a"
+  done
+  if [ -n "$run_arg" ]; then
+    printf '{{"schema":"af-board/1","project":{{"id":"proj-wf-cancel-boot"}},"runs":[{{"run":"%s","desired":"live","card_state":"RUNNING","branch":"af/%s","worktree":"{root}/wt-%s"}}]}}\n' "$run_arg" "$run_arg" "$run_arg"
+  else
+    printf '{{"schema":"af-board/1","project":{{"id":"proj-wf-cancel-boot"}},"runs":[]}}\n'
+  fi
+  exit 0
+fi
+exit 0
+"#,
+        root = h.root.display()
+    );
+    h.install_fake_af(&fake_af);
+    h.server
+        .set_test_delegation_poll_interval(Some(Duration::from_secs(30)));
+
+    let start_del = |wf_name: &str| {
+        let h_ref = &h;
+        let bot_id = bot_id.clone();
+        let wf_name = wf_name.to_string();
+        async move {
+            let wf_id = create_delegate_workflow(
+                h_ref,
+                &bot_id,
+                json!([{
+                    "kind": "delegate_af",
+                    "stepName": wf_name,
+                    "repoId": "proj-wf-cancel-boot",
+                    "taskSummary": format!("Boot test {wf_name}"),
+                    "outputKey": "af_out"
+                }]),
+            )
+            .await;
+            let (st, started) = h_ref
+                .req(
+                    Method::POST,
+                    &format!("/api/bots/{bot_id}/workflows/{wf_id}/run"),
+                    Some(json!({ "dryRun": false })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::CREATED, "{started}");
+            let run_id = started["workflowRun"]["workflowRunId"]
+                .as_str()
+                .expect("run id")
+                .to_string();
+            let hid = started["outcome"]["pendingHandoff"]["handoffId"]
+                .as_str()
+                .expect("handoff id")
+                .to_string();
+            let (st, approved) = h_ref
+                .req(
+                    Method::POST,
+                    &format!("/api/bots/workflows/{run_id}/handoffs/{hid}/complete"),
+                    Some(json!({ "approved": true, "generation": 1 })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::OK, "{approved}");
+            run_id
+        }
+    };
+
+    let run_a = start_del("impl_a").await;
+    let run_b = start_del("impl_b").await;
+    let run_c = start_del("impl_c").await;
+
+    let db = h.open_db();
+    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    let (del_a_id, del_a_run, del_b_id, del_b_run, del_c_id, del_c_run) = loop {
+        let dels = db
+            .list_af_delegations(Some("proj-wf-cancel-boot"), Some(&bot_id))
+            .expect("list dels");
+        let bound: Vec<_> = dels
+            .iter()
+            .filter_map(|d| d.af_run_id.as_deref().map(|r| (d, r)))
+            .collect();
+        if bound.len() == 3 {
+            let find_for = |wf_run_id: &str| {
+                bound
+                    .iter()
+                    .find(|(d, _)| {
+                        d.receipt_json
+                            .as_ref()
+                            .and_then(|v| v.get("originWorkflowRunId"))
+                            .and_then(Value::as_str)
+                            == Some(wf_run_id)
+                    })
+                    .map(|(d, r)| (d.delegation_id.clone(), (*r).to_string()))
+                    .expect("delegation for workflow run")
+            };
+            let (da, ra) = find_for(&run_a);
+            let (db_id, rb) = find_for(&run_b);
+            let (dc, rc) = find_for(&run_c);
+            break (da, ra, db_id, rb, dc, rc);
+        }
+        assert!(
+            Instant::now() < ready_deadline,
+            "all 3 delegations must record af_run_id: {dels:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    drop(db);
+
+    let TestHarness {
+        server,
+        data_dir,
+        discovery_home,
+        discovery_bin,
+        lock_home,
+        root,
+    } = h;
+    server.shutdown().await;
+    let db = DeskDb::open(
+        &data_dir.join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open db");
+    db.cancel_workflow_run(&run_a)
+        .expect("commit workflow cancel only for run_a");
+    db.cancel_workflow_run(&run_c)
+        .expect("commit workflow cancel for run_c");
+    db.update_af_delegation_status(&af_desk_db::UpdateAfDelegationStatusInput {
+        delegation_id: del_c_id.clone(),
+        status: af_desk_db::AF_DELEGATION_STATUS_CANCELLED.to_string(),
+        af_run_id: Some(del_c_run.clone()),
+        run_done_event_sha256: None,
+        tamper_verdict_sha256: None,
+        receipt_json: Some(json!({
+            "afRunId": del_c_run,
+            "terminalStatus": "cancelled",
+            "afAbort": "ok",
+            "originKind": "workflow",
+            "originBotId": bot_id,
+            "originWorkflowRunId": run_c
+        })),
+    })
+    .expect("mark del_c already aborted ok");
+    let before_a = db.get_af_delegation(&del_a_id).expect("del_a before boot");
+    assert_eq!(before_a.status, "RUNNING");
+    assert!(
+        before_a
+            .receipt_json
+            .as_ref()
+            .and_then(|v| v.get("afAbort"))
+            .is_none()
+    );
+    drop(db);
+
+    let h = TestHarness::start_in_dirs(
+        root,
+        lock_home,
+        data_dir,
+        discovery_home,
+        discovery_bin,
+        HostMode::Normal,
+    )
+    .await;
+    let db = h.open_db();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let rec_a = db.get_af_delegation(&del_a_id).expect("get del_a");
+        if rec_a.status == "CANCELLED"
+            && rec_a
+                .receipt_json
+                .as_ref()
+                .and_then(|v| v.get("afAbort"))
+                .and_then(Value::as_str)
+                == Some("ok")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "boot recovery must abort cancelled workflow delegation: {rec_a:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let rec_b = db.get_af_delegation(&del_b_id).expect("get del_b");
+    assert_ne!(
+        rec_b.status, "CANCELLED",
+        "non-cancelled workflow delegation must not be cancelled on boot: {rec_b:?}"
+    );
+    assert!(
+        rec_b
+            .receipt_json
+            .as_ref()
+            .and_then(|v| v.get("afAbort"))
+            .is_none(),
+        "non-cancelled workflow delegation must not record afAbort: {rec_b:?}"
+    );
+    let _ = run_b;
+    let abort_log =
+        fs::read_to_string(h.root.join("af-abort-boot.log")).expect("af-abort-boot.log");
+    let abort_lines: Vec<&str> = abort_log
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(
+        abort_lines.len(),
+        1,
+        "boot recovery must abort exactly once: {abort_log}"
+    );
+    assert!(
+        abort_lines[0].contains(&format!("--run {del_a_run}"))
+            && abort_lines[0].contains("--cause user")
+            && !abort_log.contains(&del_b_run)
+            && !abort_log.contains(&del_c_run),
+        "unexpected af-abort-boot.log: {abort_log}"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn workflow_cancel_survives_client_disconnect_during_af_abort() {
+    let h = TestHarness::start("wf-cancel-disconnect", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-wf-cancel-disc").await;
+    let (repo, _head) = h.init_git_repo("repo-cancel-disc");
+    h.register_project("proj-wf-cancel-disc", "WF Cancel Disc", &repo)
+        .await;
+    let fake_af = format!(
+        r#"#!/bin/sh
+set -eu
+ROOT="{root}"
+cmd="${{1:-}}"
+shift || true
+if [ "$cmd" = "host" ] && [ "${{1:-}}" = "id" ]; then
+  printf '%s\n' '0190a1b2-c3d4-7e5f-8a9b-00000000f00d'
+  exit 0
+fi
+if [ "$cmd" = "state-root" ]; then
+  printf '{{"resolved":"{root}/state-root","source":"env"}}\n'
+  exit 0
+fi
+if [ "$cmd" = "start" ]; then
+  printf '{{"run":"af-run-cancel-disc","branch":"af/af-run-cancel-disc","worktree":"{root}/wt-cancel-disc"}}\n'
+  exit 0
+fi
+if [ "$cmd" = "abort" ]; then
+  touch "$ROOT/abort-entered"
+  while [ ! -f "$ROOT/abort-release" ]; do
+    sleep 0.02
+  done
+  printf '%s\n' "$*" >> "$ROOT/af-abort-disc.log"
+  exit 0
+fi
+if [ "$cmd" = "status" ]; then
+  printf '{{"schema":"af-board/1","project":{{"id":"proj-wf-cancel-disc"}},"runs":[{{"run":"af-run-cancel-disc","desired":"live","card_state":"RUNNING","branch":"af/af-run-cancel-disc","worktree":"{root}/wt-cancel-disc"}}]}}\n'
+  exit 0
+fi
+exit 0
+"#,
+        root = h.root.display()
+    );
+    h.install_fake_af(&fake_af);
+    h.server
+        .set_test_delegation_poll_interval(Some(Duration::from_secs(30)));
+
+    let wf_id = create_delegate_workflow(
+        &h,
+        &bot_id,
+        json!([{
+            "kind": "delegate_af",
+            "stepName": "implement",
+            "repoId": "proj-wf-cancel-disc",
+            "taskSummary": "Survive disconnect",
+            "outputKey": "af_out"
+        }]),
+    )
+    .await;
+    let (st, started) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}/run"),
+            Some(json!({ "dryRun": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{started}");
+    let run_id = started["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("run id")
+        .to_string();
+    let hid = started["outcome"]["pendingHandoff"]["handoffId"]
+        .as_str()
+        .expect("handoff id")
+        .to_string();
+    let (st, approved) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/workflows/{run_id}/handoffs/{hid}/complete"),
+            Some(json!({ "approved": true, "generation": 1 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{approved}");
+
+    let db = h.open_db();
+    let start_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let dels = db
+            .list_af_delegations(Some("proj-wf-cancel-disc"), Some(&bot_id))
+            .expect("list dels");
+        if dels
+            .first()
+            .and_then(|d| d.af_run_id.as_deref())
+            .is_some_and(|rid| rid == "af-run-cancel-disc")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < start_deadline,
+            "delegate_af must record af_run_id before cancel: {dels:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let port = h.port();
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/bots/workflows/{run_id}/cancel"))
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .body(Full::new(bytes::Bytes::new()))
+        .expect("build cancel request");
+    let req_task = tokio::spawn(async move { sender.send_request(req).await });
+
+    let enter_deadline = Instant::now() + Duration::from_secs(5);
+    while !h.root.join("abort-entered").exists() {
+        assert!(
+            Instant::now() < enter_deadline,
+            "af abort was never entered"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    conn_task.abort();
+    let _ = req_task.await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    fs::write(h.root.join("abort-release"), "go").expect("release af abort");
+
+    let abort_deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let dels = db
+            .list_af_delegations(Some("proj-wf-cancel-disc"), Some(&bot_id))
+            .expect("list dels after disconnect");
+        if dels.len() == 1
+            && dels[0].status == "CANCELLED"
+            && dels[0]
+                .receipt_json
+                .as_ref()
+                .and_then(|v| v.get("afAbort"))
+                .and_then(Value::as_str)
+                == Some("ok")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < abort_deadline,
+            "af abort must finish even if cancel HTTP connection closes: {dels:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let abort_log =
+        fs::read_to_string(h.root.join("af-abort-disc.log")).expect("af-abort-disc.log");
+    let abort_lines: Vec<&str> = abort_log
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(
+        abort_lines.len(),
+        1,
+        "detached cancel abort must run exactly once: {abort_log}"
+    );
+    assert!(
+        abort_lines[0].contains("--run af-run-cancel-disc")
+            && abort_lines[0].contains("--cause user"),
+        "unexpected af-abort-disc.log: {abort_log}"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn workflow_cancel_before_run_id_start_attempted_recovers_on_boot() {
+    let h = TestHarness::start("wf-cancel-no-rid-boot", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-wf-cancel-norid").await;
+    let (repo, _head) = h.init_git_repo("repo-cancel-norid");
+    h.register_project("proj-wf-cancel-norid", "WF Cancel NoRid", &repo)
+        .await;
+    let fake_af = format!(
+        r#"#!/bin/sh
+set -eu
+ROOT="{root}"
+cmd="${{1:-}}"
+shift || true
+if [ "$cmd" = "host" ] && [ "${{1:-}}" = "id" ]; then
+  printf '%s\n' '0190a1b2-c3d4-7e5f-8a9b-00000000f00d'
+  exit 0
+fi
+if [ "$cmd" = "state-root" ]; then
+  printf '{{"resolved":"{root}/state-root","source":"env"}}\n'
+  exit 0
+fi
+if [ "$cmd" = "start" ]; then
+  touch "$ROOT/start-entered"
+  while [ ! -f "$ROOT/start-release" ]; do
+    sleep 0.02
+  done
+  exit 1
+fi
+if [ "$cmd" = "status" ]; then
+  if [ -f "$ROOT/board-meta.json" ]; then
+    cat "$ROOT/board-meta.json"
+  else
+    printf '{{"schema":"af-board/1","project":{{"id":"proj-wf-cancel-norid"}},"runs":[]}}\n'
+  fi
+  exit 0
+fi
+if [ "$cmd" = "abort" ]; then
+  printf '%s\n' "$*" >> "$ROOT/af-abort-norid.log"
+  exit 0
+fi
+exit 0
+"#,
+        root = h.root.display()
+    );
+    h.install_fake_af(&fake_af);
+
+    let wf_id = create_delegate_workflow(
+        &h,
+        &bot_id,
+        json!([{
+            "kind": "delegate_af",
+            "stepName": "implement",
+            "repoId": "proj-wf-cancel-norid",
+            "taskSummary": "Cancel before run id persisted",
+            "outputKey": "af_out"
+        }]),
+    )
+    .await;
+    let (st, started) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}/run"),
+            Some(json!({ "dryRun": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{started}");
+    let run_id = started["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("run id")
+        .to_string();
+    let hid = started["outcome"]["pendingHandoff"]["handoffId"]
+        .as_str()
+        .expect("handoff id")
+        .to_string();
+    let (st, approved) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/workflows/{run_id}/handoffs/{hid}/complete"),
+            Some(json!({ "approved": true, "generation": 1 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{approved}");
+
+    let enter_deadline = Instant::now() + Duration::from_secs(5);
+    while !h.root.join("start-entered").exists() {
+        assert!(
+            Instant::now() < enter_deadline,
+            "af start was never entered"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (st, cancelled) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/workflows/{run_id}/cancel"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["workflowRun"]["status"], "CANCELLED");
+
+    let db = h.open_db();
+    let del = db
+        .list_af_delegations(Some("proj-wf-cancel-norid"), Some(&bot_id))
+        .expect("list dels")
+        .into_iter()
+        .next()
+        .expect("delegation exists");
+    let submit_state = db
+        .get_af_delegation_submit_state(&del.delegation_id)
+        .expect("submit state");
+    assert!(submit_state.start_attempted);
+    assert_eq!(del.status, "CANCELLED");
+    assert!(del.af_run_id.is_none());
+    assert!(
+        del.receipt_json
+            .as_ref()
+            .and_then(|v| v.get("afAbort"))
+            .is_none()
+    );
+    let board_json = json!({
+        "schema": "af-board/1",
+        "project": { "id": "proj-wf-cancel-norid" },
+        "runs": [{
+            "run": "af-run-norid",
+            "request_id": del.request_id,
+            "origin": format!("bot:{}", del.step_id),
+            "desired": "live",
+            "card_state": "RUNNING"
+        }]
+    });
+    fs::write(
+        h.root.join("board-meta.json"),
+        serde_json::to_string(&board_json).expect("board json"),
+    )
+    .expect("write board meta");
+    drop(db);
+
+    let TestHarness {
+        server,
+        data_dir,
+        discovery_home,
+        discovery_bin,
+        lock_home,
+        root,
+    } = h;
+    fs::write(root.join("start-release"), "go").expect("release start");
+    server.shutdown().await;
+
+    let h = TestHarness::start_in_dirs(
+        root,
+        lock_home,
+        data_dir,
+        discovery_home,
+        discovery_bin,
+        HostMode::Normal,
+    )
+    .await;
+    let db = h.open_db();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let rec = db
+            .get_af_delegation(&del.delegation_id)
+            .expect("get delegation after boot");
+        if rec.af_run_id.as_deref() == Some("af-run-norid")
+            && rec.status == "CANCELLED"
+            && rec
+                .receipt_json
+                .as_ref()
+                .and_then(|v| v.get("afAbort"))
+                .and_then(Value::as_str)
+                == Some("ok")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "boot recovery must look up missing af_run_id and abort: {rec:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let abort_log =
+        fs::read_to_string(h.root.join("af-abort-norid.log")).expect("af-abort-norid.log");
+    let abort_lines: Vec<&str> = abort_log
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(
+        abort_lines.len(),
+        1,
+        "boot lookup abort must run exactly once: {abort_log}"
+    );
+    assert!(
+        abort_lines[0].contains("--run af-run-norid") && abort_lines[0].contains("--cause user"),
+        "unexpected af-abort-norid.log: {abort_log}"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn workflow_cancel_during_boot_lookup_aborts_after_bind() {
+    let h = TestHarness::start("wf-cancel-boot-lookup", HostMode::Normal).await;
+    let bot_id = create_test_bot(&h, "bot-wf-cancel-lookup").await;
+    let (repo, _head) = h.init_git_repo("repo-cancel-lookup");
+    h.register_project("proj-wf-cancel-lookup", "WF Cancel Lookup", &repo)
+        .await;
+    let fake_af = format!(
+        r#"#!/bin/sh
+set -eu
+ROOT="{root}"
+cmd="${{1:-}}"
+shift || true
+if [ "$cmd" = "host" ] && [ "${{1:-}}" = "id" ]; then
+  printf '%s\n' '0190a1b2-c3d4-7e5f-8a9b-00000000f00d'
+  exit 0
+fi
+if [ "$cmd" = "state-root" ]; then
+  printf '{{"resolved":"{root}/state-root","source":"env"}}\n'
+  exit 0
+fi
+if [ "$cmd" = "start" ]; then
+  touch "$ROOT/start-entered"
+  while [ ! -f "$ROOT/start-release" ]; do
+    sleep 0.02
+  done
+  exit 1
+fi
+if [ "$cmd" = "status" ]; then
+  touch "$ROOT/board-entered"
+  while [ ! -f "$ROOT/board-release" ]; do
+    sleep 0.02
+  done
+  if [ -f "$ROOT/board-meta.json" ]; then
+    cat "$ROOT/board-meta.json"
+  else
+    printf '{{"schema":"af-board/1","project":{{"id":"proj-wf-cancel-lookup"}},"runs":[]}}\n'
+  fi
+  exit 0
+fi
+if [ "$cmd" = "abort" ]; then
+  printf '%s\n' "$*" >> "$ROOT/af-abort-lookup.log"
+  exit 0
+fi
+exit 0
+"#,
+        root = h.root.display()
+    );
+    h.install_fake_af(&fake_af);
+
+    let wf_id = create_delegate_workflow(
+        &h,
+        &bot_id,
+        json!([{
+            "kind": "delegate_af",
+            "stepName": "implement",
+            "repoId": "proj-wf-cancel-lookup",
+            "taskSummary": "Cancel while boot lookup in flight",
+            "outputKey": "af_out"
+        }]),
+    )
+    .await;
+    let (st, started) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}/run"),
+            Some(json!({ "dryRun": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{started}");
+    let run_id = started["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("run id")
+        .to_string();
+    let hid = started["outcome"]["pendingHandoff"]["handoffId"]
+        .as_str()
+        .expect("handoff id")
+        .to_string();
+    let (st, approved) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/workflows/{run_id}/handoffs/{hid}/complete"),
+            Some(json!({ "approved": true, "generation": 1 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{approved}");
+
+    let enter_deadline = Instant::now() + Duration::from_secs(5);
+    while !h.root.join("start-entered").exists() {
+        assert!(
+            Instant::now() < enter_deadline,
+            "af start was never entered"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let db = h.open_db();
+    let del = db
+        .list_af_delegations(Some("proj-wf-cancel-lookup"), Some(&bot_id))
+        .expect("list dels")
+        .into_iter()
+        .next()
+        .expect("delegation exists");
+    let board_json = json!({
+        "schema": "af-board/1",
+        "project": { "id": "proj-wf-cancel-lookup" },
+        "runs": [{
+            "run": "af-run-lookup",
+            "request_id": del.request_id,
+            "origin": format!("bot:{}", del.step_id),
+            "desired": "live",
+            "card_state": "RUNNING"
+        }]
+    });
+    fs::write(
+        h.root.join("board-meta.json"),
+        serde_json::to_string(&board_json).expect("board json"),
+    )
+    .expect("write board meta");
+    drop(db);
+
+    let TestHarness {
+        server,
+        data_dir,
+        discovery_home,
+        discovery_bin,
+        lock_home,
+        root,
+    } = h;
+    server.shutdown().await;
+    let db = DeskDb::open(
+        &data_dir.join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open db");
+    let before = db
+        .get_af_delegation(&del.delegation_id)
+        .expect("delegation before restart");
+    assert!(before.af_run_id.is_none());
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE workflow_runs SET status = 'RUNNING' WHERE workflow_run_id = ?1",
+            [&run_id],
+        )?;
+        conn.execute(
+            "UPDATE af_delegations SET status = 'PENDING', start_attempted = 1 WHERE delegation_id = ?1",
+            [&del.delegation_id],
+        )?;
+        Ok(())
+    })
+    .expect("set RUNNING + PENDING + start_attempted for boot lookup");
+    drop(db);
+
+    let h = TestHarness::start_in_dirs(
+        root,
+        lock_home,
+        data_dir,
+        discovery_home,
+        discovery_bin,
+        HostMode::Normal,
+    )
+    .await;
+
+    let board_deadline = Instant::now() + Duration::from_secs(10);
+    while !h.root.join("board-entered").exists() {
+        assert!(
+            Instant::now() < board_deadline,
+            "boot lookup status --board was never entered"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (st, cancelled) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/workflows/{run_id}/cancel"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["workflowRun"]["status"], "CANCELLED");
+
+    fs::write(h.root.join("board-release"), "go").expect("release board lookup");
+
+    let db = h.open_db();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let rec = db
+            .get_af_delegation(&del.delegation_id)
+            .expect("get delegation after lookup cancel race");
+        if rec.status == "CANCELLED"
+            && rec.af_run_id.as_deref() == Some("af-run-lookup")
+            && rec
+                .receipt_json
+                .as_ref()
+                .and_then(|v| v.get("afAbort"))
+                .and_then(Value::as_str)
+                == Some("ok")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "lookup race must abort after cancel: {rec:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let abort_log =
+        fs::read_to_string(h.root.join("af-abort-lookup.log")).expect("af-abort-lookup.log");
+    let abort_lines: Vec<&str> = abort_log
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(
+        abort_lines.len(),
+        1,
+        "lookup race abort must run exactly once: {abort_log}"
+    );
+    assert!(
+        abort_lines[0].contains("--run af-run-lookup") && abort_lines[0].contains("--cause user"),
+        "unexpected af-abort-lookup.log: {abort_log}"
+    );
     h.shutdown().await;
 }
 
