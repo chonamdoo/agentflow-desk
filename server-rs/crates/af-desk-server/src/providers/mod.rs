@@ -513,6 +513,21 @@ macro_rules! supported_providers {
                 }
             }
 
+            #[cfg(any(test, feature = "test-support"))]
+            pub async fn capability_wiring_problems(self, data_dir: &Path) -> Vec<String> {
+                match self {
+                    $(
+                        $(#[$meta])*
+                        SupportedProvider::$variant => {
+                            capability_gaps::capability_wiring_problems_for_adapter(
+                                &$adapter, data_dir,
+                            )
+                            .await
+                        }
+                    ),+
+                }
+            }
+
             /// Probes live quota / rate-limit windows for an account when supported by this provider.
             pub async fn probe_quota(
                 self,
@@ -2151,16 +2166,22 @@ const fn is_guardable_settings_dir(dir: &str) -> bool {
     is_guardable_login_dir(dir)
 }
 
-const fn has_guardable_settings_dirs(descriptor: &ProviderDescriptor) -> bool {
-    let config_ok = match descriptor.config_root {
+const fn has_guardable_config_root(descriptor: &ProviderDescriptor) -> bool {
+    match descriptor.config_root {
         Some(spec) => is_guardable_login_dir(spec.dir),
         None => true,
-    };
-    let sync_ok = match descriptor.cli_sync {
+    }
+}
+
+const fn has_guardable_cli_sync(descriptor: &ProviderDescriptor) -> bool {
+    match descriptor.cli_sync {
         Some(spec) => is_guardable_settings_dir(spec.user_dir),
         None => true,
-    };
-    config_ok && sync_ok
+    }
+}
+
+const fn has_guardable_settings_dirs(descriptor: &ProviderDescriptor) -> bool {
+    has_guardable_config_root(descriptor) && has_guardable_cli_sync(descriptor)
 }
 
 const fn is_guardable_data_dir(name: &str) -> bool {
@@ -2380,6 +2401,9 @@ impl AccountLogoutGuard {
     }
 }
 
+pub const DEFAULT_LOGOUT_UNSUPPORTED_MESSAGE: &str =
+    "Individual official CLI logout is not supported for this provider account";
+
 pub struct RouteAccountLogoutRequest<'a> {
     pub data_dir: &'a Path,
     pub account_id: &'a str,
@@ -2523,8 +2547,7 @@ pub trait ProviderAdapter:
                     ),
                 },
                 Err(AccountLogoutError::Unsupported) => RouteAccountLogoutOutcome::Unsupported(
-                    "Individual official CLI logout is not supported for this provider account"
-                        .to_string(),
+                    DEFAULT_LOGOUT_UNSUPPORTED_MESSAGE.to_string(),
                 ),
                 Err(AccountLogoutError::Failed(msg)) => RouteAccountLogoutOutcome::Failed {
                     status: http::StatusCode::INTERNAL_SERVER_ERROR,

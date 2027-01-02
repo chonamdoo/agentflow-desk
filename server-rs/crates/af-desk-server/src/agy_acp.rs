@@ -210,6 +210,43 @@ pub enum AcpDialect {
     },
 }
 
+impl AcpDialect {
+    pub const fn allows_interactive_prompts(
+        &self,
+        policy: crate::cli_turn_types::TurnPermissionPolicy,
+        tool_profile: crate::cli_turn_types::ToolProfile,
+    ) -> bool {
+        match self {
+            Self::Antigravity => {
+                matches!(
+                    policy,
+                    crate::cli_turn_types::TurnPermissionPolicy::Supervised
+                ) && !matches!(tool_profile, crate::cli_turn_types::ToolProfile::NoTools)
+            }
+            Self::Grok { asks_user, .. } => {
+                *asks_user
+                    && !matches!(tool_profile, crate::cli_turn_types::ToolProfile::NoTools)
+                    && !matches!(
+                        policy,
+                        crate::cli_turn_types::TurnPermissionPolicy::UnattendedReject
+                            | crate::cli_turn_types::TurnPermissionPolicy::BotWorkspaceWrite
+                    )
+            }
+        }
+    }
+
+    pub const fn allows_interactive_questions(&self) -> bool {
+        false
+    }
+}
+
+impl AcpTurnPlan {
+    pub const fn allows_interactive_prompts(&self) -> bool {
+        self.dialect
+            .allows_interactive_prompts(self.permission_policy, self.tool_profile)
+    }
+}
+
 /// One turn executed over ACP: the prompt, optional resume target, and session settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcpTurnPlan {
@@ -3170,7 +3207,8 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         params: &Value,
     ) -> Option<String> {
         let supervised_request = method == "session/request_permission"
-            && self.permission_policy == TurnPermissionPolicy::Supervised
+            && AcpDialect::Antigravity
+                .allows_interactive_prompts(self.permission_policy, self.tool_profile)
             && !self.cancelling
             && self.capture_updates
             && self.matches_active_session(params);
