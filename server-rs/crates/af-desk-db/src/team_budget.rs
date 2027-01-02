@@ -432,47 +432,55 @@ impl DeskDb {
     }
 
     pub fn waits_for_team_slot(&self, session_id: &str) -> Result<bool, DbError> {
+        self.with_conn(|conn| self.waits_for_team_slot_on_conn(conn, session_id))
+    }
+
+    pub fn waits_for_team_slot_on_conn(
+        &self,
+        conn: &Connection,
+        session_id: &str,
+    ) -> Result<bool, DbError> {
         let limit = self.team_turn_limit();
-        self.with_conn(|conn| {
-            if holds_back_line_on_conn(conn, session_id)? {
-                return Ok(false);
-            }
-            let next_turn: Option<(String, bool)> = conn
-                .query_row(
-                    "SELECT id, COALESCE(kind, '') = ?3 FROM turns WHERE session_id = ?1 \
+        if holds_back_line_on_conn(conn, session_id)? {
+            return Ok(false);
+        }
+        let next_turn: Option<(String, bool)> = conn
+            .query_row(
+                "SELECT id, COALESCE(kind, '') = ?3 FROM turns WHERE session_id = ?1 \
                        AND status = 'queued' AND held_state IS NULL AND COALESCE(kind, '') <> ?2 \
                      ORDER BY started_at, rowid LIMIT 1",
-                    params![
-                        session_id,
-                        crate::completion_checks::COMPLETION_CHECK_TURN_KIND,
-                        crate::pm_wake::PM_WAKE_TURN_KIND
-                    ],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            if let Some((turn_id, false)) = next_turn {
-                let session = crate::read::get_session_on_conn(conn, session_id)?;
-                if session.status == "stopped"
-                    || crate::session_todos::is_session_or_project_archived_on_conn(conn, &session)?
-                    || !crate::held_queue::has_runnable_queued_turn_on_conn(conn, session_id)?
-                    || !crate::restart_continue::lets_line_start_on_conn(conn, session_id)?
-                {
-                    return Ok(false);
-                }
-                return Ok(
-                    team_slot_on_conn(conn, session_id, Some(&turn_id), limit)? == TeamSlot::Full
-                );
+                params![
+                    session_id,
+                    crate::completion_checks::COMPLETION_CHECK_TURN_KIND,
+                    crate::pm_wake::PM_WAKE_TURN_KIND
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((turn_id, false)) = next_turn {
+            let session = crate::read::get_session_on_conn(conn, session_id)?;
+            if session.status == "stopped"
+                || crate::session_todos::is_session_or_project_archived_on_conn(conn, &session)?
+                || !crate::held_queue::has_runnable_queued_turn_on_conn(conn, session_id)?
+                || !crate::restart_continue::lets_line_start_on_conn(conn, session_id)?
+            {
+                return Ok(false);
             }
-            let waits_to_continue: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM session_restart_continues \
+            return Ok(
+                team_slot_on_conn(conn, session_id, Some(&turn_id), limit)? == TeamSlot::Full
+            );
+        }
+        let waits_to_continue: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_restart_continues \
                      WHERE session_id = ?1 AND state = 'pending') \
                  OR EXISTS(SELECT 1 FROM session_limit_resumes \
                      WHERE session_id = ?1 AND resume_at <= ?2)",
-                params![session_id, now_iso()],
-                |r| r.get(0),
-            )?;
-            Ok(waits_to_continue
-                && team_slot_on_conn(conn, session_id, None, limit)? == TeamSlot::Full)
-        })
+            params![session_id, now_iso()],
+            |r| r.get(0),
+        )?;
+        Ok(
+            waits_to_continue
+                && team_slot_on_conn(conn, session_id, None, limit)? == TeamSlot::Full,
+        )
     }
 }

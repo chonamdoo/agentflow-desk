@@ -360,7 +360,7 @@ fn session_is_deleted(conn: &Connection, session_id: &str) -> Result<bool, DbErr
     )?)
 }
 
-fn work_session_notes_on_conn(
+pub fn work_session_notes_on_conn(
     conn: &Connection,
     session_id: &str,
 ) -> Result<WorkSessionNotes, DbError> {
@@ -499,7 +499,10 @@ fn require_session_task(conn: &Connection, session_id: &str) -> Result<PmWorkTas
     })
 }
 
-fn list_on_conn(conn: &Connection, parent_session_id: &str) -> Result<Vec<PmWorkTask>, DbError> {
+pub fn list_on_conn(
+    conn: &Connection,
+    parent_session_id: &str,
+) -> Result<Vec<PmWorkTask>, DbError> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {} {WORK_FROM} AND s.parent_session_id = ?1 \
          AND NOT (n.consumed_at IS NOT NULL AND n.approved_at IS NULL) \
@@ -3257,17 +3260,22 @@ impl SessionsDb<'_> {
     }
 
     pub fn pm_work_session_provider(&self, slice_id: &str) -> Result<Option<String>, DbError> {
-        self.with_conn(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT s.provider FROM pm_swarm_slices p \
-                     JOIN sessions s ON s.id = p.session_id WHERE p.slice_id = ?1",
-                    [slice_id],
-                    |r| r.get(0),
-                )
-                .optional()?)
-        })
+        self.with_conn(|conn| pm_work_session_provider_on_conn(conn, slice_id))
     }
+}
+
+pub fn pm_work_session_provider_on_conn(
+    conn: &Connection,
+    slice_id: &str,
+) -> Result<Option<String>, DbError> {
+    Ok(conn
+        .query_row(
+            "SELECT s.provider FROM pm_swarm_slices p \
+                     JOIN sessions s ON s.id = p.session_id WHERE p.slice_id = ?1",
+            [slice_id],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 fn note_interruptions(conn: &Connection, reason: &str) -> Result<usize, DbError> {

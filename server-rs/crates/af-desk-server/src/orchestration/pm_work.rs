@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use af_desk_db::session_team::TeamScope;
+use af_desk_db::session_team::{TeamScope, read_session_team_on_conn};
 use af_desk_db::team_budget::{TEAM_BUDGET_SPENT, TEAM_SLOT_FULL};
 use af_desk_db::{
     DbError, DeskDb, PmWorkTask, SessionRecord, SliceState, WorkCompletion, WorkMessage,
@@ -30,10 +30,11 @@ use crate::session_extensions::AfAttachNotifier;
 use crate::session_state::{
     SessionRuntimeState, WorkDigestFuture, WorkTasksHost, WorkTasksViewFuture,
 };
-use crate::session_team::observe_team;
+use crate::session_team::observe_team_with;
 pub(super) use af_desk_db::pm_swarm::work::chosen_work_result_content as chosen_content;
 use af_desk_db::pm_swarm::work::{
     MAX_EARLIER_RESULT_CHARS, accepted_work_result_content, has_untruncated_work_result,
+    list_on_conn, pm_work_session_provider_on_conn, work_session_notes_on_conn,
 };
 
 const BUSY_INTERVAL: Duration = Duration::from_secs(5);
@@ -405,29 +406,49 @@ impl WorkTasks {
                 return Ok(None);
             };
             Registry::aliases(db)?.public_id(&mut project_id);
-            let tasks = db.list_pm_work_tasks(&parent)?;
-            let mut notes = HashMap::new();
-            let mut session_providers = HashMap::new();
-            let mut waiting_teams = HashSet::new();
-            let mut teams = WorkTeams {
-                pm: observe_team(db, &parent, &session.provider, TeamScope::RecentTurns)?,
-                by_session: HashMap::new(),
-            };
-            for task in &tasks {
-                if let Some(session_id) = task.session_id.as_ref() {
-                    notes.insert(session_id.clone(), db.pm_work_session_notes(session_id)?);
-                    if !task.is_accepted() && db.waits_for_team_slot(session_id)? {
-                        waiting_teams.insert(session_id.clone());
+            let (tasks, notes, session_providers, teams, waiting_teams) =
+                db.with_read_conn(|conn| {
+                    let tx = conn.unchecked_transaction()?;
+                    let tasks = list_on_conn(&tx, &parent)?;
+                    let mut notes = HashMap::new();
+                    let mut session_providers = HashMap::new();
+                    let mut waiting_teams = HashSet::new();
+                    let mut teams = WorkTeams {
+                        pm: observe_team_with(&session.provider, || {
+                            read_session_team_on_conn(&tx, &parent, TeamScope::RecentTurns)
+                        })?,
+                        by_session: HashMap::new(),
+                    };
+                    for task in &tasks {
+                        if let Some(session_id) = task.session_id.as_ref() {
+                            notes.insert(
+                                session_id.clone(),
+                                work_session_notes_on_conn(&tx, session_id)?,
+                            );
+                            if !task.is_accepted()
+                                && db.waits_for_team_slot_on_conn(&tx, session_id)?
+                            {
+                                waiting_teams.insert(session_id.clone());
+                            }
+                            if let Some(provider) =
+                                pm_work_session_provider_on_conn(&tx, &task.slice.slice_id)?
+                            {
+                                teams.by_session.insert(
+                                    session_id.clone(),
+                                    observe_team_with(&provider, || {
+                                        read_session_team_on_conn(
+                                            &tx,
+                                            session_id,
+                                            TeamScope::AllTurns,
+                                        )
+                                    })?,
+                                );
+                                session_providers.insert(task.slice.slice_id.clone(), provider);
+                            }
+                        }
                     }
-                    if let Some(provider) = db.pm_work_session_provider(&task.slice.slice_id)? {
-                        teams.by_session.insert(
-                            session_id.clone(),
-                            observe_team(db, session_id, &provider, TeamScope::AllTurns)?,
-                        );
-                        session_providers.insert(task.slice.slice_id.clone(), provider);
-                    }
-                }
-            }
+                    Ok((tasks, notes, session_providers, teams, waiting_teams))
+                })?;
             let (estop, _, estop_epoch) = db.get_estop_state()?;
             Ok(Some(WorkSnapshot {
                 session_id: parent.clone(),

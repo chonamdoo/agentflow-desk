@@ -41,12 +41,17 @@ pub fn observe_team(
     provider: &str,
     scope: TeamScope,
 ) -> Result<TeamSight, DbError> {
+    observe_team_with(provider, || db.read_session_team(session_id, scope))
+}
+
+pub fn observe_team_with(
+    provider: &str,
+    read: impl FnOnce() -> Result<TeamReading, DbError>,
+) -> Result<TeamSight, DbError> {
     Ok(match team_support(provider) {
         TeamSupport::Unsupported => TeamSight::Unsupported,
         TeamSupport::Unobservable => TeamSight::Unobservable,
-        TeamSupport::Observable => {
-            TeamSight::Observed(Box::new(db.read_session_team(session_id, scope)?))
-        }
+        TeamSupport::Observable => TeamSight::Observed(Box::new(read()?)),
     })
 }
 

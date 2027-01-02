@@ -36,9 +36,7 @@ impl DeskDb {
     ) -> Result<TeamReading, DbError> {
         self.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let team = session_team_on_conn(&tx, session_id, scope)?;
-            let usage = turns_usage_on_conn(&tx, session_id, &team.turn_ids, scope)?;
-            Ok(TeamReading { team, usage })
+            read_session_team_on_conn(&tx, session_id, scope)
         })
     }
 
@@ -52,6 +50,16 @@ impl DeskDb {
     ) -> Result<Vec<LiveTeamSession>, DbError> {
         SessionsDb(&self.handle).list_live_team_sessions(ended_since)
     }
+}
+
+pub fn read_session_team_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    scope: TeamScope,
+) -> Result<TeamReading, DbError> {
+    let team = session_team_on_conn(conn, session_id, scope)?;
+    let usage = turns_usage_on_conn(conn, session_id, &team.turn_ids, scope)?;
+    Ok(TeamReading { team, usage })
 }
 
 fn turns_usage_on_conn(
