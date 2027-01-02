@@ -32,6 +32,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToNodeAction
@@ -53,7 +54,11 @@ import com.agentflow.mobile.R
 import com.agentflow.mobile.SoftwareAndroidKeyStore
 import com.agentflow.mobile.core.agui.AgUiConnectionStatus
 import com.agentflow.mobile.core.agui.AgUiStreamState
+import com.agentflow.mobile.core.designsystem.components.AgentFlowSegmentedTabs
+import com.agentflow.mobile.core.designsystem.components.ChoiceStrip
+import com.agentflow.mobile.core.designsystem.components.WorkingCard
 import com.agentflow.mobile.core.designsystem.components.WorkingCopy
+import com.agentflow.mobile.core.designsystem.components.WorkingStage
 import com.agentflow.mobile.core.designsystem.components.nara.NaraModelHandoffDivider
 import com.agentflow.mobile.core.designsystem.components.nara.NaraModelHandoffHop
 import com.agentflow.mobile.core.designsystem.components.nara.NaraModelHandoffState
@@ -93,7 +98,9 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.NotificationEntryRoute
 import com.agentflow.mobile.core.model.NotificationEntryRouteResolver
 import com.agentflow.mobile.core.model.NotificationFilter
+import com.agentflow.mobile.core.model.OmittedModelReasonSummary
 import com.agentflow.mobile.core.model.PairingPayload
+import com.agentflow.mobile.core.model.PlanApprovalGuard
 import com.agentflow.mobile.core.model.PersonalActionState
 import com.agentflow.mobile.core.model.PersonalActionSummaryModel
 import com.agentflow.mobile.core.model.PersonalContactField
@@ -102,9 +109,12 @@ import com.agentflow.mobile.core.model.PmWorkTasksException
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProviderCliToolStatus
+import com.agentflow.mobile.core.model.ProviderDirectory
+import com.agentflow.mobile.core.model.ProviderDiscoveryInfo
 import com.agentflow.mobile.core.model.ProviderEntry
 import com.agentflow.mobile.core.model.ProviderFailoverSlice
 import com.agentflow.mobile.core.model.ProviderId
+import com.agentflow.mobile.core.model.RoomProgressState
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.SESSION_CONTEXT_HANDOFF_NOTICE_CODE
 import com.agentflow.mobile.core.model.ServerDeskUpdateStatus
@@ -118,6 +128,14 @@ import com.agentflow.mobile.core.model.SessionAgentsObservation
 import com.agentflow.mobile.core.model.SessionAgentsPage
 import com.agentflow.mobile.core.model.SessionAgentsScope
 import com.agentflow.mobile.core.model.SessionArtifactPreview
+import com.agentflow.mobile.core.model.SessionToolApproval
+import com.agentflow.mobile.core.model.ToolApprovalRiskLevel
+import com.agentflow.mobile.core.model.WorkflowRunSnapshot
+import com.agentflow.mobile.core.model.WorkflowRunSnapshotNode
+import com.agentflow.mobile.core.model.WorkflowRunStatus
+import com.agentflow.mobile.core.model.WorkflowRunSummary
+import com.agentflow.mobile.core.model.WorkflowStepDisplayState
+import com.agentflow.mobile.core.model.WorkflowStepExecution
 import com.agentflow.mobile.core.model.SessionArtifactSummary
 import com.agentflow.mobile.core.model.SessionContextHandoff
 import com.agentflow.mobile.core.model.SessionContextHandoffPolicy
@@ -234,6 +252,8 @@ import com.agentflow.mobile.ui.components.FavoriteModelsSource
 import com.agentflow.mobile.ui.components.HostResourcesSheetBody
 import com.agentflow.mobile.ui.components.HostResourcesUiState
 import com.agentflow.mobile.ui.components.LocalFavoriteModels
+import com.agentflow.mobile.ui.components.LocalProviderDirectory
+import com.agentflow.mobile.ui.components.LocalProviderDiscovery
 import com.agentflow.mobile.ui.components.NaraResponsiveNavPane
 import com.agentflow.mobile.ui.components.SessionAgentsSheetBody
 import com.agentflow.mobile.ui.components.SessionOverviewBindings
@@ -261,10 +281,13 @@ import com.agentflow.mobile.ui.screens.ProviderCliUpdatesReadOnlySection
 import com.agentflow.mobile.ui.screens.RegisteredHostsCard
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
 import com.agentflow.mobile.ui.screens.SessionMessageRow
+import com.agentflow.mobile.ui.screens.SessionToolApprovalsSection
 import com.agentflow.mobile.ui.screens.SettingsScreen
 import com.agentflow.mobile.ui.screens.SwarmPlanSection
 import com.agentflow.mobile.ui.screens.UpdateStatusSection
+import com.agentflow.mobile.ui.screens.WorkflowRunReplaySection
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
+import com.agentflow.mobile.ui.screens.buildRoomProgressWorkingCard
 import com.agentflow.mobile.ui.screens.roomMemberState
 import com.agentflow.mobile.update.AppReleaseUpdateUiState
 import com.agentflow.mobile.viewmodel.ConnectionViewModel
@@ -278,6 +301,7 @@ import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
 import com.agentflow.mobile.viewmodel.SessionOverviewViewModel
+import com.agentflow.mobile.viewmodel.SessionParityUiState
 import com.agentflow.mobile.viewmodel.SessionParityViewModel
 import com.agentflow.mobile.viewmodel.SwarmPlanActions
 import com.agentflow.mobile.viewmodel.SwarmPlanUiState
@@ -312,6 +336,8 @@ import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -3970,6 +3996,179 @@ class AndroidWiringServerTest : WiringServerCase() {
             )
             ?.takeIf { it.isNotBlank() }
             ?.let(::File)
+        val batch6EvidenceDir = (
+            System.getenv("AF_BATCH6_EVIDENCE_DIR")
+                ?: System.getProperty("af.batch6.evidence.dir")
+            )
+            ?.takeIf { it.isNotBlank() }
+            ?.let(::File)
+
+        val b6BotId = call(
+            "POST",
+            "/api/bots",
+            """{"displayName":"B6 Replay Bot","slug":"b6-replay-bot","role":"Workflow Replay"}""",
+        ).getValue("bot").jsonObject.text("botId")
+        val b6WfId = "wf-b6-replay"
+        call(
+            "POST",
+            "/api/bots/$b6BotId/workflows",
+            """{"workflowId":"$b6WfId","name":"리플레이 검증 워크플로","enabled":true,"steps":[{"stepName":"v1-check-step","kind":"file","mode":"write","relPath":"home/b6-v1.txt","contentFromStateKey":"body","outputKey":"out1"},{"stepName":"v1-summary-step","kind":"file","mode":"write","relPath":"home/b6-v1b.txt","contentFromStateKey":"body","outputKey":"out2"}]}""",
+        )
+        val b6Run1Id = call(
+            "POST",
+            "/api/bots/$b6BotId/workflows/$b6WfId/run",
+            """{"initialState":{"body":"v1-run-body"}}""",
+        ).getValue("workflowRun").jsonObject.text("workflowRunId")
+        await {
+            val stepsDetail = runBlocking { device.workspace.flowRunSteps(device.host, b6Run1Id).getOrNull() }
+            stepsDetail?.snapshot != null && stepsDetail.steps.isNotEmpty()
+        }
+        call(
+            "PATCH",
+            "/api/bots/$b6BotId/workflows/$b6WfId",
+            """{"name":"리플레이 검증 워크플로 v2","enabled":true,"steps":[{"stepName":"v2-only-step","kind":"file","mode":"write","relPath":"home/b6-v2.txt","contentFromStateKey":"body","outputKey":"out2"}]}""",
+        )
+        val b6RunsAfterV2 = runBlocking { device.botOps.loadBotDetail(b6BotId).getOrThrow() }.workflows
+        val b6Run1Summary = b6RunsAfterV2.first { it.workflowRunId == b6Run1Id }
+        assertEquals(1, b6Run1Summary.runNumber)
+        assertEquals(1, b6Run1Summary.definitionVersion)
+        val b6Run1Steps = runBlocking { device.workspace.flowRunSteps(device.host, b6Run1Id).getOrThrow() }
+        val b6Run1Snapshot = requireNotNull(b6Run1Steps.snapshot)
+        assertEquals(1, b6Run1Snapshot.version)
+        assertFalse(b6Run1Snapshot.behaviorSha256.isNullOrBlank())
+        assertEquals(listOf("v1-check-step", "v1-summary-step"), b6Run1Snapshot.nodes.map { it.stepName })
+        assertTrue(b6Run1Snapshot.nodes.none { it.stepName == "v2-only-step" })
+        val b6BotOpsSteps = runBlocking { device.botOps.loadWorkflowRunSteps(b6Run1Id).getOrThrow() }
+        assertEquals(b6Run1Snapshot.version, b6BotOpsSteps.snapshot?.version)
+        assertEquals(b6Run1Snapshot.nodes.map { it.nodeId }, b6BotOpsSteps.snapshot?.nodes?.map { it.nodeId })
+        val b6AllDisplayStates = listOf(
+            "succeeded" to WorkflowStepDisplayState.SUCCEEDED,
+            "failed" to WorkflowStepDisplayState.FAILED,
+            "running" to WorkflowStepDisplayState.RUNNING,
+            "skipped" to WorkflowStepDisplayState.SKIPPED,
+            "not_run" to WorkflowStepDisplayState.NOT_RUN,
+            "awaiting_approval" to WorkflowStepDisplayState.AWAITING_APPROVAL,
+            "cancelled" to WorkflowStepDisplayState.CANCELLED,
+        )
+        b6AllDisplayStates.forEach { (wire, expected) ->
+            assertEquals(expected, WorkflowStepDisplayState.fromWire(wire))
+        }
+        val b6TrialProbeClient = okhttp3.OkHttpClient()
+        val b6TrialReq = okhttp3.Request.Builder()
+            .url("${device.host.baseUrl.trimEnd('/')}/api/bots/$b6BotId/workflow-trials")
+            .header("Authorization", "Bearer ${pairedToken(MobileScope.MOBILE_STANDARD)}")
+            .post("{}".toRequestBody("application/json".toMediaType()))
+            .build()
+        val b6TrialStatus = b6TrialProbeClient.newCall(b6TrialReq).execute().use { it.code }
+        assertTrue("mobile token must not access owner-only workflow-trials, got $b6TrialStatus", b6TrialStatus in setOf(403, 404))
+
+        val b6LegacyRun = b6Run1Summary.copy(
+            workflowRunId = "wf-legacy-no-snapshot",
+            runNumber = null,
+            definitionVersion = 1,
+            snapshot = null,
+            steps = persistentListOf(
+                WorkflowStepExecution(
+                    stepIndex = 0,
+                    attempt = 1,
+                    kind = "file",
+                    status = "succeeded",
+                    displayState = WorkflowStepDisplayState.SUCCEEDED,
+                    outputSummary = "기존 단계 기록 폴백",
+                ),
+            ),
+        )
+        val b6WarningApproval = SessionToolApproval(
+            approvalId = "b6-cap-warn-1",
+            sessionId = parentId,
+            turnId = "turn-b6-cap-1",
+            provider = "claude",
+            requestId = "req-b6-cap-1",
+            toolName = "Bash",
+            toolInput = json.parseToJsonElement("""{"command":"rm -rf ./tmp-cache"}"""),
+            riskLevel = ToolApprovalRiskLevel.HIGH,
+            mobileApprovable = true,
+            actionHash = "hash-b6-cap-1",
+            status = "pending",
+            decision = null,
+            decisionReason = null,
+            decidedBy = null,
+            createdAt = "2027-01-02T00:00:00Z",
+            expiresAt = "2099-01-01T00:00:00Z",
+            decidedAt = null,
+            consumedAt = null,
+            securityWarning = "<b>보안 경고</b> [원격 명령](https://example.invalid) 실행 전 대상 경로를 직접 확인해 주세요.",
+        )
+        val b6EmptyPlanApproval = SessionToolApproval(
+            approvalId = "b6-cap-plan-1",
+            sessionId = parentId,
+            turnId = "turn-b6-cap-2",
+            provider = "claude",
+            requestId = "req-b6-cap-2",
+            toolName = "ExitPlanMode",
+            toolInput = json.parseToJsonElement("{}"),
+            riskLevel = ToolApprovalRiskLevel.MEDIUM,
+            mobileApprovable = true,
+            actionHash = "hash-b6-cap-2",
+            status = "pending",
+            decision = null,
+            decisionReason = null,
+            decidedBy = null,
+            createdAt = "2027-01-02T00:00:00Z",
+            expiresAt = "2099-01-01T00:00:00Z",
+            decidedAt = null,
+            consumedAt = null,
+        )
+        val b6MixedEmptySwarmBatch = SwarmBatch(
+            batchId = "batch-b6-mixed-empty",
+            planSha = "1234567890abcdef",
+            state = SwarmBatchState.PROPOSED,
+            slices = persistentListOf(
+                SwarmSlice(ref = "valid-1", task = "API 계약 검증", provider = "claude", model = "claude-sonnet"),
+                SwarmSlice(ref = "empty-2", task = "{}", provider = "claude", model = "claude-sonnet"),
+            ),
+        )
+        assertFalse(b6MixedEmptySwarmBatch.hasApprovablePlan)
+        val b6DiscoveryPartial = ProviderDiscoveryInfo(
+            status = "live",
+            omittedModelCount = 4,
+            omittedModelReasons = persistentListOf(
+                OmittedModelReasonSummary("duplicate_id", 1, persistentListOf("gemini-4-neon")),
+                OmittedModelReasonSummary("unsupported_model", 1, persistentListOf("default")),
+                OmittedModelReasonSummary("invalid_id", 2),
+            ),
+        )
+        val b6DiscoveryAllOmitted = ProviderDiscoveryInfo(
+            status = "failed",
+            failureKind = "all_omitted",
+            omittedModelCount = 3,
+            omittedModelReasons = persistentListOf(
+                OmittedModelReasonSummary("invalid_entry", 2),
+                OmittedModelReasonSummary("policy_blocked", 1),
+            ),
+        )
+        val b6PickerDirectory = ProviderDirectory(
+            persistentListOf(
+                ProviderEntry(ProviderId("agy"), "AGY", usesLogin = false, discovery = b6DiscoveryPartial),
+                ProviderEntry(ProviderId("codex"), "Codex", usesLogin = true, discovery = b6DiscoveryAllOmitted),
+            ),
+        )
+        val b6PickerOptions = listOf(
+            ChatModelOption(accountId = "host:agy", provider = "agy", model = "gemini-4-neon", label = "Gemini 4 Neon", providerLabel = "AGY"),
+            ChatModelOption(accountId = "host:agy", provider = "agy", model = "gemini-4-helium", label = "Gemini 4 Helium", providerLabel = "AGY"),
+        )
+        val b6OmittedNoticeText = "첨부 이미지 2건이 인라인 용량 한도를 넘어 요청에서 제외됐어요. 필요한 화면은 파일 경로로 다시 확인해 주세요."
+        val b6ProgressCard = buildRoomProgressWorkingCard(
+            progress = RoomProgressState(
+                roomId = "room-b6",
+                botId = b6BotId,
+                displayName = "리플레이 봇",
+                phase = "waiting_tool",
+                label = "도구 실행 대기 중 · bash",
+            ),
+            nowMs = 10_000L,
+            startedAtMs = 5_000L,
+        )
         var darkThemeMode by mutableStateOf(false)
         var batch4Surface by mutableStateOf("pm_team_zero")
         var pmCanContinue by mutableStateOf(false)
@@ -4021,6 +4220,8 @@ class AndroidWiringServerTest : WiringServerCase() {
         fun captureBatch4Pair(baseName: String) = capturePairTo(evidenceDir, baseName)
 
         fun captureBatch5Pair(baseName: String) = capturePairTo(batch5EvidenceDir, baseName)
+
+        fun captureBatch6Pair(baseName: String) = capturePairTo(batch6EvidenceDir, baseName)
 
         compose.setContent {
             val livePmState by pmVm.state.collectAsState()
@@ -4394,6 +4595,105 @@ class AndroidWiringServerTest : WiringServerCase() {
                                         onOpenTarget = { openedAgentTargets += it },
                                     )
                                 }
+                                "b6_approval_warning" -> {
+                                    SessionToolApprovalsSection(
+                                        state = SessionParityUiState(
+                                            toolApprovals = persistentListOf(b6WarningApproval, b6EmptyPlanApproval),
+                                        ),
+                                        scope = MobileScope.MOBILE_STANDARD.wire,
+                                        nowMs = System.currentTimeMillis(),
+                                        onRefresh = {},
+                                        onDecide = { _, _ -> },
+                                    )
+                                    SwarmPlanSection(
+                                        state = SwarmPlanUiState(
+                                            hostId = device.host.id,
+                                            projectId = projectId,
+                                            canEdit = true,
+                                            batches = persistentListOf(b6MixedEmptySwarmBatch),
+                                        ),
+                                        canEdit = true,
+                                        authExpired = false,
+                                        isOffline = false,
+                                        estopActive = false,
+                                        hostMode = HostMode.NORMAL,
+                                        actions = SwarmPlanActions(),
+                                    )
+                                }
+                                "b6_model_picker_omitted" -> {
+                                    CompositionLocalProvider(
+                                        LocalProviderDirectory provides b6PickerDirectory,
+                                        LocalProviderDiscovery provides mapOf(
+                                            "agy" to b6DiscoveryPartial,
+                                            "codex" to b6DiscoveryAllOmitted,
+                                        ),
+                                    ) {
+                                        ChatModelPickerContent(
+                                            result = Result.success(b6PickerOptions),
+                                            selected = b6PickerOptions.first(),
+                                            currentModel = "gemini-4-neon",
+                                            permission = null,
+                                            refresh = null,
+                                            retryEnabled = true,
+                                            snackbar = remember { SnackbarHostState() },
+                                            onRetry = {},
+                                            onSelectModel = {},
+                                            onSelectEffort = {},
+                                            onBack = {},
+                                            currentProvider = "agy",
+                                            droppedModels = DroppedModelsSummary(count = 2, fallbackReason = "클라이언트 필터"),
+                                            modifier = Modifier.height(640.dp),
+                                        )
+                                    }
+                                }
+                                "b6_inline_media_progress" -> {
+                                    WorkingCard(model = b6ProgressCard)
+                                    SessionMessageRow(
+                                        message = ProjectSessionMessage(
+                                            messageId = "b6-err-budget",
+                                            role = BotChatRole.SYSTEM,
+                                            content = "인라인 미디어 한도 초과",
+                                            isError = true,
+                                            errorCode = "inline_media_budget_exceeded",
+                                            errorRetryable = false,
+                                        ),
+                                        onChoiceSubmit = null,
+                                    )
+                                    SessionMessageRow(
+                                        message = ProjectSessionMessage(
+                                            messageId = "b6-notice-omitted",
+                                            role = BotChatRole.SYSTEM,
+                                            content = b6OmittedNoticeText,
+                                            noticeCode = "inline_media_omitted",
+                                            noticeLevel = "warning",
+                                        ),
+                                        onChoiceSubmit = null,
+                                    )
+                                    ChoiceStrip(
+                                        items = listOf("전체", "승인", "알림"),
+                                        selected = "전체",
+                                        label = { it },
+                                        choose = {},
+                                    )
+                                    AgentFlowSegmentedTabs(
+                                        items = listOf("실행 중", "완료"),
+                                        selected = "실행 중",
+                                        label = { it },
+                                        choose = {},
+                                    )
+                                }
+                                "b6_workflow_replay" -> {
+                                    WorkflowRunReplaySection(
+                                        run = b6Run1Summary,
+                                        snapshot = b6Run1Snapshot,
+                                        steps = b6Run1Steps.steps,
+                                    )
+                                    WorkflowRunReplaySection(
+                                        run = b6LegacyRun,
+                                        snapshot = null,
+                                        steps = b6LegacyRun.steps,
+                                    )
+                                }
                             }
                         }
                         }
@@ -4645,6 +4945,41 @@ class AndroidWiringServerTest : WiringServerCase() {
         )
         assertFalse(TurnJumpRailDefaults.SHOW_ON_MOBILE)
         compose.onAllNodesWithTag("project-session-pin-toggle").assertCountEquals(0)
+
+        compose.runOnIdle { batch4Surface = "b6_approval_warning" }
+        compose.waitForIdle()
+        captureBatch6Pair("b6-approval-warning-empty-plan")
+        compose.onNodeWithTag("tool-approval-security-warning").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("<b>보안 경고</b> [원격 명령](https://example.invalid) 실행 전 대상 경로를 직접 확인해 주세요.").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("tool-approval-empty-plan-guard-b6-cap-plan-1").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("swarm-plan-empty-guard-batch-b6-mixed-empty").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("swarm-plan-approve-batch-b6-mixed-empty").assertIsNotEnabled()
+
+        compose.runOnIdle { batch4Surface = "b6_model_picker_omitted" }
+        compose.waitForIdle()
+        captureBatch6Pair("b6-model-picker-omitted")
+        compose.onNodeWithTag("model-picker-discovery-notice").assertIsDisplayed()
+        compose.onNodeWithText("목록에서 빠진 모델 4개", substring = true).assertIsDisplayed()
+
+        compose.runOnIdle { batch4Surface = "b6_inline_media_progress" }
+        compose.waitForIdle()
+        captureBatch6Pair("b6-inline-media-progress")
+        compose.onNodeWithText("도구 실행 대기 중 · bash").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("session-error-inline-media-budget").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("session-notice-inline_media_omitted").performScrollTo().assertIsDisplayed()
+        val tabBounds = compose.onNodeWithText("승인").getUnclippedBoundsInRoot()
+        assertTrue("ChoiceStrip tab height < 48dp: $tabBounds", tabBounds.bottom - tabBounds.top >= 48.dp)
+        val segBounds = compose.onNodeWithText("실행 중").getUnclippedBoundsInRoot()
+        assertTrue("SegmentedTab height < 48dp: $segBounds", segBounds.bottom - segBounds.top >= 48.dp)
+
+        compose.runOnIdle { batch4Surface = "b6_workflow_replay" }
+        compose.waitForIdle()
+        captureBatch6Pair("b6-workflow-vn-replay")
+        compose.onNodeWithTag("workflow-replay-snapshot-$b6Run1Id").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("v1 당시 구성 기준 (2단계)").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("1. v1-check-step").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("workflow-replay-fallback-wf-legacy-no-snapshot").performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithText("v2-only-step", substring = true).assertCountEquals(0)
     }
 
     @Test
@@ -5519,12 +5854,18 @@ class AndroidWiringServerTest : WiringServerCase() {
             )
             ?.takeIf { it.isNotBlank() }
             ?.let(::File)
+        val batch6NarrowEvidenceDir = (
+            System.getenv("AF_BATCH6_EVIDENCE_DIR")
+                ?: System.getProperty("af.batch6.evidence.dir")
+            )
+            ?.takeIf { it.isNotBlank() }
+            ?.let(::File)
         var darkThemeMode by mutableStateOf(false)
         var narrowSurface by mutableStateOf("handoff")
         val narrowOpenedTargets = mutableListOf<SessionAgentTarget>()
 
-        fun captureNarrowPair(baseName: String) {
-            val outDir = evidenceDir ?: return
+        fun captureNarrowPairTo(targetDir: File?, baseName: String) {
+            val outDir = targetDir ?: return
             outDir.mkdirs()
             listOf(false to "light", true to "dark").forEach { (dark, suffix) ->
                 compose.runOnIdle { darkThemeMode = dark }
@@ -5553,6 +5894,105 @@ class AndroidWiringServerTest : WiringServerCase() {
             compose.runOnIdle { darkThemeMode = false }
             compose.waitForIdle()
         }
+
+        fun captureNarrowPair(baseName: String) = captureNarrowPairTo(evidenceDir, baseName)
+
+        fun captureBatch6NarrowPair(baseName: String) = captureNarrowPairTo(batch6NarrowEvidenceDir, baseName)
+
+        val b6NarrowWarnApproval = SessionToolApproval(
+            approvalId = "b6-narrow-warn-1",
+            sessionId = normalSessionId,
+            turnId = "turn-b6-n-1",
+            provider = "claude",
+            requestId = "req-b6-n-1",
+            toolName = "Bash",
+            toolInput = json.parseToJsonElement("""{"command":"rm -rf ./cache"}"""),
+            riskLevel = ToolApprovalRiskLevel.HIGH,
+            mobileApprovable = true,
+            actionHash = "hash-b6-n-1",
+            status = "pending",
+            decision = null,
+            decisionReason = null,
+            decidedBy = null,
+            createdAt = "2027-01-02T00:00:00Z",
+            expiresAt = "2099-01-01T00:00:00Z",
+            decidedAt = null,
+            consumedAt = null,
+            securityWarning = "<b>보안 경고</b> [원격 명령](https://example.invalid) 실행 전 대상 경로를 직접 확인해 주세요.",
+        )
+        val b6NarrowEmptyPlanApproval = SessionToolApproval(
+            approvalId = "b6-narrow-plan-1",
+            sessionId = normalSessionId,
+            turnId = "turn-b6-n-2",
+            provider = "claude",
+            requestId = "req-b6-n-2",
+            toolName = "ExitPlanMode",
+            toolInput = json.parseToJsonElement("{}"),
+            riskLevel = ToolApprovalRiskLevel.MEDIUM,
+            mobileApprovable = true,
+            actionHash = "hash-b6-n-2",
+            status = "pending",
+            decision = null,
+            decisionReason = null,
+            decidedBy = null,
+            createdAt = "2027-01-02T00:00:00Z",
+            expiresAt = "2099-01-01T00:00:00Z",
+            decidedAt = null,
+            consumedAt = null,
+        )
+        val b6NarrowDiscovery = ProviderDiscoveryInfo(
+            status = "live",
+            omittedModelCount = 4,
+            omittedModelReasons = persistentListOf(
+                OmittedModelReasonSummary("duplicate_id", 1, persistentListOf("gemini-4-neon")),
+                OmittedModelReasonSummary("unsupported_model", 1, persistentListOf("default")),
+                OmittedModelReasonSummary("invalid_id", 2),
+            ),
+        )
+        val b6NarrowDirectory = ProviderDirectory(
+            persistentListOf(
+                ProviderEntry(ProviderId("agy"), "AGY", usesLogin = false, discovery = b6NarrowDiscovery),
+            ),
+        )
+        val b6NarrowOptions = listOf(
+            ChatModelOption(accountId = "host:agy", provider = "agy", model = "gemini-4-neon", label = "Gemini 4 Neon", providerLabel = "AGY"),
+            ChatModelOption(accountId = "host:agy", provider = "agy", model = "gemini-4-helium", label = "Gemini 4 Helium", providerLabel = "AGY"),
+        )
+        val b6NarrowProgressCard = buildRoomProgressWorkingCard(
+            progress = RoomProgressState(
+                roomId = "room-b6-narrow",
+                botId = "bot-b6",
+                displayName = "리플레이 봇",
+                phase = "waiting_tool",
+                label = "도구 실행 대기 중 · bash",
+            ),
+            nowMs = 10_000L,
+            startedAtMs = 5_000L,
+        )
+        val b6NarrowReplayRun = WorkflowRunSummary(
+            workflowRunId = "wf-b6-narrow-1",
+            botId = "bot-b6",
+            workflowId = "wf-b6-replay",
+            name = "리플레이 검증 워크플로",
+            status = WorkflowRunStatus.RUNNING,
+            stepCount = 4,
+            completedSteps = 1,
+            currentStepIndex = 1,
+            runNumber = 3,
+            definitionVersion = 1,
+            behaviorSha256 = "abcdef1234567890",
+            snapshot = WorkflowRunSnapshot(
+                version = 1,
+                definitionSha256 = "defsha123456",
+                behaviorSha256 = "abcdef1234567890",
+                nodes = persistentListOf(
+                    WorkflowRunSnapshotNode(nodeId = "n1", stepIndex = 0, stepName = "v1-read-step", kind = "file", displayState = WorkflowStepDisplayState.SUCCEEDED),
+                    WorkflowRunSnapshotNode(nodeId = "n2", stepIndex = 1, stepName = "v1-approval-step", kind = "ask_owner", displayState = WorkflowStepDisplayState.AWAITING_APPROVAL),
+                    WorkflowRunSnapshotNode(nodeId = "n3", stepIndex = 2, stepName = "v1-branch-step", kind = "decide_rule", displayState = WorkflowStepDisplayState.SKIPPED),
+                    WorkflowRunSnapshotNode(nodeId = "n4", stepIndex = 3, stepName = "v1-final-step", kind = "send", displayState = WorkflowStepDisplayState.NOT_RUN),
+                ),
+            ),
+        )
 
         val liveNotice = reloadedHandoff.messages.last {
             it.noticeCode == SESSION_CONTEXT_HANDOFF_NOTICE_CODE && it.contextHandoff != null
@@ -5660,6 +6100,70 @@ class AndroidWiringServerTest : WiringServerCase() {
                                                     scope = MobileScope.MOBILE_STANDARD.wire,
                                                 )
                                             },
+                                        )
+                                    }
+                                    "b6_narrow_approval" -> {
+                                        SessionToolApprovalsSection(
+                                            state = SessionParityUiState(
+                                                toolApprovals = persistentListOf(b6NarrowWarnApproval, b6NarrowEmptyPlanApproval),
+                                            ),
+                                            scope = MobileScope.MOBILE_STANDARD.wire,
+                                            nowMs = System.currentTimeMillis(),
+                                            onRefresh = {},
+                                            onDecide = { _, _ -> },
+                                        )
+                                    }
+                                    "b6_narrow_picker" -> {
+                                        CompositionLocalProvider(
+                                            LocalProviderDirectory provides b6NarrowDirectory,
+                                            LocalProviderDiscovery provides mapOf("agy" to b6NarrowDiscovery),
+                                        ) {
+                                            ChatModelPickerContent(
+                                                result = Result.success(b6NarrowOptions),
+                                                selected = b6NarrowOptions.first(),
+                                                currentModel = "gemini-4-neon",
+                                                permission = null,
+                                                refresh = null,
+                                                retryEnabled = true,
+                                                snackbar = remember { SnackbarHostState() },
+                                                onRetry = {},
+                                                onSelectModel = {},
+                                                onSelectEffort = {},
+                                                onBack = {},
+                                                currentProvider = "agy",
+                                                modifier = Modifier.height(620.dp),
+                                            )
+                                        }
+                                    }
+                                    "b6_narrow_media" -> {
+                                        WorkingCard(model = b6NarrowProgressCard)
+                                        SessionMessageRow(
+                                            message = ProjectSessionMessage(
+                                                messageId = "b6-n-err",
+                                                role = BotChatRole.SYSTEM,
+                                                content = "인라인 미디어 한도 초과",
+                                                isError = true,
+                                                errorCode = "inline_media_budget_exceeded",
+                                                errorRetryable = false,
+                                            ),
+                                            onChoiceSubmit = null,
+                                        )
+                                        SessionMessageRow(
+                                            message = ProjectSessionMessage(
+                                                messageId = "b6-n-notice",
+                                                role = BotChatRole.SYSTEM,
+                                                content = "첨부 이미지 2건이 인라인 용량 한도를 넘어 요청에서 제외됐어요. 필요한 화면은 파일 경로로 다시 확인해 주세요.",
+                                                noticeCode = "inline_media_omitted",
+                                                noticeLevel = "warning",
+                                            ),
+                                            onChoiceSubmit = null,
+                                        )
+                                    }
+                                    "b6_narrow_replay" -> {
+                                        WorkflowRunReplaySection(
+                                            run = b6NarrowReplayRun,
+                                            snapshot = b6NarrowReplayRun.snapshot,
+                                            steps = emptyList(),
                                         )
                                     }
                                     else -> {
@@ -5773,6 +6277,31 @@ class AndroidWiringServerTest : WiringServerCase() {
         captureNarrowPair("batch5-overview-agents")
         compose.onNodeWithTag("overview-agents-row").assertIsDisplayed()
         compose.onAllNodesWithText("이전 50+", substring = true)[0].assertIsDisplayed()
+
+        compose.runOnIdle { narrowSurface = "b6_narrow_approval" }
+        compose.waitForIdle()
+        captureBatch6NarrowPair("b6-approval-warning-empty-plan")
+        compose.onNodeWithTag("tool-approval-security-warning").assertIsDisplayed()
+        compose.onNodeWithTag("tool-approval-empty-plan-guard-b6-narrow-plan-1").performScrollTo().assertIsDisplayed()
+
+        compose.runOnIdle { narrowSurface = "b6_narrow_picker" }
+        compose.waitForIdle()
+        captureBatch6NarrowPair("b6-model-picker-omitted")
+        compose.onNodeWithTag("model-picker-discovery-notice").assertIsDisplayed()
+
+        compose.runOnIdle { narrowSurface = "b6_narrow_media" }
+        compose.waitForIdle()
+        captureBatch6NarrowPair("b6-inline-media-progress")
+        compose.onNodeWithTag("session-error-inline-media-budget").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("session-notice-inline_media_omitted").performScrollTo().assertIsDisplayed()
+
+        compose.runOnIdle { narrowSurface = "b6_narrow_replay" }
+        compose.waitForIdle()
+        captureBatch6NarrowPair("b6-workflow-vn-replay")
+        compose.onNodeWithTag("workflow-replay-snapshot-wf-b6-narrow-1").assertIsDisplayed()
+        compose.onNodeWithText("승인 대기").assertIsDisplayed()
+        compose.onNodeWithText("건너뜀").assertIsDisplayed()
+        compose.onNodeWithText("미실행").assertIsDisplayed()
     }
 }
 

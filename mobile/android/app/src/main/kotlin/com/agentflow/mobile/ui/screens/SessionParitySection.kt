@@ -31,12 +31,15 @@ import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ParityPermissionPolicy
+import com.agentflow.mobile.core.model.PlanApprovalGuard
+import com.agentflow.mobile.core.model.SecurityWarningText
 import com.agentflow.mobile.core.model.SessionToolApproval
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.ToolApprovalRiskLevel
@@ -125,17 +128,37 @@ fun SessionCompactNotices(
     }
 }
 
+@Composable
+internal fun ToolApprovalSecurityWarningBanner(
+    warning: String?,
+    modifier: Modifier = Modifier,
+    testTag: String = "tool-approval-security-warning",
+) {
+    val clean = SecurityWarningText.normalizePlainText(warning) ?: return
+    NoticeBox(
+        title = "보안 경고",
+        body = clean,
+        icon = DsIcons.Warning,
+        tone = NoticeTone.DANGER,
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag(testTag),
+    )
+}
+
 internal fun toolApprovalBlockedReason(
     approval: SessionToolApproval,
     scope: String,
     offline: Boolean,
     nowMs: Long,
     authExpired: Boolean = false,
+    turnHasNonEmptyPlan: Boolean = false,
 ): String = when {
     authExpired -> ""
     offline -> "연결이 끊겨 지금은 답할 수 없어요. 다시 연결되면 답할 수 있어요."
     !ParityPermissionPolicy.isWritable(scope) -> "이 기기는 보기만 할 수 있어요. 답하려면 승인·검토 권한으로 다시 연결해 주세요."
     ParityPermissionPolicy.isExpired(approval.expiresAt, nowMs) -> "답할 시간이 지났어요."
+    PlanApprovalGuard.isEmptyPlanApprovalBlocked(approval, turnHasNonEmptyPlan) -> PlanApprovalGuard.EMPTY_PLAN_BLOCKED_REASON_KO
     else -> "현재 위험 등급(${approval.riskLevel.wire}) 또는 정책에 따라 모바일 승인이 차단됩니다."
 }
 
@@ -169,6 +192,7 @@ fun SessionToolApprovalsSection(
     modifier: Modifier = Modifier,
     offline: Boolean = false,
     authExpired: Boolean = false,
+    nonEmptyPlanTurnIds: Set<String> = emptySet(),
 ) {
     val tokens = AgentFlowTokens.colors
     var pendingDecision by remember { mutableStateOf<Pair<SessionToolApproval, String>?>(null) }
@@ -197,7 +221,14 @@ fun SessionToolApprovalsSection(
         }
         state.toolApprovals.forEach { approval ->
             val busy = approval.approvalId in state.busyApprovalIds
-            val canApprove = !offline && !authExpired && ParityPermissionPolicy.canApproveTool(scope, approval, nowMs)
+            val turnHasNonEmptyPlan = approval.turnId.isNotBlank() && approval.turnId in nonEmptyPlanTurnIds
+            val emptyPlanBlocked = PlanApprovalGuard.isEmptyPlanApprovalBlocked(approval, turnHasNonEmptyPlan)
+            val canApprove = !offline && !authExpired && ParityPermissionPolicy.canApproveTool(
+                scope = scope,
+                approval = approval,
+                nowEpochMs = nowMs,
+                turnHasNonEmptyPlan = turnHasNonEmptyPlan,
+            )
             val canDeny = !offline && !authExpired && ParityPermissionPolicy.canDenyTool(scope, approval, nowMs)
             val tone = when (approval.riskLevel) {
                 ToolApprovalRiskLevel.LOW -> StatusTone.DONE
@@ -211,6 +242,7 @@ fun SessionToolApprovalsSection(
                 Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u)) {
                     Text(approval.toolName, style = MaterialTheme.typography.titleSmall, color = tokens.fg)
                     StatusPill("위험: ${approval.riskLevel.wire}", tone)
+                    ToolApprovalSecurityWarningBanner(warning = approval.securityWarning)
                     KeyValueRow("제공자", approval.provider)
                     val inputSummary = approval.toolInput?.toString()?.takeIf { it.isNotBlank() } ?: "입력 없음"
                     Text(
@@ -219,8 +251,22 @@ fun SessionToolApprovalsSection(
                         color = tokens.fg2,
                         modifier = Modifier.testTag("tool-approval-input-${approval.approvalId}"),
                     )
-                    if (!canApprove) {
-                        val reason = toolApprovalBlockedReason(approval, scope, offline, nowMs, authExpired)
+                    if (emptyPlanBlocked) {
+                        NoticeBox(
+                            title = "빈 계획 승인 차단",
+                            body = PlanApprovalGuard.EMPTY_PLAN_BLOCKED_REASON_KO,
+                            tone = NoticeTone.WARN,
+                            modifier = Modifier.testTag("tool-approval-empty-plan-guard-${approval.approvalId}"),
+                        )
+                    } else if (!canApprove) {
+                        val reason = toolApprovalBlockedReason(
+                            approval = approval,
+                            scope = scope,
+                            offline = offline,
+                            nowMs = nowMs,
+                            authExpired = authExpired,
+                            turnHasNonEmptyPlan = turnHasNonEmptyPlan,
+                        )
                         if (reason.isNotBlank()) {
                             Text(
                                 reason,
@@ -267,6 +313,7 @@ fun SessionToolApprovalsSection(
                     KeyValueRow("도구", approval.toolName)
                     KeyValueRow("제공자", approval.provider)
                     KeyValueRow("위험 등급", approval.riskLevel.wire)
+                    ToolApprovalSecurityWarningBanner(warning = approval.securityWarning)
                     Text(
                         inputText,
                         style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
@@ -333,6 +380,7 @@ fun GlobalToolApprovalsSection(
         }
         approvals.forEach { approval ->
             val busy = approval.approvalId in busyIds
+            val emptyPlanBlocked = PlanApprovalGuard.isEmptyPlanApprovalBlocked(approval)
             val canApprove = !offline && !authExpired && ParityPermissionPolicy.canApproveTool(scope, approval, nowMs)
             val canDeny = !offline && !authExpired && ParityPermissionPolicy.canDenyTool(scope, approval, nowMs)
             val tone = when (approval.riskLevel) {
@@ -347,6 +395,7 @@ fun GlobalToolApprovalsSection(
                 Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u)) {
                     Text(approval.toolName, style = MaterialTheme.typography.titleSmall, color = tokens.fg)
                     StatusPill("위험: ${approval.riskLevel.wire}", tone)
+                    ToolApprovalSecurityWarningBanner(warning = approval.securityWarning)
                     KeyValueRow("제공자", approval.provider)
                     KeyValueRow("대화", approval.sessionId)
                     val inputSummary = approval.toolInput?.toString()?.takeIf { it.isNotBlank() } ?: "입력 없음"
@@ -355,7 +404,14 @@ fun GlobalToolApprovalsSection(
                         style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                         color = tokens.fg2,
                     )
-                    if (!canApprove) {
+                    if (emptyPlanBlocked) {
+                        NoticeBox(
+                            title = "빈 계획 승인 차단",
+                            body = PlanApprovalGuard.EMPTY_PLAN_BLOCKED_REASON_KO,
+                            tone = NoticeTone.WARN,
+                            modifier = Modifier.testTag("global-tool-approval-empty-plan-guard-${approval.approvalId}"),
+                        )
+                    } else if (!canApprove) {
                         Text(
                             toolApprovalBlockedReason(approval, scope, offline, nowMs, authExpired),
                             style = MaterialTheme.typography.bodySmall,
@@ -396,13 +452,16 @@ fun GlobalToolApprovalsSection(
             },
             text = {
                 Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    modifier = Modifier
+                        .heightIn(max = AgentFlowComponentSize.composerPanel)
+                        .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                 ) {
                     KeyValueRow("대화", approval.sessionId)
                     KeyValueRow("도구", approval.toolName)
                     KeyValueRow("제공자", approval.provider)
                     KeyValueRow("위험 등급", approval.riskLevel.wire)
+                    ToolApprovalSecurityWarningBanner(warning = approval.securityWarning)
                     Text(
                         inputText,
                         style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),

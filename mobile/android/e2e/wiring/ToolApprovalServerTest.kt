@@ -6,6 +6,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -16,13 +19,18 @@ import com.agentflow.mobile.sendsNothing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ApprovalScreenReadState
 import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.PlanApprovalGuard
 import com.agentflow.mobile.core.model.SessionToolApproval
+import com.agentflow.mobile.core.model.serverErrorMessageKo
+import com.agentflow.mobile.core.model.serverErrorReasonKo
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
+import com.agentflow.mobile.core.network.realtime.DeskRealtimeEventParser
 import com.agentflow.mobile.data.repository.ApprovalRepositoryImpl
 import com.agentflow.mobile.data.repository.DeskRealtimeRepositoryImpl
 import com.agentflow.mobile.data.repository.DeskSnapshotRepositoryImpl
@@ -30,6 +38,7 @@ import com.agentflow.mobile.domain.approval.ApprovalDispatchLedger
 import com.agentflow.mobile.domain.approval.ApprovalFeedStateStore
 import com.agentflow.mobile.domain.repository.BiometricSignRequest
 import com.agentflow.mobile.domain.repository.BiometricSigner
+import com.agentflow.mobile.domain.repository.ParityFailureException
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.usecase.ResolveApprovalUseCase
 import com.agentflow.mobile.ui.screens.ApprovalScreen
@@ -42,6 +51,7 @@ import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import com.agentflow.mobile.viewmodel.SessionParityViewModel
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.time.Instant
 import java.util.Base64
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
@@ -53,6 +63,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -127,8 +139,13 @@ class ToolApprovalServerTest : WiringServerCase() {
                             state = parity,
                             scope = phone.host.scope,
                             nowMs = System.currentTimeMillis(),
-                            onRefresh = { error("The list must refresh by itself") },
-                            onDecide = approvals::decideToolApproval,
+                            onRefresh = { approvals.refreshToolApprovals() },
+                            onDecide = { approval, decision ->
+                                val turnHasPlan = approval.turnId.isNotBlank() &&
+                                    approval.turnId in state.nonEmptyPlanTurnIds
+                                approvals.decideToolApproval(approval, decision, turnHasNonEmptyPlan = turnHasPlan)
+                            },
+                            nonEmptyPlanTurnIds = state.nonEmptyPlanTurnIds,
                         )
                     },
                 )
@@ -139,6 +156,8 @@ class ToolApprovalServerTest : WiringServerCase() {
         assertTrue(approvals.state.value.toolApprovals.isEmpty())
 
         val first = ask("고쳐 줘")
+        assertNull(first.securityWarning)
+        compose.onAllNodesWithTag("tool-approval-security-warning").assertCountEquals(0)
         val globalPending = runBlocking { phone.parity.listAllToolApprovals(phone.host, "pending").getOrThrow() }
         assertTrue(globalPending.any { it.approvalId == first.approvalId && it.sessionId == sessionId })
         val refused = runBlocking {
@@ -179,6 +198,128 @@ class ToolApprovalServerTest : WiringServerCase() {
         await { approvals.state.value.toolApprovals.isEmpty() }
         assertEquals("expired", stored(null).single { it.approvalId == third.approvalId }.status)
         compose.onNodeWithText("작업이 멈춰 Edit 요청이 취소됐어요.").assertIsDisplayed()
+
+        val nowIso = Instant.now().toString()
+        val expIso = Instant.now().plusSeconds(3600).toString()
+        val rawWarning = "<b>민감 경고</b> [링크](https://evil.example) 외부 명령 실행"
+        val warnedPlanId = "ta-b6-plan-warn-1"
+        val planTurnId = "turn-b6-plan-1"
+        val planActionHash = "a".repeat(64)
+        val escapedWarning = rawWarning.replace("'", "''")
+        sqlite(
+            "INSERT INTO threads (session_id, id, created_at) VALUES ('$sessionId', 'root', '$nowIso') ON CONFLICT DO NOTHING; " +
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind) VALUES ('$sessionId', '$planTurnId', 'root', 'running', '$nowIso', 'user'); " +
+                "INSERT INTO session_tool_approvals (approval_id, session_id, turn_id, provider, request_id, tool_name, tool_input_json, risk_level, action_hash, status, created_at, expires_at, security_warning) " +
+                "VALUES ('$warnedPlanId', '$sessionId', '$planTurnId', 'claude', 'req-b6-plan-1', 'ExitPlanMode', '{}', 'medium', '$planActionHash', 'pending', '$nowIso', '$expIso', '$escapedWarning');",
+        )
+        val warnedSessionList = stored("pending")
+        val warnedApproval = warnedSessionList.single { it.approvalId == warnedPlanId }
+        assertEquals(rawWarning, warnedApproval.securityWarning)
+        val warnedGlobalList = runBlocking { phone.parity.listAllToolApprovals(phone.host, "pending").getOrThrow() }
+        assertEquals(rawWarning, warnedGlobalList.single { it.approvalId == warnedPlanId }.securityWarning)
+
+        val reqEvents = DeskRealtimeEventParser.parseFrame(
+            """{"type":"session.tool_approval.requested","payload":{"sessionId":"$sessionId","approvalId":"$warnedPlanId","securityWarning":"$rawWarning"}}""",
+        )
+        val reqEvent = reqEvents.single() as DeskRealtimeEvent.SessionToolApprovalsChanged
+        assertEquals(rawWarning, reqEvent.securityWarning)
+        assertEquals(warnedPlanId, reqEvent.approvalId)
+        val resEvents = DeskRealtimeEventParser.parseFrame(
+            """{"type":"session.tool_approval.resolved","payload":{"sessionId":"$sessionId","approvalId":"$warnedPlanId","securityWarning":"$rawWarning"}}""",
+        )
+        assertEquals(rawWarning, (resEvents.single() as DeskRealtimeEvent.SessionToolApprovalsChanged).securityWarning)
+        val needsEvents = DeskRealtimeEventParser.parseFrame(
+            """{"type":"session.needs_input","payload":{"sessionId":"$sessionId","approvalId":"$warnedPlanId","securityWarning":"$rawWarning"}}""",
+        )
+        assertEquals(rawWarning, (needsEvents.single() as DeskRealtimeEvent.SessionLifecycleChanged).securityWarning)
+
+        approvals.refreshToolApprovals()
+        await { approvals.state.value.toolApprovals.any { it.approvalId == warnedPlanId } }
+        compose.onNodeWithTag("tool-approval-$warnedPlanId").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("tool-approval-security-warning").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(rawWarning).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("tool-approval-empty-plan-guard-$warnedPlanId").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("승인").assertIsNotEnabled()
+        compose.onNodeWithText("거절").assertIsEnabled()
+
+        val clientBlockedApprove = runBlocking {
+            phone.parity.decideToolApproval(
+                host = phone.host,
+                sessionId = sessionId,
+                approvalId = warnedPlanId,
+                decision = "approve",
+                actionHash = warnedApproval.actionHash,
+                reason = null,
+                nowEpochMs = System.currentTimeMillis(),
+                turnHasNonEmptyPlan = false,
+            )
+        }
+        assertTrue(clientBlockedApprove.isFailure)
+        assertEquals(
+            "empty_plan_approval",
+            (clientBlockedApprove.exceptionOrNull() as? ParityFailureException)?.code,
+        )
+        assertEquals(
+            PlanApprovalGuard.EMPTY_PLAN_BLOCKED_REASON_KO,
+            clientBlockedApprove.exceptionOrNull()?.message,
+        )
+
+        assertEquals(
+            PlanApprovalGuard.EMPTY_PLAN_BLOCKED_REASON_KO,
+            serverErrorReasonKo("empty_plan_approval"),
+        )
+        assertEquals(
+            PlanApprovalGuard.EMPTY_PLAN_BLOCKED_REASON_KO,
+            serverErrorMessageKo("empty_plan_approval", "Cannot approve an empty plan."),
+        )
+
+        sqlite(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) " +
+                "VALUES ('$sessionId', 'plan-item-b6-1', 'root', '$planTurnId', 99, 'plan', 'completed', '{\"id\":\"plan-item-b6-1\",\"kind\":\"plan\",\"text\":\"1. 변경 파일 점검 후 반영\"}', '$nowIso', '$nowIso'); " +
+                "UPDATE sessions SET updated_at = '$expIso' WHERE id = '$sessionId';",
+        )
+        val freshSessionPhone = Device(token, MobileScope.MOBILE_STANDARD.wire)
+        val reloadedWithPlan = runBlocking { freshSessionPhone.sessions.loadSession(sessionId).getOrThrow() }
+        assertTrue(planTurnId in reloadedWithPlan.nonEmptyPlanTurnIds)
+        assertFalse(PlanApprovalGuard.isEmptyPlanApprovalBlocked(warnedApproval, turnHasNonEmptyPlan = true))
+
+        val deniedResult = runBlocking {
+            phone.parity.decideToolApproval(
+                host = phone.host,
+                sessionId = sessionId,
+                approvalId = warnedPlanId,
+                decision = "deny",
+                actionHash = warnedApproval.actionHash,
+                reason = "빈 계획 거절",
+                nowEpochMs = System.currentTimeMillis(),
+                turnHasNonEmptyPlan = false,
+            ).getOrThrow()
+        }
+        assertEquals("denied", deniedResult.status)
+        assertEquals(rawWarning, deniedResult.securityWarning)
+
+        val validWarnId = "ta-b6-plan-valid-1"
+        val validActionHash = "b".repeat(64)
+        sqlite(
+            "INSERT INTO session_tool_approvals (approval_id, session_id, turn_id, provider, request_id, tool_name, tool_input_json, risk_level, action_hash, status, created_at, expires_at, security_warning) " +
+                "VALUES ('$validWarnId', '$sessionId', '$planTurnId', 'claude', 'req-b6-plan-2', 'ExitPlanMode', '{\"plan\":\"1. 테스트 실행\"}', 'medium', '$validActionHash', 'pending', '$nowIso', '$expIso', '$escapedWarning');",
+        )
+        val validApproval = stored("pending").single { it.approvalId == validWarnId }
+        assertFalse(PlanApprovalGuard.isEmptyPlanApprovalBlocked(validApproval, turnHasNonEmptyPlan = false))
+        val approvedWithWarning = runBlocking {
+            phone.parity.decideToolApproval(
+                host = phone.host,
+                sessionId = sessionId,
+                approvalId = validWarnId,
+                decision = "approve",
+                actionHash = validApproval.actionHash,
+                reason = null,
+                nowEpochMs = System.currentTimeMillis(),
+                turnHasNonEmptyPlan = false,
+            ).getOrThrow()
+        }
+        assertEquals("approved", approvedWithWarning.status)
+        assertEquals(rawWarning, approvedWithWarning.securityWarning)
 
         conversation.closeSession(sessionId)
     }

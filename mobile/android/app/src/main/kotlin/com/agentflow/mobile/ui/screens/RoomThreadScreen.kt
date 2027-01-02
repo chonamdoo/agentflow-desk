@@ -259,11 +259,10 @@ fun RoomThreadScreen(
     val room = state.room
     val canMutate = MobileScope.isMobileOwner(scope) &&
         !estopActive &&
-        hostMode != HostMode.QUARANTINE &&
-        hostMode != HostMode.ADOPTING
+        !hostMode.isRestricted
     val canStartDelivery = state.delivery != null && state.delivery?.roomId == state.roomId && state.pending == null
     val connectionLost = state.isConnectionLost || HomeBriefingHelpers.isConnectivityError(state.errorMessage)
-    var showEditMembersSheet by remember { mutableStateOf(false) }
+    var showEditMembersSheet by remember(room?.roomId) { mutableStateOf(false) }
     val composerFocusRequester = remember(room?.roomId) { FocusRequester() }
 
     val botsById = remember(installedBots) { installedBots.associateBy { it.botId } }
@@ -871,9 +870,11 @@ internal fun buildRoomProgressWorkingCard(
     val stage = when (progress.phase.trim().lowercase()) {
         "writing", "streaming", "output" -> WorkingStage.WRITING
         "tool", "tools", "executing", "running_tool" -> WorkingStage.USING_TOOL
+        "waiting_tool", "waiting_workspace", "waiting" -> WorkingStage.WAITING
         else -> WorkingStage.THINKING
     }
-    val stepLabel = progress.label.trim().takeIf { it.isNotEmpty() }
+    val explicitLabel = progress.label.trim().takeIf { it.isNotEmpty() }
+    val stepLabel = explicitLabel
         ?: if (progress.maxHops > 0) {
             "${progress.hop}/${progress.maxHops}단계 응답 준비 중"
         } else {
@@ -892,7 +893,7 @@ internal fun buildRoomProgressWorkingCard(
             WorkingStep(
                 id = "room-progress-step-${progress.botId}",
                 kind = WorkingStepKind.GENERIC,
-                label = WorkingCopy.sanitizeStepLabel(stepLabel),
+                label = explicitLabel ?: WorkingCopy.sanitizeStepLabel(stepLabel),
                 detail = detailBadge,
                 state = WorkingStepState.RUNNING,
             ),
@@ -902,7 +903,7 @@ internal fun buildRoomProgressWorkingCard(
         } else {
             null
         },
-        liveHeartbeatLabel = progress.label.trim().takeIf { it.isNotEmpty() },
+        liveHeartbeatLabel = explicitLabel,
     )
 }
 

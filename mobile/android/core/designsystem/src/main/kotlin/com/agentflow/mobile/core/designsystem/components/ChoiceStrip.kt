@@ -55,7 +55,7 @@ fun <T> ChoiceStrip(
             } else Modifier
             Text(
                 label(item),
-                indicator.heightIn(min = if (navigation) AgentFlowComponentSize.controlMd else AgentFlowSpacing.s8u)
+                indicator.heightIn(min = AgentFlowComponentSize.controlMd)
                     .selectable(active, role = Role.Tab, onClick = { choose(item) })
                     .padding(horizontal = AgentFlowSpacing.s1_5u, vertical = AgentFlowSpacing.s3u),
                 color = if (!active) colors.fg2 else if (navigation) colors.accent else colors.fg,
@@ -86,7 +86,7 @@ fun <T> AgentFlowSegmentedTabs(
                 Modifier.weight(1f).clip(RoundedCornerShape(AgentFlowRadius.sm))
                     .background(if (active) colors.accentTint else colors.s1)
                     .selectable(active, role = Role.Tab, onClick = { choose(item) })
-                    .heightIn(min = AgentFlowComponentSize.composerButton),
+                    .heightIn(min = AgentFlowComponentSize.controlMd),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(

@@ -57,6 +57,7 @@ import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.TextAction
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
@@ -255,11 +256,15 @@ fun SchedulesScreen(
                     tone = NoticeTone.WARN,
                 )
             }
-        } else if (hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING) {
+        } else if (hostMode.isRestricted) {
             item(key = "host-locked", contentType = "notice") {
                 NoticeBox(
                     title = "현재 호스트 상태에서 일정을 바꿀 수 없습니다",
-                    body = "호스트 점검이 끝난 뒤 다시 시도해 주세요.",
+                    body = if (hostMode == HostMode.UNKNOWN) {
+                        "호스트 상태를 확인할 수 없어 일정 변경이 잠겼습니다."
+                    } else {
+                        "호스트 점검이 끝난 뒤 다시 시도해 주세요."
+                    },
                     tone = NoticeTone.WARN,
                 )
             }
@@ -588,8 +593,12 @@ internal fun scheduleManageBlockedReason(
 ): String? = when {
     !MobileScope.isMobileOwner(scope) -> "보기만 권한에서는 일정을 추가하거나 수정할 수 없습니다."
     estopActive -> "전체 봇 멈춤이 켜져 있어 일정을 변경할 수 없습니다. 입력한 초안은 유지됩니다."
-    hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING ->
-        "호스트 점검 중에는 일정을 변경할 수 없습니다. 입력한 초안은 유지됩니다."
+    hostMode.isRestricted ->
+        if (hostMode == HostMode.UNKNOWN) {
+            "호스트 상태를 확인할 수 없어 일정을 변경할 수 없습니다. 입력한 초안은 유지됩니다."
+        } else {
+            "호스트 점검 중에는 일정을 변경할 수 없습니다. 입력한 초안은 유지됩니다."
+        }
     else -> null
 }
 
@@ -601,8 +610,12 @@ internal fun routineToggleBlockedReason(
 ): String? = when {
     !MobileScope.isMobileOwner(scope) -> "보기만 권한에서는 일정 상태를 바꿀 수 없습니다."
     estopActive -> "전체 봇 멈춤 중에는 일정 상태를 바꿀 수 없습니다."
-    hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING ->
-        "호스트 점검 중에는 일정 상태를 바꿀 수 없습니다."
+    hostMode.isRestricted ->
+        if (hostMode == HostMode.UNKNOWN) {
+            "호스트 상태를 확인할 수 없어 일정 상태를 바꿀 수 없습니다."
+        } else {
+            "호스트 점검 중에는 일정 상태를 바꿀 수 없습니다."
+        }
     currentlyPaused && hostMode == HostMode.BOOT_HOLD ->
         "재개 대기 중에는 일시정지된 일정을 다시 켤 수 없습니다."
     else -> null
@@ -2006,18 +2019,25 @@ private fun ScheduleChoiceChip(
     val shape = RoundedCornerShape(AgentFlowRadius.pill)
     Box(
         modifier = modifier
-            .heightIn(min = AgentFlowComponentSize.pillSm)
+            .heightIn(min = NaraTouchMetrics.touchTarget)
             .clip(shape)
-            .background(if (selected) tokens.fg else tokens.s2, shape)
-            .border(AgentFlowBorder.hairline, if (selected) tokens.fg else tokens.line, shape)
-            .clickable(onClick = onClick)
-            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u),
+            .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium,
-            color = if (selected) tokens.bg else tokens.fg2,
-        )
+        Box(
+            modifier = Modifier
+                .heightIn(min = AgentFlowComponentSize.pillSm)
+                .clip(shape)
+                .background(if (selected) tokens.fg else tokens.s2, shape)
+                .border(AgentFlowBorder.hairline, if (selected) tokens.fg else tokens.line, shape)
+                .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (selected) tokens.bg else tokens.fg2,
+            )
+        }
     }
 }

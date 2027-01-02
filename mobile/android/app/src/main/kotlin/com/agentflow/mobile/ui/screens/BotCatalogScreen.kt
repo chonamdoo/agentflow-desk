@@ -156,6 +156,13 @@ fun BotCatalogScreen(
                             color = tokens.fg3,
                             modifier = Modifier.padding(horizontal = AgentFlowSpacing.s2u),
                         )
+                    } else if (hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING || hostMode == HostMode.UNKNOWN) {
+                        Text(
+                            text = "현재 호스트 상태(${hostMode.labelKo})에서는 봇 상태를 변경할 수 없습니다.",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = tokens.fg3,
+                            modifier = Modifier.padding(horizontal = AgentFlowSpacing.s2u),
+                        )
                     }
                 }
             }
@@ -176,7 +183,7 @@ fun BotCatalogScreen(
                     val focused by interactionSource.collectIsFocusedAsState()
                     Row(
                         modifier = Modifier
-                            .heightIn(min = NaraTouchMetrics.minTouchTarget)
+                            .heightIn(min = NaraTouchMetrics.touchTarget)
                             .clip(shape)
                             .background(if (isSelected) tokens.sel else tokens.s1, shape)
                             .naraFocusBorder(focused, shape)

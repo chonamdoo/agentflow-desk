@@ -525,6 +525,7 @@ class UpdatesRepositoryImpl @Inject constructor(
 
         var setupCheckedAt: String? = null
         var setupReady: Boolean? = null
+        var setupCompleted: Boolean? = null
         var setupError: String? = null
         var setupSucceeded = false
         val setupByProvider = mutableMapOf<ProviderId, SetupCheckDto>()
@@ -539,6 +540,7 @@ class UpdatesRepositoryImpl @Inject constructor(
                     setupSucceeded = true
                     setupCheckedAt = body.checkedAt.trim().takeIf { it.isNotEmpty() }
                     setupReady = body.ready
+                    setupCompleted = body.setupCompleted
                     body.checks.forEach { check ->
                         val provider = knownProviders.firstOrNull { it == providers.idOf(check.id) }
                         if (provider != null) {
@@ -669,6 +671,7 @@ class UpdatesRepositoryImpl @Inject constructor(
             serverRuntimeBlockReason = serverUpdate?.remoteInstallBlockedReason,
             setupCheckedAt = setupCheckedAt,
             setupReady = setupReady,
+            setupCompleted = setupCompleted,
             providerCliTools = providerTools,
             systemCliTools = systemTools.toImmutableList(),
             setupWarnings = setupWarnings.toImmutableList(),

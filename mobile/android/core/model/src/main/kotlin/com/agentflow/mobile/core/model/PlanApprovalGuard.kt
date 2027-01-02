@@ -1,0 +1,140 @@
+package com.agentflow.mobile.core.model
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+
+object PlanApprovalGuard {
+    const val EMPTY_PLAN_BLOCKED_REASON_KO: String =
+        "계획 내용이 비어 있어 승인할 수 없어요. 계획을 먼저 작성해 달라고 요청하거나 거절해 주세요."
+
+    private val PLAN_BODY_KEYS = listOf(
+        "plan",
+        "content",
+        "markdown",
+        "text",
+        "rawInput",
+        "raw_input",
+    )
+    private val PLAN_TOOL_NAMES = setOf("exitplanmode", "planapproval", "plan")
+    private val FENCE_TAGS = listOf("markdown", "json", "text", "md")
+    private val json = Json { ignoreUnknownKeys = true }
+
+    fun isPlanApprovalTool(toolName: String?, toolKind: String? = null): Boolean =
+        matchesPlanTool(toolName) || matchesPlanTool(toolKind)
+
+    private fun matchesPlanTool(raw: String?): Boolean {
+        val cleaned = raw?.trim().orEmpty()
+        if (cleaned.isEmpty()) return false
+        val normalized = buildString(cleaned.length) {
+            for (ch in cleaned) {
+                if (!ch.isWhitespace() && ch != '_' && ch != '-') {
+                    append(ch.lowercaseChar())
+                }
+            }
+        }
+        return normalized in PLAN_TOOL_NAMES
+    }
+
+    fun hasNonEmptyPlanText(raw: String?): Boolean {
+        if (raw.isNullOrEmpty()) return false
+        val normalized = normalizePlanText(raw)
+        val body = unfencePlan(normalized.trim())
+        if (body.isEmpty()) return false
+        val parsed = runCatching { json.parseToJsonElement(body) }.getOrNull()
+        return if (parsed != null) hasNonEmptyPlanValue(parsed) else true
+    }
+
+    fun hasNonEmptyPlanValue(value: JsonElement?): Boolean = when (value) {
+        null, JsonNull -> false
+        is JsonPrimitive -> value.isString && hasNonEmptyPlanText(value.contentOrNull)
+        is JsonArray -> value.any(::hasNonEmptyPlanValue)
+        is JsonObject -> PLAN_BODY_KEYS.any { key -> hasNonEmptyPlanValue(value[key]) }
+    }
+
+    fun isEmptyPlanApprovalBlocked(
+        toolName: String?,
+        toolKind: String? = null,
+        toolInput: JsonElement? = null,
+        turnHasNonEmptyPlan: Boolean = false,
+    ): Boolean {
+        if (!isPlanApprovalTool(toolName, toolKind)) return false
+        if (hasNonEmptyPlanValue(toolInput)) return false
+        return !turnHasNonEmptyPlan
+    }
+
+    fun isEmptyPlanApprovalBlocked(
+        approval: SessionToolApproval,
+        turnHasNonEmptyPlan: Boolean = false,
+    ): Boolean = isEmptyPlanApprovalBlocked(
+        toolName = approval.toolName,
+        toolKind = approval.toolKind,
+        toolInput = approval.toolInput,
+        turnHasNonEmptyPlan = turnHasNonEmptyPlan,
+    )
+
+    private fun normalizePlanText(raw: String): String = buildString(raw.length) {
+        var i = 0
+        while (i < raw.length) {
+            val cp = raw.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            when {
+                cp == ' '.code || cp == '\t'.code || cp == '\n'.code || cp == '\r'.code -> appendCodePoint(cp)
+                Character.isWhitespace(cp) -> append(' ')
+                cp == 0x061C ||
+                    cp in 0x200B..0x200F ||
+                    cp in 0x202A..0x202E ||
+                    cp in 0x2060..0x206F ||
+                    cp == 0xFEFF ||
+                    cp in 0xE0000..0xE007F -> Unit
+                Character.isISOControl(cp) -> Unit
+                else -> appendCodePoint(cp)
+            }
+            i += charCount
+        }
+    }
+
+    private fun unfencePlan(text: String): String {
+        if (!text.startsWith("```")) return text
+        val inner = text.removePrefix("```").removeSuffix("```").trim()
+        for (tag in FENCE_TAGS) {
+            if (inner.length >= tag.length && inner.substring(0, tag.length).equals(tag, ignoreCase = true)) {
+                val body = inner.substring(tag.length)
+                if (body.isEmpty() || body[0] in charArrayOf(' ', '\t', '\r', '\n', '{', '[')) {
+                    return body.trim()
+                }
+            }
+        }
+        return inner
+    }
+}
+
+object SecurityWarningText {
+    fun normalizePlainText(raw: String?): String? {
+        if (raw.isNullOrEmpty()) return null
+        val cleaned = buildString(raw.length) {
+            var i = 0
+            while (i < raw.length) {
+                val cp = raw.codePointAt(i)
+                val charCount = Character.charCount(cp)
+                when {
+                    cp == '\n'.code || cp == '\r'.code || cp == '\t'.code -> append(' ')
+                    cp == 0x061C ||
+                        cp in 0x200B..0x200F ||
+                        cp in 0x202A..0x202E ||
+                        cp in 0x2060..0x206F ||
+                        cp == 0xFEFF ||
+                        cp in 0xE0000..0xE007F -> Unit
+                    Character.isISOControl(cp) -> Unit
+                    else -> appendCodePoint(cp)
+                }
+                i += charCount
+            }
+        }.trim()
+        return cleaned.takeIf { it.isNotEmpty() }
+    }
+}

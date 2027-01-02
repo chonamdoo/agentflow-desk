@@ -288,6 +288,7 @@ data class ProjectSessionUiState(
     val compaction: SessionCompactionUiState = SessionCompactionUiState(),
     val limitState: SessionLimitState? = null,
     val limitCheckedAtEpochMs: Long? = null,
+    val nonEmptyPlanTurnIds: kotlinx.collections.immutable.ImmutableSet<String> = persistentSetOf(),
     val turnTiming: TurnTiming? = null,
     val worktreeConflicts: ImmutableList<WorktreeConflictNotice> = persistentListOf(),
     val failoverNotice: SessionFailoverNotice? = null,
@@ -1623,6 +1624,9 @@ class ProjectSessionViewModel internal constructor(
                     }
                     is DeskRealtimeEvent.SessionLifecycleChanged -> {
                         if (!mutableState.value.isDeleted && (event.sessionId.isEmpty() || event.sessionId == sessionId)) {
+                            if (event.eventType == "session.needs_input") {
+                                mutableToolApprovalChanges.tryEmit(sessionId)
+                            }
                             val isTurnStart = event.eventType == "agent.turn.started"
                             val needsRefresh = isTurnStart ||
                                 event.eventType == "session.todo_plan.changed" ||
@@ -5282,6 +5286,7 @@ class ProjectSessionViewModel internal constructor(
             activeTodoPlanOuterTurnState = detail.activeTodoPlanOuterTurnState,
             limitState = detail.limitState,
             limitCheckedAtEpochMs = detail.limitState?.let { clockMs() },
+            nonEmptyPlanTurnIds = detail.nonEmptyPlanTurnIds,
             turnTiming = detail.turnTiming,
             queuedMessages = detail.queuedMessages,
             heldQueuedMessageIds = current.heldQueuedMessageIds.intersect(detail.queuedMessages.map { it.messageId }.toSet()).toImmutableSet(),

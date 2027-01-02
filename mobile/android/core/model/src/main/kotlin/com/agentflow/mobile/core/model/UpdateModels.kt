@@ -485,6 +485,7 @@ data class HostUpdatesOverview(
     val serverRuntimeBlockReason: UpdateRemoteBlockReason? = null,
     val setupCheckedAt: String? = null,
     val setupReady: Boolean? = null,
+    val setupCompleted: Boolean? = null,
     val providerCliTools: ImmutableList<ProviderCliToolStatus> = persistentListOf(),
     val systemCliTools: ImmutableList<SystemCliToolStatus> = persistentListOf(),
     val setupWarnings: ImmutableList<String> = persistentListOf(),
@@ -643,7 +644,8 @@ object UpdateAccessPolicy {
             }
             CapabilityAvailability.AVAILABLE -> when {
                 runtimeBlock != null && !runtimeBlock.isTransient -> runtimeBlock
-                HostMode.fromWire(hostMode) == HostMode.BOOT_HOLD -> UpdateRemoteBlockReason.HOST_BOOT_HOLD
+                hostMode != null && HostMode.fromWire(hostMode) == HostMode.BOOT_HOLD -> UpdateRemoteBlockReason.HOST_BOOT_HOLD
+                hostMode != null && HostMode.fromWire(hostMode).isRestricted -> UpdateRemoteBlockReason.CONFLICT_409
                 estopActive == true -> UpdateRemoteBlockReason.ESTOP_ACTIVE
                 runtimeBlock != null -> runtimeBlock
                 else -> null

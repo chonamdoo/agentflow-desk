@@ -105,6 +105,9 @@ import com.agentflow.mobile.core.model.DroppedModelsSummary
 import com.agentflow.mobile.core.model.FavoriteModel
 import com.agentflow.mobile.core.model.ModelServiceTier
 import com.agentflow.mobile.core.model.ProviderDirectory
+import com.agentflow.mobile.core.model.ProviderDiscoveryFormatter
+import com.agentflow.mobile.core.model.ProviderDiscoveryInfo
+import com.agentflow.mobile.core.model.ProviderDiscoveryNoticeKind
 import com.agentflow.mobile.ui.screens.SearchInput
 
 private data class PickerRailItem(
@@ -161,6 +164,8 @@ internal class FavoriteModelsSource(
 internal val LocalFavoriteModels = compositionLocalOf<FavoriteModelsSource?> { null }
 
 internal val LocalModelPreferences = compositionLocalOf<com.agentflow.mobile.core.model.ModelPreferences?> { null }
+
+internal val LocalProviderDiscovery = compositionLocalOf<Map<String, ProviderDiscoveryInfo>> { emptyMap() }
 
 internal class ModelRefreshAction(
     val label: String,
@@ -279,6 +284,7 @@ internal fun ChatModelPickerSheet(
     showServiceTier: Boolean = true,
     currentHostLoginInUse: Boolean = false,
     droppedModels: DroppedModelsSummary? = null,
+    discoveryByProvider: Map<String, ProviderDiscoveryInfo> = emptyMap(),
 ) {
     val controller = LocalNaraSheetController.current
     val currentOnDismiss by rememberUpdatedState(onDismiss)
@@ -318,6 +324,7 @@ internal fun ChatModelPickerSheet(
             showServiceTier = showServiceTier,
             currentHostLoginInUse = currentHostLoginInUse,
             droppedModels = droppedModels,
+            discoveryByProvider = discoveryByProvider,
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(max = 560.dp)
@@ -350,9 +357,11 @@ internal fun ChatModelPickerContent(
     showAccountContext: Boolean = true,
     currentHostLoginInUse: Boolean = false,
     droppedModels: DroppedModelsSummary? = null,
+    discoveryByProvider: Map<String, ProviderDiscoveryInfo> = emptyMap(),
 ) {
     val tokens = AgentFlowTokens.colors
     val providers = LocalProviderDirectory.current
+    val localDiscovery = LocalProviderDiscovery.current
     val accountDirectory = LocalProviderAccounts.current
     val favorites = LocalFavoriteModels.current
     val modelPreferences = LocalModelPreferences.current ?: com.agentflow.mobile.core.model.ModelPreferences.EMPTY
@@ -638,6 +647,17 @@ internal fun ChatModelPickerContent(
     }
     val keyboardOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val droppedScopeProvider = selectedRailItem?.providerId?.takeUnless { searching || tab == FAVORITES_TAB }
+    val activeDiscoveryInfo = remember(droppedScopeProvider, discoveryByProvider, localDiscovery, providers) {
+        val key = droppedScopeProvider ?: return@remember null
+        discoveryByProvider[key]
+            ?: discoveryByProvider.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }?.value
+            ?: localDiscovery[key]
+            ?: localDiscovery.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }?.value
+            ?: providers.entry(key)?.discovery
+    }
+    val activeDiscoveryNotice = remember(activeDiscoveryInfo) {
+        ProviderDiscoveryFormatter.resolveNotice(activeDiscoveryInfo)
+    }
     val scopedDroppedNotice = remember(effectiveDropped, droppedScopeProvider) {
         effectiveDropped.pickerNoticeLineKo(droppedScopeProvider)
     }
@@ -718,6 +738,44 @@ internal fun ChatModelPickerContent(
                         )
                     }
                 }
+                if (result?.isSuccess == true && activeDiscoveryNotice.isVisible && shown.isNotEmpty()) {
+                    item(key = "server-discovery-notice") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(AgentFlowRadius.md))
+                                .background(tokens.s2, RoundedCornerShape(AgentFlowRadius.md))
+                                .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s1_5u)
+                                .semantics(mergeDescendants = true) {}
+                                .testTag("model-picker-discovery-notice"),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = if (activeDiscoveryNotice.kind == ProviderDiscoveryNoticeKind.PARTIAL_OMITTED) {
+                                    DsIcons.Info
+                                } else {
+                                    DsIcons.Warning
+                                },
+                                contentDescription = null,
+                                tint = if (activeDiscoveryNotice.kind == ProviderDiscoveryNoticeKind.PARTIAL_OMITTED) {
+                                    tokens.fg3
+                                } else {
+                                    tokens.needs
+                                },
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = activeDiscoveryNotice.lineKo,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = tokens.fg2,
+                                maxLines = 4,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
                 if (result?.isSuccess == true && !scopedDroppedNotice.isNullOrBlank() && shown.isNotEmpty()) {
                     item(key = "dropped-models-notice") {
                         Row(
@@ -752,7 +810,22 @@ internal fun ChatModelPickerContent(
                     result == null -> item(key = "loading") { ModelsLoading() }
                     result.isFailure -> modelsFailed(result.exceptionOrNull()?.message.orEmpty(), retryEnabled, onRetry)
                     shown.isEmpty() -> item(key = "empty") {
-                        if (!searching && tab != FAVORITES_TAB && !scopedAllDroppedMessage.isNullOrBlank()) {
+                        if (!searching && tab != FAVORITES_TAB && activeDiscoveryNotice.isVisible) {
+                            NoticeBox(
+                                title = activeDiscoveryNotice.titleKo,
+                                body = activeDiscoveryNotice.detailKo ?: activeDiscoveryNotice.lineKo,
+                                tone = when (activeDiscoveryNotice.kind) {
+                                    ProviderDiscoveryNoticeKind.AUTH_REQUIRED,
+                                    ProviderDiscoveryNoticeKind.ALL_OMITTED,
+                                    -> NoticeTone.WARN
+                                    ProviderDiscoveryNoticeKind.UNAVAILABLE -> NoticeTone.DANGER
+                                    else -> NoticeTone.INFO
+                                },
+                                modifier = Modifier
+                                    .padding(AgentFlowSpacing.s1u)
+                                    .testTag("model-picker-discovery-notice"),
+                            )
+                        } else if (!searching && tab != FAVORITES_TAB && !scopedAllDroppedMessage.isNullOrBlank()) {
                             NoticeBox(
                                 title = "표시할 수 없는 모델이 있어요",
                                 body = scopedAllDroppedMessage,
@@ -833,7 +906,7 @@ internal fun ChatModelPickerContent(
                 Row(
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(min = 44.dp)
+                        .heightIn(min = NaraTouchMetrics.touchTarget)
                         .clip(pillShape)
                         .background(searchBg, pillShape)
                         .padding(horizontal = AgentFlowSpacing.s4u),
@@ -1086,7 +1159,7 @@ private fun RailTile(
     val baseModifier = if (fillWidth) {
         modifier.fillMaxWidth().heightIn(min = NaraTouchMetrics.touchTarget)
     } else {
-        modifier.size(44.dp)
+        modifier.size(NaraTouchMetrics.touchTarget)
     }
     Column(
         modifier = baseModifier

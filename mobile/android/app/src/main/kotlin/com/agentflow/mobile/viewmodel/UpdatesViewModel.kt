@@ -742,6 +742,7 @@ class UpdatesViewModel internal constructor(
             serverUpdate = nextServerUpdate,
             serverHealthyCache = nextServerHealthyCache,
             serverRuntimeBlockReason = resolvedServerBlock,
+            setupCompleted = incoming.setupCompleted ?: previous.setupCompleted,
             providerCliTools = mergedProviders,
             providers = if (keepPrevious) previous.providers else incoming.providers,
             systemCliTools = mergedSystemTools,
@@ -762,7 +763,7 @@ class UpdatesViewModel internal constructor(
         UpdateRemoteBlockReason.OFFLINE ->
             if (snapshotVerified) null else prevBlock
         UpdateRemoteBlockReason.HOST_BOOT_HOLD ->
-            if (snapshotVerified && hostMode != null && HostMode.fromWire(hostMode) != HostMode.BOOT_HOLD) null else prevBlock
+            if (snapshotVerified && hostMode != null && HostMode.fromWire(hostMode) == HostMode.NORMAL) null else prevBlock
         UpdateRemoteBlockReason.CONFLICT_409 ->
             if (snapshotVerified && serverLoadSucceeded) null else prevBlock
         UpdateRemoteBlockReason.ESTOP_ACTIVE ->

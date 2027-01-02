@@ -81,6 +81,21 @@ private val SERVER_ERROR_REASONS_KO = mapOf(
     "git_not_found" to "이 컴퓨터에 Git이 없어 프로젝트를 만들 수 없어요. Git을 설치한 뒤 다시 시도해 주세요.",
     "git_init_failed" to "Git으로 새 프로젝트를 준비하지 못했어요. 잠시 뒤 다시 시도해 주세요.",
     "project_add_restricted" to "이 휴대폰은 정해진 프로젝트만 쓸 수 있어 새 프로젝트를 추가할 수 없어요. 컴퓨터에서 추가해 주세요.",
+    "empty_plan_approval" to PlanApprovalGuard.EMPTY_PLAN_BLOCKED_REASON_KO,
+    "request_id_mismatch" to "승인 요청 식별자가 일치하지 않아 처리할 수 없어요. 새로 고쳐 다시 확인해 주세요.",
+    "inline_media_budget_exceeded" to "대화 그림 용량이 한도를 넘어 이어갈 수 없어요. 이 턴은 자동으로 다시 시도할 수 없으며 원본 그림과 대화 기록은 그대로 유지됩니다. 다음 메시지를 보내면 글 기록만으로 새 대화에서 이어집니다.",
+    "feature_disabled" to "연결된 컴퓨터에서 붙여넣기 로그인이 꺼져 있어요. 컴퓨터에서 로그인해 주세요.",
+    "invalid_callback_input" to "브라우저 주소창의 localhost 주소나 코드를 그대로 붙여넣어 주세요.",
+    "callback_scheme_forbidden" to "http://localhost 또는 http://127.0.0.1 주소만 붙여넣을 수 있어요.",
+    "callback_host_forbidden" to "localhost 또는 127.0.0.1 주소만 붙여넣을 수 있어요.",
+    "callback_port_mismatch" to "이전 로그인 시도의 주소예요. 이번에 연 브라우저 화면의 주소를 붙여넣어 주세요.",
+    "callback_listener_unavailable" to "이 로그인 시도는 끝났어요. 다시 시작해 주세요.",
+    "login_session_not_active" to "이 로그인 시도는 끝났어요. 다시 시작해 주세요.",
+    "login_attempt_not_found" to "이 로그인 시도는 끝났어요. 다시 시작해 주세요.",
+    "login_attempt_stale" to "이 로그인 시도는 끝났어요. 다시 시작해 주세요.",
+    "callback_relay_in_progress" to "앞서 보낸 주소를 처리하고 있어요. 잠시 기다려 주세요.",
+    "callback_already_relayed" to "이미 보냈어요. 결과를 확인하고 있어요.",
+    "callback_relay_failed" to "연결된 컴퓨터가 이 주소를 받지 못했어요. 로그인을 다시 시작해 주세요.",
 )
 
 private val KOREAN_SENTENCE = Regex("^[^A-Za-z]*[가-힣]|[가-힣](니다|세요|시오|아요|어요|해요|예요|에요)")

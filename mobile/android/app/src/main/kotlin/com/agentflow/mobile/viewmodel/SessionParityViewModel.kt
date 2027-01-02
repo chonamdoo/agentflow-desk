@@ -315,6 +315,7 @@ class SessionParityViewModel @Inject constructor(
         decision: String,
         onSettled: (() -> Unit)? = null,
         nowEpochMs: Long = System.currentTimeMillis(),
+        turnHasNonEmptyPlan: Boolean = false,
     ) {
         if (host == null || !ParityPermissionPolicy.isWritable(host.scope)) return
         if (approval.approvalId in _state.value.busyGlobalApprovalIds) return
@@ -336,6 +337,7 @@ class SessionParityViewModel @Inject constructor(
                     actionHash = approval.actionHash,
                     reason = null,
                     nowEpochMs = nowEpochMs,
+                    turnHasNonEmptyPlan = turnHasNonEmptyPlan,
                 ).onSuccess {
                     if (globalHost == host && globalGeneration == expectedGen) {
                         _state.update { current ->
@@ -466,6 +468,7 @@ class SessionParityViewModel @Inject constructor(
         decision: String,
         reason: String? = null,
         nowEpochMs: Long = System.currentTimeMillis(),
+        turnHasNonEmptyPlan: Boolean = false,
     ) {
         val host = boundHost ?: return
         val sessionId = boundSessionId ?: return
@@ -491,6 +494,7 @@ class SessionParityViewModel @Inject constructor(
                     actionHash = approval.actionHash,
                     reason = reason,
                     nowEpochMs = nowEpochMs,
+                    turnHasNonEmptyPlan = turnHasNonEmptyPlan,
                 ).onSuccess {
                     if (isCurrent(expectedGen, host, sessionId)) {
                         _state.update { current ->
