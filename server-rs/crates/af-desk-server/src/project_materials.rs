@@ -41,6 +41,37 @@ pub use turn_input::{
     prompt_with_material, recheck_material, withdraw_unused_start,
 };
 
+const GENERAL_DOC_MAX_FILES: usize = 16;
+const GENERAL_DOC_MAX_FILE_BYTES: u64 = 16 * 1024;
+const GENERAL_DOC_MAX_TOTAL_BYTES: usize = 32 * 1024;
+const GENERAL_DOC_MAX_DEPTH: usize = 8;
+const GENERAL_DOC_MAX_ENTRIES: usize = 2_000;
+const IGNORED_GENERAL_DOC_DIRS: &[&str] = &[
+    ".git",
+    ".agent-flow",
+    ".claude",
+    ".codex",
+    ".gemini",
+    ".agents",
+    ".hg",
+    ".svn",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".docker",
+    "node_modules",
+    "target",
+    ".next",
+    "dist",
+    "build",
+    ".turbo",
+    ".cache",
+    ".venv",
+    "venv",
+    "__pycache__",
+];
+
 pub const DEFAULT_MATERIALS_LIMIT: usize = 20;
 pub const MAX_MATERIALS_LIMIT: usize = 50;
 pub const MAX_PREVIEW_BYTES: usize = 65_536;
@@ -1093,6 +1124,246 @@ fn read_safe_material_keeping_binary(
         keep_binary_bytes,
         |_| {},
     )
+}
+
+fn is_ignored_general_doc_dir(segment: &str) -> bool {
+    let folded = fold_path_case(segment);
+    IGNORED_GENERAL_DOC_DIRS.contains(&folded.as_str())
+}
+
+fn is_repo_instruction_doc(filename: &str) -> bool {
+    matches!(
+        fold_path_case(filename.trim()).as_str(),
+        "agents.md" | "claude.md" | "gemini.md" | "agents.override.md" | "claude.local.md"
+    )
+}
+
+fn is_allowed_general_doc_extension(filename: &str) -> bool {
+    let Some(ext) = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+    else {
+        return false;
+    };
+    DOCUMENT_EXTENSIONS.contains(&ext.as_str()) || NOTES_EXTENSIONS.contains(&ext.as_str())
+}
+
+fn is_forbidden_general_doc_segment(segment: &str) -> bool {
+    segment.starts_with('.')
+        || is_protected_dir_segment(segment)
+        || is_ignored_general_doc_dir(segment)
+        || is_forbidden_config_filename(segment)
+        || crate::artifact_security::is_forbidden_secret_filename(segment)
+}
+
+fn read_pinned_general_doc_from_handle(
+    root_handle: &PinnedDirHandle,
+    canon_root: &Path,
+    scope: &ProtectedScope,
+    rel_posix: &str,
+) -> Result<Option<ReadMaterialSnapshot>, MaterialFsError> {
+    let (file, meta) =
+        open_pinned_material_file_no_follow(root_handle, canon_root, scope, rel_posix, |_| {})
+            .map_err(map_bundle_fs_error)?;
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_file()
+        || !crate::artifact_security::is_nlink_single(&meta)
+        || meta.len() > GENERAL_DOC_MAX_FILE_BYTES
+    {
+        return Ok(None);
+    }
+    let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+    let (mtime_nanos, mtime_rfc3339) = system_time_to_nanos_and_rfc3339(modified);
+    let mut buf =
+        Vec::with_capacity((meta.len() as usize).min(GENERAL_DOC_MAX_FILE_BYTES as usize));
+    file.take(GENERAL_DOC_MAX_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| MaterialFsError::Unavailable)?;
+    if buf.len() as u64 > GENERAL_DOC_MAX_FILE_BYTES {
+        return Ok(None);
+    }
+    let preview_text = utf8_prefix_safe(&buf);
+    let Some(ref text) = preview_text else {
+        return Ok(None);
+    };
+    let kind = classify_material_kind(rel_posix, Some(text.as_str()));
+    if !matches!(kind, MaterialKind::Document | MaterialKind::Notes) {
+        return Ok(None);
+    }
+    let sha256 = format_sha256_lower_hex(&Sha256::digest(&buf));
+    let title = derive_title(rel_posix, Some(text.as_str()));
+    let excerpt = sanitize_plain_text(text, MAX_EXCERPT_CHARS);
+    Ok(Some(ReadMaterialSnapshot {
+        rel_path: rel_posix.to_string(),
+        title,
+        kind,
+        size_bytes: buf.len() as u64,
+        mtime_nanos,
+        mtime_rfc3339,
+        sha256,
+        excerpt,
+        truncated: false,
+        preview_available: true,
+        content: preview_text,
+        binary: None,
+    }))
+}
+
+fn collect_allowed_general_doc_materials(
+    project_root: &Path,
+    data_dir: &Path,
+) -> Result<Option<String>, MaterialFsError> {
+    let scope = ProtectedScope::for_data_dir(data_dir);
+    let (root_handle, canon_root) = pin_project_root(project_root, &scope)?;
+    let mut visited = 0usize;
+    let mut candidates: Vec<(String, u64)> = Vec::new();
+    let initial_dir = root_handle
+        .try_clone_cloexec()
+        .map_err(map_bundle_fs_error)?;
+    let mut stack: Vec<(PinnedDirHandle, String, usize)> = vec![(initial_dir, String::new(), 0)];
+
+    while let Some((dir_handle, rel_prefix, depth)) = stack.pop() {
+        let remaining = GENERAL_DOC_MAX_ENTRIES.saturating_sub(visited);
+        if remaining == 0 {
+            break;
+        }
+        let Ok((entries, _)) = dir_handle.read_dir_entries_no_follow(remaining) else {
+            continue;
+        };
+        for entry in entries {
+            visited = visited.saturating_add(1);
+            if visited > GENERAL_DOC_MAX_ENTRIES {
+                break;
+            }
+            let seg = entry.name.as_str();
+            if is_forbidden_general_doc_segment(seg) {
+                continue;
+            }
+            let rel_posix = if rel_prefix.is_empty() {
+                seg.to_string()
+            } else {
+                format!("{rel_prefix}/{seg}")
+            };
+            if is_forbidden_material_rel_path(&rel_posix) {
+                continue;
+            }
+            let projected = canon_root.join(&rel_posix);
+            if scope.is_abs_target_protected(&projected) {
+                continue;
+            }
+            match entry.kind {
+                DirEntryKind::Directory => {
+                    if depth >= GENERAL_DOC_MAX_DEPTH {
+                        continue;
+                    }
+                    let Ok(child_dir) = dir_handle.open_child_dir_no_follow(seg) else {
+                        continue;
+                    };
+                    let Ok(child_id) = child_dir.identity() else {
+                        continue;
+                    };
+                    if scope.is_dir_identity_protected(child_id) {
+                        continue;
+                    }
+                    stack.push((child_dir, rel_posix, depth + 1));
+                }
+                DirEntryKind::RegularFile => {
+                    if is_repo_instruction_doc(seg)
+                        || !is_allowed_general_doc_extension(seg)
+                        || entry.size_bytes > GENERAL_DOC_MAX_FILE_BYTES
+                    {
+                        continue;
+                    }
+                    candidates.push((rel_posix, entry.size_bytes));
+                }
+                DirEntryKind::Symlink | DirEntryKind::Other => {}
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut blocks = Vec::new();
+    let mut total_bytes = 0usize;
+    for (rel_posix, _) in candidates {
+        if blocks.len() >= GENERAL_DOC_MAX_FILES {
+            break;
+        }
+        let sep_len: usize = if blocks.is_empty() { 0 } else { 2 };
+        if GENERAL_DOC_MAX_TOTAL_BYTES.saturating_sub(total_bytes) < sep_len.saturating_add(256) {
+            break;
+        }
+        let Ok(Some(snap)) =
+            read_pinned_general_doc_from_handle(&root_handle, &canon_root, &scope, &rel_posix)
+        else {
+            continue;
+        };
+        let block = turn_input::render_general_doc_material_block(&snap);
+        let next_total = total_bytes
+            .saturating_add(sep_len)
+            .saturating_add(block.len());
+        if next_total > GENERAL_DOC_MAX_TOTAL_BYTES {
+            continue;
+        }
+        total_bytes = next_total;
+        blocks.push(block);
+    }
+
+    if blocks.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(blocks.join("\n\n")))
+    }
+}
+
+pub async fn prompt_with_general_doc_materials(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    prompt: &str,
+    project_id: Option<&str>,
+    phase: Option<&crate::providers::improvement_scope::ImprovementPhasePlan>,
+) -> String {
+    let Some(phase) = phase else {
+        return prompt.to_string();
+    };
+    if phase.phase != crate::providers::improvement_scope::ImprovementPhase::Doc
+        || phase.skip_reason != Some("general_project")
+    {
+        return prompt.to_string();
+    }
+    let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return prompt.to_string();
+    };
+    let pid_owned = pid.to_string();
+    let project_root = run_db(db, move |d| {
+        let project = match d.get_project(&pid_owned) {
+            Ok(p) => p,
+            Err(DbError::NotFound { .. }) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if project.archived_at.is_some()
+            || project.project_mode != af_desk_db::models::ProjectMode::General
+            || project.path.trim().is_empty()
+        {
+            return Ok(None);
+        }
+        Ok(Some(PathBuf::from(project.path)))
+    })
+    .await;
+    let Ok(Some(project_root)) = project_root else {
+        return prompt.to_string();
+    };
+    let data_dir = data_dir.to_path_buf();
+    let collected = tokio::task::spawn_blocking(move || {
+        collect_allowed_general_doc_materials(&project_root, &data_dir)
+    })
+    .await;
+    match collected {
+        Ok(Ok(Some(block))) => {
+            crate::conversation_recall::prepend_one_shot_quote_block(prompt, &block)
+        }
+        _ => prompt.to_string(),
+    }
 }
 
 #[cfg(test)]

@@ -25,6 +25,24 @@ impl DeskDb {
         )
     }
 
+    pub fn latest_selected_decision_card_since(
+        &self,
+        card_keys: &[String],
+        since_ms: i64,
+    ) -> Result<Option<(String, bool)>, DbError> {
+        self.handle
+            .latest_selected_decision_card_since(card_keys, since_ms)
+    }
+
+    pub fn record_decision_card_revert(
+        &self,
+        card_key: &str,
+        reverted_at: i64,
+    ) -> Result<bool, DbError> {
+        self.handle
+            .record_decision_card_revert(card_key, reverted_at)
+    }
+
     pub fn decision_metrics_summary(
         &self,
         since_ms: Option<i64>,

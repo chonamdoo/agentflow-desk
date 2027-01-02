@@ -12,9 +12,11 @@ use serde_json::{Value, json};
 use super::pm_work_block::WorkBlock;
 use crate::providers::SupportedProvider;
 use crate::providers::live_progress::{NormalizedTodoStatus, parse_persisted_todo_entries};
+use crate::session_team::TeamSight;
 
 pub const WORK_TASKS_SCHEMA: &str = "desk-work-tasks/1";
 
+const TEAM_TOKEN_STEP: i64 = 10_000;
 const MAX_ACTIVITY_CHARS: usize = 200;
 const MAX_DIRECT_MESSAGES: usize = 8;
 const MAX_DIRECT_CHARS: usize = 2_000;
@@ -81,6 +83,12 @@ pub struct RunFacts {
     pub ended_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct WorkTeams {
+    pub pm: TeamSight,
+    pub by_session: HashMap<String, TeamSight>,
+}
+
 pub struct WorkSnapshot {
     pub session_id: String,
     pub project_id: String,
@@ -92,6 +100,7 @@ pub struct WorkSnapshot {
     pub runs: HashMap<String, RunFacts>,
     pub blocks: HashMap<String, WorkBlock>,
     pub answers: PmAnswerSummary,
+    pub teams: WorkTeams,
     pub estop: bool,
     pub estop_epoch: i64,
     pub host_hold: bool,
@@ -257,6 +266,7 @@ impl WorkSnapshot {
             runs,
             blocks: HashMap::new(),
             answers: PmAnswerSummary::default(),
+            teams: WorkTeams::default(),
             estop,
             estop_epoch,
             host_hold: false,
@@ -280,6 +290,7 @@ impl WorkSnapshot {
             runs,
             blocks: HashMap::new(),
             answers: PmAnswerSummary::default(),
+            teams: WorkTeams::default(),
             estop: false,
             estop_epoch,
             host_hold: false,
@@ -575,6 +586,30 @@ impl WorkSnapshot {
         json!({ "done": done, "total": entries.len() })
     }
 
+    fn team(&self, task: &PmWorkTask) -> Option<&TeamSight> {
+        self.teams.by_session.get(task.session_id.as_deref()?)
+    }
+
+    pub fn team_members_json(&self, task: &PmWorkTask) -> Value {
+        self.team(task)
+            .map_or_else(|| json!([]), TeamSight::members_json)
+    }
+
+    fn unobserved(&self, task: &PmWorkTask) -> Vec<&'static str> {
+        let has_hidden_team = self.team(task) == Some(&TeamSight::Unobservable);
+        let has_uncounted_files = !task.runs_in_session()
+            && self.run(task).is_some_and(|run| {
+                run.changed_files.is_none() && matches!(run.evidence, RunEvidence::Found(_))
+            });
+        [
+            (has_hidden_team, "children"),
+            (has_uncounted_files, "changedFiles"),
+        ]
+        .into_iter()
+        .filter_map(|(is_hidden, name)| is_hidden.then_some(name))
+        .collect()
+    }
+
     fn times(&self, task: &PmWorkTask, standing: &Standing) -> (Option<String>, Option<String>) {
         if !task.runs_in_session() {
             return (
@@ -647,6 +682,9 @@ impl WorkSnapshot {
                 WorkCompletion::Checks => self.run(task).and_then(|run| run.changed_files),
                 WorkCompletion::HumanChoice | WorkCompletion::HumanApproval => Some(0),
             },
+            "children": self.team(task).map(TeamSight::children_json),
+            "team": self.team(task).map(TeamSight::team_json),
+            "unobserved": self.unobserved(task),
             "startedAt": started_at,
             "endedAt": ended_at,
             "canPause": can_pause,
@@ -668,8 +706,19 @@ impl WorkSnapshot {
         let pm = json!({
             "answerCount": self.answers.count,
             "latestAnswerAt": self.answers.latest_at,
+            "children": self.teams.pm.children_json(),
+            "team": self.teams.pm.team_json(),
+            "unobserved": match self.teams.pm {
+                TeamSight::Unobservable => vec!["children"],
+                TeamSight::NotApplicable | TeamSight::Observed(_) => Vec::new(),
+            },
         });
-        let revision = revision_of(&json!([self.session_id, self.project_id, pm, tasks]));
+        let mut content = json!([self.session_id, self.project_id, pm, tasks]);
+        round_team_tokens(&mut content[2]);
+        for task in content[3].as_array_mut().into_iter().flatten() {
+            round_team_tokens(task);
+        }
+        let revision = revision_of(&content);
         for task in &mut tasks {
             set_elapsed(task, now);
         }
@@ -710,6 +759,9 @@ impl WorkSnapshot {
         if let Some(activity) = self.activity(task, standing) {
             line.push_str(&format!(" now=\"{activity}\""));
         }
+        if let Some(team) = self.team(task).and_then(TeamSight::line) {
+            line.push_str(&format!(" {team}"));
+        }
         line
     }
 
@@ -717,17 +769,20 @@ impl WorkSnapshot {
         &self,
         owner_messages: impl Fn(&str, usize) -> Result<ConversationWindow, DbError>,
     ) -> Vec<String> {
-        self.tasks
-            .iter()
-            .map(|task| {
-                let mut line = self.status_line(task, &self.standing(task));
-                if let (Some(_), Some(session)) = (&task.owner_message, &task.session_id) {
-                    let messages = owner_messages(session, MAX_DIRECT_MESSAGES).unwrap_or_default();
-                    append_direct_messages(&mut line, messages);
-                }
-                line
-            })
-            .collect()
+        let own_team = self
+            .teams
+            .pm
+            .line()
+            .map(|team| format!("- this conversation: {team}"));
+        let tasks = self.tasks.iter().map(|task| {
+            let mut line = self.status_line(task, &self.standing(task));
+            if let (Some(_), Some(session)) = (&task.owner_message, &task.session_id) {
+                let messages = owner_messages(session, MAX_DIRECT_MESSAGES).unwrap_or_default();
+                append_direct_messages(&mut line, messages);
+            }
+            line
+        });
+        own_team.into_iter().chain(tasks).collect()
     }
 }
 
@@ -775,6 +830,12 @@ fn set_elapsed(task: &mut Value, now: chrono::DateTime<chrono::Utc>) {
             .max(0)
     });
     task["elapsedMs"] = json!(elapsed);
+}
+
+fn round_team_tokens(holder: &mut Value) {
+    if let Some(used) = holder["team"]["usedTokens"].as_i64() {
+        holder["team"]["usedTokens"] = json!(used / TEAM_TOKEN_STEP);
+    }
 }
 
 fn revision_of(content: &Value) -> String {

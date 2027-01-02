@@ -128,6 +128,7 @@ pub use af_desk_factory::session_genui_blocks;
 pub use af_desk_factory::session_pr_feedback;
 pub use af_desk_factory::session_runner;
 pub use af_desk_factory::session_state;
+pub use af_desk_factory::session_team;
 pub use af_desk_factory::session_todos;
 pub use af_desk_factory::session_todos_fallback;
 pub use af_desk_factory::setup_status;

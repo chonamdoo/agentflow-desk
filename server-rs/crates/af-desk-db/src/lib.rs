@@ -85,6 +85,7 @@ pub mod session_flow;
 pub mod session_lifecycle;
 pub mod session_purge;
 pub use af_desk_db_sessions::session_schedules;
+pub mod session_team;
 pub mod session_todos;
 pub mod session_tool_approvals;
 #[path = "settings_facade.rs"]

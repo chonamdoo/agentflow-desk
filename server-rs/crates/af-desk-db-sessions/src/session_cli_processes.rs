@@ -143,6 +143,14 @@ pub fn ensure_no_unverified_cli_process_on_conn(
     )?)
 }
 
+pub fn is_session_stopping_on_conn(conn: &Connection, session_id: &str) -> Result<bool, DbError> {
+    match ensure_no_unverified_cli_process_on_conn(conn, session_id) {
+        Ok(()) => Ok(false),
+        Err(DbError::Conflict { .. }) => Ok(true),
+        Err(err) => Err(err),
+    }
+}
+
 pub fn ensure_no_unverified_cli_process_for_prefix_on_conn(
     conn: &Connection,
     session_id: &str,
@@ -275,6 +283,10 @@ impl SessionsDb<'_> {
             )?;
             Ok(())
         })
+    }
+
+    pub fn is_session_stopping(&self, session_id: &str) -> Result<bool, DbError> {
+        self.with_conn(|conn| is_session_stopping_on_conn(conn, session_id))
     }
 
     pub fn mark_session_cli_process_unverified(
