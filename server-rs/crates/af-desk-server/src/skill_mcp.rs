@@ -4235,9 +4235,9 @@ fn prepare_product_catalog_skill_mcp_for_transport(
             );
         }
 
-        manifest_skills.sort_by(|a, b| a.source.cmp(&b.source).then_with(|| a.name.cmp(&b.name)));
+        manifest_skills.sort_by(|a, b| a.name.cmp(&b.name));
         let mut sorted_entries = snapshot.entries.clone();
-        sorted_entries.sort_by(|a, b| a.source.cmp(&b.source).then_with(|| a.id.cmp(&b.id)));
+        sorted_entries.sort_by(|a, b| a.id.cmp(&b.id));
 
         let manifest = PinManifestV3 {
             schema: SKILL_MCP_PIN_MANIFEST_SCHEMA_V3,

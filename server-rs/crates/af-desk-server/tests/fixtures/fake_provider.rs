@@ -382,14 +382,44 @@ fn main() -> Result<()> {
                 servers.extend(entries.clone());
             }
         }
-        let prompt = value_after("-p")
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                argv.last()
-                    .map(String::as_str)
-                    .filter(|s| !s.starts_with('-'))
-            })
-            .unwrap_or_default();
+        let stdin_prompt = if value_after("--input-format") == Some("stream-json") {
+            let mut extracted = None;
+            if let Some(Ok(line)) = io::stdin().lock().lines().next() {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&line) {
+                    if let Some(text) = parsed.pointer("/message/content").and_then(Value::as_str) {
+                        extracted = Some(text.to_string());
+                    } else if let Some(parts) =
+                        parsed.pointer("/message/content").and_then(Value::as_array)
+                    {
+                        let joined = parts
+                            .iter()
+                            .filter_map(|p| p.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if !joined.is_empty() {
+                            extracted = Some(joined);
+                        }
+                    }
+                }
+                if extracted.is_none() && !line.is_empty() {
+                    extracted = Some(line);
+                }
+            }
+            extracted
+        } else {
+            None
+        };
+        let prompt = stdin_prompt.unwrap_or_else(|| {
+            value_after("-p")
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    argv.last()
+                        .map(String::as_str)
+                        .filter(|s| !s.starts_with('-'))
+                })
+                .unwrap_or_default()
+                .to_string()
+        });
         let mut capture = json!({"prompt":prompt,"instructions":value_after("--append-system-prompt").unwrap_or_default(),"mcpServers":servers});
         save_record(&config, provider, &mut capture)?;
         emit(json!({"type":"system","subtype":"init","session_id":"cl-e2e-1"}));

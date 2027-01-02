@@ -1148,6 +1148,8 @@ async fn writing_editor_backfills_once_and_serves_the_reviewed_skill_over_mcp() 
         Some("내 말투 유지")
     );
 
+    assert!(!SupportedProvider::ALL.is_empty());
+    assert!(SupportedProvider::ALL.iter().any(|p| p.id() == "grok"));
     for provider in SupportedProvider::ALL {
         let active = maybe_prepare_bot_skill_mcp_with_af_bin(
             Arc::clone(&db),
@@ -1212,6 +1214,8 @@ async fn bot_pinned_skills_attach_verified_skill_mcp_and_fail_closed_on_tamper()
     )
     .expect("install codebase-design release");
 
+    assert!(!SupportedProvider::ALL.is_empty());
+    assert!(SupportedProvider::ALL.iter().any(|p| p.id() == "grok"));
     for provider in SupportedProvider::ALL {
         let active = maybe_prepare_bot_skill_mcp_with_af_bin(
             Arc::clone(&db),
@@ -3584,6 +3588,8 @@ async fn product_catalog_v2_respects_b_off_no_tools_unattended_policy_and_host_t
         false,
     )
     .expect("valid snapshot");
+    assert!(!SupportedProvider::ALL.is_empty());
+    assert!(SupportedProvider::ALL.iter().any(|p| p.id() == "grok"));
     for provider in SupportedProvider::ALL {
         let attached = maybe_prepare_product_catalog_skill_mcp_with_af_bin(
             &data_dir,
@@ -3615,4 +3621,518 @@ async fn product_catalog_v2_respects_b_off_no_tools_unattended_policy_and_host_t
         )
         .is_none()
     );
+}
+
+#[tokio::test]
+async fn mixed_product_and_project_catalog_v3_fixed_name_order_prompt_invariance_lazy_reads_and_failures()
+ {
+    use af_desk_server::agent_instructions::project_skill_trust::PROJECT_APPROVED_CATALOG_SOURCE;
+    use af_desk_server::config::{Config, HostMode};
+    use af_desk_server::server::spawn_server;
+    use af_desk_server::skill_mcp::{
+        ProductSkillCatalogFileKind,
+        maybe_prepare_product_catalog_skill_mcp_with_af_bin_and_project_db,
+    };
+    use af_skill_bundle::auto_resolve::RegisteredSkillCatalog;
+
+    let tmp = TempDirGuard::new("af-skill-mcp-v3-mixed");
+    let data_dir = tmp.root.join("data");
+    let lock_dir = tmp.root.join("lock");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&lock_dir).expect("lock dir");
+    let ws = create_rust_workspace(&tmp.root);
+    let approved_body = "---\nname: a0-project-guide\ndescription: Approved project guide for mixed catalog\n---\nAAA_PROJECT_GUIDE_BODY_4773\n";
+    let approved_ref = "AAA_PROJECT_GUIDE_REF_4773\n";
+    let unapproved_body = "---\nname: unapproved-local\ndescription: Unapproved local skill\n---\nUNAPPROVED_LOCAL_BODY_4773\n";
+    let approved_dir = ws.join(".agent-flow/skills/a0-project-guide");
+    fs::create_dir_all(approved_dir.join("references")).expect("refs dir");
+    fs::write(approved_dir.join("SKILL.md"), approved_body).expect("write approved skill");
+    fs::write(approved_dir.join("references/notes.md"), approved_ref).expect("write approved ref");
+    let unapproved_dir = ws.join(".agent-flow/skills/unapproved-local");
+    fs::create_dir_all(&unapproved_dir).expect("unapproved dir");
+    fs::write(unapproved_dir.join("SKILL.md"), unapproved_body).expect("write unapproved skill");
+
+    let token = "mixed-catalog-v3-e2e-token-0123456789";
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: token.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "mixed-catalog-v3-e2e".to_string(),
+        attach_port: None,
+        headless_host: true,
+        enable_ssh_attach: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    let port = srv.port();
+    let http_json = |method: Method, path: String, body: Option<Value>| async move {
+        let stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .expect("handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let raw = body
+            .map(|v| serde_json::to_vec(&v).expect("encode body"))
+            .unwrap_or_default();
+        let req = Request::builder()
+            .method(method)
+            .uri(&path)
+            .header("host", format!("127.0.0.1:{port}"))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Full::new(bytes::Bytes::from(raw)))
+            .expect("build request");
+        let resp = sender.send_request(req).await.expect("send request");
+        let status = resp.status();
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("read body")
+            .to_bytes();
+        (
+            status,
+            serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+        )
+    };
+
+    let (st, proj_resp) = http_json(
+        Method::POST,
+        "/api/projects".to_string(),
+        Some(json!({ "name": "MixedCatalog", "path": ws.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj_resp}");
+    let pid = proj_resp["project"]["id"]
+        .as_str()
+        .expect("pid")
+        .to_string();
+
+    let (st, skills_resp) = http_json(
+        Method::GET,
+        format!("/api/agent-config/skills?projectId={pid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{skills_resp}");
+    let approval = skills_resp["projectTrust"]["candidates"]
+        .as_array()
+        .expect("candidates")
+        .iter()
+        .find(|c| c["approval"]["slug"] == "a0-project-guide")
+        .expect("a0-project-guide candidate")["approval"]
+        .clone();
+    assert_eq!(skills_resp["projectTrust"]["version"], json!(0));
+
+    let (st, patch_resp) = http_json(
+        Method::PATCH,
+        "/api/settings".to_string(),
+        Some(json!({
+            "projects": {
+                (&pid): {
+                    "approvedSkills": [approval],
+                    "approvedSkillsVersion": 0
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{patch_resp}");
+    assert_eq!(
+        patch_resp["projects"][&pid]["approvedSkillsVersion"],
+        json!(1)
+    );
+
+    let db = Arc::new(
+        DeskDb::open(
+            &data_dir.join("agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open server db"),
+    );
+    let (session, _) = db
+        .create_session(
+            &json!({
+                "projectId": pid,
+                "role": "worker",
+                "title": "mixed-v3",
+                "provider": "claude",
+                "cwd": ws.display().to_string(),
+                "permissionMode": "supervised",
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create session");
+    let v3_af = create_v3_fake_af_bin(&tmp.root);
+    let perm = ResolvedPermission::from_parts(
+        ToolProfile::WriteWorker,
+        TurnPermissionPolicy::Supervised,
+        false,
+    );
+    let opts = SkillMcpSessionOptions {
+        permission: perm,
+        af_bin_override: Some(v3_af.clone()),
+        afdesk_b_off: false,
+        af_b_off: false,
+    };
+
+    let prompts = [
+        "Implement a Rust parser module with codebase-design and security-audit checks",
+        "고객에게 보낼 일정 안내 메일 초안을 작성해줘",
+        "DB 스키마 설계를 도와줘",
+        "Review this PR diff",
+    ];
+    let mut prepared_list = Vec::with_capacity(prompts.len());
+    for prompt in prompts {
+        let prep = prepare_session_turn_context_with_skill_mcp_options(
+            &db,
+            &data_dir,
+            &session,
+            &ws.display().to_string(),
+            prompt,
+            opts.clone(),
+        )
+        .await;
+        assert!(prep.staged_skills_dir.is_none());
+        assert!(prep.loaded_receipt.is_empty());
+        assert!(!prep.effective_prompt.contains("<<<skill-mcp "));
+        assert!(!prep.effective_prompt.contains("### Skill: "));
+        assert!(
+            !prep
+                .effective_prompt
+                .contains("AAA_PROJECT_GUIDE_BODY_4773")
+        );
+        assert!(!prep.effective_prompt.contains("AAA_PROJECT_GUIDE_REF_4773"));
+        assert!(!prep.effective_prompt.contains("UNAPPROVED_LOCAL_BODY_4773"));
+        assert!(
+            !prep
+                .instructions
+                .as_deref()
+                .unwrap_or_default()
+                .contains("AAA_PROJECT_GUIDE_BODY_4773")
+        );
+        assert!(
+            !prep
+                .instructions
+                .as_deref()
+                .unwrap_or_default()
+                .contains("AAA_PROJECT_GUIDE_REF_4773")
+        );
+        prepared_list.push(prep);
+    }
+
+    let first_catalog = prepared_list[0]
+        .worker_skill_catalog
+        .as_ref()
+        .expect("mixed catalog present");
+    assert!(
+        first_catalog
+            .entries
+            .iter()
+            .any(|e| e.id == "a0-project-guide" && e.source == PROJECT_APPROVED_CATALOG_SOURCE)
+    );
+    assert!(
+        first_catalog
+            .entries
+            .iter()
+            .any(|e| e.source == EMBEDDED_REVIEWED_CATALOG_SOURCE)
+    );
+    assert!(
+        !first_catalog
+            .entries
+            .iter()
+            .any(|e| e.id == "unapproved-local")
+    );
+    for (idx, prep) in prepared_list.iter().enumerate().skip(1) {
+        let cat = prep.worker_skill_catalog.as_ref().expect("catalog present");
+        assert_ne!(
+            cat.snapshot_sha256, first_catalog.snapshot_sha256,
+            "prompt #{idx} must use a distinct attempt snapshot"
+        );
+        assert_eq!(
+            cat.entries, first_catalog.entries,
+            "prompt #{idx} changed candidate set or order"
+        );
+    }
+
+    let mut reversed = first_catalog.entries.clone();
+    reversed.reverse();
+    let recatalog = RegisteredSkillCatalog::from_entries(reversed).expect("reversed catalog");
+    assert_eq!(
+        recatalog
+            .snapshot_sha256(&first_catalog.scope_key)
+            .expect("reversed snapshot"),
+        first_catalog.snapshot_sha256
+    );
+    assert_eq!(recatalog.entries(), first_catalog.entries.as_slice());
+
+    let active = prepared_list[0].skill_mcp.as_ref().expect("active v3 mcp");
+    let manifest_dir = active
+        .manifest_path
+        .parent()
+        .expect("manifest parent")
+        .to_path_buf();
+    let skills_root = manifest_dir.join("skills");
+    assert_eq!(count_files_recursive(&skills_root), 0);
+
+    let scope = active.product_catalog_scope_key().expect("scope key");
+    let mut host_ids = Vec::new();
+    let mut host_cursor: Option<String> = None;
+    loop {
+        let page = active
+            .list_product_catalog_page(
+                scope,
+                SKILL_MCP_CATALOG_DEFAULT_PAGE_SIZE,
+                host_cursor.as_deref(),
+            )
+            .expect("host page");
+        host_ids.extend(page.entries.iter().map(|e| e.id.clone()));
+        match page.next_cursor {
+            Some(next) => host_cursor = Some(next),
+            None => break,
+        }
+    }
+    assert!(host_ids.len() > SKILL_MCP_CATALOG_DEFAULT_PAGE_SIZE);
+    assert_eq!(host_ids[0], "a0-project-guide");
+    assert!(host_ids.windows(2).all(|w| w[0] < w[1]));
+    assert!(!host_ids.iter().any(|id| id == "unapproved-local"));
+
+    let (mut child, mut stdin, mut reader) = spawn_mcp_stdio(active, &manifest_dir);
+    let mut next_id = 1u64;
+    let mut call = |method: &str, params: Value| -> (String, Value) {
+        let id = next_id;
+        next_id += 1;
+        mcp_rpc_line(
+            &mut stdin,
+            &mut reader,
+            &json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
+        )
+    };
+    let (_, init) = call("initialize", json!({"protocolVersion":"2026-07-28"}));
+    assert_eq!(init["result"]["protocolVersion"], json!("2026-07-28"));
+
+    let mut stdio_ids = Vec::new();
+    let mut stdio_cursor: Option<String> = None;
+    let mut saw_project_entry = false;
+    loop {
+        let mut params =
+            json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}});
+        if let Some(cur) = stdio_cursor.as_deref() {
+            params["cursor"] = json!(cur);
+        }
+        let (line, resp) = call("skills/list", params);
+        assert!(resp.get("error").is_none(), "skills/list error: {resp}");
+        assert!(!line.contains(&manifest_dir.display().to_string()));
+        for item in resp["result"]["skills"].as_array().expect("skills") {
+            let obj = item.as_object().expect("skill obj");
+            for forbidden in [
+                "score",
+                "rank",
+                "priority",
+                "body",
+                "instructionsMd",
+                "path",
+            ] {
+                assert!(!obj.contains_key(forbidden), "forbidden key {forbidden}");
+            }
+            let name = item["name"].as_str().expect("name").to_string();
+            if name == "a0-project-guide" {
+                assert_eq!(item["source"], json!(PROJECT_APPROVED_CATALOG_SOURCE));
+                assert!(!item["version"].as_str().expect("version").is_empty());
+                saw_project_entry = true;
+            }
+            stdio_ids.push(name);
+        }
+        match resp["result"]["nextCursor"].as_str() {
+            Some(next) => stdio_cursor = Some(next.to_string()),
+            None => break,
+        }
+    }
+    assert!(saw_project_entry);
+    assert_eq!(stdio_ids, host_ids);
+    assert_eq!(count_files_recursive(&skills_root), 0);
+
+    let (_, ref_before_body) = call(
+        "resources/read",
+        json!({"uri": "skill://run/a0-project-guide/references/notes.md"}),
+    );
+    assert!(ref_before_body.get("error").is_some());
+    assert_eq!(count_files_recursive(&skills_root), 0);
+
+    let (_, body_resp) = call(
+        "tools/call",
+        json!({"name": "skills_get", "arguments": {"id": "a0-project-guide"}}),
+    );
+    assert!(body_resp.get("error").is_none(), "{body_resp}");
+    assert_eq!(
+        body_resp["result"]["content"][0]["text"].as_str(),
+        Some(approved_body)
+    );
+    assert_eq!(
+        body_resp["result"]["structuredContent"]["source"],
+        json!(PROJECT_APPROVED_CATALOG_SOURCE)
+    );
+    assert_eq!(count_files_recursive(&skills_root), 1);
+
+    let (_, missing_ref_resp) = call(
+        "resources/read",
+        json!({"uri": "skill://run/a0-project-guide/references/missing.md"}),
+    );
+    assert!(missing_ref_resp.get("error").is_some());
+    assert_eq!(count_files_recursive(&skills_root), 1);
+
+    let (_, ref_resp) = call(
+        "resources/read",
+        json!({"uri": "skill://run/a0-project-guide/references/notes.md"}),
+    );
+    assert!(ref_resp.get("error").is_none(), "{ref_resp}");
+    assert_eq!(
+        ref_resp["result"]["contents"][0]["text"].as_str(),
+        Some(approved_ref)
+    );
+    assert_eq!(count_files_recursive(&skills_root), 2);
+
+    let events = active.product_catalog_events();
+    assert!(events.iter().any(|e| {
+        e.op == ProductSkillCatalogOpKind::List && e.outcome == ProductSkillCatalogOutcome::Allowed
+    }));
+    assert!(events.iter().any(|e| {
+        e.op == ProductSkillCatalogOpKind::Read
+            && e.outcome == ProductSkillCatalogOutcome::Allowed
+            && e.skill_id.as_deref() == Some("a0-project-guide")
+            && e.file_kind == Some(ProductSkillCatalogFileKind::Body)
+            && e.source.as_deref() == Some(PROJECT_APPROVED_CATALOG_SOURCE)
+            && e.approval_version == Some(1)
+    }));
+    assert!(events.iter().any(|e| {
+        e.op == ProductSkillCatalogOpKind::Delivered
+            && e.outcome == ProductSkillCatalogOutcome::Allowed
+            && e.skill_id.as_deref() == Some("a0-project-guide")
+            && e.file_kind == Some(ProductSkillCatalogFileKind::Reference)
+            && e.source.as_deref() == Some(PROJECT_APPROVED_CATALOG_SOURCE)
+            && e.approval_version == Some(1)
+    }));
+    drop(stdin);
+    assert!(child.wait().expect("wait mixed child").success());
+
+    let partial_active = maybe_prepare_product_catalog_skill_mcp_with_af_bin_and_project_db(
+        &data_dir,
+        &v3_af,
+        SupportedProvider::Claude,
+        first_catalog,
+        approved_body.len() as u64,
+        &[],
+        Arc::clone(&db),
+    )
+    .expect("partial budget mixed catalog");
+    let partial_dir = partial_active
+        .manifest_path
+        .parent()
+        .expect("partial dir")
+        .to_path_buf();
+    let (mut p_child, mut p_stdin, mut p_reader) = spawn_mcp_stdio(&partial_active, &partial_dir);
+    let (_, p_body) = mcp_rpc_line(
+        &mut p_stdin,
+        &mut p_reader,
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"skills_get","arguments":{"id":"a0-project-guide"}}}),
+    );
+    assert!(p_body.get("error").is_none(), "{p_body}");
+    assert_eq!(count_files_recursive(&partial_dir.join("skills")), 1);
+    let (_, p_ref) = mcp_rpc_line(
+        &mut p_stdin,
+        &mut p_reader,
+        &json!({"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"skill://run/a0-project-guide/references/notes.md"}}),
+    );
+    assert!(
+        p_ref.get("error").is_some(),
+        "ref exceeding remaining budget must fail"
+    );
+    let partial_scope = partial_active
+        .product_catalog_scope_key()
+        .expect("partial scope");
+    assert!(matches!(
+        partial_active.read_product_catalog_file(
+            partial_scope,
+            PROJECT_APPROVED_CATALOG_SOURCE,
+            "a0-project-guide",
+            "references/notes.md",
+        ),
+        Err(ProductSkillCatalogError::BudgetExhausted { .. })
+    ));
+    assert_eq!(count_files_recursive(&partial_dir.join("skills")), 1);
+    drop(p_stdin);
+    assert!(p_child.wait().expect("wait partial child").success());
+    drop(partial_active);
+
+    let revoke_active = maybe_prepare_product_catalog_skill_mcp_with_af_bin_and_project_db(
+        &data_dir,
+        &v3_af,
+        SupportedProvider::Claude,
+        first_catalog,
+        MAX_AUTO_SKILLS_PROMPT_BYTES as u64,
+        &[],
+        Arc::clone(&db),
+    )
+    .expect("revoke test mixed catalog");
+    let revoke_dir = revoke_active
+        .manifest_path
+        .parent()
+        .expect("revoke dir")
+        .to_path_buf();
+    let (mut r_child, mut r_stdin, mut r_reader) = spawn_mcp_stdio(&revoke_active, &revoke_dir);
+    let (_, r_list_before) = mcp_rpc_line(
+        &mut r_stdin,
+        &mut r_reader,
+        &json!({"jsonrpc":"2.0","id":1,"method":"skills/list","params":{}}),
+    );
+    assert!(r_list_before.get("error").is_none(), "{r_list_before}");
+    assert_eq!(count_files_recursive(&revoke_dir.join("skills")), 0);
+
+    let (st, revoke_resp) = http_json(
+        Method::PATCH,
+        "/api/settings".to_string(),
+        Some(json!({
+            "projects": {
+                (&pid): {
+                    "approvedSkills": [],
+                    "approvedSkillsVersion": 1
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{revoke_resp}");
+    let (_, r_get_after) = mcp_rpc_line(
+        &mut r_stdin,
+        &mut r_reader,
+        &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"skills_get","arguments":{"id":"a0-project-guide"}}}),
+    );
+    assert!(
+        r_get_after.get("error").is_some(),
+        "revoked project skill must fail"
+    );
+    assert_eq!(count_files_recursive(&revoke_dir.join("skills")), 0);
+    assert!(revoke_active.product_catalog_events().iter().any(|e| {
+        e.op == ProductSkillCatalogOpKind::Revoked
+            || e.outcome == ProductSkillCatalogOutcome::Denied
+    }));
+    drop(r_stdin);
+    assert!(r_child.wait().expect("wait revoke child").success());
+    drop(revoke_active);
+
+    drop(prepared_list);
+    srv.shutdown().await;
 }

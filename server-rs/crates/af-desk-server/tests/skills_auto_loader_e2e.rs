@@ -609,7 +609,7 @@ async fn live_mock_turn_e2e_delivers_auto_skills_to_claude_codex_and_agy_with_em
 
         let script = match provider {
             "claude" => format!(
-                "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nprintf '%s\\n' \"$@\" > \"{cap}\"\n\
+                "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\nprintf '%s\\n' \"$@\" > \"{cap}\"\ncase \" $* \" in *\" --input-format stream-json \"*) IFS= read -r afline && printf '%s\\n' \"$afline\" >> \"{cap}\" ;; esac\n\
                  echo '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-1\",\"result\":\"done\"}}'\n",
                 cap = capture_file.display()
             ),
@@ -2050,15 +2050,22 @@ if [ -f "$COUNT_FILE" ]; then
 fi
 echo "$SEQ" > "$COUNT_FILE"
 PROMPT=""
-CAPTURE_NEXT=0
-for arg in "$@"; do
-  if [ "$CAPTURE_NEXT" -eq 1 ]; then
-    PROMPT="$arg"
+case " $* " in
+  *" --input-format stream-json "*)
+    IFS= read -r PROMPT || PROMPT=""
+    ;;
+  *)
     CAPTURE_NEXT=0
-  elif [ "$arg" = "-p" ] || [ "$arg" = "--print" ]; then
-    CAPTURE_NEXT=1
-  fi
-done
+    for arg in "$@"; do
+      if [ "$CAPTURE_NEXT" -eq 1 ]; then
+        PROMPT="$arg"
+        CAPTURE_NEXT=0
+      elif [ "$arg" = "-p" ] || [ "$arg" = "--print" ]; then
+        CAPTURE_NEXT=1
+      fi
+    done
+    ;;
+esac
 printf '%s' "$PROMPT" > "$CALLS_DIR/call-$SEQ.prompt"
 MODE="normal"
 if [ -f "$MODE_FILE" ]; then
@@ -3896,6 +3903,7 @@ async fn registered_providers_deliver_worker_skills_using_reachable_channels() {
     );
     let no_tools =
         ResolvedPermission::from_parts(ToolProfile::NoTools, TurnPermissionPolicy::ReadOnly, false);
+    assert!(!SupportedProvider::ALL.is_empty());
     for provider in SupportedProvider::ALL {
         let host = provider.skill_transport() == SkillTransport::Host;
         for (purpose, pins, permission) in [

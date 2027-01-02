@@ -139,7 +139,12 @@ try {
   assert(plans.at(-1).cases.length >= 12);
   assert.equal(uniqueInputs, plans[0].cases.length + plans.at(-1).cases.length);
   const workerSkillsControls = runWorkerSkillsControlCheck();
+  assert(workerSkillsControls.inputs > 0);
   assert.equal(workerSkillsControls.coverage.complete, true);
+  assert.equal(workerSkillsControls.virtualProviderCheck.ok, true);
+  assert.equal(workerSkillsControls.virtualProviderCheck.missingDetected, true);
+  assert.equal(workerSkillsControls.virtualProviderCheck.emptyRegistryRejected, true);
+  assert(workerSkillsControls.virtualProviderCheck.checksRun > 0);
   assert(
     workerSkillsControls.byProvider.every((row) => row.featureGated || row.ok === true),
     "Expected all unconditional registered providers to pass worker-skills controls",
