@@ -462,7 +462,7 @@ pub mod dim {
 }
 
 pub mod nara_layout {
-    use super::{border, component_size, dim, space};
+    use super::{border, component_size, dim, space, type_scale};
 
     pub const ZERO_PX: f32 = 0.0;
     pub const ONE_PX: f32 = border::HAIRLINE;
@@ -498,6 +498,19 @@ pub mod nara_layout {
     pub const OVERVIEW_RAIL_WIDTH_PX: f32 = OVERVIEW_CARD_WIDTH_PX + space::S3U;
     pub const HOST_BAR_HEIGHT_PX: f32 = space::legacy::PX44;
     pub const HOST_BAR_MAX_WIDTH_PX: f32 = dim::legacy::D680;
+    pub const HOST_TITLE_LINES: usize = 2;
+
+    pub fn compact_notice_max_height(expanded: bool) -> f32 {
+        let title = type_scale::LH_UI * HOST_TITLE_LINES as f32;
+        let metrics = type_scale::LH_XS2 * 2.0;
+        let header = space::S3U + title + space::S0_5U + metrics;
+        if expanded {
+            header + type_scale::LH_XS2 + component_size::CONTROL_SM + space::S2U
+        } else {
+            header
+        }
+    }
+
     pub const HOST_SERVER_HEADER_HEIGHT_PX: f32 = space::legacy::PX36;
     pub const HOST_SERVER_ROW_HEIGHT_PX: f32 = space::legacy::PX44;
     pub const HOST_COPY_BUTTON_PX: f32 = space::S7U;
