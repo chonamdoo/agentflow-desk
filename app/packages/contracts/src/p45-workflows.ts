@@ -345,9 +345,15 @@ export const WorkflowStepSpecSchema = z.discriminatedUnion("kind", [
     kind: z.literal("extract"),
     stepName: NonEmptyIdSchema,
     sourceStateKey: z.string().min(1).max(128),
-    pointer: z.string().max(512),
+    pointer: z
+      .string()
+      .min(1)
+      .max(256)
+      .refine((raw) => raw.trim() === raw && /^\/(?:[^~]|~[01])*$/.test(raw), {
+        message: "extract.pointer must be a valid RFC 6901 JSON Pointer starting with '/'",
+      }),
     valueType: z.enum(["string", "number", "boolean", "array", "object"]),
-    maxBytes: z.number().int().min(1).max(65_536).optional(),
+    maxBytes: z.number().int().min(1).max(65_536).nullable().optional(),
     outputKey: z.string().min(1).max(128),
   }),
   z.strictObject({
@@ -390,7 +396,17 @@ export const WorkflowStepSpecSchema = z.discriminatedUnion("kind", [
     stepName: NonEmptyIdSchema,
     assigneeBotId: NonEmptyIdSchema,
     goalPrompt: z.string().min(1).max(2_048),
-    inputStateKeys: z.array(z.string().min(1).max(128)).max(16).optional(),
+    inputStateKeys: z
+      .array(
+        z
+          .string()
+          .min(1)
+          .max(128)
+          .refine((k) => k.trim().length > 0 && k !== "botRunId", {
+            message: "inputStateKeys entries must be non-empty and not 'botRunId'",
+          }),
+      )
+      .optional(),
     outputSchema: z
       .strictObject({
         type: z.literal("object"),
@@ -431,6 +447,22 @@ export const WorkflowStepSpecSchema = z.discriminatedUnion("kind", [
 ]);
 
 export type WorkflowStepSpec = z.infer<typeof WorkflowStepSpecSchema>;
+
+const KNOWN_WORKFLOW_STEP_KINDS = new Set<string>(WorkflowStepKindSchema.options);
+
+const UnknownWorkflowStepSpecSchema = z
+  .looseObject({
+    kind: z.string().min(1),
+    stepName: NonEmptyIdSchema.optional(),
+  })
+  .refine((step) => !KNOWN_WORKFLOW_STEP_KINDS.has(step.kind), {
+    message: "Known workflow step kinds must match their strict schema",
+  });
+
+const StoredWorkflowStepSpecSchema = z.union([
+  WorkflowStepSpecSchema,
+  UnknownWorkflowStepSpecSchema,
+]);
 
 export const WorkflowTriggerSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("manual") }),
@@ -498,6 +530,18 @@ export const WorkflowDefinitionSchema = z
   });
 
 export type WorkflowDefinition = z.infer<typeof WorkflowDefinitionSchema>;
+
+const StoredWorkflowDefinitionSchema = z.strictObject({
+  workflowId: NonEmptyIdSchema,
+  version: z.number().int().min(1),
+  botId: NonEmptyIdSchema,
+  name: z.string().trim().min(1).max(160).optional(),
+  description: z.string().max(1_024).optional(),
+  enabled: z.boolean().optional(),
+  trigger: WorkflowTriggerSchema.optional(),
+  skillIds: z.array(NonEmptyIdSchema).max(24).optional(),
+  steps: z.array(StoredWorkflowStepSpecSchema).min(1).max(P45_WORKFLOW_LIMITS.maxWorkflowSteps),
+});
 
 export const WorkflowHandoffRecordSchema = z.strictObject({
   handoffId: NonEmptyIdSchema,
@@ -576,7 +620,7 @@ export const WorkflowDefinitionRecordSchema = z.strictObject({
   enabled: z.boolean(),
   trigger: WorkflowTriggerSchema,
   skillIds: z.array(NonEmptyIdSchema).max(24),
-  definition: WorkflowDefinitionSchema,
+  definition: StoredWorkflowDefinitionSchema,
   createdAt: z.number().int().min(0),
   updatedAt: z.number().int().min(0),
 });

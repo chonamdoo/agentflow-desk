@@ -26,6 +26,7 @@ export interface WorkflowTrialPanelProps {
   readonly toolCatalog: WorkflowTrialToolCatalog | null;
   readonly toolsLoading: boolean;
   readonly busy: boolean;
+  readonly cancelling: boolean;
   readonly errorMsg: string | null;
   readonly noticeMsg: string | null;
   readonly runImmediately: boolean;
@@ -92,7 +93,7 @@ function resolveTrialStatusBadge(
       };
     case "cancelled":
       return {
-        tone: "refusal",
+        tone: "idle",
         label: lang === "ko" ? "취소됨" : "Cancelled",
       };
     case "interrupted":
@@ -323,16 +324,53 @@ function formatToolDecisionLabel(decision: string, lang: "ko" | "en"): string {
 
 function formatReceiptVerdict(verdict: string, lang: "ko" | "en"): string {
   if (verdict === "passed_with_simulation") {
-    return lang === "ko"
-      ? "실제 모델 응답 포함 확인 (passed_with_simulation)"
-      : "Verified with model response (passed_with_simulation)";
+    return lang === "ko" ? "실제 모델 응답 포함 확인" : "Verified with model response";
   }
   if (verdict === "passed_wiring_only") {
-    return lang === "ko"
-      ? "배선·규칙 검사 통과 (passed_wiring_only)"
-      : "Wiring and rules check passed (passed_wiring_only)";
+    return lang === "ko" ? "배선·규칙 검사 통과" : "Wiring and rules check passed";
   }
   return verdict;
+}
+
+function formatTrialStepStateLabel(state: string, lang: "ko" | "en"): string {
+  if (lang === "ko") {
+    switch (state) {
+      case "succeeded":
+        return "완료";
+      case "failed":
+        return "실패";
+      case "blocked":
+        return "차단됨";
+      case "skipped":
+        return "건너뜀";
+      case "running":
+        return "실행 중";
+      case "not_run":
+        return "실행 안 함";
+      case "cancelled":
+        return "취소됨";
+      default:
+        return state;
+    }
+  }
+  switch (state) {
+    case "succeeded":
+      return "Succeeded";
+    case "failed":
+      return "Failed";
+    case "blocked":
+      return "Blocked";
+    case "skipped":
+      return "Skipped";
+    case "running":
+      return "Running";
+    case "not_run":
+      return "Not run";
+    case "cancelled":
+      return "Cancelled";
+    default:
+      return state;
+  }
 }
 
 function formatReceiptStatus(
@@ -378,6 +416,7 @@ export function WorkflowTrialPanel({
   toolCatalog,
   toolsLoading,
   busy,
+  cancelling,
   errorMsg,
   noticeMsg,
   runImmediately,
@@ -455,7 +494,7 @@ export function WorkflowTrialPanel({
             </button>
           </div>
         ) : (
-          <ToneBadge tone="refusal" testId="workflow-trial-readonly-badge">
+          <ToneBadge tone="idle" testId="workflow-trial-readonly-badge">
             {isKo ? "읽기 전용" : "Read only"}
           </ToneBadge>
         )}
@@ -656,7 +695,7 @@ export function WorkflowTrialPanel({
                     </div>
                     <span className="text-[length:var(--t-3xs)] text-muted-foreground">
                       {isKo
-                        ? "시범 확인 기록이며 실제 운영 완료(run.done)와 구분됩니다."
+                        ? "시범 확인 기록이며 실제 운영 완료와는 구분됩니다."
                         : "Trial verification receipt only — separate from live production completion."}
                     </span>
                   </div>
@@ -690,11 +729,17 @@ export function WorkflowTrialPanel({
                       <button
                         type="button"
                         data-testid="workflow-trial-cancel-btn"
-                        disabled={busy}
+                        disabled={cancelling}
                         onClick={onCancelTrial}
                         className={`${AF_BTN_DANGER} px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-2xs)]`}
                       >
-                        {isKo ? "시범 취소" : "Cancel trial"}
+                        {cancelling
+                          ? isKo
+                            ? "취소 중..."
+                            : "Cancelling..."
+                          : isKo
+                            ? "시범 취소"
+                            : "Cancel trial"}
                       </button>
                     ) : null}
                     {canDelete ? (
@@ -731,7 +776,10 @@ export function WorkflowTrialPanel({
                     </span>
                     {trial.steps.map((step) => {
                       const stepEffects = trial.effects.filter(
-                        (eff) => eff.stepIndex === step.index && eff.attempt === step.attempt,
+                        (eff) =>
+                          eff.stepIndex === step.index &&
+                          eff.attempt === step.attempt &&
+                          eff.inputRole === step.inputRole,
                       );
                       const simulated = isSimulatedStep(step, stepEffects);
                       const stepTone: ToneKey =
@@ -739,12 +787,18 @@ export function WorkflowTrialPanel({
                           ? "done"
                           : step.state === "failed" || step.state === "blocked"
                             ? "failed"
-                            : "needs";
+                            : step.state === "skipped" ||
+                                step.state === "not_run" ||
+                                step.state === "cancelled"
+                              ? "idle"
+                              : "needs";
                       return (
                         <div
-                          key={`${step.attempt}-${step.index}`}
+                          key={`${step.attempt}-${step.inputRole}-${step.index}`}
                           data-testid={`workflow-trial-step-${step.index}`}
                           data-step-kind={step.kind}
+                          data-step-state={step.state}
+                          data-input-role={step.inputRole}
                           data-evidence={step.evidence}
                           className="flex flex-col gap-[var(--s1u)] rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-[var(--s2u)]"
                         >
@@ -764,7 +818,9 @@ export function WorkflowTrialPanel({
                               <ToneBadge tone="running">
                                 {formatTrialEvidenceLabel(step.evidence, lang)}
                               </ToneBadge>
-                              <ToneBadge tone={stepTone}>{step.state}</ToneBadge>
+                              <ToneBadge tone={stepTone}>
+                                {formatTrialStepStateLabel(step.state, lang)}
+                              </ToneBadge>
                             </div>
                           </div>
                           {step.errorCode ? (
@@ -772,49 +828,68 @@ export function WorkflowTrialPanel({
                               {step.errorCode}
                             </span>
                           ) : null}
-                          {simulated ? (
-                            <details
-                              open
-                              data-testid={`workflow-trial-simulated-step-${step.index}`}
-                              className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-[var(--s2u)] py-[var(--s1_5u)]"
-                            >
-                              <summary className="cursor-pointer font-semibold text-foreground">
-                                {isKo
-                                  ? "시범 검사 통과 · 실제 발송 없음"
-                                  : "Trial check passed · no live dispatch"}
-                              </summary>
-                              <div className="mt-[var(--s1u)] flex flex-col gap-[var(--s1u)] text-[length:var(--t-3xs)] text-muted-foreground">
-                                {stepEffects.length > 0 ? (
-                                  stepEffects.map((eff) => (
-                                    <div
-                                      key={`${eff.stepIndex}-${eff.effectIndex}`}
-                                      className="flex flex-wrap items-center justify-between gap-[var(--s1_5u)]"
-                                    >
-                                      <span className="font-mono text-foreground">
-                                        {eff.effectKind} · {eff.targetLabel}
-                                      </span>
-                                      <span>
-                                        {eff.payloadBytes}B ·{" "}
-                                        {eff.dispatchable
-                                          ? isKo
-                                            ? "발송 가능"
-                                            : "Dispatchable"
-                                          : isKo
-                                            ? "실제 발송 없음"
-                                            : "Not dispatched"}
-                                      </span>
+                          {simulated
+                            ? (() => {
+                                const trialPassed =
+                                  (trial.status === "passed" || trial.status === "adopted") &&
+                                  step.state === "succeeded";
+                                const stepStopped =
+                                  step.state === "failed" || step.state === "blocked";
+                                const simulatedSummary = trialPassed
+                                  ? isKo
+                                    ? "시범 검사 통과 · 실제 발송 없음"
+                                    : "Trial check passed · no live dispatch"
+                                  : stepStopped
+                                    ? isKo
+                                      ? "모의 단계 중단 · 실제 발송 없음"
+                                      : "Simulated step stopped · no live dispatch"
+                                    : isKo
+                                      ? "모의 실행됨 · 실제 발송 없음"
+                                      : "Simulated step · no live dispatch";
+                                return (
+                                  <details
+                                    open
+                                    data-testid={`workflow-trial-simulated-step-${step.index}`}
+                                    data-trial-passed={trialPassed ? "true" : "false"}
+                                    className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-[var(--s2u)] py-[var(--s1_5u)]"
+                                  >
+                                    <summary className="cursor-pointer font-semibold text-foreground">
+                                      {simulatedSummary}
+                                    </summary>
+                                    <div className="mt-[var(--s1u)] flex flex-col gap-[var(--s1u)] text-[length:var(--t-3xs)] text-muted-foreground">
+                                      {stepEffects.length > 0 ? (
+                                        stepEffects.map((eff) => (
+                                          <div
+                                            key={`${eff.attempt}-${eff.inputRole}-${eff.stepIndex}-${eff.effectIndex}`}
+                                            className="flex flex-wrap items-center justify-between gap-[var(--s1_5u)]"
+                                          >
+                                            <span className="font-mono text-foreground">
+                                              {eff.effectKind} · {eff.targetLabel}
+                                            </span>
+                                            <span>
+                                              {eff.payloadBytes}B ·{" "}
+                                              {eff.dispatchable
+                                                ? isKo
+                                                  ? "발송 가능"
+                                                  : "Dispatchable"
+                                                : isKo
+                                                  ? "실제 발송 없음"
+                                                  : "Not dispatched"}
+                                            </span>
+                                          </div>
+                                        ))
+                                      ) : (
+                                        <span>
+                                          {isKo
+                                            ? "가상 격리 환경에서만 확인했으며 외부 발송이나 실제 파일 쓰기는 실행하지 않았어요."
+                                            : "Verified inside the isolated sandbox with zero live dispatch or disk writes."}
+                                        </span>
+                                      )}
                                     </div>
-                                  ))
-                                ) : (
-                                  <span>
-                                    {isKo
-                                      ? "가상 격리 환경에서만 확인했으며 외부 발송이나 실제 파일 쓰기는 실행하지 않았어요."
-                                      : "Verified inside the isolated sandbox with zero live dispatch or disk writes."}
-                                  </span>
-                                )}
-                              </div>
-                            </details>
-                          ) : null}
+                                  </details>
+                                );
+                              })()
+                            : null}
                         </div>
                       );
                     })}

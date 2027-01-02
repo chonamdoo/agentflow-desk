@@ -711,6 +711,32 @@ test("#5286 U18 real server: vN immutable replay, isolated workflow trials (tool
     });
     expect(createSimFlow.status()).toBe(201);
 
+    const createFailFlow = await page.request.post(`${api}/bots/${botId}/workflows`, {
+      headers,
+      data: {
+        workflowId: "wf_u18_trial_fail",
+        name: "U18 Trial Failing Overlay Flow",
+        trigger: { type: "schedule", cron: "0 9 * * 1-5" },
+        steps: [
+          {
+            kind: "file",
+            stepName: "write_before_fail",
+            relPath: "notes/fail-draft.md",
+            mode: "write",
+            contentFromStateKey: "ready",
+            outputKey: "draft_out",
+          },
+          {
+            kind: "check",
+            stepName: "failing_gate",
+            predicate: { stateKey: "ready", op: "equals", expected: false },
+            outputKey: "gate_ok",
+          },
+        ],
+      },
+    });
+    expect(createFailFlow.status()).toBe(201);
+
     await page.request.patch(`${api}/settings`, {
       headers,
       data: { appearance: { theme: "light", language: "ko" } },
@@ -739,6 +765,8 @@ test("#5286 U18 real server: vN immutable replay, isolated workflow trials (tool
       "data-display-state",
       "succeeded",
     );
+    await expect(page.getByTestId("workflow-snapshot-node-1")).toContainText("참→종료 / 거짓→#3");
+    await expect(page.getByTestId("workflow-snapshot-node-1")).not.toContainText("#4");
     await expect(page.getByTestId("workflow-snapshot-node-2")).toContainText("v1_skipped_write");
     await expect(page.getByTestId("workflow-snapshot-node-2")).toHaveAttribute(
       "data-display-state",
@@ -786,14 +814,36 @@ test("#5286 U18 real server: vN immutable replay, isolated workflow trials (tool
     const firstTrialId = (await trialPanel.getAttribute("data-trial-id")) ?? "";
     expect(firstTrialId).toBeTruthy();
 
-    await page.getByTestId("workflow-trial-confirm-btn").click();
-    await expect(trialPanel).toHaveAttribute("data-trial-status", "passed");
+    const firstMetaRes = await page.request.get(
+      `${api}/bots/${botId}/workflow-trials/${encodeURIComponent(firstTrialId)}`,
+      { headers },
+    );
+    expect(firstMetaRes.status()).toBe(200);
+    const firstMeta = (await firstMetaRes.json()) as {
+      trial: { revision: number; lockedSpecSha256: string };
+    };
+    const externalConfirmRes = await page.request.post(
+      `${api}/bots/${botId}/workflow-trials/${encodeURIComponent(firstTrialId)}/confirm`,
+      {
+        headers,
+        data: {
+          expectedRevision: firstMeta.trial.revision,
+          lockedSpecSha256: firstMeta.trial.lockedSpecSha256,
+        },
+      },
+    );
+    expect(externalConfirmRes.ok()).toBe(true);
+
+    await expect(trialPanel).toHaveAttribute("data-trial-status", "passed", { timeout: 15_000 });
     const receiptBox = page.getByTestId("workflow-trial-receipt");
     await expect(receiptBox).toBeVisible();
     await expect(receiptBox).toHaveAttribute("data-receipt-verdict", "passed_wiring_only");
+    await expect(receiptBox).not.toContainText("passed_wiring_only");
+    await expect(receiptBox).not.toContainText("run.done");
     const simulatedStep = page.getByTestId("workflow-trial-simulated-step-1");
     await expect(simulatedStep).toBeVisible();
     await expect(simulatedStep).toHaveAttribute("open", "");
+    await expect(simulatedStep).toHaveAttribute("data-trial-passed", "true");
     await expect(simulatedStep).toContainText("시범 검사 통과 · 실제 발송 없음");
 
     const panelText = (await page.getByTestId("workflow-trial-section").textContent()) ?? "";
@@ -803,6 +853,7 @@ test("#5286 U18 real server: vN immutable replay, isolated workflow trials (tool
       expect(replayText).not.toContain(forbidden);
     }
 
+    await trialPanel.scrollIntoViewIfNeeded();
     await page.screenshot({
       path: b6Shot("5286-u18-replay-and-trial-1440-light.png"),
       animations: "disabled",
@@ -816,6 +867,7 @@ test("#5286 U18 real server: vN immutable replay, isolated workflow trials (tool
       document.documentElement.classList.add("dark");
       document.documentElement.style.colorScheme = "dark";
     });
+    await trialPanel.scrollIntoViewIfNeeded();
     await page.screenshot({
       path: b6Shot("5286-u18-replay-and-trial-1440-dark.png"),
       animations: "disabled",
@@ -850,9 +902,64 @@ test("#5286 U18 real server: vN immutable replay, isolated workflow trials (tool
 
     await page.getByTestId("workflow-trial-start-wf_u18_trial_sim").click();
     await expect(trialPanel).toHaveAttribute("data-trial-status", "awaiting_confirmation");
+    await page.getByTestId("workflow-trial-confirm-btn").click();
+    await expect(trialPanel).toHaveAttribute("data-trial-status", "passed");
+    const driftPatchRes = await page.request.patch(
+      `${api}/bots/${botId}/workflows/wf_u18_trial_sim`,
+      {
+        headers,
+        data: {
+          steps: [
+            {
+              kind: "check",
+              stepName: "precheck_drifted",
+              predicate: { stateKey: "ready", op: "equals", expected: true },
+              outputKey: "ok_text",
+            },
+            {
+              kind: "file",
+              stepName: "write_draft",
+              relPath: "notes/trial-draft.md",
+              mode: "write",
+              contentFromStateKey: "ok_text",
+              outputKey: "overlay_out",
+            },
+          ],
+        },
+      },
+    );
+    expect(driftPatchRes.status()).toBe(200);
+    await page.getByTestId("workflow-trial-adopt-btn").click();
+    await expect(page.getByTestId("workflow-trial-error")).toBeVisible({ timeout: 15_000 });
     await page.getByTestId("workflow-trial-cancel-btn").click();
     await expect(trialPanel).toHaveAttribute("data-trial-status", "cancelled");
     await page.getByTestId("workflow-trial-delete-btn").click();
+    await expect(page.getByTestId("workflow-trial-panel")).toHaveCount(0);
+
+    await page.getByTestId("workflow-trial-run-immediately").check();
+    await page.getByTestId("workflow-trial-start-wf_u18_trial_fail").click();
+    await expect(trialPanel).toHaveAttribute("data-trial-status", "failed", { timeout: 15_000 });
+    await expect(toolsPanel).toContainText("schedule");
+    const failedSimulatedStep = page.getByTestId("workflow-trial-simulated-step-0");
+    await expect(failedSimulatedStep).toBeVisible();
+    await expect(failedSimulatedStep).toHaveAttribute("open", "");
+    await expect(failedSimulatedStep).toHaveAttribute("data-trial-passed", "false");
+    await expect(failedSimulatedStep).toContainText("모의 실행됨 · 실제 발송 없음");
+    await expect(failedSimulatedStep).not.toContainText("시범 검사 통과");
+
+    await page.getByTestId("workflow-trial-run-immediately").uncheck();
+    await page.getByTestId("workflow-trial-start-wf_u18_trial_sim").click();
+    await expect(trialPanel).toHaveAttribute("data-trial-status", "awaiting_confirmation");
+    const closedTrialId = (await trialPanel.getAttribute("data-trial-id")) ?? "";
+    expect(closedTrialId).toBeTruthy();
+    await page.getByTestId("workflow-trial-close-btn").click();
+    await expect(page.getByTestId("workflow-trial-panel")).toHaveCount(0);
+    const lateCancelRes = await page.request.post(
+      `${api}/bots/${botId}/workflow-trials/${encodeURIComponent(closedTrialId)}/cancel`,
+      { headers },
+    );
+    expect(lateCancelRes.status()).toBe(200);
+    await page.waitForTimeout(400);
     await expect(page.getByTestId("workflow-trial-panel")).toHaveCount(0);
 
     const pairRes = await page.request.post(`${api}/network/mobile-pair`, {
@@ -983,6 +1090,12 @@ test("#5286 U18 capability gating: zero workflow-trials HTTP calls when bots.wor
     await expect(page.getByTestId("workflow-card-wf_legacy_only")).toBeVisible();
     await expect(page.getByTestId("workflow-trial-section")).toHaveCount(0);
     await expect(page.getByTestId("workflow-trial-start-wf_legacy_only")).toHaveCount(0);
+
+    await page.getByTestId("workflow-create-btn").click();
+    const stepKindSelect = page.getByTestId("workflow-add-step-kind");
+    await expect(stepKindSelect).toBeVisible();
+    await expect(stepKindSelect.locator('option[value="extract"]')).toHaveCount(0);
+    await expect(stepKindSelect.locator('option[value="bot_turn"]')).toHaveCount(0);
 
     await page.getByTestId("workflow-run-wf_legacy_only").click();
     await expect(panel).toContainText(/wf_legacy_only \(1\/1\)SUCCEEDED/);

@@ -98,9 +98,11 @@ export async function createWorkflowTrial(
 export async function getWorkflowTrial(
   botId: string,
   trialId: string,
+  signal?: AbortSignal,
 ): Promise<WorkflowTrialRecord> {
   const res = await botFetch(`${trialBase(botId)}/${encodeURIComponent(trialId)}`, {
     credentials: "include",
+    signal,
   });
   const payload = await readJsonPayload<unknown>(res);
   return WorkflowTrialDetailResponseSchema.parse(payload).trial;

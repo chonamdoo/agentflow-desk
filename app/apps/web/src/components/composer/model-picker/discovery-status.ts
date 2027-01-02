@@ -210,19 +210,23 @@ export function resolveProviderDiscoverySummary(
             ? "모델 목록을 불러오지 못했어요"
             : "Model discovery failed";
     const detail =
-      localized && localized !== title
-        ? localized
-        : rawError === "Provider CLI unavailable"
+      rawError === "Provider CLI unavailable"
+        ? lang === "ko"
+          ? "설치된 프로바이더 CLI를 찾지 못했어요. 초기 설정을 확인해 주세요."
+          : "Could not find the provider CLI. Check setup."
+        : rawError === "Provider CLI timed out"
           ? lang === "ko"
-            ? "설치된 프로바이더 CLI를 찾지 못했어요. 초기 설정을 확인해 주세요."
-            : "Could not find the provider CLI. Check setup."
-          : rawError === "Provider CLI timed out"
+            ? "프로바이더 CLI 응답이 시간 안에 오지 않았어요. 다시 불러오기를 시도해 주세요."
+            : "The provider CLI did not respond in time. Try refreshing again."
+          : rawError === "Model discovery failed"
             ? lang === "ko"
-              ? "프로바이더 CLI 응답이 시간 안에 오지 않았어요. 다시 불러오기를 시도해 주세요."
-              : "The provider CLI did not respond in time. Try refreshing again."
-            : lang === "ko"
               ? "잠시 뒤 모델 목록을 다시 불러와 주세요."
-              : "Try refreshing the model list again.";
+              : "Try refreshing the model list again."
+            : localized && localized !== title
+              ? localized
+              : lang === "ko"
+                ? "잠시 뒤 모델 목록을 다시 불러와 주세요."
+                : "Try refreshing the model list again.";
     return {
       kind: "unavailable",
       failureKind: failureKind ?? "unavailable",

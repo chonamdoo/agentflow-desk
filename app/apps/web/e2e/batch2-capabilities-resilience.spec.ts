@@ -648,6 +648,34 @@ printf '%s\\n' '{"type":"thread.started","thread_id":"b6-thread"}' '{"type":"ite
       animations: "disabled",
     });
 
+    await applyAppTheme(server, page, "light");
+    await page.goto(`${server.url}/projects/${encodeURIComponent(project.project.id)}/new`);
+    await page
+      .getByRole("button", { name: /제공자와 모델/ })
+      .first()
+      .click();
+    const allOmittedPicker = page.getByTestId("model-picker");
+    await expect(allOmittedPicker).toBeVisible();
+    await allOmittedPicker.locator('[data-picker-tab="codex"]').click();
+    const pickerAllOmittedNotice = allOmittedPicker.locator(
+      '[data-testid="model-picker-omitted-models-notice"], [data-discovery-failure-kind="all_omitted"][data-omitted-count]',
+    );
+    await expect(pickerAllOmittedNotice.first()).toBeVisible();
+    await expect(pickerAllOmittedNotice.first()).toHaveAttribute("data-omitted-count", "3");
+    await expect(allOmittedPicker).toContainText("모두 제외");
+    await expect(allOmittedPicker).toContainText("지원하지 않는 모델 1건");
+    await page.screenshot({
+      path: saveB6ShotPath("5083-all-omitted-picker-1280-light.png"),
+      animations: "disabled",
+    });
+    await applyAppTheme(server, page, "dark");
+    await page.screenshot({
+      path: saveB6ShotPath("5083-all-omitted-picker-1280-dark.png"),
+      animations: "disabled",
+    });
+    await page.keyboard.press("Escape");
+    await page.goto(`${server.url}/settings/providers`);
+
     writeFileSync(modeFile, "auth_required");
     await page.getByRole("button", { name: /Codex 모델 다시 불러오기/ }).click();
     await expect(page.getByTestId("model-visibility-discovery-codex")).toHaveAttribute(

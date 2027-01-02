@@ -625,14 +625,17 @@ function ConnectedModelPicker({
     !searching && tab?.kind === "provider"
       ? resolveProviderDiscoverySummary(tab.provider.capabilities, lang)
       : { kind: "none" as const };
-  const tabServerPartialOmitted =
-    tabServerDiscovery.kind === "partial_omitted" ? tabServerDiscovery : null;
   const shownDropped = resolveProviderDroppedInfo(provider, droppedModelsByProvider);
   const connectionNotice =
     !searching && tab?.kind === "provider"
       ? providerConnectionNotice(tab.provider, tab.availability, effectiveAccounts, {
           allModelsDropped: tabDropped?.allDropped ?? false,
         })
+      : null;
+  const tabServerOmittedNotice =
+    tabServerDiscovery.kind === "partial_omitted" ||
+    (tabServerDiscovery.kind === "all_omitted" && connectionNotice?.omittedCount === undefined)
+      ? tabServerDiscovery
       : null;
   const fallbackDefaultModel = tab?.kind === "provider" ? tab.provider.models[0] : undefined;
   const tabHasExplicitDefault =
@@ -658,7 +661,7 @@ function ConnectedModelPicker({
       : null;
   const hasInlineNotice = Boolean(
     (tab?.kind === "provider" && connectionNotice) ||
-      tabServerPartialOmitted ||
+      tabServerOmittedNotice ||
       tabDropped ||
       defaultChangedMessage ||
       missingSavedModelMessage,
@@ -672,16 +675,17 @@ function ConnectedModelPicker({
           onNavigate={navigateToConnection}
         />
       )}
-      {tabServerPartialOmitted && (
+      {tabServerOmittedNotice && (
         <p
           role="status"
           data-testid="model-picker-omitted-models-notice"
-          data-omitted-count={tabServerPartialOmitted.omittedCount}
+          data-discovery-kind={tabServerOmittedNotice.kind}
+          data-omitted-count={tabServerOmittedNotice.omittedCount}
           className="mb-1.5 rounded-md border border-[var(--line)] bg-[var(--s2)] px-2.5 py-1.5 text-[length:var(--t-2xs)] leading-relaxed text-[var(--fg2)]"
         >
-          {tabServerPartialOmitted.reasonsText
-            ? `${tabServerPartialOmitted.title} · ${tabServerPartialOmitted.reasonsText}`
-            : tabServerPartialOmitted.title}
+          {tabServerOmittedNotice.reasonsText
+            ? `${tabServerOmittedNotice.title} · ${tabServerOmittedNotice.reasonsText}`
+            : tabServerOmittedNotice.title}
         </p>
       )}
       {tabDropped && tabDropped.count > 0 && (

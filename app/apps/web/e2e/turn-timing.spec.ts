@@ -140,7 +140,8 @@ for raw in sys.stdin:
                 "protocolVersion": 1,
                 "agentCapabilities": {
                     "loadSession": True,
-                    "promptCapabilities": {"image": True}
+                    "promptCapabilities": {"image": True},
+                    "mcpCapabilities": {"http": True}
                 }
             }
         })
@@ -422,6 +423,43 @@ for raw in sys.stdin:
       )
       .toBe("idle");
     await expect(page.getByText("글 기록으로 이어진 답변")).toBeVisible({ timeout: 15_000 });
+
+    rmSync(releaseFile, { force: true });
+    const botCreated = await reqApi<{ bot: { botId: string } }>("POST", "/bots", {
+      name: "room-progress-5075",
+      role: "assistant",
+      provider: "agy",
+      accountId: "agy-5075-acct",
+      writeMode: "workspace_write",
+    });
+    const roomBotId = botCreated.bot.botId;
+    const roomCreated = await reqApi<{ roomId?: string; room?: { roomId: string } }>(
+      "POST",
+      "/bots/rooms",
+      {
+        title: "Room 5075 Progress",
+        memberBotIds: [roomBotId],
+      },
+    );
+    const roomId = roomCreated.roomId ?? roomCreated.room?.roomId ?? "";
+    expect(roomId).toBeTruthy();
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${server.url}/bots?room=${encodeURIComponent(roomId)}`);
+    await reqApi("POST", `/bots/rooms/${encodeURIComponent(roomId)}/messages`, {
+      content: "방 진행 라벨 확인",
+      replyTarget: { mode: "bot", botId: roomBotId },
+    });
+    const roomWorking = page.getByTestId("room-working-panel");
+    await expect(roomWorking).toBeVisible({ timeout: 20_000 });
+    const roomLiveLabel = roomWorking.getByTestId("working-card-live-label");
+    await expect(roomLiveLabel).toBeVisible({ timeout: 20_000 });
+    await expect(roomLiveLabel).toContainText(/sleep 60|명령|verify-5075/, { timeout: 20_000 });
+    await page.screenshot({
+      path: b6Shot("5075-room-progress-label-1280-dark.png"),
+      animations: "disabled",
+    });
+    writeFileSync(releaseFile, "go");
+    await expect(roomWorking).toHaveCount(0, { timeout: 20_000 });
   } finally {
     if (releaseFile) writeFileSync(releaseFile, "go");
     await server.stop();
