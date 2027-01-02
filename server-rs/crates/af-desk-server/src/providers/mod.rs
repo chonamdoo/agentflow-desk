@@ -1430,7 +1430,7 @@ impl ProviderDescriptor {
                     && question_mcp::available(self.id),
                 subagent_stop: self.capabilities.subagent_stop
                     && !crate::mcp_schema_compat::is_class_b_disabled(),
-                history_hide: self.capabilities.history_hide,
+                history_hide: self.capabilities.history_hide_enabled(),
                 hooks: self.capabilities.hooks,
                 skills_mcp: self.capabilities.supports_skills_mcp(),
                 session_work_tools_mcp: self.capabilities.session_work_tools_mcp,
@@ -1876,6 +1876,7 @@ pub struct Capabilities {
     pub plan_mode: bool,
     pub subagent_stop: bool,
     pub history_hide: bool,
+    pub isolated_history: bool,
     pub hooks: bool,
     pub mcp_transport: SkillTransport,
     pub skills_mcp: bool,
@@ -1890,6 +1891,11 @@ pub struct Capabilities {
 impl Capabilities {
     pub const fn supports_skills_mcp(self) -> bool {
         self.skills_mcp && !matches!(self.mcp_transport, SkillTransport::Host)
+    }
+
+    pub fn history_hide_enabled(&self) -> bool {
+        self.history_hide
+            && (!self.isolated_history || !crate::mcp_schema_compat::is_class_b_disabled())
     }
 
     pub const fn supports_display_text(&self, read_only: bool) -> bool {

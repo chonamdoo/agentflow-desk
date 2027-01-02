@@ -234,7 +234,7 @@ impl ProviderCapabilityKey {
                 "subagents·team.records·제어 채널 연결만 정적으로 확인하며 실제 중단 신호 처리 동작은 CLI 런타임 실행이 필요하다",
             ),
             Self::HistoryHide => CapabilityVerification::Partial(
-                "AppServerJsonRpc 전송 계약만 정적으로 확인하며 실제 기록 목록·숨기기 동작은 CLI 런타임 실행이 필요하다",
+                "AppServerJsonRpc 보관 또는 AcpStdio 분리 저장과 재개 선언을 확인한다. 실제 목록과 재개는 CLI 실행이 필요하다",
             ),
             Self::SkillSwitches => CapabilityVerification::Partial(
                 "skills.override_store 선언만 정적으로 확인하며 실제 설정 파일 쓰기·토글 반영은 런타임 실행이 필요하다",
@@ -299,7 +299,7 @@ pub const PARTIAL_OPEN_CAPABILITIES: &[(&str, &str)] = &[
     ),
     (
         "history_hide",
-        "AppServerJsonRpc 전송 계약만 정적으로 확인하며 실제 기록 목록·숨기기 동작은 CLI 런타임 실행이 필요하다",
+        "AppServerJsonRpc 보관 또는 AcpStdio 분리 저장과 재개 선언을 확인한다. 실제 목록과 재개는 CLI 실행이 필요하다",
     ),
     (
         "hooks",
@@ -438,6 +438,7 @@ fn capability_states_from_parts(
         plan_mode,
         subagent_stop,
         history_hide,
+        isolated_history: _,
         hooks,
         mcp_transport: _,
         skills_mcp: _,
@@ -1107,12 +1108,18 @@ async fn check_capability_wiring<A: ProviderAdapter + Sync>(
             }
         }
         ProviderCapabilityKey::HistoryHide => {
-            if A::ORCHESTRATION_TRANSPORT != OrchestrationTransport::AppServerJsonRpc {
+            let wired = if caps.isolated_history {
+                A::ORCHESTRATION_TRANSPORT == OrchestrationTransport::AcpStdio
+                    && caps.supports_session_continuation
+            } else {
+                A::ORCHESTRATION_TRANSPORT == OrchestrationTransport::AppServerJsonRpc
+            };
+            if !wired {
                 record_unwired(
                     problems,
                     id,
                     key.as_str(),
-                    "orchestration transport does not support app-server history listing",
+                    "history requires app-server archiving or resumable isolated ACP storage",
                 );
             }
         }

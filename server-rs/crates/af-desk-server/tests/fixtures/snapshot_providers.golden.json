@@ -149,7 +149,7 @@
         "optInAutoUpdate": false,
         "interactiveQuestion": true,
         "subagentStop": false,
-        "historyHide": false,
+        "historyHide": true,
         "hooks": true,
         "skillsMcp": true,
         "sessionWorkToolsMcp": true,

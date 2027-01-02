@@ -1994,7 +1994,7 @@ pub(crate) fn runner_provider_capabilities_from_caps(
         "followups": caps.text_only_one_shot,
         "mcp": true,
         "skills": true,
-        "vendorHistory": caps.history_hide,
+        "vendorHistory": caps.history_hide_enabled(),
         "liveTodoStream": caps.live_todo_stream.is_supported(),
         "liveSubagentStream": caps.live_subagent_stream.is_supported()
             && !crate::mcp_schema_compat::is_class_b_off(),
@@ -3841,7 +3841,10 @@ mod tests {
             None,
         );
         assert_eq!(agy_locked["approvals"], true);
-        assert_eq!(agy_locked["vendorHistory"], false);
+        assert_eq!(
+            agy_locked["vendorHistory"],
+            !crate::mcp_schema_compat::is_class_b_disabled()
+        );
         assert_eq!(agy_locked["userQuestions"], true);
         assert_eq!(agy_locked["subagents"], false);
         assert_eq!(agy_locked["fork"], true);
@@ -3857,7 +3860,10 @@ mod tests {
             None,
         );
         assert_eq!(agy_unlocked["approvals"], true);
-        assert_eq!(agy_unlocked["vendorHistory"], false);
+        assert_eq!(
+            agy_unlocked["vendorHistory"],
+            !crate::mcp_schema_compat::is_class_b_disabled()
+        );
         assert_eq!(agy_unlocked["planMode"], true);
         assert_eq!(agy_unlocked["oneShot"], true);
         assert_eq!(agy_unlocked["followups"], false);

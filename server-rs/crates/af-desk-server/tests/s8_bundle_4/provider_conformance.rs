@@ -1665,7 +1665,7 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
     for provider in SupportedProvider::ALL {
         let path = format!("/api/providers/{}/history", provider.id());
         let (status, body) = http_req(port, Method::GET, &path, None).await;
-        let expected = if provider.descriptor().capabilities.history_hide {
+        let expected = if provider.descriptor().capabilities.history_hide_enabled() {
             StatusCode::OK
         } else {
             StatusCode::CONFLICT
@@ -1722,7 +1722,7 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
                 desc.capabilities.interactive_question,
             ),
             ("subagentStop", desc.capabilities.subagent_stop),
-            ("historyHide", desc.capabilities.history_hide),
+            ("historyHide", desc.capabilities.history_hide_enabled()),
             ("hooks", desc.capabilities.hooks),
             ("skillsMcp", provider.supports_skills_mcp()),
             (

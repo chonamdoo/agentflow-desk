@@ -115,7 +115,7 @@ async fn handle_provider_history_preview(
         Ok(res) => res,
         Err(err) => return b2_db_err(err, ctx),
     };
-    if by_token.is_empty() {
+    if provider.descriptor().capabilities.isolated_history || by_token.is_empty() {
         return b2_ok(
             ctx,
             &json!({
@@ -200,7 +200,7 @@ async fn handle_provider_history_hide(
         Ok(res) => res,
         Err(err) => return b2_db_err(err, ctx),
     };
-    if by_token.is_empty() {
+    if provider.descriptor().capabilities.isolated_history || by_token.is_empty() {
         return b2_ok(
             ctx,
             &json!({
@@ -264,7 +264,7 @@ fn unsupported_history_response(provider_id: &str) -> (StatusCode, &'static str,
 fn history_owner(provider_id: &str) -> Option<SupportedProvider> {
     SupportedProvider::from_id(provider_id)
         .ok()
-        .filter(|provider| provider.descriptor().capabilities.history_hide)
+        .filter(|provider| provider.descriptor().capabilities.history_hide_enabled())
 }
 
 fn history_binary(
@@ -453,7 +453,7 @@ mod tests {
     #[test]
     fn history_hide_reports_unsupported_for_providers_without_history_flag() {
         for provider in SupportedProvider::ALL {
-            let expected = provider.descriptor().capabilities.history_hide;
+            let expected = provider.descriptor().capabilities.history_hide_enabled();
             assert!(is_known_provider_id(provider.id()), "{}", provider.id());
             assert_eq!(
                 history_owner(provider.id()).is_some(),

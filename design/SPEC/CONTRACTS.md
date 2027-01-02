@@ -2838,6 +2838,21 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - **턴별 PM 자율 위임 요약 필드 (D22 Option A, `ADR-0041`).** PM 턴 결정 요약은 모델 서술자 `orchestration`과 분리해 `executionMode`(`direct_only` \| `native_exclusive` \| `host_exclusive` \| `denied`), `reason`(`native_verified` \| `host_harness_verified` \| `unknown_capability` \| `binding_changed` \| `native_uncontrolled` \| `budget_unavailable` \| `policy_denied` \| `host_harness_disabled` \| `explicit_direct_only` \| `unknown`), `observability`(`observable` \| `unobservable` \| `unknown`), `cancelScope`(`individual_and_turn` \| `turn_only` \| `none` \| `unknown`), `nativeSpawnEnabled`, `deskSpawnEnabled`, `childAutonomyCap`, `activeChildren`을 따로 기록한다. 미지 `reason`·`observability`·`cancelScope`는 `unknown`으로 해석한다. (`host_harness_disabled`는 `AFDESK_B_OFF=1` 등 호스트 보완 비활성으로 `host_exclusive`를 닫을 때 반환한다. `af-protocol` Class A 공개 와이어에 내부 `class_b` 용어를 두지 않는다.)
 - **자율 Todo 추적 능력 서술자 (`todoTracking`, D23 S0 + S1C, `ADR-0042`).** 프로바이더 이름 분기(`ADR-0013 §2.8`) 없이 `TodoTrackingCapability`(`nativeAvailability`: `available` \| `unavailable` \| `unknown`, `captureKind`: `snapshot` \| `delta` \| `none`, `canDisableNative`: 불리언, `scopedMcp`: 불리언)로 `resolve_todo_tracking_mode`를 결정한다. 누락·미지 값은 `unknown`/`none`으로 fail-closed하며 `observe_only`로 닫는다. 호스트 보완 비활성(`AFDESK_B_OFF=1`) 시 와이어 사유는 `host_harness_disabled`다(`af-protocol` 공개 와이어에 내부 `class_b` 용어 금지).
 
+### CLI 대화 목록에서 숨기기 (#5010)
+
+`historyHide`와 `vendorHistory`는 같은 판정을 쓴다. 닫힌 제공자의 `GET /api/providers/:id/history`와 확인한 `POST /api/providers/:id/history/hide`는 `409 unsupported`다. 기록을 삭제하거나 인증 파일을 복사하지 않는다.
+
+| CLI와 확인 명령 | 관측과 처리 |
+|---|---|
+| 기존 보관 방식 | `thread/list`로 서버에 기록한 토큰만 대조하고 `thread/archive`로 숨긴다. 재개할 때 필요하면 `thread/unarchive`를 쓴다. |
+| `agy --version` → `1.6.7`, `agy help acp` | `--gemini-dir`과 `--app-data-dir`을 지원한다. 임시 홈의 기본 폴더와 분리 폴더에 빈 표본을 하나씩 뒀다. `agy conversations list`는 `Saved conversations: 1 (total 0 B)`와 기본 폴더의 ID만 표시했다. |
+| `claude --version` → `2.1.358`, `claude --help` | `--no-session-persistence`는 “Don't save sessions to disk; they can't be resumed”라고 명시한다. 일반 대화에는 `--resume`이 필요하다. 계정 폴더인 `CLAUDE_CONFIG_DIR`은 바꾸지 않는다. `historyHide=false`를 유지한다. |
+| `grok --version` → `2.0.31`, `grok sessions --help`, `grok agent --no-leader stdio --help` | 목록 명령은 `list`, `search`, `delete`를 제공한다. `--leader-socket`은 통신 경로다. `GROK_HOME`은 로그인 프로필에도 쓰인다. `session/resume`을 유지하는 기록 전용 경로를 확인하지 못해 `historyHide=false`를 유지한다. |
+
+`isolated_history`는 새 대화의 저장 위치를 분리한다. 일반 자동 실행은 `agy-gated/auto/review`에서 생성하고 같은 위치에서 `session/resume` 또는 `session/load`로 이어 간다. 호스트의 `HOME`과 토큰 저장 방식은 바꾸지 않는다. 승인·샌드박스·격리 계정은 기존 전용 폴더를 쓴다. 폴더 준비에 실패하면 실행을 거절한다. `AFDESK_B_OFF=1` 또는 `AF_B_OFF=1`이면 추가 분리와 두 기능 표시를 끈다.
+
+분리 방식의 미리보기는 서버 기록 수와 빈 `entries`를 돌려준다. 숨김 요청의 `hidden`, `missing`, `failed`는 모두 빈 배열이다. 이전 버전이 기본 폴더에 만든 기록은 이동하거나 숨기지 않는다. 실제 구독 로그인으로 생성·목록·재개를 연속 확인하는 절차는 #5035에서 진행한다.
+
 ---
 
 ## 29. 로컬 음성 엔진(STT/TTS)과 음성 요약 (`G-55`)

@@ -629,6 +629,7 @@ impl ProviderAdapter for GrokAdapter {
             plan_mode: true,
             subagent_stop: true,
             history_hide: false,
+            isolated_history: false,
             hooks: true,
             mcp_transport: super::SkillTransport::Host,
             skills_mcp: false,

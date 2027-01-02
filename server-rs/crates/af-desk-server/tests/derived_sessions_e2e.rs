@@ -4353,7 +4353,7 @@ async fn c04_session_branch_persists_across_restart_for_git_detached_non_git_and
         );
         assert_eq!(
             prov["capabilities"]["vendorHistory"],
-            json!(caps.history_hide),
+            json!(caps.history_hide_enabled()),
             "descriptor-driven vendorHistory capability mismatch: {prov}"
         );
     }

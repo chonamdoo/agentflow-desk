@@ -486,6 +486,7 @@ impl ProviderAdapter for CodexAdapter {
             plan_mode: true,
             subagent_stop: false,
             history_hide: true,
+            isolated_history: false,
             hooks: true,
             mcp_transport: super::SkillTransport::Stdio,
             skills_mcp: true,

@@ -1426,6 +1426,7 @@ impl ProviderAdapter for ClaudeAdapter {
             plan_mode: true,
             subagent_stop: true,
             history_hide: false,
+            isolated_history: false,
             hooks: true,
             mcp_transport: super::SkillTransport::StdioConfig,
             skills_mcp: true,

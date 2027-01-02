@@ -163,7 +163,7 @@ fn declared_fields_match_the_rules_the_current_consumers_apply() {
         );
         assert_eq!(
             dto.capabilities.history_hide,
-            descriptor.capabilities.history_hide
+            descriptor.capabilities.history_hide_enabled()
         );
         assert_eq!(dto.capabilities.hooks, descriptor.capabilities.hooks);
         assert_eq!(
@@ -344,7 +344,7 @@ fn declared_fields_match_the_rules_the_current_consumers_apply() {
                 UsageMode::DeduplicatedAcpSession,
                 true,
                 false,
-                false,
+                true,
                 true,
                 false,
             ),

@@ -541,7 +541,7 @@ async fn supervised_agy_turn_runs_in_server_review_home_and_asks_owner_before_wr
 }
 
 #[tokio::test]
-async fn full_agy_turn_keeps_the_user_agy_home() {
+async fn full_agy_turn_isolates_history_and_resumes_with_the_same_login() {
     let stage = Stage::new("auto");
     let fx = Fixture::start("auto", stage.fake_agy.clone()).await;
     let sid = fx.create_session("full").await;
@@ -549,15 +549,66 @@ async fn full_agy_turn_keeps_the_user_agy_home() {
 
     let snap = fx.wait_turns_done(&sid, 1).await;
     assert_eq!(snap["turns"][0]["status"], "completed", "{snap}");
+    fx.send_message(&sid, "continue the earlier conversation")
+        .await;
+    let snap = fx.wait_turns_done(&sid, 2).await;
+    assert_eq!(snap["turns"][1]["status"], "completed", "{snap}");
     let runs = stage.argv_runs();
-    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    let enabled = !["AFDESK_B_OFF", "AF_B_OFF"]
+        .iter()
+        .any(|key| std::env::var(key).as_deref() == Ok("1"));
+    let default_store = stage.user_gemini.join("antigravity-cli/fake-sessions.txt");
+    assert_eq!(default_store.exists(), !enabled, "{runs:?}");
+    let events = stage.rpcs();
+    let opened = events
+        .iter()
+        .find(|r| r["method"] == "session/new")
+        .expect("new session");
+    assert!(opened["label"].is_null());
     assert!(
-        !runs[0]
-            .iter()
-            .any(|a| a == "--gemini-dir" || a == "--app-data-dir"),
-        "{runs:?}"
+        events.iter().any(|r| matches!(
+            r["method"].as_str(),
+            Some("session/load" | "session/resume")
+        ) && r["known"] == true
+            && r["sessionId"] == opened["sessionId"]),
+        "{events:?}"
     );
-    assert!(!fx.review_home().exists());
+    for run in &runs {
+        assert_eq!(
+            flag_value(run, "--gemini-dir"),
+            enabled.then(|| fx.review_home().join("auto").display().to_string())
+        );
+        assert_eq!(
+            flag_value(run, "--app-data-dir"),
+            enabled.then(|| "review".to_string())
+        );
+    }
+    let (status, preview) = send_json(fx.port, "GET", "/api/providers/agy/history", None).await;
+    let (hide_status, hidden) = send_json(
+        fx.port,
+        "POST",
+        "/api/providers/agy/history/hide",
+        Some(&json!({"confirm":true})),
+    )
+    .await;
+    if enabled {
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(preview["recorded"], 1, "{preview}");
+        assert_eq!(preview["entries"], json!([]));
+        assert_eq!(hide_status, StatusCode::OK, "{hidden}");
+        assert_eq!(hidden["hidden"], json!([]));
+        assert_eq!(
+            fs::read_to_string(fx.review_home().join("auto/review/fake-sessions.txt"))
+                .unwrap()
+                .trim(),
+            opened["sessionId"].as_str().unwrap()
+        );
+    } else {
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(hide_status, StatusCode::CONFLICT);
+        assert!(!fx.review_home().exists());
+    }
     assert_eq!(stage.user_settings(), USER_SETTINGS);
 
     fx.finish().await;

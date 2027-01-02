@@ -6400,6 +6400,12 @@ fn review_settings(login_dirs: &LoginDirs) -> Value {
     })
 }
 
+fn prepare_auto_history_home(data_dir: &Path) -> std::io::Result<PathBuf> {
+    let base = data_dir.join(REVIEW_HOME_DIR);
+    crate::agy_account::ensure_real_private_dir(&base)?;
+    crate::agy_account::prepare_private_gemini_dir(&base.join("auto"), None)
+}
+
 fn prepare_review_home(data_dir: &Path, profile: Option<&Path>) -> std::io::Result<PathBuf> {
     if !data_dir.is_absolute() {
         return Err(std::io::Error::new(
@@ -7123,6 +7129,30 @@ where
                 .arg(APP_DATA_DIR_FLAG)
                 .arg(REVIEW_APP_DATA_DIR);
         }
+    } else if sandbox_session.is_none()
+        && !request.plan.private_store
+        && profile.is_none()
+        && chat_id.is_some()
+        && SupportedProvider::Agy
+            .descriptor()
+            .capabilities
+            .history_hide_enabled()
+    {
+        let data_dir = sandbox_data_dir
+            .filter(|dir| dir.is_absolute())
+            .ok_or_else(|| {
+                CliTurnError::new(
+                    crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                    "대화 기록을 분리할 서버 폴더가 없습니다",
+                )
+            })?;
+        let home = prepare_auto_history_home(data_dir).map_err(|err| {
+            CliTurnError::new(
+                crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                format!("대화 기록 폴더를 준비하지 못했습니다: {err}"),
+            )
+        })?;
+        command.args(crate::agy_account::private_gemini_dir_args(&home));
     }
     let child_home = child_home(&command, request.clear_inherited_env);
     let raw_team_brain = brain_dir(command.as_std().get_args(), child_home.as_deref());
@@ -12533,6 +12563,10 @@ done
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
             .expect("chmod mock");
 
+        let host = crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext {
+            data_dir: Some(dir.clone()),
+            ..Default::default()
+        };
         let records = AgyProvenanceUsageCache::default();
         let expected = AgyAccountIdentity {
             subject: "acct-alpha".to_string(),
@@ -12559,7 +12593,7 @@ done
                 cancel_rx: None,
                 tool_approval: None,
                 live_progress: None,
-                sandbox_host: None,
+                sandbox_host: Some(&host),
                 clear_inherited_env: false,
                 auth_records: &records,
                 chat_id: Some("chat-setup-mismatch".to_string()),
@@ -12600,7 +12634,7 @@ done
                     cancel_rx: None,
                     tool_approval: None,
                     live_progress: None,
-                    sandbox_host: None,
+                    sandbox_host: Some(&host),
                     clear_inherited_env: false,
                     auth_records: &records,
                     chat_id: Some("chat-setup-mismatch".to_string()),
@@ -12687,6 +12721,10 @@ done
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
                 .expect("chmod mock");
 
+            let host = crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext {
+                data_dir: Some(dir.clone()),
+                ..Default::default()
+            };
             let records = AgyProvenanceUsageCache::default();
             let expected = AgyAccountIdentity {
                 subject: "acct-alpha".to_string(),
@@ -12714,7 +12752,7 @@ done
                     cancel_rx: None,
                     tool_approval: None,
                     live_progress: None,
-                    sandbox_host: None,
+                    sandbox_host: Some(&host),
                     clear_inherited_env: false,
                     auth_records: &records,
                     chat_id: Some(chat_id.clone()),

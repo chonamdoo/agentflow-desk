@@ -218,6 +218,7 @@ impl ProviderAdapter for SyntheticAdapter {
             plan_mode: false,
             subagent_stop: false,
             history_hide: false,
+            isolated_history: false,
             hooks: false,
             mcp_transport: super::SkillTransport::Host,
             skills_mcp: false,

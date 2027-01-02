@@ -326,7 +326,9 @@ mod tests {
                     provider.id()
                 );
             }
-            if capabilities.history_hide {
+            if capabilities.isolated_history {
+                assert!(capabilities.history_hide && capabilities.supports_session_continuation);
+            } else if capabilities.history_hide {
                 assert_eq!(
                     provider.stream_dialect(),
                     Some(StreamDialect::CodexJsonl),

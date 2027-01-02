@@ -151,6 +151,11 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 - `providers/question_mcp.rs`가 Class B 도구 하나를 시도별로 제공한다. `AFDESK_B_OFF=1` 또는 `AF_B_OFF=1`이면 도구와 해당 기능 표시를 함께 끈다. 직접 질문하는 제공자의 기능은 유지한다. 실행 권한, 샌드박스, 답변 권한, 질문 저장과 만료는 Class A다.
 - **Unship** 제공자가 직접 질문하고 답을 받으며 중단 후 열린 카드가 0개임을 확인하면 해당 선언을 지운다. 마지막 선언을 지울 때 소유자 확인 후 도구 모듈과 전송 배선을 함께 제거한다.
 
+#### 대화 기록 분리 (#5010)
+
+- `history_hide`가 열린 제공자 중 `isolated_history`가 참이면 새 대화를 만들 때부터 분리한다. 이미 분리한 대화에는 보관 명령을 보내지 않는다. 계정 선택과 승인 정책은 기존 경로가 맡는다.
+- **Class B 삭제 조건**. `agy`가 로그인과 재개를 유지하는 공식 숨김 기능을 제공하고 기본 목록에서 비노출을 확인하면 `prepare_auto_history_home`과 호출 분기를 제거한다. 기존 분리 폴더의 재개 경로를 먼저 보존한다. `AFDESK_B_OFF=1` 또는 `AF_B_OFF=1`은 일반 대화의 추가 분리와 기능 표시만 끈다. 승인·샌드박스·계정 전용 폴더는 유지한다.
+
 ### 2.9 닫힌 능력은 이슈 번호와 함께만 둔다 (2027-01-01, `#5018`)
 
 모든 프로바이더에서 모든 기능이 똑같이 동작해야 한다(소유자 지시, `#5019`). 닫힌 칸은 허용된 차이가 아니라 할 일이다.
@@ -172,7 +177,7 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 | `interactive_question` | 직접 질문 제어 채널 또는 시도별 MCP 설정을 정적으로 확인하며 질문 이벤트 왕복은 CLI·ACP 런타임 실행이 필요하다 |
 | `subagents` | `team.records` 연결만 정적으로 확인하며 실제 하위 작업자 생성·종료는 CLI·ACP 런타임 실행이 필요하다 |
 | `subagent_stop` | `subagents`·`team.records`·제어 채널 연결만 정적으로 확인하며 실제 중단 신호 처리 동작은 CLI 런타임 실행이 필요하다 |
-| `history_hide` | `AppServerJsonRpc` 전송 계약만 정적으로 확인하며 실제 기록 목록·숨기기 동작은 CLI 런타임 실행이 필요하다 |
+| `history_hide` | `AppServerJsonRpc` 보관 또는 `AcpStdio` 분리 저장과 재개 선언을 확인한다. 실제 목록과 재개는 CLI 실행이 필요하다 |
 | `hooks` | `hooks.sources`가 비어 있지 않고 보호 가능한 경로인지만 정적으로 확인하며 실제 훅 로드·실행은 런타임 확인이 필요하다 |
 | `skill_switches` | `skills.override_store` 선언만 정적으로 확인하며 실제 설정 파일 쓰기·토글 반영은 런타임 실행이 필요하다 |
 | `cli_memory` | `AutoSaves`는 `turn_off`의 `TurnTransport` 실제 변경과 `drops_resume` 거절을 확인하지만 `NeverSaves`는 선언만 믿는다 |
