@@ -1191,13 +1191,13 @@ function SingleBotWorkflowBuilder({
       appliedTrialLoad.current = seq;
       if (!opts?.preserveError) setTrialError(null);
       const nextProfile = toTrialTriggerProfile(nextTrial.triggerProfile);
-      if (
-        canMutateTrials &&
-        nextProfile &&
-        trialToolsRef.current &&
-        trialToolsRef.current.triggerProfile !== nextProfile
-      ) {
-        void handleLoadTrialTools(nextProfile);
+      if (canMutateTrials && nextProfile && trialToolsRef.current) {
+        if (trialToolsRef.current.triggerProfile !== nextProfile) {
+          void handleLoadTrialTools(nextProfile);
+        } else {
+          startedTrialToolsLoad.current += 1;
+          setTrialToolsLoading(false);
+        }
       }
     } catch (err) {
       if (trialFetchAbortRef.current === controller) {
@@ -1667,8 +1667,13 @@ function SingleBotWorkflowBuilder({
     setTrialBusy(true);
     setTrialError(null);
     setTrialNotice(null);
-    if (trialToolsRef.current && trialToolsRef.current.triggerProfile !== def.trigger.type) {
-      void handleLoadTrialTools(def.trigger.type);
+    if (trialToolsRef.current) {
+      if (trialToolsRef.current.triggerProfile !== def.trigger.type) {
+        void handleLoadTrialTools(def.trigger.type);
+      } else {
+        startedTrialToolsLoad.current += 1;
+        setTrialToolsLoading(false);
+      }
     }
     let createdTrialId: string | null = null;
     let createdTrialRevision = 0;
@@ -1704,11 +1709,6 @@ function SingleBotWorkflowBuilder({
       }
     } catch (err) {
       if (mounted.current && epoch === trialSessionEpochRef.current) {
-        const supersededByCancel =
-          err instanceof BotApiError &&
-          err.status === 409 &&
-          createdTrialRevision > 0 &&
-          activeTrialRevisionRef.current > createdTrialRevision;
         const activeId = createdTrialId ?? activeTrialIdRef.current;
         if (err instanceof BotApiError && err.status === 409) {
           await reloadOpenPanels(botId);
@@ -1716,6 +1716,11 @@ function SingleBotWorkflowBuilder({
             await refreshTrialById(activeId, { preserveError: true });
           }
         }
+        const supersededByCancel =
+          err instanceof BotApiError &&
+          err.status === 409 &&
+          createdTrialRevision > 0 &&
+          activeTrialRevisionRef.current > createdTrialRevision;
         if (mounted.current && epoch === trialSessionEpochRef.current && !supersededByCancel) {
           setTrialError(formatWorkflowTrialError(err, lang));
         }
