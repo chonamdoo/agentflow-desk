@@ -1270,6 +1270,7 @@ impl ProviderAccountsViewState {
         if self.cli_update_fetched_generation != Some(generation) {
             self.cli_update_fetched_generation = Some(generation);
             self.cli_update_fetched_providers.clear();
+            self.cli_update_errors.clear();
             self.cli_auto_update_saving.clear();
             self.cli_auto_update_errors.clear();
             self.cli_reinstall_errors.clear();

@@ -2095,7 +2095,6 @@ pub fn render_model_picker_popover_full(
             tab_close_cb(win, app);
         })
         .w(px(nara_layout::MODEL_PICKER_WIDE_WIDTH_PX))
-        .max_w_full()
         .h(px(nara_layout::MODEL_PICKER_HEIGHT_PX))
         .overflow_hidden()
         .rounded(px(radius::XL))

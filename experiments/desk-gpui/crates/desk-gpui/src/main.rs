@@ -11585,6 +11585,7 @@ impl DeskApp {
             pane.set_permission_scope_connected(false, cx);
             pane.set_permission_scope_runtime_safety(None, None, cx);
         });
+        self.provider_accounts_state.set_server_connected(false);
         self.reset_external_bots_on_disconnect(cx);
     }
 
@@ -13342,6 +13343,7 @@ impl DeskApp {
             self.settings_pane
                 .update(cx, |pane, cx| pane.reset_capabilities_for_connection(cx));
             self.provider_accounts_state.set_server_connected(false);
+            self.provider_accounts_state.cli_update_errors.clear();
             self.provider_accounts_state.cli_auto_update_errors.clear();
             self.provider_accounts_state.cli_reinstall_errors.clear();
             self.health_studio_pane
