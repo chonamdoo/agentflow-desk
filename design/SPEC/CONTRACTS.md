@@ -5112,7 +5112,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ## 53. 프로바이더 중립 코딩 작업자 (`#2564`에서 나눈 별도 작업, `ADR-0039`)
 
-> 방향은 2026-12-22 소유자가 정했다. **부분 구현 상태다.** 서버의 `select_coding_worker`(`server-rs/crates/af-desk-server/src/features/af_cli/coding_worker.rs:68`)·공장 `workerRefusal`(`server-rs/crates/af-desk-server/src/factory/loop_task.rs:2599-2607`, `server-rs/crates/af-desk-server/src/factory/mod.rs:457-460`)과 코어의 `af providers --json`(`af-providers/1`, `core/crates/af-cli/src/workers.rs:242`)·`afdesk/10`(`core/crates/af-install/src/kitjson.rs:13`)·`run.created.worker`(`core/crates/af-core/src/record.rs:290`)·`usd_missing_unexpected`(`core/crates/af-cli/src/cost.rs:304`)가 구현됐다. `owner_start_required`, `host_not_measured`, `dailyUnpricedRuns`, `unpriced_run_reservations`, `GET /api/projects/:id/coding-workers`, 데스크톱 진행 루프(§18.2)는 아직 구현 전이다. **이 절만으로 어떤 프로바이더도 새로 열리지 않는다.** 여는 순서는 §53.8이다. 근거와 대안은 [`ADR-0039`](../../docs/adr/0039-provider-neutral-coding-workers.md)다.
+> 방향은 2026-12-22 소유자가 정했다. **부분 구현 상태다.** 서버의 `select_coding_worker`(`server-rs/crates/af-desk-server/src/features/af_cli/coding_worker.rs:68`, 10개 거절 코드 중 4개만 판정, `ADR-0039` §1)·공장 `workerRefusal`(`server-rs/crates/af-desk-server/src/factory/loop_task.rs:2599-2607`, `server-rs/crates/af-desk-server/src/factory/mod.rs:457-460`)과 코어의 `af providers --json`(`af-providers/1`, `core/crates/af-cli/src/workers.rs:242`)·`afdesk/10`(`core/crates/af-install/src/kitjson.rs:13`)·`run.created.worker`(`core/crates/af-core/src/record.rs:266`, `core/crates/af-core/src/record.rs:285-291`)·`usd_missing_unexpected`(`core/crates/af-cli/src/cost.rs:304`)가 구현됐다. `owner_start_required`, `host_backend_missing`, `af_too_old`, `provider_not_pinned`, `host_not_measured`, `dailyUnpricedRuns`, `unpriced_run_reservations`, 스냅샷 `providers[].codingWorker`, `GET /api/projects/:id/coding-workers`, §53.7 `af providers measure`·`host-measurements`, 데스크톱 진행 루프(§18.2)는 아직 구현 전이다. **이 절만으로 어떤 프로바이더도 새로 열리지 않는다.** 여는 순서는 §53.8이다. 근거와 대안은 [`ADR-0039`](../../docs/adr/0039-provider-neutral-coding-workers.md)다.
 
 ### 53.1 용어와 범위
 
@@ -7308,3 +7308,9 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | # | 무엇을 | 왜 | 닿는 패키지 |
 |---|---|---|---|
 | 1 | §26.7에 `securityWarning`의 처리 순서와 저장 형식을 추가했다. | 기본 거절을 유지하고 경고가 있는 도구의 자동 실행을 막는다. | `af-desk-db`, `af-desk-db-sessions`, `af-desk-core`, `af-desk-providers`, `af-desk-server` |
+
+### 2027-01-03 · ADR·CONTRACTS 잔여 불일치 코드 정합 (#5024)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §7.7·§26.6·§28·§28.1·§53·§53.8과 `ADR-0039` §7.1, `ADR-0042`, `design/anneal/README.md`를 `origin/main` 코드에 맞췄다(`grok` 등록부 분류, 자율 Todo `CapabilityId` 미등록, 모델 `label`, §53 부분 구현·미구현 범위, 정지 중 거절 키 변경 알림, `hold_gate_scalars.rs` 경로). | PR `#5065` 이후 남은 계약·문서와 코드의 차이를 없앤다. 제품 동작은 바뀌지 않는다. | 문서 전용(`design/SPEC`, `docs/adr`, `design/anneal`) |
