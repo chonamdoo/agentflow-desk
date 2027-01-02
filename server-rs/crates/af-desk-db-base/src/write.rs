@@ -780,6 +780,16 @@ pub fn read_install_origin_recovery_counts_on_conn(
             "session_limit_notifications",
             "SELECT COUNT(*) FROM session_limit_notifications WHERE notify_at IS NOT NULL",
         )?,
+        pending_restart_continues: count_table_rows_if_exists(
+            conn,
+            "session_restart_continues",
+            "SELECT COUNT(*) FROM session_restart_continues WHERE state = 'pending'",
+        )?,
+        pending_bot_restart_continues: count_table_rows_if_exists(
+            conn,
+            "bot_restart_continues",
+            "SELECT COUNT(*) FROM bot_restart_continues WHERE state = 'pending'",
+        )?,
         enabled_automations: count_table_rows_if_exists(
             conn,
             "automations",
@@ -820,7 +830,10 @@ pub fn inspect_install_origin_recovery_on_conn(
     };
     let settings_generation = read_limit_resume_settings_generation_on_conn(conn)?;
     let counts = read_install_origin_recovery_counts_on_conn(conn)?;
-    let validated = try_read_persisted_settings_json_on_conn(conn, data_dir);
+    let validated = try_read_persisted_settings_json_on_conn(conn, data_dir).and_then(|p| {
+        crate::settings::validate_merged_settings(&p)?;
+        Ok(p)
+    });
     let raw_disk = read_raw_settings_object_if_exists(data_dir);
     let (
         settings_readable,

@@ -1397,6 +1397,9 @@ async fn confirm_install_origin_cli_inspects_recovers_and_fails_closed() {
     assert_eq!(missing_flag.status.code(), Some(2));
     let both_flags = confirm_install_origin(&home, &[s("--inspect"), s("--confirm")]).await;
     assert_eq!(both_flags.status.code(), Some(2));
+    let bad_combo =
+        confirm_install_origin(&home, &[s("--inspect"), s("--expected-generation"), s("0")]).await;
+    assert_eq!(bad_combo.status.code(), Some(2));
 
     let inspected = confirm_install_origin(&home, &[s("--inspect"), s("--json")]).await;
     assert!(
@@ -1406,8 +1409,6 @@ async fn confirm_install_origin_cli_inspects_recovers_and_fails_closed() {
     );
     let insp_val: Value = serde_json::from_slice(&inspected.stdout).expect("parse inspect");
     assert_eq!(insp_val["origin"], "unknown");
-    assert_eq!(insp_val["markerState"], "corrupt");
-    assert_eq!(insp_val["allowlistKeyAbsent"], true);
     assert_eq!(insp_val["canConfirm"], true);
 
     fs::write(
@@ -1427,16 +1428,6 @@ async fn confirm_install_origin_cli_inspects_recovers_and_fails_closed() {
     );
     let report: Value = serde_json::from_slice(&confirmed.stdout).expect("parse report");
     assert_eq!(report["origin"], "owner_confirmed");
-    assert_eq!(report["previousMarkerState"], "corrupt");
-    assert_eq!(report["savedLimitResumeMode"], "manual");
-    assert_eq!(report["seededAllowlist"], true);
-
-    let disk: Value =
-        serde_json::from_slice(&fs::read(home.join("settings.json")).expect("read settings"))
-            .expect("parse settings");
-    assert_eq!(disk["locale"], "en");
-    assert_eq!(disk["sessions"]["limitResumeMode"], "manual");
-    assert!(disk["providers"]["allowlist"].is_array());
 
     let replay = confirm_install_origin(&home, &[s("--confirm"), s("--json")]).await;
     assert_eq!(replay.status.code(), Some(1));

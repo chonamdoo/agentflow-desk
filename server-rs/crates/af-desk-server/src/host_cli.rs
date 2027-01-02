@@ -1643,6 +1643,9 @@ async fn host_confirm_install_origin_command(
             "Pass exactly one of --inspect or --confirm for confirm-install-origin.",
         );
     }
+    if parsed.inspect && parsed.expected_generation.is_some() {
+        return CliOutput::err(2, "--expected-generation can only be used with --confirm.");
+    }
 
     let lock_home = resolve_adopt_lock_home(parsed.lock_home.as_deref(), home);
     if let Some(reason) = find_active_server_for_adopt(home, &lock_home, deps).await {

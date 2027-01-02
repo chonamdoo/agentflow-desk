@@ -674,53 +674,48 @@ pub async fn handle(
         }
         let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
             Ok(v) => v,
-            Err(r) => return Some(*r),
+            Err(r) => return Some(crate::http_primitives::with_no_store(*r)),
         };
         let Some(body_obj) = body.as_object() else {
-            return Some(json_error_opts(
+            return Some(crate::http_primitives::with_no_store(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
                 "Expected a JSON object.",
                 ctx.csp_host,
                 ctx.skip_csp,
-            ));
+            )));
         };
         if body_obj.get("confirm").and_then(Value::as_bool) != Some(true) {
-            let mut resp = json_error_opts(
+            return Some(crate::http_primitives::with_no_store(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "confirmation_required",
                 "Pass {\"confirm\": true} to confirm installation origin recovery.",
                 ctx.csp_host,
                 ctx.skip_csp,
-            );
-            resp.headers_mut().insert(
-                http::header::CACHE_CONTROL,
-                http::HeaderValue::from_static("no-store"),
-            );
-            return Some(resp);
+            )));
         }
         let expected_generation = match body_obj.get("expectedGeneration") {
             None | Some(Value::Null) => None,
             Some(Value::Number(n)) => match n.as_u64() {
                 Some(generation) => Some(generation),
                 None => {
-                    return Some(json_error_opts(
+                    return Some(crate::http_primitives::with_no_store(json_error_opts(
                         StatusCode::BAD_REQUEST,
                         "invalid_request",
                         "expectedGeneration must be a non-negative integer.",
                         ctx.csp_host,
                         ctx.skip_csp,
-                    ));
+                    )));
                 }
             },
             Some(_) => {
-                return Some(json_error_opts(
+                return Some(crate::http_primitives::with_no_store(json_error_opts(
                     StatusCode::BAD_REQUEST,
                     "invalid_request",
                     "expectedGeneration must be a non-negative integer.",
                     ctx.csp_host,
                     ctx.skip_csp,
-                ));
+                )));
             }
         };
         let limit_resume_policy_lock = ctx
@@ -732,8 +727,14 @@ pub async fn handle(
             Some(lock) => Some(lock.lock().await),
             None => None,
         };
+        let reply_style_enabled = ctx.state.personal.reply_style_state(ctx.db, ctx.state)
+            == crate::capability::State::Available;
         let res = run_db(ctx.db, move |db| {
-            db.confirm_install_origin_recovery(&data_dir, expected_generation)
+            db.confirm_install_origin_recovery_with_reply_style(
+                &data_dir,
+                expected_generation,
+                reply_style_enabled,
+            )
         })
         .await;
         let mut resp = match res {

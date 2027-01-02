@@ -2105,6 +2105,8 @@ pub struct InstallOriginRecoveryCounts {
     pub sessions: u64,
     pub pending_limit_resumes: u64,
     pub pending_limit_notifications: u64,
+    pub pending_restart_continues: u64,
+    pub pending_bot_restart_continues: u64,
     pub enabled_automations: u64,
 }
 
@@ -2136,6 +2138,8 @@ pub struct InstallOriginRecoveryReport {
     pub seeded_allowlist: bool,
     pub closed_resumes: usize,
     pub closed_notifications: usize,
+    pub closed_restart_continues: usize,
+    pub closed_bot_restart_continues: usize,
     pub settings_generation: u64,
     pub counts: InstallOriginRecoveryCounts,
 }
@@ -2143,7 +2147,7 @@ pub struct InstallOriginRecoveryReport {
 pub fn providers_allowlist_key_is_absent(settings: &Value) -> bool {
     match settings.get("providers") {
         None => true,
-        Some(Value::Object(providers)) => !providers.contains_key("allowlist"),
+        Some(Value::Object(providers)) => providers.get("allowlist").is_none_or(Value::is_null),
         Some(_) => false,
     }
 }

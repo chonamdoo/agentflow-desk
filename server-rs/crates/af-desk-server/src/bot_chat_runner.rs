@@ -3237,7 +3237,14 @@ impl BotCliTurn {
                     autonomy: bot_autonomy,
                 },
             )
-            .map_err(crate::policy_shadow::stop_deny_db_error)?;
+            .map_err(|reason| {
+                crate::policy_shadow::stop_deny_db_error_for_account(
+                    db,
+                    &provider,
+                    account_id.as_deref(),
+                    reason,
+                )
+            })?;
             if policy_provider_update.is_provider_id_updating(&resolved.resolved_model.provider) {
                 return Err(crate::provider_update::provider_update_in_progress_db_error());
             }

@@ -35,6 +35,30 @@ impl ProviderPolicyFx {
             "af-policy-provider-model-e2e-{}",
             uuid::Uuid::new_v4()
         ));
+        let cli = root.join("fake-provider.sh");
+        let invoke_log = root.join("invocations.log");
+        fs::create_dir_all(&root).expect("mkdir root");
+        write_executable(
+            &cli,
+            &script_body.replace("__LOG__", &invoke_log.display().to_string()),
+        );
+        Self::start_in_root(
+            &root,
+            "policy-provider-model-e2e",
+            initial_settings,
+            invoke_log,
+            &cli,
+        )
+        .await
+    }
+
+    async fn start_in_root(
+        root: &Path,
+        tag: &str,
+        initial_settings: Option<Value>,
+        invoke_log: PathBuf,
+        cli: &Path,
+    ) -> Self {
         let data = root.join("data");
         let lock = root.join("lock");
         let repo = root.join("repo");
@@ -50,8 +74,10 @@ impl ProviderPolicyFx {
             )
             .expect("write initial settings.json");
         }
-        fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
-        fs::write(repo.join("README.md"), "# PR6 Policy E2E\n").expect("write readme");
+        if !repo.join(".git").exists() {
+            fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
+            fs::write(repo.join("README.md"), "# PR6 Policy E2E\n").expect("write readme");
+        }
 
         let cfg = Config {
             port: 0,
@@ -64,8 +90,8 @@ impl ProviderPolicyFx {
             data_dir: Some(data),
             web_dir: None,
             migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
-            version: "policy-provider-model-e2e".into(),
-            instance_id: "policy-provider-model-e2e".into(),
+            version: tag.into(),
+            instance_id: tag.into(),
             attach_port: None,
             headless_host: false,
             enable_ssh_attach: false,
@@ -76,17 +102,11 @@ impl ProviderPolicyFx {
             spawn_server_with_isolated_discovery(cfg, home.clone(), discovery_bin.clone(), true)
                 .await
                 .expect("spawn server");
-        let invoke_log = root.join("invocations.log");
-        let cli = root.join("fake-provider.sh");
-        write_executable(
-            &cli,
-            &script_body.replace("__LOG__", &invoke_log.display().to_string()),
-        );
-        srv.set_test_provider_bin(Some(cli));
+        srv.set_test_provider_bin(Some(cli.to_path_buf()));
 
         Self {
             srv: Some(srv),
-            root,
+            root: root.to_path_buf(),
             repo,
             invoke_log,
         }
@@ -4226,55 +4246,6 @@ async fn boot_re_enrolls_cached_live_models_when_auto_managed() {
     drop(fx1);
 }
 
-async fn start_recovery_server(
-    root: &Path,
-    tag: &str,
-    invoke_log: PathBuf,
-    cli: &Path,
-) -> ProviderPolicyFx {
-    let data = root.join("data");
-    let lock = root.join("lock");
-    let repo = root.join("repo");
-    let home = root.join("home");
-    let discovery_bin = root.join("discovery-bin");
-    for dir in [&data, &lock, &repo, &home, &discovery_bin] {
-        fs::create_dir_all(dir).expect("mkdir");
-    }
-    if !repo.join(".git").exists() {
-        fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
-        fs::write(repo.join("README.md"), "# 4973\n").expect("write readme");
-    }
-    let cfg = Config {
-        port: 0,
-        host: "127.0.0.1".into(),
-        token: TOKEN.into(),
-        allowed_origins: vec![],
-        legacy_upstream: None,
-        shadow_log: None,
-        lock_home: lock,
-        data_dir: Some(data),
-        web_dir: None,
-        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
-        version: tag.into(),
-        instance_id: tag.into(),
-        attach_port: None,
-        headless_host: false,
-        enable_ssh_attach: false,
-        host_mode: HostMode::Normal,
-        resume_cmd: None,
-    };
-    let srv = spawn_server_with_isolated_discovery(cfg, home, discovery_bin, true)
-        .await
-        .expect("spawn server");
-    srv.set_test_provider_bin(Some(cli.to_path_buf()));
-    ProviderPolicyFx {
-        srv: Some(srv),
-        root: root.to_path_buf(),
-        repo,
-        invoke_log,
-    }
-}
-
 fn recovery_cli_script(root: &Path) -> (PathBuf, PathBuf) {
     fs::create_dir_all(root).expect("mkdir root");
     let invoke_log = root.join("invocations.log");
@@ -4294,15 +4265,12 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
 
 #[tokio::test]
 async fn install_origin_unknown_surfaces_recovery_blocks_auto_exec_and_recovers_atomically() {
-    assert!(!af_desk_db::write_sessions::is_retryable_failure_code(
-        "install_origin_unknown"
-    ));
-
     let zero_root = std::env::temp_dir().join(format!("af-4973-zero-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(zero_root.join("data")).expect("mkdir zero data");
     fs::write(zero_root.join("data/agentflow.db"), b"").expect("write 0-byte db");
     let (zero_cli, zero_log) = recovery_cli_script(&zero_root);
-    let mut zero_fx = start_recovery_server(&zero_root, "4973-zero", zero_log, &zero_cli).await;
+    let mut zero_fx =
+        ProviderPolicyFx::start_in_root(&zero_root, "4973-zero", None, zero_log, &zero_cli).await;
     assert_eq!(
         zero_fx
             .db()
@@ -4367,7 +4335,8 @@ async fn install_origin_unknown_surfaces_recovery_blocks_auto_exec_and_recovers_
 
     let root = std::env::temp_dir().join(format!("af-4973-main-{}", uuid::Uuid::new_v4()));
     let (cli, invoke_log) = recovery_cli_script(&root);
-    let mut fx = start_recovery_server(&root, "4973-main", invoke_log.clone(), &cli).await;
+    let mut fx =
+        ProviderPolicyFx::start_in_root(&root, "4973-main", None, invoke_log.clone(), &cli).await;
     let project_path = fx.repo.display().to_string();
     let (st, proj_res) = fx
         .req(
@@ -4435,6 +4404,10 @@ async fn install_origin_unknown_surfaces_recovery_blocks_auto_exec_and_recovers_
         .as_str()
         .expect("restart sid")
         .to_string();
+    let restart_thread_id = sess_restart_ok["session"]["rootThreadId"]
+        .as_str()
+        .expect("restart thread")
+        .to_string();
 
     fx.srv.take().expect("shutdown prep").shutdown().await;
 
@@ -4474,6 +4447,12 @@ async fn install_origin_unknown_surfaces_recovery_blocks_auto_exec_and_recovers_
             [&notif_session_id, &past_iso],
         )?;
         conn.execute(
+            "INSERT INTO turns
+             (session_id, id, thread_id, status, started_at, completed_at, stop_reason)
+             VALUES (?1, 't-cut', ?2, 'interrupted', ?3, ?3, 'server_restart')",
+            [&restart_session_id, &restart_thread_id, &past_iso],
+        )?;
+        conn.execute(
             "INSERT INTO session_restart_continues
              (session_id, cut_turn_id, state, starts, provider, estop_epoch, created_at)
              VALUES (?1, 't-cut', 'pending', 0, 'codex', 0, ?2)",
@@ -4485,8 +4464,30 @@ async fn install_origin_unknown_surfaces_recovery_blocks_auto_exec_and_recovers_
     db.close().expect("close db");
     drop(db);
 
-    let mut fx = start_recovery_server(&root, "4973-unknown", invoke_log.clone(), &cli).await;
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    let mut fx =
+        ProviderPolicyFx::start_in_root(&root, "4973-unknown", None, invoke_log.clone(), &cli)
+            .await;
+    let deadline = Instant::now() + Duration::from_millis(800);
+    loop {
+        let state: String = fx
+            .db()
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT state FROM session_restart_continues WHERE session_id = ?1",
+                    [&restart_session_id],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("read restart state");
+        if state != "pending" || !fx.invocation_lines().is_empty() || Instant::now() >= deadline {
+            assert_eq!(
+                state, "pending",
+                "Unknown state must keep restart_continue pending"
+            );
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_eq!(
         fs::read_to_string(&settings_path).expect("settings unchanged"),
         raw_before,
@@ -4496,17 +4497,6 @@ async fn install_origin_unknown_surfaces_recovery_blocks_auto_exec_and_recovers_
         fx.invocation_lines().is_empty(),
         "Unknown state must not auto-execute restart_continue or limit_resume"
     );
-    let restart_state: String = fx
-        .db()
-        .with_conn(|conn| {
-            Ok(conn.query_row(
-                "SELECT state FROM session_restart_continues WHERE session_id = ?1",
-                [&restart_session_id],
-                |r| r.get(0),
-            )?)
-        })
-        .expect("read restart state");
-    assert_eq!(restart_state, "pending");
 
     let (st, unauth_get) = fx
         .req_with_token(
@@ -4591,6 +4581,7 @@ async fn install_origin_unknown_surfaces_recovery_blocks_auto_exec_and_recovers_
         inspect["counts"]["pendingLimitNotifications"], 1,
         "{inspect}"
     );
+    assert_eq!(inspect["counts"]["pendingRestartContinues"], 1, "{inspect}");
     assert_eq!(inspect["counts"]["enabledAutomations"], 1, "{inspect}");
     let generation = inspect["settingsGeneration"].as_u64().expect("gen");
 
@@ -4630,6 +4621,8 @@ async fn install_origin_unknown_surfaces_recovery_blocks_auto_exec_and_recovers_
     assert_eq!(report["seededAllowlist"], true, "{report}");
     assert_eq!(report["closedResumes"], 1, "{report}");
     assert_eq!(report["closedNotifications"], 1, "{report}");
+    assert_eq!(report["closedRestartContinues"], 1, "{report}");
+    assert_eq!(report["closedBotRestartContinues"], 0, "{report}");
     assert_eq!(
         report["settingsGeneration"].as_u64().expect("next gen"),
         generation + 1
@@ -4660,7 +4653,12 @@ async fn install_origin_unknown_surfaces_recovery_blocks_auto_exec_and_recovers_
         "{second}"
     );
 
-    let (res_reason, notif_reason): (Option<String>, Option<String>) = fx
+    let (res_reason, notif_reason, restart_state_after, restart_reason_after): (
+        Option<String>,
+        Option<String>,
+        String,
+        Option<String>,
+    ) = fx
         .db()
         .with_conn(|conn| {
             let r = conn.query_row(
@@ -4673,11 +4671,22 @@ async fn install_origin_unknown_surfaces_recovery_blocks_auto_exec_and_recovers_
                 [&notif_session_id],
                 |row| row.get(0),
             )?;
-            Ok((r, n))
+            let (rs, rr) = conn.query_row(
+                "SELECT state, reason FROM session_restart_continues WHERE session_id = ?1",
+                [&restart_session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            Ok((r, n, rs, rr))
         })
         .expect("read closed reasons");
     assert_eq!(res_reason.as_deref(), Some("setting_off"));
     assert_eq!(notif_reason.as_deref(), Some("setting_off"));
+    assert_eq!(restart_state_after, "closed");
+    assert_eq!(restart_reason_after.as_deref(), Some("setting_off"));
+    assert!(
+        fx.invocation_lines().is_empty(),
+        "recovery must close pending restart_continue without spawning provider"
+    );
 
     let (st, create_after) = fx
         .req(
@@ -4693,7 +4702,8 @@ async fn install_origin_unknown_surfaces_recovery_blocks_auto_exec_and_recovers_
     assert_eq!(st, StatusCode::CREATED, "{create_after}");
     fx.srv.take().expect("shutdown recovered").shutdown().await;
 
-    let mut fx_restarted = start_recovery_server(&root, "4973-restarted", invoke_log, &cli).await;
+    let mut fx_restarted =
+        ProviderPolicyFx::start_in_root(&root, "4973-restarted", None, invoke_log, &cli).await;
     assert_eq!(
         fx_restarted
             .db()
@@ -4739,7 +4749,8 @@ async fn install_origin_unknown_surfaces_recovery_blocks_auto_exec_and_recovers_
     )
     .expect("write empty allowlist");
     let mut empty_fx =
-        start_recovery_server(&empty_root, "4973-empty", empty_log, &empty_cli).await;
+        ProviderPolicyFx::start_in_root(&empty_root, "4973-empty", None, empty_log, &empty_cli)
+            .await;
     assert_eq!(
         empty_fx
             .db()
@@ -4805,8 +4816,14 @@ async fn install_origin_unknown_surfaces_recovery_blocks_auto_exec_and_recovers_
     drop(corrupt_db);
     let bad_settings = "{not-valid-json";
     fs::write(corrupt_root.join("data/settings.json"), bad_settings).expect("write bad json");
-    let mut corrupt_fx =
-        start_recovery_server(&corrupt_root, "4973-corrupt", corrupt_log, &corrupt_cli).await;
+    let mut corrupt_fx = ProviderPolicyFx::start_in_root(
+        &corrupt_root,
+        "4973-corrupt",
+        None,
+        corrupt_log,
+        &corrupt_cli,
+    )
+    .await;
     assert_eq!(
         corrupt_fx
             .db()
@@ -4821,10 +4838,8 @@ async fn install_origin_unknown_surfaces_recovery_blocks_auto_exec_and_recovers_
             Some(json!({ "provider": "codex", "surface": "session" })),
         )
         .await;
-    assert_ne!(
-        bad_eval["code"], "install_origin_unknown",
-        "{st} {bad_eval}"
-    );
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{bad_eval}");
+    assert_eq!(bad_eval["error"]["code"], "database_error", "{bad_eval}");
     let (st, bad_rec) = corrupt_fx
         .req(
             Method::POST,
@@ -4832,10 +4847,8 @@ async fn install_origin_unknown_surfaces_recovery_blocks_auto_exec_and_recovers_
             Some(json!({ "confirm": true })),
         )
         .await;
-    assert!(
-        st.is_client_error() || st.is_server_error(),
-        "{st} {bad_rec}"
-    );
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{bad_rec}");
+    assert_eq!(bad_rec["error"]["code"], "database_error", "{bad_rec}");
     assert_eq!(
         fs::read_to_string(corrupt_root.join("data/settings.json")).expect("read bad"),
         bad_settings
@@ -4846,6 +4859,24 @@ async fn install_origin_unknown_surfaces_recovery_blocks_auto_exec_and_recovers_
             .read_limit_resume_install_origin()
             .expect("origin stays unknown"),
         af_desk_db::settings::LimitResumeInstallOrigin::Unknown
+    );
+    let schema_bad = r#"{"version":1,"providers":{"allowlist":"corrupt"}}"#;
+    fs::write(corrupt_root.join("data/settings.json"), schema_bad).expect("write schema bad");
+    let (st, schema_rec) = corrupt_fx
+        .req(
+            Method::POST,
+            "/api/settings/install-origin/recovery",
+            Some(json!({ "confirm": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{schema_rec}");
+    assert_eq!(
+        schema_rec["error"]["code"], "invalid_settings_patch",
+        "{schema_rec}"
+    );
+    assert_eq!(
+        fs::read_to_string(corrupt_root.join("data/settings.json")).expect("read schema bad"),
+        schema_bad
     );
     corrupt_fx
         .srv

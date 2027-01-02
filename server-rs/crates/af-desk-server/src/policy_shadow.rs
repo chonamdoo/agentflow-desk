@@ -3471,7 +3471,8 @@ pub fn install_origin_unknown_override(
         return None;
     }
     let raw = af_desk_db::write::read_raw_settings_object_if_exists(data_dir).ok()?;
-    let _ = af_desk_db::settings::try_read_persisted_settings_json(data_dir).ok()?;
+    let persisted = af_desk_db::settings::try_read_persisted_settings_json(data_dir).ok()?;
+    af_desk_db::settings::validate_merged_settings(&persisted).ok()?;
     let allowlist_absent = raw
         .as_ref()
         .is_none_or(af_desk_db::settings::providers_allowlist_key_is_absent);
