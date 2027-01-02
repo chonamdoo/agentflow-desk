@@ -85,6 +85,15 @@ impl DeskDb {
             .record_af_abort_outcome(delegation_id, outcome, reason)
     }
 
+    pub fn record_af_abort_unknown_without_run_id(
+        &self,
+        delegation_id: &str,
+        reason: &str,
+    ) -> Result<bool, DbError> {
+        self.bots()
+            .record_af_abort_unknown_without_run_id(delegation_id, reason)
+    }
+
     pub fn mark_cancelled_af_delegation_abort_pending(
         &self,
         delegation_id: &str,

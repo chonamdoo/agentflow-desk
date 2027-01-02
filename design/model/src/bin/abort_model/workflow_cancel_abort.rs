@@ -83,6 +83,8 @@ struct State {
     disconnect_used: bool,
     ext_event_used: bool,
     lookup_unknown_used: bool,
+    route_lookup_inflight: bool,
+    bind_error_used: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +97,8 @@ struct Cfg {
     live_lookup_on_needs_you_cancel: bool,
     cas_bind_run_id: bool,
     allow_rebind_from_unknown: bool,
+    unknown_requires_no_run_id: bool,
+    abort_on_bind_error: bool,
 }
 
 impl Cfg {
@@ -107,6 +111,8 @@ impl Cfg {
         live_lookup_on_needs_you_cancel: false,
         cas_bind_run_id: true,
         allow_rebind_from_unknown: false,
+        unknown_requires_no_run_id: true,
+        abort_on_bind_error: true,
     };
 
     const FIXED: Self = Self {
@@ -118,6 +124,8 @@ impl Cfg {
         live_lookup_on_needs_you_cancel: true,
         cas_bind_run_id: true,
         allow_rebind_from_unknown: true,
+        unknown_requires_no_run_id: true,
+        abort_on_bind_error: true,
     };
 }
 
@@ -145,6 +153,8 @@ fn init(scenario: StartScenario) -> State {
             disconnect_used: false,
             ext_event_used: false,
             lookup_unknown_used: false,
+            route_lookup_inflight: false,
+            bind_error_used: false,
         },
         StartScenario::MidStart => State {
             wf: WfStatus::Running,
@@ -168,6 +178,8 @@ fn init(scenario: StartScenario) -> State {
             disconnect_used: false,
             ext_event_used: false,
             lookup_unknown_used: false,
+            route_lookup_inflight: false,
+            bind_error_used: false,
         },
         StartScenario::NeedsYouNoRunId => State {
             wf: WfStatus::Running,
@@ -191,6 +203,8 @@ fn init(scenario: StartScenario) -> State {
             disconnect_used: false,
             ext_event_used: false,
             lookup_unknown_used: false,
+            route_lookup_inflight: false,
+            bind_error_used: false,
         },
     }
 }
@@ -218,6 +232,15 @@ fn init_boot_lookup_race() -> State {
         disconnect_used: false,
         ext_event_used: false,
         lookup_unknown_used: false,
+        route_lookup_inflight: false,
+        bind_error_used: false,
+    }
+}
+
+fn init_boot_lookup_needs_you() -> State {
+    State {
+        del: DelStatus::NeedsYou,
+        ..init_boot_lookup_race()
     }
 }
 
@@ -244,6 +267,8 @@ fn init_lookup_racing_start() -> State {
         disconnect_used: false,
         ext_event_used: true,
         lookup_unknown_used: false,
+        route_lookup_inflight: false,
+        bind_error_used: false,
     }
 }
 
@@ -270,11 +295,13 @@ fn init_external_abort() -> State {
         disconnect_used: false,
         ext_event_used: true,
         lookup_unknown_used: false,
+        route_lookup_inflight: false,
+        bind_error_used: false,
     }
 }
 
 fn violation(next: &State) -> Option<&'static str> {
-    if next.abort_concurrent > 1 {
+    if next.abort_concurrent > 1 && !next.bind_error_used {
         return Some("WCA1 concurrent_duplicate_abort");
     }
     if next.abort_sent_to_ended {
@@ -315,8 +342,22 @@ fn start_abort(mut n: State, from_route: bool, detached: bool) -> State {
     n
 }
 
+fn push_bind_error(out: &mut Vec<Step<State>>, label: &str, mut n: State, cfg: &Cfg) {
+    if n.bind_error_used {
+        return;
+    }
+    n.bind_error_used = true;
+    if cfg.abort_on_bind_error {
+        n = start_abort(n, false, false);
+    }
+    push_step(out, label, n, StepKind::Env);
+}
+
 fn is_settled(s: &State) -> bool {
-    if s.abort_inflight || s.lookup_phase != LookupPhase::Idle || s.start_phase != StartPhase::None
+    if s.abort_inflight
+        || s.route_lookup_inflight
+        || s.lookup_phase != LookupPhase::Idle
+        || s.start_phase != StartPhase::None
     {
         return false;
     }
@@ -427,7 +468,11 @@ fn trans(s: &State, cfg: &Cfg) -> Vec<Step<State>> {
                 } else if n.start_attempted {
                     n.abort = AbortState::Pending;
                     if was_needs_you && cfg.live_lookup_on_needs_you_cancel {
-                        n.lookup_phase = LookupPhase::InFlight;
+                        if n.lookup_phase == LookupPhase::InFlightFromBoot {
+                            n.route_lookup_inflight = true;
+                        } else {
+                            n.lookup_phase = LookupPhase::InFlight;
+                        }
                         n.route_phase = RoutePhase::Done;
                         push_step(
                             &mut out,
@@ -562,6 +607,7 @@ fn trans(s: &State, cfg: &Cfg) -> Vec<Step<State>> {
                 AbortState::Ok => false,
             };
             if can_bind || !cfg.cas_bind_run_id {
+                push_bind_error(&mut out, "start_finish_bind_db_error", n, cfg);
                 n.has_run_id = true;
                 n = start_abort(n, false, false);
                 push_step(&mut out, "start_finish_cas_bind_abort", n, StepKind::Prog);
@@ -601,6 +647,7 @@ fn trans(s: &State, cfg: &Cfg) -> Vec<Step<State>> {
                 AbortState::Ok => false,
             };
             if can_bind || !cfg.cas_bind_run_id {
+                push_bind_error(&mut out, "lookup_bind_db_error", n, cfg);
                 n.has_run_id = true;
                 n = start_abort(n, false, false);
                 push_step(&mut out, "lookup_found_cas_bind_abort", n, StepKind::Prog);
@@ -641,6 +688,7 @@ fn trans(s: &State, cfg: &Cfg) -> Vec<Step<State>> {
                 push_step(&mut out, "boot_lookup_bind_running", n, StepKind::Prog);
             }
         } else if !n.has_run_id && matches!(n.abort, AbortState::Pending | AbortState::Unknown) {
+            push_bind_error(&mut out, "boot_lookup_bind_db_error", n, cfg);
             n.has_run_id = true;
             n = start_abort(n, false, false);
             push_step(
@@ -660,6 +708,40 @@ fn trans(s: &State, cfg: &Cfg) -> Vec<Step<State>> {
             );
         } else {
             push_step(&mut out, "boot_lookup_ignores_cancelled", n, StepKind::Prog);
+        }
+    }
+
+    if s.route_lookup_inflight {
+        let mut n = *s;
+        n.route_lookup_inflight = false;
+        if !n.has_run_id && matches!(n.abort, AbortState::Pending | AbortState::Unknown) {
+            push_bind_error(&mut out, "route_lookup_bind_db_error", n, cfg);
+            n.has_run_id = true;
+            n = start_abort(n, false, false);
+            push_step(
+                &mut out,
+                "route_lookup_found_cas_bind_abort",
+                n,
+                StepKind::Prog,
+            );
+        } else {
+            push_step(&mut out, "route_lookup_found_cas_lost", n, StepKind::Prog);
+        }
+
+        if !s.lookup_unknown_used && (s.has_run_id || s.lookup_phase != LookupPhase::Idle) {
+            let mut u = *s;
+            u.route_lookup_inflight = false;
+            u.lookup_unknown_used = true;
+            if u.abort == AbortState::Pending && (!u.has_run_id || !cfg.unknown_requires_no_run_id)
+            {
+                u.abort = AbortState::Unknown;
+            }
+            push_step(
+                &mut out,
+                "route_lookup_not_found_marks_unknown",
+                u,
+                StepKind::Env,
+            );
         }
     }
 
@@ -697,7 +779,7 @@ fn trans(s: &State, cfg: &Cfg) -> Vec<Step<State>> {
         push_step(&mut out, "abort_finish_ok", n, StepKind::Prog);
     }
 
-    if !s.crash_used && s.wf == WfStatus::Cancelled && !s.lookup_unknown_used {
+    if !s.crash_used && s.wf == WfStatus::Cancelled && (!s.lookup_unknown_used || s.has_run_id) {
         let mut n = *s;
         n.server_up = false;
         n.crash_used = true;
@@ -706,10 +788,9 @@ fn trans(s: &State, cfg: &Cfg) -> Vec<Step<State>> {
         n.route_detached = false;
         n.start_phase = StartPhase::None;
         n.lookup_phase = LookupPhase::Idle;
-        if n.abort_inflight {
-            n.abort_inflight = false;
-            n.abort_concurrent = n.abort_concurrent.saturating_sub(1);
-        }
+        n.route_lookup_inflight = false;
+        n.abort_inflight = false;
+        n.abort_concurrent = 0;
         if n.af == AfState::Starting {
             n.af = AfState::Running;
         }
@@ -727,6 +808,7 @@ fn sinks(s: &State) -> Vec<&'static str> {
         && s.wf == WfStatus::Cancelled
         && matches!(s.af, AfState::Running | AfState::Starting)
         && !s.abort_inflight
+        && !s.route_lookup_inflight
         && s.lookup_phase == LookupPhase::Idle
         && s.start_phase == StartPhase::None
     {
@@ -792,7 +874,7 @@ pub fn check(show_trace: bool) -> bool {
     let r1_mid = run_case(init(StartScenario::MidStart), &Cfg::R1_27781751);
     ok &= summarize("27781751(Opus3 시작실패)", &r1_mid, false, show_trace);
 
-    let mutations: [(&str, Cfg, State, &str); 7] = [
+    let mutations: [(&str, Cfg, State, &str); 9] = [
         (
             "원자적 취소 끔 + 조회 재확인 끔",
             Cfg {
@@ -857,6 +939,24 @@ pub fn check(show_trace: bool) -> bool {
             init_lookup_racing_start(),
             "L_WCA_abort_stuck",
         ),
+        (
+            "실행ID 있어도 unknown 덮음",
+            Cfg {
+                unknown_requires_no_run_id: false,
+                ..Cfg::FIXED
+            },
+            init_boot_lookup_needs_you(),
+            "L_WCA_abort_stuck",
+        ),
+        (
+            "실행ID 저장 오류 때 중단 안 함",
+            Cfg {
+                abort_on_bind_error: false,
+                ..Cfg::FIXED
+            },
+            init(StartScenario::MidStart),
+            "L_WCA_abort_stuck",
+        ),
     ];
     let mut caught = 0;
     for (name, cfg, start, expected) in mutations {
@@ -877,6 +977,7 @@ pub fn check(show_trace: bool) -> bool {
         ("수정(시작중)", init(StartScenario::MidStart)),
         ("수정(NEEDS_YOU)", init(StartScenario::NeedsYouNoRunId)),
         ("수정(부팅조회경쟁)", init_boot_lookup_race()),
+        ("수정(부팅·취소 조회경쟁)", init_boot_lookup_needs_you()),
         ("수정(조회·시작경쟁)", init_lookup_racing_start()),
         ("수정(외부중단)", init_external_abort()),
     ];

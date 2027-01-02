@@ -1528,6 +1528,24 @@ impl BotsDb<'_> {
         outcome: &str,
         reason: Option<&str>,
     ) -> Result<bool, DbError> {
+        self.record_af_abort_outcome_guarded(delegation_id, outcome, reason, false)
+    }
+
+    pub fn record_af_abort_unknown_without_run_id(
+        &self,
+        delegation_id: &str,
+        reason: &str,
+    ) -> Result<bool, DbError> {
+        self.record_af_abort_outcome_guarded(delegation_id, "unknown", Some(reason), true)
+    }
+
+    fn record_af_abort_outcome_guarded(
+        &self,
+        delegation_id: &str,
+        outcome: &str,
+        reason: Option<&str>,
+        requires_no_run_id: bool,
+    ) -> Result<bool, DbError> {
         if !matches!(outcome, "ok" | "failed" | "unknown") {
             return Err(DbError::InvalidInput {
                 code: "invalid_af_abort_outcome",
@@ -1544,8 +1562,9 @@ impl BotsDb<'_> {
                          '$.afAbortReason', ?3
                      )
                      WHERE delegation_id = ?1 AND status = 'CANCELLED'
-                       AND json_extract(receipt_json, '$.afAbort') = 'pending'",
-                    params![delegation_id, outcome, reason],
+                       AND json_extract(receipt_json, '$.afAbort') = 'pending'
+                       AND (?4 = 0 OR af_run_id IS NULL OR trim(af_run_id) = '')",
+                    params![delegation_id, outcome, reason, requires_no_run_id],
                 )?;
                 if changed == 1 {
                     let record = load_af_delegation_by_id(tx, delegation_id)?;

@@ -7262,7 +7262,8 @@ impl BotsDb<'_> {
                     |r| r.get(0),
                 )?;
                 let mut abort_targets = Vec::new();
-                if has_linked_delegations {
+                let workflow_cancelled = changed == 1 || status.as_deref() == Some("CANCELLED");
+                if has_linked_delegations && workflow_cancelled {
                     let mut stmt = tx.prepare(
                         "SELECT d.delegation_id, d.request_id, d.bot_id, d.run_id,
                                 d.step_id, d.repo_id, d.task_sha256,
@@ -7331,6 +7332,11 @@ impl BotsDb<'_> {
                             ],
                         )?;
                         if del_changed == 1 {
+                            crate::bot_workflows::touch_workflow_af_delegation_updated_at_on_conn(
+                                tx,
+                                &rec.delegation_id,
+                                now,
+                            )?;
                             let updated = load_af_delegation_by_id(tx, &rec.delegation_id)?;
                             let mut event_payload = json!({
                                 "delegationId": updated.delegation_id,

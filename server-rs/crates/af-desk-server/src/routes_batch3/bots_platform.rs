@@ -5658,7 +5658,7 @@ pub async fn handle(
                                 })
                                 .await;
                             }
-                            Err(_) => {
+                            Err(af_desk_db::DbError::NotFound { .. }) => {
                                 let did = rec.delegation_id.clone();
                                 let _ = run_db(&db, move |db| {
                                     db.record_af_abort_outcome(
@@ -5669,6 +5669,10 @@ pub async fn handle(
                                 })
                                 .await;
                             }
+                            Err(err) => eprintln!(
+                                "cancelled workflow abort stays pending for delegation={}: {err}",
+                                rec.delegation_id
+                            ),
                         }
                     } else if target.prev_status == af_desk_db::AF_DELEGATION_STATUS_NEEDS_YOU {
                         lookup_and_abort_cancelled_workflow_delegation(
@@ -5682,10 +5686,9 @@ pub async fn handle(
             })
             .await
             .unwrap_or_else(|err| {
-                Err(af_desk_db::DbError::InvalidInput {
-                    code: "workflow_cancel_join_failed",
-                    message: format!("Workflow cancel task failed: {err}"),
-                })
+                Err(af_desk_db::DbError::Io(std::io::Error::other(format!(
+                    "workflow cancel task failed: {err}"
+                ))))
             });
             return Some(match res {
                 Ok(run) => {
