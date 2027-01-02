@@ -942,7 +942,7 @@ impl InboxPane {
     ) {
         let cid = card_id.into();
         let opt = option.into();
-        if !cid.trim().is_empty() && !opt.trim().is_empty() {
+        if !cid.trim().is_empty() && !desk_protocol::trim_ascii_whitespace(&opt).is_empty() {
             self.selected_bot_question_options.insert(cid, opt);
         }
     }
@@ -2969,7 +2969,7 @@ fn prune_selected_bot_question_options(
                     .question_options
                     .iter()
                     .take(6)
-                    .any(|opt| opt.trim() == choice.as_str())
+                    .any(|opt| desk_protocol::trim_ascii_whitespace(opt) == choice.as_str())
         })
     });
 }
@@ -2983,7 +2983,7 @@ fn bot_approval_primary_submit_state(
     let question_options: Vec<String> = card
         .question_options
         .iter()
-        .map(|s| s.trim())
+        .map(|s| desk_protocol::trim_ascii_whitespace(s))
         .filter(|s| !s.is_empty())
         .take(6)
         .map(ToString::to_string)
@@ -3887,6 +3887,30 @@ mod tests {
         .expect("parse changed card");
         prune_selected_bot_question_options(&mut selected, &[changed_card]);
         assert!(selected.is_empty());
+
+        let sep_card: BotApprovalCard = serde_json::from_value(serde_json::json!({
+            "cardId": "needs_you:run_q_sep",
+            "approvalId": "needs_you:run_q_sep",
+            "kind": "question",
+            "botId": "bot-1",
+            "botName": "비서",
+            "runId": "run_q_sep",
+            "questionOptions": [" \u{2028}승인\u{2029} "],
+            "payloadSha256": "c".repeat(64),
+            "policyEpoch": 1,
+            "source": "needs_you_run"
+        }))
+        .expect("parse sep card");
+        let mut sep_selected = HashMap::new();
+        let (sep_opts, _, _) =
+            bot_approval_primary_submit_state(&sep_selected, &sep_card, false, false);
+        assert_eq!(sep_opts, vec!["\u{2028}승인\u{2029}".to_string()]);
+        sep_selected.insert(sep_card.card_id.clone(), "\u{2028}승인\u{2029}".to_string());
+        prune_selected_bot_question_options(&mut sep_selected, std::slice::from_ref(&sep_card));
+        assert_eq!(
+            sep_selected.get("needs_you:run_q_sep").map(String::as_str),
+            Some("\u{2028}승인\u{2029}")
+        );
     }
 
     #[test]

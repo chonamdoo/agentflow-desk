@@ -674,31 +674,48 @@ fn is_emoji_zwj_left_modifier(ch: char) -> bool {
     ch == '\u{FE0F}' || is_emoji_skin_tone_modifier(ch)
 }
 
+fn is_supplementary_extended_pictographic(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{1F300}'..='\u{1F3FA}'
+            | '\u{1F400}'..='\u{1F5FF}'
+            | '\u{1F600}'..='\u{1F64F}'
+            | '\u{1F680}'..='\u{1F6FF}'
+            | '\u{1F7E0}'..='\u{1F7EB}'
+            | '\u{1F7F0}'
+            | '\u{1F90C}'..='\u{1F93A}'
+            | '\u{1F93C}'..='\u{1F945}'
+            | '\u{1F947}'..='\u{1F9FF}'
+            | '\u{1FA70}'..='\u{1FA7C}'
+            | '\u{1FA80}'..='\u{1FA89}'
+            | '\u{1FA8F}'..='\u{1FAC6}'
+            | '\u{1FACE}'..='\u{1FADC}'
+            | '\u{1FADF}'..='\u{1FAE9}'
+            | '\u{1FAF0}'..='\u{1FAF8}'
+    )
+}
+
 fn is_emoji_zwj_left_base(ch: char) -> bool {
-    !is_emoji_skin_tone_modifier(ch)
-        && matches!(
-            ch,
-            '\u{1F300}'..='\u{1FAFF}' | '\u{26D3}' | '\u{26F9}' | '\u{2764}'
-        )
+    is_supplementary_extended_pictographic(ch) || matches!(ch, '\u{26D3}' | '\u{26F9}' | '\u{2764}')
 }
 
 fn is_emoji_zwj_right_base(ch: char) -> bool {
-    !is_emoji_skin_tone_modifier(ch)
-        && matches!(
+    is_supplementary_extended_pictographic(ch)
+        || matches!(
             ch,
-            '\u{1F300}'..='\u{1FAFF}'
-                | '\u{2194}'..='\u{2195}'
-                | '\u{2620}'
-                | '\u{2640}'
-                | '\u{2642}'
-                | '\u{2695}'
-                | '\u{2696}'
-                | '\u{26A7}'
-                | '\u{2708}'
-                | '\u{2744}'
-                | '\u{2764}'
-                | '\u{27A1}'
-                | '\u{2B1B}'
+            '\u{2194}'
+                ..='\u{2195}'
+                    | '\u{2620}'
+                    | '\u{2640}'
+                    | '\u{2642}'
+                    | '\u{2695}'
+                    | '\u{2696}'
+                    | '\u{26A7}'
+                    | '\u{2708}'
+                    | '\u{2744}'
+                    | '\u{2764}'
+                    | '\u{27A1}'
+                    | '\u{2B1B}'
         )
 }
 
@@ -3545,6 +3562,9 @@ mod tests {
             ("echo x\u{FE0F}\u{200D}🔥", "echo x\u{FE0F}<U+200D>🔥"),
             ("echo 🔥\u{200D}\u{FE0F}y", "echo 🔥<U+200D>\u{FE0F}y"),
             ("echo ♀\u{200D}♂", "echo ♀<U+200D>♂"),
+            ("echo 🜀\u{200D}🜀", "echo 🜀<U+200D>🜀"),
+            ("echo 🜀\u{200D}🔥", "echo 🜀<U+200D>🔥"),
+            ("rm 🡒\u{200D}🡒", "rm 🡒<U+200D>🡒"),
             ("\u{E0067}\u{E0062}\u{E007F}", "<U+E0067><U+E0062><U+E007F>"),
             ("🏴\u{E0067}\u{E0062}", "🏴<U+E0067><U+E0062>"),
             ("🏴\u{E007F}", "🏴<U+E007F>"),

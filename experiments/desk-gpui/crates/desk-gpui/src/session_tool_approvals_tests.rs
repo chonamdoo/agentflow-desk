@@ -116,6 +116,9 @@ fn a_pending_request_is_a_card_that_can_be_answered_once() {
             "echo x\u{FE0F}\u{200D}\u{FE0F}y",
             "echo x\u{FE0F}<U+200D>\u{FE0F}y",
         ),
+        ("echo 🜀\u{200D}🜀", "echo 🜀<U+200D>🜀"),
+        ("echo 🜀\u{200D}🔥", "echo 🜀<U+200D>🔥"),
+        ("rm 🡒\u{200D}🡒", "rm 🡒<U+200D>🡒"),
         ("\u{2028}echo x\u{2029}", "<U+2028>echo x<U+2029>"),
     ] {
         let mut spoof = record("spoof", "pending");

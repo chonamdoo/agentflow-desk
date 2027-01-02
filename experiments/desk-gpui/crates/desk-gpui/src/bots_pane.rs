@@ -2422,9 +2422,12 @@ fn filter_inline_confirm_cards(
         .collect()
 }
 
-pub fn format_bot_approval_prompt(card: &BotApprovalCard, runs: &[BotRunItemView]) -> String {
+fn format_bot_approval_prompt_with_hidden_flag(
+    card: &BotApprovalCard,
+    runs: &[BotRunItemView],
+) -> (String, bool) {
     if card.is_skill_script() {
-        return SKILL_SCRIPT_APPROVAL_TITLE_KO.to_string();
+        return (SKILL_SCRIPT_APPROVAL_TITLE_KO.to_string(), false);
     }
     let matching_run = runs.iter().find(|run| run.run_id == card.run_id);
     let raw_detail = matching_run
@@ -2451,7 +2454,11 @@ pub fn format_bot_approval_prompt(card: &BotApprovalCard, runs: &[BotRunItemView
         Some(detail) => format!("실행 전 확인이 필요합니다 · {detail}"),
         None => "실행 전 확인이 필요합니다".to_string(),
     };
-    desk_protocol::format_visible_bidi_and_invisible(&prompt)
+    desk_protocol::visualize_bidi_and_invisible_chars(&prompt)
+}
+
+pub fn format_bot_approval_prompt(card: &BotApprovalCard, runs: &[BotRunItemView]) -> String {
+    format_bot_approval_prompt_with_hidden_flag(card, runs).0
 }
 
 fn badge_for_run_state(state: &str) -> StatusBadgeSpec {
@@ -17334,43 +17341,24 @@ impl BotsPane {
             let (action_bg, action_fg) = primary_action_style(palette, !gate_blocked);
             let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
             let stopped_run = card.is_stopped_run();
-            let inline_has_hidden_bidi = !stopped_run
-                && (desk_protocol::contains_visible_bidi_or_invisible(&card.bot_name)
-                    || desk_protocol::contains_visible_bidi_or_invisible(&card.descriptor.tool)
-                    || desk_protocol::contains_visible_bidi_or_invisible(&card.descriptor.target)
-                    || card
-                        .descriptor
-                        .artifact_filename
-                        .as_deref()
-                        .is_some_and(desk_protocol::contains_visible_bidi_or_invisible)
-                    || card
-                        .descriptor
-                        .amount_label
-                        .as_deref()
-                        .is_some_and(desk_protocol::contains_visible_bidi_or_invisible)
-                    || card
-                        .bot_explanation
-                        .as_deref()
-                        .is_some_and(desk_protocol::contains_visible_bidi_or_invisible)
-                    || runs
-                        .iter()
-                        .find(|run| run.run_id == card.run_id)
-                        .is_some_and(|run| {
-                            run.summary
-                                .as_deref()
-                                .is_some_and(desk_protocol::contains_visible_bidi_or_invisible)
-                                || desk_protocol::contains_visible_bidi_or_invisible(&run.prompt)
-                        })
-                    || card.skill_script.as_ref().is_some_and(|info| {
-                        desk_protocol::contains_visible_bidi_or_invisible(&info.skill_name)
-                            || info.files.iter().any(|f| {
-                                desk_protocol::contains_visible_bidi_or_invisible(&f.rel_path)
-                            })
-                    }));
-            let question = if stopped_run {
-                stopped_run_notice(self.english).to_string()
+            let (question, prompt_has_hidden_bidi) = if stopped_run {
+                (stopped_run_notice(self.english).to_string(), false)
             } else {
-                format_bot_approval_prompt(card, runs)
+                format_bot_approval_prompt_with_hidden_flag(card, runs)
+            };
+            let inline_has_hidden_bidi = if stopped_run {
+                false
+            } else if card.is_skill_script() {
+                card.skill_script.as_ref().is_some_and(|info| {
+                    desk_protocol::contains_visible_bidi_or_invisible(
+                        desk_protocol::trim_ascii_whitespace(&info.skill_name),
+                    ) || info
+                        .files
+                        .iter()
+                        .any(|f| desk_protocol::contains_visible_bidi_or_invisible(&f.rel_path))
+                })
+            } else {
+                prompt_has_hidden_bidi
             };
             if card.is_skill_script() {
                 let pane_approve = pane_entity.clone();
