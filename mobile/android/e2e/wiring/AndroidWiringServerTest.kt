@@ -23,6 +23,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalCursorBlinkEnabled
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToNodeAction
@@ -60,6 +61,7 @@ import com.agentflow.mobile.core.model.DeviceOverview
 import com.agentflow.mobile.core.model.DevicePermissionStatus
 import com.agentflow.mobile.core.model.DroppedModelsSummary
 import com.agentflow.mobile.core.model.HostMode
+import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.HostUpdatesOverview
 import com.agentflow.mobile.core.model.MobileScope
@@ -98,6 +100,7 @@ import com.agentflow.mobile.core.network.storage.KeystoreTokenCipher
 import com.agentflow.mobile.core.network.vpn.AndroidVpnTransportMonitor
 import com.agentflow.mobile.data.mapper.SessionOverviewMapper
 import com.agentflow.mobile.data.repository.DeskRealtimeRepositoryImpl
+import com.agentflow.mobile.data.repository.DeskSnapshotRepositoryImpl
 import com.agentflow.mobile.data.repository.HostConnectionRepositoryImpl
 import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
 import com.agentflow.mobile.data.repository.SessionOverviewRepositoryImpl
@@ -105,6 +108,7 @@ import com.agentflow.mobile.data.repository.WorkspaceRepository
 import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.domain.repository.BiometricKeyProvider
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
+import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.ImageEngine
 import com.agentflow.mobile.domain.repository.NotificationReadStore
 import com.agentflow.mobile.domain.repository.PersonalAssistResult
@@ -119,8 +123,10 @@ import com.agentflow.mobile.prefs.DevicePrefsState
 import com.agentflow.mobile.ui.components.AndroidSpeechBackend
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
 import com.agentflow.mobile.ui.components.ChatModelPickerContent
+import com.agentflow.mobile.ui.components.FavoriteModelsSource
 import com.agentflow.mobile.ui.components.HostResourcesSheetBody
 import com.agentflow.mobile.ui.components.HostResourcesUiState
+import com.agentflow.mobile.ui.components.LocalFavoriteModels
 import com.agentflow.mobile.ui.components.SessionOverviewBindings
 import com.agentflow.mobile.ui.components.SessionSchedulesSheet
 import com.agentflow.mobile.ui.components.speechServiceStatusRes
@@ -129,6 +135,7 @@ import com.agentflow.mobile.ui.resolveSettingsReachable
 import com.agentflow.mobile.ui.screens.AccountFailoverSectionPanel
 import com.agentflow.mobile.ui.screens.AccountFields
 import com.agentflow.mobile.ui.screens.AccountManagementEntry
+import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
 import com.agentflow.mobile.ui.screens.ImageEnginePickerFields
 import com.agentflow.mobile.ui.screens.NotificationsScreen
 import com.agentflow.mobile.ui.screens.PersonalAssistantScreen
@@ -139,6 +146,7 @@ import com.agentflow.mobile.ui.screens.RoomThreadScreen
 import com.agentflow.mobile.ui.screens.SettingsScreen
 import com.agentflow.mobile.ui.screens.UpdateStatusSection
 import com.agentflow.mobile.ui.screens.roomMemberState
+import com.agentflow.mobile.update.AppReleaseUpdateUiState
 import com.agentflow.mobile.viewmodel.ConnectionViewModel
 import com.agentflow.mobile.viewmodel.NotificationsViewModel
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
@@ -153,15 +161,18 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.security.Security
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
@@ -599,6 +610,10 @@ class AndroidWiringServerTest : WiringServerCase() {
         var rejectedReloadVmOverride by mutableStateOf<SessionOverviewViewModel?>(null)
         var batch2ModelOptionsOverride by mutableStateOf<List<ChatModelOption>>(emptyList())
         var batch2DroppedSummaryOverride by mutableStateOf(DroppedModelsSummary.EMPTY)
+        var batch2LiveHostOverride by mutableStateOf(owner.host)
+        var batch2LiveHostOnline by mutableStateOf(true)
+        var batch2LiveSettingsReachable by mutableStateOf(true)
+        var batch2ReadOnlyCliOnline by mutableStateOf(false)
         var inboxResolved by mutableStateOf(false)
         val evidenceDir = (System.getenv("AF_EVIDENCE_DIR") ?: System.getProperty("af.evidence.dir"))
             ?.takeIf { it.isNotBlank() }
@@ -731,27 +746,32 @@ class AndroidWiringServerTest : WiringServerCase() {
                             }
                             "batch2_model_picker" -> {
                                 val snackbar = remember { SnackbarHostState() }
-                                Surface(
-                                    modifier = Modifier.fillMaxSize(),
-                                    color = AgentFlowTokens.colors.bg,
-                                ) {
-                                    ChatModelPickerContent(
-                                        result = Result.success(batch2ModelOptionsOverride),
-                                        selected = batch2ModelOptionsOverride.firstOrNull(),
-                                        currentModel = batch2ModelOptionsOverride.firstOrNull()?.model,
-                                        permission = null,
-                                        refresh = null,
-                                        retryEnabled = false,
-                                        snackbar = snackbar,
-                                        onRetry = {},
-                                        onSelectModel = {},
-                                        onSelectEffort = {},
-                                        onBack = {},
-                                        currentProvider = batch2ModelOptionsOverride.firstOrNull()?.provider,
-                                        currentAccountId = batch2ModelOptionsOverride.firstOrNull()?.accountId,
-                                        showServiceTier = true,
-                                        droppedModels = batch2DroppedSummaryOverride,
-                                    )
+                                val favoritesSource = remember {
+                                    FavoriteModelsSource(models = emptySet(), onToggle = {})
+                                }
+                                CompositionLocalProvider(LocalFavoriteModels provides favoritesSource) {
+                                    Surface(
+                                        modifier = Modifier.fillMaxSize(),
+                                        color = AgentFlowTokens.colors.bg,
+                                    ) {
+                                        ChatModelPickerContent(
+                                            result = Result.success(batch2ModelOptionsOverride),
+                                            selected = batch2ModelOptionsOverride.firstOrNull(),
+                                            currentModel = batch2ModelOptionsOverride.firstOrNull()?.model,
+                                            permission = null,
+                                            refresh = null,
+                                            retryEnabled = false,
+                                            snackbar = snackbar,
+                                            onRetry = {},
+                                            onSelectModel = {},
+                                            onSelectEffort = {},
+                                            onBack = {},
+                                            currentProvider = batch2ModelOptionsOverride.firstOrNull()?.provider,
+                                            currentAccountId = batch2ModelOptionsOverride.firstOrNull()?.accountId,
+                                            showServiceTier = true,
+                                            droppedModels = batch2DroppedSummaryOverride,
+                                        )
+                                    }
                                 }
                             }
                             "batch2_accounts" -> {
@@ -834,6 +854,95 @@ class AndroidWiringServerTest : WiringServerCase() {
                                             isOnline = false,
                                         )
                                     }
+                                }
+                            }
+                            "batch2_updates_cli_mobile_readonly" -> {
+                                Surface(
+                                    modifier = Modifier.fillMaxSize(),
+                                    color = AgentFlowTokens.colors.bg,
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .verticalScroll(rememberScrollState())
+                                            .padding(AgentFlowSpacing.s4u),
+                                    ) {
+                                        ProviderCliUpdatesReadOnlySection(
+                                            host = owner.host.copy(scope = MobileScope.MOBILE_READONLY.wire),
+                                            updatesState = UpdatesUiState(
+                                                overview = offlineUpdatesOverview,
+                                                activeScope = MobileScope.MOBILE_READONLY.wire,
+                                            ),
+                                            onRefreshUpdates = {},
+                                            showRefreshButton = true,
+                                            isOnline = batch2ReadOnlyCliOnline,
+                                        )
+                                    }
+                                }
+                            }
+                            "batch2_live_disconnect_settings" -> {
+                                Surface(
+                                    modifier = Modifier.fillMaxSize(),
+                                    color = AgentFlowTokens.colors.bg,
+                                ) {
+                                    SettingsScreen(
+                                        host = batch2LiveHostOverride,
+                                        serverVersion = snapshot.serverVersion,
+                                        reachable = batch2LiveSettingsReachable,
+                                        prefs = DevicePrefsState(),
+                                        onNotifications = {},
+                                        onReadAloud = {},
+                                        onQuietHours = {},
+                                        onQuietRange = { _, _ -> },
+                                        onDisplayMode = {},
+                                        onFollowUps = {},
+                                        onProjects = {},
+                                        onSchedules = {},
+                                        onBots = {},
+                                        writable = true,
+                                        workspace = workspaceVm,
+                                        onOpenScope = {},
+                                        onOpenUsage = {},
+                                        onOpenIncidents = {},
+                                        onOpenReference = {},
+                                        onOpenPairing = {},
+                                        onSignOut = {},
+                                        devices = Loadable.Loaded(DeviceOverview(emptyList(), apnsEnabled = false, fcmEnabled = false)),
+                                        nowMs = System.currentTimeMillis(),
+                                        onLoadDevices = {},
+                                        onRevokeCurrentDevice = {},
+                                        onRegisterBiometric = {},
+                                        onBack = {},
+                                        updatesState = UpdatesUiState(
+                                            overview = offlineUpdatesOverview,
+                                            activeScope = batch2LiveHostOverride.scope,
+                                        ),
+                                        onRefreshUpdates = {},
+                                    )
+                                }
+                            }
+                            "batch2_live_disconnect_app_updates" -> {
+                                Surface(
+                                    modifier = Modifier.fillMaxSize(),
+                                    color = AgentFlowTokens.colors.bg,
+                                ) {
+                                    AppReleaseUpdateScreen(
+                                        state = AppReleaseUpdateUiState(),
+                                        onCheckForUpdates = {},
+                                        onToggleReleaseNotes = {},
+                                        onOpenGuideSheet = {},
+                                        onCloseGuideSheet = {},
+                                        onToggleDefer = {},
+                                        onToggleAlerts = {},
+                                        onBack = {},
+                                        host = batch2LiveHostOverride,
+                                        updatesState = UpdatesUiState(
+                                            overview = offlineUpdatesOverview,
+                                            activeScope = batch2LiveHostOverride.scope,
+                                        ),
+                                        onRefreshUpdates = {},
+                                        isOnline = batch2LiveHostOnline,
+                                    )
                                 }
                             }
                             "batch2_updates_cli_ssh" -> {
@@ -1566,6 +1675,36 @@ class AndroidWiringServerTest : WiringServerCase() {
                     partialDecoded.dropped.noticeLineKo("provider-a"),
                 )
                 assertNull(partialDecoded.dropped.noticeLineKo("provider-b"))
+                assertEquals(
+                    "목록에서 빠진 모델 1개 · 응답 형식을 읽지 못했어요\n제공자를 확인할 수 없는 모델 1개를 표시하지 못했어요 · 응답 형식을 읽지 못했어요",
+                    partialDecoded.dropped.pickerNoticeLineKo("provider-a"),
+                )
+                assertEquals(
+                    "제공자를 확인할 수 없는 모델 1개를 표시하지 못했어요 · 응답 형식을 읽지 못했어요",
+                    partialDecoded.dropped.pickerNoticeLineKo("provider-b"),
+                )
+
+                val unattributedOnlyPartial = json.decodeFromString(
+                    ChatModelsResponseDto.serializer(),
+                    """{"models":[{"accountId":"acct-1","provider":"provider-a","model":"model-ok","label":"Model OK"},{"bad":true}]}""",
+                )
+                assertEquals(1, unattributedOnlyPartial.models.size)
+                assertEquals(1, unattributedOnlyPartial.dropped.count)
+                assertEquals(0, unattributedOnlyPartial.dropped.countForProvider("provider-a"))
+                assertEquals(1, unattributedOnlyPartial.dropped.unattributedCount)
+                assertEquals(
+                    "제공자를 확인할 수 없는 모델 1개를 표시하지 못했어요 · 응답 형식을 읽지 못했어요",
+                    unattributedOnlyPartial.dropped.pickerNoticeLineKo("provider-a"),
+                )
+
+                compose.runOnIdle {
+                    batch2ModelOptionsOverride = unattributedOnlyPartial.models
+                    batch2DroppedSummaryOverride = unattributedOnlyPartial.dropped
+                    screenMode = "batch2_model_picker"
+                }
+                compose.waitForIdle()
+                compose.onAllNodesWithTag("model-picker-dropped-models-notice").assertCountEquals(1)
+                compose.onNodeWithText("제공자를 확인할 수 없는 모델 1개를 표시하지 못했어요 · 응답 형식을 읽지 못했어요").assertIsDisplayed()
 
                 compose.runOnIdle {
                     batch2ModelOptionsOverride = partialDecoded.models
@@ -1576,6 +1715,10 @@ class AndroidWiringServerTest : WiringServerCase() {
                 compose.onNodeWithTag("model-picker-dropped-models-notice").assertIsDisplayed()
                 compose.onAllNodesWithTag("model-picker-speed").assertCountEquals(0)
                 captureThemePair("batch2-model-picker-dropped")
+
+                compose.onNodeWithTag("model-picker-tab-favorites").performClick()
+                compose.waitForIdle()
+                compose.onNodeWithText("별표를 누르면 여기에 모여요").assertIsDisplayed()
 
                 val allDroppedNoReason = json.decodeFromString(
                     ChatModelsResponseDto.serializer(),
@@ -1620,10 +1763,235 @@ class AndroidWiringServerTest : WiringServerCase() {
                 compose.onNodeWithTag("provider-cli-offline-notice").assertIsDisplayed()
                 compose.onAllNodesWithTag("provider-cli-readonly-refresh-btn").assertCountEquals(0)
 
+                compose.runOnIdle {
+                    batch2ReadOnlyCliOnline = false
+                    screenMode = "batch2_updates_cli_mobile_readonly"
+                }
+                compose.waitForIdle()
+                compose.onNodeWithTag("provider-cli-offline-notice").assertIsDisplayed()
+                compose.onAllNodesWithTag("provider-cli-readonly-refresh-btn").assertCountEquals(0)
+
+                compose.runOnIdle { batch2ReadOnlyCliOnline = true }
+                compose.waitForIdle()
+                compose.onAllNodesWithTag("provider-cli-readonly-refresh-btn").assertCountEquals(0)
+
                 compose.runOnIdle { screenMode = "batch2_updates_cli_ssh" }
                 compose.waitForIdle()
                 compose.onNodeWithTag("provider-cli-offline-notice").assertIsDisplayed()
                 compose.onNodeWithTag("provider-cli-readonly-refresh-btn").performScrollTo().assertIsDisplayed().assertIsNotEnabled()
+
+                val slowFailStarted = CompletableDeferred<Unit>()
+                val slowFailGate = CompletableDeferred<Unit>()
+                val slowFailReturned = CompletableDeferred<Unit>()
+                val probeCallCount = AtomicInteger(0)
+                val probeRaceRepo = object : HostConnectionRepository by hostsRepo {
+                    override suspend fun probeHost(baseUrl: String, bearerToken: String?): HostProbeResult {
+                        return when (probeCallCount.incrementAndGet()) {
+                            1 -> HostProbeResult(reachable = true, serverVersion = "0.9.0", latencyMs = 1L)
+                            2 -> withContext(NonCancellable) {
+                                slowFailStarted.complete(Unit)
+                                slowFailGate.await()
+                                slowFailReturned.complete(Unit)
+                                HostProbeResult(reachable = false, errorMessage = "delayed disconnect")
+                            }
+                            3 -> HostProbeResult(reachable = true, serverVersion = "0.9.0", latencyMs = 5L)
+                            else -> HostProbeResult(reachable = false, errorMessage = "offline")
+                        }
+                    }
+                }
+                val raceConnVm = ConnectionViewModel(probeRaceRepo, ConnectRemoteHostUseCase(probeRaceRepo))
+                await { raceConnVm.state.value.lastProbe?.reachable == true && raceConnVm.state.value.lastProbe?.latencyMs == 1L }
+                raceConnVm.probeActiveHost()
+                runBlocking { slowFailStarted.await() }
+                raceConnVm.probeActiveHost()
+                await { raceConnVm.state.value.lastProbe?.reachable == true && raceConnVm.state.value.lastProbe?.latencyMs == 5L }
+                slowFailGate.complete(Unit)
+                runBlocking { slowFailReturned.await() }
+                compose.waitForIdle()
+                assertEquals(true, raceConnVm.state.value.lastProbe?.reachable)
+                assertTrue(
+                    resolveSettingsReachable(
+                        hostOnline = true,
+                        snapshotLoaded = true,
+                        homeErrorMessage = null,
+                        lastProbeHostUrl = raceConnVm.state.value.lastProbeHostUrl,
+                        activeHostUrl = owner.host.baseUrl,
+                        lastProbeReachable = raceConnVm.state.value.lastProbe?.reachable,
+                    ),
+                )
+                raceConnVm.probeActiveHost()
+                await { raceConnVm.state.value.lastProbe?.reachable == false }
+                raceConnVm.clearFailedProbeForOnlineHost(owner.host.baseUrl)
+                assertNull(raceConnVm.state.value.lastProbe)
+                assertTrue(
+                    resolveSettingsReachable(
+                        hostOnline = true,
+                        snapshotLoaded = true,
+                        homeErrorMessage = null,
+                        lastProbeHostUrl = raceConnVm.state.value.lastProbeHostUrl,
+                        activeHostUrl = owner.host.baseUrl,
+                        lastProbeReachable = raceConnVm.state.value.lastProbe?.reachable,
+                    ),
+                )
+
+                Security.removeProvider(SoftwareAndroidKeyStore.name)
+                Security.addProvider(SoftwareAndroidKeyStore)
+                val liveDisconnectDesk = startDesk()
+                val liveDisconnectRegistry = ActiveHostRegistry()
+                val liveDisconnectUnauthApi = NetworkModule.provideUnauthenticatedApiService(
+                    NetworkModule.provideUnauthenticatedOkHttpClient(),
+                    json,
+                )
+                val liveDisconnectApi = NetworkModule.provideApiService(
+                    NetworkModule.provideRetrofit(
+                        NetworkModule.provideOkHttpClient(DynamicHostInterceptor(liveDisconnectRegistry)),
+                        json,
+                    ),
+                )
+                val liveDisconnectStore = EncryptedHostProfileStore(appContext, KeystoreTokenCipher(), json)
+                val liveDisconnectHostsRepo = HostConnectionRepositoryImpl(
+                    liveDisconnectStore,
+                    liveDisconnectRegistry,
+                    liveDisconnectUnauthApi,
+                    AndroidVpnTransportMonitor(appContext),
+                    liveDisconnectApi,
+                    object : BiometricKeyProvider {
+                        override fun publicKeyBase64(): String? = null
+                    },
+                    json,
+                    SessionExpiry(),
+                )
+                val issuedDisconnectPair = call(
+                    "POST",
+                    "/api/network/mobile-pair",
+                    """{"scope":"${MobileScope.MOBILE_STANDARD.wire}","allowLoopback":true}""",
+                    desk = liveDisconnectDesk,
+                )
+                val liveDisconnectHost = runBlocking {
+                    liveDisconnectHostsRepo.pairFromPayload(
+                        PairingPayload(
+                            primaryBaseUrl = liveDisconnectDesk.baseUrl,
+                            tailscaleHost = null,
+                            lanHost = null,
+                            pairingCodeOrToken = issuedDisconnectPair.text("code"),
+                            environmentId = issuedDisconnectPair.text("environmentId"),
+                            scope = MobileScope.MOBILE_STANDARD.wire,
+                            serverVersion = null,
+                            agUiTemplate = "/api/ag-ui/bots/{botId}/stream",
+                            transportKind = TailscaleTransportKind.LAN_FALLBACK,
+                            isExchangeCode = true,
+                        ),
+                        "wiring-disconnect",
+                    ).getOrThrow()
+                }
+                val liveDisconnectSnapshots = DeskSnapshotRepositoryImpl(liveDisconnectHostsRepo, liveDisconnectApi)
+                val liveDisconnectConnVm = ConnectionViewModel(
+                    liveDisconnectHostsRepo,
+                    ConnectRemoteHostUseCase(liveDisconnectHostsRepo),
+                )
+                await {
+                    liveDisconnectConnVm.state.value.lastProbeHostUrl == liveDisconnectHost.baseUrl &&
+                        liveDisconnectConnVm.state.value.lastProbe?.reachable == true
+                }
+                val onlineSnapResult = runBlocking { liveDisconnectSnapshots.fetchSnapshot() }
+                assertTrue(onlineSnapResult.isSuccess)
+                val onlineHostFlag = resolveHostOnline(
+                    connected = true,
+                    authExpired = false,
+                    connectionLost = false,
+                    isHostOffline = false,
+                )
+                val onlineReachableFlag = resolveSettingsReachable(
+                    hostOnline = onlineHostFlag,
+                    snapshotLoaded = onlineSnapResult.isSuccess,
+                    homeErrorMessage = null,
+                    lastProbeHostUrl = liveDisconnectConnVm.state.value.lastProbeHostUrl,
+                    activeHostUrl = liveDisconnectHost.baseUrl,
+                    lastProbeReachable = liveDisconnectConnVm.state.value.lastProbe?.reachable,
+                )
+                assertTrue(onlineHostFlag)
+                assertTrue(onlineReachableFlag)
+
+                compose.runOnIdle {
+                    batch2LiveHostOverride = liveDisconnectHost
+                    batch2LiveHostOnline = onlineHostFlag
+                    batch2LiveSettingsReachable = onlineReachableFlag
+                    screenMode = "batch2_live_disconnect_settings"
+                }
+                compose.waitForIdle()
+                compose.onNodeWithText("기기").performClick()
+                compose.waitForIdle()
+                compose.onNodeWithText("연결됨").assertIsDisplayed()
+                compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("update-refresh-check-btn"))
+                compose.onNodeWithTag("update-refresh-check-btn").assertIsDisplayed().assertIsEnabled()
+                compose.onAllNodesWithTag("update-server-offline-notice").assertCountEquals(0)
+                compose.onAllNodesWithTag("provider-cli-offline-notice").assertCountEquals(0)
+                compose.onAllNodesWithTag("provider-cli-readonly-refresh-btn").assertCountEquals(0)
+
+                compose.runOnIdle { screenMode = "batch2_live_disconnect_app_updates" }
+                compose.waitForIdle()
+                compose.onAllNodesWithTag("provider-cli-offline-notice").assertCountEquals(0)
+                compose.onAllNodesWithTag("provider-cli-readonly-refresh-btn").assertCountEquals(0)
+
+                liveDisconnectDesk.process.destroy()
+                if (!liveDisconnectDesk.process.waitFor(10, TimeUnit.SECONDS)) {
+                    liveDisconnectDesk.process.destroyForcibly().waitFor()
+                }
+                val offlineSnapResult = runBlocking { liveDisconnectSnapshots.fetchSnapshot() }
+                assertTrue(offlineSnapResult.isFailure)
+                liveDisconnectConnVm.probeActiveHost()
+                await {
+                    liveDisconnectConnVm.state.value.lastProbeHostUrl == liveDisconnectHost.baseUrl &&
+                        liveDisconnectConnVm.state.value.lastProbe?.reachable == false
+                }
+                assertFalse(
+                    resolveSettingsReachable(
+                        hostOnline = true,
+                        snapshotLoaded = true,
+                        homeErrorMessage = null,
+                        lastProbeHostUrl = liveDisconnectConnVm.state.value.lastProbeHostUrl,
+                        activeHostUrl = liveDisconnectHost.baseUrl,
+                        lastProbeReachable = liveDisconnectConnVm.state.value.lastProbe?.reachable,
+                    ),
+                )
+                val offlineHostFlag = resolveHostOnline(
+                    connected = true,
+                    authExpired = false,
+                    connectionLost = true,
+                    isHostOffline = true,
+                )
+                val offlineReachableFlag = resolveSettingsReachable(
+                    hostOnline = offlineHostFlag,
+                    snapshotLoaded = true,
+                    homeErrorMessage = offlineSnapResult.exceptionOrNull()?.message,
+                    lastProbeHostUrl = liveDisconnectConnVm.state.value.lastProbeHostUrl,
+                    activeHostUrl = liveDisconnectHost.baseUrl,
+                    lastProbeReachable = liveDisconnectConnVm.state.value.lastProbe?.reachable,
+                )
+                assertFalse(offlineHostFlag)
+                assertFalse(offlineReachableFlag)
+
+                compose.runOnIdle {
+                    batch2LiveHostOnline = offlineHostFlag
+                    batch2LiveSettingsReachable = offlineReachableFlag
+                    screenMode = "batch2_live_disconnect_app_updates"
+                }
+                compose.waitForIdle()
+                compose.onNodeWithTag("provider-cli-offline-notice").performScrollTo().assertIsDisplayed()
+                compose.onAllNodesWithTag("provider-cli-readonly-refresh-btn").assertCountEquals(0)
+
+                compose.runOnIdle { screenMode = "batch2_live_disconnect_settings" }
+                compose.waitForIdle()
+                compose.onNodeWithText("기기").performClick()
+                compose.waitForIdle()
+                compose.onNodeWithText("응답 없음").assertIsDisplayed()
+                compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("update-server-offline-notice"))
+                compose.onNodeWithTag("update-server-offline-notice").assertIsDisplayed()
+                compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("update-refresh-check-btn"))
+                compose.onNodeWithTag("update-refresh-check-btn").assertIsDisplayed().assertIsNotEnabled()
+                compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("provider-cli-offline-notice"))
+                compose.onNodeWithTag("provider-cli-offline-notice").assertIsDisplayed()
+                compose.onAllNodesWithTag("provider-cli-readonly-refresh-btn").assertCountEquals(0)
 
                 compose.runOnIdle { screenMode = "batch2_settings_unsupported" }
                 compose.waitForIdle()

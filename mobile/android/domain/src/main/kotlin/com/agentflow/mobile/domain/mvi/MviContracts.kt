@@ -1234,6 +1234,7 @@ sealed interface ConnectionUiIntent {
     data object RestartPairing : ConnectionUiIntent
     data object BeginWork : ConnectionUiIntent
     data class ProbeCompleted(val result: HostProbeResult, val hostUrl: String? = null) : ConnectionUiIntent
+    data class ClearFailedProbe(val hostUrl: String) : ConnectionUiIntent
     data class OperationSucceeded(val message: String) : ConnectionUiIntent
     data class OperationFailed(val message: String) : ConnectionUiIntent
 }
@@ -1383,6 +1384,17 @@ object ConnectionReducer : MviReducer<ConnectionUiState, ConnectionUiIntent, Con
                     statusMessage = if (intent.result.reachable) "호스트가 응답했습니다 (${intent.result.latencyMs}ms)" else null,
                     errorMessage = if (intent.result.reachable) null else intent.result.errorMessage,
                 ),
+            )
+            is ConnectionUiIntent.ClearFailedProbe -> Reduction(
+                if (state.lastProbeHostUrl == intent.hostUrl && state.lastProbe?.reachable == false) {
+                    state.copy(
+                        lastProbe = null,
+                        lastProbeHostUrl = null,
+                        errorMessage = null,
+                    )
+                } else {
+                    state
+                },
             )
             is ConnectionUiIntent.OperationSucceeded -> Reduction(
                 state.copy(

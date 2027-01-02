@@ -738,6 +738,12 @@ fun AgentFlowAppShell(
         isHostOffline = homeState.isHostOffline,
     )
     val hostResourcesOffline = !hostOnline
+    LaunchedEffect(activeHost?.baseUrl, hostOnline, snapshot?.generatedAt) {
+        val url = activeHost?.baseUrl
+        if (url != null && hostOnline && snapshot != null && homeState.errorMessage == null) {
+            connectionViewModel.clearFailedProbeForOnlineHost(url)
+        }
+    }
     LaunchedEffect(hostResourcesOffline) {
         hostResourcesViewModel.setOffline(hostResourcesOffline)
         if (!hostResourcesOffline) hostResourcesViewModel.refresh()
@@ -3386,6 +3392,9 @@ fun AgentFlowAppShell(
                     val activeHostUrl = homeState.activeHost?.baseUrl
                     LaunchedEffect(activeHostUrl, hostOnline) {
                         if (activeHostUrl != null) {
+                            if (hostOnline && snapshot != null && homeState.errorMessage == null) {
+                                connectionViewModel.clearFailedProbeForOnlineHost(activeHostUrl)
+                            }
                             connectionViewModel.probeActiveHost()
                             if (hostOnline) {
                                 settingsViewModel.loadAccountFailover()

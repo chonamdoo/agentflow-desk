@@ -590,7 +590,10 @@ internal fun ChatModelPickerContent(
             ?: railItems.firstOrNull()?.takeUnless { isCurrentExplicitHostDefault && !accountDirectory.isLoaded }?.tabKey
             ?: FAVORITES_TAB
     }
-    val tab = pickedTab?.takeIf { id -> id == FAVORITES_TAB || railItems.any { it.tabKey == id } } ?: initialTab
+    val tab = when {
+        allModelsDropped && pickedTab == FAVORITES_TAB -> initialTab
+        else -> pickedTab?.takeIf { id -> id == FAVORITES_TAB || railItems.any { it.tabKey == id } } ?: initialTab
+    }
     val selectedRailItem = railItems.firstOrNull { it.tabKey == tab }
     val searching = query.isNotBlank()
     val shown = when {
@@ -636,7 +639,7 @@ internal fun ChatModelPickerContent(
     val keyboardOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val droppedScopeProvider = selectedRailItem?.providerId?.takeUnless { searching || tab == FAVORITES_TAB }
     val scopedDroppedNotice = remember(effectiveDropped, droppedScopeProvider) {
-        effectiveDropped.noticeLineKo(droppedScopeProvider)
+        effectiveDropped.pickerNoticeLineKo(droppedScopeProvider)
     }
     val scopedAllDroppedMessage = remember(effectiveDropped, droppedScopeProvider, allModelsDropped, tab) {
         effectiveDropped.allDroppedMessageKo(droppedScopeProvider)
@@ -738,7 +741,7 @@ internal fun ChatModelPickerContent(
                                 text = scopedDroppedNotice,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = tokens.fg2,
-                                maxLines = 2,
+                                maxLines = 4,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f),
                             )

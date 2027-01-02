@@ -2522,6 +2522,8 @@ class ConnectionViewModel @Inject constructor(
 
     private var lastAutoProbedHostUrl: String? = null
     private var previewJob: Job? = null
+    private var probeJob: Job? = null
+    private var probeGeneration: Long = 0L
 
     init {
         pendingPairingDraftStore.readValid()?.let { savedPayload ->
@@ -2558,6 +2560,9 @@ class ConnectionViewModel @Inject constructor(
                     probeProfile(active, markBusy = false)
                 } else if (active == null) {
                     lastAutoProbedHostUrl = null
+                    probeJob?.cancel()
+                    probeJob = null
+                    probeGeneration += 1L
                 }
             }
         }
@@ -2707,12 +2712,28 @@ class ConnectionViewModel @Inject constructor(
         probeProfile(active, markBusy = false)
     }
 
+    fun clearFailedProbeForOnlineHost(hostUrl: String) {
+        val current = mutableState.value
+        if (current.lastProbeHostUrl == hostUrl && current.lastProbe?.reachable == false) {
+            probeJob?.cancel()
+            probeJob = null
+            probeGeneration += 1L
+            dispatch(ConnectionUiIntent.ClearFailedProbe(hostUrl))
+        }
+    }
+
     private fun probeProfile(profile: HostProfile, markBusy: Boolean) {
         if (markBusy) dispatch(ConnectionUiIntent.BeginWork)
         lastAutoProbedHostUrl = profile.baseUrl
-        viewModelScope.launch {
+        probeJob?.cancel()
+        val generation = ++probeGeneration
+        probeJob = viewModelScope.launch {
             val token = hostRepository.activeBearerToken()
             val result = hostRepository.probeHost(profile.baseUrl, token)
+            if (generation != probeGeneration) return@launch
+            val currentActiveUrl = hostRepository.activeProfile.value?.baseUrl
+                ?: mutableState.value.activeProfile?.baseUrl
+            if (currentActiveUrl != null && currentActiveUrl != profile.baseUrl) return@launch
             dispatch(ConnectionUiIntent.ProbeCompleted(result, hostUrl = profile.baseUrl))
         }
     }

@@ -49,6 +49,30 @@ data class DroppedModelsSummary(
         return "목록에서 빠진 모델 ${dropped}개 · ${reasonForProvider(providerKey)}"
     }
 
+    fun unattributedNoticeLineKo(): String? {
+        val unattributed = unattributedCount
+        if (unattributed <= 0) return null
+        val reason = entries.firstOrNull { entry ->
+            entry.provider.isNullOrBlank() && !entry.reason.isNullOrBlank()
+        }?.reason?.trim()
+            ?: fallbackReason?.trim()?.takeIf { it.isNotEmpty() }
+            ?: MISSING_REASON_KO
+        return "제공자를 확인할 수 없는 모델 ${unattributed}개를 표시하지 못했어요 · $reason"
+    }
+
+    fun pickerNoticeLineKo(providerKey: String? = null): String? {
+        val normalized = providerKey?.trim()?.lowercase().orEmpty()
+        if (normalized.isEmpty()) return noticeLineKo(null)
+        val providerLine = noticeLineKo(normalized)
+        val unattributedLine = unattributedNoticeLineKo()
+        return when {
+            providerLine != null && unattributedLine != null -> "$providerLine\n$unattributedLine"
+            providerLine != null -> providerLine
+            unattributedLine != null -> unattributedLine
+            else -> null
+        }
+    }
+
     fun allDroppedMessageKo(providerKey: String? = null): String? {
         val dropped = countForProvider(providerKey)
         if (dropped <= 0) return null
