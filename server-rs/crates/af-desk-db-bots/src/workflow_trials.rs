@@ -4,7 +4,8 @@ use serde_json::{Map, Value, json};
 use crate::BotsDb;
 use crate::bot_workflows::{
     bot_info, cf, check_estop, compute_behavior_sha256, effective_policy_epoch, get_def_json, jstr,
-    policy_pin, upsert_def_on_tx, verify_policy_pins, workflow_has_model, workflow_policy_pins,
+    parallel, policy_pin, upsert_def_on_tx, verify_policy_pins, workflow_has_model,
+    workflow_policy_pins,
 };
 use crate::write_bots::canonical_json_string;
 use af_desk_db_core::{
@@ -942,8 +943,9 @@ impl BotsDb<'_> {
                     TrialStatus::AwaitingConfirmation.as_str()
                 };
                 let steps = input.draft_definition_json["steps"].as_array().ok_or_else(|| trial_bad("Missing steps"))?;
+                if let Some(init)=input.initial_state_json.as_object(){parallel::check_state(steps,init)?;}
                 let mut tools = input.tools_json.clone();
-                if workflow_has_model(steps) {
+                if steps.iter().any(|s|s["kind"]=="parallel") || workflow_has_model(steps) {
                     tools["botPolicyPins"] = workflow_policy_pins(tx, &bid, steps)?;
                 }
                 if input.requires_holdout {
@@ -1128,11 +1130,13 @@ impl BotsDb<'_> {
                     .as_deref()
                     .and_then(|s| serde_json::from_str(s).ok())
                     .ok_or_else(|| trial_bad("Trial has no draft definition"))?;
+                let initial_state=parse_map(&final_init_str);
+                parallel::check_state(draft_definition["steps"].as_array().ok_or_else(||trial_bad("Missing steps"))?,&initial_state)?;
                 Ok(TrialConfirmReady {
                     generation: new_gen,
                     draft_definition,
                     locked_spec,
-                    initial_state: parse_map(&final_init_str),
+                    initial_state,
                     stubs: parse_map(&final_stubs_str),
                     tools_sha256: row.tools_sha256,
                     trigger_profile: row.trigger_profile,

@@ -13712,3 +13712,380 @@ mod u18_pr7 {
         provider.stop();
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn u18_pr8_parallel_atomic_join() {
+    let h = TestHarness::start("u18-pr8", HostMode::Normal).await;
+    let db = h.open_db();
+    let owner = "bot-pr8-owner";
+    let worker = "bot-pr8-worker";
+    for (id, level) in [(owner, 3), (worker, 0)] {
+        db.create_bot(&json!({"botId":id,"slug":id,"displayName":id,"role":"assistant","agentHarness":"claude","autonomyLevel":level})).unwrap();
+    }
+    let trial = format!("/api/bots/{owner}/workflow-trials");
+    let defs = format!("/api/bots/{owner}/workflows");
+    let x = json!({"kind":"extract","stepName":"first","sourceStateKey":"seed","pointer":"/value","valueType":"string","outputKey":"first"});
+    let q = json!({"kind":"tabular_query","stepName":"count","inputFormat":"csv","sourceStateKey":"csv","sql":"SELECT COUNT(*) AS cnt FROM rows","outputKey":"count"});
+    let pair = |a: &Value, b: &Value| json!({"kind":"parallel","stepName":"join","branches":[{"steps":[a]},{"steps":[b]}]});
+    let pure = pair(&x, &q);
+    let initial = json!({"seed":{"value":"ok"},"csv":"id\n1\n2\n"});
+    let check = json!({"kind":"check","stepName":"after","predicate":{"stateKey":"first","op":"equals","expected":"ok"}});
+    let start = |state: &Value| json!({"dryRun":false,"initialState":state});
+    let mut invalid = vec![json!([pair(&x, &x)]), json!([x, pure]), json!([pure, q])];
+    for key in ["lastHandoffOutput", "botRunId", " first "] {
+        let mut bad = pure.clone();
+        bad["branches"][0]["steps"][0]["outputKey"] = json!(key);
+        invalid.push(json!([bad]));
+    }
+    let distinct = |i: usize| {
+        let mut child = x.clone();
+        child["outputKey"] = json!(format!("out{i}"));
+        child
+    };
+    let five: Vec<_> = (0..5).map(|i| json!({"steps":[distinct(i)]})).collect();
+    let nine: Vec<_> = (0..9).map(distinct).collect();
+    for lanes in [
+        json!([]),
+        json!([{"steps":[x]}]),
+        json!([{"steps":[]},{"steps":[x]}]),
+        json!(five),
+        json!([{"steps":nine},{"steps":[q]}]),
+    ] {
+        invalid.push(json!([{"kind":"parallel","stepName":"bad","branches":lanes}]));
+    }
+    let ask = json!({"kind":"ask_owner","question":"Approve?","stepName":"approve","outputKey":"approval"});
+    let send = json!({"kind":"effect_send","stepName":"send","effectKind":"mail.send","targetRef":"test@example.com","connectionId":"connection","contentStateKey":"body","approvalStateKey":"approval","outputKey":"sent"});
+    let write = json!({"kind":"file","stepName":"write","mode":"write","relPath":"no.txt","contentFromStateKey":"first","outputKey":"written"});
+    invalid.push(json!([ask, pure, send]));
+    for forbidden in [
+        pure.clone(),
+        ask,
+        send,
+        write.clone(),
+        check.clone(),
+        json!({"kind":"delegate_af","stepName":"delegate","repoId":"repo","taskSummary":"task","outputKey":"out"}),
+        json!({"kind":"code","stepName":"links","commandId":"links.check","outputKey":"out"}),
+        json!({"kind":"bounded_repair","stepName":"repair","outputKey":"out"}),
+    ] {
+        invalid.push(json!([pair(&forbidden, &x)]));
+    }
+    for steps in invalid {
+        let (st, v) = h
+            .req(
+                Method::POST,
+                &defs,
+                Some(json!({"name":"Bad","trigger":{"type":"manual"},"steps":steps})),
+            )
+            .await;
+        assert_eq!(
+            v["error"]["code"], "invalid_workflow_definition",
+            "{steps} {st} {v}"
+        );
+    }
+    let steps = json!([pure, check]);
+    let wf = create_delegate_workflow(&h, owner, steps.clone()).await;
+    let run = format!("{defs}/{wf}/run");
+    let mut collision = initial.clone();
+    collision["count"] = json!(9);
+    for (path, body) in [
+        (&run, start(&collision)),
+        (
+            &trial,
+            json!({"source":{"kind":"definition","steps":steps},"initialState":collision}),
+        ),
+    ] {
+        let (st, v) = h.req(Method::POST, path, Some(body)).await;
+        assert!(st.is_client_error(), "{st} {v}");
+    }
+    for (init, end, trial_end) in [
+        (&initial, "SUCCEEDED", "passed"),
+        (&json!({"seed":{"value":"ok"}}), "FAILED", "failed"),
+    ] {
+        let (_, v) = h
+            .req(
+                Method::POST,
+                &trial,
+                Some(json!({"source":{"kind":"definition","steps":steps},"initialState":init})),
+            )
+            .await;
+        assert_eq!(v["trial"]["status"], trial_end, "{v}");
+        if trial_end == "failed" {
+            assert_eq!(
+                v["trial"]["reasonCode"], "E_TABULAR_CSV_STRING_REQUIRED",
+                "{v}"
+            );
+        }
+        assert_eq!(v["trial"]["usage"]["modelCalls"], 0);
+        let (st, v) = h.req(Method::POST, &run, Some(start(init))).await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+        let trace =
+            wait_workflow_status(&h, v["workflowRun"]["workflowRunId"].as_str().unwrap(), end)
+                .await;
+        let row = &trace["workflowRun"];
+        let state: Value = serde_json::from_str(row["stateJson"].as_str().unwrap()).unwrap();
+        assert_eq!(row["taint"], 0);
+        assert_eq!(row["authorityCeiling"], 3);
+        assert_eq!(trace["steps"][0]["kind"], "parallel");
+        if end == "SUCCEEDED" {
+            assert_eq!(state["first"], "ok");
+            assert!(state.get("count").is_some());
+            assert_eq!(row["completedSteps"], 2);
+        } else {
+            assert_eq!(state, *init);
+            assert_eq!(row["completedSteps"], 0);
+            let records = trace["steps"].as_array().unwrap();
+            assert!(records.iter().all(|r| r["stepIndex"] == 0));
+            assert_eq!(
+                records.iter().filter(|r| r["status"] == "failed").count(),
+                1
+            );
+            assert!(records.iter().all(|r| r["status"] != "succeeded"));
+        }
+    }
+    let fake = h.root.join("join-turn");
+    let log = h.root.join("lanes");
+    let hold = h.root.join("hold");
+    fs::write(&fake,format!(r#"#!/bin/sh
+set -eu
+cat >/dev/null
+echo "$PWD" >> '{}'
+n=0
+while [ "$(wc -l < '{}')" -lt 2 ] || [ -f '{}' ]; do
+    n=$((n+1))
+    [ "$n" -lt 300 ] || exit 72
+    sleep 0.03
+done
+printf '%s\n' '{{"type":"result","subtype":"success","result":"{{\"ok\":true}}","usage":{{"input_tokens":10,"output_tokens":4}}}}'
+"#,log.display(),log.display(),hold.display())).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    h.server.set_test_provider_bin(Some(fake));
+    let turn = |id: &str, key: &str| json!({"kind":"bot_turn","stepName":key,"assigneeBotId":id,"goalPrompt":"Answer ok","inputStateKeys":[],"outputKey":key});
+    let mut model = pair(&turn(owner, "left"), &turn(worker, "right"));
+    model["branches"][0]["steps"].as_array_mut().unwrap().push(json!({"kind":"extract","stepName":"read","sourceStateKey":"left","pointer":"/ok","valueType":"boolean","outputKey":"answer"}));
+    for lock in [
+        json!({"schema":1,"allowedToolIds":["data.compute"]}),
+        json!({"schema":1,"allowedToolIds":["data.compute","model.bot_turn"],"forbiddenEffects":["model_call"]}),
+    ] {
+        let (st, v) = h
+            .req(
+                Method::POST,
+                &trial,
+                Some(json!({"source":{"kind":"definition","steps":[model]},"lockedSpec":lock})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    }
+    assert!(!log.exists());
+    let (_, v) = h
+        .req(
+            Method::POST,
+            &trial,
+            Some(json!({"source":{"kind":"definition","steps":[model]}})),
+        )
+        .await;
+    let out = &v["trial"];
+    assert_eq!(out["status"], "passed", "{v}");
+    assert_eq!(out["usage"]["modelCalls"], 2);
+    let ids = &out["steps"][0]["output"]["sessionIds"];
+    assert_ne!(ids[0], ids[1]);
+    let evidence = &out["verifiedTrialReceipt"]["evidence"];
+    assert_eq!(evidence["taint"], 1);
+    assert_eq!(evidence["authorityCeiling"], 0);
+    let mut isolated = model.clone();
+    isolated["branches"][0]["steps"][1]["sourceStateKey"] = json!("right");
+    let (_, failed) = h
+        .req(
+            Method::POST,
+            &trial,
+            Some(json!({"source":{"kind":"definition","steps":[isolated]}})),
+        )
+        .await;
+    assert_eq!(
+        failed["trial"]["reasonCode"], "E_EXTRACT_SOURCE_MISSING",
+        "{failed}"
+    );
+    assert!(failed["trial"]["verifiedTrialReceipt"].is_null());
+    let (_,limited)=h.req(Method::POST,&trial,Some(json!({"source":{"kind":"definition","steps":[model]},"lockedSpec":{"schema":1,"allowedToolIds":["data.compute","model.bot_turn"],"limits":{"maxModelCalls":1}}}))).await;
+    assert_eq!(limited["trial"]["status"], "exhausted", "{limited}");
+    assert_eq!(limited["trial"]["usage"]["modelCalls"], 1);
+    let wf = create_delegate_workflow(&h, owner, json!([model, write])).await;
+    for cancel in [false, true] {
+        fs::write(&log, "").unwrap();
+        if cancel {
+            fs::write(&hold, "").unwrap();
+        }
+        let (st, v) = h
+            .req(
+                Method::POST,
+                &format!("{defs}/{wf}/run"),
+                Some(start(&initial)),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+        let rid = v["workflowRun"]["workflowRunId"].as_str().unwrap();
+        if cancel {
+            let end = Instant::now() + Duration::from_secs(10);
+            while count_lines(&log) < 2 {
+                assert!(Instant::now() < end);
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            let (st, v) = h
+                .req(
+                    Method::POST,
+                    &format!("/api/bots/workflows/{rid}/cancel"),
+                    None,
+                )
+                .await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+            fs::remove_file(&hold).unwrap();
+            let paths = fs::read_to_string(&log).unwrap();
+            let end = Instant::now() + Duration::from_secs(10);
+            while paths.lines().any(|p| Path::new(p).exists()) {
+                assert!(
+                    Instant::now() < end,
+                    "Cancelled branch did not release its workspace"
+                );
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        }
+        let trace =
+            wait_workflow_status(&h, rid, if cancel { "CANCELLED" } else { "NEEDS_YOU" }).await;
+        let row = &trace["workflowRun"];
+        let state: Value = serde_json::from_str(row["stateJson"].as_str().unwrap()).unwrap();
+        assert_eq!(count_lines(&log), 2);
+        if cancel {
+            assert_eq!(row["completedSteps"], 0);
+            assert_eq!(state, initial);
+        } else {
+            assert_eq!(row["taint"], 1);
+            assert_eq!(row["authorityCeiling"], 0);
+            assert_eq!(state["answer"], true);
+            assert_eq!(state["right"]["ok"], true);
+            assert_eq!(row["completedSteps"], 1);
+            assert!(
+                trace.to_string().contains("E_POLICY_ASK_CEILING"),
+                "{trace}"
+            );
+        }
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn u18_pr8_parallel_late_finish_and_recovery() {
+    use af_desk_db::{
+        BotWorkflowModelHandoffStore, ClaimWorkflowModelHandoffInput,
+        FailWorkflowModelHandoffInput, FinishWorkflowModelHandoffInput,
+    };
+    let h = TestHarness::start("parallel-recovery", HostMode::Normal).await;
+    let bot = create_test_bot(&h, "join-recovery").await;
+    let lane = |k: &str| json!({"steps":[{"kind":"extract","stepName":k,"sourceStateKey":"input","pointer":"/value","valueType":"number","outputKey":k}]});
+    let wf=create_delegate_workflow(&h,&bot,json!([{"kind":"parallel","stepName":"join","branches":[lane("a"),lane("b")]},{"kind":"check","stepName":"next","predicate":{"stateKey":"a","op":"exists"}}])).await;
+    let TestHarness {
+        server,
+        data_dir,
+        discovery_home,
+        discovery_bin,
+        lock_home,
+        root,
+    } = h;
+    server.shutdown().await;
+    let db = DeskDb::open(
+        &data_dir.join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .unwrap();
+    let claim = || {
+        let v = db
+            .start_bot_workflow_run_with_delegate_af(
+                &bot,
+                &wf,
+                &json!({"dryRun":false,"initialState":{"input":{"value":1}}}),
+            )
+            .unwrap();
+        let req = ClaimWorkflowModelHandoffInput {
+            workflow_run_id: v["workflowRun"]["workflowRunId"].as_str().unwrap().into(),
+            handoff_id: v["outcome"]["pendingHandoff"]["handoffId"]
+                .as_str()
+                .unwrap()
+                .into(),
+            generation: 1,
+            lease_owner: "join-test".into(),
+            lease_ttl_ms: 60_000,
+            owner_approval_id: None,
+            review_payload_sha256: None,
+            now_ms: now_millis(),
+        };
+        let claimed = db.claim_workflow_model_handoff(&req).unwrap().claim;
+        assert!(db.claim_workflow_model_handoff(&req).is_err());
+        FinishWorkflowModelHandoffInput {
+            claim_id: claimed.claim_id,
+            workflow_run_id: req.workflow_run_id,
+            handoff_id: req.handoff_id,
+            generation: 1,
+            kind: claimed.kind,
+            lease_owner: req.lease_owner,
+            verdict: None,
+            summary: "joined".into(),
+            findings: vec![],
+            output: json!({"a":1,"b":1}),
+            allow_delegate_af_handoff: true,
+            now_ms: now_millis(),
+        }
+    };
+    let ok = claim();
+    let mut partial = ok.clone();
+    partial.output = json!({"a":1});
+    assert!(db.finish_workflow_model_handoff(&partial).is_err());
+    db.finish_workflow_model_handoff(&ok).unwrap();
+    assert!(db.finish_workflow_model_handoff(&ok).is_err());
+    let failed = claim();
+    let fail = FailWorkflowModelHandoffInput {
+        claim_id: failed.claim_id.clone(),
+        lease_owner: failed.lease_owner.clone(),
+        error_code: "E_EXTRACT_SOURCE_MISSING".into(),
+        uncertain_dispatch: false,
+        is_recovery: false,
+        now_ms: now_millis(),
+    };
+    db.fail_workflow_model_handoff(&fail).unwrap();
+    assert!(db.fail_workflow_model_handoff(&fail).is_err());
+    assert!(db.finish_workflow_model_handoff(&failed).is_err());
+    let late = claim();
+    db.set_estop(true).unwrap();
+    assert!(db.finish_workflow_model_handoff(&late).is_err());
+    db.set_estop(false).unwrap();
+    assert!(db.finish_workflow_model_handoff(&late).is_err());
+    let restart = claim();
+    drop(db);
+    let h = TestHarness::start_in_dirs(
+        root,
+        lock_home,
+        data_dir,
+        discovery_home,
+        discovery_bin,
+        HostMode::Normal,
+    )
+    .await;
+    let db = h.open_db();
+    for (result, status) in [
+        (ok, "SUCCEEDED"),
+        (failed, "FAILED"),
+        (late, "NEEDS_YOU"),
+        (restart, "NEEDS_YOU"),
+    ] {
+        let trace = wait_workflow_status(&h, &result.workflow_run_id, status).await;
+        assert!(db.finish_workflow_model_handoff(&result).is_err());
+        let run = &trace["workflowRun"];
+        let state: Value = serde_json::from_str(run["stateJson"].as_str().unwrap()).unwrap();
+        if status == "SUCCEEDED" {
+            assert_eq!(run["completedSteps"], 2);
+            assert_eq!(state, json!({"input":{"value":1},"a":1,"b":1}));
+        } else {
+            assert_eq!(run["completedSteps"], 0);
+            assert_eq!(state, json!({"input":{"value":1}}));
+        }
+    }
+    h.shutdown().await;
+}

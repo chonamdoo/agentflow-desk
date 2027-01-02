@@ -25,6 +25,7 @@ pub(super) async fn propose(
         &json!({"session":session,"history":history,"body":body}),
         &session,
         Duration::from_millis(MODEL_STEP_TIMEOUT_MS as u64),
+        None,
     )
     .await
     .map_err(|code| {

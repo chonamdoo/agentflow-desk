@@ -25,6 +25,7 @@ use af_desk_db_core::{
 };
 
 mod effect_send;
+pub mod parallel;
 pub use effect_send::{WorkflowSend, approved_send_body, paired_send, send_binding};
 
 pub const MAX_WORKFLOW_STEPS: usize = 64;
@@ -388,7 +389,7 @@ pub fn eval_extract_step(
 }
 
 pub fn workflow_has_model(steps: &[Value]) -> bool {
-    steps.iter().any(|step| step["kind"] == "bot_turn")
+    parallel::walk(steps).any(|step| step["kind"] == "bot_turn")
 }
 
 pub(crate) fn policy_pin(c: &Connection, id: &str) -> Result<Value, DbError> {
@@ -433,7 +434,7 @@ pub(crate) fn workflow_policy_pins(
     }
     let mut pins = json!({});
     pins[owner] = policy_pin(c, owner)?;
-    for step in steps.iter().filter(|s| s["kind"] == "bot_turn") {
+    for step in parallel::walk(steps).filter(|s| s["kind"] == "bot_turn") {
         let id = jstr(step, "assigneeBotId");
         if pins.get(id).is_some() {
             continue;
@@ -494,8 +495,9 @@ pub fn check_repair_launch(
     Ok(())
 }
 
-pub fn step_taints_model_output(step_kind: &str, steps: &[Value]) -> bool {
-    match step_kind {
+pub fn step_taints_model_output(step: &Value, steps: &[Value]) -> bool {
+    match jstr(step, "kind") {
+        "parallel" => parallel::children(step).any(|s| s["kind"] == "bot_turn"),
         "bot_turn" | "bounded_repair" => true,
         "ai" | "review" => pinned_steps(steps),
         _ => false,
@@ -507,13 +509,16 @@ pub(crate) fn pinned_steps(steps: &[Value]) -> bool {
         || steps.iter().any(|step| {
             matches!(
                 jstr(step, "kind"),
-                "code" | "bounded_repair" | "effect_send"
+                "code" | "bounded_repair" | "effect_send" | "parallel"
             )
         })
 }
 
 pub(crate) fn server_step(step: &Value) -> bool {
-    matches!(jstr(step, "kind"), "bot_turn" | "code" | "bounded_repair")
+    matches!(
+        jstr(step, "kind"),
+        "bot_turn" | "code" | "bounded_repair" | "parallel"
+    )
 }
 
 fn check_link_authority(obj: &Map<String, Value>, steps: &[Value]) -> Result<(), DbError> {
@@ -521,13 +526,13 @@ fn check_link_authority(obj: &Map<String, Value>, steps: &[Value]) -> Result<(),
         && steps.iter().any(|step| {
             matches!(
                 jstr(step, "kind"),
-                "code" | "bounded_repair" | "effect_send"
+                "code" | "bounded_repair" | "effect_send" | "parallel"
             )
         })
     {
         return Err(DbError::Forbidden {
             code: "forbidden",
-            message: "Link operations and sending require owner access".into(),
+            message: "This operation requires owner access".into(),
         });
     }
     Ok(())
@@ -632,7 +637,12 @@ pub fn validate_steps(steps: &[Value]) -> Result<Vec<Value>, DbError> {
                     || steps[idx + 1..ti.max(ei)].iter().any(|s| {
                         matches!(
                             jstr(s, "kind"),
-                            "check" | "delegate_af" | "code" | "bounded_repair" | "effect_send"
+                            "check"
+                                | "delegate_af"
+                                | "code"
+                                | "bounded_repair"
+                                | "effect_send"
+                                | "parallel"
                         )
                     })
                 {
@@ -643,6 +653,10 @@ pub fn validate_steps(steps: &[Value]) -> Result<Vec<Value>, DbError> {
             "code" | "bounded_repair" => {
                 validate_link_step(step, o)?;
                 &["outputKey"]
+            }
+            "parallel" => {
+                parallel::validate(step)?;
+                &[]
             }
             "bot_turn" => {
                 let id = req_str(o, "assigneeBotId", 128)?;
@@ -711,6 +725,7 @@ pub fn validate_steps(steps: &[Value]) -> Result<Vec<Value>, DbError> {
             }
         }
     }
+    parallel::validate_keys(steps)?;
     Ok(steps.to_vec())
 }
 
@@ -2584,7 +2599,7 @@ impl RunState {
         if let Some(i) = paired_send(steps, self.cur) {
             goal["send"] = send_binding(&steps[i], i, &self.state).unwrap_or(Value::Null);
         }
-        if matches!(k, "code" | "bounded_repair") {
+        if matches!(k, "code" | "bounded_repair" | "parallel") {
             goal["operation"] = step.clone();
         }
         for key in GOAL_KEYS {
@@ -2654,6 +2669,9 @@ pub fn execute_steps(
         if matches!(jstr(&run, "status"), "SUCCEEDED" | "FAILED" | "CANCELLED") {
             return Ok((run, None, None));
         }
+        if rs.cur == 0 {
+            parallel::check_state(steps, &rs.state)?;
+        }
         if pinned_steps(steps) {
             if rs.seq == 0 {
                 let pins = workflow_policy_pins(c, &rs.bot_id, steps)?;
@@ -2683,7 +2701,13 @@ pub fn execute_steps(
         }
         if matches!(
             kind,
-            "ai" | "bot_turn" | "bounded_repair" | "review" | "ask_owner" | "delegate_af" | "code"
+            "ai" | "bot_turn"
+                | "parallel"
+                | "bounded_repair"
+                | "review"
+                | "ask_owner"
+                | "delegate_af"
+                | "code"
         ) && !(matches!(kind, "delegate_af" | "code" | "bounded_repair")
             && (rs.taint == 1 || rs.ceil <= 1))
         {
@@ -2738,7 +2762,7 @@ pub fn execute_steps(
                         () if steps[rs.cur + 1..tgt].iter().any(|s| {
                             matches!(
                                 jstr(s, "kind"),
-                                "check" | "code" | "bounded_repair" | "effect_send"
+                                "check" | "code" | "bounded_repair" | "effect_send" | "parallel"
                             )
                         }) =>
                         {
@@ -3221,6 +3245,7 @@ impl BotsDb<'_> {
             let ep = effective_policy_epoch(tx, bot_ep)?;
             let (def, raw_def, steps) = load_validated_def_on_conn(tx, &bid, wf_id)?;
             check_link_authority(obj,&steps)?;
+            parallel::check_state(&steps,&init)?;
             let nonmanual_send=def["definition"]["trigger"]["type"]!="manual"
                 && steps.iter().any(|s|s["kind"]=="effect_send");
             let taint=taint.max(i64::from(nonmanual_send));
@@ -3470,7 +3495,7 @@ impl BotsDb<'_> {
                 let sname = steps.get(rs.cur).map(|s| jstr(s, "stepName")).unwrap_or("");
                 let okey = steps.get(rs.cur).and_then(|s| s["outputKey"].as_str()).map(str::to_string);
                 if let Some(ok) = &okey { rs.state.insert(ok.clone(), capped.clone()); }
-                if step_taints_model_output(&kind, &steps) {
+                if step_taints_model_output(&steps[rs.cur], &steps) {
                     rs.restrict_model_output(&bot);
                 }
                 let out = json!({ "stepName": sname, "outputKey": okey, "result": capped });

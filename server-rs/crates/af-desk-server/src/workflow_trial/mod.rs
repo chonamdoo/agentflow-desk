@@ -1,4 +1,5 @@
 pub(crate) mod assist;
+pub(crate) mod branches;
 pub mod effects;
 pub mod fence;
 pub(crate) mod links;
@@ -6,12 +7,13 @@ pub mod tools;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::bot_workflows::{
     approved_send_body, compute_behavior_sha256, compute_step_input_sha256, eval_extract_step,
-    eval_pred, execute_tabular_query_with_deadline, handed_input, paired_send, send_binding,
-    step_taints_model_output, workflow_has_model,
+    eval_pred, execute_tabular_query_with_deadline, handed_input, paired_send, parallel,
+    send_binding, step_taints_model_output, workflow_has_model,
 };
 use af_desk_db::workflow_trials::{TrialAttemptSummary, TrialEffectWrite, TrialStepWrite};
 use serde_json::{Map, Value, json};
@@ -67,7 +69,7 @@ fn jstr<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
-pub trait TrialModel {
+pub trait TrialModel: Sync {
     fn context(&mut self, attempt: i64, role: &'static str);
     fn assisted(&self) -> bool;
     fn check(&self) -> Result<(), &'static str>;
@@ -77,6 +79,7 @@ pub trait TrialModel {
         step: &Value,
         inputs: Value,
         remaining: Duration,
+        failed: Option<&AtomicBool>,
     ) -> Result<(Value, String, i64), &'static str>;
 }
 
@@ -182,13 +185,16 @@ pub fn run_trial(
         let mut next_idx = idx + 1;
         let mut skipped_range: Option<(usize, usize)> = None;
 
-        let blocked_reason: Option<&'static str> = if let Some(t) = req_tool
-            && is_tool_blocked(t)
+        let blocked_reason: Option<&'static str> = if parallel::walk(std::slice::from_ref(step))
+            .filter_map(required_tool_for_step)
+            .any(is_tool_blocked)
         {
             Some("E_TRIAL_TOOL_BLOCKED")
         } else if !approval_seen
-            && (approval_before.contains(kind.as_str())
-                || req_tool.is_some_and(|t| approval_before.contains(t)))
+            && parallel::walk(std::slice::from_ref(step)).any(|s| {
+                approval_before.contains(jstr(s, "kind"))
+                    || required_tool_for_step(s).is_some_and(|t| approval_before.contains(t))
+            })
         {
             Some("invariant_violation")
         } else {
@@ -261,7 +267,12 @@ pub fn run_trial(
                         } else if steps[idx + 1..target].iter().any(|s| {
                             matches!(
                                 jstr(s, "kind"),
-                                "check" | "delegate_af" | "code" | "bounded_repair" | "effect_send"
+                                "check"
+                                    | "delegate_af"
+                                    | "code"
+                                    | "bounded_repair"
+                                    | "effect_send"
+                                    | "parallel"
                             )
                         }) {
                             Err(("E_WORKFLOW_CANNOT_SKIP_CHECK".into(), "failed"))
@@ -278,6 +289,32 @@ pub fn run_trial(
                     }
                     Err(e) => Err((e.code().into(), "failed")),
                 },
+                "parallel" => {
+                    let result = branches::run(
+                        idx, step, &state, deadline, || model.check(),
+                        |id, s, input, left, failed| model.invoke(id, s, input, left, Some(failed)),
+                    ).and_then(|run| {
+                        let calls = parallel::join(
+                            step, &run.output, &mut state, &mut taint, &mut ceiling, run.cap,
+                        ).map_err(|_| "invariant_violation")?;
+                        model_steps += calls;
+                        for child in parallel::children(step) {
+                            reached.record(required_tool_for_step(child), jstr(child,"kind"), jstr(child,"stepName"));
+                        }
+                        let mode = if calls > 0 { "real" } else { "pure" };
+                        let evidence = json!({
+                            "sessionIds": run.sessions,
+                            "taint": taint,
+                            "authorityCeiling": ceiling,
+                            "outputKeys": run.output.as_object().map(|o|o.keys().collect::<Vec<_>>())
+                        });
+                        Ok((mode,evidence))
+                    });
+                    result.map_err(|e| {
+                        let status = model_failure_status(&e);
+                        (e, status)
+                    })
+                }
                 "tabular_query" => {
                     match execute_tabular_query_with_deadline(step, &state, Some(deadline)) {
                         Ok((full, summary)) => {
@@ -369,7 +406,7 @@ pub fn run_trial(
                 "ai" | "bot_turn" if has_model => {
                     let handed = handed_input(step, &state);
                     let remaining = deadline.saturating_duration_since(Instant::now());
-                    match model.invoke(idx, step, handed, remaining) {
+                    match model.invoke(idx, step, handed, remaining, None) {
                         Ok((output, session, cap)) => {
                             model_steps += 1;
                             model_cap = Some(cap);
@@ -471,7 +508,7 @@ pub fn run_trial(
         let step_end = unix_ms();
         match exec_res {
             Ok((evidence_mode, mut output_json)) => {
-                if step_taints_model_output(&kind, &steps) {
+                if kind != "parallel" && step_taints_model_output(step, &steps) {
                     taint = 1;
                     ceiling = ceiling.min(model_cap.unwrap_or(1)).min(1);
                     if model_cap.is_some() {

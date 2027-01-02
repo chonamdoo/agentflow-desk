@@ -42,7 +42,7 @@ use crate::stop_guard::enforce_stop_policy;
 use crate::utility_model::{
     AuxiliaryUsageOutcome, AuxiliaryUsageRecord, record_auxiliary_usage_best_effort,
 };
-use crate::workflow_trial::{TrialModel, links::bounded_repair_enabled};
+use crate::workflow_trial::{TrialModel, branches, links::bounded_repair_enabled};
 
 pub(crate) struct TrialCaller {
     pub runtime: BotChatRuntime,
@@ -158,6 +158,7 @@ impl TrialModel for TrialCaller {
         step: &Value,
         inputs: Value,
         remaining: Duration,
+        failed: Option<&AtomicBool>,
     ) -> Result<(Value, String, i64), &'static str> {
         let session = format!(
             "wf-run-trial-{}-{}-{}-{}-{idx}",
@@ -170,6 +171,7 @@ impl TrialModel for TrialCaller {
             &inputs,
             &session,
             remaining,
+            failed,
         ))?;
         Ok((out, session, cap))
     }
@@ -191,6 +193,7 @@ pub(super) async fn run_live(
         &goal["handedState"],
         &session,
         Duration::from_millis(MODEL_STEP_TIMEOUT_MS as u64),
+        None,
     )
     .await
     .map_err(|code| WorkflowStepRunError::deterministic(code, "Isolated bot turn failed"))?;
@@ -241,6 +244,7 @@ pub(super) async fn call(
     inputs: &Value,
     session: &str,
     remaining: Duration,
+    failed: Option<&AtomicBool>,
 ) -> Result<(Value, i64), &'static str> {
     let budget = remaining.min(Duration::from_millis(MODEL_STEP_TIMEOUT_MS as u64));
     let deadline = Instant::now() + budget;
@@ -270,6 +274,9 @@ pub(super) async fn call(
         Source::Live(_) | Source::Repair(_) => parent["projectId"].as_str().map(str::to_owned),
     };
     let check_scope = || {
+        if failed.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return Err("parallel_stopped");
+        }
         if matches!(source, Source::Repair(_)) && !bounded_repair_enabled() {
             return Err("capability_unavailable");
         }
@@ -437,6 +444,12 @@ pub(super) async fn call(
             }
             db.with_conn(|c| {
                 with_write_tx(c, |tx| {
+                    if failed.is_some_and(|f| f.load(Ordering::Acquire)) {
+                        return Err(DbError::Conflict {
+                            code: "parallel_stopped",
+                            message: "Branch failed".into(),
+                        });
+                    }
                     source.check_on_conn(tx, true)?;
                     if Instant::now() >= deadline {
                         return Err(DbError::Conflict {
@@ -582,4 +595,45 @@ pub(super) async fn call(
         return Err("workflow_invalid_output");
     }
     Ok((out, ceiling))
+}
+
+pub(super) async fn run_parallel(
+    runtime: &BotChatRuntime,
+    request: &WorkflowStepExecutionRequest,
+    operation: Value,
+) -> Result<WorkflowStepResult, WorkflowStepRunError> {
+    let req = request.clone();
+    let rt = runtime.clone();
+    let handle = tokio::runtime::Handle::current();
+    let run = tokio::task::spawn_blocking(move || {
+        let state = serde_json::from_str(&req.state_json).map_err(|_| "workflow_invalid_input")?;
+        branches::run(
+            req.step_index as usize,
+            &operation,
+            &state,
+            std::time::Instant::now() + Duration::from_secs(300),
+            || check_link_scope(&rt, &req, false),
+            |id, step, inputs, remaining, failed| {
+                let session = format!("wf-run-{}-{id}-{}", req.workflow_run_id, req.generation);
+                let (out, cap) = handle.block_on(call(
+                    &rt,
+                    Source::Live(&req),
+                    step,
+                    &inputs,
+                    &session,
+                    remaining,
+                    Some(failed),
+                ))?;
+                Ok((out, session, cap))
+            },
+        )
+    })
+    .await
+    .map_err(|_| WorkflowStepRunError::uncertain("parallel_unavailable", "Branch worker stopped"))?
+    .map_err(|code| WorkflowStepRunError::deterministic(code, "Parallel step failed"))?;
+    Ok(WorkflowStepResult::ai(
+        request.generation,
+        "Parallel step completed",
+        run.output,
+    ))
 }

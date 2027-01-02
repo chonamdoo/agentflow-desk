@@ -109,6 +109,14 @@ impl WorkflowStepRunner for RealBotWorkflowStepRunner {
             if matches!(goal["kind"].as_str(), Some("code" | "bounded_repair")) {
                 return super::links::run(&self.runtime, request, &goal).await;
             }
+            if goal["kind"] == "parallel" {
+                return super::model::run_parallel(
+                    &self.runtime,
+                    request,
+                    goal["operation"].clone(),
+                )
+                .await;
+            }
             if goal["kind"] == "bot_turn" {
                 return super::model::run_live(&self.runtime, request, &goal).await;
             }
@@ -618,7 +626,10 @@ impl WorkflowExecutor {
 
         let goal = serde_json::from_str::<Value>(&claimed.goal_json).unwrap_or_default();
         let step_kind = goal["kind"].as_str();
-        let server_step = matches!(step_kind, Some("bot_turn" | "code" | "bounded_repair"));
+        let server_step = matches!(
+            step_kind,
+            Some("bot_turn" | "code" | "bounded_repair" | "parallel")
+        );
         let db_meta = Arc::clone(&self.db);
         let bot_id_skills = claimed.bot_id.clone();
         let workflow_id_skills = claimed.workflow_id.clone();
