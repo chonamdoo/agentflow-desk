@@ -7331,6 +7331,7 @@ mod tests {
             elevation_grant: af_protocol::policy::ElevationGrant::Owner,
             initiator_kind: UsageInitiatorKind::Owner,
             improvement_phase: None,
+            general_doc_project_id: None,
             code_scope_cwd: None,
         };
         let before_ms = chrono::Utc::now().timestamp_millis();
@@ -7457,6 +7458,7 @@ mod tests {
                 elevation_grant: af_protocol::policy::ElevationGrant::Owner,
                 initiator_kind: UsageInitiatorKind::Owner,
                 improvement_phase: None,
+                general_doc_project_id: None,
                 code_scope_cwd: None,
             };
             let (_cancel_tx, mut cancel_rx) = oneshot::channel();
@@ -7613,6 +7615,7 @@ mod tests {
                 elevation_grant: af_protocol::policy::ElevationGrant::Owner,
                 initiator_kind: UsageInitiatorKind::Owner,
                 improvement_phase: None,
+                general_doc_project_id: None,
                 code_scope_cwd: None,
             };
             let (_cancel_tx, mut cancel_rx) = oneshot::channel();
@@ -7708,6 +7711,7 @@ mod tests {
                 elevation_grant: af_protocol::policy::ElevationGrant::Owner,
                 initiator_kind: UsageInitiatorKind::Owner,
                 improvement_phase: None,
+                general_doc_project_id: None,
                 code_scope_cwd: None,
             };
             let (_cancel_tx, mut cancel_rx) = oneshot::channel();
@@ -7873,6 +7877,7 @@ mod tests {
                 elevation_grant: af_protocol::policy::ElevationGrant::Owner,
                 initiator_kind: UsageInitiatorKind::Owner,
                 improvement_phase: None,
+                general_doc_project_id: None,
                 code_scope_cwd: None,
             };
             let (_cancel_tx, mut cancel_rx) = oneshot::channel();
@@ -8096,6 +8101,7 @@ mod tests {
             elevation_grant: af_protocol::policy::ElevationGrant::Owner,
             initiator_kind: UsageInitiatorKind::Owner,
             improvement_phase: None,
+            general_doc_project_id: None,
             code_scope_cwd: None,
         };
         let (_cancel_tx, mut cancel_rx) = oneshot::channel();
@@ -10459,6 +10465,7 @@ mod tests {
             elevation_grant: af_protocol::policy::ElevationGrant::Owner,
             initiator_kind: UsageInitiatorKind::Owner,
             improvement_phase: Some(&ctx.phase),
+            general_doc_project_id: None,
             code_scope_cwd: isolated.code_scope(),
         };
         let (_cancel_tx, mut cancel_rx) = oneshot::channel();

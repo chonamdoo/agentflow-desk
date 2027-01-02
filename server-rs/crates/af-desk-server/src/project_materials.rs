@@ -49,6 +49,10 @@ const GENERAL_DOC_MAX_ENTRIES: usize = 2_000;
 const IGNORED_GENERAL_DOC_DIRS: &[&str] = &[
     ".git",
     ".agent-flow",
+    ".claude",
+    ".codex",
+    ".gemini",
+    ".agents",
     ".hg",
     ".svn",
     ".ssh",
@@ -1129,16 +1133,81 @@ fn is_ignored_general_doc_dir(segment: &str) -> bool {
 
 fn is_repo_instruction_doc(filename: &str) -> bool {
     matches!(
-        filename.trim().to_ascii_lowercase().as_str(),
-        "agents.md" | "claude.md"
+        fold_path_case(filename.trim()).as_str(),
+        "agents.md" | "claude.md" | "gemini.md" | "agents.override.md" | "claude.local.md"
     )
 }
 
+fn is_allowed_general_doc_extension(filename: &str) -> bool {
+    let Some(ext) = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+    else {
+        return false;
+    };
+    DOCUMENT_EXTENSIONS.contains(&ext.as_str()) || NOTES_EXTENSIONS.contains(&ext.as_str())
+}
+
 fn is_forbidden_general_doc_segment(segment: &str) -> bool {
-    is_protected_dir_segment(segment)
+    segment.starts_with('.')
+        || is_protected_dir_segment(segment)
         || is_ignored_general_doc_dir(segment)
         || is_forbidden_config_filename(segment)
         || crate::artifact_security::is_forbidden_secret_filename(segment)
+}
+
+fn read_pinned_general_doc_from_handle(
+    root_handle: &PinnedDirHandle,
+    canon_root: &Path,
+    scope: &ProtectedScope,
+    rel_posix: &str,
+) -> Result<Option<ReadMaterialSnapshot>, MaterialFsError> {
+    let (file, meta) =
+        open_pinned_material_file_no_follow(root_handle, canon_root, scope, rel_posix, |_| {})
+            .map_err(map_bundle_fs_error)?;
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_file()
+        || !crate::artifact_security::is_nlink_single(&meta)
+        || meta.len() > GENERAL_DOC_MAX_FILE_BYTES
+    {
+        return Ok(None);
+    }
+    let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+    let (mtime_nanos, mtime_rfc3339) = system_time_to_nanos_and_rfc3339(modified);
+    let mut buf =
+        Vec::with_capacity((meta.len() as usize).min(GENERAL_DOC_MAX_FILE_BYTES as usize));
+    file.take(GENERAL_DOC_MAX_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| MaterialFsError::Unavailable)?;
+    if buf.len() as u64 > GENERAL_DOC_MAX_FILE_BYTES {
+        return Ok(None);
+    }
+    let preview_text = utf8_prefix_safe(&buf);
+    let Some(ref text) = preview_text else {
+        return Ok(None);
+    };
+    let kind = classify_material_kind(rel_posix, Some(text.as_str()));
+    if !matches!(kind, MaterialKind::Document | MaterialKind::Notes) {
+        return Ok(None);
+    }
+    let sha256 = format_sha256_lower_hex(&Sha256::digest(&buf));
+    let title = derive_title(rel_posix, Some(text.as_str()));
+    let excerpt = sanitize_plain_text(text, MAX_EXCERPT_CHARS);
+    Ok(Some(ReadMaterialSnapshot {
+        rel_path: rel_posix.to_string(),
+        title,
+        kind,
+        size_bytes: buf.len() as u64,
+        mtime_nanos,
+        mtime_rfc3339,
+        sha256,
+        excerpt,
+        truncated: false,
+        preview_available: true,
+        content: preview_text,
+        binary: None,
+    }))
 }
 
 fn collect_allowed_general_doc_materials(
@@ -1155,9 +1224,6 @@ fn collect_allowed_general_doc_materials(
     let mut stack: Vec<(PinnedDirHandle, String, usize)> = vec![(initial_dir, String::new(), 0)];
 
     while let Some((dir_handle, rel_prefix, depth)) = stack.pop() {
-        if depth > GENERAL_DOC_MAX_DEPTH {
-            continue;
-        }
         let remaining = GENERAL_DOC_MAX_ENTRIES.saturating_sub(visited);
         if remaining == 0 {
             break;
@@ -1188,6 +1254,9 @@ fn collect_allowed_general_doc_materials(
             }
             match entry.kind {
                 DirEntryKind::Directory => {
+                    if depth >= GENERAL_DOC_MAX_DEPTH {
+                        continue;
+                    }
                     let Ok(child_dir) = dir_handle.open_child_dir_no_follow(seg) else {
                         continue;
                     };
@@ -1200,7 +1269,9 @@ fn collect_allowed_general_doc_materials(
                     stack.push((child_dir, rel_posix, depth + 1));
                 }
                 DirEntryKind::RegularFile => {
-                    if is_repo_instruction_doc(seg) || entry.size_bytes > GENERAL_DOC_MAX_FILE_BYTES
+                    if is_repo_instruction_doc(seg)
+                        || !is_allowed_general_doc_extension(seg)
+                        || entry.size_bytes > GENERAL_DOC_MAX_FILE_BYTES
                     {
                         continue;
                     }
@@ -1215,42 +1286,26 @@ fn collect_allowed_general_doc_materials(
     let mut blocks = Vec::new();
     let mut total_bytes = 0usize;
     for (rel_posix, _) in candidates {
-        if blocks.len() >= GENERAL_DOC_MAX_FILES || total_bytes >= GENERAL_DOC_MAX_TOTAL_BYTES {
+        if blocks.len() >= GENERAL_DOC_MAX_FILES {
             break;
         }
-        let Ok((_, meta)) = open_pinned_material_file_no_follow(
-            &root_handle,
-            &canon_root,
-            &scope,
-            &rel_posix,
-            |_| {},
-        ) else {
-            continue;
-        };
-        if !crate::artifact_security::is_nlink_single(&meta)
-            || meta.len() > GENERAL_DOC_MAX_FILE_BYTES
-        {
-            continue;
-        }
-        let Ok(snap) = read_safe_material_from_pinned_root_with_hook(
-            &root_handle,
-            &canon_root,
-            &scope,
-            &rel_posix,
-            |_| {},
-        ) else {
-            continue;
-        };
-        if snap.content.is_none() {
-            continue;
-        }
-        let block = turn_input::render_material_block(&snap);
-        if total_bytes.saturating_add(block.len()) > GENERAL_DOC_MAX_TOTAL_BYTES
-            && !blocks.is_empty()
-        {
+        let sep_len: usize = if blocks.is_empty() { 0 } else { 2 };
+        if GENERAL_DOC_MAX_TOTAL_BYTES.saturating_sub(total_bytes) < sep_len.saturating_add(256) {
             break;
         }
-        total_bytes = total_bytes.saturating_add(block.len());
+        let Ok(Some(snap)) =
+            read_pinned_general_doc_from_handle(&root_handle, &canon_root, &scope, &rel_posix)
+        else {
+            continue;
+        };
+        let block = turn_input::render_general_doc_material_block(&snap);
+        let next_total = total_bytes
+            .saturating_add(sep_len)
+            .saturating_add(block.len());
+        if next_total > GENERAL_DOC_MAX_TOTAL_BYTES {
+            continue;
+        }
+        total_bytes = next_total;
         blocks.push(block);
     }
 

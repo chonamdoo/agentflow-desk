@@ -199,10 +199,11 @@ pub trait DecisionMetricsExt {
         selected_index: Option<i64>,
         selected_is_recommended: Option<bool>,
     ) -> Result<bool, DbError>;
-    fn latest_unreverted_selected_decision_card(
+    fn latest_selected_decision_card_since(
         &self,
         card_keys: &[String],
-    ) -> Result<Option<String>, DbError>;
+        since_ms: i64,
+    ) -> Result<Option<(String, bool)>, DbError>;
     fn record_decision_card_revert(
         &self,
         card_key: &str,
@@ -283,25 +284,28 @@ impl DecisionMetricsExt for DbHandle {
         })
     }
 
-    fn latest_unreverted_selected_decision_card(
+    fn latest_selected_decision_card_since(
         &self,
         card_keys: &[String],
-    ) -> Result<Option<String>, DbError> {
+        since_ms: i64,
+    ) -> Result<Option<(String, bool)>, DbError> {
         if card_keys.is_empty() {
             return Ok(None);
         }
         let keys_json = serde_json::to_string(card_keys)?;
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT card_key
+                "SELECT card_key, (reverted_at IS NOT NULL)
                  FROM decision_card_metrics
                  WHERE card_key IN (SELECT value FROM json_each(?1))
                    AND selected_at IS NOT NULL
-                   AND reverted_at IS NULL
+                   AND selected_at >= ?2
                  ORDER BY selected_at DESC, rowid DESC
                  LIMIT 1",
             )?;
-            let mut rows = stmt.query_map([keys_json], |r| r.get::<_, String>(0))?;
+            let mut rows = stmt.query_map(params![keys_json, since_ms], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+            })?;
             Ok(rows.next().transpose()?)
         })
     }

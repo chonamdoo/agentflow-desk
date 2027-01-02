@@ -25,12 +25,13 @@ impl DeskDb {
         )
     }
 
-    pub fn latest_unreverted_selected_decision_card(
+    pub fn latest_selected_decision_card_since(
         &self,
         card_keys: &[String],
-    ) -> Result<Option<String>, DbError> {
+        since_ms: i64,
+    ) -> Result<Option<(String, bool)>, DbError> {
         self.handle
-            .latest_unreverted_selected_decision_card(card_keys)
+            .latest_selected_decision_card_since(card_keys, since_ms)
     }
 
     pub fn record_decision_card_revert(

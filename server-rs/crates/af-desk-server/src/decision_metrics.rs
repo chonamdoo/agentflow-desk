@@ -551,19 +551,28 @@ fn session_decision_card_keys(db: &DeskDb, session_id: &str) -> Vec<String> {
     keys
 }
 
-pub fn record_session_revert(db: &DeskDb, enabled: bool, session_id: &str) -> bool {
+pub fn record_session_revert(
+    db: &DeskDb,
+    enabled: bool,
+    session_id: &str,
+    target_cp_ms: i64,
+) -> bool {
     if !enabled {
         return false;
     }
     let card_keys = session_decision_card_keys(db, session_id);
-    let card_key = match db.latest_unreverted_selected_decision_card(&card_keys) {
-        Ok(Some(key)) => key,
-        Ok(None) => return false,
-        Err(err) => {
-            eprintln!("decision metrics: revert lookup failed: {err}");
-            return false;
-        }
-    };
+    let (card_key, already_reverted) =
+        match db.latest_selected_decision_card_since(&card_keys, target_cp_ms) {
+            Ok(Some(found)) => found,
+            Ok(None) => return false,
+            Err(err) => {
+                eprintln!("decision metrics: revert lookup failed: {err}");
+                return false;
+            }
+        };
+    if already_reverted {
+        return false;
+    }
     match db.record_decision_card_revert(&card_key, now_millis()) {
         Ok(updated) => updated,
         Err(err) => {

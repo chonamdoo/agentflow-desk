@@ -5147,10 +5147,19 @@ async fn run_restore(
         .map_err(|(s, c, m)| RouteErr::json(s, c, m))?;
 
     let metrics_enabled = crate::decision_metrics::is_enabled();
-    if metrics_enabled {
+    if metrics_enabled
+        && (!restored.is_empty() || !deleted.is_empty())
+        && let Ok(target_dt) = chrono::DateTime::parse_from_rfc3339(&target_cp.created_at)
+    {
         let sid_metrics = sid.to_string();
+        let target_cp_ms = target_dt.timestamp_millis();
         let _ = run_db(ctx.db, move |db| {
-            crate::decision_metrics::record_session_revert(db, metrics_enabled, &sid_metrics);
+            crate::decision_metrics::record_session_revert(
+                db,
+                metrics_enabled,
+                &sid_metrics,
+                target_cp_ms,
+            );
             Ok(())
         })
         .await;

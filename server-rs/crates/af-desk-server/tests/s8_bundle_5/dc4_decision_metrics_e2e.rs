@@ -864,17 +864,29 @@ async fn run_session_select_and_restore(server: &ChildServer) -> (String, PathBu
     server.wait_session_settled(&sid).await;
     server.wait_checkpoint_count(&sid, 2).await;
 
-    server.write_turn_provider(&codex_reply_lines("적용했습니다"));
-    let (st, sent) = server
+    server.write_turn_provider(&card_reply_lines());
+    let (st, sent_b) = server
         .request(
             Method::POST,
             &format!("/api/sessions/{sid}/messages"),
             json!({ "text": "Option A" }),
         )
         .await;
-    assert!(st.is_success(), "{sent}");
+    assert!(st.is_success(), "{sent_b}");
     server.wait_session_settled(&sid).await;
     server.wait_checkpoint_count(&sid, 3).await;
+
+    server.write_turn_provider(&codex_reply_lines("적용했습니다"));
+    let (st, sent_b_pick) = server
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            json!({ "text": "Option A" }),
+        )
+        .await;
+    assert!(st.is_success(), "{sent_b_pick}");
+    server.wait_session_settled(&sid).await;
+    server.wait_checkpoint_count(&sid, 4).await;
     fs::write(repo.join("README.md"), "after-accept\n").expect("modify readme");
     (sid, repo)
 }
@@ -883,7 +895,7 @@ async fn run_session_select_and_restore(server: &ChildServer) -> (String, PathBu
 async fn t_met_wiring_checkpoint_restore_records_single_revert_and_class_b_off_records_none() {
     let on = ChildServer::start(false).await;
     let (sid, repo) = run_session_select_and_restore(&on).await;
-    assert_eq!(on.metric_rows(), 1);
+    assert_eq!(on.metric_rows(), 2);
     assert_eq!(on.reverted_rows(), 0);
     assert_eq!(on.summary_reverted_count(), 0);
 
@@ -908,6 +920,35 @@ async fn t_met_wiring_checkpoint_restore_records_single_revert_and_class_b_off_r
     assert_eq!(bad_st, StatusCode::BAD_REQUEST, "{bad_body}");
     assert_eq!(on.reverted_rows(), 0);
 
+    let (cp_st, cp_body) = on
+        .request(
+            Method::GET,
+            &format!("/api/sessions/{sid}/checkpoints"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(cp_st, StatusCode::OK, "{cp_body}");
+    let latest_cp_idx = cp_body["checkpoints"]
+        .as_array()
+        .and_then(|arr| arr.last())
+        .and_then(|c| c["index"].as_i64())
+        .expect("latest cp index");
+    let (later_st, later_body) = on
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{sid}/restore"),
+            json!({ "index": latest_cp_idx }),
+        )
+        .await;
+    assert_eq!(later_st, StatusCode::OK, "{later_body}");
+    assert_eq!(
+        on.reverted_rows(),
+        0,
+        "restoring to a checkpoint after selection must not record a revert"
+    );
+    assert_eq!(on.summary_reverted_count(), 0);
+
+    fs::write(repo.join("README.md"), "after-accept-1\n").expect("modify readme 1");
     let (st, restored) = on
         .request(
             Method::POST,
@@ -923,6 +964,18 @@ async fn t_met_wiring_checkpoint_restore_records_single_revert_and_class_b_off_r
     assert_eq!(on.reverted_rows(), 1);
     assert_eq!(on.summary_reverted_count(), 1);
 
+    let (st_empty, restored_empty) = on
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{sid}/restore"),
+            json!({ "index": 0 }),
+        )
+        .await;
+    assert_eq!(st_empty, StatusCode::OK, "{restored_empty}");
+    assert_eq!(on.reverted_rows(), 1);
+    assert_eq!(on.summary_reverted_count(), 1);
+
+    fs::write(repo.join("README.md"), "after-accept-2\n").expect("modify readme 2");
     let (st_dup, restored_dup) = on
         .request(
             Method::POST,
@@ -931,15 +984,23 @@ async fn t_met_wiring_checkpoint_restore_records_single_revert_and_class_b_off_r
         )
         .await;
     assert_eq!(st_dup, StatusCode::OK, "{restored_dup}");
-    assert_eq!(on.reverted_rows(), 1);
+    assert_eq!(
+        fs::read_to_string(repo.join("README.md")).expect("readme 2"),
+        "baseline\n"
+    );
+    assert_eq!(
+        on.reverted_rows(),
+        1,
+        "second restore after two selected cards must not fall back to earlier card"
+    );
     assert_eq!(on.summary_reverted_count(), 1);
 
     let (sum_st, summary) = on
         .request(Method::GET, "/api/decision-metrics/summary", Value::Null)
         .await;
     assert_eq!(sum_st, StatusCode::OK, "{summary}");
-    assert_eq!(summary["cardCount"], 1, "{summary}");
-    assert_eq!(summary["selectedCount"], 1, "{summary}");
+    assert_eq!(summary["cardCount"], 2, "{summary}");
+    assert_eq!(summary["selectedCount"], 2, "{summary}");
     let keys: std::collections::BTreeSet<&str> = summary
         .as_object()
         .expect("summary object")

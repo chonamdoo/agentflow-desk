@@ -1299,7 +1299,34 @@ async fn codebase_gardener_general_project_reads_allowed_docs_and_blocks_escapes
     )
     .expect("write .env");
     fs::write(general_dir.join("server.pem"), "SECRET_PEM_SENTINEL_5250\n").expect("write pem");
+    fs::create_dir_all(general_dir.join(".claude")).expect("create .claude dir");
     fs::write(general_dir.join("AGENTS.md"), "REPO_INSTR_SENTINEL_5250\n").expect("write AGENTS");
+    fs::write(
+        general_dir.join("GEMINI.md"),
+        "GEMINI_INSTR_SENTINEL_5250\n",
+    )
+    .expect("write GEMINI");
+    fs::write(
+        general_dir.join("AGENTS.override.md"),
+        "AGENTS_OVERRIDE_SENTINEL_5250\n",
+    )
+    .expect("write AGENTS.override");
+    fs::write(
+        general_dir.join("CLAUDE.local.md"),
+        "CLAUDE_LOCAL_MD_SENTINEL_5250\n",
+    )
+    .expect("write CLAUDE.local");
+    fs::write(general_dir.join("script.py"), "PY_CODE_SENTINEL_5250\n").expect("write py");
+    fs::write(
+        general_dir.join("config.json"),
+        "{\"secret\":\"JSON_DATA_SENTINEL_5250\"}\n",
+    )
+    .expect("write config.json");
+    fs::write(
+        general_dir.join(".claude/settings.local.json"),
+        "{\"token\":\"CLAUDE_LOCAL_SENTINEL_5250\"}\n",
+    )
+    .expect("write claude local");
     fs::write(
         general_dir.join(".git/config"),
         "GIT_CONFIG_SENTINEL_5250\n",
@@ -1554,6 +1581,14 @@ async fn codebase_gardener_general_project_reads_allowed_docs_and_blocks_escapes
         "missing project_material block: {captured}"
     );
     assert!(
+        captured.contains("Read-only general project reference documents"),
+        "missing auto-collected header: {captured}"
+    );
+    assert!(
+        !captured.contains("that the user attached to this request"),
+        "auto-collected general docs must not claim user attachment"
+    );
+    assert!(
         captured.contains("ALLOWED_GUIDE_SENTINEL_5250"),
         "missing allowed guide doc: {captured}"
     );
@@ -1565,6 +1600,12 @@ async fn codebase_gardener_general_project_reads_allowed_docs_and_blocks_escapes
         "SECRET_ENV_SENTINEL_5250",
         "SECRET_PEM_SENTINEL_5250",
         "REPO_INSTR_SENTINEL_5250",
+        "GEMINI_INSTR_SENTINEL_5250",
+        "AGENTS_OVERRIDE_SENTINEL_5250",
+        "CLAUDE_LOCAL_MD_SENTINEL_5250",
+        "PY_CODE_SENTINEL_5250",
+        "JSON_DATA_SENTINEL_5250",
+        "CLAUDE_LOCAL_SENTINEL_5250",
         "GIT_CONFIG_SENTINEL_5250",
         "OUTSIDE_SYMLINK_SENTINEL_5250",
         "HARDLINK_SENTINEL_5250",
