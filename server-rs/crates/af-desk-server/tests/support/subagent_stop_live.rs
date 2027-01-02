@@ -289,6 +289,15 @@ fn write_executable(path: &Path, body: &str) {
 }
 
 async fn create_claude_session(server: &IsolatedServer, autonomy: &str, text: &str) -> String {
+    create_session(server, "claude", autonomy, text).await
+}
+
+async fn create_session(
+    server: &IsolatedServer,
+    provider: &str,
+    autonomy: &str,
+    text: &str,
+) -> String {
     let workspace = server.root.join("workspace");
     fs::create_dir_all(&workspace).expect("mkdir workspace");
     let (st, body) = send_http(
@@ -298,7 +307,7 @@ async fn create_claude_session(server: &IsolatedServer, autonomy: &str, text: &s
         Some(TEST_TOKEN),
         Some(&json!({
             "cwd": workspace,
-            "provider": "claude",
+            "provider": provider,
             "role": "worker",
             "autonomy": autonomy,
             "text": text,
@@ -1230,46 +1239,51 @@ async fn claude_below_min_version_non_local_agent_and_non_stdio_stay_observe_onl
     .await;
     let _ = fs::remove_file(server.root.join("release"));
 
-    let auto_cli = server.root.join("fake-claude-auto");
+    let cli = server.root.join("fake-claude-local");
     write_executable(
-        &auto_cli,
+        &cli,
         &fake_claude_script("2.1.353 (Claude Code)", "stop_immediately", "local_agent"),
     );
-    server.srv.set_test_provider_bin(Some(auto_cli));
-    let sid_auto = create_claude_session(&server, "auto", "Auto mode no stdin").await;
-    let (_, snap_auto) = wait_for_children_with_conn(
-        port,
-        &sid_auto,
-        TEST_TOKEN,
-        Some(&obs_conn),
-        &[("child1", "in_progress")],
-        false,
-    )
-    .await;
-    let c1_auto = find_child(&snap_auto, "child1").expect("auto child1");
-    assert!(c1_auto.get("controllable").is_none() && c1_auto.get("controlId").is_none());
-    let (st, auto_reply) = send_http_with_conn(
-        port,
-        "POST",
-        &format!("/api/sessions/{sid_auto}/subagents/stop"),
-        Some(TEST_TOKEN),
-        Some(&obs_conn),
-        Some(&json!({"itemId": c1_auto["id"], "controlId": "unissued"})),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CONFLICT, "{auto_reply}");
-    assert_eq!(auto_reply["error"]["code"], "subagent_not_controllable");
-    assert!(!server.root.join("stop_requests.jsonl").exists());
-
-    fs::write(server.root.join("release"), "go").expect("release auto");
-    wait_for_children(
-        port,
-        &sid_auto,
-        TEST_TOKEN,
-        &[("child1", "completed")],
-        true,
-    )
-    .await;
+    server.srv.set_test_provider_bin(Some(cli));
+    for (autonomy, expected, error) in [
+        ("auto", StatusCode::CONFLICT, "subagent_stale"),
+        ("full", StatusCode::CONFLICT, "subagent_not_controllable"),
+        ("read_only", StatusCode::FORBIDDEN, "forbidden"),
+    ] {
+        let sid = create_claude_session(&server, autonomy, "Local agent").await;
+        let (_, snap) = if autonomy == "auto" {
+            wait_for_controllable(port, &sid, TEST_TOKEN, &obs_conn, &["child1"]).await
+        } else {
+            wait_for_children_with_conn(
+                port,
+                &sid,
+                TEST_TOKEN,
+                Some(&obs_conn),
+                &[("child1", "in_progress")],
+                false,
+            )
+            .await
+        };
+        let child = find_child(&snap, "child1").expect("local child");
+        if autonomy != "auto" {
+            assert!(child.get("controllable").is_none() && child.get("controlId").is_none());
+        }
+        let (st, reply) = send_http_with_conn(
+            port,
+            "POST",
+            &format!("/api/sessions/{sid}/subagents/stop"),
+            Some(TEST_TOKEN),
+            Some(&obs_conn),
+            Some(&json!({"itemId": child["id"], "controlId": "unissued"})),
+        )
+        .await;
+        assert_eq!(st, expected, "{reply}");
+        assert_eq!(reply["error"]["code"], error);
+        assert!(!server.root.join("stop_requests.jsonl").exists());
+        fs::write(server.root.join("release"), "go").expect("release local");
+        wait_for_children(port, &sid, TEST_TOKEN, &[("child1", "completed")], true).await;
+        fs::remove_file(server.root.join("release")).unwrap();
+    }
 
     drop(obs_ws);
     server.stop().await;
@@ -2082,4 +2096,113 @@ async fn ws_connection_id_binding_blocks_cross_client_theft_missing_header_and_w
     drop(mobile_ws_a);
     drop(mobile_ws_b);
     server.stop().await;
+}
+
+#[path = "../fixtures/grok_subagent_stop.rs"]
+mod grok_subagent_stop;
+
+#[tokio::test]
+async fn grok_stops_only_the_selected_teammate_on_a_verified_connection() {
+    for kind in [
+        "cancelled",
+        "already_finished",
+        "not_found",
+        "unsupported",
+        "disconnected",
+    ] {
+        let server = IsolatedServer::start(kind).await;
+        let port = server.port();
+        let cli = server.root.join("grok");
+        fs::write(server.root.join("outcome"), kind).unwrap();
+        write_executable(&cli, grok_subagent_stop::SCRIPT);
+        server.srv.set_test_provider_bin(Some(cli));
+        let writer = pair_device(port, "writer", "mobile:standard").await;
+        let reader = pair_device(port, "reader", "mobile:readonly").await;
+        let (_ws, conn) = connect_ws(port, &writer.token).await;
+        let sid = create_session(&server, "grok", "supervised", "Run two teammates").await;
+        let running = [("child1", "in_progress"), ("child2", "in_progress")];
+        let (_, snap) =
+            wait_for_children_with_conn(port, &sid, &writer.token, Some(&conn), &running, false)
+                .await;
+        assert!(find_child(&snap, "orphan").is_none());
+        let a = find_child(&snap, "child1").unwrap();
+        let b = find_child(&snap, "child2").unwrap();
+        let path = format!("/api/sessions/{sid}/subagents/stop");
+        let body =
+            json!({"itemId":a["id"], "controlId":a["controlId"].as_str().unwrap_or("invalid")});
+        let (denied, _) = send_http_with_conn(
+            port,
+            "POST",
+            &path,
+            Some(&reader.token),
+            Some(&conn),
+            Some(&body),
+        )
+        .await;
+        assert_eq!(denied, StatusCode::FORBIDDEN);
+        assert!(!server.root.join("stops").exists());
+        let (code, reply) = send_http_with_conn(
+            port,
+            "POST",
+            &path,
+            Some(&writer.token),
+            Some(&conn),
+            Some(&body),
+        )
+        .await;
+        if kind == "unsupported" {
+            assert!(a.get("controlId").is_none() && b.get("controlId").is_none());
+            assert_eq!(code, StatusCode::CONFLICT, "{reply}");
+            assert_eq!(reply["error"]["code"], "subagent_not_controllable");
+        } else {
+            assert_ne!(a["controlId"], b["controlId"]);
+            assert_eq!(code, StatusCode::ACCEPTED, "{reply}");
+            assert_eq!(
+                reply["status"],
+                if kind == "cancelled" {
+                    "requested"
+                } else {
+                    "unknown"
+                }
+            );
+            let active = if kind == "cancelled" {
+                "cancelled"
+            } else {
+                "in_progress"
+            };
+            wait_for_children(
+                port,
+                &sid,
+                TEST_TOKEN,
+                &[("child1", active), ("child2", "in_progress")],
+                false,
+            )
+            .await;
+        }
+        fs::write(server.root.join("release"), "go").unwrap();
+        let final_a = if kind == "cancelled" {
+            "cancelled"
+        } else {
+            "completed"
+        };
+        let (_, done) = wait_for_children(
+            port,
+            &sid,
+            TEST_TOKEN,
+            &[("child1", final_a), ("child2", "completed")],
+            true,
+        )
+        .await;
+        assert!(done["items"].to_string().contains("leader finished"));
+        let log = fs::read_to_string(server.root.join("stops")).unwrap_or_default();
+        if matches!(kind, "unsupported" | "disconnected") {
+            assert!(log.is_empty());
+        } else {
+            assert_eq!(
+                serde_json::from_str::<Value>(&log).unwrap(),
+                json!(["_x.ai/subagent/cancel",{"sessionId":"lead","subagentId":"child1"}])
+            );
+        }
+        server.stop().await;
+    }
 }

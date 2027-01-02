@@ -851,7 +851,7 @@ impl crate::personal_drafts::DraftAccess for DraftGrant {
         let generation = issued.principal.generation(&issued.b2, &issued.binding);
         let missing = match &issued.principal {
             Principal::Mobile(id) => {
-                generation.is_none() && !issued.b2.live_mobile_device_ids().contains(id)
+                generation.is_none() && !issued.b2.live_cds_mobile_device_ids().contains(id)
             }
             Principal::Attach(_) => generation.is_none(),
             Principal::Local => false,

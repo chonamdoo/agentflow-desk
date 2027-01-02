@@ -235,6 +235,7 @@ fn fixed_step(step: &Value) -> bool {
             | "bounded_repair"
             | "ai"
             | "delegate_af"
+            | "effect_send"
             | "code"
             | "review"
             | "ask_owner"
@@ -252,7 +253,14 @@ fn branch_dependencies(steps: &[Value]) -> Vec<(usize, &Value)> {
         let kind = jstr(step, "kind");
         let handoff = matches!(
             kind,
-            "bot_turn" | "code" | "bounded_repair" | "ai" | "review" | "ask_owner" | "delegate_af"
+            "bot_turn"
+                | "code"
+                | "bounded_repair"
+                | "ai"
+                | "review"
+                | "ask_owner"
+                | "delegate_af"
+                | "effect_send"
         );
         let writes_key = kind != "decide_rule"
             && step["outputKey"]

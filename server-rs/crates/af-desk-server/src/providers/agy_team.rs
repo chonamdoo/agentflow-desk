@@ -633,7 +633,7 @@ impl Mate {
             description: Some(Arc::from(self.name.as_str())),
             summary: text.map(Arc::from),
             stats: (!stats.is_empty()).then_some(stats),
-            claude_stop_task_id: None,
+            stop_task_id: None,
             member: Box::new(SubagentMember {
                 model: self.model.clone().or_else(|| self.record.model.clone()),
                 lead: Some(place.lead.clone()),

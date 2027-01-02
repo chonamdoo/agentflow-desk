@@ -4075,13 +4075,24 @@ async fn state_model_cli_enforces_fail_closed_hmac_signing_and_zero_secret_expos
 
 #[cfg(unix)]
 #[tokio::test]
-async fn subagent_stop_real_server_journey_stops_only_target_claude_child() {
+async fn subagent_stop_real_server_journey_stops_only_target_child() {
+    #[path = "../../af-desk-server/tests/fixtures/grok_subagent_stop.rs"]
+    mod grok_subagent_stop;
+
+    stop_one_child("grok", Some(grok_subagent_stop::SCRIPT), false).await;
+    stop_one_child("grok", Some(grok_subagent_stop::SCRIPT), true).await;
+    stop_one_child("claude", None, false).await;
+}
+
+#[cfg(unix)]
+async fn stop_one_child(provider: &str, acp: Option<&str>, class_b_off: bool) {
     use std::os::unix::fs::PermissionsExt;
 
     use af_journey_runner::sandbox::{OutOfProcessSandbox, SandboxLaunchConfig};
 
     let cfg = SandboxLaunchConfig {
         label: "subagent-stop-1747".to_string(),
+        class_b_off,
         paths: ensure_paths(),
         ..SandboxLaunchConfig::default()
     };
@@ -4090,11 +4101,16 @@ async fn subagent_stop_real_server_journey_stops_only_target_claude_child() {
         .expect("launch real af-desk-server");
     let bin_dir = sandbox.path("bin");
     fs::create_dir_all(&bin_dir).expect("mkdir bin");
-    let claude_bin = bin_dir.join("claude");
-    let stop_log = sandbox.path("stop_requests.jsonl");
-    let release_file = sandbox.path("release");
-    let script = format!(
-        r#"#!/bin/sh
+    let cli = bin_dir.join(provider);
+    let stop_log = bin_dir.join("stops");
+    let release_file = bin_dir.join("release");
+    let script = if let Some(script) = acp {
+        let outcome = if class_b_off { "disabled" } else { "cancelled" };
+        fs::write(bin_dir.join("outcome"), outcome).expect("set outcome");
+        script.to_string()
+    } else {
+        format!(
+            r#"#!/bin/sh
 if [ "$1" = "--version" ]; then
     echo '2.1.353 (Claude Code)'
     exit 0
@@ -4123,11 +4139,12 @@ printf '%s\n' '{{"type":"system","subtype":"task_notification","task_id":"task-c
 printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"Parent ok"}}]}}'
 printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"Parent ok","session_id":"claude-j-1"}}'
 "#,
-        release = release_file.display(),
-        log = stop_log.display(),
-    );
-    fs::write(&claude_bin, script).expect("write fake claude");
-    fs::set_permissions(&claude_bin, fs::Permissions::from_mode(0o700)).expect("chmod claude");
+            release = release_file.display(),
+            log = stop_log.display(),
+        )
+    };
+    fs::write(&cli, script).expect("write fake CLI");
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).expect("chmod CLI");
 
     let workspace = sandbox.path("workspace");
     fs::create_dir_all(&workspace).expect("mkdir workspace");
@@ -4138,7 +4155,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
             "/api/sessions",
             Some(json!({
                 "cwd": workspace,
-                "provider": "claude",
+                "provider": provider,
                 "role": "worker",
                 "autonomy": "supervised",
                 "text": "Run two parallel children"
@@ -4148,6 +4165,42 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
         .expect("create session");
     assert_eq!(st, S::CREATED, "{created}");
     let sid = created["sessionId"].as_str().expect("sid").to_string();
+
+    if class_b_off {
+        let (status, snapshot) = sandbox
+            .request(M::GET, "/api/snapshot", None)
+            .await
+            .unwrap();
+        assert_eq!(status, S::OK);
+        let caps = &snapshot["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == provider)
+            .unwrap()["capabilities"];
+        assert_eq!(caps["liveSubagentStream"], false);
+        assert_eq!(caps["subagentStop"], false);
+        fs::write(&release_file, "go").unwrap();
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let (_, snap) = sandbox
+                    .request(M::GET, &format!("/api/sessions/{sid}/snapshot"), None)
+                    .await
+                    .unwrap();
+                if snap["session"]["status"] == "idle"
+                    && snap["items"].to_string().contains("leader finished")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("leader completed with Class B off");
+        assert!(!bin_dir.join("probe").exists() && !stop_log.exists());
+        sandbox.shutdown().await;
+        return;
+    }
 
     let find_child = |snap: &Value, id: &str| -> Option<Value> {
         snap["items"]
@@ -4389,10 +4442,16 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
         .map(|l| serde_json::from_str(l).expect("parse log line"))
         .collect();
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0]["type"], "control_request");
-    assert_eq!(entries[0]["request"]["subtype"], "stop_task");
-    assert_eq!(entries[0]["request"]["task_id"], "task-child1");
-
+    if acp.is_some() {
+        assert_eq!(
+            entries[0],
+            json!(["_x.ai/subagent/cancel", {"sessionId": "lead", "subagentId": "child1"}])
+        );
+    } else {
+        assert_eq!(entries[0]["type"], "control_request");
+        assert_eq!(entries[0]["request"]["subtype"], "stop_task");
+        assert_eq!(entries[0]["request"]["task_id"], "task-child1");
+    }
     sandbox.shutdown().await;
 }
 
