@@ -16,7 +16,7 @@
 |---|---|---|
 | F1 | PM의 `afdesk_pm` 도구는 5개이며 하위 에이전트 도구가 없다 | `orchestration/pm_mcp.rs:37-44`, `CONTRACTS.md` §18.4 |
 | F2 | 위임 사다리 `DirectAnswer → ReadOnlySubagent → SingleWorker → ParallelBoard`가 있으나, 호출부가 모두 `code_change: true`로 불러 `ReadOnlySubagent`에 도달하지 않는다 | `orchestration/escalation.rs`, `pm_mcp.rs:1210`·`:1228`·`:1336`·`:1619` |
-| F3 | 작성 시점(`ee2d396c`) 기준 역할 세션(orchestrator·pm)의 도구 프로필은 읽기 전용이었고 claude는 `Read,Grep,Glob`만, codex는 읽기 전용 샌드박스를 썼다. **`#5015` 이후** claude·codex·grok(및 agy 코드) 역할 세션 모두 읽기 전용 웹 검색·가져오기를 허용하고 쓰기·셸·MCP는 계속 차단한다 | `session_runner.rs:211`, `providers/claude.rs:836-851`, `providers/codex.rs:255-258`, `#5015` |
+| F3 | 작성 시점(`ee2d396c`) 기준 역할 세션(orchestrator·pm)의 도구 프로필은 읽기 전용이었고 claude는 `Read,Grep,Glob`만, codex는 읽기 전용 샌드박스를 썼다. **`#5015` 이후** claude·codex·grok(및 agy 코드) 역할 세션 모두 읽기 전용 웹 검색·가져오기를 허용한다. 쓰기·편집·삭제와 외부 설치 MCP는 차단하고 서버가 붙이는 제품 MCP(`afdesk_pm`, 스킬 MCP 등)는 유지한다. 셸은 Claude·Grok·agy에서 막고 Codex는 `--sandbox read-only` 안에서 허용한다 | `session_runner.rs:211`, `providers/claude.rs:836-851`, `providers/codex.rs:255-258`, `#5015` |
 | F4 | 봇에는 프로바이더 무관 하위 에이전트 실행기가 이미 있다. 슬롯마다 `harness`·`model`·`account_id`를 고르고, 최대 3개, 깊이 1, 읽기 전용이다 | `af-desk-db/src/read_bots.rs:195-215`, `bot_chat_runner.rs:3675`·`:5570`·`:5914` |
 | F5 | agy 봇은 하위 에이전트 위임을 응답 글이 아니라 Desk MCP 도구 `delegate_subagents`로만 요청한다 | `agy_routing.rs:37`, ADR-0011, ADR-0028 T3 |
 | F6 | agy PM 턴에는 `afdesk_pm`을 붙이지 않는다. agy 1.5.25가 읽기 전용 모드에서도 쓰기 도구를 실행해 도구 격리에 실패했다는 실측이 근거다 | `pm_runtime.rs:833`, ADR-0030 |
