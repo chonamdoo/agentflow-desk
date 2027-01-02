@@ -10,6 +10,10 @@ use super::{chat, denied, missing, owner_binding};
 use crate::channel_pairings::ct_eq_hex_64;
 use crate::personal_workflow::current;
 use af_desk_db_core::DbError;
+use af_desk_db_core::send_payload::{
+    has_control_or_crlf, is_safe_opaque_ref, normalize_channel_id, normalize_channel_text,
+    normalize_mail_body, normalize_recipient, normalize_text_body,
+};
 use af_desk_db_core::{append_event_on_conn, new_uuid, now_millis};
 use af_desk_db_core::{estop_epoch_on_conn, is_estop_on_conn};
 
@@ -378,6 +382,20 @@ CREATE TABLE IF NOT EXISTS personal_action_approvals (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS workflow_send_approvals (
+    run_id TEXT NOT NULL,
+    step_index INTEGER NOT NULL,
+    handoff_id TEXT UNIQUE NOT NULL,
+    action_id TEXT UNIQUE NOT NULL,
+    approval_id TEXT UNIQUE NOT NULL,
+    effect_id TEXT UNIQUE NOT NULL,
+    binding_json TEXT NOT NULL,
+    state_seq INTEGER,
+    state_sha256 TEXT,
+    lease_id TEXT UNIQUE,
+    closed INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(run_id,step_index)
+);
 CREATE INDEX IF NOT EXISTS personal_action_dedup_idx
     ON personal_action_approvals(owner, service_kind, account_id, effect_fingerprint, state);
 CREATE INDEX IF NOT EXISTS personal_action_conn_state_idx
@@ -481,67 +499,6 @@ fn canonicalize_json(value: &Value) -> Value {
     }
 }
 
-fn has_control_or_crlf(s: &str) -> bool {
-    s.chars().any(char::is_control)
-}
-
-fn is_safe_opaque_ref(s: &str, max_len: usize) -> bool {
-    !s.is_empty()
-        && s.len() <= max_len
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
-}
-
-fn normalize_text_body(
-    raw: &str,
-    max_bytes: usize,
-    field: &'static str,
-) -> Result<String, DbError> {
-    if raw.contains('\0') {
-        return Err(invalid_input(
-            "invalid_action_payload",
-            format!("{field} must not contain NUL"),
-        ));
-    }
-    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    if normalized.trim().is_empty() {
-        return Err(invalid_input(
-            "invalid_action_payload",
-            format!("{field} must be non-empty"),
-        ));
-    }
-    if normalized.len() > max_bytes {
-        return Err(invalid_input(
-            "payload_too_large",
-            format!("{field} exceeds maximum allowed size of {max_bytes} bytes"),
-        ));
-    }
-    Ok(normalized)
-}
-
-fn is_single_valid_email(addr: &str) -> bool {
-    if addr.is_empty()
-        || addr.len() > 320
-        || has_control_or_crlf(addr)
-        || addr.chars().any(|c| {
-            c.is_whitespace() || matches!(c, ',' | ';' | '<' | '>' | '"' | '\\' | '(' | ')')
-        })
-    {
-        return false;
-    }
-    let mut parts = addr.split('@');
-    let Some(local) = parts.next() else {
-        return false;
-    };
-    let Some(domain) = parts.next() else {
-        return false;
-    };
-    if parts.next().is_some() || local.is_empty() || domain.is_empty() {
-        return false;
-    }
-    domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.')
-}
-
 fn normalize_email_list(
     raw: &[String],
     min: usize,
@@ -556,14 +513,7 @@ fn normalize_email_list(
     }
     let mut set = BTreeSet::new();
     for entry in raw {
-        let trimmed = entry.trim().to_ascii_lowercase();
-        if !is_single_valid_email(&trimmed) {
-            return Err(invalid_input(
-                "invalid_action_payload",
-                format!("{field} contains an invalid recipient"),
-            ));
-        }
-        set.insert(trimmed);
+        set.insert(normalize_recipient(entry, field)?);
     }
     if set.len() < min {
         return Err(invalid_input(
@@ -709,7 +659,7 @@ pub fn normalize_action_payload(
                     "subject exceeds maximum allowed length of 500 bytes",
                 ));
             }
-            let body = normalize_text_body(&parsed.body, 32_768, "body")?;
+            let body = normalize_mail_body(&parsed.body)?;
             let reply_to_message_id = parsed
                 .reply_to_message_id
                 .map(|v| v.trim().to_string())
@@ -773,13 +723,7 @@ pub fn normalize_action_payload(
                     "workspaceId is invalid",
                 ));
             }
-            let channel_id = parsed.channel_id.trim().to_string();
-            if !is_safe_opaque_ref(&channel_id, 128) {
-                return Err(invalid_input(
-                    "invalid_action_payload",
-                    "channelId is invalid",
-                ));
-            }
+            let channel_id = normalize_channel_id(&parsed.channel_id)?;
             let thread_ts = parsed
                 .thread_ts
                 .map(|v| v.trim().to_string())
@@ -801,7 +745,7 @@ pub fn normalize_action_payload(
             {
                 return Err(invalid_input("invalid_action_payload", "botId is invalid"));
             }
-            let text = normalize_text_body(&parsed.text, 16_384, "text")?;
+            let text = normalize_channel_text(&parsed.text)?;
             let reconcile_scope = match thread_ts {
                 Some(ref ts) => format!("{channel_id}\t{ts}"),
                 None => channel_id.clone(),
@@ -1491,10 +1435,43 @@ fn load_action_row(
     })
 }
 
+fn check_send_lease(tx: &Connection, effect: &str, lease: &str, now: i64) -> Result<(), DbError> {
+    let definition: Option<(Option<String>, Option<String>)> = tx.query_row(
+        "SELECT d.definition_json, d.definition_sha256
+         FROM workflow_send_approvals w
+         LEFT JOIN workflow_runs r ON r.workflow_run_id=w.run_id
+         LEFT JOIN workflow_handoffs h ON h.workflow_run_id=r.workflow_run_id AND h.handoff_id=w.handoff_id
+         LEFT JOIN workflow_definitions d ON d.workflow_id=r.workflow_id AND d.bot_id=r.bot_id
+           AND d.version=r.definition_version AND d.definition_sha256=r.definition_sha256
+           AND r.current_step_index=w.step_index AND r.state_seq=w.state_seq
+           AND r.state_sha256=w.state_sha256 AND r.status='NEEDS_YOU' AND r.taint=0 AND r.authority_ceiling>1
+           AND h.state='consumed' AND h.deadline_at>?3 AND w.lease_id=?2 AND w.closed=0
+         WHERE w.effect_id=?1",
+        params![effect,lease,now],
+        |row| Ok((row.get(0)?,row.get(1)?)),
+    ).optional()?;
+    let allowed = match definition {
+        Some((Some(raw), Some(expected))) => sha256_hex(raw.as_bytes()) == expected,
+        Some(_) => false,
+        None => !lease.starts_with("wf_send_"),
+    };
+    if !allowed {
+        return Err(DbError::Conflict {
+            code: "workflow_send_stopped",
+            message: "Workflow send is no longer authorized".into(),
+        });
+    }
+    Ok(())
+}
+
 pub fn recover_personal_actions_on_boot_on_tx(
     tx: &Connection,
     boot: &str,
 ) -> Result<usize, DbError> {
+    tx.execute(
+        "UPDATE workflow_send_approvals SET closed=1 WHERE closed=0",
+        [],
+    )?;
     recover_stale_claimed_actions_on_tx(tx, boot, |_| false)
 }
 
@@ -2889,6 +2866,7 @@ impl crate::AccessDb<'_> {
             } else {
                 input.lease_id.clone()
             };
+            check_send_lease(tx, &rec.effect_id, &lease_id, now)?;
             consume_single_use_approval_on_tx(
                 tx,
                 &rec,
@@ -2966,6 +2944,8 @@ impl crate::AccessDb<'_> {
                         message: "Global E-Stop activated before external dispatch".into(),
                     },
                 ))
+            } else if let Err(err) = check_send_lease(tx, &rec.effect_id, lease_id, now) {
+                Some(("workflow_send_stopped", err))
             } else if now > rec.expires_at {
                 Some((
                     "approval_expired",

@@ -2,7 +2,7 @@ use af_desk_db::workflow_trials::compute_canonical_sha256;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub const TOOL_CATALOG_VERSION: i64 = 2;
+pub const TOOL_CATALOG_VERSION: i64 = 3;
 
 pub struct ToolDescriptor {
     pub tool_id: &'static str,
@@ -68,6 +68,13 @@ pub const CLOSED_TOOL_CATALOG: &[ToolDescriptor] = &[
         base_decision: "allow",
         trial_mode: "assumed",
         reason: Some("stage1_model_free_stub"),
+    },
+    ToolDescriptor {
+        tool_id: "personal.send",
+        action_class: Some("send"),
+        base_decision: "ask",
+        trial_mode: "simulated",
+        reason: Some("owner_approval_required"),
     },
     ToolDescriptor {
         tool_id: "af.delegate",
@@ -137,6 +144,7 @@ pub fn required_tool_for_step(step: &Value) -> Option<&'static str> {
         "review" => Some("model.review"),
         "ask_owner" => Some("owner.ask"),
         "delegate_af" => Some("af.delegate"),
+        "effect_send" => Some("personal.send"),
         "connector_read" => Some("model.read"),
         _ => None,
     }

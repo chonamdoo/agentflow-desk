@@ -5,6 +5,7 @@ pub mod handle;
 pub mod models;
 pub mod qa;
 pub mod search_index;
+pub mod send_payload;
 pub mod settings_rules;
 pub mod team_budget;
 pub mod types;
