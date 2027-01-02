@@ -79,9 +79,15 @@ fn resolve_mobile_device_session_id(ctx: &Batch2Context<'_>) -> Option<String> {
     {
         return Some(rest.trim().to_string());
     }
-    ctx.bearer_token
-        .and_then(|token| ctx.state.verify_cds_token(token))
-        .map(|v| v.session_id)
+    crate::auth::verified_mobile_device_for_ingress(
+        ctx.ingress_mode,
+        ctx.actor,
+        ctx.bearer_token,
+        |token| ctx.state.verify_cds_token(token),
+    )
+    .ok()
+    .flatten()
+    .map(|device| device.session_id)
 }
 
 fn resolve_login_owner_session(

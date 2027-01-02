@@ -190,6 +190,8 @@ pub struct Batch2State {
     pub limit_resume_policy_lock: Mutex<Option<Arc<tokio::sync::Mutex<()>>>>,
     pair_codes: Mutex<HashMap<String, PairCodeGrant>>,
     mobile_sessions: Mutex<HashMap<String, MobileSessionRecord>>,
+    encrypted_remote_hub:
+        Mutex<Option<Arc<Mutex<crate::encrypted_remote_ingress::EncryptedRemoteSessionHub>>>>,
     pending_expired_devices: Mutex<std::collections::HashSet<String>>,
     pending_revoked_cleanup: Mutex<RevokedCleanupState>,
     mobile_revoke_hook: Mutex<Option<MobileRevokeHook>>,
@@ -1078,22 +1080,52 @@ impl Batch2State {
         })
     }
 
+    pub fn attach_encrypted_remote_hub(
+        &self,
+        hub: Arc<Mutex<crate::encrypted_remote_ingress::EncryptedRemoteSessionHub>>,
+    ) {
+        if let Ok(mut guard) = self.encrypted_remote_hub.lock() {
+            *guard = Some(hub);
+        }
+    }
+
+    fn encrypted_remote_hub_handle(
+        &self,
+    ) -> Option<Arc<Mutex<crate::encrypted_remote_ingress::EncryptedRemoteSessionHub>>> {
+        self.encrypted_remote_hub
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    fn current_unix_ms() -> u64 {
+        u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0)
+    }
+
     pub fn verified_mobile_session_by_id(&self, session_id: &str) -> Option<VerifiedMobileSession> {
         let now = Instant::now();
-        let mut sessions = self.mobile_sessions.lock().ok()?;
-        self.prune_expired_sessions_locked(&mut sessions, now);
-        sessions
-            .get(session_id)
-            .map(|record| VerifiedMobileSession {
-                session_id: session_id.to_string(),
-                label: record.label.clone(),
-                scope: record.scope.clone(),
-                bound_host: record.bound_host.clone(),
-                node_id: record.node_id.clone(),
-                allowed_project_ids: record.allowed_project_ids.clone(),
-                project_scope_restricted: record.project_scope_restricted,
-                allowed_platforms: record.allowed_platforms.clone(),
-            })
+        let cds_match = {
+            let mut sessions = self.mobile_sessions.lock().ok()?;
+            self.prune_expired_sessions_locked(&mut sessions, now);
+            sessions
+                .get(session_id)
+                .map(|record| VerifiedMobileSession {
+                    session_id: session_id.to_string(),
+                    label: record.label.clone(),
+                    scope: record.scope.clone(),
+                    bound_host: record.bound_host.clone(),
+                    node_id: record.node_id.clone(),
+                    allowed_project_ids: record.allowed_project_ids.clone(),
+                    project_scope_restricted: record.project_scope_restricted,
+                    allowed_platforms: record.allowed_platforms.clone(),
+                })
+        };
+        if cds_match.is_some() {
+            return cds_match;
+        }
+        let hub = self.encrypted_remote_hub_handle()?;
+        let guard = hub.lock().ok()?;
+        guard.active_mobile_device_session_by_id(session_id, Self::current_unix_ms())
     }
 
     pub fn verify_cds_session_for_host(
@@ -1110,7 +1142,7 @@ impl Batch2State {
             .map(|session| session.scope)
     }
 
-    pub fn live_mobile_device_ids(&self) -> std::collections::HashSet<String> {
+    pub fn live_cds_mobile_device_ids(&self) -> std::collections::HashSet<String> {
         let now = Instant::now();
         let Ok(mut sessions) = self.mobile_sessions.lock() else {
             return std::collections::HashSet::new();
@@ -1119,18 +1151,52 @@ impl Batch2State {
         sessions.keys().cloned().collect()
     }
 
+    pub fn live_encrypted_remote_mobile_device_ids(&self) -> Vec<String> {
+        let Some(hub) = self.encrypted_remote_hub_handle() else {
+            return Vec::new();
+        };
+        let Ok(guard) = hub.lock() else {
+            return Vec::new();
+        };
+        guard
+            .active_mobile_device_sessions(Self::current_unix_ms())
+            .into_iter()
+            .map(|session| session.session_id)
+            .collect()
+    }
+
+    pub fn live_mobile_device_ids(&self) -> std::collections::HashSet<String> {
+        let mut ids = self.live_cds_mobile_device_ids();
+        for id in self.live_encrypted_remote_mobile_device_ids() {
+            ids.insert(id);
+        }
+        ids
+    }
+
     pub fn live_standard_mobile_device_ids(&self) -> std::collections::HashSet<String> {
         let now = Instant::now();
-        let Ok(mut sessions) = self.mobile_sessions.lock() else {
-            return std::collections::HashSet::new();
+        let mut ids: std::collections::HashSet<String> = {
+            let Ok(mut sessions) = self.mobile_sessions.lock() else {
+                return std::collections::HashSet::new();
+            };
+            self.prune_expired_sessions_locked(&mut sessions, now);
+            sessions
+                .iter()
+                .filter_map(|(id, record)| {
+                    (record.scope == SCOPE_MOBILE_STANDARD).then_some(id.clone())
+                })
+                .collect()
         };
-        self.prune_expired_sessions_locked(&mut sessions, now);
-        sessions
-            .iter()
-            .filter_map(|(id, record)| {
-                (record.scope == SCOPE_MOBILE_STANDARD).then_some(id.clone())
-            })
-            .collect()
+        if let Some(hub) = self.encrypted_remote_hub_handle()
+            && let Ok(guard) = hub.lock()
+        {
+            for session in guard.active_mobile_device_sessions(Self::current_unix_ms()) {
+                if session.scope == SCOPE_MOBILE_STANDARD {
+                    ids.insert(session.session_id);
+                }
+            }
+        }
+        ids
     }
 
     pub fn revoke_device(&self, device_id: &str) -> bool {
@@ -1268,7 +1334,7 @@ impl Batch2State {
         self.prune_expired_sessions_locked(&mut sessions, now);
         sessions
             .iter()
-            .any(|(id, record)| record.scope == "mobile:standard" && valid(id))
+            .any(|(id, record)| record.scope == SCOPE_MOBILE_STANDARD && valid(id))
     }
 
     pub fn mobile_session_count(&self) -> u32 {

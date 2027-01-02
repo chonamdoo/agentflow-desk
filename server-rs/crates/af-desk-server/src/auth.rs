@@ -148,6 +148,15 @@ pub struct VerifiedAttachSession {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallerIdentity {
+    pub permission_scope: String,
+    pub device_id: Option<String>,
+    pub connection_id: Option<String>,
+    pub connection_generation: Option<u64>,
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedMobileDevice {
     pub session_id: String,
     pub label: String,
@@ -176,6 +185,38 @@ pub fn verified_mobile_device_for_caller(
         session_id: session.session_id,
         label: session.label,
     }))
+}
+
+pub fn verified_mobile_device_for_ingress(
+    ingress_mode: &IngressMode,
+    actor: &str,
+    bearer_token: Option<&str>,
+    verify: impl FnOnce(&str) -> Option<crate::http_primitives::VerifiedMobileSession>,
+) -> Result<Option<VerifiedMobileDevice>, MobileDeviceVerifyError> {
+    if !actor.starts_with("mobile:") {
+        return Ok(None);
+    }
+    if let IngressMode::EncryptedRemote { session } = ingress_mode {
+        let identity = session.caller_identity();
+        if identity.permission_scope != actor
+            || !crate::http_primitives::is_valid_mobile_scope(&identity.permission_scope)
+        {
+            return Err(MobileDeviceVerifyError::InvalidScope);
+        }
+        let device_id = identity
+            .device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or(MobileDeviceVerifyError::Unauthorized)?
+            .to_owned();
+        let label = identity.label.unwrap_or_else(|| device_id.clone());
+        return Ok(Some(VerifiedMobileDevice {
+            session_id: device_id,
+            label,
+        }));
+    }
+    verified_mobile_device_for_caller(actor, bearer_token, verify)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3330,6 +3371,61 @@ mod cds_denied_path_tests {
                 session_id: "dev-1".to_string(),
                 label: "Phone".to_string(),
             }))
+        );
+    }
+
+    #[test]
+    fn verified_mobile_device_for_ingress_resolves_encrypted_remote_device_without_bearer() {
+        use crate::auth::{
+            IngressMode, MobileDeviceVerifyError, VerifiedMobileDevice,
+            verified_mobile_device_for_ingress,
+        };
+        use crate::encrypted_remote_ingress::{
+            REMOTE_SCOPE_DESKTOP_ATTACH, REMOTE_SCOPE_MOBILE_STANDARD,
+            handshake_hub_and_sessions_for_test,
+        };
+
+        let (_hub, sessions) = handshake_hub_and_sessions_for_test(
+            &[
+                ("enc-phone-1", REMOTE_SCOPE_MOBILE_STANDARD, vec![]),
+                ("enc-desktop-1", REMOTE_SCOPE_DESKTOP_ATTACH, vec![]),
+            ],
+            1_000,
+        );
+        let mobile_session = sessions[0].1.clone();
+        let desktop_session = sessions[1].1.clone();
+        let identity = mobile_session.caller_identity();
+        assert_eq!(identity.permission_scope, REMOTE_SCOPE_MOBILE_STANDARD);
+        assert_eq!(identity.device_id.as_deref(), Some("enc-phone-1"));
+        assert!(identity.connection_id.is_some());
+        assert!(identity.connection_generation.is_some());
+
+        let mode = IngressMode::EncryptedRemote {
+            session: mobile_session,
+        };
+        assert_eq!(
+            verified_mobile_device_for_ingress(&mode, "mobile:standard", None, |_| unreachable!()),
+            Ok(Some(VerifiedMobileDevice {
+                session_id: "enc-phone-1".to_string(),
+                label: "enc-phone-1".to_string(),
+            }))
+        );
+        assert_eq!(
+            verified_mobile_device_for_ingress(&mode, "mobile:readonly", None, |_| unreachable!()),
+            Err(MobileDeviceVerifyError::InvalidScope)
+        );
+
+        let desktop_mode = IngressMode::EncryptedRemote {
+            session: desktop_session,
+        };
+        assert_eq!(
+            verified_mobile_device_for_ingress(
+                &desktop_mode,
+                REMOTE_SCOPE_DESKTOP_ATTACH,
+                None,
+                |_| unreachable!(),
+            ),
+            Ok(None)
         );
     }
 

@@ -1436,6 +1436,7 @@ impl ServerState {
             )
             .map_err(|err| std::io::Error::other(err.to_string()))?,
         ));
+        batch2_state.attach_encrypted_remote_hub(Arc::clone(&encrypted_remote_hub));
         let remote_relay_egress = Arc::new(
             crate::remote_relay_egress::RemoteRelayEgressManager::from_env(
                 remote_relay_status,
@@ -4432,8 +4433,13 @@ pub async fn dispatch_encrypted_remote_http_request(
     }
 
     if let IngressMode::EncryptedRemote { session } = &ingress_mode
-        && let Err(err) =
-            crate::encrypted_remote_ingress::enforce_body_project_scope(session, &body)
+        && let Err(err) = crate::encrypted_remote_ingress::enforce_body_project_scope_for_request(
+            session,
+            &parts.method,
+            &auth_parts.decoded_path,
+            &parts.headers,
+            &body,
+        )
     {
         return Ok(finalize_local_response(
             err.into_response(skip_csp),
@@ -6659,11 +6665,7 @@ fn build_ws_subagent_control(
         let access_check: crate::subagent_control::WsAccessChecker = Arc::new(move || {
             b2.verified_mobile_session_by_id(&sid)
                 .filter(|sess| sess.scope == crate::routes_batch2::SCOPE_MOBILE_STANDARD)
-                .map(|sess| {
-                    crate::approved_recall::RecallProjectScope::from_allowed(Some(
-                        sess.allowed_project_ids,
-                    ))
-                })
+                .map(|sess| sess.project_scope())
         });
         return Some(Arc::new(crate::subagent_control::WsSubagentControl::new(
             coordinator,
@@ -6680,11 +6682,7 @@ fn build_ws_subagent_control(
         let access_check: crate::subagent_control::WsAccessChecker = Arc::new(move || {
             b2.verified_mobile_session_by_id(&sid)
                 .filter(|sess| sess.scope == crate::routes_batch2::SCOPE_MOBILE_STANDARD)
-                .map(|sess| {
-                    crate::approved_recall::RecallProjectScope::from_allowed(Some(
-                        sess.allowed_project_ids,
-                    ))
-                })
+                .map(|sess| sess.project_scope())
         });
         return Some(Arc::new(crate::subagent_control::WsSubagentControl::new(
             coordinator,
