@@ -45,6 +45,12 @@ const RELATIVE_HOST_PATH_PREFIXES: &[&str] = &[
 
 const LOGIN_REQUIRED_PHRASES: &[&str] = &[
     "auth_required",
+    "login_required",
+    "not_logged_in",
+    "logged_out",
+    "needs_login",
+    "auth_expired",
+    "token_expired",
     "not logged in",
     "not signed in",
     "not authenticated",
@@ -161,6 +167,9 @@ impl DiscoveryFailure {
             .iter()
             .chain(API_KEY_AUTH_PHRASES)
             .any(|phrase| lower.contains(phrase))
+            || lower
+                .lines()
+                .any(|line| line.contains("no active ") && line.contains(" subscription login"))
         {
             Self::AuthRequired
         } else if lower.contains("timed out") || lower.contains("timeout") {

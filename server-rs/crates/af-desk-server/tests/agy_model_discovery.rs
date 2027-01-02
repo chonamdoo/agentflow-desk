@@ -1516,7 +1516,7 @@ case "$mode" in
     printf 'starting\nsecond line\nPlease sign in\n'
     exit 1 ;;
   stderr_auth)
-    printf 'starting\nsecond line\nPlease sign in\n' >&2
+    printf 'starting\nsecond line\nlogin_required\n' >&2
     printf 'unrelated failure\n'
     exit 1 ;;
   unsafe)
@@ -1745,7 +1745,7 @@ printf 'Available models:\n- default\n- \n- {secret}\nbad-line\n'
                 "failureKind": "all_omitted",
                 "omittedModelCount": 0,
                 "omittedModelReasons": [],
-                "error": format!("crash {email} {host_path} {rel_host_path} Bearer {secret} account alice@corp.com,bob@corp.com from=alice@example.com;to=bob@example.com open:/srv/acme/keys.json binary:/Applications/Codex.app/x BIN=\"/usr/local/bin/claude\" HOME=\"~/secret\" exec:/usr/local/bin/claude: denied /Users/alice/Library/Application Support/Codex/auth.json: denied"),
+                "error": format!("timeout {email} {host_path} {rel_host_path} Bearer {secret} account alice@corp.com,bob@corp.com from=alice@example.com;to=bob@example.com open:/srv/acme/keys.json binary:/Applications/Codex.app/x BIN=\"/usr/local/bin/claude\" HOME=\"~/secret\" exec:/usr/local/bin/claude: denied /Users/alice/Library/Application Support/Codex/auth.json: denied"),
                 "fetchedAt": chrono::Utc::now().to_rfc3339(),
                 "models": []
             },
@@ -1753,7 +1753,7 @@ printf 'Available models:\n- default\n- \n- {secret}\nbad-line\n'
                 "provider": "grok",
                 "fingerprint": fp_for("grok"),
                 "status": "failed",
-                "error": "worker failed: panic index out of bounds\n/data/alice/config.json\nNot logged in",
+                "error": "worker failed: panic index out of bounds\n/data/alice/config.json\nNo active account subscription login",
                 "omittedModelCount": 2,
                 "omittedModelReasons": [{ "reason": "invalid_entry", "count": 2 }],
                 "fetchedAt": chrono::Utc::now().to_rfc3339(),
@@ -1925,13 +1925,13 @@ printf 'Available models:\n- default\n- \n- {secret}\nbad-line\n'
     );
     assert!(
         leg_grok["capabilities"].get("omittedModelCount").is_none(),
-        "unavailable cache must drop stale omittedModelCount: {leg_grok}"
+        "auth_required cache must drop stale omittedModelCount: {leg_grok}"
     );
     assert!(
         leg_grok["capabilities"]
             .get("omittedModelReasons")
             .is_none(),
-        "unavailable cache must drop stale omittedModelReasons: {leg_grok}"
+        "auth_required cache must drop stale omittedModelReasons: {leg_grok}"
     );
 
     assert_eq!(
