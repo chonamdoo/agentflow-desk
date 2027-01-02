@@ -615,6 +615,14 @@ pub enum BackendMsg {
         submit_gen: u64,
         result: Result<(), SessionScheduleMutationError>,
     },
+    SessionAgentsRealtime(desk_protocol::SessionAgentsRealtimeEvent),
+    SessionContextHandedOff {
+        connection: u64,
+        session_id: String,
+        patch_gen: u64,
+        session: Box<desk_protocol::Session>,
+        context_handoff: desk_protocol::SessionContextHandoff,
+    },
     SessionScheduleMutationFinished {
         connection: u64,
         session_id: String,
@@ -2135,6 +2143,10 @@ impl BackendMsg {
                 ..
             }
             | Self::SessionModelPatchFailed {
+                connection: generation,
+                ..
+            }
+            | Self::SessionContextHandedOff {
                 connection: generation,
                 ..
             }
@@ -7909,6 +7921,141 @@ impl BackendController {
                     idle: updated.status == SessionStatus::Idle,
                 })
                 .await;
+        });
+    }
+
+    pub fn handoff_session_context(
+        &self,
+        connection: u64,
+        session_id: String,
+        patch_gen: u64,
+        handoff_request: desk_protocol::SessionContextHandoffRequest,
+        fallback_patch: UpdateSessionRequest,
+        allow_effort_tier_fallback: bool,
+        registry: desk_protocol::ProviderRegistry,
+    ) {
+        let Some(client) = self.client_for_view(connection) else {
+            let _ = self.ui_tx.try_send(BackendMsg::SessionModelPatchFailed {
+                connection,
+                session_id,
+                patch_gen,
+                message: "Nara 서버에 연결되지 않았습니다.".to_string(),
+                install_origin_unknown: false,
+                is_read_only: false,
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        let active_connection = self.realtime_gen.clone();
+        self.runtime.spawn(async move {
+            match client
+                .context_handoff_session(&session_id, &handoff_request)
+                .await
+            {
+                Ok(resp) => {
+                    refresh_connection_snapshot(
+                        &client,
+                        &rt_slot,
+                        &tx,
+                        Some((&active_connection, connection)),
+                    )
+                    .await;
+                    let usage_result = client
+                        .get_usage_session(&session_id)
+                        .await
+                        .map_err(|err| err.to_string());
+                    let _ = tx
+                        .send(BackendMsg::StatusBarSessionUsageLoaded {
+                            connection,
+                            session_id: session_id.clone(),
+                            conversation_id: None,
+                            result: usage_result,
+                        })
+                        .await;
+                    let _ = tx
+                        .send(BackendMsg::SessionContextHandedOff {
+                            connection,
+                            session_id,
+                            patch_gen,
+                            session: Box::new(resp.session),
+                            context_handoff: resp.context_handoff,
+                        })
+                        .await;
+                }
+                Err(err)
+                    if allow_effort_tier_fallback
+                        && err.api_error_code().as_deref() == Some("handoff_no_change") =>
+                {
+                    let updated = match patch_session_model(
+                        &client,
+                        &session_id,
+                        &fallback_patch,
+                        None,
+                        &registry,
+                    )
+                    .await
+                    {
+                        Ok(session) => session,
+                        Err(patch_err) => {
+                            let _ = tx
+                                .send(BackendMsg::SessionModelPatchFailed {
+                                    connection,
+                                    session_id,
+                                    patch_gen,
+                                    message: patch_err.message,
+                                    install_origin_unknown: patch_err.install_origin_unknown,
+                                    is_read_only: patch_err.is_read_only,
+                                })
+                                .await;
+                            return;
+                        }
+                    };
+                    refresh_connection_snapshot(
+                        &client,
+                        &rt_slot,
+                        &tx,
+                        Some((&active_connection, connection)),
+                    )
+                    .await;
+                    let host_login_in_use = (updated.account_id.is_none()
+                        && updated.host_login_in_use == Some(true))
+                    .then_some(true);
+                    let _ = tx
+                        .send(BackendMsg::SessionModelPatched {
+                            connection,
+                            session_id,
+                            patch_gen,
+                            provider: updated.provider,
+                            model: updated.model,
+                            effort: updated.effort,
+                            service_tier: updated.service_tier,
+                            account_id: updated.account_id,
+                            host_login_in_use,
+                            idle: updated.status == SessionStatus::Idle,
+                        })
+                        .await;
+                }
+                Err(err) => {
+                    let code = err.api_error_code();
+                    let install_origin_unknown = code.as_deref() == Some("install_origin_unknown");
+                    let is_read_only = matches!(
+                        code.as_deref(),
+                        Some("session_read_only" | "readonly_forbidden")
+                    );
+                    let message = desk_protocol::format_context_handoff_error_ko(&err);
+                    let _ = tx
+                        .send(BackendMsg::SessionModelPatchFailed {
+                            connection,
+                            session_id,
+                            patch_gen,
+                            message,
+                            install_origin_unknown,
+                            is_read_only,
+                        })
+                        .await;
+                }
+            }
         });
     }
 
@@ -17791,6 +17938,7 @@ pub fn map_realtime_notice_to_backend_msg(
                 session_id: Some(session_id),
             }),
         }),
+        RealtimeNotice::SessionAgentsUpdated(ev) => Some(BackendMsg::SessionAgentsRealtime(ev)),
         RealtimeNotice::ConnectionChanged(conn_state) => {
             Some(BackendMsg::RealtimeConnectionChanged(conn_state))
         }
@@ -18978,13 +19126,29 @@ fn item_to_view(
         }),
         Item::Notice(n) => {
             let trimmed = n.message.trim();
+            if let Some(handoff_data) = desk_protocol::parse_context_handoff_notice(n) {
+                return Some(ThreadItemView {
+                    id,
+                    badge: "⇄ 컨텍스트 인계".to_string(),
+                    role_kind: ThreadRoleKind::ContextHandoff(Arc::new(handoff_data)),
+                    body: trimmed.to_string(),
+                    meta: None,
+                    error_summary: None,
+                    file_evidence: None,
+                    genui_blocks: None,
+                });
+            }
             if trimmed.is_empty() {
                 return None;
             }
-            let badge = match n.level.trim().to_ascii_lowercase().as_str() {
-                "warn" | "warning" => "주의",
-                "error" => "알림 · 오류",
-                _ => "알림",
+            let badge = if n.code.as_deref() == Some("context_handoff") {
+                "⇄ 컨텍스트 인계"
+            } else {
+                match n.level.trim().to_ascii_lowercase().as_str() {
+                    "warn" | "warning" => "주의",
+                    "error" => "알림 · 오류",
+                    _ => "알림",
+                }
             };
             Some(ThreadItemView {
                 id,
@@ -21365,6 +21529,7 @@ mod tests {
             runner_id: None,
             root_thread_id: None,
             forked_from: None,
+            context_handoff: None,
             archived_at: None,
             pinned_at: None,
             af_run: None,

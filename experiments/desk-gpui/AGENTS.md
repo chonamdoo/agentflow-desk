@@ -20,5 +20,7 @@
 
 ## 지역 규칙
 
+- 새 UI 부품을 만들기 전에 저장소 루트의 `design/tokens/shared-parts.json`을 확인하고 `docs/design/nara/template-slot.html`로 만든 시안을 먼저 승인받는다.
+- 디자인 시안은 [Nara 작업 지침](../../docs/design/nara/AGENTS.md)을 따른다.
 - UI 색·여백·글꼴 직입력 금지(`design-token-baseline.json`과 공유 `theme`/컴포넌트 SSOT만 사용).
 - `desk-protocol`에 서버 응답 DTO를 중복 선언하지 않고 `af-protocol`을 재사용한다(`ADR-0029` §2.2).

@@ -98,7 +98,10 @@ impl RelayEnvelope {
         Ok(buf.freeze())
     }
 
-    pub fn decode(raw: &[u8], max_payload_bytes: usize) -> Result<Self, EnvelopeError> {
+    fn decode_header(
+        raw: &[u8],
+        max_payload_bytes: usize,
+    ) -> Result<(EnvelopeKind, RouteId, usize), EnvelopeError> {
         if raw.len() < RELAY_ENVELOPE_HEADER_LEN {
             return Err(EnvelopeError::TruncatedHeader);
         }
@@ -119,7 +122,22 @@ impl RelayEnvelope {
         if remaining != payload_len {
             return Err(EnvelopeError::LengthMismatch);
         }
+        Ok((kind, route_id, payload_len))
+    }
+
+    pub fn decode(raw: &[u8], max_payload_bytes: usize) -> Result<Self, EnvelopeError> {
+        let (kind, route_id, _) = Self::decode_header(raw, max_payload_bytes)?;
         let payload = Bytes::copy_from_slice(&raw[RELAY_ENVELOPE_HEADER_LEN..]);
+        Ok(Self {
+            kind,
+            route_id,
+            payload,
+        })
+    }
+
+    pub fn decode_bytes(raw: Bytes, max_payload_bytes: usize) -> Result<Self, EnvelopeError> {
+        let (kind, route_id, _) = Self::decode_header(&raw, max_payload_bytes)?;
+        let payload = raw.slice(RELAY_ENVELOPE_HEADER_LEN..);
         Ok(Self {
             kind,
             route_id,
@@ -300,6 +318,29 @@ mod tests {
         assert_eq!(
             RelayEnvelope::decode(&truncated_payload, 256 * 1024),
             Err(EnvelopeError::LengthMismatch)
+        );
+    }
+
+    #[test]
+    fn decode_bytes_zero_copy_shares_backing_buffer_and_validates_bounds() {
+        let route_id = [0x99u8; ROUTE_ID_LEN];
+        let payload = Bytes::from(vec![0xABu8; 16 * 1024]);
+        let encoded = RelayEnvelope::data(route_id, payload.clone())
+            .encode(256 * 1024)
+            .unwrap();
+        let expected_ptr = encoded.as_ptr() as usize + RELAY_ENVELOPE_HEADER_LEN;
+        let decoded = RelayEnvelope::decode_bytes(encoded.clone(), 256 * 1024).unwrap();
+        assert_eq!(decoded.kind, EnvelopeKind::Data);
+        assert_eq!(decoded.route_id, route_id);
+        assert_eq!(decoded.payload, payload);
+        assert_eq!(decoded.payload.as_ptr() as usize, expected_ptr);
+        assert_eq!(
+            RelayEnvelope::decode_bytes(encoded.slice(..5), 256 * 1024),
+            Err(EnvelopeError::TruncatedHeader)
+        );
+        assert_eq!(
+            RelayEnvelope::decode_bytes(encoded, 1024),
+            Err(EnvelopeError::OversizedPayload)
         );
     }
 

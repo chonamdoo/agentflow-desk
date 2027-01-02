@@ -184,9 +184,9 @@ fn person_waits_on_conn(conn: &Connection, session_id: &str) -> Result<bool, DbE
     Ok(conn.query_row(
         &format!(
             "SELECT EXISTS(SELECT 1 FROM turns t WHERE t.session_id = ?1 \
-               AND t.status = 'queued' AND t.held_state IS NULL AND {OWNER_TURN_SQL}) \
+               AND t.status = 'queued' AND t.held_state IS NULL AND t.delivery_state IS NULL AND {OWNER_TURN_SQL}) \
              OR EXISTS(SELECT 1 FROM queued_messages m WHERE m.session_id = ?1 \
-               AND m.held_state IS NULL AND COALESCE(\
+               AND m.held_state IS NULL AND m.delivery_state IS NULL AND COALESCE(\
                    (SELECT value FROM desk_flags \
                     WHERE key = 'queued_turn_prov:' || m.session_id || ':' || m.id), \
                    (SELECT value FROM desk_flags \
@@ -373,12 +373,15 @@ impl DeskDb {
 
     pub fn waits_since_team_was_renewed(&self, session_id: &str) -> Result<bool, DbError> {
         self.with_conn(|conn| {
+            if crate::write_sessions::mid_turn::has_unsure(conn, session_id)? {
+                return Ok(false);
+            }
             let plan_team: Option<(String, String)> = conn
                 .query_row(
                     "SELECT plan_id, team_key FROM pm_swarm_slices \
                      WHERE session_id = ?1 AND plan_id IS NOT NULL AND team_key IS NOT NULL \
                        AND EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 \
-                           AND status = 'queued' AND held_state IS NULL \
+                           AND status = 'queued' AND held_state IS NULL AND delivery_state IS NULL \
                            AND COALESCE(kind, '') <> ?2) \
                      ORDER BY rowid DESC LIMIT 1",
                     params![
@@ -445,7 +448,7 @@ impl DeskDb {
         let next_turn: Option<(String, bool)> = conn
             .query_row(
                 "SELECT id, COALESCE(kind, '') = ?3 FROM turns WHERE session_id = ?1 \
-                       AND status = 'queued' AND held_state IS NULL AND COALESCE(kind, '') <> ?2 \
+                       AND status = 'queued' AND held_state IS NULL AND delivery_state IS NULL AND COALESCE(kind, '') <> ?2 \
                      ORDER BY started_at, rowid LIMIT 1",
                 params![
                     session_id,

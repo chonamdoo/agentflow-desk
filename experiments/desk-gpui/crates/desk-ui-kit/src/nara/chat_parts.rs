@@ -738,9 +738,11 @@ pub enum NaraContextHandoffState {
     },
     Failed {
         target_label: String,
+        detail: Option<String>,
     },
     ModelSwitchFailed {
         target_label: String,
+        detail: Option<String>,
     },
 }
 
@@ -751,12 +753,28 @@ pub fn nara_context_handoff(
     actions_slot: Option<AnyElement>,
 ) -> Div {
     match state {
-        NaraContextHandoffState::Failed { target_label } => {
-            render_handoff_failure_alert(true, &target_label, lang, palette, actions_slot)
-        }
-        NaraContextHandoffState::ModelSwitchFailed { target_label } => {
-            render_handoff_failure_alert(false, &target_label, lang, palette, actions_slot)
-        }
+        NaraContextHandoffState::Failed {
+            target_label,
+            detail,
+        } => render_handoff_failure_alert(
+            true,
+            &target_label,
+            detail.as_deref(),
+            lang,
+            palette,
+            actions_slot,
+        ),
+        NaraContextHandoffState::ModelSwitchFailed {
+            target_label,
+            detail,
+        } => render_handoff_failure_alert(
+            false,
+            &target_label,
+            detail.as_deref(),
+            lang,
+            palette,
+            actions_slot,
+        ),
         NaraContextHandoffState::Chain { sources, target } => {
             let mut chain = div()
                 .w_full()
@@ -807,6 +825,7 @@ pub fn nara_context_handoff(
 fn render_handoff_failure_alert(
     is_handoff: bool,
     target_label: &str,
+    custom_detail: Option<&str>,
     lang: NaraDisplayLang,
     palette: &ThemePalette,
     actions_slot: Option<AnyElement>,
@@ -817,7 +836,7 @@ fn render_handoff_failure_alert(
         (false, NaraDisplayLang::Ko) => format!("{target_label}로 모델을 바꾸지 못했어요."),
         (false, NaraDisplayLang::En) => format!("Could not switch the model to {target_label}."),
     };
-    let detail = if is_handoff {
+    let preserved = if is_handoff {
         lang.text(
             "이전 대화와 작성 중인 글은 그대로 남아 있어요.",
             "Your previous conversation and draft remain intact.",
@@ -828,6 +847,7 @@ fn render_handoff_failure_alert(
             "Your previous model and draft remain intact.",
         )
     };
+    let detail_reason = custom_detail.map(str::trim).filter(|s| !s.is_empty());
     let mut alert = div()
         .w_full()
         .min_w(px(nara_layout::ZERO_PX))
@@ -861,12 +881,25 @@ fn render_handoff_failure_alert(
                         .child(headline),
                 ),
         )
+        .when_some(detail_reason, |el, reason| {
+            el.child(
+                div()
+                    .w_full()
+                    .min_w(px(nara_layout::ZERO_PX))
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .text_color(rgb(palette.failed))
+                    .child(reason.to_string()),
+            )
+        })
         .child(
             div()
+                .w_full()
+                .min_w(px(nara_layout::ZERO_PX))
                 .text_size(px(type_scale::XS2))
                 .line_height(px(type_scale::LH_XS2))
                 .text_color(rgb(palette.fg3))
-                .child(detail),
+                .child(preserved),
         );
     if let Some(actions) = actions_slot {
         alert = alert.child(

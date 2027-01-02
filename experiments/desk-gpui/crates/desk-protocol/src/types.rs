@@ -1227,6 +1227,8 @@ pub struct Session {
     pub root_thread_id: Option<String>,
     #[serde(default)]
     pub forked_from: Option<ForkOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_handoff: Option<crate::sessions::SessionContextHandoff>,
     #[serde(default)]
     pub archived_at: Option<String>,
     #[serde(default)]
@@ -1896,6 +1898,19 @@ pub enum WsServerMessage {
     },
     #[serde(rename = "session_schedules")]
     SessionSchedules {
+        #[serde(default)]
+        action: String,
+        #[serde(default, rename = "projectId")]
+        project_id: Option<String>,
+        #[serde(default, rename = "sessionId")]
+        session_id: String,
+        #[serde(default)]
+        revision: String,
+        #[serde(default)]
+        at: String,
+    },
+    #[serde(rename = "session_agents")]
+    SessionAgents {
         #[serde(default)]
         action: String,
         #[serde(default, rename = "projectId")]

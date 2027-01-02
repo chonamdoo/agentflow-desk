@@ -77,6 +77,7 @@ fn sample_session(id: &str, project_id: Option<&str>, role: &str, provider: &str
         runner_id: None,
         root_thread_id: None,
         forked_from: None,
+        context_handoff: None,
         archived_at: None,
         pinned_at: None,
         af_run: None,

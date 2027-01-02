@@ -185,7 +185,7 @@ function ThreadPanel({
               e.jsxs(e.Fragment, {
                 children: [
                   Le("schedulesView", Tu, "스레드 자동화", ThreadActivity.summary(activity).schedules),
-                  Le("agentsView", HI, "실행 중인 에이전트", ThreadActivity.summary(activity).agents),
+                  Le("agentsView", HI, "작업 중인 에이전트", ThreadActivity.summary(activity).agents),
                   Le("serversView", Su, null, "1개"),
                   Le("resultsView", Mu, null, "2개"),
                 ],
@@ -257,7 +257,7 @@ function ThreadPanel({
     ] }) : He,
       threadActivity: activity ? e.jsx(ThreadActivity.Panel, { model: activity, blocked: v }) : He,
       schedulesView: activity ? e.jsx(ThreadActivity.Schedules, { model: activity, blocked: v }) : He,
-      agentsView: activity ? e.jsx(ThreadActivity.Agents, { model: activity, standalone: true }) : He,
+      agentsView: activity ? e.jsx(ThreadActivity.Agents, { model: activity, standalone: true, blocked: v, close: () => Z("thread") }) : He,
       progressView: e.jsxs(e.Fragment, {
         children: [
           bt
@@ -702,11 +702,11 @@ function ThreadPanel({
       "aria-label": "스레드 상세",
       children: [
         !y &&
-          D !== "thread" &&
+          D !== "thread" && !(D === "agentsView" && activity?.agents.selected) &&
           e.jsxs(NaraControls.Button, {
             className: "railBack",
             onClick: () => Z(o1(D)),
-            children: [e.jsx(dr, { size: 16 }), Kc[D]],
+            children: [e.jsx(dr, { size: 16 }), D === "agentsView" ? "스레드" : Kc[D]],
           }),
         lt[D],
       ],

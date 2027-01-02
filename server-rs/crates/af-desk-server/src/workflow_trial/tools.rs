@@ -138,7 +138,9 @@ pub fn required_tool_for_step(step: &Value) -> Option<&'static str> {
             Some("write") => Some("workspace.write"),
             _ => None,
         },
-        "check" | "decide_rule" | "tabular_query" | "extract" | "code" => Some("data.compute"),
+        "check" | "decide_rule" | "tabular_query" | "extract" | "code" | "parallel" => {
+            Some("data.compute")
+        }
         "ai" | "bounded_repair" => Some("model.text"),
         "bot_turn" => Some("model.bot_turn"),
         "review" => Some("model.review"),

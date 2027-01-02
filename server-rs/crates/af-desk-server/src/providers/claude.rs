@@ -1417,6 +1417,7 @@ impl ProviderAdapter for ClaudeAdapter {
             usage_tokens: REGISTRATION.usage_tokens,
             live_todo_stream: crate::providers::StructuredProgressSupport::Supported,
             live_subagent_stream: crate::providers::StructuredProgressSupport::Supported,
+            deliver_now: true,
             live_tool_approval: true,
             auto_edit_tool_approval: true,
             interactive_question: true,
@@ -1963,6 +1964,9 @@ impl ClaudeAdapter {
             if interactive_stdio {
                 inner.push("--input-format".to_string());
                 inner.push("stream-json".to_string());
+                if permission.policy() == TurnPermissionPolicy::Supervised {
+                    inner.push("--replay-user-messages".to_string());
+                }
                 inner.push("--permission-prompt-tool".to_string());
                 inner.push("stdio".to_string());
             }

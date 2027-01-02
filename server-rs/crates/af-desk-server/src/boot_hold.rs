@@ -143,7 +143,7 @@ pub fn is_boot_hold_blocked_start_path(method: &str, path: &str) -> bool {
                     | "messages"
                     | "compact",
             ]
-            | ["sessions", _, "queue", _, "send-now"]
+            | ["sessions", _, "queue", _, "send-now" | "deliver"]
             | [
                 "bots",
                 _,

@@ -299,7 +299,7 @@ impl WorkTasks {
         self.boards.lock().await.remove(project_id);
     }
 
-    pub(super) fn track(&self, job: impl Future<Output = ()> + Send + 'static) {
+    pub fn track(&self, job: impl Future<Output = ()> + Send + 'static) {
         let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         while running.try_join_next().is_some() {}
         running.spawn(job);
@@ -470,6 +470,7 @@ impl WorkTasks {
             let (estop, _, estop_epoch) = db.get_estop_state()?;
             Ok(Some(WorkSnapshot {
                 session_id: parent.clone(),
+                parent_archived: session.archived_at.is_some() || session.status == "archived",
                 project_id,
                 tasks,
                 notes,
@@ -1019,7 +1020,7 @@ impl WorkSupervisor {
                     af_protocol::policy::PolicyDenyReason::ProjectPaused,
                 ));
             }
-            db.check_pm_work_task_resumable(&task_id)?;
+            db.check_pm_work_task_delivery(&task_id)?;
             let current = db.get_pm_work_task(&task_id)?;
             let session_provider = db.pm_work_session_provider(&task_id)?;
             Ok((current, session_provider))
@@ -1054,7 +1055,7 @@ impl WorkSupervisor {
                     af_protocol::policy::PolicyDenyReason::ProjectPaused,
                 ));
             }
-            db.check_pm_work_task_resumable(&task_id_recheck)?;
+            db.check_pm_work_task_delivery(&task_id_recheck)?;
             let latest = db.get_pm_work_task(&task_id_recheck)?;
             let provider = db.pm_work_session_provider(&task_id_recheck)?;
             Ok((latest, provider))

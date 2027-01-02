@@ -19,6 +19,8 @@
 
 ## 지역 규칙
 
+- 새 UI 부품을 만들기 전에 저장소 루트의 `design/tokens/shared-parts.json`을 확인하고 `docs/design/nara/template-slot.html`로 만든 시안을 먼저 승인받는다.
+- 디자인 시안은 [Nara 작업 지침](../docs/design/nara/AGENTS.md)을 따른다.
 - 비공개 키·서명 인증서·토큰 파일은 읽거나 옮기거나 커밋하지 않는다(루트 `AGENTS.md` §3).
 - Android XML/Kotlin 및 Swift 테스트에서 `skip`·린트 억제(`@Suppress`, `@Ignore`)와 외부 경쟁 제품명 사용을 금지한다.
 - 기기 없는 Android 단위·iOS 패키지 선별 검사는 루트 [`../README.md#local-dev-check`](../README.md#local-dev-check)에 따라 `python3 tools/dev-check.py --parallel --wait 60`으로 실행하고, 기기·공유 자원·전체 시험은 단독 실행한다.

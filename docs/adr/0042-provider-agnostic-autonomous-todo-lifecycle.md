@@ -45,7 +45,7 @@
    - `activeTodoPlan`은 `null`(미발행)과 `entries: []`(명시적 비우기)를 구분한다.
    - ID 없는 `patch`/`split`, 자식 2개 미만 또는 `supersedesId` 없는 `split`, 비어 있지 않은 `clear`, `completeInput: false`인 `replace_complete`, `confirmed: false` 쓰기, NUL·길이 초과·중복 ID를 거절한다.
 5. **기존 표지와 스트림 의미를 유지한다.**
-   - 새 `CapabilityId`를 등록하지 않는다. `CONTRACTS.md` §28은 런타임 배선 때 등록한다고 적었지만, 배선 뒤에도 등록하지 않았다.
+   - 새 `CapabilityId`를 등록하지 않는다. 런타임 배선 뒤에도 `server-rs/crates/af-protocol/src/capabilities.rs:29-139`에 등록하지 않았으며, `CONTRACTS.md` §28도 같은 내용으로 맞췄다.
    - `liveTodoStream`은 대체 MCP `afdesk_todo`가 가능해도 `false`를 유지한다. 네이티브 실시간 스트림 지원 여부와 혼동하지 않는다.
 
 ## 4. Class A / Class B 경계 및 Unship 조건

@@ -1767,12 +1767,23 @@ pub fn build_subagent_panel_models(
     coordinator: &SubagentControlCoordinator,
     ctx: &SubagentStopContext,
 ) -> Vec<SubagentRowRenderModel> {
+    let active = coordinator.active_child();
     coordinator
         .projection()
         .children
         .iter()
         .map(|child| {
-            build_subagent_row_model(child, ctx, coordinator.is_stopping(&child.child_thread_id))
+            let selected = active
+                .filter(|selected| selected.child_thread_id == child.child_thread_id)
+                .unwrap_or(child);
+            let is_historical = selected.item_id != child.item_id;
+            let is_stopping = !is_historical && coordinator.is_stopping(&child.child_thread_id);
+            let mut row = build_subagent_row_model(selected, ctx, is_stopping);
+            if is_historical {
+                row.shows_stop_button = false;
+                row.observation_only = true;
+            }
+            row
         })
         .collect()
 }
@@ -2554,5 +2565,89 @@ mod tests {
         let unconfirmed_row = build_subagent_row_model(&unconfirmed_child, &ctx, false);
         assert_eq!(unconfirmed_row.status_label, "확인할 수 없음");
         assert!(!unconfirmed_row.shows_stop_button);
+
+        let multi_turn_snap: SessionSnapshot = serde_json::from_value(json!({
+            "seq": 9,
+            "session": {
+                "id": "s-c22-multi",
+                "projectId": "p1",
+                "provider": "claude",
+                "role": "agent",
+                "status": "running",
+                "title": "부모 대화",
+                "autonomy": "supervised"
+            },
+            "threads": [
+                { "id": "thr-root", "sessionId": "s-c22-multi", "title": "부모 대화" },
+                { "id": "thr-mate", "sessionId": "s-c22-multi", "parentThreadId": "thr-root", "title": "팀원" }
+            ],
+            "turns": [
+                { "id": "turn-1", "sessionId": "s-c22-multi", "threadId": "thr-root", "status": "completed" },
+                { "id": "turn-2", "sessionId": "s-c22-multi", "threadId": "thr-root", "status": "in_progress" }
+            ],
+            "items": [
+                {
+                    "sessionId": "s-c22-multi",
+                    "threadId": "thr-root",
+                    "turnId": "turn-1",
+                    "position": 1,
+                    "item": {
+                        "id": "item-sub-1",
+                        "kind": "subagent",
+                        "status": "completed",
+                        "childThreadId": "thr-mate",
+                        "description": "1차 검토",
+                        "summary": "turn-1 summary",
+                        "controllable": true,
+                        "controlId": "ctrl-mate-old"
+                    }
+                },
+                {
+                    "sessionId": "s-c22-multi",
+                    "threadId": "thr-root",
+                    "turnId": "turn-2",
+                    "position": 2,
+                    "item": {
+                        "id": "item-sub-2",
+                        "kind": "subagent",
+                        "status": "in_progress",
+                        "childThreadId": "thr-mate",
+                        "description": "2차 검토",
+                        "summary": "turn-2 summary",
+                        "controllable": true,
+                        "controlId": "ctrl-mate-new"
+                    }
+                }
+            ]
+        }))
+        .expect("multi-turn snapshot");
+        let mut multi_coord = SubagentControlCoordinator::from_snapshot(
+            &multi_turn_snap,
+            LiveStreamSupport::Supported,
+            SubagentAutonomyLevel::Supervised,
+        );
+        let multi_ctx = SubagentStopContext {
+            session_id: "s-c22-multi".to_string(),
+            ..ctx
+        };
+        let default_rows = build_subagent_panel_models(&multi_coord, &multi_ctx);
+        assert_eq!(default_rows.len(), 1);
+        assert_eq!(default_rows[0].title, "2차 검토");
+        assert!(default_rows[0].tool_summary.contains("turn-2 summary"));
+        assert!(default_rows[0].shows_stop_button);
+
+        multi_coord
+            .open_child_target(Some("item-sub-1"), Some("turn-1"), "thr-mate")
+            .expect("open earlier run");
+        let earlier_rows = build_subagent_panel_models(&multi_coord, &multi_ctx);
+        assert_eq!(earlier_rows.len(), 1);
+        assert_eq!(earlier_rows[0].title, "1차 검토");
+        assert!(earlier_rows[0].tool_summary.contains("turn-1 summary"));
+        assert!(!earlier_rows[0].shows_stop_button);
+        assert!(earlier_rows[0].observation_only);
+
+        multi_coord.return_to_parent();
+        let restored_rows = build_subagent_panel_models(&multi_coord, &multi_ctx);
+        assert_eq!(restored_rows[0].title, "2차 검토");
     }
 }

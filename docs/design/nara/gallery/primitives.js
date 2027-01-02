@@ -13,7 +13,7 @@ const Kc = {
   thread: "스레드",
   threadActivity: "이 대화의 예약과 에이전트",
   schedulesView: "스레드 자동화",
-  agentsView: "실행 중인 에이전트",
+  agentsView: "작업 중인 에이전트",
   progressView: "진행",
   todo: "할 일",
   todoNew: "할 일 추가",

@@ -4,7 +4,6 @@ agy concurrent_multi_account #5012
 agy history_hide #5010
 agy identity_verification #5012
 agy individual_logout #5012
-agy interactive_question #5001
 agy isolated_multi_profile #5012
 agy per_account_usage_source #5009
 agy reports_compaction #5008
@@ -25,7 +24,6 @@ codex subagent_stop #4996
 grok af_coding_delegation #5017
 grok auto_fallback #5004
 grok history_hide #5010
-grok interactive_question #5001
 grok per_account_usage_source #5009
 grok quota_refresh #5009
 grok reports_compaction #5008

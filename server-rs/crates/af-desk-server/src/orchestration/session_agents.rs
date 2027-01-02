@@ -660,8 +660,15 @@ fn task_rows(
     std::iter::once(row).chain(mates).collect()
 }
 
-fn board_of(session_id: &str, project_id: &str, work: &WorkFacts, host_hold: bool) -> WorkSnapshot {
+fn board_of(
+    session_id: &str,
+    project_id: &str,
+    work: &WorkFacts,
+    host_hold: bool,
+    parent_archived: bool,
+) -> WorkSnapshot {
     WorkSnapshot {
+        parent_archived,
         session_id: session_id.to_string(),
         project_id: project_id.to_string(),
         tasks: work.tasks.clone(),
@@ -728,7 +735,13 @@ pub async fn load_session_agents(
     }
     let work = facts.work.as_ref().zip(facts.session.project_id.as_deref());
     if let Some((work, project_id)) = work {
-        let board = board_of(session_id, project_id, work, host_hold);
+        let board = board_of(
+            session_id,
+            project_id,
+            work,
+            host_hold,
+            facts.session.archived_at.is_some() || facts.session.status == "archived",
+        );
         let snapshot = work_tasks.complete(db, data_dir, board, max_age).await;
         let mut tasks_seen = Observation::Observed;
         for task in &work.tasks {

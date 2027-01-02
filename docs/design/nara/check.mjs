@@ -3156,7 +3156,265 @@ const commonParts = async light => {
   await page.close();
 };
 
+const shell = async () => {
+  const errors = [];
+  const page = await newPage(1440, { viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(5000);
+  page.on("pageerror", error => errors.push(error.message));
+  const frame = page.frameLocator("iframe").first();
+  const panel = frame.locator('[data-part="thread-panel"]');
+  const input = frame.locator('[data-part="input"]');
+  const excluded = async () => {
+    const labels = await frame.locator("body").evaluate(body => [
+      body.innerText,
+      ...Array.from(body.querySelectorAll("[aria-label],[title]"), el => [el.ariaLabel, el.title].join(" ")),
+    ].join("\n"));
+    assert.doesNotMatch(labels, /전체 봇 (?:멈춤|중지)|모든 봇 (?:멈춤|중지)|\bE-?Stop\b|자동\s*린트/i);
+  };
+  const thread = async () => {
+    await panel.waitFor();
+    for (const name of ["스레드 자동화", "작업 중인 에이전트"]) {
+      assert.ok(await panel.getByRole("button", { name: new RegExp("^" + name) }).isVisible(), name);
+    }
+    assert.doesNotMatch(await panel.textContent(), /대화 고정/);
+    assert.equal(await panel.locator('[aria-label*="대화 고정"],[title*="대화 고정"]').count(), 0);
+    await excluded();
+  };
+  const composer = async () => {
+    await input.waitFor();
+    assert.ok(await input.locator("textarea").isVisible());
+    assert.ok(await input.evaluate(el => {
+      const container = el.closest(".compose") || el;
+      const next = container.nextElementSibling;
+      const bottom = next ? next.getBoundingClientRect().top - parseFloat(getComputedStyle(next).marginTop)
+        : container.parentElement.getBoundingClientRect().bottom;
+      return (!next || next.matches(".phonetabs")) && (!el.closest(".compose") || !el.nextElementSibling)
+        && Math.abs(bottom - container.getBoundingClientRect().bottom) <= 1;
+    }), "입력창 밑에 고정 안내나 여백이 있음");
+  };
+  try {
+    await page.goto(new URL("template-slot.html", import.meta.url).href);
+    await thread();
+    await composer();
+    const sidebar = frame.locator('[data-part="sidebar"]');
+    const labels = selector => sidebar.locator(selector).evaluateAll(nodes => nodes.map(node =>
+      [...node.childNodes].filter(child => child.nodeType === Node.TEXT_NODE).map(child => child.textContent).join("").trim()));
+    const logo = sidebar.locator('header img[src="gallery/images/nara-logo.svg"]');
+    assert.ok(await logo.isVisible() && await logo.evaluate(img => img.complete && img.naturalWidth > 0), "Nara 로고");
+    assert.deepEqual(await labels("nav > button:visible"), ["새 대화", "검색", "확인"]);
+    assert.deepEqual(await labels(".botGroup .caption:visible, nav > .caption:visible"), ["봇", "프로젝트", "대화"]);
+    assert.deepEqual(await labels("footer button:visible"), ["사용량", "설정"]);
+    assert.equal(await sidebar.locator("footer button").count(), 2);
+    assert.doesNotMatch(await sidebar.textContent(), /작업 도구/);
+    const pins = sidebar.locator('nav > [data-part="pinned-threads"]');
+    const pinned = pins.locator('button:has([aria-label="고정된 대화"]) .threadName .cut');
+    assert.ok(await pinned.isVisible() && await pins.locator("~ .botGroup").isVisible(), "상단 고정 대화");
+    assert.equal(await sidebar.getByText(await pinned.innerText(), { exact: true }).count(), 1, "고정 대화 중복");
+    for (const [name, preset] of Object.entries({ 한결: 8, 보리: 15, 하루: 12 })) {
+      const face = sidebar.getByRole("button", { name, exact: true }).locator("[data-avatar-seed]");
+      assert.equal(await face.evaluate((node, key) => NaraBots.presetFor(key), name), preset, name);
+      assert.equal(await face.getAttribute("data-avatar-seed"), "preset:" + preset, name);
+      assert.ok(await face.locator("img:visible").evaluate(img => img.complete && img.naturalWidth > 0), name);
+    }
+    assert.ok(await input.locator('button[aria-label="첨부"] svg.lucide-plus').isVisible(), "입력 도구 +");
+    const reply = input.locator('button[data-part="reply-target"]');
+    assert.ok(await reply.isVisible() && /^답장:/.test(await reply.innerText()), "답장 대상");
+    for (const width of [320, 390]) {
+      for (const screen of ["paired", "thread"]) {
+        const url = new URL("Nara-설정-비교.html", import.meta.url);
+        url.search = new URLSearchParams({ screen, platform: "phone", layout: "b", size: width + "x844" });
+        await page.goto(url.href);
+        if (screen === "thread") await thread();
+        else {
+          await composer();
+          await excluded();
+          assert.equal(await input.evaluate(el => el.ownerDocument.defaultView.innerWidth), width);
+          assert.equal(await frame.locator('.waypoints,.jumpIndex,[data-testid^="turn-rail-"]:visible').count(), 0, "모바일 대화 바로가기");
+        }
+      }
+    }
+    assert.deepEqual(errors, []);
+    return "정본 대화 틀과 모바일 스레드 통과";
+  } finally {
+    await page.close();
+  }
+};
+
+const shellCheck = run => async () => {
+  const page = await newPage(1440, { viewport: { width: 1440, height: 900 } });
+  const errors = [];
+  page.setDefaultTimeout(7000);
+  page.on("pageerror", error => errors.push(error.message));
+  const frame = page.frameLocator("iframe").first();
+  const load = async (params = "") => {
+    const file = params.startsWith("screen=") ? "Nara-설정-비교.html?platform=mac&layout=b&size=1440x900&" : "template-slot.html?";
+    await page.goto(new URL(file + params, import.meta.url).href);
+    await frame.locator('[data-part="sidebar"] footer').waitFor();
+  };
+  const detail = async () => {
+    await frame.getByText("작업 중인 에이전트", { exact:true }).click();
+    const list = frame.locator(".agentList");
+    await list.getByText("작업 중인 에이전트").waitFor();
+    assert.deepEqual(await list.locator(".segment button").allTextContents(), ["활성","이전","관측 불가"]);
+    await list.getByText("검색 시간 측정",{exact:true}).click();
+    const view = frame.locator('[data-part="agent-detail"]');
+    await view.waitFor();
+    return view;
+  };
+  try {
+    const result = await run({ frame, load, detail });
+    assert.deepEqual(errors, []);
+    return result;
+  } finally {
+    await page.close();
+  }
+};
+
+const shellGeometry = shellCheck(async ({frame,load,detail}) => {
+  for (const theme of ["light","dark"]) {
+    await load("theme="+theme);
+    const pin = frame.locator(".pinrow.saved .conversation");
+    assert.ok(await pin.evaluate(el => parseFloat(getComputedStyle(el).paddingInlineEnd) >= 8), "고정됨 오른쪽 여백 8px");
+    const pinRowBox = await pin.boundingBox();
+    const pinTimeBox = await pin.locator("time").boundingBox();
+    assert.ok(pinRowBox && pinTimeBox && pinRowBox.x + pinRowBox.width - (pinTimeBox.x + pinTimeBox.width) >= 8, "고정됨 지금 실제 끝 여백 8px");
+    const rows = frame.locator(".railGroup .row + .row:visible");
+    await rows.first().waitFor();
+    assert.deepEqual(await rows.evaluateAll(nodes => nodes.filter(node => {
+      const s = getComputedStyle(node);
+      return !parseFloat(s.borderTopWidth) || parseFloat(s.borderTopLeftRadius) || parseFloat(s.borderTopRightRadius);
+    }).map(node => node.innerText)), [], "스레드 구분선 양끝");
+    const labels = frame.locator(".pinrow.saved .threadName .cut, .railGroup .row .grow > :first-child, [data-part=sidebar] footer button");
+    const ratios = await labels.evaluateAll(nodes => {
+      const pixel = document.createElement("canvas").getContext("2d");
+      const luminance = () => {
+        const [r,g,b] = Array.from(pixel.getImageData(0,0,1,1).data, c=>c/255)
+          .map(v=>v<=0.04045?v/12.92:((v+0.055)/1.055)**2.4);
+        return 0.2126*r + 0.7152*g + 0.0722*b;
+      };
+      const paint = color => { pixel.fillStyle = color; pixel.fillRect(0,0,1,1); };
+      return nodes.map(el => {
+        paint("white");
+        const parents = [];
+        for (let node=el; node; node=node.parentElement) parents.unshift(getComputedStyle(node));
+        for (const style of parents) paint(style.backgroundColor);
+        const bg = luminance();
+        paint(getComputedStyle(el).color);
+        const fg = luminance();
+        return [el.innerText,(Math.max(bg,fg)+0.05)/(Math.min(bg,fg)+0.05)];
+      });
+    });
+    assert.ok(ratios.length >= 3);
+    assert.deepEqual(ratios.filter(([,ratio]) => ratio < 4.5), [], "본문 대비 4.5:1");
+  }
+  const view = await detail();
+  await view.locator("textarea").fill("긴 대화도 확인해 줘.");
+  const send = view.getByRole("button",{name:"보내기"});
+  await send.click();
+  const toast = await view.getByRole("status").boundingBox();
+  const button = await send.boundingBox();
+  assert.ok(toast && button && toast.y + toast.height <= button.y, "지시 알림과 보내기 겹침");
+  await load("screen=threadApprovals&approvals=1");
+  assert.ok(await frame.locator(".naraApprovalCard").evaluate(card =>
+    ["Top","Right","Bottom","Left"].every(side => parseFloat(getComputedStyle(card)["padding"+side]) >= 12)), "승인 카드 안쪽 12px");
+  await load("screen=pinned&botRoom=1");
+  await frame.locator(".diffLink").first().click();
+  await frame.locator(".work").waitFor();
+  const reviewModelBox = await frame.locator(".compose .model").boundingBox();
+  const reviewMicBox = await frame.locator('.compose button[aria-label="말하기"]').boundingBox();
+  const reviewSendBox = await frame.locator(".compose .send").boundingBox();
+  assert.ok(reviewModelBox && reviewModelBox.width >= 100, "3단 검토 입력창 모델 라벨 최소 폭 100px");
+  assert.ok(reviewMicBox && reviewSendBox && Math.abs(reviewSendBox.y - reviewMicBox.y) <= 6 && reviewSendBox.x > reviewMicBox.x, "3단 검토 입력창 전송 버튼 줄바꿈 금지");
+  return "셸 여백·구분선·대비·알림 통과";
+});
+
+const shellStates = shellCheck(async ({frame,load,detail}) => {
+  const footer = frame.locator('[data-part="sidebar"] footer');
+  await load();
+  assert.equal(await footer.locator('.usageIndicator[data-state="exhausted"]:visible').innerText({timeout:2000}), "1개 소진");
+  assert.ok(await footer.locator('.releaseDot[data-update="cli"][aria-label="CLI 업데이트 있음"]').isVisible());
+  for (const pair of ["usageState=normal&updateState=current","usageState=off&updateState=off"]) {
+    await load(pair);
+    assert.equal(await footer.locator(".usageIndicator,.releaseDot").count(),0);
+  }
+  await load("historyCase=failure");
+  const state = (phase,requests) => frame.locator(`.earlierTurns[data-state="${phase}"][data-requests="${requests}"]`).waitFor();
+  const more = frame.locator(".earlierTurns button");
+  await state("idle",0);
+  for (const [index,phase] of ["failed","success","end"].entries()) {
+    await more.evaluate(button => { button.click(); button.click(); });
+    await state("loading",index+1);
+    assert.equal(await more.innerText(),"이전 턴을 불러오는 중...");
+    assert.ok(await more.isDisabled());
+    await more.dispatchEvent("click");
+    await state(phase,index+1);
+    assert.equal(await frame.locator('[data-part="earlier-turn"]').count(),index);
+  }
+  assert.ok(await more.isDisabled());
+  const view = await detail();
+  const back = view.getByRole("button",{name:"에이전트 목록으로 돌아가기"});
+  assert.match(await view.innerText(), /실행 중 ·/);
+  assert.ok(await view.locator("img:visible").isVisible());
+  await view.getByRole("log").locator("p").nth(2).waitFor();
+  await view.getByRole("button",{name:"전체 열기"}).click();
+  await frame.getByRole("dialog",{name:"검색 시간 측정"}).getByRole("button",{name:"닫기"}).click();
+  await back.click();
+  const list = frame.locator(".agentList");
+  await list.getByText("이전",{exact:true}).click();
+  await list.getByText("검색 기록 비교").click();
+  assert.equal(await view.locator("textarea").count(),0);
+  await back.click();
+  await list.getByText("관측 불가",{exact:true}).click();
+  await list.getByRole("status").waitFor();
+  await load("readOnly=1");
+  await detail();
+  assert.equal(await view.locator('textarea,[aria-label="중지"]').count(),0);
+  assert.match(await view.innerText(), /관찰 전용/);
+  await load();
+  await detail();
+  await view.getByRole("button",{name:"중지"}).click();
+  await back.click();
+  assert.equal(await list.getByText("검색 시간 측정",{exact:true}).count(),0);
+  return "푸터·이전 턴·에이전트 상세와 권한 통과";
+});
+
+const density = shellCheck(async ({frame,load}) => {
+  await load("screen=pmWorkTasks");
+  const tasks = frame.locator(".naraPmTaskRow:visible");
+  await tasks.first().waitFor();
+  assert.ok(await tasks.evaluateAll(rows => rows.length && rows.every(row => row.querySelectorAll(".naraPmStatus").length===1)));
+  await load("screen=threadApprovals&approvals=1");
+  const card = frame.locator(".naraApprovalCard:visible");
+  await card.waitFor();
+  assert.equal(await card.locator(".naraApprovalReason:visible").count(),1);
+  const actions = await card.locator("button:visible").count();
+  assert.ok(actions > 0 && actions <= 3);
+  assert.ok(await card.locator('button:is(.primary,[data-priority="primary"]):visible').count() <= 1);
+  return "PM 상태와 승인 동작 수 통과";
+});
+
+const partsTable = async () => {
+  const read = path => readFileSync(new URL(path,import.meta.url),"utf8");
+  const {parts} = JSON.parse(read("../../../design/tokens/shared-parts.json"));
+  const table = read("PARTS.md").split("## 기기별")[0];
+  const rows = table.split("\n").filter(line => line.startsWith("| `")).map(line=>line.split("|").map(cell=>cell.trim()));
+  assert.ok(table.includes("구현 부품 "+parts.length+"개"));
+  assert.deepEqual(rows.map(row => row[1]),parts.map(part=>"`"+part.id+"`"));
+  parts.forEach(({id,platforms},i) => ["web","gpui","android","ios"].forEach((platform,j) => {
+    const spec = platforms[platform];
+    const cell = rows[i][j+3];
+    if (!spec) assert.equal(cell,"미등록");
+    else {
+      assert.equal(cell.split("`")[1],spec.symbol,id+" "+platform);
+      assert.ok(spec.canonical_path.endsWith("/"+cell.split("`")[3]),id+" "+platform);
+    }
+  }));
+  return "공통 부품 대조표 "+parts.length+"종 통과";
+};
+
 const groups = {
+  shellGeometry, shellStates, density, partsTable,
+  shell,
   v2Rubric: async () => {
     const errors = [];
     const results = [];
