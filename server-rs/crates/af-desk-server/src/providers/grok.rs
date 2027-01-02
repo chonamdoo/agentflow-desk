@@ -491,6 +491,7 @@ pub(crate) fn deny_login_dirs(args: &mut Vec<String>, run: &LoginDenyRun<'_>) ->
 }
 
 impl ProviderAdapter for GrokAdapter {
+    const ROOM_MCP_REQUIRES_TOOLS: bool = true;
     const QUESTION_MCP: Option<super::question_mcp::Channel> =
         Some(super::question_mcp::Channel::Acp);
     const TEXT_ONLY_ONE_SHOT_EFFORT: Option<&'static str> = Some("low");

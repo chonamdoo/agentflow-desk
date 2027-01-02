@@ -143,6 +143,12 @@ macro_rules! supported_providers {
                 }
             }
 
+            pub const fn room_mcp_requires_tools(self) -> bool {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::ROOM_MCP_REQUIRES_TOOLS),+
+                }
+            }
+
             pub const fn question_mcp(self) -> Option<question_mcp::Channel> {
                 match self {
                     $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::QUESTION_MCP),+
@@ -2470,6 +2476,7 @@ pub struct RouteSubscriptionProbeOutcome {
 pub trait ProviderAdapter:
     PermissionMapping + TurnLauncher + SetupProbe + ModelDiscoverer + QuotaProbe
 {
+    const ROOM_MCP_REQUIRES_TOOLS: bool = false;
     const QUESTION_MCP: Option<question_mcp::Channel> = None;
     const SKILL_TRANSPORT: SkillTransport = SkillTransport::Host;
     const TEAMMATE_APPROVAL_LIMIT: Option<Duration> = None;

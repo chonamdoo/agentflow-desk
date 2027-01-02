@@ -592,12 +592,30 @@ else
                         printf '%s' "$listed" > "$root/call-$count.list"
                         curl -q --noproxy '*' -sS -o /dev/null -w '%{http_code}' -X POST "$url" -H 'Authorization: Bearer wrong' -H 'Content-Type: application/json' --data-binary '{"jsonrpc":"2.0","id":4,"method":"tools/list"}' > "$root/call-$count.unauthorized"
                         permission() {
-                            printf '{"jsonrpc":"2.0","id":%s,"method":"session/request_permission","params":{"sessionId":"agy-conv-%s","toolCall":{"toolCallId":"history-%s","kind":"other","rawInput":{"query":"ticket"},"title":"%s__desk_room_history","_meta":{"x.ai/requestingSessionId":"agy-conv-%s"}},"options":[{"optionId":"yes","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]}}\n' "$1" "$count" "$1" "$2" "$count"
+                            printf '{"jsonrpc":"2.0","id":%s,"method":"session/request_permission","params":{"sessionId":"agy-conv-%s","toolCall":{"toolCallId":"history-%s",%s},"options":[{"optionId":"yes","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]}}\n' "$1" "$count" "$1" "$3"
                             IFS= read -r decision
-                            printf '%s' "$decision" > "$root/call-$count.$3"
+                            printf '%s' "$decision" > "$root/call-$count.$2"
                         }
-                        permission 7103 "$room_server" afdesk
-                        permission 7104 afdesk unrelated
+                        history="$room_server"__desk_room_history
+                        route_tool="$room_server"__room_route
+                        probe() {
+                            permission "$1" "$2" "\"kind\":\"other\",\"title\":\"$history\",\"rawInput\":$3$4"
+                        }
+                        query='{"query":"ticket"}'
+                        probe 7103 afdesk "$query" ''
+                        permission 7104 unrelated '"kind":"other","title":"afdesk__desk_room_history","rawInput":{"query":"ticket"}'
+                        probe 7105 command '{"query":"ticket","command":"pwd"}' ''
+                        probe 7106 prompt '{"query":"ticket","prompt":"go"}' ''
+                        probe 7107 path '{"query":"ticket","file_path":"notes.txt"}' ''
+                        probe 7108 mismatch "$query" ',"name":"other"'
+                        probe 7109 team "$query" ',"_meta":{"subagentInput":{"prompt":"go"}}'
+                        probe 7110 warning "$query" ',"_meta":{"agy.security.warning":"unsafe"}'
+                        probe 7111 sensitive '{"query":"~/.ssh/id_rsa"}' ''
+                        probe 7112 room '{"query":"ticket","roomId":"other-room"}' ''
+                        probe 7113 array '[]' ''
+                        permission 7114 builtin '"kind":"read","title":"pkg/__init__.py","locations":[{"path":"pkg/__init__.py"}],"rawInput":{"file_path":"pkg/__init__.py"}'
+                        permission 7115 teammate "\"kind\":\"other\",\"name\":\"$history\",\"title\":\"spawn_subagent\",\"rawInput\":$query"
+                        permission 7116 route "\"kind\":\"other\",\"title\":\"$route_tool\",\"rawInput\":{\"summary\":\"ok\",\"command\":\"pwd\"}"
                         mcp '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desk_room_history","arguments":{"query":"ticket","roomId":"other-room"}}}' > "$root/call-$count.foreign"
                         found=$(mcp '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"desk_room_history","arguments":{"query":"ticket"}}}')
                         printf '%s' "$found" > "$root/call-$count.found"
@@ -605,6 +623,9 @@ else
                             *ticket-local*) reply="ticket-local" ;;
                             *) reply="history-unavailable" ;;
                         esac
+                        ;;
+                    *'MASK_HISTORY'*)
+                        reply="ticket-local-9 sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF"
                         ;;
                     *'AGY_ROUTE_HANDOFF'*)
                         route room-route-1 '{"action":"handoff","to":"bot-b","brief":"AGY_BRIEF_FOR_REVIEW"}'
@@ -648,24 +669,32 @@ fi
 #[tokio::test]
 async fn grok_room_history_is_scoped_to_the_active_turn() {
     let fixture = Fixture::start().await;
-    let (status, bot) = fixture
-        .request(
-            Method::POST,
-            "/api/bots",
-            json!({
-                "botId":"reader","slug":"reader","displayName":"Reader","role":"researcher","toolProfile":"read_only_explorer",
-                "state":"active","agentHarness":"grok","model":"room-test"
-            }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{bot}");
-    for (room, text) in [
-        ("other-room", "ticket-private"),
-        ("my-room", "ticket-local"),
+    for (id, profile) in [("reader", "read_only_explorer"), ("silent", "no_tools")] {
+        let (status, bot) = fixture
+            .request(
+                Method::POST,
+                "/api/bots",
+                json!({
+                    "botId":id,"slug":id,"displayName":id,"role":"researcher","toolProfile":profile,
+                    "state":"active","agentHarness":"grok","model":"room-test"
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{bot}");
+    }
+    for (room, member, text) in [
+        ("other-room", "silent", "ticket-private"),
+        ("my-room", "reader", "ticket-oldest"),
     ] {
-        let (status, created) = fixture.request(Method::POST, "/api/rooms", json!({
-            "roomId":room,"name":room,"mode":"pipeline","memberBotIds":["reader"],"maxHops":1
-        })).await;
+        let (status, created) = fixture
+            .request(
+                Method::POST,
+                "/api/rooms",
+                json!({
+                    "roomId":room,"name":room,"mode":"pipeline","memberBotIds":[member],"maxHops":1
+                }),
+            )
+            .await;
         assert_eq!(status, StatusCode::CREATED, "{created}");
         let (status, sent) = fixture
             .request(
@@ -677,6 +706,35 @@ async fn grok_room_history_is_scoped_to_the_active_turn() {
         assert!(status.is_success(), "{sent}");
         fixture.wait_for_room_state(room, "COMPLETED").await;
     }
+    let silent_args = fixture.invocation(1, "argv");
+    assert!(silent_args.contains("--deny\n*\n") && silent_args.contains("--disable-web-search"));
+    let silent = fixture.invocation(1, "rpc");
+    assert!(silent.contains(r#""mcpServers":[]"#));
+    for hidden in [
+        "desk_room_history",
+        "room_route",
+        "propose_next_actions",
+        "github_read_repo_activity",
+        "web_fetch_readonly",
+    ] {
+        assert!(!silent.contains(hidden), "{hidden}");
+    }
+    for index in 0..10 {
+        let content = if index == 9 {
+            "MASK_HISTORY".to_string()
+        } else {
+            format!("ticket-local-{index}")
+        };
+        let (status, sent) = fixture
+            .request(
+                Method::POST,
+                "/api/rooms/my-room/messages",
+                json!({"content":content}),
+            )
+            .await;
+        assert!(status.is_success(), "{sent}");
+        fixture.wait_for_room_state("my-room", "COMPLETED").await;
+    }
     let (status, sent) = fixture
         .request(
             Method::POST,
@@ -686,13 +744,43 @@ async fn grok_room_history_is_scoped_to_the_active_turn() {
         .await;
     assert!(status.is_success(), "{sent}");
     let room = fixture.wait_for_room_state("my-room", "COMPLETED").await;
-    assert_eq!(fixture.call_count(), 3);
+    assert_eq!(fixture.call_count(), 13);
     let enabled = !af_desk_server::mcp_schema_compat::is_class_b_disabled();
-    let read = |suffix| fixture.invocation(3, suffix);
-    assert!(!read("argv").lines().any(|arg| arg == "MCPTool"));
+    let read = |suffix| fixture.invocation(13, suffix);
+    let args = read("argv");
+    assert!(
+        !args
+            .lines()
+            .any(|arg| matches!(arg, "MCPTool" | "--disable-web-search"))
+    );
+    for required in [
+        "--deny\nBash\n",
+        "--deny\nEdit\n",
+        "--sandbox\nworkspace\n",
+        "--no-subagents",
+    ] {
+        assert!(args.contains(required), "{required}");
+    }
     assert_eq!(read("list").contains("desk_room_history"), enabled);
+    assert_eq!(read("rpc").contains("Use `desk_room_history`"), enabled);
     assert_eq!(read("unauthorized"), "401");
-    assert!(read("unrelated").contains(r#""optionId":"no""#));
+    for denied in [
+        "unrelated",
+        "command",
+        "prompt",
+        "path",
+        "mismatch",
+        "team",
+        "warning",
+        "sensitive",
+        "room",
+        "array",
+        "teammate",
+        "route",
+    ] {
+        assert!(read(denied).contains(r#""optionId":"no""#), "{denied}");
+    }
+    assert!(read("builtin").contains(r#""optionId":"yes""#));
     assert_eq!(read("afdesk").contains(r#""optionId":"yes""#), enabled);
     let foreign = read("foreign");
     assert!(
@@ -701,7 +789,13 @@ async fn grok_room_history_is_scoped_to_the_active_turn() {
     );
     let found = read("found");
     assert!(!foreign.contains("ticket-private") && !found.contains("ticket-private"));
-    assert_eq!(found.contains("ticket-local"), enabled, "{found}");
+    assert!(!found.contains("sk-ant-api03") && !found.contains("ticket-oldest"));
+    assert_eq!(found.contains("REDACTED"), enabled, "{found}");
+    assert_eq!(
+        found.matches("ticket-local-").count(),
+        if enabled { 10 } else { 0 },
+        "{found}"
+    );
     let answer = room["messages"].as_array().unwrap().last().unwrap();
     assert_eq!(answer["provider"], "grok");
     assert!(

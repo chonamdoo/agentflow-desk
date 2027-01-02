@@ -1404,7 +1404,38 @@ enum DecisionSlot {
 #[derive(Clone)]
 pub struct DecisionGate(Arc<RoutingShared>);
 
+fn room_history_query(arguments: &Value) -> Option<&str> {
+    let args = arguments.as_object()?;
+    if args.len() != 1 {
+        return None;
+    }
+    args.get("query")?
+        .as_str()
+        .map(str::trim)
+        .filter(|query| !query.is_empty() && query.chars().count() <= 256)
+}
+
+fn readonly_web_args(arguments: &Value) -> Result<Url, String> {
+    let args = arguments
+        .as_object()
+        .ok_or("arguments must be a JSON object")?;
+    reject_unknown_keys(args, &["url"], None)?;
+    let url = optional_text(args, "url")?.ok_or("`url` is required")?;
+    validate_readonly_web_url(&url)
+}
+
 impl DecisionGate {
+    pub(crate) fn valid_room_input(&self, tool: &str, input: &Value) -> bool {
+        match tool {
+            ROOM_HISTORY_TOOL => room_history_query(input).is_some(),
+            ROOM_ROUTE_TOOL => self.0.toolset.validate_routing(input).is_ok(),
+            PROPOSE_NEXT_ACTIONS_TOOL => validate_action_proposal(input).is_ok(),
+            GITHUB_READ_REPO_ACTIVITY_TOOL => validate_github_repo_activity_args(input).is_ok(),
+            WEB_FETCH_READONLY_TOOL => readonly_web_args(input).is_ok(),
+            _ => false,
+        }
+    }
+
     pub fn open(&self) {
         let mut decision = self.0.decision.lock().expect("routing decision");
         if matches!(*decision, DecisionSlot::Pending) {
@@ -1865,14 +1896,7 @@ impl RoutingShared {
                 let RoutingToolset::Room(spec) = &self.toolset else {
                     return Err((JSONRPC_INVALID_PARAMS, "Room required".into()));
                 };
-                let Some(query) = arguments
-                    .as_object()
-                    .filter(|args| args.len() == 1)
-                    .and_then(|args| args.get("query"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|query| !query.is_empty() && query.chars().count() <= 256)
-                else {
+                let Some(query) = room_history_query(arguments) else {
                     return Ok(tool_result(
                         "Expected only a non-empty query (max 256 characters)",
                         true,
@@ -1972,19 +1996,7 @@ impl RoutingShared {
                 }
             }
             WEB_FETCH_READONLY_TOOL => {
-                let obj = match arguments.as_object() {
-                    Some(obj) => obj,
-                    None => return Ok(tool_result("arguments must be a JSON object", true)),
-                };
-                if let Err(problem) = reject_unknown_keys(obj, &["url"], None) {
-                    return Ok(tool_result(&problem, true));
-                }
-                let raw_url = match optional_text(obj, "url") {
-                    Ok(Some(url)) => url,
-                    Ok(None) => return Ok(tool_result("`url` is required", true)),
-                    Err(problem) => return Ok(tool_result(&problem, true)),
-                };
-                let parsed = match validate_readonly_web_url(&raw_url) {
+                let parsed = match readonly_web_args(arguments) {
                     Ok(url) => url,
                     Err(problem) => return Ok(tool_result(&problem, true)),
                 };

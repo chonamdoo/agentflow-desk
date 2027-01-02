@@ -713,15 +713,16 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
             .and_then(|rest| rest.strip_prefix("__"))
         {
             Some(tool)
-        } else if name.contains("__") {
+        } else if call["kind"] == "other" && name.contains("__") {
             return Some(PermissionDecision::reject(params));
         } else {
             return None;
         };
         let allowed = tool.is_some_and(|tool| {
-            routing.control_tools.contains(&tool)
+            (routing.control_tools.contains(&tool)
                 || (self.state.tool_profile == ToolProfile::ReadOnlyExplorer
-                    && routing.lookup_tools.contains(&tool))
+                    && routing.lookup_tools.contains(&tool)))
+                && routing.gate.valid_room_input(tool, &call["rawInput"])
         });
         Some(
             if allowed
@@ -729,10 +730,11 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
                 && meta
                     .get("x.ai/requestingSessionId")
                     .is_none_or(|id| id == &params["sessionId"])
-                && params.pointer("/_meta/subagentInput").is_none()
-                && meta.get("subagentInput").is_none()
                 && call["kind"] == "other"
-                && call["rawInput"].is_object()
+                && call
+                    .get("name")
+                    .zip(call.get("title"))
+                    .is_none_or(|(name, title)| name == title)
                 && call
                     .get("locations")
                     .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
@@ -756,6 +758,12 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
         let no_tools = self.state.tool_profile == ToolProfile::NoTools
             || policy == TurnPermissionPolicy::UnattendedReject;
         let refused = no_tools
+            || (self.state.routing.is_some()
+                && (self.state.hard_denied(request_id, params)
+                    || super::extract_acp_security_warning(params).is_some()
+                    || starts_teammate(tool_call)
+                    || params.pointer("/_meta/subagentInput").is_some()
+                    || tool_call.pointer("/_meta/subagentInput").is_some()))
             || !self.state.capture_updates
             || !self.comes_from_team(params)
             || self.state.touches_closed_login_dir(params)
