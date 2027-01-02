@@ -180,6 +180,7 @@ class NaraInlineReportFixturesTest {
                             obj["total"]?.let { put("total", it) }
                             put("barBps", JsonPrimitive(5000))
                             put("display", JsonPrimitive("$cur/$tot · 50%"))
+                            put("isComplete", JsonPrimitive(cur == tot))
                         },
                     )
                 },
