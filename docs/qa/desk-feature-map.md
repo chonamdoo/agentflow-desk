@@ -956,7 +956,7 @@
 | 좁은 창·모바일 턴 바로가기 제거 | 제거됨(`turn-rail-mobile-backdrop`, `turn-rail-mobile-close`, `turn-rail-mobile-trigger`) | iOS·Android 전체, 터치 전용(`(hover: none) and (pointer: coarse)`), 좁은 Mac·웹(`W < 792px` 또는 `H < 122px`) | `#4275` A안 승인(2026-12-31, 구 규격 대체): 구 `바로가기` 버튼·목록·시트·배경과 상단 빈 공간(`.historyHead`)을 모두 제거해 0px로 접고 클릭·초점에서 제외한다. `맨 아래로`·기기·작업·북마크 데이터는 보존한다. |
 | Mac · 프로젝트 고정 및 흐름 | `gpui-id:project-detail-context-pin`, `gpui-id:overview-flow-detail-btn`, `gpui-id:overview-flow-more-btn` | 프로젝트 상세 또는 개요 | 대화 고정과 작업 흐름 상세를 확인한다. |
 | iOS · 개요 | `ios-id:overview-flow-detail-button`, `ios-id:overview-flow-view`, `ios-id:overview-artifact-preview-button` | 개요에 작업 흐름과 자료가 있음 | 흐름과 산출물 미리보기를 각각 연다. |
-| Android · 고정과 연결 | `android-tag:project-session-pin-toggle`, `android-tag:projects-pinned-section-header`, `android-tag:connections-detail-send-approval` | 프로젝트 대화 또는 연결 상세 | 대화 고정 목록과 연결별 전송 승인을 확인한다. |
+| Android · 고정과 연결 | `android-tag:session-overflow-pin`, `android-tag:nav-pane-pinned-section-header`, `android-tag:projects-pinned-section-header`, `android-tag:connections-detail-send-approval` | 왼쪽 서랍·프로젝트 목록 또는 연결 상세(세션 정보 시트 고정 토글 제거) | 대화 목록 메뉴 고정·상단 고정 섹션과 연결별 전송 승인을 확인한다. |
 | Server API · 연결 | `api:/api/connections/capabilities` | 인증된 연결 요청 | 지원 정보와 화면에서 선택 가능한 기능을 대조한다. |
 
 ### 13.25 스레드와 기기별 작업 대조 (2026-12-29)
