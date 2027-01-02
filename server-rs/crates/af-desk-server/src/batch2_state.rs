@@ -1328,29 +1328,13 @@ impl Batch2State {
 
     pub(crate) fn has_mobile_sender(&self, valid: impl Fn(&str) -> bool) -> bool {
         let now = Instant::now();
-        let found_cds = {
-            let Ok(mut sessions) = self.mobile_sessions.lock() else {
-                return false;
-            };
-            self.prune_expired_sessions_locked(&mut sessions, now);
-            sessions
-                .iter()
-                .any(|(id, record)| record.scope == "mobile:standard" && valid(id))
+        let Ok(mut sessions) = self.mobile_sessions.lock() else {
+            return false;
         };
-        if found_cds {
-            return true;
-        }
-        if let Some(hub) = self.encrypted_remote_hub_handle()
-            && let Ok(guard) = hub.lock()
-        {
-            return guard
-                .active_mobile_device_sessions(Self::current_unix_ms())
-                .iter()
-                .any(|session| {
-                    session.scope == SCOPE_MOBILE_STANDARD && valid(&session.session_id)
-                });
-        }
-        false
+        self.prune_expired_sessions_locked(&mut sessions, now);
+        sessions
+            .iter()
+            .any(|(id, record)| record.scope == SCOPE_MOBILE_STANDARD && valid(id))
     }
 
     pub fn mobile_session_count(&self) -> u32 {
