@@ -174,12 +174,14 @@ public struct ProviderCliUpdateReadOnlySection: View {
                     .accessibilityIdentifier("ios-cli-update-refresh")
                 }
             }
-            NaraNote(
-                message: "컴퓨터에서 관리합니다",
-                reason: ProviderCliUpdateCopy.readOnlyNoticeKo,
-                tone: .neutral
-            )
-            .accessibilityIdentifier("ios-cli-update-readonly-notice")
+            if case .available = displayState {
+                NaraNote(
+                    message: "컴퓨터에서 관리합니다",
+                    reason: ProviderCliUpdateCopy.readOnlyNoticeKo,
+                    tone: .neutral
+                )
+                .accessibilityIdentifier("ios-cli-update-readonly-notice")
+            }
 
             switch displayState {
             case .noHost:

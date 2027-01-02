@@ -89,6 +89,7 @@ struct WorkflowDirectory: View {
     let connection: ConnectionStore
     let bots: [BotSummary]
     var projects: [ProjectSummary] = []
+    var supportsWorkflowTrials: Bool = false
     let router: AppRouter
     let channels: () -> Void
     @State private var page: Page?
@@ -125,7 +126,13 @@ struct WorkflowDirectory: View {
                     Group {
                         switch destination {
                         case .plan:
-                            PlanBrowser(connection: connection, bots: bots, projects: projects, draft: $draft) { action in
+                            PlanBrowser(
+                                connection: connection,
+                                bots: bots,
+                                projects: projects,
+                                supportsWorkflowTrials: supportsWorkflowTrials,
+                                draft: $draft
+                            ) { action in
                                 pending = action
                                 page = nil
                             }
@@ -193,10 +200,12 @@ private struct AgentSettingsDirectory: View {
 }
 
 private struct PlanBrowser: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.deskRealtimeSignals) private var realtimeSignals
     let connection: ConnectionStore
     let bots: [BotSummary]
     let projects: [ProjectSummary]
+    var supportsWorkflowTrials: Bool = false
     @Binding var draft: PlanningDraft
     let open: (WorkflowAction) -> Void
     @State private var tab = Panel.coding
@@ -204,10 +213,19 @@ private struct PlanBrowser: View {
     @State private var botID = ""
     @State private var workflows = [WorkspaceClient.WorkflowList.Workflow]()
     @State private var runs = [WorkflowRunSummary]()
+    @State private var selectedReplayRun: WorkflowRunSummary?
+    @State private var trialIdInput = ""
+    @State private var activeTrialLookup: WorkflowTrialLookupTarget?
     @State private var error: String?
     @State private var revision = 0
     @State private var loaded: Load?
     @State private var loadGeneration: UInt64 = 0
+
+    private struct WorkflowTrialLookupTarget: Identifiable, Equatable {
+        let botId: String
+        let trialId: String
+        var id: String { "\(botId)::\(trialId)" }
+    }
 
     private enum Panel: String, CaseIterable {
         case coding = "코딩 작업 흐름"
@@ -265,7 +283,70 @@ private struct PlanBrowser: View {
                         } else {
                             if runs.isEmpty { Text("아직 실행 기록이 없습니다.") }
                             ForEach(runs) { run in
-                                KeyValueCard(rows: [("작업 흐름", run.workflowId), ("상태", workflowRunProgressLabel(run)), ("단계", "\(run.completedSteps) / \(run.stepCount)")])
+                                let palette = AgentFlowPalette.resolved(for: colorScheme)
+                                let runTag = run.runNumber.map { "#\($0)" } ?? run.id
+                                let versionTag = run.definitionVersion.map { "v\($0)" } ?? "버전 미기록"
+                                Button {
+                                    selectedReplayRun = run
+                                } label: {
+                                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+                                        HStack(spacing: AgentFlowSpace.u2) {
+                                            Text(verbatim: "\(run.workflowId) · \(runTag)")
+                                                .font(AgentFlowFont.ui.weight(.semibold))
+                                                .foregroundStyle(palette.fg)
+                                                .lineLimit(1)
+                                            Spacer(minLength: 0)
+                                            Text(verbatim: versionTag)
+                                                .font(AgentFlowFont.xxxs.monospacedDigit())
+                                                .foregroundStyle(palette.fg3)
+                                        }
+                                        HStack(spacing: AgentFlowSpace.u2) {
+                                            Text(workflowRunProgressLabel(run))
+                                                .font(AgentFlowFont.xxs.weight(.medium))
+                                                .foregroundStyle(palette.fg2)
+                                            Spacer(minLength: 0)
+                                            Text("\(run.completedSteps) / \(run.stepCount)단계 · 스냅샷 보기")
+                                                .font(AgentFlowFont.xxs)
+                                                .foregroundStyle(palette.fg3)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(AgentFlowSpace.u3)
+                                    .agentFlowCard()
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("workflow-run-history-row-\(run.id)")
+                            }
+                            if supportsWorkflowTrials {
+                                let palette = AgentFlowPalette.resolved(for: colorScheme)
+                                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                                    SectionHeading(text: "시범 실행 조회 (읽기 전용)")
+                                    NaraNote(
+                                        message: "모바일에서는 시범 실행 기록만 확인할 수 있어요",
+                                        reason: "시범 실행 생성·승인·적용·개선은 데스크톱에서 실행해 주세요.",
+                                        tone: .neutral
+                                    )
+                                    HStack(spacing: AgentFlowSpace.u2) {
+                                        TextField("시범 실행 ID (trialId)", text: $trialIdInput)
+                                            .font(AgentFlowFont.body)
+                                            .foregroundStyle(palette.fg)
+                                            .textFieldStyle(.roundedBorder)
+                                            .autocorrectionDisabled()
+                                            #if os(iOS)
+                                            .textInputAutocapitalization(.never)
+                                            #endif
+                                            .accessibilityIdentifier("workflow-trial-id-field")
+                                        Button("조회") {
+                                            let trimmed = trialIdInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                                            guard !trimmed.isEmpty else { return }
+                                            activeTrialLookup = WorkflowTrialLookupTarget(botId: selection, trialId: trimmed)
+                                        }
+                                        .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
+                                        .disabled(trialIdInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                        .accessibilityIdentifier("workflow-trial-open-button")
+                                    }
+                                }
+                                .padding(.top, AgentFlowSpace.u2)
                             }
                         }
                     }
@@ -273,6 +354,21 @@ private struct PlanBrowser: View {
             }.padding(AgentFlowSpace.u4)
         }
         .sheet(isPresented: $editing) { PlanEditor(draft: $draft) }
+        .sheet(item: $selectedReplayRun) { run in
+            WorkflowRunReplaySheet(
+                run: run,
+                connection: connection,
+                onClose: { selectedReplayRun = nil }
+            )
+        }
+        .sheet(item: $activeTrialLookup) { target in
+            WorkflowTrialReadOnlySheet(
+                botId: target.botId,
+                trialId: target.trialId,
+                connection: connection,
+                onClose: { activeTrialLookup = nil }
+            )
+        }
         .task(id: request) { await load(request) }
         .onChange(of: realtimeSignals.workflowToken(for: selection)) { _, _ in
             guard selection != nil, tab != .coding else { return }
@@ -384,6 +480,230 @@ private struct PlanEditor: View {
             name = draft.name
             text = draft.steps.joined(separator: "\n")
             prepared = true
+        }
+    }
+}
+
+private struct WorkflowRunReplaySheet: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let run: WorkflowRunSummary
+    let connection: ConnectionStore
+    let onClose: () -> Void
+    @State private var detail: WorkflowRunReplayDetail?
+    @State private var loadError: String?
+    @State private var isLoading = true
+    @State private var retryNonce = 0
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let headerNumber = detail?.workflowRun?.runNumber ?? run.runNumber
+        let headerVersion = detail?.workflowRun?.definitionVersion ?? detail?.snapshot?.version ?? run.definitionVersion
+        let titleText = headerNumber.map { "실행 #\($0) 리플레이" } ?? "실행 리플레이"
+        NaraSheet(title: titleText, onClose: onClose) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                KeyValueCard(rows: [
+                    ("작업 흐름", detail?.workflowRun?.workflowId ?? run.workflowId),
+                    ("실행 회차", headerNumber.map { "#\($0)" } ?? "미기록"),
+                    ("정의 버전", headerVersion.map { "v\($0)" } ?? "미기록"),
+                    ("상태", workflowRunProgressLabel(detail?.workflowRun ?? run))
+                ])
+                if isLoading {
+                    ProgressView("스냅샷과 단계 기록을 불러오는 중")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else if let loadError {
+                    NaraNote(
+                        message: "실행 스냅샷을 불러오지 못했어요",
+                        reason: loadError,
+                        tone: .failed,
+                        actionTitle: "다시 시도",
+                        onAction: { retryNonce &+= 1 }
+                    )
+                } else if let detail {
+                    if let nodes = detail.snapshot?.nodes, !nodes.isEmpty {
+                        SectionHeading(text: "불변 스냅샷 노드")
+                        VStack(spacing: 0) {
+                            ForEach(Array(nodes.enumerated()), id: \.element.id) { index, node in
+                                if index > 0 {
+                                    Rectangle()
+                                        .fill(palette.line)
+                                        .frame(height: AgentFlowBorder.hairline)
+                                }
+                                HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
+                                    VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                                        Text(verbatim: "\(node.stepIndex + 1). \(node.stepName)")
+                                            .font(AgentFlowFont.ui.weight(.medium))
+                                            .foregroundStyle(palette.fg)
+                                        Text(verbatim: node.kind)
+                                            .font(AgentFlowFont.xxxs)
+                                            .foregroundStyle(palette.fg3)
+                                    }
+                                    Spacer(minLength: 0)
+                                    Text(verbatim: node.displayState.labelKo)
+                                        .font(AgentFlowFont.xxs.weight(.medium))
+                                        .foregroundStyle(palette.color(for: node.displayState.tone))
+                                        .fixedSize()
+                                }
+                                .padding(.vertical, AgentFlowSpace.u2)
+                                .accessibilityIdentifier("workflow-replay-node-\(node.nodeId)")
+                            }
+                        }
+                    } else {
+                        NaraNote(
+                            message: "기록된 스냅샷 노드가 없어요",
+                            reason: "이전 버전 서버에서 실행된 기록이거나 단계가 비어 있어요.",
+                            tone: .neutral
+                        )
+                    }
+                    if !detail.steps.isEmpty {
+                        SectionHeading(text: "단계 실행 기록")
+                        VStack(spacing: 0) {
+                            ForEach(Array(detail.steps.enumerated()), id: \.element.id) { index, step in
+                                if index > 0 {
+                                    Rectangle()
+                                        .fill(palette.line)
+                                        .frame(height: AgentFlowBorder.hairline)
+                                }
+                                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                                    HStack(spacing: AgentFlowSpace.u2) {
+                                        Text(verbatim: "\(step.stepIndex + 1). \(step.stepName) (시도 \(step.attempt))")
+                                            .font(AgentFlowFont.xxs.weight(.semibold))
+                                            .foregroundStyle(palette.fg)
+                                        Spacer(minLength: 0)
+                                        Text(verbatim: step.displayState.labelKo)
+                                            .font(AgentFlowFont.xxs.weight(.medium))
+                                            .foregroundStyle(palette.color(for: step.displayState.tone))
+                                            .fixedSize()
+                                    }
+                                    if let reason = step.reasonCode, !reason.isEmpty {
+                                        Text(verbatim: reason)
+                                            .font(AgentFlowFont.xxxs)
+                                            .foregroundStyle(palette.fg3)
+                                    }
+                                    if let summary = step.outputSummary, !summary.isEmpty {
+                                        Text(verbatim: summary)
+                                            .font(AgentFlowFont.xxs)
+                                            .foregroundStyle(palette.fg2)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                                .padding(.vertical, AgentFlowSpace.u2)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.top, AgentFlowSpace.u2)
+        }
+        .accessibilityIdentifier("workflow-run-replay-sheet")
+        .task(id: "\(run.id)|\(retryNonce)") {
+            isLoading = true
+            loadError = nil
+            do {
+                guard let client = connection.state.workspace else { throw DomainError.noActiveProfile }
+                let loaded = try await client.workflowRunReplay(runId: run.id)
+                guard !Task.isCancelled else { return }
+                detail = loaded
+                isLoading = false
+            } catch {
+                guard !Task.isCancelled else { return }
+                loadError = UserFacingCopy.errorMessageKo(error)
+                isLoading = false
+            }
+        }
+    }
+}
+
+private struct WorkflowTrialReadOnlySheet: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let botId: String
+    let trialId: String
+    let connection: ConnectionStore
+    let onClose: () -> Void
+    @State private var detail: WorkflowTrialDetail?
+    @State private var loadError: String?
+    @State private var isLoading = true
+    @State private var retryNonce = 0
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        NaraSheet(title: "시범 실행 상세", onClose: onClose) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                NaraNote(
+                    message: "읽기 전용 상세",
+                    reason: "모바일에서는 시범 실행 상태와 검증 요약만 표시해요. 채택·승인·개선은 데스크톱에서 진행하세요.",
+                    tone: .neutral
+                )
+                if isLoading {
+                    ProgressView("시범 실행 정보를 불러오는 중")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else if let loadError {
+                    NaraNote(
+                        message: "시범 실행을 불러오지 못했어요",
+                        reason: loadError,
+                        tone: .failed,
+                        actionTitle: "다시 시도",
+                        onAction: { retryNonce &+= 1 }
+                    )
+                } else if let detail {
+                    KeyValueCard(rows: [
+                        ("시범 실행 ID", detail.trialId),
+                        ("상태", detail.statusLabelKo),
+                        ("시도 · 리비전", "시도 \(detail.attempt) · r\(detail.revision)"),
+                        ("모델 호출", "\(detail.usage.modelCalls)회 · 토큰 \(detail.usage.tokens)"),
+                        ("검증 영수증", detail.verifiedTrialReceipt != nil ? "확인됨 (모바일 요약)" : "없음")
+                    ])
+                    if let reason = detail.reasonCode, !reason.isEmpty {
+                        NaraNote(message: "사유 코드", reason: reason, tone: .neutral)
+                    }
+                    if !detail.steps.isEmpty {
+                        SectionHeading(text: "시범 실행 단계")
+                        VStack(spacing: 0) {
+                            ForEach(Array(detail.steps.enumerated()), id: \.element.id) { index, step in
+                                if index > 0 {
+                                    Rectangle()
+                                        .fill(palette.line)
+                                        .frame(height: AgentFlowBorder.hairline)
+                                }
+                                HStack(spacing: AgentFlowSpace.u2) {
+                                    VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                                        Text(verbatim: "\(step.stepIndex + 1). \(step.stepName ?? "단계")")
+                                            .font(AgentFlowFont.ui.weight(.medium))
+                                            .foregroundStyle(palette.fg)
+                                        if let kind = step.kind, !kind.isEmpty {
+                                            Text(verbatim: kind)
+                                                .font(AgentFlowFont.xxxs)
+                                                .foregroundStyle(palette.fg3)
+                                        }
+                                    }
+                                    Spacer(minLength: 0)
+                                    Text(verbatim: step.displayState.labelKo)
+                                        .font(AgentFlowFont.xxs.weight(.medium))
+                                        .foregroundStyle(palette.color(for: step.displayState.tone))
+                                        .fixedSize()
+                                }
+                                .padding(.vertical, AgentFlowSpace.u2)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.top, AgentFlowSpace.u2)
+        }
+        .accessibilityIdentifier("workflow-trial-readonly-sheet")
+        .task(id: "\(botId)|\(trialId)|\(retryNonce)") {
+            isLoading = true
+            loadError = nil
+            do {
+                guard let client = connection.state.workspace else { throw DomainError.noActiveProfile }
+                let loaded = try await client.workflowTrialDetail(botId: botId, trialId: trialId)
+                guard !Task.isCancelled else { return }
+                detail = loaded
+                isLoading = false
+            } catch {
+                guard !Task.isCancelled else { return }
+                loadError = UserFacingCopy.errorMessageKo(error)
+                isLoading = false
+            }
         }
     }
 }

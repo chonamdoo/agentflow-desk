@@ -1,4 +1,5 @@
 import AgentFlowDesignSystem
+import AgentFlowDomain
 import SwiftUI
 
 struct ToolApprovalConfirmationFrameKey: PreferenceKey {
@@ -19,6 +20,7 @@ struct ToolApprovalConfirmationPanel: View {
     let summary: String
     let input: String
     let canConfirm: Bool
+    var securityWarning: String? = nil
     let onApprove: () -> Void
     let onCancel: () -> Void
     @AccessibilityFocusState private var focus: ConfirmationFocus?
@@ -33,7 +35,7 @@ struct ToolApprovalConfirmationPanel: View {
         GeometryReader { geometry in
             let bottomPadding = max(0, AgentFlowSpace.u5 - geometry.safeAreaInsets.bottom)
             ZStack(alignment: .bottom) {
-                Color.black.opacity(AgentFlowOpacity.scrim)
+                palette.scrim
                     .ignoresSafeArea()
                     .onTapGesture(perform: onCancel)
                     .accessibilityHidden(true)
@@ -72,18 +74,45 @@ struct ToolApprovalConfirmationPanel: View {
     }
 
     private var details: some View {
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-            Text(english ? "Allow this tool request?" : "이 도구 요청을 승인할까요?")
+        let scannedInput = NaraInvisibleCharacterScanner.scan(input)
+        let dangerModel = NaraConfirmDangerModel(
+            id: "tool-approval",
+            title: english ? "Allow this tool request?" : "이 도구 요청을 승인할까요?",
+            summary: summary,
+            facts: [
+                NaraConfirmDangerFact(
+                    id: "command",
+                    label: english ? "Command / Input" : "실행 내용",
+                    value: scannedInput.hasHiddenCharacters ? scannedInput.annotatedText : input,
+                    isMonospaced: true
+                )
+            ],
+            warningSummary: securityWarning ?? (scannedInput.hasHiddenCharacters ? "숨은 제어·방향 문자 \(scannedInput.count)개가 포함돼 있어요." : nil),
+            confirmLabel: english ? "Allow once" : "이번 한 번 승인",
+            cancelLabel: english ? "Cancel" : "취소",
+            canConfirm: canConfirm,
+            confirmIdentifier: Self.approveId,
+            cancelIdentifier: Self.cancelId
+        )
+        return VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            Text(verbatim: dangerModel.title)
                 .font(AgentFlowFont.h2)
                 .foregroundStyle(palette.fg)
                 .accessibilityAddTraits(.isHeader)
-            Text(verbatim: summary)
-                .font(AgentFlowFont.ui)
-                .foregroundStyle(palette.fg3)
-            Text(verbatim: input)
-                .font(AgentFlowFont.ui.monospaced())
-                .foregroundStyle(palette.fg)
-                .textSelection(.enabled)
+            if let summaryText = dangerModel.summary {
+                Text(verbatim: summaryText)
+                    .font(AgentFlowFont.ui)
+                    .foregroundStyle(palette.fg3)
+            }
+            if let warningSummary = dangerModel.warningSummary {
+                NaraNote(message: warningSummary, tone: .warning)
+            }
+            ForEach(dangerModel.facts) { fact in
+                Text(verbatim: fact.value)
+                    .font(fact.isMonospaced ? AgentFlowFont.ui.monospaced() : AgentFlowFont.ui)
+                    .foregroundStyle(palette.fg)
+                    .textSelection(.enabled)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, AgentFlowSpace.u5)

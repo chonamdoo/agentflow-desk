@@ -99,66 +99,71 @@ public struct ApprovalDetailView: View {
         let state = inbox.state
         let current = OutboundSendStatus.approval(approvalId, in: state)
         let actionable = state.acceptedMessages[approvalId] == nil ? current : nil
-        ScrollView {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                if let approval = current, approval.source == .stoppedRun {
-                    StoppedRunCard(
-                        approval: approval,
-                        botPreset: botPreset(for: approval.botId),
-                        phase: Self.phase(for: approval, state: state),
-                        refusal: state.refusals[approval.id],
-                        viewOnly: sessionScope == .readonly,
-                        english: english,
-                        cancel: { inbox.send(.decide(approvalId: approval.id, decision: .deny)) }
-                    )
-                } else if let approval = current {
-                    content(approval, state: state, palette: palette)
-                } else if let message = state.settledMessage(for: approvalId) {
-                    let cancelled = state.settledSource(for: approvalId) == .stoppedRun
-                    let denied = state.settledDecision(for: approvalId) == .deny
-                    let title = cancelled
-                        ? (english ? "Cancelled" : "취소됨")
-                        : (denied ? "거절됨" : "접수됨")
-                    NaraNote(
-                        message: title,
-                        reason: message,
-                        tone: .neutral
-                    )
-                } else if let refusal = state.refusals[approvalId] {
-                    RefusalNoticeBanner(
-                        title: "요청이 처리되지 않았습니다",
-                        detail: UserFacingCopy.refusalMessageKo(code: refusal.code, fallback: refusal.message)
-                    )
-                } else if state.isLoading || requestedId != approvalId {
-                    ProgressView()
-                } else {
-                    if let message = state.errorMessage {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    if let approval = current, approval.source == .stoppedRun {
+                        StoppedRunCard(
+                            approval: approval,
+                            botPreset: botPreset(for: approval.botId),
+                            phase: Self.phase(for: approval, state: state),
+                            refusal: state.refusals[approval.id],
+                            viewOnly: sessionScope == .readonly,
+                            english: english,
+                            cancel: { inbox.send(.decide(approvalId: approval.id, decision: .deny)) }
+                        )
+                    } else if let approval = current {
+                        content(approval, state: state, palette: palette)
+                    } else if let message = state.settledMessage(for: approvalId) {
+                        let cancelled = state.settledSource(for: approvalId) == .stoppedRun
+                        let denied = state.settledDecision(for: approvalId) == .deny
+                        let title = cancelled
+                            ? (english ? "Cancelled" : "취소됨")
+                            : (denied ? "거절됨" : "접수됨")
                         NaraNote(
-                            message: "요청을 불러오지 못했어요",
+                            message: title,
                             reason: message,
-                            tone: .failed,
-                            actionTitle: NaraCopy.retryAction,
-                            onAction: { inbox.send(.load) }
+                            tone: .neutral
                         )
-                    } else if let warning = state.toolApprovalsWarning {
-                        NaraNote(
-                            message: "도구 승인 요청을 불러오지 못했어요",
-                            reason: warning,
-                            tone: .failed,
-                            actionTitle: NaraCopy.retryAction,
-                            onAction: { inbox.send(.load) }
+                    } else if let refusal = state.refusals[approvalId] {
+                        RefusalNoticeBanner(
+                            title: "요청이 처리되지 않았습니다",
+                            detail: UserFacingCopy.refusalMessageKo(code: refusal.code, fallback: refusal.message)
                         )
+                    } else if state.isLoading || requestedId != approvalId {
+                        ProgressView()
                     } else {
-                        EmptyStateCard(title: "요청을 찾을 수 없어요", detail: "현재 확인 목록에 이 요청이 없어요.")
+                        if let message = state.errorMessage {
+                            NaraNote(
+                                message: "요청을 불러오지 못했어요",
+                                reason: message,
+                                tone: .failed,
+                                actionTitle: NaraCopy.retryAction,
+                                onAction: { inbox.send(.load) }
+                            )
+                        } else if let warning = state.toolApprovalsWarning {
+                            NaraNote(
+                                message: "도구 승인 요청을 불러오지 못했어요",
+                                reason: warning,
+                                tone: .failed,
+                                actionTitle: NaraCopy.retryAction,
+                                onAction: { inbox.send(.load) }
+                            )
+                        } else {
+                            EmptyStateCard(title: "요청을 찾을 수 없어요", detail: "현재 확인 목록에 이 요청이 없어요.")
+                        }
+                    }
+                    if let message = state.decisionErrors[approvalId] {
+                        NaraNote(message: "처리 상태를 확인하세요", reason: message, tone: .failed)
                     }
                 }
-                if let message = state.decisionErrors[approvalId] {
-                    NaraNote(message: "처리 상태를 확인하세요", reason: message, tone: .failed)
-                }
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.top, AgentFlowSpace.u4)
+                .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
             }
-            .padding(.horizontal, AgentFlowSpace.u4)
-            .padding(.top, AgentFlowSpace.u4)
-            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
+            if let approval = current, approval.source != .stoppedRun {
+                stickyDecisionBar(approval, state: state, palette: palette)
+            }
         }
         .screenBackground(palette)
         .task(id: approvalId) {
@@ -285,23 +290,38 @@ public struct ApprovalDetailView: View {
                 }
             }
 
-            if approval.tainted {
-                InlineNotice(tone: .failed, icon: "exclamationmark.triangle", title: "외부 입력이 섞인 요청입니다", detail: "봇이 읽은 외부 내용이 영향을 줬을 수 있습니다.")
+            let unifiedWarning = Self.unifiedWarningModel(for: approval)
+            if !unifiedWarning.isEmpty {
+                NaraApprovalWarningSlot(model: unifiedWarning)
+            }
+
+            if approval.isPlanApprovalBlockedByEmptyBody {
+                NaraNote(
+                    message: "빈 계획은 승인할 수 없어요",
+                    reason: "계획 본문이 비어 있어 승인이 차단됐어요. 수정 요청하거나 계획을 그만둘 수 있어요.",
+                    tone: .warning
+                )
+                .accessibilityIdentifier("approval-empty-plan-blocked")
             }
 
             if let tool = approval.sessionTool {
+                let scannedCommand = NaraInvisibleCharacterScanner.scan(approval.botExplanation)
                 Text(verbatim: approval.authorityTarget)
                     .font(AgentFlowFont.ui)
-                Text(verbatim: approval.botExplanation)
+                Text(verbatim: scannedCommand.hasHiddenCharacters ? scannedCommand.annotatedText : approval.botExplanation)
                     .font(AgentFlowFont.ui.monospaced())
                     .textSelection(.enabled)
-                if Self.isDesktopOnly(tool) {
+                if Self.isDesktopOnly(tool) && !approval.isPlanApprovalBlockedByEmptyBody {
                     InlineNotice(tone: .needs, icon: "lock", title: "데스크톱에서 승인해 주세요", detail: "이 기기에서는 이 요청을 승인할 수 없습니다.")
                 } else if MobileBotActionGate.isHostBlocked(hostMode) {
                     InlineNotice(tone: .needs, icon: "lock", title: "호스트 재개 대기 중", detail: "호스트가 재개되면 승인할 수 있습니다.")
                 }
             } else if approval.skillScript == nil {
-                BotProseCard(agentName: approval.requesterName(providers: providers), text: approval.botExplanation)
+                let scannedExplanation = NaraInvisibleCharacterScanner.scan(approval.botExplanation)
+                BotProseCard(
+                    agentName: approval.requesterName(providers: providers),
+                    text: scannedExplanation.hasHiddenCharacters ? scannedExplanation.annotatedText : approval.botExplanation
+                )
             }
 
             if approval.requiresBiometric, !send.replacesDecision {
@@ -350,36 +370,164 @@ public struct ApprovalDetailView: View {
                     title: denied ? "거절됨" : "접수됨",
                     detail: state.acceptedMessages[approval.id] ?? (denied ? "요청을 거절했습니다. 다음 상태에서 반영됩니다." : "접수했습니다. 다음 상태에서 반영됩니다.")
                 )
-                ResultButton(title: denied ? (approval.skillScript != nil ? "쓰지 않기" : "거절") : (approval.skillScript != nil ? "승인하고 쓰기" : "승인"), phase: .awaitingSnapshot) {}
-            } else {
-                if case .refused(let code) = phase, let refusal = state.refusals[approval.id] {
-                    if code == "remote_unreachable" {
-                        InlineNotice(
-                            tone: .needs,
-                            icon: "clock",
-                            title: "결과를 확인하고 있어요",
-                            detail: UserFacingCopy.refusalMessageKo(code: code, fallback: refusal.message)
-                        )
-                    } else {
-                        RefusalNoticeBanner(
-                            title: "요청이 처리되지 않았습니다",
-                            detail: UserFacingCopy.refusalMessageKo(code: code, fallback: refusal.message)
-                        )
-                    }
-                }
-                let buttonPhase: ResultButtonPhase = {
-                    if case .refused("remote_unreachable") = phase { return .idle }
-                    return phase
-                }()
-                if !(approval.skillScript != nil && sessionScope == .readonly) {
-                    ForEach([ApprovalResolution.approve, .deny].filter { approval.orderedActionButtons.contains($0) }, id: \.self) { resolution in
-                        button(resolution, approval: approval, phase: buttonPhase, palette: palette)
-                    }
+            } else if case .refused(let code) = phase, let refusal = state.refusals[approval.id] {
+                if code == "remote_unreachable" {
+                    InlineNotice(
+                        tone: .needs,
+                        icon: "clock",
+                        title: "결과를 확인하고 있어요",
+                        detail: UserFacingCopy.refusalMessageKo(code: code, fallback: refusal.message)
+                    )
+                } else {
+                    RefusalNoticeBanner(
+                        title: "요청이 처리되지 않았습니다",
+                        detail: UserFacingCopy.refusalMessageKo(code: code, fallback: refusal.message)
+                    )
                 }
             }
         }
         .padding(AgentFlowSpace.u4)
         .agentFlowCard(elevation: .lift2)
+    }
+
+    static func unifiedWarningModel(for approval: ApprovalRequest) -> NaraApprovalWarningModel {
+        var reasons: [NaraApprovalWarningReason] = []
+        if let rawWarning = approval.securityWarning?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawWarning.isEmpty {
+            let scannedWarning = NaraInvisibleCharacterScanner.scan(rawWarning)
+            reasons.append(
+                NaraApprovalWarningReason(
+                    kind: .securityWarning,
+                    title: "보안 경고",
+                    summary: "이 요청은 보안 경고가 포함돼 자동 허용에서 제외됐어요. 명령과 대상을 직접 확인하세요.",
+                    rawText: rawWarning,
+                    hiddenCharacterCount: scannedWarning.count,
+                    annotatedText: scannedWarning.hasHiddenCharacters ? scannedWarning.annotatedText : rawWarning
+                )
+            )
+        }
+        let bodyScan = NaraInvisibleCharacterScanner.scan("\(approval.title)\n\(approval.authorityTarget)\n\(approval.botExplanation)")
+        if bodyScan.hasHiddenCharacters {
+            reasons.append(
+                NaraApprovalWarningReason(
+                    kind: .hiddenCharacters,
+                    title: "숨은 문자 감지",
+                    summary: "화면에 보이지 않는 제어·방향 문자 \(bodyScan.count)개가 포함돼 코드로 표시했어요.",
+                    hiddenCharacterCount: bodyScan.count
+                )
+            )
+        }
+        if approval.tainted {
+            reasons.append(
+                NaraApprovalWarningReason(
+                    kind: .taintedInput,
+                    title: "외부 입력이 섞인 요청",
+                    summary: "봇이 읽은 외부 내용이 영향을 줬을 수 있습니다."
+                )
+            )
+        }
+        return NaraApprovalWarningModel(
+            requestId: approval.id,
+            reasons: reasons,
+            accessibilityIdentifier: "approval-security-warning"
+        )
+    }
+
+    @ViewBuilder
+    private func stickyDecisionBar(_ approval: ApprovalRequest, state: InboxState, palette: AgentFlowPalette) -> some View {
+        let send = OutboundSendStatus(approval: approval, card: state.outboundSends[approval.id])
+        let phase = Self.phase(for: approval, state: state)
+        if !send.replacesDecision, case .accepted = phase {
+            EmptyView()
+        } else if !send.replacesDecision, !(approval.skillScript != nil && sessionScope == .readonly) {
+            let buttonPhase: ResultButtonPhase = {
+                if case .refused("remote_unreachable") = phase { return .idle }
+                return phase
+            }()
+            VStack(spacing: 0) {
+                Rectangle()
+                    .fill(palette.line)
+                    .frame(height: AgentFlowBorder.hairline)
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                    if approval.isPlanApproval {
+                        planApprovalActions(approval: approval, phase: buttonPhase, palette: palette)
+                    } else {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: AgentFlowSpace.u2) {
+                                if approval.orderedActionButtons.contains(.deny) {
+                                    button(.deny, approval: approval, phase: buttonPhase, palette: palette)
+                                }
+                                if approval.orderedActionButtons.contains(.approve) {
+                                    button(.approve, approval: approval, phase: buttonPhase, palette: palette)
+                                }
+                            }
+                            VStack(spacing: AgentFlowSpace.u2) {
+                                if approval.orderedActionButtons.contains(.approve) {
+                                    button(.approve, approval: approval, phase: buttonPhase, palette: palette)
+                                }
+                                if approval.orderedActionButtons.contains(.deny) {
+                                    button(.deny, approval: approval, phase: buttonPhase, palette: palette)
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.vertical, AgentFlowSpace.u3)
+                .background(palette.bg)
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("approval-sticky-decision-bar")
+        }
+    }
+
+    @ViewBuilder
+    private func planApprovalActions(approval: ApprovalRequest, phase: ResultButtonPhase, palette: AgentFlowPalette) -> some View {
+        let readonlyBlocked = sessionScope == .readonly || (approval.sessionTool != nil && sessionScope != .standard)
+        let hostBlocked = approval.sessionTool != nil && MobileBotActionGate.isHostBlocked(hostMode)
+        let approveDisabled = readonlyBlocked || estopActive || hostBlocked || approval.isPlanApprovalBlockedByEmptyBody || !approval.orderedActionButtons.contains(.approve)
+        let denyDisabled = isWorking(phase) || readonlyBlocked || (approval.sessionTool == nil && estopActive)
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            ResultButton(
+                title: "승인",
+                systemImage: "checkmark",
+                phase: phase,
+                action: {
+                    guard !approval.isPlanApprovalBlockedByEmptyBody else { return }
+                    if approval.sessionTool == nil {
+                        inbox.send(.decide(approvalId: approval.id, decision: .approve))
+                    } else if approval.isExpired(at: Date()) {
+                        inbox.send(.load)
+                    } else {
+                        presentConfirmation(approval)
+                    }
+                }
+            )
+            .disabled(approveDisabled)
+            .accessibilityIdentifier("plan-approval-approve")
+
+            HStack(spacing: AgentFlowSpace.u2) {
+                Button {
+                    presentDenial(approval)
+                } label: {
+                    Text("고쳐 달라고 하기")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(SurfaceSecondaryButtonStyle())
+                .disabled(denyDisabled)
+                .accessibilityIdentifier("plan-approval-revise")
+
+                Button {
+                    inbox.send(.decide(approvalId: approval.id, decision: .deny, reason: "계획 모드를 그만두기로 선택했어요."))
+                } label: {
+                    Text("그만두기")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(SurfaceSecondaryButtonStyle())
+                .disabled(denyDisabled)
+                .accessibilityIdentifier("plan-approval-stop")
+            }
+        }
     }
 
     @ViewBuilder
@@ -463,10 +611,11 @@ public struct ApprovalDetailView: View {
             english: english,
             summary: "\(original.authorityTool) · \(original.runId)\n\(original.authorityTarget)",
             input: original.botExplanation,
-            canConfirm: canConfirm(original),
+            canConfirm: canConfirm(original) && !original.isPlanApprovalBlockedByEmptyBody,
+            securityWarning: original.securityWarning,
             onApprove: {
                 dismissConfirmation()
-                guard canConfirm(original) else {
+                guard canConfirm(original), !original.isPlanApprovalBlockedByEmptyBody else {
                     inbox.send(.load)
                     return
                 }

@@ -1,3 +1,4 @@
+import AgentFlowDomain
 import SwiftUI
 
 public enum NaraLiveActivityDot: Equatable, Sendable {
@@ -464,9 +465,9 @@ public struct NaraAgentsSheet<Banner: View>: View {
 
     private var headerTitle: String {
         if selectedItem != nil {
-            return "에이전트 상세"
+            return "작업 중인 에이전트 상세"
         }
-        return "에이전트 · \(runningCount)개 실행 중"
+        return "작업 중인 에이전트 · \(runningCount)"
     }
 
     private var selectedItem: NaraAgentItem? {
@@ -506,7 +507,7 @@ public struct NaraAgentsSheet<Banner: View>: View {
                 } else {
                     banner
                     if items.isEmpty {
-                        NaraNote(message: "실행 중인 에이전트가 없어요.", tone: .neutral)
+                        NaraNote(message: "작업 중인 에이전트가 없어요.", tone: .neutral)
                             .accessibilityIdentifier("nara-agents-empty")
                     } else {
                         VStack(spacing: AgentFlowSpace.u2) {
@@ -643,16 +644,59 @@ public struct NaraAgentsSheet<Banner: View>: View {
 
     private func detailBody(_ item: NaraAgentItem, palette: AgentFlowPalette) -> some View {
         let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+        let botState: BotCharacterState = {
+            switch item.status {
+            case .running: return .working
+            case .failed: return .blocked
+            case .stopped: return .paused
+            case .queued, .completed, .unknown: return .idle
+            }
+        }()
         return VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-            Text(verbatim: item.title)
-                .font(AgentFlowFont.title)
-                .foregroundStyle(palette.fg)
-                .fixedSize(horizontal: false, vertical: true)
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                detailRow(label: "상태", value: item.statusLabel, palette: palette)
-                if let elapsed = item.elapsedLabel, !elapsed.isEmpty {
-                    detailRow(label: "지난 시간", value: elapsed, palette: palette)
+            HStack(spacing: AgentFlowSpace.u2_5) {
+                BotCharacterView(
+                    seed: item.id,
+                    state: botState,
+                    size: AgentFlowComponentSize.avatarMd,
+                    groundColor: palette.sheetBg
+                )
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                    Text(verbatim: item.title)
+                        .font(AgentFlowFont.title)
+                        .foregroundStyle(palette.fg)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: AgentFlowSpace.u1_5) {
+                        Text(verbatim: item.statusLabel)
+                            .font(AgentFlowFont.xxs.weight(.medium))
+                            .foregroundStyle(statusColor(item.status, palette: palette))
+                        if let elapsed = item.elapsedLabel, !elapsed.isEmpty {
+                            Text(verbatim: "· \(elapsed)")
+                                .font(AgentFlowFont.xxs.monospacedDigit())
+                                .foregroundStyle(palette.fg3)
+                        }
+                    }
                 }
+                Spacer(minLength: AgentFlowSpace.u2)
+                if item.canStop, let onStop {
+                    Button {
+                        onStop(item)
+                    } label: {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                            .foregroundStyle(palette.actionInk)
+                            .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                            .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.failed))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(item.title) 중지")
+                    .accessibilityIdentifier(item.stopIdentifier ?? "nara-agent-detail-stop-\(item.id)")
+                } else if item.isStopping {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                }
+            }
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                 if let providerName = item.providerName ?? item.providerId, !providerName.isEmpty {
                     detailRow(label: "프로바이더", value: providerName, palette: palette)
                 }
@@ -660,20 +704,23 @@ public struct NaraAgentsSheet<Banner: View>: View {
                     detailRow(label: "작업 ID", value: branch, palette: palette)
                 }
                 if let detail = item.detail, !detail.isEmpty {
-                    detailRow(label: "내용", value: detail, palette: palette)
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                        Text("라이브 로그")
+                            .font(AgentFlowFont.xxxs.weight(.semibold))
+                            .foregroundStyle(palette.fg3)
+                        Text(verbatim: detail)
+                            .font(AgentFlowFont.monoSmall)
+                            .foregroundStyle(palette.fg)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
                 }
             }
             .padding(AgentFlowSpace.u3)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(shape.fill(palette.hov))
 
-            if item.canStop, let onStop {
-                Button("이 작업 멈추기") {
-                    onStop(item)
-                }
-                .buttonStyle(SurfaceSecondaryButtonStyle())
-                .accessibilityIdentifier(item.stopIdentifier ?? "nara-agent-detail-stop-\(item.id)")
-            } else if let stopStatusLabel = item.stopStatusLabel, !stopStatusLabel.isEmpty {
+            if let stopStatusLabel = item.stopStatusLabel, !stopStatusLabel.isEmpty {
                 StatusPill(text: stopStatusLabel, tone: .needs)
             }
             if let stopNotice = item.stopNotice, !stopNotice.isEmpty {

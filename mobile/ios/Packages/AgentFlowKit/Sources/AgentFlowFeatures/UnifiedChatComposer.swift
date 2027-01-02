@@ -339,6 +339,7 @@ struct UnifiedChatComposer: View {
     var isFocused: FocusState<Bool>.Binding
     let directoryTarget: WorkspaceClient.ComposerDestination?
     let directoryProvider: String?
+    let projectSkillTrust: ProjectSkillTrustEvaluation?
     let candidateTitle: String?
     let candidates: [ComposerCandidate]
     let quickActions: [HomeComposerQuickAction]
@@ -378,6 +379,7 @@ struct UnifiedChatComposer: View {
         isFocused: FocusState<Bool>.Binding,
         directoryTarget: WorkspaceClient.ComposerDestination? = nil,
         directoryProvider: String? = nil,
+        projectSkillTrust: ProjectSkillTrustEvaluation? = nil,
         candidateTitle: String? = nil,
         candidates: [ComposerCandidate] = [],
         quickActions: [HomeComposerQuickAction] = [],
@@ -416,6 +418,7 @@ struct UnifiedChatComposer: View {
         self.isFocused = isFocused
         self.directoryTarget = directoryTarget
         self.directoryProvider = directoryProvider
+        self.projectSkillTrust = projectSkillTrust
         self.candidateTitle = candidateTitle
         self.candidates = candidates
         self.quickActions = quickActions
@@ -542,6 +545,7 @@ struct UnifiedChatComposer: View {
                         current: modelConfig?.currentProvider,
                         providers: providers
                     ),
+                    projectSkillTrust: projectSkillTrust,
                     text: $text,
                     choosingSkill: $choosingSkill,
                     bots: candidates,

@@ -322,5 +322,58 @@ final class SurfaceMapperTests: XCTestCase {
 
         let board = SurfaceMapper.board(state: try decode(AfStateDTO.self, #"{"projects":[]}"#), approvals: mapped)
         XCTAssertEqual(board.cards.first { $0.id == "approval:apr_script_1" }?.title, "스크립트가 든 스킬을 쓸까요?")
+
+        let secJson = """
+        {"approvals":[{"approvalId":"apr_sec_1","botId":"b1","runId":"r1","actionClass":"write_scoped",
+          "tool":"ExitPlanMode","payloadSha256":"abc","policyEpoch":1,"reversible":true,
+          "securityWarning":"외부 스크립트 실행이 감지됐어요.","turnHasNonEmptyPlan":false}]}
+        """
+        let secList = try decode(ApprovalsListResponseDTO.self, secJson)
+        let secMapped = DtoMapper.mapApproval(secList.approvals[0])
+        XCTAssertEqual(secMapped.securityWarning, "외부 스크립트 실행이 감지됐어요.")
+        XCTAssertTrue(secMapped.isPlanApproval)
+        XCTAssertTrue(secMapped.isPlanApprovalBlockedByEmptyBody)
+        XCTAssertFalse(secMapped.orderedActionButtons.contains(.approve))
+        let secBoard = SurfaceMapper.board(state: try decode(AfStateDTO.self, #"{"projects":[]}"#), approvals: [secMapped])
+        XCTAssertEqual(secBoard.cards.first?.securityWarning, "외부 스크립트 실행이 감지됐어요.")
+
+        let scan = NaraInvisibleCharacterScanner.scan("safe\u{202E}hidden\u{200B}end")
+        XCTAssertEqual(scan.count, 2)
+        XCTAssertTrue(scan.annotatedText.contains("<U+202E>"))
+        XCTAssertTrue(scan.annotatedText.contains("<U+200B>"))
+
+        XCTAssertFalse(PlanApprovalValidator.hasNonEmptyPlan(text: "{}"))
+        XCTAssertFalse(PlanApprovalValidator.hasNonEmptyPlan(text: #"{"plan":"   "}"#))
+        XCTAssertTrue(PlanApprovalValidator.hasNonEmptyPlan(text: #"{"plan":"ship"}"#))
+        XCTAssertFalse(
+            PlanApprovalValidator.canApprovePlan(
+                isPlanApproval: true,
+                turnHasNonEmptyPlan: false,
+                rawToolInput: #"{"plan":"ship"}"#
+            )
+        )
+        XCTAssertTrue(
+            PlanApprovalValidator.canApprovePlan(
+                isPlanApproval: true,
+                turnHasNonEmptyPlan: true,
+                rawToolInput: #"{"plan":"ship"}"#
+            )
+        )
+
+        let sessionDetailJson = """
+        {"session":{"id":"sess-inline","projectId":"p1","title":"t","status":"running","createdAt":1000,"updatedAt":2000},
+         "items":[
+           {"position":0,"turnId":"t1","item":{"id":"m-notice","kind":"notice","code":"inline_media_omitted","level":"warning"}},
+           {"position":1,"turnId":"t1","item":{"id":"m-tool","kind":"tool_call","status":"running","label":"빌드 실행 중"}}
+         ],
+         "hasMoreTurns":true}
+        """
+        let sessionDetailDto = try decode(SessionDetailResponseDTO.self, sessionDetailJson)
+        let sessionDetail = DtoMapper.mapSessionDetail(sessionDetailDto, fallbackSessionId: "sess-inline")
+        XCTAssertTrue(sessionDetail.hasMoreTurns)
+        XCTAssertEqual(sessionDetail.pendingToolProgressLabel, "빌드 실행 중")
+        let inlineNotice = sessionDetail.messages.first(where: { $0.id == "m-notice" })
+        XCTAssertEqual(inlineNotice?.noticeCode, "inline_media_omitted")
+        XCTAssertTrue((inlineNotice?.content ?? "").contains("이전 그림 용량이 한도를 넘어"))
     }
 }

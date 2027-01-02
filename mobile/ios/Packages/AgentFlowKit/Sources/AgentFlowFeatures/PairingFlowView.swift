@@ -302,6 +302,12 @@ public struct PairingFlowView: View {
             case .uri:
                 if let error = connection.state.errorMessage {
                     RefusalNoticeBanner(title: "연결 정보를 확인해 주세요", detail: error)
+                    Button("주소 수정") {
+                        connection.send(.clearPairingError)
+                        entryMode = .manual
+                    }
+                    .buttonStyle(SurfaceSecondaryButtonStyle())
+                    .accessibilityIdentifier("pairing-edit-address-button")
                 }
                 if cameraAccess == .denied {
                     InlineNotice(
@@ -359,6 +365,11 @@ public struct PairingFlowView: View {
             case .manual:
                 if let error = connection.state.errorMessage {
                     RefusalNoticeBanner(title: "연결 정보를 확인해 주세요", detail: error)
+                    Button("주소 수정") {
+                        connection.send(.clearPairingError)
+                    }
+                    .buttonStyle(SurfaceSecondaryButtonStyle())
+                    .accessibilityIdentifier("pairing-manual-edit-address-button")
                 }
                 Text("데스크톱 호스트 주소와 연결 코드 또는 세션 토큰을 직접 입력하세요.")
                     .font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)

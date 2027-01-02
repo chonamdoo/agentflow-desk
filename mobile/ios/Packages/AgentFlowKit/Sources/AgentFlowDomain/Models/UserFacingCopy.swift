@@ -218,6 +218,8 @@ public enum UserFacingCopy {
 
     public static func refusalMessageKo(code: String, fallback: String) -> String {
         switch code {
+        case "empty_plan_approval":
+            return "빈 계획은 승인할 수 없어요. 계획을 작성한 뒤 다시 요청해 주세요."
         case "desktop_owner_required", "owner_approval_required":
             return "이 요청은 데스크톱에서 직접 확인해야 합니다."
         case "action_unavailable":

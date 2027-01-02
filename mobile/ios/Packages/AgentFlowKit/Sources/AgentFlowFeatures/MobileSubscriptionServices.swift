@@ -240,6 +240,38 @@ private struct SubscriptionRail: View {
         return "\(single)% 남음"
     }
 
+    static func usageFooterAlertSummary(
+        services: [MobileSubscription],
+        now: Date
+    ) -> (label: String, isExhausted: Bool)? {
+        var exhaustedCount = 0
+        var imminentCount = 0
+        for service in services {
+            switch service.amount(at: now) {
+            case .remaining(let percent):
+                if percent == 0 {
+                    exhaustedCount += 1
+                } else if percent <= 10 {
+                    imminentCount += 1
+                }
+            case .expired:
+                exhaustedCount += 1
+            case .unknown, .stale, .unmetered:
+                break
+            }
+        }
+        if exhaustedCount > 0 && imminentCount > 0 {
+            return ("\(exhaustedCount)개 소진 · \(imminentCount)개 임박", true)
+        }
+        if exhaustedCount > 0 {
+            return ("사용량 소진", true)
+        }
+        if imminentCount > 0 {
+            return ("\(imminentCount)개 임박", false)
+        }
+        return nil
+    }
+
     private func singleLineUsageRow(palette: AgentFlowPalette) -> some View {
         Button {
             onReport?()
@@ -251,19 +283,29 @@ private struct SubscriptionRail: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer(minLength: AgentFlowSpace.u2)
-                if case .loaded(let services, let now) = state.current(for: request),
-                   let summary = Self.representativeRemainingLabel(
-                       services: services,
-                       selectedAccount: selected,
-                       now: max(now, Date())
-                   ) {
-                    Text(summary)
-                        .font(AgentFlowFont.xxs)
-                        .monospacedDigit()
-                        .foregroundStyle(palette.fg3)
-                        .lineLimit(1)
+                if case .loaded(let services, let now) = state.current(for: request) {
+                    let currentNow = max(now, Date())
+                    if let alert = Self.usageFooterAlertSummary(services: services, now: currentNow) {
+                        Text(alert.label)
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(alert.isExhausted ? palette.failed : palette.amb)
+                            .lineLimit(1)
+                            .accessibilityIdentifier("home-drawer-usage-exhausted")
+                    } else if let summary = Self.representativeRemainingLabel(
+                        services: services,
+                        selectedAccount: selected,
+                        now: currentNow
+                    ) {
+                        Text(summary)
+                            .font(AgentFlowFont.xxs)
+                            .monospacedDigit()
+                            .foregroundStyle(palette.fg3)
+                            .lineLimit(1)
+                    }
                 }
             }
+            .padding(.trailing, AgentFlowSpace.u2)
             .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
             .contentShape(Rectangle())
         }

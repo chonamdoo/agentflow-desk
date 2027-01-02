@@ -1,4 +1,5 @@
 @testable import AgentFlowData
+@testable import AgentFlowDesignSystem
 @testable import AgentFlowDomain
 @testable import AgentFlowFeatures
 import Foundation
@@ -1450,5 +1451,97 @@ final class PmWorkTasksTests: XCTestCase {
             allowLoad: true
         )
         XCTAssertEqual(previewVm.selectedDetail?.task.id, "slice-b")
+
+        let warningModel = NaraApprovalWarningModel(
+            requestId: "req-p1",
+            reasons: [
+                NaraApprovalWarningReason(kind: .securityWarning, title: "보안 경고", summary: "위험 경로 접근"),
+                NaraApprovalWarningReason(kind: .securityWarning, title: "보안 경고", summary: "위험 경로 접근"),
+                NaraApprovalWarningReason(kind: .hiddenCharacters, title: "숨은 문자", summary: "숨은 문자 포함", hiddenCharacterCount: 2)
+            ],
+            reviewActionLabel: "검토"
+        )
+        XCTAssertEqual(warningModel.reasons.count, 2)
+        XCTAssertEqual(warningModel.totalHiddenCharacterCount, 2)
+        let rowModel = NaraPmTaskRowModel(
+            id: "task-p1",
+            title: "PM 작업",
+            statusLabel: "진행 중",
+            statusTone: .running,
+            summary: "요약 1줄"
+        )
+        XCTAssertEqual(rowModel.statusLabel, "진행 중")
+        let confirmModel = NaraConfirmDangerModel(
+            id: "confirm-p1",
+            title: "파괴적 작업 확인",
+            summary: "원본 파일 변경",
+            confirmLabel: "승인",
+            cancelLabel: "취소"
+        )
+        XCTAssertEqual(confirmModel.confirmLabel, "승인")
+        let scheduleModel = NaraThreadScheduleRowModel(
+            id: "sched-1",
+            name: "매일 점검",
+            statusLabel: "활성",
+            statusTone: .done,
+            isEnabled: true
+        )
+        XCTAssertTrue(scheduleModel.isEnabled)
+        let toastModel = NaraAttentionToastModel(
+            targetId: "apr-1",
+            title: "승인 확인",
+            summary: "보안 주의 승인 대기",
+            hasSecurityWarning: true,
+            openLabel: "열기"
+        )
+        XCTAssertEqual(toastModel.targetId, "apr-1")
+        XCTAssertTrue(toastModel.hasSecurityWarning)
+
+        var sessionState = ProjectSessionState(
+            sessionId: "sess-turns",
+            projectName: "proj",
+            messages: [
+                ProjectSessionMessage(
+                    id: "msg-10",
+                    turnId: "turn-10",
+                    role: .user,
+                    content: "최신",
+                    createdAt: Date(timeIntervalSince1970: 100)
+                )
+            ]
+        )
+        sessionState.earlierTurnsState = .idle(hasMore: true, earlierCount: 3)
+        sessionState.oldestTurnId = "turn-10"
+        let reducer = ProjectSessionReducer()
+        let firstLoad = reducer.reduce(state: sessionState, intent: .loadEarlierTurns)
+        sessionState = firstLoad.state
+        XCTAssertEqual(firstLoad.effects.count, 1)
+        XCTAssertTrue(sessionState.earlierTurnsState.isLoading)
+        XCTAssertEqual(sessionState.earlierTurnsState.buttonLabelKo, "이전 턴을 불러오는 중...")
+        let duplicateLoad = reducer.reduce(state: sessionState, intent: .loadEarlierTurns)
+        sessionState = duplicateLoad.state
+        XCTAssertTrue(duplicateLoad.effects.isEmpty)
+        let loadedResult = reducer.reduce(
+            state: sessionState,
+            intent: .earlierTurnsLoaded(
+                sessionId: "sess-turns",
+                cursor: "turn-10",
+                olderMessages: [
+                    ProjectSessionMessage(
+                        id: "msg-1",
+                        turnId: "turn-1",
+                        role: .user,
+                        content: "이전",
+                        createdAt: Date(timeIntervalSince1970: 50)
+                    )
+                ],
+                hasMoreTurns: false,
+                earlierTurns: 0,
+                nextOldestTurnId: "turn-1"
+            )
+        )
+        sessionState = loadedResult.state
+        XCTAssertEqual(sessionState.earlierTurnsState, .end)
+        XCTAssertEqual(sessionState.messages.first?.id, "msg-1")
     }
 }

@@ -833,5 +833,63 @@ final class IosCloseoutParityTests: XCTestCase {
         let plainObject = try XCTUnwrap(JSONSerialization.jsonObject(with: plainData) as? [String: Any])
         XCTAssertNil(plainObject["quoteRefs"])
         XCTAssertNil(plainObject["excludeMemoryIds"])
+
+        let discoveryStatus = ProviderModelDiscoveryStatus(
+            status: "failed",
+            failureKind: .allOmitted,
+            error: nil,
+            omittedModelCount: 2,
+            omittedModelReasons: [
+                OmittedModelReason(reason: "unsupported_model", count: 2, samples: ["legacy-1"])
+            ]
+        )
+        XCTAssertTrue(discoveryStatus.hasNotice)
+        XCTAssertTrue((discoveryStatus.noticeSummaryKo(providerName: "Codex") ?? "").contains("2개"))
+        XCTAssertEqual(ModelDiscoveryFailureKind.authRequired.summaryKo, "로그인이 필요해 모델 목록을 불러오지 못했어요.")
+
+        let replayJson = """
+        {"workflowRun":{"workflowRunId":"run-1","botId":"bot-1","workflowId":"wf-1","status":"succeeded","currentStepIndex":1,"stepCount":1,"completedSteps":1,"runNumber":4,"definitionVersion":2},
+         "snapshot":{"version":2,"definitionSha256":"sha-def","nodes":[{"nodeId":"n1","stepIndex":0,"stepName":"검증","kind":"shell","displayState":"succeeded"}]},
+         "steps":[{"nodeId":"n1","stepIndex":0,"attempt":1,"stepName":"검증","kind":"shell","status":"done","displayState":"succeeded"}]}
+        """
+        let replayDto = try JSONDecoder().decode(WorkflowRunStepsResponseDTO.self, from: Data(replayJson.utf8))
+        let replay = DtoMapper.mapWorkflowRunReplay(replayDto)
+        XCTAssertEqual(replay.workflowRun?.runNumber, 4)
+        XCTAssertEqual(replay.workflowRun?.definitionVersion, 2)
+        XCTAssertEqual(replay.snapshot?.nodes.first?.displayState, .succeeded)
+
+        let trialJson = """
+        {"trial":{"trialId":"tr-1","botId":"bot-1","status":"passed","revision":3,"generation":1,"attempt":1,
+          "usage":{"modelCalls":2,"tokens":500,"elapsedMs":1200},
+          "steps":[{"stepIndex":0,"stepName":"점검","kind":"llm","status":"succeeded","displayState":"succeeded"}],
+          "verifiedTrialReceipt":{"behaviorSha256":"sha-b","policyEpoch":2}}}
+        """
+        let trialDto = try JSONDecoder().decode(WorkflowTrialResponseDTO.self, from: Data(trialJson.utf8))
+        let trial = DtoMapper.mapWorkflowTrial(trialDto.trial)
+        XCTAssertEqual(trial.trialId, "tr-1")
+        XCTAssertNil(trial.verifiedTrialReceipt?.botPolicyPins)
+        XCTAssertEqual(trial.steps.first?.displayState, .succeeded)
+
+        let skillTrust = ProjectSkillTrustSnapshot(
+            version: 1,
+            limit: 20,
+            saved: [ProjectSkillApprovalEntry(source: ".claude/skills", slug: "deploy", sha256: "abc")],
+            candidates: [
+                ProjectSkillCandidateEntry(
+                    approval: ProjectSkillApprovalEntry(source: ".claude/skills", slug: "deploy", sha256: "abc"),
+                    name: "Deploy",
+                    approved: true
+                ),
+                ProjectSkillCandidateEntry(
+                    approval: ProjectSkillApprovalEntry(source: ".claude/skills", slug: "untrusted", sha256: "def"),
+                    name: "Untrusted",
+                    approved: false
+                )
+            ],
+            issues: []
+        )
+        let evaluated = ProjectSkillTrustEvaluation.evaluate(trust: skillTrust, isError: false)
+        XCTAssertTrue(evaluated.isSlashSkillAllowed("deploy"))
+        XCTAssertFalse(evaluated.isSlashSkillAllowed("untrusted"))
     }
 }

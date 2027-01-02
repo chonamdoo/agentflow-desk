@@ -557,17 +557,18 @@ public struct ComposerOmittedModelsInfo: Hashable, Sendable {
             let hiddenOthers = visibleProviders.isEmpty
                 ? 0
                 : unrepresentedProviderCount(visibleProviders: visibleProviders, providers: providers)
-            var lines: [String] = []
+            var targets: [String] = []
             if attributed > 0 {
-                lines.append("모델 \(attributed)개를 목록에서 제외했어요 · \(reason)")
+                targets.append("모델 \(attributed)개")
             }
             if unattributedCount > 0 {
-                lines.append("제공자를 알 수 없는 모델 \(unattributedCount)개를 목록에서 제외했어요 · \(reason)")
+                targets.append("제공자를 알 수 없는 모델 \(unattributedCount)개")
             }
             if hiddenOthers > 0 {
-                lines.append("다른 제공자 모델 \(hiddenOthers)개를 목록에서 제외했어요 · \(reason)")
+                targets.append("다른 제공자 모델 \(hiddenOthers)개")
             }
-            return lines.isEmpty ? nil : lines.joined(separator: "\n")
+            guard !targets.isEmpty else { return nil }
+            return "\(targets.joined(separator: ", "))를 목록에서 제외했어요 · \(reason)"
         }
         return "모델 \(count)개를 목록에서 제외했어요 · \(reason)"
     }
@@ -576,13 +577,19 @@ public struct ComposerOmittedModelsInfo: Hashable, Sendable {
 public struct ComposerModelCatalog: Hashable, Sendable {
     public let models: [ComposerModel]
     public let omitted: ComposerOmittedModelsInfo?
+    public let discoveryByProvider: [String: ProviderModelDiscoveryStatus]
 
-    public init(models: [ComposerModel], omitted: ComposerOmittedModelsInfo? = nil) {
+    public init(
+        models: [ComposerModel],
+        omitted: ComposerOmittedModelsInfo? = nil,
+        discoveryByProvider: [String: ProviderModelDiscoveryStatus] = [:]
+    ) {
         self.models = models
         if let omitted, omitted.count > 0 {
             self.omitted = omitted
         } else {
             self.omitted = nil
         }
+        self.discoveryByProvider = discoveryByProvider.filter { $0.value.hasNotice }
     }
 }

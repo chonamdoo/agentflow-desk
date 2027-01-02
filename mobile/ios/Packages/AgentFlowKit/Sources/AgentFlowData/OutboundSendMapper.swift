@@ -51,7 +51,9 @@ enum OutboundSendMapper {
             expiresAt: card.expiresAt,
             summary: card.summary,
             sendPreview: card.sendPreview,
-            skillScript: card.skillScript
+            skillScript: card.skillScript,
+            securityWarning: card.securityWarning,
+            turnHasNonEmptyPlan: card.turnHasNonEmptyPlan
         )
         return DtoMapper.mapApproval(item, card: card, previewWire: previewWire, awaitingSend: true)
     }

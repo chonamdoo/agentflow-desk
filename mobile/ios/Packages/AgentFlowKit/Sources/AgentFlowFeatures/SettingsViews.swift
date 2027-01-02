@@ -203,6 +203,7 @@ public struct SettingsView: View {
     private let projects: ProjectsStore?
     private let accountFailover: AccountFailoverStore?
     private let estopActive: Bool
+    private let hostMode: HostMode?
     private let reviewConfigClient: (any ReviewConfigClientProtocol)?
     private let recallClient: (any ConversationRecallClientProtocol)?
     let mcpInstalls: [McpInstallSummary]
@@ -246,6 +247,7 @@ public struct SettingsView: View {
         projects: ProjectsStore? = nil,
         accountFailover: AccountFailoverStore? = nil,
         estopActive: Bool = false,
+        hostMode: HostMode? = nil,
         reviewConfigClient: (any ReviewConfigClientProtocol)? = nil,
         recallClient: (any ConversationRecallClientProtocol)? = nil,
         mcpInstalls: [McpInstallSummary] = [],
@@ -266,6 +268,7 @@ public struct SettingsView: View {
         self.projects = projects
         self.accountFailover = accountFailover
         self.estopActive = estopActive
+        self.hostMode = hostMode
         self.reviewConfigClient = reviewConfigClient
         self.recallClient = recallClient
         self.mcpInstalls = mcpInstalls
@@ -341,7 +344,11 @@ public struct SettingsView: View {
                     RegisteredHostsSection(connection: connection)
                     SettingsDeviceListGate(connection: connection)
                     if page == .device {
-                        HostSetupStatusSectionView(connection: connection).id(DirectoryScope(connection.state))
+                        HostSetupStatusSectionView(
+                            connection: connection,
+                            capabilities: projects?.state.serverCapabilities,
+                            hostMode: hostMode
+                        ).id(DirectoryScope(connection.state))
                     }
                     SettingsSignOutGate(connection: connection)
                     SettingsDisconnectGate(connection: connection)
@@ -371,6 +378,7 @@ public struct SettingsView: View {
                         connection: connection,
                         bots: bots?.state.bots ?? [],
                         projects: projects?.state.projects ?? [],
+                        supportsWorkflowTrials: projects?.state.serverCapabilities.supportsWorkflowTrials == true,
                         router: controls.router
                     ) {
                         controls.onSelectPage?(.connectors)

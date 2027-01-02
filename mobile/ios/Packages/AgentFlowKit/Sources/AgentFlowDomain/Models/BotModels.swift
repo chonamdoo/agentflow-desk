@@ -1397,6 +1397,9 @@ public struct WorkflowRunSummary: Identifiable, Codable, Sendable, Equatable, Ha
     public let updatedAt: Int64
     public let delegation: WorkflowDelegationProgress?
     public let verifiedStepIndexes: [Int]?
+    public let runNumber: Int?
+    public let definitionVersion: Int?
+    public let definitionSha256: String?
 
     public var id: String { workflowRunId }
 
@@ -1414,7 +1417,10 @@ public struct WorkflowRunSummary: Identifiable, Codable, Sendable, Equatable, Ha
         createdAt: Int64 = 0,
         updatedAt: Int64 = 0,
         delegation: WorkflowDelegationProgress? = nil,
-        verifiedStepIndexes: [Int]? = nil
+        verifiedStepIndexes: [Int]? = nil,
+        runNumber: Int? = nil,
+        definitionVersion: Int? = nil,
+        definitionSha256: String? = nil
     ) {
         self.workflowRunId = workflowRunId
         self.workflowId = workflowId
@@ -1430,6 +1436,9 @@ public struct WorkflowRunSummary: Identifiable, Codable, Sendable, Equatable, Ha
         self.updatedAt = updatedAt
         self.delegation = delegation
         self.verifiedStepIndexes = verifiedStepIndexes
+        self.runNumber = runNumber
+        self.definitionVersion = definitionVersion
+        self.definitionSha256 = definitionSha256
     }
 
     public var displayStepNumber: Int {

@@ -877,7 +877,7 @@ public struct NaraNote: View {
                 .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd, alignment: .leading)
         } else {
             let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-            let borderColor = tone == .warning ? palette.amb.opacity(0.45) : palette.line
+            let borderColor = tone == .warning ? palette.amb.opacity(AgentFlowOpacity.tintBorder) : palette.line
             row(palette: palette)
                 .padding(AgentFlowSpace.u3)
                 .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd, alignment: .leading)

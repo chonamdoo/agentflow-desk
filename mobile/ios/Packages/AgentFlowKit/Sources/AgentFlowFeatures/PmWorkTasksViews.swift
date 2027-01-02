@@ -53,9 +53,6 @@ struct PmWorkTasksListView: View {
                             .fill(palette.line)
                             .frame(height: AgentFlowBorder.hairline)
                     }
-
-                taskOutcomeSummaryBar(palette: palette)
-                    .padding(.vertical, AgentFlowSpace.u1_5)
             } else if model.hasPmTeamSummary, let pm = model.view?.pm {
                 Text(pm.emptyTasksSummaryKo)
                     .font(AgentFlowFont.xxs)
@@ -117,7 +114,7 @@ struct PmWorkTasksListView: View {
                 .font(AgentFlowFont.xxs.weight(selected ? .semibold : .medium).monospacedDigit())
                 .foregroundStyle(selected ? palette.fg : palette.fg3)
                 .padding(.horizontal, AgentFlowSpace.u2)
-                .frame(minHeight: isCompactTouch ? 44 : 28)
+                .frame(minHeight: isCompactTouch ? AgentFlowComponentSize.controlMd : AgentFlowSpace.u7)
                 .background(Capsule().fill(selected ? palette.sel : Color.clear))
         }
         .buttonStyle(.plain)
@@ -128,107 +125,22 @@ struct PmWorkTasksListView: View {
     private func taskRow(_ task: PmWorkTask, palette: AgentFlowPalette) -> some View {
         let isActive = activeTaskSessionId != nil && task.sessionId == activeTaskSessionId
         let tone = PmWorkTasksCopy.statusTone(task.status)
-        let verification = model.taskResultVerification(for: task)
-        let evidence = task.resolveEvidence(verification: verification)
-        let scopedSkillEvidence = model.taskSkillEvidence(for: task)
         let meta = metaParts(task)
         let sanitizedTitle = PmWorkTaskTextSanitizer.sanitize(task.title)
-        let limitStopped = task.team?.isLimitStopped == true
-        let taskBusy = model.busyTaskId == task.id
-        let continueBlockedReason: String? = limitStopped
-            ? (task.continueBlockedReasonKo ?? (canMutateTasks ? nil : taskActionDisabledReason))
-            : nil
-        return VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
-            Button {
-                onSelectTask(task)
-            } label: {
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                    HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u2) {
-                        Text(sanitizedTitle)
-                            .font(AgentFlowFont.ui.weight(.semibold))
-                            .foregroundStyle(palette.fg)
-                            .lineLimit(1)
-                        Spacer(minLength: 0)
-                        Text(task.statusLabelKo)
-                            .font(AgentFlowFont.xxs.weight(.medium))
-                            .foregroundStyle(statusColor(tone, palette: palette))
-                            .fixedSize()
-                            .accessibilityIdentifier("pm-work-task-status-\(task.id)")
-                    }
-                    HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u1_5) {
-                        Text("결과 \(evidence.bucket.labelKo)")
-                            .font(AgentFlowFont.xxxs.weight(.medium))
-                            .foregroundStyle(statusColor(evidence.bucket.tone, palette: palette))
-                            .fixedSize()
-                            .accessibilityIdentifier("pm-result-outcome-\(task.id)")
-                        if !meta.isEmpty {
-                            Text(meta)
-                                .font(AgentFlowFont.xxs.monospacedDigit())
-                                .foregroundStyle(palette.fg3)
-                                .lineLimit(2)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-                    if scopedSkillEvidence != nil {
-                        PmWorkTaskSkillEvidenceSection(
-                            evidence: scopedSkillEvidence,
-                            isChecks: task.completion == .checks,
-                            connectionStale: model.connectionStale || model.detailRefreshPendingAfterReconnect,
-                            readError: model.loadError != nil,
-                            compact: true,
-                            identifier: "pm-work-task-skill-row-\(task.id)"
-                        )
-                    }
-                }
-                .frame(maxWidth: .infinity, minHeight: isCompactTouch ? 44 : 0, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if limitStopped {
-                HStack(spacing: AgentFlowSpace.u2) {
-                    Button(taskBusy ? "이어 하는 중..." : "이어 하기") {
-                        onResumeTask?(task)
-                    }
-                    .buttonStyle(AchromaticPrimaryButtonStyle(fillsWidth: false))
-                    .disabled(!canMutateTasks || !task.canResume || taskBusy || onResumeTask == nil)
-                    .accessibilityIdentifier("pm-work-task-continue-\(task.id)")
-
-                    if let continueBlockedReason, !continueBlockedReason.isEmpty {
-                        Text(continueBlockedReason)
-                            .font(AgentFlowFont.xxxs)
-                            .foregroundStyle(palette.fg3)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityIdentifier("pm-work-task-continue-reason-\(task.id)")
-                    }
-                }
-            }
-            if let unblock = task.unblock, let buttonLabel = unblock.buttonLabelKo, let onUnblock {
-                Button(buttonLabel) {
-                    onUnblock(unblock)
-                }
-                .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
-                .accessibilityIdentifier("pm-unblock-\(unblock.rawValue)")
-            }
+        let rowModel = NaraPmTaskRowModel(
+            id: task.id,
+            title: sanitizedTitle,
+            statusLabel: task.statusLabelKo,
+            statusTone: tone,
+            summary: meta.isEmpty ? nil : meta,
+            isActive: isActive,
+            isCompactTouch: isCompactTouch,
+            accessibilityIdentifier: "pm-work-task-row-\(task.id)",
+            statusAccessibilityIdentifier: "pm-work-task-status-\(task.id)"
+        )
+        return NaraPmTaskRowView(model: rowModel) {
+            onSelectTask(task)
         }
-        .padding(.horizontal, AgentFlowSpace.u1_5)
-        .padding(.vertical, isCompactTouch ? AgentFlowSpace.u3 : AgentFlowSpace.u2_5)
-        .background(isActive ? palette.sel : Color.clear)
-        .accessibilityIdentifier("pm-work-task-row-\(task.id)")
-    }
-
-    private func taskOutcomeSummaryBar(palette: AgentFlowPalette) -> some View {
-        let parts = [
-            "완료 \(model.doneCount)",
-            "실패 \(model.failedCount)",
-            "보류 \(model.pausedCount)",
-            "누락 \(model.missingCount)"
-        ]
-        return Text(parts.joined(separator: " · "))
-            .font(AgentFlowFont.xxxs.monospacedDigit())
-            .foregroundStyle(palette.fg3)
-            .fixedSize(horizontal: false, vertical: true)
-            .accessibilityIdentifier("pm-work-tasks-outcome-summary")
     }
 
     @ViewBuilder
@@ -414,7 +326,7 @@ struct PmWorkTasksMobileTriggerBar: View {
                         .foregroundStyle(palette.fg)
                 }
                 .padding(.horizontal, AgentFlowSpace.u3_5)
-                .frame(minHeight: 44)
+                .frame(minHeight: AgentFlowComponentSize.controlMd)
                 .background(Capsule().fill(palette.lift))
                 .overlay(Capsule().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
             }
@@ -458,13 +370,13 @@ struct PmWorkTaskBackBar: View {
                                 .font(AgentFlowFont.xxxs.monospacedDigit())
                                 .foregroundStyle(palette.actionInk)
                                 .padding(.horizontal, AgentFlowSpace.u1_5)
-                                .frame(minWidth: 18, minHeight: 18)
+                                .frame(minWidth: AgentFlowComponentSize.iconLg, minHeight: AgentFlowComponentSize.iconLg)
                                 .background(Capsule().fill(palette.action))
                                 .accessibilityIdentifier("work-task-back-to-pm-count")
                         }
                     }
                     .foregroundStyle(palette.fg2)
-                    .frame(minHeight: 44)
+                    .frame(minHeight: AgentFlowComponentSize.controlMd)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1276,6 +1188,7 @@ struct PmWorkTaskDetailSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    let needsVerificationNotice = evidence.bucket == .missing || verification == .pending || verification == .failed
                     HStack {
                         Text(task.statusLabelKo)
                             .font(AgentFlowFont.xxs.weight(.medium))
@@ -1291,11 +1204,13 @@ struct PmWorkTaskDetailSheet: View {
                                 .foregroundStyle(palette.fg3)
                         }
                         Spacer(minLength: 0)
-                        StatusPill(text: evidence.outcomeLabelKo, tone: evidence.bucket.tone)
-                            .accessibilityIdentifier("pm-work-task-detail-outcome-\(task.id)")
+                        if !needsVerificationNotice {
+                            StatusPill(text: evidence.outcomeLabelKo, tone: evidence.bucket.tone)
+                                .accessibilityIdentifier("pm-work-task-detail-outcome-\(task.id)")
+                        }
                     }
 
-                    if evidence.bucket == .missing || verification == .pending || verification == .failed {
+                    if needsVerificationNotice {
                         NaraNote(
                             message: evidence.outcomeLabelKo,
                             reason: evidence.nextActionKo,

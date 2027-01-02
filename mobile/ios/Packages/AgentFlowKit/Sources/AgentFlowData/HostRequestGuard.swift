@@ -4,13 +4,34 @@ import Foundation
 struct HostRequestContext: Sendable, Equatable {
     let profile: RemoteHostProfile
     let token: String?
+    let pairedGeneration: UInt64
+    let instanceId: String
 
-    func matches(_ current: RemoteHostProfile, token currentToken: String?) -> Bool {
+    init(
+        profile: RemoteHostProfile,
+        token: String?,
+        pairedGeneration: UInt64 = 0,
+        instanceId: String = ""
+    ) {
+        self.profile = profile
+        self.token = token
+        self.pairedGeneration = pairedGeneration
+        self.instanceId = instanceId
+    }
+
+    func matches(
+        _ current: RemoteHostProfile,
+        token currentToken: String?,
+        pairedGeneration currentGeneration: UInt64,
+        instanceId currentInstanceId: String
+    ) -> Bool {
         current.id == profile.id
             && current.baseURL == profile.baseURL
             && current.environmentId == profile.environmentId
             && current.scope == profile.scope
             && currentToken == token
+            && currentGeneration == pairedGeneration
+            && currentInstanceId == instanceId
     }
 }
 
@@ -31,7 +52,13 @@ extension RemoteProfileStore {
             throw DomainError.noActiveProfile
         }
         let token = try resolveToken(for: profile.id)
-        return HostRequestContext(profile: profile, token: token)
+        let guardSnapshot = currentGuardSnapshot()
+        return HostRequestContext(
+            profile: profile,
+            token: token,
+            pairedGeneration: guardSnapshot.pairedGeneration,
+            instanceId: guardSnapshot.instanceId
+        )
     }
 
     func boundRequestContext(
@@ -51,23 +78,42 @@ extension RemoteProfileStore {
             throw DomainError.serverRefused(code: "mobile_readonly", message: "읽기 전용 연결에서는 변경할 수 없습니다.")
         }
         try Task.checkCancellation()
-        return HostRequestContext(profile: current, token: token)
+        let guardSnapshot = currentGuardSnapshot()
+        return HostRequestContext(
+            profile: current,
+            token: token,
+            pairedGeneration: guardSnapshot.pairedGeneration,
+            instanceId: guardSnapshot.instanceId
+        )
     }
 
     func isContextActive(_ context: HostRequestContext) async -> Bool {
         guard let current = await activeProfile() else {
             return false
         }
+        let guardSnapshot = currentGuardSnapshot()
         switch bearerTokenResult(for: current.id) {
         case .found(let currentToken):
-            return context.matches(current, token: currentToken)
+            return context.matches(
+                current,
+                token: currentToken,
+                pairedGeneration: guardSnapshot.pairedGeneration,
+                instanceId: guardSnapshot.instanceId
+            )
         case .notFound:
-            return context.matches(current, token: nil)
+            return context.matches(
+                current,
+                token: nil,
+                pairedGeneration: guardSnapshot.pairedGeneration,
+                instanceId: guardSnapshot.instanceId
+            )
         case .lockedOrUnavailable:
             return current.id == context.profile.id
                 && current.baseURL == context.profile.baseURL
                 && current.environmentId == context.profile.environmentId
                 && current.scope == context.profile.scope
+                && guardSnapshot.pairedGeneration == context.pairedGeneration
+                && guardSnapshot.instanceId == context.instanceId
         }
     }
 
@@ -76,7 +122,13 @@ extension RemoteProfileStore {
             throw DomainError.noActiveProfile
         }
         let currentToken = try resolveToken(for: current.id)
-        guard context.matches(current, token: currentToken) else {
+        let guardSnapshot = currentGuardSnapshot()
+        guard context.matches(
+            current,
+            token: currentToken,
+            pairedGeneration: guardSnapshot.pairedGeneration,
+            instanceId: guardSnapshot.instanceId
+        ) else {
             throw DomainError.noActiveProfile
         }
     }

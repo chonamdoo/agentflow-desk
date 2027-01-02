@@ -136,6 +136,16 @@ public enum SessionAgentTarget: Codable, Sendable, Equatable, Hashable {
         }
     }
 
+    public var targetSessionId: String? {
+        switch self {
+        case .session(let sessionId), .task(let sessionId, _), .teammate(let sessionId, _, _, _):
+            let clean = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+            return clean.isEmpty ? nil : clean
+        case .run, .unknown:
+            return nil
+        }
+    }
+
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let rawType = (try container.decodeIfPresent(String.self, forKey: .type) ?? "")

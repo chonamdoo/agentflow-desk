@@ -358,6 +358,8 @@ public struct ApprovalsListResponseDTO: Decodable, Sendable {
         public let summary: ApprovalSummaryDTO?
         public let sendPreview: OutboundSendPreviewDTO?
         public let skillScript: SkillScriptApprovalDTO?
+        public let securityWarning: String?
+        public let turnHasNonEmptyPlan: Bool?
     }
 
     public struct NeedsYouCardDTO: Decodable, Sendable {
@@ -386,6 +388,8 @@ public struct ApprovalsListResponseDTO: Decodable, Sendable {
         public let policyEpoch: Int?
         public let createdAt: FlexibleTimestamp?
         public let expiresAt: FlexibleTimestamp?
+        public let securityWarning: String?
+        public let turnHasNonEmptyPlan: Bool?
     }
 
     public let approvals: [ApprovalItemDTO]
@@ -555,6 +559,8 @@ public struct InboxItemDTO: Decodable, Sendable {
     public let sessionId: String?
     public let requestId: String?
     public let createdAt: FlexibleTimestamp?
+    public let securityWarning: String?
+    let data: JsonValue?
     let resolution: JsonValue?
 
     var runAction: RunActionTarget? {
@@ -936,6 +942,8 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
     public let activeTodoPlan: ActiveTodoPlan?
     public let turnTiming: JsonValue?
     public let workTasks: PmWorkTasksView?
+    public let hasMoreTurns: Bool?
+    public let earlierTurns: Int?
 
     private enum CodingKeys: String, CodingKey {
         case session
@@ -945,6 +953,8 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
         case activeTodoPlan
         case turnTiming
         case workTasks
+        case hasMoreTurns
+        case earlierTurns
     }
 
     public init(
@@ -954,7 +964,9 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
         queuedMessages: [QueuedMessageDTO]?,
         activeTodoPlan: ActiveTodoPlan? = nil,
         turnTiming: JsonValue? = nil,
-        workTasks: PmWorkTasksView? = nil
+        workTasks: PmWorkTasksView? = nil,
+        hasMoreTurns: Bool? = nil,
+        earlierTurns: Int? = nil
     ) {
         self.turnTiming = turnTiming
         self.session = session
@@ -963,6 +975,8 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
         self.queuedMessages = queuedMessages
         self.activeTodoPlan = activeTodoPlan
         self.workTasks = workTasks
+        self.hasMoreTurns = hasMoreTurns
+        self.earlierTurns = earlierTurns
     }
 
     public init(from decoder: Decoder) throws {
@@ -982,6 +996,8 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
         } catch {
             self.workTasks = nil
         }
+        self.hasMoreTurns = try container.decodeIfPresent(Bool.self, forKey: .hasMoreTurns)
+        self.earlierTurns = try container.decodeIfPresent(Int.self, forKey: .earlierTurns)
     }
 
     static func isolatingGenuiBlocks(
@@ -1323,6 +1339,11 @@ enum DtoMapper {
         let expiresAt = dto.expiresAt?.date ?? createdAt.addingTimeInterval(300)
         let actionClass = ActionClass(rawValue: dto.actionClass) ?? .writeExternal
         let skillScript = (dto.skillScript ?? card?.skillScript).map(mapSkillScript)
+        let authorityTool = dto.tool ?? dto.summary?.tool ?? card?.descriptor?.tool ?? card?.summary?.tool ?? actionClass.rawValue
+        let explanation = dto.explanation ?? "Pending human review."
+        let isPlanApproval = PlanApprovalValidator.isPlanTool(authorityTool) || PlanApprovalValidator.isPlanTitle(dto.title)
+        let turnHasPlan = dto.turnHasNonEmptyPlan ?? true
+        let isEmptyPlan = isPlanApproval && (!turnHasPlan || !PlanApprovalValidator.hasNonEmptyPlan(text: explanation))
         return ApprovalRequest(
             id: dto.approvalId,
             cardId: dto.cardId ?? card?.cardId,
@@ -1333,10 +1354,10 @@ enum DtoMapper {
             actionId: dto.actionId ?? dto.approvalId,
             actionClass: actionClass,
             title: dto.title ?? (skillScript != nil ? "스크립트가 든 스킬을 쓸까요?" : "Approve \(actionClass.rawValue)"),
-            authorityTool: dto.tool ?? dto.summary?.tool ?? card?.descriptor?.tool ?? card?.summary?.tool ?? actionClass.rawValue,
+            authorityTool: authorityTool,
             authorityTarget: dto.target ?? dto.summary?.target ?? card?.descriptor?.target ?? card?.summary?.target ?? dto.runId,
             payloadSha256: dto.payloadSha256 ?? "unverified",
-            botExplanation: dto.explanation ?? "Pending human review.",
+            botExplanation: explanation,
             reversible: dto.reversible ?? false,
             tainted: dto.tainted ?? false,
             policyEpoch: dto.policyEpoch ?? 1,
@@ -1345,7 +1366,11 @@ enum DtoMapper {
             summary: mapSummary(dto.summary ?? card?.summary),
             sendPreview: (dto.sendPreview ?? card?.sendPreview).map { mapSendPreview($0, wireJson: previewWire) },
             skillScript: skillScript,
-            awaitingSend: awaitingSend
+            awaitingSend: awaitingSend,
+            securityWarning: dto.securityWarning ?? card?.securityWarning,
+            isPlanApproval: isPlanApproval,
+            isEmptyPlanApproval: isEmptyPlan,
+            turnHasNonEmptyPlan: turnHasPlan
         )
     }
 
@@ -1399,6 +1424,22 @@ enum DtoMapper {
         let inboxSessionId = (rawSessionId?.isEmpty == false) ? rawSessionId : nil
         let rawRequestId = dto.requestId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let inboxRequestId = (rawRequestId?.isEmpty == false) ? rawRequestId : nil
+        let dataObj = dto.data?.objectValue
+        let dataWarning = dataObj?["securityWarning"]?.stringValue
+        let dataToolName = dataObj?["toolName"]?.stringValue ?? dataObj?["tool_name"]?.stringValue
+        let dataAction = dataObj?["action"]?.stringValue
+        let isPlanApproval = PlanApprovalValidator.isPlanTool(dataToolName)
+            || dataAction?.caseInsensitiveCompare("plan") == .orderedSame
+            || PlanApprovalValidator.isPlanTitle(dto.title)
+        let dataTurnHasPlan = dataObj?["turnHasNonEmptyPlan"]?.boolValue ?? true
+        let planInputCandidate: String? = {
+            if let toolInput = dataObj?["toolInput"] ?? dataObj?["tool_input"],
+               let encoded = try? JSONEncoder().encode(toolInput) {
+                return String(decoding: encoded, as: UTF8.self)
+            }
+            return dto.body
+        }()
+        let isEmptyPlan = isPlanApproval && (!dataTurnHasPlan || !(planInputCandidate.map { PlanApprovalValidator.hasNonEmptyPlan(text: $0) } ?? false))
         return ApprovalRequest(
             id: dto.id,
             cardId: nil,
@@ -1409,7 +1450,7 @@ enum DtoMapper {
             actionId: inboxRequestId ?? dto.id,
             actionClass: .writeLocal,
             title: dto.title,
-            authorityTool: "inbox.approval",
+            authorityTool: dataToolName ?? "inbox.approval",
             authorityTarget: inboxSessionId ?? dto.projectId ?? dto.id,
             payloadSha256: inboxRequestId ?? dto.id,
             botExplanation: dto.body ?? dto.title,
@@ -1422,7 +1463,11 @@ enum DtoMapper {
             needsRunScreen: dto.isRunApproval && dto.runAction == nil,
             inboxSessionId: inboxSessionId,
             inboxRequestId: inboxRequestId,
-            inboxKind: dto.kind
+            inboxKind: dto.kind,
+            securityWarning: dto.securityWarning ?? dataWarning,
+            isPlanApproval: isPlanApproval,
+            isEmptyPlanApproval: isEmptyPlan,
+            turnHasNonEmptyPlan: dataTurnHasPlan
         )
     }
 
@@ -1780,7 +1825,126 @@ extension DtoMapper {
                     reason: $0.reason
                 )
             },
-            verifiedStepIndexes: dto.verifiedStepIndexes
+            verifiedStepIndexes: dto.verifiedStepIndexes,
+            runNumber: dto.runNumber,
+            definitionVersion: dto.definitionVersion,
+            definitionSha256: dto.definitionSha256
+        )
+    }
+
+    static func mapWorkflowRunReplay(_ dto: WorkflowRunStepsResponseDTO) -> WorkflowRunReplayDetail {
+        let snapshot: WorkflowRunSnapshot? = dto.snapshot.map { snap in
+            WorkflowRunSnapshot(
+                version: snap.version,
+                definitionSha256: snap.definitionSha256,
+                behaviorSha256: snap.behaviorSha256,
+                nodes: (snap.nodes ?? []).map { node in
+                    WorkflowRunSnapshotNode(
+                        nodeId: node.nodeId ?? "step-\(node.stepIndex)",
+                        stepIndex: node.stepIndex,
+                        stepName: node.stepName ?? "단계 \(node.stepIndex + 1)",
+                        kind: node.kind ?? "",
+                        outputKey: node.outputKey,
+                        branchCount: node.branchCount,
+                        displayState: WorkflowReplayNodeState(wire: node.displayState),
+                        thenNextIndex: node.thenNextIndex,
+                        elseNextIndex: node.elseNextIndex
+                    )
+                }
+            )
+        }
+        let steps: [WorkflowRunStepRecord] = (dto.steps ?? []).map { step in
+            WorkflowRunStepRecord(
+                nodeId: step.nodeId ?? "step-\(step.stepIndex)",
+                stepIndex: step.stepIndex,
+                attempt: step.attempt ?? 1,
+                stepName: step.stepName ?? "단계 \(step.stepIndex + 1)",
+                kind: step.kind ?? "",
+                status: step.status ?? "",
+                displayState: WorkflowReplayNodeState(wire: step.displayState ?? step.status),
+                outputKey: step.outputKey,
+                inputSummary: step.inputSummary,
+                outputSummary: step.outputSummary,
+                reasonCode: step.reasonCode,
+                startedAt: step.startedAt,
+                endedAt: step.endedAt
+            )
+        }
+        return WorkflowRunReplayDetail(
+            workflowRun: dto.workflowRun.map(mapWorkflowRun),
+            snapshot: snapshot,
+            steps: steps
+        )
+    }
+
+    static func mapWorkflowTrial(_ dto: WorkflowTrialResponseDTO.TrialDTO) -> WorkflowTrialDetail {
+        let usage = WorkflowTrialUsage(
+            modelCalls: dto.usage?.modelCalls ?? 0,
+            tokens: dto.usage?.tokens ?? 0,
+            elapsedMs: dto.usage?.elapsedMs ?? 0
+        )
+        let steps = (dto.steps ?? []).enumerated().map { idx, step in
+            WorkflowTrialStepSummary(
+                stepIndex: step.stepIndex ?? idx,
+                stepName: step.stepName,
+                kind: step.kind,
+                status: step.status ?? "",
+                displayState: WorkflowReplayNodeState(wire: step.displayState ?? step.status),
+                reasonCode: step.reasonCode
+            )
+        }
+        let receipt = dto.verifiedTrialReceipt.map { r in
+            WorkflowTrialReceiptSummary(
+                behaviorSha256: r.behaviorSha256,
+                policyEpoch: r.policyEpoch,
+                toolsSha256: r.toolsSha256,
+                adoptionExpiresAt: r.adoptionExpiresAt,
+                badgeExpiresAt: r.badgeExpiresAt,
+                botPolicyPins: r.botPolicyPins
+            )
+        }
+        return WorkflowTrialDetail(
+            trialId: dto.trialId,
+            botId: dto.botId,
+            projectId: dto.projectId,
+            sourceWorkflowId: dto.sourceWorkflowId,
+            status: dto.status,
+            reasonCode: dto.reasonCode,
+            revision: dto.revision ?? 0,
+            generation: dto.generation ?? 0,
+            attempt: dto.attempt ?? 0,
+            triggerProfile: dto.triggerProfile,
+            usage: usage,
+            steps: steps,
+            verifiedTrialReceipt: receipt,
+            nextAction: dto.nextAction,
+            isRunDoneTruth: dto.isRunDoneTruth ?? false
+        )
+    }
+
+    static func mapProjectSkillTrust(_ dto: ProjectSkillListResponseDTO) -> ProjectSkillTrustSnapshot? {
+        guard let trust = dto.projectTrust else { return nil }
+        return ProjectSkillTrustSnapshot(
+            version: trust.version ?? 0,
+            limit: trust.limit ?? 0,
+            saved: (trust.saved ?? []).map {
+                ProjectSkillApprovalEntry(source: $0.source, slug: $0.slug, sha256: $0.sha256)
+            },
+            candidates: (trust.candidates ?? []).map {
+                ProjectSkillCandidateEntry(
+                    approval: ProjectSkillApprovalEntry(
+                        source: $0.approval.source,
+                        slug: $0.approval.slug,
+                        sha256: $0.approval.sha256
+                    ),
+                    name: $0.name,
+                    description: $0.description,
+                    approved: $0.approved
+                )
+            },
+            issues: (trust.issues ?? []).map {
+                ProjectSkillTrustIssueEntry(code: $0.code, source: $0.source, limit: $0.limit)
+            }
         )
     }
 
@@ -2084,6 +2248,121 @@ public struct WorkflowRunDTO: Decodable, Sendable {
     public let updatedAt: Int64?
     public let delegation: WorkflowDelegationProgressDTO?
     public let verifiedStepIndexes: [Int]?
+    public let runNumber: Int?
+    public let definitionVersion: Int?
+    public let definitionSha256: String?
+}
+
+public struct WorkflowRunSnapshotNodeDTO: Decodable, Sendable {
+    public let nodeId: String?
+    public let stepIndex: Int
+    public let stepName: String?
+    public let kind: String?
+    public let outputKey: String?
+    public let branchCount: Int?
+    public let displayState: String?
+    public let thenNextIndex: Int?
+    public let elseNextIndex: Int?
+}
+
+public struct WorkflowRunSnapshotDTO: Decodable, Sendable {
+    public let version: Int?
+    public let definitionSha256: String?
+    public let behaviorSha256: String?
+    public let nodes: [WorkflowRunSnapshotNodeDTO]?
+}
+
+public struct WorkflowRunStepRecordDTO: Decodable, Sendable {
+    public let nodeId: String?
+    public let stepIndex: Int
+    public let attempt: Int?
+    public let stepName: String?
+    public let kind: String?
+    public let status: String?
+    public let displayState: String?
+    public let outputKey: String?
+    public let inputSummary: String?
+    public let outputSummary: String?
+    public let reasonCode: String?
+    public let startedAt: Int64?
+    public let endedAt: Int64?
+}
+
+public struct WorkflowTrialResponseDTO: Decodable, Sendable {
+    public struct UsageDTO: Decodable, Sendable {
+        public let modelCalls: Int?
+        public let tokens: Int?
+        public let elapsedMs: Int64?
+    }
+
+    public struct StepDTO: Decodable, Sendable {
+        public let stepIndex: Int?
+        public let stepName: String?
+        public let kind: String?
+        public let status: String?
+        public let displayState: String?
+        public let reasonCode: String?
+    }
+
+    public struct ReceiptDTO: Decodable, Sendable {
+        public let behaviorSha256: String?
+        public let policyEpoch: Int?
+        public let toolsSha256: String?
+        public let adoptionExpiresAt: Int64?
+        public let badgeExpiresAt: Int64?
+        public let botPolicyPins: [String: String]?
+    }
+
+    public struct TrialDTO: Decodable, Sendable {
+        public let trialId: String
+        public let botId: String
+        public let projectId: String?
+        public let sourceWorkflowId: String?
+        public let status: String
+        public let reasonCode: String?
+        public let revision: Int?
+        public let generation: Int?
+        public let attempt: Int?
+        public let triggerProfile: String?
+        public let usage: UsageDTO?
+        public let steps: [StepDTO]?
+        public let verifiedTrialReceipt: ReceiptDTO?
+        public let nextAction: String?
+        public let isRunDoneTruth: Bool?
+    }
+
+    public let trial: TrialDTO
+}
+
+public struct ProjectSkillListResponseDTO: Decodable, Sendable {
+    public struct ApprovalDTO: Decodable, Sendable {
+        public let source: String
+        public let slug: String
+        public let sha256: String
+    }
+
+    public struct CandidateDTO: Decodable, Sendable {
+        public let approval: ApprovalDTO
+        public let name: String?
+        public let description: String?
+        public let approved: Bool
+    }
+
+    public struct IssueDTO: Decodable, Sendable {
+        public let code: String
+        public let source: String?
+        public let limit: Int?
+    }
+
+    public struct TrustDTO: Decodable, Sendable {
+        public let version: Int?
+        public let limit: Int?
+        public let saved: [ApprovalDTO]?
+        public let candidates: [CandidateDTO]?
+        public let issues: [IssueDTO]?
+    }
+
+    public let projectTrust: TrustDTO?
 }
 
 public struct WorkflowRunsResponseDTO: Decodable, Sendable {
@@ -2103,6 +2382,8 @@ public struct WorkflowHandoffDTO: Decodable, Sendable {
 
 public struct WorkflowRunStepsResponseDTO: Decodable, Sendable {
     public let workflowRun: WorkflowRunDTO?
+    public let snapshot: WorkflowRunSnapshotDTO?
+    public let steps: [WorkflowRunStepRecordDTO]?
     public let handoffs: [WorkflowHandoffDTO]?
 }
 
@@ -2858,8 +3139,38 @@ extension DtoMapper {
             activeTurnId: SessionTurnDTO.activeTurnId(in: dto.turns ?? []),
             supplements: ServerMetaMapper.supplements(dto),
             activityCards: activityCards,
-            workTasks: dto.workTasks
+            workTasks: dto.workTasks,
+            hasMoreTurns: dto.hasMoreTurns ?? ((dto.earlierTurns ?? 0) > 0),
+            earlierTurns: dto.earlierTurns ?? 0,
+            oldestTurnId: dto.turns?.first(where: { $0.id?.isEmpty == false })?.id
+                ?? sortedItems.first(where: { $0.turnId?.isEmpty == false })?.turnId,
+            pendingToolProgressLabel: extractPendingToolProgressLabel(from: sortedItems)
         )
+    }
+
+    private static func extractPendingToolProgressLabel(from sortedItems: [SessionItemDTO]) -> String? {
+        let pendingStatuses: Set<String> = ["pending", "running", "in_progress", "waiting", "starting"]
+        let toolKinds: Set<String> = ["tool_call", "toolcall", "mcp_tool_call", "mcptoolcall", "command_execution", "commandexecution", "command", "file_change", "filechange"]
+        for entry in sortedItems.reversed() {
+            guard let obj = entry.item?.objectValue else { continue }
+            let kind = (obj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard toolKinds.contains(kind) else { continue }
+            let status = (obj["status"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard pendingStatuses.contains(status) else { continue }
+            let candidates = [
+                obj["label"]?.stringValue,
+                obj["progressLabel"]?.stringValue,
+                obj["title"]?.stringValue,
+                obj["toolName"]?.stringValue,
+                obj["name"]?.stringValue
+            ]
+            if let label = candidates
+                .compactMap({ $0?.trimmingCharacters(in: .whitespacesAndNewlines) })
+                .first(where: { !$0.isEmpty }) {
+                return label
+            }
+        }
+        return nil
     }
 
     static func mapQueuedMessage(_ dto: QueuedMessageDTO, fallbackSessionId: String) -> QueuedSessionMessage {
@@ -3188,7 +3499,10 @@ extension DtoMapper {
                 guard let encoded = try? JSONEncoder().encode(candidate) else { return nil }
                 return try? JSONDecoder().decode(SessionContextHandoff.self, from: encoded)
             }()
-            let resolvedText = text ?? (parsedHandoff != nil ? "컨텍스트 인계" : nil)
+            let inlineMediaFallback = noticeCode?.caseInsensitiveCompare("inline_media_omitted") == .orderedSame
+                ? "이전 그림 용량이 한도를 넘어, 이번 응답은 이전 그림을 빼고 글 기록만 넘겨 새 대화로 이어갑니다. 원래 그림 파일과 대화 기록은 그대로 남아 있습니다."
+                : nil
+            let resolvedText = text ?? inlineMediaFallback ?? (parsedHandoff != nil ? "컨텍스트 인계" : nil)
             guard let resolvedText else { return nil }
             let rawLevel = obj["level"]?.stringValue?
                 .trimmingCharacters(in: .whitespacesAndNewlines)

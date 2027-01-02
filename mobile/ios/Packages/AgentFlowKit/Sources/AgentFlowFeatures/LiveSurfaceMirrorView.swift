@@ -1998,7 +1998,7 @@ public struct LiveSurfaceMirrorView: View {
                                 .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
                                 .foregroundStyle(palette.fg)
                                 .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
-                                .background(palette.s2.opacity(0.9), in: Circle())
+                                .background(palette.s2, in: Circle())
                                 .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                         }
                         .buttonStyle(TactilePillButtonStyle())
@@ -2357,10 +2357,10 @@ public struct LiveSurfaceMirrorView: View {
                 .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
         )
         .shadow(
-            color: colorScheme == .dark ? .clear : Color.black.opacity(0.08),
-            radius: 10,
+            color: colorScheme == .dark ? .clear : AgentFlowElevation.lift2.shadowColor(isDark: false),
+            radius: AgentFlowElevation.lift2.shadowRadius(isDark: false),
             x: 0,
-            y: 3
+            y: AgentFlowElevation.lift2.shadowY()
         )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("live-surface-toolbar")

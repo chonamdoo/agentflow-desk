@@ -405,6 +405,8 @@ struct UsageSettingsSectionView: View {
 struct HostSetupStatusSectionView: View {
     @Environment(\.colorScheme) private var colorScheme
     let connection: ConnectionStore
+    var capabilities: PhaseBServerCapabilities? = nil
+    var hostMode: HostMode? = nil
     @State private var status: HostSetupStatus?
     @State private var isLoading = false
     @State private var errorMessage: String?
@@ -412,6 +414,15 @@ struct HostSetupStatusSectionView: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let scope = DirectoryScope(connection.state)
+        let readiness = RemoteReadinessEvaluator.evaluate(
+            hasHost: !connection.state.profiles.isEmpty,
+            isOffline: connection.state.activeProfile == nil || connection.state.health?.ok == false,
+            offlineReason: connection.state.errorMessage,
+            hostMode: hostMode,
+            requiresRepair: connection.state.requiresRepair,
+            setupQueryError: errorMessage,
+            setupCompleted: status?.setupCompleted
+        )
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             HStack {
                 SectionHeading(text: "호스트 준비 상태")
@@ -424,6 +435,25 @@ struct HostSetupStatusSectionView: View {
                 .contentShape(Rectangle())
                 .disabled(isLoading || connection.state.workspace == nil)
                 .accessibilityIdentifier("setup-status-refresh")
+            }
+            if readiness.stepNumber < 8 {
+                NaraNote(
+                    message: readiness.titleKo,
+                    reason: readiness.detailKo,
+                    tone: .warning
+                )
+                .accessibilityIdentifier("setup-readiness-note")
+            }
+            if let capabilities {
+                let encryptedSupported = capabilities.supportsRemoteEncrypted
+                NaraNote(
+                    message: encryptedSupported ? "암호화 원격 중계(E2EE) 지원" : "암호화 원격 중계(E2EE) 미개방",
+                    reason: encryptedSupported
+                        ? "이 서버에서 remote.encrypted 기능이 열려 있어요."
+                        : (capabilities.remoteEncryptedUnavailableReason ?? "서버 capabilities.items[\"remote.encrypted\"]가 비활성화되어 있어요."),
+                    tone: .neutral
+                )
+                .accessibilityIdentifier("setup-remote-encrypted-gate")
             }
             if let errorMessage {
                 RefusalNoticeBanner(title: "준비 상태를 확인하지 못했습니다", detail: errorMessage)

@@ -94,6 +94,7 @@ struct ComposerDirectorySuggestions: View {
     let target: WorkspaceClient.ComposerDestination
     var provider: String? = nil
     var activeProvider: String? = nil
+    var projectSkillTrust: ProjectSkillTrustEvaluation? = nil
     @Binding var text: String
     @Binding var choosingSkill: Bool
     let bots: [ComposerCandidate]
@@ -271,7 +272,16 @@ struct ComposerDirectorySuggestions: View {
         var seen = Set<ComposerDirectoryEntry>()
         for raw in files.map({ ComposerDirectoryEntry(name: $0, kind: .file) }) + remote {
             guard let name = ComposerDirectoryQuery.normalized(raw.name, skill: query.slash) else { continue }
-            let entry = ComposerDirectoryEntry(name: name, kind: raw.kind, withdrawn: raw.withdrawn)
+            let entry = ComposerDirectoryEntry(
+                name: name,
+                kind: raw.kind,
+                withdrawn: raw.withdrawn,
+                source: raw.source,
+                isApprovedProjectSkill: raw.isApprovedProjectSkill
+            )
+            if entry.kind == .skill, let trust = projectSkillTrust, !trust.isSlashSkillAllowed(name) {
+                continue
+            }
             guard query.matches(entry), seen.insert(entry).inserted else { continue }
             let draft = text
             let withdrawnNotice: String? = entry.withdrawn.map { info in
@@ -280,12 +290,17 @@ struct ComposerDirectorySuggestions: View {
                 }
                 return info.reason
             }
+            let badgeText: String? = {
+                if entry.withdrawn != nil { return "철회됨" }
+                if entry.isApprovedProjectSkill == true { return "승인됨" }
+                return nil
+            }()
             result.append(ComposerCandidate(
                 id: "composer-\(entry.kind.rawValue)-\(name)",
                 prefix: query.slash ? "/" : "@",
                 title: name,
                 detail: Self.detail(for: entry, attached: files.contains(name)),
-                badge: entry.withdrawn != nil ? "철회됨" : nil,
+                badge: badgeText,
                 notice: withdrawnNotice
             ) {
                 guard draft == text, let updated = query.inserting(name, in: text, kind: entry.kind) else { return }
@@ -299,9 +314,17 @@ struct ComposerDirectorySuggestions: View {
 
     private static func detail(for entry: ComposerDirectoryEntry, attached: Bool) -> String {
         switch entry.kind {
-        case .skill: "스킬"
-        case .command: "커맨드"
-        case .file: attached ? "첨부 파일" : "파일"
+        case .skill:
+            if let source = entry.source, !source.isEmpty {
+                switch source.lowercased() {
+                case "user": return "사용자 스킬"
+                case "bundled", "product": return "기본 스킬"
+                default: return "프로젝트 (\(source))"
+                }
+            }
+            return "스킬"
+        case .command: return "커맨드"
+        case .file: return attached ? "첨부 파일" : "파일"
         }
     }
 

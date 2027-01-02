@@ -1055,6 +1055,9 @@ public struct RootView: View {
         .onChange(of: stores.connection.state.pairedGeneration) { _, _ in
             stores.resetRoomConnection()
             stores.resetBotConnection()
+            stores.projectSession.send(.resetForConnectionChange)
+            stores.accountFailover.send(.resetForConnectionChange)
+            overviewModel.reset(sessionId: nil, hostId: stores.connection.state.activeProfile?.id)
             stores.syncConnectionBoundary()
             if stores.connection.state.activeProfile != nil {
                 stores.bots.send(.load)
@@ -1078,9 +1081,20 @@ public struct RootView: View {
             if previousProfileId != nil, previousProfileId != nextProfileId {
                 router.leavePreviousComputer()
                 router.resetStartupRestore(for: nextProfileId)
+                overviewHostSwitcherPresented = false
+                sidebarShowingRecent = false
+                sidebarSearching = false
+                sidebarChoosingFor = nil
+                createRoomPresented = false
+                if nextProfileId != nil {
+                    router.isPairingPresented = false
+                }
             }
             if previousProfileId != nextProfileId {
                 stores.projects.send(.resetForConnectionChange)
+                stores.projectSession.send(.resetForConnectionChange)
+                stores.accountFailover.send(.resetForConnectionChange)
+                overviewModel.reset(sessionId: nil, hostId: nextProfileId)
             }
             if nextProfileId != nil, previousProfileId != nextProfileId {
                 stores.projects.send(.load)
@@ -1502,6 +1516,7 @@ public struct RootView: View {
                 ? stores.appUpdates.state.availableSnapshot?.latestVersion
                 : nil,
             hasUpdateNotice: isHostReachableOnline && !(presentation == .rail && router.isViewingSettingsOrUpdates) && stores.appUpdates.state.alertsEnabled && (stores.appUpdates.state.showsHomeNotice || hostCliUpdateAvailable),
+            hasCliUpdateNotice: isHostReachableOnline && !(presentation == .rail && router.isViewingSettingsOrUpdates) && stores.appUpdates.state.alertsEnabled && hostCliUpdateAvailable,
             onOpenAppUpdates: {
                 layoutState.setLeftDrawerOpen(false)
                 router.push(.appUpdates)
@@ -2424,6 +2439,7 @@ public struct RootView: View {
                 projects: stores.projects,
                 accountFailover: stores.accountFailover,
                 estopActive: stores.halt.state.estop.active,
+                hostMode: stores.hostMode.state.status?.mode,
                 onOpenQa: { router.push(.qaList) },
                 onOpenHealthStudio: { router.push(.healthStudio) },
                 onQuietHoursChanged: { stores.syncPushRegistration() },

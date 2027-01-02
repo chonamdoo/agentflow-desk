@@ -74,8 +74,13 @@ struct RegisteredHostsSection: View {
 
     private func row(_ profile: RemoteHostProfile, state: ConnectionState, palette: AgentFlowPalette) -> some View {
         let isActive = state.activeProfile?.id == profile.id
+        let displayLabel = RemoteEnvironmentFormatters.disambiguatedName(
+            label: profile.label,
+            hostId: profile.environmentId ?? profile.id,
+            allLabels: state.profiles.map(\.label)
+        )
         return VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-            Text(profile.label)
+            Text(displayLabel)
                 .font(AgentFlowFont.ui.weight(.semibold))
                 .foregroundStyle(palette.fg)
                 .fixedSize(horizontal: false, vertical: true)
