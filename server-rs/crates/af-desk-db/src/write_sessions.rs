@@ -753,6 +753,80 @@ fn record_missing_team_results_on_tx(
     )
 }
 
+pub struct ResumeIdentity {
+    pub subject: String,
+    pub organization: Option<String>,
+    pub source: &'static str,
+}
+
+pub enum ResumeUpdate {
+    Clear,
+    Bind {
+        token: String,
+        account_id: Option<String>,
+        identity: Option<ResumeIdentity>,
+        seen_turn_ids: Vec<String>,
+        floor_position: i64,
+    },
+}
+
+pub struct FailedTurnResume {
+    pub update: ResumeUpdate,
+    pub expected_provider: String,
+    pub expected_account_id: Option<String>,
+    pub focus: CompactFocusDelivery,
+    pub pm_isolated: Option<bool>,
+}
+
+fn apply_resume_update_on_tx(
+    tx: &Connection,
+    sid: &str,
+    update: &ResumeUpdate,
+) -> Result<(), DbError> {
+    match update {
+        ResumeUpdate::Clear => {
+            tx.execute(
+                "UPDATE sessions SET resume_token = NULL WHERE id = ?1",
+                [sid],
+            )?;
+            clear_resume_bindings_on_tx(tx, sid)
+        }
+        ResumeUpdate::Bind {
+            token,
+            account_id,
+            identity,
+            seen_turn_ids,
+            floor_position,
+        } => {
+            let token = token.trim();
+            if token.is_empty()
+                || get_session_on_conn(tx, sid)?.resume_token.as_deref() != Some(token)
+            {
+                return Ok(());
+            }
+            DeskDb::set_session_resume_anchor_on_tx(
+                tx,
+                sid,
+                token,
+                seen_turn_ids,
+                *floor_position,
+            )?;
+            DeskDb::set_session_resume_account_id_on_tx(tx, sid, token, account_id.as_deref())?;
+            if let Some(id) = identity {
+                DeskDb::set_agy_session_identity_on_tx(
+                    tx,
+                    sid,
+                    token,
+                    &id.subject,
+                    id.organization.as_deref(),
+                    id.source,
+                )?;
+            }
+            Ok(())
+        }
+    }
+}
+
 pub struct CompleteSessionTurnParams<'a> {
     pub session_id: &'a str,
     pub thread_id: &'a str,
@@ -6539,7 +6613,7 @@ impl DeskDb {
         &self,
         input: CompleteSessionTurnParams<'_>,
     ) -> Result<Value, DbError> {
-        self.complete_session_turn_inner(input, None, None, None, TurnTeamResults::Collected)
+        self.complete_session_turn_inner(input, None, None, None, TurnTeamResults::Collected, None)
     }
 
     pub fn complete_session_turn_with_focus_delivery(
@@ -6553,6 +6627,7 @@ impl DeskDb {
             None,
             None,
             TurnTeamResults::Collected,
+            None,
         )
     }
 
@@ -6568,6 +6643,7 @@ impl DeskDb {
             human_check_finalize,
             None,
             TurnTeamResults::Collected,
+            None,
         )
     }
 
@@ -6578,6 +6654,7 @@ impl DeskDb {
         human_check_finalize: Option<crate::human_checks::HumanCheckTurnFinalize>,
         pm_delegation_isolated: Option<bool>,
         team_results: TurnTeamResults,
+        resume_update: Option<ResumeUpdate>,
     ) -> Result<Value, DbError> {
         self.complete_session_turn_inner(
             input,
@@ -6585,6 +6662,7 @@ impl DeskDb {
             human_check_finalize,
             pm_delegation_isolated,
             team_results,
+            resume_update,
         )
     }
 
@@ -6595,6 +6673,7 @@ impl DeskDb {
         human_check_finalize: Option<crate::human_checks::HumanCheckTurnFinalize>,
         pm_delegation_isolated: Option<bool>,
         team_results: TurnTeamResults,
+        resume_update: Option<ResumeUpdate>,
     ) -> Result<Value, DbError> {
         let sid = input.session_id.to_string();
         let tid = input.thread_id.to_string();
@@ -6771,6 +6850,9 @@ impl DeskDb {
                     let reseed_key = format!("session_account_reseed:{sid}");
                     tx.execute("DELETE FROM desk_flags WHERE key = ?1", [&reseed_key])?;
                     if !compact_focus_blocked {
+                        if let Some(update) = &resume_update {
+                            apply_resume_update_on_tx(tx, &sid, update)?;
+                        }
                         clear_session_manual_compact_handoff_pending_on_tx(tx, &sid)?;
                     }
                 }
@@ -7121,6 +7203,14 @@ impl DeskDb {
         &self,
         params: FailSessionTurnWithLimitPlanParams<'_>,
     ) -> Result<Value, DbError> {
+        self.fail_session_turn_with_resume(params, None)
+    }
+
+    pub fn fail_session_turn_with_resume(
+        &self,
+        params: FailSessionTurnWithLimitPlanParams<'_>,
+        resume: Option<FailedTurnResume>,
+    ) -> Result<Value, DbError> {
         let FailSessionTurnWithLimitPlanParams {
             session_id,
             thread_id,
@@ -7197,6 +7287,24 @@ impl DeskDb {
                     params![sid, item_id, tid, trid, next_pos, data_json, now],
                 )?;
                 upsert_item_search_on_conn(tx, &sid, &item_id, "error", &item_json)?;
+                if let Some(resume) = resume {
+                    let current = get_session_on_conn(tx, &sid)?;
+                    if current.provider == resume.expected_provider
+                        && current.account_id == resume.expected_account_id
+                    {
+                        match &resume.update {
+                            ResumeUpdate::Clear => apply_resume_update_on_tx(tx, &sid, &resume.update)?,
+                            ResumeUpdate::Bind { token, .. } => Self::set_session_resume_token_on_tx(
+                                tx,
+                                &current,
+                                token,
+                                Some(resume.focus),
+                                resume.pm_isolated,
+                                Some(&resume.update),
+                            )?,
+                        }
+                    }
+                }
                 let keeps_provider_session =
                     crate::restart_continue::no_answer_keeps_provider_session_on_conn(
                         tx, &sid, &code,
@@ -7491,6 +7599,55 @@ impl DeskDb {
         seen_turn_ids: &[String],
         floor_position_hint: i64,
     ) -> Result<(), DbError> {
+        self.with_write_tx(|tx| {
+            Self::set_session_resume_anchor_on_tx(
+                tx,
+                session_id,
+                resume_token,
+                seen_turn_ids,
+                floor_position_hint,
+            )
+        })
+    }
+
+    pub fn set_session_resume_account_id(
+        &self,
+        session_id: &str,
+        resume_token: &str,
+        account_id: Option<&str>,
+    ) -> Result<(), DbError> {
+        self.with_write_tx(|tx| {
+            Self::set_session_resume_account_id_on_tx(tx, session_id, resume_token, account_id)
+        })
+    }
+
+    pub fn set_agy_session_identity(
+        &self,
+        session_id: &str,
+        resume_token: &str,
+        subject: &str,
+        organization: Option<&str>,
+        source: &str,
+    ) -> Result<(), DbError> {
+        self.with_write_tx(|tx| {
+            Self::set_agy_session_identity_on_tx(
+                tx,
+                session_id,
+                resume_token,
+                subject,
+                organization,
+                source,
+            )
+        })
+    }
+
+    fn set_session_resume_anchor_on_tx(
+        tx: &Connection,
+        session_id: &str,
+        resume_token: &str,
+        seen_turn_ids: &[String],
+        floor_position_hint: i64,
+    ) -> Result<(), DbError> {
         let token = resume_token.trim();
         if token.is_empty() {
             return Ok(());
@@ -7509,72 +7666,67 @@ impl DeskDb {
             return Ok(());
         }
         let now = now_iso();
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                let existing = tx
-                    .query_row(
-                        "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
-                        [&key],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .optional()?
-                    .as_deref()
-                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                    .filter(|val| val.get("resumeToken").and_then(Value::as_str) == Some(&token_owned));
-                let mut floor_position = existing
-                    .as_ref()
-                    .and_then(|val| val.get("floorPosition").and_then(Value::as_i64))
-                    .unwrap_or(0)
-                    .max(floor_hint);
-                let mut merged: Vec<String> = existing
-                    .as_ref()
-                    .and_then(|val| val.get("seenTurnIds").and_then(Value::as_array).cloned())
-                    .map(|arr| {
-                        arr.into_iter()
-                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                for tid in &incoming {
-                    if !merged.iter().any(|existing_id| existing_id == tid) {
-                        merged.push(tid.clone());
-                    }
-                }
-                const MAX_ANCHOR_TURN_IDS: usize = 512;
-                if merged.len() > MAX_ANCHOR_TURN_IDS {
-                    let drop_count = merged.len() - MAX_ANCHOR_TURN_IDS;
-                    for evicted_tid in &merged[..drop_count] {
-                        let evicted_max: i64 = tx.query_row(
-                            "SELECT COALESCE(MAX(position), 0) FROM items \
-                             WHERE session_id = ?1 AND turn_id = ?2",
-                            params![sid, evicted_tid],
-                            |row| row.get(0),
-                        )?;
-                        if evicted_max > floor_position {
-                            floor_position = evicted_max;
-                        }
-                    }
-                    merged.drain(..drop_count);
-                }
-                let payload = json!({
-                    "resumeToken": token_owned,
-                    "floorPosition": floor_position,
-                    "seenTurnIds": merged
-                })
-                .to_string();
-                tx.execute(
-                    "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                    params![key, payload, now],
-                )?;
-                Ok(())
+        let existing = tx
+            .query_row(
+                "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
+                [&key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .filter(|val| val.get("resumeToken").and_then(Value::as_str) == Some(&token_owned));
+        let mut floor_position = existing
+            .as_ref()
+            .and_then(|val| val.get("floorPosition").and_then(Value::as_i64))
+            .unwrap_or(0)
+            .max(floor_hint);
+        let mut merged: Vec<String> = existing
+            .as_ref()
+            .and_then(|val| val.get("seenTurnIds").and_then(Value::as_array).cloned())
+            .map(|arr| {
+                arr.into_iter()
+                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                    .collect()
             })
+            .unwrap_or_default();
+        for tid in &incoming {
+            if !merged.iter().any(|existing_id| existing_id == tid) {
+                merged.push(tid.clone());
+            }
+        }
+        const MAX_ANCHOR_TURN_IDS: usize = 512;
+        if merged.len() > MAX_ANCHOR_TURN_IDS {
+            let drop_count = merged.len() - MAX_ANCHOR_TURN_IDS;
+            for evicted_tid in &merged[..drop_count] {
+                let evicted_max: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(position), 0) FROM items \
+                     WHERE session_id = ?1 AND turn_id = ?2",
+                    params![sid, evicted_tid],
+                    |row| row.get(0),
+                )?;
+                if evicted_max > floor_position {
+                    floor_position = evicted_max;
+                }
+            }
+            merged.drain(..drop_count);
+        }
+        let payload = json!({
+            "resumeToken": token_owned,
+            "floorPosition": floor_position,
+            "seenTurnIds": merged
         })
+        .to_string();
+        tx.execute(
+            "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![key, payload, now],
+        )?;
+        Ok(())
     }
 
-    /// Records which provider account issued `resume_token` for `session_id` so floating sessions never reuse tokens across isolated account profiles.
-    pub fn set_session_resume_account_id(
-        &self,
+    fn set_session_resume_account_id_on_tx(
+        tx: &Connection,
         session_id: &str,
         resume_token: &str,
         account_id: Option<&str>,
@@ -7594,20 +7746,16 @@ impl DeskDb {
         })
         .to_string();
         let now = now_iso();
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                tx.execute(
-                    "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                    params![key, payload, now],
-                )?;
-                Ok(())
-            })
-        })
+        tx.execute(
+            "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![key, payload, now],
+        )?;
+        Ok(())
     }
 
-    pub fn set_agy_session_identity(
-        &self,
+    fn set_agy_session_identity_on_tx(
+        tx: &Connection,
         session_id: &str,
         resume_token: &str,
         subject: &str,
@@ -7634,18 +7782,13 @@ impl DeskDb {
         })
         .to_string();
         let now = now_iso();
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                tx.execute(
-                    "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                    params![key, payload, now],
-                )?;
-                Ok(())
-            })
-        })
+        tx.execute(
+            "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![key, payload, now],
+        )?;
+        Ok(())
     }
-
     pub fn get_agy_session_identity(
         &self,
         session_id: &str,
@@ -9328,7 +9471,6 @@ impl DeskDb {
             expected_provider,
             expected_account_id,
             None,
-            None,
         )
     }
 
@@ -9346,26 +9488,6 @@ impl DeskDb {
             expected_provider,
             expected_account_id,
             Some(compact_focus_delivery),
-            None,
-        )
-    }
-
-    pub fn set_session_resume_token_if_identity_matches_with_focus_and_pm_isolation(
-        &self,
-        session_id: &str,
-        resume_token: &str,
-        expected_provider: &str,
-        expected_account_id: Option<&str>,
-        compact_focus_delivery: CompactFocusDelivery,
-        pm_delegation_isolated: Option<bool>,
-    ) -> Result<(), DbError> {
-        self.set_session_resume_token_inner(
-            session_id,
-            resume_token,
-            expected_provider,
-            expected_account_id,
-            Some(compact_focus_delivery),
-            pm_delegation_isolated,
         )
     }
 
@@ -9376,57 +9498,79 @@ impl DeskDb {
         expected_provider: &str,
         expected_account_id: Option<&str>,
         compact_focus_delivery: Option<CompactFocusDelivery>,
-        pm_delegation_isolated: Option<bool>,
     ) -> Result<(), DbError> {
         let trimmed = resume_token.trim();
         if trimmed.is_empty() {
             return Ok(());
         }
-        let sid = session_id.to_string();
-        let tok = trimmed.to_string();
-        let exp_provider = expected_provider.to_string();
-        let exp_account = expected_account_id.map(ToString::to_string);
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                let current = get_session_on_conn(tx, &sid)?;
-                let compact_blocked = match compact_focus_delivery {
-                    Some(delivery) => is_manual_compact_resume_blocked_on_conn(tx, &sid, delivery)?,
-                    None => false,
-                };
-                if current.provider == exp_provider
-                    && current.account_id.as_deref() == exp_account.as_deref()
-                    && !compact_blocked
-                    && (current.resume_token.as_deref().is_none_or(|old| old == tok)
-                        || !crate::restart_continue::is_open_automatic_turn_on_conn(tx, &sid)?)
-                {
-                    let now = now_iso();
-                    tx.execute(
-                        "UPDATE sessions SET resume_token = ?2, updated_at = ?3 WHERE id = ?1",
-                        params![sid, tok, now],
-                    )?;
-                    if let Some(isolated) = pm_delegation_isolated {
-                        let iso_key = pm_delegation_isolation_flag_key(&sid);
-                        if isolated {
-                            let digest = pm_delegation_isolation_token_digest(&tok);
-                            tx.execute(
-                                "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
-                                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                                params![iso_key, digest, now],
-                            )?;
-                        } else {
-                            tx.execute("DELETE FROM desk_flags WHERE key = ?1", [&iso_key])?;
-                        }
-                    }
-                    if matches!(
-                        compact_focus_delivery,
-                        Some(CompactFocusDelivery::Delivered(_))
-                    ) {
-                        clear_session_manual_compact_handoff_pending_on_tx(tx, &sid)?;
-                    }
-                }
-                Ok(())
-            })
+        self.with_write_tx(|tx| {
+            let current = get_session_on_conn(tx, session_id)?;
+            if current.provider != expected_provider
+                || current.account_id.as_deref() != expected_account_id
+            {
+                return Ok(());
+            }
+            Self::set_session_resume_token_on_tx(
+                tx,
+                &current,
+                trimmed,
+                compact_focus_delivery,
+                None,
+                None,
+            )
         })
+    }
+
+    fn set_session_resume_token_on_tx(
+        tx: &Connection,
+        current: &SessionRecord,
+        tok: &str,
+        compact_focus_delivery: Option<CompactFocusDelivery>,
+        pm_delegation_isolated: Option<bool>,
+        update: Option<&ResumeUpdate>,
+    ) -> Result<(), DbError> {
+        let sid = &current.id;
+        let tok = tok.trim();
+        if tok.is_empty() {
+            return Ok(());
+        }
+        let compact_blocked = match compact_focus_delivery {
+            Some(delivery) => is_manual_compact_resume_blocked_on_conn(tx, sid, delivery)?,
+            None => false,
+        };
+        if !compact_blocked
+            && (current.resume_token.as_deref().is_none_or(|old| old == tok)
+                || !crate::restart_continue::is_open_automatic_turn_on_conn(tx, sid)?)
+        {
+            let now = now_iso();
+            tx.execute(
+                "UPDATE sessions SET resume_token = ?2, updated_at = ?3 WHERE id = ?1",
+                params![sid, tok, now],
+            )?;
+            if let Some(update) = update {
+                apply_resume_update_on_tx(tx, sid, update)?;
+            }
+            if let Some(isolated) = pm_delegation_isolated {
+                let iso_key = pm_delegation_isolation_flag_key(sid);
+                if isolated {
+                    let digest = pm_delegation_isolation_token_digest(tok);
+                    tx.execute(
+                        "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                        params![iso_key, digest, now],
+                    )?;
+                } else {
+                    tx.execute("DELETE FROM desk_flags WHERE key = ?1", [&iso_key])?;
+                }
+            }
+            if matches!(
+                compact_focus_delivery,
+                Some(CompactFocusDelivery::Delivered(_))
+            ) {
+                clear_session_manual_compact_handoff_pending_on_tx(tx, sid)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn delete_or_send_queued_message_checked(
