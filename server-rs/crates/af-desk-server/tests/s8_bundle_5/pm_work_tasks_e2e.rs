@@ -5598,6 +5598,12 @@ async fn a_cut_team_waits_while_four_teams_run() {
     }
     let settings = fx.ok(Method::GET, "/api/settings", None).await;
     assert_eq!(settings["sessions"]["teamTurnLimit"], 4, "{settings}");
+    for limit in [1, 8, 4] {
+        let (status, reply) = fx.set_team_turn_limit(json!(limit)).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let settings = fx.ok(Method::GET, "/api/settings", None).await;
+        assert_eq!(settings["sessions"]["teamTurnLimit"], limit, "{settings}");
+    }
 
     let names = ["a", "b", "c", "d", "e"];
     for name in names {
