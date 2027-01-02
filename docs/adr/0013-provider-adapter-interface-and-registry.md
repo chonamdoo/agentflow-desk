@@ -150,7 +150,7 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 모든 프로바이더에서 모든 기능이 똑같이 동작해야 한다(소유자 지시, `#5019`). 닫힌 칸은 허용된 차이가 아니라 할 일이다.
 
 - **닫힌 칸 검사**: 닫힌 칸은 `tools/provider-capability-gaps.txt`에 `<프로바이더> <능력> #<이슈>`로 적는다. 시험 `every_closed_capability_of_every_registered_provider_names_an_issue`(`server-rs/crates/af-desk-server/src/providers/capability_gaps.rs`)가 `SupportedProvider::ALL`을 돌며 실제 값과 맞춰 본다. 목록에 없는 닫힌 칸, 열렸는데 남은 줄, 두 번 적은 줄, 형식이나 번호가 틀린 줄이 있으면 실패한다.
-- **열린 칸 연결 검사 (`#5079`)**: 같은 시험이 `all_registered_capability_wiring_problems`로 `SupportedProvider::ALL` 각 어댑터의 열린(`true`/지원 선언) 기능에 실제 연결이 있는지도 네트워크·모델 호출 없이 확인한다. 모든 능력은 `ProviderCapabilityKey` 열거형으로 단일 구조 분해되며 `CapabilityVerification::{Checked, Partial(reason), Unverifiable(reason)}` 분류를 컴파일 타임에 강제한다(`필드: _`로 누락 불가). 검사는 `ProviderAdapter` 트레이트 메서드(`checked_launch`, `launch`, `build_login_command_payload`, `format_headless_worker_args`, `probe_account_identity`, `logout_account_for_route`)와 설명자 필드(`cli_memory.turn_off`, `team.records`, `af_worker`, `hooks.sources`, `skills`, `cli_update`, `cli_sync`, `config_root`, `TODO_TRACKING_CAPABILITY`, `ORCHESTRATION_TRANSPORT`) 및 `AcpDialect` 메서드만 쓰며 `StreamDialect` 대리 분기나 프로바이더 이름 분기를 쓰지 않는다.
+- **열린 칸 연결 검사 (`#5079`)**: 같은 시험이 `all_registered_capability_wiring_problems`로 `SupportedProvider::ALL` 각 어댑터의 열린(`true`/지원 선언) 기능에 실제 연결이 있는지도 네트워크·모델 호출 없이 확인한다. 모든 능력은 `ProviderCapabilityKey` 열거형(`CAPABILITY_COUNT`)으로 단일 구조 분해되며 `CapabilityVerification::{Checked, Partial(reason), Unverifiable(reason)}` 분류를 컴파일 타임에 강제한다(필드 추가 시 컴파일이 깨져 결정을 강제하며 `_`로 뺀 것은 리뷰에서 본다). 검사는 `ProviderAdapter` 트레이트 메서드(`checked_launch`, `launch`, `build_login_command_payload`, `format_headless_worker_args`, `probe_account_identity`, `logout_account_for_route`)와 설명자 필드(`cli_memory.turn_off`, `team.records`, `af_worker`, `hooks.sources`, `skills`, `cli_update`, `cli_sync`, `config_root`, `TODO_TRACKING_CAPABILITY`, `ORCHESTRATION_TRANSPORT`) 및 `AcpTurnPlan::allows_interactive_prompts`·`AcpDialect::allows_interactive_questions`만 쓰며 `StreamDialect` 대리 분기나 프로바이더 이름 분기를 쓰지 않는다.
 - 가짜 어댑터 `FakeUnwiredAdapter`·`FakeConflictAdapter`가 구현 없이 열린 값을 선언하면 실패하는지는 `server-rs/crates/af-desk-server/tests/fourth_provider/missing_features.rs`의 `fake_unwired_open_capabilities_fail_wiring_check_while_real_providers_pass`가 확인한다.
 
 정적 연결만 확인하고 런타임·원격·모델 동작은 기계로 확인하지 못하는 열린 칸은 `capability_gaps::PARTIAL_OPEN_CAPABILITIES`에 분리한다.
@@ -159,18 +159,26 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 | --- | --- |
 | `auto_fallback` | `auto_fallback_priority` 설정만 정적으로 확인하며 한도 초과 시 실제 전환은 런타임 통합 실행이 필요하다 |
 | `text_only_one_shot` | `NoTools`·`UnattendedReject` 턴 인자가 `FullBypass`와 다르고 상호작용 채널을 열지 않는지만 정적으로 확인하며 실제 CLI가 도구를 쓰지 않는지는 런타임 실행이 필요하다 |
+| `display_text` | `display_only_text.effort`가 비어 있지 않거나 `text_only_one_shot`인지만 정적으로 확인하며 실제 짧은 글 무도구 실행은 런타임 확인이 필요하다 |
 | `live_todo_stream` | 할 일 추적 메타데이터만 정적으로 확인하며 실제 진행 항목 이벤트 방출은 CLI·ACP 런타임 실행이 필요하다 |
 | `live_subagent_stream` | `team.records` 연결만 정적으로 확인하며 실제 하위 작업자 스트림 이벤트 방출은 CLI·ACP 런타임 실행이 필요하다 |
 | `interactive_question` | 상호작용 질문 제어 채널 연결만 정적으로 확인하며 질문 이벤트 왕복은 CLI·ACP 런타임 실행이 필요하다 |
 | `subagents` | `team.records` 연결만 정적으로 확인하며 실제 하위 작업자 생성·종료는 CLI·ACP 런타임 실행이 필요하다 |
 | `subagent_stop` | `subagents`·`team.records`·제어 채널 연결만 정적으로 확인하며 실제 중단 신호 처리 동작은 CLI 런타임 실행이 필요하다 |
 | `history_hide` | `AppServerJsonRpc` 전송 계약만 정적으로 확인하며 실제 기록 목록·숨기기 동작은 CLI 런타임 실행이 필요하다 |
+| `hooks` | `hooks.sources`가 비어 있지 않고 보호 가능한 경로인지만 정적으로 확인하며 실제 훅 로드·실행은 런타임 확인이 필요하다 |
 | `skill_switches` | `skills.override_store` 선언만 정적으로 확인하며 실제 설정 파일 쓰기·토글 반영은 런타임 실행이 필요하다 |
+| `cli_memory` | `AutoSaves`는 `turn_off`의 `TurnTransport` 실제 변경과 `drops_resume` 거절을 확인하지만 `NeverSaves`는 선언만 믿는다 |
 | `identity_verification` | 바이너리 없는 격리 환경에서 기본 미구현 반환과 다른지만 확인하며 실제 계정 신원 확인은 외부 CLI·로그인이 필요하다 |
 | `individual_logout` | 바이너리 없는 격리 프로필에서 기본 미구현 반환과 다른지만 확인하며 임의 `Unsupported` 문구나 실제 로그아웃 성공은 외부 CLI·로그인이 필요하다 |
 | `latest_version_check` | 설치 방식과 `version_source` 설정만 정적으로 확인하며 원격 릴리스·레지스트리 응답은 네트워크 없이 확인하지 못한다 |
 | `visual_decision` | `images`와 `VisualDecisionSupport` 조합만 정적으로 확인하며 실제 화면 판독은 모델 호출이 필요하다 |
 | `quota_refresh` | `min_usage_interval_secs` 설정만 정적으로 확인하며 실제 한도 창 조회는 외부 CLI나 원격 응답이 필요하다 |
+| `cli_sync` | `cli_sync` 경로와 파일 이름 모양만 정적으로 확인하며 실제 동기화 쓰기·권한은 런타임 확인이 필요하다 |
+| `config_root` | `config_root` 경로가 보호 가능한 모양인지만 정적으로 확인하며 실제 파일 탐색·편집은 런타임 확인이 필요하다 |
+| `skills.user_dir` | `skills.user_dir` 상대 경로 모양만 정적으로 확인하며 실제 스킬 폴더 읽기는 CLI 런타임 확인이 필요하다 |
+| `skills.project_dir` | `skills.project_dir` 상대 경로 모양만 정적으로 확인하며 실제 스킬 폴더 읽기는 CLI 런타임 확인이 필요하다 |
+| `skills.subagent_dir` | `skills.subagent_dir` 상대 경로와 확장자 모양만 정적으로 확인하며 실제 하위 작업자 파일 읽기는 CLI 런타임 확인이 필요하다 |
 
 정적 연결만으로 가짜 `true`를 구분하지 못하는 열린 칸은 `capability_gaps::UNVERIFIABLE_OPEN_CAPABILITIES`에 분리해 사람이 확인한다.
 
@@ -225,7 +233,7 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 
 - **못 잡는 것.**
   - 값은 열려 있는데 실제 CLI·원격 프로토콜·모델 호출 없이는 알 수 없는 동작(`PARTIAL_OPEN_CAPABILITIES`, `UNVERIFIABLE_OPEN_CAPABILITIES`). 부록 A의 17단계로 실제 CLI에서 확인한다.
-  - `ProviderAdapter`에서 기본값이 있는 상수(`RUNTIME_SAFE_ARGS` 등). 새 상수를 더해도 이 시험은 컴파일된다. 기능을 뜻하는 상수를 더하면 `closed_capabilities`에도 손으로 더한다.
+  - `ProviderAdapter`에서 기본값이 있는 상수(`RUNTIME_SAFE_ARGS` 등). 새 상수를 더해도 이 시험은 컴파일된다. 기능을 뜻하는 상수를 더하면 `capability_states_from_parts`에도 손으로 더한다.
   - `capability_gaps.rs`에서 `필드: _`로 뺀 필드. 기능을 이렇게 빼도 시험은 통과한다. 리뷰에서 위의 "뺀 값" 표와 대조한다.
   - 열려 있던 칸을 닫으면서 이슈 번호를 적는 일. 번호가 맞는지, 그 이슈가 열려 있는지도 확인하지 않는다. 리뷰에서 본다.
 - **끄는 법.** 제품 코드는 목록을 읽지 않는다. 한 번만 건너뛰려면 시험 명령 끝에 `-- --skip capability_gaps`를 붙인다. 건너뛴 실행은 통과 근거가 아니다.

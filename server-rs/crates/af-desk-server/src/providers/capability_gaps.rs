@@ -76,8 +76,10 @@ pub enum ProviderCapabilityKey {
     TodoScopedMcp,
 }
 
+const CAPABILITY_COUNT: usize = 41;
+
 impl ProviderCapabilityKey {
-    pub const ALL: &'static [Self] = &[
+    pub const ALL: [Self; CAPABILITY_COUNT] = [
         Self::RoomRouting,
         Self::AutoFallback,
         Self::AfCodingDelegation,
@@ -171,29 +173,45 @@ impl ProviderCapabilityKey {
         match self {
             Self::RoomRouting
             | Self::AfCodingDelegation
-            | Self::DisplayText
             | Self::SupportsSessionContinuation
             | Self::LiveToolApproval
             | Self::AutoEditToolApproval
             | Self::ForkHandoff
             | Self::Images
             | Self::PlanMode
-            | Self::Hooks
             | Self::McpSse
             | Self::ForbidsSupervisedMutatingMcp
-            | Self::CliMemory
             | Self::OfficialLogin
             | Self::IsolatedMultiProfile
             | Self::ConcurrentMultiAccount
             | Self::ReasoningEffort
-            | Self::CliSync
-            | Self::ConfigRoot
-            | Self::SkillsUserDir
-            | Self::SkillsProjectDir
-            | Self::SkillsSubagentDir
             | Self::SkillTransport
             | Self::SessionWorkToolsMcp
             | Self::TodoScopedMcp => CapabilityVerification::Checked,
+            Self::DisplayText => CapabilityVerification::Partial(
+                "display_only_text.effort가 비어 있지 않거나 text_only_one_shot인지만 정적으로 확인하며 실제 짧은 글 무도구 실행은 런타임 확인이 필요하다",
+            ),
+            Self::Hooks => CapabilityVerification::Partial(
+                "hooks.sources가 비어 있지 않고 보호 가능한 경로인지만 정적으로 확인하며 실제 훅 로드·실행은 런타임 확인이 필요하다",
+            ),
+            Self::CliMemory => CapabilityVerification::Partial(
+                "AutoSaves는 turn_off의 TurnTransport 실제 변경과 drops_resume 거절을 확인하지만 NeverSaves는 선언만 믿는다",
+            ),
+            Self::CliSync => CapabilityVerification::Partial(
+                "cli_sync 경로와 파일 이름 모양만 정적으로 확인하며 실제 동기화 쓰기·권한은 런타임 확인이 필요하다",
+            ),
+            Self::ConfigRoot => CapabilityVerification::Partial(
+                "config_root 경로가 보호 가능한 모양인지만 정적으로 확인하며 실제 파일 탐색·편집은 런타임 확인이 필요하다",
+            ),
+            Self::SkillsUserDir => CapabilityVerification::Partial(
+                "skills.user_dir 상대 경로 모양만 정적으로 확인하며 실제 스킬 폴더 읽기는 CLI 런타임 확인이 필요하다",
+            ),
+            Self::SkillsProjectDir => CapabilityVerification::Partial(
+                "skills.project_dir 상대 경로 모양만 정적으로 확인하며 실제 스킬 폴더 읽기는 CLI 런타임 확인이 필요하다",
+            ),
+            Self::SkillsSubagentDir => CapabilityVerification::Partial(
+                "skills.subagent_dir 상대 경로와 확장자 모양만 정적으로 확인하며 실제 하위 작업자 파일 읽기는 CLI 런타임 확인이 필요하다",
+            ),
             Self::AutoFallback => CapabilityVerification::Partial(
                 "auto_fallback_priority 설정만 정적으로 확인하며 한도 초과 시 실제 전환은 런타임 통합 실행이 필요하다",
             ),
@@ -256,6 +274,10 @@ pub const PARTIAL_OPEN_CAPABILITIES: &[(&str, &str)] = &[
         "NoTools·UnattendedReject 턴 인자가 FullBypass와 다르고 상호작용 채널을 열지 않는지만 정적으로 확인하며 실제 CLI가 도구를 쓰지 않는지는 런타임 실행이 필요하다",
     ),
     (
+        "display_text",
+        "display_only_text.effort가 비어 있지 않거나 text_only_one_shot인지만 정적으로 확인하며 실제 짧은 글 무도구 실행은 런타임 확인이 필요하다",
+    ),
+    (
         "live_todo_stream",
         "할 일 추적 메타데이터만 정적으로 확인하며 실제 진행 항목 이벤트 방출은 CLI·ACP 런타임 실행이 필요하다",
     ),
@@ -280,8 +302,16 @@ pub const PARTIAL_OPEN_CAPABILITIES: &[(&str, &str)] = &[
         "AppServerJsonRpc 전송 계약만 정적으로 확인하며 실제 기록 목록·숨기기 동작은 CLI 런타임 실행이 필요하다",
     ),
     (
+        "hooks",
+        "hooks.sources가 비어 있지 않고 보호 가능한 경로인지만 정적으로 확인하며 실제 훅 로드·실행은 런타임 확인이 필요하다",
+    ),
+    (
         "skill_switches",
         "skills.override_store 선언만 정적으로 확인하며 실제 설정 파일 쓰기·토글 반영은 런타임 실행이 필요하다",
+    ),
+    (
+        "cli_memory",
+        "AutoSaves는 turn_off의 TurnTransport 실제 변경과 drops_resume 거절을 확인하지만 NeverSaves는 선언만 믿는다",
     ),
     (
         "identity_verification",
@@ -303,6 +333,26 @@ pub const PARTIAL_OPEN_CAPABILITIES: &[(&str, &str)] = &[
         "quota_refresh",
         "min_usage_interval_secs 설정만 정적으로 확인하며 실제 한도 창 조회는 외부 CLI나 원격 응답이 필요하다",
     ),
+    (
+        "cli_sync",
+        "cli_sync 경로와 파일 이름 모양만 정적으로 확인하며 실제 동기화 쓰기·권한은 런타임 확인이 필요하다",
+    ),
+    (
+        "config_root",
+        "config_root 경로가 보호 가능한 모양인지만 정적으로 확인하며 실제 파일 탐색·편집은 런타임 확인이 필요하다",
+    ),
+    (
+        "skills.user_dir",
+        "skills.user_dir 상대 경로 모양만 정적으로 확인하며 실제 스킬 폴더 읽기는 CLI 런타임 확인이 필요하다",
+    ),
+    (
+        "skills.project_dir",
+        "skills.project_dir 상대 경로 모양만 정적으로 확인하며 실제 스킬 폴더 읽기는 CLI 런타임 확인이 필요하다",
+    ),
+    (
+        "skills.subagent_dir",
+        "skills.subagent_dir 상대 경로와 확장자 모양만 정적으로 확인하며 실제 하위 작업자 파일 읽기는 CLI 런타임 확인이 필요하다",
+    ),
 ];
 
 pub const UNVERIFIABLE_OPEN_CAPABILITIES: &[(&str, &str)] = &[
@@ -322,7 +372,7 @@ fn capability_states_from_parts(
     todo_caps: TodoTrackingCapability,
     skill_transport: SkillTransport,
     supports_session_work_tools_mcp: bool,
-) -> [(ProviderCapabilityKey, bool); 41] {
+) -> [(ProviderCapabilityKey, bool); CAPABILITY_COUNT] {
     let ProviderDescriptor {
         models,
         instructions,
@@ -587,16 +637,28 @@ fn transport_contains_needle(transport: &TurnTransport, needle: &str) -> bool {
     }
 }
 
-fn transport_carries_interactive_prompt(
+fn transport_carries_interactive_prompt(transport: &TurnTransport) -> bool {
+    match transport {
+        TurnTransport::OneShotCli {
+            interactive_control,
+            ..
+        } => interactive_control.is_some(),
+        TurnTransport::AcpSession { plan, .. } => plan.allows_interactive_prompts(),
+    }
+}
+
+fn transport_carries_interactive_prompt_for_policy(
     transport: &TurnTransport,
-    policy: TurnPermissionPolicy,
+    expected_policy: TurnPermissionPolicy,
 ) -> bool {
     match transport {
         TurnTransport::OneShotCli {
             interactive_control,
             ..
         } => interactive_control.is_some(),
-        TurnTransport::AcpSession { plan, .. } => plan.dialect.allows_interactive_prompts(policy),
+        TurnTransport::AcpSession { plan, .. } => {
+            plan.permission_policy == expected_policy && plan.allows_interactive_prompts()
+        }
     }
 }
 
@@ -851,10 +913,7 @@ async fn check_capability_wiring<A: ProviderAdapter + Sync>(
                 return;
             };
             if transport_args_equal(&no_tools_transport, &full_transport)
-                || transport_carries_interactive_prompt(
-                    &no_tools_transport,
-                    TurnPermissionPolicy::UnattendedReject,
-                )
+                || transport_carries_interactive_prompt(&no_tools_transport)
                 || transport_carries_interactive_question(&no_tools_transport)
             {
                 record_unwired(
@@ -917,7 +976,10 @@ async fn check_capability_wiring<A: ProviderAdapter + Sync>(
             let Some(transport) = probe_launch(adapter, &req, problems, id, key) else {
                 return;
             };
-            if !transport_carries_interactive_prompt(&transport, TurnPermissionPolicy::Supervised) {
+            if !transport_carries_interactive_prompt_for_policy(
+                &transport,
+                TurnPermissionPolicy::Supervised,
+            ) {
                 record_unwired(
                     problems,
                     id,
@@ -932,7 +994,7 @@ async fn check_capability_wiring<A: ProviderAdapter + Sync>(
                 return;
             };
             if !caps.live_tool_approval
-                || !transport_carries_interactive_prompt(
+                || !transport_carries_interactive_prompt_for_policy(
                     &transport,
                     TurnPermissionPolicy::WorkspaceAutoEdit,
                 )
@@ -1160,7 +1222,7 @@ async fn check_capability_wiring<A: ProviderAdapter + Sync>(
                     .is_some_and(|ext| ext.servers.iter().any(|s| s.server_name == "af_probe_mut")),
             };
             let interactive = caps.live_tool_approval
-                && transport_carries_interactive_prompt(
+                && transport_carries_interactive_prompt_for_policy(
                     &transport,
                     TurnPermissionPolicy::Supervised,
                 );
@@ -1708,7 +1770,7 @@ mod tests {
     #[cfg(not(feature = "synthetic-provider"))]
     #[test]
     fn every_closed_capability_of_every_registered_provider_names_an_issue() {
-        use std::collections::BTreeMap;
+        use std::collections::{BTreeMap, BTreeSet};
 
         use super::{
             CapabilityVerification, GAP_LIST_GUIDE, PARTIAL_OPEN_CAPABILITIES,
@@ -1718,6 +1780,23 @@ mod tests {
 
         let gaps = include_str!("../../../../../tools/provider-capability-gaps.txt");
         assert_eq!(capability_gap_problems(gaps), Vec::<String>::new());
+
+        let expected_keys: BTreeSet<ProviderCapabilityKey> =
+            ProviderCapabilityKey::ALL.into_iter().collect();
+        assert_eq!(expected_keys.len(), super::CAPABILITY_COUNT);
+        for provider in crate::providers::SupportedProvider::ALL {
+            let actual_keys: BTreeSet<ProviderCapabilityKey> = super::capability_states_from_parts(
+                provider.descriptor(),
+                provider.account_capabilities(),
+                provider.todo_tracking_capability(),
+                provider.skill_transport(),
+                provider.supports_session_work_tools_mcp(),
+            )
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+            assert_eq!(actual_keys, expected_keys, "{}", provider.id());
+        }
 
         let expected_partial: BTreeMap<&str, &str> = ProviderCapabilityKey::ALL
             .iter()
