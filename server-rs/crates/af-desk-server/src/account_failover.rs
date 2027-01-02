@@ -2674,6 +2674,7 @@ mod tests {
         }));
 
         let fourth_spec = crate::providers::AccountEnvSpec {
+            catalog_env_prefixes: &["FOURTH_"],
             profile_dir: crate::providers::ProfileDirEnv::Custom("FOURTH_CLI_HOME"),
             isolated_extra_env: &[("FOURTH_CLI_TOKEN_STORE", "file")],
             subscription_env_removals: &[],

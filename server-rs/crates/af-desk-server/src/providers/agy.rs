@@ -306,6 +306,7 @@ impl ProviderAdapter for AgyAdapter {
         }),
         login_dir_rule: LoginDirRule::AcpSettings,
         account_env: AccountEnvSpec {
+            catalog_env_prefixes: &["GEMINI_", "AGY_"],
             profile_dir: ProfileDirEnv::AgyHome,
             isolated_extra_env: &[(AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV, "1")],
             subscription_env_removals: &[

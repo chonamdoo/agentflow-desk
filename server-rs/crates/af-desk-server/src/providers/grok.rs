@@ -585,6 +585,7 @@ impl ProviderAdapter for GrokAdapter {
         login_store: None,
         login_dir_rule: LoginDirRule::ArgvWithWrapper(deny_login_dirs, write_dirs),
         account_env: AccountEnvSpec {
+            catalog_env_prefixes: &["GROK_", "XAI_"],
             profile_dir: ProfileDirEnv::Custom(GROK_HOME_ENV),
             isolated_extra_env: &[],
             subscription_env_removals: GROK_API_KEY_ENV_REMOVALS,

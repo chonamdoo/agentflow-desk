@@ -1386,6 +1386,7 @@ impl ProviderAdapter for ClaudeAdapter {
             crate::providers::claude_isolation::deny_login_dirs(args, run.settings_at, run.dirs)
         }),
         account_env: AccountEnvSpec {
+            catalog_env_prefixes: &["ANTHROPIC_", "CLAUDE_"],
             profile_dir: ProfileDirEnv::ClaudeConfigDir,
             isolated_extra_env: &[],
             subscription_env_removals: super::claude_auth::CLAUDE_SUBSCRIPTION_BLOCKED_ENV_VARS,

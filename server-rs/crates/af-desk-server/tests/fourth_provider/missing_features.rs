@@ -193,6 +193,7 @@ impl af_desk_server::providers::ProviderAdapter for FakeUnwiredAdapter {
             login_store: None,
             login_dir_rule: af_desk_server::providers::login_dirs::LoginDirRule::NoFileTools,
             account_env: af_desk_server::providers::AccountEnvSpec {
+                catalog_env_prefixes: &[],
                 profile_dir: af_desk_server::providers::ProfileDirEnv::Custom(""),
                 isolated_extra_env: &[],
                 subscription_env_removals: &[],

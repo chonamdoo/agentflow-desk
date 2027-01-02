@@ -6958,6 +6958,7 @@ async fn handle_provider_login_session(
                 if rebind == Some(true) && account_opt.is_some() {
                     let bump_db = std::sync::Arc::clone(ctx.db);
                     let bump_state = std::sync::Arc::clone(ctx.state);
+                    let bump_models = ctx.model_discovery.map(std::sync::Arc::clone);
                     let bump_data_dir = ctx.data_dir.to_path_buf();
                     let bump_id = acc_id.clone();
                     let bump_active_gen = std::sync::Arc::clone(&active_gen);
@@ -6975,6 +6976,9 @@ async fn handle_provider_login_session(
                             })?;
                             bump_state.auth_checks.invalidate_account(&bump_id, bumped);
                             bump_state.usage_cache.invalidate_account(&bump_id);
+                            if let Some(cache) = bump_models {
+                                cache.remove_account(&bump_data_dir, &bump_id);
+                            }
                             provider.reset_bound_identity_for_rebind(
                                 &bump_data_dir,
                                 &bump_id,

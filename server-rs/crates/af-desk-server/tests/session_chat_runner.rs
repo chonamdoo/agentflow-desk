@@ -6064,7 +6064,7 @@ async fn bot_restart_prefix_scoped_process_check_ignores_other_and_resumed_rows(
     let _ = fs::remove_dir_all(&root);
 }
 
-async fn start_manual_catalog(root: &Path, with_key: bool) -> ChildServer {
+async fn start_manual_catalog(root: &Path, key: Option<&str>) -> ChildServer {
     let bin = root.join("bin");
     let missing = root.join("missing");
     let grok = bin.join("grok");
@@ -6080,8 +6080,8 @@ async fn start_manual_catalog(root: &Path, with_key: bool) -> ChildServer {
         ("AFDESK_TEST_DISCOVERY_BIN_AGY", &agy),
         ("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", Path::new("0")),
     ];
-    if with_key {
-        env.push(("XAI_API_KEY", Path::new("catalog-sentinel-5009")));
+    if let Some(name) = key {
+        env.push((name, Path::new("catalog-sentinel-5009")));
     }
     spawn_server_with_environment(root, &grok, &env, true).await
 }
@@ -6100,6 +6100,7 @@ async fn refresh_manual_catalog(root: &Path, isolated: bool) -> ChildServer {
         &format!(
             r#"#!/bin/sh
 case "$1" in
+  login) echo "signed in"; exit ;;
   logout) : > "{dir}/logged-out"; exit ;;
   whoami)
     if [ -f "{dir}/logged-out" ]; then echo '{{"status":"unauthenticated","isAuthenticated":false}}'; exit; fi
@@ -6122,7 +6123,7 @@ exec "{dir}/turn" "$@"
             dir = root.display()
         ),
     );
-    let server = start_manual_catalog(root, true).await;
+    let server = start_manual_catalog(root, Some("XAI_API_KEY")).await;
     let port = server.port;
     if isolated {
         let (st, body) = http_req(
@@ -6245,24 +6246,33 @@ async fn manual_catalog_restart_restores_subscription_without_rediscovery() {
     let root = unique_temp_dir("manual-restart");
     drop(refresh_manual_catalog(&root, false).await);
     let calls = fs::read(root.join("discovery")).unwrap();
-    let server = start_manual_catalog(&root, true).await;
+    let server = start_manual_catalog(&root, Some("XAI_API_KEY")).await;
     run_manual_selection(&root, server.port, "host:grok", "grok-subscription").await;
     assert_eq!(fs::read(root.join("discovery")).unwrap(), calls);
     drop(server);
     let mut file = read_catalog(&root);
     file.as_object_mut().unwrap().remove("accounts");
-    write_catalog(&root, &file);
-    let server = start_manual_catalog(&root, true).await;
-    let (_, body) = http_req(
-        server.port,
-        Method::GET,
-        "/api/bots/picker/chat-models",
-        None,
-    )
-    .await
-    .unwrap();
-    assert_eq!(body["models"], json!([]), "{body}");
-    drop(server);
+    for legacy in [false, true] {
+        if legacy {
+            file["providers"]["grok"]["fingerprint"]
+                .as_object_mut()
+                .unwrap()
+                .remove("envScopeHash");
+        }
+        write_catalog(&root, &file);
+        let server = start_manual_catalog(&root, Some("XAI_API_KEY")).await;
+        let (status, body) = http_req(
+            server.port,
+            Method::GET,
+            "/api/bots/picker/chat-models",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["models"], json!([]), "legacy={legacy}: {body}");
+        assert_eq!(fs::read(root.join("discovery")).unwrap(), calls);
+    }
     write_executable(
         &root.join("bin/agy"),
         &format!(
@@ -6278,7 +6288,7 @@ exec "{dir}/turn" "$@"
             dir = root.display()
         ),
     );
-    let server = start_manual_catalog(&root, false).await;
+    let server = start_manual_catalog(&root, None).await;
     for provider in ["grok", "agy"] {
         let (status, body) = http_req(
             server.port,
@@ -6292,19 +6302,48 @@ exec "{dir}/turn" "$@"
         assert_eq!(body["status"], "live", "{body}");
     }
     drop(server);
+    let calls = fs::read(root.join("discovery")).unwrap();
     let mut file = read_catalog(&root);
     file.as_object_mut().unwrap().remove("accounts");
-    for entry in file["providers"].as_object_mut().unwrap().values_mut() {
-        entry["fingerprint"]
-            .as_object_mut()
-            .unwrap()
-            .remove("envScopeHash");
+    for (legacy, key) in [
+        (false, Some("OPENAI_API_KEY")),
+        (true, Some("OPENAI_API_KEY")),
+        (true, None),
+    ] {
+        if legacy {
+            for entry in file["providers"].as_object_mut().unwrap().values_mut() {
+                entry["fingerprint"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("envScopeHash");
+            }
+        }
+        write_catalog(&root, &file);
+        let server = start_manual_catalog(&root, key).await;
+        run_manual_selection(&root, server.port, "host:grok", "grok-subscription").await;
+        run_manual_selection(&root, server.port, "host:agy", "agy-model").await;
+        assert_eq!(fs::read(root.join("discovery")).unwrap(), calls);
     }
     write_catalog(&root, &file);
-    let calls = fs::read(root.join("discovery")).unwrap();
-    let server = start_manual_catalog(&root, false).await;
-    run_manual_selection(&root, server.port, "host:grok", "grok-subscription").await;
-    run_manual_selection(&root, server.port, "host:agy", "agy-model").await;
+    let server = start_manual_catalog(&root, Some("GEMINI_API_KEY")).await;
+    let (status, body) = http_req(
+        server.port,
+        Method::GET,
+        "/api/bots/picker/chat-models",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let models = body["models"].as_array().unwrap();
+    assert!(
+        models.iter().any(|m| m["accountId"] == "host:grok"),
+        "{body}"
+    );
+    assert!(
+        !models.iter().any(|m| m["accountId"] == "host:agy"),
+        "{body}"
+    );
     assert_eq!(fs::read(root.join("discovery")).unwrap(), calls);
     drop(server);
     fs::remove_dir_all(root).unwrap();
@@ -6328,7 +6367,7 @@ async fn manual_catalog_enrolls_isolated_model_when_host_fails() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(read_catalog(&root)["accounts"].get("acc-a").is_none());
     drop(server);
-    let server = start_manual_catalog(&root, true).await;
+    let server = start_manual_catalog(&root, Some("XAI_API_KEY")).await;
     assert!(read_catalog(&root)["accounts"].get("acc-a").is_none());
     fs::remove_file(root.join("logged-out")).unwrap();
     let (status, body) = http_req(
@@ -6359,6 +6398,67 @@ async fn manual_catalog_enrolls_isolated_model_when_host_fails() {
             assert_eq!(entry["models"], json!([]));
         }
     }
+    let login = "/api/provider-accounts/acc-a/login-command";
+    let (status, started) = http_req(
+        server.port,
+        Method::POST,
+        login,
+        Some(json!({
+            "action":"start", "requestId":"catalog-rebind", "rebind":true
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK, "{started}");
+    assert!(
+        read_catalog(&root)["accounts"].get("acc-a").is_none(),
+        "rebind left stale models"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (status, result) = http_req(
+            server.port,
+            Method::POST,
+            login,
+            Some(json!({
+                "action":"status", "attemptId":started["attemptId"]
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK, "{result}");
+        if result["state"] == "succeeded" {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{result}");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let settings = "/api/providers/runtime-settings";
+    let (status, runtime) = http_req(server.port, Method::GET, settings, None)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::OK, "{runtime}");
+    for dir in ["profiles/moved/acc-a", "profiles/acc-a"] {
+        let (status, body) = http_req(server.port, Method::POST, refresh, Some(json!({})))
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(read_catalog(&root)["accounts"]["acc-a"]["status"], "live");
+        let (status, body) = http_req(server.port, Method::PUT, settings, Some(json!({
+            "providerId":"grok", "hostKind":runtime["host"]["hostKind"], "hostId":runtime["host"]["hostId"],
+            "accountDirs":{"acc-a":dir}
+        }))).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            read_catalog(&root)["accounts"].get("acc-a").is_none(),
+            "profile change left stale models"
+        );
+    }
+    let (status, body) = http_req(server.port, Method::POST, refresh, Some(json!({})))
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(read_catalog(&root)["accounts"]["acc-a"]["status"], "live");
     let (status, body) = http_req(
         server.port,
         Method::DELETE,
@@ -6371,7 +6471,7 @@ async fn manual_catalog_enrolls_isolated_model_when_host_fails() {
     assert!(read_catalog(&root)["accounts"].get("acc-a").is_none());
     drop(server);
     write_catalog(&root, &original);
-    let server = start_manual_catalog(&root, true).await;
+    let server = start_manual_catalog(&root, Some("XAI_API_KEY")).await;
     assert!(read_catalog(&root)["accounts"].get("acc-a").is_none());
     drop(server);
     fs::remove_dir_all(root).unwrap();

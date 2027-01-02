@@ -1345,9 +1345,16 @@ impl ModelDiscoveryCache {
         let key = format!("host:{}", provider.id());
         self.catalog.state.lock().is_ok_and(|state| {
             state
-                .accounts
-                .get(&key)
-                .or_else(|| state.providers.get(provider.id()))
+                .providers
+                .get(provider.id())
+                .into_iter()
+                .chain(state.accounts.get(&key))
+                .max_by_key(|entry| {
+                    entry
+                        .fetched_at
+                        .as_deref()
+                        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                })
                 .is_some_and(|e| is_live_provider_entry(e, provider))
         })
     }
@@ -2069,15 +2076,16 @@ fn load_persisted_cache(data_dir: &Path, home_override: Option<&Path>) -> Persis
     let home = home_override
         .map(Path::to_owned)
         .unwrap_or_else(|| resolve_user_home_dir(data_dir));
-    let legacy_scope = hash_scope(&home, false, BTreeMap::new());
+    let host_env = build_child_discovery_env(&home, None);
     parsed.providers = parsed
         .providers
         .into_iter()
         .map(|(id, mut entry)| {
-            entry
-                .fingerprint
-                .env_scope_hash
-                .get_or_insert_with(|| legacy_scope.clone());
+            if entry.fingerprint.env_scope_hash.is_none()
+                && let Ok(provider) = SupportedProvider::from_id(&id)
+            {
+                entry.fingerprint.env_scope_hash = Some(env_scope_hash(provider, &host_env));
+            }
             (id, normalize_persisted_entry(entry))
         })
         .collect();
@@ -3439,6 +3447,30 @@ mod tests {
         );
         assert!(!failed_cache.has_verified_host_provider(SupportedProvider::Codex));
         assert!(!failed_cache.has_verified_host_quota_provider(SupportedProvider::Codex));
+
+        let mut auth_failure = failed_cache.get_cached("codex").unwrap();
+        assert_eq!(
+            auth_failure.failure_kind,
+            Some(super::DiscoveryFailureKind::AuthRequired)
+        );
+        for (when, verified) in [
+            ("2027-01-01T10:00:00+09:00", true),
+            ("2027-01-01T03:00:00Z", false),
+        ] {
+            auth_failure.fetched_at = Some(when.to_owned());
+            {
+                let mut state = cache.catalog.state.lock().unwrap();
+                state.providers.get_mut("codex").unwrap().fetched_at =
+                    Some("2027-01-01T02:00:00Z".to_owned());
+                state
+                    .accounts
+                    .insert("host:codex".to_owned(), auth_failure.clone());
+            }
+            assert_eq!(
+                cache.has_verified_host_quota_provider(SupportedProvider::Codex),
+                verified
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

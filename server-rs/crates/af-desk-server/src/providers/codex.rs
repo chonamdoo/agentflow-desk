@@ -441,6 +441,7 @@ impl ProviderAdapter for CodexAdapter {
         login_store: None,
         login_dir_rule: LoginDirRule::Argv(crate::providers::codex_login_dirs::deny_login_dirs),
         account_env: AccountEnvSpec {
+            catalog_env_prefixes: &["OPENAI_", "CODEX_"],
             profile_dir: ProfileDirEnv::CodexHome,
             isolated_extra_env: &[],
             subscription_env_removals: &[

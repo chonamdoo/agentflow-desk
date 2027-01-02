@@ -5745,6 +5745,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
         assert!(!claude_env.contains_key(crate::agy_account::AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV));
 
         let custom_spec = AccountEnvSpec {
+            catalog_env_prefixes: &["FOURTH_"],
             profile_dir: crate::providers::ProfileDirEnv::Custom("FOURTH_CLI_HOME"),
             isolated_extra_env: &[("FOURTH_CLI_FILE_TOKENS", "1")],
             subscription_env_removals: &[],

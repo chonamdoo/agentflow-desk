@@ -1734,6 +1734,7 @@ pub struct LoginStoreSpec {
 /// Environment variable bindings for isolated profiles, subscription auth, and API keys.
 #[derive(Debug, Clone, Copy)]
 pub struct AccountEnvSpec {
+    pub catalog_env_prefixes: &'static [&'static str],
     pub profile_dir: ProfileDirEnv,
     pub isolated_extra_env: &'static [(&'static str, &'static str)],
     pub subscription_env_removals: &'static [&'static str],
@@ -1757,18 +1758,10 @@ impl AccountEnvSpec {
             || Some(key) == self.api_key.base_url_var
             || self.api_key.clear_vars_without_endpoint.contains(&key)
             || self.api_key.always_clear_vars.contains(&key)
-            || ([
-                "OPENAI_",
-                "CODEX_",
-                "ANTHROPIC_",
-                "CLAUDE_",
-                "GROK_",
-                "XAI_",
-                "GEMINI_",
-                "AGY_",
-            ]
-            .iter()
-            .any(|prefix| key.starts_with(prefix))
+            || (self
+                .catalog_env_prefixes
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
                 && [
                     "_API_KEY",
                     "_AUTH_TOKEN",
@@ -4797,6 +4790,7 @@ pub(crate) mod tests {
                     sdk_required: false,
                 },
                 account_env: AccountEnvSpec {
+                    catalog_env_prefixes: &["NEXT_"],
                     profile_dir: ProfileDirEnv::Custom("NEXT_HOME"),
                     isolated_extra_env: &[],
                     subscription_env_removals: &[],
