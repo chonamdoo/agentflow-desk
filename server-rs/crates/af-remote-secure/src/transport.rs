@@ -1063,6 +1063,81 @@ impl SecureTransport {
         Ok(out)
     }
 
+    pub fn encrypt_frame_auto_rekey(
+        &mut self,
+        kind: RemoteFrameKind,
+        flags: u16,
+        stream_id: u32,
+        payload: &[u8],
+        now_secs: u64,
+    ) -> Result<(Option<Vec<u8>>, Vec<u8>), SecureError> {
+        if self.closed || self.inner.is_none() {
+            return Err(SecureError::SessionClosed);
+        }
+        if kind == RemoteFrameKind::Rekey {
+            return Err(SecureError::FrameTypeMismatch);
+        }
+        let payload_length = u32::try_from(payload.len()).map_err(|_| {
+            SecureError::Wire(af_protocol::RemoteWireError::FrameTooLarge {
+                kind: if kind.is_control() {
+                    "control_frame"
+                } else {
+                    "inner_chunk"
+                },
+                len: payload.len(),
+                max: kind.max_payload_bytes(),
+            })
+        })?;
+        let probe_header = RemoteInnerHeader {
+            version: REMOTE_PROTOCOL_VERSION,
+            kind,
+            flags,
+            stream_id,
+            sequence: 1,
+            payload_length,
+        };
+        probe_header.validate().map_err(SecureError::Wire)?;
+        let plain_len = REMOTE_INNER_HEADER_LEN.saturating_add(payload.len());
+        let cipher_len = plain_len.saturating_add(REMOTE_AEAD_TAG_LEN);
+        if cipher_len > REMOTE_RELAY_RECORD_MAX_CIPHERTEXT_BYTES
+            || cipher_len > REMOTE_NOISE_MAX_MESSAGE_BYTES
+        {
+            return Err(SecureError::Wire(
+                af_protocol::RemoteWireError::FrameTooLarge {
+                    kind: "relay_record",
+                    len: cipher_len,
+                    max: REMOTE_RELAY_RECORD_MAX_CIPHERTEXT_BYTES,
+                },
+            ));
+        }
+        let needs_rekey = self.needs_send_rekey(now_secs, payload.len());
+        if needs_rekey {
+            if self.send_epoch.checked_add(1).is_none() || self.send_seq.checked_add(2).is_none() {
+                return Err(SecureError::CounterExhausted);
+            }
+            if (payload.len() as u64) > self.rekey_policy.max_bytes {
+                return Err(SecureError::RekeyRequired);
+            }
+        } else if self.send_seq.checked_add(1).is_none() {
+            return Err(SecureError::CounterExhausted);
+        }
+        let rekey_frame = if needs_rekey {
+            Some(self.initiate_rekey(now_secs)?.0)
+        } else {
+            None
+        };
+        let mut out = Vec::new();
+        if let Err(err) =
+            self.encrypt_frame_into(kind, flags, stream_id, payload, now_secs, &mut out)
+        {
+            if rekey_frame.is_some() {
+                self.zeroize_secrets();
+            }
+            return Err(err);
+        }
+        Ok((rekey_frame, out))
+    }
+
     pub fn decrypt_frame_slice(
         &mut self,
         ciphertext: &[u8],

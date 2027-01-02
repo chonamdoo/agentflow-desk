@@ -4357,3 +4357,608 @@ async fn issue_5336_s2_a1_caller_identity_non_json_fail_closed_and_read_only_sta
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+fn encode_hex_e2e(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn decode_hex_e2e(hex: &str) -> Vec<u8> {
+    assert!(hex.len().is_multiple_of(2));
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn issue_5347_s2_a3_real_server_and_real_relay_streaming_ws_sse_resume_and_mode_watch() {
+    use std::collections::{BTreeSet, HashMap};
+
+    use af_desk_server::encrypted_remote_ingress::{
+        HostPin, HostRelaySigningKey, IdentityKeypair, NoiseInitiator,
+        REMOTE_SCOPE_MOBILE_READONLY, RemoteIdentityPublicKey, RemoteNoiseStaticKeypair,
+        RemoteRekeyPolicy, RemoteRelayConnectionState, RemoteResumeOkExpectation,
+        remote_auth_signing_transcript, remote_resume_signing_transcript,
+    };
+    use af_desk_server::remote_relay_egress::{
+        RELAY_HOST_WS_PATH, RemoteRelayAuthMode, RemoteRelayEgressConfig, SEOUL_REGION,
+    };
+    use af_protocol::{
+        ApprovedDeviceRecord, KeyProtectionLevel, REMOTE_CHALLENGE_LEN,
+        REMOTE_INNER_CHUNK_MAX_BYTES, REMOTE_PROTOCOL_NAME, REMOTE_PROTOCOL_VERSION,
+        REMOTE_SESSION_ID_LEN, RedactedArray, RemoteAuthPayload, RemoteFrameKind,
+        RemoteResumePayload, RemoteRole,
+    };
+    use af_remote_relay::{
+        ClientTicket, RelayConfig, RelayServer, SecretBytes, client_ticket_message,
+    };
+    use futures_util::{SinkExt, StreamExt};
+    use http::header::HeaderValue;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let (root, server) = spawn_isolated_server("s2-a3-real-relay").await;
+    let state = server.state();
+    let db = state.db.as_ref().expect("server db");
+    let start_ms = now_ms();
+
+    let created_bot = db
+        .create_bot(&json!({
+            "name": "Bot S2A3 Real E2E",
+            "role": "ops",
+            "providerKind": "claude",
+        }))
+        .expect("create bot");
+    let bot_id = created_bot["botId"].as_str().expect("botId").to_owned();
+    let big_name = "s".repeat(5 * 1024 * 1024 + 128 * 1024);
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bots SET display_name = ?1 WHERE bot_id = ?2",
+            [big_name.as_str(), bot_id.as_str()],
+        )?;
+        Ok(())
+    })
+    .expect("seed >5MiB bot payload");
+
+    let signing_key = HostRelaySigningKey::ed25519_seed([0x53u8; 32]);
+    let pubkey = signing_key.ed25519_public_key_bytes().unwrap();
+    let ticket_secret = [0x61u8; 32];
+    let mut allowlist = HashMap::new();
+    allowlist.insert(HOST_ID.to_owned(), pubkey);
+    let mut relay_cfg =
+        RelayConfig::with_ed25519_allowlist("127.0.0.1:0".parse().unwrap(), allowlist);
+    relay_cfg.client_ticket_secret = Some(SecretBytes::new(ticket_secret.to_vec()));
+    let relay = RelayServer::start(relay_cfg)
+        .await
+        .expect("start real relay");
+    let relay_addr = relay.local_addr();
+
+    let host_noise = Arc::new(RemoteNoiseStaticKeypair::generate().unwrap());
+    let host_identity = IdentityKeypair::generate().unwrap();
+    let device_noise = RemoteNoiseStaticKeypair::generate().unwrap();
+    let device_identity = IdentityKeypair::generate().unwrap();
+
+    db.ensure_remote_host_identity(
+        HOST_ID,
+        1,
+        Some(host_identity.public_key().as_bytes()),
+        Some(host_noise.public_key()),
+        start_ms,
+    )
+    .expect("host identity");
+    let device_record = ApprovedDeviceRecord {
+        device_id: "dev-s2a3-e2e".to_owned(),
+        device_key_epoch: 1,
+        device_identity_pubkey: RedactedArray(*device_identity.public_key().as_bytes()),
+        device_noise_pubkey: RedactedArray(*device_noise.public_key()),
+        key_protection_level: KeyProtectionLevel::HardwareSecureEnclave,
+        permission_scope: REMOTE_SCOPE_MOBILE_READONLY.to_owned(),
+        can_approve_enrollments: false,
+        project_scope_restricted: false,
+        allowed_project_ids: Vec::new(),
+        approved_by: "qr:s2a3-e2e".to_owned(),
+        approved_at_ms: start_ms.saturating_sub(1_000),
+        expires_at_ms: None,
+        revoked_at_ms: None,
+    };
+    db.upsert_approved_remote_device(HOST_ID, &device_record, start_ms)
+        .expect("upsert approved device");
+
+    let key_file = root.join("relay.key");
+    let noise_file = root.join("noise.key");
+    fs::write(&key_file, "dummy").unwrap();
+    fs::write(&noise_file, "dummy").unwrap();
+    let mut allowed_hosts = BTreeSet::new();
+    allowed_hosts.insert(relay_addr.to_string());
+    let egress_cfg = RemoteRelayEgressConfig {
+        enabled: true,
+        url: format!("ws://{relay_addr}{RELAY_HOST_WS_PATH}"),
+        allowed_hosts,
+        host_id: HOST_ID.to_owned(),
+        auth_mode: RemoteRelayAuthMode::Ed25519,
+        key_file,
+        noise_key_file: noise_file,
+        host_key_epoch: 1,
+        kr_only: true,
+        region: Some(SEOUL_REGION.to_owned()),
+        reconnect_initial: Duration::from_millis(50),
+        reconnect_max: Duration::from_millis(200),
+        max_routes: 16,
+    };
+    let rekey_policy = RemoteRekeyPolicy {
+        max_messages: 12,
+        max_bytes: 2 * 1024 * 1024,
+        max_age_secs: 3600,
+    };
+    state.remote_relay_egress.configure_for_test_with_options(
+        egress_cfg,
+        signing_key,
+        Arc::clone(&host_noise),
+        None,
+        Duration::from_secs(15),
+        rekey_policy,
+    );
+    state.remote_relay_egress.start(&state);
+
+    let conn_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < conn_deadline {
+        if state.remote_relay_egress.status().state == RemoteRelayConnectionState::Connected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        state.remote_relay_egress.status().state,
+        RemoteRelayConnectionState::Connected
+    );
+
+    let connect_client_ws = |jti: &str, conn_id: &str| {
+        let jti = jti.to_owned();
+        let conn_id = conn_id.to_owned();
+        async move {
+            let mut req = format!("ws://{relay_addr}/v1/relay/client")
+                .into_client_request()
+                .unwrap();
+            req.headers_mut().insert(
+                http::header::SEC_WEBSOCKET_PROTOCOL,
+                HeaderValue::from_static(REMOTE_PROTOCOL_NAME),
+            );
+            let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+            let exp = (now_ms() / 1_000) + 30;
+            let tmsg = client_ticket_message(HOST_ID, "slot-s2a3", &jti, exp);
+            let mac = encode_hex_e2e(
+                &HostRelaySigningKey::hmac(ticket_secret.to_vec())
+                    .unwrap()
+                    .sign_host_proof(&tmsg)
+                    .unwrap(),
+            );
+            let hello = json!({
+                "hostId": HOST_ID,
+                "sessionSlot": "slot-s2a3",
+                "clientConnId": conn_id,
+                "ticket": ClientTicket {
+                    host_id: HOST_ID.to_owned(),
+                    session_slot: "slot-s2a3".to_owned(),
+                    jti,
+                    expires_at_unix_secs: exp,
+                    mac,
+                },
+            });
+            ws.send(Message::Text(hello.to_string().into()))
+                .await
+                .unwrap();
+            let auth_ok_raw = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let auth_ok: Value = serde_json::from_str(&auth_ok_raw).unwrap();
+            assert_eq!(auth_ok["status"], "ok");
+            ws
+        }
+    };
+
+    let host_pin = HostPin::new(
+        HOST_ID.to_owned(),
+        1,
+        RemoteIdentityPublicKey::from_bytes(host_identity.public_key().as_bytes()).unwrap(),
+        *host_noise.public_key(),
+    )
+    .unwrap();
+
+    let mut ws1 = connect_client_ws("jti-s2a3-1", "c1").await;
+    let mut init1 = NoiseInitiator::new(&device_noise, host_pin.clone()).unwrap();
+    ws1.send(Message::Binary(init1.write_msg1().unwrap().into()))
+        .await
+        .unwrap();
+    let reply1_raw = ws1.next().await.unwrap().unwrap().into_data();
+    let reply1: Value = serde_json::from_slice(&reply1_raw).unwrap();
+    let sid1: [u8; REMOTE_SESSION_ID_LEN] =
+        decode_hex_e2e(reply1["sessionIdHex"].as_str().unwrap())
+            .try_into()
+            .unwrap();
+    let chal1: [u8; REMOTE_CHALLENGE_LEN] =
+        decode_hex_e2e(reply1["challengeHex"].as_str().unwrap())
+            .try_into()
+            .unwrap();
+    let now_s = now_ms() / 1_000;
+    let (mut unauth1, hs_hash1) = init1
+        .read_msg2(
+            &decode_hex_e2e(reply1["msg2Hex"].as_str().unwrap()),
+            sid1,
+            1,
+            now_s,
+            rekey_policy,
+        )
+        .unwrap();
+    let mut auth = RemoteAuthPayload {
+        protocol_version: REMOTE_PROTOCOL_VERSION,
+        host_id: HOST_ID.to_owned(),
+        host_key_epoch: 1,
+        device_id: "dev-s2a3-e2e".to_owned(),
+        device_key_epoch: 1,
+        noise_handshake_hash: RedactedArray(hs_hash1),
+        connection_id: reply1["connectionId"].as_str().unwrap().to_owned(),
+        session_generation: reply1["nextSessionGeneration"].as_u64().unwrap(),
+        challenge: RedactedArray(chal1),
+        expires_at_ms: now_ms() + 30_000,
+        signature: RedactedBytes(Vec::new()),
+    };
+    let auth_tx = remote_auth_signing_transcript(&auth).unwrap();
+    auth.signature = RedactedBytes(device_identity.sign(&auth_tx).unwrap().to_vec());
+    let enc_auth = unauth1
+        .encrypt_control_frame(RemoteFrameKind::Auth, &auth.encode().unwrap(), now_s)
+        .unwrap();
+    ws1.send(Message::Binary(enc_auth.into())).await.unwrap();
+    let ok1_ct = ws1.next().await.unwrap().unwrap().into_data();
+    let (mut client1, verified_auth_ok) = unauth1
+        .complete_initiator_auth_ok(&ok1_ct, HOST_ID, 1, "dev-s2a3-e2e", 1)
+        .unwrap();
+    let ticket1 = verified_auth_ok
+        .payload()
+        .resumption_ticket
+        .clone()
+        .expect("AuthOk ticket");
+
+    for sid in 1u32..=5 {
+        let (rk1, open_ct) = client1
+            .encrypt_frame_auto_rekey(
+                RemoteFrameKind::HttpOpen,
+                0,
+                sid,
+                br#"{"method":"GET","target":"/api/health","headers":[]}"#,
+                now_ms() / 1_000,
+            )
+            .unwrap();
+        if let Some(rk) = rk1 {
+            ws1.send(Message::Binary(rk.into())).await.unwrap();
+        }
+        ws1.send(Message::Binary(open_ct.into())).await.unwrap();
+        let (rk2, end_ct) = client1
+            .encrypt_frame_auto_rekey(RemoteFrameKind::End, 0, sid, &[], now_ms() / 1_000)
+            .unwrap();
+        if let Some(rk) = rk2 {
+            ws1.send(Message::Binary(rk.into())).await.unwrap();
+        }
+        ws1.send(Message::Binary(end_ct.into())).await.unwrap();
+        let mut saw_resp = false;
+        let mut saw_end = false;
+        while !(saw_resp && saw_end) {
+            let ct = tokio::time::timeout(Duration::from_secs(3), ws1.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .into_data();
+            let frame = client1.decrypt_frame(&ct).unwrap();
+            match frame.header.kind {
+                RemoteFrameKind::HttpResponse if frame.header.stream_id == sid => saw_resp = true,
+                RemoteFrameKind::End if frame.header.stream_id == sid => saw_end = true,
+                RemoteFrameKind::Error if frame.header.stream_id == sid => {
+                    panic!(
+                        "unexpected GET+End error: {}",
+                        String::from_utf8_lossy(&frame.payload)
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let big_open = serde_json::to_vec(&json!({
+        "method": "GET",
+        "target": format!("/api/bots/{bot_id}"),
+        "headers": [],
+    }))
+    .unwrap();
+    let (rk_b1, b_open_ct) = client1
+        .encrypt_frame_auto_rekey(
+            RemoteFrameKind::HttpOpen,
+            0,
+            20,
+            &big_open,
+            now_ms() / 1_000,
+        )
+        .unwrap();
+    if let Some(rk) = rk_b1 {
+        ws1.send(Message::Binary(rk.into())).await.unwrap();
+    }
+    ws1.send(Message::Binary(b_open_ct.into())).await.unwrap();
+    let (rk_b2, b_end_ct) = client1
+        .encrypt_frame_auto_rekey(RemoteFrameKind::End, 0, 20, &[], now_ms() / 1_000)
+        .unwrap();
+    if let Some(rk) = rk_b2 {
+        ws1.send(Message::Binary(rk.into())).await.unwrap();
+    }
+    ws1.send(Message::Binary(b_end_ct.into())).await.unwrap();
+    let mut big_total = 0usize;
+    let mut saw_host_rekey = false;
+    loop {
+        let ct = tokio::time::timeout(Duration::from_secs(10), ws1.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data();
+        let frame = client1.decrypt_frame(&ct).unwrap();
+        match frame.header.kind {
+            RemoteFrameKind::Rekey => saw_host_rekey = true,
+            RemoteFrameKind::HttpDataResponse if frame.header.stream_id == 20 => {
+                big_total += frame.payload.len();
+            }
+            RemoteFrameKind::End if frame.header.stream_id == 20 => break,
+            RemoteFrameKind::Error if frame.header.stream_id == 20 => {
+                panic!(
+                    "unexpected >5MiB error: {}",
+                    String::from_utf8_lossy(&frame.payload)
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(big_total > 5 * 1024 * 1024);
+    assert!(saw_host_rekey);
+
+    let (rk_ws, ws_open_ct) = client1
+        .encrypt_frame_auto_rekey(
+            RemoteFrameKind::WsOpen,
+            0,
+            30,
+            br#"{"target":"/ws","headers":[],"fromSeq":0}"#,
+            now_ms() / 1_000,
+        )
+        .unwrap();
+    if let Some(rk) = rk_ws {
+        ws1.send(Message::Binary(rk.into())).await.unwrap();
+    }
+    ws1.send(Message::Binary(ws_open_ct.into())).await.unwrap();
+    loop {
+        let ct = tokio::time::timeout(Duration::from_secs(3), ws1.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data();
+        let frame = client1.decrypt_frame(&ct).unwrap();
+        if frame.header.kind == RemoteFrameKind::WsAccept && frame.header.stream_id == 30 {
+            break;
+        }
+    }
+    let multi_utf8 = format!(r#"{{"type":"ping","text":"{}"}}"#, "가".repeat(6000));
+    let mut off = 0usize;
+    let mb = multi_utf8.as_bytes();
+    while off < mb.len() {
+        let end = (off + REMOTE_INNER_CHUNK_MAX_BYTES).min(mb.len());
+        let flags = u16::from(end < mb.len());
+        let (rk, ct) = client1
+            .encrypt_frame_auto_rekey(
+                RemoteFrameKind::WsText,
+                flags,
+                30,
+                &mb[off..end],
+                now_ms() / 1_000,
+            )
+            .unwrap();
+        if let Some(r) = rk {
+            ws1.send(Message::Binary(r.into())).await.unwrap();
+        }
+        ws1.send(Message::Binary(ct.into())).await.unwrap();
+        off = end;
+    }
+    let (rk_wc, wc_ct) = client1
+        .encrypt_frame_auto_rekey(RemoteFrameKind::WsClose, 0, 30, &[], now_ms() / 1_000)
+        .unwrap();
+    if let Some(r) = rk_wc {
+        ws1.send(Message::Binary(r.into())).await.unwrap();
+    }
+    ws1.send(Message::Binary(wc_ct.into())).await.unwrap();
+
+    let sse_open = serde_json::to_vec(&json!({
+        "target": format!("/api/bots/{bot_id}/computer/stream?once=1"),
+        "headers": [],
+        "lastEventId": "g:0",
+    }))
+    .unwrap();
+    let (rk_s1, s_open_ct) = client1
+        .encrypt_frame_auto_rekey(RemoteFrameKind::SseOpen, 0, 40, &sse_open, now_ms() / 1_000)
+        .unwrap();
+    if let Some(r) = rk_s1 {
+        ws1.send(Message::Binary(r.into())).await.unwrap();
+    }
+    ws1.send(Message::Binary(s_open_ct.into())).await.unwrap();
+    let (rk_s2, s_end_ct) = client1
+        .encrypt_frame_auto_rekey(RemoteFrameKind::End, 0, 40, &[], now_ms() / 1_000)
+        .unwrap();
+    if let Some(r) = rk_s2 {
+        ws1.send(Message::Binary(r.into())).await.unwrap();
+    }
+    ws1.send(Message::Binary(s_end_ct.into())).await.unwrap();
+    let mut saw_sse_data = false;
+    loop {
+        let ct = tokio::time::timeout(Duration::from_secs(3), ws1.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data();
+        let frame = client1.decrypt_frame(&ct).unwrap();
+        match frame.header.kind {
+            RemoteFrameKind::SseData if frame.header.stream_id == 40 => saw_sse_data = true,
+            RemoteFrameKind::End if frame.header.stream_id == 40 => break,
+            _ => {}
+        }
+    }
+    assert!(saw_sse_data);
+
+    let cursor = state
+        .encrypted_remote_hub
+        .lock()
+        .unwrap()
+        .device_cursor("dev-s2a3-e2e");
+    let mut ws2 = connect_client_ws("jti-s2a3-2", "c2").await;
+    let mut init2 = NoiseInitiator::new(&device_noise, host_pin.clone()).unwrap();
+    ws2.send(Message::Binary(init2.write_msg1().unwrap().into()))
+        .await
+        .unwrap();
+    let reply2_raw = ws2.next().await.unwrap().unwrap().into_data();
+    let reply2: Value = serde_json::from_slice(&reply2_raw).unwrap();
+    let sid2: [u8; REMOTE_SESSION_ID_LEN] =
+        decode_hex_e2e(reply2["sessionIdHex"].as_str().unwrap())
+            .try_into()
+            .unwrap();
+    let (mut unauth2, hs_hash2) = init2
+        .read_msg2(
+            &decode_hex_e2e(reply2["msg2Hex"].as_str().unwrap()),
+            sid2,
+            1,
+            now_ms() / 1_000,
+            rekey_policy,
+        )
+        .unwrap();
+    let mut resume_payload = RemoteResumePayload {
+        protocol_version: REMOTE_PROTOCOL_VERSION,
+        host_id: HOST_ID.to_owned(),
+        host_key_epoch: 1,
+        device_id: "dev-s2a3-e2e".to_owned(),
+        device_key_epoch: 1,
+        permission_epoch: 1,
+        role: RemoteRole::MobileReadonly,
+        ticket: ticket1.clone(),
+        last_client_seq: cursor.client_seq,
+        last_server_seq: cursor.server_seq,
+        noise_handshake_hash: RedactedArray(hs_hash2),
+        signature: RedactedBytes(Vec::new()),
+    };
+    let r_tx = remote_resume_signing_transcript(&resume_payload).unwrap();
+    resume_payload.signature = RedactedBytes(device_identity.sign(&r_tx).unwrap().to_vec());
+    let enc_resume = unauth2
+        .encrypt_control_frame(
+            RemoteFrameKind::Resume,
+            &resume_payload.encode().unwrap(),
+            now_ms() / 1_000,
+        )
+        .unwrap();
+    ws2.send(Message::Binary(enc_resume.into())).await.unwrap();
+    let ok2_ct = tokio::time::timeout(Duration::from_secs(3), ws2.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_data();
+    let (_client2, verified_resume_ok) = unauth2
+        .complete_initiator_resume_ok(
+            &ok2_ct,
+            &RemoteResumeOkExpectation {
+                host_id: HOST_ID,
+                host_key_epoch: 1,
+                device_id: "dev-s2a3-e2e",
+                device_key_epoch: 1,
+                permission_epoch: 1,
+                role: RemoteRole::MobileReadonly,
+            },
+        )
+        .unwrap();
+    assert!(!verified_resume_ok.payload().resync_required);
+    assert_eq!(
+        verified_resume_ok.payload().acked_client_seq,
+        cursor.client_seq
+    );
+    assert_eq!(verified_resume_ok.payload().server_seq, cursor.server_seq);
+    assert_ne!(
+        verified_resume_ok.payload().next_ticket.ticket_id,
+        ticket1.ticket_id
+    );
+
+    let mut ws3 = connect_client_ws("jti-s2a3-3", "c3").await;
+    let mut init3 = NoiseInitiator::new(&device_noise, host_pin).unwrap();
+    ws3.send(Message::Binary(init3.write_msg1().unwrap().into()))
+        .await
+        .unwrap();
+    let reply3_raw = ws3.next().await.unwrap().unwrap().into_data();
+    let reply3: Value = serde_json::from_slice(&reply3_raw).unwrap();
+    let sid3: [u8; REMOTE_SESSION_ID_LEN] =
+        decode_hex_e2e(reply3["sessionIdHex"].as_str().unwrap())
+            .try_into()
+            .unwrap();
+    let (mut unauth3, hs_hash3) = init3
+        .read_msg2(
+            &decode_hex_e2e(reply3["msg2Hex"].as_str().unwrap()),
+            sid3,
+            1,
+            now_ms() / 1_000,
+            rekey_policy,
+        )
+        .unwrap();
+    let mut replay_payload = RemoteResumePayload {
+        protocol_version: REMOTE_PROTOCOL_VERSION,
+        host_id: HOST_ID.to_owned(),
+        host_key_epoch: 1,
+        device_id: "dev-s2a3-e2e".to_owned(),
+        device_key_epoch: 1,
+        permission_epoch: 1,
+        role: RemoteRole::MobileReadonly,
+        ticket: ticket1,
+        last_client_seq: cursor.client_seq,
+        last_server_seq: cursor.server_seq,
+        noise_handshake_hash: RedactedArray(hs_hash3),
+        signature: RedactedBytes(Vec::new()),
+    };
+    let r3_tx = remote_resume_signing_transcript(&replay_payload).unwrap();
+    replay_payload.signature = RedactedBytes(device_identity.sign(&r3_tx).unwrap().to_vec());
+    let enc_replay = unauth3
+        .encrypt_control_frame(
+            RemoteFrameKind::Resume,
+            &replay_payload.encode().unwrap(),
+            now_ms() / 1_000,
+        )
+        .unwrap();
+    ws3.send(Message::Binary(enc_replay.into())).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), ws3.next())
+            .await
+            .is_err()
+    );
+
+    state.host_state.mark_resumed(HostMode::Quarantine);
+    let q_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < q_deadline {
+        if state.remote_relay_egress.status().state == RemoteRelayConnectionState::BlockedHostMode {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        state.remote_relay_egress.status().state,
+        RemoteRelayConnectionState::BlockedHostMode
+    );
+
+    let _ = ws1.close(None).await;
+    let _ = ws2.close(None).await;
+    let _ = ws3.close(None).await;
+    state.remote_relay_egress.shutdown().await;
+    relay.shutdown().await;
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

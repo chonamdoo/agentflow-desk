@@ -304,7 +304,7 @@ impl HostRuntimeState {
     pub fn mark_resumed(&self, new_mode: HostMode) {
         if let Ok(mut guard) = self.mode.write() {
             *guard = new_mode;
-            let _ = self.mode_tx.send(new_mode);
+            self.mode_tx.send_replace(new_mode);
         }
         self.resuming.store(false, Ordering::SeqCst);
     }
