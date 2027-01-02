@@ -920,6 +920,26 @@ public final class LiveSurfaceMirrorViewModel {
                 failOpening(LiveSurfaceOpenCopy.noRunningDevice(choice.kind))
                 return
             }
+            if choice.kind == .ios {
+                if !LiveSurfaceDevice.isValidIosSimulatorUdid(resolvedTargetId) {
+                    if case .loaded = deviceList {
+                    } else {
+                        await refreshDevices(client: client)
+                        guard contextGeneration == generation else { return }
+                    }
+                    resolvedTargetId = deviceList.uniqueBootedIosSimulatorUdid()
+                }
+                guard let iosUdid = resolvedTargetId,
+                      LiveSurfaceDevice.isValidIosSimulatorUdid(iosUdid) else {
+                    failOpening(LiveSurfaceOpenCopy.explicitIosRequired)
+                    return
+                }
+                if case .loaded = deviceList, !deviceList.hasBootedIosSimulator(udid: iosUdid) {
+                    failOpening(LiveSurfaceOpenCopy.noRunningDevice(.ios))
+                    return
+                }
+                resolvedTargetId = iosUdid
+            }
             let created = try await client.createSurface(
                 sessionId: sessionId,
                 request: LiveSurfaceCreateRequest(kind: choice.kind, targetId: resolvedTargetId)
@@ -1880,6 +1900,8 @@ public struct LiveSurfaceMirrorChip: View {
         self.action = action
     }
 
+    @State private var isViewportExpanded = false
+
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         Button(action: action) {
@@ -1916,6 +1938,8 @@ public struct LiveSurfaceMirrorView: View {
         self.client = client
         self.onCaptureScreenshot = onCaptureScreenshot
     }
+
+    @State private var isViewportExpanded = false
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -1957,7 +1981,7 @@ public struct LiveSurfaceMirrorView: View {
                 Spacer(minLength: AgentFlowSpace.u2)
 
                 frameViewport(surface: surface, isDisconnected: isDisconnected, isReconnecting: isReconnecting, palette: palette)
-                    .padding(.horizontal, AgentFlowSpace.u4)
+                    .padding(.horizontal, isViewportExpanded ? AgentFlowSpace.u1 : AgentFlowSpace.u4)
 
                 Spacer(minLength: AgentFlowSpace.u2)
 
@@ -1978,14 +2002,14 @@ public struct LiveSurfaceMirrorView: View {
                         .padding(.bottom, AgentFlowSpace.u2)
                 }
 
-                Divider().overlay(palette.line)
-
                 mirrorToolbar(
                     surface: surface,
                     isReadonly: isReadonly,
                     isDisconnected: isDisconnected || isReconnecting,
                     palette: palette
                 )
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.bottom, AgentFlowSpace.u3)
             } else {
                 NaraHead(
                     title: "실행 화면",
@@ -2141,9 +2165,9 @@ public struct LiveSurfaceMirrorView: View {
         if surface.state == .paused { return "일시정지" }
         if surface.state == .starting { return "여는 중" }
         if isReadonly { return "보기 전용" }
-        if viewModel.isControllingLocally { return "내가 다루는 중" }
+        if viewModel.isControllingLocally { return "내가 제어 중" }
         if surface.controlOwner == .user { return "다른 기기" }
-        return "AI가 다루는 중"
+        return "AI 제어 중"
     }
 
     private func mirrorToolbar(
@@ -2223,6 +2247,19 @@ public struct LiveSurfaceMirrorView: View {
                     .padding(.horizontal, AgentFlowSpace.u1)
             }
 
+            Button {
+                isViewportExpanded.toggle()
+            } label: {
+                Image(systemName: isViewportExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
+                    .foregroundStyle(isViewportExpanded ? palette.fg : palette.fg2)
+                    .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(TactilePillButtonStyle())
+            .accessibilityLabel(isViewportExpanded ? "화면 축소" : "화면 확대")
+            .accessibilityIdentifier("live-surface-zoom-toggle")
+
             Menu {
                 ForEach(menuItems) { item in
                     if item.choices.isEmpty {
@@ -2267,10 +2304,22 @@ public struct LiveSurfaceMirrorView: View {
             .accessibilityLabel("더보기")
             .accessibilityIdentifier("live-surface-menu")
         }
-        .frame(maxWidth: .infinity)
         .padding(.horizontal, AgentFlowSpace.u2)
-        .padding(.vertical, AgentFlowSpace.u1_5)
-        .background(palette.bg)
+        .padding(.vertical, AgentFlowSpace.u1)
+        .background(
+            Capsule(style: .continuous)
+                .fill(palette.s2)
+        )
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
+        )
+        .shadow(
+            color: colorScheme == .dark ? .clear : Color.black.opacity(0.08),
+            radius: 10,
+            x: 0,
+            y: 3
+        )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("live-surface-toolbar")
     }
@@ -2292,7 +2341,17 @@ public struct LiveSurfaceMirrorView: View {
                 )
             )
         }
-        if surface.kind != .chrome && surface.actions.home {
+        if surface.kind == .chrome {
+            list.append(
+                NaraHeadAction(
+                    id: "live-surface-key-refresh",
+                    systemImage: "arrow.clockwise",
+                    label: "새로고침",
+                    isEnabled: client != nil,
+                    action: { viewModel.reloadStream(client: client) }
+                )
+            )
+        } else if surface.actions.home {
             list.append(
                 NaraHeadAction(
                     id: "live-surface-key-home",

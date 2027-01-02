@@ -57,13 +57,13 @@ final class ProjectsBotsRoomsRealServerTests: XCTestCase {
 
             let fetchedBots = try await repo.fetchBots()
             XCTAssertGreaterThanOrEqual(fetchedBots.count, 4)
-            let allowedFaces = Set(NaraBotFaceMapper.allowedSilhouettes)
+            XCTAssertTrue(Set(botIds).isSubset(of: Set(fetchedBots.map(\.id))))
             for bot in fetchedBots {
-                let face = NaraBotFaceMapper.identity(
-                    for: NaraBotFaceMapper.canonicalSeed(slug: bot.slug, id: bot.id),
+                let face = NaraBotFaceMapper.preset(
+                    for: bot.id,
                     preset: bot.avatarPreset
                 )
-                XCTAssertTrue(allowedFaces.contains(face.silhouette))
+                XCTAssertEqual(face, bot.resolvedAvatarPreset)
             }
 
             let createdRoom = try await repo.createRoom(

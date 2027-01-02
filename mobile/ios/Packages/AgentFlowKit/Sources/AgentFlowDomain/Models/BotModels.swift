@@ -362,9 +362,46 @@ public enum BotProfilePreset: Int, CaseIterable, Codable, Sendable {
     case circle, hexagon, drop, triangle, cloud, shield, egg, star
     case cat, flower, heart, gem, rabbit, ghost, leaf, bear
 
+    public static let count = 16
+    public static let fallbackPaletteCount = 7
+
+    public static func fnv1a64(_ value: String) -> UInt64 {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in value.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x0000_0100_0000_01b3
+        }
+        return hash
+    }
+
+    public static func fallbackIndex(for fallbackKey: String, paletteLength: Int = fallbackPaletteCount) -> Int {
+        let len = max(paletteLength, 1)
+        return Int(fnv1a64(fallbackKey) % UInt64(len))
+    }
+
+    public static func resolve(
+        avatarSeed: String?,
+        fallbackKey: String,
+        paletteLength: Int = fallbackPaletteCount
+    ) -> BotProfilePreset {
+        let len = max(paletteLength, 1)
+        if let preset = BotProfilePreset(seed: avatarSeed, paletteLength: len) {
+            return preset
+        }
+        return BotProfilePreset(rawValue: fallbackIndex(for: fallbackKey, paletteLength: len)) ?? .circle
+    }
+
     public init?(seed: String?) {
-        guard let seed, seed.hasPrefix("preset:"), let index = Int(seed.dropFirst(7)), seed == "preset:\(index)" else { return nil }
-        self.init(rawValue: index)
+        self.init(seed: seed, paletteLength: Self.fallbackPaletteCount)
+    }
+
+    private init?(seed: String?, paletteLength: Int) {
+        guard let trimmed = seed?.trimmingCharacters(in: .whitespacesAndNewlines),
+              trimmed.hasPrefix("preset:") else { return nil }
+        let raw = trimmed.dropFirst(7).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard raw.first != "-", let index = UInt64(raw) else { return nil }
+        let resolved = index < UInt64(Self.count) ? Int(index) : Int(index % UInt64(paletteLength))
+        self.init(rawValue: resolved)
     }
 
     public var localizedLabelKo: String {
@@ -440,8 +477,12 @@ public struct BotSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
         self.writeMode = writeMode
     }
 
+    public var resolvedAvatarPreset: BotProfilePreset {
+        avatarPreset ?? BotProfilePreset.resolve(avatarSeed: nil, fallbackKey: id)
+    }
+
     public var visualIdentity: BotVisualIdentity {
-        BotVisualIdentity.derived(from: slug.isEmpty ? id : slug)
+        BotVisualIdentity.derived(from: id)
     }
 
     public var approvalMode: ApprovalMode {

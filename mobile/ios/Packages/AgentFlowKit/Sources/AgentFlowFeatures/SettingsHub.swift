@@ -8,7 +8,7 @@ enum DeskPreference: String, CaseIterable, Identifiable {
     case notifications = "알림과 음성"
     case privacy = "개인정보 · 기기 권한"
     case shortcuts = "단축키"
-    case accounts = "모델 · 계정"
+    case accounts = "프로바이더와 계정"
     case codeReview = "코드 리뷰"
     case approvedMemory = "승인한 기억"
     case personalDevice = "개인 비서 기기·외부 작업"
@@ -88,7 +88,7 @@ enum DeskPreference: String, CaseIterable, Identifiable {
         case .notifications: "알림 말하기 음성"
         case .privacy: "개인정보 기기 권한 진단 미리보기 사용 통계 검색 범위"
         case .shortcuts: "단축키 키보드"
-        case .accounts: "모델 계정 기본 모델"
+        case .accounts: "프로바이더 계정 모델 기본 모델"
         case .codeReview: "코드 리뷰 병렬 리뷰"
         case .approvedMemory: "승인한 기억 기억"
         case .personalDevice: "개인 비서 기기 외부 작업"
@@ -419,7 +419,7 @@ struct SettingsHub: View {
                         }
                     } else {
                         let workRows: [(String, String?, String, () -> Void)] = [
-                            ("모델 · 계정", images.settings?.roles?.orchestrator?.model ?? DeskPreference.accounts.detail, "sparkle", { select(.accounts) }),
+                            (DeskPreference.accounts.rawValue, images.settings?.roles?.orchestrator?.model ?? DeskPreference.accounts.detail, "sparkle", { select(.accounts) }),
                             images.parallelReviewAvailable ? (DeskPreference.codeReview.rawValue, DeskPreference.codeReview.detail, DeskPreference.codeReview.symbolName, { select(.codeReview) }) : nil,
                             (DeskPreference.approvedMemory.rawValue, DeskPreference.approvedMemory.detail, DeskPreference.approvedMemory.symbolName, { select(.approvedMemory) }),
                             (DeskPreference.personalDevice.rawValue, DeskPreference.personalDevice.detail, DeskPreference.personalDevice.symbolName, { select(.personalDevice) }),

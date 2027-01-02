@@ -57,6 +57,13 @@ public struct LiveSurfaceDevice: Decodable, Sendable, Equatable, Hashable {
         androidAvdName(raw) != nil
     }
 
+    public static func isValidIosSimulatorUdid(_ raw: String?) -> Bool {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return false
+        }
+        return UUID(uuidString: trimmed) != nil
+    }
+
     public static func canShutdown(kind: LiveSurfaceKind, deviceId: String?) -> Bool {
         guard let deviceId = deviceId?.trimmingCharacters(in: .whitespacesAndNewlines), !deviceId.isEmpty else {
             return false
@@ -65,7 +72,7 @@ public struct LiveSurfaceDevice: Decodable, Sendable, Equatable, Hashable {
         case .android:
             return deviceId.hasPrefix("emulator-") && !deviceId.contains("/") && !deviceId.contains("..")
         case .ios:
-            return UUID(uuidString: deviceId) != nil
+            return isValidIosSimulatorUdid(deviceId)
         case .chrome, .unknown:
             return false
         }
@@ -96,6 +103,23 @@ public enum LiveSurfaceDeviceList: Sendable, Equatable {
                 && $0.name == avdName
         }
         return matches.count == 1 ? matches[0] : nil
+    }
+
+    public func uniqueBootedIosSimulatorUdid() -> String? {
+        let booted = devices.filter {
+            $0.platform == .ios
+                && $0.isRunning
+                && LiveSurfaceDevice.isValidIosSimulatorUdid($0.deviceId)
+        }
+        return booted.count == 1 ? booted[0].deviceId : nil
+    }
+
+    public func hasBootedIosSimulator(udid: String) -> Bool {
+        devices.contains {
+            $0.platform == .ios
+                && $0.isRunning
+                && $0.deviceId.caseInsensitiveCompare(udid) == .orderedSame
+        }
     }
 
     public func device(for surface: LiveSurfaceSummary) -> LiveSurfaceDevice? {
@@ -239,11 +263,18 @@ public struct LiveSurfaceChoice: Identifiable, Sendable, Equatable {
                     && (kind != .android || !$0.displayName.hasPrefix("avd:") || LiveSurfaceDevice.isAndroidAvdId($0.displayName))
             }
             let opened = watchable.map { surface in
-                LiveSurfaceChoice(
+                let fallbackTarget: String? = switch kind {
+                case .android:
+                    surface.displayName
+                case .ios:
+                    LiveSurfaceDevice.isValidIosSimulatorUdid(surface.displayName) ? surface.displayName : nil
+                case .chrome, .unknown:
+                    nil
+                }
+                return LiveSurfaceChoice(
                     kind: kind,
                     surfaceId: surface.surfaceId,
-                    targetId: devices.device(for: surface)?.deviceId
-                        ?? (kind == .android ? surface.displayName : nil),
+                    targetId: devices.device(for: surface)?.deviceId ?? fallbackTarget,
                     name: devices.name(of: surface),
                     availability: .open
                 )
@@ -318,8 +349,6 @@ public struct LiveSurfaceChoice: Identifiable, Sendable, Equatable {
             switch devices {
             case .loading:
                 return unavailable(LiveSurfaceOpenCopy.checkingDevices)
-            case .failed where kind == .ios:
-                return [LiveSurfaceChoice(kind: kind, name: kind.labelKo, availability: .closed)]
             case .failed:
                 return unavailable(LiveSurfaceOpenCopy.devicesFailed)
             case .loaded:

@@ -342,7 +342,8 @@ public struct ProjectSessionView: View {
     @State private var secretRequests = SecretRequestModel()
     @State private var htmlArtifactsModel = SessionHtmlArtifactsModel()
     @State private var isKeyboardVisible = false
-    @State private var pinErrorMessage: String?
+    @State private var threadOverviewModel = OverviewPanelModel()
+    @State private var activeThreadOverviewSheet: OverviewSheetDestination?
     #if canImport(UIKit)
     @State private var hostWindowBox = SessionWindowBox()
     @State private var lastKeyboardEndFrame: CGRect?
@@ -2272,10 +2273,10 @@ public struct ProjectSessionView: View {
             CompletionCheckList(entries: completionChecks.after(message.id))
             questionCards(after: message.id, state: state, isConnected: !disconnected)
             secretRequestCards(settledSecrets.after(message.id))
-            if let failover, message.id == failoverAnchor { SessionFailoverLine(event: failover.event) }
+            if let failover, message.id == failoverAnchor { SessionFailoverLine(events: failover.events) }
         }
         CompletionCheckList(entries: completionChecks.trailing)
-        if let failover, failoverAnchor == nil { SessionFailoverLine(event: failover.event) }
+        if let failover, failoverAnchor == nil { SessionFailoverLine(events: failover.events) }
         if state.isSending {
             let uploadLabel = state.sendingAttachmentCount > 0
                 ? "파일 전송 중… (\(state.sendingAttachmentCount)개)"
@@ -3320,12 +3321,25 @@ public struct ProjectSessionView: View {
     @ViewBuilder
     private func sessionInfoView(state: ProjectSessionState, isPushed: Bool) -> some View {
         let session = state.session ?? cachedSession
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
         let canMutateWorkItems = SessionWorkItemsPolicy.canMutate(
             scope: sessionScope,
             estopActive: estopActive,
             hostMode: hostMode,
             isConnected: hostId != nil && !workItemsIsExpired
         ) && session?.isArchived != true
+        let subagents = state.observedSubagents
+        let activeSubagentCount = subagents.count { $0.status == .running || $0.status == .queued }
+        let failedSubagentCount = subagents.count { $0.status == .failed }
+        let agentsTrailing: String = {
+            if subagents.isEmpty { return "0명" }
+            if failedSubagentCount > 0 {
+                return "\(activeSubagentCount)/\(subagents.count) · 실패 \(failedSubagentCount)"
+            }
+            return "\(activeSubagentCount)/\(subagents.count)"
+        }()
+        let diffTotals = threadOverviewModel.diffTotals
+        let githubCount = threadOverviewModel.githubLinks.linkedCount
         let bodyContent = VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             SessionInfoSummary(
                 session: session,
@@ -3335,43 +3349,87 @@ public struct ProjectSessionView: View {
                     blockedReason: usageSource?.mutationDisabledReason
                 )
             )
-            if let session, !session.isArchived, let connectionStore, connectionStore.state.canEditWorkspace {
-                Button {
-                    pinErrorMessage = nil
-                    ConversationPinActions.toggle(
-                        session: session,
-                        projects: projectsStore,
-                        connection: connectionStore,
-                        sessionStore: store,
-                        onError: { pinErrorMessage = $0 }
-                    )
-                } label: {
-                    Label(
-                        session.isPinned ? "고정 해제" : "고정하기",
-                        systemImage: session.isPinned ? "pin.slash" : "pin"
-                    )
-                    .font(AgentFlowFont.ui.weight(.medium))
-                    .foregroundStyle(AgentFlowPalette.resolved(for: colorScheme).fg)
-                    .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
-                    .padding(.horizontal, AgentFlowSpace.u3)
-                    .background(
-                        RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                            .fill(AgentFlowPalette.resolved(for: colorScheme).s2)
-                    )
-                    .contentShape(Rectangle())
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                NaraRow(
+                    title: "스레드 자동화",
+                    trailingText: threadOverviewModel.schedules.trailingSummaryKo,
+                    action: { activeThreadOverviewSheet = .schedules }
+                ) {
+                    Image(systemName: "calendar.badge.clock")
+                        .foregroundStyle(palette.fg2)
+                        .accessibilityHidden(true)
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("session-info-pin-toggle")
-            }
-            if let pinErrorMessage {
-                NaraNote(
-                    message: "고정 상태를 바꾸지 못했어요",
-                    reason: pinErrorMessage,
-                    tone: .failed,
-                    actionTitle: "닫기",
-                    onAction: { self.pinErrorMessage = nil }
-                )
-                .accessibilityIdentifier("session-info-pin-error")
+                .accessibilityIdentifier("session-thread-schedules-row")
+
+                NaraRow(
+                    title: "실행 중인 에이전트",
+                    trailingText: agentsTrailing,
+                    state: failedSubagentCount > 0 ? .failed : .normal,
+                    action: { activeThreadOverviewSheet = .agents }
+                ) {
+                    Image(systemName: "person.2")
+                        .foregroundStyle(palette.fg2)
+                        .accessibilityHidden(true)
+                }
+                .accessibilityIdentifier("session-thread-agents-row")
+
+                NaraRow(
+                    title: "결과",
+                    trailingText: OverviewSummary.artifactsTrailing(count: threadOverviewModel.artifacts.count),
+                    action: { activeThreadOverviewSheet = .artifacts }
+                ) {
+                    Image(systemName: "doc")
+                        .foregroundStyle(palette.fg2)
+                        .accessibilityHidden(true)
+                }
+                .accessibilityIdentifier("session-thread-artifacts-row")
+
+                NaraRow(
+                    title: "변경 파일",
+                    trailingText: OverviewSummary.diffTrailing(additions: diffTotals.additions, deletions: diffTotals.deletions),
+                    action: { activeThreadOverviewSheet = .diff }
+                ) {
+                    Image(systemName: "arrow.left.arrow.right")
+                        .foregroundStyle(palette.fg2)
+                        .accessibilityHidden(true)
+                }
+                .accessibilityIdentifier("session-thread-diff-row")
+
+                NaraRow(
+                    title: "이슈 · PR",
+                    trailingText: OverviewSummary.githubTrailing(count: githubCount),
+                    action: { activeThreadOverviewSheet = .github }
+                ) {
+                    Image(systemName: "link")
+                        .foregroundStyle(palette.fg2)
+                        .accessibilityHidden(true)
+                }
+                .accessibilityIdentifier("session-thread-github-row")
+
+                NaraRow(
+                    title: "백그라운드 작업",
+                    trailingText: state.completionChecks.last.map { CompletionCheckPresentation($0).title }
+                        ?? (session?.isActiveTurn == true ? "응답 진행 중" : "없음"),
+                    action: { activeThreadOverviewSheet = .background }
+                ) {
+                    Image(systemName: "waveform.path.ecg")
+                        .foregroundStyle(palette.fg2)
+                        .accessibilityHidden(true)
+                }
+                .accessibilityIdentifier("session-thread-background-row")
+
+                if let connectionStore {
+                    NaraRow(
+                        title: "다른 기기에서 이어보기",
+                        trailingText: connectionStore.state.profiles.count > 1 ? "\(connectionStore.state.profiles.count)대" : nil,
+                        action: { activeThreadOverviewSheet = .continuity }
+                    ) {
+                        Image(systemName: "iphone.and.arrow.forward")
+                            .foregroundStyle(palette.fg2)
+                            .accessibilityHidden(true)
+                    }
+                    .accessibilityIdentifier("session-thread-continuity-row")
+                }
             }
             if workItemsRepository != nil || workItemsIsExpired {
                 SessionWorkItemsSectionView(
@@ -3403,18 +3461,98 @@ public struct ProjectSessionView: View {
                         .padding(.horizontal, AgentFlowSpace.u4)
                         .padding(.bottom, AgentFlowSpace.u4)
                 }
-                .screenBackground(AgentFlowPalette.resolved(for: colorScheme))
-                .navigationTitle("대화 정보")
+                .screenBackground(palette)
+                .navigationTitle("스레드")
                 #if os(iOS)
                 .navigationBarTitleDisplayMode(.inline)
                 #endif
             } else {
-                NaraSheet(title: "대화 정보", onClose: closeDetailSheet) {
+                NaraSheet(title: "스레드", onClose: closeDetailSheet) {
                     bodyContent
                 }
                 #if os(iOS)
                 .toolbar(.hidden, for: .navigationBar)
                 #endif
+            }
+        }
+        .task(id: "\(hostId ?? "")|\(sessionId)|\(workItemsRefreshToken)") {
+            await threadOverviewModel.refresh(
+                sessionId: sessionId,
+                projectId: sessionProjectId,
+                hostId: hostId,
+                authContextKey: currentEffectiveAuthContextKey ?? "",
+                scope: sessionScope,
+                workspace: connectionStore?.state.workspace,
+                liveSurfaceCapabilities: projectsStore.map {
+                    OverviewPanelModel.reportedLiveSurfaceCapabilities($0.state.serverCapabilities.liveSurface)
+                } ?? nil
+            )
+        }
+        .sheet(item: $activeThreadOverviewSheet) { destination in
+            switch destination {
+            case .schedules:
+                OverviewSchedulesSheet(
+                    snapshot: threadOverviewModel.schedules,
+                    workspace: connectionStore?.state.workspace,
+                    canMutate: (connectionStore?.state.canEditWorkspace == true) && !estopActive,
+                    onReload: {
+                        await threadOverviewModel.reloadSchedules(
+                            sessionId: sessionId,
+                            hostId: hostId,
+                            workspace: connectionStore?.state.workspace
+                        )
+                    },
+                    onClose: { activeThreadOverviewSheet = nil }
+                )
+            case .agents:
+                OverviewAgentsSheet(
+                    subagents: state.observedSubagents,
+                    onClose: { activeThreadOverviewSheet = nil }
+                )
+            case .artifacts:
+                OverviewArtifactsSheet(
+                    artifacts: threadOverviewModel.artifacts,
+                    fetchContent: connectionStore?.state.workspace.map { workspace in
+                        { artifact in
+                            try await workspace.fetchSessionArtifactContent(
+                                artifactId: artifact.id,
+                                mediaType: artifact.mediaType,
+                                expectedSizeBytes: artifact.sizeBytes
+                            )
+                        }
+                    },
+                    onClose: { activeThreadOverviewSheet = nil }
+                )
+            case .diff:
+                OverviewDiffSheet(
+                    files: threadOverviewModel.diffFiles,
+                    projectId: sessionProjectId,
+                    onOpenProjectDiff: { _ in activeThreadOverviewSheet = nil },
+                    onClose: { activeThreadOverviewSheet = nil }
+                )
+            case .github:
+                OverviewGitHubLinksSheet(
+                    links: threadOverviewModel.githubLinks,
+                    projectId: sessionProjectId,
+                    onOpenProjectDiff: { _ in activeThreadOverviewSheet = nil },
+                    onClose: { activeThreadOverviewSheet = nil }
+                )
+            case .background:
+                OverviewBackgroundSheet(
+                    isSessionActive: session?.isActiveTurn == true,
+                    completionChecks: state.completionChecks,
+                    onClose: { activeThreadOverviewSheet = nil }
+                )
+            case .continuity:
+                if let connectionStore {
+                    OverviewContinuitySheet(
+                        connection: connectionStore,
+                        onOpenHostSwitcher: { activeThreadOverviewSheet = nil },
+                        onClose: { activeThreadOverviewSheet = nil }
+                    )
+                }
+            default:
+                EmptyView()
             }
         }
         .navigationDestination(item: $activeWorkItemsDestination) { destination in
@@ -5098,7 +5236,7 @@ private struct ProjectSessionInfoToolbarItem: ToolbarContent {
         ToolbarItem(placement: .primaryAction) {
             AgentFlowCircleIconButton(
                 systemName: "info.circle",
-                accessibilityLabel: "대화 정보",
+                accessibilityLabel: "스레드",
                 accessibilityIdentifier: "session-info-button",
                 placement: .toolbar,
                 action: action

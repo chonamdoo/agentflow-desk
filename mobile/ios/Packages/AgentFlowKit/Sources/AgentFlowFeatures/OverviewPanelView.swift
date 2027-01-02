@@ -10,19 +10,22 @@ package struct OverviewRefreshFetchers: Sendable {
     package var fetchWorkItems: @Sendable () async throws -> [SessionWorkItem]
     package var fetchDiff: @Sendable () async throws -> [DiffFile]
     package var fetchGitHub: @Sendable () async throws -> SessionGitHubLinks
+    package var fetchSchedules: @Sendable () async throws -> SessionSchedulesSnapshot
 
     package init(
         fetchFlow: @escaping @Sendable () async throws -> SessionFlowSnapshot,
         fetchArtifacts: @escaping @Sendable () async throws -> [SessionArtifact],
         fetchWorkItems: @escaping @Sendable () async throws -> [SessionWorkItem],
         fetchDiff: @escaping @Sendable () async throws -> [DiffFile],
-        fetchGitHub: @escaping @Sendable () async throws -> SessionGitHubLinks
+        fetchGitHub: @escaping @Sendable () async throws -> SessionGitHubLinks,
+        fetchSchedules: @escaping @Sendable () async throws -> SessionSchedulesSnapshot = { .empty(sessionId: "") }
     ) {
         self.fetchFlow = fetchFlow
         self.fetchArtifacts = fetchArtifacts
         self.fetchWorkItems = fetchWorkItems
         self.fetchDiff = fetchDiff
         self.fetchGitHub = fetchGitHub
+        self.fetchSchedules = fetchSchedules
     }
 }
 
@@ -34,6 +37,7 @@ public final class OverviewPanelModel {
     public private(set) var workItems: [SessionWorkItem] = []
     public private(set) var diffFiles: [DiffFile] = []
     public private(set) var githubLinks = SessionGitHubLinks(linkedPr: nil, linkedIssue: nil)
+    public private(set) var schedules: SessionSchedulesSnapshot = .empty(sessionId: "")
     public private(set) var isLoading = false
     public private(set) var loadError: String?
     public let liveSurfaceModel = LiveSurfaceMirrorViewModel()
@@ -61,6 +65,7 @@ public final class OverviewPanelModel {
         workItems = []
         diffFiles = []
         githubLinks = SessionGitHubLinks(linkedPr: nil, linkedIssue: nil)
+        schedules = .empty(sessionId: sessionId ?? "")
         loadError = nil
         isLoading = false
         liveSurfaceModel.close()
@@ -95,7 +100,8 @@ public final class OverviewPanelModel {
             fetchArtifacts: { try await workspace.listSessionArtifacts(sessionId: sessionId) },
             fetchWorkItems: { try await workItemsRepo.fetchWorkItems(sessionId: sessionId).workItems },
             fetchDiff: { try await workspace.fetchSessionDiff(sessionId: sessionId) },
-            fetchGitHub: { try await workspace.fetchSessionGitHubLinks(sessionId: sessionId, projectId: resolvedProjectId) }
+            fetchGitHub: { try await workspace.fetchSessionGitHubLinks(sessionId: sessionId, projectId: resolvedProjectId) },
+            fetchSchedules: { try await workspace.fetchSessionSchedules(sessionId: sessionId) }
         )
 
         async let liveSurfaceTask: Void = liveSurfaceModel.load(
@@ -138,13 +144,15 @@ public final class OverviewPanelModel {
         async let workItemsTask = Self.capture(fetchers.fetchWorkItems)
         async let diffTask = Self.capture(fetchers.fetchDiff)
         async let githubTask = Self.capture(fetchers.fetchGitHub)
+        async let schedulesTask = Self.capture(fetchers.fetchSchedules)
 
-        let (flowResult, artifactsResult, workItemsResult, diffResult, githubResult) = await (
+        let (flowResult, artifactsResult, workItemsResult, diffResult, githubResult, schedulesResult) = await (
             flowTask,
             artifactsTask,
             workItemsTask,
             diffTask,
-            githubTask
+            githubTask,
+            schedulesTask
         )
 
         guard !Task.isCancelled, loadGeneration == generation, activeSessionId == sessionId, activeHostId == hostId else {
@@ -183,11 +191,15 @@ public final class OverviewPanelModel {
         }
         switch diffResult {
         case .success(let value): diffFiles = value
-        case .failure(let error): recordFailure(label: "Diff", error: error)
+        case .failure(let error): recordFailure(label: "변경 파일", error: error)
         }
         switch githubResult {
         case .success(let value): githubLinks = value
         case .failure(let error): recordFailure(label: "이슈 · PR", error: error)
+        }
+        switch schedulesResult {
+        case .success(let value): schedules = value
+        case .failure: break
         }
 
         if let firstFailure {
@@ -221,17 +233,31 @@ public final class OverviewPanelModel {
         workItems = items
     }
 
+    package func reloadSchedules(sessionId: String, hostId: String?, workspace: WorkspaceClient?) async {
+        guard let workspace, activeSessionId == sessionId, activeHostId == hostId else { return }
+        if let updated = try? await workspace.fetchSessionSchedules(sessionId: sessionId),
+           activeSessionId == sessionId,
+           activeHostId == hostId {
+            schedules = updated
+        }
+    }
+
     public static func reportedLiveSurfaceCapabilities(_ capabilities: LiveSurfaceCapabilities) -> LiveSurfaceCapabilities? {
         capabilities.isReported ? capabilities : nil
     }
 }
 
 public enum OverviewSheetDestination: String, Identifiable, Sendable {
+    case schedules = "overview-schedules"
+    case agents = "overview-agents"
+    case servers = "overview-servers"
     case flowDetail = "overview-flow-detail"
     case artifacts = "overview-artifacts"
     case workItems = "overview-work-items"
     case diff = "overview-diff"
     case github = "overview-github"
+    case background = "overview-background"
+    case continuity = "overview-continuity"
 
     public var id: String { rawValue }
 }
@@ -343,6 +369,42 @@ struct OverviewRightPanelView: View {
         let diffTotals = model.diffTotals
         let githubCount = model.githubLinks.linkedCount
         let liveDeviceName = model.liveSurfaceModel.activeDeviceName
+        let subagents = (activeSession != nil && stores.projectSession.state.sessionId == activeSession?.sessionId)
+            ? stores.projectSession.state.observedSubagents
+            : []
+        let activeSubagentCount = subagents.count { $0.status == .running || $0.status == .queued }
+        let failedSubagentCount = subagents.count { $0.status == .failed }
+        let agentsTrailing: String = {
+            if subagents.isEmpty { return "0명" }
+            if failedSubagentCount > 0 {
+                return "\(activeSubagentCount)/\(subagents.count) · 실패 \(failedSubagentCount)"
+            }
+            return "\(activeSubagentCount)/\(subagents.count)"
+        }()
+        let completionChecks = (activeSession != nil && stores.projectSession.state.sessionId == activeSession?.sessionId)
+            ? stores.projectSession.state.completionChecks
+            : []
+        let backgroundTrailing: String = {
+            if let latest = completionChecks.last {
+                let presentation = CompletionCheckPresentation(latest)
+                return presentation.title.isEmpty ? presentation.badge : presentation.title
+            }
+            if matchedSession?.isActiveTurn == true {
+                return "응답 진행 중"
+            }
+            return "없음"
+        }()
+        let continuityTrailing = stores.connection.state.profiles.count > 1
+            ? "\(stores.connection.state.profiles.count)대"
+            : ""
+        let branchLabel = model.githubLinks.linkedPr?.headBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hostSummaryTitle: String = {
+            let base = hostLine ?? "연결된 컴퓨터"
+            if let branchLabel, !branchLabel.isEmpty {
+                return "\(base) · \(branchLabel)"
+            }
+            return base
+        }()
 
         VStack(spacing: 0) {
             NaraHead(
@@ -360,7 +422,27 @@ struct OverviewRightPanelView: View {
             )
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                    if let statusLabel = matchedSession?.statusLabelKo, !statusLabel.isEmpty {
+                    if let activeSession {
+                        HStack(spacing: AgentFlowSpace.u2) {
+                            Text(verbatim: matchedSession?.title ?? activeSession.title)
+                                .font(AgentFlowFont.ui.weight(.semibold))
+                                .foregroundStyle(palette.fg)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Spacer(minLength: AgentFlowSpace.u1)
+                            if let statusLabel = matchedSession?.statusLabelKo, !statusLabel.isEmpty {
+                                HStack(spacing: AgentFlowSpace.u1) {
+                                    Circle()
+                                        .fill(matchedSession?.isActiveTurn == true ? palette.running : (matchedSession?.statusTone == .done ? palette.done : palette.fg3))
+                                        .frame(width: 6, height: 6)
+                                    Text(statusLabel)
+                                        .font(AgentFlowFont.xxs)
+                                        .foregroundStyle(matchedSession?.isActiveTurn == true ? palette.running : palette.fg3)
+                                }
+                                .accessibilityIdentifier("overview-session-status")
+                            }
+                        }
+                    } else if let statusLabel = matchedSession?.statusLabelKo, !statusLabel.isEmpty {
                         NaraRow(
                             title: "상태",
                             trailingText: statusLabel,
@@ -372,7 +454,7 @@ struct OverviewRightPanelView: View {
                     }
                     if let hostLine, !hostLine.isEmpty {
                         NaraRow(
-                            title: hostLine,
+                            title: hostSummaryTitle,
                             trailingText: hostResourcesState.isOffline ? "연결 끊김" : "전환",
                             state: .normal,
                             action: onOpenHostSwitcher
@@ -396,13 +478,7 @@ struct OverviewRightPanelView: View {
                         )
                     }
 
-                    HostServersSectionView(
-                        servers: hostResourcesState.servers,
-                        currentProjectId: currentProjectId,
-                        onOpenLiveSurface: (activeSession != nil && (model.liveSurfaceModel.activeSurface != nil || model.liveSurfaceModel.canOpenDevices)) ? { openLiveSurface() } : nil
-                    )
-
-                    if let activeSession {
+                    if activeSession != nil {
                         if let loadError = model.loadError {
                             NaraNote(
                                 message: "요약 정보를 불러오지 못했어요",
@@ -446,27 +522,42 @@ struct OverviewRightPanelView: View {
                         }
 
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                            SectionHeading(text: "현재 대화")
                             NaraRow(
-                                title: matchedSession?.title ?? activeSession.title,
-                                subtitle: activeSession.projectName,
-                                state: matchedSession?.statusTone == .done ? .done : .normal
+                                title: "스레드 자동화",
+                                trailingText: model.schedules.trailingSummaryKo,
+                                state: .normal,
+                                action: { openSheet(.schedules) }
                             ) {
-                                Image(systemName: "bubble.left")
+                                Image(systemName: "calendar.badge.clock")
                                     .foregroundStyle(palette.fg2)
                                     .accessibilityHidden(true)
                             }
-                            if let modelName = matchedSession?.model, !modelName.isEmpty {
-                                NaraRow(
-                                    title: modelName,
-                                    subtitle: matchedSession?.provider,
-                                    state: .normal
-                                ) {
-                                    Image(systemName: "cpu")
-                                        .foregroundStyle(palette.fg2)
-                                        .accessibilityHidden(true)
-                                }
+                            .accessibilityIdentifier("overview-schedules-row")
+
+                            NaraRow(
+                                title: "실행 중인 에이전트",
+                                trailingText: agentsTrailing,
+                                state: failedSubagentCount > 0 ? .failed : .normal,
+                                action: { openSheet(.agents) }
+                            ) {
+                                Image(systemName: "person.2")
+                                    .foregroundStyle(palette.fg2)
+                                    .accessibilityHidden(true)
                             }
+                            .accessibilityIdentifier("overview-agents-row")
+
+                            NaraRow(
+                                title: "실행 중인 서버",
+                                trailingText: "\(hostResourcesState.servers.count)개",
+                                state: .normal,
+                                action: { openSheet(.servers) }
+                            ) {
+                                Image(systemName: "server.rack")
+                                    .foregroundStyle(palette.fg2)
+                                    .accessibilityHidden(true)
+                            }
+                            .accessibilityIdentifier("overview-servers-row")
+
                             NaraRow(
                                 title: "결과",
                                 trailingText: OverviewSummary.artifactsTrailing(count: model.artifacts.count),
@@ -492,7 +583,7 @@ struct OverviewRightPanelView: View {
                             .accessibilityIdentifier("overview-work-items-row")
 
                             NaraRow(
-                                title: "Diff",
+                                title: "변경 파일",
                                 trailingText: OverviewSummary.diffTrailing(additions: diffTotals.additions, deletions: diffTotals.deletions),
                                 state: .normal,
                                 action: { openSheet(.diff) }
@@ -527,6 +618,40 @@ struct OverviewRightPanelView: View {
                             }
                             .accessibilityIdentifier("overview-live-surface-row")
                         }
+
+                        Divider().overlay(palette.line)
+
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                            NaraRow(
+                                title: "백그라운드 작업",
+                                trailingText: backgroundTrailing,
+                                state: .normal,
+                                action: { openSheet(.background) }
+                            ) {
+                                Image(systemName: "waveform.path.ecg")
+                                    .foregroundStyle(palette.fg2)
+                                    .accessibilityHidden(true)
+                            }
+                            .accessibilityIdentifier("overview-background-row")
+
+                            NaraRow(
+                                title: "다른 기기에서 이어보기",
+                                trailingText: continuityTrailing.isEmpty ? nil : continuityTrailing,
+                                state: .normal,
+                                action: { openSheet(.continuity) }
+                            ) {
+                                Image(systemName: "iphone.and.arrow.forward")
+                                    .foregroundStyle(palette.fg2)
+                                    .accessibilityHidden(true)
+                            }
+                            .accessibilityIdentifier("overview-continuity-row")
+                        }
+                    } else {
+                        HostServersSectionView(
+                            servers: hostResourcesState.servers,
+                            currentProjectId: currentProjectId,
+                            onOpenLiveSurface: nil
+                        )
                     }
                 }
                 .padding(.horizontal, AgentFlowSpace.u3)
@@ -563,11 +688,16 @@ struct OverviewRightPanelView: View {
             item: $activeSheet,
             onDismiss: {
                 for dest in [
-                    OverviewSheetDestination.flowDetail,
+                    OverviewSheetDestination.schedules,
+                    .agents,
+                    .servers,
+                    .flowDetail,
                     .artifacts,
                     .workItems,
                     .diff,
-                    .github
+                    .github,
+                    .background,
+                    .continuity
                 ] {
                     sheetCoordinator?.dismissSheet(id: dest.id)
                 }
@@ -610,6 +740,60 @@ struct OverviewRightPanelView: View {
     @ViewBuilder
     private func sheetContent(for destination: OverviewSheetDestination) -> some View {
         switch destination {
+        case .schedules:
+            OverviewSchedulesSheet(
+                snapshot: model.schedules,
+                workspace: stores.connection.state.workspace,
+                canMutate: stores.connection.state.canEditWorkspace && !stores.halt.state.estop.active,
+                onReload: {
+                    if let activeSession {
+                        await model.reloadSchedules(
+                            sessionId: activeSession.sessionId,
+                            hostId: stores.connection.state.activeProfile?.id,
+                            workspace: stores.connection.state.workspace
+                        )
+                    }
+                },
+                onClose: { closeSheet(.schedules) }
+            )
+        case .agents:
+            let observed = (activeSession != nil && stores.projectSession.state.sessionId == activeSession?.sessionId)
+                ? stores.projectSession.state.observedSubagents
+                : []
+            OverviewAgentsSheet(
+                subagents: observed,
+                onClose: { closeSheet(.agents) }
+            )
+        case .servers:
+            OverviewServersSheet(
+                servers: stores.hostResources.state.servers,
+                currentProjectId: currentProjectId,
+                onOpenLiveSurface: (activeSession != nil && (model.liveSurfaceModel.activeSurface != nil || model.liveSurfaceModel.canOpenDevices))
+                    ? {
+                        closeSheet(.servers)
+                        openLiveSurface()
+                    }
+                    : nil,
+                onClose: { closeSheet(.servers) }
+            )
+        case .background:
+            let checks = (activeSession != nil && stores.projectSession.state.sessionId == activeSession?.sessionId)
+                ? stores.projectSession.state.completionChecks
+                : []
+            OverviewBackgroundSheet(
+                isSessionActive: matchedSession?.isActiveTurn == true,
+                completionChecks: checks,
+                onClose: { closeSheet(.background) }
+            )
+        case .continuity:
+            OverviewContinuitySheet(
+                connection: stores.connection,
+                onOpenHostSwitcher: {
+                    closeSheet(.continuity)
+                    onOpenHostSwitcher()
+                },
+                onClose: { closeSheet(.continuity) }
+            )
         case .flowDetail:
             OverviewFlowDetailSheet(
                 snapshot: model.flow,
@@ -1101,7 +1285,7 @@ struct OverviewDiffSheet: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let totals = OverviewSummary.diffTotals(files)
-        NaraSheet(title: "Diff", onClose: onClose) {
+        NaraSheet(title: "변경 파일", onClose: onClose) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                 if files.isEmpty {
                     EmptyStateCard(title: "변경된 파일이 없어요", detail: "이 대화에서 수정된 코드가 있으면 여기에 보여요.")
@@ -1154,7 +1338,7 @@ struct OverviewDiffSheet: View {
                     }
                 }
                 if let projectId, !projectId.isEmpty {
-                    Button("프로젝트 Diff 열기") {
+                    Button("프로젝트 변경 파일 열기") {
                         onOpenProjectDiff(projectId)
                     }
                     .buttonStyle(SurfaceSecondaryButtonStyle())
@@ -1244,5 +1428,432 @@ struct OverviewGitHubLinksSheet: View {
             .padding(.top, AgentFlowSpace.u2)
         }
         .accessibilityIdentifier("overview-github-sheet")
+    }
+}
+
+struct OverviewSchedulesSheet: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let snapshot: SessionSchedulesSnapshot
+    let workspace: WorkspaceClient?
+    let canMutate: Bool
+    let onReload: () async -> Void
+    let onClose: () -> Void
+
+    @State private var busyId: String?
+    @State private var statusMessage: String?
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        NaraSheet(title: "스레드 자동화", onClose: onClose) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                if let statusMessage, !statusMessage.isEmpty {
+                    NaraNote(message: statusMessage, tone: .neutral)
+                }
+                if !snapshot.isSupported {
+                    EmptyStateCard(
+                        title: "이 서버에서는 예약을 지원하지 않아요",
+                        detail: "서버를 업데이트하면 이 대화의 반복 예약을 관리할 수 있어요."
+                    )
+                } else if !snapshot.automationsEnabled {
+                    NaraNote(
+                        message: "자동화가 일시중지되어 있어요",
+                        reason: "컴퓨터 설정에서 자동화를 다시 켜면 예정된 회차가 실행돼요.",
+                        tone: .neutral
+                    )
+                }
+                if snapshot.isSupported && snapshot.drafts.isEmpty && snapshot.schedules.isEmpty {
+                    EmptyStateCard(
+                        title: "이 대화에 등록된 예약이 없어요",
+                        detail: "대화에서 반복 작업을 요청하면 확인 초안이 여기에 표시돼요."
+                    )
+                } else {
+                    ForEach(snapshot.drafts) { draft in
+                        draftCard(draft, palette: palette)
+                    }
+                    ForEach(snapshot.schedules) { item in
+                        scheduleCard(item, palette: palette)
+                    }
+                }
+            }
+            .padding(.top, AgentFlowSpace.u2)
+        }
+        .accessibilityIdentifier("overview-schedules-sheet")
+    }
+
+    private func draftCard(_ draft: SessionScheduleDraft, palette: AgentFlowPalette) -> some View {
+        let isBusy = busyId == draft.id
+        return VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            HStack(spacing: AgentFlowSpace.u2) {
+                Text(verbatim: draft.title)
+                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                Spacer(minLength: 0)
+                Text(draft.state == "needs_input" ? "조건 필요" : "확인 전")
+                    .font(AgentFlowFont.xxs.weight(.medium))
+                    .foregroundStyle(draft.state == "needs_input" ? palette.running : palette.fg3)
+            }
+            if !draft.promptMd.isEmpty {
+                Text(verbatim: draft.promptMd)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let timing = draft.timing {
+                let tz = timing.timezone.map { " · \($0)" } ?? ""
+                Text(verbatim: "\(timing.summaryKo)\(tz)")
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+            }
+            if !draft.nextRunsMs.isEmpty {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                    Text("다음 실행 \(draft.nextRunsMs.count)회")
+                        .font(AgentFlowFont.xxxs)
+                        .foregroundStyle(palette.fg3)
+                    AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
+                        ForEach(draft.nextRunsMs, id: \.self) { runMs in
+                            Text(verbatim: SessionSchedulesSnapshot.formatRunTimeMs(runMs))
+                                .font(AgentFlowFont.xxs.monospacedDigit())
+                                .foregroundStyle(palette.fg)
+                                .padding(.horizontal, AgentFlowSpace.u2)
+                                .padding(.vertical, AgentFlowSpace.u0_5)
+                                .background(Capsule(style: .continuous).fill(palette.s2))
+                        }
+                    }
+                }
+            }
+            if let autonomy = draft.autonomy, !autonomy.isEmpty {
+                Text("실행 권한 · \(autonomy). 승인이 필요한 요청은 거절해요.")
+                    .font(AgentFlowFont.xxxs)
+                    .foregroundStyle(palette.fg3)
+            }
+            if canMutate && snapshot.canManage, let workspace {
+                HStack(spacing: AgentFlowSpace.u3) {
+                    Button("취소") {
+                        runAction(id: draft.id) {
+                            try await workspace.cancelSessionScheduleDraft(
+                                sessionId: draft.sessionId,
+                                draftId: draft.id,
+                                expectedRevision: draft.revision
+                            )
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .font(AgentFlowFont.xxs.weight(.medium))
+                    .foregroundStyle(palette.fg2)
+                    .disabled(isBusy)
+                    .accessibilityIdentifier("overview-schedule-draft-cancel-\(draft.id)")
+
+                    Spacer(minLength: 0)
+
+                    if draft.isReadyToConfirm {
+                        Button("확인 후 켜기") {
+                            runAction(id: draft.id) {
+                                try await workspace.confirmSessionScheduleDraft(
+                                    sessionId: draft.sessionId,
+                                    draft: draft
+                                )
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.running)
+                        .disabled(isBusy)
+                        .accessibilityIdentifier("overview-schedule-draft-confirm-\(draft.id)")
+                    }
+                }
+            }
+        }
+        .padding(AgentFlowSpace.u3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).fill(palette.s1))
+    }
+
+    private func scheduleCard(_ item: SessionScheduleItem, palette: AgentFlowPalette) -> some View {
+        let isBusy = busyId == item.id
+        let nextLabel = item.nextRunsMs.first.map { "다음 \(SessionSchedulesSnapshot.formatRunTimeMs($0))" }
+        let timingLine = [item.timing?.summaryKo, item.isActive ? nextLabel : "꺼짐"]
+            .compactMap { $0 }
+            .joined(separator: " · ")
+        return VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            HStack(spacing: AgentFlowSpace.u2) {
+                Text(verbatim: item.title)
+                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                Spacer(minLength: 0)
+                Text(item.isActive ? "활성" : "일시정지")
+                    .font(AgentFlowFont.xxs.weight(.medium))
+                    .foregroundStyle(item.isActive ? palette.done : palette.fg3)
+            }
+            if !timingLine.isEmpty {
+                Text(verbatim: timingLine)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+            }
+            if let lastRun = item.lastRun, lastRun.isFailure {
+                Text("최근 실행 실패\(lastRun.reason.map { " · \($0)" } ?? "")")
+                    .font(AgentFlowFont.xxxs)
+                    .foregroundStyle(palette.failed)
+            }
+            if canMutate, let workspace, item.canRunNow || item.canPause || item.canResume {
+                HStack(spacing: AgentFlowSpace.u3) {
+                    if item.canRunNow {
+                        Button("지금 실행") {
+                            runAction(id: item.id) {
+                                try await workspace.runSessionScheduleNow(
+                                    sessionId: item.sessionId,
+                                    scheduleId: item.id,
+                                    expectedRevision: item.revision
+                                )
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.running)
+                        .disabled(isBusy)
+                        .accessibilityIdentifier("overview-schedule-run-\(item.id)")
+                    }
+                    Spacer(minLength: 0)
+                    if item.canPause {
+                        Button("일시정지") {
+                            runAction(id: item.id) {
+                                try await workspace.pauseSessionSchedule(
+                                    sessionId: item.sessionId,
+                                    scheduleId: item.id,
+                                    expectedRevision: item.revision
+                                )
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .font(AgentFlowFont.xxs.weight(.medium))
+                        .foregroundStyle(palette.fg2)
+                        .disabled(isBusy)
+                        .accessibilityIdentifier("overview-schedule-pause-\(item.id)")
+                    } else if item.canResume {
+                        Button("다시 켜기") {
+                            runAction(id: item.id) {
+                                try await workspace.resumeSessionSchedule(
+                                    sessionId: item.sessionId,
+                                    scheduleId: item.id,
+                                    expectedRevision: item.revision
+                                )
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.running)
+                        .disabled(isBusy)
+                        .accessibilityIdentifier("overview-schedule-resume-\(item.id)")
+                    }
+                }
+            }
+        }
+        .padding(AgentFlowSpace.u3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).fill(palette.s1))
+    }
+
+    private func runAction(id: String, operation: @escaping () async throws -> Void) {
+        guard busyId == nil else { return }
+        busyId = id
+        statusMessage = nil
+        Task {
+            defer { busyId = nil }
+            do {
+                try await operation()
+                await onReload()
+            } catch {
+                statusMessage = UserFacingCopy.errorMessageKo(error)
+                await onReload()
+            }
+        }
+    }
+}
+
+struct OverviewAgentsSheet: View {
+    private enum Filter: String, CaseIterable, Identifiable {
+        case active = "활성"
+        case past = "이전"
+        var id: String { rawValue }
+    }
+
+    @Environment(\.colorScheme) private var colorScheme
+    let subagents: [SessionObservedSubagent]
+    let onClose: () -> Void
+    @State private var filter: Filter = .active
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let activeItems = subagents.filter { $0.status == .running || $0.status == .queued }
+        let pastItems = subagents.filter { $0.status != .running && $0.status != .queued }
+        let shown = filter == .active ? activeItems : pastItems
+        NaraSheet(title: "작업 중인 에이전트", onClose: onClose) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                Picker("에이전트 상태", selection: $filter) {
+                    ForEach(Filter.allCases) { item in
+                        Text(item.rawValue).tag(item)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("overview-agents-filter")
+
+                if shown.isEmpty {
+                    EmptyStateCard(
+                        title: filter == .active ? "실행 중인 에이전트가 없어요" : "이전 에이전트 기록이 없어요",
+                        detail: "이 대화에서 하위 에이전트가 실행되면 여기에 모여요."
+                    )
+                } else {
+                    ForEach(shown) { agent in
+                        let title = agent.description?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                            ? agent.description!
+                            : (agent.agentType ?? "에이전트")
+                        let detail = agent.summary?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let statusLabel: String = switch agent.status {
+                        case .running: "진행 중"
+                        case .queued: "대기 중"
+                        case .completed: "완료"
+                        case .failed: "실패"
+                        case .stopped, .interrupted: "중단"
+                        case .disconnected: "연결 끊김"
+                        case .unknown: "확인 중"
+                        }
+                        let botState: BotCharacterState = switch agent.status {
+                        case .running, .queued: .working
+                        case .failed: .blocked
+                        case .stopped, .interrupted: .cancelled
+                        default: .idle
+                        }
+                        NaraRow(
+                            title: title,
+                            subtitle: detail,
+                            trailingText: statusLabel,
+                            state: agent.status == .failed ? .failed : (agent.status == .completed ? .done : .normal)
+                        ) {
+                            BotCharacterView(
+                                seed: agent.id,
+                                state: botState,
+                                size: 28,
+                                groundColor: palette.s1
+                            )
+                        }
+                        .accessibilityIdentifier("overview-agent-\(agent.id)")
+                    }
+                }
+            }
+            .padding(.top, AgentFlowSpace.u2)
+        }
+        .accessibilityIdentifier("overview-agents-sheet")
+    }
+}
+
+struct OverviewServersSheet: View {
+    let servers: [HostLocalServer]
+    let currentProjectId: String?
+    let onOpenLiveSurface: (() -> Void)?
+    let onClose: () -> Void
+
+    var body: some View {
+        NaraSheet(title: "실행 중인 서버", onClose: onClose) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                if servers.isEmpty {
+                    EmptyStateCard(
+                        title: "실행 중인 서버가 없어요",
+                        detail: "연결된 컴퓨터에서 개발 서버가 열리면 여기에 표시돼요."
+                    )
+                } else {
+                    HostServersSectionView(
+                        servers: servers,
+                        currentProjectId: currentProjectId,
+                        onOpenLiveSurface: onOpenLiveSurface
+                    )
+                }
+            }
+            .padding(.top, AgentFlowSpace.u2)
+        }
+        .accessibilityIdentifier("overview-servers-sheet")
+    }
+}
+
+struct OverviewBackgroundSheet: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let isSessionActive: Bool
+    let completionChecks: [CompletionCheck]
+    let onClose: () -> Void
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        NaraSheet(title: "백그라운드 작업", onClose: onClose) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                if completionChecks.isEmpty && !isSessionActive {
+                    EmptyStateCard(
+                        title: "실행 중인 백그라운드 작업이 없어요",
+                        detail: "테스트나 검증 작업이 돌아가면 여기에 표시돼요."
+                    )
+                } else {
+                    if isSessionActive {
+                        NaraRow(title: "대화 응답 생성", trailingText: "실행 중") {
+                            Image(systemName: "waveform.path.ecg")
+                                .foregroundStyle(palette.running)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    ForEach(completionChecks) { check in
+                        let presentation = CompletionCheckPresentation(check)
+                        let isFailed = presentation.tone == .failed
+                        let isDone = presentation.tone == .done
+                        NaraRow(
+                            title: presentation.title,
+                            subtitle: presentation.detail,
+                            trailingText: presentation.badge,
+                            state: isDone ? .done : (isFailed ? .failed : .normal)
+                        ) {
+                            Image(systemName: isDone ? "checkmark.circle.fill" : (isFailed ? "exclamationmark.triangle" : "waveform.path.ecg"))
+                                .foregroundStyle(isDone ? palette.done : (isFailed ? palette.failed : palette.running))
+                                .accessibilityHidden(true)
+                        }
+                    }
+                }
+            }
+            .padding(.top, AgentFlowSpace.u2)
+        }
+        .accessibilityIdentifier("overview-background-sheet")
+    }
+}
+
+struct OverviewContinuitySheet: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let connection: ConnectionStore
+    let onOpenHostSwitcher: () -> Void
+    let onClose: () -> Void
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let state = connection.state
+        NaraSheet(title: "다른 기기에서 이어보기", onClose: onClose) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                if state.profiles.isEmpty {
+                    EmptyStateCard(
+                        title: "연결된 기기가 없어요",
+                        detail: "다른 컴퓨터나 기기를 연결하면 이 대화를 바로 이어서 볼 수 있어요."
+                    )
+                } else {
+                    ForEach(state.profiles) { profile in
+                        let isActive = state.activeProfile?.id == profile.id
+                        NaraRow(
+                            title: profile.label,
+                            subtitle: profile.transport == .loopback ? "로컬" : "원격",
+                            trailingText: isActive ? "연결됨" : "이어서 보기 가능",
+                            state: isActive ? .selected : .normal,
+                            action: onOpenHostSwitcher
+                        ) {
+                            Image(systemName: isActive ? "desktopcomputer" : "iphone.and.arrow.forward")
+                                .foregroundStyle(isActive ? palette.done : palette.fg2)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                }
+            }
+            .padding(.top, AgentFlowSpace.u2)
+        }
+        .accessibilityIdentifier("overview-continuity-sheet")
     }
 }

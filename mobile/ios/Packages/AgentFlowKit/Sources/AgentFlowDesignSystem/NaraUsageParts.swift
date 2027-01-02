@@ -17,6 +17,20 @@ public enum NaraUsageTab: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public enum NaraUsageGroupMode: String, CaseIterable, Identifiable, Sendable {
+    case byProvider
+    case byAccount
+
+    public var id: String { rawValue }
+
+    public var labelKo: String {
+        switch self {
+        case .byProvider: return "프로바이더별"
+        case .byAccount: return "계정별"
+        }
+    }
+}
+
 public enum NaraUsageRange: String, CaseIterable, Identifiable, Sendable {
     case day
     case week
@@ -1225,6 +1239,124 @@ public struct NaraUsageProviderCard<Content: View>: View {
                     .foregroundStyle(palette.fg)
                     .lineLimit(1)
                 Spacer(minLength: 0)
+            }
+            content
+        }
+        .padding(.horizontal, AgentFlowSpace.u4)
+        .padding(.top, AgentFlowSpace.u4)
+        .padding(.bottom, AgentFlowSpace.u5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(shape.fill(palette.lift))
+    }
+}
+
+public struct NaraUsageGroupModeBar: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Binding private var selection: NaraUsageGroupMode
+    private let isRefreshing: Bool
+    private let canRefresh: Bool
+    private let onRefresh: (() -> Void)?
+
+    public init(
+        selection: Binding<NaraUsageGroupMode>,
+        isRefreshing: Bool = false,
+        canRefresh: Bool = true,
+        onRefresh: (() -> Void)? = nil
+    ) {
+        self._selection = selection
+        self.isRefreshing = isRefreshing
+        self.canRefresh = canRefresh
+        self.onRefresh = onRefresh
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        HStack(spacing: AgentFlowSpace.u4) {
+            ForEach(NaraUsageGroupMode.allCases) { mode in
+                let isSelected = selection == mode
+                Button {
+                    selection = mode
+                } label: {
+                    VStack(spacing: AgentFlowSpace.u1_5) {
+                        Text(mode.labelKo)
+                            .font(AgentFlowFont.ui.weight(isSelected ? .semibold : .regular))
+                            .foregroundStyle(isSelected ? palette.fg : palette.fg3)
+                        Rectangle()
+                            .fill(isSelected ? palette.fg : Color.clear)
+                            .frame(height: 2)
+                    }
+                    .frame(minHeight: AgentFlowComponentSize.controlMd)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+                .accessibilityIdentifier("nara-usage-group-\(mode.rawValue)")
+            }
+            Spacer(minLength: 0)
+            if let onRefresh {
+                Button(action: onRefresh) {
+                    if isRefreshing {
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(width: AgentFlowComponentSize.controlMd, height: AgentFlowComponentSize.controlMd)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
+                            .foregroundStyle(canRefresh ? palette.fg2 : palette.fg4)
+                            .frame(width: AgentFlowComponentSize.controlMd, height: AgentFlowComponentSize.controlMd)
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(!canRefresh || isRefreshing)
+                .accessibilityLabel("새로고침")
+                .accessibilityIdentifier("nara-usage-inline-refresh")
+            }
+        }
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(palette.line)
+                .frame(height: AgentFlowBorder.hairline)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("nara-usage-group-mode-bar")
+    }
+}
+
+public struct NaraUsageAccountCard<Content: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let providerId: String
+    private let providerName: String
+    private let accountLabel: String
+    private let content: Content
+
+    public init(
+        providerId: String,
+        providerName: String,
+        accountLabel: String,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.providerId = providerId
+        self.providerName = providerName
+        self.accountLabel = accountLabel
+        self.content = content()
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            HStack(spacing: AgentFlowSpace.u2) {
+                NaraUsageProviderBadge(name: providerName, providerId: providerId, size: AgentFlowComponentSize.iconLg, showTile: false)
+                Text(verbatim: accountLabel)
+                    .font(.system(size: AgentFlowLegacySpace.v15, weight: .semibold))
+                    .foregroundStyle(palette.fg)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: AgentFlowSpace.u1)
+                Text(verbatim: providerName)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                    .lineLimit(1)
             }
             content
         }

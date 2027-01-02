@@ -296,7 +296,7 @@ public enum DeskRealtimeFrameParser {
                     ?? obj["turn"]?.objectValue?["sessionId"]?.stringValue
                 guard eventSessionId == sessionId, cursor.accept(envelope.seq, ephemeral: false) else { continue }
                 signals.append(.resyncSignal)
-            case "session.todo_plan.changed", "session.needs_input":
+            case "session.todo_plan.changed", "session.needs_input", "session_schedules":
                 guard let obj = envelope.payload?.objectValue else { continue }
                 let eventSessionId = obj["sessionId"]?.stringValue
                     ?? obj["session"]?.objectValue?["id"]?.stringValue

@@ -794,10 +794,15 @@ struct NaraPinnedConversationsSection: View {
                     }
                     if showsItems {
                         ForEach(entries) { entry in
-                            HStack(spacing: 0) {
-                                Button {
-                                    onOpen(entry.session, entry.project)
-                                } label: {
+                            Button {
+                                onOpen(entry.session, entry.project)
+                            } label: {
+                                HStack(spacing: AgentFlowSpace.u2) {
+                                    Image(systemName: "pin.fill")
+                                        .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
+                                        .frame(width: AgentFlowComponentSize.iconLg)
+                                        .foregroundStyle(palette.fg2)
+                                        .accessibilityLabel("고정됨")
                                     VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                                         Text(ProjectSessionProjection.displayTitle(for: entry.session))
                                             .font(AgentFlowFont.ui.weight(.medium))
@@ -812,15 +817,19 @@ struct NaraPinnedConversationsSection: View {
                                                 .lineLimit(1)
                                         }
                                     }
-                                    .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
-                                    .contentShape(Rectangle())
+                                    Spacer(minLength: 0)
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityIdentifier("pinned-conversation-\(entry.session.id)")
+                                .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("pinned-conversation-\(entry.session.id)")
+                            .contextMenu {
                                 if let onTogglePin {
-                                    NaraConversationPinButton(session: entry.session) {
+                                    Button("고정 해제") {
                                         onTogglePin(entry.session)
                                     }
+                                    .accessibilityIdentifier("conversation-pin-toggle-\(entry.session.id)")
                                 }
                             }
                         }

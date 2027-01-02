@@ -1,4 +1,5 @@
 import AgentFlowDesignSystem
+import AgentFlowDomain
 import SwiftUI
 
 struct ComposerCircleFace<Icon: View>: View {
@@ -13,7 +14,7 @@ struct ComposerCircleFace<Icon: View>: View {
     }
 }
 
-struct ComposerActionRow<Trailing: View, Mic: View, Primary: View>: View {
+struct ComposerActionRow<LeadingAfterTools: View, Trailing: View, Mic: View, Primary: View>: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.naraLayoutTier) private var layoutTier
@@ -24,9 +25,49 @@ struct ComposerActionRow<Trailing: View, Mic: View, Primary: View>: View {
     let toolsID: String
     let onTools: () -> Void
     let model: UnifiedComposerModelConfig?
+    @ViewBuilder let leadingAfterTools: () -> LeadingAfterTools
     @ViewBuilder let trailing: () -> Trailing
     @ViewBuilder let mic: () -> Mic
     @ViewBuilder let primary: () -> Primary
+
+    init(
+        showTools: Bool,
+        toolsID: String,
+        onTools: @escaping () -> Void,
+        model: UnifiedComposerModelConfig?,
+        @ViewBuilder leadingAfterTools: @escaping () -> LeadingAfterTools,
+        @ViewBuilder trailing: @escaping () -> Trailing,
+        @ViewBuilder mic: @escaping () -> Mic,
+        @ViewBuilder primary: @escaping () -> Primary
+    ) {
+        self.showTools = showTools
+        self.toolsID = toolsID
+        self.onTools = onTools
+        self.model = model
+        self.leadingAfterTools = leadingAfterTools
+        self.trailing = trailing
+        self.mic = mic
+        self.primary = primary
+    }
+
+    init(
+        showTools: Bool,
+        toolsID: String,
+        onTools: @escaping () -> Void,
+        model: UnifiedComposerModelConfig?,
+        @ViewBuilder trailing: @escaping () -> Trailing,
+        @ViewBuilder mic: @escaping () -> Mic,
+        @ViewBuilder primary: @escaping () -> Primary
+    ) where LeadingAfterTools == EmptyView {
+        self.showTools = showTools
+        self.toolsID = toolsID
+        self.onTools = onTools
+        self.model = model
+        self.leadingAfterTools = { EmptyView() }
+        self.trailing = trailing
+        self.mic = mic
+        self.primary = primary
+    }
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -53,6 +94,7 @@ struct ComposerActionRow<Trailing: View, Mic: View, Primary: View>: View {
                 .accessibilityIdentifier(toolsID)
                 .layoutPriority(1)
             }
+            leadingAfterTools()
             Spacer(minLength: 0)
             if let model {
                 if let target = model.target {

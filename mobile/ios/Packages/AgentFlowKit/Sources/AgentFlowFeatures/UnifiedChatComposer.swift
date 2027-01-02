@@ -98,12 +98,12 @@ struct UnifiedComposerReplyTargetConfig {
     var contextLabelKo: String {
         switch selection {
         case .auto:
-            return "답장할 봇 선택"
+            return "답장: 자동"
         case .all:
-            return "모든 봇에게 답장"
+            return "답장: 모든 봇"
         case .bot(_, let displayName):
             let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-            return "\(trimmed.isEmpty ? "봇" : trimmed)만 답장"
+            return "답장: \(trimmed.isEmpty ? "봇" : trimmed)"
         }
     }
 }
@@ -535,24 +535,6 @@ struct UnifiedChatComposer: View {
             }
 
             VStack(alignment: .leading, spacing: ComposerLayoutMetrics.rowGap) {
-                if let replyTargetConfig {
-                    HStack(alignment: .center, spacing: AgentFlowSpace.u2) {
-                        replyTargetMenu(replyTargetConfig, palette: palette)
-
-                        Spacer(minLength: AgentFlowSpace.u2)
-
-                        if let count = replyTargetConfig.visibilityMemberCount, count > 0 {
-                            Text("\(count)명에게 공개")
-                                .font(AgentFlowFont.xxs)
-                                .foregroundStyle(palette.fg3)
-                                .lineLimit(1)
-                                .fixedSize()
-                                .accessibilityIdentifier("room-composer-visibility-scope")
-                        }
-                    }
-                    .padding(.horizontal, ComposerLayoutMetrics.textInset)
-                }
-
                 if let attachmentsBinding = attachments, !attachmentsBinding.wrappedValue.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: AgentFlowSpace.u2) {
@@ -685,7 +667,12 @@ struct UnifiedChatComposer: View {
                             isFocused.wrappedValue = false
                             showingTools = true
                         },
-                        model: modelConfig
+                        model: modelConfig,
+                        leadingAfterTools: {
+                            if let replyTargetConfig {
+                                replyTargetMenu(replyTargetConfig, palette: palette)
+                            }
+                        }
                     ) {
                         if modelConfig == nil, let model = projectModel?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
                             Text(model)
@@ -996,11 +983,7 @@ struct UnifiedChatComposer: View {
             }
         } label: {
             let isExplicit = replyTargetConfig.selection != .auto
-            HStack(alignment: .center, spacing: AgentFlowSpace.u2) {
-                Image(systemName: "bubble.left.and.bubble.right")
-                    .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
-                    .foregroundStyle(isExplicit ? palette.fg : palette.fg2)
-                    .fixedSize()
+            HStack(alignment: .center, spacing: AgentFlowSpace.u1_5) {
                 Text(replyTargetConfig.contextLabelKo)
                     .font(AgentFlowFont.xxs.weight(.semibold))
                     .foregroundStyle(isExplicit ? palette.fg : palette.fg2)
@@ -1019,8 +1002,16 @@ struct UnifiedChatComposer: View {
                         }
                     )
             }
-            .padding(.leading, AgentFlowSpace.u1)
-            .padding(.trailing, ComposerLayoutMetrics.chevronRightInset)
+            .padding(.horizontal, AgentFlowSpace.u3)
+            .frame(minHeight: AgentFlowComponentSize.controlSm)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(palette.composerColors.control)
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
+            )
             .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
             .background(
                 GeometryReader { proxy in
@@ -1034,6 +1025,9 @@ struct UnifiedChatComposer: View {
         }
         .composerDisabled(replyTargetConfig.isDisabled)
         .accessibilityLabel(replyTargetConfig.contextLabelKo)
+        .accessibilityHint(
+            replyTargetConfig.visibilityMemberCount.flatMap { $0 > 0 ? "\($0)명에게 공개" : nil } ?? ""
+        )
         .accessibilityIdentifier("room-reply-target-menu")
     }
 

@@ -430,6 +430,7 @@ public struct NaraUsageSheetView: View {
     private let onClose: () -> Void
 
     @State private var selectedTab: NaraUsageTab = .limits
+    @State private var selectedGroupMode: NaraUsageGroupMode = .byProvider
     @State private var selectedRange: NaraUsageRange = .week
     @State private var selectedHostId: String?
     @State private var selectedProvider: String?
@@ -512,6 +513,7 @@ public struct NaraUsageSheetView: View {
                         hostLinkName: hostLinkName,
                         hostLinkLastConfirmedAt: hostLinkLastConfirmedAt,
                         selectedTab: $selectedTab,
+                        selectedGroupMode: $selectedGroupMode,
                         selectedRange: $selectedRange,
                         selectedHostId: $selectedHostId,
                         selectedProvider: $selectedProvider,
@@ -725,6 +727,7 @@ public struct NaraUsageContentView: View {
     private let hostLinkName: String?
     private let hostLinkLastConfirmedAt: Date?
     @Binding private var selectedTab: NaraUsageTab
+    @Binding private var selectedGroupMode: NaraUsageGroupMode
     @Binding private var selectedRange: NaraUsageRange
     @Binding private var selectedHostId: String?
     @Binding private var selectedProvider: String?
@@ -745,6 +748,7 @@ public struct NaraUsageContentView: View {
         hostLinkName: String? = nil,
         hostLinkLastConfirmedAt: Date? = nil,
         selectedTab: Binding<NaraUsageTab>,
+        selectedGroupMode: Binding<NaraUsageGroupMode> = .constant(.byProvider),
         selectedRange: Binding<NaraUsageRange>,
         selectedHostId: Binding<String?>,
         selectedProvider: Binding<String?>,
@@ -761,6 +765,7 @@ public struct NaraUsageContentView: View {
         self.hostLinkName = hostLinkName
         self.hostLinkLastConfirmedAt = hostLinkLastConfirmedAt
         self._selectedTab = selectedTab
+        self._selectedGroupMode = selectedGroupMode
         self._selectedRange = selectedRange
         self._selectedHostId = selectedHostId
         self._selectedProvider = selectedProvider
@@ -856,6 +861,12 @@ public struct NaraUsageContentView: View {
                 }
             } else if let overview = state.overview, !isUnpaired {
                 let showRefreshError = state.errorMessage != nil && !requiresRepair && !isConnectionBlocked && !hasShellConnectionBanner
+                NaraUsageGroupModeBar(
+                    selection: $selectedGroupMode,
+                    isRefreshing: state.isLoading,
+                    canRefresh: canRefresh,
+                    onRefresh: { store.send(.load) }
+                )
                 switch selectedTab {
                 case .limits:
                     limitsContent(
@@ -948,6 +959,34 @@ public struct NaraUsageContentView: View {
                             reason: "관측된 프로바이더 한도가 없어요.",
                             tone: .neutral
                         )
+                    } else if selectedGroupMode == .byAccount {
+                        let flatAccounts: [(provider: String, displayName: String, account: NaraUsageAccountGroup)] = groups.flatMap { group in
+                            group.accounts.map { account in
+                                (provider: group.provider, displayName: group.displayName, account: account)
+                            }
+                        }
+                        if flatAccounts.isEmpty {
+                            ForEach(groups) { group in
+                                providerCard(
+                                    group: group,
+                                    warnRemainingPercent: overview.warnRemainingPercent,
+                                    hostLabel: hostLabel,
+                                    now: now,
+                                    palette: palette
+                                )
+                            }
+                        } else {
+                            ForEach(flatAccounts, id: \.account.id) { item in
+                                accountModeCard(
+                                    providerId: item.provider,
+                                    providerName: item.displayName,
+                                    account: item.account,
+                                    warnRemainingPercent: overview.warnRemainingPercent,
+                                    now: now,
+                                    palette: palette
+                                )
+                            }
+                        }
                     } else {
                         ForEach(groups) { group in
                             providerCard(
@@ -976,6 +1015,36 @@ public struct NaraUsageContentView: View {
                 }
             }
         }
+    }
+
+    private func accountModeCard(
+        providerId: String,
+        providerName: String,
+        account: NaraUsageAccountGroup,
+        warnRemainingPercent: Int,
+        now: Date,
+        palette: AgentFlowPalette
+    ) -> some View {
+        NaraUsageAccountCard(
+            providerId: providerId,
+            providerName: providerName,
+            accountLabel: account.accountLabel
+        ) {
+            if account.billingInactive {
+                billingInactiveBadge(palette: palette)
+            } else if account.windows.isEmpty {
+                Text(verbatim: NaraUsageGrouping.unavailableCopy(for: account.unavailableReason))
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+            } else {
+                accountWindowsStack(
+                    windows: account.windows,
+                    warnRemainingPercent: warnRemainingPercent,
+                    now: now
+                )
+            }
+        }
+        .accessibilityIdentifier("nara-usage-account-card-\(account.id)")
     }
 
     private func providerCard(

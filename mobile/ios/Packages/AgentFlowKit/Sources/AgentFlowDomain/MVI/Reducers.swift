@@ -5009,10 +5009,15 @@ public struct ProjectSessionReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             next.isRealtimeConnected = true
-            next.failoverNotice = SessionFailoverNotice(
-                event: event,
-                anchorMessageId: next.messages.last(where: { !($0.role == .user && $0.turnState == .queued) })?.id
-            )
+            let anchorId = next.messages.last(where: { !($0.role == .user && $0.turnState == .queued) })?.id
+            if let existing = next.failoverNotice {
+                next.failoverNotice = existing.appending(event, anchorMessageId: anchorId)
+            } else {
+                next.failoverNotice = SessionFailoverNotice(
+                    event: event,
+                    anchorMessageId: anchorId
+                )
+            }
             return ReduceResult(state: next)
 
         case .clearFailoverNotice:

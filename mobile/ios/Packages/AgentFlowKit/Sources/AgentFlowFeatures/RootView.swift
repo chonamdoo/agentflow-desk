@@ -1160,7 +1160,8 @@ public struct RootView: View {
                     CreateRoomSheetView(
                         bots: stores.bots.state.bots,
                         isCreating: stores.bots.state.isCreatingRoom,
-                        errorMessage: stores.bots.state.roomActionError
+                        errorMessage: stores.bots.state.roomActionError,
+                        estopActive: stores.halt.state.estop.active
                     ) { roomName, mode, botIds, starterPrompt in
                         awaitingNavigation = true
                         stores.bots.send(
@@ -1249,6 +1250,7 @@ public struct RootView: View {
             NavigationStack(path: $router.confirmationsPath) {
                 BoardView(
                     board: stores.board,
+                    bots: stores.bots,
                     connection: stores.connection,
                     unreadCount: stores.notifications.state.unreadCount,
                     estopActive: stores.halt.state.estop.active,
@@ -1577,7 +1579,7 @@ public struct RootView: View {
                 ?? stores.projects.state.projectlessSessions.first { $0.id == ctx.sessionId }
         }
         return OverviewRightPanelView(
-            title: panelId == "overview" ? "한눈에 보기" : panelId,
+            title: panelId == "overview" ? "스레드" : panelId,
             model: overviewModel,
             stores: stores,
             activeSession: activeSession,
@@ -1743,6 +1745,7 @@ public struct RootView: View {
             ApprovalDetailView(
                 approvalId: id,
                 inbox: stores.inbox,
+                bots: stores.bots,
                 sessionScope: stores.connection.state.activeProfile?.scope,
                 estopActive: stores.halt.state.estop.active,
                 hostMode: stores.hostMode.state.status?.mode,
