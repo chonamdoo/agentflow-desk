@@ -100,7 +100,7 @@ fun NaraUnsupportedCapabilityReason(
                     tint = tokens.fg3,
                     modifier = Modifier
                         .padding(top = AgentFlowSpacing.s0_5u)
-                        .size(14.dp),
+                        .size(AgentFlowComponentSize.iconSm),
                 )
                 Text(
                     text = combinedText,

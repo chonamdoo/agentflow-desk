@@ -160,3 +160,81 @@ object SecurityWarningText {
         return cleaned.takeIf { it.isNotEmpty() }
     }
 }
+
+@androidx.compose.runtime.Immutable
+data class HiddenCharScanResult(
+    val count: Int,
+    val distinctCodes: List<String>,
+    val escapedText: String,
+) {
+    val hasHiddenChars: Boolean
+        get() = count > 0
+}
+
+object HiddenCharScanner {
+    fun isHiddenOrControlCodePoint(cp: Int): Boolean = when {
+        cp == '\n'.code || cp == '\r'.code || cp == '\t'.code -> false
+        cp == 0x061C -> true
+        cp in 0x200B..0x200F -> true
+        cp in 0x2028..0x202E -> true
+        cp in 0x2060..0x206F -> true
+        cp == 0xFEFF -> true
+        cp in 0xE0000..0xE007F -> true
+        Character.isISOControl(cp) -> true
+        else -> false
+    }
+
+    fun formatCodePoint(cp: Int): String {
+        val hex = cp.toString(16).uppercase().padStart(4, '0')
+        return "<U+$hex>"
+    }
+
+    fun scan(raw: String?): HiddenCharScanResult {
+        if (raw.isNullOrEmpty()) {
+            return HiddenCharScanResult(count = 0, distinctCodes = emptyList(), escapedText = "")
+        }
+        var count = 0
+        val codes = LinkedHashSet<String>()
+        val escaped = buildString(raw.length) {
+            var i = 0
+            while (i < raw.length) {
+                val cp = raw.codePointAt(i)
+                val charCount = Character.charCount(cp)
+                if (isHiddenOrControlCodePoint(cp)) {
+                    val token = formatCodePoint(cp)
+                    count += 1
+                    codes.add(token)
+                    append(token)
+                } else {
+                    appendCodePoint(cp)
+                }
+                i += charCount
+            }
+        }
+        return HiddenCharScanResult(
+            count = count,
+            distinctCodes = codes.toList(),
+            escapedText = escaped,
+        )
+    }
+
+    fun scanAll(vararg texts: String?): HiddenCharScanResult {
+        var total = 0
+        val codes = LinkedHashSet<String>()
+        val parts = ArrayList<String>(texts.size)
+        for (text in texts) {
+            if (text.isNullOrEmpty()) continue
+            val res = scan(text)
+            total += res.count
+            codes.addAll(res.distinctCodes)
+            if (res.hasHiddenChars) {
+                parts.add(res.escapedText)
+            }
+        }
+        return HiddenCharScanResult(
+            count = total,
+            distinctCodes = codes.toList(),
+            escapedText = parts.joinToString("\n"),
+        )
+    }
+}

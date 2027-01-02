@@ -37,11 +37,13 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -61,10 +63,11 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.BotCharacter
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
+import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
@@ -73,6 +76,9 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowDuration
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.BotCharacterState
+import com.agentflow.mobile.core.model.BotIdentity
+import kotlinx.coroutines.delay
 
 enum class NaraAgentItemStatus {
     RUNNING,
@@ -103,6 +109,17 @@ data class NaraAgentRowItem(
     val statusNote: String? = null,
     val noticeMessage: String? = null,
     val isNoticeError: Boolean = false,
+    val botSeed: String? = null,
+    val botName: String? = null,
+    val elapsedLabel: String? = null,
+    val startedAtEpochMs: Long? = null,
+    val logLines: List<String> = emptyList(),
+    val canInstruct: Boolean = false,
+    val parentLabel: String? = null,
+    val timeLabel: String? = null,
+    val hasUnobservedChildren: Boolean = false,
+    val rowTestTag: String = "nara-agent-row-$id",
+    val isNavigable: Boolean = true,
 )
 
 enum class NaraLiveActivityMode {
@@ -228,7 +245,7 @@ fun NaraLiveActivityScrollDock(
                             .background(tokens.s2, RoundedCornerShape(AgentFlowRadius.pill))
                             .border(AgentFlowBorder.hairline, tokens.line2, RoundedCornerShape(AgentFlowRadius.pill))
                             .clickable(role = Role.Button, onClick = onScrollToBottom)
-                            .padding(horizontal = if (hasNewResponse) AgentFlowSpacing.s3u else 0.dp)
+                            .padding(horizontal = if (hasNewResponse) AgentFlowSpacing.s3u else AgentFlowSpacing.zero)
                             .semantics {
                                 contentDescription = if (hasNewResponse) "새 응답 · 맨 아래로" else "맨 아래로"
                             }
@@ -421,20 +438,51 @@ fun NaraAgentsSheet(
     modifier: Modifier = Modifier,
     onStopAgent: ((String) -> Unit)? = null,
     onDismissNotice: ((String) -> Unit)? = null,
+    onSendInstruction: ((String, String) -> Unit)? = null,
     sheetId: String = "nara-agents-sheet",
     listTestTag: String = "nara-agents-sheet",
     initialSelectedId: String? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     var selectedId by remember(sheetId, initialSelectedId) { mutableStateOf(initialSelectedId) }
+    var expandedFullScreen by remember(sheetId) { mutableStateOf(false) }
     val selectedItem = selectedId?.let { id -> items.firstOrNull { it.id == id } }
     LaunchedEffect(items, selectedId) {
         if (selectedId != null && items.none { it.id == selectedId }) {
             selectedId = null
+            expandedFullScreen = false
         }
     }
     val runningCount = items.count { it.status == NaraAgentItemStatus.RUNNING }
-    val title = if (selectedItem != null) "에이전트 상세" else "에이전트 · ${runningCount}개 실행 중"
+    val title = if (selectedItem != null) selectedItem.title else "작업 중인 에이전트 · ${runningCount}개"
+
+    if (expandedFullScreen && selectedItem != null) {
+        NaraOverlay(
+            title = selectedItem.title,
+            subtitle = selectedItem.elapsedLabel ?: selectedItem.meta,
+            onDismiss = { expandedFullScreen = false },
+            overlayId = "$sheetId:fullscreen:${selectedItem.id}",
+            modifier = Modifier.testTag("nara-agent-detail-fullscreen"),
+        ) {
+            NaraAgentDetailBody(
+                item = selectedItem,
+                onBackToList = {
+                    expandedFullScreen = false
+                    selectedId = null
+                },
+                onClose = {
+                    expandedFullScreen = false
+                    onDismiss()
+                },
+                onExpandFullScreen = null,
+                onStopAgent = onStopAgent,
+                onDismissNotice = onDismissNotice,
+                onSendInstruction = onSendInstruction,
+                showInlineHeader = false,
+            )
+        }
+        return
+    }
 
     NaraSheet(
         title = title,
@@ -451,7 +499,7 @@ fun NaraAgentsSheet(
                 ) {
                     Icon(
                         imageVector = DsIcons.Back,
-                        contentDescription = "목록으로",
+                        contentDescription = "에이전트 목록으로 돌아가기",
                         tint = tokens.fg2,
                     )
                 }
@@ -487,12 +535,17 @@ fun NaraAgentsSheet(
             if (selectedItem != null) {
                 NaraAgentDetailBody(
                     item = selectedItem,
+                    onBackToList = { selectedId = null },
+                    onClose = onDismiss,
+                    onExpandFullScreen = { expandedFullScreen = true },
                     onStopAgent = onStopAgent,
                     onDismissNotice = onDismissNotice,
+                    onSendInstruction = onSendInstruction,
+                    showInlineHeader = true,
                 )
             } else if (items.isEmpty()) {
                 Text(
-                    text = "실행 중인 에이전트가 없어요.",
+                    text = "작업 중인 에이전트가 없어요.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = tokens.fg3,
                     modifier = Modifier.padding(vertical = AgentFlowSpacing.s3u),
@@ -500,9 +553,9 @@ fun NaraAgentsSheet(
             } else {
                 items.forEachIndexed { index, item ->
                     if (index > 0) {
-                        HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
+                        NaraStraightDivider()
                     }
-                    NaraAgentRow(
+                    NaraActivityAgentRow(
                         item = item,
                         onOpenDetail = { selectedId = item.id },
                         onStopAgent = onStopAgent,
@@ -515,11 +568,12 @@ fun NaraAgentsSheet(
 }
 
 @Composable
-private fun NaraAgentRow(
+fun NaraActivityAgentRow(
     item: NaraAgentRowItem,
-    onOpenDetail: () -> Unit,
-    onStopAgent: ((String) -> Unit)?,
-    onDismissNotice: ((String) -> Unit)?,
+    onOpenDetail: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+    onStopAgent: ((String) -> Unit)? = null,
+    onDismissNotice: ((String) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val dotColor = when (item.status) {
@@ -527,64 +581,107 @@ private fun NaraAgentRow(
         NaraAgentItemStatus.FAILED -> tokens.failed
         NaraAgentItemStatus.DONE, NaraAgentItemStatus.STOPPED -> tokens.fg4
     }
+    val botIdentity = remember(item.botSeed, item.id) {
+        val seed = item.botSeed?.takeIf { it.isNotBlank() } ?: return@remember null
+        BotIdentity.of(seed)
+    }
+    val botState = when (item.status) {
+        NaraAgentItemStatus.RUNNING -> BotCharacterState.WORKING
+        NaraAgentItemStatus.FAILED -> BotCharacterState.BLOCKED
+        NaraAgentItemStatus.DONE, NaraAgentItemStatus.STOPPED -> BotCharacterState.IDLE
+    }
+    val rowClickModifier = if (onOpenDetail != null && item.isNavigable) {
+        Modifier.clickable(role = Role.Button, onClick = onOpenDetail)
+    } else {
+        Modifier
+    }
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
-            .testTag("nara-agent-row-${item.id}"),
-        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+            .padding(start = if (item.parentLabel != null) AgentFlowSpacing.s3u else AgentFlowSpacing.zero)
+            .clip(RoundedCornerShape(AgentFlowRadius.md))
+            .then(rowClickModifier)
+            .testTag(item.rowTestTag),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
     ) {
+        if (!item.parentLabel.isNullOrBlank()) {
+            Text(
+                text = item.parentLabel,
+                style = MaterialTheme.typography.labelSmall,
+                color = tokens.fg3,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .padding(horizontal = AgentFlowSpacing.s2u)
+                    .testTag("session-agent-parent-${item.id}"),
+            )
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = NaraTouchMetrics.rowWithSubtitleMinHeight)
-                .clip(RoundedCornerShape(AgentFlowRadius.md))
-                .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s2u),
+                .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1_5u),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
         ) {
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .heightIn(min = NaraTouchMetrics.touchTarget)
-                    .clip(RoundedCornerShape(AgentFlowRadius.md))
-                    .clickable(role = Role.Button, onClick = onOpenDetail),
+                    .heightIn(min = NaraTouchMetrics.touchTarget),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(AgentFlowSpacing.s4u)
-                        .align(Alignment.Top)
-                        .padding(top = AgentFlowSpacing.s1u),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (item.status == NaraAgentItemStatus.RUNNING) {
-                        Box(
-                            modifier = Modifier
-                                .size(AgentFlowSpacing.s3_5u)
-                                .clip(CircleShape)
-                                .background(tokens.sel, CircleShape),
-                        )
-                    }
+                if (botIdentity != null) {
+                    BotCharacter(
+                        state = botState,
+                        silhouette = botIdentity.silhouette,
+                        hueSlot = botIdentity.hue,
+                        groundColor = tokens.bg,
+                        size = AgentFlowComponentSize.avatarSm,
+                        preset = botIdentity.preset,
+                    )
+                } else {
                     Box(
                         modifier = Modifier
-                            .size(AgentFlowSpacing.s2u)
-                            .clip(CircleShape)
-                            .background(dotColor, CircleShape),
-                    )
+                            .size(AgentFlowSpacing.s4u)
+                            .align(Alignment.Top)
+                            .padding(top = AgentFlowSpacing.s1u),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (item.status == NaraAgentItemStatus.RUNNING) {
+                            Box(
+                                modifier = Modifier
+                                    .size(AgentFlowSpacing.s3_5u)
+                                    .clip(CircleShape)
+                                    .background(tokens.sel, CircleShape),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(AgentFlowSpacing.s2u)
+                                .clip(CircleShape)
+                                .background(dotColor, CircleShape),
+                        )
+                    }
                 }
                 Column(
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
                 ) {
                     Text(
                         text = item.title,
                         style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                         color = tokens.fg,
-                        maxLines = 3,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    val metaText = listOfNotNull(item.meta, item.statusNote)
+                    val distinctBotName = item.botName
+                        ?.takeIf { name ->
+                            name.isNotBlank() &&
+                                name != item.title &&
+                                item.meta?.contains(name) != true
+                        }
+                    val metaText = listOfNotNull(distinctBotName, item.meta, item.statusNote)
                         .filter { it.isNotBlank() }
                         .joinToString(" · ")
                     if (metaText.isNotBlank()) {
@@ -592,8 +689,26 @@ private fun NaraAgentRow(
                             text = metaText,
                             style = MaterialTheme.typography.labelSmall,
                             color = tokens.fg3,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (!item.timeLabel.isNullOrBlank()) {
+                        Text(
+                            text = item.timeLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tokens.fg3,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("session-agent-time-${item.id}"),
+                        )
+                    }
+                    if (item.hasUnobservedChildren) {
+                        Text(
+                            text = "팀원 확인할 수 없음",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tokens.fg3,
+                            modifier = Modifier.testTag("session-agent-unobserved-${item.id}"),
                         )
                     }
                 }
@@ -622,24 +737,26 @@ private fun NaraAgentRow(
                 ) {
                     Icon(
                         imageVector = DsIcons.Stop,
-                        contentDescription = "${item.title} 멈추기",
-                        tint = tokens.fg2,
+                        contentDescription = "${item.title} 중지",
+                        tint = tokens.failed,
                         modifier = Modifier.size(AgentFlowComponentSize.iconMd),
                     )
                 }
             }
-            IconButton(
-                onClick = onOpenDetail,
-                modifier = Modifier
-                    .size(NaraTouchMetrics.touchTarget)
-                    .testTag("nara-agent-detail-${item.id}"),
-            ) {
-                Icon(
-                    imageVector = DsIcons.Chevron,
-                    contentDescription = "${item.title} 상세 보기",
-                    tint = tokens.fg3,
-                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
-                )
+            if (onOpenDetail != null && item.isNavigable) {
+                IconButton(
+                    onClick = onOpenDetail,
+                    modifier = Modifier
+                        .size(NaraTouchMetrics.touchTarget)
+                        .testTag("nara-agent-detail-${item.id}"),
+                ) {
+                    Icon(
+                        imageVector = DsIcons.Chevron,
+                        contentDescription = "${item.title} 상세 보기",
+                        tint = tokens.fg3,
+                        modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                    )
+                }
             }
         }
         item.noticeMessage?.let { message ->
@@ -666,12 +783,71 @@ private fun NaraAgentRow(
 }
 
 @Composable
-private fun NaraAgentDetailBody(
+fun NaraAgentDetailBody(
     item: NaraAgentRowItem,
-    onStopAgent: ((String) -> Unit)?,
-    onDismissNotice: ((String) -> Unit)?,
+    onBackToList: (() -> Unit)? = null,
+    onClose: (() -> Unit)? = null,
+    onExpandFullScreen: (() -> Unit)? = null,
+    onStopAgent: ((String) -> Unit)? = null,
+    onDismissNotice: ((String) -> Unit)? = null,
+    onSendInstruction: ((String, String) -> Unit)? = null,
+    showInlineHeader: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
+    val isRunning = item.status == NaraAgentItemStatus.RUNNING
+    val motionPaused = LocalNaraMotionPaused.current
+    val initialElapsedSec = remember(item.id, item.startedAtEpochMs) {
+        val started = item.startedAtEpochMs
+        if (started != null && started > 0L) {
+            ((System.currentTimeMillis() - started) / 1_000L).coerceAtLeast(0L).toInt()
+        } else {
+            0
+        }
+    }
+    var elapsedSec by remember(item.id, item.startedAtEpochMs, isRunning) { mutableIntStateOf(initialElapsedSec) }
+    var draftText by remember(item.id) { mutableStateOf("") }
+    var instructionNotice by remember(item.id) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(item.id, item.startedAtEpochMs, isRunning, motionPaused) {
+        if (!isRunning || motionPaused) return@LaunchedEffect
+        while (true) {
+            delay(1_000L)
+            val started = item.startedAtEpochMs
+            elapsedSec = if (started != null && started > 0L) {
+                ((System.currentTimeMillis() - started) / 1_000L).coerceAtLeast(0L).toInt()
+            } else {
+                elapsedSec + 1
+            }
+        }
+    }
+
+    val identity = remember(item.botSeed, item.id) {
+        BotIdentity.of(item.botSeed?.takeIf { it.isNotBlank() } ?: item.id)
+    }
+    val botState = when (item.status) {
+        NaraAgentItemStatus.RUNNING -> BotCharacterState.WORKING
+        NaraAgentItemStatus.FAILED -> BotCharacterState.BLOCKED
+        NaraAgentItemStatus.DONE, NaraAgentItemStatus.STOPPED -> BotCharacterState.IDLE
+    }
+    val liveElapsedSubtitle = remember(item.elapsedLabel, item.startedAtEpochMs, item.meta, isRunning, elapsedSec) {
+        val formattedElapsed = when {
+            elapsedSec >= 3600 -> "${elapsedSec / 3600}시간 ${(elapsedSec % 3600) / 60}분"
+            elapsedSec >= 60 -> "${elapsedSec / 60}분 ${elapsedSec % 60}초"
+            else -> "${elapsedSec}초"
+        }
+        when {
+            isRunning && item.startedAtEpochMs != null ->
+                "실행 중 · $formattedElapsed"
+            isRunning && !item.elapsedLabel.isNullOrBlank() && elapsedSec == 0 ->
+                "실행 중 · ${item.elapsedLabel}"
+            isRunning -> {
+                val base = item.elapsedLabel?.takeIf { it.isNotBlank() }?.let { "$it + " }.orEmpty()
+                "실행 중 · ${base}$formattedElapsed"
+            }
+            else -> listOfNotNull(item.elapsedLabel, item.meta).firstOrNull().orEmpty()
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -679,15 +855,128 @@ private fun NaraAgentDetailBody(
             .testTag("nara-agent-detail-view"),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
     ) {
-        Text(
-            text = item.title,
-            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-            color = tokens.fg,
-        )
+        if (showInlineHeader) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("nara-agent-detail-header"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+            ) {
+                BotCharacter(
+                    state = botState,
+                    silhouette = identity.silhouette,
+                    hueSlot = identity.hue,
+                    groundColor = tokens.bg,
+                    size = AgentFlowComponentSize.avatarMd,
+                    preset = identity.preset,
+                    modifier = Modifier.testTag("nara-agent-detail-face"),
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
+                ) {
+                    Text(
+                        text = item.title,
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = tokens.fg,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (liveElapsedSubtitle.isNotBlank()) {
+                        Text(
+                            text = liveElapsedSubtitle,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (isRunning) tokens.running else tokens.fg3,
+                            modifier = Modifier.testTag("nara-agent-detail-elapsed"),
+                        )
+                    }
+                }
+                if (item.isStopping) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                        strokeWidth = AgentFlowBorder.thick,
+                        color = tokens.fg3,
+                    )
+                } else if (item.canStop && onStopAgent != null) {
+                    IconButton(
+                        onClick = { onStopAgent(item.id) },
+                        modifier = Modifier
+                            .size(NaraTouchMetrics.touchTarget)
+                            .clip(CircleShape)
+                            .background(tokens.s2, CircleShape)
+                            .testTag("nara-agent-detail-stop-${item.id}"),
+                    ) {
+                        Icon(
+                            imageVector = DsIcons.Stop,
+                            contentDescription = "중지",
+                            tint = tokens.failed,
+                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                        )
+                    }
+                }
+                if (onExpandFullScreen != null) {
+                    IconButton(
+                        onClick = onExpandFullScreen,
+                        modifier = Modifier
+                            .size(NaraTouchMetrics.touchTarget)
+                            .testTag("nara-agent-detail-expand"),
+                    ) {
+                        Icon(
+                            imageVector = DsIcons.ArrowUpRight,
+                            contentDescription = "전체 열기",
+                            tint = tokens.fg2,
+                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                        )
+                    }
+                }
+            }
+        } else if (item.canStop && onStopAgent != null && !item.isStopping) {
+            SecondaryActionButton(
+                label = "중지",
+                onClick = { onStopAgent(item.id) },
+                icon = DsIcons.Stop,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("nara-agent-detail-stop-${item.id}"),
+            )
+        }
         if (item.detailFields.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                 item.detailFields.forEach { (label, value) ->
                     KeyValueRow(label, value)
+                }
+            }
+        }
+        val combinedLog = item.logLines
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(AgentFlowRadius.md))
+                .background(tokens.s1)
+                .border(AgentFlowBorder.hairline, tokens.line, RoundedCornerShape(AgentFlowRadius.md))
+                .padding(AgentFlowSpacing.s3u)
+                .testTag("nara-agent-detail-log"),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+        ) {
+            Text(
+                text = "실시간 작업 기록",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = tokens.fg3,
+            )
+            if (combinedLog.isEmpty()) {
+                Text(
+                    text = if (isRunning) "작업 기록을 수신하고 있어요." else "기록된 작업 로그가 없어요.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.fg3,
+                )
+            } else {
+                combinedLog.forEach { line ->
+                    Text(
+                        text = line,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.fg2,
+                    )
                 }
             }
         }
@@ -707,15 +996,6 @@ private fun NaraAgentDetailBody(
                     color = tokens.fg2,
                 )
             }
-        } else if (item.canStop && onStopAgent != null) {
-            SecondaryActionButton(
-                label = "멈추기",
-                onClick = { onStopAgent(item.id) },
-                icon = DsIcons.Stop,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("nara-agent-detail-stop-${item.id}"),
-            )
         }
         item.noticeMessage?.let { message ->
             NoticeBox(
@@ -729,6 +1009,55 @@ private fun NaraAgentDetailBody(
                     onClick = { onDismissNotice(item.id) },
                 )
             }
+        }
+        if (isRunning && item.canInstruct && onSendInstruction != null) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("nara-agent-detail-composer"),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+            ) {
+                instructionNotice?.let { note ->
+                    Text(
+                        text = note,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.fg3,
+                    )
+                }
+                OutlinedTextField(
+                    value = draftText,
+                    onValueChange = { draftText = it },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("nara-agent-detail-command-input"),
+                    placeholder = {
+                        Text("${item.botName ?: "에이전트"}에게 추가 지시")
+                    },
+                    singleLine = true,
+                )
+                PrimaryActionButton(
+                    label = "보내기",
+                    onClick = {
+                        val trimmed = draftText.trim()
+                        if (trimmed.isNotEmpty()) {
+                            onSendInstruction(item.id, trimmed)
+                            draftText = ""
+                            instructionNotice = "지시 전송을 요청했어요."
+                        }
+                    },
+                    enabled = draftText.trim().isNotEmpty(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("nara-agent-detail-command-send"),
+                )
+            }
+        } else {
+            Text(
+                text = "관찰 전용 · 작업 기록만 볼 수 있어요.",
+                style = MaterialTheme.typography.labelMedium,
+                color = tokens.fg3,
+                modifier = Modifier.testTag("nara-agent-detail-readonly-note"),
+            )
         }
     }
 }

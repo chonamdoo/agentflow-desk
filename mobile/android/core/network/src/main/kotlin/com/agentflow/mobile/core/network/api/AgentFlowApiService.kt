@@ -472,6 +472,14 @@ interface AgentFlowApiService {
         @Query("item") itemId: String,
     ): Response<SessionWindowResponseDto>
 
+    @GET("/api/sessions/{id}/snapshot")
+    suspend fun getSessionEarlierTurns(
+        @Path("id") sessionId: String,
+        @Query("turns") turns: Int = 20,
+        @Query("before") beforeTurnId: String? = null,
+        @Query("countEarlier") countEarlier: Boolean = true,
+    ): Response<SessionWindowResponseDto>
+
     @GET("/api/sessions/{id}/queue")
     suspend fun getSessionQueue(
         @Path("id") sessionId: String,

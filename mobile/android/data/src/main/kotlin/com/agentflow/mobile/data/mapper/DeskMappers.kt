@@ -1607,9 +1607,13 @@ object DeskMappers {
         val adjacent = onlyOneOlderTurn ||
             (older.isNotEmpty() && dto.items.minOfOrNull { it.position } == older.maxOf { it.position } + 1)
         val skipsTurns = !adjacent && detail.messages.any { it.messageId !in recent }
+        val oldestTurnId = dto.turns.firstOrNull { it.id.isNotBlank() }?.id
+            ?: dto.items.firstOrNull { it.turnId.isNotBlank() }?.turnId
         return detail.copy(
             resumesAtMessageId = if (skipsTurns) detail.messages.firstOrNull { it.messageId in recent }?.messageId else null,
             hasEarlierTurns = dto.hasMoreTurns && !onlyOneOlderTurn,
+            earlierTurnsCount = dto.earlierTurns.coerceAtLeast(0),
+            oldestTurnId = oldestTurnId,
         )
     }
 

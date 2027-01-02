@@ -46,6 +46,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -253,6 +254,15 @@ fun PairingScreen(
                     item { SecondaryActionButton("새 QR 읽기", actions.onRestart, Modifier.fillMaxWidth()) }
                 } else {
                     item { PrimaryActionButton("새 QR 읽기", actions.onRestart, Modifier.fillMaxWidth()) }
+                }
+                item {
+                    SecondaryActionButton(
+                        label = "주소 수정",
+                        onClick = actions.onRestart,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("pairing-failed-edit-address"),
+                    )
                 }
             }
         }

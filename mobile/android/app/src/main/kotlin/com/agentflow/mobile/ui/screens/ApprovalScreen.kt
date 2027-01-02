@@ -38,9 +38,11 @@ import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsC
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
+import com.agentflow.mobile.core.designsystem.components.nara.NaraApprovalWarning
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAskCard
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
+import com.agentflow.mobile.core.designsystem.components.nara.buildUnifiedApprovalWarningModel
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PhasedActionButton
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
@@ -163,8 +165,17 @@ fun ApprovalPanel(
                 OutboundSendPreviewCard(preview = preview)
             }
         }
+        val unifiedApprovalWarning = buildUnifiedApprovalWarningModel(
+            requestId = item.approvalId,
+            securityWarning = if (descriptor.tainted) "외부 입력이 포함돼 내용 확인이 필요합니다." else null,
+            inspectedTexts = listOf(descriptor.target, item.botProseNote, item.sendPreview?.bodyPreview),
+            testTag = "approval-detail-warning-${item.approvalId}",
+        )
+        if (unifiedApprovalWarning != null) {
+            NaraApprovalWarning(model = unifiedApprovalWarning)
+        }
         if (item.botProseNote.isNotBlank()) {
-            BotProseCard(text = item.botProseNote)
+            BotProseCard(text = com.agentflow.mobile.core.model.HiddenCharScanner.scan(item.botProseNote).escapedText)
         }
         if ((!canAct && (decides || offersSend(item, sendCard))) || (!canCheck && offersCheck(sendCard))) {
             val blockReason = when {

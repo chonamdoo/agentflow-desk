@@ -648,6 +648,23 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     sessionSchedulesAvailable = com.agentflow.mobile.data.mapper.SessionOverviewMapper.isSessionSchedulesAvailable(snapBody.capabilities),
                     sessionsHandoffAvailable = DeskMappers.isSessionsHandoffAvailable(snapBody.capabilities),
                     sessionsAgentsAvailable = SessionOverviewMapper.isSessionAgentsAvailable(snapBody.capabilities),
+                    remoteEncryptedAvailable = com.agentflow.mobile.core.network.remote.RemoteContinuityAvailabilityGate
+                        .isCapabilityAvailable(
+                            schema = snapBody.capabilities?.schema,
+                            itemState = snapBody.capabilities?.items
+                                ?.get(com.agentflow.mobile.core.network.remote.REMOTE_ENCRYPTED_CAPABILITY_ID)
+                                ?.state,
+                        ),
+                    remoteEncryptedState = snapBody.capabilities
+                        ?.takeIf { it.schema == com.agentflow.mobile.core.network.remote.REMOTE_CAPABILITIES_SCHEMA }
+                        ?.items
+                        ?.get(com.agentflow.mobile.core.network.remote.REMOTE_ENCRYPTED_CAPABILITY_ID)
+                        ?.state,
+                    remoteEncryptedReason = snapBody.capabilities
+                        ?.takeIf { it.schema == com.agentflow.mobile.core.network.remote.REMOTE_CAPABILITIES_SCHEMA }
+                        ?.items
+                        ?.get(com.agentflow.mobile.core.network.remote.REMOTE_ENCRYPTED_CAPABILITY_ID)
+                        ?.reason,
                 ),
             )
         } catch (ce: CancellationException) {

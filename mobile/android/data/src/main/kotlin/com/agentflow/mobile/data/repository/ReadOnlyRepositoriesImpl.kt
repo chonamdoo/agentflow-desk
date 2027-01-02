@@ -797,6 +797,23 @@ class ProjectSessionRepositoryImpl @Inject constructor(
         withLinkedCardState(api, sessionCache, DeskMappers.mapSessionWindow(body, sessionId, queuedMessages))
     }
 
+    override suspend fun loadEarlierTurns(
+        sessionId: String,
+        beforeTurnId: String?,
+        turns: Int,
+    ): Result<ProjectSessionDetail> = runSuspendCatching {
+        hostRepository.requireHost()
+        val body = sessionBody(
+            api.getSessionEarlierTurns(
+                sessionId = sessionId,
+                turns = turns.coerceIn(1, 50),
+                beforeTurnId = beforeTurnId?.takeIf { it.isNotBlank() },
+                countEarlier = true,
+            ),
+        )
+        DeskMappers.mapSessionWindow(body, sessionId)
+    }
+
     override suspend fun loadWorktreeConflicts(
         projectId: String,
         sessionId: String,

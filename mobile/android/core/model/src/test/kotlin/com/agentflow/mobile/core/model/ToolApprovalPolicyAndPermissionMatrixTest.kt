@@ -1,6 +1,9 @@
 package com.agentflow.mobile.core.model
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -82,5 +85,80 @@ class ToolApprovalPolicyAndPermissionMatrixTest {
         assertTrue(ParityPermissionPolicy.hasSupportedReviewFloorKit(listOf("afdesk/6")))
         assertTrue(ParityPermissionPolicy.hasSupportedReviewFloorKit(listOf("afdesk/9")))
         assertFalse(ParityPermissionPolicy.hasSupportedReviewFloorKit(listOf("afdesk/1", "af.parallel_review")))
+
+        val hidden = HiddenCharScanner.scan("ls\u202E<U+202E>\u200B")
+        assertEquals(2, hidden.count)
+        assertEquals(listOf("<U+202E>", "<U+200B>"), hidden.distinctCodes)
+        assertEquals("ls<U+202E><U+202E><U+200B>", hidden.escapedText)
+
+        val droppedSame = DroppedModelsSummary(
+            count = 3,
+            entries = listOf(
+                DroppedModelEntry(id = "m1", provider = "provider-a", reason = DroppedModelsSummary.UNREADABLE_REASON_KO),
+                DroppedModelEntry(id = "m2", provider = "provider-a", reason = DroppedModelsSummary.UNREADABLE_REASON_KO),
+                DroppedModelEntry(id = "m3", provider = null, reason = DroppedModelsSummary.UNREADABLE_REASON_KO),
+            ),
+            byProvider = mapOf("provider-a" to 2),
+        )
+        assertEquals(
+            "목록에서 빠진 모델 2개 · 제공자 미확인 1개 · ${DroppedModelsSummary.UNREADABLE_REASON_KO}",
+            droppedSame.pickerNoticeLineKo("provider-a"),
+        )
+
+        assertEquals(
+            "서울 서버 · 87fd36",
+            U19HostDisplayFormatter.formatHostLabel("서울 서버", "87fd36abc", listOf("서울 서버", "서울 서버")),
+        )
+        val unsupportedGate = U19RemoteWriteGate.evaluate(
+            hasHost = true,
+            isOnline = true,
+            authExpired = false,
+            scope = "mobile:standard",
+            hostMode = HostMode.NORMAL,
+            remoteEncryptedAvailable = false,
+        )
+        assertFalse(unsupportedGate.allowed)
+        assertEquals(U19HostAvailabilityKind.UNSUPPORTED, unsupportedGate.availability)
+        val offlineGate = U19RemoteWriteGate.evaluate(
+            hasHost = true,
+            isOnline = false,
+            authExpired = false,
+            scope = "mobile:standard",
+            hostMode = HostMode.NORMAL,
+            remoteEncryptedAvailable = true,
+        )
+        assertFalse(offlineGate.allowed)
+        assertEquals(U19HostAvailabilityKind.OFFLINE, offlineGate.availability)
+        val unauthGate = U19RemoteWriteGate.evaluate(
+            hasHost = true,
+            isOnline = true,
+            authExpired = true,
+            scope = "mobile:standard",
+            hostMode = HostMode.NORMAL,
+            remoteEncryptedAvailable = true,
+        )
+        assertFalse(unauthGate.allowed)
+        assertEquals(U19HostAvailabilityKind.UNAUTHENTICATED, unauthGate.availability)
+        val readiness = U19ReadinessClassifier.classify(
+            hasHost = true,
+            isOnline = true,
+            authExpired = false,
+            hostMode = HostMode.NORMAL,
+            setupFetchFailed = false,
+            setupCompleted = false,
+        )
+        assertEquals(U19ReadinessStep.SETUP_INCOMPLETE, readiness.step)
+        val readinessMissingCli = U19ReadinessClassifier.classify(
+            hasHost = true,
+            isOnline = true,
+            authExpired = false,
+            hostMode = HostMode.NORMAL,
+            setupFetchFailed = false,
+            setupCompleted = true,
+            providerEnabled = true,
+            cliRunnable = false,
+        )
+        assertEquals(U19ReadinessStep.CLI_MISSING_OR_BROKEN, readinessMissingCli.step)
+        assertEquals("미설치", readinessMissingCli.headlineKo)
     }
 }

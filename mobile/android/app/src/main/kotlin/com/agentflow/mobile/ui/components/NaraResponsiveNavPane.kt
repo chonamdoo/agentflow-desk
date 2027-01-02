@@ -31,8 +31,12 @@ import androidx.compose.ui.text.font.FontWeight
 import com.agentflow.mobile.core.designsystem.components.BrandLogo
 import com.agentflow.mobile.core.designsystem.components.nara.NaraPinnedSectionHeader
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraStraightDivider
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.components.nara.NaraUpdateNoticeDot
+import com.agentflow.mobile.core.designsystem.components.nara.NaraUsageFooterIndicator
+import com.agentflow.mobile.core.designsystem.components.nara.NaraUsageFooterKind
+import com.agentflow.mobile.core.designsystem.components.nara.NaraUsageFooterState
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
@@ -67,6 +71,7 @@ internal fun NaraResponsiveNavPane(
     onToggleSessionPin: ((ProjectSessionSummary, Boolean) -> Unit)? = null,
     pinEnabled: Boolean = true,
     updateNoticeLabel: String? = null,
+    usageFooterState: NaraUsageFooterState = NaraUsageFooterState(NaraUsageFooterKind.NORMAL, null),
 ) {
     val tokens = AgentFlowTokens.colors
     var pinnedExpanded by rememberSaveable { mutableStateOf(true) }
@@ -282,7 +287,7 @@ internal fun NaraResponsiveNavPane(
                 }
             }
             Spacer(Modifier.padding(top = AgentFlowSpacing.s2u))
-            HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
+            NaraStraightDivider()
             NaraRow(
                 title = "알림",
                 trailing = unreadCount.takeIf { it > 0 }?.toString(),
@@ -292,17 +297,9 @@ internal fun NaraResponsiveNavPane(
                     onCloseDrawer()
                 },
             )
-            NaraRow(
-                title = "사용량",
-                onClick = {
-                    onOpenUsage()
-                    onCloseDrawer()
-                },
-                modifier = Modifier.testTag("nav-pane-usage-row"),
-            )
             Spacer(Modifier.padding(bottom = AgentFlowSpacing.s2u))
         }
-        HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
+        NaraStraightDivider(testTag = "nav-pane-footer-divider")
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -310,14 +307,46 @@ internal fun NaraResponsiveNavPane(
                 .testTag("nav-pane-fixed-settings-footer"),
             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
         ) {
+            NaraRow(
+                title = "사용량",
+                trailingContent = if (usageFooterState.isVisible) {
+                    { NaraUsageFooterIndicator(state = usageFooterState) }
+                } else {
+                    null
+                },
+                onClick = {
+                    onOpenUsage()
+                    onCloseDrawer()
+                },
+                modifier = Modifier.testTag("nav-pane-usage-row"),
+            )
             val settingsNotice = updateNoticeLabel?.takeIf {
                 it.isNotBlank() && activeKey !is AppDestination.Settings && activeKey != AppDestination.AppUpdates
             }
+            val cliBadgeLabel = settingsNotice?.takeIf { it.contains("CLI", ignoreCase = true) }?.let { "CLI" }
             NaraRow(
                 title = "설정",
                 selected = activeKey is AppDestination.Settings,
-                trailingContent = settingsNotice?.let {
-                    { NaraUpdateNoticeDot(testTag = "nav-pane-settings-update-dot") }
+                trailingContent = settingsNotice?.let { notice ->
+                    {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                        ) {
+                            if (cliBadgeLabel != null) {
+                                Text(
+                                    text = cliBadgeLabel,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = tokens.amb,
+                                    modifier = Modifier.testTag("nav-pane-settings-cli-label"),
+                                )
+                            }
+                            NaraUpdateNoticeDot(
+                                label = notice,
+                                testTag = "nav-pane-settings-update-dot",
+                            )
+                        }
+                    }
                 },
                 onClick = {
                     onOpenDestination(AppDestination.Settings())

@@ -31,6 +31,11 @@ import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
+import com.agentflow.mobile.core.designsystem.components.nara.NaraApprovalWarning
+import com.agentflow.mobile.core.designsystem.components.nara.NaraConfirmDanger
+import com.agentflow.mobile.core.designsystem.components.nara.NaraConfirmDangerItem
+import com.agentflow.mobile.core.designsystem.components.nara.NaraConfirmDangerModel
+import com.agentflow.mobile.core.designsystem.components.nara.buildUnifiedApprovalWarningModel
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -133,16 +138,18 @@ internal fun ToolApprovalSecurityWarningBanner(
     warning: String?,
     modifier: Modifier = Modifier,
     testTag: String = "tool-approval-security-warning",
+    requestId: String = "tool-approval",
+    inspectedTexts: List<String?> = emptyList(),
 ) {
-    val clean = SecurityWarningText.normalizePlainText(warning) ?: return
-    NoticeBox(
-        title = "보안 경고",
-        body = clean,
-        icon = DsIcons.Warning,
-        tone = NoticeTone.DANGER,
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag(testTag),
+    val model = buildUnifiedApprovalWarningModel(
+        requestId = requestId,
+        securityWarning = warning,
+        inspectedTexts = inspectedTexts,
+        testTag = testTag,
+    ) ?: return
+    NaraApprovalWarning(
+        model = model,
+        modifier = modifier,
     )
 }
 
@@ -238,11 +245,15 @@ fun SessionToolApprovalsSection(
                 Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u)) {
                     Text(approval.toolName, style = MaterialTheme.typography.titleSmall, color = tokens.fg)
                     StatusPill("위험: ${approval.riskLevel.wire}", tone)
-                    ToolApprovalSecurityWarningBanner(warning = approval.securityWarning)
-                    KeyValueRow("제공자", approval.provider)
                     val inputSummary = approval.toolInput?.toString()?.takeIf { it.isNotBlank() } ?: "입력 없음"
+                    ToolApprovalSecurityWarningBanner(
+                        warning = approval.securityWarning,
+                        requestId = approval.approvalId,
+                        inspectedTexts = listOf(approval.toolName, inputSummary),
+                    )
+                    KeyValueRow("제공자", approval.provider)
                     Text(
-                        inputSummary,
+                        com.agentflow.mobile.core.model.HiddenCharScanner.scan(inputSummary).escapedText,
                         style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                         color = tokens.fg2,
                         modifier = Modifier.testTag("tool-approval-input-${approval.approvalId}"),
@@ -270,18 +281,27 @@ fun SessionToolApprovalsSection(
                             )
                         }
                     }
-                    PrimaryActionButton(
-                        label = "승인",
-                        onClick = { pendingDecision = approval to "approve" },
-                        enabled = canApprove && !busy,
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                    )
-                    SecondaryActionButton(
-                        label = "거절",
-                        onClick = { pendingDecision = approval to "deny" },
-                        enabled = canDeny && !busy,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                    ) {
+                        SecondaryActionButton(
+                            label = "거절",
+                            onClick = { pendingDecision = approval to "deny" },
+                            enabled = canDeny && !busy,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("tool-approval-deny-${approval.approvalId}"),
+                        )
+                        PrimaryActionButton(
+                            label = "승인",
+                            onClick = { pendingDecision = approval to "approve" },
+                            enabled = canApprove && !busy,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("tool-approval-approve-${approval.approvalId}"),
+                        )
+                    }
                 }
             }
         }
@@ -289,48 +309,31 @@ fun SessionToolApprovalsSection(
     pendingDecision?.takeIf { (asked, _) -> state.toolApprovals.any { it.approvalId == asked.approvalId } }?.let { (approval, decision) ->
         val isApprove = decision == "approve"
         val inputText = approval.toolInput?.toString()?.takeIf { it.isNotBlank() } ?: "입력 없음"
-        NaraAlert(
-            onDismissRequest = { pendingDecision = null },
-            title = {
-                Text(
-                    if (isApprove) "도구 실행을 승인할까요?" else "도구 실행을 거절할까요?",
-                    modifier = Modifier.semantics { heading() },
-                )
+        val escapedInput = com.agentflow.mobile.core.model.HiddenCharScanner.scan(inputText).escapedText
+        NaraConfirmDanger(
+            model = NaraConfirmDangerModel(
+                title = if (isApprove) "도구 실행을 승인할까요?" else "도구 실행을 거절할까요?",
+                items = listOf(
+                    NaraConfirmDangerItem("도구", approval.toolName),
+                    NaraConfirmDangerItem("제공자", approval.provider),
+                    NaraConfirmDangerItem("위험 등급", approval.riskLevel.wire),
+                ),
+                warningModel = buildUnifiedApprovalWarningModel(
+                    requestId = "${approval.approvalId}:confirm",
+                    securityWarning = approval.securityWarning,
+                    inspectedTexts = listOf(approval.toolName, inputText),
+                    testTag = "tool-approval-confirm-warning",
+                ),
+                codePreview = escapedInput,
+                confirmLabel = if (isApprove) "승인 실행" else "거절 실행",
+                cancelLabel = "취소",
+                testTag = "tool-approval-confirm",
+            ),
+            onConfirm = {
+                pendingDecision = null
+                onDecide(approval, decision)
             },
-            text = {
-                Column(
-                    modifier = Modifier
-                        .heightIn(max = AgentFlowComponentSize.composerPanel)
-                        .verticalScroll(rememberScrollState())
-                        .testTag("tool-approval-confirm-scroll"),
-                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-                ) {
-                    KeyValueRow("도구", approval.toolName)
-                    KeyValueRow("제공자", approval.provider)
-                    KeyValueRow("위험 등급", approval.riskLevel.wire)
-                    ToolApprovalSecurityWarningBanner(warning = approval.securityWarning)
-                    Text(
-                        inputText,
-                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                        color = tokens.fg2,
-                    )
-                }
-            },
-            confirmButton = {
-                PrimaryActionButton(
-                    label = if (isApprove) "승인 실행" else "거절 실행",
-                    onClick = {
-                        pendingDecision = null
-                        onDecide(approval, decision)
-                    },
-                )
-            },
-            dismissButton = {
-                SecondaryActionButton(
-                    label = "취소",
-                    onClick = { pendingDecision = null },
-                )
-            },
+            onCancel = { pendingDecision = null },
         )
     }
 }
@@ -390,12 +393,16 @@ fun GlobalToolApprovalsSection(
                 Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u)) {
                     Text(approval.toolName, style = MaterialTheme.typography.titleSmall, color = tokens.fg)
                     StatusPill("위험: ${approval.riskLevel.wire}", tone)
-                    ToolApprovalSecurityWarningBanner(warning = approval.securityWarning)
+                    val inputSummary = approval.toolInput?.toString()?.takeIf { it.isNotBlank() } ?: "입력 없음"
+                    ToolApprovalSecurityWarningBanner(
+                        warning = approval.securityWarning,
+                        requestId = approval.approvalId,
+                        inspectedTexts = listOf(approval.toolName, inputSummary),
+                    )
                     KeyValueRow("제공자", approval.provider)
                     KeyValueRow("대화", approval.sessionId)
-                    val inputSummary = approval.toolInput?.toString()?.takeIf { it.isNotBlank() } ?: "입력 없음"
                     Text(
-                        inputSummary,
+                        com.agentflow.mobile.core.model.HiddenCharScanner.scan(inputSummary).escapedText,
                         style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                         color = tokens.fg2,
                     )
@@ -413,18 +420,23 @@ fun GlobalToolApprovalsSection(
                             color = tokens.fg3,
                         )
                     }
-                    PrimaryActionButton(
-                        label = "승인",
-                        onClick = { pendingDecision = approval to "approve" },
-                        enabled = canApprove && !busy,
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                    )
-                    SecondaryActionButton(
-                        label = "거절",
-                        onClick = { pendingDecision = approval to "deny" },
-                        enabled = canDeny && !busy,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                    ) {
+                        SecondaryActionButton(
+                            label = "거절",
+                            onClick = { pendingDecision = approval to "deny" },
+                            enabled = canDeny && !busy,
+                            modifier = Modifier.weight(1f),
+                        )
+                        PrimaryActionButton(
+                            label = "승인",
+                            onClick = { pendingDecision = approval to "approve" },
+                            enabled = canApprove && !busy,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                     if (onOpenSession != null) {
                         TextButton(onClick = { onOpenSession(approval.sessionId) }, modifier = Modifier.fillMaxWidth()) {
                             Text("대화 열기")
@@ -437,42 +449,32 @@ fun GlobalToolApprovalsSection(
     pendingDecision?.takeIf { (asked, _) -> approvals.any { it.approvalId == asked.approvalId } }?.let { (approval, decision) ->
         val isApprove = decision == "approve"
         val inputText = approval.toolInput?.toString()?.takeIf { it.isNotBlank() } ?: "입력 없음"
-        NaraAlert(
-            onDismissRequest = { pendingDecision = null },
-            title = {
-                Text(
-                    if (isApprove) "도구 실행을 승인할까요?" else "도구 실행을 거절할까요?",
-                    modifier = Modifier.semantics { heading() },
-                )
+        val escapedInput = com.agentflow.mobile.core.model.HiddenCharScanner.scan(inputText).escapedText
+        NaraConfirmDanger(
+            model = NaraConfirmDangerModel(
+                title = if (isApprove) "도구 실행을 승인할까요?" else "도구 실행을 거절할까요?",
+                items = listOf(
+                    NaraConfirmDangerItem("대화", approval.sessionId),
+                    NaraConfirmDangerItem("도구", approval.toolName),
+                    NaraConfirmDangerItem("제공자", approval.provider),
+                    NaraConfirmDangerItem("위험 등급", approval.riskLevel.wire),
+                ),
+                warningModel = buildUnifiedApprovalWarningModel(
+                    requestId = "${approval.approvalId}:global-confirm",
+                    securityWarning = approval.securityWarning,
+                    inspectedTexts = listOf(approval.toolName, inputText),
+                    testTag = "global-tool-approval-confirm-warning",
+                ),
+                codePreview = escapedInput,
+                confirmLabel = if (isApprove) "승인 실행" else "거절 실행",
+                cancelLabel = "취소",
+                testTag = "global-tool-approval-confirm",
+            ),
+            onConfirm = {
+                pendingDecision = null
+                onDecide(approval, decision)
             },
-            text = {
-                Column(
-                    modifier = Modifier
-                        .heightIn(max = AgentFlowComponentSize.composerPanel)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-                ) {
-                    KeyValueRow("대화", approval.sessionId)
-                    KeyValueRow("도구", approval.toolName)
-                    KeyValueRow("제공자", approval.provider)
-                    KeyValueRow("위험 등급", approval.riskLevel.wire)
-                    ToolApprovalSecurityWarningBanner(warning = approval.securityWarning)
-                    Text(
-                        inputText,
-                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                        color = tokens.fg2,
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    pendingDecision = null
-                    onDecide(approval, decision)
-                }) { Text(if (isApprove) "승인 실행" else "거절 실행") }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingDecision = null }) { Text("취소") }
-            },
+            onCancel = { pendingDecision = null },
         )
     }
 }

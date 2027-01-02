@@ -44,14 +44,26 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.components.nara.NaraActivityAgentRow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAgentDetailBody
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAgentItemStatus
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAgentRowItem
+import com.agentflow.mobile.core.designsystem.components.nara.NaraConfirmDanger
+import com.agentflow.mobile.core.designsystem.components.nara.NaraConfirmDangerItem
+import com.agentflow.mobile.core.designsystem.components.nara.NaraConfirmDangerModel
 import com.agentflow.mobile.core.designsystem.components.nara.NaraFlow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraFlowStep
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraOut
+import com.agentflow.mobile.core.designsystem.components.nara.NaraOverlay
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
+import com.agentflow.mobile.core.designsystem.components.nara.NaraStraightDivider
+import com.agentflow.mobile.core.designsystem.components.nara.NaraThreadScheduleRow
+import com.agentflow.mobile.core.designsystem.components.nara.NaraThreadScheduleRowModel
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
+import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
@@ -72,6 +84,7 @@ import com.agentflow.mobile.core.model.SessionOverviewFormatter
 import com.agentflow.mobile.core.model.SessionScheduleDraft
 import com.agentflow.mobile.core.model.SessionScheduleItem
 import com.agentflow.mobile.core.model.SessionSchedulesSnapshot
+import com.agentflow.mobile.core.model.U19HostDisplayFormatter
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -125,10 +138,16 @@ fun OverviewHostSwitcherSheet(
                 .testTag("overview-host-switcher-sheet"),
             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
         ) {
+            val allNames = profiles.map { executionHostLabel(it) }
             profiles.forEach { profile ->
                 val isCurrent = profile.id == activeHostId
+                val label = U19HostDisplayFormatter.formatHostLabel(
+                    name = executionHostLabel(profile),
+                    hostId = profile.id,
+                    allNames = allNames,
+                )
                 NaraRow(
-                    title = executionHostLabel(profile),
+                    title = label,
                     subtitle = profile.baseUrl,
                     selected = isCurrent,
                     trailing = if (isBusy && !isCurrent) "전환 중" else if (isCurrent) "선택됨" else null,
@@ -538,7 +557,13 @@ fun SessionSchedulesSheet(
                     }
                 }
             }
-            if (!errorMessage.isNullOrBlank()) {
+            val duplicateGlobalPauseError = !snapshot.automationsEnabled &&
+                !errorMessage.isNullOrBlank() &&
+                (errorMessage.contains("자동화", ignoreCase = true) ||
+                    errorMessage.contains("일시중지", ignoreCase = true) ||
+                    errorMessage.contains("멈춰", ignoreCase = true) ||
+                    errorMessage.contains("중지", ignoreCase = true))
+            if (!errorMessage.isNullOrBlank() && !duplicateGlobalPauseError) {
                 NaraNote(
                     title = errorTitle?.takeIf { it.isNotBlank() } ?: "자동화 요청을 처리하지 못했어요",
                     reason = errorMessage,
@@ -551,9 +576,24 @@ fun SessionSchedulesSheet(
             }
             if (!snapshot.automationsEnabled) {
                 NaraNote(
-                    title = "자동화가 잠시 멈춰 있어요",
-                    reason = "전체 자동화가 일시중지 상태라 새 예약 실행이 보류돼요.",
-                    isError = false,
+                    title = if (duplicateGlobalPauseError) {
+                        errorTitle?.takeIf { it.isNotBlank() } ?: "자동화가 잠시 멈춰 있어요"
+                    } else {
+                        "자동화가 잠시 멈춰 있어요"
+                    },
+                    reason = if (duplicateGlobalPauseError && !errorMessage.isNullOrBlank()) {
+                        errorMessage
+                    } else {
+                        "전체 자동화가 일시중지 상태라 새 예약 실행이 보류돼요."
+                    },
+                    isError = duplicateGlobalPauseError,
+                    modifier = Modifier.testTag(
+                        if (duplicateGlobalPauseError) {
+                            "overview-schedules-error"
+                        } else {
+                            "overview-schedules-global-pause"
+                        },
+                    ),
                 )
             } else if (canStopOrDeleteOnly) {
                 NaraNote(
@@ -697,105 +737,80 @@ fun SessionSchedulesSheet(
                     }
                 }
             }
-            snapshot.schedules.forEach { item ->
+            var pendingDeleteSchedule by remember { mutableStateOf<SessionScheduleItem?>(null) }
+            snapshot.schedules.forEachIndexed { index, item ->
+                if (index > 0) {
+                    NaraStraightDivider()
+                }
                 val isBusy = busyId != null
-                val nextRunText = item.nextRunsMs.firstOrNull()?.let { formatScheduleRunTime(it, item.timezone) }.orEmpty()
-                val summaryLine = buildList {
+                val nextRunsFormatted = item.nextRunsMs.take(3)
+                    .map { formatScheduleRunTime(it, item.timezone) }
+                    .filter { it.isNotEmpty() }
+                val nextRunText = nextRunsFormatted.firstOrNull().orEmpty()
+                val statusSummary = buildList {
                     if (item.cadenceSummary.isNotBlank()) add(item.cadenceSummary)
-                    if (item.isPaused) add("꺼짐") else if (nextRunText.isNotEmpty()) add("다음 $nextRunText")
+                    when {
+                        item.isPaused -> add("꺼짐")
+                        !snapshot.automationsEnabled -> add("전체 자동화 꺼짐")
+                        nextRunText.isNotEmpty() -> add("다음 $nextRunText")
+                        else -> add("활성")
+                    }
                 }.joinToString(" · ")
                 val autonomyDisplay = SessionOverviewFormatter.formatScheduleAutonomy(item.autonomy)
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(cardShape)
-                        .background(tokens.s1, cardShape)
-                        .border(AgentFlowBorder.hairline, tokens.line, cardShape)
-                        .padding(AgentFlowSpacing.s3u)
-                        .testTag("schedule-item-${item.id}"),
-                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = item.title,
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = tokens.fg,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Text(
-                            text = if (item.isPaused) "일시정지" else "활성",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (item.isPaused) tokens.fg3 else tokens.running,
-                        )
-                    }
-                    if (summaryLine.isNotEmpty()) {
-                        Text(
-                            text = summaryLine,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = tokens.fg3,
-                        )
-                    }
-                    if (autonomyDisplay != null) {
-                        Text(
-                            text = "권한 · $autonomyDisplay",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = tokens.fg3,
-                        )
-                    }
-                    val canRun = "run" in item.allowedActions
-                    val canPause = "pause" in item.allowedActions
-                    val canResume = "resume" in item.allowedActions
-                    val canDelete = "delete" in item.allowedActions
-                    if ((canRun || canPause || canResume || canDelete) && item.revision.isNotBlank()) {
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u, Alignment.End),
-                            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
-                        ) {
-                            if (canRun) {
-                                ScheduleInlineAction(
-                                    label = "지금 실행",
-                                    color = tokens.running,
-                                    enabled = !isBusy,
-                                    onClick = { onRunScheduleNow(item) },
-                                    modifier = Modifier.testTag("schedule-run-${item.id}"),
-                                )
-                            }
-                            if (canPause) {
-                                ScheduleInlineAction(
-                                    label = "일시정지",
-                                    color = tokens.fg2,
-                                    enabled = !isBusy,
-                                    onClick = { onPauseSchedule(item) },
-                                    modifier = Modifier.testTag("schedule-pause-${item.id}"),
-                                )
-                            } else if (canResume) {
-                                ScheduleInlineAction(
-                                    label = "다시 켜기",
-                                    color = tokens.fg2,
-                                    enabled = !isBusy,
-                                    onClick = { onResumeSchedule(item) },
-                                    modifier = Modifier.testTag("schedule-resume-${item.id}"),
-                                )
-                            }
-                            if (canDelete) {
-                                ScheduleInlineAction(
-                                    label = "삭제",
-                                    color = tokens.failed,
-                                    enabled = !isBusy,
-                                    onClick = { onDeleteSchedule(item) },
-                                    modifier = Modifier.testTag("schedule-delete-${item.id}"),
-                                )
+                val canRun = "run" in item.allowedActions && item.revision.isNotBlank()
+                val canPause = "pause" in item.allowedActions && item.revision.isNotBlank()
+                val canResume = "resume" in item.allowedActions && item.revision.isNotBlank()
+                val canDelete = "delete" in item.allowedActions && item.revision.isNotBlank()
+                NaraThreadScheduleRow(
+                    model = NaraThreadScheduleRowModel(
+                        scheduleId = item.id,
+                        name = item.title,
+                        statusSummary = statusSummary,
+                        enabled = !item.isPaused,
+                        autonomyLabel = autonomyDisplay,
+                        timezoneLabel = item.timezone.takeIf { it.isNotBlank() },
+                        nextRuns = nextRunsFormatted,
+                        canEdit = false,
+                        canRunNow = canRun,
+                        canToggle = canPause || canResume,
+                        canDelete = canDelete,
+                        isBusy = isBusy,
+                    ),
+                    onRunNow = if (canRun) { { onRunScheduleNow(item) } } else null,
+                    onToggleEnabled = if (canPause || canResume) {
+                        { enabled ->
+                            if (enabled && canResume) {
+                                onResumeSchedule(item)
+                            } else if (!enabled && canPause) {
+                                onPauseSchedule(item)
                             }
                         }
-                    }
-                }
+                    } else {
+                        null
+                    },
+                    onDelete = if (canDelete) { { pendingDeleteSchedule = item } } else null,
+                )
+            }
+            pendingDeleteSchedule?.let { target ->
+                NaraConfirmDanger(
+                    model = NaraConfirmDangerModel(
+                        title = "예약을 삭제할까요?",
+                        summary = "${target.title} 예약의 이후 실행만 취소돼요.",
+                        items = listOfNotNull(
+                            target.cadenceSummary.takeIf { it.isNotBlank() }?.let { NaraConfirmDangerItem("주기", it) },
+                            target.timezone.takeIf { it.isNotBlank() }?.let { NaraConfirmDangerItem("시간대", it) },
+                        ),
+                        footnote = "대화 기록과 완료 이력은 남아요.",
+                        confirmLabel = "예약 삭제",
+                        cancelLabel = "취소",
+                        testTag = "schedule-delete-confirm-${target.id}",
+                    ),
+                    onConfirm = {
+                        pendingDeleteSchedule = null
+                        onDeleteSchedule(target)
+                    },
+                    onCancel = { pendingDeleteSchedule = null },
+                )
             }
             if (isLoading && snapshot.drafts.isEmpty() && snapshot.schedules.isEmpty() && loadError.isNullOrBlank()) {
                 NaraRow(
@@ -831,7 +846,7 @@ fun SessionAgentsSheet(
     isOffline: Boolean = false,
 ) {
     NaraSheet(
-        title = "에이전트",
+        title = "작업 중인 에이전트",
         sheetId = "overview-agents-sheet",
         onDismiss = onDismiss,
         modifier = modifier,
@@ -871,16 +886,158 @@ internal fun SessionAgentsSheetBody(
     onOpenTarget: ((SessionAgentTarget) -> Unit)?,
     modifier: Modifier = Modifier,
     isOffline: Boolean = false,
+    onStopAgent: ((String) -> Unit)? = null,
+    onSendInstruction: ((String, String) -> Unit)? = null,
+    canWriteAgents: Boolean = false,
 ) {
     val tokens = AgentFlowTokens.colors
-    val cardShape = RoundedCornerShape(AgentFlowRadius.lg)
     val tabShape = RoundedCornerShape(AgentFlowRadius.md)
+    var inspectedAgentKey by remember(scope) { mutableStateOf<String?>(null) }
+    var expandedAgentFullScreen by remember(scope) { mutableStateOf(false) }
+    val inspectedItem = inspectedAgentKey?.let { key -> items.firstOrNull { it.key == key } }
+
+    fun toUnifiedRow(
+        item: SessionAgentItem,
+        parentLabel: String?,
+    ): NaraAgentRowItem {
+        val timeLine = SessionOverviewFormatter.formatAgentTimeRange(
+            startedAt = item.startedAt,
+            endedAt = item.endedAt,
+        )
+        val metaLine = listOfNotNull(
+            item.status.labelKo,
+            item.kind.labelKo,
+            item.role?.takeIf { it.isNotBlank() },
+            item.attempt?.let { "${it}차 시도" },
+            item.provider.takeIf { it.isNotBlank() },
+            item.model?.takeIf { it.isNotBlank() },
+            item.accountLabel?.takeIf { it.isNotBlank() },
+            item.reasonLabelKo(),
+        ).joinToString(" · ")
+        val detailLines = listOfNotNull(
+            item.reasonLabelKo(),
+            item.detail?.takeIf { it.isNotBlank() },
+        )
+        val status = when (item.status.tone) {
+            StatusTone.RUNNING -> NaraAgentItemStatus.RUNNING
+            StatusTone.FAILED -> NaraAgentItemStatus.FAILED
+            StatusTone.DONE -> NaraAgentItemStatus.DONE
+            else -> NaraAgentItemStatus.STOPPED
+        }
+        val fields = buildList {
+            add("상태" to item.status.labelKo)
+            add("구분" to item.kind.labelKo)
+            item.role?.takeIf { it.isNotBlank() }?.let { add("역할" to it) }
+            item.provider.takeIf { it.isNotBlank() }?.let { add("제공자" to it) }
+            item.model?.takeIf { it.isNotBlank() }?.let { add("모델" to it) }
+            timeLine?.let { add("시간" to it) }
+            parentLabel?.let { add("상위 작업" to it) }
+        }
+        val targetNavigable = item.target?.isNavigable == true
+        val parsedStartedAtMs = item.startedAt?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+            runCatching { Instant.parse(raw).toEpochMilli() }.getOrNull()
+        }
+        return NaraAgentRowItem(
+            id = item.key,
+            title = item.title,
+            status = status,
+            meta = metaLine,
+            detailFields = fields,
+            canStop = false,
+            botSeed = item.key,
+            botName = item.role?.takeIf { it.isNotBlank() } ?: item.kind.labelKo,
+            elapsedLabel = timeLine ?: item.status.labelKo,
+            startedAtEpochMs = parsedStartedAtMs,
+            logLines = detailLines,
+            canInstruct = status == NaraAgentItemStatus.RUNNING && canWriteAgents && !isOffline && onSendInstruction != null,
+            parentLabel = parentLabel,
+            timeLabel = timeLine,
+            hasUnobservedChildren = item.hasUnobservedChildren,
+            rowTestTag = "session-agent-item-${item.key}",
+            isNavigable = targetNavigable || onOpenTarget == null,
+        )
+    }
+
+    if (expandedAgentFullScreen && inspectedItem != null) {
+        val rowModel = toUnifiedRow(inspectedItem, null)
+        NaraOverlay(
+            title = rowModel.title,
+            subtitle = rowModel.elapsedLabel,
+            overlayId = "overview-agent-detail:${inspectedItem.key}",
+            onDismiss = { expandedAgentFullScreen = false },
+            modifier = Modifier.testTag("session-agent-live-fullscreen"),
+        ) {
+            NaraAgentDetailBody(
+                item = rowModel,
+                onBackToList = {
+                    expandedAgentFullScreen = false
+                    inspectedAgentKey = null
+                },
+                onClose = { expandedAgentFullScreen = false },
+                onExpandFullScreen = null,
+                onStopAgent = onStopAgent,
+                onSendInstruction = onSendInstruction,
+                showInlineHeader = false,
+            )
+        }
+        return
+    }
+
     Column(
         modifier = modifier
             .fillMaxWidth()
             .testTag("overview-agents-sheet"),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
     ) {
+            if (inspectedItem != null) {
+                val itemTitleByKey = remember(items) { items.associate { it.key to it.title } }
+                val parentLabel = SessionOverviewFormatter.formatAgentParentLabel(
+                    parentKey = inspectedItem.parentKey,
+                    parentTitle = inspectedItem.parentKey?.let(itemTitleByKey::get),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = NaraTouchMetrics.touchTarget)
+                            .clip(tabShape)
+                            .clickable(role = Role.Button) { inspectedAgentKey = null }
+                            .padding(horizontal = AgentFlowSpacing.s2u)
+                            .testTag("session-agent-detail-back"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                        ) {
+                            Icon(
+                                imageVector = DsIcons.Back,
+                                contentDescription = "에이전트 목록으로 돌아가기",
+                                tint = tokens.fg2,
+                                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                            )
+                            Text(
+                                text = "작업 중인 에이전트",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = tokens.fg2,
+                            )
+                        }
+                    }
+                }
+                NaraAgentDetailBody(
+                    item = toUnifiedRow(inspectedItem, parentLabel),
+                    onBackToList = { inspectedAgentKey = null },
+                    onExpandFullScreen = { expandedAgentFullScreen = true },
+                    onStopAgent = onStopAgent,
+                    onSendInstruction = onSendInstruction,
+                    showInlineHeader = true,
+                )
+                return@Column
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
@@ -897,11 +1054,6 @@ internal fun SessionAgentsSheetBody(
                 ) {
                     SessionAgentsScope.entries.forEach { tabScope ->
                         val selected = scope == tabScope
-                        val badge = page?.formatScopeCountBadge(
-                            tabScope = tabScope,
-                            loadedItemsCount = items.size,
-                        ).orEmpty()
-                        val countSuffix = if (badge.isNotEmpty()) " $badge" else ""
                         Box(
                             modifier = Modifier
                                 .weight(1f)
@@ -914,7 +1066,7 @@ internal fun SessionAgentsSheetBody(
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = "${tabScope.tabLabelKo}$countSuffix",
+                                text = tabScope.tabLabelKo,
                                 style = MaterialTheme.typography.labelLarge.copy(
                                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                 ),
@@ -1038,124 +1190,25 @@ internal fun SessionAgentsSheetBody(
                 )
             } else {
                 val itemTitleByKey = remember(items) { items.associate { it.key to it.title } }
-                items.forEach { item ->
-                    val navigableTarget = item.target?.takeIf { it.isNavigable }
-                    val clickAction = if (navigableTarget != null && onOpenTarget != null) {
-                        { onOpenTarget(navigableTarget) }
-                    } else {
-                        null
+                items.forEachIndexed { index, item ->
+                    if (index > 0) {
+                        NaraStraightDivider()
                     }
+                    val navigableTarget = item.target?.takeIf { it.isNavigable }
                     val parentLabel = SessionOverviewFormatter.formatAgentParentLabel(
                         parentKey = item.parentKey,
                         parentTitle = item.parentKey?.let(itemTitleByKey::get),
                     )
-                    val timeLine = SessionOverviewFormatter.formatAgentTimeRange(
-                        startedAt = item.startedAt,
-                        endedAt = item.endedAt,
+                    val rowModel = toUnifiedRow(item, parentLabel)
+                    NaraActivityAgentRow(
+                        item = rowModel,
+                        onOpenDetail = when {
+                            navigableTarget != null && onOpenTarget != null -> { { onOpenTarget(navigableTarget) } }
+                            onOpenTarget == null -> { { inspectedAgentKey = item.key } }
+                            else -> null
+                        },
+                        onStopAgent = onStopAgent,
                     )
-                    val metaLine = listOfNotNull(
-                        item.kind.labelKo,
-                        item.role?.takeIf { it.isNotBlank() },
-                        item.attempt?.let { "${it}차 시도" },
-                        item.provider.takeIf { it.isNotBlank() },
-                        item.model?.takeIf { it.isNotBlank() },
-                        item.accountLabel?.takeIf { it.isNotBlank() },
-                    ).joinToString(" · ")
-                    val detailLine = listOfNotNull(
-                        item.reasonLabelKo(),
-                        item.detail?.takeIf { it.isNotBlank() },
-                    ).joinToString(" · ")
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = if (parentLabel != null) AgentFlowSpacing.s3u else 0.dp)
-                            .clip(cardShape)
-                            .background(tokens.s1, cardShape)
-                            .border(AgentFlowBorder.hairline, tokens.line, cardShape)
-                            .then(
-                                if (clickAction != null) {
-                                    Modifier.clickable(role = Role.Button, onClick = clickAction)
-                                } else {
-                                    Modifier
-                                },
-                            )
-                            .padding(AgentFlowSpacing.s3u)
-                            .testTag("session-agent-item-${item.key}"),
-                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
-                    ) {
-                        if (parentLabel != null) {
-                            Text(
-                                text = parentLabel,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = tokens.fg3,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.testTag("session-agent-parent-${item.key}"),
-                            )
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = item.title,
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = tokens.fg,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                            StatusPill(
-                                text = item.status.labelKo,
-                                tone = item.status.tone,
-                            )
-                            if (clickAction != null) {
-                                Icon(
-                                    imageVector = DsIcons.Chevron,
-                                    contentDescription = "열기",
-                                    tint = tokens.fg3,
-                                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
-                                )
-                            }
-                        }
-                        if (metaLine.isNotEmpty()) {
-                            Text(
-                                text = metaLine,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = tokens.fg3,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        if (timeLine != null) {
-                            Text(
-                                text = timeLine,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = tokens.fg3,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.testTag("session-agent-time-${item.key}"),
-                            )
-                        }
-                        if (detailLine.isNotEmpty()) {
-                            Text(
-                                text = detailLine,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = tokens.fg2,
-                                maxLines = 3,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        if (item.hasUnobservedChildren) {
-                            Text(
-                                text = "팀원 확인할 수 없음",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = tokens.fg3,
-                                modifier = Modifier.testTag("session-agent-unobserved-${item.key}"),
-                            )
-                        }
-                    }
                 }
             }
 

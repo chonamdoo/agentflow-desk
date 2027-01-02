@@ -262,7 +262,7 @@ private fun SessionOverviewSection(overview: SessionOverviewBindings) {
             else -> "확인할 수 없음"
         }
         NaraRow(
-            title = "에이전트",
+            title = "작업 중인 에이전트",
             subtitle = overview.sessionAgentsPage?.formatSummarySubtitle(overview.sessionAgentsLoadedCount),
             trailing = summaryTrailing,
             leading = {

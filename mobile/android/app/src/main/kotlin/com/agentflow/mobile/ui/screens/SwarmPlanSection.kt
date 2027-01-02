@@ -630,30 +630,32 @@ private fun SwarmPlanCard(
         }
 
         if (batch.state == SwarmBatchState.PROPOSED && batch.warnings.isNotEmpty()) {
+            val primaryCode = batch.warnings.first().code
+            val mergedBody = batch.warnings
+                .map { sanitizeWorkTaskEvidenceText(it.message) }
+                .filter { it.isNotBlank() }
+                .distinct()
+                .joinToString("\n")
+            val distinctUnblocks = batch.warnings.mapNotNull { it.unblock }.distinct()
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("swarm-batch-warning-$primaryCode"),
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
-                batch.warnings.forEach { warning ->
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("swarm-batch-warning-${warning.code}"),
-                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-                    ) {
-                        NoticeBox(
-                            title = "실행 전 안내",
-                            body = sanitizeWorkTaskEvidenceText(warning.message),
-                            tone = NoticeTone.WARN,
+                NaraNote(
+                    title = "실행 전 안내",
+                    reason = mergedBody,
+                    tone = NoticeTone.WARN,
+                    modifier = Modifier.testTag("swarm-batch-warnings-consolidated"),
+                )
+                if (distinctUnblocks.isNotEmpty() && onUnblock != null) {
+                    distinctUnblocks.forEach { target ->
+                        SecondaryActionButton(
+                            label = target.labelKo,
+                            onClick = { onUnblock(target) },
+                            modifier = Modifier.testTag("pm-unblock-${target.wire}"),
                         )
-                        val target = warning.unblock
-                        if (target != null && onUnblock != null) {
-                            SecondaryActionButton(
-                                label = target.labelKo,
-                                onClick = { onUnblock(target) },
-                                modifier = Modifier.testTag("pm-unblock-${target.wire}"),
-                            )
-                        }
                     }
                 }
             }

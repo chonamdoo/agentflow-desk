@@ -23,6 +23,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.SnackbarHostState
@@ -165,6 +166,7 @@ import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.hidesScrollToEnd
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
 import com.agentflow.mobile.ui.components.ServerRunPermission
+import com.agentflow.mobile.viewmodel.EarlierTurnsState
 import com.agentflow.mobile.viewmodel.LiveSurfaceUiState
 import com.agentflow.mobile.viewmodel.ProjectSessionQueueActions
 import com.agentflow.mobile.viewmodel.SessionHtmlPreviewState
@@ -292,6 +294,7 @@ fun ProjectSessionScreen(
     onSelectModel: (ChatModelOption?) -> Unit,
     onRefreshModels: (suspend (List<String>, Map<String, String>) -> List<Pair<String, String?>>)? = null,
     onRetry: () -> Unit,
+    onLoadEarlierTurns: () -> Unit = {},
     onBack: () -> Unit,
     onReconnect: (() -> Unit)? = null,
     workItemsActions: SessionWorkItemsActions = SessionWorkItemsActions(),
@@ -842,9 +845,17 @@ fun ProjectSessionScreen(
                 }
             },
         ) {
-            if (state.hasEarlierTurns) {
-                item(key = "search-window-line") {
-                    SearchWindowLine("찾은 메시지와 최근 대화만 불러왔어요.")
+            if (state.hasEarlierTurns || state.earlierTurnsState != EarlierTurnsState.IDLE) {
+                item(key = "earlier-turns-header") {
+                    ProjectSessionEarlierTurnsControl(
+                        hasEarlierTurns = state.hasEarlierTurns,
+                        earlierTurnsCount = state.earlierTurnsCount,
+                        earlierTurnsState = state.earlierTurnsState,
+                        errorMessage = state.earlierTurnsError,
+                        disabled = effectiveOffline || authExpired || state.isDeleted,
+                        hasSearchWindow = state.resumesAtMessageId != null,
+                        onLoadEarlierTurns = onLoadEarlierTurns,
+                    )
                 }
             }
             if (isInaccessible && !state.isDeleted) {
@@ -2087,6 +2098,19 @@ fun ProjectSessionScreen(
                     item.isActivelyRunning(parentTurnActive) && !canStop && !isStopping -> "관찰 전용"
                     else -> null
                 }
+                val elapsedLabel = item.stats?.durationMs?.let { ms ->
+                    if (ms >= 1_000L) WorkingElapsedFormatter.format(ms) else "${ms}ms"
+                }
+                val logLines = buildList {
+                    item.summary?.takeIf { it.isNotBlank() }?.let { summary ->
+                        summary.lines().map(String::trim).filter(String::isNotEmpty).forEach { add(it) }
+                    }
+                    notice?.message?.takeIf { it.isNotBlank() }?.let { add(it) }
+                }
+                val canInstructAgent = canSendRole &&
+                    session?.isArchived != true &&
+                    item.controllable &&
+                    status == NaraAgentItemStatus.RUNNING
                 NaraAgentRowItem(
                     id = item.itemId,
                     title = item.title,
@@ -2098,6 +2122,11 @@ fun ProjectSessionScreen(
                     statusNote = statusNote,
                     noticeMessage = notice?.message,
                     isNoticeError = notice?.isError == true,
+                    botSeed = item.itemId,
+                    botName = item.agentType?.takeIf { it.isNotBlank() } ?: item.title,
+                    elapsedLabel = elapsedLabel,
+                    logLines = logLines,
+                    canInstruct = canInstructAgent,
                 )
             }
             NaraAgentsSheet(
@@ -2108,6 +2137,16 @@ fun ProjectSessionScreen(
                 },
                 onStopAgent = subagentActions.onStopSubagent,
                 onDismissNotice = subagentActions.onDismissNotice,
+                onSendInstruction = if (canSendRole && session?.isArchived != true) {
+                    { agentId, instruction ->
+                        val agentTitle = state.subagents.items.firstOrNull { it.itemId == agentId }?.title.orEmpty()
+                        val prefix = if (agentTitle.isNotBlank()) "[$agentTitle] " else ""
+                        onEditInput(appendUnsentTextToDraft(state.inputText, "$prefix$instruction"))
+                        onSendMessage()
+                    }
+                } else {
+                    null
+                },
                 sheetId = "session-subagents:${state.sessionId}",
                 listTestTag = "session-subagents-sheet",
                 initialSelectedId = selectedSubagentId,
@@ -2619,5 +2658,91 @@ internal fun SessionChoiceBlock(block: GenUiGateResult, onSubmit: ((String) -> U
             modifier = Modifier.fillMaxWidth().hidesScrollToEnd(enabled),
             enabled = enabled && selected != null,
         )
+    }
+}
+
+@Composable
+internal fun ProjectSessionEarlierTurnsControl(
+    hasEarlierTurns: Boolean,
+    earlierTurnsCount: Int,
+    earlierTurnsState: EarlierTurnsState,
+    errorMessage: String?,
+    disabled: Boolean,
+    hasSearchWindow: Boolean,
+    onLoadEarlierTurns: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = AgentFlowSpacing.s1u)
+            .testTag("earlier-turns-control"),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+    ) {
+        when (earlierTurnsState) {
+            EarlierTurnsState.LOADING -> {
+                Row(
+                    modifier = Modifier
+                        .heightIn(min = NaraTouchMetrics.touchTarget)
+                        .padding(horizontal = AgentFlowSpacing.s3u)
+                        .testTag("earlier-turns-loading"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(AgentFlowComponentSize.iconSm),
+                        strokeWidth = AgentFlowBorder.thick,
+                        color = tokens.fg3,
+                    )
+                    Text(
+                        text = "이전 턴을 불러오는 중...",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg3,
+                    )
+                }
+            }
+            EarlierTurnsState.START_REACHED -> {
+                Text(
+                    text = "대화의 시작이에요",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = tokens.fg3,
+                    modifier = Modifier
+                        .padding(vertical = AgentFlowSpacing.s1u)
+                        .testTag("earlier-turns-start"),
+                )
+            }
+            EarlierTurnsState.FAILED -> {
+                NaraNote(
+                    title = "이전 턴을 불러오지 못했어요",
+                    reason = errorMessage ?: "잠시 후 다시 시도해 주세요.",
+                    actionLabel = "다시 시도",
+                    onAction = if (disabled) null else onLoadEarlierTurns,
+                    isError = true,
+                    modifier = Modifier.testTag("earlier-turns-failed"),
+                )
+            }
+            EarlierTurnsState.IDLE,
+            EarlierTurnsState.LOADED,
+            -> {
+                if (hasEarlierTurns) {
+                    val label = if (earlierTurnsCount > 0) {
+                        "이전 턴 더 보기 (${earlierTurnsCount})"
+                    } else {
+                        "이전 턴 더 보기"
+                    }
+                    SecondaryActionButton(
+                        label = label,
+                        onClick = onLoadEarlierTurns,
+                        enabled = !disabled,
+                        modifier = Modifier.testTag("earlier-turns-button"),
+                    )
+                }
+            }
+        }
+        if (hasSearchWindow && hasEarlierTurns) {
+            SearchWindowLine("찾은 메시지와 최근 대화만 불러왔어요.")
+        }
     }
 }

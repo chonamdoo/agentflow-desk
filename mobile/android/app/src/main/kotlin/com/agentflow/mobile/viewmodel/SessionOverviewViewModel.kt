@@ -240,6 +240,21 @@ class SessionOverviewViewModel @Inject constructor(
         )
     }
 
+    fun resetConnection() {
+        activeHost = null
+        activeSessionId = null
+        activeAccountKey = null
+        hostOffline = false
+        wsDisconnected = false
+        isSessionAccessible = true
+        purgeSensitiveArtifacts(
+            hostKey = null,
+            sessionId = null,
+            offline = false,
+            revoked = false,
+        )
+    }
+
     fun bindSession(
         host: HostProfile?,
         sessionId: String?,
