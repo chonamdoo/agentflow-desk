@@ -314,7 +314,7 @@ fn supports_scoped_session_mcp(provider: SupportedProvider, scope: SessionMcpSco
         | SessionMcpScope::Schedule
         | SessionMcpScope::SideChatDeliver
         | SessionMcpScope::SecretRequest => {
-            provider.skill_transport() != SkillTransport::Host
+            provider.descriptor().capabilities.mcp_transport != SkillTransport::Host
                 && provider.todo_tracking_capability().scoped_mcp
         }
     }
@@ -432,7 +432,7 @@ pub(crate) async fn maybe_prepare_session_work_items_mcp_for_turn(
     .await
     .ok()??;
 
-    let claude_config_guard = match provider.skill_transport() {
+    let claude_config_guard = match provider.descriptor().capabilities.mcp_transport {
         SkillTransport::StdioConfig => {
             let tmp_dir = data_dir.join("tmp");
             let call_limit = match scope {
@@ -3612,7 +3612,8 @@ mod tests {
         };
 
         for provider in SupportedProvider::ALL {
-            let other_allowed = provider.skill_transport() != super::SkillTransport::Host
+            let other_allowed = provider.descriptor().capabilities.mcp_transport
+                != super::SkillTransport::Host
                 && provider.todo_tracking_capability().scoped_mcp;
             let work_task_allowed = provider.supports_session_work_tools_mcp();
             assert_eq!(

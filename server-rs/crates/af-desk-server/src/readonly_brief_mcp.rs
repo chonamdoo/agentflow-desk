@@ -1282,7 +1282,7 @@ async fn start_active_readonly_session(
         ReadOnlyBriefMcpServer::start_with_budget(scope_id, backend, config, shared_budget.clone())
             .await
             .ok()?;
-    let claude_config_guard = match provider.skill_transport() {
+    let claude_config_guard = match provider.descriptor().capabilities.mcp_transport {
         SkillTransport::StdioConfig => {
             let mcp_tmp = match mcp_tmp_override {
                 Some(dir) => dir.to_path_buf(),

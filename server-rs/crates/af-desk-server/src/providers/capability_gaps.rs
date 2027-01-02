@@ -16,9 +16,9 @@ use super::{
     OrchestrationTransport, ProviderAdapter, ProviderDescriptor, QuotaRefreshPolicy,
     ReadOnlyMcpAttachment, ResolvedPermission, RouteAccountLogoutOutcome,
     RouteAccountLogoutRequest, SessionWorkItemsMcpAttachment, SkillMcpAttachment, SkillSpec,
-    SkillTransport, SupportedProvider, TurnInstructions, TurnRequest, TurnTransport,
-    VisualDecisionSupport, has_guardable_cli_sync, has_guardable_config_root,
-    has_guardable_hook_sources, validate_account_descriptor_invariants,
+    SupportedProvider, TurnInstructions, TurnRequest, TurnTransport, VisualDecisionSupport,
+    has_guardable_cli_sync, has_guardable_config_root, has_guardable_hook_sources,
+    validate_account_descriptor_invariants,
 };
 use crate::chat_attachments::SavedChatAttachment;
 use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
@@ -71,7 +71,7 @@ pub enum ProviderCapabilityKey {
     SkillsUserDir,
     SkillsProjectDir,
     SkillsSubagentDir,
-    SkillTransport,
+    SkillsMcp,
     SessionWorkToolsMcp,
     TodoScopedMcp,
 }
@@ -118,7 +118,7 @@ impl ProviderCapabilityKey {
         Self::SkillsUserDir,
         Self::SkillsProjectDir,
         Self::SkillsSubagentDir,
-        Self::SkillTransport,
+        Self::SkillsMcp,
         Self::SessionWorkToolsMcp,
         Self::TodoScopedMcp,
     ];
@@ -163,7 +163,7 @@ impl ProviderCapabilityKey {
             Self::SkillsUserDir => "skills.user_dir",
             Self::SkillsProjectDir => "skills.project_dir",
             Self::SkillsSubagentDir => "skills.subagent_dir",
-            Self::SkillTransport => "skill_transport",
+            Self::SkillsMcp => "skills_mcp",
             Self::SessionWorkToolsMcp => "session_work_tools_mcp",
             Self::TodoScopedMcp => "todo_scoped_mcp",
         }
@@ -185,7 +185,7 @@ impl ProviderCapabilityKey {
             | Self::IsolatedMultiProfile
             | Self::ConcurrentMultiAccount
             | Self::ReasoningEffort
-            | Self::SkillTransport
+            | Self::SkillsMcp
             | Self::SessionWorkToolsMcp
             | Self::TodoScopedMcp => CapabilityVerification::Checked,
             Self::DisplayText => CapabilityVerification::Partial(
@@ -370,8 +370,6 @@ fn capability_states_from_parts(
     descriptor: &ProviderDescriptor,
     account_caps: ProviderAccountCapabilities,
     todo_caps: TodoTrackingCapability,
-    skill_transport: SkillTransport,
-    supports_session_work_tools_mcp: bool,
 ) -> [(ProviderCapabilityKey, bool); CAPABILITY_COUNT] {
     let ProviderDescriptor {
         models,
@@ -441,6 +439,9 @@ fn capability_states_from_parts(
         subagent_stop,
         history_hide,
         hooks,
+        mcp_transport: _,
+        skills_mcp: _,
+        session_work_tools_mcp,
         skill_switches,
         mcp_sse,
         forbids_supervised_mutating_mcp,
@@ -571,12 +572,12 @@ fn capability_states_from_parts(
             subagent_dir.is_some(),
         ),
         (
-            ProviderCapabilityKey::SkillTransport,
-            skill_transport != SkillTransport::Host,
+            ProviderCapabilityKey::SkillsMcp,
+            capabilities.supports_skills_mcp(),
         ),
         (
             ProviderCapabilityKey::SessionWorkToolsMcp,
-            supports_session_work_tools_mcp,
+            session_work_tools_mcp,
         ),
         (ProviderCapabilityKey::TodoScopedMcp, scoped_mcp),
     ]
@@ -1503,7 +1504,7 @@ async fn check_capability_wiring<A: ProviderAdapter + Sync>(
                 );
             }
         }
-        ProviderCapabilityKey::SkillTransport => {
+        ProviderCapabilityKey::SkillsMcp => {
             let cfg_path = data_dir.join("probe-skill-mcp.json");
             let cfg_text = cfg_path.display().to_string();
             let mut req = req_with(env.supervised, IsolationScope::Session);
@@ -1542,7 +1543,7 @@ async fn check_capability_wiring<A: ProviderAdapter + Sync>(
                 token: "probe-token".to_string(),
                 server_name: "af_probe_work".to_string(),
                 token_env_var: "AF_PROBE_WORK_TOKEN".to_string(),
-                allowed_tool_names: vec!["desk_session_work_items_list".to_string()],
+                allowed_tool_names: vec!["desk_session_work_submit_result".to_string()],
                 mcp_config_path: Some(cfg_path),
             });
             let Some(transport) = probe_launch(adapter, &req, problems, id, key) else {
@@ -1672,13 +1673,7 @@ pub async fn capability_wiring_problems_for_adapter<A: ProviderAdapter + Sync>(
         record_unwired(&mut problems, id, "account_capabilities", err);
     }
 
-    for (key, open) in capability_states_from_parts(
-        desc,
-        account_caps,
-        todo_caps,
-        A::SKILL_TRANSPORT,
-        A::SUPPORTS_SESSION_WORK_TOOLS_MCP,
-    ) {
+    for (key, open) in capability_states_from_parts(desc, account_caps, todo_caps) {
         if open {
             check_capability_wiring(adapter, key, &env, data_dir, &mut problems).await;
         }
@@ -1699,8 +1694,6 @@ pub fn closed_capabilities(provider: SupportedProvider) -> Vec<&'static str> {
         provider.descriptor(),
         provider.account_capabilities(),
         provider.todo_tracking_capability(),
-        provider.skill_transport(),
-        provider.supports_session_work_tools_mcp(),
     )
     .into_iter()
     .filter(|(_, open)| !open)
@@ -1779,8 +1772,6 @@ mod tests {
                 provider.descriptor(),
                 provider.account_capabilities(),
                 provider.todo_tracking_capability(),
-                provider.skill_transport(),
-                provider.supports_session_work_tools_mcp(),
             )
             .into_iter()
             .map(|(key, _)| key)
