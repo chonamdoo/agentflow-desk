@@ -25,7 +25,7 @@ pub struct TrialOverlayFs {
     effects: Vec<TrialEffectWrite>,
 }
 
-fn normalize_rel_path(rel_path: &str) -> Result<(String, Vec<OsString>), &'static str> {
+pub(super) fn normalize_rel_path(rel_path: &str) -> Result<(String, Vec<OsString>), &'static str> {
     let rel = valid_rel_path(rel_path, "relPath").map_err(|_| "E_WF_UNSAFE_PATH")?;
     let mut parts = Vec::new();
     for comp in Path::new(&rel).components() {

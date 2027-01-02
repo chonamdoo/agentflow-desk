@@ -1,12 +1,12 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use af_desk_db::bot_workflows::{compute_behavior_sha256, validate_steps};
+use af_desk_db::bot_workflows::{compute_behavior_sha256, jstr, validate_steps};
 use af_desk_db::workflow_trials::{ASSIST_CALL_LIMIT, ASSIST_WALL_TIMEOUT_MS, TrialAttemptSummary};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::effects::TrialOverlayFs;
+use super::effects::{TrialOverlayFs, normalize_rel_path};
 use super::fence::{
     check_acceptance_vacuous, skip_rules, skips_check, validate_locked_spec_and_steps,
 };
@@ -57,11 +57,21 @@ pub(crate) enum Invalid {
     Expectation,
 }
 
-#[derive(PartialEq)]
 enum Expectation<'a> {
     Equal(&'a Value),
     Range(f64, f64),
     Rows(u64, u64),
+}
+
+impl Expectation<'_> {
+    fn disjoint(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Equal(a), Self::Equal(b)) => a != b,
+            (Self::Range(lo, hi), Self::Range(a, b)) => hi < a || b < lo,
+            (Self::Rows(lo, hi), Self::Rows(a, b)) => hi < a || b < lo,
+            _ => false,
+        }
+    }
 }
 
 fn expectation(cond: &Value) -> Option<Expectation<'_>> {
@@ -107,7 +117,7 @@ fn hidden_acceptance(public: &[Value], mut overrides: Map<String, Value>) -> Opt
                 return None;
             }
             target.as_object_mut()?.extend(patch.clone());
-            changed |= expectation(target)? != original;
+            changed |= original.disjoint(&expectation(target)?);
         }
     }
     (overrides.is_empty() && (!comparisons || changed)).then_some(hidden)
@@ -218,6 +228,74 @@ fn summary(
     }
 }
 
+fn fixed_step(step: &Value) -> bool {
+    matches!(
+        jstr(step, "kind"),
+        "bot_turn" | "ai" | "delegate_af" | "code" | "review" | "ask_owner" | "check"
+    )
+}
+
+fn branch_dependencies(steps: &[Value]) -> Vec<(usize, &Value)> {
+    let mut branches = BTreeSet::new();
+    let mut keys = BTreeSet::new();
+    let mut files = BTreeSet::new();
+    let mut whole_state = false;
+    let mut protected = Vec::new();
+    for (pos, step) in steps.iter().enumerate().rev() {
+        let kind = jstr(step, "kind");
+        let handoff = matches!(
+            kind,
+            "bot_turn" | "ai" | "review" | "ask_owner" | "delegate_af"
+        );
+        let writes_key = kind != "decide_rule"
+            && step["outputKey"]
+                .as_str()
+                .is_some_and(|k| whole_state || keys.contains(k));
+        let file = if kind == "file" {
+            normalize_rel_path(jstr(step, "relPath"))
+                .ok()
+                .map(|(path, _)| path)
+        } else {
+            None
+        };
+        let writes_file =
+            step["mode"] == "write" && file.as_ref().is_some_and(|path| files.contains(path));
+        let needed = branches.contains(&pos)
+            || writes_key
+            || writes_file
+            || (handoff && keys.contains("lastHandoffOutput"));
+        if needed || fixed_step(step) {
+            branches.extend(skip_rules(steps, pos).map(|(idx, _)| idx));
+        }
+        if !needed {
+            continue;
+        }
+        protected.push((pos, step));
+        match kind {
+            "decide_rule" | "check" => {
+                keys.insert(jstr(&step["predicate"], "stateKey"));
+            }
+            "extract" | "tabular_query" => {
+                keys.insert(jstr(step, "sourceStateKey"));
+            }
+            "file" if step["mode"] == "read" => files.extend(file),
+            "file" => {
+                keys.insert(jstr(step, "contentFromStateKey"));
+            }
+            "bot_turn" => keys.extend(
+                step["inputStateKeys"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str),
+            ),
+            _ if handoff => whole_state = true,
+            _ => {}
+        }
+    }
+    protected
+}
+
 fn validate_candidate(
     input: &TrialRunInput,
     plan: &Plan,
@@ -225,12 +303,10 @@ fn validate_candidate(
     seed: &[Value],
 ) -> Result<(), &'static str> {
     validate_steps(steps).map_err(|_| "invariant_violation")?;
-    let fixed = |(_, v): &(usize, &Value)| {
-        matches!(
-            v["kind"].as_str(),
-            Some("bot_turn" | "ai" | "delegate_af" | "code" | "review" | "ask_owner" | "check")
-        )
-    };
+    if branch_dependencies(seed) != branch_dependencies(steps) {
+        return Err("invariant_violation");
+    }
+    let fixed = |(_, step): &(usize, &Value)| fixed_step(step);
     let mut original = seed.iter().enumerate().filter(fixed);
     for (pos, step) in steps.iter().enumerate().filter(fixed) {
         let Some((old_pos, old_step)) = original.next() else {

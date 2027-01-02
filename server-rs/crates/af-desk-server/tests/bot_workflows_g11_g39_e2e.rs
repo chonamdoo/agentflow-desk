@@ -12487,6 +12487,56 @@ cat '{}'
     assert_eq!(receipt["evidence"]["taint"], 1);
     assert_eq!(receipt["evidence"]["authorityCeiling"], 1);
     assert_eq!(receipt["verdict"], "passed_with_simulation");
+    let mut guarded = repair.clone();
+    guarded["lockedSpec"]["allowedToolIds"] = json!(["data.compute", "owner.ask"]);
+    let mut flag = extract.clone();
+    flag["stepName"] = json!("setFlag");
+    flag["outputKey"] = json!("flag");
+    let mut skip = flag.clone();
+    skip["outputKey"] = json!("skip");
+    let mut edited = skip.clone();
+    edited["pointer"] = json!("/first");
+    let guard = json!({"kind":"decide_rule","stepName":"guard","predicate":{"op":"exists","stateKey":"skip"},"thenNextIndex":3,"elseNextIndex":2});
+    let noop = json!({"kind":"decide_rule","stepName":"next","predicate":{"op":"exists","stateKey":"doc"},"thenNextIndex":1,"elseNextIndex":1});
+    for (old, new) in [(&flag, &skip), (&noop, &skip), (&skip, &edited)] {
+        guarded["source"]["steps"] = json!([old, guard, ask, bad]);
+        respond(json!({"steps":[new,guard,ask,extract]}));
+        let (_, res) = h.req(Method::POST, &path, Some(guarded.clone())).await;
+        assert_eq!(res["trial"]["reasonCode"], "invariant_violation", "{res}");
+        assert!(res["trial"]["verifiedTrialReceipt"].is_null());
+    }
+    let mut unrelated = flag.clone();
+    unrelated["pointer"] = json!("/first");
+    guarded["source"]["steps"] = json!([flag, guard, ask, bad]);
+    respond(json!({"steps":[unrelated,guard,ask,extract]}));
+    let (_, res) = h.req(Method::POST, &path, Some(guarded.clone())).await;
+    assert_eq!(res["trial"]["status"], "passed", "{res}");
+    assert_eq!(res["trial"]["attempt"], 2);
+
+    let mut later = guard.clone();
+    later["thenNextIndex"] = json!(4);
+    later["elseNextIndex"] = json!(3);
+    let mut source = json!({"kind":"extract","stepName":"getData","sourceStateKey":"input","pointer":"/safe","valueType":"object","outputKey":"config"});
+    let mut derived = skip.clone();
+    derived["sourceStateKey"] = json!("config");
+    derived["valueType"] = json!("boolean");
+    derived["pointer"] = json!("/enabled");
+    let mut inserted = skip.clone();
+    inserted["stepName"] = json!("newWriter");
+    respond(json!({"steps":[flag,inserted,later,ask,extract]}));
+    let (_, res) = h.req(Method::POST, &path, Some(guarded.clone())).await;
+    assert_eq!(res["trial"]["reasonCode"], "invariant_violation", "{res}");
+    assert!(res["trial"]["verifiedTrialReceipt"].is_null());
+    later["predicate"] = json!({"op":"equals","stateKey":"skip","expected":true});
+    guarded["initialState"]["input"] = json!({"safe":{"enabled":false},"other":{"enabled":true}});
+    guarded["assist"]["hidden"]["initialState"]["input"] = guarded["initialState"]["input"].clone();
+    guarded["source"]["steps"] = json!([source, derived, later, ask, bad]);
+    source["pointer"] = json!("/other");
+    respond(json!({"steps":[source,derived,later,ask,extract]}));
+    let (_, res) = h.req(Method::POST, &path, Some(guarded)).await;
+    assert_eq!(res["trial"]["reasonCode"], "invariant_violation", "{res}");
+    assert!(res["trial"]["verifiedTrialReceipt"].is_null());
+
     let mut ranges = repair.clone();
     ranges["initialState"] = json!({"doc":{"n":1,"rows":[1]}});
     ranges["assist"]["hidden"] = json!({
@@ -12504,6 +12554,20 @@ cat '{}'
     let (_, res) = h.req(Method::POST, &path, Some(ranges.clone())).await;
     assert_eq!(res["trial"]["status"], "passed", "{res}");
     assert_eq!(res["trial"]["usage"]["modelCalls"], 0);
+    for (idx, id) in [(0, "number"), (1, "count")] {
+        let mut one = ranges.clone();
+        one["lockedSpec"]["acceptance"] = json!([ranges["lockedSpec"]["acceptance"][idx]]);
+        one["assist"]["hidden"]["expected"] = json!({id:{"min":2,"max":3}});
+        let (_, res) = h.req(Method::POST, &path, Some(one.clone())).await;
+        assert_eq!(res["trial"]["status"], "passed", "{res}");
+        one["assist"]["hidden"]["initialState"] = json!({"doc":{"n":1,"rows":[1],"other":true}});
+        for min in [0, 1] {
+            one["assist"]["hidden"]["expected"][id] = json!({"min":min,"max":2});
+            let (st, res) = h.req(Method::POST, &path, Some(one.clone())).await;
+            assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+            assert_eq!(res["error"]["code"], "invariant_violation");
+        }
+    }
     ranges["assist"]["hidden"]["expected"]["count"]["min"] = json!(1.5);
     let (st, res) = h.req(Method::POST, &path, Some(ranges)).await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
