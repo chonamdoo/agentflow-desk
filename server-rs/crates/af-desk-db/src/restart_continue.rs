@@ -316,13 +316,7 @@ pub(crate) fn close_restart_continue_on_conn(
              WHERE session_id = ?1 AND id = ?2 AND status = 'queued'",
             params![session_id, turn_id, now, error, stop_reason],
         )?;
-        conn.execute(
-            "UPDATE sessions SET status = 'idle', updated_at = ?2 \
-             WHERE id = ?1 AND status = 'queued' AND NOT EXISTS( \
-                 SELECT 1 FROM turns WHERE session_id = ?1 \
-                 AND status IN ('running', 'starting', 'queued'))",
-            params![session_id, now],
-        )?;
+        set_idle_without_open_turns_on_conn(conn, session_id, &now)?;
     }
     Ok(true)
 }
@@ -413,6 +407,50 @@ pub(crate) fn stop_open_turns_on_estop_on_conn(conn: &Connection) -> Result<(), 
             )?;
         }
     }
+    Ok(())
+}
+
+pub(crate) fn close_queued_recovery_turns_on_conn(conn: &Connection) -> Result<(), DbError> {
+    let queued = conn
+        .prepare(
+            "SELECT session_id, id FROM turns \
+             WHERE status = 'queued' AND kind = ?1 AND held_state IS NULL \
+             ORDER BY session_id, id",
+        )?
+        .query_map([RECOVERY_TURN_KIND], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<(String, String)>, _>>()?;
+    let now = now_iso();
+    for (session_id, turn_id) in queued {
+        match get_session_on_conn(conn, &session_id) {
+            Ok(session) if session.is_af_bound() => continue,
+            Ok(_) => {}
+            Err(DbError::NotFound { .. }) => continue,
+            Err(err) => return Err(err),
+        }
+        conn.execute(
+            "UPDATE turns SET status = 'interrupted', completed_at = ?3, \
+             stop_reason = COALESCE(stop_reason, ?4) \
+             WHERE session_id = ?1 AND id = ?2",
+            params![session_id, turn_id, now, TURN_STOP_REASON_POLICY_STOP],
+        )?;
+        set_idle_without_open_turns_on_conn(conn, &session_id, &now)?;
+        crate::limit_resume::emit_session_updated_on_conn(conn, &session_id)?;
+    }
+    Ok(())
+}
+
+fn set_idle_without_open_turns_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    now: &str,
+) -> Result<(), DbError> {
+    conn.execute(
+        "UPDATE sessions SET status = 'idle', updated_at = ?2 \
+         WHERE id = ?1 AND status = 'queued' AND NOT EXISTS( \
+             SELECT 1 FROM turns WHERE session_id = ?1 \
+             AND status IN ('running', 'starting', 'queued'))",
+        params![session_id, now],
+    )?;
     Ok(())
 }
 

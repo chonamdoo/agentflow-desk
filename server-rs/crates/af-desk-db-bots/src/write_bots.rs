@@ -10,7 +10,6 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-use crate::BotsDb;
 use crate::IsProviderDisabledFn;
 use crate::af_delegations::{
     AF_DELEGATION_STATUS_CANCELLED, AfDelegationRecord, load_af_delegation_by_id,
@@ -38,6 +37,7 @@ use crate::read_bots::{
 use crate::skill_release::{SkillReleaseBinding, lookup_reserved_host_tool};
 use crate::skill_script_approvals::{self, is_skill_script_action};
 use crate::tool_schema::{builtin_tool_input_schema, validate_args};
+use crate::{BotsDb, BotsDeps};
 use af_desk_db_core::DbError;
 use af_desk_db_core::OwnerOnlyReason;
 use af_desk_db_core::types::{BotConversationResumeLease, BotMessagePhase, BotResumeRotation};
@@ -3081,6 +3081,55 @@ pub struct CancelWorkflowAbortTarget {
     pub prev_status: String,
 }
 
+pub fn stop_all_work_for_estop_on_tx(
+    tx: &Connection,
+    deps: &BotsDeps,
+    now: i64,
+    now_rfc: &str,
+) -> Result<Vec<String>, DbError> {
+    (deps.stop_limit_resumes_on_estop)(tx)?;
+    tx.execute(
+        "UPDATE bots SET state = 'estopped', updated_at = ?1 WHERE state = 'active'",
+        [now],
+    )?;
+    let mut estop_run_stmt = tx.prepare(
+        "SELECT run_id FROM bot_runs \
+         WHERE state IN ('QUEUED','PRECHECK','RUNNING','WAITING_APPROVAL','WAITING_HUMAN_WALL','WAITING_DELEGATION','AWAITING_SIGNOFF')",
+    )?;
+    let estop_run_ids: Vec<String> = estop_run_stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(estop_run_stmt);
+    tx.execute(
+        "UPDATE bot_runs SET state = 'ESTOPPED', updated_at = ?1, finished_at = COALESCE(finished_at, ?1) \
+         WHERE state IN ('QUEUED','PRECHECK','RUNNING','WAITING_APPROVAL','WAITING_HUMAN_WALL','WAITING_DELEGATION','AWAITING_SIGNOFF')",
+        [now],
+    )?;
+    for run_id in estop_run_ids {
+        tx.execute(
+            "DELETE FROM desk_flags WHERE key = ?1",
+            [format!("routine_run_input:{run_id}")],
+        )?;
+    }
+    crate::bot_restart_continue::close_open_bot_messages_on_estop_on_conn(tx)?;
+    tx.execute(
+        "UPDATE bot_approvals SET status = 'void' WHERE status IN ('pending', 'approved')",
+        [],
+    )?;
+    crate::document_drafts::cancel_all_open_document_drafts_for_estop_on_tx(tx, now)?;
+    tx.execute(
+        "UPDATE bot_pending_actions SET status = 'denied', updated_at = ?1 WHERE status = 'waiting'",
+        [now],
+    )?;
+    tx.execute(
+        "UPDATE outbound_send_approvals SET status = 'rejected' WHERE status = 'pending'",
+        [],
+    )?;
+    (deps.record_stop_for_estop)(tx, now_rfc)?;
+    (deps.revoke_pending_personal_actions_on_estop)(tx, now)?;
+    (deps.expire_pending_session_tool_approvals_on_estop)(tx, now_rfc)
+}
+
 impl BotsDb<'_> {
     /// Returns the current emergency-stop flag and its last update timestamp.
     pub fn get_estop(&self) -> Result<(bool, i64), DbError> {
@@ -3142,50 +3191,8 @@ impl BotsDb<'_> {
                 )?;
                 let mut expired_tool_approval_ids = Vec::new();
                 if enabled {
-                    (self.deps.stop_limit_resumes_on_estop)(tx)?;
-                    tx.execute(
-                        "UPDATE bots SET state = 'estopped', updated_at = ?1 WHERE state = 'active'",
-                        [now],
-                    )?;
-                    let mut estop_run_stmt = tx.prepare(
-                        "SELECT run_id FROM bot_runs \
-                         WHERE state IN ('QUEUED','PRECHECK','RUNNING','WAITING_APPROVAL','WAITING_HUMAN_WALL','WAITING_DELEGATION','AWAITING_SIGNOFF')",
-                    )?;
-                    let estop_run_ids: Vec<String> = estop_run_stmt
-                        .query_map([], |r| r.get(0))?
-                        .collect::<Result<Vec<_>, _>>()?;
-                    drop(estop_run_stmt);
-                    tx.execute(
-                        "UPDATE bot_runs SET state = 'ESTOPPED', updated_at = ?1, finished_at = COALESCE(finished_at, ?1) \
-                         WHERE state IN ('QUEUED','PRECHECK','RUNNING','WAITING_APPROVAL','WAITING_HUMAN_WALL','WAITING_DELEGATION','AWAITING_SIGNOFF')",
-                        [now],
-                    )?;
-                    for run_id in estop_run_ids {
-                        tx.execute(
-                            "DELETE FROM desk_flags WHERE key = ?1",
-                            [format!("routine_run_input:{run_id}")],
-                        )?;
-                    }
-                    crate::bot_restart_continue::close_open_bot_messages_on_estop_on_conn(tx)?;
-                    tx.execute(
-                        "UPDATE bot_approvals SET status = 'void' WHERE status IN ('pending', 'approved')",
-                        [],
-                    )?;
-                    crate::document_drafts::cancel_all_open_document_drafts_for_estop_on_tx(
-                        tx, now,
-                    )?;
-                    tx.execute(
-                        "UPDATE bot_pending_actions SET status = 'denied', updated_at = ?1 WHERE status = 'waiting'",
-                        [now],
-                    )?;
-                    tx.execute(
-                        "UPDATE outbound_send_approvals SET status = 'rejected' WHERE status = 'pending'",
-                        [],
-                    )?;
-                    (self.deps.record_stop_for_estop)(tx, now_rfc)?;
-                    (self.deps.revoke_pending_personal_actions_on_estop)(tx, now)?;
                     expired_tool_approval_ids =
-                        (self.deps.expire_pending_session_tool_approvals_on_estop)(tx, now_rfc)?;
+                        stop_all_work_for_estop_on_tx(tx, &self.deps, now, now_rfc)?;
                 } else {
                     tx.execute(
                         "UPDATE bots SET state = 'active', updated_at = ?1 WHERE state = 'estopped'",

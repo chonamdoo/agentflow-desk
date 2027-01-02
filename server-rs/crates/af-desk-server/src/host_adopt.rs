@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use af_desk_db::DbError;
+use af_desk_db::estop_retirement::next_restored_execution_generation;
 use af_desk_db::rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use af_desk_db::storage_maintenance::{
     MemoryRestoreSnapshot, MemoryTombstoneSanitizationReport, StagedMemoryProjectionCleanup,
@@ -1126,6 +1127,70 @@ fn assert_quick_check_ok(conn: &Connection) -> Result<(), HostAdoptError> {
             HostAdoptErrorCode::AdoptVerificationFailed,
             "Restored database failed SQLite PRAGMA quick_check",
         ));
+    }
+    Ok(())
+}
+
+fn read_desk_flag(conn: &Connection, key: &str) -> Result<Option<String>, HostAdoptError> {
+    conn.query_row("SELECT value FROM desk_flags WHERE key = ?1", [key], |r| {
+        r.get(0)
+    })
+    .optional()
+    .map_err(sqlite_stage_err)
+}
+
+fn upsert_desk_flag(
+    conn: &Connection,
+    has_updated_at: bool,
+    key: &str,
+    value: &str,
+    now_ms: i64,
+) -> Result<(), HostAdoptError> {
+    if has_updated_at {
+        conn.execute(
+            "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![key, value, now_ms],
+        )
+    } else {
+        conn.execute(
+            "INSERT INTO desk_flags (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )
+    }
+    .map_err(sqlite_stage_err)?;
+    Ok(())
+}
+
+fn advance_restored_execution_generation(
+    conn: &Connection,
+    has_updated_at: bool,
+    ctx: &mut SanitizationContext<'_>,
+) -> Result<(), HostAdoptError> {
+    let backup = read_desk_flag(conn, "estop_epoch")?
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let next = next_restored_execution_generation(ctx.live_estop_epoch, backup);
+    ctx.expected_estop_epoch = next;
+    upsert_desk_flag(
+        conn,
+        has_updated_at,
+        "estop_epoch",
+        &next.to_string(),
+        ctx.now_ms,
+    )
+}
+
+fn preserve_restored_estop(
+    conn: &Connection,
+    has_updated_at: bool,
+    ctx: &mut SanitizationContext<'_>,
+) -> Result<(), HostAdoptError> {
+    ctx.expected_estop_active =
+        ctx.live_estop_active || is_estop_flag_value(read_desk_flag(conn, "estop")?.as_deref());
+    if ctx.expected_estop_active {
+        upsert_desk_flag(conn, has_updated_at, "estop", "1", ctx.now_ms)?;
     }
     Ok(())
 }
@@ -2507,91 +2572,18 @@ fn sanitize_p45_tables(
 
     if tables.contains("desk_flags") {
         let flag_cols = require_sqlite_columns(conn, "desk_flags", &["key", "value"])?;
-        let backup_estop: Option<String> = conn
-            .query_row(
-                "SELECT value FROM desk_flags WHERE key = 'estop'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(sqlite_stage_err)?;
-        let backup_epoch_raw: Option<String> = conn
-            .query_row(
-                "SELECT value FROM desk_flags WHERE key = 'estop_epoch'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(sqlite_stage_err)?;
-        let backup_estop_epoch = backup_epoch_raw
-            .and_then(|s| s.parse::<i64>().ok())
-            .filter(|v| *v >= 0)
-            .unwrap_or(0);
-        let merged_estop_active =
-            ctx.live_estop_active || is_estop_flag_value(backup_estop.as_deref());
-        let next_estop_epoch = ctx.live_estop_epoch.max(backup_estop_epoch) + 1;
-        ctx.expected_estop_active = merged_estop_active;
-        ctx.expected_estop_epoch = next_estop_epoch;
-
+        let has_updated_at = flag_cols.contains("updated_at");
         let generation_id = Uuid::new_v4().to_string();
-        let next_epoch_str = next_estop_epoch.to_string();
-        if flag_cols.contains("updated_at") {
-            let mut upsert = conn
-                .prepare(
-                    "INSERT INTO desk_flags (key, value, updated_at)
-                     VALUES (?1, ?2, ?3)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                )
-                .map_err(sqlite_stage_err)?;
-            upsert
-                .execute(params!["post_restore_sanitized", "1", ctx.now_ms])
-                .map_err(sqlite_stage_err)?;
-            upsert
-                .execute(params!["post_restore_personal_paused", "1", ctx.now_ms])
-                .map_err(sqlite_stage_err)?;
-            ctx.report.personal_restore_paused = true;
-            upsert
-                .execute(params![
-                    "post_restore_generation",
-                    generation_id,
-                    ctx.now_ms
-                ])
-                .map_err(sqlite_stage_err)?;
-            upsert
-                .execute(params!["estop_epoch", next_epoch_str, ctx.now_ms])
-                .map_err(sqlite_stage_err)?;
-            if merged_estop_active {
-                upsert
-                    .execute(params!["estop", "1", ctx.now_ms])
-                    .map_err(sqlite_stage_err)?;
-            }
-        } else {
-            let mut upsert = conn
-                .prepare(
-                    "INSERT INTO desk_flags (key, value)
-                     VALUES (?1, ?2)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                )
-                .map_err(sqlite_stage_err)?;
-            upsert
-                .execute(params!["post_restore_sanitized", "1"])
-                .map_err(sqlite_stage_err)?;
-            upsert
-                .execute(params!["post_restore_personal_paused", "1"])
-                .map_err(sqlite_stage_err)?;
-            ctx.report.personal_restore_paused = true;
-            upsert
-                .execute(params!["post_restore_generation", generation_id])
-                .map_err(sqlite_stage_err)?;
-            upsert
-                .execute(params!["estop_epoch", next_epoch_str])
-                .map_err(sqlite_stage_err)?;
-            if merged_estop_active {
-                upsert
-                    .execute(params!["estop", "1"])
-                    .map_err(sqlite_stage_err)?;
-            }
+        for (key, value) in [
+            ("post_restore_sanitized", "1"),
+            ("post_restore_personal_paused", "1"),
+            ("post_restore_generation", generation_id.as_str()),
+        ] {
+            upsert_desk_flag(conn, has_updated_at, key, value, ctx.now_ms)?;
         }
+        ctx.report.personal_restore_paused = true;
+        advance_restored_execution_generation(conn, has_updated_at, ctx)?;
+        preserve_restored_estop(conn, has_updated_at, ctx)?;
     }
 
     if tables.contains("completion_check_chains") {

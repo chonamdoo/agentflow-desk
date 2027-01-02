@@ -441,7 +441,7 @@ QA 정책에서 이 ADR이 그대로 쓰는 원칙은 둘이다. QA 결과는 �
 ### 11.2 1회성 안전 이행 7대 불변식 (`M1`–`M6`, `R1`)
 
 1. **부팅 이행 순서**: 끊긴 턴 재시작 예약(`server-rs/crates/af-desk-db/src/migrate.rs:874`)보다 `finish_connection` 안에서 1회성 `desk_flags.estop` 이행을 **먼저** 실행한다.
-2. **복원 재기록 중지 및 스테이징·교체 경계**: 백업 복원(`server-rs/crates/af-desk-server/src/host_adopt.rs:2563-2592`)이 마이그레이션 뒤 `estop='1'`을 다시 쓰지 않도록 바꾸고, 복원 시 세대 증가(승인 무효화)만 유지한다. 스테이징 단계(`sanitize_and_verify_restored_desk_db`)는 스테이징 `agentflow.db`의 SQLite 정화(`automations.enabled = 0`, `automation_schedules.enabled_override = true` 해제·`false` 보존, `estopped`/`active` 봇 `paused`, `ESTOPPED` 방 `HALTED_LOOP`, 세대 `MAX+1`)만 수행하며 라이브 `settings.json`을 건드리지 않으므로 스테이징 실패 시 운영 경로 무변경이 보장된다. 교체 커밋 단계에서 병합 `estop`(`live || backup`)이 활성이면 ① 라이브 `settings.json`에 `automations.enabled = false`를 먼저 원자 저장·확정(`server-rs/crates/af-desk-db-base/src/write.rs:108`, `write_atomic_json_file`)한 뒤 ② 스테이징 DB를 `rename()`한다(두 단계 사이 크래시 시 자동화 꺼짐만 남고 라이브 DB는 무변경으로 fail-safe이며 다음 부팅에서 멱등 재실행한다).
+2. **복원 재기록 중지 및 스테이징·교체 경계**: 백업 복원(`server-rs/crates/af-desk-server/src/host_adopt.rs:1185-1196`)이 마이그레이션 뒤 `estop='1'`을 다시 쓰지 않도록 바꾸고, 복원 시 세대 증가(승인 무효화)만 유지한다. 스테이징 단계(`sanitize_and_verify_restored_desk_db`)는 스테이징 `agentflow.db`의 SQLite 정화(`automations.enabled = 0`, `automation_schedules.enabled_override = true` 해제·`false` 보존, `estopped`/`active` 봇 `paused`, `ESTOPPED` 방 `HALTED_LOOP`, 세대 `MAX+1`)만 수행하며 라이브 `settings.json`을 건드리지 않으므로 스테이징 실패 시 운영 경로 무변경이 보장된다. 교체 커밋 단계에서 병합 `estop`(`live || backup`)이 활성이면 ① 라이브 `settings.json`에 `automations.enabled = false`를 먼저 원자 저장·확정(`server-rs/crates/af-desk-db-base/src/write.rs:108`, `write_atomic_json_file`)한 뒤 ② 스테이징 DB를 `rename()`한다(두 단계 사이 크래시 시 라이브 DB는 무변경이다. `live=1`이면 다음 부팅에서 이행을 재실행하고, `live=0`이면 복원을 다시 실행하며 자동화 꺼짐만 남는 fail-safe다).
 3. **세대 카운터 보존**: 활성 레거시 DB 이행·복원 시 `estop_epoch`를 단조 증가(+1)시키며 `0`으로 초기화하지 않는다.
 4. **무단 자동 실행 `0`회**: 이행은 파일-DB **2단계 크래시 안전 순서**로 수행한다. ① `settings.json` 파일에 `automations.enabled = false`를 먼저 원자적으로 저장·확정(`server-rs/crates/af-desk-db-base/src/write.rs:108`, `write_atomic_json_file`)한 뒤, ② SQLite 트랜잭션에서 `desk_flags.estop`을 지운다(두 단계 사이 크래시·실패 시 다음 부팅에서 `desk_flags.estop`이 남아 멱등 재실행한다). 같은 트랜잭션에서 `estopped`와 `active` 봇을 모두 `paused`로 전환하고, `automation_schedules.enabled_override`는 `true` 덮어쓰기만 해제한다(명시적 `false` 덮어쓰기는 보존, `NULL` 일괄 초기화 금지, `server-rs/crates/af-desk-server/src/automation_engine.rs:714-728`). 팩토리 `autonomy_mode`는 `assisted`로 하향하고(`server-rs/crates/af-desk-server/src/factory/loop_task.rs:1268`), 대기 중인 한도 재개·재시작 이어 하기·완료 점검·워크플로 핸드오프는 만료 처리한다(`pm_swarm_slices` 행 삭제 금지). `ESTOPPED` 방은 `HALTED_LOOP`로 옮겨 영구 잠금을 해소한다. 진행 중인 코딩 `af` run에는 `af abort`나 신호를 보내지 않는다(`M6`).
 5. **폐기 쓰기 API 계약**: `POST /api/bots/estop`, `POST /api/bots/estop/release-challenge`는 전환 기간 동안 인증 뒤 본문과 무관하게 `410 Gone` (`code: "estop_retired"`)을 반환하며 요청 본문의 `active`/`estopEpoch`를 해제·권한으로 해석하지 않는다(`R1`).
@@ -453,13 +453,13 @@ QA 정책에서 이 ADR이 그대로 쓰는 원칙은 둘이다. QA 결과는 �
 | PR | 범위 | 상태 |
 |---|---|---|
 | PR 1 | 형식 모델(`design/model/`) → `ADR-0035` → `CONTRACTS.md` 개정 | 이 문서 개정(현 단계) |
-| PR 2 | 승인 세대 분리, 복원 구멍·`ESTOPPED` 방 잠금 수정, 이행 함수 준비(미활성) | 예정 |
+| PR 2 | 승인 세대 분리, 복원 구멍·`ESTOPPED` 방 잠금 수정, 이행 함수 준비(미활성) | 진행: `server-rs/crates/af-desk-db/src/estop_retirement.rs`의 `retire_legacy_estop_on_boot`·`retire_legacy_estop_in_staged_db`를 준비하고 호출은 PR 3에서 잇는다 |
 | PR 3 | 부팅 이행 활성화 + 복원 재기록 중지 + `410 estop_retired` + MCP 제거 + 이행 성공 후 임시 `estop: false` | 예정 |
 | PR 4 | `af-policy` `StopReason::Estop`·내부 `is_estop_active` 검사·변이 게이트 정리 | 예정 |
 | PR 5 | 임시 `estop: false` 와이어 필드·이벤트·`410` 스텁 라우트 제거 | UI 2차 완료 후 |
 
 - **호환 이행 함수 Unship 조건**: 지원하는 최소 업그레이드 시작 버전이 PR 3 이상이 되면 부팅 1회성 이행 경로를 제거한다. 오래된 백업 복원을 계속 지원하는 동안 복원 정화 경로는 유지한다.
 - **형식 모델 검증**:
-  - `design/model/src/bin/abort_model/estop_retirement.rs` (`M1`–`M6`, `M_OVR`, `M_STG`, `R1`, 도달 가능성 `9/9`, 변이 검출 `25/25`)
+  - `design/model/src/bin/abort_model/estop_retirement.rs` (`M1`–`M6`, `M_OVR`, `M_STG`, `R1`, 도달 가능성 `11/11`, 변이 검출 `27/27`)
   - `design/model/src/bin/policy_model/estop_retirement.rs` (실행 종류 9종, `P1_POST`, `P_AUTO`, `P_ORDER`, 입력 `144`, 도달 가능성 `5/5`, 변이 검출 `6/6`)
   - 기존 `policy_model.rs` 공개 심볼은 `server-rs/crates/af-protocol/tests/policy_model_correspondence.rs`가 직접 `include!`하므로 PR 4까지 호환 유지한다.
