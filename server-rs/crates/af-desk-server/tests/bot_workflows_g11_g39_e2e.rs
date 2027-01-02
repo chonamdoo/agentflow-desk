@@ -5498,7 +5498,6 @@ async fn workflow_tampered_skill_fails_deterministically_after_claim() {
             .any(|step| step["output"]["errorCode"] == "workflow_skill_tampered"),
         "{trace}"
     );
-    h.server.set_test_workflow_step_runner(None);
     drop(db);
     h.shutdown().await;
 }
@@ -6521,7 +6520,6 @@ async fn workflow_expired_unclaimed_handoff_transitions_to_needs_you() {
     assert_eq!(handoffs.len(), 1, "{trace}");
     let h_state = handoffs[0]["state"].as_str().unwrap_or("");
     assert_eq!(h_state, "expired");
-    h.server.set_test_workflow_step_runner(None);
     drop(db);
     h.shutdown().await;
 }

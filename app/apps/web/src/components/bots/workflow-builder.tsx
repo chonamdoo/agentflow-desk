@@ -1583,7 +1583,7 @@ function SingleBotWorkflowBuilder({
                     </div>
                   ) : null}
                   {!isUsingServerTimezone &&
-                  !isStoredTimezoneUnpreviewable &&
+                  (!isUsingStoredTimezone || serverSchedulePreview.status === "ready") &&
                   scheduleIntlTimeZone &&
                   zoneObservesDst(scheduleIntlTimeZone) ? (
                     <div
