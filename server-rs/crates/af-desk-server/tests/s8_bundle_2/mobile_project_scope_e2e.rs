@@ -742,6 +742,8 @@ const NAMES_THAT_ARE_NOT_EVENTS: &[&str] = &[
     "deliverable.invalid",
     "github.com",
     "github.token",
+    "host.reviewer_auth",
+    "host.reviewers",
     "issue.invalid",
     "personal_assist.access_revoked",
     "personal_assist.connector_read",
@@ -6478,6 +6480,12 @@ async fn scoped_phone_events_and_runs_follow_every_named_owner() {
         events.extend([
             (
                 "bot.run.estopped",
+                None,
+                json!({"botId": format!("bot-{tag}")}),
+                visible,
+            ),
+            (
+                "bot.run.needs_you",
                 None,
                 json!({"botId": format!("bot-{tag}")}),
                 visible,
