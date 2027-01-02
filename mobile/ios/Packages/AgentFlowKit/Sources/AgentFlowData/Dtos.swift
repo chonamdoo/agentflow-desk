@@ -676,9 +676,16 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
         public let limitResume: JsonValue?
         public let sessionMode: String?
         public let hostLoginInUse: Bool?
+        public let contextHandoff: SessionContextHandoff?
+
+        public var forkKind: String? {
+            let raw = forkedFrom?.objectValue?["kind"]?.stringValue?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return (raw?.isEmpty == false) ? raw : nil
+        }
 
         public var isSideChat: Bool {
-            forkedFrom?.objectValue?["kind"]?.stringValue == "side_chat"
+            forkKind == "side_chat"
         }
 
         public var isWorkTask: Bool {
@@ -717,13 +724,15 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
             effectiveAutonomy: String? = nil,
             limitResume: JsonValue? = nil,
             sessionMode: String? = nil,
-            hostLoginInUse: Bool? = nil
+            hostLoginInUse: Bool? = nil,
+            contextHandoff: SessionContextHandoff? = nil
         ) {
             self.autonomy = autonomy
             self.effectiveAutonomy = effectiveAutonomy
             self.limitResume = limitResume
             self.sessionMode = sessionMode
             self.hostLoginInUse = hostLoginInUse == true ? true : nil
+            self.contextHandoff = contextHandoff
             self.parentSessionId = parentSessionId
             self.id = id
             self.projectId = projectId
@@ -751,12 +760,13 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
             case afRunSnake = "af_run"
             case forkedFrom, parentSessionId
             case autonomy, effectiveAutonomy, limitResume, sessionMode
-            case hostLoginInUse
+            case hostLoginInUse, contextHandoff
         }
 
         public init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             let rawHostLogin = try? container.decode(Bool.self, forKey: .hostLoginInUse)
+            let rawContextHandoff = try? container.decodeIfPresent(SessionContextHandoff.self, forKey: .contextHandoff)
             self.init(
                 id: try container.decode(String.self, forKey: .id),
                 projectId: try container.decodeIfPresent(String.self, forKey: .projectId),
@@ -781,7 +791,8 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
                 effectiveAutonomy: try container.decodeIfPresent(String.self, forKey: .effectiveAutonomy),
                 limitResume: try container.decodeIfPresent(JsonValue.self, forKey: .limitResume),
                 sessionMode: try container.decodeIfPresent(String.self, forKey: .sessionMode),
-                hostLoginInUse: rawHostLogin == true ? true : nil
+                hostLoginInUse: rawHostLogin == true ? true : nil,
+                contextHandoff: rawContextHandoff
             )
         }
     }
@@ -2591,7 +2602,9 @@ extension DtoMapper {
             parentSessionId: dto.parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.parentSessionId : nil,
             autonomy: ServerMetaMapper.autonomy(requested: dto.autonomy, effective: dto.effectiveAutonomy),
             sessionMode: dto.sessionMode?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.sessionMode : nil,
-            hostLoginInUse: dto.hostLoginInUse == true && resolvedAccountId == nil && resolvedProvider != nil
+            hostLoginInUse: dto.hostLoginInUse == true && resolvedAccountId == nil && resolvedProvider != nil,
+            forkKind: dto.forkKind,
+            contextHandoff: dto.contextHandoff
         )
     }
 
@@ -3163,7 +3176,20 @@ extension DtoMapper {
             ]
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .first { !$0.isEmpty }
-            guard let text else { return nil }
+            let rawCode = obj["code"]?.stringValue?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let noticeCode = (rawCode?.isEmpty == false) ? rawCode : nil
+            let parsedHandoff: SessionContextHandoff? = {
+                guard noticeCode?.caseInsensitiveCompare(ContextHandoffContract.noticeCode) == .orderedSame,
+                      let dataVal = obj["data"] else {
+                    return nil
+                }
+                let candidate = dataVal.objectValue?["contextHandoff"] ?? dataVal
+                guard let encoded = try? JSONEncoder().encode(candidate) else { return nil }
+                return try? JSONDecoder().decode(SessionContextHandoff.self, from: encoded)
+            }()
+            let resolvedText = text ?? (parsedHandoff != nil ? "컨텍스트 인계" : nil)
+            guard let resolvedText else { return nil }
             let rawLevel = obj["level"]?.stringValue?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
@@ -3173,11 +3199,13 @@ extension DtoMapper {
                 threadId: cleanThreadId,
                 turnId: cleanTurnId,
                 role: .system,
-                content: text,
+                content: resolvedText,
                 createdAt: createdAt,
                 turnState: resolvedTurnState,
                 isNotice: true,
-                noticeLevel: level
+                noticeLevel: level,
+                noticeCode: noticeCode,
+                contextHandoff: parsedHandoff
             )
         case "error":
             let text = [

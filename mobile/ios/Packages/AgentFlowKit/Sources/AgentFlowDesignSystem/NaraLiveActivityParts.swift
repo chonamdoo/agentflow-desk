@@ -434,6 +434,7 @@ public struct NaraAgentItem: Identifiable, Equatable, Sendable {
 public struct NaraAgentsSheet<Banner: View>: View {
     @Environment(\.colorScheme) private var colorScheme
     private let items: [NaraAgentItem]
+    private let initialSelectedItemId: String?
     private let onClose: () -> Void
     private let onStop: ((NaraAgentItem) -> Void)?
     private let banner: Banner
@@ -441,14 +442,20 @@ public struct NaraAgentsSheet<Banner: View>: View {
 
     public init(
         items: [NaraAgentItem],
+        initialSelectedItemId: String? = nil,
         onClose: @escaping () -> Void,
         onStop: ((NaraAgentItem) -> Void)? = nil,
         @ViewBuilder banner: () -> Banner
     ) {
         self.items = items
+        self.initialSelectedItemId = initialSelectedItemId
         self.onClose = onClose
         self.onStop = onStop
         self.banner = banner()
+        let resolvedInitial = initialSelectedItemId.flatMap { targetId in
+            items.contains(where: { $0.id == targetId }) ? targetId : nil
+        }
+        _selectedItemId = State(initialValue: resolvedInitial)
     }
 
     public var runningCount: Int {
@@ -512,9 +519,20 @@ public struct NaraAgentsSheet<Banner: View>: View {
             }
             .padding(.top, AgentFlowSpace.u2)
         }
+        .onChange(of: initialSelectedItemId) { _, nextTarget in
+            if let nextTarget, items.contains(where: { $0.id == nextTarget }) {
+                selectedItemId = nextTarget
+            } else if nextTarget == nil {
+                selectedItemId = nil
+            }
+        }
         .onChange(of: items) { _, nextItems in
             if let selectedItemId, !nextItems.contains(where: { $0.id == selectedItemId }) {
                 self.selectedItemId = nil
+            } else if selectedItemId == nil,
+                      let initialSelectedItemId,
+                      nextItems.contains(where: { $0.id == initialSelectedItemId }) {
+                self.selectedItemId = initialSelectedItemId
             }
         }
         .accessibilityElement(children: .contain)
