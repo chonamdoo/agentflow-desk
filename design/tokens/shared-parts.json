@@ -611,6 +611,7 @@
       "id": "right_panel",
       "label": "오른쪽 스레드 패널",
       "forbidden_suffixes": [
+        "RightPanel",
         "ThreadPanel",
         "ThreadDock",
         "NaraRightPanel",
@@ -628,7 +629,9 @@
           ],
           "exclude_prefixes": [
             "app/apps/web/src/components/workbench/right-panel.tsx",
-            "app/apps/web/src/components/workbench/child-thread-panel.tsx"
+            "app/apps/web/src/components/workbench/child-thread-panel.tsx",
+            "app/apps/web/src/lib/session-workspace.ts",
+            "app/apps/web/src/lib/side-chat.ts"
           ]
         },
         "gpui": {
@@ -649,7 +652,8 @@
             "mobile/android/core"
           ],
           "exclude_prefixes": [
-            "mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/components/HostResourcesSheet.kt"
+            "mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/components/HostResourcesSheet.kt",
+            "mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/components/nara/NaraLayoutTier.kt"
           ]
         },
         "ios": {
@@ -659,7 +663,8 @@
             "mobile/ios/Packages/AgentFlowKit/Sources"
           ],
           "exclude_prefixes": [
-            "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/OverviewPanelView.swift"
+            "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/OverviewPanelView.swift",
+            "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/NaraLayoutTier.swift"
           ]
         }
       }

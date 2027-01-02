@@ -6,7 +6,7 @@
 
 ## 공통 부품 정본 대조표 (`design/tokens/shared-parts.json`)
 
-디자인 역할은 21개(`PARTS.md`), 시안 치수·상태 규칙은 `system/tokens/components.js`에서 관리하며, 네 플랫폼 코드에서 정적 가드(`af-adr-lint`)가 실제 마운트를 강제하는 구현 부품 12개는 [shared-parts.json](../../../design/tokens/shared-parts.json)을 단일 정본으로 따른다.
+디자인 역할은 21개(`PARTS.md`), 시안 치수·상태 규칙은 `system/tokens/components.js`에서 관리하며, 네 플랫폼 코드에서 정적 가드(`af-adr-lint`)가 실제 마운트를 강제하는 구현 부품 22개는 [shared-parts.json](../../../design/tokens/shared-parts.json)을 단일 정본으로 따른다.
 
 | 등록 ID | 역할 | 웹 (`app/apps/web`) | Mac GPUI (`experiments/desk-gpui`) | Android (`mobile/android`) | iOS (`mobile/ios`) |
 | --- | --- | --- | --- | --- | --- |
@@ -22,6 +22,16 @@
 | `page_steps` | 단계 표시 | `NaraSteps` (`nara-steps.tsx`) | `render_page_steps` (`ui_components/page.rs`) | 미등록 | 미등록 |
 | `page_item` | 상태 표시가 있는 줄 | `NaraItem` (`nara-list.tsx`) | `render_page_item` (`ui_components/page.rs`) | 미등록 | 미등록 |
 | `page_frame` | 전체 화면 틀 | `NaraPage` (`nara-page.tsx`) | `render_page` (`ui_components/page.rs`) | 미등록 | 미등록 |
+| `left_sidebar` | 왼쪽 대화 목록 | `Sidebar` (`sidebar.tsx`) | `render_sidebar` (`task_pane.rs`) | `NaraResponsiveNavPane` (`NaraResponsiveNavPane.kt`) | `HomeQuickAccessSheet` (`HomeChromeViews.swift`) |
+| `right_panel` | 오른쪽 스레드 패널 | `RightPanel` (`right-panel.tsx`) | `render_overview` (`overview_rail.rs`) | `HostResourcesSheetBody` (`HostResourcesSheet.kt`) | `OverviewRightPanelView` (`OverviewPanelView.swift`) |
+| `thread_header` | 대화 헤더 | `ThreadHeader` (`thread-header.tsx`) | `nara_head` (`shell_parts.rs`) | `NaraHead` (`NaraShellParts.kt`) | `NaraHead` (`NaraShellParts.swift`) |
+| `dialog_surface` | 대화상자와 시트 | `NaraSheet` (`nara-sheet.tsx`) | `render_modal_scrim` (`ui_components.rs`) | `NaraSheet` (`NaraShellParts.kt`) | `NaraSheet` (`NaraShellParts.swift`) |
+| `action_button` | 동작 버튼 | `Button` (`button.tsx`) | `nara_action_button` (`mod.rs`) | `PrimaryActionButton` (`ActionButtons.kt`) | `ResultButton` (`StatusBadges.swift`) |
+| `form_control` | 입력 컨트롤 | `Switch` (`switch.tsx`) | `render_settings_switch` (`ui_components.rs`) | `DsSwitch` (`Surfaces.kt`) | `NaraFormRow` (`NaraDetailParts.swift`) |
+| `notice_banner` | 알림 배너 | `NaraNote` (`nara-note.tsx`) | `NaraNote` (`chat_parts.rs`) | `NaraNote` (`NaraStructureParts.kt`) | `NaraNote` (`NaraShellParts.swift`) |
+| `approval_card` | 도구 승인 카드 | `ApprovalCard` (`approval-card.tsx`) | `ToolApprovalCard` (`session_tool_approvals.rs`) | `SessionToolApprovalsSection` (`SessionParitySection.kt`) | `ToolApprovalConfirmationPanel` (`ToolApprovalConfirmationPanel.swift`) |
+| `attention_toast` | 긴급 알림 토스트 | `showAttentionToast` (`attention-toast.tsx`) | `render_failover_toast` (`failover_toast.rs`) | `FailoverToastBanner` (`AccountFailoverSection.kt`) | `AccountFailoverToastHost` (`AccountFailoverViews.swift`) |
+| `bot_face` | 봇 캐릭터 | `BotCharacter` (`bot-character.tsx`) | `nara_bot_face` (`bot_face.rs`) | `BotCharacter` (`BrandLogo.kt`) | `BotCharacterView` (`BotCharacterView.swift`) |
 
 ## 기기별 공통 부품 적용표
 
