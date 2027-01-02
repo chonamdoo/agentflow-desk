@@ -241,6 +241,7 @@ fn project_skill_source_dirs() -> BTreeSet<&'static str> {
         .into_iter()
         .map(|(dir, _)| dir)
         .chain([SHARED_PROJECT_SKILLS_DIR])
+        .filter(|dir| SkillSource::from_dir(dir).is_some())
         .collect()
 }
 

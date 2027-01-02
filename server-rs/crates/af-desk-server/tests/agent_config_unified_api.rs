@@ -3969,6 +3969,32 @@ async fn native_skill_and_subagent_crud() {
                         .any(|f| f["path"] == rel && f["root"] == root && f["kind"] == kind),
                     "{rel}: {list}"
                 );
+                if root == "project" && kind == "skill" {
+                    let (status, catalog) = http_req(
+                        port,
+                        Method::GET,
+                        &format!("/api/agent-config/skills?projectId={pid}"),
+                        None,
+                    )
+                    .await;
+                    assert_eq!(status, StatusCode::OK, "{catalog}");
+                    assert!(
+                        catalog["skills"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|entry| entry["file"]["path"] == rel),
+                        "{catalog}"
+                    );
+                    let candidates = catalog["projectTrust"]["candidates"].as_array().unwrap();
+                    assert_eq!(
+                        candidates
+                            .iter()
+                            .any(|entry| entry["approval"]["source"] == dir),
+                        dir == ".agents/skills",
+                        "{catalog}"
+                    );
+                }
                 let url = format!("{endpoint}?root={root}&projectId={pid}&path={rel}");
                 let (_, read) = http_req(port, Method::GET, &url, None).await;
                 assert_eq!(read["content"], saved);
