@@ -210,6 +210,18 @@ async fn t1_templates_catalog_and_template_id_create_contract() {
         assert_eq!(tmpl["workKey"], format!("automation:{id}"));
         assert!(tmpl["starter"].is_boolean());
         assert!(tmpl["requiresGithub"].is_boolean());
+        if id == "test-coverage" {
+            assert_eq!(
+                tmpl["starter"], false,
+                "test-coverage must be excluded from starter set"
+            );
+        }
+        if id == "issue-triage" {
+            assert_eq!(
+                tmpl["action"]["policy"]["comment"], false,
+                "issue-triage builtin template must default comment to false"
+            );
+        }
     }
 
     let auto_dir = h.data_dir.join("automations");
@@ -268,6 +280,26 @@ async fn t1_templates_catalog_and_template_id_create_contract() {
     assert_eq!(created["trigger"]["expression"], "0 3 * * 1");
     assert_eq!(created["target"]["projectId"], pid);
 
+    let (status, manual_tc) = req_json(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/automations",
+        Some(&json!({
+            "templateId": "test-coverage",
+            "projectId": pid,
+            "enabled": false,
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "manual create from test-coverage: {manual_tc}"
+    );
+    assert_eq!(manual_tc["templateId"], "test-coverage");
+    assert_eq!(manual_tc["enabled"], false);
+
     let (status, missing) = req_json(
         h.port(),
         TOKEN,
@@ -297,7 +329,7 @@ async fn t2_starter_set_filters_github_is_idempotent_and_enforces_auth_and_route
         TOKEN,
         "POST",
         &format!("/api/projects/{local_pid}/automations/starter"),
-        Some(&json!({ "enable": false })),
+        None,
     )
     .await;
     assert_eq!(status, StatusCode::OK, "local starter: {local_res}");
@@ -308,10 +340,7 @@ async fn t2_starter_set_filters_github_is_idempotent_and_enforces_auth_and_route
         .iter()
         .filter_map(|a| a["templateId"].as_str())
         .collect();
-    assert_eq!(
-        local_tids,
-        vec!["security-audit", "dependency-updates", "test-coverage"]
-    );
+    assert_eq!(local_tids, vec!["security-audit", "dependency-updates"]);
     assert!(local_items.iter().all(|a| a["enabled"] == false));
     assert!(
         local_items
@@ -343,6 +372,18 @@ async fn t2_starter_set_filters_github_is_idempotent_and_enforces_auth_and_route
     assert_eq!(first_ids, second_ids, "must reuse existing starter ids");
     assert!(second_items.iter().all(|a| a["enabled"] == true));
 
+    let (status, keep_enabled) = req_json(
+        h.port(),
+        TOKEN,
+        "POST",
+        &format!("/api/projects/{local_pid}/automations/starter"),
+        Some(&json!({ "enable": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "keep enabled: {keep_enabled}");
+    let kept_items = keep_enabled["automations"].as_array().expect("kept array");
+    assert!(kept_items.iter().all(|a| a["enabled"] == true));
+
     let (status, gh_res) = req_json(
         h.port(),
         TOKEN,
@@ -362,12 +403,16 @@ async fn t2_starter_set_filters_github_is_idempotent_and_enforces_auth_and_route
         vec![
             "security-audit",
             "dependency-updates",
-            "test-coverage",
             "issue-triage",
             "stale-pr-follow-up",
         ]
     );
     assert!(gh_items.iter().all(|a| a["enabled"] == true));
+    let gh_triage = gh_items
+        .iter()
+        .find(|a| a["templateId"] == "issue-triage")
+        .expect("github issue-triage starter");
+    assert_eq!(gh_triage["action"]["policy"]["comment"], false);
 
     let (status, not_found_proj) = req_json(
         h.port(),
@@ -470,6 +515,7 @@ async fn registered_project_reuses_automation_settings_targets_and_runs() {
     .await;
     assert_eq!(status, StatusCode::OK, "{starter}");
     let auto = &starter["automations"][0];
+    assert_eq!(auto["enabled"], false);
     assert_eq!(auto["target"]["projectId"], "af-registered");
     let id = auto["id"].as_str().expect("starter id");
     assert_eq!(

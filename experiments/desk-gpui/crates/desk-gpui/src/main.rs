@@ -5896,7 +5896,7 @@ impl DeskApp {
                     }),
                     on_toggle_estop: Arc::new(move |active| {
                         if !active && can_mutate_for_bot_estop.load(Ordering::Acquire) {
-                            backend_for_bot_estop.toggle_bots_estop(false);
+                            backend_for_bot_estop.release_legacy_bots_stop();
                         }
                     }),
                     on_refresh: Arc::new(move || {
@@ -8434,7 +8434,7 @@ impl DeskApp {
         match resolve_delete_confirm_action(confirm) {
             DeleteConfirmBackendAction::ReleaseStop => {
                 if self.bots_estop && self.surface_state.can_mutate() {
-                    self.backend.toggle_bots_estop(false);
+                    self.backend.release_legacy_bots_stop();
                 } else if self.bots_estop {
                     self.action_notice = Some((
                         "지금은 바꿀 수 없어요. 위쪽 알림을 먼저 확인해 주세요.".to_string(),
@@ -33433,7 +33433,7 @@ impl DeskApp {
                                                 if this.bots_estop
                                                     && this.surface_state.can_mutate()
                                                 {
-                                                    this.backend.toggle_bots_estop(false);
+                                                    this.backend.release_legacy_bots_stop();
                                                 }
                                             }))
                                     })

@@ -7969,6 +7969,8 @@ impl BotsDb<'_> {
         prompt_md: &str,
         cron: &str,
         schedule_mode: &str,
+        time_of_day: &str,
+        days_of_week: &[&str],
     ) -> Result<Value, DbError> {
         let bot = self.get_bot(bot_id)?;
         let bid = bot
@@ -8005,8 +8007,8 @@ impl BotsDb<'_> {
             "triggerKind": "cron",
             "cron": cron,
             "scheduleMode": schedule_mode,
-            "timeOfDay": "09:00",
-            "daysOfWeek": ["mon", "tue", "wed", "thu", "fri"]
+            "timeOfDay": time_of_day,
+            "daysOfWeek": days_of_week
         });
         let watermark_json = serde_json::to_string(&json!({ "routineMeta": meta }))?;
         let now = now_millis();

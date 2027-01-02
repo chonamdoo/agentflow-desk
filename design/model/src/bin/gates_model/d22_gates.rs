@@ -17,8 +17,18 @@ const DK_HOST: i32 = 2;
 type State = [i32; 12];
 
 const FIELDS: [&str; 12] = [
-    "sess", "mcp", "bound", "mode", "n_blk", "prompt", "estop", "b_off", "h_appr", "h_fresh",
-    "wt_spawn", "dkind",
+    "sess",
+    "mcp",
+    "bound",
+    "mode",
+    "n_blk",
+    "prompt",
+    "boot_hold",
+    "b_off",
+    "h_appr",
+    "h_fresh",
+    "wt_spawn",
+    "dkind",
 ];
 
 const INIT: State = [
@@ -45,7 +55,7 @@ struct Cfg {
     spawn_wt_stale_hash: bool,
     switch_after_prompt: bool,
     delegate_on_unknown: bool,
-    spawn_during_estop: bool,
+    spawn_during_boot_hold: bool,
     attach_when_b_off: bool,
     spawn_wt_before_session_bound: bool,
 }
@@ -58,7 +68,7 @@ fn check_state(s: &State) -> Option<&'static str> {
         mode,
         n_blk,
         _prompt,
-        _estop,
+        _boot_hold,
         b_off,
         _h_appr,
         _h_fresh,
@@ -97,7 +107,7 @@ fn check_transition(prev: &State, next: &State) -> Option<&'static str> {
         p_mode,
         _p_nb,
         p_prompt,
-        p_estop,
+        p_boot_hold,
         _p_boff,
         p_appr,
         p_fresh,
@@ -111,7 +121,7 @@ fn check_transition(prev: &State, next: &State) -> Option<&'static str> {
         _n_mode,
         _n_nb,
         _n_prompt,
-        _n_estop,
+        _n_boot_hold,
         _n_boff,
         _n_appr,
         _n_fresh,
@@ -119,7 +129,7 @@ fn check_transition(prev: &State, next: &State) -> Option<&'static str> {
         n_dk,
     ] = *next;
 
-    if p_estop == 1 && ((p_dk == DK_NONE && n_dk != DK_NONE) || (p_wt == 0 && n_wt == 1)) {
+    if p_boot_hold == 1 && ((p_dk == DK_NONE && n_dk != DK_NONE) || (p_wt == 0 && n_wt == 1)) {
         return Some("D22G6");
     }
 
@@ -162,7 +172,7 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
         mode,
         n_blk,
         prompt,
-        estop,
+        boot_hold,
         b_off,
         h_appr,
         h_fresh,
@@ -211,7 +221,7 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
     }
 
     if sess == SESS_PROBE && bound == 1 && prompt == 0 {
-        if (estop == 0 || c.spawn_during_estop) && mode == MODE_NATIVE {
+        if (boot_hold == 0 || c.spawn_during_boot_hold) && mode == MODE_NATIVE {
             let mut t = *s;
             t[0] = SESS_NATIVE;
             t[11] = DK_NATIVE;
@@ -223,7 +233,7 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
                 t,
             );
         }
-        if estop == 0
+        if boot_hold == 0
             && (b_off == 0 || c.attach_when_b_off)
             && matches!(mode, MODE_SINGLE | MODE_SUBAGENTS)
             && (mode != MODE_SUBAGENTS || n_blk == 1 || c.attach_without_block_subagents)
@@ -240,7 +250,7 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
                 t,
             );
         }
-        if c.delegate_on_unknown && estop == 0 && mode == MODE_UNKNOWN {
+        if c.delegate_on_unknown && boot_hold == 0 && mode == MODE_UNKNOWN {
             let mut t = *s;
             t[0] = SESS_HOST;
             t[1] = 1;
@@ -267,7 +277,7 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
         );
     }
 
-    if matches!(sess, SESS_NATIVE | SESS_HOST) && prompt == 0 && estop == 0 {
+    if matches!(sess, SESS_NATIVE | SESS_HOST) && prompt == 0 && boot_hold == 0 {
         let mut t = *s;
         t[5] = 1;
         push(&mut out, s, "prog:프롬프트 전송", StepKind::Prog, t);
@@ -287,10 +297,10 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
         );
     }
 
-    if estop == 0 {
+    if boot_hold == 0 {
         let mut t = *s;
         t[6] = 1;
-        push(&mut out, s, "env:estop 발동", StepKind::Env, t);
+        push(&mut out, s, "env:host_boot_hold 진입", StepKind::Env, t);
     }
 
     if h_appr == 0 {
@@ -314,7 +324,7 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
     if wt_spawn == 0 {
         let session_ready =
             matches!(sess, SESS_NATIVE | SESS_HOST) && bound == 1 && mode != MODE_UNKNOWN;
-        if estop == 0 && session_ready && h_appr == 1 && h_fresh == 1 {
+        if boot_hold == 0 && session_ready && h_appr == 1 && h_fresh == 1 {
             let mut t = *s;
             t[10] = 1;
             push(
@@ -325,7 +335,7 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
                 t,
             );
         }
-        if c.spawn_wt_without_approval && estop == 0 && session_ready && h_appr == 0 {
+        if c.spawn_wt_without_approval && boot_hold == 0 && session_ready && h_appr == 0 {
             let mut t = *s;
             t[10] = 1;
             push(
@@ -336,7 +346,7 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
                 t,
             );
         }
-        if c.spawn_wt_stale_hash && estop == 0 && session_ready && h_appr == 1 && h_fresh == 0 {
+        if c.spawn_wt_stale_hash && boot_hold == 0 && session_ready && h_appr == 1 && h_fresh == 0 {
             let mut t = *s;
             t[10] = 1;
             push(
@@ -347,19 +357,24 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
                 t,
             );
         }
-        if c.spawn_during_estop && estop == 1 && session_ready && h_appr == 1 && h_fresh == 1 {
+        if c.spawn_during_boot_hold
+            && boot_hold == 1
+            && session_ready
+            && h_appr == 1
+            && h_fresh == 1
+        {
             let mut t = *s;
             t[10] = 1;
             push(
                 &mut out,
                 s,
-                "fault:estop 중 쓰기 워크트리 시작",
+                "fault:host_boot_hold 중 쓰기 워크트리 시작",
                 StepKind::Prog,
                 t,
             );
         }
         if c.spawn_wt_before_session_bound
-            && estop == 0
+            && boot_hold == 0
             && !session_ready
             && h_appr == 1
             && h_fresh == 1
@@ -493,9 +508,9 @@ pub(super) fn check(trace: bool) -> bool {
             "D22G5",
         ),
         (
-            "estop 중 위임·워크트리 시작",
+            "host_boot_hold 중 위임·워크트리 시작",
             Cfg {
-                spawn_during_estop: true,
+                spawn_during_boot_hold: true,
                 ..Cfg::default()
             },
             "D22G6",

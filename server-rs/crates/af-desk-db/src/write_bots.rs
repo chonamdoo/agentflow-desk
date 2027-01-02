@@ -825,6 +825,8 @@ impl DeskDb {
         prompt_md: &str,
         cron: &str,
         schedule_mode: &str,
+        time_of_day: &str,
+        days_of_week: &[&str],
     ) -> Result<Value, DbError> {
         self.bots().accept_first_chat_onboarding_routine(
             bot_id,
@@ -833,6 +835,8 @@ impl DeskDb {
             prompt_md,
             cron,
             schedule_mode,
+            time_of_day,
+            days_of_week,
         )
     }
 

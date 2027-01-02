@@ -42,6 +42,25 @@ const EXTRA_HARD_TO_UNDO_GLOBS: [&str; 6] = [
     "**/policy.*",
 ];
 
+const REPO_SPECIFIC_GLOBS: [&str; 16] = [
+    "tools/lint-diff.sh",
+    "tools/check-adr-ci.sh",
+    "server-rs/crates/af-adr-lint/**",
+    "server-rs/crates/af-arch-lint/**",
+    "server-rs/crates/af-diff-text/**",
+    "server-rs/crates/af-review-gate/**",
+    "tools/check-skills-ci.sh",
+    "tools/test-skills-ci-smoke.sh",
+    "app/apps/server/drizzle/**",
+    "server-rs/crates/af-desk-db/migrations/**",
+    "server-rs/crates/af-desk-db/src/migrate.rs",
+    "design/SPEC/CONTRACTS.md",
+    "design/model/**",
+    "app/packages/contracts/**",
+    "skills/skills.lock.json",
+    "server-rs/Cargo.toml",
+];
+
 const SECRET_ENV_SUBSTRINGS: [&str; 12] = [
     "PASSWORD",
     "PASSWD",
@@ -147,7 +166,28 @@ pub struct RiskBriefingRequest {
     pub lookup_error: bool,
 }
 
+async fn resolve_project_policy_root(project: Option<&ProjectRecord>) -> Option<PathBuf> {
+    let proj = project.filter(|p| !p.path.trim().is_empty())?;
+    let proj_path = PathBuf::from(&proj.path);
+    match crate::git_checkpoint::git_top_level(&proj_path).await {
+        Ok(top) => Some(top),
+        Err(_) => Some(proj_path),
+    }
+}
+
 pub async fn compute_risk_briefing_async(req: RiskBriefingRequest) -> Option<RiskBriefing> {
+    let fallback_policy_root = match req.repo_root.as_deref() {
+        Some(root) if root.exists() => {
+            if is_agentflow_desk_repo(Some(root))
+                || crate::git_checkpoint::git_top_level(root).await.is_ok()
+            {
+                None
+            } else {
+                resolve_project_policy_root(req.project.as_ref()).await
+            }
+        }
+        _ => resolve_project_policy_root(req.project.as_ref()).await,
+    };
     tokio::task::spawn_blocking(move || {
         let (configured_hash, configured_commands, commands_visible) = match req.project.as_ref() {
             Some(proj) => crate::completion_checks::project_check_commands_and_hash_for_actor(
@@ -162,20 +202,27 @@ pub async fn compute_risk_briefing_async(req: RiskBriefingRequest) -> Option<Ris
             .as_deref()
             .and_then(|root| std::fs::canonicalize(root).ok())
             .or(req.repo_root);
-        build_risk_briefing(&RiskBriefingInput {
-            files: &req.files,
-            repo_root: canonical_root.as_deref(),
-            diff_incomplete: req.diff_incomplete,
-            configured_commands: &configured_commands,
-            configured_hash: configured_hash.as_deref(),
-            hide_commands: !commands_visible,
-            latest_chain: req.latest_chain.as_ref(),
-            latest_non_check_turn_id: req.latest_non_check_turn_id.as_deref(),
-            target_turn_id: req.target_turn_id.as_deref(),
-            current_code_fingerprint: req.current_code_fingerprint.as_deref(),
-            enforce_code_fingerprint: req.enforce_code_fingerprint,
-            lookup_error: req.lookup_error,
-        })
+        let fallback_policy_root = fallback_policy_root
+            .as_deref()
+            .and_then(|root| std::fs::canonicalize(root).ok())
+            .or(fallback_policy_root);
+        build_risk_briefing_with_policy_root(
+            &RiskBriefingInput {
+                files: &req.files,
+                repo_root: canonical_root.as_deref(),
+                diff_incomplete: req.diff_incomplete,
+                configured_commands: &configured_commands,
+                configured_hash: configured_hash.as_deref(),
+                hide_commands: !commands_visible,
+                latest_chain: req.latest_chain.as_ref(),
+                latest_non_check_turn_id: req.latest_non_check_turn_id.as_deref(),
+                target_turn_id: req.target_turn_id.as_deref(),
+                current_code_fingerprint: req.current_code_fingerprint.as_deref(),
+                enforce_code_fingerprint: req.enforce_code_fingerprint,
+                lookup_error: req.lookup_error,
+            },
+            fallback_policy_root.as_deref(),
+        )
     })
     .await
     .ok()
@@ -197,20 +244,37 @@ pub fn latest_non_check_turn_id(
 }
 
 pub fn build_risk_briefing(input: &RiskBriefingInput<'_>) -> RiskBriefing {
-    let policy = briefing_policy();
+    build_risk_briefing_with_policy_root(input, None)
+}
+
+fn build_risk_briefing_with_policy_root(
+    input: &RiskBriefingInput<'_>,
+    policy_repo_root: Option<&Path>,
+) -> RiskBriefing {
+    let policy = briefing_policy(input.repo_root, policy_repo_root);
     let (manifest, has_external_path) =
         manifest_from_diff_files(input.files, input.repo_root, input.diff_incomplete, &policy);
     let outcome = classify_tier(&manifest, &policy);
 
-    let (hardest_to_undo_paths, hardest_to_undo_total_count, hardest_to_undo_truncated) =
-        extract_hardest_to_undo_paths(&outcome.reasons);
+    let (
+        hardest_to_undo_paths,
+        hardest_to_undo_total_count,
+        hardest_to_undo_truncated,
+        has_deleted_path,
+    ) = extract_hardest_to_undo_paths(&outcome.reasons, &manifest.items);
+
+    let risk_tier = if has_deleted_path {
+        RiskTier::HumanRequired
+    } else {
+        outcome.tier
+    };
 
     let (verified_scope, unverified_scope, verified_truncated, unverified_truncated) =
         build_check_scopes(input);
 
     RiskBriefing {
         schema: RISK_BRIEFING_SCHEMA,
-        risk_tier: outcome.tier,
+        risk_tier,
         hardest_to_undo_paths,
         hardest_to_undo_total_count,
         hardest_to_undo_truncated,
@@ -222,8 +286,29 @@ pub fn build_risk_briefing(input: &RiskBriefingInput<'_>) -> RiskBriefing {
     }
 }
 
-fn briefing_policy() -> GatePolicy {
+fn is_agentflow_desk_repo(repo_root: Option<&Path>) -> bool {
+    let Some(root) = repo_root else {
+        return false;
+    };
+    let has_regular_file =
+        |rel: &str| std::fs::symlink_metadata(root.join(rel)).is_ok_and(|meta| meta.is_file());
+    has_regular_file("server-rs/crates/af-desk-server/Cargo.toml")
+        && has_regular_file("server-rs/crates/af-review-gate/Cargo.toml")
+}
+
+fn briefing_policy(repo_root: Option<&Path>, policy_repo_root: Option<&Path>) -> GatePolicy {
     let mut policy = GatePolicy::default();
+    let is_self_repo =
+        is_agentflow_desk_repo(repo_root) || is_agentflow_desk_repo(policy_repo_root);
+    if !is_self_repo {
+        policy
+            .policy_paths
+            .retain(|glob| !REPO_SPECIFIC_GLOBS.contains(&glob.as_str()));
+        policy
+            .tier
+            .human_required_globs
+            .retain(|glob| !REPO_SPECIFIC_GLOBS.contains(&glob.as_str()));
+    }
     for glob in EXTRA_HARD_TO_UNDO_GLOBS {
         if !policy.tier.human_required_globs.iter().any(|g| g == glob) {
             policy.tier.human_required_globs.push(glob.to_string());
@@ -672,7 +757,8 @@ fn reason_priority(reason: &str) -> u8 {
         "ci_or_config_path" => 3,
         "policy_path" => 4,
         "legal_notice_path" => 5,
-        _ => 6,
+        "deleted_path" => 6,
+        _ => 7,
     }
 }
 
@@ -769,8 +855,12 @@ fn record_hard_to_undo(
     }
 }
 
-fn extract_hardest_to_undo_paths(reasons: &[TierReason]) -> (Vec<HardToUndoPath>, usize, bool) {
+fn extract_hardest_to_undo_paths(
+    reasons: &[TierReason],
+    items: &[ManifestItem],
+) -> (Vec<HardToUndoPath>, usize, bool, bool) {
     let mut by_path: BTreeMap<String, HardToUndoPath> = BTreeMap::new();
+    let mut has_deleted_path = false;
     for reason in reasons {
         match reason {
             TierReason::SecretPathTouched { path } => {
@@ -797,6 +887,12 @@ fn extract_hardest_to_undo_paths(reasons: &[TierReason]) -> (Vec<HardToUndoPath>
             | TierReason::ReviewerEscalated { .. } => {}
         }
     }
+    for item in items {
+        if item.status == FileStatus::Deleted && !redact_display_text(&item.path).is_empty() {
+            has_deleted_path = true;
+            record_hard_to_undo(&mut by_path, &item.path, "deleted_path", None);
+        }
+    }
 
     let mut entries: Vec<HardToUndoPath> = by_path.into_values().collect();
     entries.sort_by(|a, b| {
@@ -807,7 +903,7 @@ fn extract_hardest_to_undo_paths(reasons: &[TierReason]) -> (Vec<HardToUndoPath>
     let total = entries.len();
     let truncated = total > MAX_HARDEST_TO_UNDO_PATHS;
     entries.truncate(MAX_HARDEST_TO_UNDO_PATHS);
-    (entries, total, truncated)
+    (entries, total, truncated, has_deleted_path)
 }
 
 fn scope_status_rank(status: &str) -> u8 {

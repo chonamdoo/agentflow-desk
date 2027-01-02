@@ -387,6 +387,44 @@ async fn codebase_gardener_bot_auto_pins_on_create_is_idempotent_and_backfills_o
     assert_eq!(st, StatusCode::CREATED, "{created}");
     let bot_id = created["bot"]["botId"].as_str().expect("botId").to_string();
 
+    let (st, detail) = fixture
+        .request(Method::GET, &format!("/api/bots/{bot_id}"), Value::Null)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{detail}");
+    assert_eq!(
+        detail["firstChatProposal"]["templateId"],
+        "codebase_gardener"
+    );
+    assert_eq!(
+        detail["firstChatProposal"]["routineId"],
+        "weekly_project_improvement"
+    );
+    assert_eq!(detail["firstChatProposal"]["cron"], "0 9 * * 1");
+    assert_eq!(detail["firstChatProposal"]["daysOfWeek"], json!(["mon"]));
+    assert_eq!(detail["firstChatProposal"]["timeOfDay"], "09:00");
+    assert_eq!(detail["firstChatProposal"]["accepted"], false);
+
+    let (st, accepted) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/onboarding/first-chat/accept"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{accepted}");
+    assert_eq!(accepted["paused"], true);
+    assert_eq!(accepted["state"], "paused");
+    assert_eq!(accepted["cron"], "0 9 * * 1");
+    let (st, detail_after) = fixture
+        .request(Method::GET, &format!("/api/bots/{bot_id}"), Value::Null)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{detail_after}");
+    assert_eq!(detail_after["firstChatProposal"]["accepted"], true);
+    assert_eq!(detail_after["routines"][0]["cron"], "0 9 * * 1");
+    assert_eq!(detail_after["routines"][0]["daysOfWeek"], json!(["mon"]));
+    assert_eq!(detail_after["routines"][0]["timeOfDay"], "09:00");
+    assert_eq!(detail_after["routines"][0]["state"], "paused");
+
     let db = fixture.open_db();
     let skills = db.list_bot_skills(&bot_id).expect("list bot skills");
     let installed = skills

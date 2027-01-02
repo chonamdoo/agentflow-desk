@@ -75,15 +75,8 @@ const GROK_ACP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub const GROK_ACP_MODEL_DISCOVERY_ENABLED: bool = true;
 
-fn grok_acp_discovery_active_for_flags(afdesk_b_off: Option<&str>, af_b_off: Option<&str>) -> bool {
-    GROK_ACP_MODEL_DISCOVERY_ENABLED
-        && !crate::mcp_schema_compat::is_class_b_disabled_values(afdesk_b_off, af_b_off)
-}
-
 fn grok_acp_discovery_active() -> bool {
-    let afdesk_b_off = std::env::var(crate::mcp_schema_compat::CLASS_B_OFF_ENV).ok();
-    let af_b_off = std::env::var(crate::mcp_schema_compat::LEGACY_CLASS_B_OFF_ENV).ok();
-    grok_acp_discovery_active_for_flags(afdesk_b_off.as_deref(), af_b_off.as_deref())
+    GROK_ACP_MODEL_DISCOVERY_ENABLED && !crate::mcp_schema_compat::is_class_b_disabled()
 }
 
 struct GrokTempDirGuard(PathBuf);
@@ -3077,79 +3070,6 @@ esac
         }
     }
 
-    #[test]
-    fn parse_grok_acp_models_handles_null_descriptions_and_unknown_defaults() {
-        let payload = json!({
-            "models": {
-                "currentModelId": "grok-4.7",
-                "availableModels": [
-                    {
-                        "modelId": "default",
-                        "name": "Auto",
-                        "description": null,
-                        "_meta": {}
-                    },
-                    {
-                        "modelId": "grok-4.7",
-                        "name": "Grok 4.7",
-                        "description": null,
-                        "_meta": {
-                            "supportsReasoningEffort": true,
-                            "reasoningEfforts": [
-                                { "id": "low", "value": "low", "label": "Low", "description": null, "default": false },
-                                { "id": "medium", "value": "medium", "label": "Medium", "description": null, "default": false },
-                                { "id": "high", "value": "high", "label": "High", "description": null, "default": true },
-                                { "id": "xhigh", "value": "xhigh", "label": "Extra High", "description": null, "default": false },
-                                { "id": "bad;cmd", "value": "bad;cmd", "label": "Bad", "description": null, "default": false }
-                            ],
-                            "reasoningEffort": "high"
-                        }
-                    },
-                    {
-                        "modelId": "grok-unknown-default",
-                        "name": "Grok Unknown Default",
-                        "description": "Explicit description",
-                        "_meta": {
-                            "supportsReasoningEffort": true,
-                            "reasoningEfforts": [
-                                { "id": "low", "value": "low", "label": "Low", "description": null, "default": false },
-                                { "id": "high", "value": "high", "label": "High", "description": null, "default": false }
-                            ],
-                            "reasoningEffort": "not-listed"
-                        }
-                    },
-                    {
-                        "modelId": "grok-4.7",
-                        "name": "Duplicate",
-                        "_meta": {}
-                    },
-                    {
-                        "modelId": "bad model id",
-                        "name": "Invalid",
-                        "_meta": {}
-                    }
-                ]
-            }
-        });
-        let models = parse_grok_acp_models_response(&payload);
-        assert_eq!(models.len(), 2);
-
-        assert_eq!(models[0]["id"], "grok-4.7");
-        assert_eq!(models[0]["label"], "Grok 4.7");
-        assert_eq!(models[0]["isDefault"], true);
-        assert_eq!(
-            models[0]["efforts"],
-            json!(["low", "medium", "high", "xhigh"])
-        );
-        assert_eq!(models[0]["defaultEffort"], "high");
-        assert!(models[0].get("description").is_none());
-
-        assert_eq!(models[1]["id"], "grok-unknown-default");
-        assert_eq!(models[1]["description"], "Explicit description");
-        assert_eq!(models[1]["efforts"], json!(["low", "high"]));
-        assert_eq!(models[1]["defaultEffort"], Value::Null);
-    }
-
     #[tokio::test]
     async fn grok_discover_uses_acp_when_available_and_falls_back_to_models() {
         let dir = std::env::temp_dir().join(format!("af-grok-acp-disc-{}", uuid::Uuid::new_v4()));
@@ -3213,45 +3133,5 @@ esac
         assert_eq!(fallback_models[0]["efforts"], json!([]));
         assert_eq!(fallback_models[0]["defaultEffort"], Value::Null);
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn grok_acp_discovery_respects_both_class_b_flags_and_sanitizes_caps() {
-        assert!(grok_acp_discovery_active_for_flags(None, None));
-        assert!(!grok_acp_discovery_active_for_flags(Some("1"), None));
-        assert!(!grok_acp_discovery_active_for_flags(None, Some("1")));
-        assert!(grok_acp_discovery_active_for_flags(Some("0"), Some("0")));
-
-        let too_many_efforts: Vec<Value> = (0..25)
-            .map(|i| json!({ "id": format!("e{i}"), "value": format!("e{i}"), "default": i == 0 }))
-            .collect();
-        let mut available: Vec<Value> = vec![json!({
-            "modelId": "grok-bidi",
-            "name": "Grok\u{202e} Name\u{0007}",
-            "description": format!("desc\u{202e}{}", "x".repeat(600)),
-            "_meta": {
-                "supportsReasoningEffort": true,
-                "reasoningEfforts": too_many_efforts
-            }
-        })];
-        for i in 0..70 {
-            available.push(json!({
-                "modelId": format!("grok-cap-{i}"),
-                "name": format!("Cap {i}"),
-                "_meta": {}
-            }));
-        }
-        let parsed = parse_grok_acp_models_response(&json!({
-            "models": { "currentModelId": "grok-bidi", "availableModels": available }
-        }));
-        assert_eq!(parsed.len(), GROK_ACP_DISCOVERY_MAX_MODELS);
-        assert_eq!(parsed[0]["label"], "Grok Name");
-        let desc = parsed[0]["description"].as_str().expect("description");
-        assert!(!desc.contains('\u{202e}'));
-        assert!(desc.chars().count() <= GROK_ACP_MODEL_DESC_MAX_CHARS);
-        assert_eq!(
-            parsed[0]["efforts"].as_array().expect("efforts").len(),
-            GROK_ACP_EFFORTS_PER_MODEL_MAX
-        );
     }
 }

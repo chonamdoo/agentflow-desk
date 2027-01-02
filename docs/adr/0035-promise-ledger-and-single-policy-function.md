@@ -1,6 +1,6 @@
 # ADR-0035: 약속 원장과 단일 정책 함수 — "시험은 통과인데 실사용에서는 안 된다"의 반복을 끊는다
 
-- **상태**: 채택 (Accepted) — 소유자 결정 2026-12-09 ([#649](https://github.com/chonamdoo/agentflow-desk/issues/649), §8). 정책 함수, 효과 여정, 완료 보고, 변이 시험은 모두 구현됐다
+- **상태**: 채택 (Accepted) — 소유자 결정 2026-12-09 ([#649](https://github.com/chonamdoo/agentflow-desk/issues/649), §8). 정책 함수, 효과 여정, 완료 보고, 변이 시험은 모두 구현됐다. **2027-01-02 개정([#5237](https://github.com/chonamdoo/agentflow-desk/issues/5237), §11)**: 전역 E-Stop(`desk_flags.estop`, `POST /api/bots/estop`)을 전면 폐기하고 독립 안전장치와 단조 세대 무효화만 유지한다(5-PR 단계 전환)
 - **날짜**: 2026-12-09
 - **기준 커밋**: `origin/main@9c0342210` (작업 브랜치 `be5fefa0`은 여기에 ADR-0034 문서만 더한 것이며 서버 코드는 같다)
 - **적용 범위**: `server-rs/crates/af-desk-server/src`의 프로바이더 실행 지점 전부, `server-rs/crates/af-journey-runner`, `docs/qa/desk-feature-map.md`, `design/model/src/bin/policy_model.rs`, `tools/check-adr-ci.sh`. 이 ADR은 제품 코드를 고치지 않는다. 새 제품 기능도 설계하지 않는다. 정본 `design/SPEC/CONTRACTS.md`는 소유자 결정 뒤 §4.4대로 개정했다.
@@ -100,7 +100,7 @@ server-rs/target/debug/af-journey-runner run --tier fake --only tests/journeys-r
 
 | 이름 | 내용 | 2026-12-09에 깨지던 곳 |
 |---|---|---|
-| P1 | 정지가 걸린 범위에서는 어떤 실행 종류도 시작하지 않는다. 전체 정지는 돌던 Desk 실행을 끊되 코딩 `af` run에 묶인 것에는 신호를 보내지 않는다 | X02, 일반 세션 |
+| P1 | 정지가 걸린 범위에서는 어떤 실행 종류도 시작하지 않는다. 전체 정지는 돌던 Desk 실행을 끊되 코딩 `af` run에 묶인 것에는 신호를 보내지 않는다 *(2027-01-02 `#5237` 개정: 전역 E-Stop은 폐기하고 `host_boot_hold`·`scope_paused`·`project_paused`·`settings.automations.enabled` 및 개별 봇/대화/작업 중지만 유지 — §11)* | X02, 일반 세션 |
 | P2 | 유효 권한은 모든 층의 상한 이하이고, 입력을 좁히면 결과가 넓어지지 않는다 | — |
 | P3 | 꺼진 프로바이더는 호출되지 않는다 | X03 |
 | P4 | 실행되는 (경유 프로바이더, 모델, 계정)은 소유자 허용 목록 안에 있다 | 허용 목록이 없다 |
@@ -380,10 +380,11 @@ for f in $(find tests/journeys -name '*.journey.json' ! -name 'TEMPLATE.journey.
 
 | # | 물음 | 결정 | 반영한 곳 |
 |---|---|---|---|
-| 1 | 전체 정지의 범위를 넓히는 계약 변경 | 예. 전체 정지는 Desk 서버가 시작하는 모든 실행을 멈춘다. 소유자가 직접 시작한 실행도 정지 중에는 거부된다 | `CONTRACTS.md` §26.3, §30.3. 모델 `P1`(§4.3) |
+| 1 | 전체 정지의 범위를 넓히는 계약 변경 | 예. 전체 정지는 Desk 서버가 시작하는 모든 실행을 멈춘다. 소유자가 직접 시작한 실행도 정지 중에는 거부된다 *(2027-01-02 결정 5로 대체, §11)* | `CONTRACTS.md` §26.3, §30.3. 모델 `P1`(§4.3) |
 | 2 | 독립 검증의 자리 | 도구가 만든 완료 보고(§6.5)로 대신한다. 호스팅 CI 결제 복구와 `main` 보호는 나중이다 | §7의 2번 PR. 그 PR이 병합되기 전까지 "통과"를 독립으로 확인하는 장치는 없다 |
 | 3 | 기능 삭제 목록과 문서 삭제 | 숨기기까지만 한다. 코드·저장 값·문서는 지우지 않는다. 숨긴 기능은 나중에 다시 넣는다 | §5의 판정(숨김·보류), §7의 9~11번·16번·17번 이후 |
 | 4 | `af start` 모델 선택과 공장 비용 미확인 보류 (2026-12-10, [#708](https://github.com/chonamdoo/agentflow-desk/issues/708)) | E + D. claude는 서버 조회 목록을 연결하고, codex는 관리 모드 비용 미관측을 사유로 숨김을 유지한다. 공장 화면은 비용 미확인으로 새 실행을 멈춘 이유를 보인다. 결정 3은 §5.2의 한 줄에서만 바뀐다 | §5.2, §5.3, `CONTRACTS.md` §7.7, §28, §30.7 |
+| 5 | 전체 봇 멈춤(E-Stop) 전면 폐기 (2027-01-02, [#5237](https://github.com/chonamdoo/agentflow-desk/issues/5237)) | 전역 E-Stop(`desk_flags.estop`, `POST /api/bots/estop`, `/release-challenge`)을 모바일·웹·Mac·서버·API·DB·형식 모델·계약까지 전면 폐기한다. `estop_epoch` 세대 카운터와 독립 안전장치는 유지한다 | §11, `CONTRACTS.md` §7.7·§11·§26.3·§26.4·§30.2·§30.3, `design/model/src/bin/abort_model/estop_retirement.rs`, `design/model/src/bin/policy_model/estop_retirement.rs` |
 
 ## 9. QA 기능과 정책
 
@@ -423,3 +424,42 @@ QA 정책에서 이 ADR이 그대로 쓰는 원칙은 둘이다. QA 결과는 �
 - 제품 코드 수정, 문서 삭제. 추가한 것은 실패 여정 6개(§1의 5개와 §9의 QA 1개), 정책 모델, 이 문서, 소유자 결정 뒤의 `CONTRACTS.md` 개정(§4.4), 이슈 [#649](https://github.com/chonamdoo/agentflow-desk/issues/649) 하나다.
 - 새 제품 기능. ADR-0034의 task·swarm 위임은 이 ADR의 정책 함수가 들어간 뒤에 다시 본다.
 - 실기기와 시뮬레이터 시험의 대체. 그 시험은 화면이 그려지는지를 본다. 이 ADR은 화면 뒤의 약속이 지켜지는지를 본다.
+
+---
+
+## 11. 2027-01-02 개정: 전체 봇 멈춤(E-Stop) 전면 폐기 (`#5237`)
+
+2026-12-09 소유자 결정 1(전역 E-Stop 범위 확대)과 §4.1 `P1`의 전역 E-Stop 분기, §4.2 `stop_decision`의 `estop_active` 입력, §4.3 `estop_role_only`·`sweep_bot_only`·`sweep_signals_af`는 **2027-01-02 소유자 결정([#5237](https://github.com/chonamdoo/agentflow-desk/issues/5237))**으로 폐기됐다. 위 §1~§10의 본문은 2026-12-09 시점의 역사 기록으로 보존한다.
+
+### 11.1 폐기 대상과 보존 대상
+
+- **폐기 대상**: 전역 비상 잠금 상태(`desk_flags.estop` 켜짐 판정), `POST /api/bots/estop`, `POST /api/bots/estop/release-challenge`, MCP `desk_bots_estop`, `af-policy`의 `estop_active` 분기(`StopReason::Estop` 등).
+- **보존 대상 (독립 안전장치 및 세대 펜스)**:
+  - `host_boot_hold`, `scope_paused`, `project_paused`, `settings.automations.enabled`, 개별 봇/대화/작업/루틴/그룹방 일시정지·중단, 공장 `kill-switch`, `workspace_lease` 폴더 잠금, 승인 보호, 보관 보호.
+  - `estop_epoch` **숫자(단조 증가 세대 카운터)**: 원격 작업 계획 서명 바이트(`server-rs/crates/af-protocol/src/hybrid_worker.rs:945`, `:1342`), 복원 차단막, 승인·정책 세대 무효화에 쓰이므로 `0`으로 초기화하거나 삭제하지 않는다. Rust 내부 접근 함수만 중립 이름(예: `execution_generation`)으로 분리하고 DB 열·와이어 서명 필드는 유지한다.
+
+### 11.2 1회성 안전 이행 7대 불변식 (`M1`–`M6`, `R1`)
+
+1. **부팅 이행 순서**: 끊긴 턴 재시작 예약(`server-rs/crates/af-desk-db/src/migrate.rs:874`)보다 `finish_connection` 안에서 1회성 `desk_flags.estop` 이행을 **먼저** 실행한다.
+2. **복원 재기록 중지 및 스테이징·교체 경계**: 백업 복원(`server-rs/crates/af-desk-server/src/host_adopt.rs:2563-2592`)이 마이그레이션 뒤 `estop='1'`을 다시 쓰지 않도록 바꾸고, 복원 시 세대 증가(승인 무효화)만 유지한다. 스테이징 단계(`sanitize_and_verify_restored_desk_db`)는 스테이징 `agentflow.db`의 SQLite 정화(`automations.enabled = 0`, `automation_schedules.enabled_override = true` 해제·`false` 보존, `estopped`/`active` 봇 `paused`, `ESTOPPED` 방 `HALTED_LOOP`, 세대 `MAX+1`)만 수행하며 라이브 `settings.json`을 건드리지 않으므로 스테이징 실패 시 운영 경로 무변경이 보장된다. 교체 커밋 단계에서 병합 `estop`(`live || backup`)이 활성이면 ① 라이브 `settings.json`에 `automations.enabled = false`를 먼저 원자 저장·확정(`server-rs/crates/af-desk-db-base/src/write.rs:108`, `write_atomic_json_file`)한 뒤 ② 스테이징 DB를 `rename()`한다(두 단계 사이 크래시 시 자동화 꺼짐만 남고 라이브 DB는 무변경으로 fail-safe이며 다음 부팅에서 멱등 재실행한다).
+3. **세대 카운터 보존**: 활성 레거시 DB 이행·복원 시 `estop_epoch`를 단조 증가(+1)시키며 `0`으로 초기화하지 않는다.
+4. **무단 자동 실행 `0`회**: 이행은 파일-DB **2단계 크래시 안전 순서**로 수행한다. ① `settings.json` 파일에 `automations.enabled = false`를 먼저 원자적으로 저장·확정(`server-rs/crates/af-desk-db-base/src/write.rs:108`, `write_atomic_json_file`)한 뒤, ② SQLite 트랜잭션에서 `desk_flags.estop`을 지운다(두 단계 사이 크래시·실패 시 다음 부팅에서 `desk_flags.estop`이 남아 멱등 재실행한다). 같은 트랜잭션에서 `estopped`와 `active` 봇을 모두 `paused`로 전환하고, `automation_schedules.enabled_override`는 `true` 덮어쓰기만 해제한다(명시적 `false` 덮어쓰기는 보존, `NULL` 일괄 초기화 금지, `server-rs/crates/af-desk-server/src/automation_engine.rs:714-728`). 팩토리 `autonomy_mode`는 `assisted`로 하향하고(`server-rs/crates/af-desk-server/src/factory/loop_task.rs:1268`), 대기 중인 한도 재개·재시작 이어 하기·완료 점검·워크플로 핸드오프는 만료 처리한다(`pm_swarm_slices` 행 삭제 금지). `ESTOPPED` 방은 `HALTED_LOOP`로 옮겨 영구 잠금을 해소한다. 진행 중인 코딩 `af` run에는 `af abort`나 신호를 보내지 않는다(`M6`).
+5. **폐기 쓰기 API 계약**: `POST /api/bots/estop`, `POST /api/bots/estop/release-challenge`는 전환 기간 동안 인증 뒤 본문과 무관하게 `410 Gone` (`code: "estop_retired"`)을 반환하며 요청 본문의 `active`/`estopEpoch`를 해제·권한으로 해석하지 않는다(`R1`).
+6. **임시 읽기 호환 조건**: `GET /api/bots/status`의 임시 `estop: false` 호환은 1회성 이행이 실제로 성공한 뒤에만 반환한다. 이행 전·실패 시 `false`로 답하지 않고 롤백·기동 실패 처리한다(`M5`).
+7. **독립 안전장치 보존**: 위 §11.1의 독립 안전장치와 `stop_decision` 판정 순서(`host_boot_hold` > `scope_paused` > `project_paused`; `settings.automations.enabled = false`는 자동화 종류의 `scope_paused`로 합산)는 그대로 유지한다.
+
+### 11.3 5-PR 전환 및 Unship 조건
+
+| PR | 범위 | 상태 |
+|---|---|---|
+| PR 1 | 형식 모델(`design/model/`) → `ADR-0035` → `CONTRACTS.md` 개정 | 이 문서 개정(현 단계) |
+| PR 2 | 승인 세대 분리, 복원 구멍·`ESTOPPED` 방 잠금 수정, 이행 함수 준비(미활성) | 예정 |
+| PR 3 | 부팅 이행 활성화 + 복원 재기록 중지 + `410 estop_retired` + MCP 제거 + 이행 성공 후 임시 `estop: false` | 예정 |
+| PR 4 | `af-policy` `StopReason::Estop`·내부 `is_estop_active` 검사·변이 게이트 정리 | 예정 |
+| PR 5 | 임시 `estop: false` 와이어 필드·이벤트·`410` 스텁 라우트 제거 | UI 2차 완료 후 |
+
+- **호환 이행 함수 Unship 조건**: 지원하는 최소 업그레이드 시작 버전이 PR 3 이상이 되면 부팅 1회성 이행 경로를 제거한다. 오래된 백업 복원을 계속 지원하는 동안 복원 정화 경로는 유지한다.
+- **형식 모델 검증**:
+  - `design/model/src/bin/abort_model/estop_retirement.rs` (`M1`–`M6`, `M_OVR`, `M_STG`, `R1`, 도달 가능성 `9/9`, 변이 검출 `25/25`)
+  - `design/model/src/bin/policy_model/estop_retirement.rs` (실행 종류 9종, `P1_POST`, `P_AUTO`, `P_ORDER`, 입력 `144`, 도달 가능성 `5/5`, 변이 검출 `6/6`)
+  - 기존 `policy_model.rs` 공개 심볼은 `server-rs/crates/af-protocol/tests/policy_model_correspondence.rs`가 직접 `include!`하므로 PR 4까지 호환 유지한다.
