@@ -219,7 +219,7 @@ impl DeskDb {
         &self,
         parents: &[String],
         task_ids: &[String],
-    ) -> Result<Vec<String>, DbError> {
+    ) -> Result<RecordedPmStop, DbError> {
         SessionsDb(&self.handle).record_pm_work_stop(
             parents,
             task_ids,
@@ -227,8 +227,12 @@ impl DeskDb {
         )
     }
 
-    pub fn take_back_pm_stop(&self, turn_ids: &[String]) -> Result<(), DbError> {
-        SessionsDb(&self.handle).take_back_pm_stop(turn_ids)
+    pub fn take_back_pm_stop(&self, recorded: &RecordedPmStop) -> Result<(), DbError> {
+        SessionsDb(&self.handle).take_back_pm_stop(recorded)
+    }
+
+    pub fn list_open_pm_conversations(&self, project_id: &str) -> Result<Vec<String>, DbError> {
+        SessionsDb(&self.handle).list_open_pm_conversations(project_id)
     }
 
     pub fn check_pm_work_task_resumable(&self, task_id: &str) -> Result<(), DbError> {

@@ -732,9 +732,15 @@ impl crate::orchestration::pm_work::WorkTaskActions for RouteWorkTaskActions {
         data_dir: &'a Path,
         session_id: &'a str,
     ) -> crate::orchestration::role_wake::InboxDeliveryFuture<'a> {
-        Box::pin(sessions_inbox_orch::interrupt_work_session(
-            db, &self.0, realtime, data_dir, session_id,
-        ))
+        Box::pin(async move {
+            let stop = sessions_inbox_orch::interrupt_work_session(
+                db, &self.0, realtime, data_dir, session_id,
+            )
+            .await?;
+            let mut reply = json!({ "stopping": stop.is_stopping() });
+            stop.describe(&mut reply);
+            Ok(reply)
+        })
     }
 
     fn wake_pm<'a>(

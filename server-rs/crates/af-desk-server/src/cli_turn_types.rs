@@ -293,7 +293,7 @@ pub fn turn_timeout_duration() -> Duration {
     Duration::from_secs(secs)
 }
 
-pub(crate) fn pgid_reap_grace_duration() -> Duration {
+pub fn pgid_reap_grace_duration() -> Duration {
     let millis = std::env::var("AFDESK_PGID_REAP_GRACE_MS")
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())

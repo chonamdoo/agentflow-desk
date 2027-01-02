@@ -29,8 +29,21 @@ impl DeskDb {
         SessionsDb(&self.handle).mark_session_cli_process_unverified(session_id, turn_id, cli_pid)
     }
 
-    pub fn is_session_stopping(&self, session_id: &str) -> Result<bool, DbError> {
-        SessionsDb(&self.handle).is_session_stopping(session_id)
+    pub fn list_stopping_cli_processes(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<SessionCliProcessRecord>, DbError> {
+        SessionsDb(&self.handle).list_stopping_cli_processes(session_id)
+    }
+
+    pub fn save_session_cli_family(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        cli_pid: i64,
+        family: &[CliFamilyProcess],
+    ) -> Result<(), DbError> {
+        SessionsDb(&self.handle).save_session_cli_family(session_id, turn_id, cli_pid, family)
     }
 
     pub fn list_session_cli_processes(

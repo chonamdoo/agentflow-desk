@@ -11,6 +11,7 @@ pub struct ActiveTurnHandle {
     pub turn_id: String,
     pub cancel_tx: tokio::sync::oneshot::Sender<()>,
     pub done_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    pub cli_settled_rx: Option<tokio::sync::oneshot::Receiver<()>>,
     pub af_bound: bool,
 }
 

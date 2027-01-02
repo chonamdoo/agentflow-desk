@@ -7945,6 +7945,7 @@ mod tests {
                     turn_id,
                     cancel_tx,
                     done_rx: None,
+                    cli_settled_rx: None,
                     af_bound: false,
                 },
             );
@@ -8091,6 +8092,7 @@ mod tests {
                         turn_id: jstr(&wait_turn, "turnId").unwrap_or("turn-w").to_string(),
                         cancel_tx: wait_cancel_tx,
                         done_rx: None,
+                        cli_settled_rx: None,
                         af_bound: false,
                     },
                 );
@@ -8258,6 +8260,7 @@ mod tests {
                         .to_string(),
                     cancel_tx,
                     done_rx: None,
+                    cli_settled_rx: None,
                     af_bound: false,
                 },
             );
@@ -8536,6 +8539,7 @@ mod tests {
                         .to_string(),
                     cancel_tx: wait_cancel_tx,
                     done_rx: None,
+                    cli_settled_rx: None,
                     af_bound: false,
                 },
             );

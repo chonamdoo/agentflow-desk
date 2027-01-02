@@ -660,6 +660,10 @@ pub trait CliProcessRecorder: Send + Sync {
     fn keep_unfinished_answer(&self, _answer: String) -> CliProcessTrackFuture<()> {
         Box::pin(std::future::ready(()))
     }
+
+    fn begin_stop(&self) -> CliProcessTrackFuture<()> {
+        Box::pin(std::future::ready(()))
+    }
 }
 
 #[derive(Clone)]
@@ -692,6 +696,10 @@ impl CliProcessTracker {
 
     pub(crate) async fn keep_unfinished_answer(&self, answer: String) {
         self.recorder.keep_unfinished_answer(answer).await;
+    }
+
+    pub async fn begin_stop(&self) {
+        self.recorder.begin_stop().await;
     }
 
     pub async fn record_spawned(
@@ -746,6 +754,12 @@ pub(crate) async fn record_spawned_cli_process(
         return Ok(None);
     };
     tracker.record_spawned(child_pid).await.map(Some)
+}
+
+pub(crate) async fn begin_cli_stop(tracker: Option<&CliProcessTracker>) {
+    if let Some(tracker) = tracker {
+        tracker.begin_stop().await;
+    }
 }
 
 pub(crate) async fn clear_spawned_cli_process_if_gone(tracked: Option<TrackedCliProcess>) -> bool {
@@ -1273,6 +1287,7 @@ where
             return Err(cli_err);
         }
         Ok(Err(err)) => {
+            begin_cli_stop(cli_process_tracker.as_ref()).await;
             let wait_limit = reap_grace + Duration::from_secs(1);
             tokio::join!(reap_child_process_group(child_pgid, reap_grace), async {
                 let _ = tokio::time::timeout(wait_limit, child.wait()).await;
@@ -1310,6 +1325,7 @@ where
             return Err(cli_err);
         }
         Err(_) => {
+            begin_cli_stop(cli_process_tracker.as_ref()).await;
             let wait_limit = reap_grace + Duration::from_secs(1);
             tokio::join!(reap_child_process_group(child_pgid, reap_grace), async {
                 let _ = tokio::time::timeout(wait_limit, child.wait()).await;

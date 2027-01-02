@@ -23,6 +23,7 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
+use super::work_tasks::{BeforeLeaving, NOT_STOPPED_CODE, Stopped};
 use crate::auth::try_decode_uri_component;
 use crate::batch1_context::db_error_response;
 use crate::chat_attachments::{
@@ -50,6 +51,7 @@ use crate::orchestration::role_wake::{
 use crate::project_materials::MaterialSendTarget;
 use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
+use crate::session_cli_process::StopState;
 use crate::session_runner::{SpawnTurnParams, cancel_active_turn};
 use crate::worktree_identity::{WorktreeIdentity, WorktreeProbe};
 use crate::worktree_retirement::{
@@ -805,10 +807,11 @@ async fn dispatch_session_turn_action_inner(
         (raw_body, PendingUploads::default())
     };
     let lock = ctx.state.session_lock(&sid);
-    let _guard = lock.lock().await;
+    let guard = lock.lock().await;
     let env = TurnDispatchEnv::with_scope(ctx, recall_scope)
         .map_err(SessionTurnDispatchError::MobileDevice)?;
-    dispatch_session_turn_action_locked(
+    let stopped_sid = sid.clone();
+    let reply = dispatch_session_turn_action_locked(
         &env,
         sid,
         action,
@@ -817,7 +820,16 @@ async fn dispatch_session_turn_action_inner(
         saved_attachments,
         (grant, mint_user_grant, origin),
     )
-    .await
+    .await;
+    drop(guard);
+    let (mut reply, stop) = env.confirm_stop(&stopped_sid, reply).await?;
+    stop.describe(&mut reply);
+    Ok(reply)
+}
+
+enum StopRequest {
+    NotAsked,
+    Asked(Option<crate::session_runner::CancelledTurn>),
 }
 
 struct TurnDispatchEnv<'a> {
@@ -830,9 +842,40 @@ struct TurnDispatchEnv<'a> {
     recall_scope: crate::approved_recall::RecallProjectScope,
     sender_device: Option<af_desk_db::held_queue::VerifiedSenderDevice>,
     side_chat_delivery: Option<Value>,
+    stop_request: std::sync::Mutex<StopRequest>,
 }
 
 impl<'a> TurnDispatchEnv<'a> {
+    async fn confirm_stop(
+        &self,
+        sid: &str,
+        reply: Result<Value, SessionTurnDispatchError>,
+    ) -> Result<(Value, StopState), SessionTurnDispatchError> {
+        let asked = std::mem::replace(
+            &mut *self
+                .stop_request
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            StopRequest::NotAsked,
+        );
+        let StopRequest::Asked(cancelled) = asked else {
+            return reply.map(|reply| (reply, StopState::Stopped));
+        };
+        let has_settled = match cancelled {
+            Some(turn) => turn.cli_settled().await,
+            None => true,
+        };
+        let stop = match crate::session_cli_process::finish_stop(self.db, sid).await {
+            Ok(StopState::Stopped) if !has_settled => StopState::Stopping(Vec::new()),
+            Ok(stop) => stop,
+            Err(err) => {
+                eprintln!("stop confirmation warning for session {sid}: {err}");
+                StopState::Stopping(Vec::new())
+            }
+        };
+        Ok((reply?, stop))
+    }
+
     fn with_scope(
         ctx: &Batch3Context<'a>,
         recall_scope: crate::approved_recall::RecallProjectScope,
@@ -848,6 +891,7 @@ impl<'a> TurnDispatchEnv<'a> {
             recall_scope,
             sender_device,
             side_chat_delivery: None,
+            stop_request: std::sync::Mutex::new(StopRequest::NotAsked),
         })
     }
 }
@@ -896,6 +940,7 @@ pub(crate) async fn deliver_user_message_to_session(
         true,
     )
     .await
+    .map(|(reply, _)| reply)
 }
 
 pub(crate) async fn deliver_work_message_to_session(
@@ -921,6 +966,7 @@ pub(crate) async fn deliver_work_message_to_session(
         false,
     )
     .await
+    .map(|(reply, _)| reply)
 }
 
 pub(crate) async fn interrupt_work_session(
@@ -929,7 +975,7 @@ pub(crate) async fn interrupt_work_session(
     realtime: &Arc<Batch4State>,
     data_dir: &Path,
     session_id: &str,
-) -> Result<Value, (String, String)> {
+) -> Result<StopState, (String, String)> {
     let action = (session_id, "interrupt");
     deliver_host_turn(
         db,
@@ -941,6 +987,7 @@ pub(crate) async fn interrupt_work_session(
         false,
     )
     .await
+    .map(|(_, stop)| stop)
 }
 
 const SIDE_CHAT_DELIVER_MAX_CHARS: usize = SIDE_CHAT_QUESTION_MAX_CHARS;
@@ -1187,6 +1234,7 @@ pub async fn deliver_side_chat_message_to_parent(
         recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
         sender_device: None,
         side_chat_delivery: Some(side_chat_delivery),
+        stop_request: std::sync::Mutex::new(StopRequest::NotAsked),
     };
     let lock = state.session_lock(&parent_id);
     let _guard = lock.lock().await;
@@ -1238,7 +1286,7 @@ async fn deliver_host_turn(
     (session_id, action): (&str, &str),
     body: Value,
     clear_auto_pause: bool,
-) -> Result<Value, (String, String)> {
+) -> Result<(Value, StopState), (String, String)> {
     let env = TurnDispatchEnv {
         db,
         state,
@@ -1249,6 +1297,7 @@ async fn deliver_host_turn(
         recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
         sender_device: None,
         side_chat_delivery: None,
+        stop_request: std::sync::Mutex::new(StopRequest::NotAsked),
     };
     let sid = session_id.to_string();
     let lookup = sid.clone();
@@ -1270,8 +1319,8 @@ async fn deliver_host_turn(
         ));
     }
     let lock = state.session_lock(&sid);
-    let _guard = lock.lock().await;
-    dispatch_session_turn_action_locked_inner(
+    let guard = lock.lock().await;
+    let reply = dispatch_session_turn_action_locked_inner(
         &env,
         sid,
         (action.to_string(), None),
@@ -1286,8 +1335,11 @@ async fn deliver_host_turn(
         clear_auto_pause,
     )
     .await
-    .map(|(val, _)| val)
-    .map_err(dispatch_error_pair)
+    .map(|(val, _)| val);
+    drop(guard);
+    env.confirm_stop(session_id, reply)
+        .await
+        .map_err(dispatch_error_pair)
 }
 
 pub(crate) fn dispatch_error_pair(err: SessionTurnDispatchError) -> (String, String) {
@@ -2119,12 +2171,11 @@ async fn dispatch_session_turn_action_locked_inner(
         }
     })
     .await;
-    let mut is_stopping = false;
     if is_stop {
-        cancel_active_turn(env.state, &sid);
-        is_stopping = !crate::session_cli_process::end_unverified_for_session(env.db, &sid)
-            .await
-            .unwrap_or(false);
+        let cancelled = crate::session_runner::stop_active_turn(env.state, &sid);
+        *env.stop_request
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = StopRequest::Asked(cancelled);
         let _ = env
             .state
             .secret_requests
@@ -2226,9 +2277,6 @@ async fn dispatch_session_turn_action_locked_inner(
             turn_provenance,
         );
     }
-    if is_stopping {
-        val["stopping"] = Value::Bool(true);
-    }
     if action == "compact"
         && let Some(obj) = val.as_object_mut()
     {
@@ -2246,13 +2294,12 @@ async fn handle_stop_check(
     if let Err(err) = run_db(ctx.db, move |db| db.get_session(&lookup).map(|_| ())).await {
         return db_error_response(err, b1);
     }
-    match crate::session_cli_process::try_refresh_unverified_for_session(ctx.db, sid).await {
-        Ok(is_clear) => json_response_opts(
-            StatusCode::OK,
-            &json!({ "ok": true, "sessionId": sid, "stopping": !is_clear }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ),
+    match crate::session_cli_process::check_stop(ctx.db, sid).await {
+        Ok(stop) => {
+            let mut body = json!({ "ok": true, "sessionId": sid, "stopping": stop.is_stopping() });
+            stop.describe(&mut body);
+            json_response_opts(StatusCode::OK, &body, ctx.csp_host, ctx.skip_csp)
+        }
         Err(err) => db_error_response(err, b1),
     }
 }
@@ -2638,6 +2685,7 @@ impl RoleWakePort for EnvRoleWakePort {
                 recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
                 sender_device: None,
                 side_chat_delivery: None,
+                stop_request: std::sync::Mutex::new(StopRequest::NotAsked),
             };
             let mut val = dispatch_session_turn_action_locked(
                 &env,
@@ -5152,11 +5200,21 @@ pub async fn handle(
                     {
                         return Some(db_error_response(err, &b1));
                     }
-                    if let Some(reply) = super::work_tasks::stop_before_archive(&sid, ctx).await {
-                        return Some(reply);
-                    }
+                }
+                let stopped = if archive {
+                    super::work_tasks::stop_before_archive(&sid, ctx).await
+                } else {
+                    BeforeLeaving::GoOn
+                };
+                if let BeforeLeaving::Refused(reply) = stopped {
+                    return Some(reply);
                 }
                 let session_lease = ctx.state.session_lock(&sid).lock_owned().await;
+                if let BeforeLeaving::Stopped(stopped) = &stopped
+                    && let Some(reply) = super::work_tasks::refuse_if_open(ctx, stopped).await
+                {
+                    return Some(reply);
+                }
                 let sid_role_check = sid.clone();
                 let registry = match run_db(ctx.db, move |db| {
                     let session = db.get_session(&sid_role_check)?;
@@ -8573,6 +8631,7 @@ async fn handle_orchestration(
                 json!({})
             };
             let force_new = tail == "pm/start-fresh";
+            let mut stopped = Stopped::default();
             if force_new {
                 let pid_held = project_id.clone();
                 if let Err(err) = run_db(ctx.db, move |db| {
@@ -8582,10 +8641,10 @@ async fn handle_orchestration(
                 {
                     return Some(db_error_response(err, &b1));
                 }
-                if let Some(reply) =
-                    super::work_tasks::stop_before_fresh_start(&project_id, ctx).await
-                {
-                    return Some(reply);
+                match super::work_tasks::stop_before_fresh_start(&project_id, ctx).await {
+                    BeforeLeaving::GoOn => {}
+                    BeforeLeaving::Stopped(confirmed) => stopped = confirmed,
+                    BeforeLeaving::Refused(reply) => return Some(reply),
                 }
             }
             let data_dir = ctx.data_dir.to_path_buf();
@@ -8594,8 +8653,10 @@ async fn handle_orchestration(
                 crate::policy_shadow::elevation_grant_for_actor(ctx.actor),
             );
             let fresh_project_id = project_id.clone();
+            let confirmed = stopped.clone();
             let start = move |db: &DeskDb, replacing: Option<&[String]>| {
                 let _ = db.get_project(&project_id)?;
+                confirmed.ensure_still_stopped(db)?;
                 let (mut session, seq, archived_ids) = ensure_role_session_with_enabled_provider(
                     db,
                     &data_dir,
@@ -8645,6 +8706,12 @@ async fn handle_orchestration(
                         ctx.csp_host,
                         ctx.skip_csp,
                     )
+                }
+                Err(err @ DbError::Conflict { code, .. }) if code == NOT_STOPPED_CODE => {
+                    match super::work_tasks::refuse_if_open(ctx, &stopped).await {
+                        Some(reply) => reply,
+                        None => db_error_response(err, &b1),
+                    }
                 }
                 Err(err) => db_error_response(err, &b1),
             });
@@ -9767,6 +9834,7 @@ mod tests {
             recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
             sender_device: None,
             side_chat_delivery: None,
+            stop_request: std::sync::Mutex::new(super::StopRequest::NotAsked),
         };
         super::dispatch_session_turn_action_locked(
             &env,
@@ -10121,6 +10189,7 @@ mod tests {
                     turn_id: queued_id.clone(),
                     cancel_tx,
                     done_rx: Some(done_rx),
+                    cli_settled_rx: None,
                     af_bound: false,
                 },
             );
@@ -10370,6 +10439,7 @@ mod tests {
                     turn_id: "turn-running-focus".to_string(),
                     cancel_tx,
                     done_rx: Some(done_rx),
+                    cli_settled_rx: None,
                     af_bound: false,
                 },
             );
