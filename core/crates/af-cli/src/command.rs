@@ -524,6 +524,13 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
             if opts.select.worktree.is_none() {
                 return answer("rejected", "takeover requires --worktree", 2);
             }
+            if super::owner_resume_uncollected(&w.common, &w.leader, &run, &read.ledger.records) {
+                return answer(
+                    "superseded",
+                    "the owner session was resumed after observation; no action applied",
+                    2,
+                );
+            }
             let Some((task, attempt)) = latest_attempt(&read.ledger.records) else {
                 return answer("rejected", "no current attempt", 2);
             };

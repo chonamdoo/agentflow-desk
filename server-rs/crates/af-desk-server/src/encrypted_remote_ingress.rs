@@ -956,7 +956,35 @@ fn is_standard_remote_route(method: &Method, parts: &[&str], is_read: bool) -> b
             "limit-resume",
             "cancel" | "change",
         ] => *method == Method::POST && is_safe_single_segment(sid),
-        ["", "api", "inbox"] | ["", "api", "artifacts"] | ["", "api", "tool-approvals"] => is_read,
+        ["", "api", "sessions", sid, "schedules"] => is_read && is_safe_single_segment(sid),
+        ["", "api", "sessions", sid, "schedules", id, "runs"] => {
+            is_read && is_safe_single_segment(sid) && is_safe_single_segment(id)
+        }
+        ["", "api", "sessions", sid, "schedules", id] => {
+            is_safe_single_segment(sid) && is_safe_single_segment(id) && (is_read || is_write_verb)
+        }
+        ["", "api", "sessions", sid, "schedule-drafts"] => {
+            *method == Method::POST && is_safe_single_segment(sid)
+        }
+        ["", "api", "sessions", sid, "schedule-drafts", id] => {
+            is_safe_single_segment(sid) && is_safe_single_segment(id) && is_write_verb
+        }
+        [
+            "",
+            "api",
+            "sessions",
+            sid,
+            "schedules",
+            id,
+            "pause" | "resume" | "run",
+        ]
+        | ["", "api", "sessions", sid, "schedule-drafts", id, "confirm"] => {
+            *method == Method::POST && is_safe_single_segment(sid) && is_safe_single_segment(id)
+        }
+        ["", "api", "inbox"]
+        | ["", "api", "artifacts"]
+        | ["", "api", "tool-approvals"]
+        | ["", "api", "session-schedules"] => is_read,
         ["", "api", "inbox" | "artifacts" | "tool-approvals", id] => {
             is_read && is_safe_single_segment(id)
         }

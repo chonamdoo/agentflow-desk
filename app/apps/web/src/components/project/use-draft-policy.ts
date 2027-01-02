@@ -202,6 +202,7 @@ export function useDraftPolicy(
       message && denied && (alternatives.isError || profiles.isError)
         ? `${message} 허용 목록이나 계정을 불러오지 못했습니다. 다시 확인하세요.`
         : message,
+    denied,
     candidates,
     accounts,
     decision: canEvaluate && !check.isFetching ? (check.data ?? null) : null,

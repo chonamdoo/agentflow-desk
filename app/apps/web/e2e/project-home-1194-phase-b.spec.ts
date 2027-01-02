@@ -332,6 +332,7 @@ test.describe("Issue #1194 Phase B real-server E2E", () => {
     expect(updatedSha).not.toBe(initialSha);
 
     await page.goto(`${server.url}/projects/${projectId}/new`);
+    await page.getByTestId("new-session-tools-toggle").click();
     const materialsPanel = page.getByTestId("new-session-materials");
     await expect(materialsPanel).toBeVisible();
     await expect(materialsPanel.getByTestId("new-session-materials-search")).toHaveCount(0);
@@ -760,6 +761,7 @@ test.describe("Issue #1194 Phase B real-server E2E", () => {
     );
     writeFileSync(join(projectDir, "second.md"), "# 둘째 자료\n", "utf8");
     await page.goto(`${server.url}/projects/${projectId}/new`);
+    await page.getByTestId("new-session-tools-toggle").click();
     const cards = page.getByTestId("new-session-materials").locator("article[data-material-id]");
     await expect(cards).toHaveCount(2);
     const idOf = (title: string) =>

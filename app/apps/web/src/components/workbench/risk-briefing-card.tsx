@@ -11,6 +11,7 @@ const TIER_LABEL: Record<RiskBriefing["riskTier"], MessageKey> = {
 };
 
 const PATH_REASON: Record<string, MessageKey> = {
+  deleted_path: "workAssist.risk.path.deleted_path",
   secret_path: "workAssist.risk.path.secret_path",
   migration_path: "workAssist.risk.path.migration_path",
   auth_security_path: "workAssist.risk.path.auth_security_path",

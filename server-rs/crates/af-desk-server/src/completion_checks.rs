@@ -49,8 +49,8 @@ use crate::http_primitives::{is_owner_approval_actor, run_db, with_no_store};
 use crate::policy_shadow::{
     TurnProvenance, build_session_autonomy_input, elevation_grant_as_str, elevation_grant_from_str,
     enforce_provider_policy_with_stop, is_requested_account_ready_on_db, narrow_elevation_grant,
-    precheck_account, provider_contract_input_on_db, resolve_session_write_targets_on_db,
-    seed_provider_policy_logged,
+    narrower_autonomy, precheck_account, provider_contract_input_on_db,
+    resolve_session_write_targets_on_db, seed_provider_policy_logged,
 };
 use crate::providers::SupportedProvider;
 use crate::providers::drivers::reap_held_process_group;
@@ -1324,8 +1324,15 @@ pub async fn on_turn_completed(ctx: TurnCompletedContext<'_>) {
     let Ok(project) = ctx.db.get_project(&project_id) else {
         return;
     };
-    let origin_autonomy =
-        effective_session_autonomy(ctx.db, ctx.data_dir, ctx.session, ctx.provenance);
+    let approved = ctx.db.with_conn(|conn| {
+        af_desk_db::session_schedules::approved_autonomy_of_turn(conn, &ctx.session.id, ctx.turn_id)
+    });
+    let current = effective_session_autonomy(ctx.db, ctx.data_dir, ctx.session, ctx.provenance);
+    let origin_autonomy = match approved {
+        Ok(None) => current,
+        Ok(Some(level)) => narrower_autonomy(current, parse_autonomy_level_fail_closed(&level)),
+        Err(_) => AutonomyLevel::ReadOnly,
+    };
     if origin_autonomy == AutonomyLevel::ReadOnly {
         return;
     }

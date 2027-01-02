@@ -98,6 +98,8 @@ test("route changes between bot and room abort dictation and block late events w
 
     await page.setViewportSize({ width: 667, height: 200 });
     await botForm.locator(".message-voice button").first().click();
+    await expect(page.getByTestId("dictation-toolbar")).toHaveCount(0);
+    await page.getByTestId("voice-accept-target").click();
     await expect(botForm.getByTestId("dictation-toolbar")).toBeInViewport({ ratio: 0.98 });
     await page.setViewportSize({ width: 1440, height: 900 });
     const alphaRunIndex = (await page.evaluate(() => window.__voice2298?.count() ?? 0)) - 1;
@@ -212,6 +214,8 @@ test("account revocation aborts active dictation and blocks late events without 
     await expect(input).toBeEditable();
 
     await form.locator(".message-voice button").first().click();
+    await expect(device.page.getByTestId("dictation-toolbar")).toHaveCount(0);
+    await device.page.getByTestId("voice-accept-target").click();
     await expect(form.getByTestId("dictation-toolbar")).toBeVisible();
     const runIndex = (await device.page.evaluate(() => window.__voice2298?.count() ?? 0)) - 1;
     await device.page.evaluate((idx) => {

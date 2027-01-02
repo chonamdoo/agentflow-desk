@@ -37,7 +37,7 @@
 | **I6** | 승인은 UTF-8 문자열 원문 무손실 `payload_sha256`과 `policy_epoch`에 묶이고, 1회용이며, 단일 SQLite 트랜잭션 안에서 CAS로 소비한다(`M-03`, `M-04`, `F-15`) | `bot_approvals` 조건부 `UPDATE`, 원문 `JSON.stringify([repoId, rawTask, rawAcceptance])` 해시, `signOffDeliverable`/`NEEDS_YOU` 복귀 CAS 소비 |
 | **I7** | CAPTCHA/Turnstile/anti-bot 게이트를 풀거나 우회하거나 위장하지 않는다 | 솔버·스텔스 도구 부재, `scripts/lint-bot-walls.mjs`, `egress-gate` 솔버 도메인 차단, wall 상태 `InputArbiter` 잠금 |
 | **I8** | 상주 메모리 예산을 넘으면 병합하지 않는다(`F-20`, `F-21`, `M-10`) | E1/E2 린트 0건, E3 `await flushState()` → `destroy()` 및 성공 후 참조 해제, E5 `bots-10-idle`·`bots-3-active-fake`·`tray-only` 게이트 |
-| **I9** | 판정 불가, 검증 실패, 타임아웃, 크래시, 재기동, 복원은 전부 거부/잠금 쪽으로 닫는다(`F-05`, `F-17`, `M-05`, `M-09`) | `uncertain` 상태, 부팅 시 `desk_flags.estop` 재수화 + `InputArbiter="none"`, 트랜잭션 outbox, 복원 시 스테이징 `<home>/desk.db` 5항목 원자적 정화 |
+| **I9** | 판정 불가, 검증 실패, 타임아웃, 크래시, 재기동, 복원은 전부 거부/잠금 쪽으로 닫는다(`F-05`, `F-17`, `M-05`, `M-09`). *(2027-01-02 `#5237` 개정: 전역 `desk_flags.estop` 재수화는 폐기하고 독립 `host_boot_hold`·복원 세대 증가·봇 `paused`/방 `HALTED_LOOP` 정화로 대체 — `CONTRACTS.md` §26.3·§26.4)* | `uncertain` 상태, 부팅 시 `InputArbiter="none"` 및 `estop_epoch` 세대 보존, 트랜잭션 outbox, 복원 시 스테이징 원자적 정화 |
 | **I10** | Desk가 만들지 않은 프로세스에 신호를 보내거나 cgroup/Job에 넣지 않는다(`F-22`) | 단일 jail/box spawner + `(pid, start_time)` / OS JobObject 핸들 기반 자기 spawn만 회수 |
 
 ---

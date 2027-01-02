@@ -11923,8 +11923,16 @@ fn keep_running_bot_login(params: &SpawnTurnParams, running_turn_id: &str) {
 
 /// Spawns a background provider CLI task for a session turn with explicit caller provenance.
 pub fn spawn_session_turn_with_provenance(
+    params: SpawnTurnParams,
+    provenance: crate::policy_shadow::TurnProvenance,
+) {
+    spawn_session_turn_holding_workspace(params, provenance, None);
+}
+
+pub fn spawn_session_turn_holding_workspace(
     mut params: SpawnTurnParams,
     mut provenance: crate::policy_shadow::TurnProvenance,
+    held_workspace: Option<crate::workspace_isolation::WorkspaceWriteLease>,
 ) {
     crate::policy_shadow::remember_turn_sender_db(
         &params.db,
@@ -13697,6 +13705,12 @@ pub fn spawn_session_turn_with_provenance(
                 .await
             }
         };
+        let scope = if session_autonomy_input.attended && permission.allows_session_work_items_mcp()
+        {
+            crate::work_items::SessionMcpScope::with_schedule_proposals(scope, &db, &session).await
+        } else {
+            scope
+        };
         let session_work_items_mcp = if let Some(scope) = scope {
             crate::work_items::maybe_prepare_session_work_items_mcp_for_turn(
                 &db,
@@ -13923,7 +13937,11 @@ pub fn spawn_session_turn_with_provenance(
         };
         stage_timing.mark_prompt_assembled();
         let turn_started_at_ms = chrono::Utc::now().timestamp_millis();
-        let _write_lease = if permission.is_workspace_writable() {
+        let held_workspace = held_workspace
+            .filter(|held| permission.is_workspace_writable() && held.covers(&cli.cwd));
+        let _write_lease = if held_workspace.is_some() {
+            held_workspace
+        } else if permission.is_workspace_writable() {
             let workspace_wait_started = std::time::Instant::now();
             let lease_outcome =
                 crate::workspace_isolation::acquire_workspace_write_lease_with_state(

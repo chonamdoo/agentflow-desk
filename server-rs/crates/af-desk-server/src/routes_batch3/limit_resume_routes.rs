@@ -350,7 +350,7 @@ struct ValidatedChangeRequest {
     expected_revision: String,
 }
 
-fn is_mobile_readonly(actor: &str) -> bool {
+pub(super) fn is_mobile_readonly(actor: &str) -> bool {
     actor == SCOPE_MOBILE_READONLY || actor.starts_with("mobile:readonly:")
 }
 
@@ -358,7 +358,7 @@ fn is_mobile_standard(actor: &str) -> bool {
     actor == SCOPE_MOBILE_STANDARD || actor.starts_with("mobile:standard:")
 }
 
-fn can_write_limit_resume(ctx: &Batch3Context<'_>) -> bool {
+pub(super) fn may_write_session_reservation(ctx: &Batch3Context<'_>) -> bool {
     is_owner_approval_actor(ctx.actor)
         || is_mobile_standard(ctx.actor)
         || (ctx.actor == REMOTE_SCOPE_DESKTOP_ATTACH
@@ -386,7 +386,7 @@ fn check_actor_and_scope(
             ctx.skip_csp,
         )));
     }
-    if !can_write_limit_resume(ctx) {
+    if !may_write_session_reservation(ctx) {
         return Err(Box::new(json_error_opts(
             StatusCode::FORBIDDEN,
             "forbidden",

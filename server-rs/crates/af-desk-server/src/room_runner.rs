@@ -3823,6 +3823,19 @@ async fn execute_single_room_bot_cli(
         bot_tone_section.is_none(),
     );
     let readonly_mcp_budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
+    let cached_discovery = runtime
+        .state
+        .env
+        .model_discovery
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let effective_effort = crate::bot_chat_runner::filter_effort_for_cached_model(
+        cached_discovery.as_deref(),
+        provider,
+        model.as_deref(),
+        effort.as_deref(),
+    );
     let room_turn_id = format!("room:{}:{}:hop{}", snapshot.room_id, run_id, hop_number);
     let outcome = async {
         if suppress_bot_deep_drill || !is_deep_drill_bot(bot) {
@@ -3863,22 +3876,6 @@ async fn execute_single_room_bot_cli(
             let turn_instructions =
                 TurnInstructions::compose(Some(role_prompt), shared_instructions);
             let prompt_with_budget = append_room_hop_budget_notice(turn_prompt, remaining_hops);
-            let cached_discovery = runtime
-                .state
-                .env
-                .model_discovery
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
-            let effective_effort = effort.as_deref().filter(|cand| {
-                let Some(supported) = cached_discovery
-                    .as_ref()
-                    .and_then(|cache| cache.cached_model_efforts(provider, model.as_deref()))
-                else {
-                    return true;
-                };
-                supported.iter().any(|item| item == cand)
-            });
             let label = format!("{display_name} 응답 생성 중…");
             return run_room_cli_pass(
                 &RoomCliRunParams {
@@ -3963,7 +3960,7 @@ async fn execute_single_room_bot_cli(
                 account_id: account_id.as_deref(),
                 auth_generation: account_auth_generation,
                 model: model.as_deref(),
-                effort: effort.as_deref(),
+                effort: effective_effort,
                 account_env: &account_env,
                 bot_id: &bot_id,
                 display_name: &display_name,
@@ -4065,7 +4062,7 @@ async fn execute_single_room_bot_cli(
                 account_id: account_id.as_deref(),
                 auth_generation: account_auth_generation,
                 model: model.as_deref(),
-                effort: effort.as_deref(),
+                effort: effective_effort,
                 account_env: &account_env,
                 bot_id: &bot_id,
                 display_name: &display_name,
@@ -4686,6 +4683,19 @@ async fn run_room_deep_drill_entry_pass1(
     let date_ctx = format!("[Turn Context]\n{}", current_utc_date_instruction());
     let pass1_prompt = format!("{date_ctx}\n\n[User Message]\n{raw_prompt}");
     let pass1_label = bot_progress_label(&display_name, "pass1");
+    let cached_discovery = runtime
+        .state
+        .env
+        .model_discovery
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let effective_effort = crate::bot_chat_runner::filter_effort_for_cached_model(
+        cached_discovery.as_deref(),
+        provider,
+        model.as_deref(),
+        effort.as_deref(),
+    );
     let readonly_mcp_budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
     match run_room_cli_pass(
         &RoomCliRunParams {
@@ -4698,7 +4708,7 @@ async fn run_room_deep_drill_entry_pass1(
             account_id: account_id.as_deref(),
             auth_generation: account_auth_generation,
             model: model.as_deref(),
-            effort: effort.as_deref(),
+            effort: effective_effort,
             account_env: &account_env,
             bot_id: &bot_id,
             display_name: &display_name,

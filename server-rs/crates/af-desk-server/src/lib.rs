@@ -135,6 +135,7 @@ pub use af_desk_routes::session_extensions;
 pub use af_desk_routes::session_genui;
 pub use af_desk_routes::session_pr_feedback;
 pub use af_desk_routes::session_runner;
+pub use af_desk_routes::session_schedules;
 pub use af_desk_routes::session_state;
 pub use af_desk_routes::session_team;
 pub use af_desk_routes::setup_status;

@@ -23,7 +23,16 @@ const MAX_GITDIR_FILE_BYTES: u64 = 8192;
 const GITDIR_READ_LIMIT: u64 = 4096;
 
 pub struct WorkspaceWriteLease {
-    _guard: OwnedMutexGuard<()>,
+    guard: OwnedMutexGuard<()>,
+}
+
+impl WorkspaceWriteLease {
+    pub fn covers(&self, cwd: &Path) -> bool {
+        Arc::ptr_eq(
+            OwnedMutexGuard::mutex(&self.guard),
+            &get_or_insert_workspace_lock(cwd),
+        )
+    }
 }
 
 pub struct LeaseLimitPause {
@@ -844,14 +853,14 @@ pub fn try_acquire_workspace_write_lease(cwd: &Path) -> Option<WorkspaceWriteLea
     let lock = get_or_insert_workspace_lock(cwd);
     lock.try_lock_owned()
         .ok()
-        .map(|guard| WorkspaceWriteLease { _guard: guard })
+        .map(|guard| WorkspaceWriteLease { guard })
 }
 
 #[cfg(any(test, feature = "test-support"))]
 pub async fn acquire_workspace_write_lease(cwd: &Path) -> WorkspaceWriteLease {
     let lock = get_or_insert_workspace_lock(cwd);
     let guard = lock.lock_owned().await;
-    WorkspaceWriteLease { _guard: guard }
+    WorkspaceWriteLease { guard }
 }
 
 pub async fn acquire_workspace_write_lease_cancellable<F>(
@@ -901,7 +910,7 @@ async fn wait_for_lease_lock(
 ) -> LeaseAcquireOutcome {
     let lock = get_or_insert_workspace_lock(cwd);
     if let Ok(guard) = lock.clone().try_lock_owned() {
-        return LeaseAcquireOutcome::Acquired(WorkspaceWriteLease { _guard: guard });
+        return LeaseAcquireOutcome::Acquired(WorkspaceWriteLease { guard });
     }
     let cancel_fut = async {
         match cancel_rx {
@@ -914,7 +923,7 @@ async fn wait_for_lease_lock(
     tokio::select! {
         biased;
         _ = cancel_fut => LeaseAcquireOutcome::Cancelled,
-        guard = lock.lock_owned() => LeaseAcquireOutcome::Acquired(WorkspaceWriteLease { _guard: guard }),
+        guard = lock.lock_owned() => LeaseAcquireOutcome::Acquired(WorkspaceWriteLease { guard }),
         () = limit => LeaseAcquireOutcome::TimedOut,
     }
 }

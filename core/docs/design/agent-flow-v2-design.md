@@ -2764,6 +2764,15 @@ main `e2fc2c8`에서 합성 훅 JSON으로 잰 결함(이슈 #238)의 처분이�
      - **알림·페이지·전달 순서**: 모든 알림 JSON은 `{"grant":"<manifest 원문 sha256>","op":"list"|"read"|"delivered",...}`를 공통으로 가진다. `op = "list"`만 `"cursor":null|"<offset>:<snapshot_sha256>"` 및 `"limit":20`을 보낸다. 코어는 `name` 오름차순 고정 20개 페이지를 반환하며 `skills/list`·`tools/call skills_list`·`resources/list` 모두 `op = "list"` 인가를 거친다. 공백·비정규 숫자·범위 초과(`offset > 0 && offset >= len`)·다른 `snapshot_sha256` 커서는 거부한다. 반환에는 `source`·`version`·`snapshot_sha256`·`sha256`·`bytes`(메타데이터 응답) 및 다음 페이지가 있으면 `nextCursor`를 담고 캐시 수명은 0으로 둔다. `op = "read"`·`op = "delivered"`는 `"name"`·`"rel"`만 포함하며 경로·본문은 싣지 않는다. 본문·참조 요청은 매니페스트 재확인 → 본문 선행·예산 검사 → `op = "read"` → `O_NOFOLLOW`·크기·SHA-256·UTF-8 검증 → 매니페스트 재확인 → `op = "delivered"` → 세션 전달량 갱신 → 응답 전 매니페스트 재확인 순으로 처리한다. 어느 단계든 실패하면 본문을 반환하지 않고 세션 전달량도 올리지 않는다. 취소·철회·Drop 시 기존 매니페스트 재확인과 소켓 거절로 새 목록과 내용을 차단한다.
      - **원장 대조**: 원장 `#181` 유지(열람 관측을 완료 게이트로 쓰지 않음), `#223` 유지(필수 참조 전달), `#224` 유지(지문 불일치 시 다른 정의로 대체 금지), `#232`·`#344` 유지(기존 범위·역할 분리).
 
+### 32.x — `feat/pm-board-owner-session-id-takeover` 보드의 `owner_session_id` (2027-01-02, agentflow-desk#5193)
+
+- **값**: `af-board/1`의 run 행에 읽기 전용 `owner_session_id`를 더한다. 그 run의 지금 session attempt에 살아 있는 결속(§5 `not_live`가 `None`)의 `session_id`이거나 `null`이다. 정본 계약은 Desk `design/SPEC/CONTRACTS.md` §19다.
+- **바뀌지 않는 것**: INV-7, `bindings.jsonl` schema 1, 원장 레코드, 결속 훅의 판정은 그대로다. 이 값은 `next()`와 gate의 입력이 아니고 쓰기 권한도 아니다. 소유 이전은 attempt 회전 하나뿐이다.
+- **`null`로 낮추는 경우**: 범위 안의 호출, 읽을 수 없는 원장, `[A-Za-z0-9._-]` 1–128자가 아닌 식별자(경로 모양 포함), `.`과 `..`, `secret_shaped()`에 걸린 식별자, `resume`으로 다시 열린 세션. `resume`은 원장의 `session.generation{cause: resume}`과 int ws의 `renders.jsonl`에서 아직 모으지 않은 줄을 함께 본다. `renders.jsonl`을 읽지 못하거나, 경로에 심볼릭 링크가 있거나, 일반 파일이 아니거나, 4 MiB를 넘으면 `null`이다. spool은 신뢰하지 않는 입력이지만 위조한 줄은 값을 `null`로 낮추기만 한다.
+- **싣지 않는 것**: attempt 토큰, nonce와 다이제스트, `checkout`, `transcript_path`, 등록 정보.
+- **이어받기**: 호스트는 §6의 단일 action receipt(`--inspect-action takeover` → `--command`)를 쓴다. `takeover`는 최종 run lock 안에서 소유 세션의 아직 모으지 않은 `resume` 줄을 다시 보고, 있으면 `superseded`로 끝낸다. 다음 관측이 그 줄을 원장에 모으면 사람은 새 action reference로 다시 이어받을 수 있다. 새 동사와 새 플래그는 없다. `--take-over`와 `--command`는 여전히 함께 쓸 수 없다(rc 2).
+- §37.4 6의 "`af-board/1` 프로토콜 필드를 변경하지 않는다"는 §37 진단 기능의 경계다. 이 절은 진단 값을 보드에 싣지 않는다.
+
 ## 33. 제품 품질과 스킬 컨텍스트 수명 계약 (2026-10-28 설계 보완)
 
 **상태: 사용자 요구에 따른 설계 계약. 구현·실 host conformance·성능 검증 완료를 뜻하지 않는다.** 팀과 다양한 프로젝트에서 사용하는 제품으로서 안정성·정확성·유연성·확장성·토큰 효율을 함께 만족해야 한다. 특히 최초 스킬 주입과 압축 후 유지·복구를 별도 검증 대상으로 삼는다. 이 절은 §0 R12/R14·I1–I12, §8.2–§8.3, §11, §16, §19–§21을 보강하며 기존 INV-1–9와 완료 판정을 유지한다. 이전의 포괄적인 ‘모델 도달 보장’ 문장은 아래 증거 범위로 제한한다.
