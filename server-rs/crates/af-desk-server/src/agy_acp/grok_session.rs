@@ -666,22 +666,31 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
     }
 
     fn question_permission(&self, params: &Value) -> bool {
-        use crate::providers::question_mcp::{SERVER, TOOL};
+        use crate::providers::question_mcp::{TOOL, question_input};
+        let Some(mcp) = self.state.active_question_mcp() else {
+            return false;
+        };
         let call = &params["toolCall"];
         let meta = &call["_meta"];
         if !self.state.matches_active_session(params)
             || meta
                 .get("x.ai/requestingSessionId")
                 .is_some_and(|id| id != &params["sessionId"])
-            || self.state.active_question_mcp().is_none()
+            || params.pointer("/_meta/subagentInput").is_some()
+            || meta.get("subagentInput").is_some()
+            || call["kind"] != "other"
+            || call
+                .get("locations")
+                .is_some_and(|locations| !locations.as_array().is_some_and(Vec::is_empty))
+            || question_input(&call["rawInput"]).is_none()
         {
             return false;
         }
         if meta.get("mcp").is_some() || meta.get("is_mcp_tool_call").is_some() {
             return self.state.is_question_mcp_permission(params);
         }
-        let expected = format!("{SERVER}__{TOOL}");
-        call.get("name").unwrap_or(&call["title"]) == &expected && call["kind"] == "other"
+        let expected = format!("{}__{TOOL}", mcp.server_name);
+        call.get("name").unwrap_or(&call["title"]).as_str() == Some(expected.as_str())
     }
 
     fn judge_permission(&mut self, request_id: &Value, params: &Value) -> Option<Value> {
@@ -704,8 +713,6 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
             || text_field(tool_call, "toolCallId").is_none();
         let baseline = if refused {
             PermissionDecision::reject(params)
-        } else if self.question_permission(params) {
-            PermissionDecision::allow_once(params)
         } else if self.asks_user
             && writes
             && !matches!(
@@ -718,6 +725,8 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
                 extract_acp_tool_approval_fields(request_id, tool_call);
             if check_tool_hard_deny(&tool_name, &tool_input, approval.cwd.as_deref()).is_some() {
                 PermissionDecision::reject(params)
+            } else if self.question_permission(params) {
+                PermissionDecision::allow_once(params)
             } else if policy == TurnPermissionPolicy::WorkspaceAutoEdit
                 && kind == Some("edit")
                 && let allowed @ PermissionDecision::Allow(_) =

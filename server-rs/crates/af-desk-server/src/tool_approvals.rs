@@ -1782,6 +1782,10 @@ fn validate_question_id_str(raw: &str) -> Result<String, &'static str> {
     Ok(raw.to_string())
 }
 
+pub(crate) fn valid_user_question_input(input: &Value) -> bool {
+    parse_claude_ask_user_question_input(input).is_ok()
+}
+
 fn parse_claude_ask_user_question_input(
     input: &Value,
 ) -> Result<ValidatedAskUserQuestionInput, &'static str> {

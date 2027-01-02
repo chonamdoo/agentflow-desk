@@ -2964,11 +2964,9 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
     }
 
     fn active_question_mcp(&self) -> Option<&SessionWorkItemsMcpAttachment> {
-        use crate::providers::question_mcp::{SERVER, TOOL, allowed};
+        use crate::providers::question_mcp::{allowed, is_question_server};
         self.question_mcp.as_ref().filter(|mcp| {
-            allowed(self.tool_profile, self.permission_policy)
-                && mcp.server_name == SERVER
-                && mcp.allowed_tool_names == [TOOL]
+            allowed(self.tool_profile, self.permission_policy) && is_question_server(mcp)
         })
     }
 

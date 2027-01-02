@@ -493,6 +493,15 @@ impl ApprovalFixture {
     }
 
     async fn wait_pending_approval(&self, session_id: &str, expected_tool: &str) -> Value {
+        self.wait_matching_approval(session_id, |name| name == expected_tool)
+            .await
+    }
+
+    async fn wait_matching_approval(
+        &self,
+        session_id: &str,
+        matches: impl Fn(&str) -> bool,
+    ) -> Value {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
         loop {
             let (st, body) = send_json(
@@ -509,7 +518,7 @@ impl ApprovalFixture {
                 .as_array()
                 .and_then(|arr| {
                     arr.iter()
-                        .find(|a| a["toolName"].as_str() == Some(expected_tool))
+                        .find(|a| a["toolName"].as_str().is_some_and(&matches))
                 })
                 .cloned()
             {
@@ -517,7 +526,7 @@ impl ApprovalFixture {
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "timed out waiting for pending tool approval '{expected_tool}', last={body}"
+                "timed out waiting for matching tool approval, last={body}"
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -3015,16 +3024,37 @@ def ask(url, auth):
         assert error.code in (401,403)
     forged = dict(params, arguments=dict(params["arguments"],sessionId="another"))
     assert call("tools/call", forged)["isError"] is True
-    tool = {"toolCallId":"question-1","kind":"other","rawInput":params["arguments"]}
+    def permit(rid, tool, meta):
+        emit({"jsonrpc":"2.0","id":rid,"method":"session/request_permission","params":{
+            "sessionId":"lead","toolCall":dict(tool,toolCallId=f"question-{rid}"),"_meta":meta,
+            "options":[{"optionId":"once","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}]}})
+        reply = json.loads(sys.stdin.readline())
+        assert reply["id"] == rid
+        return reply["result"]["outcome"]["optionId"]
+    args = params["arguments"]
+    tool = {"kind":"other","rawInput":args}
     if "--no-memory" in sys.argv:
-        tool.update(title="afdesk_question__request_user_question", _meta={"x.ai/requestingSessionId":"lead"})
+        tool.update(title=server["name"]+"__request_user_question", _meta={"x.ai/requestingSessionId":"lead"})
+        if "check-boundaries" in json.dumps(current_prompt):
+            task = {"subagentInput":{"description":tool["title"],"prompt":"Review the file"}}
+            old = "afdesk_question__request_user_question"
+            cases = [
+                (tool, task),
+                (dict(tool,rawInput={"prompt":"Review the file"}), {}),
+                (dict(tool,rawInput=dict(args,command="pwd")), {}),
+                (dict(tool,locations=[{"path":"notes.txt"}]), {}),
+                (dict(tool,rawInput=dict(args,options=["Amber"])), {}),
+                (dict(tool,rawInput=dict(args,options=list(map(str,range(25))))), {}),
+                ({"kind":"other","title":tool["title"]}, {}),
+                (dict(tool,title=old), {}),
+                ({"kind":"other","title":old}, {"subagentInput":{"description":old,"prompt":"Review"}})
+            ]
+            for rid, (candidate, meta) in enumerate(cases, 501):
+                assert permit(rid, candidate, meta) == "deny", rid
+            return "boundaries-checked"
     else:
-        tool.update(name="mcp_afdesk_question_request_user_question")
-    emit({"jsonrpc":"2.0","id":401,"method":"session/request_permission","params":{
-        "sessionId":"lead","toolCall":tool,"options":[{"optionId":"once","kind":"allow_once"},
-        {"optionId":"deny","kind":"reject_once"}]}})
-    permission = json.loads(sys.stdin.readline())
-    assert permission["id"] == 401 and permission["result"]["outcome"]["optionId"] == "once"
+        tool.update(name="mcp_"+server["name"]+"_request_user_question")
+    assert permit(401, tool, {}) == "once"
     result = call("tools/call", params)
     if "expire-question" in json.dumps(current_prompt):
         assert result["isError"] is True
@@ -3039,7 +3069,7 @@ for line in sys.stdin:
     if method == "initialize":
         result = {"protocolVersion":1, "agentCapabilities":{"mcpCapabilities":{"http":True}}}
     elif method == "session/new":
-        server = next((s for s in msg["params"]["mcpServers"] if s["name"]=="afdesk_question"), None)
+        server = next((s for s in msg["params"]["mcpServers"] if s["name"].startswith("afdesk_question_")), None)
         result = {"sessionId":"lead","modes":{"availableModes":[{"id":"default"},{"id":"plan"}]}}
     elif method == "session/set_mode":
         emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"lead",
@@ -3060,6 +3090,30 @@ for line in sys.stdin:
         emit({"jsonrpc":"2.0","id":msg["id"],"result":result})
 "#,
     );
+}
+
+#[tokio::test]
+async fn question_mcp_spoofed_titles_require_user_approval() {
+    let stage = temp_dir("question-boundary");
+    let bin = stage.join("grok");
+    write_question_cli(&bin);
+    let fx = ApprovalFixture::start("question-boundary", bin, None).await;
+    let sid = fx.create_supervised_session("grok").await;
+    fx.send_message(&sid, "check-boundaries").await;
+    for _ in 0..9 {
+        let card = fx
+            .wait_matching_approval(&sid, |name| name.ends_with("__request_user_question"))
+            .await;
+        let (status, body) = decide_card(&fx, &sid, &card, "deny").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let snapshot = fx.wait_turn_done(&sid).await;
+    assert!(
+        snapshot["items"].to_string().contains("boundaries-checked"),
+        "{snapshot}"
+    );
+    fx.finish().await;
+    fs::remove_dir_all(stage).unwrap();
 }
 
 #[tokio::test]

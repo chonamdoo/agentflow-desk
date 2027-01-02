@@ -697,7 +697,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 **대화형 세션 질문 (#5001).** `interactive_question`이 열린 제공자는 직접 질문하거나 시도 전용 MCP 도구 `request_user_question`으로 기존 질문 카드를 연다. 보완 도구는 질문 한 개와 선택지 2~24개를 받는다. 세션과 턴은 서버가 고정한다. 사용자가 고른 항목의 문구만 같은 호출에 돌려준다. 이 답변은 도구 실행 승인이 아니다. 기존 `respond`의 프로젝트 경계와 읽기 전용 제한을 유지한다. 중단과 시도 종료 시 `AttemptApprovalGuard`가 열린 카드를 만료한다.
 
-보완 도구는 사람이 참여한 `Supervised`와 `WorkspaceAutoEdit` 턴에서만 제공한다. 계획 모드(`ReadOnly`), 무인 실행, 거절 정책, 도구 없는 실행에는 제공하지 않는다. 현재 시도에 연결한 `afdesk_question`의 `request_user_question`만 별도 실행 승인 없이 한 번 호출할 수 있다. 보안 경고에는 기존 승인 정책을 적용한다.
+보완 도구는 사람이 참여한 `Supervised`와 `WorkspaceAutoEdit` 턴에서만 제공한다. 계획 모드(`ReadOnly`), 무인 실행, 거절 정책, 도구 없는 실행에는 제공하지 않는다. 시도마다 고유한 이름으로 `afdesk_question_<id>` 서버를 연결한다. 이 서버의 `request_user_question`만 별도 실행 승인 없이 한 번 호출할 수 있다. 이름 대신 제목을 보내는 전송에서는 하드 거부를 먼저 확인한다. 팀원 요청, 파일 위치가 있는 요청, 질문과 선택지 2~24개를 검증할 수 없는 요청, 보안 경고에는 기존 승인·거절 절차를 적용한다.
 
 질문 대기 상한은 카드 유효 시간과 제공자의 MCP 응답 대기 한도 중 짧은 값이다. `agy`는 180초에서 반환 시간 15초를 뺀 165초다. `grok`의 실제 상한은 [미확인]이며 기본 60초에서 5초를 뺀 55초를 쓴다. 상한에 닿으면 열린 질문을 `expired`로 만료한 뒤 결과를 돌려준다. 먼저 저장한 답변이 있으면 그 답변을 돌려준다.
 

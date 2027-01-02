@@ -16,7 +16,7 @@ use crate::mcp_http::{self, McpResponse};
 use crate::tool_approvals::{ToolApprovalVerdict, TurnToolApprovalContext};
 
 pub(crate) const TOOL: &str = "request_user_question";
-pub(crate) const SERVER: &str = "afdesk_question";
+const SERVER: &str = "afdesk_question";
 
 #[derive(Clone, Copy)]
 pub enum Channel {
@@ -37,16 +37,20 @@ pub fn enabled(provider: SupportedProvider, permission: ResolvedPermission) -> b
 
 pub(crate) fn allowed(profile: ToolProfile, policy: TurnPermissionPolicy) -> bool {
     !crate::mcp_schema_compat::is_class_b_disabled()
-        && profile != ToolProfile::NoTools
+        && profile == ToolProfile::WriteWorker
         && matches!(
             policy,
             TurnPermissionPolicy::Supervised | TurnPermissionPolicy::WorkspaceAutoEdit
         )
 }
 
+pub(crate) fn is_question_server(mcp: &SessionWorkItemsMcpAttachment) -> bool {
+    mcp.server_name.starts_with(&format!("{SERVER}_")) && mcp.allowed_tool_names == [TOOL]
+}
+
 fn attachment(port: u16) -> SessionWorkItemsMcpAttachment {
     SessionWorkItemsMcpAttachment {
-        server_name: SERVER.into(),
+        server_name: format!("{SERVER}_{}", &Uuid::new_v4().simple().to_string()[..20]),
         url: format!("http://127.0.0.1:{port}/mcp"),
         token: Uuid::new_v4().simple().to_string(),
         token_env_var: "AFDESK_QUESTION_TOKEN".into(),
@@ -146,8 +150,8 @@ impl Drop for CancelOnDrop {
     }
 }
 
-async fn ask(ctx: &TurnToolApprovalContext, args: Value) -> Option<String> {
-    let Question { question, options } = serde_json::from_value(args).ok()?;
+pub(crate) fn question_input(args: &Value) -> Option<Value> {
+    let Question { question, options } = Question::deserialize(args).ok()?;
     if options.len() < 2 {
         return None;
     }
@@ -156,6 +160,11 @@ async fn ask(ctx: &TurnToolApprovalContext, args: Value) -> Option<String> {
         .map(|label| json!({"label":label}))
         .collect();
     let input = json!({"questions":[{"question":question,"options":options,"allowFreeText":false,"multiSelect":false}]});
+    crate::tool_approvals::valid_user_question_input(&input).then_some(input)
+}
+
+async fn ask(ctx: &TurnToolApprovalContext, args: &Value) -> Option<String> {
+    let input = question_input(args)?;
     let (_, input) = (ctx.redact_for_record)(TOOL, &input);
     let question = input.pointer("/questions/0/question")?.as_str()?;
     let request_id = Uuid::new_v4().to_string();
@@ -184,7 +193,7 @@ async fn respond(ctx: &TurnToolApprovalContext, body: &[u8]) -> McpResponse {
     if ctx.attempt.is_closed() || crate::mcp_schema_compat::is_class_b_disabled() {
         return mcp_http::status_response(StatusCode::FORBIDDEN);
     }
-    let Ok(mut request) = serde_json::from_slice::<Value>(body) else {
+    let Ok(request) = serde_json::from_slice::<Value>(body) else {
         return mcp_http::status_response(StatusCode::BAD_REQUEST);
     };
     let id = request["id"].clone();
@@ -216,7 +225,7 @@ async fn respond(ctx: &TurnToolApprovalContext, body: &[u8]) -> McpResponse {
         Some("tools/call")
             if request.pointer("/params/name").and_then(Value::as_str) == Some(TOOL) =>
         {
-            match ask(ctx, request["params"]["arguments"].take()).await {
+            match ask(ctx, &request["params"]["arguments"]).await {
                 Some(text) => json!({"content":[{"type":"text","text":text}],"isError":false}),
                 None => {
                     json!({"content":[{"type":"text","text":"Question rejected, cancelled or expired"}],"isError":true})
