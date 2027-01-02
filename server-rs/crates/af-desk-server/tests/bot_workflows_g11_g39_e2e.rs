@@ -12697,7 +12697,10 @@ async fn u18_pr6_link_verifier_and_bounded_repair() {
         return;
     };
     let h = TestHarness::start("u18-pr6", HostMode::Normal).await;
-    let db = h.open_db();
+    let mut db = h.open_db();
+    db.set_protected_login_dirs(
+        af_desk_server::policy_shadow::collect_protected_login_dirs_with_home,
+    );
     let bot = "bot-link-checker";
     db.create_bot(&json!({"botId":bot,"slug":bot,"displayName":"Verifier","role":"assistant","agentHarness":"claude","autonomyLevel":3})).unwrap();
     let fake = h.root.join("fake-link-repair");
@@ -13023,6 +13026,20 @@ cat '{}'
             assert!(
                 trace.to_string().contains("E_POLICY_ASK_CEILING"),
                 "{trace}"
+            );
+            assert_eq!(trace["workflowRun"]["taint"], 1);
+            assert_eq!(trace["workflowRun"]["authorityCeiling"], 1);
+        } else {
+            assert_eq!(trace["workflowRun"]["taint"], 0);
+            assert_eq!(
+                fs::read_to_string(
+                    h.data_dir
+                        .join("bots")
+                        .join(bot)
+                        .join("workspace/checked.md")
+                )
+                .unwrap(),
+                fixed
             );
         }
     }
