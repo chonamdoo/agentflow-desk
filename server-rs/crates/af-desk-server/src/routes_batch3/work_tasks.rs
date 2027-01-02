@@ -616,7 +616,7 @@ fn tasks_not_stopped(ctx: &Batch3Context<'_>, still: &StillOpen) -> Reply {
         "openCount": still.tasks,
     });
     if !still.conversations.is_empty() {
-        body["openConversations"] = json!(still.conversations);
+        body["openConversations"] = json!(still.conversations.len());
     }
     if !still.left.is_empty() {
         let guide = left_process_guide(ProcessGuide::StopLeft, &still.left);

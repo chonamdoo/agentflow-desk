@@ -2973,7 +2973,7 @@ async fn a_conversation_without_tasks_is_put_away_only_after_its_whole_team_ende
             )
             .await;
         assert_eq!(refused["openCount"], 0, "{refused}");
-        assert_eq!(refused["openConversations"], json!([desk.pm]), "{refused}");
+        assert_eq!(refused["openConversations"], 1, "{refused}");
         assert_eq!(left_pids(&refused), [loose], "{refused}");
         let message = refused["error"]["message"].as_str().expect("message");
         assert!(message.contains(&format!("kill -9 {loose}")), "{message}");
