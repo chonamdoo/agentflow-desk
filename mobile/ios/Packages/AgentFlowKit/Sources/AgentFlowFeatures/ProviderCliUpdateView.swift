@@ -3,6 +3,16 @@ import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
 
+public enum ProviderCliUpdateDisplayState: Equatable, Sendable {
+    case noHost
+    case unauthorized
+    case offline
+    case loading
+    case available([ProviderCliUpdateStatusSummary])
+    case failed(String)
+    case unsupportedCheckOnHost
+}
+
 public struct ProviderCliUpdateSummaryGate: Equatable, Sendable {
     public private(set) var generation: UInt64 = 0
     public private(set) var result: MobileCliUpdateSummaryResult?
@@ -40,11 +50,44 @@ public struct ProviderCliUpdateSummaryGate: Equatable, Sendable {
         return generation
     }
 
-    public mutating func invalidate() {
+    public mutating func invalidate(preserveUnauthorized: Bool = false) {
         generation &+= 1
-        result = nil
+        if !(preserveUnauthorized && result == .unauthorized) {
+            result = nil
+        }
         loadedHostId = nil
         isLoading = false
+    }
+
+    public func displayState(
+        isOnline: Bool,
+        connectionState: ConnectionState,
+        hostLinkPhase: HostLinkState.Phase = .connected
+    ) -> ProviderCliUpdateDisplayState {
+        guard connectionState.activeProfile != nil else {
+            return .noHost
+        }
+        if connectionState.requiresRepair {
+            return .unauthorized
+        }
+        let online = Self.isEffectiveOnline(
+            isOnline: isOnline,
+            connectionState: connectionState,
+            hostLinkPhase: hostLinkPhase
+        )
+        switch result {
+        case .unauthorized:
+            return .unauthorized
+        case .available(let items):
+            return online ? .available(items) : .offline
+        case .failed(let message):
+            return online ? .failed(message) : .offline
+        case .unsupportedCheckOnHost:
+            return online ? .unsupportedCheckOnHost : .offline
+        case nil:
+            if !online { return .offline }
+            return isLoading ? .loading : .unsupportedCheckOnHost
+        }
     }
 
     @discardableResult
@@ -64,7 +107,10 @@ public struct ProviderCliUpdateSummaryGate: Equatable, Sendable {
             return false
         }
         if case .unauthorized = outcome {
-            invalidate()
+            generation &+= 1
+            result = .unauthorized
+            loadedHostId = nil
+            isLoading = false
             return true
         }
         result = outcome
@@ -97,13 +143,18 @@ public struct ProviderCliUpdateReadOnlySection: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let online = effectiveOnline
+        let displayState = summaryGate.displayState(
+            isOnline: isOnline,
+            connectionState: connection.state
+        )
+        let canRefresh = online && displayState != .unauthorized && !summaryGate.isLoading
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             HStack(spacing: AgentFlowSpace.u2) {
                 SectionHeading(text: "제공자 CLI 업데이트 (읽기 전용)")
                 Spacer(minLength: 0)
                 if connection.state.activeProfile != nil {
                     Button {
-                        guard effectiveOnline else { return }
+                        guard effectiveOnline, displayState != .unauthorized else { return }
                         refreshNonce &+= 1
                     } label: {
                         if summaryGate.isLoading {
@@ -113,12 +164,12 @@ public struct ProviderCliUpdateReadOnlySection: View {
                         } else {
                             Image(systemName: "arrow.clockwise")
                                 .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
-                                .foregroundStyle(online ? palette.fg2 : palette.fg4)
+                                .foregroundStyle(canRefresh ? palette.fg2 : palette.fg4)
                                 .frame(width: AgentFlowComponentSize.controlMd, height: AgentFlowComponentSize.controlMd)
                         }
                     }
                     .buttonStyle(.plain)
-                    .disabled(!online || summaryGate.isLoading)
+                    .disabled(!canRefresh)
                     .accessibilityLabel("CLI 버전 새로고침")
                     .accessibilityIdentifier("ios-cli-update-refresh")
                 }
@@ -130,57 +181,55 @@ public struct ProviderCliUpdateReadOnlySection: View {
             )
             .accessibilityIdentifier("ios-cli-update-readonly-notice")
 
-            if connection.state.activeProfile == nil {
+            switch displayState {
+            case .noHost:
                 NaraNote(
                     message: "컴퓨터에서 확인",
                     reason: "연결된 컴퓨터가 없습니다. 데스크톱 호스트를 연결하면 저장된 CLI 버전 요약을 확인할 수 있습니다.",
                     tone: .neutral
                 )
                 .accessibilityIdentifier("ios-cli-update-check-on-host")
-            } else if !online {
+            case .unauthorized:
+                NaraNote(
+                    message: "세션 인증이 만료되었어요",
+                    reason: "세션 인증이 만료되었거나 해제되었습니다. 기기를 다시 연결해 주세요.",
+                    tone: .offline
+                )
+                .accessibilityIdentifier("ios-cli-update-unauthorized")
+            case .offline:
                 NaraNote(
                     message: "연결이 끊겨 버전 상태를 확인할 수 없어요",
                     reason: "연결이 복구되면 다시 확인할 수 있습니다. 확인 실패나 단절 상태를 최신으로 표시하지 않습니다.",
                     tone: .offline
                 )
                 .accessibilityIdentifier("ios-cli-update-offline")
-            } else if summaryGate.isLoading && summaryGate.result == nil {
+            case .loading:
                 ProgressView("CLI 업데이트 요약 읽는 중")
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(AgentFlowSpace.u3)
                     .agentFlowCard()
-            } else {
-                switch summaryGate.result {
-                case .available(let items):
-                    if items.isEmpty {
-                        EmptyStateCard(title: "컴퓨터에서 확인", detail: ProviderCliUpdateCopy.emptySummaryKo)
-                            .accessibilityIdentifier("ios-cli-update-empty")
-                    }
-                    ForEach(items) { item in
-                        ProviderCliUpdateReadOnlyCard(item: item)
-                    }
-                case .failed(let message):
-                    NaraNote(
-                        message: "컴퓨터에서 확인",
-                        reason: message,
-                        tone: .failed
-                    )
-                    .accessibilityIdentifier("ios-cli-update-check-on-host")
-                case .unauthorized:
-                    NaraNote(
-                        message: "연결이 끊겨 버전 상태를 확인할 수 없어요",
-                        reason: "세션 인증이 만료되었거나 해제되었습니다. 기기를 다시 연결해 주세요.",
-                        tone: .offline
-                    )
-                    .accessibilityIdentifier("ios-cli-update-offline")
-                case .unsupportedCheckOnHost, nil:
-                    NaraNote(
-                        message: "컴퓨터에서 확인",
-                        reason: "이 서버에서는 모바일용 CLI 업데이트 요약을 아직 제공하지 않습니다. 연결된 컴퓨터의 설정 → 프로바이더와 계정 → CLI 업데이트에서 확인하세요.",
-                        tone: .neutral
-                    )
-                    .accessibilityIdentifier("ios-cli-update-check-on-host")
+            case .available(let items):
+                if items.isEmpty {
+                    EmptyStateCard(title: "컴퓨터에서 확인", detail: ProviderCliUpdateCopy.emptySummaryKo)
+                        .accessibilityIdentifier("ios-cli-update-empty")
                 }
+                ForEach(items) { item in
+                    ProviderCliUpdateReadOnlyCard(item: item)
+                }
+            case .failed(let message):
+                NaraNote(
+                    message: "컴퓨터에서 확인",
+                    reason: message,
+                    tone: .failed
+                )
+                .accessibilityIdentifier("ios-cli-update-check-on-host")
+            case .unsupportedCheckOnHost:
+                NaraNote(
+                    message: "컴퓨터에서 확인",
+                    reason: "이 서버에서는 모바일용 CLI 업데이트 요약을 아직 제공하지 않습니다. 연결된 컴퓨터의 설정 → 프로바이더와 계정 → CLI 업데이트에서 확인하세요.",
+                    tone: .neutral
+                )
+                .accessibilityIdentifier("ios-cli-update-check-on-host")
             }
         }
         .task(
@@ -196,11 +245,11 @@ public struct ProviderCliUpdateReadOnlySection: View {
         }
         .onChange(of: online) { _, nextOnline in
             if !nextOnline {
-                summaryGate.invalidate()
+                summaryGate.invalidate(preserveUnauthorized: connection.state.requiresRepair)
             }
         }
-        .onChange(of: connection.state.activeProfile?.id) { _, nextId in
-            if nextId != summaryGate.loadedHostId {
+        .onChange(of: connection.state.activeProfile?.id) { previousId, nextId in
+            if previousId != nextId || nextId != summaryGate.loadedHostId {
                 summaryGate.invalidate()
             }
         }
@@ -223,7 +272,7 @@ public struct ProviderCliUpdateReadOnlySection: View {
         guard effectiveOnline,
               let activeId = connection.state.activeProfile?.id,
               let client = connection.state.workspace else {
-            summaryGate.invalidate()
+            summaryGate.invalidate(preserveUnauthorized: connection.state.requiresRepair)
             return
         }
         let pairedGeneration = connection.state.pairedGeneration

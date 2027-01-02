@@ -444,7 +444,12 @@ public struct RootView: View {
                 sawInitialHostResync: &sawInitialHostResync,
                 sendHostResources: { stores.hostResources.send($0) },
                 shouldPoll: stores.shouldPoll,
-                refreshData: { stores.refreshData() }
+                refreshData: { stores.refreshData() },
+                recheckHealthIfNeeded: {
+                    if AppStores.shouldRecheckHealthOnRecovery(stores.connection.state) {
+                        stores.connection.send(.checkHealth)
+                    }
+                }
             )
         }
     }
@@ -1099,10 +1104,7 @@ public struct RootView: View {
         .task(id: hostResourcesStreamKey) {
             await runHostResourcesStream()
         }
-        .onChange(of: stores.networkReachability.isOnline, initial: true) { _, isOnline in
-            let offline = !isOnline || stores.connection.state.requiresRepair || stores.connection.state.activeProfile == nil
-            stores.hostResources.send(.setOffline(offline))
-        }
+        .modifier(HostHealthRecoveryModifier(stores: stores))
         .task(id: hostCliUpdateTaskId) {
             await refreshHostCliUpdateAvailability()
         }
@@ -2408,20 +2410,51 @@ public struct RootView: View {
         sawInitialHostResync: inout Bool,
         sendHostResources: (HostResourcesIntent) -> Void,
         shouldPoll: Bool,
-        refreshData: () -> Void
+        refreshData: () -> Void,
+        recheckHealthIfNeeded: () -> Void = {}
     ) {
         switch event {
         case .changed(let payload):
             sendHostResources(.realtimeChanged(hostId: hostId, payload: payload))
+            if shouldPoll {
+                recheckHealthIfNeeded()
+            }
         case .reconnected:
             sendHostResources(.reconnected)
             if sawInitialHostResync, shouldPoll {
                 refreshData()
+            } else if shouldPoll {
+                recheckHealthIfNeeded()
             }
             sawInitialHostResync = true
         case .disconnected:
             sendHostResources(.setOffline(true))
         }
+    }
+}
+
+private struct HostHealthRecoveryModifier: ViewModifier {
+    let stores: AppStores
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: stores.networkReachability.isOnline, initial: true) { wasOnline, isOnline in
+                let offline = !isOnline || stores.connection.state.requiresRepair || stores.connection.state.activeProfile == nil
+                stores.hostResources.send(.setOffline(offline))
+                if !wasOnline,
+                   isOnline,
+                   stores.shouldPoll,
+                   AppStores.shouldRecheckHealthOnRecovery(stores.connection.state) {
+                    stores.connection.send(.checkHealth)
+                }
+            }
+            .onChange(of: stores.hostLink.phase) { _, phase in
+                if phase == .connected,
+                   stores.shouldPoll,
+                   AppStores.shouldRecheckHealthOnRecovery(stores.connection.state) {
+                    stores.connection.send(.checkHealth)
+                }
+            }
     }
 }
 

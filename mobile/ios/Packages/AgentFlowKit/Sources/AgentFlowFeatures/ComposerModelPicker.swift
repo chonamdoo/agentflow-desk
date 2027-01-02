@@ -1043,6 +1043,7 @@ enum ComposerModelLoadOutcome: Equatable {
     case ignored
     case success(
         models: [ComposerModel],
+        rawDecodedCount: Int,
         omitted: ComposerOmittedModelsInfo?,
         preferences: ModelPreferences?,
         reconciledSelection: ComposerModel?
@@ -1055,6 +1056,7 @@ struct ComposerModelLoadState: Equatable {
     private(set) var activeScope: ProviderDirectoryScope?
     private(set) var activeTarget: ComposerModelTarget?
     private(set) var models: [ComposerModel]?
+    private(set) var rawDecodedCount: Int?
     private(set) var omitted: ComposerOmittedModelsInfo?
     private(set) var error: String?
 
@@ -1062,6 +1064,7 @@ struct ComposerModelLoadState: Equatable {
         activeScope = nil
         activeTarget = nil
         models = nil
+        rawDecodedCount = nil
         omitted = nil
         error = nil
     }
@@ -1069,6 +1072,7 @@ struct ComposerModelLoadState: Equatable {
     mutating func beginLoad(scope: ProviderDirectoryScope?, target: ComposerModelTarget? = nil) {
         if activeScope != scope || activeTarget != target {
             models = nil
+            rawDecodedCount = nil
             omitted = nil
         }
         activeScope = scope
@@ -1081,10 +1085,12 @@ struct ComposerModelLoadState: Equatable {
         scope: ProviderDirectoryScope?,
         target: ComposerModelTarget? = nil,
         models: [ComposerModel],
+        rawDecodedCount: Int? = nil,
         omitted: ComposerOmittedModelsInfo? = nil
     ) -> Bool {
         guard activeScope == scope, activeTarget == target else { return false }
         self.models = models
+        self.rawDecodedCount = rawDecodedCount ?? models.count
         self.omitted = omitted
         self.error = nil
         return true
@@ -1094,6 +1100,7 @@ struct ComposerModelLoadState: Equatable {
     mutating func applyNotFound(scope: ProviderDirectoryScope?, target: ComposerModelTarget? = nil) -> Bool {
         guard activeScope == scope, activeTarget == target else { return false }
         self.models = []
+        self.rawDecodedCount = 0
         self.omitted = nil
         self.error = nil
         return true
@@ -1111,8 +1118,14 @@ struct ComposerModelLoadState: Equatable {
         switch outcome {
         case .ignored:
             return false
-        case .success(let models, let omitted, _, _):
-            return applySuccess(scope: scope, target: target, models: models, omitted: omitted)
+        case .success(let models, let rawDecodedCount, let omitted, _, _):
+            return applySuccess(
+                scope: scope,
+                target: target,
+                models: models,
+                rawDecodedCount: rawDecodedCount,
+                omitted: omitted
+            )
         case .notFound:
             return applyNotFound(scope: scope, target: target)
         case .failure(let message):
@@ -1185,6 +1198,7 @@ struct ComposerModelPicker: View {
             let reconciled = ComposerModelFormatters.reconcileSelection(selection, catalog: loaded)
             return .success(
                 models: visible,
+                rawDecodedCount: loaded.count,
                 omitted: catalog.omitted,
                 preferences: fetchedPreferences,
                 reconciledSelection: reconciled
@@ -1271,6 +1285,7 @@ struct ComposerModelPicker: View {
                 autonomy: autonomy,
                 selection: $selection,
                 models: loadState.models,
+                rawDecodedModelCount: loadState.rawDecodedCount,
                 omittedModels: loadState.omitted,
                 error: loadState.error,
                 accountDirectory: effectiveDirectory,
@@ -1304,7 +1319,7 @@ struct ComposerModelPicker: View {
                     isCurrent: { connectionScope == requestScope && target == requestTarget }
                 )
                 guard loadState.apply(outcome, scope: requestScope, target: requestTarget) else { return }
-                if case .success(_, _, let fetchedPreferences, let reconciled) = outcome {
+                if case .success(_, _, _, let fetchedPreferences, let reconciled) = outcome {
                     if let fetchedPreferences {
                         preferenceCache.store(fetchedPreferences, for: requestScope)
                     }
@@ -1433,6 +1448,7 @@ struct ComposerModelSheet: View {
     let autonomy: SessionAutonomy?
     @Binding var selection: ComposerModel?
     let models: [ComposerModel]?
+    var rawDecodedModelCount: Int? = nil
     var omittedModels: ComposerOmittedModelsInfo? = nil
     let error: String?
     var accountDirectory: ComposerAccountDirectory = .unloaded
@@ -1448,6 +1464,7 @@ struct ComposerModelSheet: View {
         autonomy: SessionAutonomy?,
         selection: Binding<ComposerModel?>,
         models: [ComposerModel]?,
+        rawDecodedModelCount: Int? = nil,
         omittedModels: ComposerOmittedModelsInfo? = nil,
         error: String?,
         accountDirectory: ComposerAccountDirectory = .unloaded,
@@ -1463,6 +1480,7 @@ struct ComposerModelSheet: View {
         self.autonomy = autonomy
         self._selection = selection
         self.models = models
+        self.rawDecodedModelCount = rawDecodedModelCount
         self.omittedModels = omittedModels
         self.error = error
         self.accountDirectory = accountDirectory
@@ -1471,8 +1489,16 @@ struct ComposerModelSheet: View {
         self._pickedTab = State(initialValue: initialTab)
     }
 
-    static func isAllModelsDropped(models: [ComposerModel]?, omittedModels: ComposerOmittedModelsInfo?) -> Bool {
-        models?.isEmpty == true && (omittedModels?.count ?? 0) > 0
+    static func isAllModelsDropped(
+        models: [ComposerModel]?,
+        rawDecodedModelCount: Int? = nil,
+        omittedModels: ComposerOmittedModelsInfo?
+    ) -> Bool {
+        guard (omittedModels?.count ?? 0) > 0 else { return false }
+        if let rawDecodedModelCount {
+            return rawDecodedModelCount == 0
+        }
+        return models?.isEmpty == true
     }
 
     static func resolvedTab(
@@ -1497,6 +1523,7 @@ struct ComposerModelSheet: View {
 
     static func resolvedDroppedNotice(
         models: [ComposerModel]?,
+        rawDecodedModelCount: Int? = nil,
         omittedModels: ComposerOmittedModelsInfo?,
         tab: ComposerModelRailTab?,
         groups: [ComposerAccountModelGroup],
@@ -1504,7 +1531,11 @@ struct ComposerModelSheet: View {
         providers: ProviderDirectory
     ) -> String? {
         guard let omittedModels, omittedModels.count > 0 else { return nil }
-        let allDropped = isAllModelsDropped(models: models, omittedModels: omittedModels)
+        let allDropped = isAllModelsDropped(
+            models: models,
+            rawDecodedModelCount: rawDecodedModelCount,
+            omittedModels: omittedModels
+        )
         if allDropped {
             return omittedModels.noticeTextKo(allModelsDropped: true)
         }
@@ -1628,7 +1659,11 @@ struct ComposerModelSheet: View {
             isCurrentHostDefaultMulti: (activeState.isHostDefault && activeState.badgeKind != .none)
                 || (!activeDirectory.hasLoaded && isCurrentExplicitHostDefault)
         )
-        let allModelsDropped = Self.isAllModelsDropped(models: models, omittedModels: omittedModels)
+        let allModelsDropped = Self.isAllModelsDropped(
+            models: models,
+            rawDecodedModelCount: rawDecodedModelCount,
+            omittedModels: omittedModels
+        )
         let tab = Self.resolvedTab(
             pickedTab: pickedTab,
             homeTab: homeTab,
@@ -1937,9 +1972,14 @@ struct ComposerModelSheet: View {
             favorites: ComposerModelFavorites.keys(in: storedFavorites),
             directory: directory
         )
-        let allModelsDropped = Self.isAllModelsDropped(models: models, omittedModels: omittedModels)
+        let allModelsDropped = Self.isAllModelsDropped(
+            models: models,
+            rawDecodedModelCount: rawDecodedModelCount,
+            omittedModels: omittedModels
+        )
         let droppedNotice = Self.resolvedDroppedNotice(
             models: models,
+            rawDecodedModelCount: rawDecodedModelCount,
             omittedModels: omittedModels,
             tab: tab,
             groups: groups,

@@ -228,6 +228,7 @@ public enum ConnectionIntent: Sendable, Equatable {
     case hostEnvironmentFailed(PairingError, attemptId: UInt64)
     case pushRegistration(PushRegistrationStatus)
     case sessionUnauthorized
+    case healthProbeUnauthorized(hostId: String, generation: UInt64)
     case disconnectThisDevice
     case disconnectFailed(String)
     case signOutThisDevice
@@ -633,6 +634,19 @@ public struct ConnectionReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .sessionUnauthorized:
+            next.requiresRepair = true
+            next.healthProbeGeneration &+= 1
+            next.isCheckingHealth = false
+            next.isSigningOut = false
+            next.health = nil
+            next.errorMessage = "세션 인증이 만료되었거나 해제되었습니다. 기기를 다시 연결해 주세요."
+            return ReduceResult(state: next)
+
+        case .healthProbeUnauthorized(let hostId, let generation):
+            guard generation == next.healthProbeGeneration,
+                  next.activeProfile?.id == hostId else {
+                return ReduceResult(state: next)
+            }
             next.requiresRepair = true
             next.healthProbeGeneration &+= 1
             next.isCheckingHealth = false

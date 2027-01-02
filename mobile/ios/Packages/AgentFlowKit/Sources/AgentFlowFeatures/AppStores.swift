@@ -2695,7 +2695,7 @@ public final class AppStores {
                     do {
                         dispatchForHost(.healthChecked(try await connectionRepo.checkHealth(profile: profile), generation: generation))
                     } catch DomainError.unauthorized {
-                        dispatchForHost(.sessionUnauthorized)
+                        dispatchForHost(.healthProbeUnauthorized(hostId: profile.id, generation: generation))
                     } catch {
                         dispatchForHost(.healthFailed(Self.errorMessage(error), generation: generation))
                     }
@@ -2970,9 +2970,21 @@ extension AppStores {
     static let approvalUnconfirmedMessage = "정지되어 승인 전송 결과를 확인하지 못했습니다. 목록에서 처리 상태를 확인하세요."
 
 
+    public static func shouldRecheckHealthOnRecovery(_ state: ConnectionState) -> Bool {
+        guard state.activeProfile != nil,
+              !state.requiresRepair,
+              !state.isCheckingHealth else {
+            return false
+        }
+        return state.health == nil || state.health?.ok == false
+    }
+
     public func refreshData() {
         syncConnectionBoundary()
         guard !connection.state.requiresRepair else { return }
+        if Self.shouldRecheckHealthOnRecovery(connection.state) {
+            connection.send(.checkHealth)
+        }
         syncSessionScope()
         board.send(.load)
         if !inbox.state.isLoading { inbox.send(.load) }
