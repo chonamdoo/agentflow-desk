@@ -199,7 +199,10 @@ pub(super) const ROWS: &[Row] = &[
     },
     Row {
         capability: Capability::SessionsHandoff,
-        routes: &[route(Verb::Post, "/api/sessions/*/handoff")],
+        routes: &[
+            route(Verb::Post, "/api/sessions/*/handoff"),
+            route(Verb::Post, "/api/sessions/*/context-handoff"),
+        ],
         state: available,
     },
     Row {

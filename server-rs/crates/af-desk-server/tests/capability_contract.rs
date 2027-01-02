@@ -211,6 +211,11 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
     ("POST", "/api/sessions/s-1/restore", "sessions.checkpoints"),
     ("POST", "/api/sessions/s-1/review", "sessions.review"),
     ("POST", "/api/sessions/s-1/handoff", "sessions.handoff"),
+    (
+        "POST",
+        "/api/sessions/s-1/context-handoff",
+        "sessions.handoff",
+    ),
     ("POST", "/api/sessions/s-1/promote", "sessions.promote"),
     ("POST", "/api/sessions/s-1/side-chat", "sessions.side_chat"),
     (

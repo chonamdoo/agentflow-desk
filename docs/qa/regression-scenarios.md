@@ -276,3 +276,13 @@ macOS 릴리스 직전과 직후에 순서대로 확인한다.
 | **G5230-6** | 시각을 추정하지 않음 | `schedule_text.rs` `stated_clocks` → `read_repeating_schedule`, `session_schedules.rs` `says_whole` | 시각이 둘 이상이거나, 읽지 못하거나, 간격 주기와 함께 있으면 `unsupported_cycle`이다. 날짜만 있으면 `missing_time`이다. 빈 원문, 잘린 숫자, 잘린 `시간`은 `schedule_source_unverified`다. 일상 대화에는 `propose_schedule`만 붙는다. |
 
 실행: `python3 tools/dev-check.py --parallel --wait 240 server -p af-desk-server --test s8_bundle_1 session_schedules_e2e`
+
+## 17. 같은 대화 내 컨텍스트 인계 및 누적 체인 연관 경로 회귀 (#5272)
+
+| ID | 점검 항목 | 호출자·공유 경로 | 합격 기준 |
+|---|---|---|---|
+| **G5272-1** | 다중 전환 누적 체인·0턴 윈도우·동일 `session_id` 유지 | `POST /api/sessions/:id/context-handoff` → `context_handoff.rs` → `session_context_handoffs` → `GET /api/sessions/:id/snapshot?turns=N`, `GET /api/sessions`, `GET /api/sessions/resumable`, WS `session.updated` | `A → B → C → D` 전환 시 새 세션을 만들지 않고 같은 `session_id`를 유지하며, 누적 체인이 각각 `[A]→B`, `[A, B]→C`, `[A, B, C]→D`로 저장되고 재시작 후에도 `contextHandoff`와 루트 스레드 `code: "context_handoff"` `notice` 구분선이 복원된다. 0턴 구분선은 루트 턴이 없거나 가장 오래된 루트 턴이 포함된 `?turns=N` 페이지에만 중복 없이 내려 준다. |
+| **G5272-2** | 스레드 분리·4,000자 `note` 주입·리시드 유지·연속 인계 정리·무변경 거절 | `session_runner.rs` 단일 헬퍼 → `sanitize_context_handoff_note` → `take_pending_context_handoff_note_if_matches` | `provider` 또는 `account_id` 변경 시 `resume_token`이 `NULL`로 초기화되고 `session_account_versions` 증분 및 `session_account_reseed`가 설정된다. `note`는 4,000자·개행 보존 상태로 `resume_token` 유무(모델 단독 전환 포함)·`fork` 여부·`session_not_found` 리시드 재시도·백업 재시도와 무관하게 1회 주입·소비되며, `note` 없는 연속 인계는 이전 대기 노트를 삭제한다. 동일 `(provider, model, accountId)` 전환은 `400 handoff_no_change`다. |
+| **G5272-3** | 기존 포크 하위 호환·보관 세션·모바일 가드·감사·다중 계정 검증·별칭 비노출 | `derived_sessions.rs` `run_context_handoff`, `boot_hold.rs`, `ws_hub.rs`, `read_api/{sessions,projects,snapshot}.rs`, `item_search` | 기존 `POST /api/sessions/:id/handoff`는 새 세션 포크 동작을 유지한다. 보관된 일반·`orchestrator`·`pm` 세션은 `handoff_no_change`·정책 검사보다 먼저 `409 session_archived`로 거절된다. 비인증 `401`, `mobile:readonly` `403`, 모바일/암호화 원격 `allowConversationAccountSwitch == false` `403 mobile_account_switch_forbidden` 및 `true` 허용, 타 프로젝트 `404`, 활성 4상태 `409 turn_running`, 없는 계정 `404 provider_account_not_found`, 타 프로바이더 계정 `400 account_provider_mismatch`, `multiAccountLogin` `409 account_selection_required`·구독 계정 `verified` 강제(`api_key` 비차단), 비허용 모델 `409 model_not_allowed`, `note` 비밀 `400 secret_detected`, 감사 기록(`session_context_handoff`), 비소유자(`threads/:tid/items` 포함) 및 `item_search` 별칭 비노출이 모두 성립한다. |
+
+실행: `python3 tools/dev-check.py --parallel --wait 240 server -p af-desk-server --test derived_sessions_e2e checkpoints_restore_handoff_and_review_real_server_journey`

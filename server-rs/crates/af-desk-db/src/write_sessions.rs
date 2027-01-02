@@ -39,7 +39,7 @@ pub const PM_DELEGATION_ISOLATED_FLAG_PREFIX: &str = "pm_delegation_isolated_v1:
 const PM_DELEGATION_RESEED_PENDING: &str = "reseed_pending";
 const PM_DELEGATION_RESEED_OFFERED: &str = "reseed_offered";
 
-fn pm_delegation_isolation_flag_key(session_id: &str) -> String {
+pub(crate) fn pm_delegation_isolation_flag_key(session_id: &str) -> String {
     format!("{PM_DELEGATION_ISOLATED_FLAG_PREFIX}{session_id}")
 }
 
@@ -1442,7 +1442,7 @@ fn write_bot_turn_login_on_conn(
     )
 }
 
-fn forget_session_login_on_conn(
+pub(crate) fn forget_session_login_on_conn(
     conn: &Connection,
     session_id: &str,
     provider: &str,

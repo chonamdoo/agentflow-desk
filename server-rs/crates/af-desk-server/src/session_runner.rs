@@ -13449,6 +13449,47 @@ pub fn spawn_session_turn_holding_workspace(
                     return;
                 }
             };
+        let observed_context_handoff_note: Option<String> = {
+            let sid_note = session.id.clone();
+            run_db(&db, move |d| d.read_pending_context_handoff_note(&sid_note))
+                .await
+                .ok()
+                .flatten()
+        };
+        let format_handoff_note_block = |raw_note: Option<&str>| -> Option<String> {
+            let clean_note = crate::prompt_compaction::sanitize_context_handoff_note(raw_note?)?;
+            Some(format!("[Context Handoff Note]\n{clean_note}"))
+        };
+        let apply_handoff_note_block =
+            |note_block: Option<&str>,
+             prefer_handoff_context: bool,
+             handoff_ctx: &mut Option<String>,
+             prompt_buf: &mut String| {
+                let Some(block) = note_block else {
+                    return;
+                };
+                if handoff_ctx.as_deref().is_some_and(|h| h.contains(block))
+                    || prompt_buf.contains(block)
+                {
+                    return;
+                }
+                if prefer_handoff_context {
+                    *handoff_ctx = match handoff_ctx.take() {
+                        Some(rest) => Some(format!("{block}\n\n{rest}")),
+                        None => Some(block.to_string()),
+                    };
+                } else {
+                    *prompt_buf = format!("{block}\n\n{prompt_buf}");
+                }
+            };
+        let context_handoff_note_block =
+            format_handoff_note_block(observed_context_handoff_note.as_deref());
+        apply_handoff_note_block(
+            context_handoff_note_block.as_deref(),
+            session.resume_token.is_none(),
+            &mut handoff_context,
+            &mut effective_prompt,
+        );
         let mut anchor_seen_turn_ids = vec![turn_id.clone()];
         let mut anchor_floor_position = handoff_floor_position;
         if session.resume_token.is_some()
@@ -14843,6 +14884,12 @@ pub fn spawn_session_turn_holding_workspace(
                         .await
                         .unwrap_or((None, 0, None));
                     handoff_context = reseed_handoff;
+                    apply_handoff_note_block(
+                        context_handoff_note_block.as_deref(),
+                        true,
+                        &mut handoff_context,
+                        &mut effective_prompt,
+                    );
                     observed_compact_focus_gen = reseed_focus_gen;
                     anchor_seen_turn_ids = vec![turn_id.clone()];
                     anchor_floor_position = reseed_floor;
@@ -15792,6 +15839,12 @@ pub fn spawn_session_turn_holding_workspace(
                                     }
                                 }
                             }
+                            apply_handoff_note_block(
+                                context_handoff_note_block.as_deref(),
+                                true,
+                                &mut handoff_context,
+                                &mut effective_prompt,
+                            );
                             let prev_prompt_dispatched = prev_backup_prompt_dispatched
                                 .unwrap_or_else(|| {
                                     evidence_sink
@@ -16935,6 +16988,17 @@ pub fn spawn_session_turn_holding_workspace(
                         }
                         if committed && identity_matches {
                             reseed_guard.disarm();
+                            if let Some(ref note_val) = observed_context_handoff_note {
+                                let sid_note = session.id.clone();
+                                let expected_note = note_val.clone();
+                                let _ = run_db(&db, move |d| {
+                                    d.take_pending_context_handoff_note_if_matches(
+                                        &sid_note,
+                                        &expected_note,
+                                    )
+                                })
+                                .await;
+                            }
                             let utility_settings = read_settings_json(&data_dir);
                             crate::utility_model::spawn_post_turn_utility_jobs(
                                 crate::utility_model::PostTurnRuntime {

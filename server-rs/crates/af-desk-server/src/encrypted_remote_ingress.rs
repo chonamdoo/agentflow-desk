@@ -951,7 +951,8 @@ fn is_standard_remote_route(method: &Method, parts: &[&str], is_read: bool) -> b
             "api",
             "sessions",
             sid,
-            "steer" | "interrupt" | "stop" | "archive" | "resume" | "live-surfaces",
+            "steer" | "interrupt" | "stop" | "archive" | "resume" | "live-surfaces"
+            | "context-handoff",
         ]
         | ["", "api", "sessions", sid, "git", "commit" | "push"]
         | [
