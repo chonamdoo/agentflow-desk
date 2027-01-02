@@ -319,11 +319,17 @@ impl SetupStatusCache {
         setup_completed: bool,
         refresh: bool,
     ) -> SetupStatus {
-        if !refresh && let Some(cached) = self.read_fresh_cached(setup_completed) {
+        let disabled_providers = af_desk_db::read_disabled_providers(data_dir);
+        if !refresh
+            && let Some(cached) = self.read_fresh_cached(setup_completed, &disabled_providers)
+        {
             return cached;
         }
         let _refresh_guard = self.refresh_lock.lock().await;
-        if !refresh && let Some(cached) = self.read_fresh_cached(setup_completed) {
+        let disabled_providers = af_desk_db::read_disabled_providers(data_dir);
+        if !refresh
+            && let Some(cached) = self.read_fresh_cached(setup_completed, &disabled_providers)
+        {
             return cached;
         }
         let (mut env, previous, fresh_since, stale) = {
@@ -344,7 +350,6 @@ impl SetupStatusCache {
             (env, previous, fresh_since, guard.stale_providers.clone())
         };
 
-        let disabled_providers = af_desk_db::read_disabled_providers(data_dir);
         let agy_disabled = crate::providers::host_usage_provider()
             .is_some_and(|p| af_desk_db::is_provider_disabled(p.id(), &disabled_providers));
         env.agy_usage_probe_enabled &= refresh && !agy_disabled;
@@ -356,7 +361,14 @@ impl SetupStatusCache {
         {
             let providers: Vec<SupportedProvider> =
                 stale.iter().map(|(provider, _)| *provider).collect();
-            let status = refresh_provider_checks(&env, setup_completed, prev, &providers).await;
+            let status = refresh_provider_checks(
+                &env,
+                setup_completed,
+                prev,
+                &providers,
+                &disabled_providers,
+            )
+            .await;
             let mut guard = self
                 .inner
                 .lock()
@@ -369,7 +381,13 @@ impl SetupStatusCache {
             return status;
         }
 
-        let status = run_all_checks(&env, setup_completed, previous.as_ref()).await;
+        let status = run_all_checks(
+            &env,
+            setup_completed,
+            previous.as_ref(),
+            &disabled_providers,
+        )
+        .await;
         let mut guard = self
             .inner
             .lock()
@@ -408,7 +426,11 @@ impl SetupStatusCache {
         Some(check.installed && check.logged_in != Some(false))
     }
 
-    fn read_fresh_cached(&self, setup_completed: bool) -> Option<SetupStatus> {
+    fn read_fresh_cached(
+        &self,
+        setup_completed: bool,
+        disabled_providers: &[String],
+    ) -> Option<SetupStatus> {
         let guard = self
             .inner
             .lock()
@@ -419,6 +441,7 @@ impl SetupStatusCache {
         }
         let mut out = status.clone();
         out.setup_completed = setup_completed;
+        out.ready = is_setup_ready(&out.checks, disabled_providers);
         Some(out)
     }
 }
@@ -452,6 +475,7 @@ async fn run_all_checks(
     env: &SetupProbeEnv,
     setup_completed: bool,
     previous: Option<&SetupStatus>,
+    disabled_providers: &[String],
 ) -> SetupStatus {
     let provider_futs = SupportedProvider::ALL
         .into_iter()
@@ -464,7 +488,7 @@ async fn run_all_checks(
     );
     let mut checks = provider_checks;
     checks.extend([gh, git, node]);
-    let ready = is_setup_ready(&checks);
+    let ready = is_setup_ready(&checks, disabled_providers);
     let warnings = build_warnings(&checks, previous);
     SetupStatus {
         checked_at: now_iso(),
@@ -480,6 +504,7 @@ async fn refresh_provider_checks(
     setup_completed: bool,
     previous: &SetupStatus,
     providers: &[SupportedProvider],
+    disabled_providers: &[String],
 ) -> SetupStatus {
     let fresh =
         futures_util::future::join_all(providers.iter().map(|provider| provider.probe_setup(env)))
@@ -491,7 +516,7 @@ async fn refresh_provider_checks(
             *slot = check;
         }
     }
-    let ready = is_setup_ready(&checks);
+    let ready = is_setup_ready(&checks, disabled_providers);
     let fresh_warnings = build_warnings(&checks, Some(previous));
     let warnings = checks
         .iter()
@@ -517,11 +542,14 @@ async fn refresh_provider_checks(
     }
 }
 
-fn is_setup_ready(checks: &[SetupCheck]) -> bool {
+fn is_setup_ready(checks: &[SetupCheck], disabled_providers: &[String]) -> bool {
     checks.iter().any(|check| {
         let Ok(provider) = SupportedProvider::from_id(&check.id) else {
             return false;
         };
+        if af_desk_db::is_provider_disabled(provider.id(), disabled_providers) {
+            return false;
+        }
         match provider.descriptor().setup.login_verification {
             LoginVerification::CliStatusCommand => check.installed && check.logged_in == Some(true),
             LoginVerification::DeferredToSession => {
@@ -1040,6 +1068,13 @@ pub(crate) async fn run_cli_command(
     }
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
     crate::providers::drivers::strip_parent_session_env(&mut cmd);
+    cmd.env_remove(crate::config::TOKEN_ENV_VAR);
+    for provider in SupportedProvider::ALL {
+        let account_env = provider.descriptor().account_env;
+        for key in account_env.subscription_removals(false) {
+            cmd.env_remove(key);
+        }
+    }
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -2132,6 +2167,109 @@ mod tests {
         assert!(
             hit_count(&claude_hits) > hits_before,
             "a second auth failure that arrived mid-probe must trigger another claude probe"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn run_cli_command_strips_provider_api_key_envs_and_keeps_host_home_env() {
+        if std::env::var_os("AFDESK_SETUP_HOST_HYGIENE_CHILD").is_none() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let mut child = std::process::Command::new(exe);
+            child
+                .args([
+                    "--exact",
+                    "setup_status::tests::run_cli_command_strips_provider_api_key_envs_and_keeps_host_home_env",
+                    "--nocapture",
+                ])
+                .env("AFDESK_SETUP_HOST_HYGIENE_CHILD", "1")
+                .env_remove(crate::providers::drivers::AFDESK_ISOLATED_BIN_DIR_ENV_VAR);
+            for provider in SupportedProvider::ALL {
+                let account_env = provider.descriptor().account_env;
+                child.env(account_env.profile_dir.env_var_name(), "/tmp/host-profile");
+                for key in account_env.subscription_removals(false) {
+                    child.env(key, "leaked-key");
+                }
+            }
+            let out = child.output().expect("spawn child test");
+            assert!(
+                out.status.success(),
+                "child failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        let root = temp_dir("host-hygiene");
+        let bin_dir = root.join("bin");
+        let home_dir = root.join("home");
+        fs::create_dir_all(&bin_dir).expect("bin");
+        fs::create_dir_all(&home_dir).expect("home");
+        let env_bin = ["/usr/bin/env", "/bin/env"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+            .expect("env binary");
+        write_fake_bin(&bin_dir, "dump-env", &format!("#!/bin/sh\n{env_bin}\n"));
+        let probe_env =
+            SetupProbeEnv::for_isolated_path(bin_dir.clone(), home_dir, Duration::from_secs(2));
+        let run = run_cli_command(&bin_dir.join("dump-env"), &[], &probe_env).await;
+        assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+        let keys: Vec<&str> = run
+            .stdout
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(k, _)| k))
+            .collect();
+        for provider in SupportedProvider::ALL {
+            let account_env = provider.descriptor().account_env;
+            let profile_key = account_env.profile_dir.env_var_name();
+            assert!(
+                keys.contains(&profile_key),
+                "run_cli_command must preserve inherited host {profile_key}: {keys:?}"
+            );
+            for api_key in account_env.subscription_removals(false) {
+                assert!(
+                    !keys.contains(&api_key.as_str()),
+                    "run_cli_command leaked {api_key}: {keys:?}"
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn disabled_providers_are_excluded_from_setup_ready() {
+        let root = temp_dir("disabled-ready");
+        let (cache, bin_dir) = isolated_cache(&root);
+        write_fake_bin(
+            &bin_dir,
+            SupportedProvider::Claude.descriptor().binary_name,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.300'; exit 0; fi\necho '{\"loggedIn\":true,\"authMethod\":\"oauth\",\"email\":\"dev@example.com\"}'\n",
+        );
+
+        let enabled_status = cache.get_status(&root, false, true).await;
+        assert!(enabled_status.ready);
+
+        fs::write(
+            root.join("settings.json"),
+            serde_json::json!({
+                "providers": {
+                    "disabled": [SupportedProvider::Claude.id()]
+                }
+            })
+            .to_string(),
+        )
+        .expect("write disabled settings");
+
+        let cached_after_disable = cache.get_status(&root, false, false).await;
+        assert!(
+            !cached_after_disable.ready,
+            "disabled provider must not make cached setup status ready"
+        );
+        let refreshed_after_disable = cache.get_status(&root, false, true).await;
+        assert!(
+            !refreshed_after_disable.ready,
+            "disabled provider must not make refreshed setup status ready"
         );
         let _ = fs::remove_dir_all(&root);
     }

@@ -12,6 +12,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { EmptyState, SectionLabel } from "@/components/common/bits";
 import { InvisibleCharsWarning } from "@/components/common/invisible-chars-warning";
 import { listQueryFailed, QueryErrorAlert } from "@/components/common/query-error-alert";
+import { SecurityWarningBanner } from "@/components/common/security-warning-banner";
 import {
   ApprovalReviewDetail,
   resolveSafeApprovalTarget,
@@ -61,6 +62,7 @@ import { countInvisibleControlChars, formatVisibleApprovalText } from "@/lib/inv
 import { useProject, useSnapshot, useTranscript } from "@/lib/queries";
 import {
   fetchSessionToolApprovals,
+  normalizeSecurityWarning,
   sessionToolApprovalsKey,
   submitSessionToolApprovalDecision,
   toApprovalRequestItem,
@@ -381,21 +383,49 @@ function InboxInspector({
 
           <AuthoritySummary heading={t("inbox.verifiedSummary")} items={kvItems} />
 
-          <InvisibleCharsWarning
-            count={countInvisibleControlChars([
-              typeof item.body === "string" && item.body.trim().length > 0 ? item.body : null,
-            ])}
-            testId="inbox-inspector-invisible-chars-warning"
-          />
+          {(() => {
+            const showsApprovalDetail = item.kind === "approval" && item.status === "open";
+            const inspectorSecurityWarning = normalizeSecurityWarning(item.securityWarning);
+            const duplicateWarningBody =
+              typeof item.body === "string" &&
+              inspectorSecurityWarning !== undefined &&
+              item.body.trim() === inspectorSecurityWarning.trim();
+            const inspectorBody =
+              !duplicateWarningBody && typeof item.body === "string" && item.body.trim().length > 0
+                ? item.body
+                : null;
+            const inspectorInvisibleCount = countInvisibleControlChars(
+              showsApprovalDetail ? [inspectorBody] : [inspectorBody, inspectorSecurityWarning],
+            );
+            return (
+              <>
+                {!showsApprovalDetail && (
+                  <SecurityWarningBanner
+                    warning={inspectorSecurityWarning}
+                    compact
+                    testId="inbox-inspector-security-warning"
+                  />
+                )}
+                <InvisibleCharsWarning
+                  count={inspectorInvisibleCount}
+                  testId="inbox-inspector-invisible-chars-warning"
+                />
 
-          <div className="bot-prose" data-slot="bot-prose" data-authority="untrusted-bot-text">
-            <span className="bh">{t("inbox.authorityBoundary")}</span>
-            <p className="m-0">
-              {typeof item.body === "string" && item.body.trim().length > 0
-                ? formatVisibleApprovalText(item.body)
-                : t("inbox.authorityBody")}
-            </p>
-          </div>
+                <div
+                  className="bot-prose"
+                  data-slot="bot-prose"
+                  data-authority="untrusted-bot-text"
+                >
+                  <span className="bh">{t("inbox.authorityBoundary")}</span>
+                  <p className="m-0">
+                    {inspectorBody
+                      ? formatVisibleApprovalText(inspectorBody)
+                      : t("inbox.authorityBody")}
+                  </p>
+                </div>
+              </>
+            );
+          })()}
 
           <div className="flex flex-wrap items-center gap-2 pt-1">
             <Button

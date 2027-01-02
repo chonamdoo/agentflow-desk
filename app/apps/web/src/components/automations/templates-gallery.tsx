@@ -12,7 +12,7 @@ import { useI18n } from "@/lib/i18n";
 import { useProject } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { triggerIcon } from "./automation-row";
-import { describeTrigger, TRIGGER_TYPE_LABEL } from "./meta";
+import { describeTrigger, formatStarterSetToast, TRIGGER_TYPE_LABEL } from "./meta";
 
 const TEMPLATE_SKELETON_KEYS = ["sk-1", "sk-2", "sk-3", "sk-4", "sk-5", "sk-6"] as const;
 
@@ -116,6 +116,8 @@ function TemplateCard({
   );
 }
 
+export { formatStarterSetToast };
+
 export function TemplatesGallery({ projectId }: { projectId: string }) {
   const client = useClient();
   const queryClient = useQueryClient();
@@ -170,39 +172,7 @@ export function TemplatesGallery({ projectId }: { projectId: string }) {
     },
     onSuccess: ({ automations, existingIds, existingKnown }) => {
       refresh();
-      if (!existingKnown) {
-        toast.success(isKo ? "기본 묶음을 적용했어요" : "Starter set applied");
-        return;
-      }
-      const addedCount = automations.filter((item) => !existingIds.has(item.id)).length;
-      const keptOnCount = automations.filter(
-        (item) => existingIds.has(item.id) && item.enabled,
-      ).length;
-      if (addedCount > 0 && keptOnCount > 0) {
-        toast.success(
-          isKo
-            ? `기본 묶음 ${addedCount}개를 꺼진 상태로 추가했어요 (이미 켜 둔 ${keptOnCount}개는 유지)`
-            : `Added ${addedCount} starter automations turned off (${keptOnCount} already on kept on)`,
-        );
-      } else if (addedCount > 0) {
-        toast.success(
-          isKo
-            ? `기본 묶음 ${addedCount}개를 꺼진 상태로 추가했어요`
-            : `Starter set added off: ${addedCount} automations`,
-        );
-      } else if (keptOnCount > 0) {
-        toast.success(
-          isKo
-            ? `기본 묶음이 이미 모두 들어 있어요 (켜 둔 ${keptOnCount}개 유지)`
-            : `Starter set already added (${keptOnCount} on kept on)`,
-        );
-      } else {
-        toast.success(
-          isKo
-            ? `기본 묶음 ${automations.length}개가 이미 꺼진 상태로 들어 있어요`
-            : `Starter set already added (${automations.length} off)`,
-        );
-      }
+      toast.success(formatStarterSetToast(automations, existingIds, existingKnown, isKo));
     },
     onError: (e) =>
       toast.error(isKo ? "기본 묶음을 추가하지 못했어요" : "Couldn't add the starter set", {

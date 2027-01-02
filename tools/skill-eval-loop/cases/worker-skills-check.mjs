@@ -1646,6 +1646,47 @@ export function runWorkerSkillsControlCheck({ throwOnFailure = true } = {}) {
 
   const coverage = evaluateProviderCoverage(registeredProviders, syntheticObservations);
   const liveCoverage = evaluateProviderCoverage(registeredProviders, []);
+  const virtualProviderId = "virtual-new-provider";
+  assert(
+    !registeredProviders.some((p) => p.id === virtualProviderId),
+    `virtual_provider_collision:${virtualProviderId}`,
+  );
+  const extendedRegistry = [
+    ...registeredProviders,
+    {
+      variant: "VirtualNewProvider",
+      id: virtualProviderId,
+      displayName: "Virtual New Provider",
+      aliases: [],
+      featureGated: false,
+    },
+  ];
+  const virtualMissingCoverage = evaluateProviderCoverage(extendedRegistry, syntheticObservations);
+  const virtualResult = runProviderControlSuite(virtualProviderId, byId, extendedRegistry);
+  const virtualCompleteCoverage = evaluateProviderCoverage(extendedRegistry, [
+    ...syntheticObservations,
+    {
+      provider: virtualProviderId,
+      status: virtualResult.status,
+      ok: virtualResult.ok,
+      unobserved: virtualResult.unobserved > 0,
+    },
+  ]);
+  const emptyRegistryCoverage = evaluateProviderCoverage([], []);
+  const virtualProviderCheck = {
+    provider: virtualProviderId,
+    missingDetected:
+      !virtualMissingCoverage.complete &&
+      virtualMissingCoverage.missingUnconditional.includes(virtualProviderId),
+    emptyRegistryRejected: !emptyRegistryCoverage.complete,
+    ok:
+      virtualResult.ok &&
+      virtualResult.checksRun > 0 &&
+      virtualCompleteCoverage.complete,
+    checksRun: virtualResult.checksRun,
+    checksPassed: virtualResult.checksPassed,
+    faultsDetected: virtualResult.faultsDetected,
+  };
   const inputProfile = {
     workerKinds: [...new Set(doc.cases.map((c) => c.workspaceScope.workerKind))].sort(),
     projectIds: [...new Set(doc.cases.map((c) => c.workspaceScope.projectId))].sort(),
@@ -1662,6 +1703,7 @@ export function runWorkerSkillsControlCheck({ throwOnFailure = true } = {}) {
     registeredProviders: registeredProviders.map(({ id, featureGated }) => ({ id, featureGated })),
     coverage,
     liveCoverage,
+    virtualProviderCheck,
     byProvider,
     inputs: summary.caseCount,
     scenarios: summary.scenarioCount,
@@ -1673,10 +1715,19 @@ export function runWorkerSkillsControlCheck({ throwOnFailure = true } = {}) {
     const failedProviders = byProvider
       .filter((row) => !row.featureGated && row.ok !== true)
       .map((row) => `${row.provider}:${row.status}`);
-    assert(
-      coverage.complete && failedProviders.length === 0,
-      `worker_skills_controls_failed:${failedProviders.join(",") || "incomplete_coverage"}`,
-    );
+    const failureReason =
+      summary.caseCount <= 0
+        ? "empty_cases"
+        : failedProviders.length > 0
+          ? failedProviders.join(",")
+          : !coverage.complete
+            ? "incomplete_coverage"
+            : !virtualProviderCheck.ok ||
+                !virtualProviderCheck.missingDetected ||
+                !virtualProviderCheck.emptyRegistryRejected
+              ? "virtual_provider_check_failed"
+              : "";
+    assert(failureReason === "", `worker_skills_controls_failed:${failureReason}`);
   }
 
   return report;
@@ -1690,7 +1741,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const report = runWorkerSkillsControlCheck({ throwOnFailure: false });
     console.log(JSON.stringify(report, null, 2));
     if (
+      report.inputs <= 0 ||
       !report.coverage.complete ||
+      !report.virtualProviderCheck.ok ||
+      !report.virtualProviderCheck.missingDetected ||
+      !report.virtualProviderCheck.emptyRegistryRejected ||
       report.byProvider.some((row) => !row.featureGated && row.ok !== true)
     ) {
       process.exitCode = 1;

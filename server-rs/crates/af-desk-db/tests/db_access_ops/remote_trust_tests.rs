@@ -2222,5 +2222,63 @@ fn r2_schema_migration_and_atomic_evidence_guards() {
     db.issue_remote_work_lease(host_id, &l_rep_3, "proj-1", session_id, now_ms + 3_300)
         .expect("retry after failed L2 must not be blocked by stale queued L1");
 
+    let all_leases = db.list_remote_work_leases(host_id, None).unwrap();
+    let counts = db.count_remote_work_leases(host_id).unwrap();
+    assert_eq!(counts.total, all_leases.len());
+    assert_eq!(
+        counts.active,
+        all_leases
+            .iter()
+            .filter(|l| matches!(l.state.as_str(), "leased" | "running"))
+            .count()
+    );
+    assert_eq!(
+        counts.queued,
+        all_leases.iter().filter(|l| l.state == "queued").count()
+    );
+    assert_eq!(
+        counts.unknown,
+        all_leases.iter().filter(|l| l.state == "unknown").count()
+    );
+
+    let active_only = db.list_active_remote_work_leases(host_id).unwrap();
+    assert_eq!(active_only.len(), counts.active);
+    assert!(
+        active_only
+            .iter()
+            .all(|l| matches!(l.state.as_str(), "leased" | "running"))
+    );
+    assert!(active_only.iter().any(|l| l.lease_id == "lease-rep-3"));
+
+    let for_node = db
+        .list_remote_work_leases_for_target_node(host_id, "qa-r2")
+        .unwrap();
+    assert_eq!(
+        for_node.len(),
+        all_leases
+            .iter()
+            .filter(|l| l.target_node_id == "qa-r2")
+            .count()
+    );
+    assert!(for_node.iter().all(|l| l.target_node_id == "qa-r2"));
+    let for_other = db
+        .list_remote_work_leases_for_target_node(host_id, "qa-other")
+        .unwrap();
+    assert!(for_other.is_empty());
+
+    let explain: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "EXPLAIN QUERY PLAN SELECT state, COUNT(*) FROM remote_work_leases WHERE host_id = ?1 GROUP BY state",
+                [host_id],
+                |row| row.get::<_, String>(3),
+            )?)
+        })
+        .unwrap();
+    assert!(
+        explain.contains("COVERING INDEX idx_remote_work_leases_expiry"),
+        "expected covering index scan, got: {explain}"
+    );
+
     remove_temp_db(&path);
 }

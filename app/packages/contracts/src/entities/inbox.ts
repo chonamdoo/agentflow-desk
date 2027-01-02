@@ -79,6 +79,7 @@ export const InboxItem = z.object({
   notify: ReceivedInboxNotify.default("needs_you"),
   title: z.string(),
   body: z.string().nullable(),
+  securityWarning: z.string().optional(),
   projectId: Id.nullable(),
   sessionId: Id.nullable(),
   threadId: Id.nullable(),

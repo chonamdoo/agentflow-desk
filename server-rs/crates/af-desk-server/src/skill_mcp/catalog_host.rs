@@ -340,6 +340,8 @@ pub(super) fn error_reason(err: &ProductSkillCatalogError) -> &'static str {
         ProductSkillCatalogError::BudgetExhausted { .. } => "budget_exhausted",
         ProductSkillCatalogError::PendingLimitExceeded => "pending_limit_exceeded",
         ProductSkillCatalogError::IntegrityMismatch => "integrity_mismatch",
+        ProductSkillCatalogError::ExcludedSecurity => "excluded_security",
+        ProductSkillCatalogError::ExcludedCapacity => "excluded_capacity",
         ProductSkillCatalogError::Io(_) => "io_error",
     }
 }

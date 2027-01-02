@@ -277,6 +277,23 @@ def skip_braced(text: str, open_idx: int):
     return None
 
 
+def without_comments(expr: str) -> str:
+    parts = []
+    start = cur = 0
+    while cur < len(expr):
+        if expr[cur] in ('"', "'"):
+            cur = skip_quoted(expr, cur)
+        elif expr[cur] == "`":
+            cur = skip_template(expr, cur) or len(expr)
+        elif expr.startswith(("//", "/*"), cur):
+            parts.append(expr[start:cur])
+            start = cur = skip_comment(expr, cur)
+        else:
+            cur += 1
+    parts.append(expr[start:])
+    return " ".join(parts)
+
+
 def strip_outer_parens(expr: str) -> str:
     while True:
         trimmed = expr.strip()
@@ -435,7 +452,7 @@ def template_testid_expr(expr: str):
             cur += 1
         else:
             return None
-    if cur + 1 == n and "*" in pattern:
+    if cur + 1 == n and pattern:
         return "".join(pattern)
     return None
 
@@ -476,15 +493,8 @@ def dynamic_testids(text: str) -> set:
         pos = idx + len(marker)
         if end is None:
             continue
-        expr = strip_outer_parens(text[open_brace + 1 : end - 1])
-        ternary = find_top_level_ternary(expr)
-        if ternary is not None:
-            found.update(parse_branch_testids(ternary[0]))
-            found.update(parse_branch_testids(ternary[1]))
-        else:
-            tmpl = template_testid_expr(expr)
-            if tmpl is not None:
-                found.add(tmpl)
+        expr = without_comments(text[open_brace + 1 : end - 1])
+        found.update(parse_branch_testids(expr))
     return found
 
 

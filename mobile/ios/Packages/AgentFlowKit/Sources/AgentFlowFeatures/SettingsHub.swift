@@ -736,6 +736,10 @@ struct PreferenceControls: View {
             images
             ImageEnginesSectionView(connection: connection).id(DirectoryScope(connection.state))
         case .permissions:
+            PermissionLimitsSettingsSection(
+                connection: connection,
+                onOpenUsage: { router.isUsagePresented = true }
+            )
             Button("모바일 권한 확인") { router.push(.capabilities) }
             Button("프로젝트와 새 세션 기본값") { router.projectsPath.removeAll(); router.selectedTab = .projects }
         case .bots:
@@ -781,6 +785,97 @@ struct PreferenceControls: View {
             Text("앱 업데이트는 이 기기에 설치한 배포 경로(\(installed.channel.displayName))에서 확인하세요.").font(.footnote)
         case .flow, .diagnostics, .usage, .connectors, .about, .codeReview, .approvedMemory, .personalDevice:
             EmptyView()
+        }
+    }
+}
+
+struct PermissionLimitsSettingsSection: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let connection: ConnectionStore
+    let onOpenUsage: () -> Void
+    @State private var limits: WorkspaceClient.PermissionLimitsSettings?
+    @State private var isLoading = false
+    @State private var loadError: String?
+    @State private var retryNonce = 0
+
+    private var loadKey: String {
+        "\(connection.state.activeProfile?.id ?? "offline")|\(connection.state.pairedGeneration)|\(retryNonce)"
+    }
+
+    private func autonomyLabel(_ raw: String?) -> String {
+        guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return "확인할 수 없음"
+        }
+        return UserFacingCopy.sessionAutonomyLabelKo(raw) ?? "확인할 수 없음"
+    }
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            SectionHeading(text: "권한 상한")
+            if connection.state.activeProfile == nil {
+                Text("호스트에 연결하면 권한 상한을 확인할 수 있어요.")
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+            } else if isLoading && limits == nil {
+                ProgressView("권한 상한 읽는 중")
+            } else if let loadError {
+                NaraNote(
+                    message: "권한 상한을 불러오지 못했어요",
+                    reason: loadError,
+                    tone: .failed,
+                    actionTitle: NaraCopy.retryAction,
+                    actionIdentifier: "settings-permission-limits-retry",
+                    onAction: { retryNonce += 1 }
+                )
+            } else if let limits {
+                KeyValueCard(rows: [
+                    ("직접 실행 상한", autonomyLabel(limits.ownerCap)),
+                    ("자동·위임 상한", autonomyLabel(limits.unattendedCap)),
+                    ("새 대화 기본 권한", autonomyLabel(limits.defaultAutonomy))
+                ])
+                .accessibilityIdentifier("settings-permission-limits-card")
+                Text("권한 상한 변경은 연결된 컴퓨터에서만 할 수 있어요.")
+                    .font(AgentFlowFont.xxxs)
+                    .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Button {
+                onOpenUsage()
+            } label: {
+                NavRowLabel(
+                    title: "사용량 · 예산 한도",
+                    subtitle: "일일 알림 한도와 사용량 확인"
+                )
+                .agentFlowCard()
+            }
+            .buttonStyle(TactileCardButtonStyle())
+            .accessibilityIdentifier("settings-permission-usage-limits")
+        }
+        .accessibilityIdentifier("settings-permission-limits-section")
+        .task(id: loadKey) {
+            guard let workspace = connection.state.workspace,
+                  connection.state.activeProfile != nil,
+                  !connection.state.requiresRepair else {
+                limits = nil
+                loadError = nil
+                isLoading = false
+                return
+            }
+            isLoading = true
+            loadError = nil
+            do {
+                let fetched = try await workspace.fetchPermissionLimitsSettings()
+                guard !Task.isCancelled else { return }
+                limits = fetched
+                isLoading = false
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                loadError = UserFacingCopy.errorMessageKo(error)
+                isLoading = false
+            }
         }
     }
 }

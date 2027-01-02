@@ -23,6 +23,7 @@ import {
   Swords,
   XCircle,
 } from "lucide-react";
+import { SecurityWarningBanner } from "@/components/common/security-warning-banner";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { ago } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
@@ -112,6 +113,8 @@ function NoticeRow({ notice }: { notice: Notice }) {
   const text = detail(notice);
   const link = links(notice);
   const workKey = "workKey" in notice.data ? notice.data.workKey : null;
+  const securityWarning =
+    notice.type === "session.needs_input" ? notice.data.securityWarning : undefined;
   return (
     <div className="flex items-start gap-2.5 px-3 py-2" data-notice={notice.type}>
       <Icon className={cn("mt-0.5 size-3.5 shrink-0", tone)} />
@@ -129,6 +132,12 @@ function NoticeRow({ notice }: { notice: Notice }) {
         </div>
         <p className="truncate text-[length:var(--t-ui)]">{notice.title}</p>
         {text && <p className="line-clamp-2 text-2xs text-muted-foreground">{text}</p>}
+        <SecurityWarningBanner
+          warning={securityWarning}
+          compact
+          testId="notice-security-warning"
+          className="mt-1.5"
+        />
       </div>
       <div className="flex shrink-0 flex-col items-end gap-0.5 pt-3">
         {link.url && (

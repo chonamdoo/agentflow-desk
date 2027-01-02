@@ -6,7 +6,7 @@
 
 ## 공통 부품 정본 대조표 (`design/tokens/shared-parts.json`)
 
-디자인 역할은 21개(`PARTS.md`), 시안 치수·상태 규칙은 `system/tokens/components.js`에서 관리하며, 네 플랫폼 코드에서 정적 가드(`af-adr-lint`)가 실제 마운트를 강제하는 구현 부품 12개는 [shared-parts.json](../../../design/tokens/shared-parts.json)을 단일 정본으로 따른다.
+디자인 역할은 21개(`PARTS.md`), 시안 치수·상태 규칙은 `system/tokens/components.js`에서 관리하며, 네 플랫폼 코드에서 정적 가드(`af-adr-lint`)가 실제 마운트를 강제하는 구현 부품 22개는 [shared-parts.json](../../../design/tokens/shared-parts.json)을 단일 정본으로 따른다.
 
 | 등록 ID | 역할 | 웹 (`app/apps/web`) | Mac GPUI (`experiments/desk-gpui`) | Android (`mobile/android`) | iOS (`mobile/ios`) |
 | --- | --- | --- | --- | --- | --- |
@@ -22,6 +22,16 @@
 | `page_steps` | 단계 표시 | `NaraSteps` (`nara-steps.tsx`) | `render_page_steps` (`ui_components/page.rs`) | 미등록 | 미등록 |
 | `page_item` | 상태 표시가 있는 줄 | `NaraItem` (`nara-list.tsx`) | `render_page_item` (`ui_components/page.rs`) | 미등록 | 미등록 |
 | `page_frame` | 전체 화면 틀 | `NaraPage` (`nara-page.tsx`) | `render_page` (`ui_components/page.rs`) | 미등록 | 미등록 |
+| `left_sidebar` | 왼쪽 대화 목록 | `Sidebar` (`sidebar.tsx`) | `render_sidebar` (`task_pane.rs`) | `NaraResponsiveNavPane` (`NaraResponsiveNavPane.kt`) | `HomeQuickAccessSheet` (`HomeChromeViews.swift`) |
+| `right_panel` | 오른쪽 스레드 패널 | `RightPanel` (`right-panel.tsx`) | `render_overview` (`overview_rail.rs`) | `HostResourcesSheetBody` (`HostResourcesSheet.kt`) | `OverviewRightPanelView` (`OverviewPanelView.swift`) |
+| `thread_header` | 대화 헤더 | `ThreadHeader` (`thread-header.tsx`) | `nara_head` (`shell_parts.rs`) | `NaraHead` (`NaraShellParts.kt`) | `NaraHead` (`NaraShellParts.swift`) |
+| `dialog_surface` | 대화상자와 시트 | `NaraSheet` (`nara-sheet.tsx`) | `render_modal_scrim` (`ui_components.rs`) | `NaraSheet` (`NaraShellParts.kt`) | `NaraSheet` (`NaraShellParts.swift`) |
+| `action_button` | 동작 버튼 | `Button` (`button.tsx`) | `nara_action_button` (`mod.rs`) | `PrimaryActionButton` (`ActionButtons.kt`) | `ResultButton` (`StatusBadges.swift`) |
+| `form_control` | 입력 컨트롤 | `Switch` (`switch.tsx`) | `render_settings_switch` (`ui_components.rs`) | `DsSwitch` (`Surfaces.kt`) | `NaraFormRow` (`NaraDetailParts.swift`) |
+| `notice_banner` | 알림 배너 | `NaraNote` (`nara-note.tsx`) | `NaraNote` (`chat_parts.rs`) | `NaraNote` (`NaraStructureParts.kt`) | `NaraNote` (`NaraShellParts.swift`) |
+| `approval_card` | 도구 승인 카드 | `ApprovalCard` (`approval-card.tsx`) | `ToolApprovalCard` (`session_tool_approvals.rs`) | `SessionToolApprovalsSection` (`SessionParitySection.kt`) | `ToolApprovalConfirmationPanel` (`ToolApprovalConfirmationPanel.swift`) |
+| `attention_toast` | 긴급 알림 토스트 | `showAttentionToast` (`attention-toast.tsx`) | `render_failover_toast` (`failover_toast.rs`) | `FailoverToastBanner` (`AccountFailoverSection.kt`) | `AccountFailoverToastHost` (`AccountFailoverViews.swift`) |
+| `bot_face` | 봇 캐릭터 | `BotCharacter` (`bot-character.tsx`) | `nara_bot_face` (`bot_face.rs`) | `BotCharacter` (`BrandLogo.kt`) | `BotCharacterView` (`BotCharacterView.swift`) |
 
 ## 기기별 공통 부품 적용표
 
@@ -90,7 +100,7 @@
 ## 옆 칸 (`dock`)
 - 하는 일: 대화를 가리지 않고 보기 하나를 옆에 연다
 - 늘: 보기 하나만 연다. 기능을 바꾸면 그 자리에서 바뀐다
-- 우측 스레드 패널 통합 구성: 맨 위 대화 제목·상태와 실행 컴퓨터 줄 아래에 워크플로우/작업 흐름 카드(`호환성 검사 3 / 4 >`)를 두고, 그 아래 1줄 리듬 목록으로 `스레드 자동화(이 대화의 예약)` · `실행 중인 에이전트` · `실행 중인 서버` · `결과` · `할 일(Todo)` · `변경 파일` · `이슈 · PR` · `실행 화면` · `백그라운드 작업` · `다른 기기에서 이어보기`를 배치한다. 각 항목을 누르면 패널 안에서 상세로 전환한다. 우측 스레드 패널(데스크톱·모바일 모두)에는 `대화 고정` 토글을 두지 않는다.
+- 우측 스레드 패널 통합 구성: 맨 위 대화 제목·상태와 실행 컴퓨터 줄 아래에 워크플로우/작업 흐름 카드(`호환성 검사 3 / 4 >`)를 두고, 그 아래 1줄 리듬 목록으로 `스레드 자동화(이 대화의 예약)` · `작업 중인 에이전트` · `실행 중인 서버` · `결과` · `할 일(Todo)` · `변경 파일` · `이슈 · PR` · `실행 화면` · `백그라운드 작업` · `다른 기기에서 이어보기`를 배치한다. 각 항목을 누르면 패널 안에서 상세로 전환한다. 우측 스레드 패널(데스크톱·모바일 모두)에는 `대화 고정` 토글을 두지 않는다.
 - 그럴 때만: 실행 컴퓨터는 맨 위 줄 하나에 둔다. 로컬 · 이 Mac이나 원격 · {컴퓨터}로 적고, 누르면 컴퓨터를 고른다. 새 대화와 시작한 대화가 같고, 휴대폰은 개요 시트의 맨 위 줄이다. 연결 상태를 색으로 칠하지 않는다; 떠 있는 목록은 남은 높이까지 늘어나고, 넘치면 안에서 스크롤하며 더 있는 쪽 끝을 흐리게 한다; 종류마다 전체 수를 적고 앞의 2~3개만 보인 뒤 더 보기와 접기를 둔다; 떠 있는 작은 화면이 있으면 그 위에 쌓고 겹치지 않는다; 실행 컴퓨터 줄 바로 아래에 자원 부족 알림과 실행 중인 서버를 두고, 그 아래에 진행과 결과를 둔다; 폭 1180 미만에서는 대화 위에 덮어서 열고, 창을 좁히면 접었다가 다시 넓히면 돌려놓는다
 - 상태: 비었음=열 것이 없으면 줄을 숨긴다; 불러오는 중=보기의 상태를 따른다; 실패=보기의 상태를 따른다; 끊김=보기의 상태를 따른다
 - 컴퓨터: 오른쪽 떠 있는 목록 → 옆 칸 / 휴대폰: 대화 위로 올라오는 덮는 화면

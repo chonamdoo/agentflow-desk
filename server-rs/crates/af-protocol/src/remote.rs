@@ -559,7 +559,7 @@ impl RemoteInnerFrame {
         Ok(out)
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<Self, RemoteWireError> {
+    pub fn decode_borrowed(bytes: &[u8]) -> Result<(RemoteInnerHeader, &[u8]), RemoteWireError> {
         let max_frame_bytes = REMOTE_INNER_HEADER_LEN + REMOTE_INNER_CHUNK_MAX_BYTES;
         if bytes.len() > max_frame_bytes {
             return Err(RemoteWireError::FrameTooLarge {
@@ -580,9 +580,14 @@ impl RemoteInnerFrame {
         if rest.len() > expected {
             return Err(RemoteWireError::TrailingBytes(rest.len() - expected));
         }
+        Ok((header, rest))
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, RemoteWireError> {
+        let (header, payload) = Self::decode_borrowed(bytes)?;
         Ok(Self {
             header,
-            payload: rest.to_vec(),
+            payload: payload.to_vec(),
         })
     }
 }

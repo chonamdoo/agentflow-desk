@@ -3616,3 +3616,1335 @@ async fn product_catalog_v2_respects_b_off_no_tools_unattended_policy_and_host_t
         .is_none()
     );
 }
+
+#[tokio::test]
+async fn mixed_product_and_project_catalog_v3_fixed_name_order_prompt_invariance_lazy_reads_and_failures()
+ {
+    use af_desk_server::agent_instructions::project_skill_trust::PROJECT_APPROVED_CATALOG_SOURCE;
+    use af_desk_server::config::{Config, HostMode};
+    use af_desk_server::server::spawn_server;
+    use af_desk_server::skill_mcp::{
+        ProductSkillCatalogFileKind,
+        maybe_prepare_product_catalog_skill_mcp_with_af_bin_and_project_db,
+    };
+    use af_skill_bundle::auto_resolve::RegisteredSkillCatalog;
+
+    let tmp = TempDirGuard::new("af-skill-mcp-v3-mixed");
+    let data_dir = tmp.root.join("data");
+    let lock_dir = tmp.root.join("lock");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&lock_dir).expect("lock dir");
+    let ws = create_rust_workspace(&tmp.root);
+    let approved_body = "---\nname: a0-project-guide\ndescription: Approved project guide for mixed catalog\n---\nAAA_PROJECT_GUIDE_BODY_4773\n";
+    let approved_ref = "AAA_PROJECT_GUIDE_REF_4773\n";
+    let unapproved_body = "---\nname: unapproved-local\ndescription: Unapproved local skill\n---\nUNAPPROVED_LOCAL_BODY_4773\n";
+    let approved_dir = ws.join(".agent-flow/skills/a0-project-guide");
+    fs::create_dir_all(approved_dir.join("references")).expect("refs dir");
+    fs::write(approved_dir.join("SKILL.md"), approved_body).expect("write approved skill");
+    fs::write(approved_dir.join("references/notes.md"), approved_ref).expect("write approved ref");
+    let unapproved_dir = ws.join(".agent-flow/skills/unapproved-local");
+    fs::create_dir_all(&unapproved_dir).expect("unapproved dir");
+    fs::write(unapproved_dir.join("SKILL.md"), unapproved_body).expect("write unapproved skill");
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: E2E_TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "mixed-catalog-v3-e2e".to_string(),
+        attach_port: None,
+        headless_host: true,
+        enable_ssh_attach: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    let port = srv.port();
+
+    let (st, proj_resp) = http_json_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "MixedCatalog", "path": ws.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj_resp}");
+    let pid = proj_resp["project"]["id"]
+        .as_str()
+        .expect("pid")
+        .to_string();
+
+    let (st, skills_resp) = http_json_req(
+        port,
+        Method::GET,
+        &format!("/api/agent-config/skills?projectId={pid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{skills_resp}");
+    let approval = skills_resp["projectTrust"]["candidates"]
+        .as_array()
+        .expect("candidates")
+        .iter()
+        .find(|c| c["approval"]["slug"] == "a0-project-guide")
+        .expect("a0-project-guide candidate")["approval"]
+        .clone();
+    assert_eq!(skills_resp["projectTrust"]["version"], json!(0));
+
+    let (st, patch_resp) = http_json_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "projects": {
+                (&pid): {
+                    "approvedSkills": [approval],
+                    "approvedSkillsVersion": 0
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{patch_resp}");
+    assert_eq!(
+        patch_resp["projects"][&pid]["approvedSkillsVersion"],
+        json!(1)
+    );
+
+    let db = Arc::new(
+        DeskDb::open(
+            &data_dir.join("agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open server db"),
+    );
+    let (session, _) = db
+        .create_session(
+            &json!({
+                "projectId": pid,
+                "role": "worker",
+                "title": "mixed-v3",
+                "provider": "claude",
+                "cwd": ws.display().to_string(),
+                "permissionMode": "supervised",
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create session");
+    let v3_af = create_v3_fake_af_bin(&tmp.root);
+    let perm = ResolvedPermission::from_parts(
+        ToolProfile::WriteWorker,
+        TurnPermissionPolicy::Supervised,
+        false,
+    );
+    let opts = SkillMcpSessionOptions {
+        permission: perm,
+        af_bin_override: Some(v3_af.clone()),
+        afdesk_b_off: false,
+        af_b_off: false,
+    };
+
+    let prompts = [
+        "Implement a Rust parser module with codebase-design and security-audit checks",
+        "고객에게 보낼 일정 안내 메일 초안을 작성해줘",
+        "DB 스키마 설계를 도와줘",
+        "Review this PR diff",
+    ];
+    let mut prepared_list = Vec::with_capacity(prompts.len());
+    for prompt in prompts {
+        let prep = prepare_session_turn_context_with_skill_mcp_options(
+            &db,
+            &data_dir,
+            &session,
+            &ws.display().to_string(),
+            prompt,
+            opts.clone(),
+        )
+        .await;
+        assert!(prep.staged_skills_dir.is_none());
+        assert!(prep.loaded_receipt.is_empty());
+        assert!(!prep.effective_prompt.contains("<<<skill-mcp "));
+        assert!(!prep.effective_prompt.contains("### Skill: "));
+        assert!(
+            !prep
+                .effective_prompt
+                .contains("AAA_PROJECT_GUIDE_BODY_4773")
+        );
+        assert!(!prep.effective_prompt.contains("AAA_PROJECT_GUIDE_REF_4773"));
+        assert!(!prep.effective_prompt.contains("UNAPPROVED_LOCAL_BODY_4773"));
+        assert!(
+            !prep
+                .instructions
+                .as_deref()
+                .unwrap_or_default()
+                .contains("AAA_PROJECT_GUIDE_BODY_4773")
+        );
+        assert!(
+            !prep
+                .instructions
+                .as_deref()
+                .unwrap_or_default()
+                .contains("AAA_PROJECT_GUIDE_REF_4773")
+        );
+        prepared_list.push(prep);
+    }
+
+    let first_catalog = prepared_list[0]
+        .worker_skill_catalog
+        .as_ref()
+        .expect("mixed catalog present");
+    assert!(
+        first_catalog
+            .entries
+            .iter()
+            .any(|e| e.id == "a0-project-guide" && e.source == PROJECT_APPROVED_CATALOG_SOURCE)
+    );
+    assert!(
+        first_catalog
+            .entries
+            .iter()
+            .any(|e| e.source == EMBEDDED_REVIEWED_CATALOG_SOURCE)
+    );
+    assert!(
+        !first_catalog
+            .entries
+            .iter()
+            .any(|e| e.id == "unapproved-local")
+    );
+    for (idx, prep) in prepared_list.iter().enumerate().skip(1) {
+        let cat = prep.worker_skill_catalog.as_ref().expect("catalog present");
+        assert_ne!(
+            cat.snapshot_sha256, first_catalog.snapshot_sha256,
+            "prompt #{idx} must use a distinct attempt snapshot"
+        );
+        assert_eq!(
+            cat.entries, first_catalog.entries,
+            "prompt #{idx} changed candidate set or order"
+        );
+    }
+
+    let mut reversed = first_catalog.entries.clone();
+    reversed.reverse();
+    let recatalog = RegisteredSkillCatalog::from_entries(reversed).expect("reversed catalog");
+    assert_eq!(
+        recatalog
+            .snapshot_sha256(&first_catalog.scope_key)
+            .expect("reversed snapshot"),
+        first_catalog.snapshot_sha256
+    );
+    assert_eq!(recatalog.entries(), first_catalog.entries.as_slice());
+
+    let active = prepared_list[0].skill_mcp.as_ref().expect("active v3 mcp");
+    let manifest_dir = active
+        .manifest_path
+        .parent()
+        .expect("manifest parent")
+        .to_path_buf();
+    let skills_root = manifest_dir.join("skills");
+    assert_eq!(count_files_recursive(&skills_root), 0);
+
+    let scope = active.product_catalog_scope_key().expect("scope key");
+    let manifest_dir_str = manifest_dir.display().to_string();
+    let mut host_ids = Vec::new();
+    let mut host_cursor: Option<String> = None;
+    loop {
+        let page = active
+            .list_product_catalog_page(
+                scope,
+                SKILL_MCP_CATALOG_DEFAULT_PAGE_SIZE,
+                host_cursor.as_deref(),
+            )
+            .expect("host page");
+        for entry in &page.entries {
+            let entry_val = serde_json::to_value(entry).expect("serialize host entry");
+            assert!(
+                !entry_val.to_string().contains(&manifest_dir_str),
+                "host entry leaked manifest_dir"
+            );
+            let entry_obj = entry_val.as_object().expect("host entry object");
+            for forbidden in [
+                "score",
+                "rank",
+                "priority",
+                "body",
+                "instructionsMd",
+                "path",
+            ] {
+                assert!(
+                    !entry_obj.contains_key(forbidden),
+                    "host entry contains forbidden key {forbidden}"
+                );
+            }
+            host_ids.push(entry.id.clone());
+        }
+        match page.next_cursor {
+            Some(next) => host_cursor = Some(next),
+            None => break,
+        }
+    }
+    assert!(host_ids.len() > SKILL_MCP_CATALOG_DEFAULT_PAGE_SIZE);
+    assert_eq!(host_ids[0], "a0-project-guide");
+    assert!(host_ids.windows(2).all(|w| w[0] < w[1]));
+    assert!(!host_ids.iter().any(|id| id == "unapproved-local"));
+
+    let manifest_val: Value =
+        serde_json::from_slice(&fs::read(&active.manifest_path).expect("read pin manifest"))
+            .expect("parse pin manifest");
+    let manifest_names: Vec<String> = manifest_val["skills"]
+        .as_array()
+        .expect("manifest skills")
+        .iter()
+        .map(|item| {
+            item["name"]
+                .as_str()
+                .expect("manifest skill name")
+                .to_string()
+        })
+        .collect();
+    assert_eq!(manifest_names, host_ids);
+    assert_eq!(manifest_names[0], "a0-project-guide");
+    assert!(manifest_names.windows(2).all(|w| w[0] < w[1]));
+
+    let (mut child, mut stdin, mut reader) = spawn_mcp_stdio(active, &manifest_dir);
+    let mut next_id = 1u64;
+    let mut call = |method: &str, params: Value| -> (String, Value) {
+        let id = next_id;
+        next_id += 1;
+        mcp_rpc_line(
+            &mut stdin,
+            &mut reader,
+            &json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
+        )
+    };
+    let (_, init) = call("initialize", json!({"protocolVersion":"2026-07-28"}));
+    assert_eq!(init["result"]["protocolVersion"], json!("2026-07-28"));
+
+    let mut stdio_ids = Vec::new();
+    let mut stdio_cursor: Option<String> = None;
+    let mut saw_project_entry = false;
+    loop {
+        let mut params =
+            json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}});
+        if let Some(cur) = stdio_cursor.as_deref() {
+            params["cursor"] = json!(cur);
+        }
+        let (line, resp) = call("skills/list", params);
+        assert!(resp.get("error").is_none(), "skills/list error: {resp}");
+        assert!(!line.contains(&manifest_dir.display().to_string()));
+        for item in resp["result"]["skills"].as_array().expect("skills") {
+            let obj = item.as_object().expect("skill obj");
+            for forbidden in [
+                "score",
+                "rank",
+                "priority",
+                "body",
+                "instructionsMd",
+                "path",
+            ] {
+                assert!(!obj.contains_key(forbidden), "forbidden key {forbidden}");
+            }
+            let name = item["name"].as_str().expect("name").to_string();
+            if name == "a0-project-guide" {
+                assert_eq!(item["source"], json!(PROJECT_APPROVED_CATALOG_SOURCE));
+                assert!(!item["version"].as_str().expect("version").is_empty());
+                saw_project_entry = true;
+            }
+            stdio_ids.push(name);
+        }
+        match resp["result"]["nextCursor"].as_str() {
+            Some(next) => stdio_cursor = Some(next.to_string()),
+            None => break,
+        }
+    }
+    assert!(saw_project_entry);
+    assert_eq!(stdio_ids, host_ids);
+    assert_eq!(count_files_recursive(&skills_root), 0);
+
+    let (_, ref_before_body) = call(
+        "resources/read",
+        json!({"uri": "skill://run/a0-project-guide/references/notes.md"}),
+    );
+    assert!(ref_before_body.get("error").is_some());
+    assert_eq!(count_files_recursive(&skills_root), 0);
+
+    let (_, body_resp) = call(
+        "tools/call",
+        json!({"name": "skills_get", "arguments": {"id": "a0-project-guide"}}),
+    );
+    assert!(body_resp.get("error").is_none(), "{body_resp}");
+    assert_eq!(
+        body_resp["result"]["content"][0]["text"].as_str(),
+        Some(approved_body)
+    );
+    assert_eq!(
+        body_resp["result"]["structuredContent"]["source"],
+        json!(PROJECT_APPROVED_CATALOG_SOURCE)
+    );
+    assert_eq!(count_files_recursive(&skills_root), 1);
+
+    let (_, missing_ref_resp) = call(
+        "resources/read",
+        json!({"uri": "skill://run/a0-project-guide/references/missing.md"}),
+    );
+    assert!(missing_ref_resp.get("error").is_some());
+    assert_eq!(count_files_recursive(&skills_root), 1);
+
+    let (_, ref_resp) = call(
+        "resources/read",
+        json!({"uri": "skill://run/a0-project-guide/references/notes.md"}),
+    );
+    assert!(ref_resp.get("error").is_none(), "{ref_resp}");
+    assert_eq!(
+        ref_resp["result"]["contents"][0]["text"].as_str(),
+        Some(approved_ref)
+    );
+    assert_eq!(count_files_recursive(&skills_root), 2);
+
+    let events = active.product_catalog_events();
+    assert!(events.iter().any(|e| {
+        e.op == ProductSkillCatalogOpKind::List && e.outcome == ProductSkillCatalogOutcome::Allowed
+    }));
+    assert!(events.iter().any(|e| {
+        e.op == ProductSkillCatalogOpKind::Read
+            && e.outcome == ProductSkillCatalogOutcome::Allowed
+            && e.skill_id.as_deref() == Some("a0-project-guide")
+            && e.file_kind == Some(ProductSkillCatalogFileKind::Body)
+            && e.source.as_deref() == Some(PROJECT_APPROVED_CATALOG_SOURCE)
+            && e.approval_version == Some(1)
+    }));
+    assert!(events.iter().any(|e| {
+        e.op == ProductSkillCatalogOpKind::Delivered
+            && e.outcome == ProductSkillCatalogOutcome::Allowed
+            && e.skill_id.as_deref() == Some("a0-project-guide")
+            && e.file_kind == Some(ProductSkillCatalogFileKind::Reference)
+            && e.source.as_deref() == Some(PROJECT_APPROVED_CATALOG_SOURCE)
+            && e.approval_version == Some(1)
+    }));
+    drop(stdin);
+    assert!(child.wait().expect("wait mixed child").success());
+
+    let partial_active = maybe_prepare_product_catalog_skill_mcp_with_af_bin_and_project_db(
+        &data_dir,
+        &v3_af,
+        SupportedProvider::Claude,
+        first_catalog,
+        approved_body.len() as u64,
+        &[],
+        Arc::clone(&db),
+    )
+    .expect("partial budget mixed catalog");
+    let partial_dir = partial_active
+        .manifest_path
+        .parent()
+        .expect("partial dir")
+        .to_path_buf();
+    let (mut p_child, mut p_stdin, mut p_reader) = spawn_mcp_stdio(&partial_active, &partial_dir);
+    let (_, p_body) = mcp_rpc_line(
+        &mut p_stdin,
+        &mut p_reader,
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"skills_get","arguments":{"id":"a0-project-guide"}}}),
+    );
+    assert!(p_body.get("error").is_none(), "{p_body}");
+    assert_eq!(count_files_recursive(&partial_dir.join("skills")), 1);
+    let (_, p_ref) = mcp_rpc_line(
+        &mut p_stdin,
+        &mut p_reader,
+        &json!({"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"skill://run/a0-project-guide/references/notes.md"}}),
+    );
+    assert!(
+        p_ref.get("error").is_some(),
+        "ref exceeding remaining budget must fail"
+    );
+    let partial_scope = partial_active
+        .product_catalog_scope_key()
+        .expect("partial scope");
+    assert!(matches!(
+        partial_active.read_product_catalog_file(
+            partial_scope,
+            PROJECT_APPROVED_CATALOG_SOURCE,
+            "a0-project-guide",
+            "references/notes.md",
+        ),
+        Err(ProductSkillCatalogError::BudgetExhausted { .. })
+    ));
+    assert_eq!(count_files_recursive(&partial_dir.join("skills")), 1);
+    drop(p_stdin);
+    assert!(p_child.wait().expect("wait partial child").success());
+    drop(partial_active);
+
+    let revoke_active = maybe_prepare_product_catalog_skill_mcp_with_af_bin_and_project_db(
+        &data_dir,
+        &v3_af,
+        SupportedProvider::Claude,
+        first_catalog,
+        MAX_AUTO_SKILLS_PROMPT_BYTES as u64,
+        &[],
+        Arc::clone(&db),
+    )
+    .expect("revoke test mixed catalog");
+    let revoke_dir = revoke_active
+        .manifest_path
+        .parent()
+        .expect("revoke dir")
+        .to_path_buf();
+    let (mut r_child, mut r_stdin, mut r_reader) = spawn_mcp_stdio(&revoke_active, &revoke_dir);
+    let (_, r_list_before) = mcp_rpc_line(
+        &mut r_stdin,
+        &mut r_reader,
+        &json!({"jsonrpc":"2.0","id":1,"method":"skills/list","params":{}}),
+    );
+    assert!(r_list_before.get("error").is_none(), "{r_list_before}");
+    assert_eq!(count_files_recursive(&revoke_dir.join("skills")), 0);
+
+    let (st, revoke_resp) = http_json_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "projects": {
+                (&pid): {
+                    "approvedSkills": [],
+                    "approvedSkillsVersion": 1
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{revoke_resp}");
+    let (_, r_get_after) = mcp_rpc_line(
+        &mut r_stdin,
+        &mut r_reader,
+        &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"skills_get","arguments":{"id":"a0-project-guide"}}}),
+    );
+    assert!(
+        r_get_after.get("error").is_some(),
+        "revoked project skill must fail"
+    );
+    assert_eq!(count_files_recursive(&revoke_dir.join("skills")), 0);
+    assert!(revoke_active.product_catalog_events().iter().any(|e| {
+        e.op == ProductSkillCatalogOpKind::Read
+            && e.outcome == ProductSkillCatalogOutcome::Denied
+            && e.skill_id.as_deref() == Some("a0-project-guide")
+            && e.file_kind == Some(ProductSkillCatalogFileKind::Body)
+            && e.reason == Some("revoked")
+    }));
+    revoke_active.revoke_product_catalog();
+    assert!(
+        revoke_active
+            .product_catalog_events()
+            .iter()
+            .any(|e| e.op == ProductSkillCatalogOpKind::Revoked)
+    );
+    drop(r_stdin);
+    assert!(r_child.wait().expect("wait revoke child").success());
+    drop(revoke_active);
+
+    drop(prepared_list);
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn approved_project_skills_4775_mixed_selection_isolation_and_exclusion_diagnostics() {
+    use af_desk_server::agent_instructions::project_skill_trust::{
+        PROJECT_APPROVED_CATALOG_SOURCE, ProjectSkillExposureSnapshot,
+        persist_project_skill_exposures, resume_token_needs_project_skill_reseed,
+    };
+    use af_desk_server::agent_instructions::{
+        ProjectSkillCatalogContext, resolve_worker_product_skill_catalog_for_project,
+    };
+    use af_desk_server::config::{Config, HostMode};
+    use af_desk_server::server::spawn_server;
+    use af_desk_server::session_runner::resolve_session_turn_instructions_with_receipts;
+    use af_desk_server::skill_mcp::ProductSkillCatalogFileKind;
+    use af_desk_server::skill_mcp::maybe_prepare_product_catalog_skill_mcp_with_af_bin_and_project_db;
+    use af_skill_bundle::store::MAX_TEXT_FILE_BYTES;
+
+    let tmp = TempDirGuard::new("af-project-skills-4775");
+    let data_dir = tmp.root.join("data");
+    let lock_dir = tmp.root.join("lock");
+    let empty_home = tmp.root.join("empty-home");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&lock_dir).expect("lock dir");
+    fs::create_dir_all(&empty_home).expect("empty home");
+
+    let ws_a = create_rust_workspace(&tmp.root);
+    let ws_b = tmp.root.join("other-project");
+    fs::create_dir_all(ws_b.join("src")).expect("ws_b src");
+    fs::write(
+        ws_b.join("Cargo.toml"),
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("ws_b Cargo.toml");
+
+    let form_body = "---\nname: a0-customer-form\ndescription: Customer writing form template\n---\nCUSTOMER_FORM_SECRET_4775\n";
+    let form_ref = "CUSTOMER_FORM_REF_4775\n";
+    let form_dir = ws_a.join(".agent-flow/skills/a0-customer-form");
+    fs::create_dir_all(form_dir.join("references")).expect("form refs dir");
+    fs::write(form_dir.join("SKILL.md"), form_body).expect("write form skill");
+    fs::write(form_dir.join("references/template.md"), form_ref).expect("write form ref");
+
+    let repro_body = "---\nname: a1-customer-repro\ndescription: Customer incident repro procedure\n---\nCUSTOMER_REPRO_SECRET_4775\n";
+    let repro_ref = "CUSTOMER_REPRO_REF_4775\n";
+    let repro_dir = ws_a.join(".claude/skills/a1-customer-repro");
+    fs::create_dir_all(repro_dir.join("references")).expect("repro refs dir");
+    fs::write(repro_dir.join("SKILL.md"), repro_body).expect("write repro skill");
+    fs::write(repro_dir.join("references/steps.md"), repro_ref).expect("write repro ref");
+
+    let shadow_dir = ws_a.join(".claude/skills/codebase-design");
+    fs::create_dir_all(&shadow_dir).expect("shadow dir");
+    fs::write(
+        shadow_dir.join("SKILL.md"),
+        "---\nname: codebase-design\ndescription: Local shadow\n---\nLOCAL_SHADOW_BODY_4775\n",
+    )
+    .expect("write shadow skill");
+
+    let outside_secret = tmp.root.join("outside.md");
+    fs::write(
+        &outside_secret,
+        "---\nname: evil-link\ndescription: Outside symlink\n---\nEVIL_LINK_SECRET_4775\n",
+    )
+    .expect("write outside secret");
+    #[cfg(unix)]
+    {
+        let evil_dir = ws_a.join(".agents/skills/evil-link");
+        fs::create_dir_all(&evil_dir).expect("evil dir");
+        std::os::unix::fs::symlink(&outside_secret, evil_dir.join("SKILL.md"))
+            .expect("symlink evil skill");
+    }
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: E2E_TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "project-skills-4775-e2e".to_string(),
+        attach_port: None,
+        headless_host: true,
+        enable_ssh_attach: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    let port = srv.port();
+
+    let (st, proj_a) = http_json_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "ProjA", "path": ws_a.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj_a}");
+    let pid_a = proj_a["project"]["id"].as_str().expect("pid_a").to_string();
+
+    let (st, proj_b) = http_json_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "ProjB", "path": ws_b.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj_b}");
+    let pid_b = proj_b["project"]["id"].as_str().expect("pid_b").to_string();
+
+    let (st, skills_resp) = http_json_req(
+        port,
+        Method::GET,
+        &format!("/api/agent-config/skills?projectId={pid_a}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{skills_resp}");
+    let skills_resp_str = skills_resp.to_string();
+    assert!(!skills_resp_str.contains("CUSTOMER_FORM_SECRET_4775"));
+    assert!(!skills_resp_str.contains("CUSTOMER_REPRO_SECRET_4775"));
+    assert!(!skills_resp_str.contains("EVIL_LINK_SECRET_4775"));
+
+    let candidates = skills_resp["projectTrust"]["candidates"]
+        .as_array()
+        .expect("candidates");
+    assert!(
+        !candidates
+            .iter()
+            .any(|c| c["approval"]["slug"] == "evil-link")
+    );
+    let form_approval = candidates
+        .iter()
+        .find(|c| c["approval"]["slug"] == "a0-customer-form")
+        .expect("a0-customer-form candidate")["approval"]
+        .clone();
+    let repro_approval = candidates
+        .iter()
+        .find(|c| c["approval"]["slug"] == "a1-customer-repro")
+        .expect("a1-customer-repro candidate")["approval"]
+        .clone();
+    assert_eq!(form_approval["source"], json!(".agent-flow/skills"));
+    assert_eq!(repro_approval["source"], json!(".claude/skills"));
+
+    let (st, patch_resp) = http_json_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "projects": {
+                (&pid_a): {
+                    "approvedSkills": [form_approval, repro_approval],
+                    "approvedSkillsVersion": 0
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{patch_resp}");
+    assert_eq!(
+        patch_resp["projects"][&pid_a]["approvedSkillsVersion"],
+        json!(1)
+    );
+
+    let persisted_settings: Value =
+        serde_json::from_slice(&fs::read(data_dir.join("settings.json")).expect("read settings"))
+            .expect("parse settings");
+    let persisted_pins = persisted_settings["projects"][&pid_a]
+        [af_desk_db::settings::PROJECT_APPROVED_SKILLS_PINS_KEY]["pins"]
+        .as_array()
+        .expect("persisted approvedSkillsPins");
+    assert_eq!(persisted_pins.len(), 2);
+    for pin in persisted_pins {
+        assert!(!pin["description"].as_str().expect("pin desc").is_empty());
+        assert_eq!(pin["skillMdSha256"].as_str().expect("pin md sha").len(), 64);
+        assert_eq!(pin["treeSha256"].as_str().expect("pin tree sha").len(), 64);
+        let files = pin["files"].as_array().expect("pin files");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["sha256"].as_str().expect("file sha").len(), 64);
+        assert!(files[0]["bytes"].as_u64().expect("file bytes") > 0);
+    }
+
+    let proj_a_ctx = ProjectSkillCatalogContext {
+        data_dir: data_dir.clone(),
+        project_id: pid_a.clone(),
+        project_root: ws_a.clone(),
+    };
+    let proj_b_ctx = ProjectSkillCatalogContext {
+        data_dir: data_dir.clone(),
+        project_id: pid_b.clone(),
+        project_root: ws_b.clone(),
+    };
+    let policy = AutoSkillsPolicy::default();
+    let mut baseline_entries = None;
+    for provider in SupportedProvider::ALL {
+        let snap = resolve_worker_product_skill_catalog_for_project(
+            "project:a|session:s1|turn:t1",
+            Some(provider),
+            &policy,
+            false,
+            Some(&proj_a_ctx),
+        );
+        if provider.skill_transport() == SkillTransport::Host {
+            assert!(snap.is_none(), "host transport must return None");
+            continue;
+        }
+        let snap = snap.expect("catalog for non-host provider");
+        assert!(
+            snap.entries
+                .iter()
+                .any(|e| e.id == "a0-customer-form" && e.source == PROJECT_APPROVED_CATALOG_SOURCE)
+        );
+        assert!(
+            snap.entries
+                .iter()
+                .any(|e| e.id == "a1-customer-repro" && e.source == PROJECT_APPROVED_CATALOG_SOURCE)
+        );
+        assert!(
+            snap.entries
+                .iter()
+                .any(|e| e.id == "write-for-work" && e.source == EMBEDDED_REVIEWED_CATALOG_SOURCE)
+        );
+        assert!(
+            snap.entries
+                .iter()
+                .any(|e| e.id == "diagnosing-bugs" && e.source == EMBEDDED_REVIEWED_CATALOG_SOURCE)
+        );
+        assert!(!snap.entries.iter().any(|e| e.id == "evil-link"));
+        if let Some(ref expected) = baseline_entries {
+            assert_eq!(&snap.entries, expected, "provider={provider:?} diverged");
+        } else {
+            baseline_entries = Some(snap.entries);
+        }
+    }
+
+    let proj_b_snap = resolve_worker_product_skill_catalog_for_project(
+        "project:b|session:sb|turn:tb",
+        Some(SupportedProvider::Claude),
+        &policy,
+        false,
+        Some(&proj_b_ctx),
+    )
+    .expect("proj b catalog");
+    assert!(
+        !proj_b_snap
+            .entries
+            .iter()
+            .any(|e| e.source == PROJECT_APPROVED_CATALOG_SOURCE)
+    );
+
+    let db = Arc::new(
+        DeskDb::open(
+            &data_dir.join("agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open server db"),
+    );
+    let (everyday_sess, _) = db
+        .create_session(
+            &json!({
+                "projectId": null,
+                "role": "agent",
+                "title": "everyday-4775",
+                "provider": "claude",
+                "cwd": empty_home.display().to_string(),
+                "startMeta": {
+                    "sessionMode": "general",
+                    "pinnedSkills": ["a0-customer-form", "write-for-work"]
+                }
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create everyday session");
+    let v3_af = create_v3_fake_af_bin(&tmp.root);
+    let perm = ResolvedPermission::from_parts(
+        ToolProfile::WriteWorker,
+        TurnPermissionPolicy::Supervised,
+        false,
+    );
+    let opts = SkillMcpSessionOptions {
+        permission: perm,
+        af_bin_override: Some(v3_af.clone()),
+        afdesk_b_off: false,
+        af_b_off: false,
+    };
+    let everyday_prep = prepare_session_turn_context_with_skill_mcp_options(
+        &db,
+        &data_dir,
+        &everyday_sess,
+        &ws_a.display().to_string(),
+        "오늘 일정 정리 도와줘",
+        opts.clone(),
+    )
+    .await;
+    assert!(everyday_prep.worker_skill_catalog.is_none());
+    assert!(everyday_prep.skill_mcp.is_none());
+    assert!(everyday_prep.loaded_receipt.is_empty());
+    assert!(
+        !everyday_prep
+            .effective_prompt
+            .contains("CUSTOMER_FORM_SECRET_4775")
+    );
+    assert!(
+        !everyday_prep
+            .instructions
+            .as_deref()
+            .unwrap_or_default()
+            .contains("CUSTOMER_FORM_SECRET_4775")
+    );
+
+    let (pinned_sess, _) = db
+        .create_session(
+            &json!({
+                "projectId": pid_a,
+                "role": "worker",
+                "title": "pinned-4775",
+                "provider": "codex",
+                "cwd": ws_a.display().to_string(),
+                "startMeta": {
+                    "pinnedSkills": ["write-for-work", "codebase-design", "write-for-work"]
+                }
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create pinned session");
+    let (pinned_inst, pinned_receipts) = resolve_session_turn_instructions_with_receipts(
+        &db,
+        &data_dir,
+        &pinned_sess,
+        &ws_a.display().to_string(),
+        Some("draft and design"),
+    )
+    .await;
+    let pinned_slugs: Vec<&str> = pinned_receipts.iter().map(|r| r.slug.as_str()).collect();
+    assert_eq!(pinned_slugs, vec!["write-for-work", "codebase-design"]);
+    assert!(
+        !pinned_inst
+            .as_deref()
+            .unwrap_or_default()
+            .contains("LOCAL_SHADOW_BODY_4775")
+    );
+
+    let (worker_sess, _) = db
+        .create_session(
+            &json!({
+                "projectId": pid_a,
+                "role": "worker",
+                "title": "mixed-4775",
+                "provider": "claude",
+                "cwd": ws_a.display().to_string(),
+                "permissionMode": "supervised",
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create worker session");
+    let prep_zero = prepare_session_turn_context_with_skill_mcp_options(
+        &db,
+        &data_dir,
+        &worker_sess,
+        &ws_a.display().to_string(),
+        "작업을 도와줘",
+        opts.clone(),
+    )
+    .await;
+    let snap_a = prep_zero
+        .worker_skill_catalog
+        .as_ref()
+        .expect("mixed catalog a");
+    let zero_active = prep_zero.skill_mcp.as_ref().expect("zero active");
+    let zero_dir = zero_active
+        .manifest_path
+        .parent()
+        .expect("zero dir")
+        .to_path_buf();
+    assert_eq!(count_files_recursive(&zero_dir.join("skills")), 0);
+    let (mut z_child, mut z_stdin, mut z_reader) = spawn_mcp_stdio(zero_active, &zero_dir);
+    let (_, z_list) = mcp_rpc_line(
+        &mut z_stdin,
+        &mut z_reader,
+        &json!({"jsonrpc":"2.0","id":1,"method":"skills/list","params":{}}),
+    );
+    assert!(z_list.get("error").is_none());
+    assert_eq!(count_files_recursive(&zero_dir.join("skills")), 0);
+    drop(z_stdin);
+    assert!(z_child.wait().expect("wait zero").success());
+
+    let one_active = maybe_prepare_product_catalog_skill_mcp_with_af_bin_and_project_db(
+        &data_dir,
+        &v3_af,
+        SupportedProvider::Claude,
+        snap_a,
+        MAX_AUTO_SKILLS_PROMPT_BYTES as u64,
+        &[],
+        Arc::clone(&db),
+    )
+    .expect("one active");
+    let one_dir = one_active
+        .manifest_path
+        .parent()
+        .expect("one dir")
+        .to_path_buf();
+    let (mut o_child, mut o_stdin, mut o_reader) = spawn_mcp_stdio(&one_active, &one_dir);
+    let (_, o_body) = mcp_rpc_line(
+        &mut o_stdin,
+        &mut o_reader,
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"skills_get","arguments":{"id":"a0-customer-form"}}}),
+    );
+    assert_eq!(
+        o_body["result"]["content"][0]["text"].as_str(),
+        Some(form_body)
+    );
+    assert_eq!(count_files_recursive(&one_dir.join("skills")), 1);
+    drop(o_stdin);
+    assert!(o_child.wait().expect("wait one").success());
+    drop(one_active);
+
+    let two_active = maybe_prepare_product_catalog_skill_mcp_with_af_bin_and_project_db(
+        &data_dir,
+        &v3_af,
+        SupportedProvider::Claude,
+        snap_a,
+        (MAX_AUTO_SKILLS_PROMPT_BYTES * 4) as u64,
+        &[],
+        Arc::clone(&db),
+    )
+    .expect("two active");
+    let two_dir = two_active
+        .manifest_path
+        .parent()
+        .expect("two dir")
+        .to_path_buf();
+    let (mut t_child, mut t_stdin, mut t_reader) = spawn_mcp_stdio(&two_active, &two_dir);
+    for (id, skill_id, expected_source, expected_snippet) in [
+        (
+            1u64,
+            "a0-customer-form",
+            PROJECT_APPROVED_CATALOG_SOURCE,
+            "CUSTOMER_FORM_SECRET_4775",
+        ),
+        (2, "write-for-work", EMBEDDED_REVIEWED_CATALOG_SOURCE, ""),
+        (
+            3,
+            "a1-customer-repro",
+            PROJECT_APPROVED_CATALOG_SOURCE,
+            "CUSTOMER_REPRO_SECRET_4775",
+        ),
+        (4, "diagnosing-bugs", EMBEDDED_REVIEWED_CATALOG_SOURCE, ""),
+    ] {
+        let (_, resp) = mcp_rpc_line(
+            &mut t_stdin,
+            &mut t_reader,
+            &json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"skills_get","arguments":{"id":skill_id}}}),
+        );
+        assert!(resp.get("error").is_none(), "{skill_id}: {resp}");
+        assert_eq!(
+            resp["result"]["structuredContent"]["source"],
+            json!(expected_source)
+        );
+        if !expected_snippet.is_empty() {
+            assert!(
+                resp["result"]["content"][0]["text"]
+                    .as_str()
+                    .expect("text")
+                    .contains(expected_snippet)
+            );
+        }
+    }
+    assert_eq!(count_files_recursive(&two_dir.join("skills")), 4);
+    drop(t_stdin);
+    assert!(t_child.wait().expect("wait two").success());
+
+    let two_scope = two_active.product_catalog_scope_key().expect("two scope");
+    assert_eq!(
+        two_active.list_product_catalog_page("project:wrong|session:x|turn:y", 20, None),
+        Err(ProductSkillCatalogError::ScopeMismatch)
+    );
+    assert_eq!(
+        two_active.read_product_catalog_file(
+            "project:wrong|session:x|turn:y",
+            PROJECT_APPROVED_CATALOG_SOURCE,
+            "a0-customer-form",
+            "SKILL.md",
+        ),
+        Err(ProductSkillCatalogError::ScopeMismatch)
+    );
+
+    let ref_path = form_dir.join("references/template.md");
+    fs::write(&ref_path, "TAMPERED_REF_4775\n").expect("tamper ref");
+    assert_eq!(
+        two_active.read_product_catalog_file(
+            two_scope,
+            PROJECT_APPROVED_CATALOG_SOURCE,
+            "a0-customer-form",
+            "references/template.md",
+        ),
+        Err(ProductSkillCatalogError::IntegrityMismatch)
+    );
+
+    #[cfg(unix)]
+    {
+        fs::remove_file(&ref_path).expect("remove ref");
+        std::os::unix::fs::symlink(&outside_secret, &ref_path).expect("symlink ref");
+        assert_eq!(
+            two_active.read_product_catalog_file(
+                two_scope,
+                PROJECT_APPROVED_CATALOG_SOURCE,
+                "a0-customer-form",
+                "references/template.md",
+            ),
+            Err(ProductSkillCatalogError::ExcludedSecurity)
+        );
+        fs::remove_file(&ref_path).expect("remove symlink ref");
+    }
+
+    let oversized = vec![b'x'; MAX_TEXT_FILE_BYTES as usize + 1];
+    fs::write(&ref_path, &oversized).expect("write oversized ref");
+    assert_eq!(
+        two_active.read_product_catalog_file(
+            two_scope,
+            PROJECT_APPROVED_CATALOG_SOURCE,
+            "a0-customer-form",
+            "references/template.md",
+        ),
+        Err(ProductSkillCatalogError::ExcludedCapacity)
+    );
+    fs::write(&ref_path, form_ref).expect("restore ref");
+
+    #[cfg(unix)]
+    {
+        let socket_active = maybe_prepare_product_catalog_skill_mcp_with_af_bin_and_project_db(
+            &data_dir,
+            &v3_af,
+            SupportedProvider::Claude,
+            snap_a,
+            (MAX_AUTO_SKILLS_PROMPT_BYTES * 4) as u64,
+            &[],
+            Arc::clone(&db),
+        )
+        .expect("socket active");
+        let manifest_raw = fs::read(&socket_active.manifest_path).expect("read socket manifest");
+        let socket_grant = sha256_lower_hex(&manifest_raw);
+        let manifest_json: Value =
+            serde_json::from_slice(&manifest_raw).expect("parse socket manifest");
+        let socket_host_key = manifest_json["host_key"].as_str().expect("socket host_key");
+
+        assert_eq!(
+            raw_skill_host_rpc(
+                socket_host_key,
+                &json!({"grant": socket_grant, "op": "read", "name": "a0-customer-form", "rel": "SKILL.md"}),
+            )
+            .expect("body read"),
+            b"ok\n"
+        );
+        assert_eq!(
+            raw_skill_host_rpc(
+                socket_host_key,
+                &json!({"grant": socket_grant, "op": "delivered", "name": "a0-customer-form", "rel": "SKILL.md"}),
+            )
+            .expect("body delivered"),
+            b"ok\n"
+        );
+
+        fs::remove_file(&ref_path).expect("remove ref for socket read security");
+        std::os::unix::fs::symlink(&outside_secret, &ref_path).expect("symlink ref for read");
+        assert_eq!(
+            raw_skill_host_rpc(
+                socket_host_key,
+                &json!({"grant": socket_grant, "op": "read", "name": "a0-customer-form", "rel": "references/template.md"}),
+            )
+            .expect("ref read security"),
+            b"no\n"
+        );
+        fs::remove_file(&ref_path).expect("remove symlink ref after read");
+
+        fs::write(&ref_path, &oversized).expect("oversized ref for read");
+        assert_eq!(
+            raw_skill_host_rpc(
+                socket_host_key,
+                &json!({"grant": socket_grant, "op": "read", "name": "a0-customer-form", "rel": "references/template.md"}),
+            )
+            .expect("ref read capacity"),
+            b"no\n"
+        );
+
+        fs::write(&ref_path, form_ref).expect("restore ref before delivered security");
+        assert_eq!(
+            raw_skill_host_rpc(
+                socket_host_key,
+                &json!({"grant": socket_grant, "op": "read", "name": "a0-customer-form", "rel": "references/template.md"}),
+            )
+            .expect("ref read ok before security tamper"),
+            b"ok\n"
+        );
+        fs::remove_file(&ref_path).expect("remove ref before delivered symlink");
+        std::os::unix::fs::symlink(&outside_secret, &ref_path).expect("symlink ref for delivered");
+        assert_eq!(
+            raw_skill_host_rpc(
+                socket_host_key,
+                &json!({"grant": socket_grant, "op": "delivered", "name": "a0-customer-form", "rel": "references/template.md"}),
+            )
+            .expect("ref delivered security"),
+            b"no\n"
+        );
+        fs::remove_file(&ref_path).expect("remove symlink ref after delivered");
+
+        fs::write(&ref_path, form_ref).expect("restore ref before delivered capacity");
+        assert_eq!(
+            raw_skill_host_rpc(
+                socket_host_key,
+                &json!({"grant": socket_grant, "op": "read", "name": "a0-customer-form", "rel": "references/template.md"}),
+            )
+            .expect("ref read ok before capacity tamper"),
+            b"ok\n"
+        );
+        fs::write(&ref_path, &oversized).expect("oversized ref for delivered");
+        assert_eq!(
+            raw_skill_host_rpc(
+                socket_host_key,
+                &json!({"grant": socket_grant, "op": "delivered", "name": "a0-customer-form", "rel": "references/template.md"}),
+            )
+            .expect("ref delivered capacity"),
+            b"no\n"
+        );
+        fs::write(&ref_path, form_ref).expect("restore ref after delivered checks");
+
+        let events = socket_active.product_catalog_events();
+        for (op, reason) in [
+            (ProductSkillCatalogOpKind::Read, "excluded_security"),
+            (ProductSkillCatalogOpKind::Read, "excluded_capacity"),
+            (ProductSkillCatalogOpKind::Delivered, "excluded_security"),
+            (ProductSkillCatalogOpKind::Delivered, "excluded_capacity"),
+        ] {
+            assert!(
+                events.iter().any(|e| {
+                    e.op == op
+                        && e.outcome == ProductSkillCatalogOutcome::Denied
+                        && e.skill_id.as_deref() == Some("a0-customer-form")
+                        && e.file_kind == Some(ProductSkillCatalogFileKind::Reference)
+                        && e.reason == Some(reason)
+                }),
+                "missing event op={op:?} reason={reason}"
+            );
+        }
+        let obs = socket_active
+            .take_product_catalog_observation()
+            .expect("socket observation");
+        assert_eq!(obs.pending_read_count, 0);
+        assert!(!obs.unobservable);
+        assert!(obs.events.iter().any(|e| {
+            e.op == "delivered" && e.outcome == "denied" && e.reason == Some("excluded_security")
+        }));
+        assert!(obs.events.iter().any(|e| {
+            e.op == "delivered" && e.outcome == "denied" && e.reason == Some("excluded_capacity")
+        }));
+        drop(socket_active);
+    }
+
+    let over_cap_dir = tmp.root.join("over-cap-data");
+    fs::create_dir_all(&over_cap_dir).expect("over cap dir");
+    let over_cap_db = Arc::new(
+        DeskDb::open(
+            &over_cap_dir.join("agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open over cap db"),
+    );
+    let (over_cap_proj, _) = over_cap_db
+        .create_project(&json!({ "name": "OverCap", "path": ws_a.display().to_string() }))
+        .expect("over cap project");
+    let (over_cap_sess, _) = over_cap_db
+        .create_session(
+            &json!({
+                "projectId": over_cap_proj.id,
+                "role": "worker",
+                "title": "over-cap-4775",
+                "provider": "claude",
+                "cwd": ws_a.display().to_string(),
+                "permissionMode": "supervised",
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("over cap session");
+    let over_cap_approvals: Vec<Value> = (0..25)
+        .map(|i| {
+            json!({
+                "slug": format!("cap-skill-{i:02}"),
+                "source": ".agent-flow/skills",
+                "sha256": format!("sha256:{}", "a".repeat(64)),
+                "scope": "b".repeat(64)
+            })
+        })
+        .collect();
+    fs::write(
+        over_cap_dir.join("settings.json"),
+        serde_json::to_vec(&json!({
+            "projects": {
+                (&over_cap_proj.id): {
+                    "approvedSkills": over_cap_approvals,
+                    "approvedSkillsVersion": 1
+                }
+            }
+        }))
+        .expect("encode over cap settings"),
+    )
+    .expect("write over cap settings");
+    let over_cap_prep = prepare_session_turn_context_with_skill_mcp_options(
+        &over_cap_db,
+        &over_cap_dir,
+        &over_cap_sess,
+        &ws_a.display().to_string(),
+        "작업을 도와줘",
+        opts.clone(),
+    )
+    .await;
+    assert!(
+        over_cap_prep
+            .effective_prompt
+            .contains("reason=project_skills_excluded_capacity"),
+        "prompt={}",
+        over_cap_prep.effective_prompt
+    );
+    assert!(
+        over_cap_prep
+            .effective_prompt
+            .contains("approved project skills were excluded by size or count limits")
+    );
+    assert!(
+        !over_cap_prep
+            .effective_prompt
+            .contains("CUSTOMER_FORM_SECRET_4775")
+    );
+
+    let proj_snap = snap_a.project_catalog.as_ref().expect("project catalog");
+    let form_pin = proj_snap
+        .pins
+        .iter()
+        .find(|p| p.approval.slug == "a0-customer-form")
+        .expect("form pin");
+    persist_project_skill_exposures(
+        &data_dir,
+        &worker_sess.id,
+        "tok-4775",
+        &[ProjectSkillExposureSnapshot {
+            project_id: pid_a.clone(),
+            approval_version: proj_snap.binding.approval_version,
+            scope: proj_snap.binding.scope.clone(),
+            root_dev: proj_snap.binding.root_dev,
+            root_ino: proj_snap.binding.root_ino,
+            pin_version: form_pin.version.clone(),
+            tree_sha256: form_pin.tree_sha256.clone(),
+        }],
+    )
+    .expect("persist exposure");
+    assert!(!resume_token_needs_project_skill_reseed(
+        &db,
+        &data_dir,
+        &worker_sess.id,
+        Some(&pid_a),
+        "tok-4775",
+    ));
+
+    let (st, revoke_resp) = http_json_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "projects": {
+                (&pid_a): {
+                    "approvedSkills": [],
+                    "approvedSkillsVersion": 1
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{revoke_resp}");
+    assert!(resume_token_needs_project_skill_reseed(
+        &db,
+        &data_dir,
+        &worker_sess.id,
+        Some(&pid_a),
+        "tok-4775",
+    ));
+    assert_eq!(
+        two_active.read_product_catalog_file(
+            two_scope,
+            PROJECT_APPROVED_CATALOG_SOURCE,
+            "a0-customer-form",
+            "SKILL.md",
+        ),
+        Err(ProductSkillCatalogError::Revoked)
+    );
+
+    drop(two_active);
+    drop(prep_zero);
+    srv.shutdown().await;
+}

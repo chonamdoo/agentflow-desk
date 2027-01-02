@@ -11,6 +11,7 @@ public enum AppRoute: Hashable, Sendable {
     case runEvidence(cardId: String)
     case projectWork(projectId: String)
     case projectDiff(projectId: String)
+    case projectPermission(projectId: String)
     case projectSession(projectId: String, sessionId: String, projectName: String, initialTitle: String)
     case newProjectSession(projectId: String, projectName: String)
     case botThread(botId: String, botName: String, runId: String?)
@@ -26,6 +27,7 @@ public enum AppRoute: Hashable, Sendable {
     case workflowSettings
     case connectionSettings
     case deviceSettings
+    case permissionSettings
     case personalDevice
     case appUpdates
     case usage
@@ -40,13 +42,14 @@ public enum AppRoute: Hashable, Sendable {
         case .workflowSettings: .flow
         case .connectionSettings: .connectors
         case .deviceSettings: .device
+        case .permissionSettings: .permissions
         default: nil
         }
     }
 
     fileprivate var isSettings: Bool {
         switch self {
-        case .settings, .workflowSettings, .connectionSettings, .deviceSettings: true
+        case .settings, .workflowSettings, .connectionSettings, .deviceSettings, .permissionSettings: true
         default: false
         }
     }
@@ -338,7 +341,7 @@ public final class AppRouter {
         var include = true
         return path.filter { route in
             switch route {
-            case .projectWork(let id), .projectDiff(let id), .newProjectSession(let id, _):
+            case .projectWork(let id), .projectDiff(let id), .projectPermission(let id), .newProjectSession(let id, _):
                 include = ids.contains(id)
             case .projectSession(let id, _, _, _):
                 include = id.isEmpty || ids.contains(id)

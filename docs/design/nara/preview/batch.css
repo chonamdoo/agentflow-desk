@@ -1,0 +1,108 @@
+.bColumn,.bChat,.bInbox{min-width:0;min-height:0;display:flex;flex:1;flex-direction:column;border:none}
+.bInbox{width:100%;height:100%}
+.bPhone>.sidebar{position:absolute;z-index:9;inset:0 auto 0 0;width:min(304px,calc(100% - 56px))}
+.bPhone .lights{display:none}
+.bShade{position:absolute;inset:0;z-index:8;background:var(--scrim);border-radius:0}
+.bPhone .threadDock{width:100%;border:0}
+.bPhone .threadDock>.rail{flex:1;overflow:auto}
+.bDesk .threadDock{width:var(--sz-rail-max)}
+.bDesk .threadDock .rail:has(.threadSchedules,.threadWorkers) .threadRule>b{display:none}
+.bPhone .threadDock .threadRule>b{display:none}
+.threadWorkers .threadRule{justify-content:flex-start}
+.bLine,.bPair,.bEnd,.bActions,.bTabs,.bLimit{display:flex;align-items:center;gap:var(--s2u);min-width:0}
+.bPair,.bLimit{justify-content:space-between}
+.bEnd{justify-content:flex-end;flex-wrap:wrap}
+.bLine .avatar{width:26px;height:26px}
+.bChat article>.bLine{margin:20px 0 10px}
+.bChat article>p{margin-block:12px}
+.bMetrics{margin:20px 0;padding:4px 0;border-block:1px solid var(--line);font-size:14px}
+.bMetrics .bPair{padding:8px 0}
+.bMetrics b{font-weight:550;font-variant-numeric:tabular-nums}
+.bChat .mine{margin-top:28px}
+.bChat article>.mine:first-child{margin-top:0}
+.bChat small,.bWork small{font-size:13px;color:var(--fg3)}
+.bPhone article{width:calc(100% - 32px);padding:16px 0;font-size:15px}
+.bPhone .bChat{padding-bottom:10px}
+.bWork{min-width:0;overflow:auto;flex:1}
+.bMain{padding:48px 40px;max-width:910px;margin:auto;overflow-wrap:anywhere}
+.bMain h1{font-size:24px;margin:0;letter-spacing:-.04em}
+.bMain h2{font-size:19px}
+.bMain p,.bPaper p{color:var(--fg2);line-height:1.65}
+.bLimit,.bWarning{background:var(--ambs);padding:16px;border-radius:var(--r-md);margin:24px 0 32px}
+.bLimit button,.bStatus{flex:none}
+.bLimit p{margin-top:4px}
+.bGrid{display:grid;grid-template-columns:1fr 1fr;gap:32px}
+.bGrid>*{min-width:0}
+.bTabs{padding-bottom:12px;gap:4px}
+.bTask{width:100%;justify-content:space-between;min-height:54px;font-size:15px}
+.bTask+.bTask{margin-top:4px}
+.bStatus{font-size:13px;color:var(--fg3)}
+.bDetail,.bStack,.bPaper,.bTrial{display:flex;flex-direction:column;gap:16px}
+.bDetail{border-left:1px solid var(--line);padding-left:28px}
+.bDetail summary,.bWarning summary{padding:0;color:var(--fg2);margin-top:8px}
+.bDetail summary:before,.bWarning summary:before{content:'›';font-size:18px}
+.bDetail details[open] summary:before,.bWarning details[open] summary:before{transform:rotate(90deg)}
+.bTrial{max-width:680px;margin:0 auto;gap:22px}
+.bTrial>.bLine{border-top:1px solid var(--line);padding-top:22px;font-size:16px}
+.bTrial .nara-flw{padding:0}
+.bTrial .nara-flw li{min-height:46px;gap:10px;font-size:15px}
+.bTrial .nara-flw li:after{top:30px;height:32px}
+.bTrial .nara-flw span:first-of-type{flex:1;color:var(--fg)}
+.bTrial .nara-flw span+span{font-size:13px;color:var(--needs)}
+.bTrial em{font-style:normal;font-size:13px;color:var(--fg3)}
+.bActions{border-top:1px solid var(--line);padding-top:18px;flex-wrap:wrap}
+.bMenu{background:var(--s1);border-radius:var(--r-md);padding:6px}
+.bMenu button{width:100%}
+.bModal{max-width:min(450px,calc(100% - 24px));max-height:calc(100% - 32px);border:none;background:var(--card);color:var(--fg)}
+.bModal .inside{padding:0;background:inherit}
+.bPaper{padding:24px;gap:20px;overflow-wrap:anywhere}
+.bPaper .bWarning{margin:0}
+.bWarning p{margin-top:8px}
+.bSchedule{display:grid;gap:10px}
+.bPaper .bEnd{margin-top:6px}
+.bPaper button.outline,.bWork button.outline,.bChat button.outline{border:1px solid var(--edge)}
+.bDanger,.bDanger:hover{background:var(--failed);color:var(--bg);font-weight:600}
+.bPhone .bMain{padding:20px 16px}
+.bPhone .bGrid{display:block}
+.bPhone .bDetail{border:none;padding:0}
+.bPhone .bMain button,.bPhone .bPaper button{min-height:44px;padding-inline:8px}
+.bPhone .bMain h1{font-size:20px}
+.bPhone .bLimit{align-items:start;flex-direction:column;gap:4px;margin-block:16px}
+.bPhone .bLimit button{padding:0}
+.bPhone .bPaper{padding:18px}
+.bPhone .bTrial{gap:16px}
+.bPhone .bActions{gap:4px}
+.bPhone .bTrial .bPair small{font-size:12px}
+.bPhone .bTrial .nara-flw li{gap:7px}
+.bSummary{display:flex;align-items:center;justify-content:space-between;padding-block:16px 24px;color:var(--fg2);font-size:14px}
+.bScope>.bTabs{margin-top:14px;padding-bottom:4px;gap:4px}
+.bScope .bTabs button{flex:1;min-width:0;justify-content:center;white-space:nowrap}
+.bScope .threadWorkers>.row:not([data-status]),.bPast .threadWorkers>:not(.threadPrevious),.bNow .threadPrevious{display:none}
+.bScope .threadWorkers{border:0;margin-top:0;padding-top:6px}
+.bScope [role=tabpanel]>small{display:block;margin-top:8px}
+.bScope .threadAgentDetail>b{display:none}
+.bScope .threadAgentDetail{font-size:14px;padding-inline-start:44px}
+.bScope .threadPrevious .threadAgentDetail{margin-bottom:16px}
+.bModal{width:min(450px,calc(100% - 24px));box-shadow:var(--sh2);overflow:auto}
+.bModal .inside{height:auto;max-height:none}
+.bModal .bPaper{max-height:none}
+.bDesk:has(dialog[open])>.bColumn:not(:has(dialog)){filter:blur(2px)}
+.bPhone .bSummary small{font-size:12px}
+.bPhone .bTabs button{white-space:nowrap}
+.bPhone .bChat article>.bLine small{margin-left:auto}
+.bScope .threadWorkers button[data-status] .grow{display:flex;align-items:center;justify-content:space-between;gap:6px;flex:1}
+.bScope .threadWorkers button[data-status] .grow small{flex:none;white-space:nowrap;font-size:12px;margin:0}
+.bScope .threadWorkers button[data-status] .grow b{min-width:0;font-size:14px}
+.bScope .threadWorkers button[data-status]{gap:8px;min-height:50px}
+.bScope .threadWorkers button[data-status] .avatar{height:26px;width:26px}
+.bScope .threadWorkers button[data-status][aria-label^="이전 배포"]+.threadAgentDetail>b{display:block}
+.bPhone .bDetail .bMenu{margin-bottom:4px}
+.bPhone .sidebar .caption.between{height:auto;min-height:var(--hit);margin-block:4px}
+.bPhone .sidebar nav>button,.bPhone .sidebar .botGroup .caption button{min-height:var(--hit)}
+.bPhone .threadSchedules .threadEventBody[data-view=open]>.threadEvent:has(.eventSummary[title="검색 속도 점검"])+b,.bDesk .threadSchedules .threadEventBody[data-view=open]>.threadEvent:has(.eventSummary[title="검색 속도 점검"])+b{display:none}
+.bChat [data-part=input]{position:relative}
+.bChat .replyTargetWrap{position:static}
+.bChat .replyTargetMenu{inset-inline-start:56px;inset-block-end:calc(100% + var(--s2u))}
+.bChat:has(.skillStrip) .replyTargetMenu{inset-block-end:calc(100% + 56px)}
+.bPhone .bChat:has(.replyTargetMenu) .scroll{margin-block-end:272px}
+.bColumn .workspace>.bBehind{display:none}

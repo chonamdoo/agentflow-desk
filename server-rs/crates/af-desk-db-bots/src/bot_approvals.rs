@@ -1182,6 +1182,14 @@ impl BotsDb<'_> {
         &self,
         input: &CreateLiveSessionQuestionInput<'_>,
     ) -> Result<(LiveSessionQuestionCreated, i64), DbError> {
+        self.create_live_session_user_question_unless_closed(input, || false)
+    }
+
+    pub fn create_live_session_user_question_unless_closed(
+        &self,
+        input: &CreateLiveSessionQuestionInput<'_>,
+        is_closed: impl FnOnce() -> bool,
+    ) -> Result<(LiveSessionQuestionCreated, i64), DbError> {
         let sid = validate_request_identifier(input.session_id, "session_id")?;
         let tid = validate_request_identifier(input.turn_id, "turn_id")?;
         let req_id = validate_request_identifier(input.request_id, "requestId")?;
@@ -1253,6 +1261,12 @@ impl BotsDb<'_> {
             return Err(DbError::Conflict {
                 code: "turn_not_active",
                 message: format!("Turn {tid} is not active"),
+            });
+        }
+        if is_closed() {
+            return Err(DbError::Conflict {
+                code: "turn_not_active",
+                message: format!("Turn {tid} is already closing"),
             });
         }
 
@@ -1467,6 +1481,19 @@ impl BotsDb<'_> {
         request_id: Option<&str>,
         reason: &str,
     ) -> Result<Vec<String>, DbError> {
+        self.expire_live_session_questions_matching(session_id, turn_id, request_id, reason, |_| {
+            true
+        })
+    }
+
+    pub fn expire_live_session_questions_matching(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        request_id: Option<&str>,
+        reason: &str,
+        includes: impl Fn(&str) -> bool,
+    ) -> Result<Vec<String>, DbError> {
         let sid = session_id.trim();
         let tid = turn_id.trim();
         if sid.is_empty() || tid.is_empty() {
@@ -1477,7 +1504,7 @@ impl BotsDb<'_> {
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let rows = if let Some(req_id) = request_id {
+        let mut rows = if let Some(req_id) = request_id {
             let mut stmt = tx.prepare(
                 "SELECT inbox_items.session_id, items.turn_id, inbox_items.id, items.id, \
                         items.thread_id, inbox_items.request_id, items.data \
@@ -1519,6 +1546,7 @@ impl BotsDb<'_> {
                 .collect::<Result<Vec<_>, _>>()?
         };
 
+        rows.retain(|row| includes(&row.inbox_id));
         let expired_req_ids =
             expire_open_live_question_rows_on_tx(&tx, rows, reason, self.deps.get_inbox_item)?;
         tx.commit()?;

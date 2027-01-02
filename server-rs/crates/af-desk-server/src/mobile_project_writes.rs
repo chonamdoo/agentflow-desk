@@ -428,7 +428,7 @@ pub const MOBILE_WRITE_ROUTE_POLICIES: &[MobileWriteRoutePolicy] = &[
     write_policy(
         "/api/setup/**",
         "/api/setup/claude-sdk/install",
-        MobileWriteScopePolicy::DeniedWhenProjectScoped,
+        MobileWriteScopePolicy::DeniedForMobile,
     ),
     write_policy(
         "/api/oncall/**",

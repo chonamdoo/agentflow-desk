@@ -249,8 +249,8 @@ export const ApprovalRequestItem = z.object({
   requestId: Id,
   action: ApprovalAction,
   title: z.string(),
-  /** Why this was flagged as risky. */
   reason: z.string().optional(),
+  securityWarning: z.string().optional(),
   command: z.string().optional(),
   cwd: z.string().optional(),
   paths: z.array(z.string()).optional(),

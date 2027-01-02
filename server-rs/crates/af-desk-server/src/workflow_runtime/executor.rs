@@ -106,6 +106,9 @@ impl WorkflowStepRunner for RealBotWorkflowStepRunner {
             let goal: Value = serde_json::from_str(&request.goal_json).map_err(|_| {
                 WorkflowStepRunError::deterministic("workflow_goal_invalid", "Invalid handoff goal")
             })?;
+            if matches!(goal["kind"].as_str(), Some("code" | "bounded_repair")) {
+                return super::links::run(&self.runtime, request, &goal).await;
+            }
             if goal["kind"] == "bot_turn" {
                 return super::model::run_live(&self.runtime, request, &goal).await;
             }
@@ -613,8 +616,9 @@ impl WorkflowExecutor {
         })
         .await?;
 
-        let bot_turn = serde_json::from_str::<Value>(&claimed.goal_json)
-            .is_ok_and(|goal| goal["kind"] == "bot_turn");
+        let goal = serde_json::from_str::<Value>(&claimed.goal_json).unwrap_or_default();
+        let step_kind = goal["kind"].as_str();
+        let server_step = matches!(step_kind, Some("bot_turn" | "code" | "bounded_repair"));
         let db_meta = Arc::clone(&self.db);
         let bot_id_skills = claimed.bot_id.clone();
         let workflow_id_skills = claimed.workflow_id.clone();
@@ -718,7 +722,7 @@ impl WorkflowExecutor {
                     self.runner.execute_step(&step_req),
                 ) => match timed {
                     Ok(res) => res.and_then(|out| {
-                        out.validate_for_claim(expected_kind, claimed.claim.generation)
+                        out.validate_for_step(expected_kind, claimed.claim.generation, step_kind)
                     }),
                     Err(_) => Err(WorkflowStepRunError::uncertain(
                         "turn_timeout",
@@ -731,7 +735,7 @@ impl WorkflowExecutor {
         let finish_now = now_millis().max(req.now_ms);
         match runner_res {
             Ok(valid) => {
-                let output_with_skills = if bot_turn {
+                let output_with_skills = if server_step {
                     valid.output
                 } else {
                     WorkflowRuntimeGate::inject_skill_audit_into_output(valid.output, &skill_audit)
@@ -761,11 +765,18 @@ impl WorkflowExecutor {
                         Ok(outcome)
                     }
                     Err(err) => {
+                        let (code, uncertain_dispatch) = match &err {
+                            DbError::InvalidInput {
+                                code: "links_check_error",
+                                ..
+                            } => ("links_check_error", false),
+                            _ => ("workflow_finish_failed", true),
+                        };
                         let fail_input = FailWorkflowModelHandoffInput {
                             claim_id: claimed.claim.claim_id.clone(),
                             lease_owner: self.lease_owner.clone(),
-                            error_code: "workflow_finish_failed".to_string(),
-                            uncertain_dispatch: true,
+                            error_code: code.into(),
+                            uncertain_dispatch,
                             is_recovery: false,
                             now_ms: now_millis().max(finish_now),
                         };

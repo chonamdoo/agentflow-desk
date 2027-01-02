@@ -5,11 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::*;
 use crate::providers::drivers::resolve_binary_for_name;
 
-const PROVIDERS: [SupportedProvider; 3] = [
-    SupportedProvider::Claude,
-    SupportedProvider::Codex,
-    SupportedProvider::Agy,
-];
+const PROVIDERS: [SupportedProvider; 4] = SupportedProvider::ALL;
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -46,7 +42,7 @@ fn marker_script(marker: &Path) -> String {
 }
 
 fn working_cli_script() -> String {
-    "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '9.9.9'; exit 0; fi\nif [ \"$1\" = \"auth\" ]; then echo '{\"loggedIn\":true,\"authMethod\":\"oauth\"}'; exit 0; fi\necho 'Logged in using ChatGPT'\nexit 0\n".to_string()
+    "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '9.9.9'; exit 0; fi\nif [ \"$1\" = \"auth\" ]; then echo '{\"loggedIn\":true,\"authMethod\":\"oauth\"}'; exit 0; fi\nif [ \"$1\" = \"whoami\" ]; then echo '{\"isAuthenticated\":true,\"authMethod\":\"oauth\",\"email\":\"dev@example.com\"}'; exit 0; fi\necho 'Logged in using ChatGPT'\nexit 0\n".to_string()
 }
 
 fn sh_shim(marker: &Path, package: &str) -> String {

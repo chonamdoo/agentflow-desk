@@ -807,6 +807,7 @@ public struct NaraRow<Leading: View>: View {
 
 public enum NaraNoteTone: Sendable, Equatable {
     case neutral
+    case warning
     case failed
     case offline
 }
@@ -876,11 +877,12 @@ public struct NaraNote: View {
                 .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd, alignment: .leading)
         } else {
             let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+            let borderColor = tone == .warning ? palette.amb.opacity(0.45) : palette.line
             row(palette: palette)
                 .padding(AgentFlowSpace.u3)
                 .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd, alignment: .leading)
                 .background(shape.fill(palette.s1))
-                .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+                .overlay(shape.strokeBorder(borderColor, lineWidth: AgentFlowBorder.hairline))
         }
     }
 
@@ -888,12 +890,22 @@ public struct NaraNote: View {
         let isFlat = isEmbedded || tone == .neutral
         let iconSize = isFlat ? AgentFlowComponentSize.iconMd : AgentFlowComponentSize.iconLg
         let gap = isFlat ? AgentFlowSpace.u2 : AgentFlowSpace.u3
-        let flatTitleColor = tone == .failed ? palette.failed : palette.fg2
+        let flatTitleColor: Color = switch tone {
+        case .failed: palette.failed
+        case .warning: palette.amb
+        case .neutral, .offline: palette.fg2
+        }
+        let iconName = systemImage ?? ((tone == .failed || tone == .warning) ? "exclamationmark.triangle" : "info.circle")
+        let iconColor: Color = switch tone {
+        case .failed: palette.failed
+        case .warning: palette.amb
+        case .neutral, .offline: palette.fg3
+        }
         return HStack(spacing: AgentFlowSpace.u2) {
             HStack(alignment: .top, spacing: gap) {
-                Image(systemName: systemImage ?? (tone == .failed ? "exclamationmark.triangle" : "info.circle"))
+                Image(systemName: iconName)
                     .font(.system(size: AgentFlowComponentSize.iconMd, weight: isFlat ? .regular : .semibold))
-                    .foregroundStyle(tone == .failed ? palette.failed : palette.fg3)
+                    .foregroundStyle(iconColor)
                     .frame(width: iconSize, height: iconSize)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {

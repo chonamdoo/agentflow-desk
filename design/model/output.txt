@@ -134,27 +134,71 @@ run 의 review-job 소유 끔(job 주인마다 셈, max_parallel 1) 상태    11
     기대 성질 I14: 나옴
 모델 15 변이 검출: 10 / 10
 
-== 모델 16: E-Stop 단일 원자 트랜잭션·롤백·커밋 후 독립 깨움·재기동 복원 ==
-설계(모든 장치 켬)                                  상태      187  전이       343  반례 0
+== 모델 16: 레거시 E-Stop 이행·복원 세대 원자 트랜잭션·롤백·재기동 무정지 보장 ==
+설계(모든 장치 켬)                                  상태      123  전이       241  반례 0
     성질별 반례 수: I15=0 I16=0 I17=0 I18=0 I19=0 I20=0 I21=0 I22=0 L3=0 L4=0 L5=0 C=0  순환=0
 -- 변이: 지정한 성질의 반례가 나와야 한다
-E-Stop 트랜잭션과 대기 승인 만료 분리(분리 트랜잭션 결함)         상태      181  전이       334  반례: I22
+세대 무효화 트랜잭션과 대기 승인 만료 분리(분리 트랜잭션 결함)         상태      119  전이       235  반례: I22
     기대 성질 I22: 나옴
-E-Stop DB 트랜잭션 롤백 끔(부분 커밋·허위 성공 결함)          상태      187  전이       343  반례: I20
+이행·복원 DB 트랜잭션 롤백 끔(부분 커밋·허위 성공 결함)           상태      123  전이       241  반례: I20
     기대 성질 I20: 나옴
-후속 정리 오류 시 커밋된 만료 대기자 깨움 생략                  상태      257  전이       458  반례: L5
+후속 정리 오류 시 커밋된 만료 대기자 깨움 생략                  상태      130  전이       250  반례: L5
     기대 성질 L5: 나옴
-서버 재기동 시 영속 E-Stop 복원 끔                      상태      117  전이       234  반례: I21
+서버 재기동 시 레거시 E-Stop 재수화(폐기 위반)               상태      109  전이       221  반례: I21
     기대 성질 I21: 나옴
-도구 승인 수락 시 E-Stop 게이트 끔                      상태      187  전이       365  반례: I17
+도구 승인 수락 시 세대 게이트 끔                          상태      123  전이       255  반례: I17
     기대 성질 I17: 나옴
-도구 승인 소비 직전 에포크 펜스 끔                         상태      181  전이       334  반례: I18, I19, L5
+도구 승인 소비 직전 세대 펜스 끔                          상태      118  전이       232  반례: I18, I19, L5
     기대 성질 I18,I19: 나옴
-턴 실행 경계 에포크 펜스 끔                             상태      187  전이       343  반례: I15, I16, L5
+턴 실행 경계 세대 펜스 끔                              상태      122  전이       238  반례: I15, I16
     기대 성질 I15,I16: 나옴
 모델 16 변이 검출: 7 / 7
 
-개별 자식 멈춤 #1747  경로 25344  반례 0
+== #5237 E-Stop 전면 폐기: 2단계 부팅 이행·복원 정화·410 계약 모델 ==
+설계(7대 안전 불변식 + 2단계 저장 + 복원 스테이징 분리 + 410 폐기 응답) 상태      369  전이       654  반례 0
+    성질별 반례 수: M1=0 M2=0 M3=0 M4=0 M5=0 M6=0 M_OVR=0 M_STG=0 R1=0  순환=0
+  도달 active_db_migrated_and_chat_open
+  도달 explicit_false_override_preserved_on_active_migration
+  도달 clean_db_boot_preserves_state_and_epoch
+  도달 legacy_estopped_room_unlocked_on_clean_db
+  도달 migration_failure_rolls_back_without_false
+  도달 retired_write_api_returns_410
+  도달 restore_active_backup_sanitized_epoch_bumped
+  도달 restore_live_active_backup_clean_sanitized
+  도달 restore_clean_backup_still_bumps_epoch
+  도달 restore_crash_live_clean_keeps_only_automations_off
+  도달 restore_crash_live_active_retires_on_next_boot
+#5237 이행 도달 가능성: 11 / 11
+F1 부팅 이행보다 턴 수리 선실행(migrate.rs:874)          상태      369  전이       678  반례: M2
+F2 복원 정화가 estop=1 재기록(host_adopt.rs)         상태      345  전이       630  반례: M1
+복원 병합에서 live=1 값 무시(live=1, backup=0)        상태      353  전이       638  반례: M1
+F6 정상/활성 복원 세대 증가 누락                         상태      337  전이       622  반례: M3
+복원 스테이징 실패 시 라이브 settings.json 오염            상태      337  전이       654  반례: M_STG
+복원 교체 순서 역전(DB rename 먼저 → settings.json 쓰기 실패) 상태      233  전이       422  반례: M2
+F3 estopped/active 봇을 active로 유지             상태      369  전이       700  반례: M2
+F4 숫자 1만 인식(true/on 누락)                      상태      357  전이       610  반례: M1, M2
+automation_schedules.enabled_override=true 정리 누락 상태      369  전이       697  반례: M2
+automation_schedules.enabled_override=false를 NULL로 초기화 상태      338  전이       575  반례: M_OVR
+2단계 순서 역전(DB 먼저 삭제 → settings.json 쓰기 실패)    상태      317  전이       568  반례: M2
+settings.automations.enabled=false 저장 누락     상태      337  전이       636  반례: M2, M4
+팩토리 autonomy_mode assisted 하향 누락             상태      369  전이       700  반례: M2
+대기 한도 재개·재시작 이어 하기·핸드오프 만료 누락                상태      369  전이       700  반례: M2
+실행 중 턴 policy_stop 종결 누락(migrate.rs:874 재예약) 상태      369  전이       660  반례: M2
+F5 팩토리를 kill-switch로 정지(af abort 발사)         상태      167  전이       280  반례: M6
+pm_swarm_slices 행 삭제(대기 요청 Open)             상태      369  전이       700  반례: M2
+F7 ESTOPPED 방 영구 잠금 방치                       상태      185  전이       282  반례: M1
+이행/복원 실패 시 status.estop=false 허위 보고          상태      287  전이       654  반례: M5
+이행 완료 전 status.estop=false 조기 노출             상태      369  전이       704  반례: M5
+F8 폐기 POST /api/bots/estop 200 수락            상태      221  전이       404  반례: R1
+estop_epoch 0으로 초기화                          상태       65  전이       102  반례: M3
+깨끗한 estop=0 DB에 이행을 잘못 적용                    상태      225  전이       386  반례: M4
+깨끗한 estop=0 DB에서 pending_auto를 잘못 만료         상태      225  전이       386  반례: M4
+깨끗한 estop=0 DB에서 override=false를 잘못 삭제       상태      225  전이       386  반례: M4
+깨끗한 estop=0 DB에서 자동화를 잘못 끔(복원 크래시 예외 밖)      상태      229  전이       406  반례: M4
+live=0 복원 교체 크래시에서 라이브 DB까지 변경               상태      361  전이       614  반례: M4
+#5237 이행 변이 검출: 27 / 27
+
+개별 자식 멈춤 #1747  경로 38016  반례 0
   StreamOnly -> unauthorized
   ParentBlind -> unauthorized
   StaleIdentity -> unauthorized
@@ -238,27 +282,27 @@ E-Stop DB 트랜잭션 롤백 끔(부분 커밋·허위 성공 결함)          
 웹 봇 대화 중단 변이 검출: 22 / 22
 
 == D22: 대표 PM 중단·자식 회수·조정 주체 잠금 모델 ==
-설계(D22 abort/reaping)                        상태      965  전이      2028  반례 0
+설계(D22 abort/reaping)                        상태      333  전이       626  반례 0
     성질별 반례 수: D22A1=0 D22A2=0 D22A3=0 D22A4=0 D22A5=0 D22A6=0 D22A7=0 D22A8=0 D22A9=0 L_D22A=0  순환=0
   도달 native_child_reaped_on_cancel
   도달 desk_child_reaped_on_cancel
   도달 turn_unknown_reached
-  도달 idle_estop_denied
+  도달 unknown_mode_denied
   도달 coding_run_done_reported
   도달 class_b_off_blocks_desk
 D22 abort 도달 가능성: 6 / 6
-이중 조정 자식 시작                                  상태      965  전이      2044  반례: D22A1
-네이티브 자식 실행 중 중단 완료 처리                        상태      965  전이      2076  반례: D22A2
-Desk 자식 실행 중 중단 완료 처리                        상태      965  전이      2076  반례: D22A2
-대기 Desk 자식 취소 누락                             상태      965  전이      1980  반례: L_D22A
-취소 후 다른 조정 주체 전환                             상태      965  전이      2748  반례: D22A3
-자식 종료를 run.done으로 위장                         상태      965  전이      2084  반례: D22A4
-PM 취소로 코딩 run 중단                             상태      965  전이      2160  반례: D22A5
-취소·미확인 요청 자동 재시작                             상태      965  전이      2144  반례: D22A6
-이전 세대 늦은 응답 수락                               상태      965  전이      2028  반례: D22A6
-미확인 모드에서 자식 시작                               상태     1185  전이      2468  반례: D22A7
-Class B 끔 상태에서 Desk 시작                       상태     1075  전이      2264  반례: D22A8
-중단 불가 네이티브 허용                                상태     1075  전이      2248  반례: D22A9
+이중 조정 자식 시작                                  상태      333  전이       634  반례: D22A1
+네이티브 자식 실행 중 중단 완료 처리                        상태      333  전이       642  반례: D22A2
+Desk 자식 실행 중 중단 완료 처리                        상태      333  전이       642  반례: D22A2
+대기 Desk 자식 취소 누락                             상태      333  전이       610  반례: L_D22A
+취소 후 다른 조정 주체 전환                             상태      333  전이       850  반례: D22A3
+자식 종료를 run.done으로 위장                         상태      333  전이       646  반례: D22A4
+PM 취소로 코딩 run 중단                             상태      333  전이       670  반례: D22A5
+취소·미확인 요청 자동 재시작                             상태      333  전이       682  반례: D22A6
+이전 세대 늦은 응답 수락                               상태      245  전이       478  반례: D22A6
+미확인 모드에서 자식 시작                               상태      409  전이       766  반례: D22A7
+Class B 끔 상태에서 Desk 시작                       상태      371  전이       704  반례: D22A8
+중단 불가 네이티브 허용                                상태      371  전이       696  반례: D22A9
 D22 abort 변이 검출: 12 / 12
 
 == 모델 17: encrypted-remote 연결 전환·재연결 중단·티켓 복구·철회 ==
@@ -294,9 +338,18 @@ agy 취소 대기 승인 #4187  경로 588  반례 0
   SendAllowOnCancelRace -> late_allow_sent
   SendConsumedAllowOnCancel -> late_allow_sent
   SendCancelWithoutSessionId -> unauth_cancel_notify
-  RecordQueuedAfterStop -> db_pending_left
+  SkipWaiterDrain -> db_pending_left
   ExpireBlocksWaiterDrain -> publish_lock_deadlock
 agy 취소 대기 승인 변이 검출: 14 / 14
+정지 후 승인 복구 #5060  상태 238  반례 0
+  SkipNoAttemptSettlement -> missing_settlement
+  SkipFinalTurnEndSweep -> db_pending_left
+  SkipMarkClosed -> db_pending_left
+  SkipBusyRecovery -> missing_settlement
+  ReplySettledBeforeRecovery -> settled_without_commit
+  AllowOldRecoveryToExpireRetry -> cross_attempt_approval_expire
+  TreatFailureAsSettled -> settled_without_commit
+정지 후 승인 복구 변이 검출: 7 / 7
 
 Grok ACP 취소 #4946  경로 4065  반례 0
   LeaveApprovalRowPending -> approval_row_pending
@@ -319,28 +372,26 @@ Grok ACP 취소 #4946  경로 4065  반례 0
   ReportCancelAsSuccess -> cancel_reported_as_success
 Grok ACP 취소 변이 검출: 18 / 18
 == 대화 정지 #4952: 정지 저장 순서와 재시작 뒤 자동 이어 하기 ==
-설계(정지를 먼저 저장)                                상태     4339  전이     15983  반례 0
+설계(정지를 먼저 저장)                                상태     3435  전이     12362  반례 0
     성질별 반례 수:   순환=0
 -- 변이: 지정한 성질의 반례가 나와야 한다
-실행을 끊은 뒤에 정지를 저장                             상태     5907  전이     21399  반례: S1
+실행을 끊은 뒤에 정지를 저장                             상태     4759  전이     16892  반례: S1
     성질별 반례 수: S1=1  순환=0
-실행을 끊은 뒤에 비상 정지를 저장                          상태     5553  전이     20188  반례: S1
+이어 하기를 기다리는 동안의 정지를 빠뜨림                      상태     4863  전이     16964  반례: S1
     성질별 반례 수: S1=1  순환=0
-이어 하기를 기다리는 동안의 정지를 빠뜨림                      상태     6163  전이     21893  반례: S1
-    성질별 반례 수: S1=1  순환=0
-PM이 연 대화가 부모의 정지를 따르지 않음                     상태     3509  전이     13172  반례: S2
+PM이 연 대화가 부모의 정지를 따르지 않음                     상태     2385  전이      9076  반례: S2
     성질별 반례 수: S2=1  순환=0
-작업까지 정지했는데 작업에 적지 않음                         상태     4840  전이     18584  반례: S2
+작업까지 정지했는데 작업에 적지 않음                         상태     3855  전이     14481  반례: S2
     성질별 반례 수: S2=1  순환=0
-저장에 실패하면 실행을 끊지 않음                           상태     3985  전이     14829  반례: S3
-    성질별 반례 수: S3=196  순환=0
-이전 실행이 끝났는지 보지 않음                            상태     4339  전이     16463  반례: S4
+저장에 실패하면 실행을 끊지 않음                           상태     3083  전이     11212  반례: S3
+    성질별 반례 수: S3=194  순환=0
+이전 실행이 끝났는지 보지 않음                            상태     3435  전이     12722  반례: S4
     성질별 반례 수: S4=1  순환=0
-시작 횟수를 보지 않음                                 상태     4507  전이     16727  반례: S5
+시작 횟수를 보지 않음                                 상태     3539  전이     12850  반례: S5
     성질별 반례 수: S5=1  순환=0
-다시 켜질 때 횟수를 0으로 돌림                           상태     4993  전이     18230  반례: S5
+다시 켜질 때 횟수를 0으로 돌림                           상태     3998  전이     14275  반례: S5
     성질별 반례 수: S5=1  순환=0
-PM의 답만 멈췄는데 작업도 잇지 않음                        상태     4339  전이     15728  반례: S6
+PM의 답만 멈췄는데 작업도 잇지 않음                        상태     3435  전이     12107  반례: S6
     성질별 반례 수: S6=136  순환=0
 
 == #4835: 팀 전체 멈춤과 남은 수 확인 모델 ==
@@ -388,6 +439,14 @@ PM의 답만 멈췄는데 작업도 잇지 않음                        상태 
   WaitForMemberForever -> L_TS
   LeaveItemsRunning -> L_TS
 팀 전체 멈춤 변이 검출: 24 / 24
+budget stop WholeSession: 3 counterexamples
+budget stop DropQueue: 5 counterexamples
+budget stop LeaveOldCard: 3 counterexamples
+budget stop LateMark: 4 counterexamples
+budget stop SplitClose: 1 counterexamples
+budget stop: 0 counterexamples, 5/5 mutations
+budget stop / resume: 12 schedules
+work pause / resume: 108 schedules, 0 counterexamples, 3/3 mutations
 
 == #4989: 멈춤 기록, 다시 켜기, 다시 확인하기 모델 ==
 멈춤 확인 모델  상태 181  전이 404  반례 0  순환 0
@@ -407,9 +466,13 @@ PM의 답만 멈췄는데 작업도 잇지 않음                        상태 
   NoCheckAgain -> L_SC
 멈춤 확인 변이 검출: 8 / 8
 
-워크플로 취소 중단 모델 [27781751(Opus1 부팅조회경쟁)]  상태 29  전이 47  반례 3  기대일치 예
+워크플로 취소 중단 모델 [27781751(Opus1 부팅조회경쟁)]  상태 26  전이 38  반례 3  기대일치 예
 워크플로 취소 중단 모델 [27781751(Opus2 외부중단)]  상태 1  전이 1  반례 1  기대일치 예
-워크플로 취소 중단 모델 [27781751(Opus3 시작실패)]  상태 58  전이 107  반례 3  기대일치 예
+워크플로 취소 중단 모델 [27781751(Opus3 시작실패)]  상태 50  전이 83  반례 3  기대일치 예
+워크플로 취소 중단 모델 [5251(종결워크플로 잔존위임)]  상태 7  전이 6  반례 2  기대일치 예
+워크플로 취소 중단 모델 [5251(af_abort 타임아웃 영구실패)]  상태 6  전이 8  반례 1  기대일치 예
+워크플로 취소 중단 모델 [5253-R1(Opus M1 폴러 종결 고아위임 abort 누락)]  상태 10  전이 10  반례 1  기대일치 예
+워크플로 취소 중단 모델 [5253-R1(Opus M1 늦은 af start 종결워크플로 abort 누락)]  상태 11  전이 12  반례 2  기대일치 예
   변이 [원자적 취소 끔 + 조회 재확인 끔] -> 검출 (기대 L_WCA_abort_stuck)
   변이 [부팅 회수 범위 확대(Opus2)] -> 검출 (기대 WCA2)
   변이 [시작 불확정 실패 조회 끔(Opus3a)] -> 검출 (기대 L_WCA_abort_stuck)
@@ -419,6 +482,15 @@ PM의 답만 멈췄는데 작업도 잇지 않음                        상태 
   변이 [unknown 재바인딩 끔] -> 검출 (기대 L_WCA_abort_stuck)
   변이 [실행ID 있어도 unknown 덮음] -> 검출 (기대 L_WCA_abort_stuck)
   변이 [실행ID 저장 오류 때 중단 안 함] -> 검출 (기대 L_WCA_abort_stuck)
+  변이 [종결 워크플로 상태 덮어씀(#5253A)] -> 검출 (기대 WCA4)
+  변이 [종결 워크플로 잔존위임 미정리(#5253A)] -> 검출 (기대 L_WCA_terminal_residual_stuck)
+  변이 [타임아웃 즉시 영구실패(#5253B)] -> 검출 (기대 WCA5)
+  변이 [부팅 시 타임아웃 pending 미재시도(#5253B)] -> 검출 (기대 L_WCA_abort_stuck)
+  변이 [타임아웃 재시도 상한 끔(#5253B)] -> 검출 (기대 WCA6)
+  변이 [폴러 고아 위임 abort 끔(#5253 M1)] -> 검출 (기대 L_WCA_abort_stuck)
+  변이 [늦은 af start 종결워크플로 abort 끔(#5253 M1)] -> 검출 (기대 L_WCA_abort_stuck)
+  변이 [failed 재진입 허용(#5253 Neon M2)] -> 검출 (기대 WCA6)
+  변이 [종결 워크플로 검증된 늦은 run.done 오중단(#5253 R3 Neon M1)] -> 검출 (기대 WCA2)
 워크플로 취소 중단 모델 [수정(일반실행)]  상태 16  전이 17  반례 0  기대일치 예
 워크플로 취소 중단 모델 [수정(시작중)]  상태 41  전이 58  반례 0  기대일치 예
 워크플로 취소 중단 모델 [수정(NEEDS_YOU)]  상태 22  전이 24  반례 0  기대일치 예
@@ -426,5 +498,32 @@ PM의 답만 멈췄는데 작업도 잇지 않음                        상태 
 워크플로 취소 중단 모델 [수정(부팅·취소 조회경쟁)]  상태 54  전이 77  반례 0  기대일치 예
 워크플로 취소 중단 모델 [수정(조회·시작경쟁)]  상태 53  전이 98  반례 0  기대일치 예
 워크플로 취소 중단 모델 [수정(외부중단)]  상태 2  전이 1  반례 0  기대일치 예
+워크플로 취소 중단 모델 [수정(종결SUCCEEDED+잔존위임)]  상태 8  전이 10  반례 0  기대일치 예
+워크플로 취소 중단 모델 [수정(종결FAILED+잔존위임)]  상태 8  전이 10  반례 0  기대일치 예
+워크플로 취소 중단 모델 [수정(타임아웃 유한재시도·부팅복구)]  상태 25  전이 32  반례 0  기대일치 예
+워크플로 취소 중단 모델 [수정(늦은 af start 종결SUCCEEDED)]  상태 22  전이 28  반례 0  기대일치 예
+워크플로 취소 중단 모델 [수정(늦은 af start 종결FAILED)]  상태 22  전이 28  반례 0  기대일치 예
+워크플로 취소 중단 모델 [수정(종결SUCCEEDED+늦은 run.done)]  상태 5  전이 5  반례 0  기대일치 예
+워크플로 취소 중단 모델 [수정(종결FAILED+늦은 run.done)]  상태 5  전이 5  반례 0  기대일치 예
+
+=== U18 시범 실행 중단·재시작·세대·단일 소비 모델 (workflow_trial_stop) ===
+  설계(보호 14종 모두 켬): 상태 2811개, 전이 4263개, 반례 0건, 순환 없음
+  변이 [취소 전 확인 끔(WTS1)] -> 검출 (기대 WTS1)
+  변이 [호출·시도 예약 상한 끔(WTS2)] -> 검출 (기대 WTS2)
+  변이 [외부 효과 차단 끔(WTS2)] -> 검출 (기대 WTS2)
+  변이 [generation 비교 끔(WTS3)] -> 검출 (기대 WTS3)
+  변이 [조건 충족 즉시 종료 끔(WTS4)] -> 검출 (기대 WTS4)
+  변이 [영수증 해시·만료·단일 소비 끔(WTS5)] -> 검출 (기대 WTS5)
+  변이 [재시작 시 interrupted 전환 끔(WTS6)] -> 검출 (기대 WTS6)
+  변이 [비상 정지 감시 끔(WTS7)] -> 검출 (기대 WTS7)
+  변이 [일시정지 감시 끔(WTS8)] -> 검출 (기대 WTS8)
+  변이 [정책 변경 감시 끔(WTS9)] -> 검출 (기대 WTS9)
+  변이 [기한 만료 감시 끔(WTS10)] -> 검출 (기대 WTS10)
+  변이 [확인 입력 검사 끔(WTS11)] -> 검출 (기대 WTS11)
+  변이 [실행 중 제안 비활성 취소 끔(WTS12)] -> 검출 (기대 WTS12)
+  변이 [제안 비활성 검사 끔(WTS12)] -> 검출 (기대 WTS12)
+  변이 검출: 14 / 14
+U18 bounded_repair 상태 69개, 반례 0건, 변이 검출 21/21
+U18 effect_send 상태 95개, 반례 0건, 변이 검출 11/11
 
 결과: 기대대로

@@ -62,6 +62,15 @@ impl DeskDb {
             .create_live_session_user_question_unless_estopped(input)
     }
 
+    pub fn create_live_session_user_question_unless_closed(
+        &self,
+        input: &CreateLiveSessionQuestionInput<'_>,
+        is_closed: impl FnOnce() -> bool,
+    ) -> Result<(LiveSessionQuestionCreated, i64), DbError> {
+        self.bots()
+            .create_live_session_user_question_unless_closed(input, is_closed)
+    }
+
     pub fn consume_settled_live_session_question(
         &self,
         input: &ConsumeLiveSessionQuestionInput<'_>,
@@ -78,6 +87,19 @@ impl DeskDb {
     ) -> Result<Vec<String>, DbError> {
         self.bots()
             .expire_live_session_questions(session_id, turn_id, request_id, reason)
+    }
+
+    pub fn expire_live_session_questions_matching(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        request_id: Option<&str>,
+        reason: &str,
+        includes: impl Fn(&str) -> bool,
+    ) -> Result<Vec<String>, DbError> {
+        self.bots().expire_live_session_questions_matching(
+            session_id, turn_id, request_id, reason, includes,
+        )
     }
 
     pub fn expire_orphaned_live_session_questions_on_boot(

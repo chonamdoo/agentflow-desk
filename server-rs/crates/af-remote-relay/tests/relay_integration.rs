@@ -1242,3 +1242,87 @@ async fn rejects_absolute_uri_and_connect_method() {
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn default_config_forwards_4mib_response_burst_without_disconnecting_host() {
+    let (kp, pubkey) = make_ed25519_keypair();
+    let mut allowlist = HashMap::new();
+    allowlist.insert("host-1".to_string(), pubkey);
+    let max_payload = DEFAULT_MAX_FRAME_BYTES - RELAY_ENVELOPE_HEADER_LEN;
+    let server = RelayServer::start(dev_ed25519_config(allowlist))
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+
+    let mut host = connect_ws(addr, "/v1/relay/host").await;
+    auth_host_ed25519(&mut host, "host-1", &kp, false)
+        .await
+        .unwrap();
+
+    let mut client = connect_ws(addr, "/v1/relay/client").await;
+    auth_client(
+        &mut client,
+        "host-1",
+        "s-burst-4m",
+        "c-burst-4m",
+        test_client_ticket("host-1", "s-burst-4m"),
+    )
+    .await
+    .unwrap();
+    let attached = recv_envelope(&mut host, max_payload).await;
+    assert_eq!(attached.kind, EnvelopeKind::ClientAttached);
+    let route_id = attached.route_id;
+
+    let body_frames: usize = 256;
+    let total_frames: usize = body_frames + 2;
+    let chunk_size: usize = 16 * 1024;
+
+    let response_header = RelayEnvelope::data(route_id, Bytes::from_static(b"http-response-head"))
+        .encode(max_payload)
+        .unwrap();
+    host.send(Message::Binary(response_header)).await.unwrap();
+
+    for idx in 0..body_frames {
+        let mut data = vec![0x5Au8; chunk_size];
+        data[0] = (idx & 0xff) as u8;
+        let encoded = RelayEnvelope::data(route_id, Bytes::from(data))
+            .encode(max_payload)
+            .unwrap();
+        host.send(Message::Binary(encoded)).await.unwrap();
+    }
+
+    let response_end = RelayEnvelope::data(route_id, Bytes::from_static(b"http-response-end"))
+        .encode(max_payload)
+        .unwrap();
+    host.send(Message::Binary(response_end)).await.unwrap();
+
+    assert_eq!(
+        recv_binary(&mut client).await,
+        Bytes::from_static(b"http-response-head")
+    );
+    for idx in 0..body_frames {
+        let payload = recv_binary(&mut client).await;
+        assert_eq!(payload.len(), chunk_size);
+        assert_eq!(payload[0], (idx & 0xff) as u8);
+    }
+    assert_eq!(
+        recv_binary(&mut client).await,
+        Bytes::from_static(b"http-response-end")
+    );
+
+    let sentinel = Bytes::from_static(b"after-4mib-burst");
+    let encoded_sentinel = RelayEnvelope::data(route_id, sentinel.clone())
+        .encode(max_payload)
+        .unwrap();
+    host.send(Message::Binary(encoded_sentinel)).await.unwrap();
+    assert_eq!(recv_binary(&mut client).await, sentinel);
+    let snap = server.metrics().snapshot();
+    assert_eq!(snap.rejected_rate_limit, 0);
+    assert_eq!(snap.backpressure_disconnects, 0);
+    assert!(snap.forwarded_frames >= (total_frames + 1) as u64);
+
+    let _ = client.close(None).await;
+    let _ = host.close(None).await;
+    wait_for_zero_active(&server).await;
+    server.shutdown().await;
+}

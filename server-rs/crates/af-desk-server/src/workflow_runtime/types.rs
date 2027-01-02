@@ -2,6 +2,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use af_desk_db::DeskDb;
+use af_desk_db::bot_workflows::MAX_HANDED_INPUT_BYTES;
 use af_desk_db::migrate::DbError;
 use af_desk_db::{ModelHandoffKind, ModelHandoffReviewVerdict};
 use serde::{Deserialize, Serialize};
@@ -56,9 +57,18 @@ impl WorkflowStepResult {
     }
 
     pub fn validate_for_claim(
+        self,
+        expected_kind: ModelHandoffKind,
+        expected_generation: i64,
+    ) -> Result<Self, WorkflowStepRunError> {
+        self.validate_for_step(expected_kind, expected_generation, None)
+    }
+
+    pub(super) fn validate_for_step(
         mut self,
         expected_kind: ModelHandoffKind,
         expected_generation: i64,
+        step_kind: Option<&str>,
     ) -> Result<Self, WorkflowStepRunError> {
         if self.schema != 1 {
             return Err(WorkflowStepRunError::deterministic(
@@ -108,6 +118,19 @@ impl WorkflowStepResult {
                 "workflow_output_too_large",
                 "Workflow review findings exceed maximum allowed bytes",
             ));
+        }
+        if step_kind == Some("bounded_repair") {
+            if self
+                .output
+                .as_str()
+                .is_none_or(|body| body.len() > MAX_HANDED_INPUT_BYTES)
+            {
+                return Err(WorkflowStepRunError::deterministic(
+                    "links_check_error",
+                    "Expected a repair body within the byte limit",
+                ));
+            }
+            return Ok(self);
         }
         let output_bytes = serde_json::to_vec(&self.output)
             .map_err(|_| {

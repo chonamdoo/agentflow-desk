@@ -3630,8 +3630,10 @@ public struct ProjectSessionState: Sendable, Equatable {
         sessionScope: MobileScope?,
         estopActive: Bool = false,
         hostMode: HostMode? = nil,
-        connectionAllowsControl: Bool = true
+        connectionAllowsControl: Bool = true,
+        parentTurnActive: Bool? = nil
     ) -> Bool {
+        let resolvedParentTurnActive = parentTurnActive ?? (isTurnInFlight || isSending)
         guard !sessionId.isEmpty,
               connectionAllowsControl,
               sessionScope == .standard,
@@ -3640,6 +3642,7 @@ public struct ProjectSessionState: Sendable, Equatable {
               hostMode != .adopting,
               isRealtimeConnected,
               session?.isArchived != true,
+              !child.isEffectivelyUnconfirmed(parentTurnActive: resolvedParentTurnActive),
               let controlId = child.effectiveControlId,
               !expiredSubagentControlIds.contains(controlId),
               controlId != sessionId.trimmingCharacters(in: .whitespacesAndNewlines) else {
@@ -5062,7 +5065,7 @@ public struct ProjectSessionReducer: MviReducer {
             next.isRealtimeConnected = true
             let candidate = Self.applyControlEligibility(to: incoming, in: next)
             if let existingIndex = next.observedSubagents.firstIndex(where: { $0.id == candidate.id }) {
-                next.observedSubagents[existingIndex] = candidate.keepingStart(of: next.observedSubagents[existingIndex])
+                next.observedSubagents[existingIndex] = candidate.mergingRealtimeUpdate(from: next.observedSubagents[existingIndex])
             } else {
                 next.observedSubagents.append(candidate)
             }

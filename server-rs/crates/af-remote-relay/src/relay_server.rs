@@ -809,7 +809,7 @@ async fn serve_host_connection(
                 last_activity = Instant::now();
                 match msg {
                     Message::Binary(data) => {
-                        let env = match RelayEnvelope::decode(&data, max_payload_bytes) {
+                        let env = match RelayEnvelope::decode_bytes(data, max_payload_bytes) {
                             Ok(env) => env,
                             Err(crate::relay_protocol::EnvelopeError::OversizedPayload) => {
                                 app.metrics.inc_rejected_oversized();

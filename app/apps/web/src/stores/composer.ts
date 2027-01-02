@@ -80,7 +80,12 @@ export interface TurnOptions {
   autonomy: AutonomyLevel;
 }
 
-type PendingFocusSource = "approval_revision" | "answer_quote" | "choice_write_own" | "side_chat";
+type PendingFocusSource =
+  | "approval_revision"
+  | "answer_quote"
+  | "choice_write_own"
+  | "side_chat"
+  | "install_origin_recovery";
 
 interface PendingFocus {
   readonly draftKey: string;
@@ -566,7 +571,12 @@ export function clearFailedDraftSend(key: string, clientMessageId?: string): voi
 
 export function draftActionAllowed(epoch: number): boolean {
   const conn = useConnectionStore.getState();
-  return epoch === getComposerDraftAuthEpoch() && !draftsLocked(conn) && conn.hostMode === "normal";
+  return (
+    epoch === getComposerDraftAuthEpoch() &&
+    !draftsLocked(conn) &&
+    !conn.viewOnly &&
+    conn.hostMode === "normal"
+  );
 }
 
 clearLegacyComposerLocalStorage();

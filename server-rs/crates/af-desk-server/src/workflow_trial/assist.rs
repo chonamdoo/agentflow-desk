@@ -231,7 +231,15 @@ fn summary(
 fn fixed_step(step: &Value) -> bool {
     matches!(
         jstr(step, "kind"),
-        "bot_turn" | "ai" | "delegate_af" | "code" | "review" | "ask_owner" | "check"
+        "bot_turn"
+            | "bounded_repair"
+            | "ai"
+            | "delegate_af"
+            | "effect_send"
+            | "code"
+            | "review"
+            | "ask_owner"
+            | "check"
     )
 }
 
@@ -245,7 +253,14 @@ fn branch_dependencies(steps: &[Value]) -> Vec<(usize, &Value)> {
         let kind = jstr(step, "kind");
         let handoff = matches!(
             kind,
-            "bot_turn" | "ai" | "review" | "ask_owner" | "delegate_af"
+            "bot_turn"
+                | "code"
+                | "bounded_repair"
+                | "ai"
+                | "review"
+                | "ask_owner"
+                | "delegate_af"
+                | "effect_send"
         );
         let writes_key = kind != "decide_rule"
             && step["outputKey"]
@@ -260,7 +275,8 @@ fn branch_dependencies(steps: &[Value]) -> Vec<(usize, &Value)> {
         };
         let writes_file =
             step["mode"] == "write" && file.as_ref().is_some_and(|path| files.contains(path));
-        let needed = branches.contains(&pos)
+        let needed = matches!(kind, "code" | "bounded_repair")
+            || branches.contains(&pos)
             || writes_key
             || writes_file
             || (handoff && keys.contains("lastHandoffOutput"));
@@ -274,6 +290,9 @@ fn branch_dependencies(steps: &[Value]) -> Vec<(usize, &Value)> {
         match kind {
             "decide_rule" | "check" => {
                 keys.insert(jstr(&step["predicate"], "stateKey"));
+            }
+            "code" | "bounded_repair" => {
+                keys.insert(step["sourceStateKey"].as_str().unwrap_or("input"));
             }
             "extract" | "tabular_query" => {
                 keys.insert(jstr(step, "sourceStateKey"));

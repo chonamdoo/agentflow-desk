@@ -1,6 +1,7 @@
 pub(crate) mod assist;
 pub mod effects;
 pub mod fence;
+pub(crate) mod links;
 pub mod tools;
 
 use std::collections::BTreeSet;
@@ -8,8 +9,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::bot_workflows::{
-    compute_behavior_sha256, compute_step_input_sha256, eval_extract_step, eval_pred,
-    execute_tabular_query_with_deadline, handed_input, workflow_has_model,
+    approved_send_body, compute_behavior_sha256, compute_step_input_sha256, eval_extract_step,
+    eval_pred, execute_tabular_query_with_deadline, handed_input, paired_send, send_binding,
+    step_taints_model_output, workflow_has_model,
 };
 use af_desk_db::workflow_trials::{TrialAttemptSummary, TrialEffectWrite, TrialStepWrite};
 use serde_json::{Map, Value, json};
@@ -105,11 +107,8 @@ pub fn run_trial(
     let deadline = outer_deadline.map_or(local_deadline, |end| end.min(local_deadline));
     let has_model = workflow_has_model(&steps);
     let mut model_steps = 0;
-    let mut ceiling = if input.definition["trigger"]["type"] == "manual" {
-        3
-    } else {
-        1
-    };
+    let mut taint = i64::from(input.definition["trigger"]["type"] != "manual");
+    let mut ceiling = if taint == 0 { 3 } else { 1 };
     let behavior_sha256 = compute_behavior_sha256(&input.definition);
     let read_scope = locked_spec_scope_paths(&input.locked_spec, "readPaths");
     let write_scope = locked_spec_scope_paths(&input.locked_spec, "writePaths");
@@ -124,6 +123,7 @@ pub fn run_trial(
     let mut reached = ReachedTargets::default();
     let mut executed = BTreeSet::new();
     let mut approval_seen = false;
+    let mut send_approval = None;
     let mut real_count = 0i64;
     let mut overlay_count = 0i64;
     let mut assumed_count = 0i64;
@@ -186,8 +186,6 @@ pub fn run_trial(
             && is_tool_blocked(t)
         {
             Some("E_TRIAL_TOOL_BLOCKED")
-        } else if kind == "code" {
-            Some("E_WF_COMMAND_NOT_ALLOWED")
         } else if !approval_seen
             && (approval_before.contains(kind.as_str())
                 || req_tool.is_some_and(|t| approval_before.contains(t)))
@@ -197,6 +195,8 @@ pub fn run_trial(
             None
         };
 
+        let restricted = taint == 1 || ceiling <= 1;
+        let mut model_cap = None;
         let exec_res: Result<(&'static str, Value), (String, &'static str)> = if let Some(code) =
             blocked_reason
         {
@@ -208,6 +208,35 @@ pub fn run_trial(
             Err((code.to_string(), st))
         } else {
             match kind.as_str() {
+                "code" | "bounded_repair" if restricted => {
+                    Err(("E_POLICY_ASK_CEILING".into(), "blocked"))
+                }
+                "code" | "bounded_repair" => {
+                    let stub = input
+                        .stubs
+                        .get(&name)
+                        .or_else(|| out_key.as_ref().and_then(|key| input.stubs.get(key)))
+                        .unwrap_or(&Value::Null);
+                    match links::simulate(step, &state, stub) {
+                        Ok(output) => {
+                            if let Some(key) = &out_key {
+                                state.insert(key.clone(), output.clone());
+                            }
+                            Ok((
+                                "assumed",
+                                json!({"assumed":true,"output":output,"modelCalls":0}),
+                            ))
+                        }
+                        Err(code) => Err((
+                            code.into(),
+                            if code == "invariant_violation" || code == "attempt_limit" {
+                                "failed"
+                            } else {
+                                "blocked"
+                            },
+                        )),
+                    }
+                }
                 "check" => match eval_pred(&state, &step["predicate"]) {
                     Ok(true) => {
                         if let Some(k) = &out_key {
@@ -229,10 +258,12 @@ pub fn run_trial(
                         .unwrap_or(0) as usize;
                         if target <= idx || target > steps.len() {
                             Err(("E_WORKFLOW_STEP_OUT_OF_RANGE".into(), "failed"))
-                        } else if steps[idx + 1..target]
-                            .iter()
-                            .any(|s| matches!(jstr(s, "kind"), "check" | "delegate_af"))
-                        {
+                        } else if steps[idx + 1..target].iter().any(|s| {
+                            matches!(
+                                jstr(s, "kind"),
+                                "check" | "delegate_af" | "code" | "bounded_repair" | "effect_send"
+                            )
+                        }) {
                             Err(("E_WORKFLOW_CANNOT_SKIP_CHECK".into(), "failed"))
                         } else {
                             if target > idx + 1 {
@@ -296,6 +327,7 @@ pub fn run_trial(
                             }
                         }
                     }
+                    "write" if restricted => Err(("E_POLICY_ASK_CEILING".into(), "blocked")),
                     "write" => {
                         let rel = jstr(step, "relPath");
                         if write_scope.as_ref().is_some_and(|s| !s.contains(rel)) {
@@ -340,7 +372,7 @@ pub fn run_trial(
                     match model.invoke(idx, step, handed, remaining) {
                         Ok((output, session, cap)) => {
                             model_steps += 1;
-                            ceiling = ceiling.min(cap);
+                            model_cap = Some(cap);
                             if let Some(key) = &out_key {
                                 let value = if kind == "ai" {
                                     json!({"output": output})
@@ -353,9 +385,7 @@ pub fn run_trial(
                                 "real",
                                 json!({
                                     "output": output,
-                                    "sessionId": session,
-                                    "taint": 1,
-                                    "authorityCeiling": ceiling
+                                    "sessionId": session
                                 }),
                             ))
                         }
@@ -374,11 +404,41 @@ pub fn run_trial(
                         .unwrap_or_else(
                             || json!({ "text": format!("trial-stub:{name}"), "stub": true }),
                         );
+                    let stub = if let Some(i) = paired_send(&steps, idx) {
+                        send_approval = send_binding(&steps[i], i, &state);
+                        json!({"approved":stub.get("approved").is_none_or(|v|v==true),"send":stub.get("send").cloned().or_else(||send_approval.clone())})
+                    } else {
+                        stub
+                    };
                     if let Some(k) = &out_key {
                         state.insert(k.clone(), stub);
                     }
                     Ok(("assumed", json!({ "assumed": true, "modelCalls": 0 })))
                 }
+                "effect_send" if restricted => Err(("E_POLICY_ASK_CEILING".into(), "blocked")),
+                "effect_send" => {
+                    if let Some(body) = send_approval
+                        .take()
+                        .and_then(|v| approved_send_body(&v, step, idx, &state))
+                    {
+                        overlay.record_simulated_effect(
+                            jstr(step, "effectKind"),
+                            "simulated",
+                            "redacted",
+                            body.as_bytes(),
+                            idx as i64,
+                            unix_ms(),
+                        );
+                        let out = json!({"simulated":true,"dispatchable":false});
+                        if let Some(k) = &out_key {
+                            state.insert(k.clone(), out.clone());
+                        }
+                        Ok(("simulated", out))
+                    } else {
+                        Err(("E_SEND_REAPPROVAL_REQUIRED".into(), "blocked"))
+                    }
+                }
+                "delegate_af" if restricted => Err(("E_POLICY_ASK_CEILING".into(), "blocked")),
                 "delegate_af" => {
                     let repo = jstr(step, "repoId");
                     if delegate_scope.as_ref().is_some_and(|s| !s.contains(repo)) {
@@ -410,7 +470,15 @@ pub fn run_trial(
 
         let step_end = unix_ms();
         match exec_res {
-            Ok((evidence_mode, output_json)) => {
+            Ok((evidence_mode, mut output_json)) => {
+                if step_taints_model_output(&kind, &steps) {
+                    taint = 1;
+                    ceiling = ceiling.min(model_cap.unwrap_or(1)).min(1);
+                    if model_cap.is_some() {
+                        output_json["taint"] = json!(taint);
+                        output_json["authorityCeiling"] = json!(ceiling);
+                    }
+                }
                 match evidence_mode {
                     "real" | "pure" => real_count += 1,
                     "overlay" => overlay_count += 1,
@@ -475,7 +543,11 @@ pub fn run_trial(
                         "failed".into()
                     },
                     input_sha256: input_sha,
-                    output_json: json!({ "errorCode": code }),
+                    output_json: if matches!(code.as_str(), links::ERROR | links::BLOCKED) {
+                        json!({"status":"error","errorCode":code})
+                    } else {
+                        json!({ "errorCode": code })
+                    },
                     error_code: Some(code.clone()),
                     started_at: step_start,
                     ended_at: step_end,
@@ -601,7 +673,7 @@ pub fn run_trial(
     let not_reached = steps.len().saturating_sub(step_records.len()) as i64;
     let evidence_counts = json!({
         "real": real_count,
-        "taint":i64::from(model_steps>0 || input.definition["trigger"]["type"]!="manual"),
+        "taint":taint,
         "authorityCeiling":ceiling,
         "overlay": overlay_count,
         "assumed": assumed_count,

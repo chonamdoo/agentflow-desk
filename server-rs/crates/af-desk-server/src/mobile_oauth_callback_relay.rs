@@ -570,6 +570,16 @@ pub async fn handle_callback_relay(
         .and_then(Value::as_i64)
         .and_then(|g| u64::try_from(g).ok());
     if live_gen != Some(session.auth_generation) {
+        drop(flight_guard);
+        ctx.state
+            .provider_login_sessions
+            .cancel_stale_for_relay(
+                &session.attempt_id,
+                owner_session,
+                "auth_generation_changed",
+                "Login attempt is stale because the account auth generation changed.",
+            )
+            .await;
         record_relay_audit(
             ctx,
             &provider_kind,
@@ -584,6 +594,46 @@ pub async fn handle_callback_relay(
             StatusCode::CONFLICT,
             "login_attempt_stale",
             "Login attempt is stale because the account auth generation changed.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+
+    let live_profile_dir =
+        crate::routes_batch2::providers_secrets::normalized_profile_dir_for_binding(
+            ctx.data_dir,
+            &acc,
+        );
+    if !callback_session_binding_matches(
+        &session.provider_id,
+        session.profile_dir.as_deref(),
+        &provider_kind,
+        live_profile_dir.as_ref().ok().map(Option::as_deref),
+    ) {
+        drop(flight_guard);
+        ctx.state
+            .provider_login_sessions
+            .cancel_stale_for_relay(
+                &session.attempt_id,
+                owner_session,
+                "profile_dir_changed",
+                "Login attempt is stale because the account provider or profile directory changed.",
+            )
+            .await;
+        record_relay_audit(
+            ctx,
+            &provider_kind,
+            &session.account_id,
+            device_id,
+            "denied",
+            Some("login_attempt_stale"),
+            session.auth_generation as i64,
+        )
+        .await;
+        return json_error_opts(
+            StatusCode::CONFLICT,
+            "login_attempt_stale",
+            "Login attempt is stale because the account provider or profile directory changed.",
             ctx.csp_host,
             ctx.skip_csp,
         );
@@ -777,6 +827,28 @@ pub async fn handle_callback_relay(
             ctx.skip_csp,
         ),
     }
+}
+
+fn canonical_provider_binding_id(raw: &str) -> Option<&'static str> {
+    crate::providers::SupportedProvider::from_id(raw)
+        .ok()
+        .map(crate::providers::SupportedProvider::id)
+}
+
+fn callback_session_binding_matches(
+    session_provider_id: &str,
+    session_profile_dir: Option<&std::path::Path>,
+    live_provider_kind: &str,
+    live_profile_dir: Option<Option<&std::path::Path>>,
+) -> bool {
+    let provider_matches = match (
+        canonical_provider_binding_id(session_provider_id),
+        canonical_provider_binding_id(live_provider_kind),
+    ) {
+        (Some(expected), Some(actual)) => expected == actual,
+        _ => false,
+    };
+    provider_matches && live_profile_dir.is_some_and(|dir| dir == session_profile_dir)
 }
 
 #[cfg(test)]
@@ -1121,5 +1193,64 @@ mod tests {
             assert!(!err.message().contains(expected));
             assert!(!err.message().contains("wrong-state-secret"));
         }
+    }
+
+    #[test]
+    fn callback_session_binding_rejects_provider_or_profile_dir_drift() {
+        let dir_a = std::path::Path::new("/data/profiles/acc-a");
+        let dir_b = std::path::Path::new("/data/profiles/acc-b");
+        let claude_id = crate::providers::SupportedProvider::Claude.id();
+        let codex_id = crate::providers::SupportedProvider::Codex.id();
+        let claude_alias = crate::providers::SupportedProvider::Claude
+            .descriptor()
+            .aliases[0];
+        assert!(callback_session_binding_matches(
+            claude_id,
+            Some(dir_a),
+            claude_id,
+            Some(Some(dir_a)),
+        ));
+        assert!(callback_session_binding_matches(
+            claude_id,
+            Some(dir_a),
+            claude_alias,
+            Some(Some(dir_a)),
+        ));
+        assert!(callback_session_binding_matches(
+            claude_id,
+            None,
+            claude_id,
+            Some(None),
+        ));
+        assert!(!callback_session_binding_matches(
+            claude_id,
+            Some(dir_a),
+            codex_id,
+            Some(Some(dir_a)),
+        ));
+        assert!(!callback_session_binding_matches(
+            claude_id,
+            Some(dir_a),
+            "unknown-provider",
+            Some(Some(dir_a)),
+        ));
+        assert!(!callback_session_binding_matches(
+            claude_id,
+            Some(dir_a),
+            claude_id,
+            Some(Some(dir_b)),
+        ));
+        assert!(!callback_session_binding_matches(
+            claude_id,
+            Some(dir_a),
+            claude_id,
+            Some(None),
+        ));
+        assert!(!callback_session_binding_matches(
+            claude_id,
+            Some(dir_a),
+            claude_id,
+            None,
+        ));
     }
 }

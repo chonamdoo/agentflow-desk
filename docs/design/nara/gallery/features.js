@@ -903,6 +903,7 @@ function qC({
   blocked: d,
   openPanel: h,
 }) {
+  const earlier = useEarlierTurns();
   const x = zr.includes(currentScreen),
     roomMode = urlParams.get("room") === "1",
     turnParam = urlParams.get("turns"),
@@ -918,7 +919,7 @@ function qC({
           ],
         ]
       : Ov,
-    j = turnLimit == null ? baseJ : baseJ.slice(0, turnLimit),
+    j = bodySlot ? [] : turnLimit == null ? baseJ : baseJ.slice(0, turnLimit),
     lastIdx = Math.max(0, j.length - 1),
     hasRail = j.length >= 2,
     [touchOnly, setTouchOnly] = React.useState(
@@ -1226,6 +1227,7 @@ function qC({
             }),
         ],
       }),
+      earlier.control,
       e.jsx("div", {
         className: "scroll historyLog",
         ref: U,
@@ -1234,6 +1236,8 @@ function qC({
         onScroll: ce,
         children: e.jsxs("article", {
           children: [
+            earlier.messages,
+            bodySlot && e.jsx("div", { ref: mountBodySlot, "data-part": "message-body" }),
             j.map(([L, re, pe], Be) =>
               e.jsxs(
                 "div",

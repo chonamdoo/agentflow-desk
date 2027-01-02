@@ -215,7 +215,7 @@ export function BotTemplatesModal({
         aria-modal="true"
         aria-label="봇 고르기"
         data-testid="bot-templates-modal"
-        className="flex max-h-[88dvh] w-full max-w-240 flex-col gap-[var(--s3u)] overflow-y-auto rounded-[var(--r-xl)] bg-popover p-[var(--s5u)] text-foreground shadow-[var(--lift-3)] outline-none md:overflow-hidden"
+        className="flex max-h-[88dvh] w-full max-w-240 flex-col gap-[var(--s3u)] overflow-x-hidden overflow-y-auto rounded-[var(--r-xl)] bg-popover p-[var(--s5u)] text-foreground shadow-[var(--lift-3)] outline-none md:overflow-hidden"
       >
         <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 pb-3">
           <div className="min-w-0">
@@ -659,6 +659,7 @@ export function BotTemplatesModal({
                                     key={conn.slot}
                                     tone={connected ? "done" : "needs"}
                                     glyph={connected ? "done" : "branch"}
+                                    className="max-w-full whitespace-normal wrap-anywhere text-left"
                                   >
                                     {conn.displayName} ({REQUIREMENT_LABELS[conn.requirement]}
                                     {connected ? " · 연결됨" : " · 연결 안 됨"})
@@ -666,7 +667,12 @@ export function BotTemplatesModal({
                                 );
                               })}
                               {activeTemplate.bundledSkills.map((skill) => (
-                                <ToneBadge key={skill.skillId} tone="idle" glyph="idle">
+                                <ToneBadge
+                                  key={skill.skillId}
+                                  tone="idle"
+                                  glyph="idle"
+                                  className="max-w-full whitespace-normal wrap-anywhere text-left"
+                                >
                                   {skill.nameKo} · 포함
                                 </ToneBadge>
                               ))}
@@ -677,6 +683,7 @@ export function BotTemplatesModal({
                                     tone="idle"
                                     glyph="paused"
                                     testId="template-scheduled-trigger-badge"
+                                    className="max-w-full whitespace-normal wrap-anywhere text-left"
                                   >
                                     첫 대화 뒤 제안 · {tr.whenKo}
                                   </ToneBadge>
@@ -686,6 +693,7 @@ export function BotTemplatesModal({
                                   tone="idle"
                                   glyph="idle"
                                   testId="template-no-schedule-badge"
+                                  className="max-w-full whitespace-normal wrap-anywhere text-left"
                                 >
                                   예약 없음 · 대화할 때 실행
                                 </ToneBadge>
