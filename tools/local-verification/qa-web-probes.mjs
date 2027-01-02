@@ -131,7 +131,9 @@ export function designProbes({ root, scratch, scratchFor, changes = [] }, shellF
   const focusedScratch = scratchFor ? scratchFor('design-focused') : scratch
   const pairScratch = scratchFor ? scratchFor('design-pair') : scratch
   const checker = 'docs/design/nara/check.mjs'
+  const partsFiles = ['design/tokens/shared-parts.json', 'docs/design/nara/PARTS.md']
   const shellChanged = changes.some(({ path, oldPath }) => shellFiles.includes(path) || shellFiles.includes(oldPath))
+  const partsChanged = changes.some(({ path, oldPath }) => partsFiles.includes(path) || partsFiles.includes(oldPath))
   const checkChanged = changes.some(({ path, oldPath }) => path === checker || oldPath === checker)
   const composerChanged = changes.some(({ path, oldPath }) => [path, oldPath].includes('docs/design/nara/composer.css'))
   const commonChanged = changes.some(({ path, oldPath }) => [path, oldPath].some(file => /^docs\/design\/nara\/(?:common-parts\.(?:css|js)|icons\.js|parts\.js)$/.test(file)))
@@ -142,7 +144,8 @@ export function designProbes({ root, scratch, scratchFor, changes = [] }, shellF
       timeoutMs: 120_000,
       run: async signal => {
         const modes = []
-        if (shellChanged) modes.push('shell', 'shellGeometry', 'shellStates', 'density')
+        if (shellChanged) modes.push('shell', 'shellGeometry', 'shellStates', 'density', 'partsTable')
+        else if (partsChanged) modes.push('partsTable')
         if (checkChanged) modes.push('pins', 'mirror')
         if (composerChanged) modes.push('composer')
         if (commonChanged) modes.push('common')

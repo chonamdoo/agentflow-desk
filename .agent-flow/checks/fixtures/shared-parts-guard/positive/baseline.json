@@ -1,1 +1,1 @@
-{"parts":[{"id":"right_panel","forbidden_suffixes":["RightPanel"],"platforms":{"web":{"exclude_prefixes":["panel.tsx"]},"ios":{}}},{"id":"bot_face","forbidden_suffixes":[],"platforms":{}}]}
+{"parts":[{"id":"right_panel","forbidden_suffixes":["RightPanel"],"platforms":{"web":{"canonical_path":"app/src/panel.tsx","symbol":"RightPanel","search_roots":["app/src"],"exclude_prefixes":["panel.tsx"]},"ios":{"canonical_path":"ios/Panel.swift","symbol":"RightPanel","search_roots":["ios"]}}},{"id":"bot_face","forbidden_suffixes":[],"platforms":{}}]}

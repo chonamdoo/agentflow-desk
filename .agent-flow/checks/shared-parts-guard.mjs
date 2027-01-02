@@ -26,15 +26,20 @@ function compare(before, after) {
       reject(id, "removed shared part");
       continue;
     }
-    for (const suffix of part.forbidden_suffixes) {
-      if (!next.forbidden_suffixes.includes(suffix)) reject(id+"."+suffix, "removed forbidden suffix");
+    for (const suffix of part.forbidden_suffixes || []) {
+      if (!(next.forbidden_suffixes || []).includes(suffix)) reject(id+"."+suffix, "removed forbidden suffix");
     }
-    for (const [platform, spec] of Object.entries(part.platforms)) {
+    for (const [platform, spec] of Object.entries(part.platforms || {})) {
       const key = id+"."+platform;
-      const now = next.platforms[platform];
+      const now = (next.platforms || {})[platform];
       if (!now) {
         reject(key, "removed platform mapping");
         continue;
+      }
+      if (spec.canonical_path && now.canonical_path !== spec.canonical_path) reject(key+".canonical_path", "changed canonical_path");
+      if (spec.symbol && now.symbol !== spec.symbol) reject(key+".symbol", "changed symbol");
+      for (const root of spec.search_roots || []) {
+        if (!(now.search_roots || []).includes(root)) reject(key+".search_roots."+root, "removed search_root");
       }
       for (const prefix of now.exclude_prefixes || []) {
         if (!(spec.exclude_prefixes || []).some(old => prefix === old || prefix.startsWith(old+"/"))) reject(key+"."+prefix, "expanded exclude_prefixes");
@@ -42,11 +47,32 @@ function compare(before, after) {
     }
   }
 }
+function gitTry(args) {
+  try {
+    return execFileSync("git", args, {cwd:repo, encoding:"utf8", stdio:["ignore","pipe","ignore"]}).trim();
+  } catch {
+    return "";
+  }
+}
+function baselineRefs() {
+  const refs = new Set();
+  for (const candidate of ["origin/main", "main"]) {
+    const base = gitTry(["merge-base", candidate, "HEAD"]);
+    if (base) {
+      refs.add(base);
+      break;
+    }
+  }
+  const head = gitTry(["rev-parse", "--verify", "HEAD"]);
+  if (head) refs.add(head);
+  return [...refs];
+}
 try {
   const current = parse(readFileSync(resolve(target,path),"utf8"));
   if (target === repo) {
-    for (const ref of ["origin/main","HEAD"]) {
-      compare(parse(execFileSync("git",["show",ref+":"+path],{cwd:repo, encoding:"utf8"})),current);
+    for (const ref of baselineRefs()) {
+      const previous = gitTry(["show", ref+":"+path]);
+      if (previous) compare(parse(previous), current);
     }
   } else {
     compare(parse(readFileSync(resolve(target,"baseline.json"),"utf8")),current);

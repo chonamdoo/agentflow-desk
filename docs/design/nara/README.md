@@ -992,7 +992,7 @@ node docs/design/nara/check-feature-links.mjs onboarding
 node docs/design/nara/check.mjs
 ```
 
-한 묶음만 볼 때는 이름을 붙입니다. 예: `node docs/design/nara/check.mjs host stack`. 묶음은 `shell`, `v2Rubric`, `pins`, `scrollDock`, `ergonomics`, `scenarios`, `screens`, `spacing`, `geometry`, `stack`, `host`, `ux`, `mirror`, `vault`, `remote`, `composer`, `model`, `usage`, `question`, `tiers`, `lists`, `suggestions`, `common`, `load`입니다. 시안을 변경해 올리기 전에는 이름 없이 모두 실행합니다.
+한 묶음만 볼 때는 이름을 붙입니다. 예: `node docs/design/nara/check.mjs host stack`. 묶음은 `shell`, `shellGeometry`, `shellStates`, `density`, `partsTable`, `v2Rubric`, `pins`, `scrollDock`, `ergonomics`, `scenarios`, `screens`, `spacing`, `geometry`, `stack`, `host`, `ux`, `mirror`, `vault`, `remote`, `composer`, `model`, `usage`, `question`, `tiers`, `lists`, `suggestions`, `common`, `load`입니다. 시안을 변경해 올리기 전에는 이름 없이 모두 실행합니다.
 
 기존 `load`는 과거 21개 분류와 별도 진입점을 검사한다. 현재 상태별 확인은 [공식 디자인 시스템](design-system.html)과 [공통 부품 목록](system/tokens/components.js)을 기준으로 한다.
 

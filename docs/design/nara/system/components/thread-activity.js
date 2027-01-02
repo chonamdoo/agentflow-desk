@@ -436,7 +436,7 @@ const ThreadActivity = (() => {
           stepOpen && h("small", { role: "status" }, "진행 중 · 이전 버전 저장 대화로 호환성 확인"),
           h("div", { className: "railGroup" },
             rowItem("스레드 자동화", "1개 활성", "green"),
-            rowItem("실행 중인 에이전트", "2/3 · 실패 1", "blue"),
+            rowItem("작업 중인 에이전트", "2/3 · 실패 1", "blue"),
             rowItem("실행 중인 서버", "1개"),
             rowItem("결과", "2개"),
             rowItem("할 일", "2 / 4"),
@@ -454,7 +454,7 @@ const ThreadActivity = (() => {
             h("span", { className: "between" }, h("b", null, "호환성 검사"), h("small", null, "3 / 4")),
             h("span", { className: "progressParts" }, [0, 1, 2, 3].map(n => h("i", { key: n, className: n < 2 ? "past" : n === 2 ? "now" : "" })))),
           h("div", { className: "railGroup" },
-            rowItem("실행 중인 에이전트", "2/3 · 실패 1", "blue"),
+            rowItem("작업 중인 에이전트", "2/3 · 실패 1", "blue"),
             rowItem("할 일", "2 / 4"),
             rowItem("결과", "2개")));
       }
@@ -507,7 +507,7 @@ const ThreadActivity = (() => {
         ["읽기 전용", "변경 잠김", "확인한 상태를 유지합니다.", ""],
         ["PM 대화", "프로젝트 자동화", "프로젝트에서 예약을 설정하세요.", ""],
       ]],
-      ["3. 실행 중인 에이전트", "run · row · hist · note", [
+      ["3. 작업 중인 에이전트", "run · row · hist · note", [
         ["모아 · 검색 시간 측정", "진행 중", "3분 · 같은 조건으로 측정 중", "blue"],
         ["두리 · 색인 확인", "대기 중", "선행 작업이 끝나면 시작해요.", ""],
         ["단비 · 호환성 검사", "한도 차단", "한도 초기화를 기다려요.", "red"],

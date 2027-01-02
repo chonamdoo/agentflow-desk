@@ -3173,7 +3173,7 @@ const shell = async () => {
   };
   const thread = async () => {
     await panel.waitFor();
-    for (const name of ["스레드 자동화", "실행 중인 에이전트"]) {
+    for (const name of ["스레드 자동화", "작업 중인 에이전트"]) {
       assert.ok(await panel.getByRole("button", { name: new RegExp("^" + name) }).isVisible(), name);
     }
     assert.doesNotMatch(await panel.textContent(), /대화 고정/);
@@ -3252,7 +3252,7 @@ const shellCheck = run => async () => {
     await frame.locator('[data-part="sidebar"] footer').waitFor();
   };
   const detail = async () => {
-    await frame.getByText("실행 중인 에이전트", { exact:true }).click();
+    await frame.getByText("작업 중인 에이전트", { exact:true }).click();
     const list = frame.locator(".agentList");
     await list.getByText("작업 중인 에이전트").waitFor();
     assert.deepEqual(await list.locator(".segment button").allTextContents(), ["활성","이전","관측 불가"]);
@@ -3275,6 +3275,9 @@ const shellGeometry = shellCheck(async ({frame,load,detail}) => {
     await load("theme="+theme);
     const pin = frame.locator(".pinrow.saved .conversation");
     assert.ok(await pin.evaluate(el => parseFloat(getComputedStyle(el).paddingInlineEnd) >= 8), "고정됨 오른쪽 여백 8px");
+    const pinRowBox = await pin.boundingBox();
+    const pinTimeBox = await pin.locator("time").boundingBox();
+    assert.ok(pinRowBox && pinTimeBox && pinRowBox.x + pinRowBox.width - (pinTimeBox.x + pinTimeBox.width) >= 8, "고정됨 지금 실제 끝 여백 8px");
     const rows = frame.locator(".railGroup .row + .row:visible");
     await rows.first().waitFor();
     assert.deepEqual(await rows.evaluateAll(nodes => nodes.filter(node => {
@@ -3314,6 +3317,14 @@ const shellGeometry = shellCheck(async ({frame,load,detail}) => {
   await load("screen=threadApprovals&approvals=1");
   assert.ok(await frame.locator(".naraApprovalCard").evaluate(card =>
     ["Top","Right","Bottom","Left"].every(side => parseFloat(getComputedStyle(card)["padding"+side]) >= 12)), "승인 카드 안쪽 12px");
+  await load("screen=pinned&botRoom=1");
+  await frame.locator(".diffLink").first().click();
+  await frame.locator(".work").waitFor();
+  const reviewModelBox = await frame.locator(".compose .model").boundingBox();
+  const reviewMicBox = await frame.locator('.compose button[aria-label="말하기"]').boundingBox();
+  const reviewSendBox = await frame.locator(".compose .send").boundingBox();
+  assert.ok(reviewModelBox && reviewModelBox.width >= 100, "3단 검토 입력창 모델 라벨 최소 폭 100px");
+  assert.ok(reviewMicBox && reviewSendBox && Math.abs(reviewSendBox.y - reviewMicBox.y) <= 6 && reviewSendBox.x > reviewMicBox.x, "3단 검토 입력창 전송 버튼 줄바꿈 금지");
   return "셸 여백·구분선·대비·알림 통과";
 });
 

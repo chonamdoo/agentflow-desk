@@ -10,15 +10,34 @@ import { runInNewContext } from "node:vm";
 
 const repo = fileURLToPath(new URL("../",import.meta.url));
 const git = (...args) => execFileSync("git",args,{cwd:repo,encoding:"utf8"}).trim();
+const gitTry = (...args) => {
+  try {
+    return execFileSync("git",args,{cwd:repo,encoding:"utf8",stdio:["ignore","pipe","ignore"]}).trim();
+  } catch {
+    return "";
+  }
+};
+const args = process.argv.slice(2);
+function flag(name) {
+  const index = args.indexOf(name);
+  return index >= 0 && index + 1 < args.length ? args[index + 1] : "";
+}
+const noScreenshots = args.includes("--no-screenshots");
 const nara = join(repo,"docs/design/nara");
-const verify = resolve(repo,git("rev-parse","--git-common-dir"),"../.agent-flow/verify");
-const batch = join(verify,"astra-redesign-batch2");
-const output = join(homedir(),"Downloads/astra-unified-ui-design-preview-v2.html");
-const screenshots = join(verify,"unified-v2-screenshots");
+const previewDir = join(nara,"preview");
+const commonDir = gitTry("rev-parse","--git-common-dir");
+const verify = commonDir ? resolve(repo,commonDir,"../.agent-flow/verify") : join(repo,".agent-flow/verify");
+const output = resolve(flag("--out") || process.env.NARA_PREVIEW_OUT || join(homedir(),"Downloads/astra-unified-ui-design-preview-v2.html"));
+const screenshots = noScreenshots ? "" : resolve(flag("--screenshots") || join(verify,"unified-v2-screenshots"));
 const temporary = output+"."+process.pid+".tmp.html";
 const { chromium } = createRequire(new URL("../app/apps/web/package.json",import.meta.url))("@playwright/test");
 const revision = git("rev-parse","HEAD");
-git("merge-base","--is-ancestor","origin/main","HEAD");
+function checkBaseAncestor() {
+  if (gitTry("rev-parse","--verify","origin/main")) {
+    git("merge-base","--is-ancestor","origin/main","HEAD");
+  }
+}
+checkBaseAncestor();
 
 const hash = createHash("sha256");
 function input(path) {
@@ -52,8 +71,8 @@ function bundle() {
     .replaceAll(/<script defer src="[^"]+"><\/script>/g,"")
     .replaceAll(/<script src="([^"]+)"><\/script>/g,(_,path)=>path==="gallery/main.js"?"NARA_ENTRY":scripts(path));
   const main = scripts("gallery/main.js")+system.deferred.map(scripts).join("");
-  const inbox = replace(read(join(batch,"inbox.html")),"location.search",'"INBOX_QUERY"');
-  let source = read(join(batch,"batch.js"));
+  const inbox = replace(read(join(previewDir,"inbox.html")),"location.search",'"INBOX_QUERY"');
+  let source = read(join(previewDir,"batch.js"));
   source = replace(source,/const NativeAgents=[\s\S]+?(?=function App\(\))/, "");
   source = replace(source,"updateState:'current'","updateState:'cli'");
   source = replace(source,"usage:{remaining:[72,48]}","usage:{remaining:[0,48]}");
@@ -62,21 +81,20 @@ function bundle() {
     "box(behind?'bChat bBehind historyWrap':'bChat historyWrap',earlier.control,box('scroll historyLog',h('article',null,earlier.messages,");
   source = replace(source,"src:'../../../inbox.html?bare=1&theme='","srcDoc:inboxDocument('bare=1&theme='");
   source = replace(source,"'&collapsed=1':'')}):","'&collapsed=1':''))}):");
-  const batchEntry = "<style>"+css(join(batch,"flow.css"))+css(join(batch,"batch.css"))+"</style>"+
-    script(read(join(batch,"flow.js")))+script(read(join(batch,"tokens.js")))+
+  const batchEntry = "<style>"+css(join(previewDir,"flow.css"))+css(join(previewDir,"batch.css"))+"</style>"+
+    script(read(join(previewDir,"flow.js")))+script(read(join(previewDir,"tokens.js")))+
     script("const inboxDocument=query=>"+literal(inbox)+".replace('INBOX_QUERY',query);\n"+source);
-  const remote = replace(read(join(verify,"u19-remote-environments-preview.html")),"location.search",'"NARA_QUERY"')
+  const remote = replace(read(join(previewDir,"remote.html")),"location.search",'"NARA_QUERY"')
     .replace("</body>",script(`document.addEventListener("click",event=>{
       const link=event.target.closest("a[href]");
       if(!link)return;
       event.preventDefault();
       parent.postMessage({screen:new URLSearchParams(link.getAttribute("href").split("?")[1]).get("screen")},"*");
     })`)+"</body>");
-  const scenes = {shell:["정본 대화","대화와 스레드","이전 턴 재시도","관찰 전용","사용량","계정 관리"]};
-  const picker = read(join(batch,"preview.html")).match(/const scenes=\{([\s\S]*?)\}/)[1];
-  for (const [,key,options] of picker.matchAll(/(\w+):\[([^\]]+)\]/g)) {
-    scenes[key] = [...options.matchAll(/'([^']+)'/g)].map(match=>match[1]);
-  }
+  const scenes = {
+    shell:["정본 대화","대화와 스레드","이전 턴 재시도","관찰 전용","사용량","계정 관리"],
+    ...JSON.parse(read(join(previewDir,"scenes.json"))),
+  };
   const remoteStates = [...remote.match(/const scenarios=\{([^}]+)\}/)[1].matchAll(/(\w+):'([^']+)'/g)];
   scenes.remote = ["원격·환경",...remoteStates.map(match=>match[2])];
   assert.deepEqual(Object.keys(scenes),["shell","thread","tasks","skills","trial","delete","inbox","remote"]);
@@ -96,6 +114,7 @@ function preview({frame,main,batchEntry,remote,scenes,remoteKeys}) {
     if (key === "remote") {
       params.set("scene",remoteKeys[state]);
       params.set("width",mobile ? width.value : "1280");
+      params.set("embed","1");
       html = remote;
     } else if (key === "shell") {
       if (mobile) params.set("phone","ios");
@@ -159,6 +178,7 @@ async function verifyOffline(file) {
     await page.goto(pathToFileURL(file).href);
     const root = page.frameLocator("#view");
     const capture = async name => {
+      if (!screenshots) return;
       await root.locator("body").evaluate(async body=>{
         await body.ownerDocument.fonts.ready;
         await Promise.all([...body.ownerDocument.images].map(img=>img.decode()));
@@ -170,14 +190,18 @@ async function verifyOffline(file) {
     assert.match(await root.locator('[data-part="reply-target"]').innerText(),/^답장:/);
     assert.equal(await root.locator("footer .usageIndicator").innerText(),"1개 소진");
     assert.ok(await root.locator('footer [data-update="cli"]').isVisible());
-    assert.ok(await root.locator(".pinrow.saved .conversation").evaluate(el=>parseFloat(getComputedStyle(el).paddingInlineEnd)>=8));
+    const pinRow = root.locator(".pinrow.saved .conversation");
+    assert.ok(await pinRow.evaluate(el=>parseFloat(getComputedStyle(el).paddingInlineEnd)>=8));
+    const pinRowBox = await pinRow.boundingBox();
+    const pinTimeBox = await pinRow.locator("time").boundingBox();
+    assert.ok(pinRowBox && pinTimeBox && pinRowBox.x + pinRowBox.width - (pinTimeBox.x + pinTimeBox.width) >= 8);
     assert.ok(await root.getByText("스레드 자동화",{exact:true}).isVisible());
     assert.equal(await root.getByText("대화 고정").count(),0);
     await root.locator(".htmlResult").last().evaluate(el=>el.scrollIntoView({block:"start"}));
     await capture("01-shell");
     await root.locator(".earlierTurns button").click();
     await root.locator('.earlierTurns[data-state="success"]').waitFor();
-    await root.getByText("실행 중인 에이전트",{exact:true}).click();
+    await root.getByText("작업 중인 에이전트",{exact:true}).click();
     await root.locator(".agentList").waitFor();
     await capture("02-agents");
     await root.getByText("검색 시간 측정",{exact:true}).click();
@@ -189,6 +213,7 @@ async function verifyOffline(file) {
       await page.selectOption("#area",area);
       await root.locator('html[data-example-id="'+area+'-0"]').waitFor({state:"attached"});
       await root.locator(selector).first().waitFor();
+      if (area==="remote") assert.equal(await root.locator(".bar").count(),0,"중복 원격 도구 막대 금지");
       if (area==="inbox") await root.frameLocator(".bInbox").locator("#screen > *").first().waitFor();
       if (["tasks","inbox","remote"].includes(area)) await capture(({tasks:"04-tasks",inbox:"05-inbox",remote:"06-remote"})[area]);
       if (area==="inbox") {
@@ -211,12 +236,12 @@ async function verifyOffline(file) {
 }
 
 mkdirSync(dirname(output),{recursive:true});
-mkdirSync(screenshots,{recursive:true});
+if (screenshots) mkdirSync(screenshots,{recursive:true});
 try {
   writeFileSync(temporary,documentFor(bundle()),{flag:"wx"});
   await verifyOffline(temporary);
   assert.equal(git("rev-parse","HEAD"),revision);
-  git("merge-base","--is-ancestor","origin/main","HEAD");
+  checkBaseAncestor();
   renameSync(temporary,output);
   console.log("오프라인 통합 시안 통과",revision,output);
 } finally {

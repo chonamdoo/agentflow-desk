@@ -1,0 +1,453 @@
+<!doctype html>
+<html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nara · 환경과 원격 접속</title>
+<style>
+:root{--base:#f6f6f7;--bg:#fff;--s1:#f3f3f5;--s2:#ececef;--s3:#e0e0e4;--fg:#151517;--fg2:#38383d;--fg3:#55555b;--fg4:#626269;--line:rgba(0,0,0,.1);--solid:#18181a;--ink:#fff;--blue:#0b57c9;--mine:#1766dc;--red:#a8221a;--green:#17693d;--hov:rgba(0,0,0,.045);--sel:rgba(0,0,0,.08);--edge:rgba(0,0,0,.18);--amb:#714a00;--ambs:#fdf1d8;--scrim:rgba(0,0,0,.32);--shadow:0 2px 6px rgba(0,0,0,.06),0 16px 36px -16px rgba(0,0,0,.22);color-scheme:light}
+:root.dark{--base:#0d0d0e;--bg:#0d0d0e;--s1:#18181a;--s2:#222225;--s3:#2e2e32;--fg:#f4f4f5;--fg2:#cdcdd1;--fg3:#a2a2a8;--fg4:#94949b;--line:rgba(255,255,255,.09);--solid:#f4f4f5;--ink:#0d0d0e;--blue:#7db4ff;--mine:#3d8bff;--red:#ff7a70;--green:#5fc98b;--hov:rgba(255,255,255,.06);--sel:rgba(255,255,255,.1);--edge:rgba(255,255,255,.2);--amb:#ecc071;--ambs:#2a2012;--scrim:rgba(0,0,0,.6);--shadow:0 2px 6px rgba(0,0,0,.45),0 16px 36px -14px rgba(0,0,0,.85);color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--s2);color:var(--fg);font:14px/1.55 -apple-system,"Apple SD Gothic Neo",system-ui,sans-serif;word-break:keep-all;overflow-wrap:anywhere;-webkit-font-smoothing:antialiased}
+button,input,select,textarea{font:inherit;color:inherit;max-width:100%}button,select{cursor:pointer}button{border:0;background:none;padding:0 10px;min-height:36px;border-radius:10px;display:inline-flex;align-items:center;justify-content:center;gap:6px;font-weight:500;transition:background .14s;text-align:inherit}
+button:hover{background:var(--hov)}button:disabled,select:disabled,input:disabled,textarea:disabled{cursor:default;opacity:.48}
+:focus-visible{outline:2px solid var(--mine);outline-offset:1px}
+svg{flex:none;display:block}h1,h2,h3,p{margin:0}h1{font-size:24px;letter-spacing:-.035em}h2{font-size:18px;letter-spacing:-.02em}h3{font-size:16px}b,strong,h1,h2,h3{font-weight:600}p,small,.muted{color:var(--fg3)}small,.small{font-size:13px}small{display:block}code,textarea{font:13px/1.6 ui-monospace,monospace;word-break:break-all}
+.flex,.row,.bar,.actions,.seg,.brand,.info,.label,.title,.legend,.summary,.zoom,.status,.device{display:flex;align-items:center;gap:12px}
+.wrap{flex-wrap:wrap}.gap{gap:6px}.grow{flex:1}.space{justify-content:space-between}.left{justify-content:flex-start}.full{width:100%}.mt{margin-top:16px}.mb{margin-bottom:16px}.blue{color:var(--blue)}.red{color:var(--red)}.green{color:var(--green)}
+.primary{background:var(--solid);color:var(--ink);padding-inline:16px;font-weight:600}.primary:hover{background:var(--fg2)}.soft{background:var(--s1);padding-inline:14px}.soft:hover{background:var(--s2)}
+.icon{width:36px;padding:0;color:var(--fg3);flex:none}.icon.on{color:var(--blue);background:var(--hov)}
+input,select,textarea{width:100%;background:var(--bg);border:1px solid var(--edge);border-radius:10px;padding:8px 12px;min-height:38px}
+select{width:auto;text-overflow:ellipsis;padding-right:28px;appearance:none;position:relative}
+.pick{position:relative;display:inline-flex;align-items:center;max-width:100%}.pick svg{position:absolute;right:8px;pointer-events:none;color:var(--fg4)}.pick.plain select{border:0;background:transparent;font-size:13px;padding-left:8px}.pick.plain:hover{background:var(--hov);border-radius:10px}
+.frame{width:min(100%,var(--width,1280px));margin:auto;container-type:inline-size;background:var(--bg);position:relative}
+.bar{height:44px;gap:6px;padding:0 16px;background:var(--bg);border-bottom:1px solid var(--line);color:var(--fg3);font-size:12px;position:sticky;top:0;z-index:20}
+.bar .pick select,.bar button{font-size:12px;min-height:30px;padding-block:3px}.bar b{letter-spacing:.04em}.bar .icon{width:32px}
+
+.shell{display:grid;grid-template-columns:252px 1fr;min-height:calc(100dvh - 44px)}
+aside{background:var(--base);border-right:1px solid var(--line)}
+.dark aside{background:color-mix(in srgb,var(--s1) 72%,var(--base))}
+.settingsnav{height:calc(100dvh - var(--bar-h,44px));position:sticky;top:var(--bar-h,44px);display:flex;flex-direction:column;padding:0 15px;letter-spacing:-.025em}
+.brand{gap:8px;font-size:16px;font-weight:600;letter-spacing:-.025em}
+.settingsnav .brand{padding:0 10px;height:46px;flex:none}
+.settingsnav :is(button,a){color:var(--fg2);display:flex;justify-content:flex-start;align-items:center;gap:11px;font-size:13.5px;letter-spacing:inherit;text-decoration:none;padding:0 10px;min-height:31px;border-radius:9px;font-weight:400;width:100%}
+.settingsnav :is(button,a):hover{background:var(--hov);color:var(--fg)}
+.settingsnav :focus-visible{outline-offset:-2px}
+.settingsnav svg,.settingSearch{color:var(--fg3)}
+.settingsnav [aria-current=page]{background:var(--sel);color:var(--fg)}
+.settingsnav [aria-current=page] svg{color:inherit}
+.settingsnav .back{margin-bottom:8px;gap:10px;min-height:32px}
+.settingSearch{display:flex;align-items:center;gap:8px;padding:0 11px;margin:0 3px 3px;min-height:34px;border-radius:10px;background:var(--s2)}
+.settingSearch input{font:inherit;font-size:13.5px;letter-spacing:inherit;flex:1;color:var(--fg);min-height:0;background:none;border:none;padding:0;outline:none}
+.settingSearch input::placeholder{color:var(--fg4)}
+.settingSearch:focus-within{outline:2px solid var(--mine)}
+.settingscroll{overflow:auto;flex:1;overscroll-behavior:contain;scrollbar-width:none;padding-bottom:3px}
+.settingscroll .label{padding:0 10px;margin:7px 0 2px;font-size:12px;color:var(--fg4);font-weight:500;line-height:18px}
+.settingscroll small{padding:12px 10px}
+.settingsnav [hidden],.mobileNav,.settingsnav .brand button{display:none}
+.accountLink{color:var(--blue);font-size:13px;text-decoration:none}
+.accountLink:hover{text-decoration:underline}
+@media(min-height:1020px){.settingscroll :is(a,button){min-height:35px}.settingscroll .label{margin:11px 0 4px}}
+@media(min-height:1160px){.settingscroll :is(a,button){min-height:38px}.settingscroll .label{margin-top:19px}.settingsnav .back{margin-bottom:14px}}
+@media(max-height:699px){.settingscroll :is(a,button){min-height:29px}}
+@container(max-width:1000px){
+.shell.expanded aside{display:block;border:0}
+.shell.expanded .content{display:none}
+.settingsnav .brand{height:54px}
+.settingsnav .brand button{display:flex;width:auto;margin-left:auto;padding:8px}
+.settingsnav :is(button,a),.settingSearch{min-height:44px;font-size:14px}
+.settingsnav .back{min-height:40px}
+.settingscroll .label{margin:12px 0 4px}
+.mobileNav button{font-size:13px;gap:8px;padding:0 4px 0 8px}
+}
+main{width:min(100%,920px);padding:36px 40px 72px;margin:0 auto}
+.title{margin-bottom:24px;justify-content:space-between;flex-wrap:wrap}.title p{margin-top:6px}
+.row{min-height:60px;padding:12px 0}.row+.row,.divide{border-top:1px solid var(--line)}
+.panel{border:1px solid var(--line);border-radius:16px;padding:0 20px}
+.local{min-height:80px}.local .device{margin-right:4px}
+.device{width:40px;height:40px;border-radius:10px;background:var(--s1);justify-content:center;flex:none;color:var(--fg2)}
+.row small,.info small{margin-top:2px}.switch{width:40px;min-height:36px;position:relative;flex:none;padding:0}
+.switch:hover{background:none}.switch:before,.switch:after{content:"";position:absolute;left:0;border-radius:20px;width:40px;height:24px;background:var(--s3)}.switch:after{left:2px;width:20px;height:20px;background:white;box-shadow:0 1px 3px rgba(0,0,0,.35);transition:transform .14s}.switch[aria-checked=true]:before{background:var(--mine)}.switch[aria-checked=true]:after{transform:translateX(16px)}
+.seg{gap:2px;background:var(--s1);border-radius:10px;padding:3px}.seg button{font-size:13px;min-height:30px;color:var(--fg3);padding:0 12px;border-radius:7px;flex:1;white-space:nowrap}.seg [aria-pressed=true]{background:var(--bg);color:var(--fg);box-shadow:0 1px 3px var(--line);font-weight:600}.dark .seg [aria-pressed=true]{background:var(--s3)}
+.actions{gap:6px;flex-wrap:wrap;margin-bottom:14px}.actions>.seg{margin-right:auto}
+.map{border-radius:16px;border:1px solid var(--line);background:var(--bg)}
+.field{position:relative;background:radial-gradient(circle at center,var(--line) .8px,transparent 1px) center / 16px 16px,color-mix(in srgb,var(--s1) 52%,var(--bg));border-radius:16px 16px 0 0}
+.plot{position:relative;height:372px;margin:auto;transform-origin:center;max-width:780px}
+.node{position:absolute;display:flex;align-items:center;gap:12px;padding:14px 12px 14px 16px;width:34%;left:48%;height:80px;top:var(--y);transform:translateY(-50%);background:var(--bg);border:1px solid var(--edge);border-radius:16px;box-shadow:0 2px 4px var(--hov)}
+.dark .node{background:var(--s1)}.node .device{background:none;width:32px}.node .icon{width:28px;border-radius:50%;min-height:28px;background:var(--s1)}.dark .node .icon{background:var(--s2)}
+.node.source{left:5%;width:22%;flex-direction:column;justify-content:center;height:132px;gap:8px;text-align:center;top:50%;padding:8px}
+.source .device{width:52px;height:52px;border-radius:16px;color:var(--blue);background:color-mix(in srgb,var(--mine) 8%,var(--bg))}
+.node small{font-size:12px}.node b{display:flex;align-items:center;gap:6px}.node button:first-child{flex:1;justify-content:flex-start;padding:0;gap:12px}.node button:first-child:hover{background:none;color:var(--blue)}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--green);display:inline-block;flex:none}.dot.idle{background:var(--fg4)}.dot.off{background:none;border:1px solid var(--fg4)}
+.lines{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}.lines path{fill:none;stroke:var(--fg4);stroke-width:1.6;vector-effect:non-scaling-stroke}.lines .active{stroke:var(--mine);stroke-width:2}.lines .lost{stroke-dasharray:4 5}.lines .idle{stroke:var(--edge)}
+.routeLabel{position:absolute;top:33.5%;left:87%;transform:translate(-50%,-50%);background:var(--base);color:var(--fg3);font-size:12px;padding:3px 6px;white-space:nowrap;border-radius:6px}
+.legend,.summary{font-size:12px;color:var(--fg3);gap:16px;padding:0 20px}.legend{padding-block:12px;flex-wrap:wrap}.legend span{display:flex;align-items:center;gap:6px}.legend i{width:18px;border-top:2px solid var(--edge)}.legend .active{border-color:var(--mine)}.legend .lost{border-top:1px dashed var(--fg4)}
+.summary{border-top:1px solid var(--line);min-height:52px;font-size:13px;justify-content:space-between}.zoom{gap:2px}.zoom button{font-size:13px;padding:0 8px}
+section{margin-top:28px}section>h3{margin-bottom:12px}.fold{display:flex;align-items:center;gap:12px;min-height:68px}.fold>button:first-child{justify-content:flex-start;flex:1;padding:8px 0;gap:12px}.fold>button:first-child:hover{background:transparent;color:var(--blue)}.fold small{margin-top:2px;font-weight:400}.fold .device{background:transparent;width:24px}.fold+.detail{padding-bottom:12px}.detail>p{margin:0 0 12px;font-size:13px}.detail .row{min-height:52px;padding:6px 0}
+.notice{border-radius:10px;padding:12px 16px;background:var(--s1);color:var(--fg2);font-size:13px;margin:12px 0}.warn{background:var(--ambs);color:var(--amb)}
+.machine{padding:16px 0;gap:8px}.machine .info{flex:1}.machine .ctrl{display:flex;align-items:center;gap:8px}.machine .links{display:flex;gap:2px}.links button{color:var(--fg3);font-size:13px;padding:0 6px}
+.permission{display:grid;grid-template-columns:1fr 1fr;gap:0 32px}.permission .row{font-size:13px;min-height:40px;padding:8px 0;border-bottom:1px solid var(--line);border-top:none}.permnote{position:sticky;top:44px;z-index:3;margin:0;background:var(--s1);border-radius:10px;padding:12px;font-size:13px}
+table{width:100%;border-collapse:collapse;text-align:left;font-size:13px}td,th{padding:11px 8px;border-bottom:1px solid var(--line);font-weight:400}th{color:var(--fg3);font-size:12px;font-weight:500}td:first-child,th:first-child{padding-left:0}td:last-child,th:last-child{padding-right:0}tr:last-child td{border-bottom:none}.matrix td:not(:first-child),.matrix th:not(:first-child){text-align:center}
+.drawer{position:fixed;inset:44px 0 0;display:flex;align-items:center;justify-content:center;z-index:15;background:var(--scrim);margin:auto;width:min(100%,var(--width,1280px));padding:20px}
+.dialog{width:min(100%,480px);max-height:100%;background:var(--bg);box-shadow:var(--shadow);border-radius:20px;display:flex;flex-direction:column}
+.dialog.wide{width:min(100%,620px)}.dialog header,.dialog footer{display:flex;align-items:center;padding:18px 24px 12px;gap:8px}.dialog header h2{flex:1;outline:none}.dialog header .icon{margin-right:-8px}
+.dialog article{padding:4px 24px 16px;overflow:auto;overscroll-behavior:contain}.dialog footer{justify-content:flex-end;border-top:1px solid var(--line);padding-block:16px;flex-wrap:wrap}
+.dialog .row{min-height:46px;padding-block:6px}.dialog .permnote{top:-4px}.permhead{position:sticky;top:-4px;background:var(--bg);z-index:3}.permhead .permnote{position:static}.permhead+.matrix{margin-top:0}.permhead table,.dialog .matrix{table-layout:fixed}.dialog .matrix td:first-child,.dialog .matrix th:first-child{width:33%}.dialog .matrix td{padding-block:9px}.dialog article{scrollbar-gutter:auto}.dialog .matrix tr:first-child td{border-top:1px solid var(--line)}.dialog .matrix th{padding-block:8px}.dialog .matrix th:first-child{text-align:left}.dialog header button:focus:not(:focus-visible){outline:none}.form{display:grid;gap:14px}.form label,.form .fieldlabel{display:grid;gap:6px;font-weight:500;font-size:13px}.form input,.form select,.form textarea{font-size:14px;font-weight:400}.form small{font-weight:400}.form .pick select{width:100%}.form textarea{resize:vertical;min-height:76px}.form .flex>*{flex:1}.form .flex>.icon{flex:0 0 40px}.menu button{display:flex;width:100%;justify-content:flex-start;padding:10px 4px;gap:12px}.menu button svg:last-child:not(:first-child){margin-left:auto}
+.toast{pointer-events:none;position:fixed;bottom:20px;left:50%;transform:translateX(-50%);padding:10px 16px;background:var(--solid);color:var(--ink);z-index:30;border-radius:12px;width:max-content;max-width:calc(100% - 32px);box-shadow:var(--shadow)}
+.drag{cursor:grab;font-size:18px;color:var(--fg4)}.mono{background:var(--s1);width:32px;height:32px;border-radius:10px;display:grid;place-items:center;font-weight:600;font-size:14px;flex:none}
+.steps{display:grid;gap:14px;margin:16px 0}.steps span{display:flex;align-items:flex-start;gap:10px;color:var(--fg2);font-size:13px}.steps svg{margin-top:2px;color:var(--fg3)}
+.bigcode{font-size:28px;font-weight:600;letter-spacing:.12em;text-align:center;padding:24px 0;font-variant-numeric:tabular-nums}.spin{display:inline-block;width:20px;height:20px;border-radius:50%;border:2px solid var(--s3);border-top-color:var(--fg2);animation:spin 1s linear infinite}@keyframes spin{to{transform:rotate(1turn)}}
+@container(max-width:1000px){.shell{display:block}aside{display:none}.mobileNav{display:flex;align-items:center;justify-content:space-between;padding:8px 20px;border-bottom:1px solid var(--line)}.brand{font-size:16px;padding:0}main{padding:24px}.node{gap:6px}.node button:first-child{gap:6px}}
+@container(max-width:720px){
+.bigonly{display:none!important}.bar{padding:0 8px;gap:2px}.bar .pick:first-of-type{flex:1}.bar .pick select{width:100%}.mobileNav{padding:4px 16px}
+main{padding:20px 16px 48px}.title{margin-bottom:16px;gap:8px}.title h1{font-size:22px}.local .device{display:none}.panel{padding-inline:14px}.row{gap:8px}
+.actions{gap:8px 0}.actions .seg button{padding-inline:12px}.actions .secondary{order:3;padding:0 4px;font-size:13px}.actions .find{margin-left:auto;order:4;font-size:13px;padding-right:4px}.actions .primary{order:2;margin-left:8px;padding-inline:12px}.actions:after{content:"";order:2;flex-basis:100%;height:0;margin-bottom:-8px}
+.plot{height:418px;max-width:410px}.node{left:15%;width:74%;padding:10px;height:72px;border-radius:12px}.node .device{width:26px}.node.source{flex-direction:row;left:15%;top:13%;height:72px;width:74%;justify-content:flex-start;text-align:left;padding:10px;gap:8px}.source .device{height:32px;background:none}.node small{font-size:12px}.routeLabel{display:none}.legend{gap:8px 12px;padding:10px 12px}.legend i{width:12px}.summary{padding:0 12px;gap:4px}.zoom button{padding:0 5px}.zoom .icon{width:30px}
+.machine{display:grid;grid-template-columns:1fr auto;gap:4px}.machine .links{grid-row:2;grid-column:1/3;margin-left:36px}.machine .ctrl{gap:4px}.machine .device{width:28px;background:none}.machine .icon{width:30px}.machine .info{gap:8px}.permission{display:block}.permission .row{gap:4px}
+.fold{min-height:64px;gap:8px}.fold .device{width:20px}.fold>button:first-child{gap:8px}.fold small{font-size:12px}
+.drawer{padding:12px 0 0;align-items:flex-end}.dialog{border-radius:20px 20px 0 0}.dialog article{padding:4px 16px 16px}.dialog header,.dialog footer{padding:12px 16px}.dialog footer button{min-height:42px}.dialog header h2{font-size:17px}.form .flex{flex-wrap:wrap}.form input,.form select,.form textarea{font-size:16px}
+.matrix{table-layout:fixed;font-size:12px}.matrix th,.matrix td{padding:10px 3px}.matrix td:first-child,.matrix th:first-child{width:36%}.matrix .device{display:none}.matrix .flex{gap:4px}.matrix td small{font-size:12px}.matrix th{font-size:12px}.matrix .info{gap:4px}
+section{margin-top:24px}.providerTable thead{display:none}.providerTable tr{display:grid;grid-template-columns:1fr auto;align-items:center;padding-block:12px;border-bottom:1px solid var(--line)}.providerTable td{border:0;padding:4px 0}.providerTable td:first-child{grid-column:1/3}.providerTable td:not(:first-child):before{content:attr(data-label);display:block;font-size:12px;color:var(--fg4)}.providerTable td:last-child{grid-column:1/3}.providerTable td:last-child button{width:100%;margin-top:6px}
+}
+@container(max-width:360px){main{padding-inline:12px}.panel{padding-inline:12px}.node{left:13%;width:78%}.node.source{left:13%;width:78%}.node b{font-size:13px}.legend{gap:6px}.legend span{gap:4px}.machine .links{margin-left:0}.machine .ctrl{gap:0}.machine .device{display:flex;width:20px}.machine .device svg{width:18px}.seg button{padding-inline:8px}.form .flex{gap:8px}.title .primary{padding-inline:12px}.title{flex-wrap:wrap}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+.target>.pick,.pick:has([data-k=filter]){min-width:min(100%,184px)}.target>.pick select,.pick:has([data-k=filter]) select{width:100%}.pick:has([data-k=compare]){min-width:154px}.pick:has([data-k=compare]) select{width:100%}.form .target{gap:6px}.form .target>.pick{flex:0 0 min(100%,184px)}.form .target>.muted{flex:auto}.form .target>.pick select{font-size:14px}
+@container(max-width:400px){.form .target>.pick{flex:1 0 100%}.form .target>.pick select{font-size:16px}}
+</style>
+<body><div class="frame" id="app"></div><div id="message" role="status"></div>
+<script>
+
+
+const $=s=>document.querySelector(s),app=$('#app'),esc=v=>String(v??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
+const paths={
+laptop:'M5 17V5h14v12M2 17h20l-2 3H4z',desktop:'M3 4h18v13H3zM12 17v4m-5 0h10',cloud:'M7 19a5 5 0 0 1-1-10 7 7 0 0 1 13 2 4 4 0 0 1-1 8Z',server:'M3 4h18v6H3zm0 10h18v6H3zM7 7h1m-1 10h1',mini:'M3 7h18v11H3zM7 14h1m7 0h2',work:'M2 5h13v11H2zm6 11v4m-4 0h8m6-16h4v16h-4z',terminal:'M3 4h18v16H3zm4 5 3 3-3 3m6 0h4',link:'M10 14a5 5 0 0 0 7 0l3-3a5 5 0 1 0-7-7l-2 2M14 10a5 5 0 0 0-7 0l-3 3a5 5 0 1 0 7 7l2-2',plus:'M5 12h14M12 5v14',minus:'M5 12h14',down:'M6 9l6 6 6-6',next:'M9 6l6 6-6 6',arrow:'M3 12h18m-5-5 5 5-5 5',x:'M6 6l12 12M18 6 6 18',map:'M3 4h7v6H3zm11 10h7v6h-7zM6 10v4q0 3 3 3h5M18 4v5m-2-2 2 2 2-2',list:'M8 6h13M8 12h13M8 18h13M3 6h.2M3 12h.2M3 18h.2',users:'M15 20v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2M9 10a4 4 0 1 1 0-8 4 4 0 0 1 0 8m8-7q6 3 0 7m1 4q4 1 3 6',lock:'M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3m-4 5v2',shield:'M12 2 3 6v5q1 8 9 11 8-3 9-11V6zM8 12l3 3 5-6',search:'M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0m-2 5 6 6',slider:'M3 6h6m4 0h8M3 18h11m4 0h3M9 3h4v6H9zm5 12h4v6h-4z',branch:'M8 5a2 2 0 1 1-4 0 2 2 0 1 1 4 0M6 7v10m2 2a2 2 0 1 1-4 0 2 2 0 1 1 4 0m12 0a2 2 0 1 1-4 0 2 2 0 1 1 4 0m-2-2v-7q0-5-5-5h-2m3-3-3 3 3 3',pin:'M14 3l7 7-4 1-4 4v4l-8-8h4l4-4zM9 15l-6 6',dots:'M5 12h.2m6.8 0h.2m6.8 0h.2',moon:'M20 15A9 9 0 0 1 9 3a9 9 0 1 0 11 12Z',sun:'M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1',check:'M4 12l5 5L20 6',phone:'M6 2h12v20H6zM11 18h2',globe:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M2 12h20M12 2q-8 10 0 20 8-10 0-20',box:'M3 7l9-5 9 5v10l-9 5-9-5zm0 0 9 5 9-5m-9 5v10',play:'M6 4v16l13-8z',copy:'M8 8h12v13H8zM4 16V3h12',reload:'M20 10A8 8 0 1 0 19 17M20 4v6h-6',grid:'M3 3h7v7H3zm11 0h7v7h-7zM3 14h7v7H3zm11 0h7v7h-7z'}
+const I=(k,n=18)=>`<svg aria-hidden="true" width="${n}" height="${n}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${k=='dots'?3:1.7}" stroke-linejoin="round" stroke-linecap="round"><path d="${paths[k]}"/></svg>`
+const B=(a,t,c='',d=false,attrs='')=>`<button data-a="${a}" class="${c}" ${d?'disabled':''} ${attrs}>${t}</button>`,ib=(a,k,t,on=false,d=false)=>B(a,I(k),'icon'+(on?' on':''),d,`aria-label="${t}" title="${t}"`)
+const opt=(arr,v)=>arr.map((e,i)=>{let [id,t]=Array.isArray(e)?e:[i,e];return `<option value="${id}" ${String(id)==String(v)?'selected':''}>${esc(t)}</option>`}).join('')
+const pick=(k,label,arr,v,d=false,c='')=>`<span class="pick ${c}"><select data-k="${k}" aria-label="${label}" ${d?'disabled':''}>${opt(arr,v)}</select>${I('down',14)}</span>`
+const seg=(k,items,v)=>`<div class="seg">${items.map((x,i)=>B(k+':'+i,x,'',false,`aria-pressed="${v==i}"`)).join('')}</div>`
+const info=(k,t,s='')=>`<div class="info grow">${k?`<span class="device">${I(k,22)}</span>`:''}<div><b>${t}</b>${s?`<small>${s}</small>`:''}</div></div>`
+const row=(content,c='')=>`<div class="row ${c}">${content}</div>`
+const pages=['환경','원격 접속','프로바이더','공유 및 액세스','프로젝트 작업']
+const types=['server','cloud','terminal','desktop','laptop','mini','work'],typeNames=['서버','클라우드 VM','Linux/WSL','데스크톱','노트북','미니 PC','워크스테이션']
+const hosts=[{n:'로컬 머신',id:'013dec83',ic:4,paths:['로컬'],mode:0},{n:'서울 서버',id:'87fd36da',ic:1,paths:['E2EE 중계','SSH','Tailscale'],mode:0},{n:'서울 서버',id:'bc912f68',ic:0,paths:['SSH','Tailscale'],mode:1}]
+hosts.forEach((h,i)=>Object.assign(h,{active:h.paths[0],enabled:true,detected:h.ic,pin:!i,settings:[true,true,false,true,false],load:i,pr:i==1?1:0,clients:i==0?['지금','3분 전','연결 가능','–']:i==1?['지금','연결 가능','–','12분 전']:['–','–','–','–']}))
+const perms=['환경 보기','작업 운영','환경 설정 변경','제공자 관리','환경 유지 관리','미리 보기 제어','진단 및 사용량 보기','터미널 보기','터미널 사용','소스 제어 변경','파일 읽기','파일 쓰기','액세스 보기','액세스 관리','릴레이 보기','릴레이 관리','릴레이 구성(관리자)']
+const settings=['새 기기 승인 필요','원격 E2EE 중계','미리보기 터널','에이전트 활동 게시','오프라인 동안 웹훅 보관']
+const prompts=['새 기기는 기존 기기에서 승인할 때까지 기다려요.','공인 포트를 열지 않고 다른 기기에서 연결해요.','다른 기기에서 로컬 서버를 열어요. 끄면 화면을 전송해요.','휴대폰으로 알림과 실시간 현황을 보내요.','최대 24시간 보관한 뒤 연결되면 전달해요.']
+const hooks=['워크트리를 만들 때 자동 실행','에이전트가 시작하기 전에 완료될 때까지 대기','스레드가 정리되면 스레드의 워크트리에서 실행','스레드가 정리되면 이 작업 중지','이 작업이 실행되면 자동으로 미리 보기 열기']
+const gates=['기본 정책','정책 제한','boot-hold','quarantine','adopting','알 수 없는 모드','중계 미개방','기능 미지원','모바일 계정 관리 끔','모바일 읽기 전용','소유자 아님']
+const scenarios={map:'환경 지도',list:'환경 목록',paths:'경로 순서',rights:'경로별 권한',add:'환경 추가',ssh:'SSH 추가',load:'부하 분산과 공유',remote:'연결 경로',locked:'중계 잠금',pair:'인증 숫자 비교',account:'등록 호스트 표시',access:'연결 권한',fail:'연결 실패',key:'SSH 키 불일치',share:'공유 및 액세스',link:'링크 만들기',mine:'내 권한',task:'프로젝트 작업 추가',none:'① 호스트 미등록',offline:'② 오프라인',error:'③ 설정 조회 실패',setup:'④ 설정 미완료',off:'⑤ 꺼짐',missing:'⑥ CLI 미설치',broken:'⑥ 깨진 설치',login:'⑦ 프로필 미인증',ready:'⑧ 준비됨',defer:'⑧ 세션 시작 시 확인',terminal:'호스트 터미널 안내'}
+const providers=[{id:'claude',focus:true,name:'Claude',icon:'✳',method:'browser',fix:'npm install -g @anthropic-ai/claude-code'},{id:'codex',name:'Codex',method:'browser'},{id:'agy',status:'defer',name:'Agy',method:'browser'},{id:'grok',name:'Grok',method:'HostTerminal'}]
+let S={page:0,view:0,scenario:'map',gate:0,width:1280,local:true,load:true,zoom:1,target:0,filter:-1,host:0,gen:1,seen:0,stage:'login',links:[{from:0,to:1,level:'전체 액세스'}],open:'',modal:'',tasks:[],draft:{},oauth:true},timeout,toastTimer
+const narrow=()=>app.clientWidth<=720,phone=()=>app.clientWidth<=600
+const ids=()=>hosts.map((h,i)=>i).filter(i=>!hosts[i].gone)
+const name=i=>hosts[i]?esc(hosts[i].n)+(ids().filter(j=>hosts[i].n===hosts[j].n).length>1?' · '+hosts[i].id.slice(0,6):''):'환경 선택'
+const options=()=>ids().map(i=>[i,hosts[i].n+(ids().filter(j=>hosts[i].n===hosts[j].n).length>1?' · '+hosts[i].id.slice(0,6):'')])
+const target=(k='target',v=S.target,label='대상 환경')=>`<div class="flex wrap space target"><span class="muted small">${label}</span>${pick(k,label,options(),v)}</div>`
+const stop=()=>['','관리자 정책으로 변경할 수 없어요.','시작을 보류한 호스트예요.','격리된 호스트는 읽기만 가능해요.','호스트를 이전하는 중이에요.','호스트 상태를 확인할 수 없어 변경을 잠갔어요.','','이 서버는 해당 기능을 지원하지 않아요.','','이 기기는 읽기만 가능해요.','소유자만 변경할 수 있어요.'][S.gate]
+const blocked=i=>stop()||(hosts[i]?.mode?'오프라인인 호스트예요.':'')
+const encrypted=()=>S.gate!=6&&!stop()
+const relayReason=()=>stop()||'이 서버에서 암호화 중계를 아직 열지 않았어요.'
+const sw=(a,t,v,d=false)=>B(a,'','switch',!!stop()||d,`role="switch" aria-label="${t}" aria-checked="${!!v}"`)
+const note=(t,w=false)=>t?`<div role="status" class="notice ${w?'warn':''}">${t}</div>`:''
+const toggle=(a,k,title,desc,on)=>`<div class="fold">${B('fold:'+a,info(k,title,desc)+I(on?'down':'next',16),'',false,`aria-expanded="${on}"`)}${a=='load'?sw('balance','부하 분산',S.load):''}</div>`
+const title=(t,r='')=>`<div class="title"><h1>${t}</h1>${r}</div>`
+function toast(t){$('#message').innerHTML=`<div class="toast">${t}</div>`;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('#message').innerHTML='',2300)}
+function bar(){if(params.get("embed")==="1")return "";return `<div class="bar"><b class="bigonly">U19 시안</b>${pick('scenario','시안 선택',Object.entries(scenarios),S.scenario,false,'plain')}<span class="grow bigonly"></span>${narrow()?ib('policy','slider','정책 시연',!!S.gate):pick('gate','정책 시연',gates,S.gate,false,'plain')}${pick('width','화면 너비',[1280,375,320].map(w=>[w,w+'px']),S.width,false,'plain')}${ib('theme',S.dark?'sun':'moon',S.dark?'라이트 모드':'다크 모드')}</div>`}
+
+const brand='<img width="24" height="24" alt="" src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4IiB3aWR0aD0iMTI4IiBoZWlnaHQ9IjEyOCIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsPSJOYXJhIj4KICA8ZGVmcz4KICAgIDxwYXRoIGlkPSJzcS13IiBkPSJNNjQgMiBDOTIgMiAxMDQgMiAxMTQgOSBDMTI1IDE3IDEyNiAyOSAxMjYgNjQgQzEyNiA5OSAxMjUgMTExIDExNCAxMTkgQzEwNCAxMjYgOTIgMTI2IDY0IDEyNiBDMzYgMTI2IDI0IDEyNiAxNCAxMTkgQzMgMTExIDIgOTkgMiA2NCBDMiAyOSAzIDE3IDE0IDkgQzI0IDIgMzYgMiA2NCAyIFoiIC8+CiAgICA8cGF0aCBpZD0ic3Etd2kiIGQ9Ik02NCA4IEM4OSA4IDk5IDggMTA4IDE0IEMxMTggMjEgMTIwIDMxIDEyMCA2NCBDMTIwIDk3IDExOCAxMDcgMTA4IDExNCBDOTkgMTIwIDg5IDEyMCA2NCAxMjAgQzM5IDEyMCAyOSAxMjAgMjAgMTE0IEMxMCAxMDcgOCA5NyA4IDY0IEM4IDMxIDEwIDIxIDIwIDE0IEMyOSA4IDM5IDggNjQgOCBaIiAvPgogICAgPGNsaXBQYXRoIGlkPSJjdyI+PHVzZSBocmVmPSIjc3EtdyIgLz48L2NsaXBQYXRoPgogICAgPHBhdGggaWQ9ImNhdC13IiBkPSJNMzMuOCA1NS4yIEMzMi4wIDQ0LjQgMzMuMiAzMy4yIDM3LjUgMzEuNCBDNDEuNCAyOS42IDQ5LjIgMzYuNiA1NC40IDQxLjEgQzU4LjkgMzkuOSA2OS4xIDM5LjkgNzMuNiA0MS4xIEM3OC44IDM2LjYgODYuNiAyOS42IDkwLjUgMzEuNCBDOTQuOCAzMy4yIDk2LjAgNDQuNCA5NC4yIDU1LjIgQzEwMS4yIDYyLjggMTAzLjggNzIuMSAxMDAuOCA4MS4yIEM5Ni45IDkzLjAgODIuNyA5OS42IDY0LjAgOTkuNiBDNDUuMyA5OS42IDMxLjEgOTMuMCAyNy4yIDgxLjIgQzI0LjIgNzIuMSAyNi44IDYyLjggMzMuOCA1NS4yIFoiIC8+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9ImF3IiB4MT0iOCUiIHkxPSI2JSIgeDI9IjkyJSIgeTI9Ijk0JSI+CiAgICAgIDxzdG9wIG9mZnNldD0iMCUiIHN0b3AtY29sb3I9IiM1REYyQ0UiIC8+PHN0b3Agb2Zmc2V0PSIzMiUiIHN0b3AtY29sb3I9IiM2Q0IyRkYiIC8+CiAgICAgIDxzdG9wIG9mZnNldD0iNjYlIiBzdG9wLWNvbG9yPSIjRDc4MEZGIiAvPjxzdG9wIG9mZnNldD0iMTAwJSIgc3RvcC1jb2xvcj0iI0ZGQzdBNCIgLz4KICAgIDwvbGluZWFyR3JhZGllbnQ+CiAgICA8cmFkaWFsR3JhZGllbnQgaWQ9IndtIiBjeD0iMjAlIiBjeT0iMjAlIiByPSI1MiUiPjxzdG9wIG9mZnNldD0iMCUiIHN0b3AtY29sb3I9IiM2NkY3RDAiIHN0b3Atb3BhY2l0eT0iMC45NSIvPjxzdG9wIG9mZnNldD0iMTAwJSIgc3RvcC1jb2xvcj0iIzVBREVDOCIgc3RvcC1vcGFjaXR5PSIwIi8+PC9yYWRpYWxHcmFkaWVudD4KICAgIDxyYWRpYWxHcmFkaWVudCBpZD0id3AiIGN4PSI4OCUiIGN5PSI4NiUiIHI9IjUwJSI+PHN0b3Agb2Zmc2V0PSIwJSIgc3RvcC1jb2xvcj0iI0ZGRDhCOCIgc3RvcC1vcGFjaXR5PSIwLjk1Ii8+PHN0b3Agb2Zmc2V0PSIxMDAlIiBzdG9wLWNvbG9yPSIjRkZCRjlFIiBzdG9wLW9wYWNpdHk9IjAiLz48L3JhZGlhbEdyYWRpZW50PgogICAgPHJhZGlhbEdyYWRpZW50IGlkPSJwdyIgY3g9IjQ4JSIgY3k9IjM0JSIgcj0iNjQlIj48c3RvcCBvZmZzZXQ9IjAlIiBzdG9wLWNvbG9yPSIjRkZGRkZGIi8+PHN0b3Agb2Zmc2V0PSI2NiUiIHN0b3AtY29sb3I9IiNGNkY3RkMiLz48c3RvcCBvZmZzZXQ9IjEwMCUiIHN0b3AtY29sb3I9IiNEQ0UwRjIiLz48L3JhZGlhbEdyYWRpZW50PgogICAgPGZpbHRlciBpZD0iZHciIHg9Ii0yNSUiIHk9Ii0yNSUiIHdpZHRoPSIxNTAlIiBoZWlnaHQ9IjE2MCUiPjxmZURyb3BTaGFkb3cgZHg9IjAiIGR5PSIzLjUiIHN0ZERldmlhdGlvbj0iMy4yIiBmbG9vZC1jb2xvcj0iIzU4M0U4OCIgZmxvb2Qtb3BhY2l0eT0iMC4zMiIgLz48L2ZpbHRlcj4KICA8L2RlZnM+CiAgPGcgY2xpcC1wYXRoPSJ1cmwoI2N3KSI+CiAgICA8cmVjdCB3aWR0aD0iMTI4IiBoZWlnaHQ9IjEyOCIgZmlsbD0idXJsKCNhdykiIC8+CiAgICA8cmVjdCB3aWR0aD0iMTI4IiBoZWlnaHQ9IjEyOCIgZmlsbD0idXJsKCN3bSkiIC8+CiAgICA8cmVjdCB3aWR0aD0iMTI4IiBoZWlnaHQ9IjEyOCIgZmlsbD0idXJsKCN3cCkiIC8+CiAgICA8dXNlIGhyZWY9IiNzcS13aSIgZmlsbD0iI0ZGRkZGRiIgZmlsbC1vcGFjaXR5PSIwLjA2IiBzdHJva2U9IiNGRkZGRkYiIHN0cm9rZS1vcGFjaXR5PSIwLjQ1IiBzdHJva2Utd2lkdGg9IjEuMiIgLz4KICAgIDxnIGZpbHRlcj0idXJsKCNkdykiPjx1c2UgaHJlZj0iI2NhdC13IiBmaWxsPSJ1cmwoI3B3KSIgLz48L2c+CiAgICA8cGF0aCBkPSJNMzguMyAzNi4xIEMzNy4wIDQxLjIgMzcuOCA0Ny4yIDQwLjUgNTAuMiBDNDQuMiA0Ny44IDQ3LjggNDUuMCA1MC44IDQzLjIgQzQ2LjIgMzguNiA0MS4xIDM1LjEgMzguMyAzNi4xIFoiIGZpbGw9IiNDRkQyRUUiIG9wYWNpdHk9IjAuNzgiIC8+CiAgICA8cGF0aCBkPSJNODkuNyAzNi4xIEM5MS4wIDQxLjIgOTAuMiA0Ny4yIDg3LjUgNTAuMiBDODMuOCA0Ny44IDgwLjIgNDUuMCA3Ny4yIDQzLjIgQzgxLjggMzguNiA4Ni45IDM1LjEgODkuNyAzNi4xIFoiIGZpbGw9IiNDRkQyRUUiIG9wYWNpdHk9IjAuNzgiIC8+CiAgICA8dXNlIGhyZWY9IiNjYXQtdyIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjRkZGRkZGIiBzdHJva2Utb3BhY2l0eT0iMC44OCIgc3Ryb2tlLXdpZHRoPSIxLjEiIC8+CiAgICA8cmVjdCB4PSI0NC4yIiB5PSI2My44IiB3aWR0aD0iNy4wIiBoZWlnaHQ9IjExLjUiIHJ4PSIzLjUiIGZpbGw9IiMzMjNBNEUiIC8+CiAgICA8cmVjdCB4PSI0NS44IiB5PSI2NS42IiB3aWR0aD0iMi4wIiBoZWlnaHQ9IjMuNCIgcng9IjEuMCIgZmlsbD0iI0ZGRkZGRiIgb3BhY2l0eT0iMC45NCIgLz4KICAgIDxyZWN0IHg9Ijc2LjgiIHk9IjYzLjgiIHdpZHRoPSI3LjAiIGhlaWdodD0iMTEuNSIgcng9IjMuNSIgZmlsbD0iIzQyMzY0RSIgLz4KICAgIDxyZWN0IHg9Ijc4LjQiIHk9IjY1LjYiIHdpZHRoPSIyLjAiIGhlaWdodD0iMy40IiByeD0iMS4wIiBmaWxsPSIjRkZGRkZGIiBvcGFjaXR5PSIwLjk0IiAvPgogICAgPHBhdGggZD0iTTU1LjYgNzguNiBRNTkuOCA4My44IDY0LjAgNzkuMyBRNjguMiA4My44IDcyLjQgNzguNiIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjNEQ0NTVFIiBzdHJva2Utd2lkdGg9IjIuNyIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIiAvPgogIDwvZz4KICA8dXNlIGhyZWY9IiNzcS13IiBmaWxsPSJub25lIiBzdHJva2U9IiNGRkZGRkYiIHN0cm9rZS1vcGFjaXR5PSIwLjU4IiBzdHJva2Utd2lkdGg9IjEuNCIgLz4KPC9zdmc+Cg==">Nara'
+const settingsGroups=[["나",["updates","업데이트","circle-arrow-down"],["look","화면과 언어","palette"],["noti","알림","bell"],["privacy","개인정보와 기기 권한","shield-check"],["voice","말하기","mic"],["keys","단축키","keyboard"]],["일하기",["accounts","프로바이더와 계정","users",2],["models","모델","layers"],["safety","권한과 안전","shield-check"],["conversation","대화","message-square"],["jobs","작업 흐름","workflow"],["project","프로젝트 작업","terminal",4],["schedule","예약","calendar-days"],["review","코드 리뷰","git-pull-request"]],["연결",["links","연결","plug"],["bots","봇 관리","bot"],["devices","휴대폰과 기기","smartphone"],["environments","환경","map",0],["remote","원격 접속","link",1],["share","공유 및 액세스","users",3]],["기타",["server","서버와 기기","server"],["about","정보","info"]]]
+const navIcons={"back":"<path d=\"m12 19-7-7 7-7\"/><path d=\"M19 12H5\"/>","find":"<path d=\"m21 21-4.34-4.34\"/><circle cx=\"11\" cy=\"11\" r=\"8\"/>","circle-arrow-down":"<circle cx=\"12\" cy=\"12\" r=\"10\"/><path d=\"M12 8v8\"/><path d=\"m8 12 4 4 4-4\"/>","palette":"<path d=\"M12 22a1 1 0 0 1 0-20 10 9 0 0 1 10 9 5 5 0 0 1-5 5h-2.25a1.75 1.75 0 0 0-1.4 2.8l.3.4a1.75 1.75 0 0 1-1.4 2.8z\"/><circle cx=\"13.5\" cy=\"6.5\" r=\".5\" fill=\"currentColor\"/><circle cx=\"17.5\" cy=\"10.5\" r=\".5\" fill=\"currentColor\"/><circle cx=\"6.5\" cy=\"12.5\" r=\".5\" fill=\"currentColor\"/><circle cx=\"8.5\" cy=\"7.5\" r=\".5\" fill=\"currentColor\"/>","bell":"<path d=\"M10.268 21a2 2 0 0 0 3.464 0\"/><path d=\"M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326\"/>","shield-check":"<path d=\"M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z\"/><path d=\"m9 12 2 2 4-4\"/>","mic":"<path d=\"M12 19v3\"/><path d=\"M19 10v2a7 7 0 0 1-14 0v-2\"/><rect x=\"9\" y=\"2\" width=\"6\" height=\"13\" rx=\"3\"/>","keyboard":"<path d=\"M10 8h.01\"/><path d=\"M12 12h.01\"/><path d=\"M14 8h.01\"/><path d=\"M16 12h.01\"/><path d=\"M18 8h.01\"/><path d=\"M6 8h.01\"/><path d=\"M7 16h10\"/><path d=\"M8 12h.01\"/><rect width=\"20\" height=\"16\" x=\"2\" y=\"4\" rx=\"2\"/>","users":"<path d=\"M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2\"/><path d=\"M16 3.128a4 4 0 0 1 0 7.744\"/><path d=\"M22 21v-2a4 4 0 0 0-3-3.87\"/><circle cx=\"9\" cy=\"7\" r=\"4\"/>","layers":"<path d=\"M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z\"/><path d=\"M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12\"/><path d=\"M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17\"/>","message-square":"<path d=\"M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z\"/>","workflow":"<rect width=\"8\" height=\"8\" x=\"3\" y=\"3\" rx=\"2\"/><path d=\"M7 11v4a2 2 0 0 0 2 2h4\"/><rect width=\"8\" height=\"8\" x=\"13\" y=\"13\" rx=\"2\"/>","calendar-days":"<path d=\"M8 2v3\"/><path d=\"M16 2v3\"/><rect x=\"3\" y=\"3\" width=\"18\" height=\"18\" rx=\"2\"/><path d=\"M3 9h18\"/><path d=\"M8 13h.01\"/><path d=\"M12 13h.01\"/><path d=\"M16 13h.01\"/><path d=\"M8 17h.01\"/><path d=\"M12 17h.01\"/><path d=\"M16 17h.01\"/>","git-pull-request":"<circle cx=\"18\" cy=\"18\" r=\"3\"/><circle cx=\"6\" cy=\"6\" r=\"3\"/><path d=\"M13 6h3a2 2 0 0 1 2 2v7\"/><line x1=\"6\" x2=\"6\" y1=\"9\" y2=\"21\"/>","plug":"<path d=\"M12 22v-5\"/><path d=\"M15 8V2\"/><path d=\"M17 8a1 1 0 0 1 1 1v4a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V9a1 1 0 0 1 1-1z\"/><path d=\"M9 8V2\"/>","bot":"<path d=\"M12 8V4H8\"/><rect width=\"16\" height=\"12\" x=\"4\" y=\"8\" rx=\"2\"/><path d=\"M2 14h2\"/><path d=\"M20 14h2\"/><path d=\"M15 13v2\"/><path d=\"M9 13v2\"/>","smartphone":"<rect width=\"14\" height=\"20\" x=\"5\" y=\"2\" rx=\"2\" ry=\"2\"/><path d=\"M12 18h.01\"/>","server":"<rect width=\"20\" height=\"8\" x=\"2\" y=\"2\" rx=\"2\" ry=\"2\"/><rect width=\"20\" height=\"8\" x=\"2\" y=\"14\" rx=\"2\" ry=\"2\"/><line x1=\"6\" x2=\"6.01\" y1=\"6\" y2=\"6\"/><line x1=\"6\" x2=\"6.01\" y1=\"18\" y2=\"18\"/>","info":"<circle cx=\"12\" cy=\"12\" r=\"10\"/><path d=\"M12 16v-4\"/><path d=\"M12 8h.01\"/>"}
+const navIcon=(id,size=16)=>navIcons[id]?`<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${navIcons[id]}</svg>`:I(id,size)
+const canonical=id=>`../../docs/design/nara/Nara-설정-비교.html?platform=web&layout=a&theme=${S.dark?'dark':'light'}&screen=${({voice:'voiceSettings',about:'aboutVersions'})[id]||id}`
+function settingsNav(){
+const groups=settingsGroups.map(([label,...items])=>`<div class="settingGroup"><div class="label">${label}</div>${items.map(([id,name,icon,index])=>{
+const content=navIcon(icon)+name
+return index===undefined?`<a data-tab="${id}" href="${canonical(id)}">${content}</a>`:B('page:'+index,content,'',false,`data-tab="${id}" ${S.page===index?'aria-current="page"':''}`)
+}).join('')}</div>`).join('')
+return `<nav class="settingsnav" aria-label="설정" id="settings"><div class="brand">${brand}${ib('toggleNav','x','설정 목록 닫기')}</div>
+<a class="back" href="${canonical('chat')}">${navIcon('back',18)}앱으로 돌아가기</a>
+<label class="settingSearch">${navIcon('find')}<input type="search" placeholder="설정 검색" aria-label="설정 검색" value="${esc(S.navQuery)}"></label>
+<div class="settingscroll">${groups}<small role="status" hidden>검색 결과가 없어요.</small></div></nav>`
+}
+function filterNav(query){
+S.navQuery=query
+const q=query.trim().toLowerCase().replaceAll(' ','')
+const terms={accounts:'프로바이더 인증 로그인',remote:'ssh 중계 호스트 페어링',environments:'지도 머신 부하 분산 경로 pr',share:'내 권한 링크',project:'명령 단축키',look:'다크 라이트 테마',devices:'qr 폰',safety:'실행 권한'}
+for(const group of app.querySelectorAll('.settingGroup')){
+const label=group.firstElementChild.textContent
+for(const item of group.querySelectorAll('[data-tab]'))item.hidden=!(label+' '+item.textContent+' '+(terms[item.dataset.tab]||'')).toLowerCase().replaceAll(' ','').includes(q)
+group.hidden=!group.querySelector('[data-tab]:not([hidden])')
+}
+$('.settingscroll small').hidden=!!$('.settingGroup:not([hidden])')
+}
+function shell(){
+return `<div class="shell${S.navOpen?' expanded':''}"><aside>${settingsNav()}</aside><div class="content"><div class="mobileNav"><div class="brand">${brand}</div>${B('toggleNav',pages[S.page]+I('down',14),'',false,'aria-label="설정 목록 열기" aria-controls="settings" aria-expanded="false"')}</div><main>${stop()?note(I('lock',16)+' '+stop(),true):''}${[environments,remote,providerPage,share,project][S.page]()}</main></div></div>`}
+function map(){
+const mob=narrow(),ys=mob?[39,63,87]:[17,50,83],left=mob?(app.clientWidth<=360?13:15):48
+const path=(d,c)=>`<path d="${d}" class="${c}" marker-end="url(#${c})"/>`
+const lines=ids().map(i=>{let y=ys[i],c=state(i),d=mob?`M${left} 13 H9 Q6 13 6 16 V${y-3} Q6 ${y} 9 ${y} H${left-.5}`:i===1?'M27 50 H47.5':`M27 50 H33 Q37 50 37 ${i?59:41} V${y+(i?-9:9)} Q37 ${y} 41 ${y} H47.5`;return path(d,c)}).reverse().join('')
+const links=S.links.map((l,j)=>{let a=ys[l.from],b=ys[l.to],dir=a<b?1:-1,x=mob?left+(left==13?78:74):82,x2=mob?95:91,offset=j*2;return path(`M${x} ${a+offset} H${x2-3} Q${x2} ${a+offset} ${x2} ${a+dir*5+offset} V${b-dir*5+offset} Q${x2} ${b+offset} ${x2-3} ${b+offset} H${x+.5}`,'edge')}).join('')
+return `<div class="map"><div class="field"><div class="plot" style="transform:scale(${S.zoom})">
+<svg class="lines" viewBox="0 0 100 100" preserveAspectRatio="none"><defs>${['active','idle','lost','edge'].map((c,i)=>`<marker id="${c}" markerUnits="userSpaceOnUse" viewBox="0 0 10 10" refX="9" refY="5" preserveAspectRatio="none" markerWidth="${mob?2.4:1.1}" markerHeight="2.2" orient="auto"><polygon points="0,0 10,5 0,10" fill="var(${['--mine','--fg4','--fg4','--fg4'][i]})"/></marker>`).join('')}</defs>${lines}${links}</svg>
+<div class="node source"><span class="device">${I(phone()?'phone':'laptop',mob?26:32)}</span><div><b>이 기기</b><small>${phone()?'모바일':'데스크톱'}</small></div></div>
+${ids().map(i=>`<div class="node" style="--y:${ys[i]}%">${B('node:'+i,`<span class="device">${I(types[hosts[i].ic],mob?24:30)}</span><div><b>${name(i)}<i class="dot ${state(i)=='active'?'':state(i)=='idle'?'idle':'off'}"></i></b><small>${transport(i)} · ${status(i)}</small>${S.links.some(l=>l.from==i)?`<small>나가는 링크 ${S.links.filter(l=>l.from==i).length}개${mob?' · '+S.links.find(l=>l.from==i).level:''}</small>`:''}</div>`)}${ib('create:'+i,'plus',name(i)+' 링크 만들기',false,!!blocked(i))}</div>`).join('')}
+${S.links.length?`<span class="routeLabel" style="top:${(ys[S.links[0].from]+ys[S.links[0].to])/2}%">${S.links[0].level}</span>`:''}</div></div>
+<div class="legend"><span><i class="active"></i>사용 중</span><span><i></i>대기</span><span><i class="lost"></i>오프라인</span><span>${I('arrow',16)}링크</span></div>
+<div class="summary"><span>머신 ${ids().length}대, 링크 ${S.links.length}개</span><div class="zoom">${ib('minus','minus','축소',false,S.zoom<=.8)}${B('fit','맞춤')}${ib('plus','plus','확대',false,S.zoom>=1.06)}</div></div></div>`}
+const state=i=>hosts[i].mode?'lost':(!hosts[i].enabled||!i&&!S.local||hosts[i].active=='E2EE 중계'&&(!encrypted()||!hosts[i].settings[1]))?'idle':'active'
+const status=i=>({lost:'오프라인',idle:'대기',active:'연결됨'})[state(i)]
+const transport=i=>hosts[i].active=='E2EE 중계'?'아웃바운드 E2EE 중계':hosts[i].active
+const permissionNote='<p class="permnote">이 권한은 현재 경로에 적용됩니다. 다른 경로는 권한이 다를 수 있습니다.</p>'
+const grant=(i,j)=>!i||((hosts[i].active=='SSH'?[0,6,7,10,12]:[0,1,3,5,6,7,8,9,10,11,12,14]).includes(j))
+const allowed=(i,j)=>grant(i,j)?'<span class="green">허용됨</span>':'<span class="muted">허용되지 않음</span>'
+function detail(i){
+const h=hosts[i]
+if(S.open=='rights'+i)return permissionNote+`<div class="permission mb">${perms.map((p,j)=>row(`<span class="grow">${p}</span>${allowed(i,j)}`)).join('')}</div>`
+if(S.open!='paths'+i)return ''
+return `<div class="detail mb">${h.paths.map((p,j)=>`<div class="row" data-path="${i}:${j}" draggable="${!blocked(i)}"><span class="drag">⋮⋮</span><b class="grow">${p}</b><span class="blue small">${p==h.active&&state(i)=='active'?'사용 중':''}</span>${ib('up:'+i+':'+j,'next','우선순위 올리기',false,!j||!!blocked(i)).replace('class="icon','style="transform:rotate(-90deg)" class="icon')}${ib('down:'+i+':'+j,'down','우선순위 내리기',false,j==h.paths.length-1||!!blocked(i))}</div>`).join('')}${B('newpath:'+i,I('plus',16)+'경로 추가','blue',!!blocked(i))}${blocked(i)?note(blocked(i)):''}</div>`}
+function list(){
+return `<div class="panel">${ids().sort((a,b)=>hosts[b].pin-hosts[a].pin).map(i=>{let h=hosts[i];return `<div class="machine row">${info(types[h.ic],name(i),h.active+' · '+status(i))}<div class="links">${['paths','rights'].map((k,j)=>B(k+':'+i,['경로','권한'][j]+I(S.open==k+i?'down':'next',14),'',false,`aria-expanded="${S.open==k+i}"`)).join('')}</div><div class="ctrl">${ib('pin:'+i,'pin',h.pin?'고정 해제':'핀 고정',h.pin,!!stop())}${sw('enabled:'+i,name(i)+' 활성',h.enabled)}${ib('menu:'+i,'dots',name(i)+' 더 보기')}</div></div>${detail(i)}`}).join('')}</div>${ids().map(i=>`<section><div class="flex space wrap"><b>연결된 환경 · ${name(i)}</b>${B('create:'+i,I('plus',16)+'연결','small blue',!!blocked(i))}</div>${S.links.filter(l=>l.from==i).map(l=>row(info(types[hosts[l.to].ic],name(l.to),l.level+' · '+(blocked(l.to)?'오프라인':'연결 가능')+'<br>https://relay.example/'+hosts[l.to].id)+B('delete:'+S.links.indexOf(l),'삭제','red small',!!blocked(i)))).join('')||`<small>${blocked(i)||'연결된 환경이 없어요.'}</small>`}</section>`).join('')}`}
+function distribution(){
+return `<section class="panel">${['load','pr'].map((k,j)=>`<div class="${j?'divide':''}">${toggle(k,j?'branch':'slider',j?'풀 리퀘스트 공유':'부하 분산',j?'머신별 소스 제어 권한':'새 스레드를 시작할 머신 선택',S[k+'Open'])}${S[k+'Open']?`<div class="detail"><p>${j?'신뢰하는 머신끼리 소스 제어 권한으로 PR 데이터를 읽어요. 두 머신 모두 설정해야 해요. 여기서 바꾼 값은 이 기기에만 적용돼요.':'공유 프로젝트의 새 스레드는 각 머신의 우선순위와 CPU·메모리 여유를 고려해 시작해요.'}</p>${ids().map(i=>row(`<span class="grow">${name(i)}</span>`+pick(k+i,name(i)+(j?' 공유':' 우선순위'),j?['끔','PR 읽기','읽기 및 작업']:['우선','보통','덜 자주','수동만'],hosts[i][k],!!stop()||(!j&&!S.load)))).join('')}</div>`:''}</div>`).join('')}</section>`}
+function environments(){return title('환경')+`<div class="panel">${row(info('laptop','로컬 환경','이 컴퓨터에서 에이전트를 실행해요. 끄면 원격 환경만 사용해요.')+sw('local','로컬 환경',S.local),'local')}</div><div class="actions" style="margin-top:24px">${seg('view',[I('map',16)+'지도',I('list',16)+'목록'],S.view)}${B('multi','여러 개 연결...','secondary muted',!!stop())}${B('search',I('search',16)+'머신 찾기','find muted')}${B('add',I('plus',16)+'환경 추가','primary',!!stop())}</div>${S.gate==6?note(relayReason()):S.lastConnected?note(S.lastConnected+' · 연결됨'):''}${S.view?list():map()}${distribution()}`}
+
+
+function remote(){
+const slots=[['laptop','로컬 호스트','이 기기의 실행 환경을 사용해요.','이 기기 사용','localUse'],['link','직접 연결','Tailscale 주소나 SSH 별칭으로 연결해요.','주소 입력','direct'],['shield','암호화 중계',encrypted()?'공인 포트를 열지 않아요. 두 기기 모두 밖으로 연결해요.':'예약됨 · '+relayReason(),'코드 입력','add']]
+return title('원격 접속')+(S.lastConnected?note(S.lastConnected+' · 연결됨'):'')+`<h3 class="mb">연결 경로</h3><div class="panel">${slots.map(([k,t,s,l,a],i)=>row(info(k,t,s)+B(a,i==2&&!encrypted()?I('lock',16)+'잠김':l,'soft small',!!stop()||i==2&&!encrypted()),'wrap')).join('')}</div>
+<section><div class="flex space wrap"><h3>계정에 등록된 호스트</h3>${B('account',S.account?'로그아웃':'로그인','soft')}</div><p class="small mt">${S.account?'로그인한 계정의 호스트를 불러왔어요.':'로그인하면 등록된 호스트가 여기에 표시돼요.'}</p>${S.account?row(info('cloud','작업실',S.registered?'연결 등록됨':'등록할 수 있어요')+(S.registered?'':B('register','연결 등록','soft',!encrypted()))):''}${S.account&&!encrypted()?note(relayReason()):''}</section>
+<section><h3>프로젝트와 계정</h3><p class="small mb">호스트 목록을 불러와도 프로젝트와 프로바이더는 자동으로 연결되지 않아요.</p>${target('host',S.host,'연결한 호스트')}${row(info('box','프로젝트 등록',hosts[S.host].project?'연결됨 · '+esc(hosts[S.host].project):'폴더를 선택해 등록해요.')+B('registerProject','폴더 선택','soft',!!blocked(S.host)))}${row(info('grid','프로바이더 인증','이 호스트의 전용 프로필을 확인해요.')+B('page:2','확인'+I('next',14),'soft'))}${blocked(S.host)?note(blocked(S.host)):''}</section>`}
+const diagnostic=providers.find(p=>p.focus)
+const broken=[{path:'/usr/local/bin/claude',reason:'없는 파일을 가리킵니다',target:'/opt/cli/bin/claude'}]
+const stages=['none','offline','error','setup','off','missing','broken','login','ready','defer','terminal']
+const reasons=['연결 끊김','quarantine','adopting','기기 권한 철회'],errors=['응답 시간 초과','503','boot-hold']
+const setupAllowed=()=>!phone()&&!S.host&&!stop()&&S.stage=='setup'
+function auto(){if(setupAllowed()&&S.gen!=S.seen){S.seen=S.gen;S.modal='setup'}}
+function providerPage(){
+let stage=S.gate==2?'error':[3,4,5].includes(S.gate)||hosts[S.host].mode?'offline':S.stage
+let html=title('프로바이더',`<a class="accountLink" href="${canonical('accounts')}">계정 관리</a>`)+target('host',S.host,'대상 호스트')
+if(stage=='none')return title('프로바이더')+note('등록한 호스트가 없어요.')+B('page:1','호스트 등록','primary',!!stop())
+if(stage=='offline'||stage=='error'){
+let off=stage=='offline',labels=off?reasons:errors
+return html+note(`<b>${off?'호스트가 오프라인이에요':'설정을 불러오지 못했어요'}</b><br>${stop()||labels[S.reason||0]} · 설정 완료 여부는 아직 알 수 없어요.`,true)+`<div class="flex wrap space">${pick('reason','실패 원인',labels,S.reason||0,!!stop())}${B('resume',off&&S.reason==3?'다시 등록':'다시 확인','soft',!!stop())}</div>`}
+if(stage=='setup')return html+note('초기 설정을 마치지 않았어요. '+(setupAllowed()?'이 기기에서 설정을 이어갈 수 있어요.':'호스트 컴퓨터에서 소유자가 설정을 마쳐야 해요.'))+(setupAllowed()?B('setup','설정 계속','primary'):'')
+return html+`<section><h3>프로필 연결</h3><p class="small mb">호스트에 로그인해도 전용 프로필은 따로 인증해야 해요.</p><table class="providerTable"><thead><tr><th>프로바이더</th><th>호스트 전역 CLI</th><th>전용 프로필</th><th></th></tr></thead><tbody>${providers.map((p,i)=>{
+let st=(p.focus?stage=='terminal'?'ready':stage:stage=='terminal'&&p.method=='HostTerminal'?'login':p.status||'ready')
+if(S.auth?.[i])st='ready'
+let no=['off','missing','broken'].includes(st),bad=st=='broken',login=st=='login',term=p.method=='HostTerminal'
+return `<tr><td><div class="flex"><span class="mono">${p.icon||p.name.charAt(0)}</span><b>${p.name}</b></div></td><td data-label="호스트 전역 CLI">${no?({off:'꺼짐',missing:'미설치',broken:'깨진 설치'})[st]:'설치됨 · 로그인됨'}</td><td data-label="전용 프로필">${no?'확인 전':st=='defer'?'세션 시작 시 확인':login?'인증 필요':'<span class="green">준비됨</span>'}</td><td>${login?term?B('hostHelp','터미널 안내','soft'):canLogin()?B('login:'+i,'로그인','soft'):'<small>호스트에서 인증</small>':st=='off'?'<small>호스트에서 켜기</small>':''}</td></tr>`}).join('')}</tbody></table>
+${['missing','broken'].includes(stage)?note(`${stage=='broken'?'<b>깨진 설치</b><br>'+broken.map(b=>'<code>'+esc(b.path)+'</code><br>'+esc(b.reason)+(b.target?'<br>대상 <code>'+esc(b.target)+'</code>':'')).join('<br>')+'<br><br>':''}호스트 터미널에서 실행할 명령<br><code>${esc(diagnostic.fix)}</code>`,true):''}
+${stage=='terminal'?note('이 프로바이더는 호스트 터미널에서만 인증할 수 있어요.'):''}
+${phone()&&!canLogin()?note('이 기기에서는 계정을 관리할 수 없어요. 호스트에서 로그인하세요.'):''}
+<small class="mt">각 전용 프로필은 별도 폴더에 보관해요.</small></section>`}
+const canLogin=()=>!blocked(S.host)&&(!phone()||S.gate!=8&&S.gate!=9&&S.oauth)
+function share(){
+const shown=S.filter<0?ids():[S.filter],h=hosts[S.target],reason=blocked(S.target)
+return title('공유 및 액세스')+`<div class="flex space wrap"><span class="muted">액세스 표시 대상</span>${pick('filter','액세스 표시 대상',[[-1,'모든 환경'],...options()],S.filter)}</div>
+<section><div class="flex wrap mb"><h3 class="grow">클라이언트</h3>${B('create',I('plus',16)+'링크 만들기','primary',!!stop())}</div>
+<table class="matrix"><thead><tr><th>기기</th>${shown.map(i=>`<th>${name(i)}</th>`).join('')}</tr></thead><tbody>${['데스크톱','모바일','웹','연결된 컴퓨터'].map((l,j)=>`<tr><td><div class="flex">${I(['laptop','phone','globe','desktop'][j],16)}${l}</div></td>${shown.map(i=>`<td>${hosts[i].clients[j]}</td>`).join('')}</tr>`).join('')}</tbody></table>
+${B('logout','다른 클라이언트 모두 로그아웃','muted small mt',!!stop())}</section>
+<section><div class="flex space wrap mb"><h3>설정</h3>${target()}</div>${reason?note(reason,true):''}<div class="panel">${settings.map((t,i)=>{let lock=i==1&&!encrypted();return row(info('',t,lock?relayReason():prompts[i])+(lock?I('lock',16):'')+sw('setting:'+i,t,h.settings[i]&&!lock,!!reason||lock))}).join('')}</div></section>
+<section class="flex">${info('shield','내 권한',shown.length>1?'혼합':name(shown[0]))}${B('mine','표시','soft')}</section>`}
+function project(){return title('프로젝트 작업',B('task',I('plus',16)+'작업 추가','primary',!!stop()))+target()+note(blocked(S.target))+
+`<section><h3>새봄</h3><p class="small">작업을 저장하면 이 프로젝트에서 다시 사용할 수 있어요.</p>${S.tasks.filter(t=>t.host==S.target).map(t=>row(info(t.icon,esc(t.n),esc(t.cmd))+esc(t.key))).join('')||row(info('terminal','개발 서버 실행','npm run dev')+'<small>⌘ ⇧ D</small>')}</section>`}
+const field=(k,t,v='',attr='')=>`<label>${t}<input name="${k}" value="${esc(S.draft[k]??v)}" ${attr}></label>`
+const cancel=()=>B('close','취소','soft'),primary=(a,t,d=false)=>B(a,t,'primary',!!stop()||d)
+const levels=['읽기 전용','제한된 액세스','전체 액세스']
+function dialog(){
+let m=S.modal,i=S.idx??1,h=hosts[i],d=S.draft,body='',t='',foot='',wide=false,close=true
+if(!m)return ''
+if(m=='policy'){t='정책 시연';body=pick('gate','정책 시연',gates,S.gate)}
+if(m=='add'||m=='direct'){
+let direct=m=='direct',ssh=S.tab==1;t=S.addTo!=null?'경로 추가':direct?'직접 연결':'환경 추가'
+let lock=!direct&&!ssh&&!encrypted()
+body=seg('tab',[direct?'Tailscale':'원격 링크','SSH'],S.tab)+`<div class="form mt">${ssh?field('alias','SSH 호스트 또는 별칭','studio','list="aliases" required')+'<datalist id="aliases"><option>studio</option><option>seoul-dev</option><option>lab</option></datalist><small>이 기기의 SSH 설정에서 별칭을 찾아요.</small><div class="flex">'+field('user','사용자 이름','dev','required')+field('port','포트','22','type="number" min="1" max="65535" required')+'</div>':lock?note(relayReason(),true):field('address','호스트',direct?'100.64.0.8':'relay.example','required')+(direct?'':field('code','페어링 코드','482 719','required autocomplete="off"')+'<small id="fill">전체 페어링 URL을 붙여넣으면 호스트와 코드가 자동으로 채워져요.</small>')}${S.addTo!=null?target('addTo',S.addTo):''}</div>`
+foot=cancel()+primary('pair',direct?'다음':I('plus',16)+(S.addTo!=null?'경로 추가':'환경 추가'),lock)
+}
+if(m=='sas'){t='인증 숫자 비교';body=encrypted()?`<p>호스트와 이 기기에 표시된 숫자(SAS)가 같은지 확인하세요.</p><div class="bigcode">347 902</div><small>숫자가 다르면 연결을 취소하세요. 공인 포트를 열지 않아요.</small>`:note(relayReason(),true);foot=cancel()+primary('access','숫자가 같아요',!encrypted())}
+if(m=='access'){
+t='원격 호스트 연결';body=`<div class="form"><div class="fieldlabel">연결 대상<b>${esc(S.address||'studio')}</b></div><label>권한 수준${pick('level','권한 수준',levels.map((x,j)=>[j,x]).slice(0,S.cap+1),S.level)}</label></div>
+<div class="steps"><span>${I('shield')}현재 스레드 권한(${levels[S.cap]})을 넘을 수 없어요.</span><span>${I('box')}전체 액세스 미만이면 이 링크로 시작한 세션만 변경해요. 기존 세션·프로젝트·설정은 보호돼요.</span><span>${I('x')}호스트의 ‘공유 및 액세스’에서 언제든 취소할 수 있어요.</span></div>`
+foot=cancel()+primary('connect','연결')}
+if(m=='busy'){t='연결하는 중...';body=row('<span class="spin"></span>'+esc(S.address||'studio'));foot=cancel()}
+if(m=='fail'){t='연결하지 못했어요';body=`<p>${esc(S.address||'100.64.0.8')}에서 응답이 없어요. 주소가 바뀌었는지 확인하세요.</p>`;foot=B('edit','주소 수정','soft')+primary('connect','다시 시도')}
+if(m=='key'){t='SSH 호스트 키 불일치';body='<p>저장된 키와 달라 연결을 차단했어요. 호스트 관리자에게 키를 확인하세요.</p>';foot=B('close','닫기','primary');close=false}
+if(m=='setup'&&setupAllowed()){t='초기 설정';body=target('host',S.host,'대상 호스트')+'<p class="mt">이 컴퓨터에서 사용할 프로바이더와 전용 프로필을 확인하세요.</p>'+row(info('terminal','호스트 CLI','설치 상태 확인됨'))+row(info('users','전용 프로필','설정 후 개별 인증'));foot=B('close','나중에','soft')+primary('complete','설정 완료')}
+if(m=='login'&&canLogin()){t='전용 프로필 로그인';body=target('host',S.host,'대상 호스트')+row(info('lock',providers[S.provider].name,'전용 프로필 · 업무용'))+`<p>시스템 브라우저에서 인증해 주세요. ${phone()?'인증 결과만 호스트로 전달해요.':''}</p>${S.wait?note('인증 결과를 기다리는 중이에요.'):''}`;foot=cancel()+primary(S.wait?'verified':'auth',S.wait?'인증 결과 확인':'브라우저에서 로그인')}
+if(m=='hostHelp'){t='호스트 터미널에서 인증';body=`<p>${name(S.host)}의 터미널에서 전용 프로필로 로그인하세요. 이 기기로 인증 결과를 전달할 수 없어요.</p>`}
+if(m=='mine'){
+wide=true;t='내 권한';let shown=S.filter<0?ids():[S.filter]
+let compare=narrow()&&shown.length>2
+if(compare){S.compare=shown.includes(S.compare)&&S.compare?S.compare:shown[1];shown=[0,S.compare]}
+body=`<div class="permhead">${permissionNote}${compare?'<div class="flex space"><small>비교할 환경</small>'+pick('compare','비교할 환경',options().filter(([n])=>n),S.compare,false,'plain')+'</div>':''}<table class="matrix"><thead><tr><th>권한</th>${shown.map(j=>`<th>${name(j)}</th>`).join('')}</tr></thead></table></div><table class="matrix" aria-label="환경별 권한"><tbody>${perms.map((p,j)=>`<tr><td>${p}</td>${shown.map(k=>`<td>${allowed(k,j)}</td>`).join('')}</tr>`).join('')}</tbody></table>`}
+if(m=='task'){t='프로젝트 작업 추가';wide=true;body=`<div class="form">${target()}<div class="flex"><div class="fieldlabel" style="flex:0 0 76px">아이콘${pick('taskIcon','아이콘',['⌘','▷','◇'],S.taskIcon)}</div>${field('n','이름','미리 보기 실행','required')}</div>${field('key','단축키','⌘ ⇧ P')}<small>환경 전체에 적용해요. 같은 작업이 있는 프로젝트가 단축키를 공유해요.</small><label>명령<textarea name="cmd" required rows="2">${esc(d.cmd??'npm run preview')}</textarea></label>${field('url','미리 보기 URL(선택 사항)','http://localhost:4173','type="url"')}</div><div class="mt">${hooks.map((t,j)=>row(`<span class="grow">${t}</span>`+sw('hook:'+j,t,S.hooks[j],!!blocked(S.target)))).join('')}</div>${note(blocked(S.target))}`;foot=cancel()+primary('save','작업 저장',!!blocked(S.target))}
+if(m=='create'||m=='logout'||m=='registerProject'){
+let create=m=='create',register=m=='registerProject'
+t=create?'링크 만들기':register?'프로젝트 등록':'다른 클라이언트 모두 로그아웃'
+let why=blocked(S.target)||(create&&(!encrypted()?relayReason():S.to==null?'연결할 환경이 없어요.':blocked(S.to)?'연결할 환경이 오프라인이에요.':S.links.some(l=>l.from==S.target&&l.to==S.to)?'이미 연결된 환경이에요. 다른 환경을 선택하세요.':''))
+body=`<div class="form">${target()}${create?`<label>연결할 환경${pick('to','연결할 환경',options().filter(([j])=>j!=S.target),S.to)}</label><label>권한 수준${pick('level','권한 수준',levels.slice(0,S.cap+1),S.level)}</label>`:register?field('folder','프로젝트 폴더','~/Projects/새봄','required'):'<p>이 환경에서 현재 기기만 로그인 상태를 유지해요.</p>'}</div>${note(why,true)}`
+foot=cancel()+primary('commit',create?'링크 만들기':register?'등록':'로그아웃',!!why||create&&S.to==null)}
+if(m=='menu'){t=name(i);body=`<div class="menu">${[['pin',h.pin?'고정 해제':'고정','pin'],['icons','아이콘','grid'],['rename','이름 변경...','desktop'],['paths','경로','link'],['copy','MCP URL 복사','copy'],['remove','이 기기에서 제거...','x']].map(([k,l,ic])=>B(k+':'+i,I(ic)+l+(k=='icons'?I('next',16):''),k=='remove'?'red':'',!!stop()&&k!='paths'||k=='remove'&&!i)).join('')}</div>`}
+if(m=='icons'){t='아이콘';body=`<div class="menu">${types.map((k,j)=>B('choose:'+j,I(k)+typeNames[j]+(j==h.detected?' · 감지됨':'')+(h.ic==j?I('check'):' '))).join('')}</div>`}
+if(m=='rename'){t='이름 변경';body=`<div class="form">${field('rename','환경 이름',h.n,'required maxlength="18"')}</div>`;foot=cancel()+primary('renamed','저장')}
+if(m=='remove'||m=='delete'){t=m=='remove'?'이 기기에서 제거':'링크 삭제';body=`<p>${m=='remove'?name(i)+' 환경을 이 기기에서 제거할까요?':name(S.links[i].from)+' → '+name(S.links[i].to)+' 링크를 삭제할까요?'}</p>`;foot=cancel()+B('confirmed',m=='remove'?'제거':'삭제','soft red',!!stop())}
+if(m=='search'||m=='multi'){
+let search=m=='search';t=search?'머신 찾기':'여러 개 연결'
+body=(search?field('query','이름 또는 ID','','type="search"'):'<p>연결할 환경을 골라 주세요.</p>')+`<div class="menu mt">${ids().map(j=>search?B('node:'+j,I(types[hosts[j].ic])+name(j)):`<label class="row"><input style="width:20px" type="checkbox" value="${j}" ${hosts[j].mode?'disabled':''}>${name(j)} · ${status(j)}</label>`).join('')}</div>`;foot=search?'':cancel()+primary('batch','선택한 환경 연결')}
+return `<div class="drawer"><div role="dialog" aria-modal="true" aria-labelledby="dlg" class="dialog ${wide?'wide':''}"><header><h2 id="dlg" tabindex="-1">${t}</h2>${close?ib('close','x','닫기'):''}</header><article>${body}</article>${foot?`<footer>${foot}</footer>`:''}</div></div>`}
+
+
+function dismiss(){clearTimeout(timeout);S.modal='';S.draft={};S.wait=false;S.addTo=null}
+function resetHost(id){dismiss();S.host=id;S.gen++;S.auth={};S.stage=hosts[id].setup===false?'setup':'login';S.reason=0;S.level=0;S.open='';S.address='';auto()}
+function open(m,i=1){
+$('#message').innerHTML='';dismiss();S.modal=m;S.idx=i;S.tab=0;S.level=0;S.cap=1
+if(['create','logout','registerProject'].includes(m)){if(m=='registerProject')S.target=S.host;if(m=='create'&&S.filter<0&&S.page==3)S.target=ids().find(j=>!blocked(j)&&ids().some(k=>k!=j&&!blocked(k)&&!S.links.some(l=>l.from==j&&l.to==k)))??0;S.to=ids().find(j=>j!=S.target)}
+if(m=='task'){S.hooks=hooks.map(()=>false);S.taskIcon=0}
+if(m=='login')S.provider=i
+}
+function demo(k){
+$('#message').innerHTML='';if(!scenarios[k])k='map'
+dismiss();Object.assign(S,{navOpen:false,navQuery:'',scenario:k,lastConnected:'',registered:false,gate:k=='locked'?6:0,open:'',view:0,zoom:1,page:0,loadOpen:false,prOpen:false,account:k=='account',reason:0,host:0,target:0,filter:-1,stage:'login',auth:{},address:'',cap:1,level:0,gen:S.gen+1})
+if(stages.includes(k)){S.page=2;S.stage=k;hosts[0].setup=k!='setup';auto()}
+if(['remote','locked','pair','account','access','fail','key'].includes(k))S.page=1
+if(['list','paths','rights'].includes(k)){S.view=1;S.open=k=='list'?'':k+(ids().includes(1)?1:0)}
+if(k=='load'){S.loadOpen=true;S.prOpen=true;S.load=true}
+if(['share','link','mine'].includes(k))S.page=3
+if(k=='task')S.page=4
+let modal={add:'add',ssh:'add',pair:'sas',access:'access',fail:'fail',key:'key',link:'create',mine:'mine',task:'task'}[k]
+if(modal){open(modal);S.tab=+(k=='ssh'||k=='key');S.kind=['pair','add'].includes(k)?'add':'direct';S.address=k=='pair'?'relay.example':'100.64.0.8'}
+draw();window.scrollTo(0,0);if(k=='load')$('.fold').scrollIntoView({block:'center'})
+}
+function page(i){dismiss();S.navOpen=false;S.navQuery='';S.page=i;S.scenario=['map','remote',S.stage,'share','task'][i];S.open='';S.view=0;if(i==2)auto();window.scrollTo(0,0)}
+function draw(){
+document.documentElement.classList.toggle('dark',!!S.dark)
+app.style.setProperty('--width',S.width+'px')
+if(S.modal=='setup'&&!setupAllowed()||S.modal=='login'&&!canLogin())dismiss()
+let old=$('.dialog article')?.scrollTop||0,focus=document.activeElement?.dataset||{},prev=$('.dialog')?.dataset.modal
+const previousTab=$('[aria-current=page]')?.dataset.tab,scroll=$('.settingscroll')?.scrollTop||0
+if(app.clientWidth>1000||S.modal)S.navOpen=false
+app.innerHTML=bar()+shell()+dialog()
+if(S.navQuery)filterNav(S.navQuery)
+const list=$('.settingscroll'),active=list.querySelector('[aria-current=page]')
+if(previousTab===active.dataset.tab)list.scrollTop=scroll
+if(!S.navQuery&&active.offsetHeight){
+const item=active.getBoundingClientRect(),box=list.getBoundingClientRect()
+if(item.bottom>box.bottom||item.top<box.top)list.scrollTop+=item.top-box.top-(box.height-item.height)/2
+}
+document.body.style.overflowY=S.modal?'hidden':''
+if(S.modal){$('.shell').inert=true;$('.dialog').dataset.modal=S.modal;if(prev==S.modal)$('.dialog article').scrollTop=old}
+if(S.modal=='mine'){
+let table=$('.dialog article>.matrix'),head=$('.permhead table')
+table.prepend(head.tHead)
+head.remove()
+table.tHead.style.cssText='position:sticky;z-index:2;background:var(--bg);top:'+($('.permhead').offsetHeight-4)+'px'
+}
+let a=focus.a?app.querySelector('[data-a="'+focus.a+'"]'):focus.k?app.querySelector('[data-k="'+focus.k+'"]'):null
+if(!S.navOpen&&app.clientWidth<=1000&&focus.tab)a=$('.mobileNav button')
+if(S.modal&&!a?.closest('.dialog')&&!a?.closest('.bar'))a=$('#dlg')
+a?.focus({preventScroll:true})
+}
+function reorder(i,j,k){let a=hosts[i].paths;if(blocked(i)||j<0||k<0||j>=a.length||k>=a.length)return;a.splice(k,0,...a.splice(j,1));toast('다음 연결부터 새 순서를 사용해요.')}
+function valid(){for(let el of app.querySelectorAll('.dialog input,.dialog textarea'))if(!el.reportValidity()||el.required&&!el.value.trim()){el.focus();return false}return true}
+function capture(){app.querySelectorAll('.dialog [name]').forEach(e=>S.draft[e.name]=e.value)}
+function click(action){
+let [a,v,w]=action.split(':'),i=+v,j=+w,h=hosts[i],m=S.modal,d=S.draft
+capture()
+if(a=='theme')S.dark=!S.dark
+else if(a=='toggleNav'){
+S.navOpen=!S.navOpen;S.navQuery=''
+if(S.navOpen){S.contentScroll=window.scrollY;window.scrollTo(0,0)}
+draw()
+if(!S.navOpen)window.scrollTo(0,S.contentScroll||0)
+$(S.navOpen?'.settingsnav .brand button':'.mobileNav button').focus({preventScroll:true})
+return
+}
+else if(a=='page')page(i)
+else if(a=='view'){S.view=i;S.scenario=i?'list':'map';S.open=''}
+else if(a=='close')dismiss()
+else if(a=='local')S.local=!S.local
+else if(a=='balance')S.load=!S.load
+else if(a=='fold')S[v+'Open']=!S[v+'Open']
+else if(['minus','plus','fit'].includes(a))S.zoom=a=='fit'?1:Math.max(.8,Math.min(1.06,+(S.zoom+(a=='plus'?.06:-.1)).toFixed(2)))
+else if(a=='node'){dismiss();S.view=1;S.open='paths'+i;S.scenario='paths'}
+else if(['paths','rights'].includes(a)){dismiss();S.open=S.open==a+i?'':a+i}
+else if(a=='pin'){h.pin=!h.pin;dismiss()}
+else if(a=='enabled')h.enabled=!h.enabled
+else if(a=='newpath'){open('add');S.addTo=i;S.kind='add'}
+else if(a=='up'||a=='down')reorder(i,j,j+(a=='down'?1:-1))
+else if(a=='choose'){hosts[S.idx].ic=i;dismiss()}
+else if(a=='renamed'){if(!valid())return;hosts[S.idx].n=d.rename.trim();dismiss()}
+else if(a=='confirmed'){
+if(m=='delete')S.links.splice(S.idx,1)
+else{hosts[S.idx].gone=true;S.links=S.links.filter(l=>l.from!=S.idx&&l.to!=S.idx);if(S.host==S.idx)resetHost(0);S.target=0;S.filter=-1}
+dismiss()}
+else if(a=='copy'){navigator.clipboard?.writeText('https://'+h.id+'.example/mcp').then(()=>toast('MCP URL을 복사했어요.')).catch(()=>toast('복사할 수 없어요.'));dismiss()}
+else if(a=='batch'){let sel=app.querySelectorAll('.dialog input:checked');if(!sel.length)return toast('환경을 선택하세요.');sel.forEach(e=>hosts[e.value].enabled=true);dismiss();S.view=1;toast(sel.length+'개 환경의 연결을 켰어요.')}
+else if(a=='account')S.account=!S.account
+else if(a=='localUse'){resetHost(0);page(2)}
+else if(a=='register'){open('add');S.kind='add';S.draft.address='studio.example'}
+else if(a=='tab'){S.tab=i;S.draft={}}
+else if(a=='pair'){if(!valid())return;S.kind=m;S.address=S.tab?d.user+'@'+d.alias+':'+d.port:d.address;S.modal=S.tab||m=='direct'?'access':'sas'}
+else if(a=='access')S.modal='access'
+else if(a=='edit')S.modal=S.kind||'direct'
+else if(a=='connect'){
+S.modal='busy';let g=S.gen
+timeout=setTimeout(()=>{if(S.modal!='busy'||g!=S.gen)return
+if(S.tab&&S.draft.alias=='key-mismatch')S.modal='key'
+else if(S.address?.includes('offline'))S.modal='fail'
+else{let path=S.tab?'SSH':S.kind=='direct'?'Tailscale':'E2EE 중계'
+if(S.addTo!=null){let idx=S.addTo,paths=hosts[idx].paths;if(!paths.includes(path))paths.push(path);else toast('이미 등록된 경로예요.');S.view=1;S.open='paths'+idx;dismiss()}
+else{if(S.draft.address=='studio.example')S.registered=true;S.lastConnected=esc(S.address||'studio');dismiss();toast('연결을 확인했어요.')}}draw()},1100)}
+else if(a=='resume'){if(S.stage=='offline'&&S.reason==3)page(1);else{hosts[S.host].mode=0;S.stage=hosts[S.host].setup===false?'setup':'login';S.reason=0;auto()}}
+else if(a=='complete'&&setupAllowed()){hosts[S.host].setup=true;S.stage='login';dismiss()}
+else if(a=='auth'&&canLogin())S.wait=true
+else if(a=='verified'&&canLogin()){S.auth[S.provider]=true;dismiss();toast('전용 프로필 인증을 확인했어요.')}
+else if(a=='create'){if(v!=null)S.target=i;open('create')}
+else if(a=='setting'){let h=hosts[S.target];h.settings[i]=!h.settings[i]}
+else if(a=='commit'){
+if(!valid())return
+if(m=='logout')hosts[S.target].clients=['지금','–','–','–']
+if(m=='registerProject')hosts[S.target].project=d.folder
+if(m=='create'){let old=S.links.find(l=>l.from==S.target&&l.to==S.to);if(old)return toast('이미 연결된 환경이에요.');S.links.push({from:S.target,to:S.to,level:levels[S.level]})}
+dismiss();toast(name(S.target)+'에 적용했어요.')}
+else if(a=='hook')S.hooks[i]=!S.hooks[i]
+else if(a=='save'){if(!valid())return;S.tasks.push({...d,icon:['terminal','play','box'][S.taskIcon],host:S.target,hooks:[...S.hooks]});dismiss();toast('작업을 저장했어요.')}
+else{open(a,v==null?1:i);if(['add','direct'].includes(a))S.kind=a}
+draw()
+}
+app.addEventListener('click',e=>{let b=e.target.closest('button[data-a]');if(b&&!b.disabled)click(b.dataset.a)})
+app.addEventListener('change',e=>{
+let k=e.target.dataset.k,v=e.target.value,n=+v;if(!k)return;capture()
+if(k=='scenario')return demo(v)
+if(k=='host')resetHost(n)
+else if(k=='gate'){S.gate=n;S.reason=0;if(S.modal=='policy'||stop()||n==6&&['sas','access','busy'].includes(S.modal))dismiss();if(S.page==2)auto()}
+else if(k=='width'){S.width=n;app.style.setProperty('--width',n+'px');if(S.page==2)auto()}
+else if(k=='filter'){S.filter=n;if(n>=0)S.target=n}
+else if(k=='target'){S.target=n;S.to=ids().find(j=>j!=n);if(S.page==3&&S.filter>=0)S.filter=n}
+else if(/^(pr|load)\d/.test(k))hosts[+k.slice(-1)][k.slice(0,-1)]=n
+else S[k]=n
+draw()})
+app.addEventListener('input',e=>{
+let el=e.target
+if(el.closest('.settingSearch')){filterNav(el.value);$('.settingscroll').scrollTop=0}
+if(el.name=='query')app.querySelectorAll('.menu button').forEach(b=>b.style.display=b.textContent.toLowerCase().includes(el.value.toLowerCase())?'flex':'none')
+if(['address','code'].includes(el.name)&&$('#fill'))try{let u=new URL(el.value),c=u.searchParams.get('code');if(c&&u.hostname){$('[name=address]').value=u.searchParams.get('host')||u.host;$('[name=code]').value=c;$('#fill').textContent='호스트와 코드를 채웠어요. 두 값을 확인하세요.'}}catch{}
+})
+let drag
+app.addEventListener('dragstart',e=>{drag=e.target.closest('[data-path]')?.dataset.path})
+app.addEventListener('dragover',e=>{if(drag)e.preventDefault()})
+app.addEventListener('drop',e=>{let path=e.target.closest('[data-path]')?.dataset.path;if(!path||!drag)return;e.preventDefault();let [i,j]=drag.split(':').map(Number),[h,k]=path.split(':').map(Number);if(h==i)reorder(i,j,k);drag=null;draw()})
+document.addEventListener('keydown',e=>{if(e.key!='Escape')return;if(S.modal)click('close');else if(S.navOpen&&!S.navQuery)click('toggleNav')})
+const params=new URLSearchParams(location.search)
+S.dark=params.get('theme')=='dark'
+S.width=[1280,375,320].includes(+params.get('width'))?+params.get('width'):innerWidth<=320?320:innerWidth<=375?375:1280
+app.style.setProperty('--width',S.width+'px')
+if(params.get('embed')==='1')document.documentElement.style.setProperty('--bar-h','0px');demo(params.get('scene')||'map')
+let last=app.clientWidth
+new ResizeObserver(()=>{if(last!=app.clientWidth){last=app.clientWidth;draw()}}).observe(app)
+</script><script>document.addEventListener("click",event=>{
+      const link=event.target.closest("a[href]");
+      if(!link)return;
+      event.preventDefault();
+      parent.postMessage({screen:new URLSearchParams(link.getAttribute("href").split("?")[1]).get("screen")},"*");
+    })</script></body></html>
+

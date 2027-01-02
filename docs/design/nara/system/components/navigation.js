@@ -18,7 +18,7 @@ const NaraNavigation = (() => {
   ];
   function initialPins() {
     if (sample()==="many") return threads().slice(0,5).map(row=>row.key);
-    return ["pinned","drawerTop"].includes(currentScreen) || sample()==="pinned" && MenuExamples.kind==="thread" ? [defaultThreadTitle] : [];
+    return urlParams.get("pinned")==="1" || ["pinned","drawerTop"].includes(currentScreen) || sample()==="pinned" && MenuExamples.kind==="thread" ? [defaultThreadTitle] : [];
   }
   const targets = new WeakMap();
   const connect = options => node => { if (node) targets.set(node,options); };

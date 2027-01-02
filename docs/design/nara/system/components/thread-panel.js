@@ -185,7 +185,7 @@ function ThreadPanel({
               e.jsxs(e.Fragment, {
                 children: [
                   Le("schedulesView", Tu, "스레드 자동화", ThreadActivity.summary(activity).schedules),
-                  Le("agentsView", HI, "실행 중인 에이전트", ThreadActivity.summary(activity).agents),
+                  Le("agentsView", HI, "작업 중인 에이전트", ThreadActivity.summary(activity).agents),
                   Le("serversView", Su, null, "1개"),
                   Le("resultsView", Mu, null, "2개"),
                 ],

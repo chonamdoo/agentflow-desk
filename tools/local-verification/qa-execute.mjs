@@ -133,7 +133,9 @@ const shellFiles = [
   'docs/design/nara/gallery/styles/shell.css',
   'docs/design/nara/gallery/features.js',
   'docs/design/nara/gallery/phone-shell.js',
-  'docs/design/nara/gallery/thread.js'
+  'docs/design/nara/gallery/thread.js',
+  'design/tokens/shared-parts.json',
+  'docs/design/nara/PARTS.md'
 ]
 const designFiles = [
   ...shellFiles,

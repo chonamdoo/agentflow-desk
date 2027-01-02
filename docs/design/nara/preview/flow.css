@@ -1,0 +1,66 @@
+  .nara-flw {
+    list-style: none;
+    margin: 0;
+    padding: 0 var(--s2u);
+  }
+
+  .nara-flw li {
+    display: flex;
+    align-items: center;
+    gap: var(--s3u);
+    min-height: var(--s7u);
+    position: relative;
+    color: var(--fg4);
+  }
+
+  .nara-flw li > i {
+    width: var(--s2u);
+    height: var(--s2u);
+    border-radius: var(--r-pill);
+    box-shadow: inset 0 0 0 var(--border-focus) var(--fg4);
+    flex: none;
+    margin: 0 var(--s1_5u);
+  }
+
+  .nara-flw li:not(:last-child)::after {
+    content: "";
+    position: absolute;
+    left: calc(var(--s2u) + var(--s0_5u));
+    top: calc(var(--s6u) - var(--s0_5u));
+    height: var(--s4u);
+    width: var(--border-hairline);
+    background: var(--line);
+  }
+
+  .nara-flw li[data-state="ok"] {
+    color: var(--fg3);
+  }
+
+  .nara-flw li[data-state="ok"] > i {
+    background: var(--fg4);
+    box-shadow: none;
+  }
+
+  .nara-flw li[data-state="now"] {
+    color: var(--fg);
+    font-weight: 500;
+  }
+
+  .nara-flw li[data-state="now"] > i {
+    background: var(--fg);
+    box-shadow: 0 0 0 var(--s1u) var(--s3);
+  }
+
+  .nara-flw li[data-state="mine"] > i {
+    background: var(--needs);
+    box-shadow: 0 0 0 var(--s1u) color-mix(in srgb, var(--needs) 25%, transparent);
+  }
+
+  .nara-flw li[data-state="bad"] {
+    color: var(--failed);
+  }
+
+  .nara-flw li[data-state="bad"] > i {
+    background: var(--failed);
+    box-shadow: none;
+  }
