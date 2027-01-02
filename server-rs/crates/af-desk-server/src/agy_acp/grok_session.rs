@@ -175,7 +175,10 @@ fn supports_cancel(error: &AcpFailure) -> bool {
     .into_iter()
     .flatten()
     .any(|text| {
-        text.contains("missing field `subagentId`") || text.contains("missing field subagentId")
+        text.contains("missing field `subagentId`")
+            || text
+                .split_once("missing field subagentId")
+                .is_some_and(|(_, rest)| rest.is_empty() || rest.starts_with([' ', ',', '.', ':']))
     })
 }
 
@@ -226,25 +229,25 @@ impl Team {
         let Some(child_id) = text_field(update, "subagent_id") else {
             return;
         };
-        let parent = text_field(update, "parent_session_id")
-            .or_else(|| text_field(&message["params"], "sessionId"));
-        if !parent.as_deref().is_some_and(|id| self.knows(lead, id)) {
-            return;
-        }
+        let parent = text_field(update, "parent_session_id");
         match update.get("sessionUpdate").and_then(Value::as_str) {
             Some("subagent_spawned") => {
+                if self.open.contains_key(&child_id)
+                    || !parent.as_deref().is_some_and(|id| self.knows(lead, id))
+                {
+                    return;
+                }
                 let works_for_lead = parent.as_deref() == lead;
                 let session =
                     text_field(update, "child_session_id").unwrap_or_else(|| child_id.clone());
                 let stop_session = lead
                     .filter(|id| {
                         self.control.is_some()
-                            && works_for_lead
+                            && update["parent_session_id"].as_str() == Some(*id)
                             && message["params"]["sessionId"].as_str() == Some(*id)
                             && update["subagent_id"].as_str() == Some(child_id.as_str())
                             && child_id != *id
                             && session != *id
-                            && !self.open.contains_key(&child_id)
                             && !self.sessions.contains(&session)
                     })
                     .map(str::to_owned);
@@ -271,6 +274,10 @@ impl Team {
                 self.open.insert(child_id, mate);
             }
             Some("subagent_finished") => {
+                let parent = parent.or_else(|| text_field(&message["params"], "sessionId"));
+                if !parent.as_deref().is_some_and(|id| self.knows(lead, id)) {
+                    return;
+                }
                 let Some(mate) = self.open.remove(&child_id) else {
                     return;
                 };
@@ -992,7 +999,11 @@ where
                     continue;
                 }
                 let params = json!({"sessionId": lead, "subagentId": cmd.task_id});
-                let id = conn.send_request(CANCEL_SUBAGENT, params).await?;
+                let Ok(id) = conn.send_request(CANCEL_SUBAGENT, params).await else {
+                    turn.team.control = None;
+                    let _ = cmd.reply_tx.send(StopTaskWireOutcome::Disconnected);
+                    continue;
+                };
                 turn.team.pending_stops.retain(|_, pending| !pending.reply_tx.is_closed());
                 turn.team.pending_stops.insert(id, cmd);
                 continue;
@@ -1433,7 +1444,9 @@ where
         turn.state.data_dir.as_deref(),
     )
     .await?;
-    if let Some(control) = turn.team.control.take() {
+    if let Some(control) = turn.team.control.take()
+        && !crate::mcp_schema_compat::is_class_b_disabled()
+    {
         let probe = conn
             .send_request(CANCEL_SUBAGENT, json!({"sessionId": session_id}))
             .await?;

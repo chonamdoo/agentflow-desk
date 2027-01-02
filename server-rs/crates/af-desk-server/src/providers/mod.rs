@@ -1403,7 +1403,8 @@ impl ProviderDescriptor {
                 latest_version_check: multi.latest_version_check,
                 opt_in_auto_update: multi.opt_in_auto_update,
                 interactive_question: self.capabilities.interactive_question,
-                subagent_stop: self.capabilities.subagent_stop,
+                subagent_stop: self.capabilities.subagent_stop
+                    && !crate::mcp_schema_compat::is_class_b_disabled(),
                 history_hide: self.capabilities.history_hide,
                 hooks: self.capabilities.hooks,
                 skill_switches: self.capabilities.skill_switches,

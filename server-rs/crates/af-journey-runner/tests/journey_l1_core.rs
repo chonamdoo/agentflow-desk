@@ -4079,18 +4079,20 @@ async fn subagent_stop_real_server_journey_stops_only_target_child() {
     #[path = "../../af-desk-server/tests/fixtures/grok_subagent_stop.rs"]
     mod grok_subagent_stop;
 
-    stop_one_child("grok", Some(grok_subagent_stop::SCRIPT)).await;
-    stop_one_child("claude", None).await;
+    stop_one_child("grok", Some(grok_subagent_stop::SCRIPT), false).await;
+    stop_one_child("grok", Some(grok_subagent_stop::SCRIPT), true).await;
+    stop_one_child("claude", None, false).await;
 }
 
 #[cfg(unix)]
-async fn stop_one_child(provider: &str, acp: Option<&str>) {
+async fn stop_one_child(provider: &str, acp: Option<&str>, class_b_off: bool) {
     use std::os::unix::fs::PermissionsExt;
 
     use af_journey_runner::sandbox::{OutOfProcessSandbox, SandboxLaunchConfig};
 
     let cfg = SandboxLaunchConfig {
         label: "subagent-stop-1747".to_string(),
+        class_b_off,
         paths: ensure_paths(),
         ..SandboxLaunchConfig::default()
     };
@@ -4103,7 +4105,8 @@ async fn stop_one_child(provider: &str, acp: Option<&str>) {
     let stop_log = bin_dir.join("stops");
     let release_file = bin_dir.join("release");
     let script = if let Some(script) = acp {
-        fs::write(bin_dir.join("outcome"), "cancelled").expect("set outcome");
+        let outcome = if class_b_off { "disabled" } else { "cancelled" };
+        fs::write(bin_dir.join("outcome"), outcome).expect("set outcome");
         script.to_string()
     } else {
         format!(
@@ -4162,6 +4165,42 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
         .expect("create session");
     assert_eq!(st, S::CREATED, "{created}");
     let sid = created["sessionId"].as_str().expect("sid").to_string();
+
+    if class_b_off {
+        let (status, snapshot) = sandbox
+            .request(M::GET, "/api/snapshot", None)
+            .await
+            .unwrap();
+        assert_eq!(status, S::OK);
+        let caps = &snapshot["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == provider)
+            .unwrap()["capabilities"];
+        assert_eq!(caps["liveSubagentStream"], false);
+        assert_eq!(caps["subagentStop"], false);
+        fs::write(&release_file, "go").unwrap();
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let (_, snap) = sandbox
+                    .request(M::GET, &format!("/api/sessions/{sid}/snapshot"), None)
+                    .await
+                    .unwrap();
+                if snap["session"]["status"] == "idle"
+                    && snap["items"].to_string().contains("leader finished")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("leader completed with Class B off");
+        assert!(!bin_dir.join("probe").exists() && !stop_log.exists());
+        sandbox.shutdown().await;
+        return;
+    }
 
     let find_child = |snap: &Value, id: &str| -> Option<Value> {
         snap["items"]

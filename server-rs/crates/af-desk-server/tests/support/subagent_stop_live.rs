@@ -1247,6 +1247,7 @@ async fn claude_below_min_version_non_local_agent_and_non_stdio_stay_observe_onl
     server.srv.set_test_provider_bin(Some(cli));
     for (autonomy, expected, error) in [
         ("auto", StatusCode::CONFLICT, "subagent_stale"),
+        ("full", StatusCode::CONFLICT, "subagent_not_controllable"),
         ("read_only", StatusCode::FORBIDDEN, "forbidden"),
     ] {
         let sid = create_claude_session(&server, autonomy, "Local agent").await;
@@ -1264,7 +1265,7 @@ async fn claude_below_min_version_non_local_agent_and_non_stdio_stay_observe_onl
             .await
         };
         let child = find_child(&snap, "child1").expect("local child");
-        if autonomy == "read_only" {
+        if autonomy != "auto" {
             assert!(child.get("controllable").is_none() && child.get("controlId").is_none());
         }
         let (st, reply) = send_http_with_conn(
@@ -2102,7 +2103,13 @@ mod grok_subagent_stop;
 
 #[tokio::test]
 async fn grok_stops_only_the_selected_teammate_on_a_verified_connection() {
-    for kind in ["cancelled", "already_finished", "not_found", "unsupported"] {
+    for kind in [
+        "cancelled",
+        "already_finished",
+        "not_found",
+        "unsupported",
+        "disconnected",
+    ] {
         let server = IsolatedServer::start(kind).await;
         let port = server.port();
         let cli = server.root.join("grok");
@@ -2117,6 +2124,7 @@ async fn grok_stops_only_the_selected_teammate_on_a_verified_connection() {
         let (_, snap) =
             wait_for_children_with_conn(port, &sid, &writer.token, Some(&conn), &running, false)
                 .await;
+        assert!(find_child(&snap, "orphan").is_none());
         let a = find_child(&snap, "child1").unwrap();
         let b = find_child(&snap, "child2").unwrap();
         let path = format!("/api/sessions/{sid}/subagents/stop");
@@ -2187,7 +2195,7 @@ async fn grok_stops_only_the_selected_teammate_on_a_verified_connection() {
         .await;
         assert!(done["items"].to_string().contains("leader finished"));
         let log = fs::read_to_string(server.root.join("stops")).unwrap_or_default();
-        if kind == "unsupported" {
+        if matches!(kind, "unsupported" | "disconnected") {
             assert!(log.is_empty());
         } else {
             assert_eq!(

@@ -1,5 +1,5 @@
 pub const SCRIPT: &str = r#"#!/usr/bin/python3
-import json, sys, time
+import json, os, sys, time
 from pathlib import Path
 
 if "whoami" in sys.argv:
@@ -43,14 +43,21 @@ for line in sys.stdin:
             for m in ("^Bash$", "^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$")]
         send(id=rid, result=dict(result=dict(hooks=hooks)))
     elif method == "_x.ai/subagent/cancel" and params == dict(sessionId="lead"):
-        field = "taskId" if kind == "unsupported" else "subagentId"
-        send(id=rid, error=dict(code=-32602, message="Invalid params", data="invalid params: missing field `" + field + "`"))
+        (root / "probe").touch()
+        field = "subagentIds" if kind == "unsupported" else "`subagentId`"
+        send(id=rid, error=dict(code=-32602, message="Invalid params", data="invalid params: missing field " + field))
     elif method == "session/prompt":
         prompt = rid
-        for child in ("child1", "child2"):
+        if kind == "disconnected":
+            os.close(0)
+        if kind == "already_finished":
+            update("subagent_spawned", subagent_id="orphan")
+        for child in ("child1", "child1", "child2"):
             update("subagent_spawned", subagent_id=child, parent_session_id="lead", child_session_id=child)
-        if kind == "unsupported":
+        if kind in ("unsupported", "disconnected", "disabled"):
             finish("completed")
+            if kind == "disconnected":
+                break
     elif method in ("_x.ai/subagent/cancel", "_x.ai/task/kill", "session/cancel"):
         with (root / "stops").open("a") as log:
             print(json.dumps([method, params]), file=log)
