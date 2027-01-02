@@ -31,6 +31,36 @@ pub(crate) const TRUNCATED_NOTICE: &str =
     "내용이 길어 일부를 줄였어요. 전체 보기를 눌러 끝까지 확인한 뒤 승인할 수 있어요.";
 pub(crate) const HIDDEN_BIDI_NOTICE: &str = desk_protocol::HIDDEN_BIDI_NOTICE_KO;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolApprovalDecisionKind {
+    Approve,
+    Deny,
+    RevisePlan,
+    StopPlan,
+}
+
+impl ToolApprovalDecisionKind {
+    pub const fn is_approve(self) -> bool {
+        matches!(self, Self::Approve)
+    }
+
+    pub const fn wire_decision(self) -> &'static str {
+        if self.is_approve() { "approve" } else { "deny" }
+    }
+
+    pub const fn wire_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Approve | Self::Deny => None,
+            Self::RevisePlan => Some("계획을 수정해 주세요."),
+            Self::StopPlan => Some("사용자가 계획 승인을 중단했습니다."),
+        }
+    }
+}
+
+pub(crate) fn mask_secrets_text(raw: &str) -> String {
+    mask_secrets(raw)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ToolApprovalGate {
     pub connected: bool,
@@ -118,6 +148,8 @@ pub struct ToolApprovals {
     verified: bool,
     read_only: bool,
     session_plan_body: Option<String>,
+    session_plans_by_turn: HashMap<String, String>,
+    has_turn_scoped_plans: bool,
 }
 
 impl ToolApprovals {
@@ -125,8 +157,29 @@ impl ToolApprovals {
         self.shared_deciding = shared;
     }
 
-    pub fn set_session_plan_body(&mut self, plan: Option<String>) {
-        self.session_plan_body = plan.filter(|text| !desk_protocol::is_empty_plan_body(text));
+    pub fn set_session_plan_context(
+        &mut self,
+        latest_turn_plan: Option<String>,
+        plans_by_turn: HashMap<String, String>,
+        turn_scoped: bool,
+    ) {
+        self.session_plan_body =
+            latest_turn_plan.filter(|text| !desk_protocol::is_empty_plan_body(text));
+        self.session_plans_by_turn = plans_by_turn
+            .into_iter()
+            .filter(|(k, v)| !k.trim().is_empty() && !desk_protocol::is_empty_plan_body(v))
+            .collect();
+        self.has_turn_scoped_plans = turn_scoped;
+    }
+
+    fn fallback_plan_for_record(&self, record: &SessionToolApprovalRecord) -> Option<&str> {
+        if self.has_turn_scoped_plans && !record.turn_id.trim().is_empty() {
+            return self
+                .session_plans_by_turn
+                .get(record.turn_id.trim())
+                .map(String::as_str);
+        }
+        self.session_plan_body.as_deref()
     }
 
     pub fn sync(
@@ -305,7 +358,7 @@ impl ToolApprovals {
             && (self.is_body_truncated(record)
                 || is_tool_approval_empty_plan_with_fallback(
                     record,
-                    self.session_plan_body.as_deref(),
+                    self.fallback_plan_for_record(record),
                 ))
         {
             return None;
@@ -422,20 +475,31 @@ impl ToolApprovals {
                 let (item, preview_state) = view_of(record, read_only, expanded);
                 let has_hidden_bidi = has_hidden_bidi_chars(record, read_only);
                 let is_plan = is_plan_tool_approval_record(record);
-                let plan_body = if is_plan {
-                    desk_protocol::extract_plan_body_from_tool_input(&record.tool_input)
-                        .filter(|text| !desk_protocol::is_empty_plan_body(text))
-                        .or_else(|| self.session_plan_body.clone())
-                        .or_else(|| {
-                            desk_protocol::extract_plan_body_from_tool_input(&record.tool_input)
-                        })
+                let raw_input_plan = is_plan
+                    .then(|| desk_protocol::extract_plan_body_from_tool_input(&record.tool_input))
+                    .flatten();
+                let plan_body_from_input = raw_input_plan
+                    .as_deref()
+                    .is_some_and(|text| !desk_protocol::is_empty_plan_body(text));
+                let fallback_plan = self.fallback_plan_for_record(record);
+                let raw_plan_body = if is_plan {
+                    if plan_body_from_input {
+                        raw_input_plan
+                    } else {
+                        fallback_plan.map(str::to_string).or(raw_input_plan)
+                    }
                 } else {
                     None
                 };
-                let is_empty_plan = is_tool_approval_empty_plan_with_fallback(
-                    record,
-                    self.session_plan_body.as_deref(),
-                );
+                let plan_body = raw_plan_body.map(|text| {
+                    if should_show_server_text(record, read_only) {
+                        text
+                    } else {
+                        mask_secrets(&text)
+                    }
+                });
+                let is_empty_plan =
+                    is_tool_approval_empty_plan_with_fallback(record, fallback_plan);
                 let has_hidden_bidi = has_hidden_bidi
                     || plan_body
                         .as_deref()
@@ -456,6 +520,7 @@ impl ToolApprovals {
                     is_plan,
                     is_empty_plan,
                     plan_body,
+                    plan_body_from_input,
                 }
             })
             .collect()
@@ -540,6 +605,7 @@ pub struct ToolApprovalCard {
     pub is_plan: bool,
     pub is_empty_plan: bool,
     pub plan_body: Option<String>,
+    pub plan_body_from_input: bool,
 }
 
 impl ToolApprovalCard {
@@ -567,6 +633,7 @@ impl ToolApprovalCard {
             is_plan,
             is_empty_plan,
             plan_body,
+            plan_body_from_input: false,
         }
     }
 }
@@ -596,11 +663,6 @@ pub(crate) fn is_tool_approval_empty_plan_with_fallback(
     fallback_plan.is_none_or(desk_protocol::is_empty_plan_body)
 }
 
-#[cfg(test)]
-pub(crate) fn is_tool_approval_empty_plan(record: &SessionToolApprovalRecord) -> bool {
-    is_tool_approval_empty_plan_with_fallback(record, None)
-}
-
 pub(crate) fn time_left_ko(expires_at: &str, now_ms: i64) -> Option<String> {
     let left_ms = crate::usage_overlay::parse_rfc3339_ms(expires_at)? - now_ms;
     match (left_ms + 999).div_euclid(1_000) {
@@ -610,13 +672,15 @@ pub(crate) fn time_left_ko(expires_at: &str, now_ms: i64) -> Option<String> {
     }
 }
 
-pub(crate) fn can_begin_inbox_tool_approval_with_plans(
+pub(crate) fn can_begin_inbox_tool_approval_with_turn_plans(
     records: &[SessionToolApprovalRecord],
     expanded_ids: &HashSet<String>,
     approval_id: &str,
     read_only: bool,
     approve: bool,
     session_plans: &HashMap<String, String>,
+    session_plans_by_turn: &HashMap<String, HashMap<String, String>>,
+    turn_scoped_sessions: &HashSet<String>,
 ) -> bool {
     let Some(record) = records
         .iter()
@@ -627,13 +691,44 @@ pub(crate) fn can_begin_inbox_tool_approval_with_plans(
     if !approve {
         return true;
     }
-    let fallback_plan = session_plans.get(&record.session_id).map(String::as_str);
+    let fallback_plan =
+        if turn_scoped_sessions.contains(&record.session_id) && !record.turn_id.trim().is_empty() {
+            session_plans_by_turn
+                .get(&record.session_id)
+                .and_then(|turns| turns.get(record.turn_id.trim()))
+                .map(String::as_str)
+        } else {
+            session_plans.get(&record.session_id).map(String::as_str)
+        };
     if is_tool_approval_empty_plan_with_fallback(record, fallback_plan) {
         return false;
     }
     !body_of(record, read_only, expanded_ids.contains(approval_id))
         .1
         .is_truncated()
+}
+
+#[cfg(test)]
+pub(crate) fn can_begin_inbox_tool_approval_with_plans(
+    records: &[SessionToolApprovalRecord],
+    expanded_ids: &HashSet<String>,
+    approval_id: &str,
+    read_only: bool,
+    approve: bool,
+    session_plans: &HashMap<String, String>,
+) -> bool {
+    let empty_turns = HashMap::new();
+    let empty_scoped = HashSet::new();
+    can_begin_inbox_tool_approval_with_turn_plans(
+        records,
+        expanded_ids,
+        approval_id,
+        read_only,
+        approve,
+        session_plans,
+        &empty_turns,
+        &empty_scoped,
+    )
 }
 
 #[cfg(test)]

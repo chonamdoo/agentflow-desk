@@ -714,6 +714,15 @@ impl SwarmBatchesState {
     }
 
     pub fn toggle_retry_slice_ref(&mut self, batch_id: &str, slice_ref: &str) -> bool {
+        self.toggle_retry_slice_ref_with_override(batch_id, slice_ref, None)
+    }
+
+    pub fn toggle_retry_slice_ref_with_override(
+        &mut self,
+        batch_id: &str,
+        slice_ref: &str,
+        retryable_override: Option<bool>,
+    ) -> bool {
         let Some(project_id) = self.active_project_id.clone() else {
             return false;
         };
@@ -724,9 +733,6 @@ impl SwarmBatchesState {
         let Some(batch) = self.batches.iter().find(|b| b.batch_id == batch_id) else {
             return false;
         };
-        if !allows_batch_retry(batch.state) {
-            return false;
-        }
         let Some(slice) = batch
             .slices
             .iter()
@@ -734,7 +740,11 @@ impl SwarmBatchesState {
         else {
             return false;
         };
-        if !slice.is_retry_eligible() {
+        let allowed = match retryable_override {
+            Some(v) => v,
+            None => allows_batch_retry(batch.state) && slice.is_retry_eligible(),
+        };
+        if !allowed {
             return false;
         }
         let key = batch_selection_key(&project_id, batch_id);
@@ -743,6 +753,22 @@ impl SwarmBatchesState {
             set.insert(trimmed_ref.to_string());
         }
         true
+    }
+
+    pub fn active_selected_retry_refs_by_batch(&self) -> HashMap<String, BTreeSet<String>> {
+        let Some(project_id) = self.active_project_id.as_deref() else {
+            return HashMap::new();
+        };
+        let mut out = HashMap::new();
+        for batch in &self.batches {
+            let key = batch_selection_key(project_id, &batch.batch_id);
+            if let Some(selected) = self.selected_retry_refs_by_key.get(&key)
+                && !selected.is_empty()
+            {
+                out.insert(batch.batch_id.clone(), selected.clone());
+            }
+        }
+        out
     }
 
     pub fn selected_retry_refs_for(&self, batch: &SwarmBatchDetail) -> Vec<String> {
@@ -1773,6 +1799,7 @@ pub struct WorkTasksReconcileInput<'a> {
     pub has_error: bool,
     pub busy: bool,
     pub lang: crate::ui_components::nara::NaraDisplayLang,
+    pub selected_retry_refs_by_batch: Option<&'a HashMap<String, BTreeSet<String>>>,
 }
 
 pub fn reconcile_presentations_with_work_tasks(
@@ -1781,12 +1808,17 @@ pub fn reconcile_presentations_with_work_tasks(
 ) {
     let lock_all = input.has_error || !input.can_mutate || input.busy;
     for batch in batches {
+        let batch_selected = input
+            .selected_retry_refs_by_batch
+            .and_then(|map| map.get(&batch.batch_id));
+        let mut matched_any = false;
         for slice in &mut batch.slices {
             if let Some(task) = input.tasks.and_then(|tasks| {
                 tasks
                     .iter()
                     .find(|t| t.batch_id == batch.batch_id && t.slice_ref == slice.slice_ref)
             }) {
+                matched_any = true;
                 let (label, tone) = crate::pm_work_tasks::status_meta(
                     &task.status,
                     task.reason.as_deref(),
@@ -1813,16 +1845,81 @@ pub fn reconcile_presentations_with_work_tasks(
                 slice.unknown_submission =
                     !known_status || task.reason.as_deref() == Some("start_unknown");
                 let status = task.effective_status();
-                let locked_by_status = matches!(
-                    status,
-                    desk_protocol::WorkTaskStatus::Done | desk_protocol::WorkTaskStatus::Running
-                ) || (slice.unknown_submission && !task.can_resume);
+                let locked_by_status = !known_status
+                    || matches!(
+                        status,
+                        desk_protocol::WorkTaskStatus::Done
+                            | desk_protocol::WorkTaskStatus::Running
+                    )
+                    || (slice.unknown_submission && !task.can_resume);
                 slice.retryable = !lock_all && !locked_by_status && task.can_resume;
+                if let Some(selected_set) = batch_selected {
+                    slice.selected_for_retry =
+                        slice.retryable && selected_set.contains(slice.slice_ref.trim());
+                }
             } else if lock_all {
                 slice.retryable = false;
             }
             if !slice.retryable {
                 slice.selected_for_retry = false;
+            }
+        }
+        if matched_any && !batch.is_proposed && batch.completion_withheld_reason.is_none() {
+            let any_failed = batch
+                .slices
+                .iter()
+                .any(|s| s.badge.tone == StatusTone::Failed);
+            let any_needs = batch.slices.iter().any(|s| {
+                s.badge.tone == StatusTone::Needs || s.unknown_submission || s.waiting_for_answer
+            });
+            let any_running = batch
+                .slices
+                .iter()
+                .any(|s| s.badge.tone == StatusTone::Running);
+            let all_done = !batch.slices.is_empty()
+                && batch
+                    .slices
+                    .iter()
+                    .all(|s| matches!(s.badge.tone, StatusTone::Done | StatusTone::Merged));
+            if any_failed {
+                batch.title = "일부 작업 실패 · 선택 재시도";
+                batch.badge = SwarmBadgePresentation {
+                    glyph: "✕",
+                    label: "부분 실패",
+                    tone: StatusTone::Failed,
+                };
+                batch.integration_ready = false;
+                batch.integration_label = "실패·미확정 조각 있음 · 통합 불가";
+                batch.integration_tone = StatusTone::Failed;
+            } else if any_needs {
+                batch.title = "작업 확인 필요";
+                batch.badge = SwarmBadgePresentation {
+                    glyph: "▲",
+                    label: "확인 필요",
+                    tone: StatusTone::Needs,
+                };
+                batch.integration_ready = false;
+                batch.integration_label = "확인 필요 조각 있음 · 통합 대기";
+                batch.integration_tone = StatusTone::Needs;
+            } else if any_running {
+                batch.title = "병렬 작업 진행 현황";
+                batch.badge = SwarmBadgePresentation {
+                    glyph: "●",
+                    label: "진행 중",
+                    tone: StatusTone::Running,
+                };
+                batch.integration_ready = false;
+                batch.integration_label = "개별 작업 진행 중 · 통합 대기";
+                batch.integration_tone = StatusTone::Running;
+            } else if all_done && !batch.integration_ready {
+                batch.title = "개별 실행 완료 · 통합 미확정";
+                batch.badge = SwarmBadgePresentation {
+                    glyph: "✓",
+                    label: "통합 미확정",
+                    tone: StatusTone::Needs,
+                };
+                batch.integration_label = "개별 실행 완료 · 통합 미확정";
+                batch.integration_tone = StatusTone::Needs;
             }
         }
         batch.bulk_retry_refs = batch
@@ -4081,6 +4178,15 @@ mod tests {
                 false,
                 false,
             ),
+            (
+                "unknown_state",
+                Some("start_unknown"),
+                true,
+                true,
+                false,
+                false,
+            ),
+            ("needs_review", Some("no_result"), true, true, false, true),
             ("failed", Some("turn_failed"), true, false, false, false),
             ("failed", Some("turn_failed"), true, true, true, false),
             ("failed", Some("turn_failed"), true, true, false, true),
@@ -4095,6 +4201,7 @@ mod tests {
                     has_error,
                     busy: false,
                     lang: NaraDisplayLang::Ko,
+                    selected_retry_refs_by_batch: None,
                 },
             );
             assert_eq!(
@@ -4105,7 +4212,30 @@ mod tests {
                 copy[0].bulk_retry_refs.contains(&"s1".to_string()),
                 expect_retry
             );
+            if status == "needs_review" && reason == Some("no_result") {
+                assert_eq!(copy[0].badge.label, "확인 필요");
+                assert_eq!(copy[0].badge.tone, StatusTone::Needs);
+                assert_eq!(copy[0].integration_label, "확인 필요 조각 있음 · 통합 대기");
+            }
         }
+        assert!(state.toggle_retry_slice_ref_with_override("plan-shared", "s1", Some(true)));
+        let selected_map = state.active_selected_retry_refs_by_batch();
+        let mut selected_copy = presentations.clone();
+        let no_result_tasks = vec![mk_task("needs_review", Some("no_result"), true)];
+        reconcile_presentations_with_work_tasks(
+            &mut selected_copy,
+            WorkTasksReconcileInput {
+                tasks: Some(&no_result_tasks),
+                can_mutate: true,
+                has_error: false,
+                busy: false,
+                lang: NaraDisplayLang::Ko,
+                selected_retry_refs_by_batch: Some(&selected_map),
+            },
+        );
+        assert_eq!(selected_copy[0].selected_retry_refs, vec!["s1".to_string()]);
+        assert_eq!(selected_copy[0].bulk_retry_refs, vec!["s1".to_string()]);
+
         reconcile_presentations_with_work_tasks(
             &mut presentations,
             WorkTasksReconcileInput {
@@ -4114,6 +4244,7 @@ mod tests {
                 has_error: true,
                 busy: false,
                 lang: NaraDisplayLang::Ko,
+                selected_retry_refs_by_batch: None,
             },
         );
         assert!(!presentations[0].slices[0].retryable);

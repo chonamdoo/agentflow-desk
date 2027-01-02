@@ -738,6 +738,13 @@ fn inbox_item_and_start_session_contracts_serialize_and_parse_resiliently() {
     assert!(desk_protocol::is_empty_plan_body("```json\n{}\n```"));
     assert!(desk_protocol::is_empty_plan_body("\u{200B}\u{202E}"));
     assert!(desk_protocol::is_empty_plan_body("{\"plan\": \"   \"}"));
+    assert!(desk_protocol::is_empty_plan_body("{\"allowedPrompts\":[]}"));
+    assert!(desk_protocol::is_empty_plan_body(
+        "{\"allowedPrompts\":[{\"tool\":\"Bash\"}]}"
+    ));
+    assert!(!desk_protocol::is_empty_plan_body(
+        "{\"plan\": \"\", \"content\": \"실제 계획\"}"
+    ));
     assert!(!desk_protocol::is_empty_plan_body(
         "1. Step one\u{202E}hidden"
     ));
@@ -747,6 +754,16 @@ fn inbox_item_and_start_session_contracts_serialize_and_parse_resiliently() {
     assert_eq!(
         desk_protocol::extract_plan_body_from_tool_input(&json!({ "plan": "1. Do X\u{202E}" })),
         Some("1. Do X\u{202E}".to_string())
+    );
+    assert_eq!(
+        desk_protocol::extract_plan_body_from_tool_input(
+            &json!({ "plan": "", "content": "실제 계획" })
+        ),
+        Some("실제 계획".to_string())
+    );
+    assert_eq!(
+        desk_protocol::extract_plan_body_from_tool_input(&json!({ "allowedPrompts": [] })),
+        None
     );
     assert_eq!(
         desk_protocol::extract_plan_body_from_text("{\"plan\": \"1. Real plan\"}"),

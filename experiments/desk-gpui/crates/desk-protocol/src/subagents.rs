@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::transcript::{Item, ItemStatus, SessionSnapshot, SubagentStats, Thread};
+use crate::transcript::{Item, ItemStatus, SessionSnapshot, SubagentStats, Thread, TurnStatus};
 use crate::types::LiveStreamSupport;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -109,6 +109,7 @@ pub struct SubagentChildProjection {
     pub title: String,
     pub agent_type: Option<String>,
     pub status: ItemStatus,
+    pub unconfirmed: bool,
     pub summary: Option<String>,
     pub stats: Option<SubagentStats>,
     pub control: SubagentControlCapability,
@@ -136,6 +137,9 @@ impl SubagentChildProjection {
         }
         if ctx.is_read_only_client || ctx.parent_autonomy == SubagentAutonomyLevel::ReadOnly {
             return Err(SubagentStopDenial::ReadOnly);
+        }
+        if self.unconfirmed {
+            return Err(SubagentStopDenial::ChildNotRunning(ItemStatus::Unknown));
         }
         if self.status != ItemStatus::InProgress {
             return Err(SubagentStopDenial::ChildNotRunning(self.status));
@@ -249,6 +253,13 @@ impl SubagentParentProjection {
             .map(|t| (t.id.as_str(), t))
             .collect();
 
+        let turn_status_by_id: HashMap<&str, TurnStatus> = snapshot
+            .turns
+            .iter()
+            .filter(|t| t.session_id == session_id)
+            .map(|t| (t.id.as_str(), t.status))
+            .collect();
+
         let root_thread_id = snapshot
             .threads
             .iter()
@@ -349,6 +360,11 @@ impl SubagentParentProjection {
                 .or_else(|| latest_text_by_thread.get(&sub.child_thread_id).cloned());
             let child_autonomy =
                 clamp_child_autonomy(parent_autonomy, SubagentAutonomyLevel::ReadOnly);
+            let parent_turn_ended = turn_status_by_id
+                .get(rec.turn_id.as_str())
+                .is_some_and(|st| *st != TurnStatus::Running);
+            let unconfirmed = sub.unconfirmed == Some(true)
+                || (sub.status == ItemStatus::InProgress && parent_turn_ended);
 
             let projection = SubagentChildProjection {
                 item_id: sub.id,
@@ -358,6 +374,7 @@ impl SubagentParentProjection {
                 title,
                 agent_type,
                 status: sub.status,
+                unconfirmed,
                 summary: clean_non_empty(sub.summary.as_deref()),
                 stats: sub.stats,
                 control,
@@ -1476,5 +1493,29 @@ mod tests {
         assert_eq!(proj.children.len(), 2);
         assert_eq!(proj.child("thr-1").unwrap().parent_thread_id, "thr-root");
         assert_eq!(proj.child("thr-2").unwrap().parent_thread_id, "thr-root");
+        assert!(!proj.child("thr-1").unwrap().unconfirmed);
+
+        let ended_turn_snap = SessionSnapshot {
+            turns: vec![crate::transcript::Turn {
+                id: "turn-1".to_string(),
+                thread_id: "thr-root".to_string(),
+                session_id: "sess-dup".to_string(),
+                status: TurnStatus::Completed,
+                started_at: String::new(),
+                row_id: None,
+                completed_at: Some("2026-01-01T00:00:00Z".to_string()),
+                error: None,
+                fork_point: None,
+                kind: None,
+            }],
+            ..snap
+        };
+        let ended_proj = SubagentParentProjection::from_snapshot(
+            &ended_turn_snap,
+            LiveStreamSupport::Supported,
+            SubagentAutonomyLevel::Supervised,
+        );
+        assert!(ended_proj.child("thr-1").unwrap().unconfirmed);
+        assert!(!ended_proj.child("thr-2").unwrap().unconfirmed);
     }
 }

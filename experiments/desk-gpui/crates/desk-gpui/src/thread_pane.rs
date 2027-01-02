@@ -2141,7 +2141,61 @@ pub type SideChatHandler = Arc<
         + Sync,
 >;
 
-pub type ToolApprovalDecideHandler = Arc<dyn Fn(SessionToolApprovalRecord, bool) + Send + Sync>;
+pub type ToolApprovalDecideHandler = Arc<
+    dyn Fn(SessionToolApprovalRecord, session_tool_approvals::ToolApprovalDecisionKind)
+        + Send
+        + Sync,
+>;
+
+pub fn extract_latest_turn_plan_and_map(
+    items: &[ThreadItemView],
+    rail_meta: &HashMap<String, crate::ui_components::turn_jump_rail::TurnRailItemMeta>,
+) -> (Option<String>, HashMap<String, String>, bool) {
+    let mut plans_by_turn: HashMap<String, String> = HashMap::new();
+    let mut turn_scoped = false;
+    for item in items {
+        if let Some(tid) = rail_meta
+            .get(&item.id)
+            .and_then(|m| m.turn_id.as_deref())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            turn_scoped = true;
+            if item.badge == "계획" && !desk_protocol::is_empty_plan_body(&item.body) {
+                plans_by_turn.insert(tid.to_string(), item.body.clone());
+            }
+        }
+    }
+    let last_turn_id = items.iter().rev().find_map(|item| {
+        rail_meta
+            .get(&item.id)
+            .and_then(|m| m.turn_id.as_deref())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+    });
+    let mut latest_turn_plan = None;
+    for item in items.iter().rev() {
+        if let (Some(ltid), Some(tid)) = (
+            last_turn_id,
+            rail_meta
+                .get(&item.id)
+                .and_then(|m| m.turn_id.as_deref())
+                .map(str::trim)
+                .filter(|t| !t.is_empty()),
+        ) && tid != ltid
+        {
+            break;
+        }
+        if item.badge == "계획" && !desk_protocol::is_empty_plan_body(&item.body) {
+            latest_turn_plan = Some(item.body.clone());
+            break;
+        }
+        if matches!(item.role_kind, ThreadRoleKind::User) {
+            break;
+        }
+    }
+    (latest_turn_plan, plans_by_turn, turn_scoped)
+}
 pub type QueueMessageHandler = Arc<dyn Fn(String, String) + Send + Sync>;
 pub type QueueEditHandler = Arc<dyn Fn(String, String, String) + Send + Sync>;
 
@@ -6008,8 +6062,15 @@ impl ThreadPane {
     ) {
         if is_tool_approval_item(&card.item.id) {
             if let Some(record) = self.tool_approvals.begin(&card.item.id, approve) {
+                let kind = if approve {
+                    session_tool_approvals::ToolApprovalDecisionKind::Approve
+                } else if card.is_plan {
+                    session_tool_approvals::ToolApprovalDecisionKind::RevisePlan
+                } else {
+                    session_tool_approvals::ToolApprovalDecisionKind::Deny
+                };
                 if let Some(cb) = self.on_decide_tool_approval.clone() {
-                    cb(record, approve);
+                    cb(record, kind);
                 }
                 cx.notify();
             }
@@ -6051,7 +6112,10 @@ impl ThreadPane {
         if is_tool_approval_item(&card.item.id) {
             if let Some(record) = self.tool_approvals.begin(&card.item.id, false) {
                 if let Some(cb) = self.on_decide_tool_approval.clone() {
-                    cb(record, false);
+                    cb(
+                        record,
+                        session_tool_approvals::ToolApprovalDecisionKind::StopPlan,
+                    );
                 }
                 cx.notify();
             }
@@ -10953,13 +11017,11 @@ impl ThreadPane {
     }
 
     pub fn set_items(&mut self, sid: String, items: Vec<ThreadItemView>) {
-        self.latest_plan_text = items
-            .iter()
-            .rev()
-            .find(|item| item.badge == "계획" && !desk_protocol::is_empty_plan_body(&item.body))
-            .map(|item| item.body.clone());
+        let (latest_turn_plan, plans_by_turn, turn_scoped) =
+            extract_latest_turn_plan_and_map(&items, &self.rail_meta_by_item_id);
+        self.latest_plan_text = latest_turn_plan.clone();
         self.tool_approvals
-            .set_session_plan_body(self.latest_plan_text.clone());
+            .set_session_plan_context(latest_turn_plan, plans_by_turn, turn_scoped);
         let was_same_session = self.displayed_session_id.as_deref() == Some(sid.as_str());
         let items_changed = self.items != items;
         if !was_same_session {
@@ -17886,6 +17948,7 @@ impl Render for ThreadPane {
                     let raw_body_text = if is_tool {
                         if is_plan
                             && !empty_plan
+                            && !card_state.plan_body_from_input
                             && let Some(plan) = effective_plan.as_deref()
                             && !desk_protocol::trim_ascii_whitespace(plan).is_empty()
                             && !item
@@ -18631,7 +18694,7 @@ impl Render for ThreadPane {
 
         let parsed_composer_skills =
             slash_commands::parse_composer_slash_skills(self.composer.text());
-        if parsed_composer_skills.has_multiple_slash_skills {
+        if self.new_task_draft && parsed_composer_skills.has_multiple_slash_skills {
             let mut skill_strip = div()
                 .id("composer-multi-slash-skill-notice")
                 .w_full()

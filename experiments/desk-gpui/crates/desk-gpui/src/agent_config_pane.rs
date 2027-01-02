@@ -4179,6 +4179,7 @@ impl AgentConfigPane {
 
         let Some(runtime) = self.runtime.clone() else {
             self.project_trust_saving = false;
+            cx.notify();
             return;
         };
         cx.spawn(async move |this, cx| {

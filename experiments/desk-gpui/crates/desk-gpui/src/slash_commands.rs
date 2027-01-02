@@ -127,7 +127,11 @@ pub struct ParsedComposerSlashSkills {
 
 fn valid_composer_skill_slug(raw: &str) -> Option<&str> {
     let rest = raw.strip_prefix('/')?;
-    if rest.len() <= 6 || !rest[..6].eq_ignore_ascii_case("skill:") {
+    if rest.len() <= 6
+        || !rest
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("skill:"))
+    {
         return None;
     }
     let slug = &rest[6..];
@@ -276,24 +280,33 @@ pub fn filter_slash_commands_by_project_trust(
     skills_resp: Option<&AgentConfigSkillsResponse>,
     global_commands: Option<&[SlashCommand]>,
 ) -> Vec<SlashCommand> {
-    let global_skill_names: Option<HashSet<String>> = global_commands.map(|cmds| {
-        cmds.iter()
-            .filter(|cmd| cmd.kind == SlashCommandKind::Skill)
-            .map(|cmd| cmd.name.trim().to_ascii_lowercase())
-            .collect()
-    });
+    let global_skill_by_name: std::collections::HashMap<String, &SlashCommand> = global_commands
+        .map(|cmds| {
+            cmds.iter()
+                .filter(|cmd| cmd.kind == SlashCommandKind::Skill)
+                .map(|cmd| (cmd.name.trim().to_ascii_lowercase(), cmd))
+                .collect()
+        })
+        .unwrap_or_default();
     let Some(resp) = skills_resp else {
-        return project_commands
-            .into_iter()
-            .filter(|cmd| {
-                cmd.kind != SlashCommandKind::Skill
-                    || global_skill_names.as_ref().is_some_and(|allowed| {
-                        allowed.contains(&cmd.name.trim().to_ascii_lowercase())
-                    })
-            })
-            .collect();
+        let mut out = Vec::with_capacity(project_commands.len());
+        let mut seen_skills = HashSet::new();
+        for cmd in project_commands {
+            if cmd.kind != SlashCommandKind::Skill {
+                out.push(cmd);
+                continue;
+            }
+            let key = cmd.name.trim().to_ascii_lowercase();
+            if let Some(global_cmd) = global_skill_by_name.get(&key)
+                && seen_skills.insert(key)
+            {
+                out.push((*global_cmd).clone());
+            }
+        }
+        return out;
     };
-    let mut non_project_skill_names: HashSet<String> = global_skill_names.unwrap_or_default();
+    let mut non_project_skill_names: HashSet<String> =
+        global_skill_by_name.keys().cloned().collect();
     let mut known_project_skill_names: HashSet<String> = HashSet::new();
     for sk in resp.all_skills() {
         let key = sk.name.trim().to_ascii_lowercase();
@@ -307,16 +320,21 @@ pub fn filter_slash_commands_by_project_trust(
         }
     }
     let Some(trust) = resp.project_trust.as_ref() else {
-        return project_commands
-            .into_iter()
-            .filter(|cmd| {
-                if cmd.kind != SlashCommandKind::Skill {
-                    return true;
-                }
-                let key = cmd.name.trim().to_ascii_lowercase();
-                non_project_skill_names.contains(&key) && !known_project_skill_names.contains(&key)
-            })
-            .collect();
+        let mut out = Vec::with_capacity(project_commands.len());
+        let mut seen_skills = HashSet::new();
+        for cmd in project_commands {
+            if cmd.kind != SlashCommandKind::Skill {
+                out.push(cmd);
+                continue;
+            }
+            let key = cmd.name.trim().to_ascii_lowercase();
+            if let Some(global_cmd) = global_skill_by_name.get(&key)
+                && seen_skills.insert(key)
+            {
+                out.push((*global_cmd).clone());
+            }
+        }
+        return out;
     };
     for candidate in &trust.candidates {
         known_project_skill_names.insert(candidate.approval.slug.trim().to_ascii_lowercase());
@@ -337,19 +355,33 @@ pub fn filter_slash_commands_by_project_trust(
             .map(|candidate| candidate.approval.slug.trim().to_ascii_lowercase())
             .collect()
     };
-    project_commands
-        .into_iter()
-        .filter(|cmd| {
-            if cmd.kind != SlashCommandKind::Skill {
-                return true;
+    let mut out = Vec::with_capacity(project_commands.len());
+    let mut seen_skills = HashSet::new();
+    for cmd in project_commands {
+        if cmd.kind != SlashCommandKind::Skill {
+            out.push(cmd);
+            continue;
+        }
+        let key = cmd.name.trim().to_ascii_lowercase();
+        if approved_project_slugs.contains(&key) {
+            if seen_skills.insert(key) {
+                out.push(cmd);
             }
-            let key = cmd.name.trim().to_ascii_lowercase();
-            if approved_project_slugs.contains(&key) {
-                return true;
+        } else if fail_closed || known_project_skill_names.contains(&key) {
+            if let Some(global_cmd) = global_skill_by_name.get(&key)
+                && seen_skills.insert(key)
+            {
+                out.push((*global_cmd).clone());
             }
-            non_project_skill_names.contains(&key) && !known_project_skill_names.contains(&key)
-        })
-        .collect()
+        } else if let Some(global_cmd) = global_skill_by_name.get(&key) {
+            if seen_skills.insert(key) {
+                out.push((*global_cmd).clone());
+            }
+        } else if non_project_skill_names.contains(&key) && seen_skills.insert(key) {
+            out.push(cmd);
+        }
+    }
+    out
 }
 
 pub fn extract_slash_command_query(
@@ -373,9 +405,12 @@ pub fn extract_slash_command_query(
         .map(|(idx, ch)| idx + ch.len_utf8())?;
     let prefix = before[..last_ws].trim();
     if prefix.is_empty()
-        || !prefix
-            .split_whitespace()
-            .all(|tok| tok.len() > 7 && tok[..7].eq_ignore_ascii_case("/skill:"))
+        || !prefix.split_whitespace().all(|tok| {
+            tok.len() > 7
+                && tok
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("/skill:"))
+        })
     {
         return None;
     }
@@ -1053,5 +1088,46 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["approved-local", "user-global"]
         );
+
+        assert_eq!(
+            extract_slash_command_query("안녕하세요 ", "안녕하세요 ".len()),
+            None
+        );
+        assert_eq!(
+            extract_slash_command_query("안녕하세요 /sk", "안녕하세요 /sk".len()),
+            None
+        );
+        let utf8_parsed = parse_composer_slash_skills("/a한글 /skill:alpha 본문");
+        assert_eq!(utf8_parsed.skills, vec!["alpha".to_string()]);
+        assert_eq!(utf8_parsed.stripped_text, "/a한글 본문");
+
+        let shadowed_proj_cmds = vec![SlashCommand {
+            name: "review".to_string(),
+            description: "project-untrusted".to_string(),
+            kind: SlashCommandKind::Skill,
+            provider: None,
+            argument_hint: None,
+        }];
+        let shadowed_global_cmds = vec![SlashCommand {
+            name: "review".to_string(),
+            description: "global".to_string(),
+            kind: SlashCommandKind::Skill,
+            provider: None,
+            argument_hint: None,
+        }];
+        let failed_shadowed = filter_slash_commands_by_project_trust(
+            shadowed_proj_cmds.clone(),
+            None,
+            Some(&shadowed_global_cmds),
+        );
+        assert_eq!(failed_shadowed.len(), 1);
+        assert_eq!(failed_shadowed[0].description, "global");
+        let dir_limit_shadowed = filter_slash_commands_by_project_trust(
+            shadowed_proj_cmds,
+            Some(&dir_limit_resp),
+            Some(&shadowed_global_cmds),
+        );
+        assert_eq!(dir_limit_shadowed.len(), 1);
+        assert_eq!(dir_limit_shadowed[0].description, "global");
     }
 }

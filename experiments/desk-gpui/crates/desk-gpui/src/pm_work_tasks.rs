@@ -462,6 +462,224 @@ fn tone_color(tone: StatusTone, palette: &'static ThemePalette) -> Hsla {
     }
 }
 
+const UNIX_PATH_ROOTS: [&str; 17] = [
+    "/Users/",
+    "/home/",
+    "/tmp/",
+    "/var/",
+    "/etc/",
+    "/opt/",
+    "/private/",
+    "/Volumes/",
+    "/root/",
+    "/usr/",
+    "/srv/",
+    "/mnt/",
+    "/workspaces/",
+    "/workspace/",
+    "/Applications/",
+    "/Library/",
+    "~/",
+];
+
+fn is_path_hard_delim(ch: char) -> bool {
+    matches!(
+        ch,
+        '\n' | '\r' | '\t' | '"' | '\'' | '`' | ')' | ']' | '|' | ',' | ';' | '<' | '>'
+    )
+}
+
+fn is_unix_path_prefix_boundary(prev: Option<char>) -> bool {
+    prev.is_none_or(|c| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '/' | '-'))
+}
+
+fn is_win_path_prefix_boundary(prev: Option<char>) -> bool {
+    prev.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+}
+
+fn starts_with_any_path_root(s: &str, prev: Option<char>) -> Option<(usize, char)> {
+    if s.len() >= 7
+        && s.get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+    {
+        return Some((7, '/'));
+    }
+    if is_unix_path_prefix_boundary(prev) {
+        for root in UNIX_PATH_ROOTS {
+            if s.starts_with(root) {
+                return Some((root.len(), '/'));
+            }
+        }
+    }
+    if is_win_path_prefix_boundary(prev) {
+        let bytes = s.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+        {
+            return Some((3, '\\'));
+        }
+    }
+    None
+}
+
+fn segment_has_file_ext(seg: &str) -> bool {
+    let Some((_, ext)) = seg.rsplit_once('.') else {
+        return false;
+    };
+    !ext.is_empty() && ext.len() <= 6 && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn looks_like_spaced_path_continuation(rest_after_space: &str, sep: char, cur_seg: &str) -> bool {
+    if rest_after_space.is_empty() {
+        return false;
+    }
+    let first = rest_after_space.chars().next().unwrap_or('\n');
+    if first.is_whitespace() || is_path_hard_delim(first) || first == '/' || first == '\\' {
+        return false;
+    }
+    if starts_with_any_path_root(rest_after_space, Some(' ')).is_some() {
+        return false;
+    }
+    let mut prev = ' ';
+    let mut saw_sep = false;
+    for (idx, ch) in rest_after_space.char_indices() {
+        if is_path_hard_delim(ch) || ch == ':' {
+            break;
+        }
+        if prev == ' ' && starts_with_any_path_root(&rest_after_space[idx..], Some(' ')).is_some() {
+            break;
+        }
+        if prev == ' ' && (ch == '/' || ch == '\\') {
+            break;
+        }
+        if ch == sep {
+            saw_sep = true;
+            break;
+        }
+        prev = ch;
+    }
+    if saw_sep {
+        return true;
+    }
+    if segment_has_file_ext(cur_seg) {
+        return false;
+    }
+    let next_tok_end = rest_after_space
+        .find(|c: char| c.is_whitespace() || is_path_hard_delim(c) || c == ':')
+        .unwrap_or(rest_after_space.len());
+    let next_tok = &rest_after_space[..next_tok_end];
+    !next_tok.is_empty()
+        && next_tok.is_ascii()
+        && segment_has_file_ext(next_tok)
+        && !next_tok.contains('@')
+}
+
+fn consume_local_path_end(text: &str, start: usize, root_len: usize, sep: char) -> usize {
+    let mut pos = start + root_len;
+    let mut seg_start = pos;
+    while pos < text.len() {
+        let ch = text[pos..].chars().next().unwrap_or('\n');
+        if is_path_hard_delim(ch) {
+            break;
+        }
+        if ch == ':' && pos >= start + root_len {
+            break;
+        }
+        if ch == ' ' {
+            let after_space = &text[pos + 1..];
+            let cur_seg = &text[seg_start..pos];
+            if looks_like_spaced_path_continuation(after_space, sep, cur_seg) {
+                pos += 1;
+                continue;
+            }
+            break;
+        }
+        if ch.is_whitespace() {
+            break;
+        }
+        pos += ch.len_utf8();
+        if ch == sep {
+            seg_start = pos;
+        }
+    }
+    pos
+}
+
+fn mask_local_paths(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0usize;
+    let mut prev: Option<char> = None;
+    while pos < text.len() {
+        if let Some((root_len, sep)) = starts_with_any_path_root(&text[pos..], prev) {
+            let end = consume_local_path_end(text, pos, root_len, sep);
+            if end > pos + root_len {
+                out.push_str("[경로 숨김]");
+                prev = Some(']');
+                pos = end;
+                continue;
+            }
+        }
+        let ch = text[pos..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        prev = Some(ch);
+        pos += ch.len_utf8();
+    }
+    out
+}
+
+fn is_email_local_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
+}
+
+fn is_email_domain_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')
+}
+
+fn mask_emails(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let mut local_start = i;
+            while local_start > cursor && is_email_local_byte(bytes[local_start - 1]) {
+                local_start -= 1;
+            }
+            let mut domain_end = i + 1;
+            while domain_end < bytes.len() && is_email_domain_byte(bytes[domain_end]) {
+                domain_end += 1;
+            }
+            while domain_end > i + 1 && bytes[domain_end - 1] == b'.' {
+                domain_end -= 1;
+            }
+            let domain = &text[i + 1..domain_end];
+            let valid_tld = domain.rsplit_once('.').is_some_and(|(host, tld)| {
+                !host.is_empty() && tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
+            });
+            if local_start < i && valid_tld {
+                out.push_str(&text[cursor..local_start]);
+                out.push_str("[계정 숨김]");
+                cursor = domain_end;
+                i = domain_end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+pub fn sanitize_pm_display_text(raw: &str) -> String {
+    let secrets_masked = crate::thread_pane::session_tool_approvals::mask_secrets_text(raw);
+    let paths_masked = mask_local_paths(&secrets_masked);
+    let emails_masked = mask_emails(&paths_masked);
+    desk_protocol::format_visible_bidi_and_invisible(&emails_masked)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkTaskDetailSyncKey {
     pub attempt: u32,
@@ -470,6 +688,9 @@ pub struct WorkTaskDetailSyncKey {
     pub status: String,
     pub reason: Option<String>,
     pub ended_at: Option<String>,
+    pub children: Option<desk_protocol::WorkTaskChildCounts>,
+    pub team: Option<WorkTaskTeamSummary>,
+    pub unobserved: Vec<String>,
 }
 
 impl WorkTaskDetailSyncKey {
@@ -481,6 +702,9 @@ impl WorkTaskDetailSyncKey {
             status: task.status.clone(),
             reason: task.reason.clone(),
             ended_at: task.ended_at.clone(),
+            children: task.children.clone(),
+            team: task.team.clone(),
+            unobserved: task.unobserved.clone(),
         }
     }
 }
@@ -538,9 +762,14 @@ pub struct PmWorkTasksUiState {
     pub detail_loading: bool,
     pub detail_in_flight_key: Option<(String, WorkTaskDetailSyncKey)>,
     pub last_detail_sync_key: Option<(String, WorkTaskDetailSyncKey)>,
+    pub detail_synced_revision: Option<(String, String)>,
+    pub detail_in_flight_revision: Option<(String, String)>,
+    pub last_detail_sync_revision: Option<(String, String)>,
     pub error: Option<String>,
     pub error_blocks_writes: bool,
     pub busy_task_id: Option<String>,
+    pub continuing_team_session_id: Option<String>,
+    pub pending_resume_task_ids: std::collections::VecDeque<String>,
     pub action_error: Option<String>,
     pub device_read_only: bool,
     pub filter: PmWorkTaskFilter,
@@ -568,9 +797,14 @@ impl PmWorkTasksUiState {
         self.detail_loading = false;
         self.detail_in_flight_key = None;
         self.last_detail_sync_key = None;
+        self.detail_synced_revision = None;
+        self.detail_in_flight_revision = None;
+        self.last_detail_sync_revision = None;
         self.error = None;
         self.error_blocks_writes = false;
         self.busy_task_id = None;
+        self.continuing_team_session_id = None;
+        self.pending_resume_task_ids.clear();
         self.action_error = None;
         self.device_read_only = false;
         self.filter = PmWorkTaskFilter::All;
@@ -745,9 +979,14 @@ impl PmWorkTasksUiState {
         self.detail_loading = false;
         self.detail_in_flight_key = None;
         self.last_detail_sync_key = None;
+        self.detail_synced_revision = None;
+        self.detail_in_flight_revision = None;
+        self.last_detail_sync_revision = None;
         self.error = None;
         self.error_blocks_writes = false;
         self.busy_task_id = None;
+        self.continuing_team_session_id = None;
+        self.pending_resume_task_ids.clear();
         self.action_error = None;
         self.sheet_open = false;
         self.more_menu_open = false;
@@ -769,8 +1008,12 @@ impl PmWorkTasksUiState {
             self.detail_loading = false;
             self.detail_in_flight_key = None;
             self.last_detail_sync_key = None;
+            self.detail_synced_revision = None;
+            self.detail_in_flight_revision = None;
             self.error_blocks_writes = false;
             self.busy_task_id = None;
+            self.continuing_team_session_id = None;
+            self.pending_resume_task_ids.clear();
             self.filter = PmWorkTaskFilter::All;
             self.sheet_open = false;
             self.more_menu_open = false;
@@ -797,6 +1040,7 @@ impl PmWorkTasksUiState {
                 .is_some_and(|(id, _)| id == task_id)
         {
             self.last_detail_sync_key = None;
+            self.last_detail_sync_revision = None;
         }
     }
 
@@ -807,6 +1051,7 @@ impl PmWorkTasksUiState {
         if self.is_past_attempt_session(active_sid) {
             return None;
         }
+        let list_revision = self.list.as_ref()?.revision.clone();
         let task = self.task_for_session(active_sid)?;
         let task_id = task.id.clone();
         let key = WorkTaskDetailSyncKey::from_task(task);
@@ -814,11 +1059,14 @@ impl PmWorkTasksUiState {
             .detail_in_flight_key
             .as_ref()
             .is_some_and(|(id, k)| id == &task_id && k == &key)
+            && self.detail_in_flight_revision == Some((task_id.clone(), list_revision.clone()))
         {
             return None;
         }
         let cached_matches = self.detail.as_ref().is_some_and(|(id, detail)| {
-            id == &task_id && WorkTaskDetailSyncKey::from_task(&detail.task) == key
+            id == &task_id
+                && WorkTaskDetailSyncKey::from_task(&detail.task) == key
+                && self.detail_synced_revision == Some((task_id.clone(), list_revision.clone()))
         });
         if cached_matches {
             self.last_detail_sync_key = Some((task_id, key));
@@ -828,6 +1076,7 @@ impl PmWorkTasksUiState {
             .last_detail_sync_key
             .as_ref()
             .is_some_and(|(id, k)| id == &task_id && k == &key)
+            && self.last_detail_sync_revision == Some((task_id.clone(), list_revision))
         {
             return None;
         }
@@ -851,10 +1100,17 @@ impl PmWorkTasksUiState {
         let parent = self.parent_session_id.clone()?;
         self.detail_request_seq = self.detail_request_seq.wrapping_add(1);
         self.detail_loading = true;
+        let rev_entry = self
+            .list
+            .as_ref()
+            .map(|l| (task_id.clone(), l.revision.clone()));
         self.detail_in_flight_key = key.clone().map(|k| (task_id.clone(), k));
+        self.detail_in_flight_revision = rev_entry.clone();
         self.last_detail_sync_key = key.map(|k| (task_id.clone(), k));
+        self.last_detail_sync_revision = rev_entry;
         if self.detail.as_ref().is_some_and(|(id, _)| id != &task_id) {
             self.detail = None;
+            self.detail_synced_revision = None;
         }
         Some((
             self.connection_gen,
@@ -962,11 +1218,17 @@ impl PmWorkTasksUiState {
         }
         self.detail_loading = false;
         self.detail_in_flight_key = None;
+        let synced_rev = self.detail_in_flight_revision.take();
         match result {
             Ok(detail) => {
                 if detail.task.id != task_id {
                     return false;
                 }
+                self.detail_synced_revision = synced_rev.or_else(|| {
+                    self.list
+                        .as_ref()
+                        .map(|l| (task_id.to_string(), l.revision.clone()))
+                });
                 self.detail = Some((task_id.to_string(), detail));
                 true
             }
@@ -1079,6 +1341,8 @@ impl PmWorkTasksUiState {
             && guard.host_can_mutate
             && !guard.bots_estop
             && !self.device_read_only
+            && !self.loading
+            && !(self.parent_session_id.is_some() && self.list.is_none())
             && !self.error_blocks_writes
             && self.error.is_none()
             && !guard.archived
@@ -1365,8 +1629,26 @@ pub fn render_pm_work_task_list_panel(
                     .text_color(rgb(palette.fg))
                     .child(lang.text("PM 팀 상태", "PM team status")),
             );
-        if let Some(team) = list.pm.team.as_ref() {
-            let (team_label, team_tone) = pm_team_state_meta(team, lang);
+        let has_unconfirmed_children = list.pm.children.as_ref().is_some_and(|c| c.unconfirmed > 0);
+        let has_unobserved = !list.pm.unobserved.is_empty();
+        let header_status = if let Some(team) = list.pm.team.as_ref() {
+            if team.state == "finished" && has_unconfirmed_children {
+                Some((
+                    lang.text("확인할 수 없음", "Unconfirmed"),
+                    StatusTone::Needs,
+                ))
+            } else {
+                Some(pm_team_state_meta(team, lang))
+            }
+        } else if has_unconfirmed_children || has_unobserved {
+            Some((
+                lang.text("확인할 수 없음", "Unconfirmed"),
+                StatusTone::Needs,
+            ))
+        } else {
+            None
+        };
+        if let Some((team_label, team_tone)) = header_status {
             header_row = header_row.child(
                 div()
                     .flex_shrink_0()
@@ -1430,7 +1712,9 @@ pub fn render_pm_work_task_list_panel(
                 );
             if let Some(on_continue) = callbacks.on_continue_team.clone() {
                 let target_sid = list.session_id.clone();
-                let enabled = callbacks.can_continue_team && !state.loading;
+                let enabled = callbacks.can_continue_team
+                    && !state.loading
+                    && state.continuing_team_session_id.is_none();
                 continue_row = continue_row.child(action_button(
                     "pm-team-continue-btn",
                     lang.text("이어 하기", "Continue"),
@@ -1680,7 +1964,7 @@ pub fn render_pm_work_task_list_panel(
                             .line_height(px(type_scale::LH_UI))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
-                            .child(task.title.clone()),
+                            .child(sanitize_pm_display_text(&task.title)),
                     )
                     .child(
                         div()
@@ -1748,7 +2032,9 @@ pub fn render_pm_work_task_list_panel(
                             .text_size(px(type_scale::XS2))
                             .line_height(px(type_scale::LH_XS2))
                             .text_color(rgb(palette.fg2))
-                            .child(task.activity.clone().unwrap_or_default()),
+                            .child(sanitize_pm_display_text(
+                                task.activity.as_deref().unwrap_or_default(),
+                            )),
                     )
                     .when_some(action, |d, (target, label)| {
                         d.child(div().flex().items_center().child(action_button(
@@ -1897,7 +2183,7 @@ pub fn render_pm_work_task_back_bar(
         .filter(|_| !props.is_past_attempt)
         .and_then(|task| {
             if team_needs_continue {
-                (task.session_id.is_some() || task.can_resume).then(|| {
+                task.can_resume.then(|| {
                     (
                         task.id.clone(),
                         PmWorkTaskMutationAction::Resume,
@@ -2132,7 +2418,7 @@ pub fn render_pm_work_task_decision_card(
                             .line_height(px(type_scale::LH_UI))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
-                            .child(req.title.clone()),
+                            .child(sanitize_pm_display_text(&req.title)),
                     )
                     .child(
                         div()
@@ -2316,16 +2602,17 @@ pub fn render_pm_work_task_decision_card(
                     div()
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg2))
-                        .child(summary.to_string()),
+                        .child(sanitize_pm_display_text(summary)),
                 );
             }
             let choice_previews = is_choice.then(|| choice_option_previews(req));
             if let Some(previews) = choice_previews.as_ref() {
                 let mut preview_col = div().w_full().flex().flex_col().gap(px(space::S1_5U));
                 for preview in previews {
+                    let safe_title = sanitize_pm_display_text(&preview.title);
                     let header = match preview.format.as_deref() {
-                        Some(fmt) => format!("{} ({fmt})", preview.title),
-                        None => preview.title.clone(),
+                        Some(fmt) => format!("{safe_title} ({fmt})"),
+                        None => safe_title,
                     };
                     let mut box_el = div()
                         .id(SharedString::from(format!(
@@ -2352,7 +2639,7 @@ pub fn render_pm_work_task_decision_card(
                                 .text_size(px(type_scale::XS2))
                                 .line_height(px(type_scale::LH_XS2))
                                 .text_color(rgb(palette.fg))
-                                .child(body.to_string()),
+                                .child(sanitize_pm_display_text(body)),
                         );
                     } else {
                         box_el = box_el.child(
@@ -2418,7 +2705,7 @@ pub fn render_pm_work_task_decision_card(
                         div()
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg2))
-                            .child(context.to_string()),
+                            .child(sanitize_pm_display_text(context)),
                     );
                 }
                 card = card.child(
@@ -2450,7 +2737,7 @@ pub fn render_pm_work_task_decision_card(
                     div()
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg2))
-                        .child(summary.to_string()),
+                        .child(sanitize_pm_display_text(summary)),
                 );
             }
             if let Some(body) = body {
@@ -2462,7 +2749,7 @@ pub fn render_pm_work_task_decision_card(
                         .bg(rgb(palette.s1))
                         .text_size(px(type_scale::UI))
                         .text_color(rgb(palette.fg))
-                        .child(body.to_string()),
+                        .child(sanitize_pm_display_text(body)),
                 );
             } else {
                 card = card.child(
@@ -2713,20 +3000,22 @@ fn render_child_items(
         );
     for item in items {
         let (label, tone) = pm_child_item_status_meta(item, lang);
-        let title = if item.title.trim().is_empty() {
-            item.id.clone()
-        } else {
-            item.title.clone()
-        };
+        let raw_title = item
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(item.id.as_str());
+        let title = sanitize_pm_display_text(raw_title);
         let mut sub_parts = Vec::new();
         if let Some(role) = item.role.as_deref().filter(|s| !s.trim().is_empty()) {
-            sub_parts.push(role.to_string());
+            sub_parts.push(sanitize_pm_display_text(role));
         }
         if let Some(tokens) = item.total_tokens {
             sub_parts.push(format!("{} tok", format_tokens_compact(tokens)));
         }
         if let Some(summary) = item.summary.as_deref().filter(|s| !s.trim().is_empty()) {
-            sub_parts.push(summary.to_string());
+            sub_parts.push(sanitize_pm_display_text(summary));
         }
         col = col.child(
             div()
@@ -3670,6 +3959,58 @@ mod tests {
         assert_eq!(
             result_submission_meta(&q_detail.task, NaraDisplayLang::Ko),
             ("제출 지원", StatusTone::Done)
+        );
+
+        assert_eq!(
+            sanitize_pm_display_text("파일 /Users/alice/My Project/src/main.rs 확인"),
+            "파일 [경로 숨김] 확인"
+        );
+        assert_eq!(
+            sanitize_pm_display_text("윈도우 C:\\Users\\Alice Smith\\doc.txt 실패"),
+            "윈도우 [경로 숨김] 실패"
+        );
+        assert_eq!(
+            sanitize_pm_display_text("홈 ~/My Folder/plan.md 및 file:///tmp/a.log"),
+            "홈 [경로 숨김] 및 [경로 숨김]"
+        );
+        assert_eq!(
+            sanitize_pm_display_text("연락 alice.bob@example.com \u{202E}숨김"),
+            "연락 [계정 숨김] <U+202E>숨김"
+        );
+        assert!(
+            !sanitize_pm_display_text("token=ghp_123456789012345678901234")
+                .contains("ghp_123456789012345678901234")
+        );
+
+        let mut loading_state = PmWorkTasksUiState::default();
+        let (lc, lp, lseq) =
+            loading_state.begin_list_load("session-pm".to_string(), Some("project-1".to_string()));
+        assert!(!loading_state.can_mutate(Some(&caps), normal_guard(), Some("session-pm")));
+        let mut rev_list: WorkTaskListResponse =
+            serde_json::from_value(doc["list"].clone()).expect("list");
+        let target_sid = rev_list.tasks[0].session_id.clone().expect("sid");
+        assert!(loading_state.accept_list(lc, &lp, lseq, Ok(rev_list.clone()), false));
+        assert!(loading_state.can_mutate(Some(&caps), normal_guard(), Some(&target_sid)));
+        let (dc, dp, dtid, dseq) = loading_state
+            .plan_active_detail_refresh(&target_sid)
+            .expect("initial detail refresh");
+        let mut mock_detail = q_detail.clone();
+        mock_detail.task = rev_list.tasks[0].clone();
+        assert!(loading_state.accept_detail(dc, &dp, &dtid, dseq, Ok(mock_detail)));
+        assert!(
+            loading_state
+                .plan_active_detail_refresh(&target_sid)
+                .is_none()
+        );
+        rev_list.revision = format!("{}-next", rev_list.revision);
+        let (lc2, lp2, lseq2) =
+            loading_state.begin_list_load("session-pm".to_string(), Some("project-1".to_string()));
+        assert!(!loading_state.can_mutate(Some(&caps), normal_guard(), Some(&target_sid)));
+        assert!(loading_state.accept_list(lc2, &lp2, lseq2, Ok(rev_list), false));
+        assert!(
+            loading_state
+                .plan_active_detail_refresh(&target_sid)
+                .is_some()
         );
     }
 }

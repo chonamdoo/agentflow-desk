@@ -45,11 +45,13 @@ fn is_empty_plan_json_value(value: &Value) -> bool {
                 return true;
             }
             for key in PLAN_BODY_KEYS {
-                if let Some(val) = map.get(key) {
-                    return is_empty_plan_json_value(val);
+                if let Some(val) = map.get(key)
+                    && !is_empty_plan_json_value(val)
+                {
+                    return false;
                 }
             }
-            false
+            true
         }
         _ => false,
     }
@@ -78,10 +80,19 @@ pub fn extract_plan_body_from_tool_input(input: &Value) -> Option<String> {
     match input {
         Value::String(s) => Some(s.clone()),
         Value::Object(map) => {
+            let mut first_present: Option<String> = None;
             for key in PLAN_BODY_KEYS {
                 if let Some(Value::String(s)) = map.get(key) {
-                    return Some(s.clone());
+                    if !is_empty_plan_body(s) {
+                        return Some(s.clone());
+                    }
+                    if first_present.is_none() {
+                        first_present = Some(s.clone());
+                    }
                 }
+            }
+            if first_present.is_some() {
+                return first_present;
             }
             if map.is_empty() {
                 return Some("{}".to_string());

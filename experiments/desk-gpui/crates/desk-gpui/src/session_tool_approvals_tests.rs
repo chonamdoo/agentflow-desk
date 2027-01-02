@@ -822,4 +822,79 @@ fn inbox_approval_card_is_blocked_when_offline_notice_is_set() {
     assert!(!bidi_only_card.can_approve);
     assert!(bidi_only_card.has_hidden_bidi);
     assert!(bidi_only_card.item.body.contains("<U+202E>"));
+
+    let mut secret_plan = record("plan-secret", "pending");
+    secret_plan.tool_name = "ExitPlanMode".to_string();
+    secret_plan.tool_input = json!({ "plan": "1. Apply token=demo1234567890" });
+    let mut ro_plan_approvals = opened(vec![secret_plan]);
+    ro_plan_approvals.sync(
+        Some(SID),
+        1,
+        ToolApprovalGate {
+            read_only: true,
+            ..online()
+        },
+    );
+    let ro_card = only_card(&ro_plan_approvals);
+    assert!(ro_card.plan_body_from_input);
+    assert!(!ro_card.item.body.contains("demo1234567890"));
+    assert!(ro_card.item.body.contains(SECRET_MASK));
+    assert!(
+        !ro_card
+            .plan_body
+            .as_deref()
+            .unwrap_or_default()
+            .contains("demo1234567890")
+    );
+
+    let mut long_plan = record("plan-long", "pending");
+    long_plan.tool_name = "ExitPlanMode".to_string();
+    long_plan.tool_input = json!({ "plan": "a".repeat(5_200) });
+    let long_approvals = opened(vec![long_plan]);
+    let long_card = only_card(&long_approvals);
+    assert!(long_card.plan_body_from_input);
+    assert!(long_card.preview_state.is_truncated());
+
+    let mut turn2_empty = record("plan-turn2", "pending");
+    turn2_empty.tool_name = "ExitPlanMode".to_string();
+    turn2_empty.turn_id = "turn-2".to_string();
+    turn2_empty.tool_input = json!({});
+    let mut turn_scoped = opened(vec![turn2_empty]);
+    turn_scoped.set_session_plan_context(
+        None,
+        HashMap::from([("turn-1".to_string(), "1. Prior turn plan".to_string())]),
+        true,
+    );
+    let turn2_card = only_card(&turn_scoped);
+    assert!(turn2_card.is_empty_plan);
+    assert!(!turn2_card.can_approve);
+    assert!(turn_scoped.begin(&item("plan-turn2"), true).is_none());
+
+    turn_scoped.set_session_plan_context(
+        Some("2. Current turn plan".to_string()),
+        HashMap::from([
+            ("turn-1".to_string(), "1. Prior turn plan".to_string()),
+            ("turn-2".to_string(), "2. Current turn plan".to_string()),
+        ]),
+        true,
+    );
+    let turn2_matched = only_card(&turn_scoped);
+    assert!(!turn2_matched.is_empty_plan);
+    assert!(!turn2_matched.plan_body_from_input);
+    assert!(turn2_matched.can_approve);
+    assert_eq!(
+        turn2_matched.plan_body.as_deref(),
+        Some("2. Current turn plan")
+    );
+
+    assert_eq!(ToolApprovalDecisionKind::Approve.wire_decision(), "approve");
+    assert_eq!(ToolApprovalDecisionKind::Approve.wire_reason(), None);
+    assert_eq!(ToolApprovalDecisionKind::RevisePlan.wire_decision(), "deny");
+    assert_eq!(ToolApprovalDecisionKind::StopPlan.wire_decision(), "deny");
+    assert_ne!(
+        ToolApprovalDecisionKind::RevisePlan.wire_reason(),
+        ToolApprovalDecisionKind::StopPlan.wire_reason()
+    );
+    assert!(ToolApprovalDecisionKind::RevisePlan.wire_reason().is_some());
+    assert!(ToolApprovalDecisionKind::StopPlan.wire_reason().is_some());
 }

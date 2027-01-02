@@ -5565,7 +5565,11 @@ impl BackendController {
         });
     }
 
-    pub fn decide_session_tool_approval(&self, approval: SessionToolApprovalRecord, approve: bool) {
+    pub fn decide_session_tool_approval(
+        &self,
+        approval: SessionToolApprovalRecord,
+        kind: crate::thread_pane::session_tool_approvals::ToolApprovalDecisionKind,
+    ) {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::ToolApprovalDecided {
@@ -5576,7 +5580,8 @@ impl BackendController {
             });
             return;
         };
-        let decision = if approve { "approve" } else { "deny" };
+        let decision = kind.wire_decision();
+        let reason = kind.wire_reason();
         self.runtime.spawn(async move {
             let result = client
                 .decide_session_tool_approval(
@@ -5584,7 +5589,7 @@ impl BackendController {
                     &approval.approval_id,
                     decision,
                     &approval.action_hash,
-                    None,
+                    reason,
                 )
                 .await
                 .map_err(|err| {
@@ -6133,14 +6138,17 @@ impl BackendController {
                         RuntimeResponse::Cancel
                     }
                 } else {
+                    let is_plan = crate::thread_pane::is_plan_approval_item(&item);
                     let decision = if approve {
                         ApprovalDecision::AllowOnce
                     } else {
                         ApprovalDecision::Deny
                     };
+                    let message =
+                        (!approve && is_plan).then(|| "계획을 수정해 주세요.".to_string());
                     RuntimeResponse::Approval {
                         decision,
-                        message: None,
+                        message,
                         decided_by: Some(ApprovalDecider::User),
                     }
                 };
@@ -6149,8 +6157,18 @@ impl BackendController {
                     .await
                     .map_err(|e| e.to_string())
             } else {
+                let is_plan = crate::thread_pane::is_plan_approval_item(&item);
+                let body = if !approve && is_plan {
+                    serde_json::json!({
+                        "approved": false,
+                        "decision": "revise",
+                        "reason": "계획을 수정해 주세요.",
+                    })
+                } else {
+                    serde_json::json!({ "approved": approve })
+                };
                 client
-                    .resolve_inbox_item(&item.id, serde_json::json!({ "approved": approve }))
+                    .resolve_inbox_item(&item.id, body)
                     .await
                     .map(|_| ())
                     .map_err(|e| e.to_string())
@@ -11782,6 +11800,20 @@ impl BackendController {
                         })
                         .await;
                 }
+            }
+        });
+    }
+
+    pub fn load_bot_skills(&self, bot_id: String) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            return;
+        };
+        self.runtime.spawn(async move {
+            if let Ok(skills) = client.list_bot_skills(&bot_id).await {
+                let _ = tx
+                    .send(BackendMsg::BotSkillsLoaded { bot_id, skills })
+                    .await;
             }
         });
     }

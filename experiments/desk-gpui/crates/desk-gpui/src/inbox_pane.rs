@@ -359,7 +359,13 @@ pub type BotApprovalDecideHandler = Arc<dyn Fn(BotApprovalCard, bool) + Send + S
 pub type BotQuestionAnswerHandler = Arc<dyn Fn(BotApprovalCard, String) + Send + Sync>;
 pub type RecheckHandler = Arc<dyn Fn() + Send + Sync>;
 pub type AttachRetryHandler = Arc<dyn Fn(String, AfAttachRetryRequest) + Send + Sync>;
-pub type ToolApprovalDecideHandler = Arc<dyn Fn(SessionToolApprovalRecord, bool) + Send + Sync>;
+pub type ToolApprovalDecideHandler = Arc<
+    dyn Fn(
+            SessionToolApprovalRecord,
+            crate::thread_pane::session_tool_approvals::ToolApprovalDecisionKind,
+        ) + Send
+        + Sync,
+>;
 
 fn render_tool_approval_inbox_card(
     ix: usize,
@@ -387,22 +393,37 @@ fn render_tool_approval_inbox_card(
     );
     let is_plan_tool =
         crate::thread_pane::session_tool_approvals::is_plan_tool_approval_record(&approval);
-    let fallback_plan = pane
-        .session_plan_bodies
-        .get(&approval.session_id)
-        .map(String::as_str);
+    let fallback_plan = pane.fallback_plan_for_tool_approval(&approval);
+    let extracted_input_plan = is_plan_tool
+        .then(|| desk_protocol::extract_plan_body_from_tool_input(&approval.tool_input))
+        .flatten();
+    let plan_body_from_input = extracted_input_plan
+        .as_deref()
+        .is_some_and(|text| !desk_protocol::is_empty_plan_body(text));
     let is_empty_plan_tool =
         crate::thread_pane::session_tool_approvals::is_tool_approval_empty_plan_with_fallback(
             &approval,
             fallback_plan,
         );
+    let safe_fallback_plan = (!plan_body_from_input)
+        .then_some(fallback_plan)
+        .flatten()
+        .map(|p| {
+            if pane.read_only_connection {
+                crate::thread_pane::session_tool_approvals::mask_secrets_text(p)
+            } else {
+                p.to_string()
+            }
+        });
     let has_hidden_bidi = has_hidden_bidi
         || (is_plan_tool
-            && fallback_plan.is_some_and(desk_protocol::contains_visible_bidi_or_invisible));
+            && safe_fallback_plan
+                .as_deref()
+                .is_some_and(desk_protocol::contains_visible_bidi_or_invisible));
     let input_preview = if is_plan_tool
         && !is_empty_plan_tool
-        && desk_protocol::extract_plan_body_from_tool_input(&approval.tool_input).is_none()
-        && let Some(plan) = fallback_plan
+        && !plan_body_from_input
+        && let Some(plan) = safe_fallback_plan.as_deref()
     {
         let vis_plan = desk_protocol::format_visible_bidi_and_invisible(plan);
         if desk_protocol::trim_ascii_whitespace(&input_preview).is_empty() {
@@ -426,8 +447,10 @@ fn render_tool_approval_inbox_card(
         risk_label = format!("{risk_label} · {left}");
     }
     let deny_record = approval.clone();
+    let stop_record = approval.clone();
     let allow_record = approval.clone();
     let aid_busy_deny = approval.approval_id.clone();
+    let aid_busy_stop = approval.approval_id.clone();
     let aid_busy_allow = approval.approval_id.clone();
     let aid_expand = approval.approval_id.clone();
     let needs_check = pane.connection.tools_need_check();
@@ -551,19 +574,36 @@ fn render_tool_approval_inbox_card(
                         .px(px(space::S3U))
                         .py(px(space::S1U))
                         .rounded(px(radius::MD))
-                        .bg(reject_bg)
+                        .bg(if is_plan_tool {
+                            rgb(palette.s2)
+                        } else {
+                            reject_bg
+                        })
                         .border_1()
-                        .border_color(reject_border)
+                        .border_color(if is_plan_tool {
+                            rgba(palette.line)
+                        } else {
+                            reject_border
+                        })
                         .text_size(px(type_scale::XS2))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(reject_fg)
+                        .text_color(if is_plan_tool {
+                            rgb(palette.fg)
+                        } else {
+                            reject_fg
+                        })
                         .when(!busy, |d| {
+                            let kind = if is_plan_tool {
+                                crate::thread_pane::session_tool_approvals::ToolApprovalDecisionKind::RevisePlan
+                            } else {
+                                crate::thread_pane::session_tool_approvals::ToolApprovalDecisionKind::Deny
+                            };
                             d.cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if !this.try_begin_tool_approval(&aid_busy_deny, false) {
                                         return;
                                     }
-                                    (this.on_decide_tool_approval)(deny_record.clone(), false);
+                                    (this.on_decide_tool_approval)(deny_record.clone(), kind);
                                     cx.notify();
                                 }))
                         })
@@ -574,6 +614,38 @@ fn render_tool_approval_inbox_card(
                             "거절"
                         }),
                 )
+                .when(is_plan_tool, |row| {
+                    row.child(
+                        div()
+                            .id(("inbox-tool-approval-stop", ix))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(space::S3U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::MD))
+                            .bg(reject_bg)
+                            .border_1()
+                            .border_color(reject_border)
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(reject_fg)
+                            .when(!busy, |d| {
+                                d.cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.try_begin_tool_approval(&aid_busy_stop, false) {
+                                            return;
+                                        }
+                                        (this.on_decide_tool_approval)(
+                                            stop_record.clone(),
+                                            crate::thread_pane::session_tool_approvals::ToolApprovalDecisionKind::StopPlan,
+                                        );
+                                        cx.notify();
+                                    }))
+                            })
+                            .when(busy, |d| d.opacity(opacity::DISABLED))
+                            .child("그만두기"),
+                    )
+                })
                 .child(
                     div()
                         .id(("inbox-tool-approval-approve", ix))
@@ -592,7 +664,10 @@ fn render_tool_approval_inbox_card(
                                     if !this.try_begin_tool_approval(&aid_busy_allow, true) {
                                         return;
                                     }
-                                    (this.on_decide_tool_approval)(allow_record.clone(), true);
+                                    (this.on_decide_tool_approval)(
+                                        allow_record.clone(),
+                                        crate::thread_pane::session_tool_approvals::ToolApprovalDecisionKind::Approve,
+                                    );
                                     cx.notify();
                                 }))
                         })
@@ -657,6 +732,8 @@ pub struct InboxPane {
     pub shared_in_flight_tool_approvals: Arc<Mutex<HashSet<String>>>,
     pub selected_bot_question_options: HashMap<String, String>,
     pub session_plan_bodies: HashMap<String, String>,
+    pub session_plans_by_turn: HashMap<String, HashMap<String, String>>,
+    pub turn_scoped_plan_sessions: HashSet<String>,
     pub question_metas: HashMap<String, SessionQuestionMeta>,
     pub malformed_question_ids: HashSet<String>,
     pub question_drafts: SessionQuestionDraftStore,
@@ -715,6 +792,8 @@ impl InboxPane {
             shared_in_flight_tool_approvals: Arc::new(Mutex::new(HashSet::new())),
             selected_bot_question_options: HashMap::new(),
             session_plan_bodies: HashMap::new(),
+            session_plans_by_turn: HashMap::new(),
+            turn_scoped_plan_sessions: HashSet::new(),
             question_metas: HashMap::new(),
             malformed_question_ids: HashSet::new(),
             question_drafts: SessionQuestionDraftStore::default(),
@@ -766,15 +845,56 @@ impl InboxPane {
         self
     }
 
-    pub fn set_session_plan_body(&mut self, session_id: String, plan: Option<String>) {
-        match plan.filter(|p| !desk_protocol::is_empty_plan_body(p)) {
+    pub fn set_session_plan_context(
+        &mut self,
+        session_id: String,
+        latest_turn_plan: Option<String>,
+        plans_by_turn: HashMap<String, String>,
+        turn_scoped: bool,
+    ) {
+        match latest_turn_plan.filter(|p| !desk_protocol::is_empty_plan_body(p)) {
             Some(body) => {
-                self.session_plan_bodies.insert(session_id, body);
+                self.session_plan_bodies.insert(session_id.clone(), body);
             }
             None => {
                 self.session_plan_bodies.remove(&session_id);
             }
         }
+        let filtered_turns: HashMap<String, String> = plans_by_turn
+            .into_iter()
+            .filter(|(k, v)| !k.trim().is_empty() && !desk_protocol::is_empty_plan_body(v))
+            .collect();
+        if filtered_turns.is_empty() {
+            self.session_plans_by_turn.remove(&session_id);
+        } else {
+            self.session_plans_by_turn
+                .insert(session_id.clone(), filtered_turns);
+        }
+        if turn_scoped {
+            self.turn_scoped_plan_sessions.insert(session_id);
+        } else {
+            self.turn_scoped_plan_sessions.remove(&session_id);
+        }
+    }
+
+    pub(crate) fn fallback_plan_for_tool_approval(
+        &self,
+        approval: &SessionToolApprovalRecord,
+    ) -> Option<&str> {
+        if self
+            .turn_scoped_plan_sessions
+            .contains(&approval.session_id)
+            && !approval.turn_id.trim().is_empty()
+        {
+            return self
+                .session_plans_by_turn
+                .get(&approval.session_id)
+                .and_then(|turns| turns.get(approval.turn_id.trim()))
+                .map(String::as_str);
+        }
+        self.session_plan_bodies
+            .get(&approval.session_id)
+            .map(String::as_str)
     }
 
     pub(crate) fn effective_plan_body_for(&self, item: &InboxItemView) -> Option<String> {
@@ -829,13 +949,15 @@ impl InboxPane {
         if self.busy_tool_approval_id.is_some() || self.tool_actions_blocked() {
             return false;
         }
-        if !crate::thread_pane::session_tool_approvals::can_begin_inbox_tool_approval_with_plans(
+        if !crate::thread_pane::session_tool_approvals::can_begin_inbox_tool_approval_with_turn_plans(
             &self.tool_approvals,
             &self.expanded_tool_approval_ids,
             approval_id,
             self.read_only_connection,
             approve,
             &self.session_plan_bodies,
+            &self.session_plans_by_turn,
+            &self.turn_scoped_plan_sessions,
         ) {
             return false;
         }
@@ -2742,14 +2864,17 @@ fn render_inbox_row(
     let item_for_open_question = item.id.clone();
     let item_for_approve = item.clone();
     let item_for_deny = item.clone();
+    let item_for_cancel = item.clone();
+    let is_plan_row = crate::thread_pane::is_plan_approval_item(&item);
     let deny_label = if item.redirects_deny_to_factory_spec_feedback(false) {
         "수정 요청"
+    } else if is_plan_row {
+        "고쳐 달라고 하기"
     } else {
         "거절"
     };
     let item_for_retry = item.clone();
     let id_for_dismiss = item.id.clone();
-    let is_plan_row = crate::thread_pane::is_plan_approval_item(&item);
     let effective_plan_row = pane.effective_plan_body_for(&item);
     let is_empty_plan_row = pane.is_empty_plan_for(&item);
     let row_body_source = if is_plan_row
@@ -3034,10 +3159,22 @@ fn render_inbox_row(
                                                     .px(px(space::S2U))
                                                     .py(px(space::S0_5U))
                                                     .rounded(px(radius::SM))
-                                                    .bg(danger_bg)
+                                                    .bg(if is_plan_row {
+                                                        rgb(palette.s2)
+                                                    } else {
+                                                        danger_bg
+                                                    })
                                                     .border_1()
-                                                    .border_color(danger_border)
-                                                    .text_color(danger_fg)
+                                                    .border_color(if is_plan_row {
+                                                        rgba(palette.line)
+                                                    } else {
+                                                        danger_border
+                                                    })
+                                                    .text_color(if is_plan_row {
+                                                        rgb(palette.fg)
+                                                    } else {
+                                                        danger_fg
+                                                    })
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -3046,6 +3183,34 @@ fn render_inbox_row(
                                                         cx.notify();
                                                     }))
                                                     .child(deny_label),
+                                            )
+                                            .when(
+                                                is_plan_row,
+                                                |row| {
+                                                    row.child(
+                                                        div()
+                                                            .id(("inbox-cancel-plan", ix))
+                                                            .flex_shrink_0()
+                                                            .whitespace_nowrap()
+                                                            .px(px(space::S2U))
+                                                            .py(px(space::S0_5U))
+                                                            .rounded(px(radius::SM))
+                                                            .bg(danger_bg)
+                                                            .border_1()
+                                                            .border_color(danger_border)
+                                                            .text_color(danger_fg)
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.cancel(&item_for_cancel);
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child("그만두기"),
+                                                    )
+                                                },
                                             )
                                         })
                                         .when(can_dismiss, |d| {

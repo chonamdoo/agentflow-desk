@@ -8404,31 +8404,53 @@ pub fn run() {
                 ));
                 let _ = std::fs::remove_dir_all(repo_a_batch4.join(".agent-flow/skills"));
 
+                let multi_parsed = crate::thread_pane::slash_commands::parse_composer_slash_skills(
+                    "/skill:write-for-work /skill:rust-check\n    let x  =  1;",
+                );
+                assert_eq!(
+                    multi_parsed.skills,
+                    vec!["write-for-work".to_string(), "rust-check".to_string()]
+                );
+                assert_eq!(multi_parsed.stripped_text, "    let x  =  1;");
+                let multi_req = desk_protocol::StartSessionRequest {
+                    project_id: Some(proj_a_batch4.clone()),
+                    provider: Some("claude".to_string()),
+                    model: None,
+                    effort: None,
+                    service_tier: None,
+                    account_id: None,
+                    autonomy: None,
+                    purpose: None,
+                    title: Some("batch4 pinned skills & resume".to_string()),
+                    text: Some(multi_parsed.stripped_text.clone()),
+                    attachments: Vec::new(),
+                    create_worktree: Some(false),
+                    work_key: Some("b4-work-key-1".to_string()),
+                    issue: None,
+                    pinned_skills: multi_parsed.skills.clone(),
+                };
                 let pinned_start = runtime_batch4
-                    .block_on(verify_client.start_session(&desk_protocol::StartSessionRequest {
-                        project_id: Some(proj_a_batch4.clone()),
-                        provider: Some("claude".to_string()),
-                        model: None,
-                        effort: None,
-                        service_tier: None,
-                        account_id: None,
-                        autonomy: None,
-                        purpose: None,
-                        title: Some("batch4 pinned skills & resume".to_string()),
-                        text: Some("hello batch4".to_string()),
-                        attachments: Vec::new(),
-                        create_worktree: Some(false),
-                        work_key: None,
-                        issue: None,
-                        pinned_skills: vec!["write-for-work".to_string()],
-                    }))
-                    .expect("start_session with pinnedSkills");
+                    .block_on(verify_client.start_session(&multi_req))
+                    .expect("start_session with 2 pinnedSkills");
                 let started_sid = match pinned_start {
                     desk_protocol::StartSessionOutcome::Started { session_id, .. }
                     | desk_protocol::StartSessionOutcome::Queued { session_id, .. }
                     | desk_protocol::StartSessionOutcome::Joined { session_id } => session_id,
                     other => panic!("unexpected start_session outcome: {other:?}"),
                 };
+                let pinned_retry_outcome = runtime_batch4
+                    .block_on(verify_client.start_session(&desk_protocol::StartSessionRequest {
+                        work_key: None,
+                        ..multi_req.clone()
+                    }))
+                    .expect("retry start_session preserving pinnedSkills");
+                let retry_sid = match pinned_retry_outcome {
+                    desk_protocol::StartSessionOutcome::Started { session_id, .. }
+                    | desk_protocol::StartSessionOutcome::Queued { session_id, .. }
+                    | desk_protocol::StartSessionOutcome::Joined { session_id } => session_id,
+                    other => panic!("unexpected retry start_session outcome: {other:?}"),
+                };
+                let _ = runtime_batch4.block_on(verify_client.stop_session(&retry_sid));
                 let _ = runtime_batch4.block_on(verify_client.stop_session(&started_sid));
                 let resume_resp = runtime_batch4
                     .block_on(verify_client.resume_session_recovery(&started_sid))
@@ -8439,12 +8461,102 @@ pub fn run() {
                 );
                 let _ = runtime_batch4.block_on(verify_client.stop_session(&started_sid));
 
+                let b4_bot = runtime_batch4
+                    .block_on(verify_client.create_bot(&desk_protocol::CreateBotRequest {
+                        slug: "batch4-skill-guard-bot".to_string(),
+                        display_name: "Batch4 Skill Guard Bot".to_string(),
+                        kind: "desk".to_string(),
+                        role: "assistant".to_string(),
+                        autonomy_level: 1,
+                        write_mode: None,
+                        instructions_md: None,
+                        execution_mode: None,
+                        origin_template_id: None,
+                        exec_host_id: None,
+                        agent_harness: None,
+                        account_id: None,
+                        capabilities: None,
+                        avatar_seed: None,
+                        subagent_config: None,
+                    }))
+                    .expect("create bot for #5170 real-server verification");
+                let withdrawn_install_res = runtime_batch4.block_on(
+                    verify_client.install_bot_skill_release(
+                        &b4_bot.bot_id,
+                        &desk_protocol::InstallBotSkillReleaseRequest {
+                            id: "grilling".to_string(),
+                            version: "1.0.0".to_string(),
+                            expected_tree_sha256: "0".repeat(64),
+                        },
+                    ),
+                );
+                assert!(
+                    withdrawn_install_res.is_err(),
+                    "real server must reject installing withdrawn skill release grilling@1.0.0"
+                );
+                let real_bot_skills = runtime_batch4
+                    .block_on(verify_client.list_bot_skills(&b4_bot.bot_id))
+                    .expect("GET /api/bots/:id/skills on real server");
+                assert!(
+                    real_bot_skills.iter().all(|s| s.skill_id != "grilling"),
+                    "withdrawn skill must not appear pinned after rejected install"
+                );
+                let mut wf_guard = crate::features::workflows::workflow_modal::WorkflowModalState::default();
+                wf_guard.set_capabilities(Some(desk_protocol::Capabilities {
+                    schema: desk_protocol::CAPABILITIES_SCHEMA,
+                    items: std::collections::BTreeMap::from([(
+                        desk_protocol::CapabilityId::BotsWorkflowTriggersSkills
+                            .id()
+                            .to_string(),
+                        desk_protocol::CapabilityState::Available,
+                    )]),
+                    ..Default::default()
+                }));
+                wf_guard.reset_for_bot(
+                    b4_bot.bot_id.clone(),
+                    None,
+                    desk_protocol::HostMode::Normal,
+                    false,
+                );
+                assert!(!wf_guard.can_toggle_skill("grilling"));
+                wf_guard.set_available_skills(vec![desk_protocol::BotSkillItem {
+                    bot_id: b4_bot.bot_id.clone(),
+                    skill_id: "grilling".to_string(),
+                    name: "Grilling".to_string(),
+                    description: String::new(),
+                    version: Some("1.0.0".to_string()),
+                    origin: "reviewed".to_string(),
+                    tree_sha256: String::new(),
+                    instructions_bytes: 0,
+                    pinned_at: 0,
+                    triggers: Vec::new(),
+                    allowed_tools: Vec::new(),
+                    withdrawn: Some(desk_protocol::BotSkillWithdrawn {
+                        reason: "withdrawn_release".to_string(),
+                        replacement: Some("plan-review-v2".to_string()),
+                    }),
+                }]);
+                assert!(!wf_guard.can_toggle_skill("grilling"));
+                wf_guard.skill_ids.push("grilling".to_string());
+                assert!(wf_guard.build_payload().is_err());
+                assert!(wf_guard.can_toggle_skill("grilling"));
+                wf_guard.toggle_skill("grilling");
+                assert!(wf_guard.skill_ids.is_empty());
+                let _ = runtime_batch4.block_on(verify_client.delete_bot(&b4_bot.bot_id));
+
                 let work_tasks_list = runtime_batch4
                     .block_on(verify_client.get_pm_work_tasks(&pm_session_id_batch4))
                     .expect("GET /api/sessions/:id/work-tasks");
                 assert_eq!(work_tasks_list.schema, desk_protocol::WORK_TASKS_SCHEMA);
                 assert!(desk_protocol::is_empty_plan_body("{}"));
+                assert!(desk_protocol::is_empty_plan_body("{\"allowedPrompts\":[]}"));
                 assert!(!desk_protocol::is_empty_plan_body("1. 단계별 계획"));
+                assert_eq!(
+                    crate::pm_work_tasks::sanitize_pm_display_text(
+                        "/Users/alice/My Project/file.rs alice@example.com"
+                    ),
+                    "[경로 숨김] [계정 숨김]"
+                );
 
                 backend_flow.shutdown();
                 if let Ok(mut guard) = server_guard_exit.lock() {

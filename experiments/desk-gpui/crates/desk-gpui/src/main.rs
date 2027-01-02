@@ -5399,8 +5399,8 @@ impl DeskApp {
                 });
             }));
             pane.set_shared_tool_approval_deciding(thread_in_flight_tool_approvals);
-            pane.set_on_decide_tool_approval(Arc::new(move |approval, approve| {
-                backend_for_tool_decide.decide_session_tool_approval(approval, approve);
+            pane.set_on_decide_tool_approval(Arc::new(move |approval, kind| {
+                backend_for_tool_decide.decide_session_tool_approval(approval, kind);
             }));
             pane.secret_requests.update(cx, |card, _| {
                 card.set_on_answer(Arc::new(move |ticket, answer| {
@@ -5922,8 +5922,8 @@ impl DeskApp {
             .with_shared_tool_approval_in_flight(inbox_in_flight_tool_approvals)
             .with_tool_approval_decide_handler({
                 let backend_for_inbox_tool = backend.clone();
-                Arc::new(move |approval, approve| {
-                    backend_for_inbox_tool.decide_session_tool_approval(approval, approve);
+                Arc::new(move |approval, kind| {
+                    backend_for_inbox_tool.decide_session_tool_approval(approval, kind);
                 })
             });
             pane.set_on_verify_sent(Some(Arc::new(move |sid| {
@@ -14512,56 +14512,59 @@ impl DeskApp {
                 self.resumable_sessions = sessions;
                 self.sync_thread_resumable_session(cx);
             }
-            BackendMsg::SessionResumeRecoveryResult { session_id, result } => match result {
-                Ok(resp) => {
-                    let target_sid = if resp.session_id.trim().is_empty() {
-                        session_id
-                    } else {
-                        resp.session_id
-                    };
-                    if resp.ok {
-                        self.resumable_sessions.retain(|r| r.id != target_sid);
-                        self.thread_pane.update(cx, |pane, cx| {
-                            pane.set_resumable_session(None, now_epoch_ms(), cx);
-                        });
-                        let msg = if resp.already_queued {
-                            "이미 재개 대기열에 등록된 대화를 이어받았습니다."
+            BackendMsg::SessionResumeRecoveryResult { session_id, result } => {
+                self.pm_work_tasks_state.continuing_team_session_id = None;
+                match result {
+                    Ok(resp) => {
+                        let target_sid = if resp.session_id.trim().is_empty() {
+                            session_id
                         } else {
-                            "중단된 대화를 이어서 재개했습니다."
+                            resp.session_id
                         };
-                        self.action_notice = Some((msg.to_string(), false));
-                        if !target_sid.is_empty() {
-                            if let Some(parent_sid) =
-                                self.pm_work_tasks_state.parent_session_id.clone()
-                                && (parent_sid == target_sid
-                                    || self.pm_work_tasks_state.is_task_session(&target_sid))
-                            {
-                                let pid = self.pm_work_tasks_state.project_id.clone();
-                                let (c, p, seq) =
-                                    self.pm_work_tasks_state.begin_list_load(parent_sid, pid);
-                                self.backend
-                                    .load_pm_work_tasks(c, p, seq, self.display_lang);
+                        if resp.ok {
+                            self.resumable_sessions.retain(|r| r.id != target_sid);
+                            self.thread_pane.update(cx, |pane, cx| {
+                                pane.set_resumable_session(None, now_epoch_ms(), cx);
+                            });
+                            let msg = if resp.already_queued {
+                                "이미 재개 대기열에 등록된 대화를 이어받았습니다."
+                            } else {
+                                "중단된 대화를 이어서 재개했습니다."
+                            };
+                            self.action_notice = Some((msg.to_string(), false));
+                            if !target_sid.is_empty() {
+                                if let Some(parent_sid) =
+                                    self.pm_work_tasks_state.parent_session_id.clone()
+                                    && (parent_sid == target_sid
+                                        || self.pm_work_tasks_state.is_task_session(&target_sid))
+                                {
+                                    let pid = self.pm_work_tasks_state.project_id.clone();
+                                    let (c, p, seq) =
+                                        self.pm_work_tasks_state.begin_list_load(parent_sid, pid);
+                                    self.backend
+                                        .load_pm_work_tasks(c, p, seq, self.display_lang);
+                                }
+                                let _ = self
+                                    .backend
+                                    .ui_tx
+                                    .try_send(BackendMsg::SelectSession(target_sid));
                             }
-                            let _ = self
-                                .backend
-                                .ui_tx
-                                .try_send(BackendMsg::SelectSession(target_sid));
+                        } else {
+                            self.thread_pane.update(cx, |pane, cx| {
+                                pane.set_resuming_recovery(false, cx);
+                            });
                         }
-                    } else {
+                        cx.notify();
+                    }
+                    Err(err) => {
                         self.thread_pane.update(cx, |pane, cx| {
                             pane.set_resuming_recovery(false, cx);
                         });
+                        self.action_notice = Some((err, true));
+                        cx.notify();
                     }
-                    cx.notify();
                 }
-                Err(err) => {
-                    self.thread_pane.update(cx, |pane, cx| {
-                        pane.set_resuming_recovery(false, cx);
-                    });
-                    self.action_notice = Some((err, true));
-                    cx.notify();
-                }
-            },
+            }
             BackendMsg::McpPreviewLoaded {
                 project_id,
                 bot_id,
@@ -15576,6 +15579,7 @@ impl DeskApp {
                 action: _,
                 result,
             } => {
+                let mutation_ok = result.is_ok();
                 let should_refresh = self.pm_work_tasks_state.accept_mutation(
                     connection,
                     &parent_session_id,
@@ -15583,6 +15587,26 @@ impl DeskApp {
                     mutation_seq,
                     result,
                 );
+                if mutation_ok {
+                    if let Some(next_tid) =
+                        self.pm_work_tasks_state.pending_resume_task_ids.pop_front()
+                        && let Some((c, p, tid, mseq)) =
+                            self.pm_work_tasks_state.begin_mutation(&next_tid)
+                    {
+                        self.backend.mutate_pm_work_task(
+                            c,
+                            p,
+                            tid,
+                            mseq,
+                            pm_work_tasks::PmWorkTaskMutationAction::Resume,
+                            self.display_lang,
+                        );
+                        cx.notify();
+                        return;
+                    }
+                } else {
+                    self.pm_work_tasks_state.pending_resume_task_ids.clear();
+                }
                 if should_refresh {
                     let pid = self.pm_work_tasks_state.project_id.clone();
                     let (c, p, seq) = self
@@ -16963,6 +16987,14 @@ impl DeskApp {
                                 pane.archive_project_id = None;
                             }
                             pane.set_item_thread_ids(payload.item_thread_ids);
+                            let (
+                                latest_plan_for_inbox,
+                                plans_by_turn_for_inbox,
+                                turn_scoped_for_inbox,
+                            ) = thread_pane::extract_latest_turn_plan_and_map(
+                                &payload.items,
+                                &payload.rail_meta_by_item_id,
+                            );
                             pane.set_rail_meta(
                                 payload.rail_meta_by_item_id,
                                 payload.has_more_before,
@@ -16975,15 +17007,6 @@ impl DeskApp {
                                 &payload.items,
                                 &user_questions,
                             );
-                            let latest_plan_for_inbox = payload
-                                .items
-                                .iter()
-                                .rev()
-                                .find(|item| {
-                                    item.badge == "계획"
-                                        && !desk_protocol::is_empty_plan_body(&item.body)
-                                })
-                                .map(|item| item.body.clone());
                             pane.set_items(session_id.clone(), payload.items);
                             pane.sync_turn_rail(cx);
                             pane.set_has_pending_user_question(has_pending_user_question);
@@ -17009,11 +17032,22 @@ impl DeskApp {
                                 new_settled_turn_item,
                                 should_refresh_history,
                                 outcome_respond_settled,
-                                latest_plan_for_inbox,
+                                (
+                                    latest_plan_for_inbox,
+                                    plans_by_turn_for_inbox,
+                                    turn_scoped_for_inbox,
+                                ),
                             )
                         });
+                        let (latest_plan_for_inbox, plans_by_turn_for_inbox, turn_scoped_for_inbox) =
+                            latest_plan_for_inbox;
                         self.inbox_pane.update(cx, |pane, _| {
-                            pane.set_session_plan_body(session_id.clone(), latest_plan_for_inbox);
+                            pane.set_session_plan_context(
+                                session_id.clone(),
+                                latest_plan_for_inbox,
+                                plans_by_turn_for_inbox,
+                                turn_scoped_for_inbox,
+                            );
                         });
                         if should_refresh_history {
                             self.backend
@@ -20191,6 +20225,17 @@ impl DeskApp {
                         );
                     }
                 });
+                let skills_for_modal = self.bots_pane.read(cx).loaded_skills_for_bot(&bot_id);
+                if self.show_workflow_modal
+                    && let Some(skills_for_modal) = skills_for_modal
+                {
+                    self.workflow_modal.update(cx, |modal, cx| {
+                        if modal.state.bot_id == bot_id {
+                            modal.state.set_available_skills(skills_for_modal);
+                            cx.notify();
+                        }
+                    });
+                }
                 if has_verified_settings {
                     self.auto_upgrade_legacy_template_bots(&[bot_id], cx);
                 }
@@ -20443,9 +20488,18 @@ impl DeskApp {
                 });
             }
             BackendMsg::BotSkillsLoaded { bot_id, skills } => {
+                let skills_for_modal = skills.clone();
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.set_bot_skills(&bot_id, skills, cx);
                 });
+                if self.show_workflow_modal {
+                    self.workflow_modal.update(cx, |modal, cx| {
+                        if modal.state.bot_id == bot_id {
+                            modal.state.set_available_skills(skills_for_modal);
+                            cx.notify();
+                        }
+                    });
+                }
                 cx.notify();
             }
             BackendMsg::BotToneLoaded { bot_id, tone_file } => {
@@ -20843,18 +20897,23 @@ impl DeskApp {
             BackendMsg::OpenWorkflowModal { bot_id, workflow } => {
                 let host_mode = self.surface_state.host_mode.mode;
                 let estop_active = self.bots_pane.read(cx).estop_active();
-                let bot_skills = self.bots_pane.read(cx).pinned_skills_for_bot(&bot_id);
+                let bot_skills = self.bots_pane.read(cx).loaded_skills_for_bot(&bot_id);
+                let needs_skill_load = bot_skills.is_none();
                 let caps = self.capabilities.clone();
                 self.show_workflow_modal = true;
                 self.pending_workflow_focus = true;
+                let bid_for_load = bot_id.clone();
                 self.workflow_modal.update(cx, |modal, cx| {
                     modal.state.set_capabilities(caps);
-                    modal.state.set_available_skills(bot_skills);
+                    modal.state.set_available_skills_state(bot_skills);
                     modal
                         .state
                         .reset_for_bot(bot_id, workflow.as_ref(), host_mode, estop_active);
                     cx.notify();
                 });
+                if needs_skill_load {
+                    self.backend.load_bot_skills(bid_for_load);
+                }
                 cx.notify();
             }
             BackendMsg::CloseWorkflowModal => {
@@ -30052,6 +30111,10 @@ impl DeskApp {
             .as_deref()
             .unwrap_or_default();
         let can_continue_team = !parent_sid_for_guard.is_empty()
+            && self
+                .pm_work_tasks_state
+                .continuing_team_session_id
+                .is_none()
             && self.pm_work_tasks_state.can_mutate(
                 self.capabilities.as_ref(),
                 self.pm_work_task_action_guard(parent_sid_for_guard),
@@ -30100,6 +30163,13 @@ impl DeskApp {
                 )),
                 on_continue_team: Some(Arc::new(move |sid, _, cx| {
                     app_continue.update(cx, |this, cx| {
+                        if this
+                            .pm_work_tasks_state
+                            .continuing_team_session_id
+                            .is_some()
+                        {
+                            return;
+                        }
                         let guard = this.pm_work_task_action_guard(&sid);
                         if !this.pm_work_tasks_state.can_mutate(
                             this.capabilities.as_ref(),
@@ -30108,6 +30178,7 @@ impl DeskApp {
                         ) {
                             return;
                         }
+                        this.pm_work_tasks_state.continuing_team_session_id = Some(sid.clone());
                         this.backend.resume_session_recovery(sid);
                         cx.notify();
                     });
@@ -31253,8 +31324,12 @@ impl DeskApp {
                         let pm_has_error = pm_scope_active
                             && (self.pm_work_tasks_state.error_blocks_writes
                                 || self.pm_work_tasks_state.error.is_some());
-                        let pm_busy =
-                            pm_scope_active && self.pm_work_tasks_state.busy_task_id.is_some();
+                        let pm_loading = pm_scope_active
+                            && (self.pm_work_tasks_state.loading
+                                || self.pm_work_tasks_state.list.is_none());
+                        let pm_busy = pm_scope_active
+                            && (self.pm_work_tasks_state.busy_task_id.is_some()
+                                || !self.pm_work_tasks_state.pending_resume_task_ids.is_empty());
                         let pm_can_mutate = if pm_scope_active {
                             self.pm_work_tasks_state.can_mutate(
                                 self.capabilities.as_ref(),
@@ -31269,10 +31344,14 @@ impl DeskApp {
                             self.swarm_batches_state.can_mutate(swarm_guard).is_ok()
                                 && pm_can_mutate
                                 && !pm_has_error
+                                && !pm_loading
                                 && !pm_busy;
                         let mut swarm_presentations = self
                             .swarm_batches_state
                             .present_visible_batches(&self.swarm_inbox_snapshot, swarm_guard);
+                        let selected_retry_map = self
+                            .swarm_batches_state
+                            .active_selected_retry_refs_by_batch();
                         swarm_batches::reconcile_presentations_with_work_tasks(
                             &mut swarm_presentations,
                             swarm_batches::WorkTasksReconcileInput {
@@ -31286,11 +31365,19 @@ impl DeskApp {
                                     .flatten(),
                                 can_mutate: swarm_can_mutate,
                                 has_error: pm_has_error
+                                    || pm_loading
                                     || self.swarm_batches_state.load_error().is_some(),
                                 busy: pm_busy,
                                 lang: self.display_lang,
+                                selected_retry_refs_by_batch: Some(&selected_retry_map),
                             },
                         );
+                        let effective_swarm_load_error =
+                            self.swarm_batches_state.load_error().or_else(|| {
+                                pm_scope_active
+                                    .then(|| self.pm_work_tasks_state.error.as_deref())
+                                    .flatten()
+                            });
                         let rendered_batch_id = self
                             .swarm_batches_state
                             .selected_batch_id()
@@ -31314,15 +31401,17 @@ impl DeskApp {
                         let app_swarm_toggle = cx.entity();
                         let app_swarm_retry = cx.entity();
                         let app_swarm_inbox = cx.entity();
+                        let pm_scope_project_id = current_project.id.clone();
+                        let pm_scope_project_id_toggle = current_project.id.clone();
                         if let Some(swarm_panel) = swarm_view::render_swarm_batches_panel(
                             swarm_view::SwarmPanelProps {
                                 batches: &swarm_presentations,
                                 selected_batch_id: self.swarm_batches_state.selected_batch_id(),
-                                loading: self.swarm_batches_state.is_loading(),
+                                loading: self.swarm_batches_state.is_loading() || pm_loading,
                                 unsupported_server: self
                                     .swarm_batches_state
                                     .is_unsupported_server(),
-                                load_error: self.swarm_batches_state.load_error(),
+                                load_error: effective_swarm_load_error,
                                 action_notice: self.swarm_batches_state.action_notice(),
                                 can_mutate: swarm_can_mutate,
                                 workspace_width,
@@ -31332,6 +31421,7 @@ impl DeskApp {
                             swarm_view::SwarmViewCallbacks {
                                 on_refresh: Arc::new(move |_, cx| {
                                     app_swarm_refresh.update(cx, |this, cx| {
+                                        let mut changed = false;
                                         if let Some((pid, project_gen, epoch)) =
                                             this.swarm_batches_state.begin_refresh_active()
                                         {
@@ -31341,6 +31431,26 @@ impl DeskApp {
                                                 project_gen,
                                                 epoch,
                                             );
+                                            changed = true;
+                                        }
+                                        if let Some(parent_sid) =
+                                            this.pm_work_tasks_state.parent_session_id.clone()
+                                            && this.pm_work_tasks_state.project_id.as_deref()
+                                                == this.swarm_batches_state.active_project_id()
+                                        {
+                                            let pid = this.pm_work_tasks_state.project_id.clone();
+                                            let (c, p, seq) = this
+                                                .pm_work_tasks_state
+                                                .begin_list_load(parent_sid, pid);
+                                            this.backend.load_pm_work_tasks(
+                                                c,
+                                                p,
+                                                seq,
+                                                this.display_lang,
+                                            );
+                                            changed = true;
+                                        }
+                                        if changed {
                                             cx.notify();
                                         }
                                     });
@@ -31392,53 +31502,127 @@ impl DeskApp {
                                     });
                                 })),
                                 on_toggle_retry_ref: Arc::new(move |batch_id, slice_ref, _, cx| {
+                                    let scoped_pid = pm_scope_project_id_toggle.clone();
                                     app_swarm_toggle.update(cx, |this, cx| {
+                                        let pm_active = this
+                                            .pm_work_tasks_state
+                                            .parent_session_id
+                                            .is_some()
+                                            && this.pm_work_tasks_state.project_id.as_deref()
+                                                == Some(scoped_pid.as_str());
+                                        let retryable_override = if pm_active {
+                                            if this.pm_work_tasks_state.loading
+                                                || this.pm_work_tasks_state.error_blocks_writes
+                                                || this.pm_work_tasks_state.error.is_some()
+                                                || this.pm_work_tasks_state.busy_task_id.is_some()
+                                                || this.pm_work_tasks_state.device_read_only
+                                            {
+                                                Some(false)
+                                            } else if let Some(task) = this
+                                                .pm_work_tasks_state
+                                                .list
+                                                .as_ref()
+                                                .and_then(|l| {
+                                                    l.tasks.iter().find(|t| {
+                                                        t.batch_id == batch_id
+                                                            && t.slice_ref == slice_ref
+                                                    })
+                                                })
+                                            {
+                                                let known_status = matches!(
+                                                    task.status.as_str(),
+                                                    "not_started"
+                                                        | "waiting"
+                                                        | "running"
+                                                        | "needs_review"
+                                                        | "paused"
+                                                        | "failed"
+                                                        | "done"
+                                                );
+                                                let status = task.effective_status();
+                                                Some(
+                                                    known_status
+                                                        && task.can_resume
+                                                        && !matches!(
+                                                            status,
+                                                            desk_protocol::WorkTaskStatus::Done
+                                                                | desk_protocol::WorkTaskStatus::Running
+                                                        ),
+                                                )
+                                            } else {
+                                                Some(false)
+                                            }
+                                        } else {
+                                            None
+                                        };
                                         if this
                                             .swarm_batches_state
-                                            .toggle_retry_slice_ref(&batch_id, &slice_ref)
+                                            .toggle_retry_slice_ref_with_override(
+                                                &batch_id,
+                                                &slice_ref,
+                                                retryable_override,
+                                            )
                                         {
                                             cx.notify();
                                         }
                                     });
                                 }),
                                 on_retry_selected: Arc::new(move |batch_id, refs, _, cx| {
+                                    let scoped_pid = pm_scope_project_id.clone();
                                     app_swarm_retry.update(cx, |this, cx| {
+                                        let pm_active =
+                                            this.pm_work_tasks_state.parent_session_id.is_some()
+                                                && this.pm_work_tasks_state.project_id.as_deref()
+                                                    == Some(scoped_pid.as_str());
                                         if this.pm_work_tasks_state.device_read_only
                                             || this.pm_work_tasks_state.error_blocks_writes
                                             || this.pm_work_tasks_state.error.is_some()
                                             || this.pm_work_tasks_state.busy_task_id.is_some()
+                                            || !this
+                                                .pm_work_tasks_state
+                                                .pending_resume_task_ids
+                                                .is_empty()
                                         {
                                             return;
                                         }
-                                        if let Some(work_list) =
-                                            this.pm_work_tasks_state.list.as_ref()
-                                        {
+                                        if pm_active {
+                                            if this.pm_work_tasks_state.loading || refs.is_empty() {
+                                                return;
+                                            }
+                                            let Some(work_list) =
+                                                this.pm_work_tasks_state.list.as_ref()
+                                            else {
+                                                return;
+                                            };
                                             let mut matched_tasks = Vec::new();
                                             for r in &refs {
-                                                if let Some(task) = work_list.tasks.iter().find(
-                                                    |t| {
-                                                        t.batch_id == batch_id
-                                                            && t.slice_ref == *r
-                                                    },
-                                                ) {
-                                                    let status = task.effective_status();
-                                                    if !task.can_resume
-                                                        || matches!(
-                                                            status,
-                                                            desk_protocol::WorkTaskStatus::Done
-                                                                | desk_protocol::WorkTaskStatus::Running
-                                                        )
-                                                    {
-                                                        return;
-                                                    }
-                                                    matched_tasks.push(task.clone());
+                                                let Some(task) = work_list.tasks.iter().find(|t| {
+                                                    t.batch_id == batch_id && t.slice_ref == *r
+                                                }) else {
+                                                    return;
+                                                };
+                                                let known_status = matches!(
+                                                    task.status.as_str(),
+                                                    "not_started"
+                                                        | "waiting"
+                                                        | "running"
+                                                        | "needs_review"
+                                                        | "paused"
+                                                        | "failed"
+                                                        | "done"
+                                                );
+                                                let status = task.effective_status();
+                                                if !known_status
+                                                    || !task.can_resume
+                                                    || matches!(
+                                                        status,
+                                                        desk_protocol::WorkTaskStatus::Done
+                                                            | desk_protocol::WorkTaskStatus::Running
+                                                    )
+                                                {
+                                                    return;
                                                 }
-                                            }
-                                            if refs.len() == 1
-                                                && let Some(matched_task) =
-                                                    matched_tasks.into_iter().next()
-                                            {
-                                                let task_sid = matched_task
+                                                let task_sid = task
                                                     .session_id
                                                     .as_deref()
                                                     .or(this.active_session_id.as_deref())
@@ -31452,22 +31636,30 @@ impl DeskApp {
                                                 ) {
                                                     return;
                                                 }
-                                                if let Some((c, p, tid, mseq)) = this
-                                                    .pm_work_tasks_state
-                                                    .begin_mutation(&matched_task.id)
-                                                {
-                                                    this.backend.mutate_pm_work_task(
-                                                        c,
-                                                        p,
-                                                        tid,
-                                                        mseq,
-                                                        pm_work_tasks::PmWorkTaskMutationAction::Resume,
-                                                        this.display_lang,
-                                                    );
-                                                    cx.notify();
-                                                }
-                                                return;
+                                                matched_tasks.push(task.id.clone());
                                             }
+                                            let mut iter = matched_tasks.into_iter();
+                                            if let Some(first_tid) = iter.next()
+                                                && let Some((c, p, tid, mseq)) = this
+                                                    .pm_work_tasks_state
+                                                    .begin_mutation(&first_tid)
+                                            {
+                                                for rest_tid in iter {
+                                                    this.pm_work_tasks_state
+                                                        .pending_resume_task_ids
+                                                        .push_back(rest_tid);
+                                                }
+                                                this.backend.mutate_pm_work_task(
+                                                    c,
+                                                    p,
+                                                    tid,
+                                                    mseq,
+                                                    pm_work_tasks::PmWorkTaskMutationAction::Resume,
+                                                    this.display_lang,
+                                                );
+                                                cx.notify();
+                                            }
+                                            return;
                                         }
                                         let guard = this.swarm_action_guard();
                                         if let Ok(req) = this.swarm_batches_state.begin_retry(
@@ -31552,7 +31744,10 @@ impl DeskApp {
                         );
                         let busy = task_item.is_some_and(|t| {
                             self.pm_work_tasks_state.busy_task_id.as_deref() == Some(t.id.as_str())
-                        });
+                        }) || self
+                            .pm_work_tasks_state
+                            .continuing_team_session_id
+                            .is_some();
                         let app_back = cx.entity();
                         let app_menu = cx.entity();
                         let app_mutate = cx.entity();
@@ -31615,6 +31810,13 @@ impl DeskApp {
                                 }),
                                 on_continue_team: Some(Arc::new(move |target_sid, _, cx| {
                                     app_continue.update(cx, |this, cx| {
+                                        if this
+                                            .pm_work_tasks_state
+                                            .continuing_team_session_id
+                                            .is_some()
+                                        {
+                                            return;
+                                        }
                                         let guard = this.pm_work_task_action_guard(&target_sid);
                                         if !this.pm_work_tasks_state.can_mutate(
                                             this.capabilities.as_ref(),
@@ -31623,6 +31825,8 @@ impl DeskApp {
                                         ) {
                                             return;
                                         }
+                                        this.pm_work_tasks_state.continuing_team_session_id =
+                                            Some(target_sid.clone());
                                         this.backend.resume_session_recovery(target_sid);
                                         cx.notify();
                                     });

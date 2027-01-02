@@ -217,17 +217,15 @@ pub struct WorkTaskTeamSummary {
 
 impl WorkTaskTeamSummary {
     pub fn is_budget_limit_reached(&self) -> bool {
-        matches!(
-            self.stop_reason.as_deref(),
-            Some("budget" | "budget_limit" | "token_limit" | "limit" | "usage_limit")
-        ) || (self.limit_tokens > 0
-            && self.used_tokens >= self.limit_tokens
-            && matches!(self.state.as_str(), "stopped" | "paused" | "stopping"))
+        self.state == "stopped"
+            && matches!(
+                self.stop_reason.as_deref(),
+                Some("budget" | "budget_limit" | "token_limit" | "limit" | "usage_limit")
+            )
     }
 
     pub fn is_timeout_stopped(&self) -> bool {
-        matches!(self.stop_reason.as_deref(), Some("timeout"))
-            && matches!(self.state.as_str(), "stopped" | "paused" | "stopping")
+        self.state == "stopped" && self.stop_reason.as_deref() == Some("timeout")
     }
 
     pub fn needs_single_continue(&self) -> bool {
@@ -242,7 +240,7 @@ pub struct WorkTaskChildItem {
     #[serde(default)]
     pub parent_id: Option<String>,
     #[serde(default)]
-    pub title: String,
+    pub title: Option<String>,
     #[serde(default)]
     pub role: Option<String>,
     #[serde(default)]
@@ -780,6 +778,50 @@ mod tests {
                 .send_content()
                 .is_none()
         );
+
+        let null_title_child: WorkTaskChildItem = serde_json::from_value(serde_json::json!({
+            "id": "child-null-title",
+            "parentId": null,
+            "title": null,
+            "role": "researcher",
+            "status": "running",
+            "unconfirmed": false
+        }))
+        .expect("child item with null title parses");
+        assert_eq!(null_title_child.title, None);
+
+        let budget_stopped = WorkTaskTeamSummary {
+            state: "stopped".to_string(),
+            used_tokens: 1_000_000,
+            limit_tokens: 1_000_000,
+            usage_complete: true,
+            stop_reason: Some("budget".to_string()),
+        };
+        assert!(budget_stopped.is_budget_limit_reached());
+        assert!(budget_stopped.needs_single_continue());
+
+        for (state, reason) in [
+            ("stopping", Some("budget")),
+            ("running", Some("budget")),
+            ("finished", Some("budget")),
+            ("stopped", Some("estop")),
+            ("stopped", Some("user")),
+            ("stopped", Some("denied")),
+            ("stopped", None),
+            ("stopping", Some("timeout")),
+        ] {
+            let team = WorkTaskTeamSummary {
+                state: state.to_string(),
+                used_tokens: 1_000_000,
+                limit_tokens: 1_000_000,
+                usage_complete: true,
+                stop_reason: reason.map(str::to_string),
+            };
+            assert!(
+                !team.needs_single_continue(),
+                "must not offer continue for state={state} reason={reason:?}"
+            );
+        }
     }
 
     #[test]

@@ -92,6 +92,7 @@ pub struct WorkflowModalState {
     pub enabled: bool,
     pub skill_ids: Vec<String>,
     pub available_skills: Vec<BotSkillItem>,
+    pub skills_loaded: bool,
     pub steps: Vec<Value>,
     pub selected_step_idx: usize,
     pub host_mode: HostMode,
@@ -121,6 +122,7 @@ impl Default for WorkflowModalState {
             enabled: true,
             skill_ids: Vec::new(),
             available_skills: Vec::new(),
+            skills_loaded: false,
             steps,
             selected_step_idx: 0,
             host_mode: HostMode::Normal,
@@ -324,6 +326,20 @@ impl WorkflowModalState {
 
     pub fn set_available_skills(&mut self, skills: Vec<BotSkillItem>) {
         self.available_skills = skills;
+        self.skills_loaded = true;
+    }
+
+    pub fn set_available_skills_state(&mut self, skills: Option<Vec<BotSkillItem>>) {
+        match skills {
+            Some(list) => {
+                self.available_skills = list;
+                self.skills_loaded = true;
+            }
+            None => {
+                self.available_skills.clear();
+                self.skills_loaded = false;
+            }
+        }
     }
 
     pub fn is_skill_withdrawn(&self, skill_id: &str) -> Option<&BotSkillWithdrawn> {
@@ -339,6 +355,9 @@ impl WorkflowModalState {
         }
         if self.skill_ids.iter().any(|s| s == skill_id) {
             return true;
+        }
+        if !self.skills_loaded {
+            return false;
         }
         self.is_skill_withdrawn(skill_id).is_none()
     }
@@ -396,9 +415,16 @@ impl WorkflowModalState {
                 .map(|s| s.skill_ids.as_slice())
                 .unwrap_or(&[]);
             for skill_id in &self.skill_ids {
-                if self.is_skill_withdrawn(skill_id).is_some()
-                    && !saved_skills.iter().any(|s| s == skill_id)
-                {
+                if saved_skills.iter().any(|s| s == skill_id) {
+                    continue;
+                }
+                if !self.skills_loaded {
+                    return Err(
+                        "봇 스킬 상태를 확인하는 중이어서 새 스킬을 연결할 수 없습니다."
+                            .to_string(),
+                    );
+                }
+                if self.is_skill_withdrawn(skill_id).is_some() {
                     return Err("철회된 스킬은 워크플로우에 새로 연결할 수 없습니다.".to_string());
                 }
             }
@@ -1074,7 +1100,9 @@ impl Render for WorkflowModal {
             .flex()
             .flex_wrap()
             .gap(px(space::S1_5U));
-        let mut candidate_ids: Vec<String> = if self.state.available_skills.is_empty() {
+        let mut candidate_ids: Vec<String> = if !self.state.skills_loaded {
+            Vec::new()
+        } else if self.state.available_skills.is_empty() {
             WORKFLOW_SKILL_CANDIDATES
                 .iter()
                 .map(|s| (*s).to_string())
@@ -1095,7 +1123,7 @@ impl Render for WorkflowModal {
         for (idx, skill_id) in candidate_ids.into_iter().enumerate() {
             let selected = self.state.skill_ids.iter().any(|s| s == &skill_id);
             let withdrawn = self.state.is_skill_withdrawn(&skill_id);
-            let blocked_new = withdrawn.is_some() && !selected;
+            let blocked_new = !selected && (!self.state.skills_loaded || withdrawn.is_some());
             if let Some(w) = withdrawn {
                 withdrawn_notices.push(format!(
                     "{skill_id}: {}",
@@ -1149,6 +1177,17 @@ impl Render for WorkflowModal {
             skills_row = skills_row.child(chip);
         }
         skills_col = skills_col.child(skills_row);
+        if !self.state.skills_loaded {
+            skills_col = skills_col.child(
+                div()
+                    .id("wf-skills-loading-notice")
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.fg3))
+                    .child(
+                        "봇 스킬 목록을 불러오는 중이에요. 확인 전에는 새 스킬을 연결할 수 없어요.",
+                    ),
+            );
+        }
         for (ix, notice) in withdrawn_notices.into_iter().enumerate() {
             skills_col = skills_col.child(
                 div()
@@ -1904,10 +1943,28 @@ mod tests {
             }
             WorkflowSavePayload::Create { .. } => panic!("expected patch"),
         }
+        assert!(!state.can_toggle_skill("skill-new"));
         state.toggle_skill("skill-new");
-        assert!(state.skill_ids.contains(&"skill-new".to_string()));
+        assert!(!state.skill_ids.contains(&"skill-new".to_string()));
+        state.skill_ids.push("skill-unverified".to_string());
+        assert!(state.build_payload().is_err());
+        state.skill_ids.retain(|s| s != "skill-unverified");
 
         state.set_available_skills(vec![
+            BotSkillItem {
+                bot_id: "bot-1".to_string(),
+                skill_id: "skill-new".to_string(),
+                name: "New".to_string(),
+                description: String::new(),
+                version: Some("1.0.0".to_string()),
+                origin: "reviewed".to_string(),
+                tree_sha256: String::new(),
+                instructions_bytes: 0,
+                pinned_at: 0,
+                triggers: Vec::new(),
+                allowed_tools: Vec::new(),
+                withdrawn: None,
+            },
             BotSkillItem {
                 bot_id: "bot-1".to_string(),
                 skill_id: "skill-audit".to_string(),
@@ -1943,6 +2000,9 @@ mod tests {
                 }),
             },
         ]);
+        assert!(state.can_toggle_skill("skill-new"));
+        state.toggle_skill("skill-new");
+        assert!(state.skill_ids.contains(&"skill-new".to_string()));
         assert!(!state.can_toggle_skill("skill-revoked-unlinked"));
         state.toggle_skill("skill-revoked-unlinked");
         assert!(

@@ -271,6 +271,8 @@ pub struct SubagentItemFields {
     pub controllable: Option<bool>,
     #[serde(default, skip_serializing)]
     pub control_id: Option<String>,
+    #[serde(default)]
+    pub unconfirmed: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -8977,8 +8977,8 @@ impl BotsPane {
             .unwrap_or_default()
     }
 
-    pub fn pinned_skills_for_bot(&self, bot_id: &str) -> Vec<BotSkillItem> {
-        self.skills_by_bot.get(bot_id).cloned().unwrap_or_default()
+    pub fn loaded_skills_for_bot(&self, bot_id: &str) -> Option<Vec<BotSkillItem>> {
+        self.skills_by_bot.get(bot_id).cloned()
     }
 
     pub fn set_available_connectors(
@@ -21379,12 +21379,15 @@ impl BotsPane {
         let bot_id_import = bot.bot_id.clone();
         let mut card = render_sunk_section(palette).child(
             div()
+                .w_full()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(space::S2U))
                 .child(
                     div()
+                        .whitespace_nowrap()
                         .text_size(px(type_scale::UI))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
@@ -21393,6 +21396,8 @@ impl BotsPane {
                 .child(
                     div()
                         .id("import-bot-skill-zip")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px(px(space::S2U))
                         .py(px(space::S1U))
                         .rounded(px(radius::SM))
@@ -21435,21 +21440,12 @@ impl BotsPane {
                     } else {
                         format!("{} · pinned", skill.origin)
                     };
-                    let withdrawn_notice = skill.withdrawn.as_ref().map(|w| {
-                        let reason = w.reason.trim();
-                        let replacement = w
-                            .replacement
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
-                        match (reason.is_empty(), replacement) {
-                            (false, Some(rep)) => format!("철회 사유: {reason} · 대체 스킬: {rep}"),
-                            (false, None) => format!("철회 사유: {reason}"),
-                            (true, Some(rep)) => format!("철회된 스킬 · 대체 스킬: {rep}"),
-                            (true, None) => "철회된 검토 릴리스 스킬이에요.".to_string(),
-                        }
-                    });
+                    let withdrawn_notice = skill
+                        .withdrawn
+                        .as_ref()
+                        .map(crate::bot_genui_skills_view::format_withdrawn_skill_notice);
                     let mut row = div()
+                        .w_full()
                         .flex()
                         .items_center()
                         .justify_between()
@@ -21473,6 +21469,7 @@ impl BotsPane {
                                         .gap(px(space::S1_5U))
                                         .child(
                                             div()
+                                                .w_full()
                                                 .text_size(px(type_scale::XS2))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(rgb(palette.fg))
@@ -21519,6 +21516,8 @@ impl BotsPane {
                         row = row.child(
                             div()
                                 .id(("unpin-bot-skill", idx))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .px(px(space::S2U))
                                 .py(px(space::S1U))
                                 .rounded(px(radius::SM))
