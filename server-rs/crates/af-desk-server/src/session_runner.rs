@@ -23806,8 +23806,9 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .expect("chmod v1");
 
         let migrations = af_desk_db::test_support::migrations_dir();
-        let db =
-            std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"));
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("db"),
+        );
         let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
             std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
                 std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
@@ -24013,7 +24014,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
             let migrations = af_desk_db::test_support::migrations_dir();
             let db = std::sync::Arc::new(
-                af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"),
+                af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("db"),
             );
             let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
                 std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
