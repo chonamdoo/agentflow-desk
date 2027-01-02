@@ -6303,6 +6303,9 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                if mid_turn::has_unsure(tx, session_id)? {
+                    return Ok(false);
+                }
                 Self::start_queued_turn_on_tx(
                     tx,
                     (session_id, thread_id, turn_id),
@@ -6330,7 +6333,7 @@ impl DeskDb {
         let changed = tx.execute(
             "UPDATE turns SET status = 'running' \
              WHERE session_id = ?1 AND id = ?2 AND status = 'queued' \
-               AND COALESCE(kind, '') <> ?3",
+               AND delivery_state IS NULL AND COALESCE(kind, '') <> ?3AND COALESCE(kind, '') <> ?3",
             params![
                 sid,
                 trid,
@@ -8815,7 +8818,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 crate::held_queue::ensure_queued_message_editable_on_tx(tx, &sid, &mid, is_owner)?;
-                mid_turn::ensure_editable(tx,&sid,&mid)?;
+                mid_turn::ensure_editable(tx, &sid, &mid)?;
                 ensure_session_not_archived_on_conn(tx, &sid)?;
                 let existing_raw: Option<String> = tx
                     .query_row(

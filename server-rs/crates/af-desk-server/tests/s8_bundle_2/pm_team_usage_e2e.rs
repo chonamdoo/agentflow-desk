@@ -2193,6 +2193,11 @@ async fn delivery_restart_and_removal_follow_the_runnable_queue() {
                 .unwrap()
                 .is_none()
         );
+        let thread = db.get_session(sid).unwrap().root_thread_id.unwrap();
+        assert!(
+            !db.start_queued_session_turn(sid, &thread, later.strip_prefix("turn-").unwrap())
+                .unwrap()
+        );
         for (mid, expected) in [(&unsure, "queued"), (&later, "idle")] {
             db.change_queued_owner_turn_checked(
                 sid,
