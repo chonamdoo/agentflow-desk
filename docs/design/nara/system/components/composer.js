@@ -13,11 +13,32 @@ function ReplyTargetPicker({ value = "모든 봇", options = ["모든 봇", "자
     onSelect?.();
   };
   if (more) {
-    return e.jsx(SettingRow, {
-      title: "답장 대상",
-      sub: value,
-      onClick: () => choose(options[(options.indexOf(value) + 1) % options.length]),
-      trigger: { disabled, "data-part": "reply-target" },
+    return e.jsxs("div", {
+      className: "replyTargetTools",
+      "data-part": "reply-target-tools",
+      children: [
+        e.jsxs("div", {
+          className: "replyTargetToolsHeader",
+          children: [e.jsx("b", { children: "답장 대상" }), e.jsx("small", { children: value })],
+        }),
+        e.jsx("div", {
+          className: "replyTargetToolsList",
+          role: "radiogroup",
+          "aria-label": "답장할 봇 선택",
+          children: options.map(item =>
+            e.jsx(NaraControls.Button, {
+              key: item,
+              type: "button",
+              role: "radio",
+              "aria-checked": item === value,
+              "aria-pressed": item === value,
+              disabled,
+              onClick: () => choose(item),
+              children: item,
+            }),
+          ),
+        }),
+      ],
     });
   }
   return e.jsxs("div", {

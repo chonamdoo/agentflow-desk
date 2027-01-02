@@ -54,13 +54,13 @@ dialog.composerTools {
   position: relative;
   display: inline-flex;
   align-items: center;
-  flex: 0 1 auto;
-  min-inline-size: 0;
+  flex: 0 0 auto;
 }
 [data-part="reply-target"] {
   display: inline-flex;
   align-items: center;
   gap: var(--s1u);
+  flex: 0 0 auto;
   padding-inline: var(--s3u);
   min-block-size: var(--sz-button-min);
   border-radius: var(--r-pill);
@@ -69,13 +69,38 @@ dialog.composerTools {
   font-size: var(--t2);
   white-space: nowrap;
 }
-[data-part="input"].phonewrite .replyTargetWrap {
-  max-inline-size: 136px;
+.replyTargetTools {
+  display: grid;
+  gap: var(--s2u);
+  padding: var(--s2u) 0;
 }
-[data-part="input"].phonewrite [data-part="reply-target"] {
-  max-inline-size: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.replyTargetToolsHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2u);
+  font-size: var(--t2);
+}
+.replyTargetToolsHeader small {
+  color: var(--fg3);
+}
+.replyTargetToolsList {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s1_5u);
+}
+.replyTargetToolsList button {
+  padding-inline: var(--s3u);
+  min-block-size: var(--hit, var(--sz-button-min));
+  border-radius: var(--r-pill);
+  background: var(--s2);
+  color: var(--fg2);
+  font-size: var(--t2);
+}
+.replyTargetToolsList button[aria-pressed="true"] {
+  background: var(--sel);
+  color: var(--fg);
+  font-weight: 600;
 }
 [data-part="reply-target"]:hover {
   background: var(--s3);

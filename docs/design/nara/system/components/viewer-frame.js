@@ -159,7 +159,7 @@ const NaraViewerFrame = (() => {
         "data-state": displayStates[state],
         "data-mode": inModal ? "expand" : modeName,
       },
-      h("header", { className: "vfHead" },
+      h("div", { className: "vfHead" },
         h("div", { className: "vfTitle" }, h(Glyph, { name: state > 0 && state < 4 ? "lock" : "code", size: 16 }), h("b", null, errorInfo ? errorInfo[0] : displayName)),
         h("div", { className: "vfTools" },
           h(Button, { active: !rawMode, "aria-pressed": !rawMode, onClick: () => setRaw(false) }, "미리 보기"),

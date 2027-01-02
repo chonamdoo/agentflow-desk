@@ -8743,7 +8743,6 @@ function zD({ line: l }) {
     [ps, Rn] = React.useState("보통"),
     [cl, An] = React.useState(""),
     [tl, gi] = React.useState(!1),
-    [Fs, Xl] = React.useState(!1),
     [ke, rt] = React.useState(!0),
     [Pt, sl] = React.useState("connected"),
     [Bl, Cn] = React.useState(!1),

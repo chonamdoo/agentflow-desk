@@ -398,7 +398,7 @@
         longPressTimer = null;
         suppressClickUntil = performance.now() + 500;
         openMenu(kind, trigger, t ? { x: t.clientX, y: t.clientY } : null);
-      }, 450);
+      }, 500);
     }, { passive: true });
     const clearLP = () => {
       if (longPressTimer) {

@@ -35,6 +35,8 @@
   font-weight: 600;
 }
 .vfFrame {
+  display: flex;
+  flex-direction: column;
   border-radius: var(--r4);
   border: var(--border-hairline) solid var(--line);
   background: var(--lift);
@@ -94,14 +96,19 @@ dialog.vfModalDialog {
   background: transparent;
   inline-size: min(1080px, calc(100vw - 48px));
   max-inline-size: calc(100vw - 24px);
-  max-block-size: calc(100dvh - 32px);
-  overflow: visible;
+  max-block-size: calc(100dvh - 24px);
+  overflow: hidden;
+}
+dialog.vfModalDialog[open] {
+  display: flex;
+  flex-direction: column;
 }
 dialog.vfModalDialog::backdrop {
   background: var(--scrim, rgba(0, 0, 0, 0.56));
 }
 .vfFrame.isExpand {
   min-block-size: min(640px, calc(100dvh - 64px));
+  max-block-size: calc(100dvh - 24px);
   display: flex;
   flex-direction: column;
   background: var(--card, var(--bg));
@@ -118,6 +125,9 @@ dialog.vfModalDialog::backdrop {
   justify-content: space-between;
   gap: var(--s2u);
   flex-wrap: wrap;
+  flex: none;
+  height: auto;
+  min-block-size: 40px;
   padding: var(--s2u) var(--s3u);
   border-block-end: var(--border-hairline) solid var(--line);
   font-size: var(--t2);
