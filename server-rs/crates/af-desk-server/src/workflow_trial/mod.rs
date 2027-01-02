@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::bot_workflows::{
     compute_behavior_sha256, compute_step_input_sha256, eval_extract_step, eval_pred,
-    execute_tabular_query_with_deadline, handed_input, step_taints_model_output,
-    workflow_has_model,
+    execute_tabular_query_with_deadline, handed_input, matches_approval, paired_send, send_binding,
+    step_taints_model_output, workflow_has_model,
 };
 use af_desk_db::workflow_trials::{TrialAttemptSummary, TrialEffectWrite, TrialStepWrite};
 use serde_json::{Map, Value, json};
@@ -123,6 +123,7 @@ pub fn run_trial(
     let mut reached = ReachedTargets::default();
     let mut executed = BTreeSet::new();
     let mut approval_seen = false;
+    let mut send_approval = None;
     let mut real_count = 0i64;
     let mut overlay_count = 0i64;
     let mut assumed_count = 0i64;
@@ -260,7 +261,7 @@ pub fn run_trial(
                         } else if steps[idx + 1..target].iter().any(|s| {
                             matches!(
                                 jstr(s, "kind"),
-                                "check" | "delegate_af" | "code" | "bounded_repair"
+                                "check" | "delegate_af" | "code" | "bounded_repair" | "effect_send"
                             )
                         }) {
                             Err(("E_WORKFLOW_CANNOT_SKIP_CHECK".into(), "failed"))
@@ -403,10 +404,42 @@ pub fn run_trial(
                         .unwrap_or_else(
                             || json!({ "text": format!("trial-stub:{name}"), "stub": true }),
                         );
+                    let stub = if let Some(i) = paired_send(&steps, idx) {
+                        send_approval = send_binding(&steps[i], i, &state);
+                        json!({"approved":stub.get("approved").is_none_or(|v|v==true),"send":stub.get("send").cloned().or_else(||send_approval.clone())})
+                    } else {
+                        stub
+                    };
                     if let Some(k) = &out_key {
                         state.insert(k.clone(), stub);
                     }
                     Ok(("assumed", json!({ "assumed": true, "modelCalls": 0 })))
+                }
+                "effect_send" if restricted => Err(("E_POLICY_ASK_CEILING".into(), "blocked")),
+                "effect_send" => {
+                    if send_approval
+                        .take()
+                        .is_some_and(|v| matches_approval(&v, step, idx, &state))
+                    {
+                        let body = state[jstr(step, "contentStateKey")]
+                            .as_str()
+                            .unwrap_or_default();
+                        overlay.record_simulated_effect(
+                            jstr(step, "effectKind"),
+                            "simulated",
+                            "redacted",
+                            body.as_bytes(),
+                            idx as i64,
+                            unix_ms(),
+                        );
+                        let out = json!({"simulated":true,"dispatchable":false});
+                        if let Some(k) = &out_key {
+                            state.insert(k.clone(), out.clone());
+                        }
+                        Ok(("simulated", out))
+                    } else {
+                        Err(("E_SEND_REAPPROVAL_REQUIRED".into(), "blocked"))
+                    }
                 }
                 "delegate_af" if restricted => Err(("E_POLICY_ASK_CEILING".into(), "blocked")),
                 "delegate_af" => {

@@ -378,6 +378,20 @@ CREATE TABLE IF NOT EXISTS personal_action_approvals (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS workflow_send_approvals (
+    run_id TEXT NOT NULL,
+    step_index INTEGER NOT NULL,
+    handoff_id TEXT UNIQUE NOT NULL,
+    action_id TEXT UNIQUE NOT NULL,
+    approval_id TEXT UNIQUE NOT NULL,
+    effect_id TEXT UNIQUE NOT NULL,
+    binding_json TEXT NOT NULL,
+    state_seq INTEGER,
+    state_sha256 TEXT,
+    lease_id TEXT UNIQUE,
+    closed INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(run_id,step_index)
+);
 CREATE INDEX IF NOT EXISTS personal_action_dedup_idx
     ON personal_action_approvals(owner, service_kind, account_id, effect_fingerprint, state);
 CREATE INDEX IF NOT EXISTS personal_action_conn_state_idx
@@ -1491,10 +1505,33 @@ fn load_action_row(
     })
 }
 
+fn check_send_lease(tx: &Connection, effect: &str, lease: &str, now: i64) -> Result<(), DbError> {
+    let valid: Option<bool> = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workflow_runs r JOIN workflow_handoffs h ON h.workflow_run_id=r.workflow_run_id
+          WHERE r.workflow_run_id=w.run_id AND r.current_step_index=w.step_index AND r.state_seq=w.state_seq
+          AND r.state_sha256=w.state_sha256 AND r.status='NEEDS_YOU' AND r.taint=0 AND r.authority_ceiling>1
+          AND h.handoff_id=w.handoff_id AND h.state='consumed' AND h.deadline_at>?3 AND w.lease_id=?2 AND w.closed=0)
+         FROM workflow_send_approvals w WHERE w.effect_id=?1",
+        params![effect, lease, now],
+        |row| row.get(0),
+    ).optional()?;
+    if valid == Some(false) || valid.is_none() && lease.starts_with("wf_send_") {
+        return Err(DbError::Conflict {
+            code: "workflow_send_stopped",
+            message: "Workflow send is no longer authorized".into(),
+        });
+    }
+    Ok(())
+}
+
 pub fn recover_personal_actions_on_boot_on_tx(
     tx: &Connection,
     boot: &str,
 ) -> Result<usize, DbError> {
+    tx.execute(
+        "UPDATE workflow_send_approvals SET closed=1 WHERE closed=0",
+        [],
+    )?;
     recover_stale_claimed_actions_on_tx(tx, boot, |_| false)
 }
 
@@ -2889,6 +2926,7 @@ impl crate::AccessDb<'_> {
             } else {
                 input.lease_id.clone()
             };
+            check_send_lease(tx, &rec.effect_id, &lease_id, now)?;
             consume_single_use_approval_on_tx(
                 tx,
                 &rec,
@@ -2947,6 +2985,7 @@ impl crate::AccessDb<'_> {
         self.with_write_tx(|tx| {
             current(tx, boot_id)?;
             let rec = load_action_row(tx, owner, action_id)?;
+            check_send_lease(tx, &rec.effect_id, lease_id, now)?;
             if rec.state != "claimed"
                 || rec.lease_id.as_deref() != Some(lease_id)
                 || rec.lease_boot_id.as_deref() != Some(boot_id)

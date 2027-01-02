@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
+use af_desk_db::bot_workflows::WorkflowSend;
 use af_desk_db::personal_connections::actions::{
     ApplyReconcilePersonalActionInput, CalendarCreatePayload, ChannelSendPayload,
     ClaimPersonalActionInput, ClaimedPersonalAction, DecidePersonalActionInput,
@@ -330,6 +331,15 @@ pub(crate) async fn handle_action_permission(ctx: &Batch3Context<'_>) -> Respons
     })
 }
 
+async fn action_available(ctx: &Batch3Context<'_>) -> bool {
+    match ctx.state.personal_workflow_server.clone() {
+        Some(server) => run_db(ctx.db, move |db| db.personal_action_available(&server))
+            .await
+            .unwrap_or(false),
+        None => false,
+    }
+}
+
 pub(crate) async fn handle_actions_route(
     method: &Method,
     path: &str,
@@ -338,12 +348,7 @@ pub(crate) async fn handle_actions_route(
     let Some(route) = parse_action_route(method, path) else {
         return with_no_store(ctx.err(StatusCode::NOT_FOUND, "not_found", "Not found"));
     };
-    let cap_open = match ctx.state.personal_workflow_server.clone() {
-        Some(server) => run_db(ctx.db, move |db| db.personal_action_available(&server))
-            .await
-            .unwrap_or(false),
-        None => false,
-    };
+    let cap_open = action_available(ctx).await;
     if !cap_open {
         return with_no_store(crate::capability::unavailable_response(
             crate::capability::Capability::PersonalAssistAction,
@@ -1401,9 +1406,6 @@ async fn handle_execute(
     actor: PersonalActionActor,
     action_id: String,
 ) -> Response<Full<Bytes>> {
-    if let Err(resp) = rt::require_connector_gate_open(ctx).await {
-        return *resp;
-    }
     let Ok(body) = serde_json::from_slice::<BoundDecisionBody>(ctx.body) else {
         return ctx.err(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1411,6 +1413,42 @@ async fn handle_execute(
             "approvalId, canonicalPayloadSha256, permissionVersion, and effectId are required",
         );
     };
+    execute_bound(
+        ctx,
+        actor,
+        action_id,
+        body,
+        format!("pa_lease_{}", uuid::Uuid::new_v4()),
+    )
+    .await
+}
+
+pub(crate) async fn execute_workflow_send(ctx: &Batch3Context<'_>, send: WorkflowSend) {
+    if ctx.raw_query.is_some() || !action_available(ctx).await {
+        return;
+    }
+    let Ok(actor) = resolve_action_actor(ctx) else {
+        return;
+    };
+    let proof = BoundDecisionBody {
+        approval_id: send.approval_id,
+        canonical_payload_sha256: send.canonical_payload_sha256,
+        permission_version: send.permission_version,
+        effect_id: send.effect_id,
+    };
+    let _ = execute_bound(ctx, actor, send.action_id, proof, send.lease_id).await;
+}
+
+async fn execute_bound(
+    ctx: &Batch3Context<'_>,
+    actor: PersonalActionActor,
+    action_id: String,
+    body: BoundDecisionBody,
+    lease_id: String,
+) -> Response<Full<Bytes>> {
+    if let Err(resp) = rt::require_connector_gate_open(ctx).await {
+        return *resp;
+    }
     let boot = match boot_id(ctx) {
         Ok(b) => b,
         Err(r) => return *r,
@@ -1418,7 +1456,6 @@ async fn handle_execute(
     let exec_lock = ctx.state.card_commit_lock("personal_action", &action_id);
     let _exec_guard = exec_lock.lock().await;
 
-    let lease_id = format!("pa_lease_{}", uuid::Uuid::new_v4());
     let _lease_guard = ActiveLeaseGuard::acquire(
         Arc::clone(&ctx.state.personal_action_leases),
         lease_id.clone(),

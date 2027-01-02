@@ -24,6 +24,9 @@ use af_desk_db_core::{
     append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx,
 };
 
+mod effect_send;
+pub use effect_send::{WorkflowSend, matches_approval, paired_send, send_binding};
+
 pub const MAX_WORKFLOW_STEPS: usize = 64;
 pub const MAX_WORKFLOW_SKILLS: usize = 24;
 pub const MAX_TABULAR_INPUT_ROWS: usize = 10_000;
@@ -501,9 +504,12 @@ pub fn step_taints_model_output(step_kind: &str, steps: &[Value]) -> bool {
 
 pub(crate) fn pinned_steps(steps: &[Value]) -> bool {
     workflow_has_model(steps)
-        || steps
-            .iter()
-            .any(|step| matches!(jstr(step, "kind"), "code" | "bounded_repair"))
+        || steps.iter().any(|step| {
+            matches!(
+                jstr(step, "kind"),
+                "code" | "bounded_repair" | "effect_send"
+            )
+        })
 }
 
 pub(crate) fn server_step(step: &Value) -> bool {
@@ -512,13 +518,16 @@ pub(crate) fn server_step(step: &Value) -> bool {
 
 fn check_link_authority(obj: &Map<String, Value>, steps: &[Value]) -> Result<(), DbError> {
     if obj.get("denyLinkSteps") == Some(&Value::Bool(true))
-        && steps
-            .iter()
-            .any(|step| matches!(jstr(step, "kind"), "code" | "bounded_repair"))
+        && steps.iter().any(|step| {
+            matches!(
+                jstr(step, "kind"),
+                "code" | "bounded_repair" | "effect_send"
+            )
+        })
     {
         return Err(DbError::Forbidden {
             code: "forbidden",
-            message: "Link operations require owner access".into(),
+            message: "Link operations and sending require owner access".into(),
         });
     }
     Ok(())
@@ -623,7 +632,7 @@ pub fn validate_steps(steps: &[Value]) -> Result<Vec<Value>, DbError> {
                     || steps[idx + 1..ti.max(ei)].iter().any(|s| {
                         matches!(
                             jstr(s, "kind"),
-                            "check" | "delegate_af" | "code" | "bounded_repair"
+                            "check" | "delegate_af" | "code" | "bounded_repair" | "effect_send"
                         )
                     })
                 {
@@ -683,6 +692,15 @@ pub fn validate_steps(steps: &[Value]) -> Result<Vec<Value>, DbError> {
             }
             "ai" | "review" => &["goalPrompt", "outputKey"],
             "ask_owner" => &["question", "outputKey"],
+            "effect_send" => {
+                effect_send::validate(steps, idx)?;
+                &[
+                    "contentStateKey",
+                    "connectionId",
+                    "approvalStateKey",
+                    "outputKey",
+                ]
+            }
             "delegate_af" => &["repoId", "taskSummary", "outputKey"],
             k => return Err(bd(&format!("step kind '{k}'"))),
         };
@@ -2554,7 +2572,8 @@ impl RunState {
         Ok(())
     }
 
-    fn handoff(&self, c: &Connection, step: &Value, now: i64) -> Result<Value, DbError> {
+    fn handoff(&self, c: &Connection, steps: &[Value], now: i64) -> Result<Value, DbError> {
+        let step = &steps[self.cur];
         let (k, sn, ok) = (
             jstr(step, "kind"),
             jstr(step, "stepName"),
@@ -2562,6 +2581,9 @@ impl RunState {
         );
         let capped = handed_input(step, &self.state);
         let mut goal = json!({ "stepIndex": self.cur, "stepName": sn, "kind": k, "outputKey": ok, "handedState": capped });
+        if let Some(i) = paired_send(steps, self.cur) {
+            goal["send"] = send_binding(&steps[i], i, &self.state).unwrap_or(Value::Null);
+        }
         if matches!(k, "code" | "bounded_repair") {
             goal["operation"] = step.clone();
         }
@@ -2665,7 +2687,7 @@ pub fn execute_steps(
         ) && !(matches!(kind, "delegate_af" | "code" | "bounded_repair")
             && (rs.taint == 1 || rs.ceil <= 1))
         {
-            let pending = rs.handoff(c, step, now)?;
+            let pending = rs.handoff(c, steps, now)?;
             rs.save(c, "WAITING_HANDOFF", rs.comp, rs.cur, now)?;
             return Ok((RunState::load(c, rid)?.0, Some(pending), None));
         }
@@ -2673,6 +2695,16 @@ pub fn execute_steps(
         let (mut next_i, mut skip) = (rs.cur + 1, 0usize);
         let mut predicate_error = None;
         let res: Result<Value, (String, &'static str)> = match kind {
+            "effect_send" if rs.taint == 1 || rs.ceil <= 1 => {
+                Err(("E_POLICY_ASK_CEILING".into(), "NEEDS_YOU"))
+            }
+            "effect_send" => {
+                if effect_send::prepare(c, &rs, step)? {
+                    rs.save(c, "NEEDS_YOU", rs.comp, rs.cur, now)?;
+                    return Ok((RunState::load(c, rid)?.0, None, None));
+                }
+                Err(("E_SEND_REAPPROVAL_REQUIRED".into(), "NEEDS_YOU"))
+            }
             "delegate_af" => Err(("E_POLICY_ASK_CEILING".into(), "NEEDS_YOU")),
             "check" => match eval_pred(&rs.state, &step["predicate"]) {
                 Ok(ok) => {
@@ -2704,7 +2736,10 @@ pub fn execute_steps(
                             Err(sf("E_WORKFLOW_STEP_OUT_OF_RANGE"))
                         }
                         () if steps[rs.cur + 1..tgt].iter().any(|s| {
-                            matches!(jstr(s, "kind"), "check" | "code" | "bounded_repair")
+                            matches!(
+                                jstr(s, "kind"),
+                                "check" | "code" | "bounded_repair" | "effect_send" | "delegate_af"
+                            )
                         }) =>
                         {
                             Err(sf("E_WORKFLOW_CANNOT_SKIP_CHECK"))
@@ -3186,6 +3221,10 @@ impl BotsDb<'_> {
             let ep = effective_policy_epoch(tx, bot_ep)?;
             let (def, raw_def, steps) = load_validated_def_on_conn(tx, &bid, wf_id)?;
             check_link_authority(obj,&steps)?;
+            let nonmanual_send=def["definition"]["trigger"]["type"]!="manual"
+                && steps.iter().any(|s|s["kind"]=="effect_send");
+            let taint=taint.max(i64::from(nonmanual_send));
+            let ceil=if taint==1 {ceil.min(1)} else {ceil};
             if steps.iter().any(|s| s["kind"] == "connector_read") {
                 return Err(br("Use the authorized workflow read route"));
             }
@@ -3397,6 +3436,9 @@ impl BotsDb<'_> {
                     "handoff_already_completed",
                     format!("Handoff {handoff_id} already consumed"),
                 ));
+            }
+            if decision.advances() && paired_send(&steps,rs.cur).is_some(){
+                effect_send::reserve(tx,&rs,handoff_id,&goal_json,&capped,now)?;
             }
             let handoff_input_sha = compute_goal_json_input_sha256(&goal_json);
             rs.state.insert("lastHandoffOutput".into(), capped.clone());
