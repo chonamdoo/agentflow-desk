@@ -1,22 +1,6 @@
-(() => {
-  const params = new URLSearchParams(window.naraParams || window.location.search || "");
-  const review = params.get("settingsReview");
-  if (review !== "limitPolicy" && review !== "permissionScope") return;
-
-  const ensureStylesheet = () => {
-    if (document.querySelector('link[href*="settings-limit-access.css"]')) return;
-    const link = document.createElement("link");
-    link.rel = "stylesheet";
-    link.href = "settings-limit-access.css";
-    (document.head || document.documentElement).append(link);
-  };
-
-  ensureStylesheet();
-
+function mountAccessDetails(host, { review }) {
+  const params = urlParams;
   const surface = params.get("phone") ? "phone" : params.get("web") ? "web" : "mac";
-  const screenParam = params.get("screen") || "";
-  const targetContentClass = review === "limitPolicy" ? "chatOptions" : "safety";
-
   const esc = (value) =>
     String(value ?? "").replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
 
@@ -32,16 +16,10 @@
   const chip = (label, tone = "") =>
     `<span class="nla-chip${tone ? ` ${tone}` : ""}">${esc(label)}</span>`;
 
-  const noteStrip = (iconName, bodyHtml, tone = "") =>
-    `<div class="nla-note${tone ? ` ${tone}` : ""}">${icon(iconName, 16)}<div>${bodyHtml}</div></div>`;
-
   const kvList = (rows) =>
     `<dl class="nla-kv">${rows
       .map(([k, v, cls = ""]) => `<dt>${esc(k)}</dt><dd${cls ? ` class="${cls}"` : ""}>${esc(v)}</dd>`)
       .join("")}</dl>`;
-
-  const switchControl = ({ label, checked, toggleKey, focusId }) =>
-    `<button type="button" class="switch" role="switch" aria-label="${esc(label)}" aria-checked="${String(Boolean(checked))}" data-nla-toggle="${esc(toggleKey)}" data-nla-focus="${esc(focusId)}"><i></i></button>`;
 
   const actionButton = ({ label, kind = "", action, focusId, iconName = "", danger = false }) => {
     const cls = `b sm${kind === "primary" ? " p" : kind === "text" ? " q" : ""}${danger ? " danger" : ""}`;
@@ -49,308 +27,32 @@
     return `<button type="button" class="${cls}" data-nla-action="${esc(action)}" data-nla-focus="${esc(focusId)}">${lead}<span>${esc(label)}</span></button>`;
   };
 
-  const toolBar = (rows) => {
-    const rowHtml = rows
-      .filter((groups) => groups.length > 0)
-      .map(
-        (groups) =>
-          `<div class="nla-tool-row">${groups
-            .map(
-              ({ label, ariaLabel, items }) =>
-                `<div class="nla-tool-group" role="group" aria-label="${esc(ariaLabel || label)}">` +
-                `<span class="nla-tool-label">${esc(label)}</span>` +
-                `<div class="nla-tool-seg">${items
-                  .map(
-                    (it) =>
-                      `<button type="button" class="nla-tool-btn" aria-pressed="${String(Boolean(it.active))}" data-nla-set="${esc(it.key)}" data-nla-val="${esc(it.value)}" data-nla-focus="${esc(`${it.key}:${it.value}`)}">${esc(it.label)}</button>`,
-                  )
-                  .join("")}</div></div>`,
-            )
-            .join("")}</div>`,
-      )
-      .join("");
-    return `<div class="nla-toolbar" aria-label="시안 상태 전환">${rowHtml}</div>`;
-  };
-
-  const optionCard = ({ interactive, selected, title, desc, badgeHtml = "", code = "", choiceValue = "" }) => {
+  const optionCard = ({ selected, title, desc, badgeHtml = "", code = "" }) => {
     const dot = `<span class="nla-radio" aria-hidden="true">${selected ? icon("ok", 12) : ""}</span>`;
     const body =
       `<span class="nla-pick-head">${dot}<span class="nla-pick-title">${esc(title)}</span>${badgeHtml}</span>` +
       `<span class="nla-pick-desc">${esc(desc)}</span>` +
       (code ? `<span class="nla-pick-code">${esc(code)}</span>` : "");
-    if (interactive) {
-      return `<button type="button" class="nla-pick" aria-pressed="${String(Boolean(selected))}" data-nla-set="limitChoice" data-nla-val="${esc(choiceValue)}" data-nla-focus="${esc(`limitChoice:${choiceValue}`)}">${body}</button>`;
-    }
     return `<div class="nla-pick" role="listitem" data-selected="${String(Boolean(selected))}">${body}</div>`;
   };
 
-  const initialPreset = ["fresh", "existing_on", "existing_off", "unknown"].includes(params.get("preset"))
-    ? params.get("preset")
-    : "fresh";
-
-  const presetDefaultChoice = {
-    fresh: "notify_only",
-    existing_on: "auto_continue",
-    existing_off: "manual",
-    unknown: "manual",
-  };
-
   const state = {
-    limitView: params.get("limitView") === "card" ? "card" : "settings",
-    serverMode: params.get("server") === "legacy" ? "legacy" : "supported",
-    installPreset: initialPreset,
-    limitChoice: presetDefaultChoice[initialPreset],
-    legacyAutoRetry: true,
-    transientRetry: true,
-    advancedOpen: true,
-    cardScenario: [
-      "auto_scheduled",
-      "notify_scheduled",
-      "running",
-      "unknown",
-      "cancel_failed",
-      "cancelled",
-      "legacy",
-    ].includes(params.get("card"))
-      ? params.get("card")
-      : "auto_scheduled",
+    cardScenario: Object.hasOwn(SettingsCases.definitions.card[1], params.get("card")) ? params.get("card") : "auto_scheduled",
     notifPermission: params.get("notif") === "denied" ? "denied" : "granted",
     cardLocalState: null,
-    permScenario: [
-      "capped_session",
-      "project_override",
-      "pm_role",
-      "unattended",
-      "unavailable",
-    ].includes(params.get("perm"))
-      ? params.get("perm")
-      : "capped_session",
+    permScenario: Object.hasOwn(SettingsCases.definitions.perm[1], params.get("perm")) ? params.get("perm") : "capped_session",
     projectOverrideCleared: false,
     notice: "",
   };
 
   const deviceScopeLabel = () => (surface === "web" ? "이 브라우저" : surface === "phone" ? "이 기기" : "이 Mac");
-  const surfaceChatLabel = () => (surface === "web" ? "웹 대화" : surface === "phone" ? "모바일 대화" : "Mac 대화");
-
   const renderToast = () =>
     state.notice
       ? `<div class="nla-toast" role="status" data-testid="settings-review-toast">${icon("info", 14)}<span>${esc(state.notice)}</span></div>`
       : "";
 
-  const renderLimitSettings = () => {
-    const serverRow = [
-      {
-        label: "보기",
-        ariaLabel: "한도 시안 보기 전환",
-        items: [
-          { key: "limitView", value: "settings", label: "한도 해제 후", active: state.limitView === "settings" },
-          { key: "limitView", value: "card", label: "대화 속 한도 카드", active: state.limitView === "card" },
-        ],
-      },
-      {
-        label: "서버",
-        ariaLabel: "서버 버전",
-        items: [
-          { key: "serverMode", value: "supported", label: "새 서버", active: state.serverMode === "supported" },
-          { key: "serverMode", value: "legacy", label: "구형 서버", active: state.serverMode === "legacy" },
-        ],
-      },
-    ];
-
-    const presetRow =
-      state.serverMode === "supported"
-        ? [
-            {
-              label: "이전 설정",
-              ariaLabel: "이전 설정 상태",
-              items: [
-                { key: "installPreset", value: "fresh", label: "새로 설치", active: state.installPreset === "fresh" },
-                { key: "installPreset", value: "existing_on", label: "이전에 켬", active: state.installPreset === "existing_on" },
-                { key: "installPreset", value: "existing_off", label: "이전에 끔", active: state.installPreset === "existing_off" },
-                { key: "installPreset", value: "unknown", label: "확인 불가", active: state.installPreset === "unknown" },
-              ],
-            },
-          ]
-        : [];
-
-    const bar = toolBar([serverRow, presetRow]);
-    const toast = renderToast();
-
-    if (state.serverMode === "legacy") {
-      return `${bar}${toast}
-        <section class="nla-section" data-testid="limit-policy-legacy">
-          <div class="nla-section-head">
-            <div class="nla-section-head-top">
-              <h3>에이전트 세션</h3>
-              ${chip("구형 서버 · 결합 안내", "warn")}
-            </div>
-            <p class="nla-section-desc">현재 연결 서버는 한도 후 동작 분리 계약을 지원하지 않습니다. #4730의 결합 안내와 기존 스위치만 표시합니다.</p>
-          </div>
-          <div class="nla-card">
-            ${noteStrip(
-              "warn",
-              "<strong>구형 서버 안내 (#4730):</strong> 이 스위치는 짧은 일시 오류 재시도와 사용 한도 초기화 후 자동 재개를 함께 제어합니다. 분리 선택(‘직접 계속 · 알림만 · 자동으로 계속’)은 서버 지원 후에만 열립니다.",
-              "warn",
-            )}
-            <div class="nla-row">
-              <div class="nla-copy">
-                <div class="nla-label">일시적 실패 후 자동 재시도 ${chip("결합 스위치", "muted")}</div>
-                <p class="nla-help">API 과부하나 연결 끊김이 나면 20초, 90초, 5분 뒤에 다시 시도합니다. 사용 한도가 차면 Nara를 켜 둔 동안 한도가 풀린 뒤 정해진 계정으로 자동 재개합니다. 끄면 두 동작이 모두 꺼집니다.</p>
-              </div>
-              ${switchControl({
-                label: "일시적 실패 후 자동 재시도",
-                checked: state.legacyAutoRetry,
-                toggleKey: "legacy",
-                focusId: "toggle:legacy",
-              })}
-            </div>
-          </div>
-        </section>
-        <p class="nla-foot">${icon("info", 14)}<span>독립 예시 화면입니다. 기존 권한·예약·설정 저장은 일어나지 않습니다.</span></p>`;
-    }
-
-    const presetMeta = {
-      fresh: {
-        badge: chip("새로 설치", "needs"),
-        text: "처음 설치하면 알림만 보냅니다. 기존에 고른 동작은 유지합니다.",
-      },
-      existing_on: {
-        badge: chip("이전에 켬", "warn"),
-        text: "기존 설정(sessions.autoRetry = true)을 묵시적으로 끄지 않고 그대로 보존합니다. 기존 예약도 유지됩니다.",
-      },
-      existing_off: {
-        badge: chip("이전에 끔", "muted"),
-        text: "기존 설정(sessions.autoRetry = false)을 ‘직접 계속’으로 보존합니다. 자동 실행으로 확대하지 않습니다.",
-      },
-      unknown: {
-        badge: chip("신규 확인 불가", "bad"),
-        text: "신규 설치 여부를 확실히 판별할 수 없어 자동 실행을 기본으로 켜지 않습니다. 현재 값을 확인한 뒤 직접 선택하세요.",
-      },
-    }[state.installPreset];
-
-    const choices = [
-      {
-        id: "manual",
-        title: "직접 계속",
-        badgeHtml: state.installPreset === "existing_off" ? chip("이전에 끔", "muted") : "",
-        desc: "예약을 만들지 않고 알림도 보내지 않습니다. 한도가 풀린 뒤 직접 이어서 보냅니다.",
-      },
-      {
-        id: "notify_only",
-        title: "알림만",
-        badgeHtml: state.installPreset === "fresh" ? chip("기본값", "needs") : "",
-        desc: "한도가 풀리면 알려 줍니다. 직접 이어 갈 때까지 작업은 멈춰 있습니다.",
-      },
-      {
-        id: "auto_continue",
-        title: "자동으로 계속",
-        badgeHtml: state.installPreset === "existing_on" ? chip("이전에 켬", "warn") : "",
-        desc: "Nara를 켜 두면 해제 시각 뒤 자동으로 이어서 실행합니다. 추가 요청·비용이 발생할 수 있습니다.",
-      },
-    ];
-
-    const cardsHtml = choices
-      .map((opt) =>
-        optionCard({
-          interactive: true,
-          selected: state.limitChoice === opt.id,
-          title: opt.title,
-          desc: opt.desc,
-          badgeHtml: opt.badgeHtml,
-          choiceValue: opt.id,
-        }),
-      )
-      .join("");
-
-    const noteHtml =
-      state.limitChoice === "auto_continue"
-        ? noteStrip(
-            "warn",
-            "<strong>자동 실행 비용 주의:</strong> ‘자동으로 계속’은 한도가 풀린 뒤 모델을 다시 호출하므로 추가 요청과 사용량·비용이 발생할 수 있습니다. 특정 대화만 막으려면 대화 속 한도 카드에서 ‘이번 예약만 취소’를 누르세요.",
-            "warn",
-          )
-        : noteStrip("info", "기기 알림이 꺼져 있어도 대화와 확인함에서 한도 상태를 볼 수 있습니다.");
-
-    return `${bar}${toast}
-      <section class="nla-section" data-testid="limit-policy-supported">
-        <div class="nla-section-head">
-          <div class="nla-section-head-top">
-            <h3>에이전트 세션</h3>
-            ${chip("새 서버", "good")}
-          </div>
-          <p class="nla-section-desc">기본 설정에서는 사용 한도에 닿았을 때의 동작만 고릅니다. 일시 오류 재시도는 아래 ‘고급’에서 따로 설정합니다.</p>
-        </div>
-        <div class="nla-card">
-          <div class="nla-row">
-            <div class="nla-copy">
-              <div class="nla-label">사용 한도 도달 후 동작 ${presetMeta.badge}</div>
-              <p class="nla-help">${esc(presetMeta.text)}</p>
-            </div>
-            ${chip("연결 서버 공통", "muted")}
-          </div>
-          <div class="nla-pick-grid three" role="group" aria-label="사용 한도 도달 후 동작">${cardsHtml}</div>
-          ${noteHtml}
-        </div>
-      </section>
-      <details class="nla-adv" data-testid="limit-policy-advanced"${state.advancedOpen ? " open" : ""}>
-        <summary>
-          <span class="nla-adv-left">${icon("r", 16, "nla-chev")}<span>고급 · 일시 오류 재시도</span></span>
-          ${chip("한도 후 동작과 분리", "muted")}
-        </summary>
-        <div class="nla-row">
-          <div class="nla-copy">
-            <div class="nla-label">일시적 오류 시 자동 재시도</div>
-            <p class="nla-help">서버 과부하·일시 연결 끊김에만 20초, 90초, 5분 뒤에 다시 시도합니다. 사용 한도 도달 후 알림·재개 예약에는 영향을 주지 않습니다.</p>
-          </div>
-          ${switchControl({
-            label: "일시적 오류 시 자동 재시도",
-            checked: state.transientRetry,
-            toggleKey: "transient",
-            focusId: "toggle:transient",
-          })}
-        </div>
-      </details>
-      <p class="nla-foot">${icon("info", 14)}<span>시안 로컬 상태만 바뀝니다. 실제 재개·예약·설정 저장은 일어나지 않습니다.</span></p>`;
-  };
-
   const renderLimitCard = () => {
     const scenario = state.cardLocalState || state.cardScenario;
-    const bar = toolBar([
-      [
-        {
-          label: "보기",
-          ariaLabel: "한도 시안 보기 전환",
-          items: [
-            { key: "limitView", value: "settings", label: "한도 해제 후", active: state.limitView === "settings" },
-            { key: "limitView", value: "card", label: "대화 속 한도 카드", active: state.limitView === "card" },
-          ],
-        },
-        {
-          label: "기기 알림 권한",
-          ariaLabel: "기기 알림 권한",
-          items: [
-            { key: "notifPermission", value: "granted", label: "허용", active: state.notifPermission === "granted" },
-            { key: "notifPermission", value: "denied", label: "거부", active: state.notifPermission === "denied" },
-          ],
-        },
-      ],
-      [
-        {
-          label: "카드 상태",
-          ariaLabel: "카드 상태",
-          items: [
-            { key: "cardScenario", value: "auto_scheduled", label: "자동 실행 예약됨", active: state.cardScenario === "auto_scheduled" },
-            { key: "cardScenario", value: "notify_scheduled", label: "알림만 예약됨", active: state.cardScenario === "notify_scheduled" },
-            { key: "cardScenario", value: "running", label: "이미 실행 중", active: state.cardScenario === "running" },
-            { key: "cardScenario", value: "unknown", label: "시각 미상", active: state.cardScenario === "unknown" },
-            { key: "cardScenario", value: "cancel_failed", label: "취소 실패 · 단절", active: state.cardScenario === "cancel_failed" },
-            { key: "cardScenario", value: "cancelled", label: "취소됨 (1건)", active: state.cardScenario === "cancelled" },
-            { key: "cardScenario", value: "legacy", label: "구형 서버 (#4730)", active: state.cardScenario === "legacy" },
-          ],
-        },
-      ],
-    ]);
-
     const notifBanner =
       state.notifPermission === "denied"
         ? `<div class="nla-inline-banner plain" role="status">${icon("bell", 16)}<span>${esc(deviceScopeLabel())}의 알림 권한이 거부되어도 이 한도 카드와 왼쪽 <strong>확인함</strong>에서 해제 시각과 예약 상태를 계속 볼 수 있습니다.</span></div>`
@@ -360,13 +62,13 @@
       auto_scheduled: {
         iconName: "cal",
         iconTone: "warn",
-        title: "예시 프로바이더 · 내 계정 (합성)의 사용 한도가 찼어요",
+        title: "이 계정의 사용 한도에 도달했어요",
         badge: chip("자동 실행 예약됨", "warn"),
         desc: "해제 예상 시각과 실제 자동 실행 예정 시각이 다릅니다. Nara를 켜 두면 예약 시각에 이 대화를 이어서 실행합니다.",
         rows: [
           ["한도 해제 예상 시각", "오늘 14:00 (합성)", ""],
           ["실행 예정 시각", "오늘 14:02 (합성 · 2분 여유)", "warn"],
-          ["대상 계정", "예시 프로바이더 · 내 계정 (합성)", ""],
+          ["대상 계정", "업무 계정", ""],
           ["예약 범위", "이 대화의 이번 요청 1건만", ""],
         ],
         banner: `<div class="nla-inline-banner"><span><strong>비용 주의:</strong> 자동 실행 시 추가 모델 요청과 사용량·비용이 발생할 수 있습니다.</span></div>`,
@@ -377,13 +79,13 @@
       notify_scheduled: {
         iconName: "bell",
         iconTone: "",
-        title: "예시 프로바이더 · 내 계정 (합성)의 사용 한도가 찼어요",
+        title: "이 계정의 사용 한도에 도달했어요",
         badge: chip("알림만 예약됨", "needs"),
         desc: "한도가 풀리면 알려 줍니다. 직접 이어 갈 때까지 작업은 멈춰 있습니다.",
         rows: [
           ["한도 해제 예상 시각", "오늘 14:00 (합성)", ""],
           ["알림 예정 시각", "오늘 14:01 (합성)", ""],
-          ["대상 계정", "예시 프로바이더 · 내 계정 (합성)", ""],
+          ["대상 계정", "업무 계정", ""],
           ["자동 실행", "0건 (알림만)", "muted"],
         ],
         banner: "",
@@ -400,7 +102,7 @@
         rows: [
           ["현재 상태", "재개 턴 실행 중 (예약 소비됨)", ""],
           ["시작 시각", "오늘 14:02 (합성)", ""],
-          ["대상 계정", "예시 프로바이더 · 내 계정 (합성)", ""],
+          ["대상 계정", "업무 계정", ""],
           ["취소 가능 여부", "불가 · 중단 경로 사용", "muted"],
         ],
         banner: "",
@@ -417,7 +119,7 @@
         rows: [
           ["한도 해제 예상 시각", "미상 (서버 값 없음)", "muted"],
           ["알림 · 실행 예정 시각", "예약 없음", "muted"],
-          ["대상 계정", "예시 프로바이더 · 내 계정 (합성)", ""],
+          ["대상 계정", "업무 계정", ""],
           ["직접 확인 방법", "계정 사용량 확인 후 직접 재전송", ""],
         ],
         banner: "",
@@ -434,7 +136,7 @@
         rows: [
           ["한도 해제 예상 시각", "오늘 14:00 (합성)", ""],
           ["실행 예정 시각", "오늘 14:02 (확인 필요)", "bad"],
-          ["대상 계정", "예시 프로바이더 · 내 계정 (합성)", ""],
+          ["대상 계정", "업무 계정", ""],
           ["취소 결과", "미확인 (성공 처리 안 함)", "bad"],
         ],
         banner: `<div class="nla-inline-banner bad"><span>저장 실패·연결 단절·이미 끝난 사건은 취소 성공으로 표시하지 않습니다.</span></div>`,
@@ -451,7 +153,7 @@
         rows: [
           ["한도 해제 예상 시각", "오늘 14:00 (합성)", ""],
           ["예약 상태", "취소됨 (이 대화 1건만)", "muted"],
-          ["대상 계정", "예시 프로바이더 · 내 계정 (합성)", ""],
+          ["대상 계정", "업무 계정", ""],
           ["전역 한도 설정", "변경 없음", "muted"],
         ],
         banner: "",
@@ -463,7 +165,7 @@
         iconName: "warn",
         iconTone: "muted",
         title: "예시 프로바이더의 사용 한도가 찼어요",
-        badge: chip("구형 서버 (#4730)", "muted"),
+        badge: chip("구형 서버", "muted"),
         desc: "Nara를 켜 두면 오늘 14:02(합성)에 저절로 이어서 해요. 이 서버는 ‘이번 예약만 취소’ 분리 조작을 지원하지 않습니다.",
         rows: [
           ["초기화 시각", "오늘 14:00 (합성)", ""],
@@ -482,24 +184,9 @@
 
     const data = cards[scenario] || cards.auto_scheduled;
 
-    return `${bar}${renderToast()}
+    return `${renderToast()}
       <div class="nla-chat-stack" data-testid="limit-card-preview">
-        <div class="nla-chat-head">
-          <div class="nla-chat-title-wrap">
-            <h3>결제 API 리팩터링</h3>
-            <span class="nla-chat-sub">${esc(surfaceChatLabel())} · 예시 프로바이더 · 합성</span>
-          </div>
-          ${chip("합성 대화", "muted")}
-        </div>
         ${notifBanner}
-        <div class="nla-me">결제 실패 재시도 분기를 단순화하고 테스트를 돌려줘.</div>
-        <div class="nla-say">
-          <div class="nla-say-av" aria-hidden="true">${icon("say", 14)}</div>
-          <div>
-            <div class="nla-say-nm">예시 프로바이더 (합성)</div>
-            <div class="nla-say-body">응답을 이어가던 중 사용 한도에 도달해 멈췄습니다. 아래 카드에서 해제 시각과 예약 상태를 확인하세요.</div>
-          </div>
-        </div>
         <div role="status" class="nla-recovery" data-part="note" data-testid="limit-recovery-card">
           <span class="nla-ico${data.iconTone ? ` ${data.iconTone}` : ""}" aria-hidden="true">${icon(data.iconName, 18)}</span>
           <div class="nla-recovery-main">
@@ -521,30 +208,10 @@
           <div><strong>다른 대화 영향 없음:</strong> ‘API 문서 정리’ 대화의 예약 상태는 변경되지 않습니다.</div>
           <span>예약 · 취소 결과 기준: 연결 서버</span>
         </div>
-        <div class="nla-comp-mock" aria-hidden="true">
-          <span>메시지를 입력하세요 (독립 예시)</span>
-          <span class="nla-comp-send">${icon("up", 14)}</span>
-        </div>
       </div>`;
   };
 
   const renderPermissionScope = () => {
-    const bar = toolBar([
-      [
-        {
-          label: "권한 사례",
-          ariaLabel: "권한 사례",
-          items: [
-            { key: "permScenario", value: "capped_session", label: "대화 명시값 · 상한 적용", active: state.permScenario === "capped_session" },
-            { key: "permScenario", value: "project_override", label: "프로젝트 예외 · 상속 복귀", active: state.permScenario === "project_override" },
-            { key: "permScenario", value: "pm_role", label: "관리 역할 · 읽기 전용", active: state.permScenario === "pm_role" },
-            { key: "permScenario", value: "unattended", label: "무인 실행 · 상한 제한", active: state.permScenario === "unattended" },
-            { key: "permScenario", value: "unavailable", label: "확인 불가 (단절 · 구버전)", active: state.permScenario === "unavailable" },
-          ],
-        },
-      ],
-    ]);
-
     const cases = {
       capped_session: {
         badge: chip("상한으로 낮춤", "warn"),
@@ -663,7 +330,6 @@
         const isCapped = state.permScenario === "capped_session" && id === "full";
         const badgeHtml = isCapped ? chip("실제: 자동", "warn") : active ? chip("선택값", "muted") : "";
         return optionCard({
-          interactive: false,
           selected: active,
           title,
           desc,
@@ -689,14 +355,14 @@
 
     const deviceScope = deviceScopeLabel();
 
-    return `${bar}${renderToast()}
+    return `${renderToast()}
       <section class="nla-section" data-testid="permission-scope-policy">
         <div class="nla-section-head">
           <div class="nla-section-head-top">
             <h3>선택한 권한과 실제 허용 범위</h3>
             ${current.badge}
           </div>
-          <p class="nla-section-desc">실행 직전 서버 정책 판정(POST /api/policy/evaluate)으로 요청값과 실제 적용값을 함께 보여 줍니다.</p>
+          <p class="nla-section-desc">선택한 권한과 실행할 때 적용되는 권한을 확인하세요.</p>
         </div>
         <div class="nla-card">
           <div class="nla-row stacked">
@@ -716,7 +382,7 @@
           <div class="nla-section-head-top">
             <h3>설정이 적용되는 곳</h3>
           </div>
-          <p class="nla-section-desc">항목마다 실제 적용 범위만 표시합니다. 새 범위나 저장 계층을 임의로 추가하지 않습니다.</p>
+          <p class="nla-section-desc">여러 기기에 공유하는 설정과 이 기기에만 적용하는 설정을 구분해요.</p>
         </div>
         <div class="nla-card nla-tbl-wrap">
           <table class="nla-table">
@@ -765,18 +431,9 @@
       <p class="nla-foot">${icon("info", 14)}<span>조회 전용 예시입니다. 설정 조회만으로 작업 시작·권한 확대·정책 쓰기는 0건입니다.</span></p>`;
   };
 
-  let rootEl = null;
-  let hostEl = null;
-  let fallbackCoverEl = null;
-
+  const rootEl = document.createElement("div");
   const renderIntoRoot = (restoreFocusId = "") => {
-    if (!rootEl) return;
-    rootEl.innerHTML =
-      review === "limitPolicy"
-        ? state.limitView === "card"
-          ? renderLimitCard()
-          : renderLimitSettings()
-        : renderPermissionScope();
+    rootEl.innerHTML = review === "limitCard" ? renderLimitCard() : renderPermissionScope();
     if (restoreFocusId) {
       const target = rootEl.querySelector(`[data-nla-focus="${CSS.escape(restoreFocusId)}"]`);
       if (target) target.focus({ preventScroll: true });
@@ -784,71 +441,14 @@
   };
 
   const handleInteraction = (event) => {
-    const details = event.target.closest(".nla-adv");
-    if (event.type === "toggle" && details) {
-      state.advancedOpen = details.open;
-      return;
-    }
-    if (event.type !== "click") return;
     const btn = event.target.closest("button");
     if (!btn || !rootEl || !rootEl.contains(btn)) return;
 
     const focusId = btn.dataset.nlaFocus || "";
-    const setKey = btn.dataset.nlaSet;
-    const setVal = btn.dataset.nlaVal;
-    const toggleKey = btn.dataset.nlaToggle;
     const actionKey = btn.dataset.nlaAction;
 
-    if (setKey && setVal !== undefined) {
-      if (setKey === "limitView") {
-        state.limitView = setVal;
-        state.cardLocalState = null;
-        state.notice = "";
-      } else if (setKey === "serverMode") {
-        state.serverMode = setVal;
-        state.notice = "";
-      } else if (setKey === "installPreset") {
-        state.installPreset = setVal;
-        state.limitChoice = presetDefaultChoice[setVal] || "manual";
-        state.notice = "";
-      } else if (setKey === "limitChoice") {
-        state.limitChoice = setVal;
-        state.notice = "예시 선택만 변경했습니다. 실제 설정·예약·권한은 바뀌지 않았습니다.";
-      } else if (setKey === "cardScenario") {
-        state.cardScenario = setVal;
-        state.cardLocalState = null;
-        state.notice = "";
-      } else if (setKey === "notifPermission") {
-        state.notifPermission = setVal;
-        state.notice = "";
-      } else if (setKey === "permScenario") {
-        state.permScenario = setVal;
-        state.projectOverrideCleared = false;
-        state.notice = "";
-      }
-      renderIntoRoot(focusId);
-      return;
-    }
-
-    if (toggleKey === "legacy") {
-      state.legacyAutoRetry = !state.legacyAutoRetry;
-      state.notice = "구형 결합 스위치 예시 상태만 바꿨습니다. 실제 서버 저장은 0건입니다.";
-      renderIntoRoot(focusId);
-      return;
-    }
-
-    if (toggleKey === "transient") {
-      state.transientRetry = !state.transientRetry;
-      state.notice = "고급 일시 오류 재시도 예시 상태만 바꿨습니다. 한도 후 동작은 유지됩니다.";
-      renderIntoRoot(focusId);
-      return;
-    }
-
     if (actionKey === "open_limit_settings") {
-      state.limitView = "settings";
-      state.cardLocalState = null;
-      state.notice = "";
-      renderIntoRoot("limitView:settings");
+      window.dispatchEvent(new CustomEvent("nara-limit-settings"));
       return;
     }
 
@@ -891,95 +491,11 @@
     }
   };
 
-  const ensureRoot = () => {
-    if (rootEl) return rootEl;
-    rootEl = document.createElement("div");
-    rootEl.className = "naraLimitAccessRoot";
-    rootEl.dataset.testid = `settings-review-${review}`;
-    rootEl.dataset.review = review;
-    rootEl.dataset.surface = surface;
-    rootEl.addEventListener("click", handleInteraction);
-    rootEl.addEventListener("toggle", handleInteraction, true);
-    return rootEl;
-  };
-
-  const detach = () => {
-    if (hostEl) {
-      hostEl.classList.remove("naraLimitReviewActive");
-      hostEl = null;
-    }
-    if (rootEl && rootEl.isConnected) rootEl.remove();
-    if (fallbackCoverEl && fallbackCoverEl.isConnected) fallbackCoverEl.remove();
-  };
-
-  const findHost = () => {
-    const settingsContent = document.querySelector(`.config .setpage .setcontent.${targetContentClass}`);
-    if (settingsContent) return { el: settingsContent, fallback: false };
-    if (surface === "phone") {
-      const phoneBody = document.querySelector(".phone .phonebody");
-      if (phoneBody) return { el: phoneBody, fallback: false };
-    }
-    if (screenParam === review && !document.querySelector(".config") && document.querySelector(".app")) {
-      return { el: document.body, fallback: true };
-    }
-    return null;
-  };
-
-  let syncing = false;
-  const sync = () => {
-    if (syncing) return;
-    syncing = true;
-    try {
-      const found = findHost();
-      if (!found) {
-        detach();
-        return;
-      }
-      const root = ensureRoot();
-      if (found.fallback) {
-        if (hostEl) {
-          hostEl.classList.remove("naraLimitReviewActive");
-          hostEl = null;
-        }
-        if (!fallbackCoverEl) {
-          fallbackCoverEl = document.createElement("div");
-          fallbackCoverEl.className = "nla-fallback-cover";
-          fallbackCoverEl.setAttribute("role", "main");
-        }
-        if (!fallbackCoverEl.isConnected) document.body.append(fallbackCoverEl);
-        if (root.parentElement !== fallbackCoverEl) {
-          fallbackCoverEl.replaceChildren(root);
-          renderIntoRoot();
-        }
-        return;
-      }
-
-      if (fallbackCoverEl && fallbackCoverEl.isConnected) fallbackCoverEl.remove();
-      if (hostEl && hostEl !== found.el) {
-        hostEl.classList.remove("naraLimitReviewActive");
-      }
-      hostEl = found.el;
-      hostEl.classList.add("naraLimitReviewActive");
-      if (root.parentElement !== hostEl) {
-        hostEl.append(root);
-        renderIntoRoot();
-      }
-    } finally {
-      syncing = false;
-    }
-  };
-
-  const start = () => {
-    sync();
-    const target = document.getElementById("root") || document.body;
-    if (!target) return;
-    const observer = new MutationObserver(sync);
-    observer.observe(target, { childList: true, subtree: true });
-  };
-
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", start, { once: true });
-  } else {
-    start();
-  }
-})();
+  rootEl.className = "naraLimitAccessRoot";
+  rootEl.dataset.review = review === "limitCard" ? "limitPolicy" : review;
+  rootEl.dataset.testid = "settings-review-" + rootEl.dataset.review;
+  rootEl.dataset.surface = surface;
+  rootEl.addEventListener("click", handleInteraction);
+  host.append(rootEl);
+  renderIntoRoot();
+}

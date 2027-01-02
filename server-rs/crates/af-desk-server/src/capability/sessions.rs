@@ -154,7 +154,7 @@ fn pm_work_tasks_state(probe: &ProbeCtx<'_>) -> State {
     }
 }
 
-fn stored_reservations_state(probe: &ProbeCtx<'_>) -> State {
+fn stored_records_state(probe: &ProbeCtx<'_>) -> State {
     if probe.db().is_some() && probe.data_dir_path().is_some() {
         State::Available
     } else {
@@ -166,7 +166,7 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::SessionsLimitResumePolicy,
         routes: &[],
-        state: stored_reservations_state,
+        state: stored_records_state,
     },
     Row {
         capability: Capability::SessionsLimitResetNotify,
@@ -174,7 +174,7 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Post, "/api/sessions/*/limit-resume/cancel"),
             route(Verb::Post, "/api/sessions/*/limit-resume/change"),
         ],
-        state: stored_reservations_state,
+        state: stored_records_state,
     },
     Row {
         capability: Capability::SessionsSchedules,
@@ -185,7 +185,7 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Any, "/api/sessions/*/schedule-drafts/**"),
             route(Verb::Get, "/api/session-schedules"),
         ],
-        state: stored_reservations_state,
+        state: stored_records_state,
     },
     Row {
         capability: Capability::SessionsSideChat,
@@ -199,7 +199,10 @@ pub(super) const ROWS: &[Row] = &[
     },
     Row {
         capability: Capability::SessionsHandoff,
-        routes: &[route(Verb::Post, "/api/sessions/*/handoff")],
+        routes: &[
+            route(Verb::Post, "/api/sessions/*/handoff"),
+            route(Verb::Post, "/api/sessions/*/context-handoff"),
+        ],
         state: available,
     },
     Row {
@@ -274,6 +277,11 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Any, "/api/sessions/*/work-tasks/**"),
         ],
         state: pm_work_tasks_state,
+    },
+    Row {
+        capability: Capability::SessionsAgents,
+        routes: &[route(Verb::Get, "/api/sessions/*/agents")],
+        state: stored_records_state,
     },
     Row {
         capability: Capability::SessionsCompletionChecks,

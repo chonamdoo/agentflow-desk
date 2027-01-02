@@ -163,7 +163,13 @@ fn xcrun_finds_simctl_with_timeout(xcrun: &Path, timeout: Duration) -> bool {
 }
 
 pub fn ios_input_tooling_present() -> bool {
-    cfg!(target_os = "macos") && tool_path("axe").is_file()
+    cfg!(target_os = "macos") && is_executable_file(&tool_path("axe"))
+}
+
+pub fn is_remote_automation_timeout(detail: &str) -> bool {
+    detail
+        .to_ascii_lowercase()
+        .contains("remote automation session")
 }
 
 pub fn android_adb_tooling_present() -> bool {
@@ -174,9 +180,13 @@ pub fn idb_companion_present() -> bool {
     cfg!(target_os = "macos") && is_executable_file(&tool_path("idb"))
 }
 
+pub fn ios_live_input_tooling_present() -> bool {
+    idb_companion_present() || ios_input_tooling_present()
+}
+
 pub fn prewarm_live_surface_tooling() {
     let _ = android_adb_tooling_present();
-    let _ = idb_companion_present();
+    let _ = ios_live_input_tooling_present();
     if !cfg!(target_os = "macos") {
         return;
     }

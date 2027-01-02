@@ -1,0 +1,139 @@
+.titlebar span.crumb[data-label-policy] { max-inline-size: 32%; }
+.titlebar > :is(svg, button) { flex: none; }
+[data-label-policy] {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+.row[data-row-kind] > .grow > [data-label-policy="label"],
+:is([data-label-policy="label"], [data-label-policy="value"]) {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.row [data-label-policy="preview"],
+[data-label-policy="preview"] {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  line-height: 1.45;
+}
+[data-label-policy="fixed"] {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+:is([data-label-policy="action"], [data-label-policy="body"]) {
+  white-space: normal;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+.row[data-row-kind] {
+  min-width: 0;
+  max-width: 100%;
+}
+.row[data-row-kind] > .grow,
+.naraItem > .naraName {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+.row[data-row-kind] > :is(svg, .switch, .usageIndicator, .updateIndicator),
+.select > svg {
+  flex: none;
+}
+.row:is([data-row-kind="link"], [data-row-kind="toggle"]) {
+  flex-wrap: nowrap;
+  column-gap: clamp(var(--s2u), 3cqi, var(--s3u));
+}
+.row:is([data-row-kind="link"], [data-row-kind="toggle"]) > .grow {
+  flex: 1 1 0;
+  min-inline-size: 0;
+}
+.row[data-row-lines="single"] {
+  min-block-size: max(var(--sz-row-single-min), var(--hit, 0px));
+  max-block-size: max(var(--sz-row-single-max), 1.6em + var(--s2u));
+  padding-block: var(--s1u);
+  line-height: 1.45;
+}
+.phone .row[data-row-lines="single"]:has(> .switch) {
+  min-block-size: clamp(var(--sz-row-single-min), var(--hit) + var(--s2u), var(--sz-row-single-max));
+  padding-block: var(--s0_5u);
+}
+.row[data-row-lines="detail"] > .grow:has(> [data-label-policy="preview"]) {
+  line-height: 1.45;
+}
+.row[data-row-lines="detail"]:has(> .grow > [data-label-policy="preview"]) {
+  min-block-size: var(--sz-row-single-min);
+  max-block-size: max(var(--sz-row-double-max), 4.6em + var(--s3u));
+  padding-block: var(--s2u);
+}
+.row[data-row-kind="choice"] {
+  min-block-size: var(--sz-row-single-min);
+  padding-block: var(--s2u);
+}
+.row[data-row-kind="choice"] > .grow {
+  flex: 1 1 var(--sz-label-base);
+  min-inline-size: 0;
+}
+.row[data-row-kind] > .select {
+  min-inline-size: 0;
+  max-inline-size: min(100%, var(--sz-choice-max));
+}
+.select:has(> [data-label-policy="value"]) {
+  display: inline-flex;
+  align-items: center;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  min-block-size: var(--sz-control-normal);
+  max-block-size: max(var(--sz-input-max), var(--control-hit, 0px), 1.6em + var(--s2u));
+}
+.select > [data-label-policy="value"] { flex: 1 1 auto; }
+.select > select { min-width: 0; max-width: 100%; }
+.row[data-row-kind="choice"] > .segment { min-inline-size: 0; max-inline-size: 100%; }
+.usageIndicator { white-space: nowrap; }
+.naraItem[data-row-kind="link"] { flex-wrap: nowrap; }
+.naraItem[data-row-lines="single"] {
+  min-height: max(var(--sz-row-single-min), var(--control-hit, 0px));
+  max-height: max(var(--sz-row-single-max), 1.6em + var(--s2u));
+  padding-block: var(--s1u);
+}
+.naraItem > .naraName { grid-template-columns: minmax(0, 1fr); }
+.naraItem[data-row-kind="link"] > .naraName { flex: 1 1 0; }
+.naraItem[data-row-kind="link"] > :is(svg, img) { flex: none; }
+@container (width < 490px) {
+  .setcontent .row[data-row-kind="choice"] {
+    flex-wrap: wrap;
+    gap: var(--s2u);
+  }
+  .setcontent .row[data-row-kind="choice"] > .grow { flex: 1 1 var(--sz-label-base); }
+  .setcontent .row[data-row-kind="choice"]:has(small) > .grow { flex-basis: 100%; }
+  .setcontent .row[data-row-kind="choice"]:has(> .select[data-compact]) > .grow { flex-basis: 0; }
+  .setcontent .row[data-row-kind="choice"] > .select {
+    flex: 0 1 auto;
+    max-width: 100%;
+    margin-inline-start: auto;
+  }
+}
+.statusListButton,
+.flowContent .unit > .statusListButton {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  column-gap: var(--s2u);
+  min-height: var(--control-hit, var(--sz-control-md));
+  max-height: var(--sz-button-hit-max);
+  text-align: start;
+}
+.statusListButton [data-label-policy="label"] {
+  flex: 1;
+}
+
+.settingGroup { min-inline-size:0; width:100%; }
+.settingGroup > .row:not([data-row-lines="single"]) { padding-inline:var(--s4u); }
+.settingGroup > .row:not(:only-child) { box-shadow:none; }
+.settingGroup > .row > :is(small,svg):not(.grow) { flex:none; }

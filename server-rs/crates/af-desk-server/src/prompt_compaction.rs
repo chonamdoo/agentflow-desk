@@ -597,6 +597,23 @@ impl StructuredCheckpoint {
     }
 }
 
+pub fn sanitize_context_handoff_note(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .filter(|c| !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{061c}'))
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let truncated: String = trimmed.chars().take(4_000).collect();
+    let neutralized = neutralize_prose_tokens(&truncated);
+    let redacted = RedactedText::redact(&neutralized).into_inner();
+    let final_trimmed = redacted.trim();
+    (!final_trimmed.is_empty()).then(|| final_trimmed.to_string())
+}
+
 pub fn sanitize_compact_focus_for_handoff(raw: &str) -> Option<String> {
     let cleaned = af_desk_db::write_sessions::sanitize_compact_focus(raw)
         .ok()

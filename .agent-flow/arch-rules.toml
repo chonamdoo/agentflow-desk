@@ -588,3 +588,89 @@ remove_when = "AI 작성 PR의 소스 grep·상수 자기비교 시험이 세 �
 [rules.fixtures]
 positive = ".agent-flow/checks/fixtures/no-test-source-antipattern/positive"
 negative = ".agent-flow/checks/fixtures/no-test-source-antipattern/negative"
+
+[[rules]]
+id = "workflow-trial-no-live-dispatch-or-af"
+kind = "graph_adapter"
+mode = "blocking"
+enabled = true
+description = "U18 workflow_trial 모듈은 운영 발송, 외부 커넥터, 라이브 워크플로 실행기 및 af 위임 모듈에 전이적으로도 의존하지 않고 별칭 크레이트 직접 우회를 차단한다 (#5286)"
+command = [".agent-flow/checks/rust-module-graph.sh"]
+timeout_sec = 30
+graph_policy = "layer_deny"
+from_modules = [
+    "af_desk_server::workflow_trial",
+    "af_desk_server::workflow_trial::*",
+]
+deny_targets = [
+    "af_desk_server::features::af_cli",
+    "af_desk_server::features::af_cli::*",
+    "af_desk_server::send_execute",
+    "af_desk_server::send_execute::*",
+    "af_desk_server::routes_batch3::outbound_delivery",
+    "af_desk_server::routes_batch3::outbound_delivery::*",
+    "af_desk_server::personal_connections",
+    "af_desk_server::personal_connections::*",
+    "af_desk_server::routes_batch3::channels_connectors",
+    "af_desk_server::routes_batch3::channels_connectors::*",
+    "af_desk_server::routes_batch3::connectors_runtime",
+    "af_desk_server::routes_batch3::connectors_runtime::*",
+    "af_desk_server::routes_batch3::channels_ops",
+    "af_desk_server::routes_batch3::channels_ops::*",
+    "af_desk_server::workflow_runtime::executor",
+    "af_desk_server::workflow_runtime::executor::*",
+    "af_desk_server::workflow_runtime::triggers",
+    "af_desk_server::workflow_runtime::triggers::*",
+    "af_desk_server::workflow_runtime::watch_poller",
+    "af_desk_server::workflow_runtime::watch_poller::*",
+    "af_desk_server::workflow_runtime::webhook_wake",
+    "af_desk_server::workflow_runtime::webhook_wake::*",
+    "af_desk_server::workflow_runtime::telegram_receive",
+    "af_desk_server::workflow_runtime::telegram_receive::*",
+    "af_desk_bots",
+    "af_desk_bots::*",
+    "af_desk_routes",
+    "af_desk_routes::*",
+    "af_desk_factory",
+    "af_desk_factory::*",
+    "af_desk_providers",
+    "af_desk_providers::*",
+    "af_desk_sessions",
+    "af_desk_sessions::*",
+    "af_desk_direct_api",
+    "af_desk_direct_api::*",
+    "af_desk_qa_browser",
+    "af_desk_qa_browser::*",
+]
+transitive = true
+origin = "issue-5286"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/workflow-trial-no-live-dispatch-or-af/positive"
+negative = ".agent-flow/checks/fixtures/workflow-trial-no-live-dispatch-or-af/negative"
+
+[[rules]]
+id = "workflow-trial-no-direct-af-exec"
+kind = "graph_adapter"
+mode = "blocking"
+enabled = true
+description = "U18 workflow_trial 모듈은 af_exec 및 af_desk_core를 직접 import하지 않는다 (skill_mcp·providers·direct_api 전이 오탐 방지 분리, #5286)"
+command = [".agent-flow/checks/rust-module-graph.sh"]
+timeout_sec = 30
+graph_policy = "layer_deny"
+from_modules = [
+    "af_desk_server::workflow_trial",
+    "af_desk_server::workflow_trial::*",
+]
+deny_targets = [
+    "af_desk_server::af_exec",
+    "af_desk_server::af_exec::*",
+    "af_desk_core",
+    "af_desk_core::*",
+]
+transitive = false
+origin = "issue-5286"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/workflow-trial-no-direct-af-exec/positive"
+negative = ".agent-flow/checks/fixtures/workflow-trial-no-direct-af-exec/negative"

@@ -1,31 +1,7 @@
-(() => {
-  const CSS_HREF = "settings-about.css";
+function mountAboutDetails(host, { review, navigate }) {
   const LOGO_SRC = "../../../design/ui/agentflow/icons/web/favicon.svg";
-  const REVIEW_KEYS = new Set(["aboutVersions", "aboutHelp"]);
-  const SEARCH_KEYWORDS = "정보 버전 오픈소스 고지 라이선스 개인정보 진단 도움말 기타 about notices";
-
-  const ensureStylesheet = () => {
-    const existing = [...document.querySelectorAll('link[rel="stylesheet"]')].some(link => {
-      const href = link.getAttribute("href") || "";
-      return href === CSS_HREF || href.endsWith(`/${CSS_HREF}`);
-    });
-    if (existing) return;
-    const link = document.createElement("link");
-    link.rel = "stylesheet";
-    link.href = CSS_HREF;
-    const firstStyle = document.head.querySelector("style");
-    if (firstStyle) document.head.insertBefore(link, firstStyle);
-    else document.head.append(link);
-  };
-
-  const params = new URLSearchParams(window.naraParams || location.search);
-  const rawScreen = params.get("screen") || "";
-  const rawReview = params.get("settingsReview") || "";
-  const entryKey = REVIEW_KEYS.has(rawReview)
-    ? rawReview
-    : REVIEW_KEYS.has(rawScreen)
-      ? rawScreen
-      : "";
+  const params = urlParams;
+  const entryKey = review;
   const phoneKind = params.get("phone") || "";
   const isPhone = Boolean(phoneKind);
   const isWeb = params.get("web") === "1" || phoneKind === "web";
@@ -283,14 +259,6 @@
   };
 
   let panelEl = null;
-  let savedReactHeading = "";
-  let savedPhoneHeading = "";
-  let dimmedReactNavBtn = null;
-  let autoOpenTried = false;
-  let dialogSeenOnce = false;
-  let syncing = false;
-  let observer = null;
-
   const getPlatformMeta = sc => {
     if (state.platform === "web") {
       return {
@@ -410,13 +378,6 @@
       sub: `${item.detail} · 확인: ${item.checked}`,
       action: pill(item.badge, tone),
     });
-  };
-
-  const renderScenarioBar = () => {
-    const buttons = Object.entries(SCENARIOS)
-      .map(([key, sc]) => `<button type="button" class="naraAboutChipBtn" data-about-scenario="${esc(key)}" aria-pressed="${String(state.scenario === key)}">${esc(sc.label)}</button>`)
-      .join("");
-    return `<div class="naraAboutBar" role="group" aria-label="상황 예시"><div class="naraAboutBarGroup"><span class="naraAboutBarLabel">상황</span>${buttons}</div></div>`;
   };
 
   const renderSubHead = () => {
@@ -841,58 +802,15 @@
     safety: renderSafety,
   };
 
-  const openExistingUpdates = () => {
-    const openEvent = new CustomEvent("nara-settings-open-updates", {
-      cancelable: true,
-      detail: { source: window, platform: state.platform, scenario: state.scenario },
-    });
-    window.dispatchEvent(openEvent);
-    if (openEvent.defaultPrevented) return;
-
-    const desktopUpdatesBtn = [...document.querySelectorAll("dialog.config .settingsnav .settingscroll button")].find(
-      btn => btn.dataset.naraAboutNav !== "1" && (btn.textContent || "").trim().startsWith("업데이트"),
-    );
-    if (desktopUpdatesBtn) {
-      deactivateAbout(desktopUpdatesBtn);
-      desktopUpdatesBtn.click();
-      return;
-    }
-
-    const phoneUpdatesBtn = [...document.querySelectorAll(".phoneMain .mobilelist button")].find(
-      btn => btn.dataset.naraAboutPhoneNav !== "1" && (btn.textContent || "").trim().startsWith("업데이트"),
-    );
-    if (phoneUpdatesBtn) {
-      deactivateAbout();
-      phoneUpdatesBtn.click();
-      return;
-    }
-
-    state.actionLog = "기존 업데이트 화면으로 이동 요청을 보냈습니다.";
-    renderPanel("keep", "#nara-about-go-updates");
-  };
-
   const ensurePanel = () => {
     if (panelEl) return panelEl;
     panelEl = document.createElement("div");
-    panelEl.className = isPhone ? "naraAboutPanel naraAboutPhone" : "setcontent naraAboutPanel";
+    panelEl.className = isPhone ? "naraAboutPanel naraAboutPhone" : "naraAboutPanel";
     panelEl.dataset.testid = "settings-about-panel";
 
     panelEl.addEventListener("click", event => {
-      const scenarioBtn = event.target.closest("[data-about-scenario]");
-      if (scenarioBtn) {
-        const nextScenario = scenarioBtn.dataset.aboutScenario;
-        if (Object.hasOwn(SCENARIOS, nextScenario)) {
-          state.scenario = nextScenario;
-          state.actionLog = `상황 예시를 “${SCENARIOS[nextScenario].label}”(으)로 전환했습니다. 실제 변경 0건.`;
-          if (nextScenario.startsWith("notice_")) state.view = "notices";
-          else if (state.view === "notices" && entryKey !== "aboutHelp") state.view = "about";
-          renderPanel("keep", `[data-about-scenario="${CSS.escape(nextScenario)}"]`);
-        }
-        return;
-      }
-
       if (event.target.closest("[data-about-open-updates]")) {
-        openExistingUpdates();
+        navigate("updates");
         return;
       }
 
@@ -1002,39 +920,6 @@
     if (clearBtn) clearBtn.hidden = !state.noticeQuery;
   };
 
-  const syncModalHeading = () => {
-    const topTitle = HEADINGS.about;
-    const dialog = document.querySelector("dialog.config");
-    if (dialog) {
-      const h2 = dialog.querySelector(".setpage > .modalhead h2");
-      if (h2) {
-        if (state.active) {
-          if (!savedReactHeading && h2.textContent !== topTitle) {
-            savedReactHeading = h2.textContent || "";
-          }
-          if (h2.textContent !== topTitle) h2.textContent = topTitle;
-        } else if (savedReactHeading) {
-          h2.textContent = savedReactHeading;
-          savedReactHeading = "";
-        }
-      }
-    }
-    if (isPhone) {
-      const phoneTitle = document.querySelector(".phoneMain > .phoneheader :is(h2, b, strong)");
-      if (phoneTitle) {
-        if (state.active) {
-          if (!savedPhoneHeading && phoneTitle.textContent !== topTitle) {
-            savedPhoneHeading = phoneTitle.textContent || "";
-          }
-          if (phoneTitle.textContent !== topTitle) phoneTitle.textContent = topTitle;
-        } else if (savedPhoneHeading) {
-          phoneTitle.textContent = savedPhoneHeading;
-          savedPhoneHeading = "";
-        }
-      }
-    }
-  };
-
   const captureFocusSelector = panel => {
     const active = document.activeElement;
     if (!active || !panel.contains(active)) return "";
@@ -1067,9 +952,8 @@
     const panel = ensurePanel();
     const scrollTop = panel.scrollTop;
     const prevSelector = captureFocusSelector(panel);
-    panel.innerHTML = `<div class="naraAboutDetail" data-about-view="${esc(state.view)}" tabindex="-1">${renderScenarioBar()}${renderSubHead()}${VIEWS[state.view]()}</div>`;
+    panel.innerHTML = `<div class="naraAboutDetail" data-about-view="${esc(state.view)}" tabindex="-1">${renderSubHead()}${VIEWS[state.view]()}</div>`;
     panel.scrollTop = focusMode === "heading" ? 0 : scrollTop;
-    syncModalHeading();
     if (focusMode === "heading") {
       const heading = panel.querySelector("[data-about-heading]") || panel.querySelector(".naraAboutDetail");
       heading?.focus({ preventScroll: true });
@@ -1090,251 +974,14 @@
     renderPanel("return");
   };
 
-  const activateAbout = (viewName = "about") => {
-    state.active = true;
-    state.view = Object.hasOwn(VIEWS, viewName) ? viewName : "about";
-    const dialog = document.querySelector("dialog.config");
-    if (dialog) dialog.classList.remove("showMenu");
-    syncDesktopShell();
-    syncPhoneShell();
-    renderPanel("heading");
+  const back = event => {
+    if (event.key !== "Escape" || state.view === "about") return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    backToAbout("정보 화면으로 돌아왔어요.");
   };
-
-  const deactivateAbout = clickedReactBtn => {
-    if (!state.active) return;
-    state.active = false;
-    if (clickedReactBtn) {
-      if (clickedReactBtn === dimmedReactNavBtn) {
-        clickedReactBtn.classList.add("on");
-      }
-      dimmedReactNavBtn = null;
-    } else if (dimmedReactNavBtn && dimmedReactNavBtn.isConnected) {
-      dimmedReactNavBtn.classList.add("on");
-      dimmedReactNavBtn = null;
-    }
-    syncDesktopShell();
-    syncPhoneShell();
-  };
-
-  const ensureDesktopNavItem = dialog => {
-    const nav = dialog.querySelector(".settingsnav");
-    const scroll = nav?.querySelector(".settingscroll");
-    if (!scroll) return;
-
-    const searchInput = nav.querySelector(".search input");
-    const query = (searchInput?.value || "").trim().toLowerCase();
-    const matchesSearch = !query || SEARCH_KEYWORDS.toLowerCase().includes(query);
-
-    const realEtcGroup = [...scroll.children].find(node => {
-      if (node.dataset.naraAboutGroup === "1") return false;
-      const cap = node.querySelector(":scope > .caption");
-      return cap && cap.textContent.trim() === "기타";
-    });
-    const syntheticGroup = scroll.querySelector('[data-nara-about-group="1"]');
-    let aboutBtn = scroll.querySelector('[data-nara-about-nav="1"]');
-
-    if (realEtcGroup && syntheticGroup) {
-      if (aboutBtn && aboutBtn.parentElement === syntheticGroup) {
-        realEtcGroup.append(aboutBtn);
-      }
-      syntheticGroup.remove();
-    }
-
-    if (!aboutBtn && matchesSearch) {
-      let targetGroup = realEtcGroup || syntheticGroup;
-      if (!targetGroup) {
-        targetGroup = document.createElement("div");
-        targetGroup.dataset.naraAboutGroup = "1";
-        const cap = document.createElement("div");
-        cap.className = "caption";
-        cap.textContent = "기타";
-        targetGroup.append(cap);
-        scroll.append(targetGroup);
-      }
-      aboutBtn = document.createElement("button");
-      aboutBtn.type = "button";
-      aboutBtn.dataset.naraAboutNav = "1";
-      aboutBtn.dataset.testid = "settings-nav-about";
-      aboutBtn.innerHTML = `${getIcon("info", 16)}정보`;
-      aboutBtn.addEventListener("click", () => activateAbout("about"));
-      targetGroup.append(aboutBtn);
-    }
-
-    if (aboutBtn) {
-      aboutBtn.hidden = !matchesSearch;
-      const currentSynthetic = aboutBtn.closest('[data-nara-about-group="1"]');
-      if (currentSynthetic) currentSynthetic.hidden = !matchesSearch;
-      const emptyMsg = scroll.querySelector(":scope > small");
-      if (emptyMsg) emptyMsg.hidden = matchesSearch && Boolean(query);
-    }
-
-    if (!scroll.dataset.naraAboutBound) {
-      scroll.dataset.naraAboutBound = "1";
-      scroll.addEventListener("click", event => {
-        const btn = event.target.closest("button");
-        if (!btn || btn.dataset.naraAboutNav === "1") return;
-        deactivateAbout(btn);
-      });
-    }
-
-    scroll.querySelectorAll("button").forEach(btn => {
-      if (btn.dataset.naraAboutNav === "1") {
-        btn.classList.toggle("on", state.active);
-        if (state.active) btn.setAttribute("aria-current", "page");
-        else btn.removeAttribute("aria-current");
-      } else if (state.active) {
-        if (btn.classList.contains("on")) {
-          dimmedReactNavBtn = btn;
-          btn.classList.remove("on");
-        }
-      }
-    });
-  };
-
-  const syncDesktopShell = () => {
-    const dialog = document.querySelector("dialog.config");
-    if (!dialog) {
-      if (dialogSeenOnce) {
-        state.active = false;
-        savedReactHeading = "";
-        dimmedReactNavBtn = null;
-        return;
-      }
-      if (entryKey && !isPhone && !autoOpenTried) {
-        const settingsBtn = [...document.querySelectorAll(".sidebar footer button, .sidebar button")].find(
-          btn => (btn.textContent || "").trim().startsWith("설정"),
-        );
-        if (settingsBtn) {
-          autoOpenTried = true;
-          settingsBtn.click();
-        }
-      }
-      return;
-    }
-
-    dialogSeenOnce = true;
-    autoOpenTried = true;
-    ensureDesktopNavItem(dialog);
-
-    const setpage = dialog.querySelector(".setpage");
-    if (!setpage) return;
-    const reactContent = [...setpage.children].find(
-      node => node.classList.contains("setcontent") && !node.classList.contains("naraAboutPanel"),
-    );
-    const panel = ensurePanel();
-
-    if (state.active) {
-      if (reactContent) reactContent.hidden = true;
-      if (panel.parentElement !== setpage) setpage.append(panel);
-      panel.hidden = false;
-      if (!panel.firstChild) renderPanel();
-      else syncModalHeading();
-    } else {
-      if (reactContent) reactContent.hidden = false;
-      panel.hidden = true;
-      syncModalHeading();
-    }
-  };
-
-  const syncPhoneShell = () => {
-    if (!isPhone) return;
-    const phoneMain = document.querySelector(".phoneMain");
-    const phoneBody = phoneMain?.querySelector(":scope > .phonebody");
-    if (!phoneBody) return;
-
-    const mobileList = phoneBody.querySelector(":scope > .mobilelist");
-    const phoneTitleNode = phoneMain.querySelector(":scope > .phoneheader :is(h2, b, strong)");
-    const isPrefsScreen =
-      (phoneTitleNode && phoneTitleNode.textContent.trim() === "설정") ||
-      Boolean(mobileList && [...mobileList.querySelectorAll("b")].some(node => node.textContent.trim() === "업데이트"));
-    if (mobileList && isPrefsScreen && !mobileList.querySelector('[data-nara-about-phone-nav="1"]')) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "row";
-      btn.dataset.naraAboutPhoneNav = "1";
-      btn.dataset.testid = "phone-settings-nav-about";
-      btn.innerHTML = `${getIcon("info", 18)}<span><b>정보</b></span>`;
-      btn.addEventListener("click", () => activateAbout("about"));
-      mobileList.append(btn);
-    }
-
-    const panel = ensurePanel();
-    const headerBack = phoneMain.querySelector(":scope > .phoneheader button");
-    if (headerBack && !headerBack.dataset.naraAboutBackBound) {
-      headerBack.dataset.naraAboutBackBound = "1";
-      headerBack.addEventListener(
-        "click",
-        event => {
-          if (!state.active) return;
-          if (state.view !== "about") {
-            event.preventDefault();
-            event.stopImmediatePropagation();
-            backToAbout("정보 화면으로 돌아왔습니다.");
-          } else {
-            event.preventDefault();
-            event.stopImmediatePropagation();
-            deactivateAbout();
-          }
-        },
-        true,
-      );
-    }
-
-    if (state.active) {
-      [...phoneBody.children].forEach(child => {
-        if (child !== panel) child.hidden = true;
-      });
-      if (panel.parentElement !== phoneBody) phoneBody.append(panel);
-      panel.hidden = false;
-      if (!panel.firstChild) renderPanel();
-      else syncModalHeading();
-    } else {
-      panel.hidden = true;
-      [...phoneBody.children].forEach(child => {
-        if (child !== panel) child.hidden = false;
-      });
-      syncModalHeading();
-    }
-  };
-
-  const syncAll = () => {
-    if (syncing) return;
-    syncing = true;
-    try {
-      ensureStylesheet();
-      syncDesktopShell();
-      syncPhoneShell();
-    } finally {
-      syncing = false;
-    }
-  };
-
-  addEventListener(
-    "keydown",
-    event => {
-      if (!state.active || event.key !== "Escape") return;
-      const canStepBack = state.view !== "about" && !(entryKey === "aboutHelp" && state.view === "notices");
-      if (canStepBack) {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        backToAbout("정보 화면으로 돌아왔습니다.");
-      }
-    },
-    true,
-  );
-
-  const boot = () => {
-    ensureStylesheet();
-    syncAll();
-    observer = new MutationObserver(() => {
-      queueMicrotask(syncAll);
-    });
-    observer.observe(document.body, { childList: true, subtree: true });
-  };
-
-  if (document.readyState === "loading") {
-    addEventListener("DOMContentLoaded", boot, { once: true });
-  } else {
-    boot();
-  }
-})();
+  host.append(ensurePanel());
+  renderPanel();
+  window.addEventListener("keydown", back, true);
+  return () => window.removeEventListener("keydown", back, true);
+}

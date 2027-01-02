@@ -46,7 +46,7 @@ fn owner_required(ctx: &Batch3Context<'_>) -> Reply {
     )
 }
 
-async fn may_see(ctx: &Batch3Context<'_>, session_id: &str) -> Result<bool, Box<Reply>> {
+pub(super) async fn may_see(ctx: &Batch3Context<'_>, session_id: &str) -> Result<bool, Box<Reply>> {
     let scope = crate::routes_batch3::recall_scope_for_request(ctx)
         .map_err(|err| Box::new(err.into_response(ctx.csp_host, ctx.skip_csp)))?;
     let id = session_id.to_string();
@@ -79,7 +79,7 @@ fn not_found(ctx: &Batch3Context<'_>, code: &'static str, message: &str) -> Repl
     ctx.err(StatusCode::NOT_FOUND, code, message)
 }
 
-fn no_session(ctx: &Batch3Context<'_>, id: &str) -> Reply {
+pub(super) fn no_session(ctx: &Batch3Context<'_>, id: &str) -> Reply {
     not_found(ctx, "session_not_found", &format!("No such session {id}"))
 }
 

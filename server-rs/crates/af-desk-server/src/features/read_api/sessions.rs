@@ -54,6 +54,7 @@ fn with_limit_resume(
     db: &DeskDb,
     data_dir: &Path,
     session: &SessionRecord,
+    is_owner: bool,
 ) -> Result<Value, DbError> {
     let mut detail = serde_json::to_value(session)?;
     crate::policy_shadow::enrich_session_host_login_in_use_on_db(db, session, &mut detail);
@@ -62,6 +63,7 @@ fn with_limit_resume(
     if !views.limit_notification.is_null() {
         detail["limitNotification"] = views.limit_notification;
     }
+    db.enrich_session_value_context_handoff(&session.id, &mut detail, is_owner)?;
     crate::session_cli_process::StopState::of(&db.list_stopping_cli_processes(&session.id)?)
         .describe(&mut detail);
     Ok(detail)
@@ -147,6 +149,7 @@ async fn work_tasks_view(
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
     let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
     if path == "/sessions" {
+        let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
         let q = parse_query_map(ctx.raw_query);
         let project_id = q.get("projectId").cloned();
         let role = q.get("role").cloned();
@@ -204,6 +207,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     .map(|s| (s.id.as_str(), s.provider.as_str(), s.account_id.as_deref())),
                 &mut list,
             );
+            db.enrich_sessions_array_context_handoff(&mut list, is_owner)?;
             Ok(list)
         })
         .await;
@@ -219,6 +223,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     }
 
     if path == "/sessions/resumable" {
+        let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
         let res = run_db(ctx.db, move |db| {
             let registry = Registry::aliases(db)?;
             let mut sessions = db.list_resumable_sessions(
@@ -238,6 +243,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     .map(|s| (s.id.as_str(), s.provider.as_str(), s.account_id.as_deref())),
                 &mut list,
             );
+            db.enrich_sessions_array_context_handoff(&mut list, is_owner)?;
             Ok(list)
         })
         .await;
@@ -274,6 +280,11 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     crate::utility_model::normalize_legacy_utility_followups(std::slice::from_mut(
                         &mut rec.item,
                     ));
+                    if !is_owner {
+                        af_desk_db::context_handoff::redact_context_handoff_item_for_non_owner(
+                            &mut rec.item,
+                        );
+                    }
                 }
                 let attached_control = subagent_control.as_ref().is_some_and(|ctrl| {
                     ctrl.coordinator.enrich_items_for_http(
@@ -295,7 +306,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     &mut detail.session,
                 );
                 aliases.session(&mut detail.session);
-                let session = with_limit_resume(db, &data_dir, &detail.session)?;
+                let session = with_limit_resume(db, &data_dir, &detail.session, is_owner)?;
                 let queued_messages = crate::held_queue::shape_queued_messages_json(
                     &detail.queued_messages,
                     is_owner,
@@ -339,6 +350,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let data_dir = ctx.data_dir.to_path_buf();
             let subagent_control = ctx.subagent_control.clone();
             let actor = ctx.actor.to_string();
+            let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
                 let invalid = || DbError::InvalidInput {
                     code: "invalid_query",
@@ -393,12 +405,22 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     crate::utility_model::normalize_legacy_utility_followups(std::slice::from_mut(
                         &mut rec.item,
                     ));
+                    if !is_owner {
+                        af_desk_db::context_handoff::redact_context_handoff_item_for_non_owner(
+                            &mut rec.item,
+                        );
+                    }
                 }
                 if let Some(focused) = snapshot.focused.as_mut() {
                     for rec in &mut focused.items {
                         crate::utility_model::normalize_legacy_utility_followups(
                             std::slice::from_mut(&mut rec.item),
                         );
+                        if !is_owner {
+                            af_desk_db::context_handoff::redact_context_handoff_item_for_non_owner(
+                                &mut rec.item,
+                            );
+                        }
                     }
                 }
                 let mut attached_control = false;
@@ -440,7 +462,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     &mut snapshot.session,
                 );
                 aliases.session(&mut snapshot.session);
-                let session = with_limit_resume(db, &data_dir, &snapshot.session)?;
+                let session = with_limit_resume(db, &data_dir, &snapshot.session, is_owner)?;
                 let turn_timing = crate::turn_budget_diagnostics::compute_session_turn_timing_on_db(
                     db,
                     &snapshot.session.id,
@@ -486,6 +508,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         }
         Some("export") => {
             let data_dir = ctx.data_dir.to_path_buf();
+            let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
                 let mut detail = db.session_detail(&id)?;
                 crate::policy_shadow::populate_session_effective_autonomy_on_db(
@@ -498,6 +521,11 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     crate::utility_model::normalize_legacy_utility_followups(std::slice::from_mut(
                         &mut rec.item,
                     ));
+                    if !is_owner {
+                        af_desk_db::context_handoff::redact_context_handoff_item_for_non_owner(
+                            &mut rec.item,
+                        );
+                    }
                 }
                 Ok(
                     crate::features::read_api::session_export::build_session_export_payload(
@@ -711,10 +739,18 @@ async fn handle_nested_thread_or_item(
         let tid = thread_id.to_string();
         let data_dir = ctx.data_dir.to_path_buf();
         let subagent_control = ctx.subagent_control.clone();
+        let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
         let res = run_db(ctx.db, move |db| {
             let session = db.get_session(&sid)?;
             session.validate_wire_role()?;
             let mut page = db.list_thread_items(&sid, &tid, limit, offset)?;
+            if !is_owner {
+                for rec in &mut page.items {
+                    af_desk_db::context_handoff::redact_context_handoff_item_for_non_owner(
+                        &mut rec.item,
+                    );
+                }
+            }
             let attached_control = if let Some(ctrl) = subagent_control.as_ref() {
                 let aliases = Registry::aliases(db)?;
                 let threads = db.list_threads(&sid)?;

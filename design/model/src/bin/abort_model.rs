@@ -20,6 +20,8 @@ mod team_stop;
 mod web_stop;
 #[path = "abort_model/workflow_cancel_abort.rs"]
 mod workflow_cancel_abort;
+#[path = "abort_model/workflow_trial_stop.rs"]
+mod workflow_trial_stop;
 
 use std::collections::BTreeSet;
 use std::process::ExitCode;
@@ -4507,6 +4509,8 @@ fn main() -> ExitCode {
     allok &= stop_check::check(tr);
     println!();
     allok &= workflow_cancel_abort::check(tr);
+    println!();
+    allok &= workflow_trial_stop::check(tr);
     println!();
     println!(
         "결과: {}",

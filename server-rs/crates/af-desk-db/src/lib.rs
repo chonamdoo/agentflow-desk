@@ -27,6 +27,7 @@ pub mod channel_pairings;
 pub mod channel_tickets;
 pub mod completion_checks;
 pub mod connectors;
+pub mod context_handoff;
 pub mod conversation_quotes;
 pub mod conversation_recall;
 pub mod decision_metrics;

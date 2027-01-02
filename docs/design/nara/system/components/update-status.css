@@ -1,0 +1,212 @@
+.releaseDot {
+  display: inline-block;
+  flex: none;
+  width: var(--sz-status-dot);
+  height: var(--sz-status-dot);
+  background: var(--blue);
+  border-radius: var(--r-pill);
+  align-self: center;
+  margin-inline-start: var(--s0_5u);
+}
+.settingsnav button .releaseDot {
+  margin-inline-start: auto;
+  margin-inline-end: var(--s1u);
+}
+.releaseCenter {
+  max-width: var(--sz-notice-max-width);
+  margin: 0 auto;
+  color: var(--fg);
+  font-size: var(--t3);
+  container-type: inline-size;
+  padding: 0 0 18px;
+  overflow-wrap: anywhere;
+}
+.releaseCenter small,
+.releaseCenter p {
+  display: block;
+  color: var(--fg3);
+  font-size: var(--t2);
+  font-weight: 400;
+  line-height: 1.55;
+  margin: 0;
+}
+.releaseCenter h3 {
+  font-size: var(--t3);
+  font-weight: 600;
+  margin: 0 0 10px;
+}
+.releaseGroup,
+.releaseHead,
+.releaseButtons,
+.releaseLine {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.releaseHead,
+.releaseGroup {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.releaseHead {
+  margin-bottom: 24px;
+  min-height: 34px;
+}
+.releaseGroup {
+  margin: 26px 0 10px;
+}
+.releaseGroup h3 {
+  margin: 0;
+}
+.releaseHead button,
+.releaseButtons button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--t2);
+  border-radius: var(--r2);
+  padding: 7px 12px;
+  min-height: 34px;
+}
+.releaseRows {
+  background: var(--s1);
+  border-radius: var(--r3);
+  padding: 0 16px;
+}
+.releaseItem + .releaseItem {
+  border-top: 1px solid var(--line);
+}
+.releaseLine {
+  width: 100%;
+  text-align: start;
+  padding: 12px 0;
+  min-height: 68px;
+  gap: 13px;
+}
+.releaseLine b {
+  font-weight: 550;
+  line-height: 1.5;
+  display: block;
+}
+.releaseLine > svg {
+  color: var(--fg3);
+  flex: none;
+}
+.releaseState {
+  color: var(--fg3);
+  font-size: var(--t2);
+  flex: none;
+}
+.releaseNew {
+  color: var(--blue);
+  font-weight: 550;
+}
+.releaseBody {
+  padding: 0 0 15px 37px;
+}
+.releaseAsk {
+  padding-top: 15px;
+}
+.releaseAsk b {
+  display: block;
+  margin-bottom: 4px;
+}
+.releaseButtons {
+  justify-content: flex-end;
+  margin-top: 13px;
+  flex-wrap: wrap;
+}
+.releaseButtons button:first-child {
+  color: var(--fg2);
+}
+.releaseCenter .releaseFoot {
+  margin: 12px 2px;
+}
+.releaseCenter button:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 1px;
+}
+.phone .releaseCenter {
+  padding: 14px 16px 28px;
+}
+.phone .releaseCenter button {
+  min-height: 48px;
+}
+.phone .releaseHead {
+  margin-bottom: 18px;
+}
+.phone .releaseLine b,
+.phone .releaseCenter h3 {
+  font-size: var(--t4);
+}
+.releaseLine .grow {
+  flex: 1;
+  min-width: 0;
+}
+@container (max-width: 355px) {
+  .releaseRows {
+    padding: 0 12px;
+  }
+  .releaseLine {
+    gap: 9px;
+  }
+  .releaseBody {
+    padding-left: 0;
+  }
+  .releaseLine small,
+  .releaseState {
+    font-size: var(--t1);
+  }
+  .releaseHead {
+    gap: 6px;
+  }
+  .releaseHead button {
+    padding: 6px 9px;
+  }
+  .releaseHead small {
+    font-size: var(--t1);
+  }
+}
+@container (max-width: 290px) {
+  .releaseLine {
+    display: grid;
+    grid-template-columns: 24px minmax(0, 1fr) 16px;
+    row-gap: 0;
+  }
+  .releaseState {
+    grid-column: 2;
+  }
+  .releaseLine > svg {
+    grid-column: 3;
+    grid-row: 1 / 3;
+  }
+  .releaseHead {
+    align-items: start;
+  }
+  .releaseGroup {
+    margin-top: 18px;
+  }
+}
+.releaseCenter {
+  width: 100%;
+}
+.phonebody > .releaseCenter {
+  width: 100%;
+  align-self: stretch;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.releasePrefs {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 44px;
+  gap: 10px;
+  margin: 18px 2px 0;
+  font-size: var(--t3);
+}
+.releaseBody details {
+  margin-top: 10px;
+  color: var(--fg2);
+}

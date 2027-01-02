@@ -41,6 +41,13 @@ impl DeskDb {
     pub fn list_pm_team_parents(&self) -> Result<Vec<String>, DbError> {
         SessionsDb(&self.handle).list_pm_team_parents()
     }
+
+    pub fn list_live_team_sessions(
+        &self,
+        ended_since: &str,
+    ) -> Result<Vec<LiveTeamSession>, DbError> {
+        SessionsDb(&self.handle).list_live_team_sessions(ended_since)
+    }
 }
 
 fn turns_usage_on_conn(
