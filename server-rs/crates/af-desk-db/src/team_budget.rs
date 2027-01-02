@@ -378,7 +378,7 @@ impl DeskDb {
                     "SELECT plan_id, team_key FROM pm_swarm_slices \
                      WHERE session_id = ?1 AND plan_id IS NOT NULL AND team_key IS NOT NULL \
                        AND EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 \
-                           AND status = 'queued' AND held_state IS NULL \
+                           AND status = 'queued' AND held_state IS NULL AND delivery_state IS NULL \
                            AND COALESCE(kind, '') <> ?2) \
                      ORDER BY rowid DESC LIMIT 1",
                     params![
@@ -445,7 +445,7 @@ impl DeskDb {
         let next_turn: Option<(String, bool)> = conn
             .query_row(
                 "SELECT id, COALESCE(kind, '') = ?3 FROM turns WHERE session_id = ?1 \
-                       AND status = 'queued' AND held_state IS NULL AND COALESCE(kind, '') <> ?2 \
+                       AND status = 'queued' AND held_state IS NULL AND delivery_state IS NULL AND COALESCE(kind, '') <> ?2 \
                      ORDER BY started_at, rowid LIMIT 1",
                 params![
                     session_id,

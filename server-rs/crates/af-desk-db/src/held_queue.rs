@@ -1536,6 +1536,16 @@ impl DeskDb {
         })
     }
 
+    pub fn unaccepted_turn_ids(&self, session_id: &str) -> Result<HashSet<String>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT id FROM turns WHERE session_id = ?1 AND status = 'queued'")?;
+            Ok(stmt
+                .query_map([session_id], |r| r.get::<_, String>(0))?
+                .collect::<Result<HashSet<_>, _>>()?)
+        })
+    }
+
     pub fn archived_leftover_turn_ids(&self, session_id: &str) -> Result<HashSet<String>, DbError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(

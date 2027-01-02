@@ -181,13 +181,8 @@ fn accepted_messages(
     messages.retain(|rec| rec.item["kind"] == "user_message");
     let received_last = messages.iter().map(|rec| rec.created_at.clone()).max();
     let dropped = db.turns_dropped_while_waiting(session_id)?;
-    let leftovers = db.archived_leftover_turn_ids(session_id)?;
-    let waiting = db.list_non_held_queued_turn_ids(session_id)?;
-    messages.retain(|rec| {
-        !dropped.contains(&rec.turn_id)
-            && !leftovers.contains(&rec.turn_id)
-            && !waiting.contains(&rec.turn_id)
-    });
+    let waiting = db.unaccepted_turn_ids(session_id)?;
+    messages.retain(|rec| !dropped.contains(&rec.turn_id) && !waiting.contains(&rec.turn_id));
     Ok(AcceptedMessages {
         messages,
         received_last,

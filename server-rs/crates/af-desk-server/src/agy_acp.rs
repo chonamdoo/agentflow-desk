@@ -2500,6 +2500,7 @@ struct TurnState<F> {
     tool_event_index_by_id: HashMap<String, usize>,
     usage: CliUsageSnapshot,
     delivered_usage: af_desk_db::TokenCells,
+    delivery_progress: Option<af_desk_db::TokenCells>,
     delivery_rx: Option<DeliveryReceiver>,
     primary_prompt: Option<u64>,
     sink: UsageSnapshotSink,
@@ -2589,6 +2590,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             tool_event_index_by_id: HashMap::new(),
             usage: CliUsageSnapshot::default(),
             delivered_usage: Default::default(),
+            delivery_progress: None,
             delivery_rx: None,
             primary_prompt: None,
             sink,
@@ -3824,7 +3826,12 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             self.usage.reported_cost_usd = Some(amount);
         }
         if let Some(cells) = cells {
-            self.absorb_turn_usage(cells);
+            if let Some(progress) = &mut self.delivery_progress {
+                *progress = progress.max_each(self.delivered_usage.plus(cells));
+                self.usage.usage_observed = true;
+            } else {
+                self.absorb_turn_usage(cells);
+            }
         }
         if cells.is_some() || usd.is_some() {
             self.publish_acp_usage();
@@ -3902,13 +3909,16 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
     }
 
     fn usage_snapshot(&self) -> Option<CliUsageSnapshot> {
-        let has_delivered = self.delivered_usage != af_desk_db::TokenCells::default();
+        let delivered = self
+            .delivered_usage
+            .max_each(self.delivery_progress.unwrap_or_default());
+        let has_delivered = delivered != af_desk_db::TokenCells::default();
         if !self.usage.has_usage() && !has_delivered {
             return None;
         }
         let mut snapshot = self.usage.clone();
         let base_usage = self.usage.cells();
-        snapshot.set_cells(base_usage.plus(self.delivered_usage));
+        snapshot.set_cells(base_usage.plus(delivered));
         snapshot.usage_observed = self.usage.usage_observed || has_delivered;
         snapshot.precision = self.team_usage_precision();
         Some(snapshot)
@@ -4301,11 +4311,28 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
         state: &mut TurnState<F>,
         on_match: impl FnOnce(&mut TurnState<F>),
     ) -> Result<Value, AcpFailure> {
+        let mut primary = None;
+        let read = self.read_responses(id, state, &mut primary).await;
+        let Some(message) = primary else {
+            return Err(read.err().unwrap_or(AcpFailure::Exited));
+        };
+        on_match(state);
+        if let Some(error) = message.get("error").filter(|error| !error.is_null()) {
+            return Err(AcpFailure::from_rpc_error(error));
+        }
+        Ok(message.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    async fn read_responses<F: FnMut(CliProgressSignal)>(
+        &mut self,
+        id: u64,
+        state: &mut TurnState<F>,
+        primary_result: &mut Option<Value>,
+    ) -> Result<(), AcpFailure> {
         let inactivity_limit = crate::cli_output::inactivity_timeout_duration();
         let mut last_activity = tokio::time::Instant::now();
         let mut next_team_poll = last_activity + TEAM_POLL_INTERVAL;
         let mut pending = HashMap::<u64, DeliveryRequest>::new();
-        let mut primary_result = None;
         loop {
             let deadline = pending.values().map(|request| request.deadline).max();
             if primary_result.is_some()
@@ -4440,14 +4467,14 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
             if reply_id != id || primary_result.is_some() {
                 continue;
             }
-            if let Some(error) = message.get("error").filter(|error| !error.is_null()) {
-                on_match(state);
-                return Err(AcpFailure::from_rpc_error(error));
+            let failed = !message["error"].is_null();
+            *primary_result = Some(message);
+            if failed || pending.is_empty() {
+                break;
             }
-            primary_result = Some(message.get("result").cloned().unwrap_or(Value::Null));
+            state.delivery_progress = Some(state.delivered_usage);
         }
-        on_match(state);
-        Ok(primary_result.unwrap_or_default())
+        Ok(())
     }
 
     async fn notify(&mut self, method: &str, params: Value) -> Result<(), AcpFailure> {

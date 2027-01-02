@@ -2702,7 +2702,7 @@ pub(crate) const SERVER_RESTARTED_ERROR: &str =
 
 /// Transitions orphaned `'running'`/`'starting'` turns to `'interrupted'` and active sessions to `'idle'` on startup.
 pub fn repair_orphaned_running_turns_on_conn(conn: &Connection) -> Result<usize, DbError> {
-    let (has_stop_reason, has_held_state) = {
+    let (has_stop_reason, has_held_state, has_delivery_state) = {
         let mut stmt = conn.prepare("PRAGMA table_info(turns)")?;
         let cols = stmt
             .query_map([], |row| row.get::<_, String>(1))?
@@ -2710,6 +2710,11 @@ pub fn repair_orphaned_running_turns_on_conn(conn: &Connection) -> Result<usize,
         (
             cols.iter().any(|col| col == "stop_reason"),
             cols.iter().any(|col| col == "held_state"),
+            cols.iter().any(|col| col == "delivery_state")
+                && conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('queued_messages') WHERE name = 'delivery_state')",
+                    [], |row| row.get::<_, bool>(0),
+                )?,
         )
     };
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
@@ -2732,7 +2737,7 @@ pub fn repair_orphaned_running_turns_on_conn(conn: &Connection) -> Result<usize,
             params![&now, SERVER_RESTARTED_ERROR],
         )?
         };
-    let sessions_changed = if has_held_state {
+    let sessions_changed = if has_held_state && has_delivery_state {
         let mut stmt = tx.prepare(
             "SELECT id FROM sessions WHERE archived_at IS NULL AND status IN ('running', 'starting')"
         )?;
@@ -6333,7 +6338,7 @@ impl DeskDb {
         let changed = tx.execute(
             "UPDATE turns SET status = 'running' \
              WHERE session_id = ?1 AND id = ?2 AND status = 'queued' \
-               AND delivery_state IS NULL AND COALESCE(kind, '') <> ?3AND COALESCE(kind, '') <> ?3",
+               AND delivery_state IS NULL AND COALESCE(kind, '') <> ?3",
             params![
                 sid,
                 trid,
@@ -8233,6 +8238,12 @@ impl DeskDb {
                     return Err(DbError::Conflict {
                         code: "session_archived",
                         message: format!("Session {sid} is archived"),
+                    });
+                }
+                if mid_turn::has_unsure(tx, &sid)? {
+                    return Err(DbError::Conflict {
+                        code: "delivery_unsure",
+                        message: "Resolve the unconfirmed delivery before resuming".to_string(),
                     });
                 }
                 let stops_at_limit =

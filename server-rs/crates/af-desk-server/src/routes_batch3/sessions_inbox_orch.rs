@@ -8251,7 +8251,10 @@ async fn handle_queue(
         let (popped, messages) = claimed.unwrap_or_default();
         let is_duplicate = dispatched.get("duplicate").and_then(Value::as_bool) == Some(true);
         if is_duplicate
-            && popped.as_ref().and_then(|m| m.state.as_deref()) == Some(af_desk_db::HELD_STATE_HELD)
+            && matches!(
+                popped.as_ref().and_then(|m| m.state.as_deref()),
+                Some(af_desk_db::HELD_STATE_HELD | "unsure")
+            )
         {
             let sid_drain = sid.clone();
             let can_drain = run_db(ctx.db, move |db| {

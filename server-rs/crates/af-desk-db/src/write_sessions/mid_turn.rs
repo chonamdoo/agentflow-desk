@@ -242,6 +242,10 @@ fn record_delivery(
 }
 
 impl DeskDb {
+    pub fn has_unsure_delivery(&self, sid: &str) -> Result<bool, DbError> {
+        self.with_conn(|conn| has_unsure(conn, sid))
+    }
+
     pub fn delivery_candidate(&self, sid: &str, mid: &str) -> Result<QueuedMessageRecord, DbError> {
         self.with_conn(|conn| candidate(conn, sid, mid))
     }

@@ -673,38 +673,42 @@ pub(super) async fn deliver(
     let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
     let connected = ctx.b2.live_standard_mobile_device_ids();
     let (sid_db, target_db) = (sid.to_string(), target.clone());
-    let reservation = match run_db(ctx.db, move |db| {
-        db.reserve_delivery(&sid_db, &target_db, &message, is_owner, &connected)
-    })
-    .await
-    {
-        Ok(Some(reservation)) => reservation,
-        Ok(None) => {
-            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-            return Some(ctx.err(StatusCode::CONFLICT, "message_held", "Sender disconnected"));
-        }
-        Err(err) => return Some(db_error_response(err, &ctx.as_batch1())),
-    };
     let key = (sid.to_string(), mid.to_string());
-    state
-        .in_flight_deliveries
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key.clone());
-    let flight = Flight {
-        state: Arc::clone(&state),
-        key,
-    };
-    let id = reservation.id;
-    let (request, reply) = DeliveryRequest::new(id.clone(), reservation.text);
-    let deadline = request.deadline;
     let db = Arc::clone(ctx.db);
     let realtime = Arc::clone(ctx.realtime);
     let data_dir = ctx.data_dir.to_owned();
     let sid_bg = sid.to_string();
-    let id_bg = id.clone();
-    drop(channel.try_send(request));
+    let reserve_guard = guard.take();
+    let (started, receipt) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
+        let reservation = run_db(&db, move |db| {
+            db.reserve_delivery(&sid_db, &target_db, &message, is_owner, &connected)
+        })
+        .await?;
+        let Some(reservation) = reservation else {
+            drop(reserve_guard);
+            sync_db_events_and_notify(&db, &realtime).await;
+            return Err(DbError::Conflict {
+                code: "message_held",
+                message: "Sender disconnected".to_string(),
+            });
+        };
+        state
+            .in_flight_deliveries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone());
+        let flight = Flight {
+            state: Arc::clone(&state),
+            key,
+        };
+        let id_bg = reservation.id;
+        let (request, reply) = DeliveryRequest::new(id_bg.clone(), reservation.text);
+        let deadline = request.deadline;
+        drop(channel.try_send(request));
+        drop(reserve_guard);
+        let _ = started.send((id_bg.clone(), deadline));
+        sync_db_events_and_notify(&db, &realtime).await;
         let outcome = reply.await.unwrap_or(DeliveryOutcome::Unsure);
         let lock = state.session_lock(&sid_bg);
         let guard = lock.lock().await;
@@ -736,8 +740,16 @@ pub(super) async fn deliver(
         }
         Ok::<_, DbError>(outcome)
     });
-    drop(guard.take());
-    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+    let Ok((id, deadline)) = receipt.await else {
+        return Some(match task.await {
+            Ok(Err(err)) => db_error_response(err, &ctx.as_batch1()),
+            _ => ctx.err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "delivery_failed",
+                "Delivery task stopped",
+            ),
+        });
+    };
     let (status, delivery) = match tokio::time::timeout_at(deadline, task).await {
         Ok(Ok(Ok(DeliveryOutcome::Delivered))) => (StatusCode::OK, "delivered"),
         Ok(Ok(Ok(DeliveryOutcome::NotSent | DeliveryOutcome::Rejected))) => {

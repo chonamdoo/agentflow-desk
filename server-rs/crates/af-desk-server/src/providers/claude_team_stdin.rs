@@ -54,6 +54,7 @@ pub(super) struct ClaudeTeamStdinHold {
     live_teams: HashMap<String, TeamMemberState>,
     known_ambient_task_ids: HashSet<String>,
     team_seen: bool,
+    delivery_seen: bool,
     turn_open: bool,
     owed_follow_ups: HashSet<Option<String>>,
     release_at: Option<Instant>,
@@ -76,7 +77,7 @@ impl ClaudeTeamStdinHold {
             && let Some(id) = record["uuid"].as_str()
             && let Some(request) = self.replays.remove(id)
         {
-            self.delivery_wait = Some(if self.next_reply == LeaderReply::First {
+            self.delivery_wait = Some(if self.turn_open || self.next_reply == LeaderReply::First {
                 DeliveryWait::CurrentReply
             } else {
                 DeliveryWait::FollowUp(None)
@@ -136,6 +137,7 @@ impl ClaudeTeamStdinHold {
     }
 
     pub(super) fn await_replay(&mut self, request: DeliveryRequest) {
+        self.delivery_seen = true;
         self.replays.insert(request.id.clone(), request);
     }
 
@@ -163,6 +165,9 @@ impl ClaudeTeamStdinHold {
     }
 
     pub(super) fn is_released(&self, now: Instant) -> bool {
+        if !self.team_seen && !self.delivery_seen {
+            return true;
+        }
         self.failed
             || (self.live_teams.is_empty()
                 && !self.leader_is_busy()

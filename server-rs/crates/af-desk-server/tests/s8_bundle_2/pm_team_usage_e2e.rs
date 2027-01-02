@@ -88,6 +88,16 @@ def play(steps):
                 send({"jsonrpc":"2.0","id":incoming["id"],"error":{"code":-32602,"message":"rejected"}})
             else:
                 reply(incoming["id"], {"stopReason":"end_turn","usage":args[1]})
+        elif kind == "after-primary":
+            reply(rid, {"stopReason":"end_turn","usage":args[0]})
+            send(args[1])
+            if len(args) > 2:
+                reply(incoming["id"], {"stopReason":"end_turn","usage":args[2]})
+            else:
+                sys.stdin.close()
+                send({"jsonrpc":"2.0","id":313,"method":"unsupported","params":{}})
+                time.sleep(0.3)
+            sys.exit(0)
         elif kind == "stdin":
             assert json.loads(sys.stdin.readline())["type"] == "user"
         elif kind == "working":
@@ -2214,4 +2224,168 @@ async fn delivery_restart_and_removal_follow_the_runnable_queue() {
     assert_eq!(room.delivery_state()["unsure"], 0);
     assert_eq!(note(&room.root, "played").as_deref(), Some("x"));
     room.stop().await;
+}
+
+#[tokio::test]
+async fn delivery_alone_prevents_restart_recovery_and_replay_after_removal() {
+    for queued_turn in [true, false] {
+        let mut room = Room::delivery_room(
+            "claude",
+            "supervised",
+            vec![
+                json!(["stdin"]),
+                json!(["send",{"type":"system","subtype":"init"}]),
+                json!(["gate", "ready"]),
+                json!(["delivery", "silent"]),
+                json!(["gate", "finish"]),
+            ],
+        )
+        .await;
+        room.ask(
+            Method::PATCH,
+            "/api/settings",
+            json!({"sessions":{"continueAfterRestart":true}}),
+        )
+        .await;
+        let mid = if queued_turn {
+            room.waiting_turn("never replay this").await
+        } else {
+            room.queue("never replay this").await
+        };
+        room.release("ready");
+        room.deliver(&mid, StatusCode::ACCEPTED).await;
+        room.server.kill().await.unwrap();
+        room.release("finish");
+        room.start_again().await;
+        let path = format!("/api/sessions/{}", room.sid);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let state: String = room
+                    .read_only()
+                    .query_row(
+                        "SELECT state FROM session_restart_continues WHERE session_id=?1",
+                        [&room.sid],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                if state != "pending" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("restart decision");
+        for removed in [false, true] {
+            let snap = room.get(&format!("{path}/snapshot")).await;
+            let recovery: i64 = room
+                .read_only()
+                .query_row(
+                    "SELECT count(*) FROM turns WHERE session_id=?1 AND kind='resume_recovery'",
+                    [&room.sid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(recovery, 0, "unexpected recovery turn after restart");
+            assert_eq!(snap["session"]["status"], "idle");
+            assert!(
+                snap["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|rec| rec["item"]["code"] != "continued_after_restart")
+            );
+            assert_eq!(note(&room.root, "played").as_deref(), Some("x"));
+            assert_eq!(room.delivery_state()["sent"], 0);
+            if removed {
+                assert_eq!(room.delivery_state()["unsure"], 0);
+                break;
+            }
+            assert_eq!(room.delivery_state()["unsure"], 1);
+            let (status, body) = http_req(
+                room.port,
+                Method::POST,
+                &format!("{path}/resume-recovery"),
+                Some(json!({})),
+            )
+            .await
+            .unwrap();
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(conflict_code(&body), "delivery_unsure");
+            room.ask(Method::DELETE, &format!("{path}/queue/{mid}"), json!({}))
+                .await;
+            room.killed_and_started_again().await;
+        }
+        room.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn delivery_during_the_next_reply_keeps_stdin_open_for_another_reply() {
+    let room = Room::delivery_room(
+        "claude",
+        "supervised",
+        vec![
+            json!(["stdin"]),
+            json!(["send",{"type":"system","subtype":"init"}]),
+            json!(["gate", "ready"]),
+            json!(["delivery", "ack"]),
+            json!(["send",{"type":"result","subtype":"success","result":"one"}]),
+            json!(["send",{"type":"system","subtype":"init"}]),
+            json!(["gate", "second"]),
+            json!(["delivery", "ack"]),
+            json!(["working"]),
+            json!(["send",{"type":"result","subtype":"success","result":"two"}]),
+            json!(["eof"]),
+        ],
+    )
+    .await;
+    for gate in ["ready", "second"] {
+        room.reached(gate).await;
+        let mid = room.queue(gate).await;
+        room.release(gate);
+        room.deliver(&mid, StatusCode::OK).await;
+    }
+    assert_eq!(room.turn_end().await, "completed");
+    let elapsed: f64 = note(&room.root, "elapsed").unwrap().parse().unwrap();
+    assert!((2.6..6.9).contains(&elapsed), "{elapsed}");
+    assert_eq!(room.delivery_state()["saved"], 2);
+    room.stop().await;
+}
+
+#[tokio::test]
+async fn delivery_after_the_primary_result_counts_once_and_preserves_success_on_write_failure() {
+    for acknowledged in [true, false] {
+        let usage = json!({"inputTokens":40000,"outputTokens":20000});
+        let mut step =
+            json!(["after-primary",{"inputTokens":10000,"outputTokens":5000}, agy_update(&usage)]);
+        if acknowledged {
+            step.as_array_mut().unwrap().push(usage);
+        }
+        let room = Room::delivery_room(
+            "agy",
+            "supervised",
+            vec![
+                json!(["gate", "ready"]),
+                json!(["delivery", "silent"]),
+                step,
+            ],
+        )
+        .await;
+        let mid = room.queue("late usage").await;
+        room.release("ready");
+        room.deliver(
+            &mid,
+            if acknowledged {
+                StatusCode::OK
+            } else {
+                StatusCode::ACCEPTED
+            },
+        )
+        .await;
+        assert_eq!(room.turn_end().await, "completed");
+        assert_eq!(room.usage().await.0, 75000);
+        assert_eq!(room.delivery_state()["unsure"], u64::from(!acknowledged));
+        room.stop().await;
+    }
 }

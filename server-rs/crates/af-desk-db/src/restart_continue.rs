@@ -256,6 +256,9 @@ fn reserve_on_tx(tx: &Connection, cut: &CutTurn, now: &str) -> Result<(), DbErro
 }
 
 fn waited_for_person_on_conn(conn: &Connection, cut: &CutTurn) -> Result<bool, DbError> {
+    if crate::write_sessions::mid_turn::has_unsure(conn, &cut.session_id)? {
+        return Ok(true);
+    }
     Ok(conn.query_row(
         "SELECT EXISTS( \
              SELECT 1 FROM session_tool_approvals \
@@ -594,7 +597,7 @@ pub(crate) fn only_wakes_wait_on_conn(
     Ok(conn.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 \
          AND (status IN ('running', 'starting') \
-              OR (status = 'queued' AND (held_state IS NOT NULL OR kind = ?2))))",
+              OR (status = 'queued' AND (held_state IS NOT NULL OR delivery_state IS NOT NULL OR kind = ?2))))",
         params![session_id, COMPLETION_CHECK_TURN_KIND],
         |r| r.get(0),
     )?)
@@ -661,6 +664,9 @@ fn check_on_conn(
     )?;
     if running {
         return Ok(Refused(RestartContinueReason::Replaced));
+    }
+    if crate::write_sessions::mid_turn::has_unsure(conn, session_id)? {
+        return Ok(Refused(RestartContinueReason::WaitingForPerson));
     }
     if holds_back_line_on_conn(conn, session_id)? {
         return Ok(Refused(RestartContinueReason::Budget));
