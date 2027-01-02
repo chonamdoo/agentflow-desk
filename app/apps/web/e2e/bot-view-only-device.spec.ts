@@ -9,7 +9,7 @@ import {
   test,
 } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
-import { expectComposerValue } from "./support/composer";
+import { COMPOSER_EDITOR_SELECTOR, expectComposerValue } from "./support/composer";
 import { proxyPageTraffic } from "./support/proxied-server";
 import { startE2eServer } from "./support/server";
 
@@ -644,6 +644,99 @@ test("createFetcher does not lock viewOnly on a real-server mobile:standard deni
     await expect(composer(page)).toBeVisible();
     await expect(composer(page)).toBeEnabled();
     await expect(notice(page)).toHaveCount(0);
+    await device.context.close();
+  } finally {
+    await setupResult.server.stop();
+  }
+});
+
+test("#5156 SessionComposer blocks Enter send and stop requests in viewOnly mode while preserving draft and 320px/360x360 layout", async ({
+  browser,
+  request,
+}) => {
+  test.setTimeout(90_000);
+  const setupResult = await setup(request);
+  try {
+    await setupResult.api("PATCH", "/settings", { appearance: { language: "ko" } });
+    const { project } = (await setupResult.api("POST", "/projects", {
+      source: { type: "local", path: setupResult.server.repo },
+    })) as { project: { id: string } };
+    const created = (await setupResult.api("POST", "/sessions", {
+      projectId: project.id,
+      role: "agent",
+      provider: "claude",
+      purpose: "View-only SessionComposer guard",
+      title: "보기 전용 입력창 가드",
+    })) as { session?: { id: string }; sessionId?: string };
+    const sid = created.session?.id ?? created.sessionId ?? "";
+    expect(sid).toBeTruthy();
+
+    const device = await openDevice(browser, request, setupResult, "mobile:readonly", 1280);
+    const { page, writes } = device;
+    await device.open("idle");
+    const addProjectTrigger = page
+      .getByRole("button", { name: /^(프로젝트 추가|Add project)$/ })
+      .first();
+    await addProjectTrigger.click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    await dialog.getByLabel(/이름|Name/).fill("readonly-lock-probe");
+    await dialog.getByRole("button", { name: /빈 프로젝트 만들기|Create empty/ }).click();
+    await expect
+      .poll(() => writes.some((entry) => entry === "POST /api/projects/empty 403"))
+      .toBe(true);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+
+    const sessionLink = page.locator(`a[href="/sessions/${encodeURIComponent(sid)}"]`).first();
+    await expect(sessionLink).toBeVisible();
+    await sessionLink.click();
+    const editor = page.locator(COMPOSER_EDITOR_SELECTOR).first();
+    await expect(editor).toBeVisible();
+
+    const submitBtn = page.locator("[data-composer-submit]").first();
+    writes.length = 0;
+    await editor.click();
+    await page.keyboard.type("읽기 전용 초안 보존 테스트");
+    await expectComposerValue(editor, "읽기 전용 초안 보존 테스트");
+    await expect(submitBtn).toBeDisabled();
+
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("ControlOrMeta+Enter");
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(300);
+
+    await expectComposerValue(editor, "읽기 전용 초안 보존 테스트");
+    expect(
+      writes.filter(
+        (entry) =>
+          entry.includes(`/api/sessions/${sid}/messages`) ||
+          entry.includes(`/api/sessions/${sid}/interrupt`),
+      ),
+    ).toEqual([]);
+
+    for (const [width, height] of [
+      [320, 480],
+      [360, 360],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      for (const theme of ["light", "dark"] as const) {
+        await page.evaluate((mode) => {
+          document.documentElement.classList.toggle("dark", mode === "dark");
+          document.documentElement.dataset.theme = mode;
+        }, theme);
+        await page.waitForTimeout(200);
+        const overflow = await page.evaluate(
+          () => document.documentElement.scrollWidth - window.innerWidth,
+        );
+        expect(
+          overflow,
+          `SessionComposer ${theme} ${width}x${height} overflow`,
+        ).toBeLessThanOrEqual(1);
+        await expect(editor).toBeInViewport({ ratio: 0.9 });
+        await expect(submitBtn).toBeInViewport({ ratio: 0.9 });
+      }
+    }
     await device.context.close();
   } finally {
     await setupResult.server.stop();

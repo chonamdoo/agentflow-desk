@@ -337,6 +337,7 @@ export const enShell = {
   "update.currentVersion": "You're on {current}.",
   "update.onVersion": "You're on {current}. Updating takes a moment and restarts Nara.",
   "approval.needed": "Approval needed",
+  "approval.securityWarningLabel": "Security warning",
   "approval.approve": "Approve",
   "approval.approveOnceConfirm": "Approve once",
   "approval.alwaysAllowSession": "Always allow this session",

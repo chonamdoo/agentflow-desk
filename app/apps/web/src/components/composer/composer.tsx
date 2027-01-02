@@ -126,6 +126,7 @@ export function Composer({
   stoppable = false,
   stopping = false,
   canSteer = false,
+  readOnly = false,
   sending,
   effortCycle,
   onSend,
@@ -150,6 +151,7 @@ export function Composer({
   stoppable?: boolean;
   stopping?: boolean;
   canSteer?: boolean;
+  readOnly?: boolean;
   sending: boolean;
   effortCycle?: {
     enabled: boolean;
@@ -210,9 +212,11 @@ export function Composer({
   const setText = useComposerStore((s) => s.setText);
   const focusComposer = useComposerStore((s) => s.focus);
 
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const writeBlocked = Boolean(readOnly) || viewOnly;
   const canSend = canSendDraft(draft);
   const submit = (override?: SendMode) => {
-    if (!canSend || sending) return;
+    if (!canSend || sending || writeBlocked || useConnectionStore.getState().viewOnly) return;
     onSend(draftInput(draft), override ?? (running ? (canSteer ? mode : "queue") : "send"));
   };
 
@@ -293,7 +297,9 @@ export function Composer({
     }
     if (matchesCombo(e.nativeEvent, shortcut("stop").combo) && (running || stoppable) && onStop) {
       e.preventDefault();
-      if (!e.repeat && !stopping) onStop();
+      if (!e.repeat && !stopping && !writeBlocked && !useConnectionStore.getState().viewOnly) {
+        onStop();
+      }
       return;
     }
     if (isSendKey(e)) {
@@ -385,10 +391,10 @@ export function Composer({
 
   return (
     <ComposerBox
-      voiceSend={sending ? undefined : () => submit()}
+      voiceSend={sending || writeBlocked ? undefined : () => submit()}
       voiceBusy={running || stoppable}
-      voiceStop={onStop}
-      voiceStopping={stopping}
+      voiceStop={writeBlocked ? undefined : onStop}
+      voiceStopping={stopping || writeBlocked}
       draftKey={draftKey}
       placeholder={placeholder}
       onKeyDown={onKeyDown}
@@ -494,7 +500,7 @@ export function Composer({
           variant="secondary"
           data-composer-stop=""
           className="rounded-full"
-          disabled={stopping}
+          disabled={stopping || writeBlocked}
           onClick={onStop}
           aria-label="답변 멈추기"
         >
@@ -503,7 +509,7 @@ export function Composer({
       ) : (
         <ComposerSubmitButton
           onClick={() => submit()}
-          disabled={!canSend || sending}
+          disabled={!canSend || sending || writeBlocked}
           aria-label={
             running
               ? canSteer && mode === "steer"
@@ -577,6 +583,7 @@ export function SessionComposer({
   onInterceptSend,
   interceptSending = false,
   deferClearOnIntercept = false,
+  readOnly = false,
   readOnlyNotice,
   placeholderOverride,
 }: {
@@ -599,6 +606,7 @@ export function SessionComposer({
   onInterceptSend?: (input: UserInputInit) => Promise<unknown>;
   interceptSending?: boolean;
   deferClearOnIntercept?: boolean;
+  readOnly?: boolean;
   readOnlyNotice?: string | null;
   placeholderOverride?: string;
 }) {
@@ -637,8 +645,11 @@ export function SessionComposer({
     return null;
   });
   const epoch = useComposerDraftAuthEpoch();
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const readOnlyLocked = Boolean(readOnly) || viewOnly;
   const sendLocked =
     useConnectionStore((s) => draftsLocked(s) || s.hostMode !== "normal") ||
+    readOnlyLocked ||
     !!missingContext ||
     sessionArchived ||
     projects.some((p) => p.id === session.projectId && (p.killSwitch || p.archivedAt));
@@ -918,6 +929,8 @@ export function SessionComposer({
     const targetSessionId = session.id;
     const targetProjectId = session.projectId;
     if (
+      readOnlyLocked ||
+      useConnectionStore.getState().viewOnly ||
       inFlightSendSessionsRef.current.has(targetSessionId) ||
       sending ||
       accountLocked ||
@@ -1146,7 +1159,13 @@ export function SessionComposer({
 
   const handleStop = () => {
     const targetSessionId = session.id;
-    if (inFlightStopSessionsRef.current.has(targetSessionId) || stop.isPending) return;
+    if (
+      readOnlyLocked ||
+      useConnectionStore.getState().viewOnly ||
+      inFlightStopSessionsRef.current.has(targetSessionId) ||
+      stop.isPending
+    )
+      return;
     if (isClientDisconnected()) {
       if (!isDuplicateHostReauthError()) {
         toast.error(t("composer.stopError"), { description: offlineActionErrorMessage(lang) });
@@ -1301,8 +1320,9 @@ export function SessionComposer({
         }
         running={running}
         stoppable={checking}
-        stopping={stop.isPending}
+        stopping={stop.isPending || readOnlyLocked}
         canSteer={provider?.capabilities.steer ?? false}
+        readOnly={readOnlyLocked}
         sending={accountLocked || sending || sendLocked}
         effortCycle={{
           enabled: sessionEffortCycleReady,

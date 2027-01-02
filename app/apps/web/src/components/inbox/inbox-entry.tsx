@@ -11,6 +11,7 @@ import { ArrowUpRight, CircleDot, GitPullRequest } from "lucide-react";
 import type * as React from "react";
 import { AfInboxCard } from "@/components/af/af-inbox-card";
 import { InvisibleCharsWarning } from "@/components/common/invisible-chars-warning";
+import { SecurityWarningBanner } from "@/components/common/security-warning-banner";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { usePendingToolApprovals } from "@/components/shell/sidebar/sidebar-bots";
 import { ApprovalCard } from "@/components/thread/cards/approval-card";
@@ -43,12 +44,17 @@ import { SettledLine } from "./settled-line";
 import { TriageCard } from "./triage-card";
 
 function MirroredFallback({ item }: { item: InboxItem }) {
-  const invisibleCount = countInvisibleControlChars([item.title, item.body]);
+  const invisibleCount = countInvisibleControlChars([item.title, item.securityWarning, item.body]);
   return (
     <div className="space-y-2 rounded-[var(--r-xl)] bg-[var(--card)] px-4 py-3 shadow-[var(--lift-1)]">
       <h3 className="text-[length:var(--t-body)] font-medium text-[var(--fg)]">
         {formatVisibleApprovalText(item.title)}
       </h3>
+      <SecurityWarningBanner
+        warning={item.securityWarning}
+        compact
+        testId="inbox-fallback-security-warning"
+      />
       <InvisibleCharsWarning
         count={invisibleCount}
         testId="inbox-fallback-invisible-chars-warning"

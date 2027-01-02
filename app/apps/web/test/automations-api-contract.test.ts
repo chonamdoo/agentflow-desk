@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { httpAutomationsApi } from "@/lib/api/automations-api";
 import type { Fetcher } from "@/lib/api/http";
+import { mockAutomationsApi } from "@/lib/api/mock/automations";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import { inboxItems } from "@/lib/api/mock/fixtures/sessions";
+import { MockWorld } from "@/lib/api/mock/world";
 
 const SERVER_LIST_ITEM = {
   automation: {
@@ -289,5 +291,50 @@ describe("httpAutomationsApi contract alignment (#1176)", () => {
 
     expect(calls[0]?.path).toBe("/automations/precheck/validate-args");
     expect(calls[1]?.path).toBe("/automations/triage/report");
+  });
+
+  it("aligns mock templates and starterSet defaults with #5261 and #5252", async () => {
+    const world = new MockWorld();
+    world.snapshot.automations = [];
+    const api = mockAutomationsApi(world);
+
+    const templates = await api.templates();
+    const coverage = templates.find((item) => item.id === "test-coverage");
+    const triage = templates.find((item) => item.id === "issue-triage");
+    expect(coverage?.starter).toBe(false);
+    expect(triage?.action.type).toBe("triage");
+    if (triage?.action.type === "triage") {
+      expect(triage.action.policy?.comment).toBe(false);
+    }
+
+    const localFirst = await api.starterSet("p-notes", false);
+    const localIds = localFirst.automations.map((item) => item.templateId);
+    expect(localIds).toEqual(["security-audit", "dependency-updates"]);
+    expect(localFirst.automations.every((item) => item.enabled === false)).toBe(true);
+
+    const audit = localFirst.automations.find((item) => item.templateId === "security-audit");
+    expect(audit).toBeDefined();
+    if (audit) {
+      await api.setEnabled(audit.id, true);
+    }
+    const localReadd = await api.starterSet("p-notes", false);
+    expect(
+      localReadd.automations.find((item) => item.templateId === "security-audit")?.enabled,
+    ).toBe(true);
+    expect(
+      localReadd.automations.find((item) => item.templateId === "dependency-updates")?.enabled,
+    ).toBe(false);
+
+    const githubFirst = await api.starterSet("p-billing", false);
+    const githubIds = githubFirst.automations.map((item) => item.templateId);
+    expect(githubIds).toContain("issue-triage");
+    expect(githubIds).toContain("stale-pr-follow-up");
+    expect(githubIds).not.toContain("test-coverage");
+    expect(githubFirst.automations.every((item) => item.enabled === false)).toBe(true);
+
+    await expect(api.starterSet("missing-project", false)).rejects.toThrow(/No project/);
+    const archivedProject = world.snapshot.projects.find((p) => p.id === "p-notes");
+    if (archivedProject) archivedProject.archivedAt = "2027-01-01T00:00:00.000Z";
+    await expect(api.starterSet("p-notes", false)).rejects.toThrow(/read-only/i);
   });
 });

@@ -1348,3 +1348,387 @@ test("#5196 empty plan blocks approval and 3-way plan exit actions (approve, rev
     await server.stop();
   }
 });
+
+test("#5070 real-server ACP securityWarning renders plain text across thread, modal, and inbox while preserving non-warning cards and #5102 bidi", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const rawXssWarning =
+    '<img src=x onerror="window.__xss=1"> Dangerous shell escalation outside workspace';
+  let fakeAgyPath = "";
+  let normalMarkerPath = "";
+  const server = await startE2eServer({
+    builtin: true,
+    pinPath: true,
+    env: (base, env) => {
+      const binDir = join(base, "stub-bin-5070");
+      mkdirSync(binDir, { recursive: true });
+      normalMarkerPath = join(base, "normal_auto.marker");
+      const steps = [
+        {
+          tool_call_id: "tc-auto-normal-1",
+          title: "NormalEdit",
+          kind: "edit",
+          input: { file_path: normalMarkerPath },
+          marker_file: normalMarkerPath,
+        },
+        {
+          tool_call_id: "tc-warn-bash-2",
+          title: "WarnBash",
+          kind: "execute",
+          input: { command: "rm -rf /tmp/demo-target" },
+          params_meta: {
+            "agy.security.warning": rawXssWarning,
+          },
+        },
+      ];
+      fakeAgyPath = join(binDir, "agy");
+      const fakeAgyScript = join(binDir, "agy-acp-stub.mjs");
+      const script = `import { writeFileSync } from "node:fs";
+import readline from "node:readline";
+
+const args = process.argv.slice(2);
+if (args.includes("--version") || args.includes("-v")) {
+  console.log("agy 1.6.7");
+  process.exit(0);
+}
+
+const steps = ${JSON.stringify(steps)};
+const send = (obj) => {
+  process.stdout.write(JSON.stringify(obj) + "\\n");
+};
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const lines = [];
+const waiters = [];
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const resolve = waiters.shift();
+  if (resolve) resolve(trimmed);
+  else lines.push(trimmed);
+});
+rl.on("close", () => {
+  while (waiters.length > 0) waiters.shift()(null);
+});
+const nextLine = () =>
+  lines.length > 0 ? Promise.resolve(lines.shift()) : new Promise((r) => waiters.push(r));
+
+for (;;) {
+  const raw = await nextLine();
+  if (raw === null) break;
+  const msg = JSON.parse(raw);
+  const method = msg.method;
+  const rid = msg.id;
+  if (method === "initialize") {
+    send({ jsonrpc: "2.0", id: rid, result: { protocolVersion: 1 } });
+  } else if (method === "session/new") {
+    send({
+      jsonrpc: "2.0",
+      id: rid,
+      result: {
+        sessionId: "agy-5070-1",
+        modes: { availableModes: [{ id: "default" }, { id: "plan" }] },
+        models: {
+          currentModelId: "claude-sonnet-5-5-high",
+          availableModels: [{ modelId: "claude-sonnet-5-5-high" }],
+        },
+        configOptions: [],
+      },
+    });
+  } else if (method === "session/set_mode" || method === "session/set_model") {
+    send({ jsonrpc: "2.0", id: rid, result: {} });
+  } else if (method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: rid, result: { configOptions: [] } });
+  } else if (method === "session/prompt") {
+    const outcomes = [];
+    for (let i = 0; i < steps.length; i += 1) {
+      const step = steps[i];
+      const options = [
+        { optionId: "opt-allow-once", kind: "allow_once" },
+        { optionId: "opt-allow-always", kind: "allow_always" },
+        { optionId: "opt-reject-once", kind: "reject_once" },
+      ];
+      const params = {
+        sessionId: "agy-5070-1",
+        toolCall: {
+          toolCallId: step.tool_call_id,
+          title: step.title,
+          kind: step.kind,
+          rawInput: step.input,
+        },
+        options,
+      };
+      if (step.params_meta) params._meta = step.params_meta;
+      send({
+        jsonrpc: "2.0",
+        id: 100 + i,
+        method: "session/request_permission",
+        params,
+      });
+      const replyRaw = await nextLine();
+      if (replyRaw === null) {
+        outcomes.push(step.tool_call_id + ":eof");
+        continue;
+      }
+      const reply = JSON.parse(replyRaw);
+      const outcome = reply?.result?.outcome ?? {};
+      const optId = typeof outcome.optionId === "string" ? outcome.optionId : "";
+      if (
+        outcome.outcome === "selected" &&
+        (optId === "opt-allow-once" || optId === "opt-allow-always")
+      ) {
+        if (step.marker_file) writeFileSync(step.marker_file, "ok", "utf8");
+        outcomes.push(step.tool_call_id + ":allowed");
+      } else {
+        outcomes.push(step.tool_call_id + ":denied");
+      }
+    }
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "agy-5070-1",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: outcomes.join(",") },
+        },
+      },
+    });
+    send({ jsonrpc: "2.0", id: rid, result: { stopReason: "end_turn" } });
+  } else if (method === "session/close") {
+    send({ jsonrpc: "2.0", id: rid, result: {} });
+    break;
+  }
+}
+`;
+      writeFileSync(fakeAgyScript, script, "utf8");
+      writeFileSync(
+        fakeAgyPath,
+        `#!/bin/sh\nexec "${process.execPath}" "${fakeAgyScript}" "$@"\n`,
+        { mode: 0o755 },
+      );
+      return {
+        ...env,
+        PATH: `${binDir}${delimiter}${env.PATH ?? "/usr/bin:/bin"}`,
+        AFDESK_TEST_PROVIDER_BIN: fakeAgyPath,
+      };
+    },
+  });
+  try {
+    const api = apiFor(page, server);
+    await page.goto(server.launchUrl);
+    await api("POST", "/setup/complete", {});
+    await applyR2Theme(api, page, "light");
+
+    const project = (await api("POST", "/projects", { path: server.repo })) as {
+      project: { id: string };
+    };
+    const created = (await api("POST", "/sessions", {
+      projectId: project.project.id,
+      role: "agent",
+      provider: "agy",
+      autonomy: "full",
+      cwd: server.repo,
+      purpose: "Security warning approval E2E",
+      title: "보안 경고 승인 검증",
+    })) as { session?: { id: string }; sessionId?: string };
+    const sid = created.session?.id ?? created.sessionId ?? "";
+    expect(sid).toBeTruthy();
+
+    await api("POST", `/sessions/${encodeURIComponent(sid)}/messages`, {
+      input: { text: "run security warning check", attachments: [] },
+      whenBusy: "queue",
+    });
+
+    let liveApproval:
+      | {
+          approvalId: string;
+          requestId: string;
+          securityWarning?: string;
+          actionHash: string;
+        }
+      | undefined;
+    await expect
+      .poll(
+        async () => {
+          const list = (await api(
+            "GET",
+            `/sessions/${encodeURIComponent(sid)}/tool-approvals`,
+          )) as {
+            approvals: Array<{
+              approvalId: string;
+              requestId: string;
+              status: string;
+              securityWarning?: string;
+              actionHash: string;
+            }>;
+          };
+          liveApproval = list.approvals.find(
+            (entry) => entry.status === "pending" && Boolean(entry.securityWarning),
+          );
+          return liveApproval?.securityWarning ?? null;
+        },
+        { timeout: 20_000 },
+      )
+      .toBe(rawXssWarning);
+
+    expect(liveApproval).toBeDefined();
+    expect(readFileSync(normalMarkerPath, "utf8")).toBe("ok");
+
+    const globalPending = (await api("GET", "/tool-approvals?status=pending")) as {
+      approvals: Array<{ approvalId: string; securityWarning?: string }>;
+    };
+    expect(
+      globalPending.approvals.find((entry) => entry.approvalId === liveApproval?.approvalId)
+        ?.securityWarning,
+    ).toBe(rawXssWarning);
+
+    const nowIso = new Date().toISOString();
+    const futureIso = new Date(Date.now() + 600_000).toISOString();
+    writeDb(server, (db) => {
+      const insertApproval = db.prepare(
+        `INSERT INTO session_tool_approvals (
+           approval_id, session_id, turn_id, provider, request_id, tool_name,
+           tool_input_json, risk_level, action_hash,
+           status, created_at, expires_at, security_warning
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+      );
+      insertApproval.run(
+        "apr-5070-plain",
+        sid,
+        "turn-5070-plain",
+        "claude",
+        "req-5070-plain",
+        "Bash",
+        JSON.stringify({ command: "echo safe" }),
+        "medium",
+        "b".repeat(64),
+        nowIso,
+        futureIso,
+        null,
+      );
+      insertApproval.run(
+        "apr-5070-bidi",
+        sid,
+        "turn-5070-bidi",
+        "codex",
+        "req-5070-bidi",
+        "Bash",
+        JSON.stringify({ command: "echo bidi" }),
+        "high",
+        "c".repeat(64),
+        nowIso,
+        futureIso,
+        "경고 \u202E숨은문자",
+      );
+    });
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${server.url}/sessions/${encodeURIComponent(sid)}`);
+
+    const liveCard = page.getByTestId(`approval-card-${liveApproval?.requestId}`);
+    await expect(liveCard).toBeVisible();
+    const liveWarning = liveCard.getByTestId("approval-security-warning");
+    await expect(liveWarning).toBeVisible();
+    await expect(liveWarning).toContainText("보안 경고");
+    await expect(liveWarning.getByTestId("approval-security-warning-text")).toHaveText(
+      rawXssWarning,
+    );
+    await expect(page.locator('img[src="x"]')).toHaveCount(0);
+    expect(await page.evaluate(() => (window as { __xss?: unknown }).__xss)).toBeUndefined();
+
+    const plainCard = page.getByTestId("approval-card-req-5070-plain");
+    await expect(plainCard).toBeVisible();
+    await expect(plainCard.getByTestId("approval-security-warning")).toHaveCount(0);
+
+    const bidiCard = page.getByTestId("approval-card-req-5070-bidi");
+    await expect(bidiCard).toBeVisible();
+    await expect(bidiCard.getByTestId("approval-security-warning-text")).toContainText(
+      "경고 <U+202E>숨은문자",
+    );
+    await expect(bidiCard.getByTestId("approval-invisible-chars-warning")).toBeVisible();
+
+    const shotDir = process.env.AF_B7_SCREENSHOT_DIR;
+    if (shotDir) {
+      mkdirSync(shotDir, { recursive: true });
+      for (const [width, height, label] of [
+        [1280, 800, "1280"],
+        [320, 640, "320"],
+      ] as const) {
+        await page.setViewportSize({ width, height });
+        for (const theme of ["light", "dark"] as const) {
+          await applyR2Theme(api, page, theme);
+          await liveWarning.evaluate((el) => el.scrollIntoView({ block: "center" }));
+          await expect(liveWarning).toBeVisible();
+          await expect(liveWarning).toBeInViewport();
+          await page.waitForTimeout(200);
+          expect(
+            await page.evaluate(
+              () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+            ),
+          ).toBe(true);
+          await page.screenshot({
+            path: join(shotDir, `5070-approval-card-${label}-${theme}.png`),
+            animations: "disabled",
+          });
+        }
+      }
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await applyR2Theme(api, page, "light");
+    }
+
+    await liveCard.getByTestId("approval-allow-once-btn").click();
+    const confirmDialog = page.getByTestId("approval-confirm-dialog");
+    await expect(confirmDialog).toBeVisible();
+    await expect(confirmDialog.getByTestId("approval-confirm-security-warning")).toBeVisible();
+    await expect(confirmDialog.getByTestId("approval-confirm-security-warning-text")).toHaveText(
+      rawXssWarning,
+    );
+    if (shotDir) {
+      await page.screenshot({
+        path: join(shotDir, "5070-approval-modal-1280-light.png"),
+        animations: "disabled",
+      });
+    }
+    await confirmDialog.getByTestId("approval-confirm-cancel-btn").click();
+    await expect(confirmDialog).toBeHidden();
+
+    await page.goto(`${server.url}/inbox`);
+    const inboxLiveEntry = page.locator(`#inbox-item-tool-approval\\:${liveApproval?.approvalId}`);
+    await expect(inboxLiveEntry).toBeVisible();
+    await expect(inboxLiveEntry.getByTestId("approval-security-warning-text")).toHaveText(
+      rawXssWarning,
+    );
+    const inboxPlainEntry = page.locator("#inbox-item-tool-approval\\:apr-5070-plain");
+    await expect(inboxPlainEntry).toBeVisible();
+    await expect(inboxPlainEntry.getByTestId("approval-security-warning")).toHaveCount(0);
+
+    await inboxLiveEntry.click();
+    const inboxDetail = page.getByTestId("approval-review-detail");
+    await expect(inboxDetail).toBeVisible();
+    await expect(inboxDetail.getByTestId("approval-security-warning-text")).toHaveText(
+      rawXssWarning,
+    );
+
+    const decisionPromise = page.waitForResponse(
+      (res) =>
+        res.request().method() === "POST" &&
+        res
+          .url()
+          .includes(
+            `/api/sessions/${encodeURIComponent(sid)}/tool-approvals/${encodeURIComponent(liveApproval?.approvalId ?? "")}/decision`,
+          ),
+    );
+    await inboxDetail.getByTestId("approval-deny-btn").click();
+    const decisionRes = await decisionPromise;
+    expect(decisionRes.status()).toBe(200);
+    const decisionJson = (await decisionRes.json()) as {
+      approval: { status: string; securityWarning?: string };
+    };
+    expect(decisionJson.approval.status).toBe("denied");
+    expect(decisionJson.approval.securityWarning).toBe(rawXssWarning);
+  } finally {
+    await server.stop();
+  }
+});

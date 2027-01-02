@@ -17,6 +17,7 @@ import {
 import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { InvisibleCharsWarning } from "@/components/common/invisible-chars-warning";
+import { SecurityWarningBanner } from "@/components/common/security-warning-banner";
 import { useNow } from "@/components/factory-view/hooks";
 import {
   ApprovalFileEvidenceList,
@@ -40,7 +41,7 @@ import { useClient } from "@/lib/api";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { countInvisibleControlChars, formatVisibleApprovalText } from "@/lib/invisible-chars";
 import { snapshotKey } from "@/lib/queries";
-import { isUnknownTool } from "@/lib/tool-approvals";
+import { isUnknownTool, normalizeSecurityWarning } from "@/lib/tool-approvals";
 import { cn } from "@/lib/utils";
 import { useWriteBlockedReason } from "@/lib/view-only";
 import { useComposerStore } from "@/stores/composer";
@@ -225,10 +226,14 @@ function ActionApprovalCard({
     toolApproval,
     disconnected,
   });
+  const securityWarning = normalizeSecurityWarning(
+    toolApproval?.securityWarning ?? item.securityWarning,
+  );
   const needsConfirmDialog =
     requireConfirmDialog ||
     item.action === "file_change" ||
     item.action === "outside_worktree" ||
+    Boolean(securityWarning) ||
     (toolApproval !== undefined && isUnknownTool(toolApproval));
 
   const decide = useMutation({
@@ -324,33 +329,43 @@ function ActionApprovalCard({
       <div
         data-testid={`approval-card-settled-${item.requestId}`}
         data-approval-id={approvalId}
-        className="flex items-center gap-[var(--s2u)] rounded-lg bg-[var(--s2)] px-[var(--s3u)] py-[var(--s2u)] text-[length:var(--t-ui)] text-[var(--fg3,var(--muted-foreground))]"
+        className={cn(
+          "flex rounded-lg bg-[var(--s2)] px-[var(--s3u)] py-[var(--s2u)] text-[length:var(--t-ui)] text-[var(--fg3,var(--muted-foreground))]",
+          securityWarning ? "flex-col gap-[var(--s2u)]" : "items-center gap-[var(--s2u)]",
+        )}
       >
-        <Icon
-          className={cn(
-            "size-4 shrink-0",
-            denied
-              ? "text-[var(--failed,var(--status-failed))]"
-              : allowed
-                ? "text-[var(--done,var(--status-done))]"
-                : "text-[var(--fg3,var(--muted-foreground))]",
-          )}
+        <div className="flex min-w-0 items-center gap-[var(--s2u)]">
+          <Icon
+            className={cn(
+              "size-4 shrink-0",
+              denied
+                ? "text-[var(--failed,var(--status-failed))]"
+                : allowed
+                  ? "text-[var(--done,var(--status-done))]"
+                  : "text-[var(--fg3,var(--muted-foreground))]",
+            )}
+          />
+          <span className="min-w-0 truncate">{formatVisibleApprovalText(item.title)}</span>
+          <span className="ml-auto shrink-0 text-2xs">
+            {item.decision === "allow_once"
+              ? t("approval.approvedOnce")
+              : item.decision === "allow_session"
+                ? t("approval.alwaysAllowedSession")
+                : closedLabel
+                  ? t(closedLabel, { provider: session?.provider ?? "CLI" })
+                  : item.decision === "deny"
+                    ? t("approval.denied")
+                    : t("approval.cancelled")}
+            {item.decidedBy && item.decidedBy !== "user"
+              ? ` ${t("approval.decidedBy", { actor: item.decidedBy })}`
+              : ""}
+          </span>
+        </div>
+        <SecurityWarningBanner
+          warning={securityWarning}
+          compact
+          testId="approval-settled-security-warning"
         />
-        <span className="min-w-0 truncate">{formatVisibleApprovalText(item.title)}</span>
-        <span className="ml-auto shrink-0 text-2xs">
-          {item.decision === "allow_once"
-            ? t("approval.approvedOnce")
-            : item.decision === "allow_session"
-              ? t("approval.alwaysAllowedSession")
-              : closedLabel
-                ? t(closedLabel, { provider: session?.provider ?? "CLI" })
-                : item.decision === "deny"
-                  ? t("approval.denied")
-                  : t("approval.cancelled")}
-          {item.decidedBy && item.decidedBy !== "user"
-            ? ` ${t("approval.decidedBy", { actor: item.decidedBy })}`
-            : ""}
-        </span>
       </div>
     );
   }
@@ -388,6 +403,7 @@ function ActionApprovalCard({
       : [];
   const invisibleCharCount = countInvisibleControlChars([
     item.title,
+    securityWarning,
     evidence.originalRequest,
     !compact ? item.reason : null,
     item.command,
@@ -408,6 +424,7 @@ function ActionApprovalCard({
       : [];
   const confirmInvisibleCharCount = countInvisibleControlChars([
     item.toolName ?? item.title,
+    securityWarning,
     confirmCommand,
     item.cwd,
     ...fileEvidenceStrings,
@@ -442,6 +459,8 @@ function ActionApprovalCard({
         <p className="text-[length:var(--t-body)] font-medium text-[var(--fg,var(--foreground))]">
           {visibleTitle}
         </p>
+
+        <SecurityWarningBanner warning={securityWarning} testId="approval-security-warning" />
 
         <InvisibleCharsWarning
           count={invisibleCharCount}
@@ -664,6 +683,11 @@ function ActionApprovalCard({
             </DialogDescription>
           </DialogHeader>
           <div className="min-w-0 max-w-full space-y-[var(--s2u)] overflow-hidden">
+            <SecurityWarningBanner
+              warning={securityWarning}
+              compact
+              testId="approval-confirm-security-warning"
+            />
             <InvisibleCharsWarning
               count={confirmInvisibleCharCount}
               compact

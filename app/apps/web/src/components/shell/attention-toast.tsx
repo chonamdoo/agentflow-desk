@@ -3,6 +3,7 @@ import { BellRing, Hourglass, X } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { InvisibleCharsWarning } from "@/components/common/invisible-chars-warning";
+import { SecurityWarningBanner } from "@/components/common/security-warning-banner";
 import { Button } from "@/components/ui/button";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { countInvisibleControlChars, formatVisibleApprovalText } from "@/lib/invisible-chars";
@@ -30,7 +31,7 @@ export function AttentionToast(props: AttentionToastProps) {
   const [offer, setOffer] = useState<"offer" | "on" | "none">(
     props.offerNotifications ? "offer" : "none",
   );
-  const invisibleCount = countInvisibleControlChars([item.title]);
+  const invisibleCount = countInvisibleControlChars([item.title, item.securityWarning]);
   return (
     <div
       data-testid="attention-toast"
@@ -48,6 +49,12 @@ export function AttentionToast(props: AttentionToastProps) {
           <div className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">
             {formatVisibleApprovalText(item.title)}
           </div>
+          <SecurityWarningBanner
+            warning={item.securityWarning}
+            compact
+            testId="attention-toast-security-warning"
+            className="mt-1.5"
+          />
           <InvisibleCharsWarning
             count={invisibleCount}
             compact

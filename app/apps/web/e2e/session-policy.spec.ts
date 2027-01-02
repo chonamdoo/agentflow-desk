@@ -519,11 +519,27 @@ test("real-server owner install-origin recovery unblocks live af-desk-server wit
     expect(projRes.ok()).toBe(true);
     const { project } = (await projRes.json()) as { project: { id: string } };
 
+    const starts: string[] = [];
+    page.on("request", (request) => {
+      if (request.method() === "POST" && request.url() === `${server.url}/api/sessions`) {
+        starts.push(request.url());
+      }
+    });
+
     await page.goto(`${server.url}/projects/${project.id}/new`);
     const draft = page.getByTestId("new-session");
     const input = draft.locator(COMPOSER_EDITOR_SELECTOR).first();
     await expect(input).toBeVisible();
     await input.fill("실서버 복구 후 유지할 초안");
+    await draft
+      .locator('input[type="file"]')
+      .first()
+      .setInputFiles({
+        name: "live-recovery.txt",
+        mimeType: "text/plain",
+        buffer: Buffer.from("live-draft"),
+      });
+    await expect(draft.getByText("live-recovery.txt", { exact: true }).first()).toBeVisible();
     const notice = draft.getByTestId("draft-policy");
     await expect(notice).toBeVisible();
 
@@ -533,11 +549,53 @@ test("real-server owner install-origin recovery unblocks live af-desk-server wit
     await expect(confirmBtn).toBeDisabled();
     await checkbox.check();
     await expect(confirmBtn).toBeEnabled();
+
+    const shotDir = process.env.AF_B7_SCREENSHOT_DIR;
+    if (shotDir) {
+      mkdirSync(shotDir, { recursive: true });
+      for (const [width, height, label] of [
+        [1280, 800, "1280"],
+        [320, 640, "320"],
+      ] as const) {
+        await page.setViewportSize({ width, height });
+        for (const theme of ["light", "dark"] as const) {
+          await page.request.patch(`${server.url}/api/settings`, {
+            headers: auth,
+            data: { appearance: { theme, language: "ko" } },
+          });
+          await page.evaluate((nextTheme) => {
+            window.localStorage.setItem(
+              "codeden.theme",
+              JSON.stringify({ state: { preference: nextTheme }, version: 0 }),
+            );
+            document.documentElement.classList.toggle("dark", nextTheme === "dark");
+            document.documentElement.dataset.theme = nextTheme;
+            document.documentElement.style.colorScheme = nextTheme;
+          }, theme);
+          await expect(confirmBtn).toBeVisible();
+          await page.waitForTimeout(200);
+          expect(
+            await page.evaluate(
+              () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+            ),
+          ).toBe(true);
+          await page.screenshot({
+            path: join(shotDir, `5259-install-origin-recovery-${label}-${theme}.png`),
+            animations: "disabled",
+          });
+        }
+      }
+      await page.setViewportSize({ width: 1280, height: 800 });
+    }
+
     await confirmBtn.click();
 
     await expect(page.getByRole("dialog", { name: "복구 방법" })).toBeHidden();
     await expect(notice).toBeHidden();
     await expectComposerValue(input, "실서버 복구 후 유지할 초안");
+    await expect(draft.getByText("live-recovery.txt", { exact: true }).first()).toBeVisible();
+    await expect(input).toBeFocused();
+    expect(starts).toEqual([]);
 
     const evalAfter = await fetch(`${server.url}/api/policy/evaluate`, {
       method: "POST",

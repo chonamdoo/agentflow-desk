@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { type Ref, useRef, useState } from "react";
+import { type Ref, useCallback, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -60,12 +60,14 @@ function formatRecoveryError(
 export function DraftPolicyDetails({
   details,
   focusTarget,
+  recoveredFocusTarget,
   onClose,
   scopeKey = "",
   onRecovered,
 }: {
   details: PolicyDetails;
   focusTarget: () => HTMLElement | null;
+  recoveredFocusTarget?: () => HTMLElement | null;
   onClose: () => void;
   scopeKey?: string;
   onRecovered?: () => void;
@@ -98,6 +100,11 @@ export function DraftPolicyDetails({
     readonly message: string;
   } | null>(null);
   const submitInFlightRef = useRef(false);
+  const mountedRef = useRef(false);
+  const recoveredRef = useRef(false);
+  const bindContentRef = useCallback((node: HTMLDivElement | null) => {
+    mountedRef.current = node !== null;
+  }, []);
   const scopeKeyRef = useRef(scopeKey);
   scopeKeyRef.current = scopeKey;
 
@@ -139,12 +146,13 @@ export function DraftPolicyDetails({
         confirm: true,
         expectedGeneration,
       });
-      if (scopeKeyRef.current !== expectedScope) return;
+      if (!mountedRef.current || scopeKeyRef.current !== expectedScope) return;
+      recoveredRef.current = true;
       setApprovedKey(null);
       onRecovered?.();
       onClose();
     } catch (error) {
-      if (scopeKeyRef.current !== expectedScope) return;
+      if (!mountedRef.current || scopeKeyRef.current !== expectedScope) return;
       const parsed = formatRecoveryError(error, isKo);
       setApprovedKey(null);
       setSubmitFailure({
@@ -157,7 +165,7 @@ export function DraftPolicyDetails({
       }
     } finally {
       submitInFlightRef.current = false;
-      setSubmitting(false);
+      if (mountedRef.current) setSubmitting(false);
     }
   };
 
@@ -169,9 +177,12 @@ export function DraftPolicyDetails({
       }}
     >
       <DialogContent
+        ref={bindContentRef}
         className="max-h-[88dvh] overflow-y-auto scroll-thin"
         onCloseAutoFocus={(event) => {
-          const target = focusTarget();
+          const target = recoveredRef.current
+            ? (recoveredFocusTarget?.() ?? focusTarget())
+            : focusTarget();
           if (target?.isConnected) {
             event.preventDefault();
             target.focus();

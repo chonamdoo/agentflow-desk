@@ -48,6 +48,7 @@ export const SessionToolApprovalRecordSchema = z.object({
   targetCell: ToolApprovalTargetCellSchema.optional(),
   riskLevel: ToolApprovalRiskLevelSchema,
   mobileApprovable: z.boolean(),
+  securityWarning: z.string().optional(),
   actionHash: z.string().regex(/^[0-9a-f]{64}$/i),
   status: ToolApprovalStatusSchema,
   decision: ToolApprovalDecisionSchema.nullable().optional(),
@@ -94,6 +95,7 @@ export const SessionToolApprovalRequestedPayload = z.object({
   toolInput: z.unknown().optional(),
   riskLevel: ToolApprovalRiskLevelSchema,
   mobileApprovable: z.boolean(),
+  securityWarning: z.string().optional(),
   actionHash: z.string().regex(/^[0-9a-f]{64}$/i),
   status: ToolApprovalStatusSchema,
   createdAt: Timestamp,
@@ -112,6 +114,7 @@ export const SessionToolApprovalResolvedPayload = z.object({
   toolName: z.string().min(1).optional(),
   riskLevel: ToolApprovalRiskLevelSchema.optional(),
   mobileApprovable: z.boolean().optional(),
+  securityWarning: z.string().optional(),
   actionHash: z
     .string()
     .regex(/^[0-9a-f]{64}$/i)
@@ -123,3 +126,22 @@ export const SessionToolApprovalResolvedPayload = z.object({
   decidedAt: Timestamp.nullable().optional(),
 });
 export type SessionToolApprovalResolvedPayload = z.infer<typeof SessionToolApprovalResolvedPayload>;
+
+export const SessionNeedsInputPayload = z.object({
+  sessionId: Id,
+  projectId: z.string().nullable().optional(),
+  turnId: z.string().min(1).optional(),
+  approvalId: Id.optional(),
+  toolName: z.string().min(1).optional(),
+  riskLevel: ToolApprovalRiskLevelSchema.optional(),
+  securityWarning: z.string().optional(),
+  dedupKey: z.string().min(1).optional(),
+  session: z
+    .object({
+      id: Id,
+      purpose: z.string().optional(),
+      workKey: z.string().nullable().optional(),
+    })
+    .optional(),
+});
+export type SessionNeedsInputPayload = z.infer<typeof SessionNeedsInputPayload>;

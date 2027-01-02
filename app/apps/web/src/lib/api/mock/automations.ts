@@ -272,7 +272,11 @@ export function mockAutomationsApi(world: MockWorld): AutomationsApi {
     reload: () => delay({ automations: world.snapshot.automations.map(item), errors: [] }),
     async starterSet(projectId, enable) {
       const project = world.snapshot.projects.find((p) => p.id === projectId);
-      const isGithub = project?.kind === "github";
+      if (!project) throw new Error(`No project ${projectId}`);
+      if (project.archivedAt !== null) {
+        throw new Error("Archived project is read-only");
+      }
+      const isGithub = project.kind === "github";
       const automations = TEMPLATES.filter((t) => t.starter && (!t.requiresGithub || isGithub)).map(
         (t) => {
           const existing = world.snapshot.automations.find(

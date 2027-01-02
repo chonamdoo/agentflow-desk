@@ -260,6 +260,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const draftEpoch = useComposerDraftAuthEpoch();
   const hostMode = useConnectionStore((s) => s.hostMode);
   const hostInstanceId = useConnectionStore((s) => s.hostInstanceId ?? "");
+  const accountScope = useConnectionStore((s) => s.accountScope ?? "");
   const apiOrigin = useApiOrigin();
   const capNote = useCapNote(useOwnerCap());
   const defaultAutonomy = useSnapshotData<AutonomyLevel>(
@@ -1004,12 +1005,18 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
       {details && details.projectId === projectId && details.epoch === draftEpoch && (
         <DraftPolicyDetails
           details={details}
-          scopeKey={`${projectId}:${draftEpoch}:${apiOrigin}:${hostInstanceId}`}
-          onRecovered={() => policy.refresh()}
+          scopeKey={`${projectId}:${draftEpoch}:${apiOrigin}:${hostInstanceId}:${accountScope}`}
+          onRecovered={() => {
+            useComposerStore.getState().requestPendingFocus(draftKey, "install_origin_recovery");
+            policy.refresh();
+          }}
           focusTarget={() =>
             detailsButton.current ??
             draftRoot.current?.querySelector<HTMLElement>("[data-composer-editor]") ??
             null
+          }
+          recoveredFocusTarget={() =>
+            draftRoot.current?.querySelector<HTMLElement>("[data-composer-editor]") ?? null
           }
           onClose={() => setDetails(null)}
         />
