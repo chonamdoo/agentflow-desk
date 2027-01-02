@@ -15,7 +15,8 @@ use af_desk_db_core::DbError;
 use af_desk_db_core::models::SessionRecord;
 use af_desk_db_core::{MAINTENANCE_BATCH_ROWS, append_event_on_conn, now_millis, with_write_tx};
 
-const SESSION_OWNED_TABLES: [&str; 29] = [
+const SESSION_OWNED_TABLES: [&str; 30] = [
+    "mid_turn_deliveries",
     "pm_board_wake_claims",
     "session_context_handoffs",
     "session_schedules",
@@ -345,13 +346,14 @@ fn unfinished_session_reason(
                  WHERE id = ?1 AND status IN ('queued', 'starting', 'running', 'waiting')
              ) OR EXISTS(
                  SELECT 1 FROM turns
-                 WHERE session_id = ?1 AND status IN ('queued', 'starting', 'running', 'waiting')
+                 WHERE session_id = ?1 AND status IN ('queued', 'starting', 'running', 'waiting') AND (status <> 'queued' OR delivery_state IS NULL)
              )",
         ),
         (
             "session_has_queued_messages",
             "대기 중인 말이 있어요. 보내거나 지운 뒤 지울 수 있어요",
-            "SELECT EXISTS(SELECT 1 FROM queued_messages WHERE session_id = ?1)",
+            "SELECT EXISTS(SELECT 1 FROM queued_messages WHERE session_id = ?1)
+             OR EXISTS(SELECT 1 FROM turns WHERE session_id=?1 AND status='queued' AND delivery_state='unsure')",
         ),
         (
             "session_has_pending_approval",

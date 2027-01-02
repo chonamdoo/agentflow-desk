@@ -8072,14 +8072,20 @@ async fn handle_queue(
         });
     }
     let msg_part = qrest.strip_prefix('/')?;
-    if let Some(mid) = msg_part.strip_suffix("/send-now")
+    let deliver = msg_part.strip_suffix("/deliver");
+    if let Some(mid) = deliver.or_else(|| msg_part.strip_suffix("/send-now"))
         && *method == Method::POST
     {
+        let mut guard = Some(ctx.state.session_lock(&sid).lock_owned().await);
+        if deliver.is_some()
+            && let Some(response) = super::queued_turns::deliver(ctx, &sid, mid, &mut guard).await
+        {
+            return Some(response);
+        }
+        let _guard = guard;
         if let Some(turn_id) = af_desk_db::write_sessions::queued_owner_turn_id(mid) {
             return Some(super::queued_turns::send_now(ctx, sid, mid, turn_id).await);
         }
-        let lock = ctx.state.session_lock(&sid);
-        let _guard = lock.lock().await;
         if let Err(err) = super::queued_turns::verified_sender_device_for_ctx(ctx) {
             return Some(super::queued_turns::mobile_verify_error_response(ctx, err));
         }
@@ -8095,6 +8101,9 @@ async fn handle_queue(
             return Some(denied);
         }
         let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
+        if let Some(denied) = super::queued_turns::in_flight(ctx, &sid, mid) {
+            return Some(denied);
+        }
         let mid_peek = mid.to_string();
         let sid_peek = sid.clone();
         let data_dir_peek = ctx.data_dir.to_path_buf();
@@ -8243,7 +8252,10 @@ async fn handle_queue(
         let (popped, messages) = claimed.unwrap_or_default();
         let is_duplicate = dispatched.get("duplicate").and_then(Value::as_bool) == Some(true);
         if is_duplicate
-            && popped.as_ref().and_then(|m| m.state.as_deref()) == Some(af_desk_db::HELD_STATE_HELD)
+            && matches!(
+                popped.as_ref().and_then(|m| m.state.as_deref()),
+                Some(af_desk_db::HELD_STATE_HELD | "unsure")
+            )
         {
             let sid_drain = sid.clone();
             let can_drain = run_db(ctx.db, move |db| {
@@ -8316,6 +8328,9 @@ async fn handle_queue(
             return Some(denied);
         }
         let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
+        if let Some(denied) = super::queued_turns::in_flight(ctx, &sid, msg_part) {
+            return Some(denied);
+        }
         let mid_owned = msg_part.to_string();
         if *method == Method::PATCH {
             let sid_arch = sid.clone();
@@ -8463,9 +8478,11 @@ async fn handle_queue(
                 let (popped, messages) = db.delete_or_send_queued_message_checked(
                     &sid_drain, &mid_owned, false, is_owner,
                 )?;
-                let deleted_was_held = popped.as_ref().and_then(|m| m.state.as_deref())
-                    == Some(af_desk_db::HELD_STATE_HELD);
-                let can_drain = if deleted_was_held {
+                let removed_barrier = matches!(
+                    popped.as_ref().and_then(|m| m.state.as_deref()),
+                    Some(af_desk_db::HELD_STATE_HELD | "unsure")
+                );
+                let can_drain = if removed_barrier {
                     let session = db.get_session(&sid_drain)?;
                     session.archived_at.is_none()
                         && !session.status.eq_ignore_ascii_case("archived")

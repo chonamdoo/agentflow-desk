@@ -186,6 +186,12 @@ async fn continue_cut_turn(runtime: &LimitResumeRuntime, cut: RestartContinue) -
             return later();
         }
         Err(DbError::Conflict {
+            code: "delivery_unsure",
+            ..
+        }) => {
+            return settle(close(runtime, &cut, RestartContinueReason::WaitingForPerson).await);
+        }
+        Err(DbError::Conflict {
             code: TEAM_BUDGET_SPENT,
             ..
         }) => {
@@ -311,12 +317,19 @@ async fn close(
     reason: RestartContinueReason,
 ) -> Result<bool, DbError> {
     let session_id = cut.session_id.clone();
-    let drains = run_db(&runtime.db, move |db| {
-        db.close_restart_continue(&session_id, reason)
+    let (drains, message) = run_db(&runtime.db, move |db| {
+        let message = if reason == RestartContinueReason::WaitingForPerson
+            && db.has_unsure_delivery(&session_id)?
+        {
+            None
+        } else {
+            why_not_continued(reason)
+        };
+        Ok((db.close_restart_continue(&session_id, reason)?, message))
     })
     .await
     .inspect_err(|err| eprintln!("{} was not closed: {err}", cut.session_id))?;
-    if let Some(message) = why_not_continued(reason) {
+    if let Some(message) = message {
         notice(
             runtime,
             &cut.session_id,
