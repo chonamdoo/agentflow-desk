@@ -52,6 +52,7 @@ public struct UpdatesCliUpdateSummaryEnvelopeDTO: Decodable, Sendable {
 public enum MobileCliUpdateSummaryResult: Sendable, Equatable {
     case available([ProviderCliUpdateStatusSummary])
     case unsupportedCheckOnHost
+    case unauthorized
     case failed(String)
 }
 
@@ -89,6 +90,8 @@ extension WorkspaceClient {
                 let mapped = items.compactMap { $0.toDomain(providers: providers) }
                 return .available(mapped + Self.cliRowsMissing(from: mapped, providers: providers))
             }
+        } catch DomainError.unauthorized {
+            return .unauthorized
         } catch {
             let message = (error as? DomainError)?.userFacingMessageKo ?? "CLI 업데이트 요약을 불러오지 못했습니다."
             return .failed(message)

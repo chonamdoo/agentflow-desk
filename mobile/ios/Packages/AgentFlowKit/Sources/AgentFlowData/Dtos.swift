@@ -1091,8 +1091,103 @@ public struct SendSessionMessageResponseDTO: Decodable, Sendable {
     public let duplicate: Bool?
 }
 
+private struct ResilientComposerModelElement: Decodable {
+    enum Parsed {
+        case valid(ComposerModel)
+        case dropped(accountId: String?, provider: String?, model: String?)
+    }
+
+    let parsed: Parsed
+
+    private enum FallbackKeys: String, CodingKey {
+        case accountId
+        case provider
+        case model
+    }
+
+    init(from decoder: Decoder) throws {
+        if let decoded = try? ComposerModel(from: decoder),
+           !decoded.accountId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !decoded.provider.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !decoded.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !decoded.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            self.parsed = .valid(decoded)
+            return
+        }
+        if let container = try? decoder.container(keyedBy: FallbackKeys.self) {
+            let accountId = (try? container.decodeIfPresent(String.self, forKey: .accountId))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let provider = (try? container.decodeIfPresent(String.self, forKey: .provider))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let model = (try? container.decodeIfPresent(String.self, forKey: .model))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            self.parsed = .dropped(
+                accountId: accountId?.isEmpty == false ? accountId : nil,
+                provider: provider?.isEmpty == false ? provider : nil,
+                model: model?.isEmpty == false ? model : nil
+            )
+            return
+        }
+        _ = try? decoder.singleValueContainer()
+        self.parsed = .dropped(accountId: nil, provider: nil, model: nil)
+    }
+}
+
 struct ComposerCatalogDTO: Decodable {
     let models: [ComposerModel]
+    let omitted: ComposerOmittedModelsInfo?
+
+    private enum CodingKeys: String, CodingKey {
+        case models
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        var arrayContainer = try container.nestedUnkeyedContainer(forKey: .models)
+        var decodedModels: [ComposerModel] = []
+        var byProvider: [String: Int] = [:]
+        var unattributedCount = 0
+        var seenDroppedKeys: Set<String> = []
+        var index = 0
+        while !arrayContainer.isAtEnd {
+            let element = try arrayContainer.decode(ResilientComposerModelElement.self)
+            switch element.parsed {
+            case .valid(let model):
+                decodedModels.append(model)
+            case .dropped(let accountId, let provider, let model):
+                let cleanAccount = accountId?.lowercased() ?? ""
+                let cleanProvider = provider?.lowercased() ?? ""
+                let cleanModel = model?.lowercased() ?? ""
+                let dedupKey = (cleanAccount.isEmpty && cleanProvider.isEmpty && cleanModel.isEmpty)
+                    ? "#\(index)"
+                    : "\(cleanAccount):\(cleanProvider):\(cleanModel)"
+                if seenDroppedKeys.insert(dedupKey).inserted {
+                    if cleanProvider.isEmpty {
+                        unattributedCount += 1
+                    } else {
+                        byProvider[cleanProvider, default: 0] += 1
+                    }
+                }
+            }
+            index += 1
+        }
+        self.models = decodedModels
+        let totalDropped = byProvider.values.reduce(0, +) + unattributedCount
+        if totalDropped > 0 {
+            self.omitted = ComposerOmittedModelsInfo(
+                count: totalDropped,
+                byProvider: byProvider,
+                unattributedCount: unattributedCount,
+                reason: ComposerOmittedModelsInfo.unreadableReasonKo
+            )
+        } else {
+            self.omitted = nil
+        }
+    }
+
+    var catalog: ComposerModelCatalog {
+        ComposerModelCatalog(models: models, omitted: omitted)
+    }
 }
 
 public struct ComposerSelectionDTO: Encodable, Sendable {

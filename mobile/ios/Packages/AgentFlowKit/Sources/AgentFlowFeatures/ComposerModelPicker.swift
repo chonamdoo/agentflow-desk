@@ -1041,7 +1041,13 @@ struct ComposerModelPreferenceCache: Equatable {
 
 enum ComposerModelLoadOutcome: Equatable {
     case ignored
-    case success(models: [ComposerModel], preferences: ModelPreferences?, reconciledSelection: ComposerModel?)
+    case success(
+        models: [ComposerModel],
+        rawDecodedCount: Int,
+        omitted: ComposerOmittedModelsInfo?,
+        preferences: ModelPreferences?,
+        reconciledSelection: ComposerModel?
+    )
     case notFound
     case failure(message: String)
 }
@@ -1050,18 +1056,24 @@ struct ComposerModelLoadState: Equatable {
     private(set) var activeScope: ProviderDirectoryScope?
     private(set) var activeTarget: ComposerModelTarget?
     private(set) var models: [ComposerModel]?
+    private(set) var rawDecodedCount: Int?
+    private(set) var omitted: ComposerOmittedModelsInfo?
     private(set) var error: String?
 
     mutating func reset() {
         activeScope = nil
         activeTarget = nil
         models = nil
+        rawDecodedCount = nil
+        omitted = nil
         error = nil
     }
 
     mutating func beginLoad(scope: ProviderDirectoryScope?, target: ComposerModelTarget? = nil) {
         if activeScope != scope || activeTarget != target {
             models = nil
+            rawDecodedCount = nil
+            omitted = nil
         }
         activeScope = scope
         activeTarget = target
@@ -1069,9 +1081,17 @@ struct ComposerModelLoadState: Equatable {
     }
 
     @discardableResult
-    mutating func applySuccess(scope: ProviderDirectoryScope?, target: ComposerModelTarget? = nil, models: [ComposerModel]) -> Bool {
+    mutating func applySuccess(
+        scope: ProviderDirectoryScope?,
+        target: ComposerModelTarget? = nil,
+        models: [ComposerModel],
+        rawDecodedCount: Int? = nil,
+        omitted: ComposerOmittedModelsInfo? = nil
+    ) -> Bool {
         guard activeScope == scope, activeTarget == target else { return false }
         self.models = models
+        self.rawDecodedCount = rawDecodedCount ?? models.count
+        self.omitted = omitted
         self.error = nil
         return true
     }
@@ -1080,6 +1100,8 @@ struct ComposerModelLoadState: Equatable {
     mutating func applyNotFound(scope: ProviderDirectoryScope?, target: ComposerModelTarget? = nil) -> Bool {
         guard activeScope == scope, activeTarget == target else { return false }
         self.models = []
+        self.rawDecodedCount = 0
+        self.omitted = nil
         self.error = nil
         return true
     }
@@ -1096,8 +1118,14 @@ struct ComposerModelLoadState: Equatable {
         switch outcome {
         case .ignored:
             return false
-        case .success(let models, _, _):
-            return applySuccess(scope: scope, target: target, models: models)
+        case .success(let models, let rawDecodedCount, let omitted, _, _):
+            return applySuccess(
+                scope: scope,
+                target: target,
+                models: models,
+                rawDecodedCount: rawDecodedCount,
+                omitted: omitted
+            )
         case .notFound:
             return applyNotFound(scope: scope, target: target)
         case .failure(let message):
@@ -1147,7 +1175,7 @@ struct ComposerModelPicker: View {
         isCurrent: () -> Bool
     ) async -> ComposerModelLoadOutcome {
         do {
-            async let modelsTask = repository.fetchComposerModels(for: target)
+            async let catalogTask = repository.fetchComposerModelCatalog(for: target)
             async let preferencesTask: ModelPreferences? = {
                 do {
                     return try await repository.fetchModelPreferences()
@@ -1155,7 +1183,8 @@ struct ComposerModelPicker: View {
                     return nil
                 }
             }()
-            let loaded = try await modelsTask
+            let catalog = try await catalogTask
+            let loaded = catalog.models
             let fetchedPreferences = await preferencesTask
             guard !Task.isCancelled, isCurrent() else { return .ignored }
             let activePreferences = fetchedPreferences ?? cachedPreferences
@@ -1167,7 +1196,13 @@ struct ComposerModelPicker: View {
                 currentAccountId: currentAccountId
             )
             let reconciled = ComposerModelFormatters.reconcileSelection(selection, catalog: loaded)
-            return .success(models: visible, preferences: fetchedPreferences, reconciledSelection: reconciled)
+            return .success(
+                models: visible,
+                rawDecodedCount: loaded.count,
+                omitted: catalog.omitted,
+                preferences: fetchedPreferences,
+                reconciledSelection: reconciled
+            )
         } catch DomainError.serverRefused(let code, _) where code == "http_404" {
             guard !Task.isCancelled, isCurrent() else { return .ignored }
             return .notFound
@@ -1250,6 +1285,8 @@ struct ComposerModelPicker: View {
                 autonomy: autonomy,
                 selection: $selection,
                 models: loadState.models,
+                rawDecodedModelCount: loadState.rawDecodedCount,
+                omittedModels: loadState.omitted,
                 error: loadState.error,
                 accountDirectory: effectiveDirectory,
                 onClose: { presented = false }
@@ -1282,7 +1319,7 @@ struct ComposerModelPicker: View {
                     isCurrent: { connectionScope == requestScope && target == requestTarget }
                 )
                 guard loadState.apply(outcome, scope: requestScope, target: requestTarget) else { return }
-                if case .success(_, let fetchedPreferences, let reconciled) = outcome {
+                if case .success(_, _, _, let fetchedPreferences, let reconciled) = outcome {
                     if let fetchedPreferences {
                         preferenceCache.store(fetchedPreferences, for: requestScope)
                     }
@@ -1411,6 +1448,8 @@ struct ComposerModelSheet: View {
     let autonomy: SessionAutonomy?
     @Binding var selection: ComposerModel?
     let models: [ComposerModel]?
+    var rawDecodedModelCount: Int? = nil
+    var omittedModels: ComposerOmittedModelsInfo? = nil
     let error: String?
     var accountDirectory: ComposerAccountDirectory = .unloaded
     let onClose: () -> Void
@@ -1425,8 +1464,11 @@ struct ComposerModelSheet: View {
         autonomy: SessionAutonomy?,
         selection: Binding<ComposerModel?>,
         models: [ComposerModel]?,
+        rawDecodedModelCount: Int? = nil,
+        omittedModels: ComposerOmittedModelsInfo? = nil,
         error: String?,
         accountDirectory: ComposerAccountDirectory = .unloaded,
+        initialTab: ComposerModelRailTab? = nil,
         onClose: @escaping () -> Void
     ) {
         self.target = target
@@ -1438,10 +1480,79 @@ struct ComposerModelSheet: View {
         self.autonomy = autonomy
         self._selection = selection
         self.models = models
+        self.rawDecodedModelCount = rawDecodedModelCount
+        self.omittedModels = omittedModels
         self.error = error
         self.accountDirectory = accountDirectory
         self.onClose = onClose
         self._draftSelection = State(initialValue: selection.wrappedValue)
+        self._pickedTab = State(initialValue: initialTab)
+    }
+
+    static func isAllModelsDropped(
+        models: [ComposerModel]?,
+        rawDecodedModelCount: Int? = nil,
+        omittedModels: ComposerOmittedModelsInfo?
+    ) -> Bool {
+        guard (omittedModels?.count ?? 0) > 0 else { return false }
+        if let rawDecodedModelCount {
+            return rawDecodedModelCount == 0
+        }
+        return models?.isEmpty == true
+    }
+
+    static func resolvedTab(
+        pickedTab: ComposerModelRailTab?,
+        homeTab: ComposerModelRailTab?,
+        groups: [ComposerAccountModelGroup],
+        allModelsDropped: Bool
+    ) -> ComposerModelRailTab? {
+        if allModelsDropped {
+            return nil
+        }
+        guard let pickedTab else { return homeTab }
+        switch pickedTab {
+        case .favorites:
+            return .favorites
+        case .provider(let provider):
+            return groups.contains(where: { $0.provider == provider }) ? pickedTab : homeTab
+        case .account(let provider, let accountId):
+            return groups.contains(where: { $0.provider == provider && $0.accountId == accountId }) ? pickedTab : homeTab
+        }
+    }
+
+    static func resolvedDroppedNotice(
+        models: [ComposerModel]?,
+        rawDecodedModelCount: Int? = nil,
+        omittedModels: ComposerOmittedModelsInfo?,
+        tab: ComposerModelRailTab?,
+        groups: [ComposerAccountModelGroup],
+        searchText: String,
+        providers: ProviderDirectory
+    ) -> String? {
+        guard let omittedModels, omittedModels.count > 0 else { return nil }
+        let allDropped = isAllModelsDropped(
+            models: models,
+            rawDecodedModelCount: rawDecodedModelCount,
+            omittedModels: omittedModels
+        )
+        if allDropped {
+            return omittedModels.noticeTextKo(allModelsDropped: true)
+        }
+        if !searchText.isEmpty {
+            return omittedModels.noticeTextKo(forProvider: nil, providers: providers)
+        }
+        let visibleProviders = Set(groups.map { providers.key(for: $0.provider) })
+        switch tab {
+        case .provider(let provider), .account(let provider, _):
+            return omittedModels.noticeTextKo(
+                forProvider: provider,
+                visibleProviders: visibleProviders,
+                providers: providers
+            )
+        case .favorites, nil:
+            return omittedModels.noticeTextKo(forProvider: nil, providers: providers)
+        }
     }
 
     private var searchText: String {
@@ -1548,17 +1659,17 @@ struct ComposerModelSheet: View {
             isCurrentHostDefaultMulti: (activeState.isHostDefault && activeState.badgeKind != .none)
                 || (!activeDirectory.hasLoaded && isCurrentExplicitHostDefault)
         )
-        let tab: ComposerModelRailTab? = {
-            guard let pickedTab else { return homeTab }
-            switch pickedTab {
-            case .favorites:
-                return .favorites
-            case .provider(let provider):
-                return groups.contains(where: { $0.provider == provider }) ? pickedTab : homeTab
-            case .account(let provider, let accountId):
-                return groups.contains(where: { $0.provider == provider && $0.accountId == accountId }) ? pickedTab : homeTab
-            }
-        }()
+        let allModelsDropped = Self.isAllModelsDropped(
+            models: models,
+            rawDecodedModelCount: rawDecodedModelCount,
+            omittedModels: omittedModels
+        )
+        let tab = Self.resolvedTab(
+            pickedTab: pickedTab,
+            homeTab: homeTab,
+            groups: groups,
+            allModelsDropped: allModelsDropped
+        )
         let hasMultiAccount = groups.contains { $0.isMultiAccount || $0.showAccountIdentity } || activeDirectory.hasAnyMultiAccount
         let canApply = isDirty && isValidDraft(activeDirectory)
         let activeTitle = ComposerModelFormatters.chipTitle(
@@ -1861,6 +1972,20 @@ struct ComposerModelSheet: View {
             favorites: ComposerModelFavorites.keys(in: storedFavorites),
             directory: directory
         )
+        let allModelsDropped = Self.isAllModelsDropped(
+            models: models,
+            rawDecodedModelCount: rawDecodedModelCount,
+            omittedModels: omittedModels
+        )
+        let droppedNotice = Self.resolvedDroppedNotice(
+            models: models,
+            rawDecodedModelCount: rawDecodedModelCount,
+            omittedModels: omittedModels,
+            tab: tab,
+            groups: groups,
+            searchText: searchText,
+            providers: providers
+        )
         let showAccountBadgeOnRow = tab == .favorites || !searchText.isEmpty
         VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
             if let error {
@@ -1872,6 +1997,15 @@ struct ComposerModelSheet: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, AgentFlowSpace.u5)
                 }
+            } else if allModelsDropped {
+                if !searchText.isEmpty {
+                    Text(emptyMessage(tab: tab))
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(AgentFlowSpace.u3)
+                        .accessibilityIdentifier("composer-model-empty")
+                }
             } else if shown.isEmpty {
                 if tab == nil {
                     EmptyView()
@@ -1881,9 +2015,23 @@ struct ComposerModelSheet: View {
                     Text(emptyMessage(tab: tab))
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
+                        .fixedSize(horizontal: false, vertical: true)
                         .padding(AgentFlowSpace.u3)
                         .accessibilityIdentifier("composer-model-empty")
                 }
+            }
+            if let droppedNotice {
+                Text(verbatim: droppedNotice)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(AgentFlowSpace.u2_5)
+                    .background(
+                        RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                            .fill(palette.s2)
+                    )
+                    .accessibilityIdentifier("model-picker-dropped-models-notice")
             }
             ForEach(Array(shown.enumerated()), id: \.element.id) { index, group in
                 let dedupedModels = group.models.filter { model in

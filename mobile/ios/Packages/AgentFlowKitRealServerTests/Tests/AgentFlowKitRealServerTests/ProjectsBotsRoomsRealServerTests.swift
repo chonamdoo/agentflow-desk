@@ -20,6 +20,9 @@ private actor SessionScheduleEventCollector {
 @MainActor
 final class ProjectsBotsRoomsRealServerTests: XCTestCase {
     func testProjectGroupingFiltersAndMultiBotRoomAgainstRealServer() async throws {
+        var stoppedBaseURL: URL?
+        var stoppedToken: String?
+        var stoppedProfileId: String?
         try await LiveDesk.run { desk in
             let phone = try await desk.pair(.standard)
             let repo = phone.repository()
@@ -456,10 +459,581 @@ final class ProjectsBotsRoomsRealServerTests: XCTestCase {
             let resumedSnapshot = try await workspace.fetchSessionSchedules(sessionId: sessionId1)
             XCTAssertEqual(resumedSnapshot.schedules.first?.isActive, true)
 
+            let liveCatalog = try await repo.fetchComposerModelCatalog(for: .session(sessionId1))
+            XCTAssertNil(liveCatalog.omitted)
+
+            let decoder = JSONDecoder()
+            let partialUnattributedJson = """
+            {
+              "models": [
+                {"accountId": "acc-a", "provider": "provider-a", "model": "model-a", "label": "Model A"},
+                {"bad": true},
+                {"accountId": "acc-b", "provider": "provider-b", "model": "model-b", "label": "Model B"}
+              ]
+            }
+            """
+            let partialUnattributed = try decoder.decode(
+                ComposerCatalogDTO.self,
+                from: Data(partialUnattributedJson.utf8)
+            ).catalog
+            XCTAssertEqual(partialUnattributed.models.count, 2)
+            let partialOmitted = try XCTUnwrap(partialUnattributed.omitted)
+            XCTAssertEqual(partialOmitted.count, 1)
+            XCTAssertEqual(partialOmitted.unattributedCount, 1)
+            XCTAssertTrue(partialOmitted.byProvider.isEmpty)
+            XCTAssertEqual(partialOmitted.reason, ComposerOmittedModelsInfo.unreadableReasonKo)
+
+            let testProviders = ProviderDirectory([
+                ProviderEntry(id: ProviderId("provider-a"), displayName: "Provider A"),
+                ProviderEntry(id: ProviderId("provider-b"), displayName: "Provider B")
+            ], isReceived: true)
+            let partialGroups = ComposerModelFormatters.groupedByAccount(
+                partialUnattributed.models,
+                directory: .unloaded,
+                providers: testProviders
+            )
+            let noticeOnProviderA = ComposerModelSheet.resolvedDroppedNotice(
+                models: partialUnattributed.models,
+                omittedModels: partialOmitted,
+                tab: .provider("provider-a"),
+                groups: partialGroups,
+                searchText: "",
+                providers: testProviders
+            )
+            XCTAssertEqual(
+                noticeOnProviderA,
+                "제공자를 알 수 없는 모델 1개를 목록에서 제외했어요 · 응답 형식을 읽지 못했어요"
+            )
+
+            let dedupAndSpeculativeJson = """
+            {
+              "models": [
+                {"accountId": "acc-a", "provider": "provider-a", "model": "model-a", "label": "Model A"},
+                {"accountId": "acc-b", "provider": "provider-b", "model": "model-b", "label": "Model B"},
+                {"accountId": "acc-b1", "provider": "provider-b", "model": "broken-1"},
+                {"accountId": "acc-b1", "provider": "provider-b", "model": "broken-1"},
+                {"accountId": "acc-b2", "provider": "provider-b", "model": "broken-1"}
+              ],
+              "omittedCount": 99,
+              "skippedCount": 88,
+              "droppedCount": 77,
+              "omittedReason": "speculative",
+              "droppedModels": [{"reason": "speculative"}]
+            }
+            """
+            let dedupCatalog = try decoder.decode(
+                ComposerCatalogDTO.self,
+                from: Data(dedupAndSpeculativeJson.utf8)
+            ).catalog
+            XCTAssertEqual(dedupCatalog.models.count, 2)
+            let dedupOmitted = try XCTUnwrap(dedupCatalog.omitted)
+            XCTAssertEqual(dedupOmitted.count, 2)
+            XCTAssertEqual(dedupOmitted.count(forProvider: "provider-a", providers: testProviders), 0)
+            XCTAssertEqual(dedupOmitted.count(forProvider: "provider-b", providers: testProviders), 2)
+            XCTAssertEqual(dedupOmitted.unattributedCount, 0)
+            XCTAssertEqual(dedupOmitted.reason, ComposerOmittedModelsInfo.unreadableReasonKo)
+            let dedupGroups = ComposerModelFormatters.groupedByAccount(
+                dedupCatalog.models,
+                directory: .unloaded,
+                providers: testProviders
+            )
+            XCTAssertNil(
+                ComposerModelSheet.resolvedDroppedNotice(
+                    models: dedupCatalog.models,
+                    omittedModels: dedupOmitted,
+                    tab: .provider("provider-a"),
+                    groups: dedupGroups,
+                    searchText: "",
+                    providers: testProviders
+                )
+            )
+            XCTAssertEqual(
+                ComposerModelSheet.resolvedDroppedNotice(
+                    models: dedupCatalog.models,
+                    omittedModels: dedupOmitted,
+                    tab: .provider("provider-b"),
+                    groups: dedupGroups,
+                    searchText: "",
+                    providers: testProviders
+                ),
+                "모델 2개를 목록에서 제외했어요 · 응답 형식을 읽지 못했어요"
+            )
+
+            let speculativeOnlyJson = """
+            {
+              "models": [
+                {"accountId": "acc-a", "provider": "provider-a", "model": "model-a", "label": "Model A"}
+              ],
+              "omittedCount": 5,
+              "droppedReason": "ignored"
+            }
+            """
+            let speculativeOnly = try decoder.decode(
+                ComposerCatalogDTO.self,
+                from: Data(speculativeOnlyJson.utf8)
+            ).catalog
+            XCTAssertEqual(speculativeOnly.models.count, 1)
+            XCTAssertNil(speculativeOnly.omitted)
+
+            let allDroppedJson = """
+            {
+              "models": [
+                {"bad": true},
+                {"accountId": "acc-a", "provider": "provider-a", "model": "broken-all"}
+              ]
+            }
+            """
+            let allDroppedCatalog = try decoder.decode(
+                ComposerCatalogDTO.self,
+                from: Data(allDroppedJson.utf8)
+            ).catalog
+            XCTAssertTrue(allDroppedCatalog.models.isEmpty)
+            let allDroppedOmitted = try XCTUnwrap(allDroppedCatalog.omitted)
+            XCTAssertEqual(allDroppedOmitted.count, 2)
+            XCTAssertTrue(
+                ComposerModelSheet.isAllModelsDropped(
+                    models: allDroppedCatalog.models,
+                    rawDecodedModelCount: allDroppedCatalog.models.count,
+                    omittedModels: allDroppedOmitted
+                )
+            )
+            XCTAssertNil(
+                ComposerModelSheet.resolvedTab(
+                    pickedTab: .favorites,
+                    homeTab: nil,
+                    groups: [],
+                    allModelsDropped: true
+                )
+            )
+            let allDroppedNotice = ComposerModelSheet.resolvedDroppedNotice(
+                models: allDroppedCatalog.models,
+                rawDecodedModelCount: allDroppedCatalog.models.count,
+                omittedModels: allDroppedOmitted,
+                tab: nil,
+                groups: [],
+                searchText: "",
+                providers: testProviders
+            )
+            XCTAssertEqual(
+                allDroppedNotice,
+                "표시할 수 있는 모델이 없어요 · 모델 2개를 목록에서 제외했어요 · 응답 형식을 읽지 못했어요"
+            )
+
+            let hiddenValidWithDroppedJson = """
+            {
+              "models": [
+                {"accountId": "acc-a", "provider": "provider-a", "model": "model-a", "label": "Model A"},
+                {"bad": true}
+              ]
+            }
+            """
+            let hiddenValidCatalog = try decoder.decode(
+                ComposerCatalogDTO.self,
+                from: Data(hiddenValidWithDroppedJson.utf8)
+            ).catalog
+            XCTAssertEqual(hiddenValidCatalog.models.count, 1)
+            let hiddenValidOmitted = try XCTUnwrap(hiddenValidCatalog.omitted)
+            XCTAssertEqual(hiddenValidOmitted.count, 1)
+            let visibleAfterHide = ModelPreferences(hidden: ["provider-a": ["model-a"]])
+                .filteringHiddenModels(in: hiddenValidCatalog.models)
+            XCTAssertTrue(visibleAfterHide.isEmpty)
+            var hiddenLoadState = ComposerModelLoadState()
+            hiddenLoadState.beginLoad(scope: nil, target: .session(sessionId1))
+            XCTAssertTrue(
+                hiddenLoadState.applySuccess(
+                    scope: nil,
+                    target: .session(sessionId1),
+                    models: visibleAfterHide,
+                    rawDecodedCount: hiddenValidCatalog.models.count,
+                    omitted: hiddenValidOmitted
+                )
+            )
+            XCTAssertEqual(hiddenLoadState.rawDecodedCount, 1)
+            let hiddenAllDropped = ComposerModelSheet.isAllModelsDropped(
+                models: hiddenLoadState.models,
+                rawDecodedModelCount: hiddenLoadState.rawDecodedCount,
+                omittedModels: hiddenLoadState.omitted
+            )
+            XCTAssertFalse(hiddenAllDropped)
+            XCTAssertEqual(
+                ComposerModelSheet.resolvedTab(
+                    pickedTab: .favorites,
+                    homeTab: nil,
+                    groups: [],
+                    allModelsDropped: hiddenAllDropped
+                ),
+                .favorites
+            )
+            let hiddenDroppedNotice = ComposerModelSheet.resolvedDroppedNotice(
+                models: hiddenLoadState.models,
+                rawDecodedModelCount: hiddenLoadState.rawDecodedCount,
+                omittedModels: hiddenLoadState.omitted,
+                tab: .favorites,
+                groups: [],
+                searchText: "",
+                providers: testProviders
+            )
+            XCTAssertEqual(
+                hiddenDroppedNotice,
+                "모델 1개를 목록에서 제외했어요 · 응답 형식을 읽지 못했어요"
+            )
+            XCTAssertFalse(hiddenDroppedNotice?.contains("표시할 수 있는 모델이 없어요") ?? false)
+
+            for invalidTopLevel in ["[]", "\"bad\"", "{}", "{\"models\":null}", "{\"models\":{}}"] {
+                XCTAssertThrowsError(
+                    try decoder.decode(ComposerCatalogDTO.self, from: Data(invalidTopLevel.utf8)),
+                    "Expected decoding error for \(invalidTopLevel)"
+                )
+            }
+
+            let noSpeedModel = ComposerModel(
+                accountId: "acc-a",
+                provider: "provider-a",
+                model: "no-speed",
+                label: "No Speed",
+                serviceTiers: []
+            )
+            let fastSpeedModel = ComposerModel(
+                accountId: "acc-a",
+                provider: "provider-a",
+                model: "with-speed",
+                label: "With Speed",
+                serviceTiers: [ModelServiceTier(id: "fast", label: "빠름")]
+            )
+            XCTAssertNil(
+                ComposerModelFormatters.activeModelWithServiceTiers(
+                    selection: noSpeedModel,
+                    models: [noSpeedModel, fastSpeedModel]
+                )
+            )
+            XCTAssertNotNil(
+                ComposerModelFormatters.activeModelWithServiceTiers(
+                    selection: fastSpeedModel,
+                    models: [noSpeedModel, fastSpeedModel]
+                )
+            )
+
+            let standardCliSummary = await workspace.cachedCliUpdateSummary(providers: ProviderDirectory())
+            if case .available = standardCliSummary {
+            } else {
+                XCTFail("Expected .available for mobile:standard GET /api/updates, got \(standardCliSummary)")
+            }
+            let readonlyCliSummary = await readonlyWorkspace.cachedCliUpdateSummary(providers: ProviderDirectory())
+            if case .available = readonlyCliSummary {
+            } else {
+                XCTFail("Expected .available for mobile:readonly GET /api/updates without refresh=1, got \(readonlyCliSummary)")
+            }
+
+            let standardCtx = try await phone.profiles.boundRequestContext(for: phone.profile, requireWrite: false)
+            let readonlyCtx = try await readonlyPhone.profiles.boundRequestContext(for: readonlyPhone.profile, requireWrite: false)
+            let standardToken = try XCTUnwrap(standardCtx.token)
+            let readonlyToken = try XCTUnwrap(readonlyCtx.token)
+
+            for (label, token, path) in [
+                ("readonly refresh=1", readonlyToken, "/api/updates?refresh=1"),
+                ("standard provider update", standardToken, "/api/providers/codex/update"),
+                ("readonly provider update", readonlyToken, "/api/providers/codex/update")
+            ] {
+                let url = try XCTUnwrap(URL(string: desk.baseURL.absoluteString + path))
+                var req = URLRequest(url: url)
+                req.httpMethod = "GET"
+                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                let (_, resp) = try await URLSession.shared.data(for: req)
+                XCTAssertEqual((resp as? HTTPURLResponse)?.statusCode, 403, "Expected 403 for \(label)")
+            }
+
+            stoppedBaseURL = desk.baseURL
+            stoppedToken = standardToken
+            stoppedProfileId = phone.profile.id
+
+            var summaryGate = ProviderCliUpdateSummaryGate()
+            let staleGen = summaryGate.beginLoad(hostId: phone.profile.id)
+            summaryGate.invalidate()
+            XCTAssertNil(summaryGate.result)
+            let freshGen = summaryGate.beginLoad(hostId: phone.profile.id)
+            let freshItem = ProviderCliUpdateStatusSummary(
+                provider: "codex",
+                installed: true,
+                currentVersion: "0.179.0",
+                latestVersion: "0.179.0",
+                checkStatus: .upToDate
+            )
+            XCTAssertTrue(
+                summaryGate.finish(
+                    generation: freshGen,
+                    hostId: phone.profile.id,
+                    pairedGeneration: 1,
+                    outcome: .available([freshItem]),
+                    currentHostId: phone.profile.id,
+                    currentPairedGeneration: 1,
+                    isOnline: true
+                )
+            )
+            XCTAssertFalse(
+                summaryGate.finish(
+                    generation: staleGen,
+                    hostId: phone.profile.id,
+                    pairedGeneration: 1,
+                    outcome: .failed("늦은 실패"),
+                    currentHostId: phone.profile.id,
+                    currentPairedGeneration: 1,
+                    isOnline: true
+                )
+            )
+            XCTAssertEqual(summaryGate.result, .available([freshItem]))
+
+            let healthyState = ConnectionState(
+                profiles: [phone.profile],
+                activeProfileId: phone.profile.id,
+                health: ServerHealth(ok: true, name: "Live", version: "1.0.0", uptimeSec: 1)
+            )
+            XCTAssertTrue(ProviderCliUpdateSummaryGate.isEffectiveOnline(isOnline: true, connectionState: healthyState))
+            XCTAssertFalse(ProviderCliUpdateSummaryGate.isEffectiveOnline(isOnline: false, connectionState: healthyState))
+            XCTAssertFalse(
+                ProviderCliUpdateSummaryGate.isEffectiveOnline(
+                    isOnline: true,
+                    connectionState: healthyState,
+                    hostLinkPhase: .failed
+                )
+            )
+            var repairState = healthyState
+            repairState.requiresRepair = true
+            XCTAssertFalse(ProviderCliUpdateSummaryGate.isEffectiveOnline(isOnline: true, connectionState: repairState))
+
+            let connReducer = ConnectionReducer()
+            let probe1 = connReducer.reduce(state: healthyState, intent: .checkHealth)
+            let gen1 = probe1.state.healthProbeGeneration
+            let probe2 = connReducer.reduce(state: probe1.state, intent: .checkHealth)
+            let gen2 = probe2.state.healthProbeGeneration
+            XCTAssertGreaterThan(gen2, gen1)
+            let recovered = connReducer.reduce(
+                state: probe2.state,
+                intent: .healthChecked(ServerHealth(ok: true, name: "Live", version: "1.0.0", uptimeSec: 2), generation: gen2)
+            ).state
+            let afterStaleFailure = connReducer.reduce(
+                state: recovered,
+                intent: .healthFailed("늦은 연결 실패", generation: gen1)
+            ).state
+            XCTAssertEqual(afterStaleFailure.health?.ok, true)
+            XCTAssertNil(afterStaleFailure.errorMessage)
+
+            let afterStaleUnauthorized = connReducer.reduce(
+                state: recovered,
+                intent: .healthProbeUnauthorized(hostId: phone.profile.id, generation: gen1)
+            ).state
+            XCTAssertFalse(afterStaleUnauthorized.requiresRepair)
+            XCTAssertEqual(afterStaleUnauthorized.health?.ok, true)
+            XCTAssertNil(afterStaleUnauthorized.errorMessage)
+
+            let afterWrongHostUnauthorized = connReducer.reduce(
+                state: recovered,
+                intent: .healthProbeUnauthorized(hostId: "other-host", generation: gen2)
+            ).state
+            XCTAssertFalse(afterWrongHostUnauthorized.requiresRepair)
+            XCTAssertEqual(afterWrongHostUnauthorized.health?.ok, true)
+
+            let afterCurrentUnauthorized = connReducer.reduce(
+                state: recovered,
+                intent: .healthProbeUnauthorized(hostId: phone.profile.id, generation: gen2)
+            ).state
+            XCTAssertTrue(afterCurrentUnauthorized.requiresRepair)
+            XCTAssertNil(afterCurrentUnauthorized.health)
+            XCTAssertGreaterThan(afterCurrentUnauthorized.healthProbeGeneration, gen2)
+            XCTAssertFalse(
+                ProviderCliUpdateSummaryGate.isEffectiveOnline(
+                    isOnline: true,
+                    connectionState: afterCurrentUnauthorized
+                )
+            )
+
+            let initialProbe = connReducer.reduce(
+                state: ConnectionState(profiles: [phone.profile], activeProfileId: phone.profile.id),
+                intent: .checkHealth
+            )
+            let initialFailedState = connReducer.reduce(
+                state: initialProbe.state,
+                intent: .healthFailed("초기 연결 실패", generation: initialProbe.state.healthProbeGeneration)
+            ).state
+            XCTAssertFalse(
+                ProviderCliUpdateSummaryGate.isEffectiveOnline(
+                    isOnline: true,
+                    connectionState: initialFailedState
+                )
+            )
+            XCTAssertTrue(AppStores.shouldRecheckHealthOnRecovery(initialFailedState))
+            var sawInitialResync = false
+            var recoveryRecheckCount = 0
+            var recoveryRefreshCount = 0
+            RootView.handleHostResourcesEvent(
+                .reconnected,
+                hostId: phone.profile.id,
+                sawInitialHostResync: &sawInitialResync,
+                sendHostResources: { _ in },
+                shouldPoll: true,
+                refreshData: { recoveryRefreshCount += 1 },
+                recheckHealthIfNeeded: {
+                    if AppStores.shouldRecheckHealthOnRecovery(initialFailedState) {
+                        recoveryRecheckCount += 1
+                    }
+                }
+            )
+            XCTAssertEqual(recoveryRecheckCount, 1)
+            XCTAssertTrue(sawInitialResync)
+            let recoveryProbe = connReducer.reduce(state: initialFailedState, intent: .checkHealth)
+            XCTAssertFalse(AppStores.shouldRecheckHealthOnRecovery(recoveryProbe.state))
+            let liveRecoveredHealth = try await phone.profiles.checkHealth(profile: phone.profile)
+            let recoveredFromInitialFailure = connReducer.reduce(
+                state: recoveryProbe.state,
+                intent: .healthChecked(liveRecoveredHealth, generation: recoveryProbe.state.healthProbeGeneration)
+            ).state
+            XCTAssertEqual(recoveredFromInitialFailure.health?.ok, true)
+            XCTAssertTrue(
+                ProviderCliUpdateSummaryGate.isEffectiveOnline(
+                    isOnline: true,
+                    connectionState: recoveredFromInitialFailure
+                )
+            )
+            XCTAssertFalse(AppStores.shouldRecheckHealthOnRecovery(recoveredFromInitialFailure))
+            RootView.handleHostResourcesEvent(
+                .reconnected,
+                hostId: phone.profile.id,
+                sawInitialHostResync: &sawInitialResync,
+                sendHostResources: { _ in },
+                shouldPoll: true,
+                refreshData: { recoveryRefreshCount += 1 },
+                recheckHealthIfNeeded: { recoveryRecheckCount += 1 }
+            )
+            XCTAssertEqual(recoveryRefreshCount, 1)
+
+            let revokedPhone = try await desk.pair(.standard)
+            let revokedWorkspace = WorkspaceClient(
+                api: revokedPhone.api,
+                profiles: revokedPhone.profiles,
+                host: revokedPhone.profile
+            )
+            let preRevokeCliSummary = await revokedWorkspace.cachedCliUpdateSummary(providers: ProviderDirectory())
+            if case .available = preRevokeCliSummary {
+            } else {
+                XCTFail("Expected .available before device revocation, got \(preRevokeCliSummary)")
+            }
+            let revokedCtx = try await revokedPhone.profiles.boundRequestContext(for: revokedPhone.profile, requireWrite: false)
+            let revokedToken = try XCTUnwrap(revokedCtx.token)
+            var revokeRequest = URLRequest(url: try XCTUnwrap(URL(string: desk.baseURL.absoluteString + "/api/mobile/devices/current")))
+            revokeRequest.httpMethod = "DELETE"
+            revokeRequest.setValue("Bearer \(revokedToken)", forHTTPHeaderField: "Authorization")
+            let (_, revokeResponse) = try await URLSession.shared.data(for: revokeRequest)
+            let revokeStatus = (revokeResponse as? HTTPURLResponse)?.statusCode ?? 0
+            XCTAssertTrue((200..<300).contains(revokeStatus), "Expected 2xx device revoke, got \(revokeStatus)")
+            let postRevokeCliSummary = await revokedWorkspace.cachedCliUpdateSummary(providers: ProviderDirectory())
+            XCTAssertEqual(postRevokeCliSummary, .unauthorized)
+
+            var revokedGate = ProviderCliUpdateSummaryGate()
+            let revokedGen = revokedGate.beginLoad(hostId: revokedPhone.profile.id)
+            XCTAssertTrue(
+                revokedGate.finish(
+                    generation: revokedGen,
+                    hostId: revokedPhone.profile.id,
+                    pairedGeneration: 1,
+                    outcome: postRevokeCliSummary,
+                    currentHostId: revokedPhone.profile.id,
+                    currentPairedGeneration: 1,
+                    isOnline: true
+                )
+            )
+            XCTAssertEqual(revokedGate.result, .unauthorized)
+            let revokedConn = connReducer.reduce(
+                state: ConnectionState(
+                    profiles: [revokedPhone.profile],
+                    activeProfileId: revokedPhone.profile.id,
+                    health: ServerHealth(ok: true, name: "Live", version: "1.0.0", uptimeSec: 1)
+                ),
+                intent: .sessionUnauthorized
+            ).state
+            XCTAssertTrue(revokedConn.requiresRepair)
+            XCTAssertFalse(
+                ProviderCliUpdateSummaryGate.isEffectiveOnline(
+                    isOnline: true,
+                    connectionState: revokedConn
+                )
+            )
+            revokedGate.invalidate(preserveUnauthorized: revokedConn.requiresRepair)
+            XCTAssertEqual(revokedGate.result, .unauthorized)
+            XCTAssertEqual(
+                revokedGate.displayState(isOnline: false, connectionState: revokedConn),
+                .unauthorized
+            )
+            revokedGate.invalidate()
+            XCTAssertNil(revokedGate.result)
+
+            let koVoiceLocation = VoiceProcessingLocationNotice.text(for: Locale(identifier: "ko_KR"))
+            XCTAssertEqual(koVoiceLocation, "처리 위치: iOS 음성 인식 (기기 내 전용 미설정 · 기기 밖 전송 가능)")
+            XCTAssertFalse(koVoiceLocation.contains("한국어 인식을 지원합니다"))
+            XCTAssertFalse(koVoiceLocation.contains("한국어를 지원합니다"))
+            let koVoiceStatus = VoiceProcessingLocationNotice.deviceStatusNote(
+                for: Locale(identifier: "ko_KR"),
+                status: .available
+            )
+            XCTAssertTrue(koVoiceStatus.contains("기기 음성 설정에서 확인"))
+            XCTAssertFalse(koVoiceStatus.contains("한국어를 지원합니다"))
+            XCTAssertFalse(koVoiceStatus.contains("한국어 인식을 지원합니다"))
+            XCTAssertEqual(VoiceProcessingLocationNotice.deviceSpeechServiceStatus(), .unverified)
+
+            let localCliSlice = ProviderFailoverSlice(
+                provider: ProviderId("local-cli"),
+                providerName: "Local CLI",
+                usesLogin: false,
+                capabilities: .allDisabled,
+                hasReportedCapabilities: true
+            )
+            XCTAssertFalse(AccountManagementPolicy.canAddAccount(localCliSlice, multiAccountLoginAvailable: true))
+
             _ = try await repo.engageEstop(reason: "ios-3564-test")
             let estop = try await repo.fetchEstopState()
             XCTAssertTrue(estop.active)
             XCTAssertFalse(MobileBotActionGate.canMutateRoom(scope: .standard, estopActive: estop.active))
+        }
+
+        if let stoppedBaseURL, let stoppedToken, let stoppedProfileId {
+            let offlineApi = AgentFlowAPIClient()
+            let offlineProfiles = RemoteProfileStore(tokenStore: RealServerTokenStore(), apiClient: offlineApi)
+            let stoppedProfile = RemoteHostProfile(
+                id: stoppedProfileId,
+                label: "Stopped Live",
+                baseURL: stoppedBaseURL,
+                scope: .standard
+            )
+            try await offlineProfiles.saveProfile(stoppedProfile, bearerToken: stoppedToken)
+            _ = try await offlineProfiles.selectProfile(id: stoppedProfile.id)
+            let offlineWorkspace = WorkspaceClient(api: offlineApi, profiles: offlineProfiles, host: stoppedProfile)
+            let offlineSummary = await offlineWorkspace.cachedCliUpdateSummary(providers: ProviderDirectory())
+            if case .failed = offlineSummary {
+            } else {
+                XCTFail("Expected .failed when real server is stopped, got \(offlineSummary)")
+            }
+            let reducer = ConnectionReducer()
+            let probe = reducer.reduce(
+                state: ConnectionState(profiles: [stoppedProfile], activeProfileId: stoppedProfile.id),
+                intent: .checkHealth
+            )
+            do {
+                _ = try await offlineProfiles.checkHealth(profile: stoppedProfile)
+                XCTFail("Expected checkHealth to fail after real server stopped")
+            } catch {
+                let offlineState = reducer.reduce(
+                    state: probe.state,
+                    intent: .healthFailed(
+                        (error as? DomainError)?.userFacingMessageKo ?? "연결 실패",
+                        generation: probe.state.healthProbeGeneration
+                    )
+                ).state
+                XCTAssertFalse(
+                    ProviderCliUpdateSummaryGate.isEffectiveOnline(
+                        isOnline: true,
+                        connectionState: offlineState
+                    )
+                )
+            }
+            try await offlineProfiles.deleteProfile(id: stoppedProfile.id)
         }
     }
 }
