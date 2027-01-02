@@ -341,14 +341,15 @@ agy 취소 대기 승인 #4187  경로 588  반례 0
   SkipWaiterDrain -> db_pending_left
   ExpireBlocksWaiterDrain -> publish_lock_deadlock
 agy 취소 대기 승인 변이 검출: 14 / 14
-정지 후 승인 복구 #5060  상태 189  반례 0
+정지 후 승인 복구 #5060  상태 238  반례 0
+  SkipNoAttemptSettlement -> missing_settlement
   SkipFinalTurnEndSweep -> db_pending_left
   SkipMarkClosed -> db_pending_left
   SkipBusyRecovery -> missing_settlement
   ReplySettledBeforeRecovery -> settled_without_commit
   AllowOldRecoveryToExpireRetry -> cross_attempt_approval_expire
   TreatFailureAsSettled -> settled_without_commit
-정지 후 승인 복구 변이 검출: 6 / 6
+정지 후 승인 복구 변이 검출: 7 / 7
 
 Grok ACP 취소 #4946  경로 4065  반례 0
   LeaveApprovalRowPending -> approval_row_pending

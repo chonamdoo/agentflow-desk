@@ -704,6 +704,7 @@ pub(super) fn check(trace: bool) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SweepFault {
     None,
+    SkipNoAttemptSettlement,
     SkipFinalTurnEndSweep,
     SkipMarkClosed,
     SkipBusyRecovery,
@@ -714,6 +715,7 @@ enum SweepFault {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sweep {
+    NoAttempt,
     Closing,
     Inline,
     Busy,
@@ -765,6 +767,7 @@ impl Attempt {
         }
         if self.settled_replied.is_none() {
             let reply = match self.sweep {
+                Sweep::NoAttempt if fault != SweepFault::SkipNoAttemptSettlement => Some(true),
                 Sweep::Committed => Some(true),
                 Sweep::Failed => Some(fault == SweepFault::TreatFailureAsSettled),
                 Sweep::Recovering if fault == SweepFault::ReplySettledBeforeRecovery => Some(true),
@@ -781,9 +784,17 @@ impl Attempt {
         match self.sweep {
             Sweep::Closing => {
                 next.closed = fault != SweepFault::SkipMarkClosed;
+                steps.push(Self {
+                    sweep: Sweep::Failed,
+                    ..next
+                });
                 next.sweep = Sweep::Inline;
             }
             Sweep::Inline => {
+                steps.push(Self {
+                    sweep: Sweep::Failed,
+                    ..self
+                });
                 steps.push(Self {
                     sweep: Sweep::Busy,
                     ..self
@@ -814,7 +825,7 @@ impl Attempt {
             return Some("cross_attempt_approval_expire");
         }
         if self.settled_replied == Some(true) {
-            if self.sweep != Sweep::Committed {
+            if !matches!(self.sweep, Sweep::NoAttempt | Sweep::Committed) {
                 return Some("settled_without_commit");
             }
             if self.db_pending_left {
@@ -829,14 +840,22 @@ impl Attempt {
 }
 
 fn explore_attempts(fault: SweepFault, trace: bool) -> (usize, usize) {
-    let mut pending = vec![Attempt {
-        sweep: Sweep::Closing,
+    let no_attempt = Attempt {
+        sweep: Sweep::NoAttempt,
         closed: false,
-        queued: true,
+        queued: false,
         db_pending_left: false,
         retry_row: None,
         settled_replied: None,
-    }];
+    };
+    let mut pending = vec![
+        no_attempt,
+        Attempt {
+            sweep: Sweep::Closing,
+            queued: true,
+            ..no_attempt
+        },
+    ];
     let mut states = 0;
     let mut errors = 0;
     while let Some(state) = pending.pop() {
@@ -860,6 +879,7 @@ fn check_attempts(trace: bool) -> bool {
     let (states, errors) = explore_attempts(SweepFault::None, trace);
     println!("정지 후 승인 복구 #5060  상태 {states}  반례 {errors}");
     let faults = [
+        SweepFault::SkipNoAttemptSettlement,
         SweepFault::SkipFinalTurnEndSweep,
         SweepFault::SkipMarkClosed,
         SweepFault::SkipBusyRecovery,
