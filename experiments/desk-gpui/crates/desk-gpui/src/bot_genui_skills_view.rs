@@ -10,8 +10,25 @@ use gpui::{
 };
 
 use crate::composer::floor_char_boundary;
-use crate::theme::{MONO_FONT_FAMILY, ThemePalette, bot_slash_popup, radius, space, type_scale};
+use crate::theme::{
+    MONO_FONT_FAMILY, StatusTone, ThemePalette, bot_slash_popup, opacity, radius, space, type_scale,
+};
 use crate::ui_components::{render_mono_tag_chip, render_popover_panel};
+
+pub fn format_withdrawn_skill_notice(withdrawn: &desk_protocol::BotSkillWithdrawn) -> String {
+    let reason = withdrawn.reason.trim();
+    let replacement = withdrawn
+        .replacement
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (reason.is_empty(), replacement) {
+        (false, Some(rep)) => format!("철회 사유: {reason} · 대체 스킬: {rep}"),
+        (false, None) => format!("철회 사유: {reason}"),
+        (true, Some(rep)) => format!("철회된 스킬 · 대체 스킬: {rep}"),
+        (true, None) => "철회된 검토 릴리스 스킬이에요.".to_string(),
+    }
+}
 
 pub type SlashSkillHoverHandler = Arc<dyn Fn(usize, &mut App) + Send + Sync>;
 pub type SlashSkillPickHandler = Arc<dyn Fn(BotSkillItem, &mut Window, &mut App) + Send + Sync>;
@@ -143,7 +160,25 @@ pub fn render_bot_slash_skill_popup(
         if let Some(ver) = version_badge {
             top_row = top_row.child(render_mono_tag_chip(ver, palette));
         }
+        if skill.withdrawn.is_some() {
+            let (fg, bg, border) = palette.badge_colors(StatusTone::Failed);
+            top_row = top_row.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(space::S1_5U))
+                    .py(px(space::S0_5U))
+                    .rounded(px(radius::SM))
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .text_size(px(type_scale::XS3))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(fg)
+                    .child("철회됨"),
+            );
+        }
 
+        let is_withdrawn = skill.withdrawn.is_some();
         let mut cell = div()
             .id((id_prefix, ix))
             .w_full()
@@ -158,8 +193,6 @@ pub fn render_bot_slash_skill_popup(
             } else {
                 rgb(palette.surface_popover)
             })
-            .hover(|s| s.bg(rgb(palette.s2)))
-            .cursor_pointer()
             .on_hover(move |&hovered, _, app| {
                 if hovered {
                     on_hover_cb(ix, app);
@@ -168,10 +201,17 @@ pub fn render_bot_slash_skill_popup(
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
-            .on_click(move |_, win, app| {
-                on_pick_cb(picked.clone(), win, app);
-            })
             .child(top_row);
+        if is_withdrawn {
+            cell = cell.opacity(opacity::DISABLED);
+        } else {
+            cell = cell
+                .hover(|s| s.bg(rgb(palette.s2)))
+                .cursor_pointer()
+                .on_click(move |_, win, app| {
+                    on_pick_cb(picked.clone(), win, app);
+                });
+        }
 
         let sub = if !skill.description.trim().is_empty() {
             Some(skill.description.trim().to_string())
@@ -188,6 +228,16 @@ pub fn render_bot_slash_skill_popup(
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.text_tertiary))
                     .child(desc),
+            );
+        }
+        if let Some(withdrawn) = skill.withdrawn.as_ref() {
+            cell = cell.child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.failed))
+                    .child(format_withdrawn_skill_notice(withdrawn)),
             );
         }
 
@@ -242,6 +292,7 @@ mod tests {
             pinned_at: 0,
             triggers: triggers.iter().map(|s| (*s).to_string()).collect(),
             allowed_tools: Vec::new(),
+            withdrawn: None,
         }
     }
 
@@ -281,5 +332,14 @@ mod tests {
         let (text, cursor) = apply_slash_skill_pick(draft, range, &choices[0].skill_id);
         assert_eq!(text, "검토 /skill:qa-summary 다음");
         assert_eq!(cursor, "검토 /skill:qa-summary ".len());
+
+        let withdrawn = desk_protocol::BotSkillWithdrawn {
+            reason: "보안 정책 변경".to_string(),
+            replacement: Some("safe-review".to_string()),
+        };
+        assert_eq!(
+            format_withdrawn_skill_notice(&withdrawn),
+            "철회 사유: 보안 정책 변경 · 대체 스킬: safe-review"
+        );
     }
 }

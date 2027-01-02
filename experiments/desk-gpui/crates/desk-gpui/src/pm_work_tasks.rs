@@ -3,9 +3,10 @@ use std::sync::Arc;
 
 use desk_protocol::{
     ApprovalDecision, Capabilities, DeskError, HostMode, RuntimeResponse, Session,
-    UserQuestionPrompt, WORK_TASK_SESSION_PURPOSE, WorkTaskAttempt, WorkTaskDetailResponse,
-    WorkTaskItem, WorkTaskListResponse, WorkTaskMutationResponse, WorkTaskRequestDetail,
-    WorkTaskStatus, WorkTasksRealtimeEvent, is_blocked_work_task_reason,
+    UserQuestionPrompt, WORK_TASK_SESSION_PURPOSE, WorkTaskAttempt, WorkTaskChildItem,
+    WorkTaskDetailResponse, WorkTaskItem, WorkTaskListResponse, WorkTaskMutationResponse,
+    WorkTaskRequestDetail, WorkTaskSkillEvidence, WorkTaskStatus, WorkTaskTeamSummary,
+    WorkTasksRealtimeEvent, is_blocked_work_task_reason, is_empty_plan_body,
     is_pm_work_tasks_available, validate_session_question_identifier,
 };
 use gpui::{
@@ -287,6 +288,143 @@ pub fn unblock_label(unblock: Option<&str>, lang: NaraDisplayLang) -> Option<&'s
     }
 }
 
+pub fn completion_kind_label(completion: &str, lang: NaraDisplayLang) -> Option<&'static str> {
+    match completion.trim() {
+        "checks" => Some(lang.text("코드 검사 (run.done)", "Code checks (run.done)")),
+        "human_choice" => Some(lang.text("사람 선택", "Human choice")),
+        "human_approval" => Some(lang.text("사람 승인", "Human approval")),
+        _ => None,
+    }
+}
+
+pub fn result_submission_meta(
+    task: &WorkTaskItem,
+    lang: NaraDisplayLang,
+) -> (&'static str, StatusTone) {
+    if task.reason.as_deref() == Some("provider_mcp_unsupported") {
+        (
+            lang.text("결과 제출 불가", "Submit unsupported"),
+            StatusTone::Failed,
+        )
+    } else {
+        (lang.text("제출 지원", "Submit supported"), StatusTone::Done)
+    }
+}
+
+pub fn skill_evidence_status_meta(
+    ev: &WorkTaskSkillEvidence,
+    lang: NaraDisplayLang,
+) -> (&'static str, StatusTone) {
+    match ev.status.trim() {
+        "delivered" => (lang.text("전달됨", "Delivered"), StatusTone::Done),
+        "failed" => (lang.text("실패", "Failed"), StatusTone::Failed),
+        _ => (lang.text("미확인", "Unverified"), StatusTone::Needs),
+    }
+}
+
+pub fn pm_team_stop_reason_label(
+    reason: Option<&str>,
+    lang: NaraDisplayLang,
+) -> Option<&'static str> {
+    let raw = reason.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(match raw {
+        "budget" | "budget_limit" | "token_limit" | "limit" | "usage_limit" => {
+            lang.text("한도 도달", "Limit reached")
+        }
+        "timeout" => lang.text("시간 초과", "Timed out"),
+        "user" => lang.text("사용자 멈춤", "Stopped by user"),
+        "estop" => lang.text("전체 정지", "Emergency stop"),
+        "server_restarted" => lang.text("서버 재시작", "Server restarted"),
+        "denied" => lang.text("거절됨", "Denied"),
+        _ => lang.text("확인할 수 없음", "Unconfirmed"),
+    })
+}
+
+pub fn pm_team_state_meta(
+    team: &WorkTaskTeamSummary,
+    lang: NaraDisplayLang,
+) -> (&'static str, StatusTone) {
+    if team.is_budget_limit_reached() {
+        return (lang.text("한도 도달", "Limit reached"), StatusTone::Needs);
+    }
+    if team.is_timeout_stopped() {
+        return (lang.text("시간 초과", "Timed out"), StatusTone::Needs);
+    }
+    match team.state.trim() {
+        "running" => (lang.text("진행 중", "Running"), StatusTone::Running),
+        "stopping" => (lang.text("멈추는 중", "Stopping"), StatusTone::Needs),
+        "stopped" | "paused" => (lang.text("멈춤", "Paused"), StatusTone::Idle),
+        "finished" | "done" => (lang.text("완료", "Finished"), StatusTone::Done),
+        "failed" => (lang.text("실패", "Failed"), StatusTone::Failed),
+        _ => (
+            lang.text("확인할 수 없음", "Unconfirmed"),
+            StatusTone::Needs,
+        ),
+    }
+}
+
+pub fn format_tokens_compact(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+pub fn pm_team_usage_label(team: &WorkTaskTeamSummary, lang: NaraDisplayLang) -> Option<String> {
+    if team.limit_tokens == 0 && team.used_tokens == 0 {
+        return None;
+    }
+    let used = format_tokens_compact(team.used_tokens);
+    let body = if team.limit_tokens > 0 {
+        format!("{used} / {}", format_tokens_compact(team.limit_tokens))
+    } else {
+        used
+    };
+    Some(if team.usage_complete {
+        body
+    } else if lang == NaraDisplayLang::En {
+        format!("~{body} (estimated)")
+    } else {
+        format!("약 {body} (일부 추정)")
+    })
+}
+
+pub fn pm_child_item_status_meta(
+    item: &WorkTaskChildItem,
+    lang: NaraDisplayLang,
+) -> (&'static str, StatusTone) {
+    if item.unconfirmed {
+        return (
+            lang.text("확인할 수 없음", "Unconfirmed"),
+            StatusTone::Needs,
+        );
+    }
+    if let Some(wait) = item.waiting.as_deref() {
+        return match wait {
+            "approval" => (
+                lang.text("승인 대기", "Waiting approval"),
+                StatusTone::Needs,
+            ),
+            "usage_limit" => (lang.text("한도 대기", "Usage limit"), StatusTone::Needs),
+            "turn" => (lang.text("응답 대기", "Waiting turn"), StatusTone::Idle),
+            _ => (lang.text("대기", "Waiting"), StatusTone::Idle),
+        };
+    }
+    match item.status.trim() {
+        "in_progress" | "running" => (lang.text("진행 중", "Running"), StatusTone::Running),
+        "completed" | "done" => (lang.text("완료", "Done"), StatusTone::Done),
+        "failed" => (lang.text("실패", "Failed"), StatusTone::Failed),
+        "cancelled" | "canceled" => (lang.text("취소됨", "Cancelled"), StatusTone::Idle),
+        _ => (
+            lang.text("확인할 수 없음", "Unconfirmed"),
+            StatusTone::Needs,
+        ),
+    }
+}
+
 pub fn format_elapsed_short(elapsed_ms: Option<i64>, lang: NaraDisplayLang) -> Option<String> {
     let ms = elapsed_ms.filter(|&v| v >= 0)?;
     let secs = ms / 1_000;
@@ -324,6 +462,269 @@ fn tone_color(tone: StatusTone, palette: &'static ThemePalette) -> Hsla {
     }
 }
 
+const UNIX_PATH_ROOTS: [&str; 17] = [
+    "/Users/",
+    "/home/",
+    "/tmp/",
+    "/var/",
+    "/etc/",
+    "/opt/",
+    "/private/",
+    "/Volumes/",
+    "/root/",
+    "/usr/",
+    "/srv/",
+    "/mnt/",
+    "/workspaces/",
+    "/workspace/",
+    "/Applications/",
+    "/Library/",
+    "~/",
+];
+
+fn is_path_hard_delim(ch: char) -> bool {
+    matches!(
+        ch,
+        '\n' | '\r' | '\t' | '"' | '\'' | '`' | ')' | ']' | '|' | ',' | ';' | '<' | '>'
+    )
+}
+
+fn is_unix_path_prefix_boundary(prev: Option<char>) -> bool {
+    prev.is_none_or(|c| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '/' | '-'))
+}
+
+fn is_win_path_prefix_boundary(prev: Option<char>) -> bool {
+    prev.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+}
+
+fn starts_with_any_path_root(s: &str, prev: Option<char>) -> Option<(usize, char)> {
+    if s.len() >= 7
+        && s.get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+    {
+        return Some((7, '/'));
+    }
+    if is_unix_path_prefix_boundary(prev) {
+        for root in UNIX_PATH_ROOTS {
+            if s.starts_with(root) {
+                return Some((root.len(), '/'));
+            }
+        }
+    }
+    if is_win_path_prefix_boundary(prev) {
+        let bytes = s.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+        {
+            return Some((3, '\\'));
+        }
+    }
+    None
+}
+
+fn segment_has_file_ext(seg: &str) -> bool {
+    let trimmed = seg.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+    let Some((_, ext)) = trimmed.rsplit_once('.') else {
+        return false;
+    };
+    !ext.is_empty() && ext.len() <= 6 && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn looks_like_spaced_path_continuation(
+    rest_after_space: &str,
+    sep: char,
+    cur_seg: &str,
+    open_parens: usize,
+) -> bool {
+    let rest_after_space = rest_after_space.trim_start_matches(' ');
+    if rest_after_space.is_empty() {
+        return false;
+    }
+    let first = rest_after_space.chars().next().unwrap_or('\n');
+    if first.is_whitespace() || first == '/' || first == '\\' {
+        return false;
+    }
+    if is_path_hard_delim(first) && !(first == ')' && open_parens > 0) {
+        return false;
+    }
+    if starts_with_any_path_root(rest_after_space, Some(' ')).is_some() {
+        return false;
+    }
+    let mut prev = ' ';
+    let mut span_end = rest_after_space.len();
+    let mut parens = open_parens;
+    for (idx, ch) in rest_after_space.char_indices() {
+        if ch == '(' {
+            parens = parens.saturating_add(1);
+            prev = ch;
+            continue;
+        }
+        if ch == ')' && parens > 0 {
+            parens -= 1;
+            prev = ch;
+            continue;
+        }
+        if is_path_hard_delim(ch) || ch == ':' {
+            span_end = idx;
+            break;
+        }
+        if prev == ' ' && starts_with_any_path_root(&rest_after_space[idx..], Some(' ')).is_some() {
+            span_end = idx;
+            break;
+        }
+        if prev == ' ' && (ch == '/' || ch == '\\') {
+            span_end = idx;
+            break;
+        }
+        if ch == sep {
+            return true;
+        }
+        prev = ch;
+    }
+    if segment_has_file_ext(cur_seg) {
+        return false;
+    }
+    let span = &rest_after_space[..span_end];
+    span.split_whitespace()
+        .any(|tok| !tok.is_empty() && !tok.contains('@') && segment_has_file_ext(tok))
+}
+
+fn consume_local_path_end(
+    text: &str,
+    start: usize,
+    root_len: usize,
+    sep: char,
+    prev: Option<char>,
+) -> usize {
+    if let Some(quote) = prev.filter(|c| matches!(c, '"' | '\'' | '`')) {
+        let mut qpos = start + root_len;
+        while qpos < text.len() {
+            let ch = text[qpos..].chars().next().unwrap_or('\n');
+            if ch == quote {
+                return qpos;
+            }
+            if matches!(ch, '\n' | '\r' | '\t') {
+                break;
+            }
+            qpos += ch.len_utf8();
+        }
+    }
+    let mut pos = start + root_len;
+    let mut seg_start = pos;
+    let mut open_parens = 0usize;
+    while pos < text.len() {
+        let ch = text[pos..].chars().next().unwrap_or('\n');
+        if ch == '(' {
+            open_parens = open_parens.saturating_add(1);
+            pos += ch.len_utf8();
+            continue;
+        }
+        if ch == ')' && open_parens > 0 {
+            open_parens -= 1;
+            pos += ch.len_utf8();
+            continue;
+        }
+        if is_path_hard_delim(ch) {
+            break;
+        }
+        if ch == ':' && pos >= start + root_len {
+            break;
+        }
+        if ch == ' ' {
+            let after_space = &text[pos + 1..];
+            let cur_seg = &text[seg_start..pos];
+            if looks_like_spaced_path_continuation(after_space, sep, cur_seg, open_parens) {
+                pos += 1;
+                continue;
+            }
+            break;
+        }
+        if ch.is_whitespace() {
+            break;
+        }
+        pos += ch.len_utf8();
+        if ch == sep {
+            seg_start = pos;
+        }
+    }
+    pos
+}
+
+fn mask_local_paths(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0usize;
+    let mut prev: Option<char> = None;
+    while pos < text.len() {
+        if let Some((root_len, sep)) = starts_with_any_path_root(&text[pos..], prev) {
+            let end = consume_local_path_end(text, pos, root_len, sep, prev);
+            if end > pos + root_len {
+                out.push_str("[경로 숨김]");
+                prev = Some(']');
+                pos = end;
+                continue;
+            }
+        }
+        let ch = text[pos..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        prev = Some(ch);
+        pos += ch.len_utf8();
+    }
+    out
+}
+
+fn is_email_local_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
+}
+
+fn is_email_domain_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')
+}
+
+fn mask_emails(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let mut local_start = i;
+            while local_start > cursor && is_email_local_byte(bytes[local_start - 1]) {
+                local_start -= 1;
+            }
+            let mut domain_end = i + 1;
+            while domain_end < bytes.len() && is_email_domain_byte(bytes[domain_end]) {
+                domain_end += 1;
+            }
+            while domain_end > i + 1 && bytes[domain_end - 1] == b'.' {
+                domain_end -= 1;
+            }
+            let domain = &text[i + 1..domain_end];
+            let valid_tld = domain.rsplit_once('.').is_some_and(|(host, tld)| {
+                !host.is_empty() && tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
+            });
+            if local_start < i && valid_tld {
+                out.push_str(&text[cursor..local_start]);
+                out.push_str("[계정 숨김]");
+                cursor = domain_end;
+                i = domain_end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+pub fn sanitize_pm_display_text(raw: &str) -> String {
+    let secrets_masked = crate::thread_pane::session_tool_approvals::mask_secrets_text(raw);
+    let paths_masked = mask_local_paths(&secrets_masked);
+    let emails_masked = mask_emails(&paths_masked);
+    desk_protocol::format_visible_bidi_and_invisible(&emails_masked)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkTaskDetailSyncKey {
     pub attempt: u32,
@@ -332,6 +733,9 @@ pub struct WorkTaskDetailSyncKey {
     pub status: String,
     pub reason: Option<String>,
     pub ended_at: Option<String>,
+    pub children: Option<desk_protocol::WorkTaskChildCounts>,
+    pub team: Option<WorkTaskTeamSummary>,
+    pub unobserved: Vec<String>,
 }
 
 impl WorkTaskDetailSyncKey {
@@ -343,6 +747,9 @@ impl WorkTaskDetailSyncKey {
             status: task.status.clone(),
             reason: task.reason.clone(),
             ended_at: task.ended_at.clone(),
+            children: task.children.clone(),
+            team: task.team.clone(),
+            unobserved: task.unobserved.clone(),
         }
     }
 }
@@ -400,9 +807,14 @@ pub struct PmWorkTasksUiState {
     pub detail_loading: bool,
     pub detail_in_flight_key: Option<(String, WorkTaskDetailSyncKey)>,
     pub last_detail_sync_key: Option<(String, WorkTaskDetailSyncKey)>,
+    pub detail_synced_revision: Option<(String, String)>,
+    pub detail_in_flight_revision: Option<(String, String)>,
+    pub last_detail_sync_revision: Option<(String, String)>,
     pub error: Option<String>,
     pub error_blocks_writes: bool,
     pub busy_task_id: Option<String>,
+    pub continuing_team_session_id: Option<String>,
+    pub pending_resume_task_ids: std::collections::VecDeque<String>,
     pub action_error: Option<String>,
     pub device_read_only: bool,
     pub filter: PmWorkTaskFilter,
@@ -430,9 +842,14 @@ impl PmWorkTasksUiState {
         self.detail_loading = false;
         self.detail_in_flight_key = None;
         self.last_detail_sync_key = None;
+        self.detail_synced_revision = None;
+        self.detail_in_flight_revision = None;
+        self.last_detail_sync_revision = None;
         self.error = None;
         self.error_blocks_writes = false;
         self.busy_task_id = None;
+        self.continuing_team_session_id = None;
+        self.pending_resume_task_ids.clear();
         self.action_error = None;
         self.device_read_only = false;
         self.filter = PmWorkTaskFilter::All;
@@ -607,9 +1024,13 @@ impl PmWorkTasksUiState {
         self.detail_loading = false;
         self.detail_in_flight_key = None;
         self.last_detail_sync_key = None;
+        self.detail_synced_revision = None;
+        self.detail_in_flight_revision = None;
+        self.last_detail_sync_revision = None;
         self.error = None;
         self.error_blocks_writes = false;
         self.busy_task_id = None;
+        self.pending_resume_task_ids.clear();
         self.action_error = None;
         self.sheet_open = false;
         self.more_menu_open = false;
@@ -631,8 +1052,11 @@ impl PmWorkTasksUiState {
             self.detail_loading = false;
             self.detail_in_flight_key = None;
             self.last_detail_sync_key = None;
+            self.detail_synced_revision = None;
+            self.detail_in_flight_revision = None;
             self.error_blocks_writes = false;
             self.busy_task_id = None;
+            self.pending_resume_task_ids.clear();
             self.filter = PmWorkTaskFilter::All;
             self.sheet_open = false;
             self.more_menu_open = false;
@@ -659,6 +1083,7 @@ impl PmWorkTasksUiState {
                 .is_some_and(|(id, _)| id == task_id)
         {
             self.last_detail_sync_key = None;
+            self.last_detail_sync_revision = None;
         }
     }
 
@@ -669,6 +1094,7 @@ impl PmWorkTasksUiState {
         if self.is_past_attempt_session(active_sid) {
             return None;
         }
+        let list_revision = self.list.as_ref()?.revision.clone();
         let task = self.task_for_session(active_sid)?;
         let task_id = task.id.clone();
         let key = WorkTaskDetailSyncKey::from_task(task);
@@ -676,11 +1102,14 @@ impl PmWorkTasksUiState {
             .detail_in_flight_key
             .as_ref()
             .is_some_and(|(id, k)| id == &task_id && k == &key)
+            && self.detail_in_flight_revision == Some((task_id.clone(), list_revision.clone()))
         {
             return None;
         }
         let cached_matches = self.detail.as_ref().is_some_and(|(id, detail)| {
-            id == &task_id && WorkTaskDetailSyncKey::from_task(&detail.task) == key
+            id == &task_id
+                && WorkTaskDetailSyncKey::from_task(&detail.task) == key
+                && self.detail_synced_revision == Some((task_id.clone(), list_revision.clone()))
         });
         if cached_matches {
             self.last_detail_sync_key = Some((task_id, key));
@@ -690,6 +1119,7 @@ impl PmWorkTasksUiState {
             .last_detail_sync_key
             .as_ref()
             .is_some_and(|(id, k)| id == &task_id && k == &key)
+            && self.last_detail_sync_revision == Some((task_id.clone(), list_revision))
         {
             return None;
         }
@@ -713,10 +1143,17 @@ impl PmWorkTasksUiState {
         let parent = self.parent_session_id.clone()?;
         self.detail_request_seq = self.detail_request_seq.wrapping_add(1);
         self.detail_loading = true;
+        let rev_entry = self
+            .list
+            .as_ref()
+            .map(|l| (task_id.clone(), l.revision.clone()));
         self.detail_in_flight_key = key.clone().map(|k| (task_id.clone(), k));
+        self.detail_in_flight_revision = rev_entry.clone();
         self.last_detail_sync_key = key.map(|k| (task_id.clone(), k));
+        self.last_detail_sync_revision = rev_entry;
         if self.detail.as_ref().is_some_and(|(id, _)| id != &task_id) {
             self.detail = None;
+            self.detail_synced_revision = None;
         }
         Some((
             self.connection_gen,
@@ -824,11 +1261,17 @@ impl PmWorkTasksUiState {
         }
         self.detail_loading = false;
         self.detail_in_flight_key = None;
+        let synced_rev = self.detail_in_flight_revision.take();
         match result {
             Ok(detail) => {
                 if detail.task.id != task_id {
                     return false;
                 }
+                self.detail_synced_revision = synced_rev.or_else(|| {
+                    self.list
+                        .as_ref()
+                        .map(|l| (task_id.to_string(), l.revision.clone()))
+                });
                 self.detail = Some((task_id.to_string(), detail));
                 true
             }
@@ -941,6 +1384,10 @@ impl PmWorkTasksUiState {
             && guard.host_can_mutate
             && !guard.bots_estop
             && !self.device_read_only
+            && !self.loading
+            && !(self.parent_session_id.is_some() && self.list.is_none())
+            && !self.error_blocks_writes
+            && self.error.is_none()
             && !guard.archived
             && !active_sid.is_some_and(|sid| {
                 self.task_session_read_only_reason(sid, NaraDisplayLang::Ko)
@@ -990,9 +1437,44 @@ impl PmWorkTasksUiState {
                 .content
                 .get("content")
                 .and_then(|v| v.as_str())
-                .is_some_and(|s| !s.trim().is_empty());
+                .is_some_and(|s| !is_empty_plan_body(s));
         }
         true
+    }
+
+    pub fn has_pm_team_summary(&self) -> bool {
+        self.list.as_ref().is_some_and(|list| {
+            list.pm.team.is_some()
+                || list
+                    .pm
+                    .children
+                    .as_ref()
+                    .is_some_and(|counts| counts.total() > 0)
+                || !list.pm.unobserved.is_empty()
+        })
+    }
+
+    pub fn outcome_tally(&self) -> (usize, usize, usize, usize, usize) {
+        let Some(list) = self.list.as_ref() else {
+            return (0, 0, 0, 0, 0);
+        };
+        let mut done = 0usize;
+        let mut failed = 0usize;
+        let mut needs = 0usize;
+        let mut running = 0usize;
+        let mut waiting = 0usize;
+        for task in &list.tasks {
+            match task.effective_status() {
+                WorkTaskStatus::Done => done += 1,
+                WorkTaskStatus::Failed => failed += 1,
+                WorkTaskStatus::NeedsReview => needs += 1,
+                WorkTaskStatus::Running => running += 1,
+                WorkTaskStatus::NotStarted | WorkTaskStatus::Waiting | WorkTaskStatus::Paused => {
+                    waiting += 1
+                }
+            }
+        }
+        (done, failed, needs, running, waiting)
     }
 
     pub fn filtered_tasks(&self) -> Vec<&WorkTaskItem> {
@@ -1033,6 +1515,8 @@ pub struct PmWorkTaskListCallbacks {
     pub on_open_task: Arc<dyn Fn(String, String, &mut Window, &mut App) + 'static>,
     pub on_retry: Arc<dyn Fn(&mut Window, &mut App) + 'static>,
     pub on_unblock: Arc<dyn Fn(String, &mut Window, &mut App) + 'static>,
+    pub on_continue_team: Option<Arc<dyn Fn(String, &mut Window, &mut App) + 'static>>,
+    pub can_continue_team: bool,
 }
 
 pub fn render_pm_work_task_list_panel(
@@ -1137,6 +1621,224 @@ pub fn render_pm_work_task_list_panel(
     }
     root = root.child(filter_bar);
 
+    if total > 0 {
+        let (done_n, failed_n, needs_n, running_n, waiting_n) = state.outcome_tally();
+        let tally_text = if lang == NaraDisplayLang::En {
+            format!(
+                "Done {done_n} · Failed {failed_n} · Review {needs_n} · Running {running_n} · Hold {waiting_n}"
+            )
+        } else {
+            format!(
+                "완료 {done_n} · 실패 {failed_n} · 확인 필요 {needs_n} · 진행 {running_n} · 대기/보류 {waiting_n}"
+            )
+        };
+        root = root.child(
+            div()
+                .id("pm-work-tasks-tally")
+                .w_full()
+                .px(px(space::S1_5U))
+                .text_size(px(type_scale::XS3))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg3))
+                .child(tally_text),
+        );
+    }
+
+    if let Some(list) = state.list.as_ref()
+        && state.has_pm_team_summary()
+    {
+        let mut team_card = div()
+            .id("pm-team-summary-card")
+            .w_full()
+            .flex_shrink_0()
+            .p(px(space::S2_5U))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .flex_col()
+            .gap(px(space::S1U));
+        let mut header_row = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child(lang.text("PM 팀 상태", "PM team status")),
+            );
+        let has_unconfirmed_children = list.pm.children.as_ref().is_some_and(|c| c.unconfirmed > 0);
+        let has_unobserved = !list.pm.unobserved.is_empty();
+        let header_status = if let Some(team) = list.pm.team.as_ref() {
+            if team.state == "finished" && has_unconfirmed_children {
+                Some((
+                    lang.text("확인할 수 없음", "Unconfirmed"),
+                    StatusTone::Needs,
+                ))
+            } else {
+                Some(pm_team_state_meta(team, lang))
+            }
+        } else if has_unconfirmed_children || has_unobserved {
+            Some((
+                lang.text("확인할 수 없음", "Unconfirmed"),
+                StatusTone::Needs,
+            ))
+        } else {
+            None
+        };
+        if let Some((team_label, team_tone)) = header_status {
+            header_row = header_row.child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tone_color(team_tone, palette))
+                    .child(team_label),
+            );
+        }
+        team_card = team_card.child(header_row);
+        if let Some(team) = list.pm.team.as_ref()
+            && let Some(usage) = pm_team_usage_label(team, lang)
+        {
+            team_card = team_card.child(
+                div()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.fg3))
+                    .child(format!("{}: {usage}", lang.text("사용량", "Usage"))),
+            );
+        }
+        if let Some(team) = list.pm.team.as_ref()
+            && let Some(stop_label) = pm_team_stop_reason_label(team.stop_reason.as_deref(), lang)
+            && !team.needs_single_continue()
+        {
+            team_card = team_card.child(
+                div()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.fg3))
+                    .child(format!(
+                        "{}: {stop_label}",
+                        lang.text("멈춤 사유", "Stop reason")
+                    )),
+            );
+        }
+        if let Some(team) = list.pm.team.as_ref()
+            && team.needs_single_continue()
+        {
+            let continue_hint = if team.is_budget_limit_reached() {
+                lang.text("100만을 더 쓸 수 있어요.", "You can use 1M more tokens.")
+            } else {
+                lang.text(
+                    "시간 초과로 멈췄어요. 이어서 계속할 수 있어요.",
+                    "Stopped after timeout. You can continue.",
+                )
+            };
+            let mut continue_row = div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .id("pm-team-continue-hint")
+                        .text_size(px(type_scale::XS3))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.needs))
+                        .child(continue_hint),
+                );
+            if let Some(on_continue) = callbacks.on_continue_team.clone() {
+                let target_sid = list.session_id.clone();
+                let enabled = callbacks.can_continue_team
+                    && !state.loading
+                    && state.continuing_team_session_id.is_none();
+                continue_row = continue_row.child(action_button(
+                    "pm-team-continue-btn",
+                    lang.text("이어 하기", "Continue"),
+                    true,
+                    enabled,
+                    palette,
+                    move |window, cx| on_continue(target_sid.clone(), window, cx),
+                ));
+            }
+            team_card = team_card.child(continue_row);
+        }
+        if let Some(counts) = list.pm.children.as_ref()
+            && counts.total() > 0
+        {
+            let mut parts = Vec::new();
+            if counts.running > 0 {
+                parts.push(format!(
+                    "{} {}",
+                    lang.text("진행", "Running"),
+                    counts.running
+                ));
+            }
+            if counts.waiting > 0 {
+                parts.push(format!(
+                    "{} {}",
+                    lang.text("대기", "Waiting"),
+                    counts.waiting
+                ));
+            }
+            if counts.blocked > 0 {
+                parts.push(format!(
+                    "{} {}",
+                    lang.text("막힘", "Blocked"),
+                    counts.blocked
+                ));
+            }
+            if counts.done > 0 {
+                parts.push(format!("{} {}", lang.text("완료", "Done"), counts.done));
+            }
+            if counts.failed > 0 {
+                parts.push(format!("{} {}", lang.text("실패", "Failed"), counts.failed));
+            }
+            if counts.cancelled > 0 {
+                parts.push(format!(
+                    "{} {}",
+                    lang.text("취소", "Cancelled"),
+                    counts.cancelled
+                ));
+            }
+            if counts.unconfirmed > 0 {
+                parts.push(format!(
+                    "{} {}",
+                    lang.text("확인할 수 없음", "Unconfirmed"),
+                    counts.unconfirmed
+                ));
+            }
+            team_card = team_card.child(
+                div()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.fg2))
+                    .child(parts.join(" · ")),
+            );
+        }
+        let has_unconfirmed = list.pm.children.as_ref().is_some_and(|c| c.unconfirmed > 0)
+            || !list.pm.unobserved.is_empty();
+        if has_unconfirmed {
+            team_card = team_card.child(
+                div()
+                    .id("pm-team-unobserved-notice")
+                    .text_size(px(type_scale::XS3))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.needs))
+                    .child(lang.text(
+                        "확인할 수 없음 · 일부 팀원 상태가 확인되지 않았어요.",
+                        "Unconfirmed · Some teammate states could not be verified.",
+                    )),
+            );
+        }
+        root = root.child(team_card);
+    }
+
     if let Some(err) = state.error.as_deref() {
         let on_retry = Arc::clone(&callbacks.on_retry);
         let error_box = div()
@@ -1197,6 +1899,9 @@ pub fn render_pm_work_task_list_panel(
         let is_active =
             active_session_id.is_some() && task.session_id.as_deref() == active_session_id;
         let mut meta_parts = vec![task.provider.clone()];
+        if let Some(comp) = completion_kind_label(&task.completion, lang) {
+            meta_parts.push(comp.to_string());
+        }
         if let Some(todo) = &task.todo {
             meta_parts.push(format!(
                 "{} {}/{}",
@@ -1204,13 +1909,63 @@ pub fn render_pm_work_task_list_panel(
                 todo.done,
                 todo.total
             ));
+        } else if task.unobserved.iter().any(|field| field == "todo") {
+            meta_parts.push(
+                lang.text("할 일 확인할 수 없음", "Todo unconfirmed")
+                    .to_string(),
+            );
         }
         if let Some(elapsed) = format_elapsed_short(task.elapsed_ms, lang) {
             meta_parts.push(elapsed);
         }
         if let Some(files) = task.changed_files.filter(|&n| n > 0) {
             meta_parts.push(format!("{} {files}", lang.text("바뀐 파일", "Changed")));
+        } else if task.changed_files.is_none()
+            && task.unobserved.iter().any(|field| field == "changedFiles")
+        {
+            meta_parts.push(
+                lang.text("바뀐 파일 확인할 수 없음", "Changed files unconfirmed")
+                    .to_string(),
+            );
         }
+        let task_unconfirmed = task.children.as_ref().is_some_and(|c| c.unconfirmed > 0)
+            || !task.unobserved.is_empty();
+        let task_budget_limit = task
+            .team
+            .as_ref()
+            .is_some_and(WorkTaskTeamSummary::is_budget_limit_reached);
+        let task_timeout_stopped = task
+            .team
+            .as_ref()
+            .is_some_and(WorkTaskTeamSummary::is_timeout_stopped);
+        let skill_badge_row = task.skill_evidence.as_ref().map(|ev| {
+            let (ev_label, ev_tone) = skill_evidence_status_meta(ev, lang);
+            let (sub_label, sub_tone) = result_submission_meta(task, lang);
+            let mut badges = div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S1U))
+                .child(render_compact_chip(
+                    format!("{}: {ev_label}", lang.text("스킬", "Skills")),
+                    ev_tone,
+                    palette,
+                ));
+            if ev.is_selective_unsupported() {
+                badges = badges.child(render_compact_chip(
+                    lang.text("선택형 미지원", "Selective unsupported")
+                        .to_string(),
+                    StatusTone::Needs,
+                    palette,
+                ));
+            }
+            badges.child(render_compact_chip(
+                sub_label.to_string(),
+                sub_tone,
+                palette,
+            ))
+        });
         let open_target = task.session_id.clone().map(|sid| (task.id.clone(), sid));
         let on_open = Arc::clone(&callbacks.on_open_task);
         let row = div()
@@ -1252,7 +2007,7 @@ pub fn render_pm_work_task_list_panel(
                             .line_height(px(type_scale::LH_UI))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
-                            .child(task.title.clone()),
+                            .child(sanitize_pm_display_text(&task.title)),
                     )
                     .child(
                         div()
@@ -1276,6 +2031,35 @@ pub fn render_pm_work_task_list_panel(
                     .child(meta_parts.join(" · ")),
             )
             .when(
+                task_budget_limit || task_timeout_stopped || task_unconfirmed,
+                |d| {
+                    let mut flags = div().w_full().flex().flex_wrap().gap(px(space::S1U));
+                    if task_budget_limit {
+                        flags = flags.child(render_compact_chip(
+                            lang.text("한도 도달 · 100만을 더 쓸 수 있어요", "Limit reached · +1M")
+                                .to_string(),
+                            StatusTone::Needs,
+                            palette,
+                        ));
+                    } else if task_timeout_stopped {
+                        flags = flags.child(render_compact_chip(
+                            lang.text("시간 초과", "Timed out").to_string(),
+                            StatusTone::Needs,
+                            palette,
+                        ));
+                    }
+                    if task_unconfirmed {
+                        flags = flags.child(render_compact_chip(
+                            lang.text("확인할 수 없음", "Unconfirmed").to_string(),
+                            StatusTone::Needs,
+                            palette,
+                        ));
+                    }
+                    d.child(flags)
+                },
+            )
+            .when_some(skill_badge_row, |d, badges| d.child(badges))
+            .when(
                 task.reason
                     .as_deref()
                     .is_some_and(is_blocked_work_task_reason),
@@ -1291,7 +2075,9 @@ pub fn render_pm_work_task_list_panel(
                             .text_size(px(type_scale::XS2))
                             .line_height(px(type_scale::LH_XS2))
                             .text_color(rgb(palette.fg2))
-                            .child(task.activity.clone().unwrap_or_default()),
+                            .child(sanitize_pm_display_text(
+                                task.activity.as_deref().unwrap_or_default(),
+                            )),
                     )
                     .when_some(action, |d, (target, label)| {
                         d.child(div().flex().items_center().child(action_button(
@@ -1329,6 +2115,7 @@ pub struct PmWorkTaskBackBarCallbacks {
     pub on_back_to_pm: Arc<dyn Fn(&mut Window, &mut App) + 'static>,
     pub on_toggle_menu: Arc<dyn Fn(&mut Window, &mut App) + 'static>,
     pub on_mutate: Arc<dyn Fn(String, PmWorkTaskMutationAction, &mut Window, &mut App) + 'static>,
+    pub on_continue_team: Option<Arc<dyn Fn(String, &mut Window, &mut App) + 'static>>,
 }
 
 pub fn render_pm_work_task_back_bar(
@@ -1406,11 +2193,48 @@ pub fn render_pm_work_task_back_bar(
         );
     }
 
+    let team_needs_continue = props.task.is_some_and(|task| {
+        task.team
+            .as_ref()
+            .is_some_and(WorkTaskTeamSummary::needs_single_continue)
+    });
+    let team_budget_limit = props.task.is_some_and(|task| {
+        task.team
+            .as_ref()
+            .is_some_and(WorkTaskTeamSummary::is_budget_limit_reached)
+    });
+    if team_needs_continue && !props.is_past_attempt {
+        let hint = if team_budget_limit {
+            lang.text("100만을 더 쓸 수 있어요", "1M more available")
+        } else {
+            lang.text("시간 초과", "Timed out")
+        };
+        left = left.child(
+            div()
+                .text_size(px(type_scale::XS3))
+                .text_color(rgb(palette.needs))
+                .whitespace_nowrap()
+                .child(hint),
+        );
+    }
+    let continue_session_id = props
+        .task
+        .filter(|_| !props.is_past_attempt && team_needs_continue)
+        .and_then(|task| task.session_id.clone());
     let action_btn = props
         .task
         .filter(|_| !props.is_past_attempt)
         .and_then(|task| {
-            if task.can_pause {
+            if team_needs_continue {
+                task.can_resume.then(|| {
+                    (
+                        task.id.clone(),
+                        PmWorkTaskMutationAction::Resume,
+                        lang.text("이어 하기", "Continue"),
+                        IconName::Play,
+                    )
+                })
+            } else if task.can_pause {
                 Some((
                     task.id.clone(),
                     PmWorkTaskMutationAction::Pause,
@@ -1431,76 +2255,96 @@ pub fn render_pm_work_task_back_bar(
 
     let mut right = div().relative().flex().items_center().flex_shrink_0();
     if let Some((task_id, action, action_label, icon)) = action_btn {
-        let on_toggle = Arc::clone(&callbacks.on_toggle_menu);
         let on_mutate = Arc::clone(&callbacks.on_mutate);
         let enabled = props.can_mutate && !props.busy;
-        right = right
-            .child(
-                div()
-                    .id("pm-task-more-toggle")
-                    .cursor_pointer()
-                    .h(px(crate::theme::component_size::CONTROL_SM))
-                    .w(px(crate::theme::component_size::CONTROL_SM))
-                    .rounded(px(radius::SM))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(|s| s.bg(rgba(palette.hov)))
-                    .on_click(move |_, window, cx| on_toggle(window, cx))
-                    .child(icon_svg(
-                        IconName::Dots,
-                        space::S3_5U,
-                        Hsla::from(rgb(palette.fg2)),
-                    )),
-            )
-            .when(props.menu_open, |d| {
-                d.child(
+        if team_needs_continue {
+            let on_continue_team = callbacks.on_continue_team.clone();
+            right = right.child(action_button(
+                "pm-task-budget-resume-btn",
+                action_label,
+                true,
+                enabled,
+                palette,
+                move |window, cx| {
+                    if let (Some(sid), Some(cb)) =
+                        (continue_session_id.as_ref(), on_continue_team.as_ref())
+                    {
+                        cb(sid.clone(), window, cx);
+                    } else {
+                        on_mutate(task_id.clone(), action, window, cx);
+                    }
+                },
+            ));
+        } else {
+            let on_toggle = Arc::clone(&callbacks.on_toggle_menu);
+            right = right
+                .child(
                     div()
-                        .id("pm-task-more-menu")
-                        .absolute()
-                        .right_0()
-                        .top(px(crate::theme::component_size::CONTROL_SM + space::S1U))
-                        .min_w(px(space::both_sides(space::S9U)))
-                        .p(px(space::S1U))
-                        .rounded(px(radius::MD))
-                        .bg(rgb(palette.surface_card))
-                        .border_1()
-                        .border_color(rgba(palette.line))
-                        .child(
-                            div()
-                                .id("pm-task-more-action")
-                                .h(px(crate::theme::component_size::CONTROL_SM))
-                                .px(px(space::S2_5U))
-                                .rounded(px(radius::SM))
-                                .flex()
-                                .items_center()
-                                .gap(px(space::S1_5U))
-                                .when(enabled, |btn| {
-                                    btn.cursor_pointer()
-                                        .hover(|s| s.bg(rgba(palette.hov)))
-                                        .on_click(move |_, window, cx| {
-                                            on_mutate(task_id.clone(), action, window, cx);
-                                        })
-                                })
-                                .text_size(px(type_scale::UI))
-                                .text_color(if enabled {
-                                    rgb(palette.fg)
-                                } else {
-                                    rgb(palette.text_disabled)
-                                })
-                                .child(icon_svg(
-                                    icon,
-                                    space::S3_5U,
-                                    Hsla::from(rgb(if enabled {
-                                        palette.fg2
-                                    } else {
-                                        palette.text_disabled
-                                    })),
-                                ))
-                                .child(action_label),
-                        ),
+                        .id("pm-task-more-toggle")
+                        .cursor_pointer()
+                        .h(px(crate::theme::component_size::CONTROL_SM))
+                        .w(px(crate::theme::component_size::CONTROL_SM))
+                        .rounded(px(radius::SM))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(rgba(palette.hov)))
+                        .on_click(move |_, window, cx| on_toggle(window, cx))
+                        .child(icon_svg(
+                            IconName::Dots,
+                            space::S3_5U,
+                            Hsla::from(rgb(palette.fg2)),
+                        )),
                 )
-            });
+                .when(props.menu_open, |d| {
+                    d.child(
+                        div()
+                            .id("pm-task-more-menu")
+                            .absolute()
+                            .right_0()
+                            .top(px(crate::theme::component_size::CONTROL_SM + space::S1U))
+                            .min_w(px(space::both_sides(space::S9U)))
+                            .p(px(space::S1U))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.surface_card))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .child(
+                                div()
+                                    .id("pm-task-more-action")
+                                    .h(px(crate::theme::component_size::CONTROL_SM))
+                                    .px(px(space::S2_5U))
+                                    .rounded(px(radius::SM))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(space::S1_5U))
+                                    .when(enabled, |btn| {
+                                        btn.cursor_pointer()
+                                            .hover(|s| s.bg(rgba(palette.hov)))
+                                            .on_click(move |_, window, cx| {
+                                                on_mutate(task_id.clone(), action, window, cx);
+                                            })
+                                    })
+                                    .text_size(px(type_scale::UI))
+                                    .text_color(if enabled {
+                                        rgb(palette.fg)
+                                    } else {
+                                        rgb(palette.text_disabled)
+                                    })
+                                    .child(icon_svg(
+                                        icon,
+                                        space::S3_5U,
+                                        Hsla::from(rgb(if enabled {
+                                            palette.fg2
+                                        } else {
+                                            palette.text_disabled
+                                        })),
+                                    ))
+                                    .child(action_label),
+                            ),
+                    )
+                });
+        }
     }
 
     div()
@@ -1553,8 +2397,10 @@ pub fn render_pm_work_task_decision_card(
     callbacks: PmWorkTaskDecisionCallbacks,
 ) -> Option<Stateful<Div>> {
     let has_attempts = !detail.attempts.is_empty();
+    let has_children = !detail.child_items.is_empty();
+    let has_skill_evidence = detail.task.skill_evidence.is_some();
     let req = detail.request.as_ref();
-    if req.is_none() && !has_attempts {
+    if req.is_none() && !has_attempts && !has_children && !has_skill_evidence {
         return None;
     }
 
@@ -1615,7 +2461,7 @@ pub fn render_pm_work_task_decision_card(
                             .line_height(px(type_scale::LH_UI))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
-                            .child(req.title.clone()),
+                            .child(sanitize_pm_display_text(&req.title)),
                     )
                     .child(
                         div()
@@ -1799,16 +2645,17 @@ pub fn render_pm_work_task_decision_card(
                     div()
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg2))
-                        .child(summary.to_string()),
+                        .child(sanitize_pm_display_text(summary)),
                 );
             }
             let choice_previews = is_choice.then(|| choice_option_previews(req));
             if let Some(previews) = choice_previews.as_ref() {
                 let mut preview_col = div().w_full().flex().flex_col().gap(px(space::S1_5U));
                 for preview in previews {
+                    let safe_title = sanitize_pm_display_text(&preview.title);
                     let header = match preview.format.as_deref() {
-                        Some(fmt) => format!("{} ({fmt})", preview.title),
-                        None => preview.title.clone(),
+                        Some(fmt) => format!("{safe_title} ({fmt})"),
+                        None => safe_title,
                     };
                     let mut box_el = div()
                         .id(SharedString::from(format!(
@@ -1835,7 +2682,7 @@ pub fn render_pm_work_task_decision_card(
                                 .text_size(px(type_scale::XS2))
                                 .line_height(px(type_scale::LH_XS2))
                                 .text_color(rgb(palette.fg))
-                                .child(body.to_string()),
+                                .child(sanitize_pm_display_text(body)),
                         );
                     } else {
                         box_el = box_el.child(
@@ -1869,7 +2716,7 @@ pub fn render_pm_work_task_decision_card(
                 let on_pick = Arc::clone(&callbacks.on_respond);
                 opts = opts.child(action_button(
                     SharedString::from(format!("pm-task-opt-{}", opt.id)),
-                    opt.title.clone(),
+                    sanitize_pm_display_text(&opt.title),
                     false,
                     opt_enabled,
                     palette,
@@ -1901,7 +2748,7 @@ pub fn render_pm_work_task_decision_card(
                         div()
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg2))
-                            .child(context.to_string()),
+                            .child(sanitize_pm_display_text(context)),
                     );
                 }
                 card = card.child(
@@ -1925,7 +2772,7 @@ pub fn render_pm_work_task_decision_card(
                 .content
                 .get("content")
                 .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty());
+                .filter(|s| !is_empty_plan_body(s));
             if let Some(summary) = summary
                 && body.is_none_or(|b| b.trim() != summary)
             {
@@ -1933,7 +2780,7 @@ pub fn render_pm_work_task_decision_card(
                     div()
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg2))
-                        .child(summary.to_string()),
+                        .child(sanitize_pm_display_text(summary)),
                 );
             }
             if let Some(body) = body {
@@ -1945,7 +2792,7 @@ pub fn render_pm_work_task_decision_card(
                         .bg(rgb(palette.s1))
                         .text_size(px(type_scale::UI))
                         .text_color(rgb(palette.fg))
-                        .child(body.to_string()),
+                        .child(sanitize_pm_display_text(body)),
                 );
             } else {
                 card = card.child(
@@ -2020,6 +2867,14 @@ pub fn render_pm_work_task_decision_card(
         wrap = wrap.child(card);
     }
 
+    if let Some(ev) = detail.task.skill_evidence.as_ref() {
+        wrap = wrap.child(render_skill_evidence_panel(&detail.task, ev, lang, palette));
+    }
+
+    if has_children {
+        wrap = wrap.child(render_child_items(&detail.child_items, lang, palette));
+    }
+
     if has_attempts {
         wrap = wrap.child(render_past_attempts(
             &detail.task.id,
@@ -2031,6 +2886,227 @@ pub fn render_pm_work_task_decision_card(
     }
 
     Some(wrap)
+}
+
+fn render_compact_chip(label: String, tone: StatusTone, palette: &'static ThemePalette) -> Div {
+    let (fg, bg, border) = palette.badge_colors(tone);
+    div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px(px(space::S1_5U))
+        .py(px(space::S0_5U))
+        .rounded(px(radius::SM))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_size(px(type_scale::XS3))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .child(label)
+}
+
+fn render_skill_evidence_panel(
+    task: &WorkTaskItem,
+    ev: &WorkTaskSkillEvidence,
+    lang: NaraDisplayLang,
+    palette: &'static ThemePalette,
+) -> Stateful<Div> {
+    let (ev_label, ev_tone) = skill_evidence_status_meta(ev, lang);
+    let (sub_label, sub_tone) = result_submission_meta(task, lang);
+    let mut header_chips = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(space::S1_5U))
+        .child(render_compact_chip(ev_label.to_string(), ev_tone, palette));
+    if ev.is_selective_unsupported() {
+        header_chips = header_chips.child(
+            div()
+                .id("pm-skill-selective-unsupported")
+                .child(render_compact_chip(
+                    lang.text("선택형 미지원", "Selective unsupported")
+                        .to_string(),
+                    StatusTone::Needs,
+                    palette,
+                )),
+        );
+    }
+    header_chips = header_chips.child(div().id("pm-skill-submit-support").child(
+        render_compact_chip(sub_label.to_string(), sub_tone, palette),
+    ));
+    let read_note = if ev.worker_read_confirmed {
+        lang.text("작업자 읽기 확인됨", "Worker read confirmed")
+    } else {
+        lang.text(
+            "전달과 실제 적용은 별개예요 · 작업자 읽기 미확인",
+            "Delivery is separate from application · Worker read unconfirmed",
+        )
+    };
+    let mut panel = div()
+        .id("pm-task-skill-evidence")
+        .w_full()
+        .p(px(space::S2_5U))
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.s2))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .flex_col()
+        .gap(px(space::S1_5U))
+        .child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg))
+                .child(lang.text("스킬 전달 근거", "Skill delivery evidence")),
+        )
+        .child(header_chips)
+        .child(
+            div()
+                .text_size(px(type_scale::XS3))
+                .text_color(rgb(palette.fg3))
+                .child(read_note),
+        );
+    for skill in &ev.skills {
+        let mut meta = Vec::new();
+        if let Some(src) = skill.source.as_deref().filter(|s| !s.trim().is_empty()) {
+            meta.push(src.to_string());
+        }
+        if let Some(ch) = skill
+            .delivery_channel
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            meta.push(ch.to_string());
+        }
+        let status_text = if skill.missing || skill.status == "failed" {
+            lang.text("실패/누락", "Failed/Missing")
+        } else if skill.body_delivered_to_worker {
+            lang.text("전달됨", "Delivered")
+        } else {
+            lang.text("미확인", "Unverified")
+        };
+        meta.push(status_text.to_string());
+        panel = panel.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg))
+                        .child(skill.skill_id.clone()),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.fg3))
+                        .child(meta.join(" · ")),
+                ),
+        );
+    }
+    panel
+}
+
+fn render_child_items(
+    items: &[WorkTaskChildItem],
+    lang: NaraDisplayLang,
+    palette: &'static ThemePalette,
+) -> Stateful<Div> {
+    let mut col = div()
+        .id("pm-task-child-items")
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(space::S1U))
+        .pt(px(space::S1U))
+        .child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .child(format!(
+                    "{} ({})",
+                    lang.text("팀원 진행 현황", "Teammates"),
+                    items.len()
+                )),
+        );
+    for item in items {
+        let (label, tone) = pm_child_item_status_meta(item, lang);
+        let raw_title = item
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(item.id.as_str());
+        let title = sanitize_pm_display_text(raw_title);
+        let mut sub_parts = Vec::new();
+        if let Some(role) = item.role.as_deref().filter(|s| !s.trim().is_empty()) {
+            sub_parts.push(sanitize_pm_display_text(role));
+        }
+        if let Some(tokens) = item.total_tokens {
+            sub_parts.push(format!("{} tok", format_tokens_compact(tokens)));
+        }
+        if let Some(summary) = item.summary.as_deref().filter(|s| !s.trim().is_empty()) {
+            sub_parts.push(sanitize_pm_display_text(summary));
+        }
+        col = col.child(
+            div()
+                .w_full()
+                .py(px(space::S1U))
+                .border_b_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .flex_col()
+                .gap(px(space::S0_5U))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.fg))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_size(px(type_scale::XS3))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tone_color(tone, palette))
+                                .child(label),
+                        ),
+                )
+                .when(!sub_parts.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .text_size(px(type_scale::XS3))
+                            .text_color(rgb(palette.fg3))
+                            .child(sub_parts.join(" · ")),
+                    )
+                }),
+        );
+    }
+    col
 }
 
 fn render_past_attempts(
@@ -2838,7 +3914,7 @@ mod tests {
             Some("session-copy"),
             &approval_req,
         ));
-        let mut blank_approval = approval_req;
+        let mut blank_approval = approval_req.clone();
         blank_approval.content["content"] = json!("   ");
         assert!(!state.can_send_task_decision(
             Some(&caps),
@@ -2847,5 +3923,180 @@ mod tests {
             Some("session-copy"),
             &blank_approval,
         ));
+        let mut empty_json_approval = approval_req;
+        empty_json_approval.content["content"] = json!("{}");
+        assert!(!state.can_send_task_decision(
+            Some(&caps),
+            normal_guard(),
+            Some("session-copy"),
+            Some("session-copy"),
+            &empty_json_approval,
+        ));
+
+        let q_detail: WorkTaskDetailResponse =
+            serde_json::from_value(doc["details"]["questionOpen"].clone()).expect("questionOpen");
+        let unconfirmed_child = q_detail
+            .child_items
+            .iter()
+            .find(|c| c.unconfirmed)
+            .expect("unconfirmed teammate");
+        assert_eq!(
+            pm_child_item_status_meta(unconfirmed_child, NaraDisplayLang::Ko),
+            ("확인할 수 없음", StatusTone::Needs)
+        );
+        let usage_wait_child = q_detail
+            .child_items
+            .iter()
+            .find(|c| c.waiting.as_deref() == Some("usage_limit"))
+            .expect("usage limit teammate");
+        assert_eq!(
+            pm_child_item_status_meta(usage_wait_child, NaraDisplayLang::Ko),
+            ("한도 대기", StatusTone::Needs)
+        );
+        let budget_team = WorkTaskTeamSummary {
+            state: "stopped".to_string(),
+            used_tokens: 1_000_000,
+            limit_tokens: 1_000_000,
+            usage_complete: false,
+            stop_reason: Some("budget".to_string()),
+        };
+        assert!(budget_team.is_budget_limit_reached());
+        assert!(budget_team.needs_single_continue());
+        assert_eq!(
+            pm_team_state_meta(&budget_team, NaraDisplayLang::Ko),
+            ("한도 도달", StatusTone::Needs)
+        );
+        let timeout_team = WorkTaskTeamSummary {
+            state: "stopped".to_string(),
+            used_tokens: 420_000,
+            limit_tokens: 1_000_000,
+            usage_complete: true,
+            stop_reason: Some("timeout".to_string()),
+        };
+        assert!(timeout_team.is_timeout_stopped());
+        assert!(timeout_team.needs_single_continue());
+        assert_eq!(
+            pm_team_state_meta(&timeout_team, NaraDisplayLang::Ko),
+            ("시간 초과", StatusTone::Needs)
+        );
+        assert_eq!(
+            pm_team_stop_reason_label(Some("mystery_code"), NaraDisplayLang::Ko),
+            Some("확인할 수 없음")
+        );
+        assert!(
+            pm_team_usage_label(&budget_team, NaraDisplayLang::Ko)
+                .expect("usage")
+                .contains("일부 추정")
+        );
+
+        let selective_ev = WorkTaskSkillEvidence {
+            status: "unobservable".to_string(),
+            reason: Some("skill_transport_unsupported".to_string()),
+            ..Default::default()
+        };
+        assert!(selective_ev.is_selective_unsupported());
+        assert_eq!(
+            skill_evidence_status_meta(&selective_ev, NaraDisplayLang::Ko),
+            ("미확인", StatusTone::Needs)
+        );
+        assert_eq!(
+            result_submission_meta(&q_detail.task, NaraDisplayLang::Ko),
+            ("제출 지원", StatusTone::Done)
+        );
+
+        assert_eq!(
+            sanitize_pm_display_text("파일 /Users/alice/My Project/src/main.rs 확인"),
+            "파일 [경로 숨김] 확인"
+        );
+        assert_eq!(
+            sanitize_pm_display_text("파일 \"/Users/alice/계약 기밀자료.pdf\" 확인"),
+            "파일 \"[경로 숨김]\" 확인"
+        );
+        assert_eq!(
+            sanitize_pm_display_text("파일 /Users/alice/계약  기밀자료.pdf 확인"),
+            "파일 [경로 숨김] 확인"
+        );
+        assert_eq!(
+            sanitize_pm_display_text("파일 /Users/alice/보고서 (최종).pdf 확인"),
+            "파일 [경로 숨김] 확인"
+        );
+        assert_eq!(
+            sanitize_pm_display_text("파일 \"/Users/alice/인사 평가 최종본\" 확인"),
+            "파일 \"[경로 숨김]\" 확인"
+        );
+        assert_eq!(
+            sanitize_pm_display_text("(/Users/alice/plan.pdf) 확인"),
+            "([경로 숨김]) 확인"
+        );
+        let mut recovery_lock_state = PmWorkTasksUiState::default();
+        recovery_lock_state.continuing_team_session_id = Some("session-a".to_string());
+        recovery_lock_state.clear_active_scope();
+        assert_eq!(
+            recovery_lock_state.continuing_team_session_id.as_deref(),
+            Some("session-a")
+        );
+        let _ = recovery_lock_state
+            .begin_list_load("session-b".to_string(), Some("project-1".to_string()));
+        assert_eq!(
+            recovery_lock_state.continuing_team_session_id.as_deref(),
+            Some("session-a")
+        );
+        recovery_lock_state.on_connection_change(2);
+        assert_eq!(recovery_lock_state.continuing_team_session_id, None);
+        assert_eq!(
+            sanitize_pm_display_text("파일 \"/Users/alice/May Payroll Report.pdf\" 확인"),
+            "파일 \"[경로 숨김]\" 확인"
+        );
+        assert_eq!(
+            sanitize_pm_display_text("파일 /Users/alice/May Payroll Report.pdf 확인"),
+            "파일 [경로 숨김] 확인"
+        );
+        assert_eq!(
+            sanitize_pm_display_text("윈도우 C:\\Users\\Alice Smith\\doc.txt 실패"),
+            "윈도우 [경로 숨김] 실패"
+        );
+        assert_eq!(
+            sanitize_pm_display_text("홈 ~/My Folder/plan.md 및 file:///tmp/a.log"),
+            "홈 [경로 숨김] 및 [경로 숨김]"
+        );
+        assert_eq!(
+            sanitize_pm_display_text("연락 alice.bob@example.com \u{202E}숨김"),
+            "연락 [계정 숨김] <U+202E>숨김"
+        );
+        assert!(
+            !sanitize_pm_display_text("token=ghp_123456789012345678901234")
+                .contains("ghp_123456789012345678901234")
+        );
+
+        let mut loading_state = PmWorkTasksUiState::default();
+        let (lc, lp, lseq) =
+            loading_state.begin_list_load("session-pm".to_string(), Some("project-1".to_string()));
+        assert!(!loading_state.can_mutate(Some(&caps), normal_guard(), Some("session-pm")));
+        let mut rev_list: WorkTaskListResponse =
+            serde_json::from_value(doc["list"].clone()).expect("list");
+        let target_sid = rev_list.tasks[0].session_id.clone().expect("sid");
+        assert!(loading_state.accept_list(lc, &lp, lseq, Ok(rev_list.clone()), false));
+        assert!(loading_state.can_mutate(Some(&caps), normal_guard(), Some(&target_sid)));
+        let (dc, dp, dtid, dseq) = loading_state
+            .plan_active_detail_refresh(&target_sid)
+            .expect("initial detail refresh");
+        let mut mock_detail = q_detail.clone();
+        mock_detail.task = rev_list.tasks[0].clone();
+        assert!(loading_state.accept_detail(dc, &dp, &dtid, dseq, Ok(mock_detail)));
+        assert!(
+            loading_state
+                .plan_active_detail_refresh(&target_sid)
+                .is_none()
+        );
+        rev_list.revision = format!("{}-next", rev_list.revision);
+        let (lc2, lp2, lseq2) =
+            loading_state.begin_list_load("session-pm".to_string(), Some("project-1".to_string()));
+        assert!(!loading_state.can_mutate(Some(&caps), normal_guard(), Some(&target_sid)));
+        assert!(loading_state.accept_list(lc2, &lp2, lseq2, Ok(rev_list), false));
+        assert!(
+            loading_state
+                .plan_active_detail_refresh(&target_sid)
+                .is_some()
+        );
     }
 }

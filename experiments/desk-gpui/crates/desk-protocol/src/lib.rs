@@ -143,8 +143,10 @@ pub use agent_config::{
     ChannelPairingRecord, ChannelPairingsResponse, ChannelTicketsResponse, CliSyncTargetOutcome,
     ConfirmChannelPairingBody, ConfirmChannelPairingResponse, CreateChannelTicketRequest,
     InboundEmailPreviewRequest, InboundEmailPreviewResponse, InboundTestRequest,
-    InboundTestResponse, LoadedSessionAgentConfig, RequestChannelPairingBody,
-    RequestChannelPairingResponse, WriteAgentConfigFileRequest, WriteAgentConfigFileResponse,
+    InboundTestResponse, LoadedSessionAgentConfig, PROJECT_SKILL_APPROVAL_VERSION_CONFLICT_CODE,
+    ProjectSkillApproval, ProjectSkillCandidate, ProjectSkillCatalogIssue,
+    ProjectSkillTrustCatalog, RequestChannelPairingBody, RequestChannelPairingResponse,
+    WriteAgentConfigFileRequest, WriteAgentConfigFileResponse,
 };
 pub use approval_outcomes::{
     ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord,
@@ -177,11 +179,12 @@ pub use bots::{
     BotIntegrationsResponse, BotLinkPreviewRequest, BotMemoryNote, BotMessagePhase,
     BotMessagesPage, BotPatchRequest, BotProviderBinding, BotProviderPreference, BotRolePack,
     BotRolePackSkillSummary, BotRoutineDryRunPreview, BotRoutineDryRunResponse, BotRoutineSummary,
-    BotRunRequest, BotRunSummary, BotSkillItem, BotSkillScriptFile, BotSkillScriptInfo, BotSummary,
-    BotTemplateBundledSkill, BotTemplateCategory, BotTemplateIntegration, BotTemplateListing,
-    BotTemplatePreviewRequest, BotTemplatePreviewResponse, BotTemplateTrigger,
-    BotTemplatesResponse, BotToneFile, BotUsageSummary, BotVaultCredentialRef, BotsStatus,
-    CommitPackInstallRequest, CommitPackInstallResponse, CreateBotRequest, CreateBotRoutineRequest,
+    BotRunRequest, BotRunSummary, BotSkillItem, BotSkillScriptFile, BotSkillScriptInfo,
+    BotSkillWithdrawn, BotSummary, BotTemplateBundledSkill, BotTemplateCategory,
+    BotTemplateIntegration, BotTemplateListing, BotTemplatePreviewRequest,
+    BotTemplatePreviewResponse, BotTemplateTrigger, BotTemplatesResponse, BotToneFile,
+    BotUsageSummary, BotVaultCredentialRef, BotsStatus, CommitPackInstallRequest,
+    CommitPackInstallResponse, CreateBotRequest, CreateBotRoutineRequest,
     CreateInstallApprovalRequest, DelegateAfOutcome, DelegateAfResponse, EffectiveWriteScopeView,
     ForcedInstallDefaults, ImportBotSkillZipRequest, ImportBotSkillZipResponse, ImportBundleFile,
     InstallApprovalApproveResponse, InstallApprovalCreateResponse, InstallApprovalRecord,
@@ -274,6 +277,7 @@ pub use health_studio::{
 pub use inbox::{
     AF_INBOX_READ_ONLY_CODE, ApprovalDecider, ApprovalDecision, DismissInboxResponse, InboxItem,
     InboxItemKind, InboxItemStatus, InboxNotify, InboxPriority, RuntimeResponse,
+    extract_plan_body_from_text, extract_plan_body_from_tool_input, is_empty_plan_body,
 };
 pub use inline_genui::{
     CHOICE_SELECTED_POINTER, CHOICE_SUBMIT_ACTION, CoreChoiceSurface, InlineGenUiBlock,
@@ -376,11 +380,13 @@ pub use personal_connections::{
     personal_error_reason, validate_google_authorize_url, validate_personal_alias,
 };
 pub use pm_work_tasks::{
-    WORK_TASK_SESSION_PURPOSE, WORK_TASKS_SCHEMA, WorkTaskAttempt, WorkTaskDetailResponse,
-    WorkTaskItem, WorkTaskListResponse, WorkTaskMutationResponse, WorkTaskOption,
-    WorkTaskPmSummary, WorkTaskRequestDetail, WorkTaskRequestSummary, WorkTaskResult,
-    WorkTaskSendContent, WorkTaskStatus, WorkTaskTodo, WorkTaskWaitTarget, WorkTasksRealtimeEvent,
-    is_blocked_work_task_reason, is_pm_work_tasks_available,
+    WORK_TASK_SESSION_PURPOSE, WORK_TASKS_SCHEMA, WorkTaskAttempt, WorkTaskChildCounts,
+    WorkTaskChildItem, WorkTaskDetailResponse, WorkTaskItem, WorkTaskListResponse,
+    WorkTaskMutationResponse, WorkTaskOption, WorkTaskPmSummary, WorkTaskRequestDetail,
+    WorkTaskRequestSummary, WorkTaskResult, WorkTaskSendContent, WorkTaskSkillEvidence,
+    WorkTaskSkillEvidenceItem, WorkTaskStatus, WorkTaskTeamSummary, WorkTaskTodo,
+    WorkTaskWaitTarget, WorkTasksRealtimeEvent, is_blocked_work_task_reason,
+    is_pm_work_tasks_available,
 };
 pub use policy::{
     INSTALL_ORIGIN_UNKNOWN_CODE, InstallOriginRecoveryConfirmRequest, InstallOriginRecoveryCounts,
@@ -494,10 +500,10 @@ pub use session_schedules::{
 };
 pub use sessions::{
     ArchiveSessionRequest, ArchiveSessionResponse, FileAttachmentSource, ImageAttachmentSource,
-    MessageAttachment, ResumableSessionEntry, ResumableSessionsResponse, ResumeRecoveryResponse,
-    SendMessageModelSelection, StartSessionIssueRef, StartSessionOutcome, StartSessionRequest,
-    UnarchiveSessionResponse, UpdateSessionRequest, WorkSummary, WorktreeCleanupOutcome,
-    WorktreeCleanupStatus,
+    MAX_PINNED_SKILLS, MessageAttachment, ResumableSessionEntry, ResumableSessionsResponse,
+    ResumeRecoveryResponse, SendMessageModelSelection, StartSessionIssueRef, StartSessionOutcome,
+    StartSessionRequest, UnarchiveSessionResponse, UpdateSessionRequest, WorkSummary,
+    WorktreeCleanupOutcome, WorktreeCleanupStatus,
 };
 pub use sessions_promote::{PromoteSessionRequest, PromoteSessionResponse, PromoteSessionTarget};
 pub use settings_ext::{

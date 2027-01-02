@@ -1914,6 +1914,7 @@ async fn start_session_handles_200_409_conflict_and_stop_session() {
             create_worktree: Some(true),
             work_key: None,
             issue: None,
+            pinned_skills: Vec::new(),
         })
         .await
         .unwrap();
@@ -1938,6 +1939,7 @@ async fn start_session_handles_200_409_conflict_and_stop_session() {
             create_worktree: Some(false),
             work_key: None,
             issue: None,
+            pinned_skills: Vec::new(),
         })
         .await
         .unwrap();

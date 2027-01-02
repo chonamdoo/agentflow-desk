@@ -921,16 +921,13 @@ impl Render for AddAccountModal {
         let can_submit = if is_rename {
             !submitting && !label_composing
         } else {
-            !submitting
-                && !label_composing
-                && matches!(name_validation.as_ref(), Some(Ok(_)))
+            !submitting && !label_composing && matches!(name_validation.as_ref(), Some(Ok(_)))
         };
         let (action_bg, action_fg) = primary_action_style(palette, can_submit);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let on_close_header = self.on_close.clone();
         let on_close_footer = self.on_close.clone();
-        let provider_label =
-            localized_provider_name(&self.state.registry, &current_kind, lang);
+        let provider_label = localized_provider_name(&self.state.registry, &current_kind, lang);
         let is_cloud = self.state.host_kind == HostDeploymentKind::CloudVm;
 
         let card = div()
@@ -1084,11 +1081,13 @@ impl Render for AddAccountModal {
                                     .px(px(space::S2_5U))
                                     .py(px(space::S1_5U))
                                     .rounded(px(radius::legacy::R6))
-                                    .bg(if self.state.auth_mode == ProviderAccountAuthMode::ApiKey {
-                                        palette.tint_bg(palette.done)
-                                    } else {
-                                        rgb(palette.s2)
-                                    })
+                                    .bg(
+                                        if self.state.auth_mode == ProviderAccountAuthMode::ApiKey {
+                                            palette.tint_bg(palette.done)
+                                        } else {
+                                            rgb(palette.s2)
+                                        },
+                                    )
                                     .border_1()
                                     .border_color(rgba(palette.line2))
                                     .text_color(rgb(palette.fg))
@@ -1516,7 +1515,10 @@ mod tests {
         }];
 
         state.reset_with_accounts(HostDeploymentKind::LocalMac, existing.clone());
-        assert_eq!(state.build_request().unwrap_err(), "계정 이름을 입력해 주세요.");
+        assert_eq!(
+            state.build_request().unwrap_err(),
+            "계정 이름을 입력해 주세요."
+        );
 
         state
             .label_composer

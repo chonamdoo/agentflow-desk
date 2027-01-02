@@ -2190,7 +2190,9 @@ impl RealJourneyHarness {
                                 .read_with(cx, |a, _| a.settings_open)
                                 .map_err(|e| format!("read settings_open: {e}"))?;
                             if !open {
-                                return Err("secondary-, expected settings overlay open".to_string());
+                                return Err(
+                                    "secondary-, expected settings overlay open".to_string()
+                                );
                             }
                         }
                         GpuiShortcutStep::ToggleSidebar => {
@@ -3916,6 +3918,7 @@ fn multi_host_pool_backend_dispatch_fail_closed_and_recovery_e2e() {
         work_key: Some("wk-host-a-1".to_string()),
         issue: None,
         autonomy: None,
+        pinned_skills: Vec::new(),
     };
     let submit_b = NewSessionSubmit {
         project_id: Some("proj-host-b".to_string()),
@@ -3928,6 +3931,7 @@ fn multi_host_pool_backend_dispatch_fail_closed_and_recovery_e2e() {
         work_key: Some("wk-host-b-1".to_string()),
         issue: None,
         autonomy: None,
+        pinned_skills: Vec::new(),
     };
 
     controller.start_session(submit_a);
@@ -4028,6 +4032,7 @@ fn multi_host_pool_backend_dispatch_fail_closed_and_recovery_e2e() {
             work_key: None,
             issue: None,
             autonomy: None,
+            pinned_skills: Vec::new(),
         },
     );
     let quarantine_err = recv_host_session_started(&ui_rx, &host_b)
@@ -4051,6 +4056,7 @@ fn multi_host_pool_backend_dispatch_fail_closed_and_recovery_e2e() {
             work_key: None,
             issue: None,
             autonomy: None,
+            pinned_skills: Vec::new(),
         },
     );
     let boot_hold_err = recv_host_session_started(&ui_rx, &host_b)
@@ -4094,6 +4100,7 @@ fn multi_host_pool_backend_dispatch_fail_closed_and_recovery_e2e() {
             work_key: None,
             issue: None,
             autonomy: None,
+            pinned_skills: Vec::new(),
         },
     );
     let disconnect_err = recv_host_session_started(&ui_rx, &host_b)
@@ -4167,6 +4174,7 @@ fn multi_host_pool_backend_dispatch_fail_closed_and_recovery_e2e() {
             work_key: Some("wk-host-b-2".to_string()),
             issue: None,
             autonomy: None,
+            pinned_skills: Vec::new(),
         },
     );
     let post_restart_id = match recv_host_session_started(&ui_rx, &host_b)
