@@ -322,6 +322,121 @@ function formatToolDecisionLabel(decision: string, lang: "ko" | "en"): string {
   return decision;
 }
 
+function formatTriggerProfileLabel(profile: string, lang: "ko" | "en"): string {
+  if (lang === "ko") {
+    switch (profile) {
+      case "manual":
+        return "수동 실행";
+      case "schedule":
+        return "예약 실행";
+      case "event":
+        return "이벤트 실행";
+      case "watch":
+        return "감시 실행";
+      default:
+        return profile;
+    }
+  }
+  switch (profile) {
+    case "manual":
+      return "Manual";
+    case "schedule":
+      return "Schedule";
+    case "event":
+      return "Event";
+    case "watch":
+      return "Watch";
+    default:
+      return profile;
+  }
+}
+
+function formatTrialToolLabel(toolId: string, lang: "ko" | "en"): string {
+  if (lang === "ko") {
+    switch (toolId) {
+      case "workspace.read":
+        return "작업 폴더 읽기";
+      case "workspace.write":
+        return "작업 폴더 쓰기";
+      case "data.compute":
+        return "규칙·데이터 계산";
+      case "model.text":
+        return "모델 텍스트 단계";
+      case "model.bot_turn":
+        return "봇 한 번 답변";
+      case "model.read":
+        return "모델 조회";
+      case "owner.ask":
+        return "사람에게 묻기";
+      case "model.review":
+        return "검토 요청";
+      case "af.delegate":
+        return "코드 작업 위임";
+      default:
+        return toolId;
+    }
+  }
+  switch (toolId) {
+    case "workspace.read":
+      return "Workspace read";
+    case "workspace.write":
+      return "Workspace write";
+    case "data.compute":
+      return "Data compute";
+    case "model.text":
+      return "Model text";
+    case "model.bot_turn":
+      return "Single bot turn";
+    case "model.read":
+      return "Model read";
+    case "owner.ask":
+      return "Ask owner";
+    case "model.review":
+      return "Model review";
+    case "af.delegate":
+      return "Coding delegation";
+    default:
+      return toolId;
+  }
+}
+
+function formatTrialEffectKindLabel(effectKind: string, lang: "ko" | "en"): string {
+  if (lang === "ko") {
+    switch (effectKind) {
+      case "file.write":
+        return "파일 쓰기";
+      case "file.read":
+        return "파일 읽기";
+      case "delegate_af":
+      case "af.delegate":
+        return "코드 작업 위임";
+      case "message.send":
+      case "channel.send":
+        return "메시지 발송";
+      case "connector.write":
+        return "외부 연결 쓰기";
+      default:
+        return effectKind;
+    }
+  }
+  switch (effectKind) {
+    case "file.write":
+      return "File write";
+    case "file.read":
+      return "File read";
+    case "delegate_af":
+    case "af.delegate":
+      return "Coding delegation";
+    case "message.send":
+    case "channel.send":
+      return "Message send";
+    case "connector.write":
+      return "Connector write";
+    default:
+      return effectKind;
+  }
+}
+
 function formatReceiptVerdict(verdict: string, lang: "ko" | "en"): string {
   if (verdict === "passed_with_simulation") {
     return lang === "ko" ? "실제 모델 응답 포함 확인" : "Verified with model response";
@@ -480,7 +595,7 @@ export function WorkflowTrialPanel({
             <button
               type="button"
               data-testid="workflow-trial-load-tools-btn"
-              disabled={toolsLoading || busy}
+              disabled={toolsLoading || busy || cancelling}
               onClick={onLoadTools}
               className={`${AF_BTN_SECONDARY} px-[var(--s2u)] py-[var(--s0_5u)] text-[length:var(--t-2xs)]`}
             >
@@ -533,6 +648,7 @@ export function WorkflowTrialPanel({
       {canMutate && toolCatalog ? (
         <div
           data-testid="workflow-trial-tools-panel"
+          data-trigger-profile={toolCatalog.triggerProfile}
           className="flex flex-col gap-[var(--s1_5u)] rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-[var(--s2u)]"
         >
           <div className="flex flex-wrap items-center justify-between gap-[var(--s1u)]">
@@ -541,8 +657,12 @@ export function WorkflowTrialPanel({
                 ? `허용 도구 목록 (판 ${toolCatalog.catalogVersion})`
                 : `Allowed tools (v${toolCatalog.catalogVersion})`}
             </span>
-            <span className="font-mono text-[length:var(--t-3xs)] text-muted-foreground">
-              {toolCatalog.triggerProfile}
+            <span
+              data-testid="workflow-trial-tools-profile"
+              data-trigger-profile={toolCatalog.triggerProfile}
+              className="text-[length:var(--t-3xs)] text-muted-foreground"
+            >
+              {formatTriggerProfileLabel(toolCatalog.triggerProfile, lang)}
             </span>
           </div>
           <div className="flex flex-col gap-[var(--s1u)]">
@@ -550,9 +670,12 @@ export function WorkflowTrialPanel({
               <div
                 key={tool.toolId}
                 data-testid={`workflow-trial-tool-${tool.toolId}`}
+                data-tool-id={tool.toolId}
                 className="flex flex-wrap items-center justify-between gap-[var(--s1_5u)] border-t border-[var(--line,var(--border))] pt-[var(--s1u)]"
               >
-                <span className="font-mono text-foreground">{tool.toolId}</span>
+                <span className="text-foreground" title={tool.toolId}>
+                  {formatTrialToolLabel(tool.toolId, lang)}
+                </span>
                 <div className="flex flex-wrap items-center gap-[var(--s1u)]">
                   <ToneBadge
                     tone={
@@ -596,7 +719,7 @@ export function WorkflowTrialPanel({
             <button
               type="button"
               data-testid="workflow-trial-lookup-btn"
-              disabled={busy || lookupId.trim().length === 0}
+              disabled={busy || cancelling || lookupId.trim().length === 0}
               onClick={() => onInspectTrialById(lookupId.trim())}
               className={`${AF_BTN_SECONDARY} px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-2xs)]`}
             >
@@ -707,7 +830,7 @@ export function WorkflowTrialPanel({
                       <button
                         type="button"
                         data-testid="workflow-trial-confirm-btn"
-                        disabled={busy}
+                        disabled={busy || cancelling}
                         onClick={onConfirmTrial}
                         className={`${AF_BTN_ACTION} px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-2xs)]`}
                       >
@@ -718,7 +841,7 @@ export function WorkflowTrialPanel({
                       <button
                         type="button"
                         data-testid="workflow-trial-adopt-btn"
-                        disabled={busy}
+                        disabled={busy || cancelling}
                         onClick={onAdoptTrial}
                         className={`${AF_BTN_ACTION} px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-2xs)]`}
                       >
@@ -746,7 +869,7 @@ export function WorkflowTrialPanel({
                       <button
                         type="button"
                         data-testid="workflow-trial-delete-btn"
-                        disabled={busy}
+                        disabled={busy || cancelling}
                         onClick={onDeleteTrial}
                         className={`${AF_BTN_SECONDARY} px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-2xs)]`}
                       >
@@ -757,7 +880,7 @@ export function WorkflowTrialPanel({
                       <button
                         type="button"
                         data-testid="workflow-trial-rerun-btn"
-                        disabled={busy || blockedByGuard}
+                        disabled={busy || cancelling || blockedByGuard}
                         onClick={() => onStartTrial(sourceDef)}
                         className={`${AF_BTN_SECONDARY} px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-2xs)]`}
                       >
@@ -861,10 +984,15 @@ export function WorkflowTrialPanel({
                                         stepEffects.map((eff) => (
                                           <div
                                             key={`${eff.attempt}-${eff.inputRole}-${eff.stepIndex}-${eff.effectIndex}`}
+                                            data-effect-kind={eff.effectKind}
                                             className="flex flex-wrap items-center justify-between gap-[var(--s1_5u)]"
                                           >
-                                            <span className="font-mono text-foreground">
-                                              {eff.effectKind} · {eff.targetLabel}
+                                            <span
+                                              className="text-foreground"
+                                              title={eff.effectKind}
+                                            >
+                                              {formatTrialEffectKindLabel(eff.effectKind, lang)} ·{" "}
+                                              <span className="font-mono">{eff.targetLabel}</span>
                                             </span>
                                             <span>
                                               {eff.payloadBytes}B ·{" "}

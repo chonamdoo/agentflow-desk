@@ -307,6 +307,8 @@ export const WorkflowPredicateSchema = z.discriminatedUnion("op", [
 
 export type WorkflowPredicate = z.infer<typeof WorkflowPredicateSchema>;
 
+const utf8Encoder = new TextEncoder();
+
 export const WorkflowStepSpecSchema = z.discriminatedUnion("kind", [
   z.strictObject({
     kind: z.literal("check"),
@@ -348,10 +350,16 @@ export const WorkflowStepSpecSchema = z.discriminatedUnion("kind", [
     pointer: z
       .string()
       .min(1)
-      .max(256)
-      .refine((raw) => raw.trim() === raw && /^\/(?:[^~]|~[01])*$/.test(raw), {
-        message: "extract.pointer must be a valid RFC 6901 JSON Pointer starting with '/'",
-      }),
+      .refine(
+        (raw) =>
+          raw.trim() === raw &&
+          utf8Encoder.encode(raw).length <= 256 &&
+          /^\/(?:[^~]|~[01])*$/.test(raw),
+        {
+          message:
+            "extract.pointer must be a valid RFC 6901 JSON Pointer starting with '/' and at most 256 UTF-8 bytes",
+        },
+      ),
     valueType: z.enum(["string", "number", "boolean", "array", "object"]),
     maxBytes: z.number().int().min(1).max(65_536).nullable().optional(),
     outputKey: z.string().min(1).max(128),
@@ -401,7 +409,6 @@ export const WorkflowStepSpecSchema = z.discriminatedUnion("kind", [
         z
           .string()
           .min(1)
-          .max(128)
           .refine((k) => k.trim().length > 0 && k !== "botRunId", {
             message: "inputStateKeys entries must be non-empty and not 'botRunId'",
           }),
@@ -483,6 +490,51 @@ export const WorkflowTriggerSchema = z.discriminatedUnion("type", [
 
 export type WorkflowTrigger = z.infer<typeof WorkflowTriggerSchema>;
 
+function validateWorkflowDecideRuleJumps(
+  steps: ReadonlyArray<{
+    readonly kind: string;
+    readonly thenNextIndex?: number;
+    readonly elseNextIndex?: number;
+  }>,
+  ctx: z.RefinementCtx,
+): void {
+  const stepCount = steps.length;
+  for (let i = 0; i < stepCount; i += 1) {
+    const step = steps[i];
+    if (
+      step?.kind !== "decide_rule" ||
+      typeof step.thenNextIndex !== "number" ||
+      typeof step.elseNextIndex !== "number"
+    ) {
+      continue;
+    }
+    if (step.thenNextIndex <= i || step.thenNextIndex > stepCount) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["steps", i, "thenNextIndex"],
+        message: "decide_rule thenNextIndex must point strictly forward within workflow bounds",
+      });
+    }
+    if (step.elseNextIndex <= i || step.elseNextIndex > stepCount) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["steps", i, "elseNextIndex"],
+        message: "decide_rule elseNextIndex must point strictly forward within workflow bounds",
+      });
+    }
+    const maxJump = Math.max(step.thenNextIndex, step.elseNextIndex);
+    for (let skipped = i + 1; skipped < maxJump && skipped < stepCount; skipped += 1) {
+      if (steps[skipped]?.kind === "check") {
+        ctx.addIssue({
+          code: "custom",
+          path: ["steps", i],
+          message: "decide_rule may not jump over a mandatory check step",
+        });
+      }
+    }
+  }
+}
+
 export const WorkflowDefinitionSchema = z
   .strictObject({
     workflowId: NonEmptyIdSchema,
@@ -495,53 +547,23 @@ export const WorkflowDefinitionSchema = z
     skillIds: z.array(NonEmptyIdSchema).max(24).optional(),
     steps: z.array(WorkflowStepSpecSchema).min(1).max(P45_WORKFLOW_LIMITS.maxWorkflowSteps),
   })
-  .superRefine((def, ctx) => {
-    const stepCount = def.steps.length;
-    for (let i = 0; i < stepCount; i += 1) {
-      const step = def.steps[i];
-      if (step?.kind !== "decide_rule") {
-        continue;
-      }
-      if (step.thenNextIndex <= i || step.thenNextIndex > stepCount) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["steps", i, "thenNextIndex"],
-          message: "decide_rule thenNextIndex must point strictly forward within workflow bounds",
-        });
-      }
-      if (step.elseNextIndex <= i || step.elseNextIndex > stepCount) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["steps", i, "elseNextIndex"],
-          message: "decide_rule elseNextIndex must point strictly forward within workflow bounds",
-        });
-      }
-      const maxJump = Math.max(step.thenNextIndex, step.elseNextIndex);
-      for (let skipped = i + 1; skipped < maxJump && skipped < stepCount; skipped += 1) {
-        if (def.steps[skipped]?.kind === "check") {
-          ctx.addIssue({
-            code: "custom",
-            path: ["steps", i],
-            message: "decide_rule may not jump over a mandatory check step",
-          });
-        }
-      }
-    }
-  });
+  .superRefine((def, ctx) => validateWorkflowDecideRuleJumps(def.steps, ctx));
 
 export type WorkflowDefinition = z.infer<typeof WorkflowDefinitionSchema>;
 
-const StoredWorkflowDefinitionSchema = z.strictObject({
-  workflowId: NonEmptyIdSchema,
-  version: z.number().int().min(1),
-  botId: NonEmptyIdSchema,
-  name: z.string().trim().min(1).max(160).optional(),
-  description: z.string().max(1_024).optional(),
-  enabled: z.boolean().optional(),
-  trigger: WorkflowTriggerSchema.optional(),
-  skillIds: z.array(NonEmptyIdSchema).max(24).optional(),
-  steps: z.array(StoredWorkflowStepSpecSchema).min(1).max(P45_WORKFLOW_LIMITS.maxWorkflowSteps),
-});
+const StoredWorkflowDefinitionSchema = z
+  .strictObject({
+    workflowId: NonEmptyIdSchema,
+    version: z.number().int().min(1),
+    botId: NonEmptyIdSchema,
+    name: z.string().trim().min(1).max(160).optional(),
+    description: z.string().max(1_024).optional(),
+    enabled: z.boolean().optional(),
+    trigger: WorkflowTriggerSchema.optional(),
+    skillIds: z.array(NonEmptyIdSchema).max(24).optional(),
+    steps: z.array(StoredWorkflowStepSpecSchema).min(1).max(P45_WORKFLOW_LIMITS.maxWorkflowSteps),
+  })
+  .superRefine((def, ctx) => validateWorkflowDecideRuleJumps(def.steps, ctx));
 
 export const WorkflowHandoffRecordSchema = z.strictObject({
   handoffId: NonEmptyIdSchema,

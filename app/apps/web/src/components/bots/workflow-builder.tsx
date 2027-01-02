@@ -974,11 +974,14 @@ function SingleBotWorkflowBuilder({
   const appliedInspect = useRef(0);
   const startedTrialLoad = useRef(0);
   const appliedTrialLoad = useRef(0);
+  const startedTrialToolsLoad = useRef(0);
   const trialSessionEpochRef = useRef(0);
   const trialFetchAbortRef = useRef<AbortController | null>(null);
   const activeTrialIdRef = useRef<string | null>(null);
   const activeTrialGenerationRef = useRef(0);
   const activeTrialRevisionRef = useRef(0);
+  const trialToolsRef = useRef<WorkflowTrialToolCatalog | null>(null);
+  trialToolsRef.current = trialTools;
   const inspectedRunIdRef = useRef<string | null>(null);
   const knownRunIdsRef = useRef(new Set<string>());
   knownRunIdsRef.current = new Set(runs.map((r) => r.workflowRunId));
@@ -1187,6 +1190,15 @@ function SingleBotWorkflowBuilder({
       }
       appliedTrialLoad.current = seq;
       if (!opts?.preserveError) setTrialError(null);
+      const nextProfile = toTrialTriggerProfile(nextTrial.triggerProfile);
+      if (
+        canMutateTrials &&
+        nextProfile &&
+        trialToolsRef.current &&
+        trialToolsRef.current.triggerProfile !== nextProfile
+      ) {
+        void handleLoadTrialTools(nextProfile);
+      }
     } catch (err) {
       if (trialFetchAbortRef.current === controller) {
         trialFetchAbortRef.current = null;
@@ -1611,7 +1623,8 @@ function SingleBotWorkflowBuilder({
   };
 
   const handleLoadTrialTools = async (overrideProfile?: WorkflowTriggerWeb["type"]) => {
-    if (!workflowTrialsAvailable || !canMutateTrials || trialToolsLoading) return;
+    if (!workflowTrialsAvailable || !canMutateTrials) return;
+    if (trialToolsLoading && !overrideProfile) return;
     const resolvedProfile =
       overrideProfile ??
       toTrialTriggerProfile(activeTrial?.triggerProfile) ??
@@ -1619,39 +1632,50 @@ function SingleBotWorkflowBuilder({
       (creating || editing ? triggerType : null) ??
       definitions[0]?.trigger.type ??
       "manual";
+    const toolsSeq = ++startedTrialToolsLoad.current;
     setTrialToolsLoading(true);
     setTrialError(null);
     try {
       const catalog = await getWorkflowTrialTools(botId, resolvedProfile);
-      if (mounted.current) {
+      if (mounted.current && toolsSeq === startedTrialToolsLoad.current) {
         setTrialTools(catalog);
       }
     } catch (err) {
-      if (mounted.current) {
+      if (mounted.current && toolsSeq === startedTrialToolsLoad.current) {
         setTrialError(formatWorkflowTrialError(err, lang));
       }
     } finally {
-      if (mounted.current) {
+      if (mounted.current && toolsSeq === startedTrialToolsLoad.current) {
         setTrialToolsLoading(false);
       }
     }
   };
 
   const handleStartTrial = async (def: WorkflowDefinitionRecordWeb) => {
-    if (!workflowTrialsAvailable || !canMutateTrials || blockedByGuard || trialBusy) return;
+    if (
+      !workflowTrialsAvailable ||
+      !canMutateTrials ||
+      blockedByGuard ||
+      trialBusy ||
+      trialCancelling
+    ) {
+      return;
+    }
     invalidateTrialSession();
     setActiveTrial(null);
     const epoch = trialSessionEpochRef.current;
     setTrialBusy(true);
     setTrialError(null);
     setTrialNotice(null);
-    if (trialTools && trialTools.triggerProfile !== def.trigger.type) {
+    if (trialToolsRef.current && trialToolsRef.current.triggerProfile !== def.trigger.type) {
       void handleLoadTrialTools(def.trigger.type);
     }
+    let createdTrialId: string | null = null;
+    let createdTrialRevision = 0;
     try {
       const created = await createWorkflowTrial(botId, {
         triggerProfile: def.trigger.type,
-        runImmediately: trialRunImmediately,
+        runImmediately: false,
         initialState: { ready: true },
         source: {
           kind: "workflow",
@@ -1659,17 +1683,41 @@ function SingleBotWorkflowBuilder({
           expectedSha256: def.definitionSha256,
         },
       });
-      if (applyActiveTrial(created, { allowOpen: true, expectedEpoch: epoch })) {
-        appliedTrialLoad.current = ++startedTrialLoad.current;
+      createdTrialId = created.trialId;
+      createdTrialRevision = created.revision;
+      if (!applyActiveTrial(created, { allowOpen: true, expectedEpoch: epoch })) {
+        return;
+      }
+      appliedTrialLoad.current = ++startedTrialLoad.current;
+      if (
+        trialRunImmediately &&
+        created.status === "awaiting_confirmation" &&
+        created.lockedSpecSha256
+      ) {
+        const updated = await confirmWorkflowTrial(botId, created.trialId, {
+          expectedRevision: created.revision,
+          lockedSpecSha256: created.lockedSpecSha256,
+        });
+        if (applyActiveTrial(updated, { expectedEpoch: epoch })) {
+          appliedTrialLoad.current = ++startedTrialLoad.current;
+        }
       }
     } catch (err) {
       if (mounted.current && epoch === trialSessionEpochRef.current) {
-        setTrialError(formatWorkflowTrialError(err, lang));
+        const supersededByCancel =
+          err instanceof BotApiError &&
+          err.status === 409 &&
+          createdTrialRevision > 0 &&
+          activeTrialRevisionRef.current > createdTrialRevision;
+        const activeId = createdTrialId ?? activeTrialIdRef.current;
         if (err instanceof BotApiError && err.status === 409) {
           await reloadOpenPanels(botId);
-          if (activeTrialIdRef.current) {
-            await refreshTrialById(activeTrialIdRef.current, { preserveError: true });
+          if (activeId && epoch === trialSessionEpochRef.current) {
+            await refreshTrialById(activeId, { preserveError: true });
           }
+        }
+        if (mounted.current && epoch === trialSessionEpochRef.current && !supersededByCancel) {
+          setTrialError(formatWorkflowTrialError(err, lang));
         }
       }
     } finally {
@@ -1680,7 +1728,7 @@ function SingleBotWorkflowBuilder({
   };
 
   const handleInspectTrialById = async (trialId: string) => {
-    if (!workflowTrialsAvailable || trialBusy || !trialId) return;
+    if (!workflowTrialsAvailable || trialBusy || trialCancelling || !trialId) return;
     invalidateTrialSession();
     setTrialBusy(true);
     setTrialError(null);
@@ -1700,6 +1748,7 @@ function SingleBotWorkflowBuilder({
       !canMutateTrials ||
       blockedByGuard ||
       trialBusy ||
+      trialCancelling ||
       !activeTrial ||
       !activeTrial.lockedSpecSha256
     ) {
@@ -1764,6 +1813,7 @@ function SingleBotWorkflowBuilder({
       !canMutateTrials ||
       blockedByGuard ||
       trialBusy ||
+      trialCancelling ||
       !activeTrial
     ) {
       return;
@@ -1815,14 +1865,23 @@ function SingleBotWorkflowBuilder({
   };
 
   const handleDeleteTrial = async () => {
-    if (!workflowTrialsAvailable || !canMutateTrials || trialBusy || !activeTrial) return;
+    if (
+      !workflowTrialsAvailable ||
+      !canMutateTrials ||
+      trialBusy ||
+      trialCancelling ||
+      !activeTrial
+    ) {
+      return;
+    }
+    const epoch = trialSessionEpochRef.current;
     const targetId = activeTrial.trialId;
     setTrialBusy(true);
     setTrialError(null);
     setTrialNotice(null);
     try {
       await deleteWorkflowTrial(botId, targetId);
-      if (mounted.current) {
+      if (mounted.current && epoch === trialSessionEpochRef.current) {
         invalidateTrialSession();
         setActiveTrial(null);
         setTrialNotice(
@@ -1830,10 +1889,10 @@ function SingleBotWorkflowBuilder({
         );
       }
     } catch (err) {
-      if (mounted.current) {
+      if (mounted.current && epoch === trialSessionEpochRef.current) {
         setTrialError(formatWorkflowTrialError(err, lang));
         if (err instanceof BotApiError && err.status === 409) {
-          await refreshTrialById(activeTrial.trialId, { preserveError: true });
+          await refreshTrialById(targetId, { preserveError: true });
         }
       }
     } finally {

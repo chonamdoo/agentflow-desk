@@ -803,11 +803,21 @@ test("#5286 U18 real server: vN immutable replay, isolated workflow trials (tool
     await page.getByTestId("workflow-trial-load-tools-btn").click();
     const toolsPanel = page.getByTestId("workflow-trial-tools-panel");
     await expect(toolsPanel).toBeVisible();
+    await expect(toolsPanel).toHaveAttribute("data-trigger-profile", "schedule");
+    await expect(toolsPanel).toContainText("예약 실행");
     await expect(toolsPanel.getByTestId("workflow-trial-tool-model.bot_turn")).toBeVisible();
+    await expect(toolsPanel.getByTestId("workflow-trial-tool-model.bot_turn")).toContainText(
+      "봇 한 번 답변",
+    );
+    await expect(toolsPanel.getByTestId("workflow-trial-tool-model.bot_turn")).not.toContainText(
+      "model.bot_turn",
+    );
     await expect(toolsPanel.getByTestId("workflow-trial-tool-af.delegate")).toBeVisible();
 
     await page.getByTestId("workflow-trial-run-immediately").uncheck();
     await page.getByTestId("workflow-trial-start-wf_u18_trial_sim").click();
+    await expect(toolsPanel).toHaveAttribute("data-trigger-profile", "manual");
+    await expect(toolsPanel).toContainText("수동 실행");
     const trialPanel = page.getByTestId("workflow-trial-panel");
     await expect(trialPanel).toBeVisible();
     await expect(trialPanel).toHaveAttribute("data-trial-status", "awaiting_confirmation");
@@ -845,6 +855,8 @@ test("#5286 U18 real server: vN immutable replay, isolated workflow trials (tool
     await expect(simulatedStep).toHaveAttribute("open", "");
     await expect(simulatedStep).toHaveAttribute("data-trial-passed", "true");
     await expect(simulatedStep).toContainText("시범 검사 통과 · 실제 발송 없음");
+    await expect(simulatedStep).toContainText("파일 쓰기");
+    await expect(simulatedStep).not.toContainText("file.write");
 
     const panelText = (await page.getByTestId("workflow-trial-section").textContent()) ?? "";
     const replayText = (await snapshotBox.textContent()) ?? "";
@@ -936,10 +948,32 @@ test("#5286 U18 real server: vN immutable replay, isolated workflow trials (tool
     await page.getByTestId("workflow-trial-delete-btn").click();
     await expect(page.getByTestId("workflow-trial-panel")).toHaveCount(0);
 
+    const immediateTrialRequests: Array<{ url: string; runImmediately?: unknown }> = [];
+    const captureImmediateTrial = (req: {
+      method: () => string;
+      url: () => string;
+      postDataJSON: () => unknown;
+    }) => {
+      if (req.method() !== "POST") return;
+      const pathname = new URL(req.url()).pathname;
+      if (pathname.endsWith("/workflow-trials")) {
+        const body = req.postDataJSON() as { runImmediately?: unknown } | null;
+        immediateTrialRequests.push({ url: pathname, runImmediately: body?.runImmediately });
+      } else if (pathname.endsWith("/confirm")) {
+        immediateTrialRequests.push({ url: pathname });
+      }
+    };
+    page.on("request", captureImmediateTrial);
     await page.getByTestId("workflow-trial-run-immediately").check();
     await page.getByTestId("workflow-trial-start-wf_u18_trial_fail").click();
     await expect(trialPanel).toHaveAttribute("data-trial-status", "failed", { timeout: 15_000 });
-    await expect(toolsPanel).toContainText("schedule");
+    page.off("request", captureImmediateTrial);
+    expect(immediateTrialRequests.some((r) => r.runImmediately === false)).toBe(true);
+    expect(immediateTrialRequests.some((r) => r.url.endsWith("/confirm"))).toBe(true);
+    const scheduleTrialId = (await trialPanel.getAttribute("data-trial-id")) ?? "";
+    expect(scheduleTrialId).toBeTruthy();
+    await expect(toolsPanel).toHaveAttribute("data-trigger-profile", "schedule");
+    await expect(toolsPanel).toContainText("예약 실행");
     const failedSimulatedStep = page.getByTestId("workflow-trial-simulated-step-0");
     await expect(failedSimulatedStep).toBeVisible();
     await expect(failedSimulatedStep).toHaveAttribute("open", "");
@@ -950,6 +984,8 @@ test("#5286 U18 real server: vN immutable replay, isolated workflow trials (tool
     await page.getByTestId("workflow-trial-run-immediately").uncheck();
     await page.getByTestId("workflow-trial-start-wf_u18_trial_sim").click();
     await expect(trialPanel).toHaveAttribute("data-trial-status", "awaiting_confirmation");
+    await expect(toolsPanel).toHaveAttribute("data-trigger-profile", "manual");
+    await expect(toolsPanel).toContainText("수동 실행");
     const closedTrialId = (await trialPanel.getAttribute("data-trial-id")) ?? "";
     expect(closedTrialId).toBeTruthy();
     await page.getByTestId("workflow-trial-close-btn").click();
@@ -961,6 +997,12 @@ test("#5286 U18 real server: vN immutable replay, isolated workflow trials (tool
     expect(lateCancelRes.status()).toBe(200);
     await page.waitForTimeout(400);
     await expect(page.getByTestId("workflow-trial-panel")).toHaveCount(0);
+
+    await page.getByTestId("workflow-trial-lookup-input").fill(scheduleTrialId);
+    await page.getByTestId("workflow-trial-lookup-btn").click();
+    await expect(trialPanel).toHaveAttribute("data-trial-id", scheduleTrialId);
+    await expect(toolsPanel).toHaveAttribute("data-trigger-profile", "schedule");
+    await expect(toolsPanel).toContainText("예약 실행");
 
     const pairRes = await page.request.post(`${api}/network/mobile-pair`, {
       headers,
