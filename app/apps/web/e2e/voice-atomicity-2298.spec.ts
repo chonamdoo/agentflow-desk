@@ -34,6 +34,8 @@ test("room composer preserves synchronous same-tick onresult, onend interim flus
 
     await input.fill("초안 시작");
     await micButton.click();
+    await expect(page.getByTestId("dictation-toolbar")).toHaveCount(0);
+    await page.getByTestId("voice-accept-target").click();
     await expect(form.getByTestId("dictation-toolbar")).toBeVisible();
     await expect(input).toHaveAttribute("aria-readonly", "true");
 
@@ -122,6 +124,8 @@ test("browser dictation preserves drafts on permission denial, cancel button, an
 
     await input.fill("권한 거절 기준 초안");
     await micButton.click();
+    await expect(page.getByTestId("dictation-toolbar")).toHaveCount(0);
+    await page.getByTestId("voice-accept-target").click();
     await expect(form.getByTestId("dictation-toolbar")).toBeVisible();
     const deniedRunIndex = (await page.evaluate(() => window.__voice2298?.count() ?? 0)) - 1;
     await page.evaluate((idx) => {
@@ -267,6 +271,8 @@ test("local segmented dictation hits real /api/stt with WAV audio, preserves dra
     await page.evaluate(() => window.__syntheticMic4751?.setMode("deny"));
     await input.fill("로컬 권한 거절 초안");
     await micButton.click();
+    await expect(page.getByTestId("dictation-toolbar")).toHaveCount(0);
+    await page.getByTestId("voice-accept-target").click();
     await expect
       .poll(() => page.evaluate(() => window.__syntheticMic4751?.stats()))
       .toEqual({ getUserMediaCalls: 1, trackStops: 0, activeCaptures: 0 });

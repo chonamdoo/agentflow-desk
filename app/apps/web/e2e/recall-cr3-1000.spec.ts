@@ -149,6 +149,7 @@ for (const layout of [
     else await quote.click();
     await expect(page).toHaveURL(new RegExp(`/projects/${projectId}/new`));
     await expect(page.getByTestId("recall-quote-text")).toHaveText(INSTRUCTION);
+    await expect(page.getByTestId("recall-memory-unavailable")).toBeVisible();
     await expect(page.getByTestId("recall-memory-unavailable")).toContainText(
       /Turned off on the server|서버에서 이 기능이 꺼져 있습니다/,
     );
@@ -176,6 +177,9 @@ for (const layout of [
           request.method() === "POST" && new URL(request.url()).pathname === "/api/sessions",
       )
       .then(() => new Set(reads));
+    await expect(
+      page.getByTestId("new-session").locator("[data-composer-submit]").first(),
+    ).toBeEnabled();
     await box.press("Enter");
     const verified = await beforeSend;
     page.off("request", onRequest);
@@ -202,6 +206,9 @@ for (const layout of [
     await expect(page.getByTestId("recall-quote-banner")).toHaveCount(0);
     const box2 = page.getByRole("combobox", { name: /^(Message|메시지)$/ });
     await box2.fill(`${layout.name} 다음 대화`);
+    await expect(
+      page.getByTestId("new-session").locator("[data-composer-submit]").first(),
+    ).toBeEnabled();
     await box2.press("Enter");
     await expect(page).toHaveURL(/\/sessions\//, { timeout: 30_000 });
     const nextSessionId = page.url().split("/sessions/")[1]?.split(/[?#]/)[0] ?? "";
@@ -323,6 +330,9 @@ test("a memory left out of the next chat survives a reload, and a held send says
         await expect(hold).toBeInViewport({ ratio: 1 });
         await expect(page.locator("html.dark")).toHaveCount(layout.theme === "dark" ? 1 : 0);
         await expectComposerValue(box, draft);
+        await expect(
+          page.getByTestId("new-session").locator("[data-composer-submit]").first(),
+        ).toBeEnabled();
         await box.press("Enter");
         await capture(page, `${layout.name}-11-left-out-checking`);
         answer();
@@ -330,6 +340,9 @@ test("a memory left out of the next chat survives a reload, and a held send says
         await expect(hold).toBeInViewport({ ratio: 1 });
         await expect(hold.getByTestId("recall-memory-retry")).toBeInViewport({ ratio: 1 });
         await expect(box).toBeInViewport({ ratio: 1 });
+        await expect(
+          page.getByTestId("new-session").locator("[data-composer-submit]").first(),
+        ).toBeEnabled();
         await box.press("Enter");
         await noSideScroll(page, `${layout.name} held send`);
         await capture(page, `${layout.name}-12-left-out-held`);
@@ -341,6 +354,9 @@ test("a memory left out of the next chat survives a reload, and a held send says
         await expect(card).toBeInViewport({ ratio: 1 });
         await capture(page, `${layout.name}-13-left-out-after-retry`);
         expect(posts).toHaveLength(0);
+        await expect(
+          page.getByTestId("new-session").locator("[data-composer-submit]").first(),
+        ).toBeEnabled();
         await box.press("Enter");
         await expect(page).toHaveURL(/\/sessions\//, { timeout: 30_000 });
         expect(posts).toHaveLength(1);
@@ -383,6 +399,9 @@ test("a server refusal after preflight rechecks the submitted source and leaves 
       if (path === "/api/sessions" && response.request().method() === "POST")
         requests.push(`send ${response.status()}`);
     });
+    await expect(
+      page.getByTestId("new-session").locator("[data-composer-submit]").first(),
+    ).toBeEnabled();
     await box.press("Enter");
     await expect(page.getByTestId("recall-send-blocked")).toContainText(
       /Turned off on the server|서버에서 이 기능이 꺼져 있습니다/,

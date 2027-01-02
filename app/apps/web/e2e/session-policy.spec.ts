@@ -106,6 +106,9 @@ fi
     await draft.screenshot({ path: testInfo.outputPath("denied.png") });
     expect(starts).toEqual([]);
     await suggestion.click();
+    const chosen = draft.getByTestId("new-session-picked-model");
+    await expect(chosen).toHaveText(allowed);
+    await expect(chosen).toBeVisible();
     await expect(model).toContainText(allowed);
     await expect(notice).toBeHidden();
     await page.route(
@@ -228,6 +231,7 @@ test("blocked draft keeps the reason and actions reachable and preserves input t
       [1280, 800],
       [568, 320],
       [500, 288],
+      [320, 360],
       [320, 480],
     ] as const) {
       await page.setViewportSize({ width, height });
@@ -241,6 +245,11 @@ test("blocked draft keeps the reason and actions reachable and preserves input t
       ]) {
         await expect(control).toBeInViewport({ ratio: 0.99 });
       }
+      await settings.click();
+      const preflight = draft.getByTestId("new-session-preflight");
+      await preflight.scrollIntoViewIfNeeded();
+      await expect(preflight).toBeInViewport({ ratio: 0.99 });
+      await settings.click();
     }
     await settings.press("Enter");
     await expect(draft.getByTestId("new-session-preflight")).toBeVisible();

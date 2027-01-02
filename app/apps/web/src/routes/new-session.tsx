@@ -23,7 +23,11 @@ import { NaraOverviewCard, NaraRightStack } from "@/components/nara";
 import { NewSessionStarters } from "@/components/new-session-starters";
 import { useRoleSession } from "@/components/orchestration/role-chat";
 import { ConflictCard } from "@/components/project/conflict-card";
-import { DraftPolicyNotice } from "@/components/project/draft-policy-notice";
+import {
+  DraftPolicyDetails,
+  DraftPolicyNotice,
+  type PolicyDetails,
+} from "@/components/project/draft-policy-notice";
 import { NewSessionHeader } from "@/components/project/new-session-header";
 import {
   ProviderHeadroom,
@@ -332,6 +336,14 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
     selection: NewTaskHeadroomSelection | null;
   }>({ projectId, selection: null });
   const controlsId = useId();
+  const [details, setDetails] = useState<
+    (PolicyDetails & { projectId: string; epoch: number }) | null
+  >(null);
+  const [picked, setPicked] = useState<{
+    projectId: string;
+    model: string;
+    provider: string;
+  } | null>(null);
   const [panel, setPanel] = useState<{ projectId: string; name: "settings" | "tools" } | null>(
     null,
   );
@@ -396,6 +408,15 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
         hasProvider: resolved.provider !== null,
       })
     : null;
+
+  const blockedNotice =
+    blockKind && blockKind !== "policy_blocked" ? starterCopy.blockNotices[blockKind] : null;
+  const showPicked =
+    picked?.projectId === projectId &&
+    picked.provider === resolved.provider?.id &&
+    picked.model === resolved.model &&
+    openPanel !== "settings" &&
+    !policy.message;
 
   const permissionSig = [
     projectId,
@@ -508,10 +529,8 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             className="mx-auto flex w-full shrink-0 flex-col items-center text-center"
             data-expanded={openPanel !== null}
           >
-            <div className="new-session-intro flex max-w-full items-center gap-[var(--s2u)]">
-              <h2 className="text-[length:var(--t-h2)] leading-snug font-semibold text-[var(--fg)]">
-                {t("pm.title")}
-              </h2>
+            <div className="new-session-intro flex max-w-full items-center">
+              <h2 className="font-semibold text-[var(--fg)]">{t("pm.title")}</h2>
               <div className="flex max-w-full flex-wrap items-center justify-center gap-[var(--s1u)]">
                 {(["settings", "tools"] as const).map((name) => (
                   <Button
@@ -540,6 +559,15 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
                 ))}
               </div>
             </div>
+            {showPicked && (
+              <span
+                role="status"
+                data-testid="new-session-picked-model"
+                className="max-w-full wrap-anywhere text-xs text-[var(--fg2)]"
+              >
+                {picked.model}
+              </span>
+            )}
             <WorktreeConflictNotice
               projectId={project.id}
               className="mt-[var(--s2u)] w-full rounded-[var(--r-md)] border border-[var(--line)]"
@@ -706,6 +734,9 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
               hidden={
                 openPanel !== "tools" &&
                 !memoryPlan?.memoryIds.length &&
+                !memoryPlan?.skipped.length &&
+                (memoryGate.ok || quoteRefs.length === 0) &&
+                !(memories.isFetching && !memories.data && memories.errorUpdateCount > 0) &&
                 !wantedExcludes.length &&
                 !memories.isError
               }
@@ -790,6 +821,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             />
           }
           pinnedBanner={
+            blockedNotice ||
             policy.message ||
             start.startNotice ||
             start.issueBlocked ||
@@ -847,10 +879,21 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
                     )}
                   </div>
                 )}
+                {blockedNotice && (
+                  <div
+                    role="status"
+                    data-testid="new-session-blocked"
+                    className="px-[var(--s3u)] py-[var(--s2u)] text-xs wrap-anywhere text-[var(--fg2)]"
+                  >
+                    {blockedNotice}
+                  </div>
+                )}
                 <DraftPolicyNotice
                   policy={policy}
+                  onDetails={(content) => setDetails({ ...content, projectId, epoch: draftEpoch })}
                   sending={start.sending}
                   onSelect={({ provider, model, account }) => {
+                    setPicked({ projectId, provider, model });
                     clearHeadroomSelection();
                     start.clearStartNotice();
                     setChoice(projectId, {
@@ -935,6 +978,9 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
           onSend={handleSend}
         />
       </div>
+      {details && details.projectId === projectId && details.epoch === draftEpoch && (
+        <DraftPolicyDetails details={details} onClose={() => setDetails(null)} />
+      )}
       {showRightHost && (
         <NaraRightStack>
           <NaraOverviewCard

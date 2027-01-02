@@ -585,6 +585,7 @@ export const enPages = {
   "newSession.startTools": "Starter tools",
   "newSession.usageChoice": "Applied the recommendation based on remaining usage.",
   "newSession.installOrigin": "Verify the installation source before sending a message.",
+  "newSession.modelDenied": "Choose a different model or account. This combination is not allowed.",
   "newSession.sendBlocked": "You can’t send a message right now.",
   "newSession.recovery": "Recovery steps",
   "newSession.showDetails": "View details",
@@ -1345,6 +1346,9 @@ export const enPages = {
   "connection.viewOnlyReadonly": "This connection is view only, so this action is disabled.",
   "composer.voice.unsupported":
     "Dictation isn't available in this browser. Choose a cloud engine in Settings > Voice, or set up Local (Whisper) there.",
+  "composer.voice.start": "Start recording",
+  "composer.voice.acknowledge": "Confirm",
+  "composer.voice.holdAgain": "After confirming, hold the shortcut again to record.",
   "composer.voice.cancel": "Cancel dictation",
   "composer.voice.listening": "Listening…",
   "composer.voice.error": "Dictation failed",
@@ -1921,8 +1925,7 @@ export const enPages = {
   "bots.pack.codebase_gardener.title": "Project improvement",
   "bots.pack.codebase_gardener.summary":
     "Investigates one of 10 jobs read-only, such as history, speed, cost, CI, tests, unused code or PR cleanup, and reports evidence and a plan. In general projects it runs only the four document and record checks.",
-  "bots.pack.codebase_gardener.starter1":
-    "Find recurring mistakes and long waits in this project.",
+  "bots.pack.codebase_gardener.starter1": "Find recurring mistakes and long waits in this project.",
   "bots.pack.codebase_gardener.starter2":
     "Investigate how to cut CI time and report the expected gain and risk.",
   "bots.pack.tinkerbot.title": "TinkerBot (Draft Tool Spec Builder)",

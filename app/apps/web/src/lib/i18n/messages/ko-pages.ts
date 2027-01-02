@@ -579,6 +579,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "newSession.startTools": "시작 도구",
   "newSession.usageChoice": "남은 사용량에 따른 추천을 적용했어요.",
   "newSession.installOrigin": "설치 출처를 확인해야 메시지를 보낼 수 있어요.",
+  "newSession.modelDenied": "이 모델이나 계정은 사용할 수 없어요. 다른 조합을 선택해 주세요.",
   "newSession.sendBlocked": "지금은 메시지를 보낼 수 없어요.",
   "newSession.recovery": "복구 방법",
   "newSession.showDetails": "자세히 보기",
@@ -1337,6 +1338,9 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "connection.viewOnlyReadonly": "보기 전용 연결이라 이 작업을 할 수 없어요.",
   "composer.voice.unsupported":
     "이 브라우저에서는 음성 받아쓰기를 사용할 수 없습니다. 설정 › 음성에서 클라우드 엔진을 고르거나 로컬(Whisper)을 준비하세요.",
+  "composer.voice.start": "녹음 시작",
+  "composer.voice.acknowledge": "확인",
+  "composer.voice.holdAgain": "확인 후 단축키를 다시 누르고 있는 동안 녹음해요.",
   "composer.voice.cancel": "받아쓰기 취소",
   "composer.voice.listening": "음성 받아쓰기 중",
   "composer.voice.error": "받아쓰기에 실패했습니다",

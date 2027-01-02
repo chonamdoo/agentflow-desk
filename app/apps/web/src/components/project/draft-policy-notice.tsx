@@ -5,19 +5,59 @@ import {
   DialogDescription,
   DialogHeader,
   DialogTitle,
-  DialogTrigger,
 } from "@/components/ui/dialog";
 import { useI18n } from "@/lib/i18n";
 import type { useDraftPolicy } from "./use-draft-policy";
 
 type DraftPolicy = ReturnType<typeof useDraftPolicy>;
 
+export interface PolicyDetails {
+  message: string;
+  label: string;
+  button: HTMLButtonElement;
+}
+
+export function DraftPolicyDetails({
+  details,
+  onClose,
+}: {
+  details: PolicyDetails;
+  onClose: () => void;
+}) {
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <DialogContent
+        onCloseAutoFocus={(event) => {
+          if (details.button.isConnected) {
+            event.preventDefault();
+            details.button.focus();
+          }
+        }}
+      >
+        <DialogHeader>
+          <DialogTitle className="pr-[var(--s7u)] text-left">{details.label}</DialogTitle>
+          <DialogDescription className="select-text text-left whitespace-pre-wrap wrap-anywhere">
+            {details.message}
+          </DialogDescription>
+        </DialogHeader>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 export function DraftPolicyNotice({
   policy,
   sending,
   onSelect,
+  onDetails,
 }: {
   policy: DraftPolicy;
+  onDetails: (details: PolicyDetails) => void;
   sending: boolean;
   onSelect: (candidate: DraftPolicy["candidates"][number]) => void;
 }) {
@@ -29,35 +69,29 @@ export function DraftPolicyNotice({
   const summary = originUnknown
     ? t("newSession.installOrigin")
     : showDetails
-      ? t("newSession.sendBlocked")
+      ? t(policy.denied ? "newSession.modelDenied" : "newSession.sendBlocked")
       : message;
   const label = originUnknown ? t("newSession.recovery") : t("newSession.showDetails");
 
   return (
     <div
       data-testid="draft-policy"
-      className="draft-policy flex flex-wrap items-center gap-x-[var(--s2u)] px-[var(--s3u)] py-[var(--s1u)] text-xs"
+      className="draft-policy flex flex-wrap items-center gap-x-[var(--s2u)] px-[var(--s3u)] text-xs"
     >
       <span role="status" className="min-w-0 py-[var(--s1u)] wrap-anywhere text-[var(--fg2)]">
         {summary}
       </span>
       <div className="ml-auto flex max-w-full flex-wrap justify-end gap-[var(--s1u)]">
         {showDetails && (
-          <Dialog>
-            <DialogTrigger asChild>
-              <Button type="button" size="sm" variant="ghost">
-                {label}
-              </Button>
-            </DialogTrigger>
-            <DialogContent>
-              <DialogHeader>
-                <DialogTitle className="pr-[var(--s7u)] text-left">{label}</DialogTitle>
-                <DialogDescription className="select-text text-left whitespace-pre-wrap wrap-anywhere">
-                  {message}
-                </DialogDescription>
-              </DialogHeader>
-            </DialogContent>
-          </Dialog>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            aria-haspopup="dialog"
+            onClick={(event) => onDetails({ message, label, button: event.currentTarget })}
+          >
+            {label}
+          </Button>
         )}
         <Button type="button" size="sm" variant="ghost" disabled={pending} onClick={refresh}>
           {t("newSession.recheck")}

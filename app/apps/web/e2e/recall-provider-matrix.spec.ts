@@ -130,6 +130,12 @@ for (const surface of ["wide", "touch"] as const) {
                       const rect = node.getBoundingClientRect();
                       if (
                         event.pointerType !== "touch" ||
+                        !(
+                          node.contains(event.target) ||
+                          (getComputedStyle(node).pointerEvents === "none" &&
+                            event.target === node.parentElement &&
+                            node.parentElement?.matches(".message-send"))
+                        ) ||
                         event.clientX < rect.left ||
                         event.clientX > rect.right ||
                         event.clientY < rect.top ||

@@ -28,6 +28,7 @@ function makeDictation(overrides: Partial<Dictation> = {}): Dictation {
     level: { get: () => null, set: vi.fn(), subscribe: () => () => {} },
     combo: "mod+shift+m",
     pushToTalk: null,
+    confirmation: null,
     start: vi.fn(),
     stop: vi.fn(),
     toggle: vi.fn(),

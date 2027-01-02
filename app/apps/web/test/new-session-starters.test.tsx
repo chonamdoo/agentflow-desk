@@ -513,6 +513,9 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
       useComposerStore.getState().setText(newSessionDraftKey(GITHUB_PROJECT), "보존할 초안");
       renderWithClient(<NewSessionPage projectId={GITHUB_PROJECT} />, client, { withRouter: true });
       fireEvent.click(await screen.findByTestId("starter-reopen"));
+      const reason = screen.getByTestId("new-session-blocked");
+      expect(reason.closest("[hidden]")).toBeNull();
+      expect(reason.textContent).toContain("프로젝트");
       const note = screen.getByTestId("starter-blocked-note");
       expect(note.getAttribute("data-block-kind")).toBe("stopped_or_paused");
       const card = screen.getByTestId("starter-card-run_project") as HTMLButtonElement;
@@ -803,9 +806,7 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     );
     await screen.findByTestId("new-session");
     expect(screen.getByTestId("new-session-starters-collapsed")).toBeTruthy();
-    expect(readComposerText(screen.getByRole("combobox", { name: "메시지" }))).toBe(
-      "복구된 초안",
-    );
+    expect(readComposerText(screen.getByRole("combobox", { name: "메시지" }))).toBe("복구된 초안");
     first.unmount();
 
     useComposerStore.setState({ drafts: {} });
