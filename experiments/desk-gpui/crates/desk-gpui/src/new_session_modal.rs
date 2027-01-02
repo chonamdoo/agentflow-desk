@@ -4483,6 +4483,7 @@ mod tests {
             models: vec![],
             discovery_status: None,
             discovery_error: None,
+            dropped_models: Default::default(),
         }]);
         assert!(state.build_submit().is_none());
         state.select_model(choice);
@@ -4534,6 +4535,7 @@ mod tests {
                         is_default: false,
                     },
                 ],
+                dropped_models: Default::default(),
             },
             PickerProvider {
                 id: "codex".to_string(),
@@ -4551,6 +4553,7 @@ mod tests {
                     default_effort: Some("medium".to_string()),
                     is_default: true,
                 }],
+                dropped_models: Default::default(),
             },
         ]);
         state.sync_accounts(vec![ProviderAccountWithStatus {

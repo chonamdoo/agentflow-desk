@@ -905,7 +905,12 @@ export function SettingsPage({
           </header>
           {showWorkspaceBanner ? <HostDisconnectBanner /> : null}
           <div className="set-body scroll-thin" key={active?.id}>
-            <div className={cn("set-detail", active?.id === "connections" && "max-w-5xl")}>
+            <div
+              className={cn(
+                "set-detail",
+                (active?.id === "connections" || active?.id === "providers") && "max-w-5xl",
+              )}
+            >
               {active?.render(
                 section || "general",
                 providerTab,

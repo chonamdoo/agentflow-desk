@@ -74,6 +74,7 @@ pub mod schedule_words;
 pub mod search;
 pub mod secret_requests;
 pub mod session_question;
+pub mod session_schedules;
 pub mod sessions;
 pub mod sessions_promote;
 pub mod settings_ext;
@@ -381,8 +382,11 @@ pub use pm_work_tasks::{
     is_blocked_work_task_reason, is_pm_work_tasks_available,
 };
 pub use policy::{
+    INSTALL_ORIGIN_UNKNOWN_CODE, InstallOriginRecoveryConfirmRequest, InstallOriginRecoveryCounts,
+    InstallOriginRecoveryErrorKind, InstallOriginRecoveryInspection, InstallOriginRecoveryReport,
     PolicyAutonomyLevel, PolicyAutonomyRestriction, PolicyAutonomyRestrictionReason,
     PolicyAutonomySource, PolicyEvaluateRequest, PolicyEvaluateResponse, PolicySurface,
+    classify_install_origin_recovery_error,
 };
 pub use provider_accounts::{
     AccountAuthState, AccountIdentitySource, AccountIsolationStatus, AccountLoginCommandResponse,
@@ -480,6 +484,13 @@ pub use session_question::{
     VerifiedSessionQuestionTarget, validate_question_schema, validate_session_question_answers,
     validate_session_question_identifier, verify_session_question_target,
 };
+pub use session_schedules::{
+    ConfirmSessionScheduleDraftRequest, CreateSessionScheduleDraftRequest,
+    SESSION_SCHEDULES_SCHEMA, SessionScheduleAccess, SessionScheduleActionRequest,
+    SessionScheduleDraft, SessionScheduleItem, SessionScheduleListResponse,
+    SessionScheduleMutationResponse, SessionScheduleQuestion, SessionScheduleRun,
+    SessionSchedulesRealtimeEvent, is_session_schedules_available,
+};
 pub use sessions::{
     ArchiveSessionRequest, ArchiveSessionResponse, FileAttachmentSource, ImageAttachmentSource,
     MessageAttachment, ResumableSessionEntry, ResumableSessionsResponse, ResumeRecoveryResponse,
@@ -564,11 +575,11 @@ pub use types::{
     CAPABILITIES_SCHEMA, CAPABILITY_UNAVAILABLE_CODE, Capabilities, CapabilityId, CapabilityState,
     CapabilityUnavailableError, CapabilityUnavailableErrorBody, CapabilityUnavailableReason,
     CompletionCheckFailure, CompletionCheckItem, CompletionCheckTone, DiffAgainst, DiffChange,
-    DiffFile, DiffResult, DiffScope, DiffTurn, ForkOrigin, GitHubRepo, HealthResponse,
-    HostLocalServer, HostMode, HostModeChangedPayload, HostPressureKind,
-    HostResourcesChangedPayload, HostResourcesSnapshot, HostResumeResponse, HostServerSource,
-    HostStatusResponse, IngressKind, LimitNotification, LimitNotificationState, LimitResume,
-    LimitResumeChangeMode, LimitResumeMutationErrorKind, LimitResumeMutationResponse,
+    DiffFile, DiffResult, DiffScope, DiffTurn, DroppedModelEntry, DroppedModelsSummary, ForkOrigin,
+    GitHubRepo, HealthResponse, HostLocalServer, HostMode, HostModeChangedPayload,
+    HostPressureKind, HostResourcesChangedPayload, HostResourcesSnapshot, HostResumeResponse,
+    HostServerSource, HostStatusResponse, IngressKind, LimitNotification, LimitNotificationState,
+    LimitResume, LimitResumeChangeMode, LimitResumeMutationErrorKind, LimitResumeMutationResponse,
     LimitResumeState, LiveStreamSupport, ModelRefreshDto, PROJECTS_MODES_CAPABILITY_ID, Project,
     ProviderCapabilitiesDto, ProviderDescriptorDto, ProviderInfo, ProviderRegistry,
     RawEventEnvelope, RestoreFilesRequest, RestoreFilesResponse, ResyncReason,

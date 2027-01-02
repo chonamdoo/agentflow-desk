@@ -39,7 +39,7 @@ pub const PM_DELEGATION_ISOLATED_FLAG_PREFIX: &str = "pm_delegation_isolated_v1:
 const PM_DELEGATION_RESEED_PENDING: &str = "reseed_pending";
 const PM_DELEGATION_RESEED_OFFERED: &str = "reseed_offered";
 
-fn pm_delegation_isolation_flag_key(session_id: &str) -> String {
+pub(crate) fn pm_delegation_isolation_flag_key(session_id: &str) -> String {
     format!("{PM_DELEGATION_ISOLATED_FLAG_PREFIX}{session_id}")
 }
 
@@ -857,8 +857,14 @@ pub fn is_resume_poisoning_failure_code(error_code: Option<&str>) -> bool {
                 | "cli_startup_timeout"
                 | "session_not_found"
                 | "context_full"
+                | "inline_media_budget_exceeded"
         )
     )
+}
+
+pub fn is_history_excluded_failure_code(error_code: Option<&str>) -> bool {
+    is_resume_poisoning_failure_code(error_code)
+        && error_code.map(str::trim) != Some("inline_media_budget_exceeded")
 }
 
 pub fn is_retryable_failure_code(error_code: &str) -> bool {
@@ -881,6 +887,7 @@ pub fn is_retryable_failure_code(error_code: &str) -> bool {
             | "completion_spoofing_forbidden"
             | "permission_escalation_denied"
             | "provider_contract_unsupported"
+            | "inline_media_budget_exceeded"
     )
 }
 
@@ -1442,7 +1449,7 @@ fn write_bot_turn_login_on_conn(
     )
 }
 
-fn forget_session_login_on_conn(
+pub(crate) fn forget_session_login_on_conn(
     conn: &Connection,
     session_id: &str,
     provider: &str,
@@ -2343,6 +2350,7 @@ fn interrupt_running_turn_on_tx(
         params![sid, now, stop_reason],
     )?;
     af_desk_db_sessions::pm_swarm::work::revoke_session_work_task_tokens_on_conn(tx, sid)?;
+    af_desk_db_sessions::pm_swarm::work::clear_session_work_request_turn_flags_on_conn(tx, sid)?;
     finalize_aborted_subagents_on_conn(tx, Some(sid), now)?;
     if let Some((turn_id, thread_id)) = &running {
         append_event_on_conn(
@@ -2718,6 +2726,7 @@ pub fn repair_orphaned_running_turns_on_conn(conn: &Connection) -> Result<usize,
         )?
     };
     finalize_aborted_subagents_on_conn(&tx, None, &now)?;
+    af_desk_db_sessions::pm_swarm::work::clear_all_work_request_turn_flags_on_conn(&tx)?;
     crate::restart_continue::reserve_cut_turns_on_tx(&tx, &cut_turns, &now);
     tx.commit()?;
     Ok(turns_changed + sessions_changed)
@@ -5396,6 +5405,9 @@ impl DeskDb {
                     af_desk_db_sessions::pm_swarm::work::revoke_session_work_task_tokens_on_conn(
                         tx, &sid,
                     )?;
+                    af_desk_db_sessions::pm_swarm::work::clear_session_work_request_turn_flags_on_conn(
+                        tx, &sid,
+                    )?;
                     finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
                     crate::completion_checks::record_stop_for_session_on_conn(
                         tx,
@@ -5774,6 +5786,9 @@ impl DeskDb {
                         finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
                     }
                     af_desk_db_sessions::pm_swarm::work::revoke_session_work_task_tokens_on_conn(
+                        tx, &sid,
+                    )?;
+                    af_desk_db_sessions::pm_swarm::work::clear_session_work_request_turn_flags_on_conn(
                         tx, &sid,
                     )?;
                 }
@@ -6490,6 +6505,20 @@ impl DeskDb {
                         |r| r.get::<_, i64>(0),
                     )?
                     != 0;
+                let effective_text = if has_unfinished && text.trim().is_empty() {
+                    tx.query_row(
+                        "SELECT json_extract(data, '$.text') FROM items \
+                         WHERE session_id = ?1 AND id = ?2 AND turn_id = ?3 AND thread_id = ?4",
+                        params![sid, unfinished_id, trid, tid],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .optional()?
+                    .flatten()
+                    .filter(|prev| !prev.trim().is_empty())
+                    .unwrap_or_else(|| text.clone())
+                } else {
+                    text.clone()
+                };
                 let item_id = if has_unfinished {
                     unfinished_id
                 } else {
@@ -6499,7 +6528,7 @@ impl DeskDb {
                     "id": item_id,
                     "kind": "assistant_message",
                     "status": "completed",
-                    "text": text
+                    "text": effective_text
                 });
                 if let Some(evidence) = file_evidence {
                     item_json["fileEvidence"] = evidence;
@@ -6542,6 +6571,7 @@ impl DeskDb {
                 )?;
                 cancel_open_tool_calls_on_conn(tx, Some(&sid), &now)?;
                 clear_home_bound_turn_flag_on_tx(tx, &sid, &trid)?;
+                crate::pm_swarm::work::clear_work_request_turn_flag_on_conn(tx, &sid, &trid)?;
                 let has_runnable_queued =
                     crate::held_queue::has_runnable_queued_turn_on_conn(tx, &sid)?;
                 tx.execute(
@@ -6997,6 +7027,7 @@ impl DeskDb {
                     params![sid, trid, now, error_json],
                 )?;
                 clear_home_bound_turn_flag_on_tx(tx, &sid, &trid)?;
+                crate::pm_swarm::work::clear_work_request_turn_flag_on_conn(tx, &sid, &trid)?;
                 finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
                 let clear_resume = i64::from(
                     is_resume_poisoning_failure_code(Some(code.as_str()))

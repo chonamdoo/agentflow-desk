@@ -39,6 +39,27 @@ import org.junit.Test
 class LiveSurfaceContractAndRepoTest {
     private val json = Json { ignoreUnknownKeys = true }
 
+    private class FakeHostRepository : com.agentflow.mobile.domain.repository.HostConnectionRepository {
+        private val profile = com.agentflow.mobile.core.model.HostProfile(
+            id = "pair-desk",
+            displayName = "desk.tail9f.ts.net",
+            baseUrl = "https://desk.tail9f.ts.net",
+            transportKind = com.agentflow.mobile.core.model.TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
+            isActive = true,
+        )
+        override val profiles = kotlinx.coroutines.flow.MutableStateFlow(listOf(profile))
+        override val activeProfile = kotlinx.coroutines.flow.MutableStateFlow<com.agentflow.mobile.core.model.HostProfile?>(profile)
+        override val vpnState = kotlinx.coroutines.flow.MutableStateFlow(com.agentflow.mobile.core.model.VpnTransportState())
+        override suspend fun saveAndActivateProfile(profile: com.agentflow.mobile.core.model.HostProfile, bearerToken: String?) = Unit
+        override suspend fun switchActiveHost(profileId: String) = profile
+        override suspend fun removeProfile(profileId: String) = Unit
+        override suspend fun pairFromPayload(payload: com.agentflow.mobile.core.model.PairingPayload, deviceLabel: String) = Result.success(profile)
+        override suspend fun probeHost(baseUrl: String, bearerToken: String?) = com.agentflow.mobile.core.model.HostProbeResult(reachable = true)
+        override suspend fun activeBearerToken(): String = "cds_token"
+        override suspend fun previewHost(baseUrl: String) = com.agentflow.mobile.core.model.HostPreview()
+        override suspend fun signOutActiveDevice(): Result<Unit> = Result.success(Unit)
+    }
+
     private fun fixture(name: String): JsonObject {
         val candidates = listOf(
             File("../../../design/fixtures/live-surface/v1/$name"),

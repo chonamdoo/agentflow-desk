@@ -79,7 +79,6 @@ object C39RealServerJourneyRunner {
         val realtimeRepo: DeskRealtimeRepositoryImpl,
         val botStreamRepo: BotStreamRepositoryImpl,
         val roomRepo: RoomRepositoryImpl,
-        val estopRepo: EstopRepositoryImpl,
         val scope: CoroutineScope,
     ) {
         fun shutdown() {
@@ -137,13 +136,7 @@ object C39RealServerJourneyRunner {
             outbox = RoomOutbox(outboxDir, json),
             expiry = expiry,
         )
-        val estopRepo = EstopRepositoryImpl(
-            hostRepository = hostRepo,
-            apiService = api,
-            registry = registry,
-            sessionExpiry = expiry,
-        )
-        return ClientStack(registry, expiry, okHttp, unauthHttp, hostRepo, realtimeRepo, botStreamRepo, roomRepo, estopRepo, scope)
+        return ClientStack(registry, expiry, okHttp, unauthHttp, hostRepo, realtimeRepo, botStreamRepo, roomRepo, scope)
     }
 
     private fun adminCall(
@@ -302,11 +295,11 @@ object C39RealServerJourneyRunner {
                         "Expected fail-closed synthetic 401 from DynamicHostInterceptor, got $failClosedResp"
                     }
 
-                    val estopBlocked = stackA.estopRepo.engage("revoked-attempt")
-                    require(estopBlocked.exceptionOrNull() is UnauthorizedSessionException) { "Expected Estop fail-closed, got $estopBlocked" }
+                    val roomWriteBlocked = stackA.roomRepo.createRoom("Revoked Write Attempt", listOf(bot1Id))
+                    require(roomWriteBlocked.exceptionOrNull() is UnauthorizedSessionException) { "Expected revoked room write fail-closed, got $roomWriteBlocked" }
                     val roomsAfterRevoked = stackB.roomRepo.listRooms().getOrThrow().size
                     require(roomsAfterRevoked == initialRooms) { "Side effect on revoked write: $initialRooms -> $roomsAfterRevoked" }
-                    println("STEP_2_REVOKED_A_PROPAGATED_OK sseFailed=true interceptorFailClosed=401 estopBlocked=true sideEffects=0")
+                    println("STEP_2_REVOKED_A_PROPAGATED_OK sseFailed=true interceptorFailClosed=401 writeBlocked=true sideEffects=0")
 
                     val createdByB = stackB.roomRepo.createRoom("Healthy Device B Room", listOf(bot1Id, bot2Id)).getOrThrow()
                     require(createdByB.roomId.isNotBlank())

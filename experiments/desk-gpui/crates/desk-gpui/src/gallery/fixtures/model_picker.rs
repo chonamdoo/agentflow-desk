@@ -110,6 +110,7 @@ fn live(
         models,
         discovery_status: Some("live".into()),
         discovery_error: None,
+        dropped_models: Default::default(),
     }
 }
 
@@ -121,6 +122,7 @@ fn empty_prov(id: &str, name: &str, status: &str, err: Option<&str>) -> PickerPr
         models: Vec::new(),
         discovery_status: Some(status.into()),
         discovery_error: err.map(Into::into),
+        dropped_models: Default::default(),
     }
 }
 

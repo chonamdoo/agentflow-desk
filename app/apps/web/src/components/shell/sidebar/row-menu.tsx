@@ -57,8 +57,8 @@ export function useRowMenu(): RowMenuState {
   const keyboardAt = useRef(0);
   const keepFocus = useRef(false);
   const openerRef = useRef<HTMLElement | null>(null);
-  return useMemo(
-    () => ({
+  return useMemo(() => {
+    return {
       open,
       setOpen,
       keepFocus,
@@ -89,9 +89,8 @@ export function useRowMenu(): RowMenuState {
             ? active
             : null;
       },
-    }),
-    [open],
-  );
+    };
+  }, [open]);
 }
 
 type ItemComponent = ComponentType<{

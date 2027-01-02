@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use desk_protocol::{
-    CustomModelEntry, FavoriteModelEntry, ModelPickerSettings, ProviderInfo, ProviderRegistry,
-    ServiceTierOption,
+    CustomModelEntry, DroppedModelsSummary, FavoriteModelEntry, ModelPickerSettings, ProviderInfo,
+    ProviderRegistry, ServiceTierOption,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -38,7 +38,7 @@ pub struct PickerModelOption {
     pub service_tiers: Vec<ServiceTierOption>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PickerProvider {
     pub id: String,
     pub display_name: String,
@@ -46,6 +46,47 @@ pub struct PickerProvider {
     pub discovery_status: Option<String>,
     pub discovery_error: Option<String>,
     pub models: Vec<PickerModelOption>,
+    pub dropped_models: DroppedModelsSummary,
+}
+
+pub fn format_dropped_models_notice(
+    summary: &DroppedModelsSummary,
+    lang: NaraDisplayLang,
+) -> Option<String> {
+    format_dropped_models_notice_with_scope(summary, false, lang)
+}
+
+pub fn format_dropped_models_notice_with_scope(
+    summary: &DroppedModelsSummary,
+    all_dropped: bool,
+    lang: NaraDisplayLang,
+) -> Option<String> {
+    if summary.count == 0 {
+        return None;
+    }
+    let count = summary.count;
+    let prefix = if all_dropped {
+        match lang {
+            NaraDisplayLang::Ko => format!("서버가 보낸 모델 {count}개가 모두 목록에서 빠졌어요"),
+            NaraDisplayLang::En => {
+                format!("All {count} model(s) from the server were omitted from the list")
+            }
+        }
+    } else {
+        match lang {
+            NaraDisplayLang::Ko => format!("모델 {count}개가 목록에서 빠졌어요"),
+            NaraDisplayLang::En => format!("{count} model(s) omitted from the list"),
+        }
+    };
+    if summary.reasons.is_empty() {
+        Some(match lang {
+            NaraDisplayLang::Ko => format!("{prefix} (사유를 받지 못했어요)"),
+            NaraDisplayLang::En => format!("{prefix} (reason not received)"),
+        })
+    } else {
+        let reasons = summary.reasons.join(", ");
+        Some(format!("{prefix} ({reasons})"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -365,99 +406,104 @@ pub fn parse_picker_providers(providers: &[ProviderInfo]) -> Vec<PickerProvider>
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
-            let models = provider
-                .models
-                .iter()
-                .filter_map(|raw| {
-                    let id = raw.get("id")?.as_str()?.trim();
-                    if id.is_empty() {
-                        return None;
-                    }
-                    let label = raw
-                        .get("label")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(id)
-                        .to_string();
-                    let resolved_id = raw
-                        .get("resolvedId")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned);
-                    let description = raw
-                        .get("description")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned);
-                    let efforts = raw
-                        .get("efforts")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|e| e.as_str().map(str::trim))
-                                .filter(|s| !s.is_empty())
-                                .map(ToOwned::to_owned)
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    let default_effort = raw
-                        .get("defaultEffort")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned);
-                    let is_default = raw
-                        .get("isDefault")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let service_tiers = raw
-                        .get("serviceTiers")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|entry| {
-                                    let obj = entry.as_object()?;
-                                    let tid = obj.get("id")?.as_str()?.trim();
-                                    if tid.is_empty() || tid == "standard" {
-                                        return None;
-                                    }
-                                    let tlabel = obj
-                                        .get("label")
-                                        .and_then(|v| v.as_str())
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .unwrap_or(tid)
-                                        .to_string();
-                                    let tdesc = obj
-                                        .get("description")
-                                        .and_then(|v| v.as_str())
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .map(ToOwned::to_owned);
-                                    Some(ServiceTierOption {
-                                        id: tid.to_string(),
-                                        label: tlabel,
-                                        description: tdesc,
-                                    })
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    Some(PickerModelOption {
-                        id: id.to_string(),
-                        label,
-                        resolved_id,
-                        description,
-                        efforts,
-                        default_effort,
-                        is_default,
-                        service_tiers,
+            let mut dropped_models = provider.dropped_models_summary();
+            let mut client_dropped = 0usize;
+            let mut models = Vec::with_capacity(provider.models.len());
+            for raw in &provider.models {
+                let Some(id) = raw
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    client_dropped = client_dropped.saturating_add(1);
+                    continue;
+                };
+                let label = raw
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(id)
+                    .to_string();
+                let resolved_id = raw
+                    .get("resolvedId")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let description = raw
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let efforts = raw
+                    .get("efforts")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|e| e.as_str().map(str::trim))
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .collect::<Vec<_>>()
                     })
-                })
-                .collect();
+                    .unwrap_or_default();
+                let default_effort = raw
+                    .get("defaultEffort")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let is_default = raw
+                    .get("isDefault")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let service_tiers = raw
+                    .get("serviceTiers")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|entry| {
+                                let obj = entry.as_object()?;
+                                let tid = obj.get("id")?.as_str()?.trim();
+                                if tid.is_empty() || tid == "standard" {
+                                    return None;
+                                }
+                                let tlabel = obj
+                                    .get("label")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(tid)
+                                    .to_string();
+                                let tdesc = obj
+                                    .get("description")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToOwned::to_owned);
+                                Some(ServiceTierOption {
+                                    id: tid.to_string(),
+                                    label: tlabel,
+                                    description: tdesc,
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                models.push(PickerModelOption {
+                    id: id.to_string(),
+                    label,
+                    resolved_id,
+                    description,
+                    efforts,
+                    default_effort,
+                    is_default,
+                    service_tiers,
+                });
+            }
+            dropped_models.count = dropped_models.count.saturating_add(client_dropped);
             PickerProvider {
                 id: provider.id.clone(),
                 display_name: provider.display_name.clone(),
@@ -465,6 +511,7 @@ pub fn parse_picker_providers(providers: &[ProviderInfo]) -> Vec<PickerProvider>
                 discovery_status,
                 discovery_error,
                 models,
+                dropped_models,
             }
         })
         .collect()
@@ -597,6 +644,7 @@ pub fn parse_picker_providers_with_registry(
                 discovery_status: None,
                 discovery_error: None,
                 models: Vec::new(),
+                dropped_models: DroppedModelsSummary::default(),
             });
         }
     }
@@ -1058,22 +1106,14 @@ pub(crate) fn render_provider_mark_with_badge(
                 .h(px(type_scale::legacy::LH_16 - space::S0_5U))
                 .px(px(space::legacy::PX3))
                 .rounded(px(radius::XS))
-                .bg(rgb(if is_unknown {
-                    palette.ambs
-                } else {
-                    palette.s3
-                }))
+                .bg(rgb(if is_unknown { palette.ambs } else { palette.s3 }))
                 .border_1()
                 .border_color(rgb(palette.surface_card))
                 .text_size(px(type_scale::legacy::T9_5))
                 .line_height(px(space::S3U))
                 .whitespace_nowrap()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(if is_unknown {
-                    palette.amb
-                } else {
-                    palette.fg
-                }))
+                .text_color(rgb(if is_unknown { palette.amb } else { palette.fg }))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1294,10 +1334,7 @@ pub(crate) fn render_sized_model_picker_trigger_with_options(
                         .text_size(px(type_scale::UI))
                         .text_color(rgb(if disabled {
                             palette.fg4
-                        } else if badged_indicator
-                            .as_ref()
-                            .is_some_and(|ind| ind.is_unknown)
-                        {
+                        } else if badged_indicator.as_ref().is_some_and(|ind| ind.is_unknown) {
                             palette.amb
                         } else {
                             palette.fg3
@@ -1557,11 +1594,7 @@ fn render_account_footer(
                 .min_w_0()
                 .flex_1()
                 .truncate()
-                .text_color(rgb(if is_unknown {
-                    palette.amb
-                } else {
-                    palette.fg
-                }))
+                .text_color(rgb(if is_unknown { palette.amb } else { palette.fg }))
                 .font_weight(FontWeight::MEDIUM)
                 .child(footer.label),
         )
@@ -2062,7 +2095,6 @@ pub fn render_model_picker_popover_full(
             tab_close_cb(win, app);
         })
         .w(px(nara_layout::MODEL_PICKER_WIDE_WIDTH_PX))
-        .max_w(px(nara_layout::MODEL_PICKER_WIDE_WIDTH_PX))
         .h(px(nara_layout::MODEL_PICKER_HEIGHT_PX))
         .overflow_hidden()
         .rounded(px(radius::XL))
@@ -2130,10 +2162,15 @@ pub fn render_model_picker_popover_full(
             && !showing_favorites
             && active_provider.is_some_and(|p| p.id == provider.id);
         let is_locked_other = lock_provider_for_session && !is_active;
+        let tab_all_models_dropped = provider.models.is_empty()
+            && !provider.dropped_models.is_empty()
+            && provider.discovery_status.as_deref() != Some("pending")
+            && provider.discovery_status.as_deref() != Some("failed");
         let tab_needs_connect = !is_locked_other
             && (provider_needs_auth(&provider.id, auth_needed_providers)
                 || (provider.models.is_empty()
-                    && provider.discovery_status.as_deref() != Some("pending")));
+                    && provider.discovery_status.as_deref() != Some("pending")
+                    && !tab_all_models_dropped));
         let tab_ro_unsupported = read_only_active
             && is_provider_read_only_unsupported(
                 &provider.id,
@@ -2204,9 +2241,11 @@ pub fn render_model_picker_popover_full(
                 unknown,
                 palette,
             ),
-            None => {
-                crate::icons::provider_mark_with_ring(&provider.id, component_size::ICON_MD, palette)
-            }
+            None => crate::icons::provider_mark_with_ring(
+                &provider.id,
+                component_size::ICON_MD,
+                palette,
+            ),
         };
         rail = rail.child(
             div()
@@ -2572,9 +2611,9 @@ pub fn render_model_picker_popover_full(
             .active_account_indicator
             .filter(|ind| ind.provider_id.eq_ignore_ascii_case(&provider.id));
         let heading = match active_ind_for_prov {
-            Some(ind) if ind.is_unknown => Some(
-                lang.text("계정 미확인", "Account unverified").to_string(),
-            ),
+            Some(ind) if ind.is_unknown => {
+                Some(lang.text("계정 미확인", "Account unverified").to_string())
+            }
             Some(ind) if ind.is_host => Some(
                 lang.text("서버 기본 로그인", "Server default login")
                     .to_string(),
@@ -2667,9 +2706,13 @@ pub fn render_model_picker_popover_full(
                 .flex_col()
                 .gap(px(space::S1U));
             for (acct_ix, acct) in prov_accounts.iter().enumerate() {
-                let is_previewed = account_picker.preview_account.as_ref().is_some_and(|(p, aid)| {
-                    p.eq_ignore_ascii_case(&acct.provider_id) && aid == &acct.account_id
-                });
+                let is_previewed =
+                    account_picker
+                        .preview_account
+                        .as_ref()
+                        .is_some_and(|(p, aid)| {
+                            p.eq_ignore_ascii_case(&acct.provider_id) && aid == &acct.account_id
+                        });
                 let mut row = div()
                     .id((id_prefix, 4000 + acct_ix))
                     .w_full()
@@ -2783,7 +2826,16 @@ pub fn render_model_picker_popover_full(
                 extras.read_only_unsupported_providers,
             );
         let disabled_by_unknown = is_blocked_by_unknown_account(&provider.id);
+        let dropped_models_notice = format_dropped_models_notice_with_scope(
+            &provider.dropped_models,
+            provider.models.is_empty(),
+            lang,
+        );
         if provider.models.is_empty() {
+            let dropped_only_empty = !is_pending
+                && !needs_auth
+                && provider.discovery_status.as_deref() != Some("failed")
+                && dropped_models_notice.is_some();
             let empty_notice = if is_pending {
                 lang.text("모델 목록을 불러오는 중...", "Loading models...")
                     .to_string()
@@ -2810,6 +2862,8 @@ pub fn render_model_picker_popover_full(
                         )
                     }
                 }
+            } else if let Some(dropped_line) = dropped_models_notice.clone() {
+                dropped_line
             } else {
                 provider.discovery_error.clone().unwrap_or_else(|| {
                     lang.text(
@@ -2821,9 +2875,10 @@ pub fn render_model_picker_popover_full(
             };
             let mut notice_box = div()
                 .w_full()
+                .min_w_0()
                 .p(px(space::S2_5U))
                 .rounded(px(radius::SM))
-                .bg(if is_pending {
+                .bg(if is_pending || dropped_only_empty {
                     rgb(palette.s2)
                 } else {
                     palette.tint_bg(palette.needs)
@@ -2835,6 +2890,7 @@ pub fn render_model_picker_popover_full(
                 .child(
                     div()
                         .w_full()
+                        .min_w_0()
                         .text_size(px(type_scale::XS2))
                         .text_color(if is_pending {
                             rgb(palette.fg3)
@@ -2843,7 +2899,24 @@ pub fn render_model_picker_popover_full(
                         })
                         .child(empty_notice),
                 );
-            if !is_pending && let Some(connect_cb) = on_connect.as_ref() {
+            if !is_pending
+                && !dropped_only_empty
+                && let Some(dropped_line) = dropped_models_notice
+            {
+                notice_box = notice_box.child(
+                    div()
+                        .id((id_prefix, 305usize))
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.fg3))
+                        .child(dropped_line),
+                );
+            }
+            if !is_pending
+                && !dropped_only_empty
+                && let Some(connect_cb) = on_connect.as_ref()
+            {
                 let shortcut_label = if needs_auth {
                     lang.text("계정 연결 / 다시 로그인", "Connect / Sign in again")
                 } else {
@@ -2933,18 +3006,32 @@ pub fn render_model_picker_popover_full(
                 ));
                 row_ix += 1;
             }
-            if disabled_by_ro {
+            if let Some(dropped_line) = dropped_models_notice {
                 list_inner = list_inner.child(
                     div()
+                        .id((id_prefix, 305usize))
+                        .w_full()
+                        .min_w_0()
                         .px(px(space::S2U))
-                        .pt(px(space::S1U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.s2))
                         .text_size(px(type_scale::XS3))
-                        .text_color(rgb(palette.needs))
-                        .child(lang.text(
+                        .text_color(rgb(palette.fg3))
+                        .child(dropped_line),
+                );
+            }
+            if disabled_by_ro {
+                list_inner =
+                    list_inner.child(crate::ui_components::nara::nara_unavailable_feature_row(
+                        (id_prefix, 306usize),
+                        lang.text("읽기 전용 제한", "Read-only restriction"),
+                        lang.text(
                             "읽기 전용인 동안은 이 모델을 고를 수 없어요.",
                             "This model cannot be selected while Read only is active.",
-                        )),
-                );
+                        ),
+                        palette,
+                    ));
             }
             if disabled_by_unknown {
                 list_inner = list_inner.child(
@@ -2954,7 +3041,10 @@ pub fn render_model_picker_popover_full(
                         .text_size(px(type_scale::XS3))
                         .text_color(rgb(palette.amb))
                         .child(if account_picker.interactive && prov_accounts.len() >= 2 {
-                            lang.text("사용할 계정을 먼저 골라 주세요.", "Choose an account first.")
+                            lang.text(
+                                "사용할 계정을 먼저 골라 주세요.",
+                                "Choose an account first.",
+                            )
                         } else {
                             lang.text(
                                 "계정을 확인하기 전에는 모델을 바꿀 수 없어요.",
@@ -3443,9 +3533,7 @@ pub fn render_model_picker_popover_full(
                 rgb(palette.fg4)
             })
             .child(lang.text("적용", "Apply"));
-        if can_apply
-            && let Some(apply_cb) = account_picker.on_apply_account.clone()
-        {
+        if can_apply && let Some(apply_cb) = account_picker.on_apply_account.clone() {
             let apply_key_cb = Arc::clone(&apply_cb);
             apply_btn = apply_btn
                 .tab_index(0)
@@ -3643,6 +3731,7 @@ mod tests {
                         "defaultEffort": "medium"
                     }),
                 ],
+                dropped_models: None,
             },
             ProviderInfo {
                 id: "codex".to_string(),
@@ -3655,6 +3744,7 @@ mod tests {
                     "defaultEffort": "high",
                     "isDefault": true
                 })],
+                dropped_models: None,
             },
         ]
     }
@@ -3752,6 +3842,7 @@ mod tests {
                     "defaultEffort": "medium",
                     "isDefault": true
                 })],
+                dropped_models: None,
             },
             ProviderInfo {
                 id: "codex".to_string(),
@@ -3762,6 +3853,7 @@ mod tests {
                     "discoveryError": "binary not found"
                 }),
                 models: Vec::new(),
+                dropped_models: None,
             },
         ]);
         assert_eq!(parsed.len(), 2);
@@ -3816,6 +3908,7 @@ mod tests {
                 "defaultEffort": "medium",
                 "isDefault": true
             })],
+            dropped_models: None,
         }]);
         let sel = ModelSelection {
             service_tier: None,
@@ -3851,6 +3944,7 @@ mod tests {
                     "isDefault": false
                 }),
             ],
+            dropped_models: None,
         }]);
         let recommended = ModelSelection {
             service_tier: None,
@@ -4065,6 +4159,7 @@ mod tests {
             discovery_status: Some("failed".to_string()),
             discovery_error: Some("not logged in".to_string()),
             models: Vec::new(),
+            dropped_models: DroppedModelsSummary::default(),
         }];
         let sample = parse_picker_providers(&sample_providers());
         let mut auth_needed = HashSet::new();
@@ -4378,6 +4473,7 @@ mod tests {
                     "serviceTiers": []
                 }),
             ],
+            dropped_models: None,
         }]);
         let acme = &providers[0];
         assert_eq!(acme.models[0].service_tiers.len(), 3);
@@ -4495,6 +4591,31 @@ mod tests {
         assert_eq!(
             next_service_tier_for_row_click(acme, "m-ultra", true, false, Some("fast")),
             None
+        );
+
+        let partial = DroppedModelsSummary {
+            count: 1,
+            reasons: vec!["legacy".to_string()],
+            items: Vec::new(),
+        };
+        assert_eq!(
+            format_dropped_models_notice_with_scope(&partial, false, NaraDisplayLang::Ko)
+                .as_deref(),
+            Some("모델 1개가 목록에서 빠졌어요 (legacy)")
+        );
+        assert_eq!(
+            format_dropped_models_notice_with_scope(&partial, true, NaraDisplayLang::Ko).as_deref(),
+            Some("서버가 보낸 모델 1개가 모두 목록에서 빠졌어요 (legacy)")
+        );
+        let no_reason = DroppedModelsSummary {
+            count: 2,
+            reasons: Vec::new(),
+            items: Vec::new(),
+        };
+        assert_eq!(
+            format_dropped_models_notice_with_scope(&no_reason, true, NaraDisplayLang::Ko)
+                .as_deref(),
+            Some("서버가 보낸 모델 2개가 모두 목록에서 빠졌어요 (사유를 받지 못했어요)")
         );
     }
 }

@@ -480,6 +480,7 @@ fn installed() -> Vec<ProviderInfo> {
             display_name: id.into(),
             capabilities: Default::default(),
             models: Vec::new(),
+            dropped_models: None,
         })
         .collect()
 }

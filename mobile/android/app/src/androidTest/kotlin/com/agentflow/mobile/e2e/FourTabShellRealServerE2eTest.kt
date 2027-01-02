@@ -247,7 +247,7 @@ class FourTabShellRealServerE2eTest {
             composeRule.onAllNodesWithText("작업으로 돌아가기").assertCountEquals(0)
         }
         fun openDetails() {
-            composeRule.onNodeWithText("모델 · 계정").performScrollTo().performClick()
+            composeRule.onNodeWithText("프로바이더와 계정").performScrollTo().performClick()
             assertLayer()
             composeRule.onNodeWithText("설정").assertIsDisplayed().assertHasClickAction()
         }

@@ -175,6 +175,18 @@
   background: var(--s1);
 }
 
+.naraPreviewChooser {
+  display: none;
+  margin-inline-start: auto;
+  border-radius: var(--dp-r-md);
+  min-height: var(--in);
+  font-size: var(--t2);
+  padding-inline: var(--s2u);
+  color: var(--fg);
+  background: var(--s2);
+  max-width: 48%;
+}
+
 .app.naraDesktopPreview .naraPreviewBackBtn {
   min-height: 32px;
   padding: 0 var(--s2u, 8px);
@@ -284,6 +296,9 @@
 
 .naraPreviewActions {
   display: flex;
+  max-width: 100%;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--s1u, 4px);
   flex: none;
@@ -920,6 +935,11 @@
   font-size: var(--t1, 12px);
 }
 
+.naraPreviewZoomControls button:disabled {
+  opacity: var(--disabled-opacity, .45);
+  cursor: default;
+}
+
 .naraPreviewSvgStage {
   flex: 1;
   background: var(--well);
@@ -1163,10 +1183,10 @@ dialog.previewLarge.naraPreviewDialog::backdrop {
     padding: 2px var(--s2u, 8px);
   }
   .app.naraDesktopPreview .naraPreviewFileStrip {
-    padding: var(--s1u, 4px) var(--s2u, 8px);
+    display: none;
   }
-  .app.naraDesktopPreview .naraPreviewStripBtn {
-    min-height: 28px;
+  .app.naraDesktopPreview .naraPreviewChooser {
+    display: block;
   }
   .app.naraDesktopPreview .naraPreviewViewer.htmlResult > header.naraPreviewHead {
     min-height: 36px;

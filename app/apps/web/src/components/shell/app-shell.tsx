@@ -76,6 +76,7 @@ import { isAuditedCleanShellPath, useShellChromeMode } from "./shell-routes";
 import { ShortcutsDialog, useGlobalShortcuts } from "./shortcuts";
 import { Sidebar } from "./sidebar/sidebar";
 import { SidebarRail } from "./sidebar/sidebar-rail";
+import { SnapshotDegradedBanner } from "./snapshot-degraded-banner";
 import { StopAllDialog } from "./stop-all-dialog";
 import { UpdateBanner } from "./update-banner";
 import "@/routes/pm-start.css";
@@ -402,9 +403,7 @@ function Workspace() {
   const hasDockPanel = Boolean(sideChatParentId && (hasSessionDock || hasSideChat || hasChild));
   const panelSession = currentSession ?? projectChat ?? activeOrchestratorSession;
   const panel =
-    sideChatParentId && (hasDockPanel || hasOverviewPanel(panelSession))
-      ? sideChatParentId
-      : null;
+    sideChatParentId && (hasDockPanel || hasOverviewPanel(panelSession)) ? sideChatParentId : null;
   const mirrorPreserveKey = `${liveMirrorActive ? 1 : 0}:${keepRightInlineAfterMirror ? 1 : 0}`;
   if (prevMirrorPreserveKeyRef.current !== mirrorPreserveKey) {
     prevMirrorPreserveKeyRef.current = mirrorPreserveKey;
@@ -618,6 +617,7 @@ function Workspace() {
               aria-hidden={isSettingsRoute || undefined}
             >
               <HostModeBanner />
+              <SnapshotDegradedBanner />
               <HostResourcesBar
                 rightOverviewVisible={rightOverviewVisible}
                 inlineDockOpen={inlineDockOpen}

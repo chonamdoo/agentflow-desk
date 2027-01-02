@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
@@ -169,10 +169,12 @@ if rule.get("fail"):
     sys.exit(3)
 text = rule.get("say", "ok")
 if codex:
-    emit({"type": "item.completed", "item": {"type": "agent_message", "text": text}})
+    if text:
+        emit({"type": "item.completed", "item": {"type": "agent_message", "text": text}})
     emit({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}})
 else:
-    emit({"type": "assistant", "message": {"id": "m-" + sid, "content": [{"type": "text", "text": text}]}})
+    if text:
+        emit({"type": "assistant", "message": {"id": "m-" + sid, "content": [{"type": "text", "text": text}]}})
     emit({"type": "result", "subtype": "success", "session_id": sid, "result": text, "usage": rule.get("usage", {})})
 "#;
 
@@ -2609,6 +2611,509 @@ async fn one_team_count_reaches_the_list_the_summary_and_the_notice_even_without
         team_is("stopped", None),
     )
     .await;
+}
+
+impl Fx {
+    async fn agents(&self, session_id: &str, query: &str) -> Value {
+        let path = format!("/api/sessions/{session_id}/agents?{query}");
+        self.ok(Method::GET, &path, None).await
+    }
+
+    async fn until_agents(
+        &self,
+        session_id: &str,
+        scope: &str,
+        what: &str,
+        ready: impl Fn(&Value) -> bool,
+    ) -> Value {
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        loop {
+            let view = self.agents(session_id, &format!("scope={scope}")).await;
+            if ready(&view) {
+                return view;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out: {what}\n{view:#}"
+            );
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    async fn every_agent(&self, session_id: &str, scope: &str, limit: usize) -> Vec<Value> {
+        let mut items = Vec::new();
+        let mut query = format!("scope={scope}&limit={limit}");
+        loop {
+            let page = self.agents(session_id, &query).await;
+            let found = page["items"].as_array().expect("items");
+            assert!(found.len() <= limit, "{page:#}");
+            items.extend(found.iter().cloned());
+            let Some(next) = page["nextCursor"].as_str() else {
+                return items;
+            };
+            query = format!("scope={scope}&limit={limit}&cursor={next}");
+        }
+    }
+}
+
+fn agent_counts(shown: &[(&str, u64)]) -> Value {
+    let mut all = counts(0, 0);
+    for (status, count) in shown {
+        all[*status] = json!(count);
+    }
+    let sum = |names: &[&str]| -> u64 {
+        names
+            .iter()
+            .map(|name| all[*name].as_u64().expect("count"))
+            .sum()
+    };
+    let active = sum(&["running", "waiting", "blocked"]);
+    let past = sum(&["done", "failed", "cancelled", "unconfirmed"]);
+    all["active"] = json!(active);
+    all["past"] = json!(past);
+    all["total"] = json!(active + past);
+    all
+}
+
+async fn next_agents_frame(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    revision: &Value,
+) -> (Value, Vec<String>) {
+    tokio::time::timeout(TIMEOUT, async {
+        let mut sessions = Vec::new();
+        loop {
+            let message = ws.next().await.expect("open socket").expect("message");
+            if let Message::Text(text) = message
+                && let Ok(frame) = serde_json::from_str::<Value>(&text)
+                && frame["type"] == "session_agents"
+            {
+                sessions.push(frame["sessionId"].as_str().expect("session").to_string());
+                if frame["revision"] == *revision {
+                    return (frame, sessions);
+                }
+            }
+        }
+    })
+    .await
+    .expect("the notice carries the revision of the list")
+}
+
+#[tokio::test]
+async fn every_conversation_lists_its_agents_once_and_says_what_it_cannot_see() {
+    let recorded: Value =
+        serde_json::from_str(include_str!("../fixtures/recorded_teams.json")).expect("recording");
+    let recorded = recorded["claude_agents"]["stream"]
+        .as_array()
+        .expect("stream")
+        .clone();
+    let at = |subtype: &str, mate: &str| {
+        let is_row = |row: &Value| row["subtype"] == subtype && row["description"] == mate;
+        recorded.iter().position(is_row).expect("recorded row") + 1
+    };
+    let both_started = at("task_started", "blue");
+    let red_done = at("task_notification", "red");
+    let blue_done = at("task_notification", "blue");
+    let late_red = recorded
+        .iter()
+        .find(|row| row["subtype"] == "task_progress" && row["description"] == "red")
+        .expect("recorded progress");
+
+    let fx = Fx::start("session-agents").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let other = fx.project("beta").await;
+    let chat_in = |desk: &Desk| {
+        json!({
+            "projectId": desk.project_id, "provider": "claude", "role": "worker",
+            "cwd": desk.dir, "title": "대화",
+        })
+    };
+    let chat = fx
+        .ok(Method::POST, "/api/sessions", Some(chat_in(&desk)))
+        .await;
+    let chat = chat["sessionId"].as_str().expect("chat").to_string();
+    let quiet = fx
+        .ok(Method::POST, "/api/sessions", Some(chat_in(&desk)))
+        .await;
+    let quiet = quiet["sessionId"].as_str().expect("chat").to_string();
+    fx.refused(
+        Method::GET,
+        &format!("/api/sessions/{chat}/work-tasks"),
+        None,
+        (StatusCode::NOT_FOUND, "work_tasks_not_found"),
+    )
+    .await;
+    let empty = fx.agents(&quiet, "scope=past").await;
+    assert_eq!(empty["observation"], "observed", "{empty}");
+    assert_eq!(empty["counts"], agent_counts(&[]), "{empty}");
+    assert_eq!(empty["taskCounts"], Value::Null, "{empty}");
+    assert_eq!(empty["unobserved"], json!([]), "{empty}");
+
+    let stranger = fx.phone("mobile:readonly", &other.project_id).await;
+    let reader = fx.phone("mobile:readonly", &desk.project_id).await;
+    let mut sockets = Vec::new();
+    for token in [TEST_TOKEN, &reader, &stranger] {
+        let mut request = format!("ws://127.0.0.1:{}/ws", fx.port())
+            .into_client_request()
+            .expect("ws request");
+        request.headers_mut().insert(
+            "authorization",
+            format!("Bearer {token}").parse().expect("header"),
+        );
+        let (ws, _) = tokio_tungstenite::connect_async(request).await.expect("ws");
+        sockets.push(ws);
+    }
+
+    fx.rule_with(json!({
+        "when": "둘로 나눠 세어 줘",
+        "steps": [
+            { "emit": recorded[..both_started] },
+            { "hold": "started" },
+            { "emit": recorded[both_started..red_done] },
+            { "emit": [late_red] },
+            { "hold": "red" },
+            { "emit": recorded[red_done..blue_done] },
+        ],
+    }));
+    fx.say(&chat, "둘로 나눠 세어 줘").await;
+    fx.held("started").await;
+    let working = fx
+        .until_agents(&chat, "active", "two teammates work", |view| {
+            view["counts"] == agent_counts(&[("running", 2)])
+        })
+        .await;
+    let first = fx.agents(&chat, "scope=active&limit=1").await;
+    let stale = first["nextCursor"].as_str().expect("a second page");
+    fx.release("started");
+    fx.held("red").await;
+    let one_done = [("running", 1), ("done", 1)];
+    let halfway = fx
+        .until_agents(&chat, "past", "red is over", |view| {
+            view["counts"] == agent_counts(&one_done)
+        })
+        .await;
+    assert_eq!(halfway["items"][0]["title"], "red", "{halfway}");
+    assert_eq!(halfway["items"][0]["status"], "done", "{halfway}");
+    let stale = format!("/api/sessions/{chat}/agents?scope=active&limit=1&cursor={stale}");
+    let (status, refused) = fx.call(Method::GET, &stale, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "agents_cursor_stale", "{refused}");
+    fx.release("red");
+    let finished = fx
+        .until_agents(&chat, "past", "both are over", |view| {
+            view["counts"] == agent_counts(&[("done", 2)])
+        })
+        .await;
+    let mate = &finished["items"][0];
+    assert_eq!(mate["kind"], "teammate", "{mate}");
+    assert_eq!(mate["parentKey"], Value::Null, "{mate}");
+    assert_eq!(mate["target"]["type"], "teammate", "{mate}");
+    assert_eq!(mate["target"]["sessionId"], chat, "{mate}");
+    let thread = mate["target"]["threadId"].as_str().expect("thread");
+    assert_eq!(mate["key"], format!("thread:{chat}:{thread}"), "{mate}");
+    assert!(
+        mate["startedAt"].is_string() && mate["endedAt"].is_string(),
+        "{mate}"
+    );
+    for ws in &mut sockets[..2] {
+        let (notice, _) = next_agents_frame(ws, &finished["revision"]).await;
+        assert_eq!(notice["sessionId"], chat, "{notice}");
+        assert_eq!(notice["projectId"], desk.project_id, "{notice}");
+        assert!(
+            ["items", "counts"]
+                .iter()
+                .all(|key| notice.get(key).is_none()),
+            "{notice}"
+        );
+    }
+
+    fx.rule_with(json!({
+        "when": "한 번 더 세어 줘",
+        "steps": [
+            { "emit": recorded[..both_started] },
+            { "hold": "again" },
+            { "emit": recorded[both_started..blue_done] },
+        ],
+    }));
+    fx.say(&chat, "한 번 더 세어 줘").await;
+    fx.held("again").await;
+    let again = fx
+        .until_agents(&chat, "active", "the same teammates once", |view| {
+            view["counts"] == agent_counts(&[("running", 2)])
+        })
+        .await;
+    let keys = |view: &Value| -> Vec<String> {
+        let mut keys: Vec<String> = view["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| item["key"].as_str().expect("key").to_string())
+            .collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(keys(&again), keys(&working));
+    fx.release("again");
+    fx.until_agents(&chat, "past", "they are over again", |view| {
+        view["counts"] == agent_counts(&[("done", 2)])
+    })
+    .await;
+
+    fx.rule_with(json!({
+        "when": "# survey",
+        "steps": [
+            { "emit": recorded[..red_done] },
+            { "hold": "survey" },
+            { "emit": recorded[red_done..blue_done] },
+        ],
+    }));
+    fx.rule(
+        "# plain",
+        json!([work_tool(
+            "ask_owner",
+            json!({ "question": "어느 쪽이에요?" })
+        )]),
+    );
+    let plan = fx
+        .plan(
+            &desk,
+            json!([
+                slice(
+                    "survey",
+                    "claude",
+                    json!({ "completion": "human_approval" })
+                ),
+                slice("plain", "claude", json!({ "completion": "human_approval" })),
+                slice(
+                    "app",
+                    "claude",
+                    json!({
+                        "kind": "dev", "completion": "checks",
+                        "ownedPaths": ["src/a.rs"], "acceptanceCommand": "cargo test"
+                    })
+                ),
+            ]),
+        )
+        .await;
+    let waiting_plan = fx.agents(&desk.pm, "scope=active").await;
+    assert_eq!(waiting_plan["taskCounts"], agent_counts(&[]));
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    fx.held("survey").await;
+    let started = fx
+        .until(&desk, "the check task has a run", |view| {
+            task(view, "app")["runId"].is_string()
+        })
+        .await;
+    let app = task(&started, "app")["id"]
+        .as_str()
+        .expect("task id")
+        .to_string();
+    fx.board(
+        &desk,
+        &app,
+        "run-1",
+        json!({ "state": "finished", "card_state": "failed", "finished": true }),
+    );
+    let tasks_are = agent_counts(&[("running", 1), ("waiting", 1), ("failed", 1)]);
+    let all_are = agent_counts(&[("running", 2), ("waiting", 1), ("done", 1), ("failed", 1)]);
+    let board = fx
+        .until_agents(&desk.pm, "active", "tasks and their teams", |view| {
+            view["taskCounts"] == tasks_are && view["counts"] == all_are
+        })
+        .await;
+    assert_eq!(board["observation"], "observed", "{board}");
+    for limit in [1, 2, 100] {
+        let mut seen = HashSet::new();
+        for scope in ["active", "past"] {
+            let items = fx.every_agent(&desk.pm, scope, limit).await;
+            assert_eq!(
+                json!(items.len()),
+                board["counts"][scope],
+                "{scope}/{limit}"
+            );
+            for item in items {
+                let key = item["key"].as_str().expect("key").to_string();
+                assert!(seen.insert(key), "counted twice: {item}");
+            }
+        }
+        assert_eq!(json!(seen.len()), board["counts"]["total"], "{seen:?}");
+    }
+    let active = fx.every_agent(&desk.pm, "active", 100).await;
+    let past = fx.every_agent(&desk.pm, "past", 100).await;
+    let named = |title: &str| -> &Value {
+        active
+            .iter()
+            .chain(&past)
+            .find(|item| item["title"] == title)
+            .unwrap_or_else(|| panic!("no {title}: {active:#?} {past:#?}"))
+    };
+    let survey = named("survey");
+    let survey_id = task(&started, "survey")["id"].clone();
+    let survey_session = survey["target"]["sessionId"].as_str().expect("session");
+    assert_eq!(
+        survey["key"],
+        format!("task:{}:{}:1", desk.pm, survey_id.as_str().expect("id"))
+    );
+    for mate in ["red", "blue"] {
+        assert_eq!(named(mate)["parentKey"], survey["key"]);
+        assert_eq!(named(mate)["target"]["sessionId"], survey_session);
+    }
+    let question = named("plain");
+    assert_eq!(question["status"], "waiting", "{question}");
+    assert_eq!(question["reason"], "question", "{question}");
+    let broken = named("app");
+    assert_eq!(broken["status"], "failed", "{broken}");
+    assert_eq!(broken["reason"], "run_failed", "{broken}");
+    assert_eq!(
+        broken["target"],
+        json!({ "type": "run", "runId": "run-1" }),
+        "{broken}"
+    );
+    let chat_past = fx.agents(&chat, "scope=past").await;
+    assert_eq!(chat_past["counts"], agent_counts(&[("done", 2)]));
+    for item in chat_past["items"].as_array().expect("items") {
+        assert_eq!(item["target"]["sessionId"], chat, "{item}");
+    }
+
+    let first = fx.agents(&desk.pm, "scope=active&limit=1").await;
+    let cursor = first["nextCursor"].as_str().expect("next");
+    let list = format!("/api/sessions/{}/agents", desk.pm);
+    let padded = cursor.replacen('.', ".0", 1);
+    for path in [
+        format!("{list}?cursor={padded}"),
+        format!("{list}?scope=past&cursor={cursor}"),
+        format!("/api/sessions/{chat}/agents?scope=active&cursor={cursor}"),
+        format!("{list}?cursor=bad"),
+    ] {
+        fx.refused(
+            Method::GET,
+            &path,
+            None,
+            (StatusCode::BAD_REQUEST, "invalid_cursor"),
+        )
+        .await;
+    }
+    for query in ["scope=all", "limit=0", "limit=101"] {
+        fx.refused(
+            Method::GET,
+            &format!("{list}?{query}"),
+            None,
+            (StatusCode::BAD_REQUEST, "invalid_request"),
+        )
+        .await;
+    }
+
+    let db = fx.db();
+    let change = |sql: &str, session_id: &str| {
+        let changed = db
+            .with_conn(|conn| Ok(conn.execute(sql, [session_id])?))
+            .expect("change the conversation");
+        assert_eq!(changed, 1, "{sql}");
+    };
+    for (provider, observation) in [("ollama", "unsupported"), ("retired", "unobservable")] {
+        change(
+            &format!("UPDATE sessions SET provider = '{provider}' WHERE id = ?1"),
+            &quiet,
+        );
+        let hidden = fx.agents(&quiet, "scope=active").await;
+        assert_eq!(hidden["observation"], observation, "{hidden}");
+        assert_eq!(hidden["counts"], Value::Null, "{hidden}");
+        assert_eq!(hidden["unobserved"], json!(["children"]), "{hidden}");
+    }
+    change(
+        "UPDATE sessions SET provider = 'retired' WHERE id = ?1",
+        survey_session,
+    );
+    let partly = fx.agents(&desk.pm, "scope=active").await;
+    assert_eq!(partly["observation"], "unobservable", "{partly}");
+    assert_eq!(partly["counts"], Value::Null, "{partly}");
+    assert_eq!(partly["unobserved"], json!(["taskChildren"]), "{partly}");
+    assert_eq!(partly["taskCounts"], tasks_are, "{partly}");
+    change(
+        "UPDATE sessions SET provider = 'claude' WHERE id = ?1",
+        survey_session,
+    );
+    fx.release("survey");
+
+    fx.rule_with(json!({
+        "when": "다른 일도 나눠 줘",
+        "steps": [{ "emit": recorded[..blue_done] }],
+    }));
+    fx.say(&other.pm, "다른 일도 나눠 줘").await;
+    let elsewhere = fx
+        .until_agents(&other.pm, "past", "the other team is over", |view| {
+            view["counts"] == agent_counts(&[("done", 2)])
+        })
+        .await;
+    let (_, heard) = next_agents_frame(&mut sockets[2], &elsewhere["revision"]).await;
+    assert!(heard.iter().all(|id| *id == other.pm), "{heard:?}");
+
+    let loose_dir = fx.root.join("loose");
+    fs::create_dir_all(&loose_dir).expect("loose dir");
+    let loose = json!({
+        "provider": "claude", "role": "worker", "cwd": loose_dir, "title": "프로젝트 없는 대화",
+    });
+    let loose = fx.ok(Method::POST, "/api/sessions", Some(loose)).await;
+    let loose = loose["sessionId"].as_str().expect("chat").to_string();
+    fx.rule_with(json!({
+        "when": "혼자 온 일도 나눠 줘",
+        "steps": [{ "emit": recorded[..blue_done] }],
+    }));
+    fx.say(&loose, "혼자 온 일도 나눠 줘").await;
+    let spread = fx
+        .until_agents(&loose, "past", "the loose team is over", |view| {
+            view["counts"] == agent_counts(&[("done", 2)])
+        })
+        .await;
+    assert_eq!(spread["projectId"], Value::Null, "{spread}");
+    for ws in &mut sockets[..2] {
+        let (notice, _) = next_agents_frame(ws, &spread["revision"]).await;
+        assert_eq!(notice["sessionId"], loose, "{notice}");
+        assert_eq!(notice["projectId"], Value::Null, "{notice}");
+    }
+
+    db.create_provider_account(&json!({
+        "id": "acc-agents", "providerKind": "claude",
+        "label": "owner@example.com", "authMode": "subscription_cli",
+    }))
+    .expect("account");
+    let chat_path = format!("/api/sessions/{chat}/agents?scope=past");
+    let loose_path = format!("/api/sessions/{loose}/agents?scope=past");
+    for (path, session_id) in [(&chat_path, &chat), (&loose_path, &loose)] {
+        change(
+            "UPDATE sessions SET account_id = 'acc-agents' WHERE id = ?1",
+            session_id,
+        );
+        let owned = fx.ok(Method::GET, path, None).await;
+        assert_eq!(
+            owned["items"][0]["accountLabel"], "owner@example.com",
+            "{owned}"
+        );
+        let (status, read) = fx.call_as(&reader, Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::OK, "{read}");
+        assert_eq!(read["revision"], owned["revision"], "{read}");
+        assert!(read["items"][0].get("accountLabel").is_none(), "{read}");
+        assert!(!read.to_string().contains("owner@example.com"), "{read}");
+    }
+    for (path, session_id) in [(&chat_path, &chat), (&list, &desk.pm)] {
+        let (status, denied) = fx.call_as("wrong", Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{denied}");
+        fx.hides(&stranger, Method::GET, path, session_id, None)
+            .await;
+    }
+
+    fx.ok(
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "sessions": { "pmWorkTasks": false } })),
+    )
+    .await;
+    let without_tasks = fx.agents(&desk.pm, "scope=active").await;
+    assert_eq!(without_tasks["taskCounts"], Value::Null, "{without_tasks}");
+    assert_eq!(without_tasks["items"], json!([]), "{without_tasks}");
 }
 
 #[tokio::test]
@@ -5221,6 +5726,23 @@ mod prior_attempt_readonly {
         assert!(attempts[0]["startedAt"].is_string(), "{detail:#}");
         assert_eq!(fx.tasks(&desk).await["revision"], after["revision"]);
 
+        let counted = fx.agents(&desk.pm, "scope=past").await;
+        assert_eq!(
+            counted["taskCounts"],
+            agent_counts(&[("waiting", 2), ("cancelled", 1)]),
+            "{counted}"
+        );
+        let replaced = &counted["items"][0];
+        assert_eq!(
+            replaced["key"],
+            format!("task:{}:{first_id}:1", desk.pm),
+            "{replaced}"
+        );
+        assert_eq!(replaced["attempt"], 1, "{replaced}");
+        assert_eq!(replaced["reason"], "superseded", "{replaced}");
+        assert_eq!(replaced["target"]["sessionId"], first_session, "{replaced}");
+        assert!(replaced["endedAt"].is_string(), "{replaced}");
+
         let count_turns = |sid: &str| -> i64 {
             db.with_conn(|conn| {
                 Ok(conn.query_row(
@@ -5300,6 +5822,53 @@ mod prior_attempt_readonly {
         .await;
         let archived_detail = fx.ok(Method::GET, &detail_path, None).await;
         assert!(archived_detail["attempts"][0]["sessionId"].is_null());
+
+        let earlier = async |observation: &str| {
+            let past = fx.every_agent(&desk.pm, "past", 100).await;
+            let first_key = format!("task:{}:{first_id}:1", desk.pm);
+            let row = past
+                .into_iter()
+                .find(|item| item["key"] == first_key)
+                .expect("the earlier attempt stays listed");
+            assert_eq!(
+                row["target"],
+                json!({ "type": "task", "sessionId": desk.pm, "taskId": retry_id }),
+                "{row}"
+            );
+            let view = fx.agents(&desk.pm, "scope=past").await;
+            assert_eq!(view["observation"], observation, "{view}");
+            assert_eq!(
+                view["counts"].is_null(),
+                observation != "observed",
+                "{view}"
+            );
+            assert!(view["taskCounts"].is_object(), "{view}");
+            row
+        };
+        earlier("observed").await;
+        let change_first = |sql: &str| {
+            db.with_conn(|conn| Ok(conn.execute(sql, [&first_session])?))
+                .expect("change the first attempt")
+        };
+        let failed_turns = change_first("UPDATE turns SET status = 'failed' WHERE session_id = ?1");
+        assert!(failed_turns > 0);
+        change_first("UPDATE pm_swarm_slices SET request_json = NULL WHERE session_id = ?1");
+        let noted = change_first(
+            "UPDATE items SET kind = 'error', data = '{\"error\":{\"message\":\"첫 시도가 깨졌어요\"}}' \
+             WHERE rowid = (SELECT MAX(rowid) FROM items WHERE session_id = ?1)",
+        );
+        assert_eq!(noted, 1);
+        let failed = earlier("observed").await;
+        assert_eq!(failed["status"], "failed", "{failed}");
+        assert_eq!(failed["detail"], "첫 시도가 깨졌어요", "{failed}");
+
+        change_first("UPDATE sessions SET provider = 'ollama' WHERE id = ?1");
+        let hidden = earlier("unsupported").await;
+        assert_eq!(hidden["unobserved"], json!(["children"]), "{hidden}");
+        assert_eq!(hidden["provider"], "ollama", "{hidden}");
+        change_first("UPDATE sessions SET deleted_at = '2027-01-02T00:00:00.000Z' WHERE id = ?1");
+        let gone = earlier("unobservable").await;
+        assert_eq!(gone["unobserved"], json!(["children"]), "{gone}");
     }
 }
 
@@ -10451,4 +11020,406 @@ async fn plan_slices_resolves_head_when_base_oid_omitted_and_keeps_explicit_vali
         unborn["structuredContent"]["error"]["code"], "invalid_base_oid",
         "{unborn}"
     );
+}
+
+#[tokio::test]
+async fn worker_tool_result_allows_empty_reply_across_providers_and_rejects_unsubmitted_blanks() {
+    let claude = SupportedProvider::Claude;
+    let codex = SupportedProvider::Codex;
+    let agy = SupportedProvider::Agy;
+    let grok = SupportedProvider::Grok;
+
+    let fx = Fx::start("empty-reply-tool-result").await;
+    let empty_acp = r##"#!__PY__
+import json, sys, urllib.request
+if sys.argv[1:] == ["--version"]:
+    print("1.6.7", flush=True)
+    sys.exit(0)
+if "acp" not in sys.argv and "--no-memory" not in sys.argv:
+    sys.exit(0)
+responses = json.loads(r'''__RESPONSES__''')
+servers = {}
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+def rpc(server, token, method, params):
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+    headers = {"Content-Type": "application/json", "Authorization": token}
+    req = urllib.request.Request(server["url"], data=body, method="POST", headers=headers)
+    return json.loads(urllib.request.urlopen(req, timeout=20).read().decode())
+def ask_allow(session_id, name, args):
+    call = {"sessionUpdate": "tool_call", "toolCallId": "call-1", "name": name, "args": args, "status": "pending", "kind": "other", "title": "Run " + name, "rawInput": args}
+    options = [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}, {"optionId": "deny", "name": "Deny", "kind": "reject_once"}]
+    emit({"jsonrpc": "2.0", "id": "ask-" + name, "method": "session/request_permission", "params": {"sessionId": session_id, "toolCall": call, "options": options}})
+    return json.loads(sys.stdin.readline())["result"]["outcome"].get("optionId")
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    method, params = msg.get("method"), msg.get("params", {})
+    if method is None or "id" not in msg:
+        continue
+    result = responses.get(method, {})
+    if method == "session/new":
+        servers = {server["name"]: server for server in params.get("mcpServers", [])}
+        result = result or {"sessionId": "empty-acp-1"}
+    elif method == "session/set_mode":
+        result = {"modeId": params["modeId"]}
+    elif method == "session/set_config_option":
+        result = {"configOptions": [{"id": params["configId"], "type": "select", "currentValue": params["value"]}]}
+    elif method == "session/prompt":
+        prompt_text = "".join(part.get("text", "") for part in params.get("prompt", []) if isinstance(part, dict))
+        if "# agy-ok" in prompt_text and "afdesk_work_items" in servers:
+            server = servers["afdesk_work_items"]
+            token = server["headers"][0]["value"]
+            if ask_allow(params["sessionId"], "mcp_afdesk_work_items_desk_session_work_submit_result", {"title": "t"}) == "allow":
+                res = rpc(server, token, "tools/call", {"name": "desk_session_work_submit_result", "arguments": {"title": "AGY result", "content": "ok"}})
+                assert "result" in res, res
+        result = {"stopReason": "end_turn"}
+    emit({"jsonrpc": "2.0", "id": msg["id"], "result": result})
+    if method == "session/close":
+        break
+"##;
+    let agy_responses = super::support::agy_measured_acp_responses();
+    write_exec(
+        &fx.root.join("bin").join(agy.descriptor().binary_name),
+        &empty_acp
+            .replace("__PY__", python3_path())
+            .replace("__RESPONSES__", &agy_responses.to_string()),
+    );
+    let grok_responses = json!({
+        "initialize": { "protocolVersion": 1, "agentCapabilities": { "mcpCapabilities": { "http": true, "sse": true } } },
+        "session/new": { "sessionId": "grok-empty-1" },
+        "_x.ai/hooks/list": {
+            "result": {
+                "hooks": [
+                    { "name": "plugin/desk-ask-first/shell", "matcher": "^Bash$", "disabled": false },
+                    { "name": "plugin/desk-ask-first/other", "matcher": "^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$", "disabled": false }
+                ]
+            }
+        }
+    });
+    write_exec(
+        &fx.root.join("bin").join(grok.descriptor().binary_name),
+        &empty_acp
+            .replace("__PY__", python3_path())
+            .replace("__RESPONSES__", &grok_responses.to_string()),
+    );
+    fx.turn_on().await;
+    if cfg!(target_os = "macos") {
+        fx.ok(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "providers": { "agyReadOnlySandbox": true } })),
+        )
+        .await;
+    }
+
+    let desk = fx.project("empty-reply").await;
+    fx.rule_with(json!({
+        "when": "# claude-ok",
+        "say": "",
+        "steps": [work_tool("submit_result", json!({ "title": "Claude result", "content": "done" }))]
+    }));
+    fx.rule_with(json!({
+        "when": "# codex-ok",
+        "say": "",
+        "steps": [work_tool("submit_result", json!({ "title": "Codex result", "content": "done" }))]
+    }));
+    fx.rule_with(json!({
+        "when": "# claude-bad",
+        "say": "",
+        "steps": [work_tool("submit_result", json!({ "title": "Missing content" }))]
+    }));
+    fx.rule_with(json!({
+        "when": "# claude-early",
+        "say": "",
+        "steps": [
+            work_tool("submit_result", json!({ "title": "Early result", "content": "done" })),
+            { "hold": "claude-early" }
+        ]
+    }));
+    fx.rule_with(json!({
+        "when": "# claude-stop",
+        "say": "",
+        "steps": [
+            work_tool("submit_result", json!({ "title": "Stopped result", "content": "done" })),
+            { "hold": "claude-stop" }
+        ]
+    }));
+    let mut slices = vec![
+        slice(
+            "claude-ok",
+            claude.id(),
+            json!({ "completion": "human_approval" }),
+        ),
+        slice(
+            "codex-ok",
+            codex.id(),
+            json!({ "completion": "human_approval" }),
+        ),
+        slice(
+            "claude-bad",
+            claude.id(),
+            json!({ "completion": "human_approval" }),
+        ),
+        slice(
+            "claude-early",
+            claude.id(),
+            json!({ "completion": "human_approval" }),
+        ),
+        slice(
+            "claude-stop",
+            claude.id(),
+            json!({ "completion": "human_approval" }),
+        ),
+    ];
+    if cfg!(target_os = "macos") {
+        slices.push(slice(
+            "agy-ok",
+            agy.id(),
+            json!({ "completion": "human_approval", "model": "gemini-4-neon" }),
+        ));
+    }
+    fx.run_plan(&desk, Value::Array(slices)).await;
+
+    let wait_turn_done = |sid: String, want_turns: usize| {
+        let fx = &fx;
+        async move {
+            tokio::time::timeout(TIMEOUT, async {
+                loop {
+                    let snap = fx
+                        .ok(Method::GET, &format!("/api/sessions/{sid}/snapshot"), None)
+                        .await;
+                    let turns = snap["turns"].as_array().expect("turns");
+                    if turns.len() >= want_turns
+                        && turns[want_turns - 1]["status"]
+                            .as_str()
+                            .is_some_and(|st| matches!(st, "completed" | "failed" | "interrupted"))
+                    {
+                        return snap;
+                    }
+                    tokio::time::sleep(POLL).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("session {sid} turn {want_turns} did not settle"))
+        }
+    };
+
+    fx.held("claude-early").await;
+    let early_view = fx
+        .until(&desk, "claude-early request opened", |view| {
+            task(view, "claude-early")["request"]["id"].is_string()
+        })
+        .await;
+    let early = task(&early_view, "claude-early");
+    let early_sid = early["sessionId"].as_str().expect("early sid").to_string();
+    let (early_status, early_resp) = fx
+        .answer(
+            &early,
+            json!({ "kind": "approval", "decision": "allow_once" }),
+        )
+        .await;
+    assert_eq!(early_status, StatusCode::OK, "{early_resp}");
+    let after_early = fx
+        .until(&desk, "claude-early accepted before turn end", |view| {
+            task(view, "claude-early")["request"].is_null()
+        })
+        .await;
+    assert_eq!(
+        task(&after_early, "claude-early")["status"],
+        "done",
+        "{after_early}"
+    );
+    fx.release("claude-early");
+    let early_snap = wait_turn_done(early_sid.clone(), 1).await;
+    assert_eq!(
+        early_snap["turns"][0]["status"], "completed",
+        "{early_snap}"
+    );
+    assert!(early_snap["turns"][0]["error"].is_null(), "{early_snap}");
+    let early_turn_id = early_snap["turns"][0]["id"]
+        .as_str()
+        .expect("early turn id");
+    assert!(
+        !fx.db()
+            .has_pm_work_request_for_turn(&early_sid, early_turn_id)
+            .expect("flag check"),
+        "turn flag must be cleared after turn completion"
+    );
+    let early_text = early_snap["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|row| &row["item"])
+        .find(|item| item["kind"] == "assistant_message")
+        .and_then(|item| item["text"].as_str())
+        .expect("early assistant message");
+    assert!(
+        early_text.is_empty(),
+        "claude-early leaked text: {early_text}"
+    );
+
+    fx.held("claude-stop").await;
+    let stop_view = fx
+        .until(&desk, "claude-stop request opened", |view| {
+            task(view, "claude-stop")["request"]["id"].is_string()
+        })
+        .await;
+    let stop_sid = task(&stop_view, "claude-stop")["sessionId"]
+        .as_str()
+        .expect("stop sid")
+        .to_string();
+    let stop_turn_id = fx
+        .ok(
+            Method::GET,
+            &format!("/api/sessions/{stop_sid}/snapshot"),
+            None,
+        )
+        .await["turns"][0]["id"]
+        .as_str()
+        .expect("stop turn id")
+        .to_string();
+    assert!(
+        fx.db()
+            .has_pm_work_request_for_turn(&stop_sid, &stop_turn_id)
+            .expect("stop flag set"),
+        "turn flag must exist while request is open"
+    );
+    fx.ok(
+        Method::POST,
+        &format!("/api/sessions/{stop_sid}/interrupt"),
+        None,
+    )
+    .await;
+    let stop_snap = wait_turn_done(stop_sid.clone(), 1).await;
+    assert_eq!(
+        stop_snap["turns"][0]["status"], "interrupted",
+        "{stop_snap}"
+    );
+    assert!(
+        !fx.db()
+            .has_pm_work_request_for_turn(&stop_sid, &stop_turn_id)
+            .expect("stop flag cleared"),
+        "turn flag must be cleared on interrupt"
+    );
+    fx.release("claude-stop");
+
+    let view = fx
+        .until(&desk, "empty-reply tasks settled", |view| {
+            let ok_names: &[&str] = if cfg!(target_os = "macos") {
+                &["claude-ok", "codex-ok", "agy-ok"]
+            } else {
+                &["claude-ok", "codex-ok"]
+            };
+            task(view, "claude-bad")["sessionId"].is_string()
+                && ok_names.iter().all(|name| {
+                    task(view, name)["status"] == "needs_review"
+                        && task(view, name)["reason"] == "result"
+                })
+        })
+        .await;
+
+    let ok_names: &[&str] = if cfg!(target_os = "macos") {
+        &["claude-ok", "codex-ok", "agy-ok"]
+    } else {
+        &["claude-ok", "codex-ok"]
+    };
+    for name in ok_names {
+        let sid = task(&view, name)["sessionId"]
+            .as_str()
+            .expect("sid")
+            .to_string();
+        let snap = wait_turn_done(sid, 1).await;
+        let turn = &snap["turns"][0];
+        assert_eq!(turn["status"], "completed", "{name}: {snap}");
+        assert!(turn["error"].is_null(), "{name}: {snap}");
+        let text = snap["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|row| &row["item"])
+            .find(|item| item["kind"] == "assistant_message")
+            .and_then(|item| item["text"].as_str())
+            .expect("assistant message");
+        assert!(text.is_empty(), "{name} leaked text: {text}");
+    }
+
+    let codex_sid = task(&view, "codex-ok")["sessionId"]
+        .as_str()
+        .expect("codex sid")
+        .to_string();
+    fx.rule_with(json!({
+        "when": "follow-up-empty",
+        "say": "",
+        "steps": []
+    }));
+    fx.say(&codex_sid, "follow-up-empty").await;
+    let codex_followup = wait_turn_done(codex_sid, 2).await;
+    assert_eq!(
+        codex_followup["turns"][1]["status"], "failed",
+        "{codex_followup}"
+    );
+    assert_eq!(
+        codex_followup["turns"][1]["error"]["code"], "empty_cli_response",
+        "{codex_followup}"
+    );
+    assert_eq!(
+        codex_followup["turns"][1]["error"]["message"], "모델이 답변을 반환하지 않았습니다.",
+        "{codex_followup}"
+    );
+
+    let claude_bad_sid = task(&view, "claude-bad")["sessionId"]
+        .as_str()
+        .expect("claude-bad sid")
+        .to_string();
+    let claude_bad_snap = wait_turn_done(claude_bad_sid, 1).await;
+    assert_eq!(
+        claude_bad_snap["turns"][0]["status"], "failed",
+        "{claude_bad_snap}"
+    );
+    assert_eq!(
+        claude_bad_snap["turns"][0]["error"]["code"], "empty_cli_response",
+        "{claude_bad_snap}"
+    );
+
+    for provider in SupportedProvider::ALL {
+        let when = format!("plain-empty-{}", provider.id());
+        fx.rule_with(json!({
+            "when": when,
+            "say": "",
+            "steps": []
+        }));
+        let mut body = json!({
+            "provider": provider.id(),
+            "cwd": desk.dir.display().to_string()
+        });
+        if provider == agy {
+            body["model"] = json!("gemini-4-neon");
+        }
+        let sid = fx.ok(Method::POST, "/api/sessions", Some(body)).await["session"]["id"]
+            .as_str()
+            .expect("plain sid")
+            .to_string();
+        fx.say(&sid, &when).await;
+        let snap = wait_turn_done(sid, 1).await;
+        assert_eq!(
+            snap["turns"][0]["status"],
+            "failed",
+            "{}: {snap}",
+            provider.id()
+        );
+        assert_eq!(
+            snap["turns"][0]["error"]["code"],
+            "empty_cli_response",
+            "{}: {snap}",
+            provider.id()
+        );
+        assert_eq!(
+            snap["turns"][0]["error"]["message"],
+            "모델이 답변을 반환하지 않았습니다.",
+            "{}: {snap}",
+            provider.id()
+        );
+    }
 }

@@ -27,6 +27,7 @@ pub mod channel_pairings;
 pub mod channel_tickets;
 pub mod completion_checks;
 pub mod connectors;
+pub mod context_handoff;
 pub mod conversation_quotes;
 pub mod conversation_recall;
 pub mod decision_metrics;
@@ -442,9 +443,10 @@ impl DeskDb {
 }
 pub use write::CreateQaRequestOutcome;
 pub use write_sessions::{
-    SessionCompactionCounts, is_placeholder_session_cwd, is_resume_poisoning_failure_code,
-    is_retryable_failure_code, resolve_leader_project_workspace_path,
-    resolve_session_cwd_from_project, worktree_path_covers_cwd,
+    SessionCompactionCounts, is_history_excluded_failure_code, is_placeholder_session_cwd,
+    is_resume_poisoning_failure_code, is_retryable_failure_code,
+    resolve_leader_project_workspace_path, resolve_session_cwd_from_project,
+    worktree_path_covers_cwd,
 };
 pub use write_usage::{
     RateLimitWriteScope, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionUsageAttribution,

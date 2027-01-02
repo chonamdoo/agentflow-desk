@@ -1,0 +1,47 @@
+:root:not(.light),
+.dark,
+:where([data-theme="dark"]) {
+  --base: var(--bg);
+  --card: var(--lift);
+  --well: var(--sunk);
+  --line: rgba(255, 255, 255, 0.09);
+  --solid: var(--action);
+  --ink: var(--action-ink);
+  --blue: var(--needs);
+  --mine: #3d8bff;
+  --mink: #06101f;
+  --red: var(--failed);
+  --green: var(--diff-add);
+  --a1: var(--agent-1);
+  --a3: var(--agent-3);
+  --a4: var(--agent-4);
+  --a5: var(--agent-5);
+  --field-edge: color-mix(in srgb, var(--fg4) 80%, var(--bg));
+  --field-line: inset 0 0 0 1px var(--field-edge);
+  color-scheme: dark;
+}
+.light,
+:where([data-theme="light"]) {
+  --base: #f6f6f7;
+  --card: var(--bg);
+  --s1: var(--lift);
+  --btn: var(--lift);
+  --well: var(--sunk);
+  --line: rgba(0, 0, 0, 0.1);
+  --solid: var(--action);
+  --ink: var(--action-ink);
+  --blue: var(--needs);
+  --mine: #1766dc;
+  --mink: #ffffff;
+  --red: var(--failed);
+  --green: var(--diff-add);
+  --a1: var(--agent-1);
+  --a3: var(--agent-3);
+  --a4: var(--agent-4);
+  --a5: var(--agent-5);
+  --field-edge: color-mix(in srgb, var(--fg4) 80%, var(--bg));
+  --field-line: inset 0 0 0 1px var(--field-edge);
+  color-scheme: light;
+}
+
+:root { --switch-knob: #fff; }

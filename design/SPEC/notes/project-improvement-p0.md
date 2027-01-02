@@ -288,7 +288,7 @@ python3 tools/dev-check.py server -p af-desk-tools --test run_outcomes_cli
 | 기본 설치 | `server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs`, `server-rs/crates/af-desk-server/tests/codebase_gardener_bot_e2e.rs` |
 | Mac | `experiments/desk-gpui/crates/desk-gpui/src/add_bot_modal/templates.rs`, `experiments/desk-gpui/crates/desk-gpui/src/add_bot_modal/mod.rs` |
 | 웹 | `app/apps/web/src/components/bots/bot-pack-copy.ts`, `app/apps/web/src/lib/i18n/messages/ko-pages.ts`, `app/apps/web/src/lib/i18n/messages/en-pages.ts`, `app/apps/web/test/d1-bot-pack-i18n.test.tsx`, `app/apps/web/e2e/bots-nara-list.spec.ts` |
-| Android | `mobile/android/core/model/src/main/kotlin/com/agentflow/mobile/core/model/AgentFlowEnums.kt`, `mobile/android/app/src/test/kotlin/com/agentflow/mobile/AppNavigationContractTest.kt` |
+| Android | `mobile/android/core/model/src/main/kotlin/com/agentflow/mobile/core/model/AgentFlowEnums.kt` |
 | iOS | `mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDomain/Models/UserFacingCopy.swift` |
 
 새 버전은 제안값이다. 기존 1.0.0의 본문과 해시는 그대로 둔다. 새 설치의 기본 버전, 배포 목록과 잠금 파일을 함께 갱신한다. 기존 버전은 사용자 선택으로만 갱신한다. 새 이름과 이전 별칭은 같은 템플릿을 찾는다. 한국어는 `프로젝트 개선`, 영어는 `Project improvement`로 표시한다.
@@ -331,7 +331,7 @@ sh .agent-flow/checks/gardener-wiring-parity.sh --strict-gardener-wiring .
 bash tools/check-skills-ci.sh
 python3 tools/dev-check.py gpui -p desk-gpui codebase_gardener
 python3 tools/dev-check.py web test/d1-bot-pack-i18n.test.tsx
-python3 tools/dev-check.py android :app:testDebugUnitTest --tests com.agentflow.mobile.AppNavigationContractTest
+python3 tools/dev-check.py android :core:model:test
 python3 tools/dev-check.py ios --filter IosCloseoutParityTests
 pnpm --dir app run e2e bots-nara-list.spec.ts
 ```

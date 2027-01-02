@@ -54,6 +54,7 @@ fn sample_provider(
                 service_tiers: Vec::new(),
             },
         ],
+        dropped_models: Default::default(),
     }
 }
 

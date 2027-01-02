@@ -335,6 +335,13 @@ function SessionTaskMenuRow({
                 className="size-2 shrink-0 rounded-full bg-[var(--needs)]"
               />
             )}
+            {actions.pinned && (
+              <Pin
+                aria-hidden="true"
+                data-testid={`sidebar-pinned-mark-${task.sessionId}`}
+                className="hidden size-3 shrink-0 fill-current text-[var(--fg3)] pointer-coarse:inline-flex touch:inline-flex"
+              />
+            )}
             <span className="flex min-w-0 flex-1 flex-col">
               <span
                 className={cn(

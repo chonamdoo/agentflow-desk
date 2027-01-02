@@ -1622,6 +1622,7 @@ impl AddBotModalState {
                 discovery_status: None,
                 discovery_error: None,
                 models: Vec::new(),
+                dropped_models: Default::default(),
             })
             .collect()
     }
@@ -5568,14 +5569,21 @@ impl AddBotModal {
                             idx > 0,
                         ));
                     }
-                    detail = detail
-                        .child(comes_card)
-                        .child(
-                            div()
-                                .text_size(px(type_scale::legacy::T12))
-                                .text_color(rgb(palette.fg3))
-                                .child("자동화는 꺼진 채로 들어옵니다. 템플릿을 설치했다고 반복 작업이 조용히 돌기 시작하지 않습니다."),
-                        );
+                    let has_starts_off = tpl
+                        .bundle_items
+                        .iter()
+                        .any(|item| item.status == BundleItemStatus::StartsOff);
+                    let schedule_footnote = if has_starts_off {
+                        "자동화는 첫 대화 뒤 꺼진 채로 생성됩니다. 직접 켜기 전까지 반복 작업이 조용히 돌지 않습니다."
+                    } else {
+                        "반복 일정 없이 설치됩니다. 대화로 요청할 때만 실행됩니다."
+                    };
+                    detail = detail.child(comes_card).child(
+                        div()
+                            .text_size(px(type_scale::legacy::T12))
+                            .text_color(rgb(palette.fg3))
+                            .child(schedule_footnote),
+                    );
                     return crate::ui_components::render_block_scroll_viewport(
                         "picker-detail-scroll",
                         &self.detail_scroll,
@@ -9721,6 +9729,7 @@ mod tests {
                     default_effort: Some("high".to_string()),
                     is_default: true,
                 }],
+                dropped_models: Default::default(),
             },
             PickerProvider {
                 id: "agy".to_string(),
@@ -9729,6 +9738,7 @@ mod tests {
                 discovery_status: Some("pending".to_string()),
                 discovery_error: None,
                 models: Vec::new(),
+                dropped_models: Default::default(),
             },
         ]);
 
@@ -9781,6 +9791,7 @@ mod tests {
                     default_effort: Some("high".to_string()),
                     is_default: true,
                 }],
+                dropped_models: Default::default(),
             },
             PickerProvider {
                 id: "agy".to_string(),
@@ -9810,6 +9821,7 @@ mod tests {
                         is_default: false,
                     },
                 ],
+                dropped_models: Default::default(),
             },
         ]);
 
@@ -9835,6 +9847,7 @@ mod tests {
             discovery_status: Some("failed".to_string()),
             discovery_error: Some("agy cli error".to_string()),
             models: Vec::new(),
+            dropped_models: Default::default(),
         }]);
         assert_eq!(state.pending_model_refresh_provider_id("agy"), None);
         assert_eq!(
@@ -9864,6 +9877,7 @@ mod tests {
             discovery_status: Some("live".to_string()),
             discovery_error: None,
             models: Vec::new(),
+            dropped_models: Default::default(),
         }]));
         assert!(!state.is_subagent_provider_refreshing("agy"));
 
@@ -9888,6 +9902,7 @@ mod tests {
                     default_effort: Some("medium".to_string()),
                     is_default: true,
                 }],
+                dropped_models: Default::default(),
             },
             PickerProvider {
                 id: "agy".to_string(),
@@ -9896,6 +9911,7 @@ mod tests {
                 discovery_status: Some("pending".to_string()),
                 discovery_error: None,
                 models: Vec::new(),
+                dropped_models: Default::default(),
             },
         ]);
         let saved_cfg = BotSubagentConfig {

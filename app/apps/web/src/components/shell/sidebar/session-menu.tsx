@@ -9,7 +9,6 @@ export function sessionMenuEntries(
   onRequestArchive?: () => void,
 ): RowMenuEntry[] {
   const entries: RowMenuEntry[] = [
-    { label: t("stopAll.open"), onSelect: actions.open },
     ...(actions.canPin
       ? [
           {
@@ -19,6 +18,7 @@ export function sessionMenuEntries(
           },
         ]
       : []),
+    { label: t("stopAll.open"), onSelect: actions.open },
     { label: t("sessionMenu.rename"), onSelect: startRename, keepFocus: true },
     "separator",
     { label: t("sessionMenu.copyLink"), onSelect: () => void actions.copyLink() },

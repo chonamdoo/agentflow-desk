@@ -149,7 +149,44 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 
 모든 프로바이더에서 모든 기능이 똑같이 동작해야 한다(소유자 지시, `#5019`). 닫힌 칸은 허용된 차이가 아니라 할 일이다.
 
-- 닫힌 칸은 `tools/provider-capability-gaps.txt`에 `<프로바이더> <능력> #<이슈>`로 적는다. 시험 `every_closed_capability_of_every_registered_provider_names_an_issue`(`server-rs/crates/af-desk-server/src/providers/capability_gaps.rs`)가 `SupportedProvider::ALL`을 돌며 실제 값과 맞춰 본다. 목록에 없는 닫힌 칸, 열렸는데 남은 줄, 두 번 적은 줄, 형식이나 번호가 틀린 줄이 있으면 실패한다.
+- **닫힌 칸 검사**: 닫힌 칸은 `tools/provider-capability-gaps.txt`에 `<프로바이더> <능력> #<이슈>`로 적는다. 시험 `every_closed_capability_of_every_registered_provider_names_an_issue`(`server-rs/crates/af-desk-server/src/providers/capability_gaps.rs`)가 `SupportedProvider::ALL`을 돌며 실제 값과 맞춰 본다. 목록에 없는 닫힌 칸, 열렸는데 남은 줄, 두 번 적은 줄, 형식이나 번호가 틀린 줄이 있으면 실패한다.
+- **열린 칸 연결 검사 (`#5079`)**: 같은 시험이 `all_registered_capability_wiring_problems`로 `SupportedProvider::ALL` 각 어댑터의 열린(`true`/지원 선언) 기능에 실제 연결이 있는지도 네트워크·모델 호출 없이 확인한다. 모든 능력은 `ProviderCapabilityKey` 열거형(`CAPABILITY_COUNT`)으로 단일 구조 분해되며 `CapabilityVerification::{Checked, Partial(reason), Unverifiable(reason)}` 분류를 컴파일 타임에 강제한다(필드 추가 시 컴파일이 깨져 결정을 강제하며 `_`로 뺀 것은 리뷰에서 본다). 검사는 `ProviderAdapter` 트레이트 메서드(`checked_launch`, `launch`, `build_login_command_payload`, `format_headless_worker_args`, `probe_account_identity`, `logout_account_for_route`)와 설명자 필드(`cli_memory.turn_off`, `team.records`, `af_worker`, `hooks.sources`, `skills`, `cli_update`, `cli_sync`, `config_root`, `TODO_TRACKING_CAPABILITY`, `ORCHESTRATION_TRANSPORT`) 및 `AcpTurnPlan::allows_interactive_prompts`·`AcpDialect::allows_interactive_questions`만 쓰며 `StreamDialect` 대리 분기나 프로바이더 이름 분기를 쓰지 않는다.
+- 가짜 어댑터 `FakeUnwiredAdapter`·`FakeConflictAdapter`가 구현 없이 열린 값을 선언하면 실패하는지는 `server-rs/crates/af-desk-server/tests/fourth_provider/missing_features.rs`의 `fake_unwired_open_capabilities_fail_wiring_check_while_real_providers_pass`가 확인한다.
+
+정적 연결만 확인하고 런타임·원격·모델 동작은 기계로 확인하지 못하는 열린 칸은 `capability_gaps::PARTIAL_OPEN_CAPABILITIES`에 분리한다.
+
+| 부분 검사 열린 칸 | 정적 검사의 한계 |
+| --- | --- |
+| `auto_fallback` | `auto_fallback_priority` 설정만 정적으로 확인하며 한도 초과 시 실제 전환은 런타임 통합 실행이 필요하다 |
+| `text_only_one_shot` | `NoTools`·`UnattendedReject` 턴 인자가 `FullBypass`와 다르고 상호작용 채널을 열지 않는지만 정적으로 확인하며 실제 CLI가 도구를 쓰지 않는지는 런타임 실행이 필요하다 |
+| `display_text` | `display_only_text.effort`가 비어 있지 않거나 `text_only_one_shot`인지만 정적으로 확인하며 실제 짧은 글 무도구 실행은 런타임 확인이 필요하다 |
+| `live_todo_stream` | 할 일 추적 메타데이터만 정적으로 확인하며 실제 진행 항목 이벤트 방출은 CLI·ACP 런타임 실행이 필요하다 |
+| `live_subagent_stream` | `team.records` 연결만 정적으로 확인하며 실제 하위 작업자 스트림 이벤트 방출은 CLI·ACP 런타임 실행이 필요하다 |
+| `interactive_question` | 상호작용 질문 제어 채널 연결만 정적으로 확인하며 질문 이벤트 왕복은 CLI·ACP 런타임 실행이 필요하다 |
+| `subagents` | `team.records` 연결만 정적으로 확인하며 실제 하위 작업자 생성·종료는 CLI·ACP 런타임 실행이 필요하다 |
+| `subagent_stop` | `subagents`·`team.records`·제어 채널 연결만 정적으로 확인하며 실제 중단 신호 처리 동작은 CLI 런타임 실행이 필요하다 |
+| `history_hide` | `AppServerJsonRpc` 전송 계약만 정적으로 확인하며 실제 기록 목록·숨기기 동작은 CLI 런타임 실행이 필요하다 |
+| `hooks` | `hooks.sources`가 비어 있지 않고 보호 가능한 경로인지만 정적으로 확인하며 실제 훅 로드·실행은 런타임 확인이 필요하다 |
+| `skill_switches` | `skills.override_store` 선언만 정적으로 확인하며 실제 설정 파일 쓰기·토글 반영은 런타임 실행이 필요하다 |
+| `cli_memory` | `AutoSaves`는 `turn_off`의 `TurnTransport` 실제 변경과 `drops_resume` 거절을 확인하지만 `NeverSaves`는 선언만 믿는다 |
+| `identity_verification` | 바이너리 없는 격리 환경에서 기본 미구현 반환과 다른지만 확인하며 실제 계정 신원 확인은 외부 CLI·로그인이 필요하다 |
+| `individual_logout` | 바이너리 없는 격리 프로필에서 기본 미구현 반환과 다른지만 확인하며 임의 `Unsupported` 문구나 실제 로그아웃 성공은 외부 CLI·로그인이 필요하다 |
+| `latest_version_check` | 설치 방식과 `version_source` 설정만 정적으로 확인하며 원격 릴리스·레지스트리 응답은 네트워크 없이 확인하지 못한다 |
+| `visual_decision` | `images`와 `VisualDecisionSupport` 조합만 정적으로 확인하며 실제 화면 판독은 모델 호출이 필요하다 |
+| `quota_refresh` | `min_usage_interval_secs` 설정만 정적으로 확인하며 실제 한도 창 조회는 외부 CLI나 원격 응답이 필요하다 |
+| `cli_sync` | `cli_sync` 경로와 파일 이름 모양만 정적으로 확인하며 실제 동기화 쓰기·권한은 런타임 확인이 필요하다 |
+| `config_root` | `config_root` 경로가 보호 가능한 모양인지만 정적으로 확인하며 실제 파일 탐색·편집은 런타임 확인이 필요하다 |
+| `skills.user_dir` | `skills.user_dir` 상대 경로 모양만 정적으로 확인하며 실제 스킬 폴더 읽기는 CLI 런타임 확인이 필요하다 |
+| `skills.project_dir` | `skills.project_dir` 상대 경로 모양만 정적으로 확인하며 실제 스킬 폴더 읽기는 CLI 런타임 확인이 필요하다 |
+| `skills.subagent_dir` | `skills.subagent_dir` 상대 경로와 확장자 모양만 정적으로 확인하며 실제 하위 작업자 파일 읽기는 CLI 런타임 확인이 필요하다 |
+
+정적 연결만으로 가짜 `true`를 구분하지 못하는 열린 칸은 `capability_gaps::UNVERIFIABLE_OPEN_CAPABILITIES`에 분리해 사람이 확인한다.
+
+| 미검증 열린 칸 | 기계로 확인하지 못하는 까닭 |
+| --- | --- |
+| `per_account_usage_source` | 계정별 사용량 조회는 외부 CLI 실행이나 원격 응답을 해석하므로 네트워크와 바이너리 없이 기본 None 반환과 구분하지 못한다 |
+| `reports_compaction` | 압축 알림 방출 여부는 실제 CLI 스트림·런타임이 만드는 이벤트를 받아야 확인한다 |
+
 - 이 시험은 `-p af-desk-providers --lib`에 들어 있어 `tools/check-adr-ci.sh` Stage 10에서 돈다. 어댑터, 공용 능력 정의, 목록 가운데 하나만 바뀌어도 `tools/dev-check.py changed`가 이 시험을 고른다(`CAPABILITY_GAP_INPUTS`).
 - 새 프로바이더를 등록하면 시험을 고치지 않아도 그 프로바이더까지 검사한다. `ProviderDescriptor`, `Capabilities`, `ModelPolicy`, `InstructionPolicy`, `SkillSpec`, `ProviderAccountCapabilities`, `TodoTrackingCapability`에 필드를 더하면 이 시험이 컴파일되지 않는다. 그때 기능인지 성질인지 정한다.
 - 칸을 여는 PR은 어댑터 값을 바꾸고 목록에서 그 줄을 뺀다.
@@ -169,7 +206,6 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 | `reports_compaction` | `false`. agy는 CLI 알림이 없어 추정을 "추정"이라고 표시한다(`#5008`). 그때 참·거짓을 "CLI가 알림", "추정이라고 표시함", "없음" 세 값으로 바꾸고 "없음"만 닫힌 값으로 본다. 추정만으로 `true`를 쓰지 않는다. `response_style_delivery`가 `true`를 믿고 응답 방식을 다시 보내지 않기 때문이다 |
 | `cli_sync`, `skills.user_dir`, `skills.project_dir`, `skills.subagent_dir` | `None` |
 | `config_root` | `None`. 앱에서 설정 파일을 보거나 고치지 못한다 |
-| `config_dir_override` | `false`. 별도 설정 폴더를 지정해도 CLI가 읽지 않는다 |
 | `skill_transport` | `Host` |
 | `session_work_tools_mcp`, `todo_scoped_mcp` | 세션별 작업 도구, 할 일 도구를 MCP로 붙이지 못한다 |
 
@@ -190,19 +226,22 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 | `display_only_text` | `text_only_one_shot`을 구현하는 값이다(화면 표시 전용 짧은 글의 추론 강도). 닫힘 여부는 `text_only_one_shot`으로 본다 |
 | `teammate_approval_limit` | CLI가 팀원의 승인을 기다리는 시간이다. 승인 기능이 있는지를 뜻하지 않는다. 값이 없으면 Desk의 승인 기한만 쓴다(`#5056`) |
 | `boxing_decision` | `visual_decision`의 게임 연속 동작 도구 방식이다. 닫힘 여부는 `visual_decision`으로 본다(`#5005`) |
+| `config_dir_override` | `--gemini-dir`을 더한 팀 실행 1회(`docs/adr/0041-representative-pm-autonomous-orchestration.md:111`)와 같은 폴더 이어 하기 구현(`server-rs/crates/af-desk-server/src/agy_acp.rs:6075-6119`)은 있으나(기본 OS 키체인 로그인은 이번 조사에서 미재측정, `[미확인]`), `agy 1.6.7`에서 이 값을 열면 ① 승인·격리 턴(`server-rs/crates/af-desk-server/src/agy_acp.rs:6301-6328`)이 이미 `--gemini-dir`·`--app-data-dir`을 서버 격리 홈(`agy-gated`)으로 점유해 사용자 설정 폴더와 충돌하고, ② `agy mcp list`·`agy conversations list` 하위 명령은 `--gemini-dir`을 exit `1`로 거부하며(최상위 `agy --gemini-dir … --version`은 exit `2` 거부), ③ `AGY_HOME` 무시 및 `--app-data-dir` 절대 경로 거부(`-32603`)가 남는다(`#5091`). 상위 CLI가 격리 홈·하위 명령과 충돌 없는 설정 분리를 지원할 때까지 `agy`는 `config_dir_override: false`를 유지한다 |
 | `handoff_on_resume`, `sdk_required`, 그 밖의 이름·로그인·격리·전송 값 | CLI를 다루는 방법을 적은 값이다 |
 
 `OfficialVersionSource::CliCheckJson { argv }`(`#5014`)는 공식 공개 HTTP 릴리스 API 대신 CLI 자체의 `--check --json` 명령이 채널별 `latestVersion`을 반환할 때 사용한다. 시간 초과·비정상 종료·손상 JSON·누락 필드는 항상 `Unavailable`과 `new_version_available: None`으로 닫는다.
 
 - **못 잡는 것.**
-  - 값은 열려 있는데 실제로는 안 되는 칸. 부록 A의 17단계로 실제 CLI에서 확인한다.
-  - `ProviderAdapter`에서 기본값이 있는 상수(`RUNTIME_SAFE_ARGS` 등). 새 상수를 더해도 이 시험은 컴파일된다. 기능을 뜻하는 상수를 더하면 `closed_capabilities`에도 손으로 더한다.
+  - 값은 열려 있는데 실제 CLI·원격 프로토콜·모델 호출 없이는 알 수 없는 동작(`PARTIAL_OPEN_CAPABILITIES`, `UNVERIFIABLE_OPEN_CAPABILITIES`). 부록 A의 17단계로 실제 CLI에서 확인한다.
+  - `ProviderAdapter`에서 기본값이 있는 상수(`RUNTIME_SAFE_ARGS` 등). 새 상수를 더해도 이 시험은 컴파일된다. 기능을 뜻하는 상수를 더하면 `capability_states_from_parts`에도 손으로 더한다.
   - `capability_gaps.rs`에서 `필드: _`로 뺀 필드. 기능을 이렇게 빼도 시험은 통과한다. 리뷰에서 위의 "뺀 값" 표와 대조한다.
   - 열려 있던 칸을 닫으면서 이슈 번호를 적는 일. 번호가 맞는지, 그 이슈가 열려 있는지도 확인하지 않는다. 리뷰에서 본다.
 - **끄는 법.** 제품 코드는 목록을 읽지 않는다. 한 번만 건너뛰려면 시험 명령 끝에 `-- --skip capability_gaps`를 붙인다. 건너뛴 실행은 통과 근거가 아니다.
 - **지울 조건.** 프로바이더별 기능 값이 없어질 때 목록, `capability_gaps.rs`, `fourth_provider/missing_features.rs`의 시험 하나, `dev-check.py`의 `CAPABILITY_GAP_*`, 이 절을 함께 지운다. 목록이 비어도 시험은 남긴다. 앞으로 들어올 프로바이더의 빈칸을 막는 것이 목적이기 때문이다.
 
 ### 계약·불변식
+
+- **Class B `agy` MCP 입력 스키마 보정 경계 (`#5069`):** 프로바이더 이름 비교 없이 `agy_acp.rs` 어댑터 경계에서만 `mcp_schema_compat.rs`의 `McpHttpCompatProxy`·`--internal-mcp-compat-stdio-proxy`를 거쳐 `tools/list`의 `items` 누락 배열과 비-RE2 `pattern`·`patternProperties`를 보정한다(`AFDESK_B_OFF=1`·`AF_B_OFF=1`로 끔). `tools/call` 본문과 다른 프로바이더 스키마는 바꾸지 않는다. Unship 조건은 `ADR-0002` §2.3을 따른다.
 
 - 호출부(`routes_batch*`, `session_runner.rs`, `room_runner.rs`, `setup_status.rs`, `model_discovery.rs`, `agent_instructions.rs`, `bot_chat_runner.rs` 공식 경로)에 프로바이더 ID 문자열 분기(`if id == "agy"` 등)를 두지 않는다.
 - ADR-0012의 전역 전용 CLI 동기화, `.bak-<ts>`, 심볼릭 링크 차단, 권한 우선순위 체인, `read_only` 강제, 무인 비-`full` 보호 불변식을 유지한다.

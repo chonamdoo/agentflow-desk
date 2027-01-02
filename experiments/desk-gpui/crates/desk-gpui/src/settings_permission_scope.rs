@@ -937,6 +937,17 @@ impl PermissionScopeState {
         true
     }
 
+    pub fn is_install_origin_unknown(&self) -> bool {
+        match &self.eval_state {
+            PermissionScopeEvalState::Evaluated { response }
+            | PermissionScopeEvalState::LegacyServer { response } => {
+                !response.allowed
+                    && response.code.as_deref() == Some(desk_protocol::INSTALL_ORIGIN_UNKNOWN_CODE)
+            }
+            _ => false,
+        }
+    }
+
     fn build_conversation_view_model(&self, lang: NaraDisplayLang) -> PermissionScopeViewModel {
         if !self.connected || matches!(self.eval_state, PermissionScopeEvalState::Offline) {
             return PermissionScopeViewModel {
@@ -1409,6 +1420,12 @@ impl PermissionScopeState {
                     .then(|| trim_non_empty(response.code.as_deref()))
                     .flatten();
                 let reason_text = match deny_code {
+                    Some(code) if code == desk_protocol::INSTALL_ORIGIN_UNKNOWN_CODE => lang
+                        .text(
+                            "설치 출처가 확인되지 않아 모델 허용 목록이 잠겨 있어요. 소유자 확인 복구 후 정책을 다시 확인해 주세요.",
+                            "Installation origin is unverified, so the model allowlist is locked. Complete owner recovery and recheck policy.",
+                        )
+                        .to_string(),
                     Some(code) => lang_format!(
                         lang,
                         "구버전 서버에서 권한 출처와 제한 사유를 제공하지 않아 실제 허용 범위를 추측하지 않습니다({code}). 설정 조회만으로 작업 시작·권한 확대·저장은 0건입니다.",
@@ -1417,7 +1434,7 @@ impl PermissionScopeState {
                     None => lang
                         .text(
                             "구버전 서버에서 권한 출처와 제한 사유를 제공하지 않아 실제 허용 범위를 추측하지 않습니다. 설정 조회만으로 작업 시작·권한 확대·저장은 0건입니다.",
-                            "The connected legacy server does not provide autonomy source or restriction fields, so effective access is not guessed. Viewing settings starts 0 tasks, performs 0 escalations, and makes 0 writes.",
+                            "The connected legacy server does not provide autonomy source or restriction fields, so effective access is not guessed. Viewing settings starts 0 tasks, performs 0 escalations, and makes 0 writes."
                         )
                         .to_string(),
                 };
@@ -1514,19 +1531,27 @@ impl PermissionScopeState {
 
                 if !response.allowed {
                     let code = response.code.as_deref().unwrap_or("denied");
-                    let server_reason = response
-                        .reason
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| {
-                            lang_format!(
-                                lang,
-                                "서버 정책 판정에서 실행이 거부되었습니다({code}).",
-                                "Execution is blocked by server policy ({code})."
-                            )
-                        });
+                    let server_reason = if code == desk_protocol::INSTALL_ORIGIN_UNKNOWN_CODE {
+                        lang.text(
+                            "설치 출처가 확인되지 않아 모델 허용 목록이 잠겨 있어요. 소유자 확인 복구 후 정책을 다시 확인해 주세요.",
+                            "Installation origin is unverified, so the model allowlist is locked. Complete owner recovery and recheck policy.",
+                        )
+                        .to_string()
+                    } else {
+                        response
+                            .reason
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                lang_format!(
+                                    lang,
+                                    "서버 정책 판정에서 실행이 거부되었습니다({code}).",
+                                    "Execution is blocked by server policy ({code})."
+                                )
+                            })
+                    };
                     chain.push((
                         lang_format!(lang, "실제 적용: 차단 ({code})", "Effective: blocked ({code})"),
                         ChainStepTone::Unknown,
@@ -1995,6 +2020,14 @@ impl SettingsPane {
         force: bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.refresh_permission_scope_with_seq(force, cx).is_some()
+    }
+
+    pub fn refresh_permission_scope_with_seq(
+        &mut self,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
         let selected_project = self.selected_project_for_permission_scope().cloned();
         let session_project = self.session_project_for_permission_scope().cloned();
         let autonomy_key = self.permission_scope_autonomy_key();
@@ -2028,9 +2061,9 @@ impl SettingsPane {
                 }
             }
             cx.notify();
-            true
+            Some(seq)
         } else {
-            false
+            None
         }
     }
 
@@ -2313,6 +2346,27 @@ impl SettingsPane {
             summary_box = summary_box.child(chain_row);
         }
 
+        if self.permission_scope.is_install_origin_unknown() && self.permission_scope.connected {
+            summary_box = summary_box.child(
+                div()
+                    .w_full()
+                    .min_w(px(dim::legacy::D120))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(space::S2U))
+                    .child(Self::render_action_button(
+                        "settings-perm-scope-install-origin-recovery",
+                        lang.text("설치 출처 확인 복구", "Verify install origin"),
+                        true,
+                        palette,
+                        |this, _, _| {
+                            (this.callbacks.on_open_install_origin_recovery)();
+                        },
+                        cx,
+                    )),
+            );
+        }
         if vm.can_clear_project_override && self.permission_scope.connected {
             summary_box = summary_box.child(
                 div()
@@ -2638,6 +2692,7 @@ mod tests {
             discovery_status: None,
             discovery_error: None,
             models: Vec::new(),
+            dropped_models: Default::default(),
         }]
     }
 

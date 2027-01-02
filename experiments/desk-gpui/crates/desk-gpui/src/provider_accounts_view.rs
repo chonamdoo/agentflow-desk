@@ -969,6 +969,7 @@ pub enum ProviderSettingsAction {
         account_id: String,
     },
     SelectTab(ProviderSettingsTab),
+    SelectProvider(Option<String>),
     ToggleProviderEnabled {
         id: String,
         enabled: bool,
@@ -1053,6 +1054,7 @@ pub struct ProviderAccountsViewState {
     pub auth_expired_providers: std::collections::HashSet<String>,
     pub auth_expired_accounts: std::collections::HashSet<String>,
     pub active_tab: ProviderSettingsTab,
+    pub selected_provider_id: Option<String>,
     pub pending_impact: Option<AccountImpactDialogState>,
     pub active_project_id: Option<String>,
     pub active_project_name: Option<String>,
@@ -1069,7 +1071,10 @@ pub struct ProviderAccountsViewState {
     pub cli_update_fetched_generation: Option<u64>,
     pub cli_update_fetched_providers: HashSet<String>,
     pub cli_update_errors: BTreeMap<String, String>,
+    pub cli_auto_update_errors: BTreeMap<String, String>,
+    pub cli_reinstall_errors: BTreeMap<String, String>,
     pub cli_reinstalling_root: Option<String>,
+    pub server_connected: bool,
     pub account_failover: BTreeMap<String, ProviderAccountFailoverPolicy>,
     pub account_capabilities_by_provider: BTreeMap<String, ProviderAccountCapabilities>,
     pub raw_providers_settings: Option<Value>,
@@ -1099,6 +1104,7 @@ impl Default for ProviderAccountsViewState {
             auth_expired_providers: std::collections::HashSet::new(),
             auth_expired_accounts: std::collections::HashSet::new(),
             active_tab: ProviderSettingsTab::Accounts,
+            selected_provider_id: None,
             pending_impact: None,
             active_project_id: None,
             active_project_name: None,
@@ -1113,7 +1119,10 @@ impl Default for ProviderAccountsViewState {
             cli_update_triggering: HashSet::new(),
             cli_updates: BTreeMap::new(),
             cli_update_errors: BTreeMap::new(),
+            cli_auto_update_errors: BTreeMap::new(),
+            cli_reinstall_errors: BTreeMap::new(),
             cli_reinstalling_root: None,
+            server_connected: true,
             cli_update_fetched_generation: None,
             cli_update_fetched_providers: HashSet::new(),
             account_failover: BTreeMap::new(),
@@ -1199,6 +1208,14 @@ impl ProviderAccountsViewState {
             || self.pending_impact.is_some()
     }
 
+    pub fn set_server_connected(&mut self, connected: bool) {
+        self.server_connected = connected;
+        if !connected {
+            self.cli_update_pending_confirm = None;
+            self.cli_auto_update_pending_consent = None;
+        }
+    }
+
     pub fn sync_from_snapshot(&mut self, snap: &Snapshot) {
         self.registry = snap.provider_registry();
         self.installed_providers = snap.runner.providers.clone();
@@ -1253,7 +1270,10 @@ impl ProviderAccountsViewState {
         if self.cli_update_fetched_generation != Some(generation) {
             self.cli_update_fetched_generation = Some(generation);
             self.cli_update_fetched_providers.clear();
+            self.cli_update_errors.clear();
             self.cli_auto_update_saving.clear();
+            self.cli_auto_update_errors.clear();
+            self.cli_reinstall_errors.clear();
             self.cli_update_pending_confirm = None;
             self.cli_auto_update_pending_consent = None;
             self.cli_update_triggering.clear();
@@ -2555,7 +2575,23 @@ fn render_provider_accounts_settings_observed_internal(
     let (action_bg, action_fg) = primary_action_style(palette, true);
     let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
     let is_filtering = !search_query.trim().is_empty();
-    let filtered_accounts = state.filter_accounts(search_query);
+    let selected_provider_key = (!is_filtering)
+        .then(|| state.selected_provider_id.as_deref())
+        .flatten()
+        .map(|raw| state.registry.normalize_or_raw(raw).to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let filtered_accounts: Vec<(usize, &ProviderAccountWithStatus)> = state
+        .filter_accounts(search_query)
+        .into_iter()
+        .filter(|(_, item)| {
+            selected_provider_key.as_deref().is_none_or(|sel| {
+                state
+                    .registry
+                    .normalize_or_raw(&item.account.provider_kind)
+                    .eq_ignore_ascii_case(sel)
+            })
+        })
+        .collect();
     let active_by_provider = state.active_account_ids_by_provider();
     let active_ids: HashSet<&str> = active_by_provider.values().map(String::as_str).collect();
 
@@ -2575,7 +2611,7 @@ fn render_provider_accounts_settings_observed_internal(
                             .text_size(px(type_scale::legacy::T13_5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.text_primary))
-                            .child(lang.text("프로바이더 및 계정", "Providers and accounts")),
+                            .child(lang.text("프로바이더와 계정", "Providers and accounts")),
                     )
                     .child(
                         div()
@@ -3718,7 +3754,21 @@ fn render_provider_accounts_settings_observed_internal(
             palette,
         ));
 
-    for (idx, item) in state.provider_toggle_rows().into_iter().enumerate() {
+    let provider_rows_all = state.provider_toggle_rows();
+    let provider_rows_visible: Vec<ProviderToggleRow> = provider_rows_all
+        .iter()
+        .filter(|item| {
+            selected_provider_key.as_deref().is_none_or(|sel| {
+                state
+                    .registry
+                    .normalize_or_raw(&item.id)
+                    .eq_ignore_ascii_case(sel)
+            })
+        })
+        .cloned()
+        .collect();
+
+    for (idx, item) in provider_rows_visible.into_iter().enumerate() {
         let availability = if item.is_disabled {
             lang.text("꺼짐", "Off")
         } else if item.needs_login {
@@ -3774,12 +3824,15 @@ fn render_provider_accounts_settings_observed_internal(
             ));
         }
         let inline_update = cli_status.filter(|status| {
-            !state.show_accounts()
+            state.server_connected
+                && !state.show_accounts()
                 && state.provider_supports_cli_lookup(&item.id)
                 && status.state == ProviderCliUpdateState::Idle
                 && status.last_update.is_none()
                 && !status.af_reinstall_needed
                 && !state.cli_update_errors.contains_key(&item.id)
+                && !state.cli_auto_update_errors.contains_key(&item.id)
+                && !state.cli_reinstall_errors.contains_key(&item.id)
                 && status.current_version.is_some()
                 && status.latest_version.is_some()
         });
@@ -3936,8 +3989,8 @@ fn render_provider_accounts_settings_observed_internal(
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(palette.fg))
                                     .child(lang.text(
-                                        "소유자 본인 계정 자동 순환",
-                                        "Rotate your own accounts automatically",
+                                        "한도에 따라 자동 전환",
+                                        "Switch automatically on limit",
                                     )),
                             )
                             .child(
@@ -3967,8 +4020,8 @@ fn render_provider_accounts_settings_observed_internal(
                                 ("provider-owner-rotate-toggle", idx),
                                 &lang_format!(
                                     lang,
-                                    "{} · 소유자 본인 계정 자동 순환",
-                                    "{} · rotate your own accounts automatically",
+                                    "{} · 한도에 따라 자동 전환",
+                                    "{} · switch automatically on limit",
                                     item.display_name
                                 ),
                                 owner_rotate_enabled,
@@ -4057,6 +4110,21 @@ fn render_provider_accounts_settings_observed_internal(
                     on_action.clone(),
                 ),
             );
+        } else if cli_status.is_none()
+            && state.cli_update_available
+            && let Some(err) = state.cli_update_errors.get(&item.id)
+        {
+            providers_card = providers_card.child(
+                crate::provider_cli_update_view::render_provider_cli_update_error_row(
+                    idx,
+                    &item.id,
+                    None,
+                    err,
+                    state,
+                    palette,
+                    on_action.clone(),
+                ),
+            );
         }
     }
 
@@ -4092,8 +4160,218 @@ fn render_provider_accounts_settings_observed_internal(
             },
         ));
 
-    let cli_updates_tab =
-        crate::provider_cli_update_view::render_cli_updates_panel(state, palette, on_action);
+    let cli_updates_tab = crate::provider_cli_update_view::render_cli_updates_panel(
+        state,
+        palette,
+        on_action.clone(),
+    );
+
+    let mut provider_rail = div()
+        .id("provider-accounts-rail")
+        .w(px(dim::legacy::D200))
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(space::S1U));
+    {
+        let all_selected = selected_provider_key.is_none();
+        let all_cb = on_action.clone();
+        provider_rail = provider_rail.child(
+            div()
+                .id("provider-rail-all")
+                .w_full()
+                .px(px(space::S2_5U))
+                .py(px(space::S2U))
+                .rounded(px(radius::MD))
+                .cursor_pointer()
+                .bg(if all_selected {
+                    rgba(palette.sel)
+                } else {
+                    crate::theme::transparent()
+                })
+                .hover(|s| s.bg(rgba(palette.hov)))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .on_click(move |_, _, _| all_cb(ProviderSettingsAction::SelectProvider(None)))
+                .child(
+                    div()
+                        .text_size(px(type_scale::UI))
+                        .font_weight(if all_selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(rgb(palette.fg))
+                        .child(lang.text("전체 프로바이더", "All providers")),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(lang_format!(lang, "{}개", "{}", state.accounts.len())),
+                ),
+        );
+    }
+    for (idx, item) in provider_rows_all.iter().enumerate() {
+        let norm_id = state
+            .registry
+            .normalize_or_raw(&item.id)
+            .to_ascii_lowercase();
+        let is_selected = selected_provider_key.as_deref() == Some(norm_id.as_str());
+        let acct_count = state
+            .accounts
+            .iter()
+            .filter(|entry| {
+                state
+                    .registry
+                    .normalize_or_raw(&entry.account.provider_kind)
+                    .eq_ignore_ascii_case(&norm_id)
+            })
+            .count();
+        let version_label = state
+            .cli_updates
+            .get(&item.id)
+            .and_then(|s| s.current_version.as_deref())
+            .map(|v| {
+                if v.starts_with('v') {
+                    v.to_string()
+                } else {
+                    format!("v{v}")
+                }
+            });
+        let select_cb = on_action.clone();
+        let select_id = item.id.clone();
+        provider_rail = provider_rail.child(
+            div()
+                .id(("provider-rail-item", idx))
+                .w_full()
+                .px(px(space::S2_5U))
+                .py(px(space::S2U))
+                .rounded(px(radius::MD))
+                .cursor_pointer()
+                .bg(if is_selected {
+                    rgba(palette.sel)
+                } else {
+                    crate::theme::transparent()
+                })
+                .hover(|s| s.bg(rgba(palette.hov)))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .on_click(move |_, _, _| {
+                    select_cb(ProviderSettingsAction::SelectProvider(Some(
+                        select_id.clone(),
+                    )))
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S2U))
+                        .child(crate::icons::provider_mark(
+                            &item.id,
+                            crate::theme::component_size::ICON_MD,
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(type_scale::UI))
+                                        .font_weight(if is_selected {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(rgb(palette.fg))
+                                        .child(item.display_name.clone()),
+                                )
+                                .when_some(version_label, |col, ver| {
+                                    col.child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(type_scale::XS3))
+                                            .text_color(rgb(palette.fg4))
+                                            .child(ver),
+                                    )
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S1U))
+                        .child(div().size(px(space::S1_5U)).rounded_full().bg(rgb(
+                            if item.is_disabled {
+                                palette.fg4
+                            } else if item.needs_login {
+                                palette.needs
+                            } else {
+                                palette.done
+                            },
+                        )))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(lang_format!(lang, "{acct_count}개", "{acct_count}")),
+                        ),
+                ),
+        );
+    }
+    let add_provider_cb = on_action;
+    provider_rail = provider_rail.child(
+        div()
+            .id("provider-rail-add")
+            .mt(px(space::S2U))
+            .w_full()
+            .px(px(space::S2_5U))
+            .py(px(space::S1_5U))
+            .rounded(px(radius::MD))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgba(palette.hov)))
+            .flex()
+            .items_center()
+            .gap(px(space::S1_5U))
+            .text_size(px(type_scale::UI))
+            .text_color(rgb(palette.fg2))
+            .on_click(move |_, _, _| add_provider_cb(ProviderSettingsAction::OpenSetup))
+            .child("+")
+            .child(lang.text("프로바이더 추가", "Add provider")),
+    );
+
+    let accounts_detail_col = div()
+        .min_w(px(dim::legacy::D260))
+        .flex_1()
+        .flex()
+        .flex_col()
+        .gap(px(space::S3_5U))
+        .when(state.show_accounts(), |d| d.child(accounts_card))
+        .child(providers_card);
+
+    let accounts_split = if provider_rows_all.len() > 1 {
+        div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_start()
+            .gap(px(space::S4U))
+            .child(provider_rail)
+            .child(accounts_detail_col)
+    } else {
+        accounts_detail_col
+    };
 
     div()
         .w_full()
@@ -4106,8 +4384,7 @@ fn render_provider_accounts_settings_observed_internal(
             d.child(cli_updates_tab)
         })
         .when(state.active_tab == ProviderSettingsTab::Accounts, |d| {
-            d.when(state.show_accounts(), |d| d.child(accounts_card))
-                .child(providers_card)
+            d.child(accounts_split)
         })
 }
 
@@ -4973,12 +5250,14 @@ mod tests {
                     display_name: "Claude".to_string(),
                     capabilities: Value::Null,
                     models: vec![json!({ "id": "opus" })],
+                    dropped_models: None,
                 },
                 ProviderInfo {
                     id: "codex".to_string(),
                     display_name: "Codex".to_string(),
                     capabilities: Value::Null,
                     models: Vec::new(),
+                    dropped_models: None,
                 },
             ],
             accounts: vec![
@@ -6282,12 +6561,14 @@ exit 1
                     display_name: "Claude".to_string(),
                     capabilities: Default::default(),
                     models: Vec::new(),
+                    dropped_models: None,
                 },
                 ProviderInfo {
                     id: "codex".to_string(),
                     display_name: "Codex".to_string(),
                     capabilities: Default::default(),
                     models: Vec::new(),
+                    dropped_models: None,
                 },
             ],
             ..Default::default()
@@ -6345,6 +6626,17 @@ exit 1
         state.apply_cli_update_loaded("claude".to_string(), Ok(status), true);
         assert!(state.cli_update_pending_confirm.is_none());
         assert!(!state.cli_update_errors.contains_key("claude"));
+
+        state
+            .cli_auto_update_errors
+            .insert("claude".to_string(), "저장 실패: offline".to_string());
+        assert!(!state.cli_update_errors.contains_key("claude"));
+        state.cli_update_pending_confirm = Some("claude".to_string());
+        state.cli_auto_update_pending_consent = Some("claude".to_string());
+        state.set_server_connected(false);
+        assert!(!state.server_connected);
+        assert!(state.cli_update_pending_confirm.is_none());
+        assert!(state.cli_auto_update_pending_consent.is_none());
     }
 
     #[test]
@@ -6816,12 +7108,14 @@ exit 1
                     display_name: "Acme AI".to_string(),
                     capabilities: Default::default(),
                     models: Vec::new(),
+                    dropped_models: None,
                 },
                 ProviderInfo {
                     id: "unregistered".to_string(),
                     display_name: "Unregistered".to_string(),
                     capabilities: Default::default(),
                     models: Vec::new(),
+                    dropped_models: None,
                 },
             ],
             ..Default::default()

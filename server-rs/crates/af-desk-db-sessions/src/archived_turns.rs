@@ -39,6 +39,7 @@ pub fn end_running_turns_on_conn(
         return Ok(0);
     }
     finalize_aborted_subagents_on_conn(conn, Some(session_id), now, get_inbox)?;
+    crate::pm_swarm::work::clear_session_work_request_turn_flags_on_conn(conn, session_id)?;
     for (turn_id, thread_id) in &ended {
         append_event_on_conn(
             conn,

@@ -15,7 +15,8 @@ use af_desk_db_core::DbError;
 use af_desk_db_core::models::SessionRecord;
 use af_desk_db_core::{MAINTENANCE_BATCH_ROWS, append_event_on_conn, now_millis, with_write_tx};
 
-const SESSION_OWNED_TABLES: [&str; 27] = [
+const SESSION_OWNED_TABLES: [&str; 28] = [
+    "session_context_handoffs",
     "session_schedules",
     "session_schedule_drafts",
     "session_schedule_requests",
@@ -53,7 +54,8 @@ const SESSION_BACKGROUND_TABLES: [&str; 5] = [
     "approved_recall_injections",
 ];
 
-const SESSION_FLAG_NAMES: [&str; 11] = [
+const SESSION_FLAG_NAMES: [&str; 12] = [
+    "context_handoff_note",
     "session_resume_account",
     "session_resume_anchor",
     "session_account_reseed",
@@ -67,7 +69,7 @@ const SESSION_FLAG_NAMES: [&str; 11] = [
     "pm_delegation_isolated_v1",
 ];
 
-const SESSION_SCOPED_FLAG_NAMES: [&str; 8] = [
+const SESSION_SCOPED_FLAG_NAMES: [&str; 9] = [
     "session_login",
     "bot_turn_login",
     "home_bound_turn",
@@ -76,6 +78,7 @@ const SESSION_SCOPED_FLAG_NAMES: [&str; 8] = [
     "recovery_source_turn",
     "queued_msg_artifacts",
     "usage_open_turn",
+    crate::pm_swarm::work::WORK_REQUEST_TURN_FLAG_NAME,
 ];
 
 const PERMISSION_START_META_KEYS: [&str; 7] = [

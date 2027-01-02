@@ -85,8 +85,7 @@ use crate::model_picker::{
     ModelPickerPopover, ModelSelection, PermissionFooter, PickerProvider, ResolvedModelSelection,
     format_picker_trigger_label_for_lang, normalize_selection,
     render_model_picker_anchored_overlay, render_model_picker_fallback_overlay,
-    render_model_picker_popover_full,
-    render_sized_model_picker_trigger_with_options,
+    render_model_picker_popover_full, render_sized_model_picker_trigger_with_options,
 };
 use crate::selectable_text::{
     ChatTextSelection, ContextMenuAction, ContextMenuTarget, SelectableLinkClickHandler,
@@ -2552,6 +2551,19 @@ impl FollowupSuggestionState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextHandoffHopRecord {
+    pub provider_id: String,
+    pub account_badge: Option<String>,
+    pub model_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextHandoffFailureRecord {
+    pub target_label: String,
+    pub retry_selection: ModelSelection,
+}
+
 #[derive(Debug, Default)]
 struct SessionFailoverNotices {
     by_session: HashMap<String, (String, bool)>,
@@ -2779,6 +2791,9 @@ pub struct ThreadPane {
     pub(crate) af_bound_session: Option<String>,
     inbox_notice: Option<&'static str>,
     failover_notices: SessionFailoverNotices,
+    context_handoff_chains: HashMap<String, Vec<ContextHandoffHopRecord>>,
+    context_handoff_failures: HashMap<String, ContextHandoffFailureRecord>,
+    on_open_install_origin_recovery: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) archive_project_id: Option<String>,
     pub items: Vec<ThreadItemView>,
     pub selected_item_id: Option<String>,
@@ -3176,6 +3191,9 @@ impl ThreadPane {
             af_bound_session: None,
             inbox_notice: None,
             failover_notices: SessionFailoverNotices::default(),
+            context_handoff_chains: HashMap::new(),
+            context_handoff_failures: HashMap::new(),
+            on_open_install_origin_recovery: None,
             archive_project_id: None,
             items: Vec::new(),
             selected_item_id: None,
@@ -5716,11 +5734,7 @@ impl ThreadPane {
         }
     }
 
-    pub fn keep_resumable_session(
-        &mut self,
-        entry: ResumableSessionEntry,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn keep_resumable_session(&mut self, entry: ResumableSessionEntry, cx: &mut Context<Self>) {
         if self.recovery.keep_for_open_chat(entry) {
             cx.notify();
         }
@@ -5848,6 +5862,73 @@ impl ThreadPane {
         self.failover_notices.clear_all();
     }
 
+    pub fn set_on_open_install_origin_recovery(&mut self, handler: Arc<dyn Fn() + Send + Sync>) {
+        self.on_open_install_origin_recovery = Some(handler);
+    }
+
+    pub(super) fn open_install_origin_recovery(&self, _cx: &mut Context<Self>) {
+        if let Some(handler) = self.on_open_install_origin_recovery.clone() {
+            handler();
+        }
+    }
+
+    pub fn record_context_handoff_hop(
+        &mut self,
+        session_id: &str,
+        from: ContextHandoffHopRecord,
+        to: ContextHandoffHopRecord,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_handoff_failures.remove(session_id);
+        let chain = self
+            .context_handoff_chains
+            .entry(session_id.to_string())
+            .or_default();
+        if chain.is_empty() {
+            chain.push(from);
+        } else if chain.last() != Some(&from) {
+            chain.push(from);
+        }
+        if chain.last() != Some(&to) {
+            chain.push(to);
+        }
+        if chain.len() > 6 {
+            let excess = chain.len() - 6;
+            chain.drain(..excess);
+        }
+        if self.session_id.as_deref() == Some(session_id) {
+            cx.notify();
+        }
+    }
+
+    pub fn record_context_handoff_failure(
+        &mut self,
+        session_id: &str,
+        target_label: String,
+        retry_selection: ModelSelection,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_handoff_failures.insert(
+            session_id.to_string(),
+            ContextHandoffFailureRecord {
+                target_label,
+                retry_selection,
+            },
+        );
+        if self.session_id.as_deref() == Some(session_id) {
+            cx.notify();
+        }
+    }
+
+    pub fn clear_context_handoff_failure(&mut self, session_id: &str) {
+        self.context_handoff_failures.remove(session_id);
+    }
+
+    pub fn clear_all_context_handoffs(&mut self) {
+        self.context_handoff_chains.clear();
+        self.context_handoff_failures.clear();
+    }
+
     pub fn set_inbox_notice(&mut self, notice: Option<&'static str>, cx: &mut Context<Self>) {
         if self.inbox_notice != notice {
             self.inbox_notice = notice;
@@ -5858,6 +5939,7 @@ impl ThreadPane {
     pub fn clear_tool_approvals_and_queue_on_disconnect(&mut self) {
         self.tool_approvals.clear_for_disconnect();
         self.inbox_notice = None;
+        self.context_handoff_failures.clear();
         self.cancel_queue_edit();
         self.clear_queue_state();
         self.wipe_session_html();
@@ -6428,14 +6510,14 @@ impl ThreadPane {
     pub(crate) fn finish_side_chat_success(&mut self, clear_draft: bool, cx: &mut Context<Self>) {
         self.side_chat_submitting = false;
         self.pending_side_chat_child = None;
-        let clear_follow_up = self
-            .pending_question_follow_up_clear
-            .take()
-            .is_some_and(|(parent, sent_text)| {
-                self.session_id.as_deref() == Some(parent.as_str())
-                    && self.composer.text() == sent_text
-                    && self.pending_attachments.is_empty()
-            });
+        let clear_follow_up =
+            self.pending_question_follow_up_clear
+                .take()
+                .is_some_and(|(parent, sent_text)| {
+                    self.session_id.as_deref() == Some(parent.as_str())
+                        && self.composer.text() == sent_text
+                        && self.pending_attachments.is_empty()
+                });
         if clear_draft || clear_follow_up {
             self.composer.clear();
             self.composer_scroll_y = px(0.0);
@@ -7323,11 +7405,13 @@ impl ThreadPane {
         picker_accounts: Vec<crate::model_picker::PickerAccountOption>,
         cx: &mut Context<Self>,
     ) {
-        let id_changed = self.active_account_indicator.as_ref().map(|i| {
-            (i.provider_id.as_str(), i.account_id.as_deref())
-        }) != indicator
+        let id_changed = self
+            .active_account_indicator
             .as_ref()
-            .map(|i| (i.provider_id.as_str(), i.account_id.as_deref()));
+            .map(|i| (i.provider_id.as_str(), i.account_id.as_deref()))
+            != indicator
+                .as_ref()
+                .map(|i| (i.provider_id.as_str(), i.account_id.as_deref()));
         let indicator_changed = self.active_account_indicator != indicator;
         let list_changed = self.picker_account_options != picker_accounts;
         if !self.model_picker_account_interactive() {
@@ -9291,9 +9375,9 @@ impl ThreadPane {
                     return;
                 }
                 let sid = self.session_id.clone().unwrap_or_default();
-                let client_message_id = self
-                    .question_dock
-                    .a2ui_client_message_id(&sid, &message_id, &block_id, &text);
+                let client_message_id =
+                    self.question_dock
+                        .a2ui_client_message_id(&sid, &message_id, &block_id, &text);
                 self.question_dock.begin_a2ui_submit(
                     &sid,
                     &message_id,
@@ -9429,9 +9513,7 @@ impl ThreadPane {
                 };
                 self.last_a2ui_submit = Some(pending.clone());
                 cx.notify();
-                if let Some(send_id) =
-                    self.submit_a2ui_reply(label, Some(client_message_id), cx)
-                {
+                if let Some(send_id) = self.submit_a2ui_reply(label, Some(client_message_id), cx) {
                     self.in_flight_a2ui_inline.insert(send_id, pending);
                 } else {
                     self.last_a2ui_submit = None;
@@ -9602,7 +9684,8 @@ impl ThreadPane {
             .iter()
             .filter(|(k, o)| {
                 k.session_id() == session_id
-                    && o.check_state == crate::ui_components::nara::QuestionCheckFirstState::Checking
+                    && o.check_state
+                        == crate::ui_components::nara::QuestionCheckFirstState::Checking
                     && thread_gen.is_none_or(|g| o.min_thread_gen.is_some_and(|min_g| g >= min_g))
             })
             .map(|(k, o)| (k.clone(), o.generation))
@@ -9617,9 +9700,9 @@ impl ThreadPane {
             )
         };
         for (key, generation) in targets {
-            let _ = self
-                .question_dock
-                .finish_outcome_check_error(&key, generation, message.clone());
+            let _ =
+                self.question_dock
+                    .finish_outcome_check_error(&key, generation, message.clone());
         }
     }
 
@@ -9635,8 +9718,7 @@ impl ThreadPane {
                 Chat::Existing(s) if s.as_ref() == session_id
             );
             let is_unknown = matches!(entry.failure, Some(SendFailure::Unknown));
-            let text_match = sent_text
-                .is_some_and(|t| entry.intent.content.text.as_ref() == t)
+            let text_match = sent_text.is_some_and(|t| entry.intent.content.text.as_ref() == t)
                 || payload.is_some_and(|p| {
                     crate::ui_components::nara::matches_a2ui_express_reply(
                         p,
@@ -10435,7 +10517,9 @@ impl ThreadPane {
                 .question_dock
                 .pending_a2ui_submit
                 .as_ref()
-                .is_some_and(|p| p.payload.key == pending.payload.key && p.sent_text == pending.sent_text)
+                .is_some_and(|p| {
+                    p.payload.key == pending.payload.key && p.sent_text == pending.sent_text
+                })
             {
                 self.question_dock.pending_a2ui_submit = None;
             }
@@ -10509,11 +10593,11 @@ impl ThreadPane {
         }
         if let Some(done) = self.in_flight_a2ui_inline.remove(&id) {
             handled = true;
-            if self
-                .last_a2ui_submit
-                .as_ref()
-                .is_some_and(|p| p.scope == done.scope && p.block_id == done.block_id && p.sent_text == done.sent_text)
-            {
+            if self.last_a2ui_submit.as_ref().is_some_and(|p| {
+                p.scope == done.scope
+                    && p.block_id == done.block_id
+                    && p.sent_text == done.sent_text
+            }) {
                 self.last_a2ui_submit = None;
             }
             if failed {
@@ -10610,7 +10694,10 @@ impl ThreadPane {
         if let Some(intent) = &active {
             if failed {
                 let failure_is_unknown = matches!(
-                    self.outbox.entries.get(&id).and_then(|e| e.failure.as_ref()),
+                    self.outbox
+                        .entries
+                        .get(&id)
+                        .and_then(|e| e.failure.as_ref()),
                     Some(SendFailure::Unknown)
                 );
                 if was_queued_send {
@@ -16680,6 +16767,102 @@ impl Render for ThreadPane {
             );
         }
 
+        if let Some(sid) = self.session_id.clone() {
+            let lang = self.display_lang;
+            if let Some(failure) = self.context_handoff_failures.get(&sid).cloned() {
+                let sid_cancel = sid.clone();
+                let sid_retry = sid.clone();
+                let retry_sel = failure.retry_selection.clone();
+                let actions = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S3U))
+                    .child(
+                        div()
+                            .id("thread-context-handoff-cancel")
+                            .tab_index(0)
+                            .cursor_pointer()
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg2))
+                            .hover(|s| s.text_color(rgb(palette.fg)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.clear_context_handoff_failure(&sid_cancel);
+                                cx.notify();
+                            }))
+                            .child(lang.text("변경 취소", "Cancel change")),
+                    )
+                    .child(
+                        div()
+                            .id("thread-context-handoff-retry")
+                            .tab_index(0)
+                            .cursor_pointer()
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.running))
+                            .hover(|s| s.text_color(rgb(palette.fg)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.clear_context_handoff_failure(&sid_retry);
+                                if let Some(cb) = this.model_picker.on_change_model.clone() {
+                                    cb(Some(sid_retry.clone()), retry_sel.clone());
+                                }
+                                cx.notify();
+                            }))
+                            .child(lang.text("다시 시도", "Try again")),
+                    )
+                    .into_any_element();
+                root = root.child(
+                    centered_reading_row(
+                        div()
+                            .id("thread-context-handoff-bar")
+                            .mb(px(space::S1_5U))
+                            .child(crate::ui_components::nara::nara_context_handoff(
+                                crate::ui_components::nara::NaraContextHandoffState::ModelSwitchFailed {
+                                    target_label: failure.target_label,
+                                },
+                                lang,
+                                palette,
+                                Some(actions),
+                            )),
+                    )
+                    .flex_shrink_0(),
+                );
+            } else if let Some(chain) = self.context_handoff_chains.get(&sid)
+                && chain.len() >= 2
+            {
+                let mut hops: Vec<crate::ui_components::nara::NaraContextHandoffHop> = chain
+                    .iter()
+                    .map(|hop| crate::ui_components::nara::NaraContextHandoffHop {
+                        provider_id: hop.provider_id.clone(),
+                        account_badge: hop.account_badge.clone(),
+                        model_label: hop.model_label.clone(),
+                        logo: Some(
+                            crate::icons::provider_mark(&hop.provider_id, component_size::ICON_SM)
+                                .into_any_element(),
+                        ),
+                    })
+                    .collect();
+                let target = hops.pop();
+                root = root.child(
+                    centered_reading_row(
+                        div()
+                            .id("thread-context-handoff-bar")
+                            .mb(px(space::S1_5U))
+                            .child(crate::ui_components::nara::nara_context_handoff(
+                                crate::ui_components::nara::NaraContextHandoffState::Chain {
+                                    sources: hops,
+                                    target,
+                                },
+                                lang,
+                                palette,
+                                None,
+                            )),
+                    )
+                    .flex_shrink_0(),
+                );
+            }
+        }
+
         if let Some((failover_line, failover_exhausted)) = self.active_failover_notice() {
             let line = failover_line.to_string();
             let icon_color = if failover_exhausted {
@@ -17387,45 +17570,50 @@ impl Render for ThreadPane {
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .child(crate::ui_components::nara::render_question_dock_with_outcome(
-                    crate::ui_components::nara::QuestionDockRenderProps {
-                        payload: &payload,
-                        draft: &draft,
-                        lock,
-                        is_submitting,
-                        window_height,
-                        show_numeric_shortcuts: true,
-                        scroll_handle: &scroll_handle,
-                        card_focus_handle: Some(&card_focus),
-                        input_focus_handle: Some(&focus_well),
-                        composer_input_slot: well_slot,
-                        callbacks: crate::ui_components::nara::QuestionDockCallbacks {
-                            on_toggle_option: Arc::new(move |option_id| {
-                                let _ = tx_toggle.try_send(
-                                    A2UiThreadAction::QuestionDockToggleOption { option_id },
-                                );
-                            }),
-                            on_step: Arc::new(move |delta| {
-                                let _ =
-                                    tx_step.try_send(A2UiThreadAction::QuestionDockStep { delta });
-                            }),
-                            on_toggle_collapse: Arc::new(move || {
-                                let _ = tx_collapse
-                                    .try_send(A2UiThreadAction::QuestionDockToggleCollapse);
-                            }),
-                            on_submit: Arc::new(move || {
-                                let _ = tx_submit.try_send(A2UiThreadAction::QuestionDockSubmit);
-                            }),
-                            on_stop: payload.turn_active.then(|| {
-                                Arc::new(move || {
-                                    let _ = tx_stop.try_send(A2UiThreadAction::QuestionDockStop);
-                                }) as Arc<dyn Fn() + Send + Sync>
-                            }),
+                .child(
+                    crate::ui_components::nara::render_question_dock_with_outcome(
+                        crate::ui_components::nara::QuestionDockRenderProps {
+                            payload: &payload,
+                            draft: &draft,
+                            lock,
+                            is_submitting,
+                            window_height,
+                            show_numeric_shortcuts: true,
+                            scroll_handle: &scroll_handle,
+                            card_focus_handle: Some(&card_focus),
+                            input_focus_handle: Some(&focus_well),
+                            composer_input_slot: well_slot,
+                            callbacks: crate::ui_components::nara::QuestionDockCallbacks {
+                                on_toggle_option: Arc::new(move |option_id| {
+                                    let _ = tx_toggle.try_send(
+                                        A2UiThreadAction::QuestionDockToggleOption { option_id },
+                                    );
+                                }),
+                                on_step: Arc::new(move |delta| {
+                                    let _ = tx_step
+                                        .try_send(A2UiThreadAction::QuestionDockStep { delta });
+                                }),
+                                on_toggle_collapse: Arc::new(move || {
+                                    let _ = tx_collapse
+                                        .try_send(A2UiThreadAction::QuestionDockToggleCollapse);
+                                }),
+                                on_submit: Arc::new(move || {
+                                    let _ =
+                                        tx_submit.try_send(A2UiThreadAction::QuestionDockSubmit);
+                                }),
+                                on_stop: payload.turn_active.then(|| {
+                                    Arc::new(move || {
+                                        let _ =
+                                            tx_stop.try_send(A2UiThreadAction::QuestionDockStop);
+                                    })
+                                        as Arc<dyn Fn() + Send + Sync>
+                                }),
+                            },
+                            palette,
                         },
-                        palette,
-                    },
-                    outcome_props,
-                ));
+                        outcome_props,
+                    ),
+                );
             if stack_both_cards {
                 (
                     normal_composer_card,
@@ -23330,9 +23518,7 @@ impl ThreadTurnProgressTracker {
         let trimmed_label = label.trim();
         if !trimmed_label.is_empty() {
             self.phase_label = Some(trimmed_label.to_string());
-            if !heartbeat
-                && trimmed_label != "응답 생성 중…"
-                && !self.is_waiting_workspace()
+            if !heartbeat && trimmed_label != "응답 생성 중…" && !self.is_waiting_workspace()
             {
                 let (_, step_kind) =
                     classify_progress_step(trimmed_label, self.progress_phase.as_deref());
@@ -25754,6 +25940,7 @@ mod tests {
                     default_effort: Some("medium".to_string()),
                     is_default: true,
                 }],
+                dropped_models: Default::default(),
             },
             PickerProvider {
                 id: "codex".to_string(),
@@ -25771,6 +25958,7 @@ mod tests {
                     default_effort: Some("medium".to_string()),
                     is_default: true,
                 }],
+                dropped_models: Default::default(),
             },
             PickerProvider {
                 id: "agy".to_string(),
@@ -25788,6 +25976,7 @@ mod tests {
                     default_effort: None,
                     is_default: true,
                 }],
+                dropped_models: Default::default(),
             },
         ]
     }
@@ -26013,6 +26202,7 @@ mod tests {
                     description: None,
                 }],
             }],
+            dropped_models: Default::default(),
         }];
 
         controller.scope = PickerScope::Session("s-a".to_string());
@@ -29878,7 +30068,9 @@ mod tests {
                 true,
                 crate::ui_components::nara::NaraDisplayLang::Ko
             )
-            .contains("[검사 명령 통과]\n검사 명령 통과 — 자동 반환 0/3회 · 자동 턴 0회\n동작 확인 안 됨")
+            .contains(
+                "[검사 명령 통과]\n검사 명령 통과 — 자동 반환 0/3회 · 자동 턴 0회\n동작 확인 안 됨"
+            )
         );
     }
 

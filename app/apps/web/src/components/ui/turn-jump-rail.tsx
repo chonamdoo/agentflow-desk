@@ -51,8 +51,12 @@ function isEditableTarget(node: EventTarget | Node | null): boolean {
   return attr !== null && attr.toLowerCase() !== "false";
 }
 
+const NARROW_WEB_MIN_WIDTH = 768;
+
 function isTouchOnlyDevice(): boolean {
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
+  if (typeof window === "undefined") return false;
+  if (window.innerWidth > 0 && window.innerWidth < NARROW_WEB_MIN_WIDTH) return true;
+  if (typeof window.matchMedia !== "function") return false;
   return window.matchMedia(TOUCH_ONLY_QUERY).matches;
 }
 

@@ -1034,149 +1034,155 @@ export function LiveSurfaceMirrorPanel({
           </div>
         )}
 
-        <fieldset
-          data-testid="live-surface-toolbar"
-          aria-label="실행 화면 조작"
+        <div
           className={cn(
-            "flex min-w-0 shrink-0 flex-nowrap items-center justify-center gap-1 overflow-x-auto border-t border-[var(--line)] bg-[var(--s1)] px-2 py-1.5",
-            isFullscreen && "bg-[var(--bg)] pb-[max(0.5rem,env(safe-area-inset-bottom))]",
+            "flex min-w-0 shrink-0 justify-center px-2 py-2",
+            isFullscreen
+              ? "bg-[var(--bg)] pb-[max(0.5rem,env(safe-area-inset-bottom))]"
+              : "bg-[var(--s2)]",
           )}
         >
-          {showBackButton && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              data-testid="live-surface-key-back"
-              aria-label="뒤로"
-              title={isUserControlling ? "뒤로" : "넘겨받은 뒤 조작할 수 있어요"}
-              disabled={!canOperateKeys}
-              className="size-11 shrink-0 rounded-[var(--r-md)] text-[var(--fg2)] hover:text-[var(--fg)] md:size-9"
-              onClick={() => {
-                setMenuMode("none");
-                onKey("back");
-              }}
-            >
-              <ArrowLeft className="size-[18px]" />
-            </Button>
-          )}
-          {showHomeButton && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              data-testid="live-surface-key-home"
-              aria-label="기기 홈"
-              title={isUserControlling ? "기기 홈" : "넘겨받은 뒤 조작할 수 있어요"}
-              disabled={!canOperateKeys}
-              className="size-11 shrink-0 rounded-[var(--r-md)] text-[var(--fg2)] hover:text-[var(--fg)] md:size-9"
-              onClick={() => {
-                setMenuMode("none");
-                onKey("home");
-              }}
-            >
-              <Home className="size-[18px]" />
-            </Button>
-          )}
-          {hasNavGroup && hasToolGroup && (
-            <span aria-hidden="true" className="mx-1 h-5 w-px shrink-0 bg-[var(--line)]" />
-          )}
-          {showTextButton && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              data-testid="live-surface-text-toggle"
-              aria-label="글 입력"
-              aria-pressed={textBarOpen}
-              title="글 입력"
-              className={cn(
-                "size-11 shrink-0 rounded-[var(--r-md)] text-[var(--fg2)] hover:text-[var(--fg)] md:size-9",
-                textBarOpen && "bg-[var(--sel)] text-[var(--fg)]",
-              )}
-              onClick={() => {
-                const nextOpen = !textBarOpen;
-                setTextBarOpen(nextOpen);
-                setTextNotice(null);
-                setMenuMode("none");
-                if (nextOpen && !isUserControlling) onClaimControl();
-              }}
-            >
-              <Keyboard className="size-[18px]" />
-            </Button>
-          )}
-          {canCapture && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              data-testid="live-surface-capture"
-              aria-label="화면 캡처"
-              title="화면 캡처"
-              className="size-11 shrink-0 rounded-[var(--r-md)] text-[var(--fg2)] hover:text-[var(--fg)] md:size-9"
-              onClick={() => {
-                if (snapshot.frameUrl && onCapture) {
-                  onCapture(snapshot.frameUrl);
-                }
-                setMenuMode("none");
-              }}
-            >
-              <Camera className="size-[18px]" />
-            </Button>
-          )}
-          {(hasNavGroup || hasToolGroup) && (
-            <span aria-hidden="true" className="mx-1 h-5 w-px shrink-0 bg-[var(--line)]" />
-          )}
-          {canToggleExpand && (
-            <Button
-              ref={expandBtnRef}
-              type="button"
-              variant="ghost"
-              size="icon"
-              data-testid="live-surface-expand"
-              aria-label={expanded ? "옆에 붙이기" : "크게 보기"}
-              aria-pressed={expanded}
-              title={expanded ? "옆에 붙이기" : "크게 보기"}
-              className={cn(
-                "size-11 shrink-0 rounded-[var(--r-md)] text-[var(--fg2)] hover:text-[var(--fg)] md:size-9",
-                expanded && "bg-[var(--sel)] text-[var(--fg)]",
-              )}
-              onClick={() => {
-                setMenuMode("none");
-                onToggleExpand?.();
-              }}
-            >
-              {expanded ? (
-                <Minimize2 className="size-[18px]" />
-              ) : (
-                <Maximize2 className="size-[18px]" />
-              )}
-            </Button>
-          )}
-          <Button
-            ref={moreBtnRef}
-            type="button"
-            variant="ghost"
-            size="icon"
-            data-testid="live-surface-more"
-            aria-label="더보기"
-            aria-expanded={menuMode !== "none" && menuOpenedFrom === "more"}
-            title="더보기"
-            className={cn(
-              "size-11 shrink-0 rounded-[var(--r-md)] text-[var(--fg2)] hover:text-[var(--fg)] md:size-9",
-              menuMode !== "none" &&
-                menuOpenedFrom === "more" &&
-                "bg-[var(--sel)] text-[var(--fg)]",
-            )}
-            onClick={() => {
-              setPowerOffConfirmOpen(false);
-              setMenuOpenedFrom("more");
-              setMenuMode((m) => (m !== "none" && menuOpenedFrom === "more" ? "none" : "more"));
-            }}
+          <fieldset
+            data-testid="live-surface-toolbar"
+            aria-label="실행 화면 조작"
+            className="inline-flex max-w-full min-w-0 flex-nowrap items-center justify-center gap-0.5 overflow-x-auto rounded-[var(--r-pill)] bg-[var(--s1)] px-1.5 py-1 shadow-[inset_0_0_0_1px_var(--line),var(--lift-1)]"
           >
-            <MoreHorizontal className="size-[18px]" />
-          </Button>
-        </fieldset>
+            {showBackButton && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                data-testid="live-surface-key-back"
+                aria-label="뒤로"
+                title={isUserControlling ? "뒤로" : "넘겨받은 뒤 조작할 수 있어요"}
+                disabled={!canOperateKeys}
+                className="size-11 shrink-0 rounded-full text-[var(--fg2)] hover:text-[var(--fg)] md:size-9"
+                onClick={() => {
+                  setMenuMode("none");
+                  onKey("back");
+                }}
+              >
+                <ArrowLeft className="size-[18px]" />
+              </Button>
+            )}
+            {showHomeButton && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                data-testid="live-surface-key-home"
+                aria-label="기기 홈"
+                title={isUserControlling ? "기기 홈" : "넘겨받은 뒤 조작할 수 있어요"}
+                disabled={!canOperateKeys}
+                className="size-11 shrink-0 rounded-full text-[var(--fg2)] hover:text-[var(--fg)] md:size-9"
+                onClick={() => {
+                  setMenuMode("none");
+                  onKey("home");
+                }}
+              >
+                <Home className="size-[18px]" />
+              </Button>
+            )}
+            {hasNavGroup && hasToolGroup && (
+              <span aria-hidden="true" className="mx-1 h-5 w-px shrink-0 bg-[var(--line)]" />
+            )}
+            {showTextButton && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                data-testid="live-surface-text-toggle"
+                aria-label="글 입력"
+                aria-pressed={textBarOpen}
+                title="글 입력"
+                className={cn(
+                  "size-11 shrink-0 rounded-full text-[var(--fg2)] hover:text-[var(--fg)] md:size-9",
+                  textBarOpen && "bg-[var(--sel)] text-[var(--fg)]",
+                )}
+                onClick={() => {
+                  const nextOpen = !textBarOpen;
+                  setTextBarOpen(nextOpen);
+                  setTextNotice(null);
+                  setMenuMode("none");
+                  if (nextOpen && !isUserControlling) onClaimControl();
+                }}
+              >
+                <Keyboard className="size-[18px]" />
+              </Button>
+            )}
+            {canCapture && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                data-testid="live-surface-capture"
+                aria-label="화면 캡처"
+                title="화면 캡처"
+                className="size-11 shrink-0 rounded-full text-[var(--fg2)] hover:text-[var(--fg)] md:size-9"
+                onClick={() => {
+                  if (snapshot.frameUrl && onCapture) {
+                    onCapture(snapshot.frameUrl);
+                  }
+                  setMenuMode("none");
+                }}
+              >
+                <Camera className="size-[18px]" />
+              </Button>
+            )}
+            {(hasNavGroup || hasToolGroup) && (
+              <span aria-hidden="true" className="mx-1 h-5 w-px shrink-0 bg-[var(--line)]" />
+            )}
+            {canToggleExpand && (
+              <Button
+                ref={expandBtnRef}
+                type="button"
+                variant="ghost"
+                size="icon"
+                data-testid="live-surface-expand"
+                aria-label={expanded ? "옆에 붙이기" : "크게 보기"}
+                aria-pressed={expanded}
+                title={expanded ? "옆에 붙이기" : "크게 보기"}
+                className={cn(
+                  "size-11 shrink-0 rounded-full text-[var(--fg2)] hover:text-[var(--fg)] md:size-9",
+                  expanded && "bg-[var(--sel)] text-[var(--fg)]",
+                )}
+                onClick={() => {
+                  setMenuMode("none");
+                  onToggleExpand?.();
+                }}
+              >
+                {expanded ? (
+                  <Minimize2 className="size-[18px]" />
+                ) : (
+                  <Maximize2 className="size-[18px]" />
+                )}
+              </Button>
+            )}
+            <Button
+              ref={moreBtnRef}
+              type="button"
+              variant="ghost"
+              size="icon"
+              data-testid="live-surface-more"
+              aria-label="더보기"
+              aria-expanded={menuMode !== "none" && menuOpenedFrom === "more"}
+              title="더보기"
+              className={cn(
+                "size-11 shrink-0 rounded-full text-[var(--fg2)] hover:text-[var(--fg)] md:size-9",
+                menuMode !== "none" &&
+                  menuOpenedFrom === "more" &&
+                  "bg-[var(--sel)] text-[var(--fg)]",
+              )}
+              onClick={() => {
+                setPowerOffConfirmOpen(false);
+                setMenuOpenedFrom("more");
+                setMenuMode((m) => (m !== "none" && menuOpenedFrom === "more" ? "none" : "more"));
+              }}
+            >
+              <MoreHorizontal className="size-[18px]" />
+            </Button>
+          </fieldset>
+        </div>
       </div>
 
       {menuMode !== "none" && (

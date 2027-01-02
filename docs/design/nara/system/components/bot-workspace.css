@@ -1,0 +1,189 @@
+.botTasks,
+.botFolderForm,
+.botWorkspace .otherbody {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: var(--s3u);
+  overflow-wrap: anywhere;
+}
+.botTasks {
+  padding: var(--s3u);
+  background: var(--s1);
+  border-radius: var(--r-lg);
+}
+.botTasks :is(.botBoardHead, .botBoardNotice) {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: var(--s2u);
+  text-align: start;
+}
+.botTasks .botBoardHead {
+  padding-inline: 0;
+  min-height: var(--hit, var(--in));
+  background: transparent;
+}
+.botTasks .botBoardNotice {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  font-size: var(--t2);
+  color: var(--fg2);
+}
+.botTasks .botFilters button {
+  flex: none;
+  max-width: 100%;
+  line-height: 1.4;
+  font-size: var(--t2);
+  padding: var(--s1u) var(--s2u);
+  min-height: var(--hit, var(--in));
+  color: var(--fg2);
+  border-radius: var(--r-md);
+  background: transparent;
+}
+.botTasks .botFilters button[aria-pressed=true] {
+  background: var(--sel);
+  color: var(--fg);
+}
+.botTasks .botFilters {
+  display:flex;
+  align-items:center;
+  gap: var(--s1u);
+  flex-wrap:wrap;
+}
+.botTasks .search,
+.botTasks .search input {
+  min-width: 0;
+  width: 100%;
+}
+.botTasks .search {
+  display: flex;
+  align-items: center;
+  gap: var(--s2u);
+  background: var(--s2);
+  border-radius: var(--r-md);
+  padding: var(--s1u) var(--s2u);
+}
+.botTasks .search input {
+  min-height: var(--in);
+  background: transparent;
+  font-size: var(--t2);
+}
+.botTasks .search svg,
+.botTasks .botBoardHead svg { flex: none; }
+.botTasks p {
+  color: var(--fg2);
+  font-size: var(--t2);
+  margin: 0;
+}
+.botTasks .textAction { align-self: flex-end; }
+.botTasks .botBoardList .row + .row {
+  border-top: 1px solid var(--line);
+}
+.botTasks .botBoardList button.row,
+.botWorkspace button.row {
+  width: 100%;
+  background: transparent;
+  text-align: start;
+  min-height: var(--hit, var(--in));
+  padding-block: var(--s2u);
+  font-size: var(--t3);
+}
+.botTasks .botBoardList .row:enabled:hover,
+.botWorkspace button.row:enabled:hover { background: var(--hov); }
+.botWorkspace .otherbody > *,
+.botWorkspace .otherbody > .botTasks > * { flex-shrink: 0; }
+dialog.botWorkspace {
+  width: min(420px, calc(100% - var(--s6u,24px)));
+  max-width: none;
+  max-height: calc(100% - var(--s6u,24px));
+  height: fit-content;
+  margin: auto;
+}
+dialog.botWorkspace .inside { max-height: calc(100dvh - var(--s6u,24px)); }
+dialog.botWorkspace .otherbody {
+  overflow-y: auto;
+  min-height: 0;
+  padding: var(--s3u) var(--s4u) var(--s4u);
+}
+dialog.botWorkspace .otherbody .botTasks {
+  background: transparent;
+  padding: 0;
+}
+.botFolderForm > label {
+  display: grid;
+  gap: var(--s2u);
+  font-size: var(--t3);
+}
+.botFolderForm input {
+  min-width: 0;
+  width: 100%;
+  min-height: var(--hit, var(--in));
+  padding: var(--s2u) var(--s3u);
+  background: var(--s2);
+  border-radius: var(--r-md);
+}
+@media (min-width: 860px) {
+  dialog.botWorkspace[data-case=settings] {
+    border-radius: 0;
+    margin: 0 0 0 auto;
+    height: 100%;
+    max-height: 100%;
+    width: min(37vw, var(--rail-width, 376px));
+  }
+  dialog.botWorkspace[data-case=settings] .inside {
+    height:100%;
+    max-height:100%;
+  }
+}
+
+.naraBotActive [data-bot-sample] .speaker > span.cut {
+  flex: 0 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.naraBotActive [data-bot-sample] .speaker > time {
+  flex: none;
+  white-space: nowrap;
+}
+.naraBotActive [data-bot-sample] .speaker {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: var(--s2u);
+  min-width: 0;
+}
+@media (max-width: 400px) {
+  .naraBotEvents[data-busy=true] {
+    flex-wrap: nowrap;
+    gap: var(--s1u);
+  }
+  .naraBotEvents[data-busy=true] > button {
+    flex: none;
+    white-space: nowrap;
+  }
+  .naraBotEvents[data-busy=true] .naraBotNotice {
+    min-width: 0;
+    flex: 1;
+  }
+}
+.botWorkspace :is(button[data-control], input:not([type=checkbox])),
+.botTasks :is(button[data-control], input:not([type=checkbox])) {
+  min-height: var(--control-hit, var(--sz-control-md));
+  min-width: min(100%, var(--control-hit, var(--sz-control-md)));
+}
+.botWorkspace .botTasks .row,
+.botTasks .botBoardList .row {
+  border-radius: 0;
+}
+.botTasks.unit .search {
+  margin-block: 0;
+}
+.botTasks.unit .search input {
+  padding-block: 0;
+  outline-offset: 0;
+  border: none;
+  box-shadow: none;
+}

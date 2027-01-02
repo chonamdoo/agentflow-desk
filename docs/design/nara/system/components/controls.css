@@ -1,0 +1,127 @@
+[data-control]:not([data-control=dialog], [data-control=sheet]):focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+[data-control-state="invalid"] { border-color: var(--red); }
+[data-control-state="busy"] { cursor: progress; }
+[data-control-state="disabled"] { cursor: not-allowed; }
+
+:is(.phone, .flowPhone, [data-surface="android"], [data-surface="web"]) { --control-hit: var(--sz-touch-android); }
+:is(.phone.ios, [data-surface="ios"], [data-touch="ios"] .flowPhone) { --control-hit: var(--sz-touch-ios); }
+input[data-fit="mark"] {
+  --mark: clamp(var(--sz-check-min), var(--sz-mark-normal), var(--sz-check-max));
+  width: var(--mark);
+  height: var(--mark);
+  min-width: var(--mark);
+  min-height: var(--mark);
+  max-width: var(--mark);
+  max-height: var(--mark);
+  accent-color: var(--blue);
+  flex: none;
+}
+:where(.flowPhone, .phone) label:has(input[data-fit="mark"]) {
+  min-height: var(--control-hit);
+  align-items: center;
+}
+.flowContent button[data-fit="action"],
+.dsButtonRow button[data-fit="action"] {
+  min-height: clamp(var(--sz-button-min), var(--control-height, var(--sz-control-md)), var(--sz-button-max));
+  overflow-wrap: anywhere;
+  max-inline-size: 100%;
+  padding-block: var(--s1u);
+}
+.flowContent :is(input, select)[data-fit="entry"] {
+  min-height: clamp(var(--sz-input-min), var(--control-height, var(--sz-input-min)), var(--sz-input-max));
+  max-width: 100%;
+  min-width: 0;
+}
+:is(.flowPhone, .phone) .flowContent [data-fit="action"],
+:is(.flowPhone, .phone) .flowContent [data-fit="entry"],
+:is(.flowPhone, .phone) .dsButtonRow [data-fit="action"] {
+  min-height: var(--control-hit);
+  min-width: min(100%, var(--control-hit));
+}
+:is(.phone, .flowPhone) [data-control="icon-button"]:not(.textAction) {
+  min-height: var(--control-hit);
+  min-width: var(--control-hit);
+}
+:is(.phone, .flowPhone) .row .select {
+  min-height: var(--control-hit);
+}
+.flowContent textarea[data-control="multiline"]:not([data-part="input"] *) {
+  min-height: var(--sz-input-max);
+  max-height: max(var(--sz-input-max), var(--sz-input-lines));
+  overflow-y: auto;
+}
+button[data-part="media-preview"] {
+  max-inline-size: min(100%, var(--sz-media-preview-width));
+  max-block-size: var(--sz-media-preview-height);
+  justify-self: center;
+  aspect-ratio: 2;
+}
+button[data-part="media-preview"] svg {
+  max-inline-size: 100%;
+  max-block-size: 100%;
+}
+
+label:has(> input:is([type="checkbox"], [type="radio"], [type="range"])),
+.mirInput input, .numBox input {
+  min-block-size: var(--control-hit, var(--sz-button-min));
+}
+label:has(> input:is([type="checkbox"], [type="radio"])) {
+  align-items: center;
+}
+:is(.flowContent, .unit, .bar, .pair) > a[href] {
+  display:inline-flex;
+  align-items:center;
+  min-block-size:var(--control-hit, var(--sz-button-min));
+  overflow-wrap:anywhere;
+  max-inline-size:100%;
+}
+.flowContent details > summary,
+.phone .origins summary {
+  align-content:center;
+  min-block-size:var(--control-hit,var(--sz-button-min));
+}
+:is(.phone,.flowPhone) label.search,
+:is(.phone,.flowPhone) label.replyWrite,
+.phone .naraPmChoices > label.naraPmChoiceRow {
+  min-block-size:var(--control-hit);
+}
+:is(.phone,.flowPhone) .naraAboutPanel :is(.b,.icon),
+.phone .naraPmSheet .naraPmSheetHead button,
+.phone :is(.planPanel,.htmlResult,.packRow,.proofActions,.mirDock) button,
+.flowPhone .flowContent :is(.bar,.unit,.releaseHead,.n4328-row-between) button:not(.switch,[data-part="input"] *) {
+  min-block-size:var(--control-hit);
+  min-inline-size:var(--control-hit);
+}
+.phone .mobileUsage .usageMode button {
+  min-block-size:var(--control-hit);
+  min-inline-size:var(--control-hit);
+  justify-content:center;
+}
+.phone .usageMode {
+  flex-wrap:wrap;
+}
+.phone .mobileUsage .bars {
+  overflow-x:auto;
+  overscroll-behavior-inline:contain;
+}
+.phone .mobileUsage .bars button {
+  min-inline-size:var(--control-hit);
+}
+:is(.phone,.flowPhone) .mirFrame .mirSample button,
+.mirFrame .mirTabs button {
+  min-block-size:var(--control-hit,var(--sz-button-min));
+  min-inline-size:var(--control-hit,var(--sz-button-min));
+}
+.mirFrame .mirSample:has(.mirTabs) {
+  padding-inline:clamp(0px,calc(50cqw - 1.5 * var(--control-hit,var(--sz-button-min)) - var(--s1u)),6cqw);
+}
+.mirFrame .mirTabs {
+  display:grid;
+  grid-template-columns:repeat(auto-fit,minmax(min(100%,var(--control-hit,var(--sz-button-min))),1fr));
+}
+.mirFrame:has(.mirSample) {
+  touch-action:pan-y;
+}

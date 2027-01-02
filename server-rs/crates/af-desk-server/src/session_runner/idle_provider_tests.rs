@@ -4,7 +4,7 @@ use std::sync::Arc;
 use af_desk_db::rusqlite::params;
 use af_desk_db::{DeskDb, RecordTurnUsageInput};
 
-use super::{SessionReseedReason, resolve_session_resume_decision};
+use super::{ResolvedSessionResume, SessionReseedReason, resolve_session_resume_decision};
 use crate::providers::SupportedProvider;
 
 const LAST_ACTIVITY: &str = "2026-12-22T10:00:00.000Z";
@@ -72,10 +72,14 @@ async fn decide(
         .expect("record usage");
     }
     let session = db.get_session("s-1").expect("session");
-    let (decision, drop_baseline_tokens, pending) =
-        resolve_session_resume_decision(&db, data_dir, &session, "t-2", None)
-            .await
-            .expect("decide");
+    let ResolvedSessionResume {
+        decision,
+        drop_baseline_tokens,
+        pending_compaction: pending,
+        ..
+    } = resolve_session_resume_decision(&db, data_dir, &session, "t-2", None)
+        .await
+        .expect("decide");
     (
         decision.effective_resume_token,
         drop_baseline_tokens,
@@ -229,19 +233,25 @@ async fn resolve_session_resume_decision_clears_drop_baseline_after_manual_and_t
 
     seed("s-manual", None, 120_000);
     let manual_session = db.get_session("s-manual").expect("manual session");
-    let (manual_decision, manual_baseline, _) =
-        resolve_session_resume_decision(&db, &data_dir, &manual_session, "t-2", None)
-            .await
-            .expect("manual decision");
+    let ResolvedSessionResume {
+        decision: manual_decision,
+        drop_baseline_tokens: manual_baseline,
+        ..
+    } = resolve_session_resume_decision(&db, &data_dir, &manual_session, "t-2", None)
+        .await
+        .expect("manual decision");
     assert_eq!(manual_decision.effective_resume_token, None);
     assert_eq!(manual_baseline, None);
 
     seed("s-threshold", Some("resume-threshold"), 120_000);
     let threshold_session = db.get_session("s-threshold").expect("threshold session");
-    let (threshold_decision, threshold_baseline, _) =
-        resolve_session_resume_decision(&db, &data_dir, &threshold_session, "t-2", None)
-            .await
-            .expect("threshold decision");
+    let ResolvedSessionResume {
+        decision: threshold_decision,
+        drop_baseline_tokens: threshold_baseline,
+        ..
+    } = resolve_session_resume_decision(&db, &data_dir, &threshold_session, "t-2", None)
+        .await
+        .expect("threshold decision");
     assert_eq!(
         threshold_decision.reseed_reason,
         Some(SessionReseedReason::ContextThresholdExceeded)
@@ -250,10 +260,13 @@ async fn resolve_session_resume_decision_clears_drop_baseline_after_manual_and_t
 
     seed("s-resumed", Some("resume-keep"), 50_000);
     let resumed_session = db.get_session("s-resumed").expect("resumed session");
-    let (resumed_decision, resumed_baseline, _) =
-        resolve_session_resume_decision(&db, &data_dir, &resumed_session, "t-2", None)
-            .await
-            .expect("resumed decision");
+    let ResolvedSessionResume {
+        decision: resumed_decision,
+        drop_baseline_tokens: resumed_baseline,
+        ..
+    } = resolve_session_resume_decision(&db, &data_dir, &resumed_session, "t-2", None)
+        .await
+        .expect("resumed decision");
     assert_eq!(
         resumed_decision.effective_resume_token.as_deref(),
         Some("resume-keep")
@@ -298,20 +311,24 @@ async fn manual_compact_keeps_structured_handoff_without_class_b_marker() {
     ));
 
     let session = db.get_session("s-manual-b-off").expect("session");
-    let (before_clear, _, _) =
-        resolve_session_resume_decision(&db, &data_dir, &session, "t-2", None)
-            .await
-            .expect("before clear");
+    let ResolvedSessionResume {
+        decision: before_clear,
+        ..
+    } = resolve_session_resume_decision(&db, &data_dir, &session, "t-2", None)
+        .await
+        .expect("before clear");
     assert!(before_clear.use_structured_handoff);
 
     assert!(
         db.clear_session_manual_compact_handoff_pending("s-manual-b-off")
             .expect("clear pending")
     );
-    let (after_clear, _, _) =
-        resolve_session_resume_decision(&db, &data_dir, &session, "t-3", None)
-            .await
-            .expect("after clear");
+    let ResolvedSessionResume {
+        decision: after_clear,
+        ..
+    } = resolve_session_resume_decision(&db, &data_dir, &session, "t-3", None)
+        .await
+        .expect("after clear");
     assert!(!after_clear.use_structured_handoff);
 
     assert!(

@@ -43,6 +43,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.BotTemplateCategory
 import com.agentflow.mobile.core.model.BotTemplateSummary
@@ -50,6 +51,7 @@ import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.PrimaryUiLabels
 import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.ui.components.BotAvatar
 import com.agentflow.mobile.viewmodel.BotCatalogUiState
 import kotlinx.collections.immutable.ImmutableList
 
@@ -124,7 +126,7 @@ fun BotCatalogScreen(
                         subtitle = PrimaryUiLabels.botRoleLabelKo(bot.role),
                         trailing = "설정 열기",
                         leading = {
-                            NaraBotFace(
+                            BotAvatar(
                                 seed = bot.identitySeed,
                                 state = bot.characterState,
                                 size = AgentFlowComponentSize.avatarMd,
@@ -254,7 +256,7 @@ private fun BotTemplateRow(
             leading = {
                 NaraBotFace(
                     seed = template.templateId,
-                    state = com.agentflow.mobile.core.model.BotCharacterState.IDLE,
+                    state = BotCharacterState.IDLE,
                     size = AgentFlowComponentSize.avatarSm,
                     ground = tokens.bg,
                 )

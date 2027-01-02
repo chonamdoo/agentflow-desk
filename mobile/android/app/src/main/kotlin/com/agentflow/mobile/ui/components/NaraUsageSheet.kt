@@ -92,6 +92,11 @@ import java.time.temporal.TemporalAdjusters
 
 internal const val NARA_USAGE_SHEET_ID = "nara-usage-sheet"
 
+private enum class UsageLimitGrouping(val label: String) {
+    BY_PROVIDER("프로바이더별"),
+    BY_ACCOUNT("계정별"),
+}
+
 internal data class UsageProviderCardBuildResult(
     val groups: List<NaraUsageProviderGroup>,
     val availableProviders: List<NaraUsageFilterOption>,
@@ -1118,6 +1123,7 @@ internal fun NaraUsageSheet(
     val tokens = AgentFlowTokens.colors
     var selectedTab by rememberSaveable { mutableStateOf(NaraUsageTab.LIMITS) }
     var selectedRange by rememberSaveable { mutableStateOf(NaraUsageRange.WEEK) }
+    var selectedLimitGrouping by rememberSaveable { mutableStateOf(UsageLimitGrouping.BY_PROVIDER) }
     var filtersExpanded by rememberSaveable { mutableStateOf(false) }
     var selectedProviderId by rememberSaveable { mutableStateOf<String?>(null) }
     var expandedAccounts by rememberSaveable { mutableStateOf(emptyList<String>()) }
@@ -1318,7 +1324,39 @@ internal fun NaraUsageSheet(
                             reason = "프로바이더가 한도를 알려 주면 여기에서 보여 줘요.",
                         )
                     } else {
-                        result.groups.forEach { group ->
+                        val accountCards = remember(result.groups) {
+                            result.groups.flatMap { group ->
+                                group.accounts.map { account ->
+                                    val lowest = account.lowestWindow()?.remainingPercent ?: Int.MAX_VALUE
+                                    Triple(
+                                        lowest,
+                                        NaraUsageProviderGroup(
+                                            providerId = group.providerId,
+                                            displayName = "${account.accountLabel} · ${group.displayName}",
+                                            unavailableReason = group.unavailableReason,
+                                            accounts = listOf(account),
+                                        ),
+                                        account.accountId,
+                                    )
+                                }
+                            }.sortedBy { it.first }.map { it.second }
+                        }
+                        if (accountCards.size > 1) {
+                            NaraPillSegmentedTabs(
+                                options = UsageLimitGrouping.entries.map { it to it.label },
+                                selectedOption = selectedLimitGrouping,
+                                onSelect = { selectedLimitGrouping = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                itemMinHeight = NaraTouchMetrics.touchTarget,
+                                optionTagPrefix = "nara-usage-grouping",
+                            )
+                        }
+                        val displayedGroups = if (selectedLimitGrouping == UsageLimitGrouping.BY_ACCOUNT && accountCards.size > 1) {
+                            accountCards
+                        } else {
+                            result.groups
+                        }
+                        displayedGroups.forEach { group ->
                             NaraUsageProviderCard(
                                 group = group,
                                 nowEpochMs = nowEpochMs,

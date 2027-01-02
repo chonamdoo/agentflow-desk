@@ -154,13 +154,60 @@ export function TemplatesGallery({ projectId }: { projectId: string }) {
     },
     onError: (e) => toast.error("Couldn't add the automation", { description: e.message }),
   });
+  const { lang } = useI18n();
+  const isKo = lang === "ko";
   const starter = useMutation({
-    mutationFn: () => client.automations.starterSet(projectId, true),
-    onSuccess: (res) => {
-      refresh();
-      toast.success(`Starter set on: ${res.automations.length} automations`);
+    mutationFn: () => {
+      const existingKnown = data !== undefined;
+      const existingIds = new Set(
+        (data?.automations ?? [])
+          .filter((item) => item.automation.target.type === "project")
+          .map((item) => item.automation.id),
+      );
+      return client.automations
+        .starterSet(projectId, false)
+        .then((res) => ({ automations: res.automations, existingIds, existingKnown }));
     },
-    onError: (e) => toast.error("Couldn't enable the starter set", { description: e.message }),
+    onSuccess: ({ automations, existingIds, existingKnown }) => {
+      refresh();
+      if (!existingKnown) {
+        toast.success(isKo ? "기본 묶음을 적용했어요" : "Starter set applied");
+        return;
+      }
+      const addedCount = automations.filter((item) => !existingIds.has(item.id)).length;
+      const keptOnCount = automations.filter(
+        (item) => existingIds.has(item.id) && item.enabled,
+      ).length;
+      if (addedCount > 0 && keptOnCount > 0) {
+        toast.success(
+          isKo
+            ? `기본 묶음 ${addedCount}개를 꺼진 상태로 추가했어요 (이미 켜 둔 ${keptOnCount}개는 유지)`
+            : `Added ${addedCount} starter automations turned off (${keptOnCount} already on kept on)`,
+        );
+      } else if (addedCount > 0) {
+        toast.success(
+          isKo
+            ? `기본 묶음 ${addedCount}개를 꺼진 상태로 추가했어요`
+            : `Starter set added off: ${addedCount} automations`,
+        );
+      } else if (keptOnCount > 0) {
+        toast.success(
+          isKo
+            ? `기본 묶음이 이미 모두 들어 있어요 (켜 둔 ${keptOnCount}개 유지)`
+            : `Starter set already added (${keptOnCount} on kept on)`,
+        );
+      } else {
+        toast.success(
+          isKo
+            ? `기본 묶음 ${automations.length}개가 이미 꺼진 상태로 들어 있어요`
+            : `Starter set already added (${automations.length} off)`,
+        );
+      }
+    },
+    onError: (e) =>
+      toast.error(isKo ? "기본 묶음을 추가하지 못했어요" : "Couldn't add the starter set", {
+        description: e.message,
+      }),
   });
   const isGithub = project?.kind === "github";
 
@@ -169,20 +216,22 @@ export function TemplatesGallery({ projectId }: { projectId: string }) {
       <div className="card flex flex-wrap items-center gap-3 border-[color-mix(in_oklch,var(--ember)_28%,var(--line))] bg-[color-mix(in_oklch,var(--ember)_6%,var(--s1))] px-4 py-3.5">
         <Sparkles className="size-4 text-[var(--ember)]" />
         <div className="min-w-0 flex-1">
-          <p className="t-ui font-semibold text-fg">Starter set</p>
+          <p className="t-ui font-semibold text-fg">{isKo ? "기본 묶음" : "Starter set"}</p>
           <p className="t-2xs ink3">
-            The templates marked Starter that fit this project, switched on together. You can turn
-            each one off again.
+            {isKo
+              ? "이 프로젝트에 맞는 기본 묶음 항목을 꺼진 상태로 추가해요. 이미 켜 둔 항목은 그대로 유지되고, 원할 때 하나씩 켤 수 있어요."
+              : "Adds Starter templates that fit this project turned off. Automations you already enabled stay on."}
           </p>
         </div>
         <Button
           size="sm"
           variant="action"
           className="btn action sm"
+          data-testid="add-starter-set-btn"
           onClick={() => starter.mutate()}
           disabled={starter.isPending}
         >
-          Enable starter set
+          {isKo ? "기본 묶음 추가" : "Add starter set"}
         </Button>
       </div>
       <div

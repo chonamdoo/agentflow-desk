@@ -1246,8 +1246,10 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     await expect(draftInput).toBeVisible();
     await draftInput.fill("keep my draft while pinning");
 
-    await page.getByTestId("ambient-actions").click();
-    await page.getByTestId("thread-pin-session").click();
+    const sidebarTask = page.getByTestId(`sidebar-project-task-${session.sessionId}`);
+    await expect(sidebarTask).toBeVisible();
+    await sidebarTask.click({ button: "right" });
+    await page.getByRole("menuitem", { name: /고정/ }).first().click();
 
     const pinnedSection = page.getByTestId("sidebar-pinned-conversations-section");
     await expect(pinnedSection).toBeVisible();

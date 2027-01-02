@@ -340,6 +340,14 @@ impl TurnReply {
     }
 
     pub fn failure(self, text: &str) -> Option<CliTurnError> {
+        self.failure_with_tool_result(text, false)
+    }
+
+    pub fn failure_with_tool_result(
+        self,
+        text: &str,
+        has_tool_result: bool,
+    ) -> Option<CliTurnError> {
         match self {
             Self::DeniedByUser => Some(CliTurnError::new(
                 "tool_denied",
@@ -350,6 +358,7 @@ impl TurnReply {
                 "팀원 없이 끝났어요.",
             )),
             Self::Answered if !text.trim().is_empty() => None,
+            Self::Answered | Self::Blank if has_tool_result => None,
             Self::Answered | Self::Blank => Some(CliTurnError::new(
                 "empty_cli_response",
                 "모델이 답변을 반환하지 않았습니다.",

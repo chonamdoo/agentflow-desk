@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nara 디자인 시스템</title>
+<style>
+  body { margin: 0; }
+  iframe { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; }
+</style>
+<body>
+<iframe title="디자인 시스템과 상태별 예시" id="catalog"></iframe>
+<script src="system/index.js"></script>
+<script>
+const catalog = document.getElementById("catalog");
+function display() {
+  const params = new URLSearchParams(location.search);
+  params.set("theme", params.get("theme") === "light" ? "light" : "dark");
+  catalog.srcdoc = NaraSystem.frame(params, { catalog: true });
+}
+window.addEventListener("popstate", display);
+display();
+</script>
+</body>
+</html>

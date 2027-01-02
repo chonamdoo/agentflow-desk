@@ -31,6 +31,14 @@ impl DeskDb {
         SessionsDb(&self.handle).list_pm_work_tasks(parent_session_id)
     }
 
+    pub fn read_agent_facts(
+        &self,
+        session_id: &str,
+        holds_work: impl FnOnce(&crate::models::SessionRecord) -> bool,
+    ) -> Result<agent_facts::AgentFacts, DbError> {
+        SessionsDb(&self.handle).read_agent_facts(session_id, holds_work)
+    }
+
     pub fn pm_work_session_notes(&self, session_id: &str) -> Result<WorkSessionNotes, DbError> {
         SessionsDb(&self.handle).pm_work_session_notes(session_id)
     }
@@ -113,6 +121,14 @@ impl DeskDb {
         session_id: &str,
     ) -> Result<Option<PmWorkTask>, DbError> {
         SessionsDb(&self.handle).pm_work_task_for_session(session_id)
+    }
+
+    pub fn has_pm_work_request_for_turn(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<bool, DbError> {
+        SessionsDb(&self.handle).has_pm_work_request_for_turn(session_id, turn_id)
     }
 
     pub fn is_open_approved_pm_work_session(&self, session_id: &str) -> Result<bool, DbError> {

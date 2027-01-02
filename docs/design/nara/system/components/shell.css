@@ -1,0 +1,151 @@
+.phone[data-columns] { flex-direction: row; }
+.phoneMain { min-width: 0; }
+.mobilemenu.docked {
+  order: -1;
+  flex: none;
+  width: var(--list-size, clamp(var(--sz-mobile-list-min), 29vw, var(--sz-mobile-list-max)));
+  margin-inline-end: var(--fold-gap, 0px);
+  min-height: 0;
+}
+.mobilemenu.docked > div:last-child {
+  position: static;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  border-inline-end: 1px solid var(--line);
+  background: var(--base);
+  box-shadow: none;
+}
+.touchDock {
+  display: flex;
+  flex-direction: column;
+  width: clamp(var(--sz-mobile-rail-min), 28vw, var(--sz-mobile-rail-max));
+  overflow: hidden;
+}
+.touchDock > .rail { flex: 1; min-height: 0; overflow-y: auto; }
+.touchDock > .railBack { align-self: flex-start; padding-inline: var(--s4u); }
+.workspace[data-floating] > :is(.threadDock,.work) {
+  position:absolute;
+  z-index:3;
+  inset:0 0 calc(var(--panel-bottom,0px) + var(--s2u)) auto;
+  box-shadow:var(--sh2);
+}
+.workspace[data-floating] > .threadDock { width:min(var(--sz-rail-overlay),100%); }
+.workspace[data-floating] > .work { max-width:100%; }
+.workspace[data-floating]:has(> .work) > .chat { opacity:1; }
+
+.guideExample, .unit.botGuide {
+  display: grid;
+  grid-template-columns: minmax(0,1fr);
+  gap: var(--s3u);
+  min-width: 0;
+}
+.botGuide > :is(p,h3), .botGuide .between h3 { margin:0; line-height:1.5; }
+.botGuide > .textAction {
+  justify-self:end;
+  max-inline-size:100%;
+  font-size:var(--t3);
+  background:transparent;
+  padding-inline:var(--s1u);
+}
+.botGuide .guideLinks { min-width:0; }
+.botGuide .guideLinks > button.row {
+  width:100%;
+  text-align:left;
+  background:transparent;
+  gap:var(--s2u);
+  padding-inline:var(--s1u);
+}
+.botGuide .guideLinks > button.row > .grow { text-align:left; }
+.botGuide .guideLinks > button.row:hover { background:var(--s2); }
+.botGuide .guideLinks > button.row + button.row { border-top:1px solid var(--line); }
+.botGuide > .primary { justify-self:start; max-inline-size: 100%; }
+.botGuide .bar { display:flex; flex-wrap:wrap; gap:var(--s2u); }
+.botGuide .bar > button { flex: none; max-inline-size:100%; white-space:normal; }
+.botGuide p, .botGuide summary { word-break:keep-all; overflow-wrap:anywhere; }
+.botGuide :is(.bar, summary, p) { font-size:var(--t3); }
+.botGuide button[role=tab][aria-selected=true] { background:var(--s2); font-weight:600; }
+
+.flowPhone { --hit:var(--control-hit); }
+[data-fold] :is(.phoneheader,.phonetabs,.phonewrite,.teamEntry) { min-inline-size:0; }
+.phone .phonetabs {
+  max-width:calc(100% - 2 * var(--s3_5u));
+}
+.phone .phoneheader [data-spacer] { grid-column:1; }
+@media (max-height:299px) {
+  .phone .phoneMain:has(> [data-part="input"]):not(:has(.historyWrap)) > .phonetabs { display:none; }
+  .phone .phoneMain:has(> [data-part="input"]):not(:has(.historyWrap)) > .phonewrite {
+    margin-block:var(--s1u) var(--s0_5u);
+    padding-block:var(--s0_5u);
+  }
+  .phone .phoneMain:has(:is([data-part="task-access"],.skillStrip)) { position:relative; }
+  .phone .phoneMain:has(:is([data-part="task-access"],.skillStrip)) .phoneheader b { visibility:hidden; }
+  .phone .phoneMain :is([data-part="task-access"],.skillStrip) {
+    position:absolute;
+    inset-block-start:0;
+    inset-inline:calc(var(--hit) + var(--s5u));
+    min-height:var(--sz-bar-compact);
+    padding:0;
+    z-index:3;
+  }
+  .phone .phoneMain [data-part="task-access"] > button {
+    display:block;
+    max-width:100%;
+    overflow:hidden;
+    text-overflow:ellipsis;
+  }
+}
+
+dialog.flowPhone[open] {
+  width:100%;
+  height:100%;
+  max-width:100%;
+  max-height:100%;
+  border-radius:0;
+  margin:0;
+}
+dialog.flowPhone > .inside { display:contents; }
+[data-fold] {
+  --pane-inset:var(--pane-top) var(--pane-right) var(--pane-bottom) var(--pane-left);
+  --sz-task-sheet-height:calc(var(--pane-height) * .78);
+}
+[data-fold] :is(dialog[open],.flowPhone,.naraPmSheetBackdrop,.naraPmRailDrawer,.mirShade,.mirPanel.mirFull) {
+  inset:var(--pane-inset);
+  max-width:var(--pane-width);
+  max-height:var(--pane-height);
+}
+[data-fold] dialog[open] { overflow:auto; }
+[data-fold] dialog[open] > .inside { max-height:inherit; }
+[data-fold] .naraPmSheet { max-height:var(--sz-task-sheet-height); }
+[data-fold] dialog.taskSheetFrame[open] { max-height:var(--sz-task-sheet-height); }
+[data-fold] dialog[open]:not(.flowPhone,.taskSheetFrame,.composerTools) {
+  max-width:calc(var(--pane-width) - 2 * var(--s3u));
+  max-height:calc(var(--pane-height) - 2 * var(--s3u));
+}
+
+.threadName { display:grid; min-width:0; text-align:start; gap:var(--s0_5u); }
+.threadName small, .phoneThread time { font-size:var(--t1); color:var(--fg3); white-space:nowrap; }
+.phoneThread time { flex:none; }
+.phoneThread>button:first-child { gap:var(--s1u); }
+.pinarea .pinFold { width:100%; justify-content:space-between; background:transparent; }
+.pinarea .pinFold:hover { background:var(--hov); }
+.pinarea .threadName { padding-block:var(--s1u); }
+.pinarea .conversation:has(small) { height:auto; }
+dialog.navigationPrompt {
+  width:min(var(--sz-account-panel),calc(100% - 2 * var(--s4u)));
+  max-height:calc(100% - 2 * var(--s4u));
+  overflow:auto;
+}
+.navigationPrompt .inside { height:auto; padding:var(--s5u); }
+.navigationPrompt :is(h3,p,b) { overflow-wrap:anywhere; margin:0; }
+.navigationPrompt h3 { font-size:var(--t4); }
+.navigationPrompt p { color:var(--fg2); font-size:var(--t2); }
+.navigationPrompt .naraField { display:grid; gap:var(--s2u); min-width:0; }
+.navigationPrompt .naraField input { width:100%; min-width:0; }
+.navigationPrompt .textAction[data-priority="danger"] { color:var(--red); }
+:is([data-surface="android"],[data-surface="web"]) dialog.navigationPrompt { --hit:var(--sz-touch-android); }
+[data-surface="ios"] dialog.navigationPrompt { --hit:var(--sz-touch-ios); }
+
+dialog.other.panelSurface[open] { max-height:calc(var(--pane-height,100dvh) - 2 * var(--s3u)); }
+dialog.panelSurface > .inside { height:auto; max-height:inherit; overflow-y:auto; overscroll-behavior:contain; }
+dialog.panelSurface > .inside > aside { display:flex; flex-direction:column; flex:none; gap:var(--s2u); min-width:0; padding:var(--s3u); border:0; border-radius:0; background:transparent; box-shadow:none; }

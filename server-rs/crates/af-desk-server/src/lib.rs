@@ -108,6 +108,7 @@ pub use af_desk_routes::pty_registry;
 pub use af_desk_routes::publish_credential;
 use af_desk_routes::qa_browser;
 pub use af_desk_routes::qa_mcp;
+pub use af_desk_routes::qa_tooling;
 pub(crate) use af_desk_routes::quota_summary;
 pub use af_desk_routes::readonly_brief_mcp;
 pub mod remote_relay_egress;

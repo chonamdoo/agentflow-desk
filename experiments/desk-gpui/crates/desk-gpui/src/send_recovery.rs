@@ -203,12 +203,32 @@ impl ThreadPane {
                 SendFailure::Unknown => "기록 확인 후 닫기",
                 _ => "다시 보내기",
             };
-            let action = div()
-                .id(("recover-chat-send", id))
+            let is_install_origin = matches!(failure, SendFailure::InstallOriginUnknown);
+            let mut action_row = div()
                 .flex()
-                .cursor_pointer()
-                .on_click(cx.listener(move |pane, _, _, cx| pane.recover_send(id, cx)))
-                .child(render_composer_hint_chip(palette, label));
+                .flex_wrap()
+                .items_center()
+                .gap(gpui::px(space::S1_5U));
+            if is_install_origin {
+                action_row = action_row.child(
+                    div()
+                        .id(("recover-install-origin", id))
+                        .flex()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|pane, _, _, cx| {
+                            pane.open_install_origin_recovery(cx);
+                        }))
+                        .child(render_composer_hint_chip(palette, "설치 출처 확인")),
+                );
+            }
+            let action = action_row.child(
+                div()
+                    .id(("recover-chat-send", id))
+                    .flex()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |pane, _, _, cx| pane.recover_send(id, cx)))
+                    .child(render_composer_hint_chip(palette, label)),
+            );
             cards = cards.child(measured(
                 probe,
                 "thread-recovery-row",

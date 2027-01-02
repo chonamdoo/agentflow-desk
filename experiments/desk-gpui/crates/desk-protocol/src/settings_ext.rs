@@ -1516,6 +1516,21 @@ pub struct RefreshProviderModelsResponse {
     pub error: Option<String>,
     #[serde(default)]
     pub fetched_at: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::types::deserialize_optional_dropped_models"
+    )]
+    pub dropped_models: Option<crate::DroppedModelsSummary>,
+}
+
+impl RefreshProviderModelsResponse {
+    pub fn dropped_models_summary(&self) -> crate::DroppedModelsSummary {
+        self.dropped_models
+            .as_ref()
+            .map(crate::DroppedModelsSummary::normalized)
+            .unwrap_or_default()
+    }
 }
 
 /// Image engine descriptor returned by `GET /api/images/engines`.

@@ -84,7 +84,6 @@ impl AfStartProviderChoice {
         match self {
             Self::FollowDefault => {
                 let resolved = normalize_af_provider_id(registry, default_provider)
-                    .filter(|id| supports_af_coding_delegation(registry, id))
                     .or_else(|| first_coding_delegation_provider(registry))
                     .unwrap_or_default();
                 let display = af_provider_display_name(registry, &resolved, providers);
@@ -106,7 +105,6 @@ impl AfStartProviderChoice {
     ) -> String {
         match self {
             Self::FollowDefault => normalize_af_provider_id(registry, default_provider)
-                .filter(|id| supports_af_coding_delegation(registry, id))
                 .or_else(|| first_coding_delegation_provider(registry))
                 .unwrap_or_default(),
             Self::Provider(id) => {
@@ -269,7 +267,6 @@ impl AfStartModalState {
         self.needs_reselection = false;
         self.choice_revision += 1;
         self.default_provider = normalize_af_provider_id(&self.registry, &default_provider)
-            .filter(|id| supports_af_coding_delegation(&self.registry, id))
             .or_else(|| first_coding_delegation_provider(&self.registry))
             .unwrap_or_default();
         self.builtins.clear();
@@ -448,7 +445,6 @@ impl AfStartModalState {
                 .provider
                 .as_deref()
                 .and_then(|p| normalize_af_provider_id(&self.registry, p))
-                .filter(|id| supports_af_coding_delegation(&self.registry, id))
                 .map(AfStartProviderChoice::Provider)
                 .unwrap_or(AfStartProviderChoice::FollowDefault);
             self.selected_model = def.model.as_deref().and_then(|id| self.listed_model_id(id));
@@ -521,6 +517,69 @@ impl AfStartModalState {
         choices
     }
 
+    pub fn unsupported_provider_choices(&self) -> Vec<(String, String, &'static str)> {
+        let mut out: Vec<(String, String, &'static str)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for prov in &self.picker_providers {
+            let Some(norm) = normalize_af_provider_id(&self.registry, &prov.id) else {
+                continue;
+            };
+            if self.disabled_providers.contains(&norm) || !seen.insert(norm.clone()) {
+                continue;
+            }
+            if let Some(desc) = self.registry.resolve(&norm)
+                && desc.enabled
+                && !desc.capabilities.af_coding_delegation
+            {
+                let display =
+                    af_provider_display_name(&self.registry, &norm, &self.picker_providers);
+                out.push((norm, display, "개발 작업 위임 미지원"));
+            }
+        }
+        for desc in self.registry.descriptors() {
+            if !desc.enabled
+                || desc.capabilities.af_coding_delegation
+                || self.disabled_providers.contains(&desc.id)
+                || !seen.insert(desc.id.clone())
+            {
+                continue;
+            }
+            let display =
+                af_provider_display_name(&self.registry, &desc.id, &self.picker_providers);
+            out.push((desc.id.clone(), display, "개발 작업 위임 미지원"));
+        }
+        out
+    }
+
+    pub fn active_provider_unsupported_title_ko(&self) -> &'static str {
+        match (&self.provider_choice, self.model_source) {
+            (AfStartProviderChoice::FollowDefault, _) => "기본 제공자 미지원",
+            (AfStartProviderChoice::Provider(_), AfStartModelSource::WorkflowDefault) => {
+                "작업 흐름에 저장된 제공자 미지원"
+            }
+            (AfStartProviderChoice::Provider(_), _) => "선택한 제공자 미지원",
+        }
+    }
+
+    pub fn active_provider_unsupported_reason_ko(&self) -> Option<String> {
+        let wire = self.wire_provider();
+        if wire.trim().is_empty() || self.disabled_providers.contains(&wire) {
+            return None;
+        }
+        if supports_af_coding_delegation(&self.registry, &wire) {
+            return None;
+        }
+        let display = af_provider_display_name(&self.registry, &wire, &self.picker_providers);
+        let label = if display.trim().is_empty() {
+            wire
+        } else {
+            display
+        };
+        Some(format!(
+            "{label}은(는) 개발 작업 위임을 지원하지 않아 바로 시작할 수 없습니다. 지원하는 제공자를 직접 선택해 주세요."
+        ))
+    }
+
     pub fn selected_workflow_step_override_count(&self) -> usize {
         lookup_workflow_default(&self.workflow_defaults, &self.selected_selector)
             .map(|d| d.steps.len())
@@ -559,7 +618,9 @@ impl AfStartModalState {
         } else {
             None
         };
-        let availability = if !self.manual_provider_available()
+        let availability = if self.active_provider_unsupported_reason_ko().is_some() {
+            ModelAvailabilityStatus::ProviderNotReady
+        } else if !self.manual_provider_available()
             || self.disabled_providers.contains(&wire_provider)
         {
             ModelAvailabilityStatus::ProviderDisabled
@@ -1109,6 +1170,9 @@ impl AfStartModalState {
             );
         }
         if let Some(reason) = self.team_pin_block_reason_ko() {
+            return Err(reason);
+        }
+        if let Some(reason) = self.active_provider_unsupported_reason_ko() {
             return Err(reason);
         }
         if self.needs_reselection || !self.manual_provider_available() {
@@ -1714,8 +1778,12 @@ impl Render for AfStartTaskModal {
             cx,
         );
         let start_blocked_by_pin = self.state.team_pin_block_reason_ko().is_some();
-        let can_submit =
-            !self.state.submitting && !start_blocked_by_pin && !self.state.flow_reselection_needed;
+        let start_blocked_by_provider =
+            self.state.active_provider_unsupported_reason_ko().is_some();
+        let can_submit = !self.state.submitting
+            && !start_blocked_by_pin
+            && !start_blocked_by_provider
+            && !self.state.flow_reselection_needed;
         let (action_bg, action_fg) = primary_action_style(palette, can_submit);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let on_close_header = self.callbacks.on_close.clone();
@@ -2511,6 +2579,21 @@ impl Render for AfStartTaskModal {
                     .child(label),
             );
         }
+        for (uidx, (_uid, display, reason)) in self
+            .state
+            .unsupported_provider_choices()
+            .into_iter()
+            .enumerate()
+        {
+            provider_row =
+                provider_row.child(crate::ui_components::nara::nara_unavailable_feature_chip(
+                    ("af-start-provider-unavail", uidx),
+                    display,
+                    reason,
+                    palette,
+                ));
+        }
+        let unsupported_provider_reason = self.state.active_provider_unsupported_reason_ko();
 
         let preview = self.state.resolve_execution_preview();
         let step_override_count = if stage_models_available {
@@ -2666,6 +2749,14 @@ impl Render for AfStartTaskModal {
                 .gap(px(space::legacy::PX5))
                 .child(provider_header)
                 .child(provider_row)
+                .when_some(unsupported_provider_reason, |col, reason| {
+                    col.child(crate::ui_components::nara::nara_unavailable_feature_row(
+                        "af-start-provider-unsupported-banner",
+                        self.state.active_provider_unsupported_title_ko(),
+                        reason,
+                        palette,
+                    ))
+                })
                 .child(preview_strip),
         );
 
@@ -3340,6 +3431,7 @@ mod tests {
                         "defaultEffort": "medium"
                     }),
                 ],
+                dropped_models: None,
             },
             desk_protocol::ProviderInfo {
                 id: "codex".to_string(),
@@ -3352,6 +3444,7 @@ mod tests {
                     "defaultEffort": "high",
                     "isDefault": true
                 })],
+                dropped_models: None,
             },
         ]);
 
@@ -3459,6 +3552,7 @@ mod tests {
                 supports_effort: false,
                 discovery_status: None,
                 discovery_error: None,
+                dropped_models: Default::default(),
             }],
             |_| false,
         );
@@ -3515,6 +3609,7 @@ mod tests {
                     serde_json::json!({"id":"opus","label":"Opus","efforts":["high"]}),
                     serde_json::json!({"id":"sonnet","label":"Sonnet","efforts":["high"]}),
                 ],
+                dropped_models: None,
             },
         ]));
         state.sync_workflow_defaults(defaults);
@@ -3624,6 +3719,7 @@ mod tests {
                         "defaultEffort": "medium"
                     }),
                 ],
+                dropped_models: None,
             },
             desk_protocol::ProviderInfo {
                 id: "codex".to_string(),
@@ -3635,6 +3731,7 @@ mod tests {
                     "efforts": ["low", "medium", "high"],
                     "defaultEffort": "medium"
                 })],
+                dropped_models: None,
             },
             desk_protocol::ProviderInfo {
                 id: "agy".to_string(),
@@ -3646,6 +3743,7 @@ mod tests {
                     "efforts": ["low", "medium", "high", "ultra"],
                     "defaultEffort": "high"
                 })],
+                dropped_models: None,
             },
         ]);
 
@@ -3798,6 +3896,7 @@ mod tests {
                         "defaultEffort": "medium"
                     }),
                 ],
+                dropped_models: None,
             },
             desk_protocol::ProviderInfo {
                 id: "codex".to_string(),
@@ -3817,6 +3916,7 @@ mod tests {
                         "defaultEffort": "medium"
                     }),
                 ],
+                dropped_models: None,
             },
         ]);
 
@@ -4006,6 +4106,7 @@ mod tests {
             ],
             discovery_status: Some("live".into()),
             discovery_error: None,
+            dropped_models: Default::default(),
         }]);
 
         let saved_default = AfWorkflowModelDefault {
@@ -4101,6 +4202,7 @@ mod tests {
                 models: claude_models,
                 discovery_status: Some("live".into()),
                 discovery_error: None,
+                dropped_models: Default::default(),
             },
             PickerProvider {
                 id: "codex".into(),
@@ -4109,9 +4211,28 @@ mod tests {
                 models: vec![],
                 discovery_status: Some("live".into()),
                 discovery_error: None,
+                dropped_models: Default::default(),
             },
         ];
         state.set_runner_catalog(base_catalog.clone(), |_| false);
+
+        state.provider_choice = AfStartProviderChoice::FollowDefault;
+        state.model_source = AfStartModelSource::None;
+        assert_eq!(
+            state.active_provider_unsupported_title_ko(),
+            "기본 제공자 미지원"
+        );
+        state.provider_choice = AfStartProviderChoice::Provider("agy".into());
+        state.model_source = AfStartModelSource::WorkflowDefault;
+        assert_eq!(
+            state.active_provider_unsupported_title_ko(),
+            "작업 흐름에 저장된 제공자 미지원"
+        );
+        state.model_source = AfStartModelSource::ManualOverride;
+        assert_eq!(
+            state.active_provider_unsupported_title_ko(),
+            "선택한 제공자 미지원"
+        );
 
         state.select_provider(AfStartProviderChoice::Provider("codex".into()));
         assert_eq!(
@@ -4140,6 +4261,7 @@ mod tests {
             models: vec![],
             discovery_status: Some("failed".into()),
             discovery_error: Some("offline".into()),
+            dropped_models: Default::default(),
         }];
         state.set_runner_catalog(failed_catalog, |_| false);
         assert_eq!(
@@ -4156,6 +4278,7 @@ mod tests {
             models: vec![],
             discovery_status: Some("pending".into()),
             discovery_error: None,
+            dropped_models: Default::default(),
         }];
         state.set_runner_catalog(pending_catalog, |_| false);
         assert_eq!(
@@ -4179,6 +4302,7 @@ mod tests {
             }],
             discovery_status: Some("live".into()),
             discovery_error: None,
+            dropped_models: Default::default(),
         }];
         state.set_runner_catalog(populated_missing_catalog, |_| false);
         assert_eq!(
@@ -4481,6 +4605,7 @@ mod tests {
             }],
             discovery_status: Some("live".to_string()),
             discovery_error: None,
+            dropped_models: Default::default(),
         }]);
         state.apply_compositions(AfCompositionListResponse {
             project: "proj-1".to_string(),

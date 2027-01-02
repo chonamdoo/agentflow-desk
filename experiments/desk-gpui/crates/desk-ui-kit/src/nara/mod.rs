@@ -22,10 +22,10 @@ pub use bot_face::{
     nara_limit_switch_reason, resolve_bot_face_identity,
 };
 pub use chat_parts::{
-    NaraAskCard, NaraFlowStep, NaraInputBar, NaraMessage, NaraNote, NaraOutputTile, NaraRunLine,
-    nara_ask, nara_flow, nara_input, nara_msg, nara_note, nara_note_with_actions,
-    nara_note_with_detail_and_actions, nara_out, nara_out_with_slots, nara_page_note, nara_run,
-    should_show_queued_after_turn,
+    NaraAskCard, NaraContextHandoffHop, NaraContextHandoffState, NaraFlowStep, NaraInputBar,
+    NaraMessage, NaraNote, NaraOutputTile, NaraRunLine, nara_ask, nara_context_handoff, nara_flow,
+    nara_input, nara_msg, nara_note, nara_note_with_actions, nara_note_with_detail_and_actions,
+    nara_out, nara_out_with_slots, nara_page_note, nara_run, should_show_queued_after_turn,
 };
 pub use copy_labels::{
     NaraAutonomyLevel, NaraLimitResumeReason, NaraSentItem, NaraSentStatus, NaraStalledReason,
@@ -91,7 +91,7 @@ pub use work_parts::{
     nara_form, nara_form_with_slot, nara_hist, nara_hist_with_actions, nara_num,
     nara_num_with_body, nara_pick, nara_pick_with_slot, nara_row, nara_row_with_leading, nara_sent,
     nara_sent_with_actions, nara_sift, nara_sift_with_actions, nara_stop, nara_stop_inline,
-    nara_view, nara_view_with_slots,
+    nara_unavailable_feature_chip, nara_unavailable_feature_row, nara_view, nara_view_with_slots,
 };
 
 pub use crate::theme::nara_layout::{

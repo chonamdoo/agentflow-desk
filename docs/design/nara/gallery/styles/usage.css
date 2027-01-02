@@ -1,0 +1,616 @@
+.usage {
+  width: var(--sz-usage-max-width);
+  height: var(--sz-usage-max-height);
+}
+.usage .inside {
+  max-height: none;
+}
+.usage .modalhead {
+  gap: 25px;
+  height: 72px;
+}
+.usage .segment button {
+  padding-inline: 16px;
+}
+.filter {
+  padding: 0 var(--space) 17px;
+  gap: 8px;
+  border-bottom: 1px solid var(--line);
+}
+.filter .icon {
+  margin-right: -8px;
+}
+.filter small {
+  font-size: 12px;
+}
+.usagecontent {
+  padding-top: 22px;
+}
+.quotagrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+.quotagrid section {
+  border-radius: 16px;
+  background: var(--lift);
+  padding: 16px 17px 9px;
+  min-width: 0;
+}
+.quotagrid .line {
+  padding: 1px 1px 9px;
+}
+.quota {
+  display: block;
+  width: 100%;
+  padding: 10px 3px 8px;
+}
+.quota b {
+  font-size: 13.5px;
+  font-weight: 550;
+}
+.quota .between b:last-child {
+  white-space: nowrap;
+}
+.quota small {
+  font-size: 12px;
+}
+.quota .hint {
+  margin: 4px 0;
+}
+.track {
+  display: block;
+  height: 6px;
+  border-radius: 5px;
+  background: var(--s3);
+  margin: 8px 0 4px;
+  overflow: hidden;
+}
+.track i {
+  height: 100%;
+  display: block;
+  border-radius: 5px;
+}
+.headStat {
+  margin-left: -7px;
+}
+.headStat .line {
+  gap: 1px;
+}
+.headStat .line b {
+  font-weight: 550;
+  font-size: 14px;
+}
+.report .segment button {
+  padding-inline: 12px;
+}
+.total {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  margin: 8px 0;
+}
+.total strong {
+  font-size: 32px;
+  letter-spacing: -0.04em;
+  line-height: 1.25;
+}
+.total small {
+  margin-left: 6px;
+}
+.bars {
+  display: flex;
+  height: 126px;
+  width: 100%;
+  position: relative;
+  isolation: isolate;
+}
+.bars:before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 29px;
+  border-top: 1px solid var(--line);
+  box-shadow:
+    0 -47px var(--line),
+    0 -94px var(--line);
+  z-index: -1;
+}
+.bars button {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 0;
+  border-radius: 7px;
+}
+.bars button span {
+  width: min(40%, 44px);
+  background: var(--s3);
+  border-radius: 6px 6px 2px 2px;
+}
+.light .bars button span {
+  background: #d4d7e0;
+}
+.bars button[aria-pressed="true"] span {
+  background: var(--blue);
+}
+.bars small {
+  height: 21px;
+  font-size: 12px;
+}
+.bars button[aria-pressed="true"] small {
+  color: var(--fg);
+  font-weight: 600;
+}
+.monthly button span {
+  width: 64%;
+  border-radius: 4px 4px 1px 1px;
+}
+.parts {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  margin: 18px 0 22px;
+  background: var(--lift);
+  border-radius: 13px;
+  padding: 14px 0;
+}
+.parts div {
+  display: flex;
+  gap: 14px;
+  align-items: center;
+  justify-content: center;
+}
+.parts div + div {
+  border-left: 1px solid var(--line);
+}
+.subhead {
+  margin: 17px 0 6px;
+}
+.modelrow {
+  min-height: 43px;
+}
+.modelrow + .modelrow {
+  border-top: 1px solid var(--line);
+}
+.modelrow b {
+  font-weight: 500;
+}
+.empty {
+  text-align: center;
+  margin: 40px 0;
+}
+@media (max-width: 1100px) {
+  .sidebar {
+    width: var(--sz-side-min);
+  }
+  .config .settingsnav {
+    width: 200px;
+  }
+  .config .setpage {
+    --space: 23px;
+  }
+  .config .split {
+    gap: 18px;
+  }
+  .accountDetail,
+  .full .accountDetail {
+    padding-left: 20px;
+  }
+  .full .setpage {
+    padding-top: 18px;
+  }
+  .provider {
+    padding-inline: 9px;
+    gap: 8px;
+  }
+  .full .settingscroll button {
+    min-height: 35px;
+  }
+  .work {
+    width: 390px;
+  }
+  .titlebar {
+    padding-inline: 12px;
+  }
+  .work .tools {
+    gap: 3px;
+  }
+}
+@media (max-width: 1030px) {
+  .workspace:has(.work) article,
+  .workspace:has(.work) .compose > div {
+    width: calc(100% - 26px);
+  }
+  .workspace:has(.work) .smallhide {
+    display: none;
+  }
+  .work {
+    width: 372px;
+  }
+  .tools {
+    padding: 9px 6px;
+  }
+  .workbody {
+    padding: 14px;
+  }
+}
+@media (max-width: 960px) {
+  .split {
+    grid-template-columns: 35% minmax(0, 1fr);
+  }
+  .config .settingsnav {
+    width: 192px;
+    padding: 0 9px;
+  }
+  .setpage {
+    --space: 20px;
+  }
+  .accountDetail {
+    padding: 0 0 0 14px;
+  }
+  .work {
+    position: absolute;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    width: min(445px, 100%);
+    box-shadow: var(--sh2);
+  }
+  .workspace:has(.work) .chat {
+    opacity: 0.45;
+  }
+}
+@media (max-width: 859px), (max-height: 479px) {
+  .sidebar {
+    position: absolute;
+    z-index: 5;
+    inset: 0 auto 0 0;
+    width: 249px;
+    box-shadow: var(--sh2);
+  }
+  .shade {
+    background: var(--scrim);
+    z-index: 4;
+  }
+}
+@media (max-width: 890px) {
+  .config .split {
+    display: block;
+  }
+  .split.detailopen .master,
+  .hub.detailopen .tabs,
+  .wideBack {
+    display: none;
+  }
+  .config .accountDetail {
+    border: 0;
+    padding: 0;
+  }
+  .provider .lucide-chevron-right {
+    display: block;
+  }
+  .devices .deviceDetail {
+    max-width: 405px;
+    margin: auto;
+  }
+  .settingscroll .caption {
+    margin-top: 11px;
+  }
+  .setpage .modalhead {
+    gap: 7px;
+  }
+  .full .setpage {
+    padding-top: 8px;
+  }
+}
+@media (max-width: 690px) {
+  .quotagrid {
+    grid-template-columns: 1fr;
+  }
+  .usage,
+  .config .setpage,
+  .other {
+    --space: 17px;
+  }
+  .titlebar .crumb {
+    display: none;
+  }
+  .parts div {
+    flex-direction: column;
+    gap: 1px;
+  }
+  .usage .modalhead {
+    gap: 9px;
+  }
+  .report .headStat .line {
+    gap: 0;
+  }
+  .usage .segment button {
+    padding-inline: 8px;
+  }
+  .total strong {
+    font-size: 27px;
+  }
+  .usage .total {
+    flex-wrap: wrap;
+  }
+  dialog {
+    max-width: calc(100% - 24px);
+    max-height: calc(100% - 24px);
+  }
+}
+@media (max-width: 652px) {
+  .config:not(.showMenu) .settingsnav,
+  .config.showMenu .setpage {
+    display: none;
+  }
+  .config .settingsnav {
+    width: 100%;
+  }
+  .full .modalhead h2,
+  .modalhead h2 {
+    font-size: 18px;
+  }
+  .settingsnav .lights {
+    display: none;
+  }
+  .full .back {
+    margin-top: 14px;
+  }
+  .smallhide,
+  .modelrow small {
+    display: none;
+  }
+  .config .setcontent {
+    padding-top: 0;
+  }
+  .tabs {
+    gap: 14px;
+    font-size: 13px;
+  }
+  .config .row {
+    padding: 12px 10px;
+    font-size: 13px;
+    gap: 7px;
+  }
+  .work {
+    width: 100%;
+  }
+  .work .tools {
+    gap: 0;
+  }
+  .work .icon {
+    width: 30px;
+  }
+  .tools .on {
+    max-width: 96px;
+    white-space: normal;
+    font-size: 12px;
+    padding-inline: 6px;
+  }
+  .threadButton {
+    padding-inline: 5px;
+  }
+  .titlebar {
+    padding: 0 7px;
+    gap: 3px;
+  }
+  article,
+  .compose > div {
+    width: calc(100% - 28px);
+  }
+  .prose {
+    margin-left: 0;
+  }
+  .result {
+    padding: 10px;
+  }
+  .metrics {
+    grid-template-columns: 1fr 60px 25px 58px;
+  }
+  .usage .filter {
+    gap: 4px;
+  }
+  .usage .select {
+    padding: 0 8px;
+  }
+  .usage .headStat button {
+    padding-inline: 5px;
+  }
+  .usage .headStat .line b {
+    font-size: 12px;
+  }
+  .usage .headStat button.icon {
+    width: var(--control-hit,var(--sz-button-min));
+  }
+  .usage .headStat {
+    gap: 4px;
+  }
+  .bars small {
+    font-size: 10px;
+  }
+  .quota .between {
+    flex-wrap: wrap;
+  }
+}
+@media (max-height: 780px) {
+  .full .settingscroll button,
+  .settingscroll button {
+    min-height: 33px;
+  }
+  .settingscroll .caption,
+  .full .settingscroll .caption {
+    margin-top: 10px;
+  }
+  .full .lights {
+    margin: 15px 4px 10px;
+  }
+  .settingsnav > .between,
+  .modalhead {
+    height: 57px;
+  }
+  .full .back {
+    margin-bottom: 9px;
+  }
+  .compose {
+    padding-bottom: 14px;
+  }
+  .sidebar .caption {
+    margin-top: 12px;
+  }
+  .usage .modalhead {
+    height: 62px;
+  }
+  .usage .filter {
+    padding-bottom: 12px;
+  }
+  .usagecontent {
+    padding-top: 14px;
+    padding-bottom: 16px;
+  }
+  .modelrow {
+    min-height: 39px;
+  }
+  .parts {
+    margin: 13px 0;
+  }
+}
+.accountrows .icon,
+.wideBack {
+  margin: 0;
+}
+dialog:focus {
+  outline: none;
+}
+.full .setpage:has(.foldlist) :is(.modalhead, .setcontent) {
+  max-width: 816px;
+}
+.foldrow {
+  background: var(--lift);
+  border-radius: 16px;
+  overflow: hidden;
+  margin-bottom: 12px;
+}
+.foldhead {
+  width: 100%;
+  min-height: 68px;
+  border-radius: 14px;
+  gap: 14px;
+  padding: 0 21px;
+}
+.foldhead b {
+  font-size: 15px;
+  color: var(--fg);
+}
+.foldhead small {
+  font-size: 12px;
+}
+.foldhead svg {
+  color: var(--fg3);
+  margin-left: 6px;
+}
+.foldlist .accountDetail {
+  border: 0;
+  padding: 0 21px 12px;
+}
+.foldlist .accountDetail > .between {
+  border-top: 1px solid var(--line);
+  padding: 16px 0 3px;
+}
+.foldlist .accountDetail h2 {
+  font-size: 13px;
+  color: var(--fg3);
+  font-weight: 500;
+}
+.foldlist .accountDetail section {
+  margin: 0;
+}
+.foldlist .subtitle {
+  display: none;
+}
+.foldlist .accountrows {
+  padding: 0;
+}
+.foldlist .accountrows .row {
+  padding: 10px 0;
+}
+.foldlist .rule {
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  margin: 0;
+}
+.foldlist .rule .row {
+  padding: 15px 0 10px;
+}
+.foldlist .rule small {
+  max-width: none;
+}
+.foldlist .advanced summary {
+  padding-inline: 0;
+}
+.foldlist .advanced[open] .row {
+  padding-inline: 0;
+}
+.foldlist .advanced {
+  padding: 0;
+}
+.foldlist .editor {
+  padding: 0;
+  margin-top: 12px;
+}
+.foldlist .editor input {
+  background: var(--s2);
+}
+.deviceDetail details {
+  margin-top: 7px;
+}
+.deviceDetail summary {
+  font-size: 13px;
+  justify-content: center;
+}
+.deviceDetail details small {
+  display: block;
+}
+@media (max-height: 800px) {
+  .full .setpage {
+    padding-top: 17px;
+  }
+  .foldhead {
+    min-height: 58px;
+  }
+  .foldrow {
+    margin-bottom: 9px;
+  }
+  .full .setcontent {
+    padding-top: 7px;
+  }
+}
+@media (max-width: 890px) {
+  .config .setpage:has(.detailopen) .modalhead {
+    height: 60px;
+  }
+  .full .setpage {
+    padding-top: 7px;
+  }
+}
+.web .lights {
+  display: none;
+}
+.web .full .back {
+  margin-top: 24px;
+}
+.web header {
+  padding-left: 10px;
+}
+@media (max-width: 1100px) {
+  .sidebar .bots {
+    gap: 1px;
+  }
+  .sidebar .bots button {
+    min-width: 0;
+  }
+}

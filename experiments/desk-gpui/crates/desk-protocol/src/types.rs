@@ -1286,6 +1286,68 @@ impl LiveStreamSupport {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DroppedModelEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DroppedModelsSummary {
+    pub count: usize,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<DroppedModelEntry>,
+}
+
+impl DroppedModelsSummary {
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn push_reason(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self.reasons.iter().any(|existing| existing == trimmed) {
+            self.reasons.push(trimmed.to_string());
+        }
+    }
+
+    pub fn normalized(&self) -> Self {
+        let mut out = Self {
+            count: self.count.max(self.items.len()),
+            reasons: Vec::new(),
+            items: self.items.clone(),
+        };
+        for reason in &self.reasons {
+            out.push_reason(reason);
+        }
+        for item in &self.items {
+            if let Some(reason) = item.reason.as_deref() {
+                out.push_reason(reason);
+            }
+        }
+        out
+    }
+}
+
+pub(crate) fn deserialize_optional_dropped_models<'de, D>(
+    deserializer: D,
+) -> Result<Option<DroppedModelsSummary>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<Value> = Option::deserialize(deserializer)?;
+    Ok(raw.and_then(|value| serde_json::from_value::<DroppedModelsSummary>(value).ok()))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderInfo {
@@ -1295,9 +1357,22 @@ pub struct ProviderInfo {
     pub capabilities: Value,
     #[serde(default)]
     pub models: Vec<Value>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_dropped_models"
+    )]
+    pub dropped_models: Option<DroppedModelsSummary>,
 }
 
 impl ProviderInfo {
+    pub fn dropped_models_summary(&self) -> DroppedModelsSummary {
+        self.dropped_models
+            .as_ref()
+            .map(DroppedModelsSummary::normalized)
+            .unwrap_or_default()
+    }
+
     pub fn subagents_capability(&self) -> Option<bool> {
         self.capabilities.get("subagents").and_then(Value::as_bool)
     }
@@ -1812,6 +1887,19 @@ pub enum WsServerMessage {
         action: String,
         #[serde(default, rename = "projectId")]
         project_id: String,
+        #[serde(default, rename = "sessionId")]
+        session_id: String,
+        #[serde(default)]
+        revision: String,
+        #[serde(default)]
+        at: String,
+    },
+    #[serde(rename = "session_schedules")]
+    SessionSchedules {
+        #[serde(default)]
+        action: String,
+        #[serde(default, rename = "projectId")]
+        project_id: Option<String>,
         #[serde(default, rename = "sessionId")]
         session_id: String,
         #[serde(default)]
@@ -2709,5 +2797,41 @@ mod tests {
         };
         let omit_wire = serde_json::to_value(&omit_sel).expect("omit wire");
         assert!(omit_wire.get("serviceTier").is_none());
+
+        let provider_canonical: ProviderInfo = serde_json::from_value(json!({
+            "id": "acme",
+            "displayName": "Acme",
+            "models": [],
+            "droppedModels": {
+                "count": 2,
+                "reasons": ["unsupported"],
+                "items": [{ "id": "m-bad", "reason": "malformed" }]
+            }
+        }))
+        .expect("canonical droppedModels");
+        let summary = provider_canonical.dropped_models_summary();
+        assert_eq!(summary.count, 2);
+        assert_eq!(
+            summary.reasons,
+            vec!["unsupported".to_string(), "malformed".to_string()]
+        );
+
+        let provider_non_canonical: ProviderInfo = serde_json::from_value(json!({
+            "id": "acme",
+            "displayName": "Acme",
+            "models": [],
+            "omittedModels": { "count": 3, "reasons": ["alias"] }
+        }))
+        .expect("non-canonical alias ignored");
+        assert!(provider_non_canonical.dropped_models_summary().is_empty());
+
+        let provider_malformed: ProviderInfo = serde_json::from_value(json!({
+            "id": "acme",
+            "displayName": "Acme",
+            "models": [],
+            "droppedModels": "not-an-object"
+        }))
+        .expect("malformed droppedModels falls back to none");
+        assert!(provider_malformed.dropped_models_summary().is_empty());
     }
 }

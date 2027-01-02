@@ -137,6 +137,7 @@ pub fn is_boot_hold_blocked_start_path(method: &str, path: &str) -> bool {
                 "fork"
                     | "fork-confirm"
                     | "handoff"
+                    | "context-handoff"
                     | "review"
                     | "side-chat"
                     | "messages"

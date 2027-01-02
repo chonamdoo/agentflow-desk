@@ -1913,6 +1913,19 @@ gates:
 오류가 발생한 단계의 출력 상태, 완료 수와 현재 인덱스는 변경하지 않는다.
 입력 오류로 다음 단계나 어느 분기로도 이동하지 않는다.
 
+#### U18 하이브리드 워크플로 시범 실행과 판 보관 (#5286)
+
+- **실행 구조 (하이브리드 C안).** 1회성 탐색·질문 대화는 제한된 ReAct로 처리하고, 정기·반복·외부 발행 업무는 바깥 고정 워크플로(Class A) + 안쪽 단계별 제한 ReAct(`bounded_repair`, 최대 3회, 외부 기계 검증기 필수)로 분리한다.
+- **시범 실행 경로 분리.** 새 시범 실행 경로는 `/api/bots/:botId/workflow-trials` 아래에 둔다: `GET /tools`, `POST /`, `GET /:trialId`, `POST /:trialId/confirm`, `POST /:trialId/cancel`, `POST /:trialId/adopt`, `DELETE /:trialId`. 실시간 상태 알림은 WS `workflow.trial.updated`다. 기존 `POST /api/bots/:botId/workflows/:workflowId/run` 및 정적 `dryRun: true` 분기와 합치지 않으며, 시범 실행 행은 `workflow_runs`에 넣지 않는다.
+- **새 단계 종류 예약.** 기존 `validate_steps`는 모르는 필드를 거절하지 않으므로 새 의미는 새 `kind`로만 추가한다: `extract`, `bot_turn`, `bounded_repair`, `effect_send`, `parallel`. `code`는 서버에 등록된 닫힌 읽기 전용 명령 목록만 허용하도록 예약한다. 모르는 `kind`를 받은 구형 서버는 저장·재개를 거절해 안전하게 닫힌다.
+- **판 보관과 실행 리플레이.** `workflow_definition_versions` 표에 `(workflow_id, definition_sha256)` 단위로 정의 본문을 보관한다. `GET /api/bots/workflows?botId=…`는 워크플로별 서버 발급 번호 `runNumber`를 싣고, `GET /api/bots/workflows/{runId}/steps`는 선택 필드 `snapshot.nodes[]`와 노드별 `displayState`(`skipped` / `not_run` / `awaiting_approval`)를 제공한다. 과거 실행은 현재 정의로 덮어쓰지 않고 읽기 전용으로 표시한다.
+- **효과 울타리 (Class A).** 시범 엔진은 읽기 스냅숏·공용 계산·가상 기록만 받으며 실제 파일 쓰기·발송·`af` 위임 핸들을 인자로 받지 않는다. 가상 효과는 `workflow_trial_effects`(`dispatchable: false`, 본문·수신 주소·재시도 큐 열 부재)에만 남긴다. `.agent-flow/arch-rules.toml`의 `workflow-trial-no-live-dispatch-or-af`(`transitive = true`)와 `workflow-trial-no-direct-af-exec`(`transitive = false`) 규칙으로 운영 발송·외부 커넥터·라이브 실행기·`af` 위임·별칭 크레이트 우회 및 직접 `af_exec` 의존을 기계 차단한다.
+- **잠금 울타리와 오염 단조성 (Class A).** 잠금 영역(`lockedSpecSha256`, `protectedSteps`, `mustReach`, `approvalBefore`, `preserve`)은 모델 수정 영역과 분리한다. 특히 `links.check` 검증은 `preserve: ["text_outside_href", "link_count"]`를 잠가 링크 전체 삭제로 통과하는 보상 해킹을 막는다. 모델이 잠긴 검사·승인·필수 도달·보존 조건을 어기면 `invariant_violation`으로 거절하고 저장은 `0`건이다. 또한 `taint`는 최댓값, `authority_ceiling`은 최솟값으로 단조 유지하며 검사 통과나 사람 승인으로 오염을 해제하지 않는다.
+- **영수증 이중 만료 (`verifiedTrialReceipt`).** `adoptionExpiresAt = 15분`(저장 시 최대 `1`회 소비 트랜잭션용)과 `badgeExpiresAt = 30일`(읽기 시점 `behaviorSha256`·`policyEpoch`·`toolsSha256` 기준 `valid` / `stale` / `expired` 계산용)으로 목적을 분리한다. `behaviorSha256`은 `steps`, 정렬한 `skillIds`, `trigger.type`만 포함하며 `enabled`, `name`, `description`, `version`은 제외한다. `adopt` 저장은 동일 `behaviorSha256`과 유효 `adoptionExpiresAt`을 만족하는 통과 영수증을 단일 트랜잭션에서 최대 `1`회만 소비한다(동시 저장 경합에서도 소비 `<= 1`).
+- **v1 권한.** 시범 시작·확인·취소·저장·삭제 쓰기는 인증된 소유자 전용이다. `mobile:standard`와 `mobile:readonly`는 허용 프로젝트 범위 내 저장본 검증 요약과 `vN` 리플레이 조회만 허용한다(모바일 쓰기 `403`, 타 프로젝트 `404`).
+- **시범 실행 시간 상한.** 정적 점검은 `1s` 미만 목표다. 무모델 시범(Stage 1) 전체 상한은 `25s`, 모델 포함 시범(Stage 2+)은 단계 `90s` / 전체 `10m`(수정 칸 포함 `15m`)다.
+- **중단·재시작 불변식 (`design/model/src/bin/abort_model/workflow_trial_stop.rs`).** `WTS1`: 취소(`cancelled`) 기록 후 새 모델 호출·새 시도·영수증·저장 `0`건. `WTS2`: 시도 `<= 3`, 모델 호출 `<= 상한`(기본 `12`, 수정 칸 포함 `24`), 실제 외부 효과 `0`건. `WTS3`: 취소·세대 교체 후 도착한 늦은 결과는 `generation` 비교로 폐기해 상태·영수증을 바꾸지 못한다. `WTS4`: 잠긴 조건이 모두 충족되면 추가 모델 호출 `0`건으로 즉시 `passed` 종료한다. `WTS5`: `adopt`는 동일 `behaviorSha256`·유효 `adoptionExpiresAt` 통과 영수증으로 최대 `1`회만 소비한다. `WTS6`: 서버 재시작 시 미완료 시범은 `interrupted`로 전환하고 자동 모델 재호출은 `0`회다.
+
 ### 26.2 Outer-Loop 코딩 위임과 승인 CAS (`M-01`, `M-02`, `M-03`, `M-04`, `M-06`, `M-08`)
 
 - **닫힌 `ActionClass` 집합과 강제 부작용·상태 가드(`M-06`, `ADR-0005` `DC2`).** 닫힌 `ActionClass` 12종은 `read_local`, `read_remote_verified`, `read_remote`, `draft_local`, `write_scoped`, `write_external`, `send`, `financial`, `destructive`, `bot_contact`, `credential_fill`, `af_delegate`다. L0는 모델 호출 전체를 선차단하지 않으며, 호스트는 제안된 도구 호출마다 닫힌 `ActionClass`와 현재 정책(`decide()`)을 적용한다. 행동 확인은 해당 행동을 `WAITING_APPROVAL`에 두고 단일 SQLite 트랜잭션에서 1회 CAS 소비(`bot_approvals`) 후 실제 실행을 재개한다(대기 중에도 독립 대화 턴은 허용하되 대기 중인 run의 새 스텝은 금지). `bot_run_steps`에서 `kind = 'af_delegate'` 또는 부작용 8종(`write_scoped`, `write_external`, `send`, `financial`, `destructive`, `bot_contact`, `credential_fill`, `af_delegate`)은 호출자 입력과 무관하게 `side_effect = 1`을 강제한다. `startStep`은 `kind = 'precheck'`는 `PRECHECK`, `kind = 'validate'`는 `VERIFYING`, 실행 스텝(`llm_turn`, `tool`, `af_delegate`, `wait`)은 `RUNNING`일 때만 허용하며 `WAITING_APPROVAL`·`WAITING_HUMAN_WALL`·`WAITING_DELEGATION`·`NEEDS_YOU` 및 종결 상태에서는 거부한다.
@@ -2141,6 +2154,8 @@ gates:
     |---|---|
     | **`#1983` 적용 즉시** (표지 상태와 무관하게 상시 집행) | ① 구독 계정 자동 전환·순환 전면 차단 및 구형 `autoSwitchOnLimit`·`accountFailover`·설정 복원 실효 `false` 고정, ② `switch-account`의 `accountId` 생략·`autoSwitchOnLimit: true`·비어 있지 않은 `backupAccountIds` → `409 account_auto_switch_forbidden`, 비어 있지 않은 `retryPrompt`/`lastPrompt` → `409 account_switch_retry_transfer_forbidden`, ③ `switch-account`와 `DELETE /api/provider-accounts/:id`의 실행 중·승인 대기·CLI 갱신 중·동시 경합 차단 → `409 account_switch_blocked` + `blockReason`(기존 `409 turn_running` 통합), ④ 기본값(`settings.mobile.allowAccountManagement == false`)에서 모바일 auth 계층(`/api/provider-accounts*` 쓰기·`login-command`·`login-sessions/:id/callback`·`probe`·`probe-all`·`logout`·`impact`, `/api/providers/*/update*`) `403 forbidden` 및 프로젝트 기본값·설정 쓰기 `403 owner_required` (`allowAccountManagement == true`일 때는 `mobile:standard`에 한해 구독 계정 관리·본인 로그인 세션·콜백 중계·프로젝트 범위 필터링된 `impact` 허용, `active-env`·`api_key`/볼트 비밀 계정·`/api/providers/*/update*`·`mobile:readonly`는 항상 `403`), ⑤ `mobile:standard` `switch-account`·`POST /api/sessions`(명시 `accountId`)·`PATCH /api/sessions/:id`(`provider` 동반 포함)의 `allowed_project_ids` + `settings.mobile.allowConversationAccountSwitch == true`(기본 `false`, 미충족 시 `403 mobile_account_switch_forbidden`) 및 등록 활성 계정 확인(표지 `disabled` 기간에는 조건 ③을 "호스트 등록 활성 계정"으로 적용), ⑥ `DELETE /api/provider-accounts/:id` 성공 시 프로젝트 기본값 `null` 정리 |
     | **`providers.multi_account_login == available` 전환 후** (`#1983`·`#1985`–`#1987`·`#1989` 검증 완료 후 개방) | ① §30.2 순서 2b 구독 계정 신원·격리·복수 선택·동시 실행 관문(`account_multi_login_unsupported`, `account_selection_required`, `account_identity_unverified`, `account_login_required`, `account_concurrent_unsupported`), ② `switch-account`의 새 대화 기본값(`startNewSession` 생략/`true` 시 새 `session.id` + `preservedSourceSessionId`, `startNewSession: false` → `409 account_switch_new_session_required`; `#1989`에서 웹 `setSessionAccount`의 `session.id === id` 고정 검사를 먼저 갱신한 뒤 개방), ③ 모바일 조건 ③의 `verificationState == "verified"` 강제, ④ 다중 프로필 추가·프로젝트 기본 계정·수동 계정 선택 UI 노출 |
+
+    - **소유자 예외 (`#148`·`#5272`, 명시적 `POST /api/sessions/:id/context-handoff` 전용):** 기존 `PATCH /api/sessions/:id`·`POST /api/sessions/:id/switch-account`의 새 대화 기본값과 원문 미이전 규칙은 그대로 유지한다. 단, 사용자가 명시적으로 호출하는 `POST /api/sessions/:id/context-handoff`에 한해 같은 대화(`session.id` 불변) 안에서 프로바이더·모델·계정을 전환해 대화 컨텍스트를 인계할 수 있다. 이 경로에서도 `providers.multi_account_login == available`일 때 대상 계정 `verificationState == "verified"`, 모바일/암호화 원격 호출 시 `settings.mobile.allowConversationAccountSwitch == true`(기본 `false`, 미충족 시 `403 mobile_account_switch_forbidden`)와 `allowed_project_ids`, `record_account_audit` 감사 기록, `session_account_versions` 증분을 상시 집행한다.
 
     - 표지가 `disabled`인 동안에는 기존 단일 호스트 로그인(`default:<provider>`)과 구 `B9` 시절 이미 복수 계정을 등록한 설치의 기존 수동 선택·같은 세션 수동 전환(`session.id` 유지)이 그대로 동작해 전환기 회귀로 작업이 잠기지 않게 한다. 표지가 `available`이 된 뒤에는 기존 단일 호스트 로그인 `default:<provider>`만 있는 환경은 아래 새 대화 결정 순서 ③으로 하위 호환을 유지하고, 이미 확정된 기존 대화(`sessions.accountId` 존재)는 보존하며, 프로젝트 기본값이 비어 있는 복수 계정 프로젝트는 `409 account_selection_required`로 명시 선택을 안내한다.
   - **새 대화 계정 결정 순서 (`providers.multi_account_login == available`):** ① 요청에 명시된 `accountId` → ② 프로젝트 기본 계정(`projectDefaultAccountId`) → ③ 기존 단일 계정 유지(해당 프로바이더의 활성 계정이 1개이거나 기존 단일 호스트 로그인 `default:<provider>`뿐인 경우).
@@ -2693,7 +2708,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - **직접 확인 표지(#3223).** `sessions.human_checks`를 등록한다. 기본은 `Unavailable(Disabled)`이며 정적 라우트 게이트는 `POST /api/sessions/*/human-checks`다. 서버와 웹 검증이 끝나면 연다. `items`에 없으면 앱은 화면을 숨긴다.
 - 실제 실행기가 연결되지 않은 스튜디오 세션은 status: "running"으로 저장·반환하지 않고 미실행 상태를 내려 주며, 화면은 서버 상태만 그대로 표시한다.
 - **인라인 시각 보고서 표지 (D17 S0, §37 제9~10항, `NotBuilt == 0` 래칫 준수).** `sessions.inline_reports`(`CapabilityId::SessionsInlineReports`)를 등록한다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)이며 새 HTTP 라우트가 없으므로 `routes: []`다. `afdesk_report` MCP 연결과 `render_report` 호출만 이 표지로 게이트한다. 꺼져 있어도 이미 DB에 저장된 `report.v1` 기록의 읽기 전용 표시와 재생은 막지 않는다. 같은 실제 서버로 Web·Mac GPUI·Android·iOS 4앱 통합 검증을 통과한 뒤에만 `available`로 연다. `capabilities.schema`는 `1`을 유지한다.
-- **통합 앱 내 실시간 미러링 표지 (D21 S0/S4/S5, §27.8, `NotBuilt == 0` 래칫 준수).** `live.surface`, `live.android`, `live.ios`, `live.chrome`, `live.remote_control` 5종을 등록한다(공용 키 상수는 `af-protocol::live_surface`, `routes: []`). 각 표지는 호스트 실행 환경 프로브 결과에 따라 노출한다: `live.chrome`은 헤드리스 브라우저 바이너리 존재 시 `Available`(없으면 `MissingDependency`), `live.ios`는 macOS에서 `xcrun --find simctl` 성공 시 `Available`(비-macOS `UnsupportedPlatform`, 미설치 `MissingDependency`), `live.android`는 실행 가능한 `adb` 존재 시 `Available`(없으면 `MissingDependency`)다. `live.surface`는 세 플랫폼 중 하나 이상이 `Available`일 때, `live.remote_control`은 실제 입력 가능한 대상이 하나 이상(`live.chrome`, `live.android`, 또는 `idb`가 함께 설치된 `live.ios`)일 때만 `Available`이다. 시뮬레이터/에뮬레이터 프로브는 기동 시 비차단 프리워밍하며 타임아웃은 `false`로 캐시하지 않는다. `POST /api/sessions/:sid/live-surfaces` 생성 시 `live.surface` 및 대상 플랫폼 표지 미가용은 `503`/`501 capability_unavailable`로, Chrome `url` 스킴/SSRF 위반·Android `targetId` 누락/형식 위반·iOS UDID 형식 위반은 `400`으로 사전 거절하며, iOS `"booted"`/`None`은 구체적 부팅 UDID로 해석해 단일 점유(`409 in_use`)를 강제한다. 표지가 열려도 `mobile:readonly`의 원격 조작·입력은 항상 `403 forbidden`이며, 민감 화면·기기 잠금 감지 시(Chrome URL/DOM 검사, Android `dumpsys window` 잠금·포커스 `FLAG_SECURE` 검사, iOS 캡처 실패 오류 메시지 표지 기반) 자동으로 `sensitive_screen_redacted`·`device_locked`로 전환해 프레임 발행을 중단하고 제한 해제 시 `Live`로 자동 복귀한다. 전환 기간 동안 `/ws/browser`의 기존 가용성 정책은 유지한다. `capabilities.schema`는 `1`을 유지한다.
+- **통합 앱 내 실시간 미러링 표지 (D21 S0/S4/S5, §27.8, `NotBuilt == 0` 래칫 준수).** `live.surface`, `live.android`, `live.ios`, `live.chrome`, `live.remote_control` 5종을 등록한다(공용 키 상수는 `af-protocol::live_surface`, `routes: []`). 각 표지는 호스트 실행 환경 프로브 결과에 따라 노출한다: `live.chrome`은 헤드리스 브라우저 바이너리 존재 시 `Available`(없으면 `MissingDependency`), `live.ios`는 macOS에서 `xcrun --find simctl` 성공 시 `Available`(비-macOS `UnsupportedPlatform`, 미설치 `MissingDependency`), `live.android`는 실행 가능한 `adb` 존재 시 `Available`(없으면 `MissingDependency`)다. `live.surface`는 세 플랫폼 중 하나 이상이 `Available`일 때, `live.remote_control`은 실제 입력 가능한 대상이 하나 이상(`live.chrome`, `live.android`, 또는 `idb`나 `axe`가 함께 설치된 `live.ios`)일 때만 `Available`이다. 시뮬레이터/에뮬레이터 프로브는 기동 시 비차단 프리워밍하며 타임아웃은 `false`로 캐시하지 않는다. `POST /api/sessions/:sid/live-surfaces` 생성 시 `live.surface` 및 대상 플랫폼 표지 미가용은 `503`/`501 capability_unavailable`로, Chrome `url` 스킴/SSRF 위반·Android `targetId` 누락/형식 위반·iOS UDID 형식 위반은 `400`으로 사전 거절하며, iOS `"booted"`/`None`은 구체적 부팅 UDID로 해석해 단일 점유(`409 in_use`)를 강제한다. 표지가 열려도 `mobile:readonly`의 원격 조작·입력은 항상 `403 forbidden`이며, 민감 화면·기기 잠금 감지 시(Chrome URL/DOM 검사, Android `dumpsys window` 잠금·포커스 `FLAG_SECURE` 검사, iOS 캡처 실패 오류 메시지 표지 기반) 자동으로 `sensitive_screen_redacted`·`device_locked`로 전환해 프레임 발행을 중단하고 제한 해제 시 `Live`로 자동 복귀한다. 전환 기간 동안 `/ws/browser`의 기존 가용성 정책은 유지한다. `capabilities.schema`는 `1`을 유지한다.
 - **대표 PM 자율 위임 예약 표지 (D22 Option A, `ADR-0041`).** 기능 표지 ID `"sessions.pm_auto_delegation"`을 예약한다(`routes: []`, 기본 상태 `Unavailable(Disabled)`). 기존 `sessions.pm_work_tasks`(§54.8)와는 별도 표지다. S0-Contract 단계에서는 아직 `CapabilityId`에 등록하지 않으며, 후속 `D22 S2b`에서 타입 생성과 함께 등록해 게이트 릴리스 전까지 `disabled`로 유지한다. `capabilities.schema`는 `1`을 유지한다.
 - **자율 Todo 수명주기 표지 유보 (D23 S0 + S1C, `ADR-0042`).** S0 + S1C 계약 단계에서는 새 `CapabilityId`를 `capabilities.rs`에 등록하지 않는다. 런타임 배선 시 등록하며 `capabilities.schema`는 `1`을 유지한다.
 - **결과물 표지(#3224).** `sessions.results`를 등록한다. `routes: []`다. 기본은 `Unavailable(Disabled)`이며 서버와 웹 검증이 끝나면 연다. 기존 `/api/artifacts`는 이 표지로 닫지 않는다. `items`에 없으면 앱은 대화의 `결과`를 숨긴다. `AFDESK_B_OFF=1`이어도 읽기는 열어 둔다.
@@ -2706,7 +2721,12 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
   - `sessions.limit_reset_notify`(`CapabilityId::SessionsLimitResetNotify`, 미구현 단계 `routes: []`, `#4739` 라우트 도입 시 `POST /api/sessions/*/limit-resume/cancel`과 `POST /api/sessions/*/limit-resume/change` 두 단건 예약 경로를 게이트): `#4739`에서 한도 초기화 알림 예약(`session_limit_notifications`), `limitNotification` 응답, 확인함·허용 채널 1회 발송, 이번 예약 1건 취소·변경 및 늦은 요청 `409` 구현과 검증을 모두 마친 뒤에만 `Available`로 연다.
   - 구버전 앱에는 실제 자동 실행 예약만 `limitResume`으로 노출하고, 알림 예약(`limitNotification`)은 `sessions.limit_reset_notify`를 지원하는 앱에만 보인다. 클라이언트는 두 표지가 모두 `available`일 때만 3선택(직접 계속·알림만·자동 계속)과 이번 예약 취소·변경 전체 UI(`#4740`, `ADR-0008 §3.5` 별도 승인)를 노출한다. 표지가 없거나 `unavailable`인 구형·전환기 서버에서는 `#4730` 안내와 서버가 지원하는 조작만 노출한다. `AFDESK_B_OFF=1`은 Class A 권한 분리·읽기 실패 보류·자동 권한 확대 차단·알림 전용 실행 `0`건 불변식을 끄지 않는다.
 - **대화 예약 표지 (`sessions.schedules`, `#5230`, §61).** 데이터베이스와 데이터 폴더가 있으면 `available`이다. 없으면 `disabled`이고 §61의 경로는 `503 capability_unavailable`이다. 앱은 이 표지가 `available`일 때만 대화 예약 화면을 보인다.
+- **대화 에이전트 목록 표지 (`sessions.agents`, `#5231`, §62).** 데이터베이스와 데이터 폴더가 있으면 `available`이다. 없으면 `disabled`이고 `GET /api/sessions/*/agents`는 `503 capability_unavailable`이다. 앱은 이 표지가 `available`일 때만 §62를 읽는다.
 - **일반 대화 완료 알림 분류 표지 (`notifications.turn_completed_category`, `#4741`, §7.6, `NotBuilt == 0` 래칫 준수).** 스냅샷 전용 표지 `notifications.turn_completed_category`(`CapabilityId::NotificationsTurnCompletedCategory`, `routes: []`, `capabilities.schema` `1` 유지)를 등록해 서버가 독립 영속 키 `notifications.categories.turn_completed` 저장·소비와 기존 `needs_you` 호환 규칙을 지원함을 알린다. 새 라우트나 권한/인증 정책을 추가하지 않으며 기본 상태는 `Available`이다. 구형 서버(`items` 부재)에서는 클라이언트가 이 키를 지원하지 않는 것으로 본다.
+- **U18 워크플로 시범 실행·자동 수정 표지 (`#5286`, §26.1, `ADR-0033`, `capabilities.schema` `1` 유지, `NotBuilt == 0` 래칫 준수).** 아래 표지 3종을 예약한다. 표지가 누락되거나 `unavailable`이면 클라이언트는 기존 화면을 유지하고 서버 라우트는 fail-closed(`503 capability_unavailable`)로 닫는다.
+  - `bots.workflow_trials`: 시범 실행 경로(`/api/bots/*/workflow-trials` 및 `/api/bots/*/workflow-trials/**`) 가용 여부. Stage 1 서버 구현·검증 완료 전까지 미등록/`Unavailable(Disabled)`이다.
+  - `bots.workflow_trial_repair`: 작성 때 모델 기반 초안·정의 수정(`workflow_trial/assist.rs`, Class B). 기본값은 `Unavailable(Disabled)`이며 `ADR-0033` Tier 1(`30회 / 30만 토큰`) 통과 후에도 Tier 2 확대 실측(`최대 388회` 또는 실사용 `30건`) 관문 통과 전까지 자동으로 켜지 않는다.
+  - `bots.workflow_bounded_repair`: 운영 실행 중 안쪽 제한 ReAct 모델 수정(`bounded_repair`, Class B). 기본값은 `Unavailable(Disabled)`이며 `ADR-0033` Tier 1(`30회 / 30만 토큰`) 통과 후에도 Tier 2 확대 실측(`최대 388회` 또는 실사용 `30건`) 관문 통과 전까지 자동으로 켜지 않는다.
 
 ### 28.1 프로바이더 설명자 필드 (`providers[]`, `runner.providers[].capabilities`, `runner.providers[].models[]`, ADR-0013 §2.2)
 
@@ -2789,7 +2809,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 
 ### 30.1 실행 지점과 단일 함수
 
-- **실행 지점.** Desk 서버가 모델 호출을 시작하는 곳과 `af start`를 부르는 곳 전부다. 모델 호출의 시작은 설치형 런타임에서는 프로바이더 프로세스 기동이고, 직접 API 런타임(§26.6)에서는 HTTP 호출이다. 도구 결과를 모델에 보내는 후속 호출, 재시도, 연결 시험도 각각 모델 호출의 시작이다(단, 직접 API 계정의 연결 시험·키 검사는 §26.6에 따라 로컬 형식·전용 키 파일 일치 확인만 수행하며 외부 HTTP 호출은 0건이다). 종류는 닫힌 집합이다: 일반 세션 턴, 봇 턴, 방 턴, 루틴 디스패치, 자동화 실행, 봇 워크플로 단계, 역할 턴, 코딩 run 시작(`af start`: 화면의 `POST /api/af/start`, 위임(§26.2), 공장 pass(§7.7)), 블랙박스 노드(§30.5).
+- **실행 지점.** Desk 서버가 모델 호출을 시작하는 곳과 `af start`를 부르는 곳 전부다. 모델 호출의 시작은 설치형 런타임에서는 프로바이더 프로세스 기동이고, 직접 API 런타임(§26.6)에서는 HTTP 호출이다. 도구 결과를 모델에 보내는 후속 호출, 재시도, 연결 시험도 각각 모델 호출의 시작이다(단, 직접 API 계정의 연결 시험·키 검사는 §26.6에 따라 로컬 형식·전용 키 파일 일치 확인만 수행하며 외부 HTTP 호출은 0건이다). 종류는 닫힌 집합이다: 일반 세션 턴, 봇 턴, 방 턴, 루틴 디스패치, 자동화 실행, 봇 워크플로 단계, 봇 워크플로 시범 실행(`POST /api/bots/:botId/workflow-trials`, `POST /api/bots/:botId/workflow-trials/:trialId/confirm`, §26.1), 역할 턴, 코딩 run 시작(`af start`: 화면의 `POST /api/af/start`, 위임(§26.2), 공장 pass(§7.7)), 블랙박스 노드(§30.5). 시범 실행 두 경로는 정지 판정(`host_boot_hold`, `scope_paused`, `project_paused`)의 적용 대상이며, 정적 `dryRun: true` 예외와 분리한다(폐기된 전역 E-Stop 판정은 새로 추가하지 않는다).
 - **단일 함수.** 모든 실행 지점은 시작 직전에 `effective_policy` 하나를 부르고 결과가 허용일 때만 시작한다. 이 함수는 입력만 읽고(시계, 환경변수, 파일을 직접 읽지 않는다) 같은 입력에 같은 결과를 낸다. 블랙박스 노드의 권한 상한(§30.5)과 직접 API 런타임의 시작 주체 조건(§26.7)을 빼면 실행 종류와 시작한 주체(소유자, 봇, 일정, 모바일, MCP)를 조건으로 쓰지 않는다. 실행 지점은 이 함수 밖에서 정지·프로바이더·모델·권한을 따로 판정하지 않는다.
 - **다시 시작.** 한도 재시도, 예약 재개, 재기동 뒤 이어 하기는 새 시작이다. 그때의 입력으로 함수를 다시 부른다. **2026-12-31 소유자 결정(`#4737`, 04:18 KST Option A + 07:56 KST 구버전·롤백 규칙 확정, `#4734` 병합 `963fa82557` 정합, Class A)**에 따라 **일시 오류 재시도(`sessions.autoRetry`)**와 **한도 해제 후 동작(`sessions.limitResumeMode`)**을 분리한다. 화면 변경(`#4740`)은 `ADR-0008 §3.5`에 따라 별도 승인한다.
   1. **초기화 시각 기록.** 한도로 실패한 턴의 `turns[].error`와 같은 턴의 `error` 항목은 `resetsAt`(RFC 3339 문자열 또는 `null`)을 싣고 DB에 저장한다. 값은 그 실패를 낸 한도의 초기화 시각이다. 모르면 `null`이고, 다른 한도 창이나 다른 계정의 시각으로 채우지 않는다. 이 항목이 없는 예전 기록은 모르는 것으로 본다.
@@ -5803,7 +5823,88 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ---
 
+## 62. 대화의 에이전트 목록 (`#5231`)
+
+대화 하나에서 일하는 에이전트와 일한 에이전트를 페이지로 나눠 읽는다. 일반 대화와 PM 대화 모두 읽는다. 읽기만 한다. 새 표는 없다. 표지는 `sessions.agents`다(§28).
+
+### 62.1 경로
+
+`GET /api/sessions/:id/agents?scope=active|past&limit=&cursor=`
+
+- `scope`를 빼면 `active`다. `limit`은 1~100이고 빼면 50이다. 다른 값은 `400 invalid_request`다.
+- 인증이 없으면 `401`이다. 허용 프로젝트 밖이거나 없는 대화는 같은 `404 session_not_found`다. `mobile:readonly`도 읽는다. 프로젝트가 없는 대화는 `GET /api/sessions/:id`와 같은 범위 규칙으로 읽는다.
+- `settings.sessions.pmWorkTasks`가 꺼져 있으면 작업을 읽지 않고 `af`도 부르지 않는다. 작업 줄은 없고 `taskCounts`는 `null`이다. 대화의 팀원은 그대로 준다.
+- 한 응답의 대화·작업·앞 시도·팀원은 DB의 한 순간을 함께 읽은 것이다. run의 상태는 그다음에 읽는다.
+
+```json
+{"schema":"desk-session-agents/1","sessionId":"<대화>","projectId":"<프로젝트 또는 null>",
+ "scope":"active","revision":"<16자리>","observation":"observed","unobserved":[],
+ "counts":{"running":1,"waiting":1,"blocked":0,"done":1,"failed":1,"cancelled":0,"unconfirmed":0,
+   "active":2,"past":2,"total":4},
+ "taskCounts":{"running":0,"waiting":1,"blocked":0,"done":0,"failed":1,"cancelled":0,"unconfirmed":0,
+   "active":1,"past":1,"total":2},
+ "items":[{"key":"thread:<대화>:<childThreadId>","parentKey":null,"kind":"teammate","status":"running",
+   "title":"자료 조사","role":null,"provider":"<id>","model":"<모델 또는 null>","reason":null,"detail":null,
+   "attempt":null,"startedAt":"2027-01-02T05:00:00.000Z","endedAt":null,"unobserved":[],
+   "target":{"type":"teammate","sessionId":"<대화>","threadId":"<childThreadId>","turnId":"<턴>","itemId":"<카드>"},
+   "accountLabel":"<소유자에게만>"}],
+ "nextCursor":null}
+```
+
+### 62.2 세는 규칙
+
+- **한 실행은 한 줄이다.** 줄의 이름은 `key`다.
+  - 작업은 `task:<부모 대화>:<작업>:<시도>`다. 작업 세션과 `af` run은 따로 줄을 만들지 않는다. 앞 시도는 다른 줄이다. 승인을 기다리는 계획의 작업은 넣지 않는다.
+  - 팀원은 `thread:<대화>:<childThreadId>`다. 여러 턴에 나와도 한 줄이다. 중복 제거와 끝 판정은 §54.8의 집계 하나(`session_team_on_conn`, 모든 턴)를 그대로 쓴다. 토큰은 읽지 않는다. 끝난 뒤 늦게 온 진행은 되살리지 않는다. 감독 역할(`coordinator`, `monitor`, `narrator`)은 넣지 않는다.
+- `parentKey`는 부모 줄의 `key`다. 작업 안 팀원은 그 작업이나 부모 팀원을 가리킨다. 부모 줄은 다른 `scope`나 다른 페이지에 있을 수 있다.
+- `counts`는 작업과 팀원을 더한 줄 수다. `taskCounts`는 작업만 센다. 프로젝트가 있는 PM 대화가 아니면 `taskCounts`는 `null`이다. 작업 안 팀원은 `taskCounts`에 넣지 않는다.
+- `scope`마다 마지막 페이지까지 읽은 줄 수는 `counts.active`, `counts.past`와 같다.
+
+| 묶음 | `status` | 작업 | 팀원 |
+|---|---|---|---|
+| `active` | `running` | 일하는 중 | 일하는 중 |
+| `active` | `waiting` | 순서·자리·사람의 답을 기다림 | 차례나 승인을 기다림 |
+| `active` | `blocked` | 멈췄거나 막힘, 시작을 확인하지 못함 | 한도 |
+| `past` | `done` · `failed` | 완료 · 실패 | 완료 · 실패 |
+| `past` | `cancelled` | 취소, 또는 다시 시도해 바뀐 앞 시도(`reason: "superseded"`) | 취소나 거절 |
+| `past` | `unconfirmed` | 바뀌었지만 끝을 보지 못한 앞 시도 | 끝을 보지 못함 |
+
+- `reason`은 까닭의 코드다. 작업은 §54.4의 값과 `superseded`, 팀원은 `turn`, `approval`, `usage_limit`, `declined`다. `detail`은 기다리거나 막히거나 실패한 줄의 한 줄 설명이다(200자, 비밀 가림). 둘 다 없으면 `null`이다.
+- `target`은 상세로 갈 곳이다. `type`은 `session`(`sessionId`), `run`(`runId`), `task`(`sessionId`는 부모 대화, `taskId`), `teammate`(`sessionId`, `threadId`, `turnId`, `itemId`) 가운데 하나다. 모르는 값이면 이동을 그리지 않는다. 작업의 대화가 보관됐거나 지워졌으면 `session`을 쓰지 않는다. 앞 시도의 `task`는 지금 시도의 `taskId`를 가리킨다.
+- 새것이 먼저다. `active`는 시작, `past`는 끝난 시각 순이다. 끝을 확인한 앞 시도의 `endedAt`은 마지막 턴이 끝난 시각이다.
+
+### 62.3 확인할 수 없음
+
+`0`과 "모름"을 섞지 않는다.
+
+| `observation` | 뜻 | `counts` |
+|---|---|---|
+| `observed` | 모두 볼 수 있다. `0`은 정말 없다는 뜻이다 | 수 |
+| `unsupported` | 제공자가 팀원을 알려 주지 않는다 | `null` |
+| `unobservable` | 지금은 읽을 수 없다(모르는 제공자, 지워진 작업 대화, `AFDESK_B_OFF=1`) | `null` |
+
+- `unobserved`는 못 본 곳이다. `children`은 이 대화의 팀원, `taskChildren`은 작업 안 팀원이다. 못 본 작업 줄의 `unobserved`에는 `children`이 있다. 보관된 작업 대화의 팀원은 계속 읽는다.
+- 한 곳이라도 못 보면 `counts`는 `null`이다. 둘이 섞이면 `unobservable`이 이긴다. 본 줄은 `items`에 그대로 준다. `taskCounts`는 작업 기록에서 세므로 그대로 준다.
+
+### 62.4 이어 읽기
+
+- `cursor`는 뜻을 풀지 않는 문자열이다. `(대화, scope, revision)`에 묶인다.
+- 그사이 목록이 바뀌면 `409 agents_cursor_stale`이다. 첫 페이지부터 다시 읽는다. 다른 대화나 다른 `scope`의 커서, 깨진 커서, 목록 밖을 가리키는 커서는 `400 invalid_cursor`다.
+- `revision`은 두 `scope`의 모든 줄로 만든다. 누가 읽어도 같다. 진행 중인 팀원의 말과 토큰은 넣지 않으므로 그것만으로 커서가 낡지 않는다. 계정 이름도 넣지 않는다.
+
+### 62.5 계정 이름
+
+`accountLabel`은 소유자에게만 준다(`desktop_owner`, `ssh_attach`). 없으면 `null`이다. 다른 사람의 응답에는 이 필드가 없다. 지금 그 대화에 고른 계정이며, 앞 턴이 쓴 계정과 다를 수 있다.
+
+### 62.6 이벤트
+
+목록이 바뀌면 `/ws`로 `{"type":"session_agents","action":"updated","projectId","sessionId","revision","at"}`를 보낸다. 내용은 싣지 않는다. 허용 프로젝트 밖의 휴대폰에는 가지 않는다. `projectId`가 `null`이면 그 대화를 읽을 수 있는 휴대폰에 간다. 클라이언트는 `revision`이 다르면 다시 읽는다. 저장하지 않는 알림이라 대화를 열 때와 다시 연결할 때 한 번 읽는다. 앞 시도의 대화를 보관하는 것처럼 턴과 작업이 그대로인 변경은 알리지 않는다. 다음에 읽으면 `revision`이 바뀌어 있다.
+
 ## 변경 기록
+
+### 2027-01-02 · U18 0단계 계약·형식 모델·ADR·아키텍처 경계 (`§26.1`·`§28`·`§30.1`, #5286)
+
+하이브리드 C안(바깥 고정 워크플로 + 안쪽 단계별 제한 ReAct)과 B안 격리 시범 엔진 계약을 확정했다. `design/model/src/bin/abort_model/workflow_trial_stop.rs`를 `cfg` 비의존 `check_step(prev, next)`·`check_state(next)` 기반으로 작성해 2단계 호출/취소/세대 교체/동시 `adopt`/재시작 경합과 보호 7종 변이 검출(7/7)·순환 없음(`cycle=None`)·반례 0건(상태 1539·전이 2727)을 확인했다. `§26.1`에 시범 실행 경로(`/api/bots/:botId/workflow-trials/*`), WS `workflow.trial.updated`, `workflow_definition_versions` 판 보관·리플레이(`runNumber`, `snapshot.nodes[]`, `displayState`), 새 단계(`extract`, `bot_turn`, `bounded_repair`, `effect_send`, `parallel`), `workflow_trial_effects`(`dispatchable: false`), `links.check` `preserve` 잠금 및 `taint`/`authority_ceiling` 단조성, `verifiedTrialReceipt` 이중 만료(`adoptionExpiresAt=15m`, `badgeExpiresAt=30d` — `behaviorSha256`·`policyEpoch`·`toolsSha256` 기준), v1 소유자 전용 쓰기·모바일 읽기 전용, 시간 상한(`Stage 1 25s / Stage 2+ 10m`)을 적었다. `§28`에 표지 3종(`bots.workflow_trials`의 `/api/bots/*/workflow-trials`·`/api/bots/*/workflow-trials/**` 게이트, `bots.workflow_trial_repair` 기본 꺼짐, `bots.workflow_bounded_repair` 기본 꺼짐)을 추가했고, `§30.1`에 시범 실행 두 경로(`/api/bots/:botId/workflow-trials`, `/confirm`)를 `host_boot_hold`·`scope_paused`·`project_paused` 정지 대상 실행 지점으로 등록했다. `ADR-0033`에 §2.1 기본 꺼짐 기능 표지 예외와 `U18-T`/`U18-B` 행(Tier 1 `30회 / 30만 토큰`, Tier 2 `최대 388회` 또는 실사용 `30건`)을, `ADR-0002` §2.3에 Class A/B 경계와 Unship 조건을, `.agent-flow/arch-rules.toml`에 `workflow-trial-no-live-dispatch-or-af`(`transitive = true`, `af_desk_direct_api`·`af_desk_qa_browser` 등 별칭 크레이트 차단 포함)와 `workflow-trial-no-direct-af-exec`(`transitive = false`, `af_exec`·`af_desk_core` 분리) 규칙을 추가했다. 제품 코드(`server-rs/`·클라이언트)는 바꾸지 않았다.
 
 ### 2027-01-02 · 전체 봇 멈춤(E-Stop) 전면 폐기 2단계: 이행 함수 준비와 복원 크래시 경계 정정 (`§26.3`·`§26.4`, #5237)
 
@@ -7048,3 +7149,35 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 |---|---|---|---|
 | 1 | §54.8의 `children`, `team`, `unobserved`, `childItems`를 구현됨으로 바꾸고 세는 범위, 중복 제거, `0`과 `null`의 뜻을 적었다. 선택 필드라 모르는 앱의 동작은 바뀌지 않는다. | 작업이 없는 PM 대화에서는 팀이 보이지 않았고, 화면마다 따로 세면 수가 달라진다. | `af-desk-db-sessions`, `af-desk-db`, `af-desk-server` |
 | 2 | 팀 키와 상한이 생기기 전(`#4990`)의 `usedTokens`, `limitTokens`, `budget`의 한계를 적었다. | 아직 집행하지 않는 상한을 집행하는 것처럼 읽히면 안 된다. | 문서만 |
+
+### 2027-01-02 · 대화의 에이전트 목록 (`§28`·`§62`, #5231)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §62의 `GET /api/sessions/:id/agents`, 알림 `session_agents`, 표지 `sessions.agents`를 더했다. 표는 더하지 않았고 팀원 집계는 §54.8과 같은 구현을 쓴다. | 일반 대화에는 목록이 없었고, 최근 턴만 가진 앱이 세면 지난 수와 실패 수가 틀린다. | `af-protocol`, `af-desk-db-sessions`, `af-desk-db`, `af-desk-server` |
+| 2 | 못 본 것이 있으면 `counts`를 `null`로 준다. | `0`으로 보이면 에이전트가 없는 것으로 읽힌다. | `af-desk-server` |
+
+### 2027-01-02 · 같은 대화 내 컨텍스트 인계 및 누적 인계 체인 (#5272)
+
+- **하위 호환**: 기존 `POST /api/sessions/:id/handoff`(새 세션 포크 `DerivedKind::Handoff`)는 그대로 유지한다. 기존 4앱 파서(`Session`, `NoticeItem`, `EventEnvelope`)는 수정하지 않고 선택 필드(`contextHandoff`)와 기존 `kind: "notice"` 타임라인 항목(`code: "context_handoff"`)만 쓴다.
+- **요청 `POST /api/sessions/:id/context-handoff`**:
+  - 기능 표지: 기존 `sessions.handoff` 아래 배선한다. 암호화 원격 허용 목록(`is_standard_remote_route`) 및 기동 보류 목록(`boot_hold.rs`)에 `POST /api/sessions/:sid/context-handoff`를 포함한다.
+  - 권한 및 §26.7 예외: 비인증 `401 unauthorized`, `mobile:readonly` `403 readonly_forbidden`, 소유자·`mobile:standard` 외 `403 forbidden`, 타 프로젝트 범위 세션 `404 session_not_found`. 모바일·암호화 원격 행위자가 `provider` 또는 `accountId`를 바꿀 때는 `settings.mobile.allowConversationAccountSwitch == true`(기본 `false`, 미충족 시 `403 mobile_account_switch_forbidden`)와 `allowed_project_ids`를 선행 검사하고, 커밋 트랜잭션 안에서는 `allowConversationAccountSwitch` 설정·세션/프로젝트/턴/읽기 전용/`af run` 상태·대상 계정 준비 상태를 재검사한다. 감사는 `record_account_audit`(`action: "session_context_handoff"`)에 남긴다(모바일 권한 거절 시 `denied`, `provider` 또는 `accountId` 변경 요청이 선행 검사나 커밋에서 실패 시 `blocked`, 커밋 성공 시 `allowed`).
+  - 본문: `{ provider, model?, accountId?, effort?, note? }`. `note`는 최대 4,000자(개행 보존, 제어·bidi 문자 제거, 비밀 가림 및 프로즈 토큰 중화)이며 `inspect_text_for_persistence` 비밀 검사 실패 시 `400 secret_detected`. `note`를 생략하면 기존 대기 `context_handoff_note:<sid>` 플래그를 삭제한다.
+  - 선행 검사(세션 잠금 + 쓰기 트랜잭션 안): 보관된 일반·`orchestrator`·`pm` 세션 `409 session_archived`, 보관된 프로젝트 `409 project_archived`, 진행 중 턴·세션 상태 4상태(`queued`/`starting`/`running`/`waiting`) `409 turn_running`, 읽기 전용(`review`/`side_chat`) `409 session_read_only`, `af run` 관리 세션 `409 af_session_unsupported`, 비활성 프로바이더 `409 provider_disabled`, 동일 `(provider, model, accountId)` 무변경 `400 handoff_no_change`, 대상 계정 미존재 `404 provider_account_not_found`, 프로바이더 불일치 `400 account_provider_mismatch`, 계정 비활성·보관 `409 account_unavailable`, `providers.multi_account_login == available`일 때 `accountId` 미지정(또는 `null`) 복수 계정 `409 account_selection_required` 및 `authMode == "subscription_cli"` 대상의 미검증·격리 불가 `409 account_identity_unverified`/`account_login_required`/`account_multi_login_unsupported`, 이후 `policy_shadow` 비허용 모델·프로바이더 거절(`403`/`409`).
+- **저장 (`agentflow.db`, §20.2)**:
+  - 새 테이블 `session_context_handoffs (id, session_id ON DELETE CASCADE, turn_id, item_id, seq_index, sources_json, target_json, note, summary_hash, created_at, UNIQUE(session_id, seq_index))`.
+  - 영구 삭제(`session_purge.rs`)의 `SESSION_OWNED_TABLES`에 `session_context_handoffs`, `SESSION_FLAG_NAMES`에 `context_handoff_note`를 포함한다.
+  - 누적 체인 규칙: 1회(`A → B`) `sources: [A], target: B` (`seqIndex: 1`), 2회(`B → C`) `sources: [A, B], target: C` (`seqIndex: 2`), 3회(`C → D`) `sources: [A, B, C], target: D` (`seqIndex: 3`). 이전 전환 대상과 현재 세션 상태가 어긋난 경우(중간 `PATCH` 등) 현재 상태도 `sources`에 이어 붙여 누락을 막는다.
+  - 홉 스키마(`ContextHandoffHop`): `{ provider, model?, accountId?, accountDisplayName?, switchedAt }`. `accountDisplayName`은 `provider_accounts`의 `display_alias`/`label`에서 길이(64자 이하)·제어 문자·개행·`U+2028`/`U+2029`·폭 없는 문자(`U+200B`..`U+200D`, `U+FEFF`)·bidi 문자·비밀·이메일(`@`)·URL(`://`)·로컬 경로(`/`, `\`, `~`, 드라이브 문자) 검사를 통과한 값만 쓰고, 통과하지 못하면 `default_display_number` 기반 기본 라벨(`계정 N`)로 대체한다. 비소유자(`!is_owner_approval_actor` HTTP 및 `!viewer.owner` WS) 응답·스냅숏·`threads/:tid/items`·타임라인·WS에서는 사용자 지정 `accountDisplayName`을 생략하고 구분선 `message`에서도 별칭을 제외한다. `item_search` FTS 색인에는 소유자·비소유자 구분 없이 별칭을 제외한 구분선 문구만 저장한다.
+- **세션 갱신·스레드 분리·컨텍스트 주입**:
+  - 새 세션을 만들지 않고 같은 `session_id`의 `provider`, `account_id`, `model`, `effort`, `service_tier`만 원자적으로 갱신한다. `provider` 또는 `account_id`가 바뀌면 `session_account_versions`를 1 증가시키고 `resume_token`을 `NULL`로 비운 뒤 `session_resume_anchor`·`session_resume_account`·`agy_session_identity`·`pm_delegation_isolated_v1` 플래그를 삭제하고 `session_account_reseed:<sid> = 'pending'`을 적는다.
+  - 다음 턴은 `resolve_handoff_context_for_session_with_gen` 직후 단일 지점에서 `resume_token` 유무(모델 단독 전환 포함) 및 `forkedFrom.kind == "fork"` 여부와 무관하게 `context_handoff_note`를 전용 4,000자 정제기(`sanitize_context_handoff_note`)로 정제해 `[Context Handoff Note]` 블록으로 1회 주입하고(`resume_token` 없음 → `handoff_context` 선두, `resume_token` 있음 → `effective_prompt` 선두), `session_not_found` 리시드 재시도 및 백업 재시도에서도 이미 포함되지 않았으면 같은 블록을 `handoff_context` 선두에 다시 붙이며, 정상 완료 시 명시적 `observed_context_handoff_note` 값 비교(`take_pending_context_handoff_note_if_matches`)로 1회 소비한다.
+  - 구분선 `notice` 항목은 항상 루트 스레드(`root_thread_id` 또는 `parent_thread_id IS NULL`)와 최신 루트 턴에만 귀속시키며, 0턴 세션은 `turn_id = "context-handoff:<seqIndex>"`로 기록해 루트 턴이 없거나 가장 오래된 루트 턴이 포함된 `GET /api/sessions/:id/snapshot?turns=N` 페이지에서만 중복 없이 내려 준다.
+- **응답·스냅숏·목록·WS**:
+  - `POST /api/sessions/:id/context-handoff` 응답(`200`): `{ session, contextHandoff, item }`.
+  - `GET /api/sessions`, `GET /api/sessions/resumable`, `GET /api/projects/:id/sessions/archived`, `GET /api/sessions/:id`, `GET /api/sessions/:id/snapshot`, `GET /api/snapshot`, WS `session.updated`는 인계 이력이 있는 세션에 선택 필드 `contextHandoff: { seqIndex, sources, target, updatedAt }`를 싣고(비소유자는 `accountDisplayName` 생략), 타임라인 `items` 및 WS `agent.item.completed`에 `kind: "notice"`, `code: "context_handoff"` 구분선 항목을 보존한다.
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `POST /api/sessions/:id/context-handoff`, `session_context_handoffs`, 누적 `contextHandoff` 체인, `notice` 구분선(`code: "context_handoff"`) 계약을 추가했다. | 같은 대화 내 다중 전환(`A → B → C → D`)의 컨텍스트 인계와 누적 출처를 서버·DB에 영속 보존하고 기존 4앱 파서를 깨뜨리지 않기 위함이다(`#5272`). | `af-desk-db`, `af-desk-db-sessions`, `af-desk-server` |

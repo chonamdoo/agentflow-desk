@@ -390,9 +390,9 @@ internal fun PinnedSessionListRow(
             state = state,
             leading = {
                 Icon(
-                    imageVector = DsIcons.TabBriefing,
-                    contentDescription = null,
-                    tint = tokens.fg3,
+                    imageVector = if (pinned) DsIcons.PinFilled else DsIcons.TabBriefing,
+                    contentDescription = if (pinned) "고정됨" else null,
+                    tint = if (pinned) tokens.fg2 else tokens.fg3,
                     modifier = Modifier.size(AgentFlowComponentSize.iconMd),
                 )
             },
@@ -452,7 +452,7 @@ internal fun SessionOverflowSheet(
         ) {
             if (isPinEligible(session)) {
                 NaraRow(
-                    title = if (session.isPinned) "고정 해제" else "고정하기",
+                    title = if (session.isPinned) "고정 해제" else "고정",
                     leading = {
                         Icon(
                             imageVector = if (session.isPinned) DsIcons.PinFilled else DsIcons.Pin,

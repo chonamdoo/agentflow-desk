@@ -280,7 +280,7 @@ build_summary:
   ];
 
   const state = {
-    formatId: "html",
+    formatId: FORMATS.find(item => item.id === params.get("fileKind"))?.id || "html",
     tableDialect: "csv",
     mode: "preview",
     panelOpen: true,
@@ -887,6 +887,7 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
               <span class="naraPreviewCopyIcon">${ico("copy", 14)}</span>
               <span class="naraPreviewCopyLabel">복사</span>
             </button>
+            <button type="button" class="naraPreviewActionBtn" data-fv-save="1" aria-label="파일 내려받기">저장</button>
             ${isExpanded
               ? `<button type="button" class="naraPreviewActionBtn" data-testid="desktop-preview-restore" data-fv-close-expand="1" aria-label="복귀">${ico("x", 14)}<span>복귀</span></button>`
               : `<button type="button" class="naraPreviewActionBtn" data-testid="desktop-preview-expand" data-fv-expand="1" aria-label="확대" title="확대">${ico("big", 14)}<span>확대</span></button>`
@@ -1005,6 +1006,10 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
         const canvas = body.querySelector(".naraPreviewPosterCanvas");
         if (canvas) canvas.style.width = `${widthPx}px`;
       }
+      for (const btn of body.querySelectorAll("[data-svg-zoom]")) {
+        const delta = Number(btn.dataset.svgZoom);
+        btn.disabled = delta < 0 ? state.svgZoom <= 50 : delta > 0 && state.svgZoom >= 200;
+      }
     } else {
       if (changed) {
         if (f.id === "html") body.innerHTML = renderHtmlPreview();
@@ -1032,6 +1037,8 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
   };
 
   const renderStrip = () => {
+    const picker = dockHostEl?.querySelector(".naraPreviewChooser");
+    if (picker) picker.value = state.formatId;
     const strip = dockHostEl?.querySelector(".naraPreviewFileStrip");
     if (!strip) return;
     if (!strip.children.length) {
@@ -1120,9 +1127,7 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
       const pair = document.createElement("div");
       pair.className = "turnPair";
       pair.dataset.exchange = String(idx);
-      const mine = document.createElement("div");
-      mine.className = "mine";
-      mine.textContent = turn.q;
+      SentMessage.mount(pair, turn.q, "14:" + String(9 + idx).padStart(2, "0"));
       const resp = document.createElement("div");
       resp.className = "response";
       const spk = document.createElement("div");
@@ -1134,16 +1139,14 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
       p.textContent = turn.a;
       prose.append(p);
       resp.append(spk, prose);
-      pair.append(mine, resp);
+      pair.append(resp);
       frag.append(pair);
     });
 
     const mainPair = document.createElement("div");
     mainPair.className = "turnPair";
     mainPair.dataset.exchange = String(PRIOR_TURNS.length);
-    const mine = document.createElement("div");
-    mine.className = "mine";
-    mine.textContent = "동네 서점 포스터전 신청 페이지와 지난 5일간의 신청 현황을 정리해 줘.";
+    SentMessage.mount(mainPair, "동네 서점 포스터전 신청 페이지와 지난 5일간의 신청 현황을 정리해 줘.", "14:13");
     const resp = document.createElement("div");
     resp.className = "response";
     const spk = document.createElement("div");
@@ -1167,7 +1170,7 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
 
     prose.append(p, group);
     resp.append(spk, prose);
-    mainPair.append(mine, resp);
+    mainPair.append(resp);
     frag.append(mainPair);
 
     article.replaceChildren(frag);
@@ -1184,10 +1187,17 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
           <button type="button" class="naraPreviewBackBtn" data-testid="nara-dock-back" data-dp-back="1" aria-label="대화로 돌아가기">
             ${ico("back", 15)}<span>대화로 돌아가기</span>
           </button>
+          <select class="naraPreviewChooser" aria-label="결과 파일 선택"></select>
         </div>
         <div class="naraPreviewFileStrip" aria-label="결과 파일 목록"></div>
         <div class="naraPreviewViewerMount" style="display:flex;flex-direction:column;flex:1;min-height:0;min-width:0"></div>
       `;
+      const picker = dockHostEl.querySelector(".naraPreviewChooser");
+      for (const file of FORMATS) picker.add(new Option(file.label, file.id));
+      picker.addEventListener("change", () => {
+        const choices = dockHostEl.querySelectorAll("[data-select-format]");
+        choices[picker.selectedIndex]?.click();
+      });
       dockEl.append(dockHostEl);
     }
     return true;
@@ -1197,7 +1207,7 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
     const currentApp = document.querySelector(".app");
     const article = currentApp?.querySelector(".historyLog article");
     if (!currentApp || !article) return;
-    if (currentApp === appEl && currentApp.classList.contains("naraDesktopPreview")) {
+    if (currentApp === appEl) {
       if (currentApp.querySelector(".threadDock") && (!dockHostEl || !currentApp.contains(dockHostEl))) {
         ensureDockMounted();
         renderViewer();
@@ -1216,7 +1226,6 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
     appEl = currentApp;
     dockHostEl = null;
     outListEl = null;
-    appEl.classList.add("naraDesktopPreview");
     renameChromeText();
     buildChatTurns(article);
     ensureDockMounted();
@@ -1336,6 +1345,7 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
         const prevScrollTop = visible ? log.scrollTop : null;
         if (visible && prevScrollTop !== null) state.savedChatScrollTop = prevScrollTop;
         state.formatId = btn.getAttribute("data-select-format");
+        state.svgZoom = 100;
         state.copied = false;
         state.mode = "preview";
         state.findQuery = "";
@@ -1375,6 +1385,17 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
         state.findQuery = "";
         state.findIdx = 0;
         renderViewer();
+        return;
+      }
+
+      if (btn.hasAttribute("data-fv-save")) {
+        const link = document.createElement("a");
+        const file = new Blob([getActiveSource()], { type: "application/octet-stream" });
+        const resource = URL.createObjectURL(file);
+        link.href = resource;
+        link.download = getActiveFileName();
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(resource), 1000);
         return;
       }
 
@@ -1495,7 +1516,7 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
     const obs = new MutationObserver(() => {
       const nextApp = document.querySelector(".app");
       if (!nextApp) return;
-      if (nextApp !== appEl || !nextApp.classList.contains("naraDesktopPreview")) {
+      if (nextApp !== appEl) {
         mount();
       } else if (nextApp.querySelector(".threadDock") && (!dockHostEl || !nextApp.contains(dockHostEl))) {
         mount();

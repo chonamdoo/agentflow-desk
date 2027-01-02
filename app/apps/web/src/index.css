@@ -4040,6 +4040,11 @@
       justify-content: flex-end;
     }
 
+    .message-responsive:not([data-expanded="true"])
+      .message-options:has([data-reply-target-options="true"]) {
+      justify-content: flex-start;
+    }
+
     .message-responsive .message-send {
       flex-wrap: nowrap;
       flex-shrink: 0;
@@ -4372,7 +4377,9 @@
       display: none;
     }
 
-    .message-tools button[data-composer-picker="model"][data-has-account-badge] > .model-compact-icon {
+    .message-tools
+      button[data-composer-picker="model"][data-has-account-badge]
+      > .model-compact-icon {
       display: none;
     }
 
@@ -4415,7 +4422,9 @@
       display: none;
     }
 
-    .message-responsive > button[data-composer-picker="model"][data-has-account-badge] > .model-compact-icon,
+    .message-responsive
+      > button[data-composer-picker="model"][data-has-account-badge]
+      > .model-compact-icon,
     .message-responsive[data-expanded="true"]
       .message-options:not(.message-role-options)
       button[data-composer-picker="model"][data-has-account-badge]

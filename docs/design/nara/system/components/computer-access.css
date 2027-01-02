@@ -1,0 +1,22 @@
+.row.permissionPrompt, .row.permissionNote {
+  align-items: start;
+  display: grid;
+  gap: var(--s2u);
+  padding: var(--s3u) var(--s4u);
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  font-size: var(--t2);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.permissionPrompt p, .permissionNote { margin: 0; }
+.permissionNote { color: var(--fg2); }
+.permissionNote summary { cursor: pointer; }
+.row.permissionPrompt { color:var(--fg); }
+.row.permissionNote:is(details) { display:block; }
+.row.permissionPrompt .soft { background:var(--bg); }
+.permissionPrompt > button { justify-self: end; }
+.permissionPrompt .permissionExcerpt { white-space: pre-wrap; user-select: text; }
+.permissionPrompt .textActions { justify-content: flex-end; }
+.permissionPrompt .textActions > .textAction + .textAction { margin-inline-start: 0; }
+.textActions[data-kind="resetPermissions"] .textAction[data-priority="primary"] { color: var(--red); }

@@ -19,7 +19,7 @@ use crate::agent_instructions::{
     RESPONSE_STYLE_SECTION_HEADER, TOKEN_SAVER_SECTION_HEADER,
 };
 use crate::agy_account::resolve_user_home_dir;
-use crate::agy_acp::{AcpTurnRequest, run_acp_turn};
+use crate::agy_acp::{AcpTurnRequest, run_acp_turn_with_activity};
 use crate::cli_output::{
     MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL,
     classify_cli_turn_error, codex_startup_timeout_duration, collect_rate_limits_from_value,
@@ -991,7 +991,7 @@ where
                     .map_err(|msg| {
                         CliTurnError::new(crate::providers::CAPABILITY_UNAVAILABLE_CODE, msg)
                     })?;
-            Box::pin(run_acp_turn(
+            Box::pin(run_acp_turn_with_activity(
                 cmd,
                 AcpTurnRequest {
                     plan,
@@ -1012,6 +1012,7 @@ where
                     expected_session_identity,
                     disabled_providers: handles.disabled_providers,
                 },
+                handles.activity_sink,
                 on_progress,
             ))
             .await
@@ -1528,16 +1529,15 @@ where
             {
                 if let Some(terminal) = claude_terminal.as_ref() {
                     let parsed = parse_claude_output(&stdout, Some(terminal));
-                    if !parsed.text.is_empty() {
-                        return Ok(ProviderCliOutput {
-                            parsed,
-                            reply: TurnReply::Answered,
-                            usage,
-                            routing_call: None,
-                            observed_account_identity: None,
-                            team_results,
-                        });
-                    }
+                    let reply = TurnReply::blank_when(parsed.text.trim().is_empty());
+                    return Ok(ProviderCliOutput {
+                        parsed,
+                        reply,
+                        usage,
+                        routing_call: None,
+                        observed_account_identity: None,
+                        team_results,
+                    });
                 }
                 let provider_name = SupportedProvider::from_id(provider_label)
                     .map_or(provider_label, |provider| {

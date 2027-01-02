@@ -724,6 +724,223 @@ fn note_card(
     card
 }
 
+pub struct NaraContextHandoffHop {
+    pub provider_id: String,
+    pub account_badge: Option<String>,
+    pub model_label: String,
+    pub logo: Option<AnyElement>,
+}
+
+pub enum NaraContextHandoffState {
+    Chain {
+        sources: Vec<NaraContextHandoffHop>,
+        target: Option<NaraContextHandoffHop>,
+    },
+    Failed {
+        target_label: String,
+    },
+    ModelSwitchFailed {
+        target_label: String,
+    },
+}
+
+pub fn nara_context_handoff(
+    state: NaraContextHandoffState,
+    lang: NaraDisplayLang,
+    palette: &ThemePalette,
+    actions_slot: Option<AnyElement>,
+) -> Div {
+    match state {
+        NaraContextHandoffState::Failed { target_label } => {
+            render_handoff_failure_alert(true, &target_label, lang, palette, actions_slot)
+        }
+        NaraContextHandoffState::ModelSwitchFailed { target_label } => {
+            render_handoff_failure_alert(false, &target_label, lang, palette, actions_slot)
+        }
+        NaraContextHandoffState::Chain { sources, target } => {
+            let mut chain = div()
+                .w_full()
+                .min_w(px(nara_layout::ZERO_PX))
+                .px(px(space::S2_5U))
+                .py(px(space::S1_5U))
+                .rounded(px(radius::MD))
+                .bg(rgba(palette.hov))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S1U))
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg3))
+                        .child("⇄")
+                        .child(lang.text("컨텍스트 인계", "Context handoff")),
+                );
+            let source_count = sources.len();
+            for (idx, hop) in sources.into_iter().enumerate() {
+                let trailing_comma = idx + 1 < source_count;
+                chain = chain.child(render_handoff_hop(hop, trailing_comma, palette));
+            }
+            if let Some(target_hop) = target {
+                chain = chain
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(rgb(palette.fg4))
+                            .child("→"),
+                    )
+                    .child(render_handoff_hop(target_hop, false, palette));
+            }
+            chain
+        }
+    }
+}
+
+fn render_handoff_failure_alert(
+    is_handoff: bool,
+    target_label: &str,
+    lang: NaraDisplayLang,
+    palette: &ThemePalette,
+    actions_slot: Option<AnyElement>,
+) -> Div {
+    let headline = match (is_handoff, lang) {
+        (true, NaraDisplayLang::Ko) => format!("{target_label}에 대화를 전달하지 못했어요."),
+        (true, NaraDisplayLang::En) => format!("Could not hand off this chat to {target_label}."),
+        (false, NaraDisplayLang::Ko) => format!("{target_label}로 모델을 바꾸지 못했어요."),
+        (false, NaraDisplayLang::En) => format!("Could not switch the model to {target_label}."),
+    };
+    let detail = if is_handoff {
+        lang.text(
+            "이전 대화와 작성 중인 글은 그대로 남아 있어요.",
+            "Your previous conversation and draft remain intact.",
+        )
+    } else {
+        lang.text(
+            "이전 모델과 작성 중인 글은 그대로 남아 있어요.",
+            "Your previous model and draft remain intact.",
+        )
+    };
+    let mut alert = div()
+        .w_full()
+        .min_w(px(nara_layout::ZERO_PX))
+        .px(px(space::S3U))
+        .py(px(space::S2_5U))
+        .rounded(px(radius::MD))
+        .bg(rgba(palette.hov))
+        .flex()
+        .flex_col()
+        .gap(px(space::S1_5U))
+        .child(
+            div()
+                .w_full()
+                .min_w(px(nara_layout::ZERO_PX))
+                .flex()
+                .items_center()
+                .gap(px(space::S1_5U))
+                .child(icon_svg(
+                    IconName::Alert,
+                    component_size::ICON_SM,
+                    Hsla::from(rgb(palette.needs)),
+                ))
+                .child(
+                    div()
+                        .min_w(px(nara_layout::ZERO_PX))
+                        .flex_1()
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(headline),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg3))
+                .child(detail),
+        );
+    if let Some(actions) = actions_slot {
+        alert = alert.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S3U))
+                .child(actions),
+        );
+    }
+    alert
+}
+
+fn render_handoff_hop(
+    hop: NaraContextHandoffHop,
+    trailing_comma: bool,
+    palette: &ThemePalette,
+) -> Div {
+    let label = if trailing_comma {
+        format!("{},", hop.model_label)
+    } else {
+        hop.model_label
+    };
+    let logo_el = hop.logo.unwrap_or_else(|| {
+        div()
+            .size(px(component_size::ICON_MD))
+            .flex_shrink_0()
+            .rounded(px(radius::PILL))
+            .bg(rgb(palette.s2))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(type_scale::XS3))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(palette.fg2))
+            .child(provider_initial_glyph(&hop.provider_id))
+            .into_any_element()
+    });
+    let mut row = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(space::S1U))
+        .child(logo_el);
+    if let Some(badge) = hop
+        .account_badge
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        row = row.child(
+            div()
+                .flex_shrink_0()
+                .px(px(space::S1U))
+                .rounded(px(radius::XS))
+                .bg(rgb(palette.s2))
+                .text_size(px(type_scale::XS3))
+                .line_height(px(type_scale::LH_XS3))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg2))
+                .child(badge.to_string()),
+        );
+    }
+    row.child(
+        div()
+            .text_size(px(type_scale::XS2))
+            .line_height(px(type_scale::LH_XS2))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(palette.fg2))
+            .child(label),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::should_show_queued_after_turn;
