@@ -647,6 +647,8 @@ export function SessionComposer({
   const epoch = useComposerDraftAuthEpoch();
   const viewOnly = useConnectionStore((s) => s.viewOnly);
   const readOnlyLocked = Boolean(readOnly) || viewOnly;
+  const readOnlyLockedRef = useRef(readOnlyLocked);
+  readOnlyLockedRef.current = readOnlyLocked;
   const sendLocked =
     useConnectionStore((s) => draftsLocked(s) || s.hostMode !== "normal") ||
     readOnlyLocked ||
@@ -727,7 +729,7 @@ export function SessionComposer({
       retryKey: string;
       clientMessageId: string;
     }) => {
-      if (!draftActionAllowed(epoch) || isClientDisconnected()) {
+      if (readOnlyLockedRef.current || !draftActionAllowed(epoch) || isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
       return sendToSession(client, targetSession, input, sendMode, {
@@ -823,7 +825,7 @@ export function SessionComposer({
       submittedDraft: Draft;
       deferClear: boolean;
     }) => {
-      if (!draftActionAllowed(epoch) || isClientDisconnected()) {
+      if (readOnlyLockedRef.current || !draftActionAllowed(epoch) || isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
       return sendTargeted(input).then((result) => {
@@ -1115,7 +1117,8 @@ export function SessionComposer({
       const isSameTarget =
         activeSessionIdRef.current === targetSessionId &&
         activeProjectIdRef.current === targetProjectId;
-      const isAuthLocked = !draftActionAllowed(epoch);
+      const isReadOnlyNow = readOnlyLockedRef.current || useConnectionStore.getState().viewOnly;
+      const isAuthLocked = isReadOnlyNow || !draftActionAllowed(epoch);
       const isOnline = !isClientDisconnected();
       if (!allowed || !isMounted || !isSameTarget || isAuthLocked || !isOnline) {
         inFlightSendSessionsRef.current.delete(targetSessionId);
@@ -1126,6 +1129,14 @@ export function SessionComposer({
         }
         return;
       }
+    }
+    if (
+      readOnlyLockedRef.current ||
+      useConnectionStore.getState().viewOnly ||
+      !draftActionAllowed(epoch)
+    ) {
+      inFlightSendSessionsRef.current.delete(targetSessionId);
+      return;
     }
     if (onInterceptSend && interceptDecision?.kind === "send") {
       interceptedSend.mutate({

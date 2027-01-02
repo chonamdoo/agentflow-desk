@@ -9,11 +9,13 @@ export function SecurityWarningBanner({
   compact = false,
   testId = "approval-security-warning",
   className,
+  bodyClassName,
 }: {
   readonly warning?: string | null;
   readonly compact?: boolean;
   readonly testId?: string;
   readonly className?: string;
+  readonly bodyClassName?: string;
 }) {
   const { t } = useI18n();
   const normalized = normalizeSecurityWarning(warning);
@@ -37,7 +39,10 @@ export function SecurityWarningBanner({
         </div>
         <p
           data-testid={`${testId}-text`}
-          className="min-w-0 whitespace-pre-wrap wrap-anywhere leading-relaxed text-[var(--fg,var(--foreground))]"
+          className={cn(
+            "min-w-0 whitespace-pre-wrap wrap-anywhere leading-relaxed text-[var(--fg,var(--foreground))]",
+            bodyClassName,
+          )}
         >
           {visibleWarning}
         </p>

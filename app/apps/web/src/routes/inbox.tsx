@@ -381,21 +381,37 @@ function InboxInspector({
 
           <AuthoritySummary heading={t("inbox.verifiedSummary")} items={kvItems} />
 
-          <InvisibleCharsWarning
-            count={countInvisibleControlChars([
-              typeof item.body === "string" && item.body.trim().length > 0 ? item.body : null,
-            ])}
-            testId="inbox-inspector-invisible-chars-warning"
-          />
+          {(() => {
+            const duplicateWarningBody =
+              typeof item.body === "string" &&
+              typeof item.securityWarning === "string" &&
+              item.body.trim() === item.securityWarning.trim();
+            const inspectorBody =
+              !duplicateWarningBody && typeof item.body === "string" && item.body.trim().length > 0
+                ? item.body
+                : null;
+            return (
+              <>
+                <InvisibleCharsWarning
+                  count={countInvisibleControlChars([inspectorBody])}
+                  testId="inbox-inspector-invisible-chars-warning"
+                />
 
-          <div className="bot-prose" data-slot="bot-prose" data-authority="untrusted-bot-text">
-            <span className="bh">{t("inbox.authorityBoundary")}</span>
-            <p className="m-0">
-              {typeof item.body === "string" && item.body.trim().length > 0
-                ? formatVisibleApprovalText(item.body)
-                : t("inbox.authorityBody")}
-            </p>
-          </div>
+                <div
+                  className="bot-prose"
+                  data-slot="bot-prose"
+                  data-authority="untrusted-bot-text"
+                >
+                  <span className="bh">{t("inbox.authorityBoundary")}</span>
+                  <p className="m-0">
+                    {inspectorBody
+                      ? formatVisibleApprovalText(inspectorBody)
+                      : t("inbox.authorityBody")}
+                  </p>
+                </div>
+              </>
+            );
+          })()}
 
           <div className="flex flex-wrap items-center gap-2 pt-1">
             <Button

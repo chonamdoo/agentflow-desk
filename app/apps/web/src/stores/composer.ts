@@ -571,7 +571,12 @@ export function clearFailedDraftSend(key: string, clientMessageId?: string): voi
 
 export function draftActionAllowed(epoch: number): boolean {
   const conn = useConnectionStore.getState();
-  return epoch === getComposerDraftAuthEpoch() && !draftsLocked(conn) && conn.hostMode === "normal";
+  return (
+    epoch === getComposerDraftAuthEpoch() &&
+    !draftsLocked(conn) &&
+    !conn.viewOnly &&
+    conn.hostMode === "normal"
+  );
 }
 
 clearLegacyComposerLocalStorage();

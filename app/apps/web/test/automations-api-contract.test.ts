@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { formatStarterSetToast } from "@/components/automations/meta";
 import { httpAutomationsApi } from "@/lib/api/automations-api";
 import type { Fetcher } from "@/lib/api/http";
 import { mockAutomationsApi } from "@/lib/api/mock/automations";
@@ -336,5 +337,31 @@ describe("httpAutomationsApi contract alignment (#1176)", () => {
     const archivedProject = world.snapshot.projects.find((p) => p.id === "p-notes");
     if (archivedProject) archivedProject.archivedAt = "2027-01-01T00:00:00.000Z";
     await expect(api.starterSet("p-notes", false)).rejects.toThrow(/read-only/i);
+
+    expect(
+      formatStarterSetToast(
+        [
+          { id: "a-remote-on", enabled: true },
+          { id: "a-new-off", enabled: false },
+        ],
+        new Set(),
+        true,
+        true,
+      ),
+    ).toBe("기본 묶음 1개를 꺼진 상태로 추가했어요 (이미 켜 둔 1개는 유지)");
+    expect(
+      formatStarterSetToast([{ id: "a-remote-on", enabled: true }], new Set(), true, false),
+    ).toBe("Starter set already added (1 on kept on)");
+    expect(
+      formatStarterSetToast(
+        [
+          { id: "a-1", enabled: false },
+          { id: "a-2", enabled: false },
+        ],
+        new Set(["a-1", "a-2"]),
+        true,
+        true,
+      ),
+    ).toBe("기본 묶음 2개가 이미 꺼진 상태로 들어 있어요");
   });
 });

@@ -289,6 +289,7 @@ function ActionApprovalCard({
   const submitDecision = (decision: ApprovalDecision) => {
     if (inFlightRef.current || decide.isPending || decide.isSuccess) return;
     if (writeBlockedReason) return;
+    if (decision === "allow_session" && securityWarning) return;
     if (decision !== "deny" && effectiveBlockedReason) return;
     inFlightRef.current = true;
     decide.mutate({
@@ -329,12 +330,9 @@ function ActionApprovalCard({
       <div
         data-testid={`approval-card-settled-${item.requestId}`}
         data-approval-id={approvalId}
-        className={cn(
-          "flex rounded-lg bg-[var(--s2)] px-[var(--s3u)] py-[var(--s2u)] text-[length:var(--t-ui)] text-[var(--fg3,var(--muted-foreground))]",
-          securityWarning ? "flex-col gap-[var(--s2u)]" : "items-center gap-[var(--s2u)]",
-        )}
+        className="flex flex-col gap-[var(--s2u)] rounded-lg bg-[var(--s2)] px-[var(--s3u)] py-[var(--s2u)] text-[length:var(--t-ui)] text-[var(--fg3,var(--muted-foreground))]"
       >
-        <div className="flex min-w-0 items-center gap-[var(--s2u)]">
+        <div className="flex w-full min-w-0 items-center gap-[var(--s2u)]">
           <Icon
             className={cn(
               "size-4 shrink-0",
@@ -599,7 +597,7 @@ function ActionApprovalCard({
               {needsConfirmDialog ? t("approval.approveOnceConfirm") : t("approval.approve")}
             </Button>
           ) : null}
-          {item.options.includes("allow_session") ? (
+          {!securityWarning && item.options.includes("allow_session") ? (
             <Button
               size="sm"
               variant="outline"

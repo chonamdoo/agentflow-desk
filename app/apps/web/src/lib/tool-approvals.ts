@@ -139,12 +139,9 @@ export function sessionToolApprovalToInboxItem(
   const paths = extractPathsFromInput(rec.toolInput);
   const command = extractExecutedCommand(rec);
   const securityWarning = normalizeSecurityWarning(rec.securityWarning);
-  const summaryParts = [
-    securityWarning,
-    rec.decisionReason?.trim(),
-    command,
-    paths.join(", "),
-  ].filter((v): v is string => Boolean(v && v.trim().length > 0));
+  const summaryParts = [rec.decisionReason?.trim(), command, paths.join(", ")].filter(
+    (v): v is string => Boolean(v && v.trim().length > 0),
+  );
   return {
     id: `${TOOL_APPROVAL_INBOX_PREFIX}${rec.approvalId}`,
     kind: "approval",

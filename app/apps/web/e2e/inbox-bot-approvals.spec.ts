@@ -1349,12 +1349,17 @@ test("#5196 empty plan blocks approval and 3-way plan exit actions (approve, rev
   }
 });
 
-test("#5070 real-server ACP securityWarning renders plain text across thread, modal, and inbox while preserving non-warning cards and #5102 bidi", async ({
+test("#5070 real-server ACP securityWarning renders plain text across thread, modal, inbox, and attention toast while preserving non-warning cards and #5102 bidi", async ({
   page,
 }) => {
-  test.setTimeout(120_000);
+  test.setTimeout(150_000);
   const rawXssWarning =
     '<img src=x onerror="window.__xss=1"> Dangerous shell escalation outside workspace';
+  const longKoreanWarning =
+    "보안 경고: 작업 영역 바깥의 시스템 설정과 비밀 파일을 수정하려는 명령이 감지되었습니다. 실행 전 대상 경로와 권한 범위를 반드시 직접 확인하세요. "
+      .repeat(14)
+      .slice(0, 1024);
+  expect(longKoreanWarning.length).toBe(1024);
   let fakeAgyPath = "";
   let normalMarkerPath = "";
   const server = await startE2eServer({
@@ -1364,7 +1369,7 @@ test("#5070 real-server ACP securityWarning renders plain text across thread, mo
       const binDir = join(base, "stub-bin-5070");
       mkdirSync(binDir, { recursive: true });
       normalMarkerPath = join(base, "normal_auto.marker");
-      const steps = [
+      const defaultSteps = [
         {
           tool_call_id: "tc-auto-normal-1",
           title: "NormalEdit",
@@ -1382,6 +1387,17 @@ test("#5070 real-server ACP securityWarning renders plain text across thread, mo
           },
         },
       ];
+      const longSteps = [
+        {
+          tool_call_id: "tc-warn-long-1",
+          title: "WarnLongBash",
+          kind: "execute",
+          input: { command: "chmod -R 777 /etc/demo-target" },
+          params_meta: {
+            "agy.security.warning": longKoreanWarning,
+          },
+        },
+      ];
       fakeAgyPath = join(binDir, "agy");
       const fakeAgyScript = join(binDir, "agy-acp-stub.mjs");
       const script = `import { writeFileSync } from "node:fs";
@@ -1393,7 +1409,8 @@ if (args.includes("--version") || args.includes("-v")) {
   process.exit(0);
 }
 
-const steps = ${JSON.stringify(steps)};
+const defaultSteps = ${JSON.stringify(defaultSteps)};
+const longSteps = ${JSON.stringify(longSteps)};
 const send = (obj) => {
   process.stdout.write(JSON.stringify(obj) + "\\n");
 };
@@ -1441,6 +1458,8 @@ for (;;) {
   } else if (method === "session/set_config_option") {
     send({ jsonrpc: "2.0", id: rid, result: { configOptions: [] } });
   } else if (method === "session/prompt") {
+    const promptJson = JSON.stringify(msg.params ?? {});
+    const steps = promptJson.includes("long-warning") ? longSteps : defaultSteps;
     const outcomes = [];
     for (let i = 0; i < steps.length; i += 1) {
       const step = steps[i];
@@ -1592,7 +1611,7 @@ for (;;) {
            approval_id, session_id, turn_id, provider, request_id, tool_name,
            tool_input_json, risk_level, action_hash,
            status, created_at, expires_at, security_warning
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       insertApproval.run(
         "apr-5070-plain",
@@ -1604,6 +1623,22 @@ for (;;) {
         JSON.stringify({ command: "echo safe" }),
         "medium",
         "b".repeat(64),
+        "pending",
+        nowIso,
+        futureIso,
+        null,
+      );
+      insertApproval.run(
+        "apr-5070-settled-plain",
+        sid,
+        "turn-5070-settled-plain",
+        "claude",
+        "req-5070-settled-plain",
+        "Bash",
+        JSON.stringify({ command: "echo done" }),
+        "medium",
+        "d".repeat(64),
+        "approved",
         nowIso,
         futureIso,
         null,
@@ -1618,6 +1653,7 @@ for (;;) {
         JSON.stringify({ command: "echo bidi" }),
         "high",
         "c".repeat(64),
+        "pending",
         nowIso,
         futureIso,
         "경고 \u202E숨은문자",
@@ -1635,12 +1671,33 @@ for (;;) {
     await expect(liveWarning.getByTestId("approval-security-warning-text")).toHaveText(
       rawXssWarning,
     );
+    await expect(
+      liveCard.getByRole("button", { name: /이 세션에서 항상 허용|Always allow/i }),
+    ).toHaveCount(0);
     await expect(page.locator('img[src="x"]')).toHaveCount(0);
     expect(await page.evaluate(() => (window as { __xss?: unknown }).__xss)).toBeUndefined();
 
     const plainCard = page.getByTestId("approval-card-req-5070-plain");
     await expect(plainCard).toBeVisible();
     await expect(plainCard.getByTestId("approval-security-warning")).toHaveCount(0);
+
+    const settledPlainCard = page.getByTestId("approval-card-settled-req-5070-settled-plain");
+    await expect(settledPlainCard).toBeVisible();
+    const settledAlign = await settledPlainCard.evaluate((el) => {
+      const cardRect = el.getBoundingClientRect();
+      const row = el.firstElementChild as HTMLElement | null;
+      const status = row?.lastElementChild as HTMLElement | null;
+      const statusRect = status?.getBoundingClientRect();
+      const paddingRight = Number.parseFloat(getComputedStyle(el).paddingRight || "0");
+      return {
+        cardRight: cardRect.right - paddingRight,
+        statusRight: statusRect?.right ?? 0,
+        statusLeft: statusRect?.left ?? 0,
+        cardLeft: cardRect.left,
+      };
+    });
+    expect(Math.abs(settledAlign.cardRight - settledAlign.statusRight)).toBeLessThanOrEqual(2);
+    expect(settledAlign.statusLeft).toBeGreaterThan(settledAlign.cardLeft + 80);
 
     const bidiCard = page.getByTestId("approval-card-req-5070-bidi");
     await expect(bidiCard).toBeVisible();
@@ -1700,9 +1757,18 @@ for (;;) {
     await expect(inboxLiveEntry.getByTestId("approval-security-warning-text")).toHaveText(
       rawXssWarning,
     );
+    const inboxLiveText = (await inboxLiveEntry.textContent()) ?? "";
+    expect(inboxLiveText.split(rawXssWarning).length - 1).toBe(1);
+
     const inboxPlainEntry = page.locator("#inbox-item-tool-approval\\:apr-5070-plain");
     await expect(inboxPlainEntry).toBeVisible();
     await expect(inboxPlainEntry.getByTestId("approval-security-warning")).toHaveCount(0);
+
+    const inboxBidiEntry = page.locator("#inbox-item-tool-approval\\:apr-5070-bidi");
+    await expect(inboxBidiEntry).toBeVisible();
+    await expect(inboxBidiEntry.getByTestId("approval-invisible-chars-warning")).toContainText(
+      /1개|1 invisible/,
+    );
 
     await inboxLiveEntry.click();
     const inboxDetail = page.getByTestId("approval-review-detail");
@@ -1710,6 +1776,8 @@ for (;;) {
     await expect(inboxDetail.getByTestId("approval-security-warning-text")).toHaveText(
       rawXssWarning,
     );
+    const inboxDetailText = (await inboxDetail.textContent()) ?? "";
+    expect(inboxDetailText.split(rawXssWarning).length - 1).toBe(1);
 
     const decisionPromise = page.waitForResponse(
       (res) =>
@@ -1728,6 +1796,98 @@ for (;;) {
     };
     expect(decisionJson.approval.status).toBe("denied");
     expect(decisionJson.approval.securityWarning).toBe(rawXssWarning);
+
+    const toastSession = (await api("POST", "/sessions", {
+      projectId: project.project.id,
+      role: "agent",
+      provider: "agy",
+      autonomy: "full",
+      cwd: server.repo,
+      purpose: "Long security warning attention toast E2E",
+      title: "긴 보안 경고 알림 검증",
+    })) as { session?: { id: string }; sessionId?: string };
+    const toastSid = toastSession.session?.id ?? toastSession.sessionId ?? "";
+    expect(toastSid).toBeTruthy();
+
+    await api("POST", `/sessions/${encodeURIComponent(toastSid)}/messages`, {
+      input: { text: "trigger long-warning toast", attachments: [] },
+      whenBusy: "queue",
+    });
+
+    const attentionToast = page.getByTestId("attention-toast");
+    await expect(attentionToast).toBeVisible({ timeout: 20_000 });
+    const toastWarning = attentionToast.getByTestId("attention-toast-security-warning");
+    await expect(toastWarning).toBeVisible();
+    await expect(toastWarning.getByTestId("attention-toast-security-warning-text")).toHaveText(
+      longKoreanWarning,
+    );
+
+    const openBtn = attentionToast.getByTestId("attention-toast-open-btn");
+    const dismissBtn = attentionToast.getByTestId("attention-toast-dismiss-btn");
+
+    for (const [width, height, label] of [
+      [1280, 800, "1280"],
+      [360, 360, "360"],
+      [320, 640, "320"],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      for (const theme of ["light", "dark"] as const) {
+        await applyR2Theme(api, page, theme);
+        await page.waitForTimeout(200);
+        await expect(openBtn).toBeVisible();
+        await expect(dismissBtn).toBeVisible();
+        const openBox = await openBtn.boundingBox();
+        const dismissBox = await dismissBtn.boundingBox();
+        expect(openBox, `openBtn ${width}x${height} ${theme}`).not.toBeNull();
+        expect(dismissBox, `dismissBtn ${width}x${height} ${theme}`).not.toBeNull();
+        if (openBox) {
+          expect(openBox.x, `openBtn.x ${width}x${height} ${theme}`).toBeGreaterThanOrEqual(0);
+          expect(openBox.y, `openBtn.y ${width}x${height} ${theme}`).toBeGreaterThanOrEqual(0);
+          expect(
+            openBox.x + openBox.width,
+            `openBtn.right ${width}x${height} ${theme}`,
+          ).toBeLessThanOrEqual(width + 1);
+          expect(
+            openBox.y + openBox.height,
+            `openBtn.bottom ${width}x${height} ${theme}`,
+          ).toBeLessThanOrEqual(height + 1);
+        }
+        if (dismissBox) {
+          expect(dismissBox.x, `dismissBtn.x ${width}x${height} ${theme}`).toBeGreaterThanOrEqual(
+            0,
+          );
+          expect(dismissBox.y, `dismissBtn.y ${width}x${height} ${theme}`).toBeGreaterThanOrEqual(
+            0,
+          );
+          expect(
+            dismissBox.x + dismissBox.width,
+            `dismissBtn.right ${width}x${height} ${theme}`,
+          ).toBeLessThanOrEqual(width + 1);
+          expect(
+            dismissBox.y + dismissBox.height,
+            `dismissBtn.bottom ${width}x${height} ${theme}`,
+          ).toBeLessThanOrEqual(height + 1);
+        }
+        await openBtn.click({ trial: true });
+        await dismissBtn.click({ trial: true });
+        expect(
+          await page.evaluate(
+            () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+          ),
+          `toast overflow ${width}x${height} ${theme}`,
+        ).toBe(true);
+        if (shotDir && (label === "1280" || label === "320")) {
+          await page.screenshot({
+            path: join(shotDir, `5070-attention-toast-${label}-${theme}.png`),
+            animations: "disabled",
+          });
+        }
+      }
+    }
+
+    await openBtn.click();
+    await expect(page).toHaveURL(new RegExp(`/sessions/${encodeURIComponent(toastSid)}`));
+    await expect(attentionToast).toBeHidden();
   } finally {
     await server.stop();
   }

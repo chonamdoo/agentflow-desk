@@ -44,7 +44,16 @@ import { SettledLine } from "./settled-line";
 import { TriageCard } from "./triage-card";
 
 function MirroredFallback({ item }: { item: InboxItem }) {
-  const invisibleCount = countInvisibleControlChars([item.title, item.securityWarning, item.body]);
+  const duplicateBody =
+    typeof item.body === "string" &&
+    typeof item.securityWarning === "string" &&
+    item.body.trim() === item.securityWarning.trim();
+  const visibleBody = duplicateBody ? null : item.body;
+  const invisibleCount = countInvisibleControlChars([
+    item.title,
+    item.securityWarning,
+    visibleBody,
+  ]);
   return (
     <div className="space-y-2 rounded-[var(--r-xl)] bg-[var(--card)] px-4 py-3 shadow-[var(--lift-1)]">
       <h3 className="text-[length:var(--t-body)] font-medium text-[var(--fg)]">
@@ -59,9 +68,9 @@ function MirroredFallback({ item }: { item: InboxItem }) {
         count={invisibleCount}
         testId="inbox-fallback-invisible-chars-warning"
       />
-      {item.body && (
+      {visibleBody && (
         <p className="mt-1 whitespace-pre-wrap break-words text-[length:var(--t-ui)] text-[var(--fg3)]">
-          {formatVisibleApprovalText(item.body)}
+          {formatVisibleApprovalText(visibleBody)}
         </p>
       )}
     </div>

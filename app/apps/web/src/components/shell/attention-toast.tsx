@@ -36,9 +36,9 @@ export function AttentionToast(props: AttentionToastProps) {
     <div
       data-testid="attention-toast"
       data-item-id={item.id}
-      className="w-(--width) max-w-[calc(100vw-var(--s8u))] rounded-[var(--r-lg,12px)] border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_38%,transparent)] bg-[var(--s3,var(--popover))] p-3 text-popover-foreground shadow-[var(--lift-3)]"
+      className="flex max-h-[calc(100dvh-var(--s8u))] w-(--width) max-w-[calc(100vw-var(--s7u))] flex-col rounded-[var(--r-lg,12px)] border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_38%,transparent)] bg-[var(--s3,var(--popover))] p-3 text-popover-foreground shadow-[var(--lift-3)]"
     >
-      <div className="flex flex-wrap items-start gap-2">
+      <div className="flex shrink-0 items-start gap-[var(--s2u)]">
         <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_16%,transparent)] text-[var(--needs,var(--status-waiting))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--needs,var(--status-waiting))_30%,transparent)]">
           <Hourglass className="size-3.5" />
         </span>
@@ -49,22 +49,11 @@ export function AttentionToast(props: AttentionToastProps) {
           <div className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">
             {formatVisibleApprovalText(item.title)}
           </div>
-          <SecurityWarningBanner
-            warning={item.securityWarning}
-            compact
-            testId="attention-toast-security-warning"
-            className="mt-1.5"
-          />
-          <InvisibleCharsWarning
-            count={invisibleCount}
-            compact
-            testId="attention-toast-invisible-chars-warning"
-            className="mt-1.5"
-          />
         </div>
         <Button
           size="sm"
-          className="bg-foreground text-background hover:bg-foreground/90"
+          data-testid="attention-toast-open-btn"
+          className="shrink-0 bg-foreground text-background hover:bg-foreground/90"
           onClick={props.onOpen}
         >
           {t("stopAll.open")}
@@ -72,41 +61,59 @@ export function AttentionToast(props: AttentionToastProps) {
         <Button
           size="icon-xs"
           variant="ghost"
+          data-testid="attention-toast-dismiss-btn"
           aria-label={t("update.dismiss")}
-          className="-mr-1 text-muted-foreground"
+          className="-mr-1 shrink-0 text-muted-foreground"
           onClick={props.onDismiss}
         >
           <X />
         </Button>
       </div>
-      {offer === "offer" && (
-        <div className="mt-3 flex items-center gap-2 border-t border-border pt-2.5">
-          <BellRing className="size-3.5 shrink-0 text-muted-foreground" />
-          <span className="flex-1 text-xs text-muted-foreground">{t("attention.notifyOffer")}</span>
-          <Button
-            size="xs"
-            variant="outline"
-            onClick={async () => setOffer((await props.onEnableNotifications()) ? "on" : "none")}
-          >
-            {t("attention.turnOn")}
-          </Button>
-          <Button
-            size="xs"
-            variant="ghost"
-            onClick={() => {
-              props.onDeclineNotifications();
-              setOffer("none");
-            }}
-          >
-            {t("attention.notNow")}
-          </Button>
-        </div>
-      )}
-      {offer === "on" && (
-        <div className="mt-3 border-t border-border pt-2.5 text-xs text-muted-foreground">
-          {t("attention.notifyOn")}
-        </div>
-      )}
+      <div className="min-h-0 overflow-y-auto scroll-thin">
+        <SecurityWarningBanner
+          warning={item.securityWarning}
+          compact
+          testId="attention-toast-security-warning"
+          className="mt-[var(--s2u)]"
+          bodyClassName="max-h-24 overflow-y-auto scroll-thin"
+        />
+        <InvisibleCharsWarning
+          count={invisibleCount}
+          compact
+          testId="attention-toast-invisible-chars-warning"
+          className="mt-[var(--s2u)]"
+        />
+        {offer === "offer" && (
+          <div className="mt-3 flex items-center gap-2 border-t border-border pt-2.5">
+            <BellRing className="size-3.5 shrink-0 text-muted-foreground" />
+            <span className="flex-1 text-xs text-muted-foreground">
+              {t("attention.notifyOffer")}
+            </span>
+            <Button
+              size="xs"
+              variant="outline"
+              onClick={async () => setOffer((await props.onEnableNotifications()) ? "on" : "none")}
+            >
+              {t("attention.turnOn")}
+            </Button>
+            <Button
+              size="xs"
+              variant="ghost"
+              onClick={() => {
+                props.onDeclineNotifications();
+                setOffer("none");
+              }}
+            >
+              {t("attention.notNow")}
+            </Button>
+          </div>
+        )}
+        {offer === "on" && (
+          <div className="mt-3 border-t border-border pt-2.5 text-xs text-muted-foreground">
+            {t("attention.notifyOn")}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
