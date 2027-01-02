@@ -236,7 +236,7 @@ fn fail_closed_agy_capabilities_and_profile_assessment_restrict_to_single_host_l
         assert!(!AGY_MULTI_ACCOUNT_CAPABILITIES.individual_logout);
         assert!(!AGY_MULTI_ACCOUNT_CAPABILITIES.concurrent_multi_account);
         assert!(!AGY_MULTI_ACCOUNT_CAPABILITIES.per_account_usage_source);
-        assert!(!AGY_MULTI_ACCOUNT_CAPABILITIES.latest_version_check);
+        assert!(AGY_MULTI_ACCOUNT_CAPABILITIES.latest_version_check);
         assert!(!AGY_MULTI_ACCOUNT_CAPABILITIES.opt_in_auto_update);
         assert!(!agy_supports_multi_account());
         assert!(!agy_supports_individual_logout());

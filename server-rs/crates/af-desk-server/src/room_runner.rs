@@ -3863,6 +3863,22 @@ async fn execute_single_room_bot_cli(
             let turn_instructions =
                 TurnInstructions::compose(Some(role_prompt), shared_instructions);
             let prompt_with_budget = append_room_hop_budget_notice(turn_prompt, remaining_hops);
+            let cached_discovery = runtime
+                .state
+                .env
+                .model_discovery
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let effective_effort = effort.as_deref().filter(|cand| {
+                let Some(supported) = cached_discovery
+                    .as_ref()
+                    .and_then(|cache| cache.cached_model_efforts(provider, model.as_deref()))
+                else {
+                    return true;
+                };
+                supported.iter().any(|item| item == cand)
+            });
             let label = format!("{display_name} 응답 생성 중…");
             return run_room_cli_pass(
                 &RoomCliRunParams {
@@ -3875,7 +3891,7 @@ async fn execute_single_room_bot_cli(
                     account_id: account_id.as_deref(),
                     auth_generation: account_auth_generation,
                     model: model.as_deref(),
-                    effort: effort.as_deref(),
+                    effort: effective_effort,
                     account_env: &account_env,
                     bot_id: &bot_id,
                     display_name: &display_name,
