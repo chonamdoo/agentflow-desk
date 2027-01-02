@@ -2009,7 +2009,7 @@ pub fn run() {
                 settle_and_draw(cx, any_win).await;
                 ui_tx_flow.try_send(BackendMsg::BotsLoaded {
                     connection: gen_before_s1_return,
-                    estop: Some(false),
+                    estop: false,
                     bots: Vec::new(),
                     requested_at: Instant::now(),
                 }).expect("enqueue stale roster result");

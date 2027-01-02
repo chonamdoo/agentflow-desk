@@ -1178,7 +1178,7 @@ pub enum BackendMsg {
     },
     BotsLoaded {
         connection: u64,
-        estop: Option<bool>,
+        estop: bool,
         bots: Vec<BotSummary>,
         requested_at: Instant,
     },
@@ -15412,7 +15412,7 @@ async fn fetch_and_emit_bots(
     let _ = tx
         .send(BackendMsg::BotsLoaded {
             connection: tx.connection(),
-            estop: status.estop,
+            estop: status.legacy_stop_active(),
             bots,
             requested_at,
         })
@@ -15461,7 +15461,7 @@ async fn fetch_and_emit_bots_summary(
     let _ = tx
         .send(BackendMsg::BotsLoaded {
             connection: tx.connection(),
-            estop: status.estop,
+            estop: status.legacy_stop_active(),
             bots,
             requested_at,
         })
@@ -24514,7 +24514,7 @@ Idle: 2
         vec![
             BackendMsg::BotsLoaded {
                 connection: 0,
-                estop: Some(false),
+                estop: false,
                 bots: Vec::new(),
                 requested_at: now,
             },

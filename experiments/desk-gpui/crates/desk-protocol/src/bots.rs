@@ -134,6 +134,12 @@ pub struct BotsStatus {
     pub af_bridge_ready: bool,
 }
 
+impl BotsStatus {
+    pub fn legacy_stop_active(&self) -> bool {
+        self.estop == Some(true)
+    }
+}
+
 /// Bot roster entry returned by `GET /api/bots`, `GET /api/bots/:id`, and `PATCH /api/bots/:id`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

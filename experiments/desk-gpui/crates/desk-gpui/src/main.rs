@@ -19724,9 +19724,8 @@ impl DeskApp {
                 self.bots_pane
                     .update(cx, |pane, _| pane.set_bot_prompt_generation(connection));
                 let had_bots = self.bots_count > 0 || self.active_bot_id.is_some();
-                self.permission_scope_bots_estop = estop.map(|active| (connection, active));
-                let estop = estop == Some(true);
                 self.bots_estop = estop;
+                self.permission_scope_bots_estop = Some((connection, estop));
                 self.sync_pre_send_readiness_slot(cx);
                 self.bots_count = bots.len();
                 let next_selected = self

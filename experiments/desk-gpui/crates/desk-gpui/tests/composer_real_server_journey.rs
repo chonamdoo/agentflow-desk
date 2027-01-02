@@ -2521,7 +2521,7 @@ fn settings_stop_and_release_preserve_individual_pause_without_new_runs() {
                         .for_connection(backend.connection_generation())
                     {
                         Some(BackendMsg::BotsLoaded { estop, bots, .. }) => {
-                            assert_eq!(estop, Some(expected_stop));
+                            assert_eq!(estop, expected_stop);
                             let bot = bots
                                 .iter()
                                 .find(|b| b.bot_id == bot_id)

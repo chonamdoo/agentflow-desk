@@ -776,9 +776,12 @@ async fn bots_protocol_maps_http_errors_and_missing_envelopes() {
 fn bots_types_deserialize_defensively_with_missing_and_null_fields() {
     let retired: BotsStatus = serde_json::from_value(json!({"ok": true, "botCount": 2})).unwrap();
     assert_eq!(retired.estop, None);
+    assert!(!retired.legacy_stop_active());
+    let empty: BotsStatus = serde_json::from_value(json!({"estop": null})).unwrap();
+    assert!(!empty.legacy_stop_active());
     assert!(serde_json::to_value(retired).unwrap().get("estop").is_none());
     let minimal_status: BotsStatus = serde_json::from_value(json!({ "estop": true })).unwrap();
-    assert_eq!(minimal_status.estop, Some(true));
+    assert!(minimal_status.legacy_stop_active());
     assert_eq!(minimal_status.estop_epoch, 0);
     assert!(!minimal_status.run_driver_running);
     assert!(minimal_status.loaded_extensions.is_empty());
