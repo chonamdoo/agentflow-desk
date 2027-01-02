@@ -2116,10 +2116,17 @@ fun AgentFlowAppShell(
                         val target = pending.first
                         if (target.sessionId == key.sessionId && projectSessionState.sessionId == key.sessionId) {
                             if (projectSessionState.subagents.items.isNotEmpty()) {
-                                openSubagentItemId = projectSessionState.subagents.items.firstOrNull { sub ->
-                                    (!target.itemId.isNullOrBlank() && sub.itemId == target.itemId) ||
-                                        (!target.threadId.isNullOrBlank() && sub.childThreadId == target.threadId)
-                                }?.itemId
+                                val byItemId = target.itemId
+                                    ?.takeIf { it.isNotBlank() }
+                                    ?.let { wanted ->
+                                        projectSessionState.subagents.items.firstOrNull { it.itemId == wanted }
+                                    }
+                                val byThreadId = target.threadId
+                                    ?.takeIf { it.isNotBlank() }
+                                    ?.let { wanted ->
+                                        projectSessionState.subagents.items.lastOrNull { it.childThreadId == wanted }
+                                    }
+                                openSubagentItemId = (byItemId ?: byThreadId)?.itemId
                                 openSubagentsSignal += 1
                                 pendingTeammateSheetTarget = null
                             } else if (!projectSessionState.isLoading) {
