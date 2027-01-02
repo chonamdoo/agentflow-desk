@@ -9125,14 +9125,26 @@ async fn mixed_dev_and_non_dev_wakes_share_cap_six_and_track_pending_count_with_
     let desk = fx.project("alpha").await;
     let other = fx.project("beta").await;
 
-    let mut request = format!("ws://127.0.0.1:{}/ws", fx.port())
-        .into_client_request()
-        .expect("ws request");
-    request.headers_mut().insert(
-        "authorization",
-        format!("Bearer {TEST_TOKEN}").parse().expect("header"),
-    );
-    let (mut ws, _) = tokio_tungstenite::connect_async(request).await.expect("ws");
+    let connect = async |port: u16| {
+        let mut request = format!("ws://127.0.0.1:{port}/ws")
+            .into_client_request()
+            .expect("ws request");
+        request.headers_mut().insert(
+            "authorization",
+            format!("Bearer {TEST_TOKEN}").parse().expect("header"),
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.expect("ws");
+        let hello = tokio::time::timeout(TIMEOUT, socket.next())
+            .await
+            .expect("ws hello timeout")
+            .expect("ws open")
+            .expect("ws hello");
+        let frame: Value =
+            serde_json::from_str(hello.to_text().expect("text")).expect("hello frame");
+        assert_eq!(frame["type"], "hello");
+        socket
+    };
+    let mut ws = connect(fx.port()).await;
     let ws_counts = async |ws: &mut tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<TcpStream>,
     >,
@@ -9160,7 +9172,9 @@ async fn mixed_dev_and_non_dev_wakes_share_cap_six_and_track_pending_count_with_
             panic!("ws closed before pmPendingWakeCount={wanted}, seen={seen:?}");
         })
         .await
-        .unwrap_or_else(|_| panic!("timed out waiting for ws pmPendingWakeCount={wanted}"))
+        .unwrap_or_else(|_| {
+            panic!("timed out waiting for ws pmPendingWakeCount={wanted}, seen={seen:?}")
+        })
     };
 
     fx.rule_with(json!({ "when": "# nd-1", "steps": [], "fail": true }));
@@ -9462,6 +9476,7 @@ async fn mixed_dev_and_non_dev_wakes_share_cap_six_and_track_pending_count_with_
     }
 
     use af_desk_db::write_sessions::TurnOrigin;
+    let mut reset_ws = connect(fx.port()).await;
     let busy = fx
         .db()
         .append_session_turn_message(
@@ -9518,6 +9533,7 @@ async fn mixed_dev_and_non_dev_wakes_share_cap_six_and_track_pending_count_with_
             None,
         )
         .expect("complete host turn");
+    ws_counts(&mut reset_ws, 1, &desk.pm).await;
     wait_for_board_key(&fx, &desk, &d1_key, true).await;
     check_pending(&fx, 1).await;
     let queued_id = "q-owner-reset-5112";
@@ -9544,16 +9560,6 @@ async fn mixed_dev_and_non_dev_wakes_share_cap_six_and_track_pending_count_with_
             std::mem::discriminant(&other)
         ),
     };
-    let mut reset_req = format!("ws://127.0.0.1:{}/ws", fx.port())
-        .into_client_request()
-        .expect("ws request");
-    reset_req.headers_mut().insert(
-        "authorization",
-        format!("Bearer {TEST_TOKEN}").parse().expect("header"),
-    );
-    let (mut reset_ws, _) = tokio_tungstenite::connect_async(reset_req)
-        .await
-        .expect("ws");
     let promoted = fx
         .db()
         .promote_queued_message_to_turn_for_drain(
@@ -9615,14 +9621,7 @@ async fn mixed_dev_and_non_dev_wakes_share_cap_six_and_track_pending_count_with_
         })
         .expect("seed pending wake key for direct user message reset");
     fx.rule("직접 확인했어", json!([]));
-    let mut say_req = format!("ws://127.0.0.1:{}/ws", fx.port())
-        .into_client_request()
-        .expect("ws request");
-    say_req.headers_mut().insert(
-        "authorization",
-        format!("Bearer {TEST_TOKEN}").parse().expect("header"),
-    );
-    let (mut say_ws, _) = tokio_tungstenite::connect_async(say_req).await.expect("ws");
+    let mut say_ws = connect(fx.port()).await;
     fx.say(&desk.pm, "직접 확인했어").await;
     ws_counts(&mut say_ws, 0, &desk.pm).await;
     let direct_flag_left: bool = fx
