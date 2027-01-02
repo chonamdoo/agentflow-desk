@@ -8,11 +8,17 @@ use sha2::{Digest, Sha256};
 use crate::SessionsDb;
 use crate::pm_swarm::work::{DeleteWork, delete_work_on_conn};
 use crate::session_read::{get_session_on_conn, parse_forked_from};
+use crate::session_schedules::{
+    DeleteSchedules, check_delete_on_tx, settle_runs_of_deleted_session_on_tx,
+};
 use af_desk_db_core::DbError;
 use af_desk_db_core::models::SessionRecord;
 use af_desk_db_core::{MAINTENANCE_BATCH_ROWS, append_event_on_conn, now_millis, with_write_tx};
 
-const SESSION_OWNED_TABLES: [&str; 24] = [
+const SESSION_OWNED_TABLES: [&str; 27] = [
+    "session_schedules",
+    "session_schedule_drafts",
+    "session_schedule_requests",
     "session_restart_continues",
     "session_limit_resumes",
     "session_limit_notifications",
@@ -149,6 +155,7 @@ impl SessionsDb<'_> {
     pub fn delete_session(
         &self,
         session_id: &str,
+        schedules: DeleteSchedules<'_>,
         open_work: impl FnOnce(DeleteWork) -> Option<(&'static str, &'static str)>,
         run_state_lookup: impl FnOnce(&Path, Option<&str>, Option<&str>, &str) -> Option<String>,
     ) -> Result<DeletedSession, DbError> {
@@ -164,6 +171,7 @@ impl SessionsDb<'_> {
                 if let Some((code, message)) = unfinished_session_reason(tx, session_id)? {
                     return Err(refused(code, message));
                 }
+                check_delete_on_tx(tx, session_id, schedules)?;
                 let project_path = match session.project_id.as_deref() {
                     Some(id) => tx
                         .query_row("SELECT path FROM projects WHERE id = ?1", [id], |row| {
@@ -448,6 +456,7 @@ pub fn hide_deleted_session_on_conn(
          WHERE id = ?1",
         params![session_id, requested_ms, at, forked_from, start_meta],
     )?;
+    settle_runs_of_deleted_session_on_tx(conn, session_id)?;
     delete_session_rows(conn, session_id, &SESSION_OWNED_TABLES)?;
     delete_session_flags(conn, session_id)?;
     conn.execute(

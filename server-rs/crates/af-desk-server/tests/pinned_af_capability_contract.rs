@@ -64,10 +64,18 @@ async fn start_pinned_harness(
     label: &str,
     attach: AfAttachConfig,
 ) -> (SandboxHarness, PathBuf, String, String) {
+    start_harness_with_af(label, attach, verified_af).await
+}
+
+async fn start_harness_with_af(
+    label: &str,
+    attach: AfAttachConfig,
+    af_source: fn(&Path) -> (PathBuf, String, String),
+) -> (SandboxHarness, PathBuf, String, String) {
     let resolved = Mutex::new(None);
     let h =
         SandboxHarness::start_with_attach_and_setup(label, attach, |root, home_dir, data_dir| {
-            let (af, digest, version) = verified_af(root);
+            let (af, digest, version) = af_source(root);
             let state_root = home_dir.join(".local/state/agent-flow");
             fs::create_dir_all(&state_root).expect("create isolated state root");
             let path = blocked_provider_path(root);
@@ -95,7 +103,7 @@ async fn start_pinned_harness(
     let (af, digest, version) = resolved
         .into_inner()
         .expect("resolved lock")
-        .expect("verified af");
+        .expect("resolved af");
     (h, af, digest, version)
 }
 
@@ -1500,5 +1508,400 @@ async fn pinned_kit_refuses_review_policy_writes_as_kit_too_old_without_af_revie
         snapshot["capabilities"]["items"]["af.parallel_review"],
         json!({"state":"unavailable","reason":"disabled"})
     );
+    h.shutdown().await;
+}
+
+fn core_af_of_this_tree(dir: &Path) -> (PathBuf, String, String) {
+    let built = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../core/target/release/af");
+    let bytes = fs::read(&built).unwrap_or_else(|err| {
+        panic!(
+            "{}: {err}; run `python3 tools/dev-check.py core-build` first",
+            built.display()
+        )
+    });
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let copy = dir.join("af");
+    fs::write(&copy, bytes).expect("copy core af");
+    fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).expect("chmod core af");
+    (copy, digest, PINNED_VERSION.to_owned())
+}
+
+const BINDING_WORKER: &str = r#"#!/bin/sh
+sid="desk-worker-$$"
+mkdir -p .agent-flow-scratch
+printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$sid"
+esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | awk '{printf "%s%s", s, $0; s="\\n"}'; }
+ws=$(basename "$PWD")
+cmd=$(for a in "$@"; do printf '%s\n' "$a"; done | sed -n 's/.*`\(af continue --worktree [^`]*\)`.*/\1/p')
+call() {
+  out=$(eval "$1" 2>> .agent-flow-scratch/"$sid".err)
+  printf '{"session_id":"%s","cwd":"%s","tool_name":"Bash","tool_use_id":"toolu_1","hook_event_name":"PostToolUse","tool_input":{"command":"%s"},"tool_response":{"stdout":"%s","stderr":"","interrupted":false,"isImage":false}}' \
+    "$sid" "$(esc "$PWD")" "$(esc "$1")" "$(esc "$out")" \
+    | af hook bind-host-worktree --host claude >> .agent-flow-scratch/"$sid".hook 2>> .agent-flow-scratch/"$sid".err
+}
+printf '%s' "$cmd" > .agent-flow-scratch/last-take-over
+[ -z "$cmd" ] || call "$cmd"
+call "af continue --worktree $ws"
+printf '%s\n' "$sid" >> .agent-flow-scratch/desk-workers
+exit 0
+"#;
+
+fn hook(h: &SandboxHarness, af: &Path, ws: &Path, name: &str, payload: &Value) -> String {
+    use std::io::Write;
+    let mut args = vec!["hook", name];
+    if name == "bind-host-worktree" || name == "session-render" {
+        args.extend(["--host", "claude"]);
+    }
+    let mut child = command_std_without_git_env(af)
+        .env_clear()
+        .env("HOME", &h.home_dir)
+        .env("XDG_STATE_HOME", h.home_dir.join(".local/state"))
+        .env("AGENT_FLOW_STATE_ROOT", isolated_state_root(h))
+        .env("PATH", blocked_provider_path(&h.root))
+        .current_dir(ws)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn hook");
+    child
+        .stdin
+        .take()
+        .expect("hook stdin")
+        .write_all(payload.to_string().as_bytes())
+        .expect("write hook payload");
+    let out = child.wait_with_output().expect("hook output");
+    assert!(
+        out.status.success(),
+        "{name}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).expect("hook stdout")
+}
+
+struct RealRun {
+    id: String,
+    ws: PathBuf,
+}
+
+fn start_real_run(h: &SandboxHarness, af: &Path, host: &str, card: &str, n: u32) -> RealRun {
+    let spec = h.root.join("spec.md");
+    fs::write(&spec, "- S1: the change works (verify: manual)\n").expect("write spec");
+    let request = format!("0190a1b2-c3d4-7e5f-8a9b-{n:012}");
+    let started = run(
+        h,
+        af,
+        &[
+            "start",
+            "--composition",
+            "core-stage1",
+            "--spec",
+            spec.to_str().expect("spec path"),
+            "--request-id",
+            &request,
+            "--origin",
+            card,
+            "--host",
+            host,
+            "--provider",
+            "claude",
+            "--exec-arg",
+            "--permission-mode",
+            "--exec-arg",
+            "auto",
+        ],
+        0,
+    );
+    let id = started
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|line| line["run"].as_str().map(ToString::to_string))
+        .expect("started run");
+    let ws = PathBuf::from(
+        real_board_row(h, af, &id)["worktree"]
+            .as_str()
+            .expect("run worktree"),
+    );
+    let git = |args: &[&str]| {
+        let mut full = vec!["-C", ws.to_str().expect("ws path")];
+        full.extend(args);
+        run(h, "git", &full, 0)
+    };
+    git(&["add", "-f", "--", ".agent-flow/spec.md"]);
+    git(&[
+        "-c",
+        "user.name=w",
+        "-c",
+        "user.email=w@e",
+        "commit",
+        "-q",
+        "-m",
+        "spec",
+    ]);
+    let plan = h.root.join(format!("plan-{n}.json"));
+    fs::write(
+        &plan,
+        json!({"schema": 1, "spec_rev": 1, "tasks": [{"task_id": "t1", "title": "the work",
+            "criteria": ["S1"], "write_scope": ["**"]}]})
+        .to_string(),
+    )
+    .expect("write plan");
+    run(h, af, &["continue", "--run", &id], 0);
+    run(
+        h,
+        af,
+        &[
+            "plan",
+            "submit",
+            plan.to_str().expect("plan path"),
+            "--run",
+            &id,
+        ],
+        0,
+    );
+    run(h, af, &["continue", "--run", &id], 0);
+    RealRun { id, ws }
+}
+
+fn real_board_row(h: &SandboxHarness, af: &Path, id: &str) -> Value {
+    let board: Value =
+        serde_json::from_str(&run(h, af, &["status", "--board", "--run", id], 0)).expect("board");
+    board["runs"][0].clone()
+}
+
+fn bind_session(h: &SandboxHarness, af: &Path, real: &RealRun, session: &str) {
+    let command = format!("af continue --run {}", real.id);
+    let stdout = run(h, af, &["continue", "--run", &real.id], 0);
+    hook(
+        h,
+        af,
+        &real.ws,
+        "bind-host-worktree",
+        &json!({"session_id": session, "cwd": real.ws, "tool_name": "Bash", "tool_use_id": "toolu_1",
+            "hook_event_name": "PostToolUse", "tool_input": {"command": command},
+            "tool_response": {"stdout": stdout, "stderr": "", "interrupted": false, "isImage": false}}),
+    );
+    assert_eq!(real_board_row(h, af, &real.id)["owner_session_id"], session);
+}
+
+fn session_start(
+    h: &SandboxHarness,
+    af: &Path,
+    real: &RealRun,
+    session: &str,
+    source: &str,
+) -> String {
+    hook(
+        h,
+        af,
+        &real.ws,
+        "session-render",
+        &json!({"session_id": session, "cwd": real.ws, "hook_event_name": "SessionStart",
+            "source": source, "transcript_path": h.root.join("transcript.jsonl")}),
+    )
+}
+
+fn attempt_token(h: &SandboxHarness, af: &Path, real: &RealRun, session: &str) -> String {
+    let raw = session_start(h, af, real, session, "compact");
+    raw.split("AF_ATTEMPT_TOKEN=")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no attempt token for {session}: {raw}"))
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect()
+}
+
+fn render_with(h: &SandboxHarness, af: &Path, id: &str, token: &str) -> String {
+    let script = format!(
+        "AF_ATTEMPT_TOKEN={token} exec {} render --task t1 --run {id} 2>/dev/null",
+        af.display()
+    );
+    let output = command_std_without_git_env("/bin/sh")
+        .env_clear()
+        .env("HOME", &h.home_dir)
+        .env("XDG_STATE_HOME", h.home_dir.join(".local/state"))
+        .env("AGENT_FLOW_STATE_ROOT", isolated_state_root(h))
+        .env("PATH", blocked_provider_path(&h.root))
+        .current_dir(&h.repo_dir)
+        .args(["-c", &script])
+        .output()
+        .expect("render");
+    String::from_utf8(output.stdout).expect("render stdout")
+}
+
+fn last_worker(real: &RealRun) -> String {
+    fs::read_to_string(real.ws.join(".agent-flow-scratch/desk-workers"))
+        .unwrap_or_default()
+        .lines()
+        .last()
+        .unwrap_or_default()
+        .to_string()
+}
+
+async fn tick_and_wait(h: &SandboxHarness) {
+    let attach = h.server().af_attach().expect("attach supervisor");
+    let report = attach.tick_once().await;
+    assert!(!report.attached_runs.is_empty(), "{report:?}");
+    for _ in 0..1200 {
+        if attach.attach_status().active_runs.is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("workers still running: {:?}", attach.attach_status());
+}
+
+#[tokio::test]
+async fn desk_takes_over_only_its_own_finished_worker_with_the_core_of_this_tree() {
+    use af_desk_db::af_attach_worker_sessions::AttachWorkerStart;
+    use af_desk_server::session_cli_process::capture_attach_supervisor;
+    use std::os::unix::process::CommandExt;
+
+    let (h, af, _, _) = start_harness_with_af(
+        "core-take-over",
+        AfAttachConfig {
+            poll_interval: Duration::from_secs(300),
+            exit_rewake_delay: Duration::from_secs(300),
+            admit_wait_timeout: Duration::from_secs(20),
+            ..AfAttachConfig::default()
+        },
+        core_af_of_this_tree,
+    )
+    .await;
+    let claude = h.root.join("claude-worker");
+    fs::write(&claude, BINDING_WORKER).expect("write worker");
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).expect("chmod worker");
+    let lock = json!({"schema": 1, "af": {"path": af}, "providers": {"claude": {"path": claude}}});
+    for dir in [h.data_dir.clone(), isolated_state_root(&h)] {
+        fs::write(dir.join("tools.lock.json"), lock.to_string()).expect("write tools.lock.json");
+    }
+    run(&h, "git", &["init", "-q", "-b", "main"], 0);
+    fs::write(h.repo_dir.join("README.md"), "base\n").expect("write readme");
+    run(&h, "git", &["add", "README.md"], 0);
+    run(
+        &h,
+        "git",
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "-q",
+            "-m",
+            "base",
+        ],
+        0,
+    );
+    run(&h, &af, &["install"], 0);
+    run(&h, &af, &["scope", "init"], 0);
+    run(&h, &af, &["project", "add", "."], 0);
+    let host = run(&h, &af, &["host", "id"], 0).trim().to_string();
+
+    let desk = start_real_run(&h, &af, &host, "card:desk", 1);
+    let person = start_real_run(&h, &af, &host, "card:person", 2);
+    bind_session(&h, &af, &person, "person-in-a-terminal");
+    tick_and_wait(&h).await;
+    let first = last_worker(&desk);
+    let before = real_board_row(&h, &af, &desk.id);
+    assert_eq!(before["owner_session_id"], first, "{before}");
+    let old_token = attempt_token(&h, &af, &desk, &first);
+    assert!(!render_with(&h, &af, &desk.id, &old_token).is_empty());
+
+    tick_and_wait(&h).await;
+    let second = last_worker(&desk);
+    assert_ne!(first, second);
+    let after = real_board_row(&h, &af, &desk.id);
+    assert_eq!(after["owner_session_id"], second, "{after}");
+    assert_eq!(
+        after["attempt"]["n"].as_u64(),
+        before["attempt"]["n"].as_u64().map(|n| n + 1),
+        "{after}"
+    );
+    let new_token = attempt_token(&h, &af, &desk, &second);
+    assert_ne!(old_token, new_token);
+    assert_eq!(render_with(&h, &af, &desk.id, &old_token), "");
+    assert!(!render_with(&h, &af, &desk.id, &new_token).is_empty());
+
+    let row = real_board_row(&h, &af, &person.id);
+    assert_eq!(row["owner_session_id"], "person-in-a-terminal", "{row}");
+    assert_eq!(row["attempt"]["n"], before["attempt"]["n"], "{row}");
+    run(&h, &af, &["abort", "--run", &person.id], 0);
+
+    let running = start_real_run(&h, &af, &host, "card:running", 3);
+    bind_session(&h, &af, &running, "still-running");
+    let mut live = command_std_without_git_env("/bin/sleep")
+        .arg("600")
+        .process_group(0)
+        .spawn()
+        .expect("spawn live supervisor");
+    af_desk_db::DeskDb::open(
+        &h.data_dir.join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open db")
+    .record_attach_worker_running(&AttachWorkerStart {
+        run_id: running.id.clone(),
+        owner_session_id: "still-running".to_string(),
+        provider: "claude".to_string(),
+        supervisor: capture_attach_supervisor(live.id()).expect("live identity"),
+    })
+    .expect("record running worker");
+
+    let command = h
+        .data_dir
+        .join("af-attach/take-over")
+        .join(format!("{}.json", desk.id));
+    let delivered = desk.ws.join(".agent-flow-scratch/last-take-over");
+    assert!(command.exists());
+    assert!(
+        fs::read_to_string(&delivered)
+            .expect("delivered command")
+            .contains("--command")
+    );
+    session_start(&h, &af, &desk, &second, "resume");
+    assert_eq!(
+        real_board_row(&h, &af, &desk.id)["owner_session_id"],
+        Value::Null
+    );
+    tick_and_wait(&h).await;
+    assert_ne!(last_worker(&desk), second);
+    assert!(!command.exists());
+    assert_eq!(
+        fs::read_to_string(&delivered).expect("delivered command"),
+        ""
+    );
+    assert_eq!(
+        real_board_row(&h, &af, &desk.id)["attempt"]["n"],
+        after["attempt"]["n"]
+    );
+    let row = real_board_row(&h, &af, &running.id);
+    assert_eq!(row["owner_session_id"], "still-running", "{row}");
+    assert_eq!(row["attempt"]["n"], before["attempt"]["n"], "{row}");
+    live.kill().expect("stop own child");
+    live.wait().expect("reap own child");
+
+    let board = run(&h, &af, &["status", "--all", "--board"], 0);
+    let bindings = fs::read_to_string(
+        h.repo_dir
+            .join(".git/agent-flow/runs")
+            .join(&desk.id)
+            .join("bindings.jsonl"),
+    )
+    .expect("binding log");
+    let digests: Vec<String> = bindings
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|line| line["nonce_digest"].as_str().map(ToString::to_string))
+        .collect();
+    assert!(!digests.is_empty());
+    for secret in digests.iter().map(String::as_str).chain([
+        old_token.as_str(),
+        new_token.as_str(),
+        "transcript.jsonl",
+    ]) {
+        assert!(!board.contains(secret), "{secret} is on the board");
+    }
     h.shutdown().await;
 }

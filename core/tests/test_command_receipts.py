@@ -4,10 +4,12 @@ Synthetic host marker follows the approval guards; no provider/AuthN claim.
 """
 import json
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
+import boundary_helpers as bh
 import install_helpers as ih
 import ledger_fixture as lf
 import start_helpers as sh
@@ -452,3 +454,120 @@ def test_runtime_replaced_while_observing_never_writes_the_old_directory(af_bin,
         if proc.poll() is None:
             proc.kill()
             proc.communicate(timeout=10)
+
+
+def _board_row(rp, run):
+    result = sh.af(rp, "status", "--board", "--run", run, extra_env=HOST)
+    assert result.returncode == 0, result.stdout + result.stderr
+    [row] = sh.report(result)["runs"]
+    return row, result.stdout
+
+
+def _owned(af_bin, tmp_path, session="sess-owner"):
+    rp = sh.setup(af_bin, tmp_path)
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.to_work(rp, run, ws=ws)
+    command = f"af continue --run {run}"
+    bound = sh.bind_output(rp, sh.af(rp, "continue", "--run", run, cwd=ws), command, ws, session)
+    assert bound.returncode == 0, bound.stderr
+    return rp, body, run, ws
+
+
+def _session_start(rp, ws, session, source):
+    return bh.hook(rp, "session-render", {"session_id": session, "cwd": str(ws), "hook_event_name": "SessionStart",
+                                          "source": source, "transcript_path": str(rp.tmp / "t.jsonl")}, cwd=ws)
+
+
+def test_board_owner_session_id_follows_the_live_binding_through_a_takeover(af_bin, tmp_path):
+    """원장 #86·#232 — 유지(소유 이전은 attempt 회전으로만, 옛 토큰은 바로 무효) — 설계 §32.x(2027-01-02, agentflow-desk#5193)."""
+    rp, body, run, ws = _owned(af_bin, tmp_path)
+    row, text = _board_row(rp, run)
+    assert row["owner_session_id"] == "sess-owner"
+    old = sh.attempt_token(rp, run)
+    assert sh.af(rp, "render", "--task", "t1", "--run", run, extra_env={"AF_ATTEMPT_TOKEN": old}).stdout
+    assert old not in text and "nonce" not in text and "transcript_path" not in text and "bindings.jsonl" not in text
+    assert row["owner_session_id"].find("/") == -1
+
+    assert sh.af(rp, "continue", "--run", run, cwd=ws).returncode == 0
+    attempts = len(sh.of_type(rp, run, "attempt.reserved"))
+    path, _ = request(rp, body, "takeover")
+    applied = apply(rp, body, path)
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    assert _board_row(rp, run)[0]["owner_session_id"] is None
+    assert sh.af(rp, "render", "--task", "t1", "--run", run, extra_env={"AF_ATTEMPT_TOKEN": old}).stdout == ""
+
+    replay = apply(rp, body, path)
+    command = f"af continue --worktree {body['ws']['name']} --command {path}"
+    bound = sh.bind_output(rp, replay, command, ws, "sess-next")
+    assert bound.returncode == 0, bound.stderr
+    assert _board_row(rp, run)[0]["owner_session_id"] == "sess-next"
+    assert len(sh.of_type(rp, run, "attempt.reserved")) == attempts + 1
+
+
+def test_board_owner_session_id_is_null_without_a_live_binding(af_bin, tmp_path):
+    """원장 #232 — 유지 — 설계 §32.x(2027-01-02, agentflow-desk#5193)."""
+    rp, body, _ = setup(af_bin, tmp_path, "takeover")
+    row, _ = _board_row(rp, body["run"])
+    assert "owner_session_id" in row and row["owner_session_id"] is None
+
+
+@pytest.mark.parametrize("collected", [False, True])
+def test_board_owner_session_id_is_null_once_the_session_was_resumed(af_bin, tmp_path, collected):
+    """원장 #181 — 유지 — 설계 §32.x(2027-01-02, agentflow-desk#5193): 사람이 다시 연 세션은 끝난 세션으로 보이지 않는다."""
+    rp, _, run, ws = _owned(af_bin, tmp_path)
+    assert _session_start(rp, ws, "sess-owner", "compact").returncode == 0
+    assert _board_row(rp, run)[0]["owner_session_id"] == "sess-owner"
+    assert _session_start(rp, ws, "sess-owner", "resume").returncode == 0
+    if collected:
+        assert sh.af(rp, "continue", "--run", run, cwd=ws).returncode == 0
+        assert any(r["payload"]["cause"] == "resume" for r in sh.of_type(rp, run, "session.generation"))
+        (ws / ".agent-flow-scratch" / "renders.jsonl").unlink()
+    assert _board_row(rp, run)[0]["owner_session_id"] is None
+
+
+def test_board_owner_session_id_is_null_when_the_resume_record_is_unreadable(af_bin, tmp_path):
+    """원장 해당 없음 — 설계 §32.x(2027-01-02, agentflow-desk#5193): 확인하지 못하면 값을 내지 않는다."""
+    rp, _, run, ws = _owned(af_bin, tmp_path)
+    spool = ws / ".agent-flow-scratch" / "renders.jsonl"
+    spool.unlink()
+    spool.symlink_to(rp.tmp / "elsewhere")
+    assert _board_row(rp, run)[0]["owner_session_id"] is None
+
+
+@pytest.mark.parametrize("session", [SECRET, "/Users/someone/session", "a" * 129, "sess owner", ".."],
+                         ids=["secret", "path", "too_long", "space", "dots"])
+def test_board_never_shows_a_secret_or_path_shaped_owner_session_id(af_bin, tmp_path, session):
+    """원장 해당 없음 — 설계 §13(d)·§32.x(2027-01-02, agentflow-desk#5193)."""
+    rp, _, run, _ = _owned(af_bin, tmp_path, session)
+    assert any(b["session_id"] == session for b in bh.bindings(rp))
+    row, text = _board_row(rp, run)
+    assert row["owner_session_id"] is None and session not in text
+
+
+@pytest.mark.parametrize("after_observation", [False, True])
+def test_a_resume_between_the_board_read_and_the_takeover_supersedes_it(af_bin, tmp_path, after_observation):
+    """원장 #86 — 유지 — 설계 §32.x(2027-01-02, agentflow-desk#5193): 확인한 뒤 사람이 세션을 다시 열면 이어받기는 아무것도 바꾸지 않는다."""
+    rp, body, run, ws = _owned(af_bin, tmp_path)
+    assert sh.af(rp, "continue", "--run", run, cwd=ws).returncode == 0
+    path, _ = request(rp, body, "takeover")
+    assert _board_row(rp, run)[0]["owner_session_id"] == "sess-owner"
+    attempts = len(sh.of_type(rp, run, "attempt.reserved"))
+    if after_observation:
+        barrier = rp.tmp / "barrier"
+        barrier.mkdir()
+        with ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(sh.af, rp, "continue", "--worktree", body["ws"]["name"], "--command", str(path),
+                                  extra_env={**HOST, "AF_TEST_COMMAND_BARRIER": str(barrier)})
+            while not (barrier / "ready").exists():
+                assert not pending.done(), pending.result().stdout
+            assert _session_start(rp, ws, "sess-owner", "resume").returncode == 0
+            (barrier / "release").touch()
+            stale = pending.result()
+        assert "resumed after observation" in stale.stdout
+    else:
+        assert _session_start(rp, ws, "sess-owner", "resume").returncode == 0
+        stale = apply(rp, body, path)
+    assert stale.returncode == 2 and sh.report(stale)["state"] == "superseded", stale.stdout
+    assert len(sh.of_type(rp, run, "attempt.reserved")) == attempts
+    assert _board_row(rp, run)[0]["owner_session_id"] is None

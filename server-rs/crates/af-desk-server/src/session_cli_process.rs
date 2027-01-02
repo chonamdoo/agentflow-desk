@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
+use af_desk_db::af_attach_worker_sessions::AttachWorkerSupervisor;
 use af_desk_db::session_cli_processes::{
     FamilyTie, LeftProcess, ProcessGuide, RecordSessionCliProcessInput, SessionCliProcessRecord,
     left_process_guide, left_processes,
@@ -270,6 +271,35 @@ pub async fn check_stop(db: &Arc<DeskDb>, session_id: &str) -> Result<StopState,
 
 pub async fn finish_stop(db: &Arc<DeskDb>, session_id: &str) -> Result<StopState, DbError> {
     settle_stopping(db, session_id, Touch::End).await
+}
+
+pub fn capture_attach_supervisor(pid: u32) -> Option<AttachWorkerSupervisor> {
+    capture_verified_cli_process_identity(pid).map(|identity| AttachWorkerSupervisor {
+        pid: i64::from(identity.pid),
+        pgid: i64::from(identity.pgid),
+        start_time: identity.start_time,
+        boot_id: identity.boot_id,
+    })
+}
+
+pub fn attach_supervisor_is_gone(supervisor: &AttachWorkerSupervisor) -> bool {
+    let (Ok(pid), Ok(pgid)) = (
+        u32::try_from(supervisor.pid),
+        u32::try_from(supervisor.pgid),
+    ) else {
+        return false;
+    };
+    match probe_verified_cli_process_state(&VerifiedCliProcessIdentity {
+        pid,
+        pgid,
+        start_time: supervisor.start_time.clone(),
+        boot_id: supervisor.boot_id.clone(),
+    }) {
+        RestartReapOutcome::Reaped
+        | RestartReapOutcome::AlreadyGone
+        | RestartReapOutcome::ClearMismatch => true,
+        RestartReapOutcome::UnprovableAlive => false,
+    }
 }
 
 pub(crate) fn tracker(

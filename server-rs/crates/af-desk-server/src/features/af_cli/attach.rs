@@ -27,6 +27,10 @@ use crate::features::af_cli::attach_plan::{
     LocalAttachState, ProgressFingerprint, parse_all_board_snapshot, plan_attach,
     progress_fingerprint_for_card,
 };
+use crate::features::af_cli::attach_take_over::{
+    Handover, TakeOverCall, WorkerSessionSink, board_is_complete, finished_workers,
+    idle_owner_keys, prune_commands,
+};
 use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeOptions, AfSupervisedSpawn, desk_host_id, invoke_af_with_options,
     resolve_locked_provider_executable_for_cwd, scope_exec_argv, spawn_af_supervised,
@@ -347,6 +351,24 @@ pub fn build_headless_worker_argv_with_policy(
     worktree: &Path,
     no_comment_policy: bool,
 ) -> Result<Vec<String>, &'static str> {
+    build_headless_worker_argv_with_prompt(
+        provider_bin,
+        provider,
+        exec_args,
+        worktree,
+        no_comment_policy,
+        ATTACH_FIRST_INPUT,
+    )
+}
+
+fn build_headless_worker_argv_with_prompt(
+    provider_bin: &Path,
+    provider: SupportedProvider,
+    exec_args: &[String],
+    worktree: &Path,
+    no_comment_policy: bool,
+    prompt: &str,
+) -> Result<Vec<String>, &'static str> {
     if !provider.descriptor().capabilities.af_coding_delegation {
         return Err("unsupported");
     }
@@ -363,7 +385,7 @@ pub fn build_headless_worker_argv_with_policy(
         false,
     );
     let request = TurnRequest {
-        prompt: ATTACH_FIRST_INPUT,
+        prompt,
         resume_token: None,
         model: None,
         effort: None,
@@ -456,14 +478,6 @@ fn now_epoch_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
-}
-
-fn parse_class_b_off_env(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| v.trim() == "1")
-}
-
-fn class_b_is_off() -> bool {
-    parse_class_b_off_env(std::env::var("AFDESK_B_OFF").ok().as_deref())
 }
 
 #[derive(Debug, Clone)]
@@ -573,6 +587,7 @@ fn spawn_pipe_logger<R>(
     reader: Option<R>,
     writer: Option<Arc<Mutex<CappedLogWriter>>>,
     tail: Option<Arc<Mutex<StderrTailBuffer>>>,
+    session: Option<Arc<WorkerSessionSink>>,
 ) -> JoinHandle<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -583,6 +598,9 @@ where
         };
         let mut lines = BufReader::new(r).lines();
         while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(ref sink) = session {
+                sink.observe(&line).await;
+            }
             let redacted = redact_sensitive_text_untruncated(&line);
             if let Some(ref w) = writer
                 && let Ok(mut guard) = w.lock()
@@ -1275,7 +1293,11 @@ impl AfAttachSupervisor {
     pub fn is_class_b_off(&self) -> bool {
         self.config
             .class_b_off_override
-            .unwrap_or_else(class_b_is_off)
+            .unwrap_or_else(crate::mcp_schema_compat::is_class_b_disabled)
+    }
+
+    fn take_over_db(&self) -> Option<&Arc<DeskDb>> {
+        self.db.as_ref().filter(|_| !self.is_class_b_off())
     }
 
     fn limits(&self) -> AttachLimits {
@@ -1787,6 +1809,13 @@ impl AfAttachSupervisor {
         let Ok(board) = parse_all_board_snapshot(&board_out.stdout) else {
             return AttachTickReport::default();
         };
+        if self.take_over_db().is_some() {
+            prune_commands(
+                &attach_dir_for(&self.home_dir),
+                &board,
+                board_is_complete(&board_out.stdout),
+            );
+        }
         self.queue.spawn_round(QueueRound {
             all_board: board_out.stdout,
             host_id: host_id.clone(),
@@ -1831,6 +1860,11 @@ impl AfAttachSupervisor {
             .resolve_tick_context(project_hints, card_slice_ids, card_request_ids)
             .await;
 
+        let finished_workers = match self.take_over_db() {
+            Some(db) => finished_workers(db, idle_owner_keys(&board)).await,
+            None => BTreeSet::new(),
+        };
+
         let local = {
             let Ok(mut guard) = self.inner.lock() else {
                 return AttachTickReport::default();
@@ -1868,6 +1902,7 @@ impl AfAttachSupervisor {
                 estop_active,
                 global_factory_kill_switch,
                 project_factory_kill_switches,
+                finished_workers,
             }
         };
 
@@ -1957,7 +1992,11 @@ impl AfAttachSupervisor {
         report
     }
 
-    async fn attach_target(self: &Arc<Self>, target: AttachTarget, report: &mut AttachTickReport) {
+    async fn attach_target(
+        self: &Arc<Self>,
+        mut target: AttachTarget,
+        report: &mut AttachTickReport,
+    ) {
         let card_composite = format!("{}:{}", target.project_id, target.card_key);
         let worktree_path = Path::new(&target.worktree);
         let provider_bin = match resolve_locked_provider_executable_for_cwd(
@@ -1990,13 +2029,17 @@ impl AfAttachSupervisor {
             .resolve_no_comment_policy(&target.project_id, target.project_path.as_deref())
             .await;
 
-        let worker_argv = match build_headless_worker_argv_with_policy(
-            &provider_bin,
-            target.provider,
-            &target.exec_args,
-            worktree_path,
-            no_comment_policy,
-        ) {
+        let worker_argv = |prompt: &str| {
+            build_headless_worker_argv_with_prompt(
+                &provider_bin,
+                target.provider,
+                &target.exec_args,
+                worktree_path,
+                no_comment_policy,
+                prompt,
+            )
+        };
+        let mut argv = match worker_argv(ATTACH_FIRST_INPUT) {
             Ok(argv) => argv,
             Err(reason) => {
                 if let Ok(mut guard) = self.inner.lock() {
@@ -2020,13 +2063,41 @@ impl AfAttachSupervisor {
         if fs::create_dir_all(&attach_dir).is_err() {
             return;
         }
+        let handover = match self.take_over_db() {
+            Some(_) => {
+                TakeOverCall {
+                    home_dir: &self.home_dir,
+                    attach_dir: &attach_dir,
+                    publish_credential: self.publish_credential.as_deref(),
+                }
+                .hand_over(&target)
+                .await
+            }
+            None => Handover::Plain,
+        };
+        match handover {
+            Handover::Plain => {}
+            Handover::Defer(reason) => {
+                report.skipped.push((card_composite, reason.to_string()));
+                return;
+            }
+            Handover::Deliver { attempt_n, prompt } => {
+                let Ok(take_over_argv) = worker_argv(&prompt) else {
+                    return;
+                };
+                argv = take_over_argv;
+                target.attempt_n = attempt_n;
+                target.fingerprint.attempt_n = attempt_n;
+            }
+        }
+        let worktree_path = Path::new(&target.worktree);
         let status_file = attach_dir.join(format!("{}-{}.json", target.run, new_uuid()));
         let scope_argv = scope_exec_argv(
             &target.run,
             target.attempt_task.as_deref(),
             target.attempt_n,
             &status_file,
-            &worker_argv,
+            &argv,
         );
 
         let project_ci_env = self
@@ -2053,6 +2124,12 @@ impl AfAttachSupervisor {
 
         let mut child = spawned.child;
         let child_pid = child.id().unwrap_or(0);
+        let worker_session = match self.take_over_db() {
+            Some(db) => WorkerSessionSink::capture(db, &target.run, target.provider, child_pid)
+                .await
+                .map(Arc::new),
+            None => None,
+        };
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
         let log_path = attach_dir
@@ -2062,9 +2139,18 @@ impl AfAttachSupervisor {
             .ok()
             .map(|w| Arc::new(Mutex::new(w)));
         let stderr_tail_buf = Arc::new(Mutex::new(StderrTailBuffer::new(MAX_STDERR_TAIL_CHARS)));
-        let stdout_task = spawn_pipe_logger(stdout_pipe, log_writer.clone(), None);
-        let stderr_task =
-            spawn_pipe_logger(stderr_pipe, log_writer, Some(Arc::clone(&stderr_tail_buf)));
+        let stdout_task = spawn_pipe_logger(
+            stdout_pipe,
+            log_writer.clone(),
+            None,
+            worker_session.clone(),
+        );
+        let stderr_task = spawn_pipe_logger(
+            stderr_pipe,
+            log_writer,
+            Some(Arc::clone(&stderr_tail_buf)),
+            None,
+        );
 
         let (obs_tx, obs_rx) = oneshot::channel::<ScopeObservation>();
         let (done_tx, done_rx) = oneshot::channel::<()>();
@@ -2189,6 +2275,9 @@ impl AfAttachSupervisor {
                     drop(term_rx);
 
                     drain_pipe_loggers(stdout_task, stderr_task).await;
+                    if let Some(sink) = &worker_session {
+                        sink.mark_ended().await;
+                    }
                     let _ = fs::remove_file(&status_file_for_task);
                     let exited_at_ms = supervisor.now_ms();
                     let stderr_tail = stderr_tail_buf.lock().ok().and_then(|buf| buf.snapshot());
@@ -2261,17 +2350,22 @@ impl AfAttachSupervisor {
                 );
             }
             _ => {
-                pending_stop = Some((child, stdout_task, stderr_task));
+                pending_stop = Some((child, stdout_task, stderr_task, worker_session));
             }
         }
 
-        if let Some((mut child, stdout_task, stderr_task)) = pending_stop {
-            let _ = tokio::time::timeout(
+        if let Some((mut child, stdout_task, stderr_task, worker_session)) = pending_stop {
+            let stopped = tokio::time::timeout(
                 self.config.shutdown_wait_timeout,
                 terminate_owned_child_gracefully(&mut child, &self.term_signals_sent),
             )
             .await;
             drain_pipe_loggers(stdout_task, stderr_task).await;
+            if stopped.is_ok()
+                && let Some(sink) = &worker_session
+            {
+                sink.mark_ended().await;
+            }
             let _ = fs::remove_file(&status_file);
             return;
         }
@@ -2731,15 +2825,6 @@ mod tests {
         assert_eq!(limits.backoff_ms, 300_000);
         assert_eq!(limits.max_stall_turns, 5);
         assert_eq!(AfAttachConfig::default().class_b_off_override, None);
-    }
-
-    #[test]
-    fn parse_class_b_off_env_accepts_only_one() {
-        assert!(parse_class_b_off_env(Some("1")));
-        assert!(parse_class_b_off_env(Some(" 1 \n")));
-        assert!(!parse_class_b_off_env(Some("0")));
-        assert!(!parse_class_b_off_env(Some("true")));
-        assert!(!parse_class_b_off_env(None));
     }
 
     #[test]

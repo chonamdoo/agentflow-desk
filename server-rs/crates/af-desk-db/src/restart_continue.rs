@@ -661,13 +661,15 @@ pub(crate) fn claim_on_tx(
             message: "The cut turn is no longer waiting to continue".to_string(),
         });
     }
-    Ok(tx.query_row(
+    let turn_id: String = tx.query_row(
         "UPDATE session_restart_continues \
          SET state = 'started', turn_id = COALESCE(turn_id, ?3), starts = starts + 1 \
          WHERE session_id = ?1 AND cut_turn_id = ?2 AND state = 'pending' RETURNING turn_id",
         params![session_id, cut_turn_id, new_turn_id],
         |r| r.get(0),
-    )?)
+    )?;
+    crate::session_schedules::follow_resumed_turn_on_conn(tx, session_id, cut_turn_id, &turn_id)?;
+    Ok(turn_id)
 }
 
 pub(crate) fn is_open_automatic_turn_on_conn(

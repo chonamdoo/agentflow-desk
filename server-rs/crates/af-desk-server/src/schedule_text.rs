@@ -1432,6 +1432,245 @@ pub(crate) fn revise(
     Ok(Some(Revision { change, task }))
 }
 
+pub(crate) fn with_numeric_counts(text: &str) -> String {
+    let mut read: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        let counted = KOREAN_COUNTS
+            .iter()
+            .zip(1..=10)
+            .find_map(|(count, number)| {
+                let unit = word.strip_prefix(count)?;
+                ["시간마다", "시간"]
+                    .contains(&unit)
+                    .then(|| format!("{number}{unit}"))
+            });
+        match (counted, read.last_mut()) {
+            (Some(counted), _) => read.push(counted),
+            (None, Some(last)) if word.starts_with("시간마다") || word == "시간" => {
+                match KOREAN_COUNTS
+                    .iter()
+                    .zip(1..=10)
+                    .find(|(count, _)| *count == last)
+                {
+                    Some((_, number)) => *last = format!("{number}{word}"),
+                    None => read.push(word.to_string()),
+                }
+            }
+            (None, _) => read.push(word.to_string()),
+        }
+    }
+    read.join(" ")
+}
+
+const SPELLED_HOURS: [(&str, u32); 12] = [
+    ("열두", 12),
+    ("열한", 11),
+    ("열", 10),
+    ("아홉", 9),
+    ("여덟", 8),
+    ("일곱", 7),
+    ("여섯", 6),
+    ("다섯", 5),
+    ("네", 4),
+    ("세", 3),
+    ("두", 2),
+    ("한", 1),
+];
+
+const NAMED_CLOCKS: [(&str, (u32, u32)); 4] = [
+    ("정오", (12, 0)),
+    ("자정", (0, 0)),
+    ("noon", (12, 0)),
+    ("midnight", (0, 0)),
+];
+
+const CLOCK_JOINS: [&str; 21] = [
+    ",", "·", "ㆍ", "・", "、", "/", "~", "-", "&", "와", "과", "랑", "하고", "이나", "나", "및",
+    "또는", "부터", "에서", "and", "or",
+];
+
+pub(crate) fn stated_clocks(text: &str) -> Vec<Option<(u32, u32)>> {
+    let text = text.to_ascii_lowercase();
+    let mut clocks: Vec<Option<(u32, u32)>> = NAMED_CLOCKS
+        .iter()
+        .filter(|(name, _)| {
+            text.match_indices(name)
+                .any(|(at, _)| !text[..at].ends_with(char::is_alphabetic))
+        })
+        .map(|(_, clock)| Some(*clock))
+        .collect();
+    for (at, mark) in text.char_indices() {
+        let after = &text[at + mark.len_utf8()..];
+        let Some((before, hour)) = hour_before(&text[..at], mark) else {
+            continue;
+        };
+        if mark == '시' && after.starts_with('간') {
+            continue;
+        }
+        let read = match mark {
+            '시' => minute_after_hour(after),
+            ':' => after
+                .get(..2)
+                .filter(|_| !after[2..].starts_with(|c: char| c.is_ascii_digit()))
+                .and_then(|minute| Some((minute.parse().ok()?, &after[2..]))),
+            'a' | 'p' if half_of_day(&text[at..]).is_some() => Some((0, &text[at..])),
+            _ => None,
+        };
+        let clock = read
+            .map(|(minute, rest)| (hour_of_day(hour, before, rest), minute))
+            .filter(|(hour, minute)| *hour < 24 && *minute < 60);
+        if clock.is_none() && mark != '시' {
+            continue;
+        }
+        if joins_an_earlier_hour(before) {
+            clocks.push(None);
+        }
+        if !clocks.contains(&clock) {
+            clocks.push(clock);
+        }
+    }
+    clocks
+}
+
+fn joins_an_earlier_hour(before: &str) -> bool {
+    let before = before.trim_end();
+    let before = DAYPARTS
+        .iter()
+        .find_map(|part| before.strip_suffix(part))
+        .unwrap_or(before)
+        .trim_end();
+    let joined = CLOCK_JOINS
+        .iter()
+        .find_map(|join| before.strip_suffix(join));
+    joined.is_some_and(|earlier| hour_before(earlier, '시').is_some())
+        || before.ends_with(|c: char| c.is_ascii_digit())
+}
+
+fn hour_of_day(hour: u32, before: &str, rest: &str) -> u32 {
+    match half_of_day(rest).or_else(|| daypart_before(before)) {
+        Some("am" | "오전" | "새벽" | "아침") if hour == 12 => 0,
+        Some("밤") if hour == 12 => 0,
+        Some("밤") if hour < 5 => hour,
+        Some("낮" | "점심") if (6..=11).contains(&hour) => hour,
+        Some("pm" | "오후" | "저녁" | "밤" | "낮" | "점심") if (1..=11).contains(&hour) => {
+            hour + 12
+        }
+        _ => hour,
+    }
+}
+
+fn hour_before(before: &str, mark: char) -> Option<(&str, u32)> {
+    let before = if mark == ':' {
+        before
+    } else {
+        before.trim_end()
+    };
+    let start = before.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    let (head, number) = before.split_at(start);
+    if !number.is_empty() {
+        return (!head.ends_with(':')).then_some((head, number.parse().ok()?));
+    }
+    if mark != '시' {
+        return None;
+    }
+    SPELLED_HOURS.iter().find_map(|(word, hour)| {
+        let head = before.strip_suffix(word)?;
+        (!head.ends_with(char::is_alphabetic)).then_some((head, *hour))
+    })
+}
+
+fn ends_clock(rest: &str) -> bool {
+    !rest.starts_with(char::is_alphabetic)
+        || ["반", "정각", "로", "의"]
+            .iter()
+            .chain(&CLOCK_TAILS)
+            .any(|tail| !tail.is_empty() && rest.starts_with(tail))
+}
+
+fn minute_after_hour(after: &str) -> Option<(u32, &str)> {
+    if !ends_clock(after) {
+        return None;
+    }
+    let next = after.trim_start();
+    if let Some(rest) = next.strip_prefix('반').filter(|rest| ends_clock(rest)) {
+        return Some((30, rest));
+    }
+    let (Some(minute), rest) = digits(next) else {
+        return Some((0, after));
+    };
+    let Some(rest) = rest
+        .trim_start()
+        .strip_prefix('분')
+        .filter(|rest| ends_clock(rest))
+    else {
+        return Some((0, after));
+    };
+    (!rest.trim_start().starts_with('전')).then_some((minute, rest))
+}
+
+fn half_of_day(rest: &str) -> Option<&'static str> {
+    ["am", "pm"].into_iter().find(|half| {
+        rest.trim_start()
+            .strip_prefix(half)
+            .is_some_and(|tail| !tail.starts_with(|c: char| c.is_ascii_alphanumeric()))
+    })
+}
+
+fn daypart_before(before: &str) -> Option<&'static str> {
+    let word = before.split_whitespace().next_back()?;
+    let word = strip_particle(word, &PARTICLES).0;
+    DAYPARTS.into_iter().find(|part| word.ends_with(part))
+}
+
+pub(crate) struct NamedCycle {
+    pub(crate) day: bool,
+    pub(crate) monday: bool,
+    pub(crate) first_day: bool,
+    pub(crate) hourly: bool,
+    pub(crate) once: bool,
+}
+
+pub(crate) fn named_cycle(text: &str) -> NamedCycle {
+    let words = Words::read(text);
+    let has = |found: &dyn Fn(usize, &str) -> bool| {
+        (0..words.len()).any(|index| found(index, words.at(index)))
+    };
+    NamedCycle {
+        day: has(&|index, word| {
+            matches!(
+                strip_particle(word, &PARTICLES).0,
+                "매일" | "날" | "1일" | "daily" | "everyday"
+            ) && word != "날"
+                && word != "1일"
+                || word == "day" && words.before(index) == "every"
+        }),
+        monday: has(&|_, word| {
+            strip_particle(word, &DAY_PARTICLES).0 == "월"
+                || word.starts_with("월요")
+                || english_day(word) == Some(1)
+        }),
+        first_day: has(&|_, word| {
+            matches!(
+                strip_particle(word, &PARTICLES).0,
+                "1일" | "첫날" | "1st" | "first" | "1"
+            )
+        }),
+        hourly: has(&|index, word| {
+            word.starts_with("매시간")
+                || strip_particle(word, &PARTICLES).0 == "매시"
+                || word.starts_with("시간") && words.before(index) == "매"
+                || word == "hourly"
+                || word == "hour" && words.before(index) == "every"
+        }),
+        once: has(&|index, word| {
+            NOW_WORDS.contains(&strip_particle(word, &PARTICLES).0)
+                || matches!(word, "once" | "tomorrow" | "today" | "이따" | "이따가")
+                || word.starts_with("한번")
+                || word.starts_with("번") && words.before(index) == "한"
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

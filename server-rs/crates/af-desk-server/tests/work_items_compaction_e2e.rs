@@ -1485,6 +1485,7 @@ def run_work_items_mcp_roundtrip(url, token, other_sid):
         "desk_session_work_items_list",
         "desk_session_work_items_upsert",
         "desk_session_work_items_transition",
+        "propose_schedule",
     ], f"unexpected tools/list: {tool_names}"
 
     st_estop, estop_resp = post({
@@ -1833,6 +1834,7 @@ assert enabled_tools == [
     "desk_session_work_items_list",
     "desk_session_work_items_upsert",
     "desk_session_work_items_transition",
+    "propose_schedule",
 ], f"unexpected enabled_tools={enabled_tools}"
 token = os.environ[env_var]
 assert all(token not in a for a in argv), "token leaked in codex argv"

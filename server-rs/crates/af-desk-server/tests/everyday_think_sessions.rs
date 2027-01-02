@@ -899,7 +899,16 @@ print(f"MCP_TOOLS={{','.join(sorted(tools))}}")
         format!("mcp__{SECRET_REQUEST_MCP_SERVER_NAME}__{MCP_TOOL_MATERIALIZE_SECRET_REF}"),
         format!("mcp__{SECRET_REQUEST_MCP_SERVER_NAME}__{MCP_TOOL_REQUEST_SECRET}"),
     ];
-    let secret_tool_refs: Vec<&str> = secret_tools.iter().map(String::as_str).collect();
+    let think_tools = [
+        secret_tools[0].clone(),
+        secret_tools[1].clone(),
+        format!("mcp__{SESSION_WORK_ITEMS_MCP_SERVER_NAME}__propose_schedule"),
+    ];
+    let think_tool_refs: Vec<&str> = think_tools.iter().map(String::as_str).collect();
+    let think_servers = [
+        SECRET_REQUEST_MCP_SERVER_NAME,
+        SESSION_WORK_ITEMS_MCP_SERVER_NAME,
+    ];
     let coding_tools = [
         secret_tools[0].clone(),
         secret_tools[1].clone(),
@@ -915,6 +924,7 @@ print(f"MCP_TOOLS={{','.join(sorted(tools))}}")
             "mcp__{SESSION_WORK_ITEMS_MCP_SERVER_NAME}__{}",
             MCP_TOOL_WORK_ITEMS_UPSERT.replace('.', "_")
         ),
+        think_tools[2].clone(),
     ];
     let coding_tool_refs: Vec<&str> = coding_tools.iter().map(String::as_str).collect();
 
@@ -923,7 +933,7 @@ print(f"MCP_TOOLS={{','.join(sorted(tools))}}")
         token,
         Method::POST,
         &format!("/api/sessions/{think_sid}/messages"),
-        Some(json!({ "text": "Primary think turn must allow only afdesk_secret MCP." })),
+        Some(json!({ "text": "Primary think turn must not allow external QA MCP." })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -941,12 +951,7 @@ print(f"MCP_TOOLS={{','.join(sorted(tools))}}")
         "think-turn-1 missing expected output"
     );
     let call1 = read_call_log(&logs_dir, 1, &snap_t1);
-    assert_call_mcp(
-        &call1,
-        "acc-t1",
-        &[SECRET_REQUEST_MCP_SERVER_NAME],
-        &secret_tool_refs,
-    );
+    assert_call_mcp(&call1, "acc-t1", &think_servers, &think_tool_refs);
 
     fs::write(&limit_flag, "1").expect("set limit flag");
     let (st, _) = http_req(
@@ -968,12 +973,7 @@ print(f"MCP_TOOLS={{','.join(sorted(tools))}}")
         "think-turn-2 accountId != acc-t1"
     );
     let call2 = read_call_log(&logs_dir, 2, &snap_t2);
-    assert_call_mcp(
-        &call2,
-        "acc-t1",
-        &[SECRET_REQUEST_MCP_SERVER_NAME],
-        &secret_tool_refs,
-    );
+    assert_call_mcp(&call2, "acc-t1", &think_servers, &think_tool_refs);
 
     let (st, _) = http_req(
         port,
@@ -1014,12 +1014,7 @@ print(f"MCP_TOOLS={{','.join(sorted(tools))}}")
         "think-turn-3 missing expected output"
     );
     let call3 = read_call_log(&logs_dir, 3, &snap_t3);
-    assert_call_mcp(
-        &call3,
-        "acc-t2",
-        &[SECRET_REQUEST_MCP_SERVER_NAME],
-        &secret_tool_refs,
-    );
+    assert_call_mcp(&call3, "acc-t2", &think_servers, &think_tool_refs);
 
     let (st, proj_created) = http_req(
         port,
