@@ -63,7 +63,7 @@ fn builtin_templates() -> Vec<Value> {
             "Test coverage gaps",
             "Add tests where they matter.",
             json!({ "type": "cron", "expression": "0 4 * * 3" }),
-            true,
+            false,
             false,
         ),
         (
@@ -104,7 +104,7 @@ fn builtin_templates() -> Vec<Value> {
         .iter()
         .map(|(id, name, desc, trigger, starter, requires_github)| {
             let action = if *id == "issue-triage" {
-                json!({ "type": "triage" })
+                json!({ "type": "triage", "policy": { "comment": false } })
             } else {
                 json!({
                     "type": "start_session",

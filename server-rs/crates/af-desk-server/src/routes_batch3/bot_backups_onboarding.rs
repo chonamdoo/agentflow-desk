@@ -546,6 +546,8 @@ pub(crate) async fn handle_accept_first_chat_onboarding(
             &spec.prompt_md,
             &spec.cron,
             spec.schedule_mode,
+            spec.time_of_day,
+            spec.days_of_week,
         )
     })
     .await;

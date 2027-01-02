@@ -108,8 +108,8 @@ where
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotsStatus {
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub estop: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estop: Option<bool>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub estop_epoch: u64,
     #[serde(default)]
@@ -132,6 +132,12 @@ pub struct BotsStatus {
     pub active_broker_grants: u64,
     #[serde(default, deserialize_with = "null_as_default")]
     pub af_bridge_ready: bool,
+}
+
+impl BotsStatus {
+    pub fn legacy_stop_active(&self) -> bool {
+        self.estop == Some(true)
+    }
 }
 
 /// Bot roster entry returned by `GET /api/bots`, `GET /api/bots/:id`, and `PATCH /api/bots/:id`.

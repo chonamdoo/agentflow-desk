@@ -424,7 +424,7 @@ pub fn run() {
             &snapshot,
             &listed,
             &inbox,
-            bots_status.estop,
+            bots_status.legacy_stop_active(),
             &created_session_id,
             (&claude_ro.bot_id, &agy_ro.bot_id),
             (&claude_repo.bot_id, &agy_repo.bot_id),
