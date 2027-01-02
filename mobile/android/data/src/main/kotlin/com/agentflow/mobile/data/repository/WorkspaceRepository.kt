@@ -351,6 +351,9 @@ class WorkspaceRepository @Inject constructor(
             responseStylePreset = dto.responseStyle?.preset?.takeIf { it.isNotBlank() },
             responseStyleCustomText = dto.responseStyle?.customText.orEmpty(),
             autoCompactThresholdPercent = dto.compaction?.autoCompactThresholdPercent ?: dto.autoCompactThresholdPercent,
+            ownerAutonomyCap = dto.autonomy?.let { it.ownerCap?.takeIf(String::isNotBlank) ?: "full" },
+            unattendedAutonomyCap = dto.autonomy?.let { it.unattendedCap?.takeIf(String::isNotBlank) ?: "full" },
+            defaultAutonomy = dto.autonomy?.default?.takeIf { it.isNotBlank() },
         )
     }
 

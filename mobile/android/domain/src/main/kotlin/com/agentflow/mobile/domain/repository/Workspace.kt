@@ -32,6 +32,9 @@ data class DeskGeneralSettings(
     val responseStylePreset: String?,
     val responseStyleCustomText: String = "",
     val autoCompactThresholdPercent: Int? = null,
+    val ownerAutonomyCap: String? = null,
+    val unattendedAutonomyCap: String? = null,
+    val defaultAutonomy: String? = null,
 )
 
 data class ImageEngine(val id: String, val label: String, val available: Boolean, val active: Boolean)

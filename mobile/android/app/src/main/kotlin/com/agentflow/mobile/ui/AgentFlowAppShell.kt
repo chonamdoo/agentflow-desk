@@ -66,6 +66,7 @@ import com.agentflow.mobile.domain.mvi.PairingStep
 import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.navigation.ProjectStart
 import com.agentflow.mobile.navigation.SavedConversationRef
+import com.agentflow.mobile.navigation.SettingsStart
 import com.agentflow.mobile.navigation.ShellAction
 import com.agentflow.mobile.navigation.StartupRestoreDecision
 import com.agentflow.mobile.navigation.TopLevelTab
@@ -122,6 +123,7 @@ import com.agentflow.mobile.ui.screens.TranscriptSearchScreen
 import com.agentflow.mobile.ui.screens.UsageScreen
 import com.agentflow.mobile.ui.screens.MobileQuickMenuSheet
 import com.agentflow.mobile.ui.screens.ProjectDrawer
+import com.agentflow.mobile.ui.screens.ProjectTab
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.ui.screens.approvalCard
 import com.agentflow.mobile.ui.screens.botApprovalCards
@@ -173,6 +175,7 @@ import com.agentflow.mobile.viewmodel.WorkTaskSessionLock
 import com.agentflow.mobile.viewmodel.canMutateWorkTask
 import com.agentflow.mobile.viewmodel.resolveWorkTaskActionDisabledReason
 import com.agentflow.mobile.viewmodel.resolveWorkTaskSessionLock
+import com.agentflow.mobile.ui.screens.PmTeamSummaryStrip
 import com.agentflow.mobile.ui.screens.PmWorkTaskDetailHeaderCard
 import com.agentflow.mobile.ui.screens.PmWorkTasksBackBar
 import com.agentflow.mobile.ui.screens.PmWorkTasksMobileTriggerLine
@@ -494,6 +497,8 @@ fun AgentFlowAppShell(
     LaunchedEffect(settingsViewModel) {
         settingsViewModel.reconnectResyncs.collect {
             homeViewModel.refresh()
+            pmWorkTasksViewModel.forceRefreshAfterReconnect()
+            swarmPlanViewModel.refresh()
         }
     }
     LaunchedEffect(settingsViewModel) {
@@ -1133,8 +1138,13 @@ fun AgentFlowAppShell(
     } else {
         emptyList()
     }
+    val activeSessionParentTurnActive = activeSessionId != null &&
+        projectSessionState.sessionId == activeSessionId &&
+        (projectSessionState.isSending ||
+            projectSessionState.session?.isActiveTurn == true ||
+            !projectSessionState.liveProgressLabel.isNullOrBlank())
     val runningAgentsCount = activeSessionSubagents.count {
-        it.status == com.agentflow.mobile.core.model.SubagentStatus.IN_PROGRESS
+        it.isActivelyRunning(activeSessionParentTurnActive)
     }
     val failedAgentsCount = activeSessionSubagents.count {
         it.status == com.agentflow.mobile.core.model.SubagentStatus.FAILED
@@ -1779,8 +1789,8 @@ fun AgentFlowAppShell(
                             Box(Modifier.weight(1f)) { evidence(null) }
                         }
                     } else key(activeHost.id) {
-                        val selection = if (route.start == ProjectStart.LIST) projectTabSelection
-                            else rememberSaveable { mutableStateOf<String?>(null) }
+                        val selection = if (route.start == ProjectStart.LIST && route.projectId == null) projectTabSelection
+                            else rememberSaveable(route.start, route.projectId) { mutableStateOf(route.projectId) }
                         var drawer by remember { mutableStateOf<ProjectDrawer?>(null) }
                         fun dismiss() { drawer = null }
                         drawer?.let {
@@ -1828,6 +1838,7 @@ fun AgentFlowAppShell(
                         WorkspaceScreen(
                             onOpenDrawer = { drawer = it },
                             start = route.start,
+                            initialTab = if (route.openPermissionTab) ProjectTab.ENV else ProjectTab.OVERVIEW,
                             splitProjects = splitProjects,
                             selected = selection.value,
                             onSelectProject = { selection.value = it },
@@ -2089,6 +2100,21 @@ fun AgentFlowAppShell(
                             }
                         }
                     }
+                    var wasWorkTasksConnectionStale by remember(key.sessionId, workTasksParentSessionId) { mutableStateOf(false) }
+                    val workTasksConnectionStaleNow = sessionOffline || homeState.authExpired
+                    LaunchedEffect(workTasksConnectionStaleNow, workTasksParentSessionId, workTasksAvailable) {
+                        if (workTasksConnectionStaleNow) {
+                            wasWorkTasksConnectionStale = true
+                            if (workTasksParentSessionId != null) {
+                                pmWorkTasksViewModel.markConnectionStale()
+                            }
+                        } else if (wasWorkTasksConnectionStale) {
+                            wasWorkTasksConnectionStale = false
+                            if (workTasksParentSessionId != null && workTasksAvailable) {
+                                pmWorkTasksViewModel.forceRefreshAfterReconnect()
+                            }
+                        }
+                    }
                     LaunchedEffect(homeState.activeHost, key.sessionId, pmSessionProjectId, homeState.authExpired) {
                         if (pmSessionProjectId != null && homeState.activeHost != null && !homeState.authExpired) {
                             swarmPlanViewModel.bind(homeState.activeHost, pmSessionProjectId)
@@ -2197,12 +2223,29 @@ fun AgentFlowAppShell(
                             null
                         }
                         val hasWorkTasksError = workTasksParentSessionId != null &&
-                            pmWorkTasksState.available &&
+                            workTasksAvailable &&
+                            pmWorkTasksState.parentSessionId == workTasksParentSessionId &&
                             pmWorkTasksState.snapshot == null &&
                             pmWorkTasksState.loadError != null
                         val hasWorkTasksPanel = workTasksParentSessionId != null &&
-                            pmWorkTasksState.available &&
-                            ((pmWorkTasksState.snapshot != null && pmWorkTasksState.tasks.isNotEmpty()) || hasWorkTasksError)
+                            ((pmWorkTasksState.available && pmWorkTasksState.hasVisibleContent) || hasWorkTasksError)
+                        val unblockProjectId = pmSessionProjectId ?: workTasksProjectId
+                        val onWorkTaskUnblock: (com.agentflow.mobile.core.model.WorkTaskUnblockTarget) -> Unit = { target ->
+                            when (target) {
+                                com.agentflow.mobile.core.model.WorkTaskUnblockTarget.INBOX ->
+                                    selectTab(TopLevelTab.APPROVALS)
+                                com.agentflow.mobile.core.model.WorkTaskUnblockTarget.PROJECT_PERMISSION ->
+                                    push(
+                                        AppDestination.Projects(
+                                            start = ProjectStart.MANAGE,
+                                            projectId = unblockProjectId,
+                                            openPermissionTab = unblockProjectId != null,
+                                        ),
+                                    )
+                                com.agentflow.mobile.core.model.WorkTaskUnblockTarget.PERMISSION_LIMITS ->
+                                    push(AppDestination.Settings(SettingsStart.ACCESS))
+                            }
+                        }
                         val effectiveHostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL
                         val estopActiveNow = snapshot?.estop?.active == true
                         val openWorkTask: (com.agentflow.mobile.core.model.WorkTaskItem) -> Unit = { task ->
@@ -2238,9 +2281,41 @@ fun AgentFlowAppShell(
                             isPastAttempt = isPastAttemptView,
                             isTaskArchived = sessionArchived,
                         )
+                        val canMutateWorkTasksNow = allowEdit &&
+                            sessionSynced &&
+                            !sessionOffline &&
+                            !homeState.authExpired &&
+                            !estopActiveNow &&
+                            effectiveHostMode == com.agentflow.mobile.core.model.HostMode.NORMAL &&
+                            !isPastAttemptView &&
+                            !sessionArchived
+                        val onContinuePmTeamNow: () -> Unit = {
+                            pmWorkTasksViewModel.continuePmTeam(
+                                offline = sessionOffline,
+                                estopActive = estopActiveNow,
+                                hostMode = effectiveHostMode,
+                                isSessionArchived = sessionArchived,
+                                onContinued = {
+                                    projectSessionViewModel.refresh()
+                                    homeViewModel.refresh()
+                                    swarmPlanViewModel.refresh()
+                                },
+                            )
+                        }
+                        val onResumeWorkTaskNow: (com.agentflow.mobile.core.model.WorkTaskItem) -> Unit = { task ->
+                            pmWorkTasksViewModel.resumeTask(
+                                taskId = task.id,
+                                offline = sessionOffline,
+                                estopActive = estopActiveNow,
+                                hostMode = effectiveHostMode,
+                                isSessionArchived = sessionArchived,
+                                onMutated = swarmPlanViewModel::refresh,
+                            )
+                        }
                         val workTaskComposerPlaceholder = when {
                             isPastAttemptView -> null
-                            currentTaskForView != null -> "${currentTaskForView.title} 담당에게 메시지"
+                            currentTaskForView != null ->
+                                "${com.agentflow.mobile.core.model.sanitizeWorkTaskEvidenceText(currentTaskForView.title)} 담당에게 메시지"
                             workTasksOnPm && pmWorkTasksState.tasks.isNotEmpty() -> "대표 PM에게 메시지"
                             else -> null
                         }
@@ -2289,7 +2364,7 @@ fun AgentFlowAppShell(
                                         isPastAttempt = isConfirmedPastAttempt,
                                         isUnverified = isUnverifiedWorkTask,
                                         newPmAnswerCount = pmWorkTasksState.newPmAnswerCount,
-                                        canPause = task != null && canMutateWorkTask(
+                                        canPause = task != null && !sessionArchived && canMutateWorkTask(
                                             writable = allowEdit && sessionSynced,
                                             offline = sessionOffline,
                                             authExpired = homeState.authExpired,
@@ -2299,7 +2374,7 @@ fun AgentFlowAppShell(
                                             inFlight = inFlight,
                                             taskFlag = task.canPause,
                                         ),
-                                        canResume = task != null && canMutateWorkTask(
+                                        canResume = task != null && !sessionArchived && canMutateWorkTask(
                                             writable = allowEdit && sessionSynced,
                                             offline = sessionOffline,
                                             authExpired = homeState.authExpired,
@@ -2318,6 +2393,8 @@ fun AgentFlowAppShell(
                                                     offline = sessionOffline,
                                                     estopActive = estopActiveNow,
                                                     hostMode = effectiveHostMode,
+                                                    isSessionArchived = sessionArchived,
+                                                    onMutated = swarmPlanViewModel::refresh,
                                                 )
                                             }
                                         },
@@ -2328,9 +2405,12 @@ fun AgentFlowAppShell(
                                                     offline = sessionOffline,
                                                     estopActive = estopActiveNow,
                                                     hostMode = effectiveHostMode,
+                                                    isSessionArchived = sessionArchived,
+                                                    onMutated = swarmPlanViewModel::refresh,
                                                 )
                                             }
                                         },
+                                        continueDisabledReason = workTaskDisabledReason,
                                     )
                                 }
                             } else {
@@ -2365,7 +2445,11 @@ fun AgentFlowAppShell(
                                                 offline = sessionOffline,
                                                 estopActive = estopActiveNow,
                                                 hostMode = effectiveHostMode,
-                                                onSettled = projectSessionViewModel::refresh,
+                                                isSessionArchived = sessionArchived,
+                                                onSettled = {
+                                                    projectSessionViewModel.refresh()
+                                                    swarmPlanViewModel.refresh()
+                                                },
                                             )
                                         },
                                         onOpenPastAttempt = { attempt ->
@@ -2375,6 +2459,12 @@ fun AgentFlowAppShell(
                                         },
                                         detailError = pmWorkTasksState.detailError,
                                         onRetryDetail = { pmWorkTasksViewModel.loadDetail(currentTaskForView.id) },
+                                        onUnblock = onWorkTaskUnblock,
+                                        connectionStale = sessionOffline ||
+                                            homeState.authExpired ||
+                                            pmWorkTasksState.detailRefreshPendingAfterReconnect,
+                                        scopeMatches = sessionSynced &&
+                                            pmWorkTasksState.parentSessionId == workTasksParentSessionId,
                                     )
                                 }
                             } else {
@@ -2388,6 +2478,13 @@ fun AgentFlowAppShell(
                                         onSelectFilter = pmWorkTasksViewModel::selectFilter,
                                         onOpenTask = openWorkTask,
                                         onRetry = pmWorkTasksViewModel::refresh,
+                                        onUnblock = onWorkTaskUnblock,
+                                        canContinueTeam = canMutateWorkTasksNow,
+                                        continueTeamDisabledReason = workTaskDisabledReason,
+                                        onContinueTeam = onContinuePmTeamNow,
+                                        canMutateTasks = canMutateWorkTasksNow,
+                                        taskActionDisabledReason = workTaskDisabledReason,
+                                        onResumeTask = onResumeWorkTaskNow,
                                     )
                                 }
                             } else {
@@ -2395,11 +2492,34 @@ fun AgentFlowAppShell(
                             },
                             pmWorkTasksAboveComposerSlot = if (hasWorkTasksPanel) {
                                 {
-                                    PmWorkTasksMobileTriggerLine(
-                                        taskCount = pmWorkTasksState.tasks.size,
-                                        onClick = { showWorkTasksSheet = true },
-                                        loadFailed = hasWorkTasksError,
-                                    )
+                                    val pmSummaryNow = pmWorkTasksState.snapshot?.pm
+                                    if (pmWorkTasksState.tasks.isEmpty() &&
+                                        !hasWorkTasksError &&
+                                        pmSummaryNow != null &&
+                                        pmSummaryNow.hasTeamInfo
+                                    ) {
+                                        PmTeamSummaryStrip(
+                                            team = pmSummaryNow.team,
+                                            children = pmSummaryNow.children,
+                                            isChildrenUnobserved = pmSummaryNow.isChildrenUnobserved,
+                                            canContinueTeam = canMutateWorkTasksNow,
+                                            isContinuingTeam = pmWorkTasksState.isContinuingPmTeam,
+                                            continueDisabledReason = workTaskDisabledReason,
+                                            continueError = pmWorkTasksState.pmTeamContinueError,
+                                            onContinueTeam = onContinuePmTeamNow,
+                                            modifier = Modifier.padding(
+                                                horizontal = AgentFlowSpacing.s3u,
+                                                vertical = AgentFlowSpacing.s1_5u,
+                                            ),
+                                        )
+                                    } else {
+                                        PmWorkTasksMobileTriggerLine(
+                                            taskCount = pmWorkTasksState.tasks.size,
+                                            onClick = { showWorkTasksSheet = true },
+                                            loadFailed = hasWorkTasksError,
+                                            pmSummary = pmSummaryNow,
+                                        )
+                                    }
                                 }
                             } else {
                                 null
@@ -2552,21 +2672,77 @@ fun AgentFlowAppShell(
                                 swarmPlanState.projectId == pmSessionProjectId
                             ) {
                                 {
+                                    val activeWorkTasksForSwarm = if (workTasksParentSessionId != null && workTasksAvailable) {
+                                        val sameWorkTasksContext = pmWorkTasksState.parentSessionId == workTasksParentSessionId &&
+                                            pmWorkTasksState.projectId == pmSessionProjectId
+                                        if (sameWorkTasksContext && (pmWorkTasksState.available || pmWorkTasksState.loadError != null)) {
+                                            pmWorkTasksState
+                                        } else {
+                                            com.agentflow.mobile.viewmodel.PmWorkTasksUiState(
+                                                hostId = homeState.activeHost?.id,
+                                                projectId = pmSessionProjectId,
+                                                parentSessionId = workTasksParentSessionId,
+                                                available = true,
+                                                isLoading = true,
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    }
                                     SwarmPlanSection(
                                         state = swarmPlanState,
-                                        canEdit = allowEdit && sessionSynced,
+                                        canEdit = allowEdit && sessionSynced && !sessionArchived,
                                         authExpired = homeState.authExpired,
                                         isOffline = sessionOffline,
                                         estopActive = snapshot?.estop?.active == true,
                                         hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
                                         actions = SwarmPlanActions(
                                             onRefresh = swarmPlanViewModel::refresh,
-                                            onApprove = swarmPlanViewModel::approve,
-                                            onReject = swarmPlanViewModel::reject,
-                                            onRevise = swarmPlanViewModel::revise,
-                                            onRetry = swarmPlanViewModel::retry,
+                                            onApprove = { batch, shown ->
+                                                swarmPlanViewModel.approve(
+                                                    batch = batch,
+                                                    compositionsShown = shown,
+                                                    onMutated = pmWorkTasksViewModel::refresh,
+                                                )
+                                            },
+                                            onReject = { batch ->
+                                                swarmPlanViewModel.reject(
+                                                    batch = batch,
+                                                    onMutated = pmWorkTasksViewModel::refresh,
+                                                )
+                                            },
+                                            onRevise = { batch, baseOid, slices, onSuccess ->
+                                                swarmPlanViewModel.revise(
+                                                    batch = batch,
+                                                    baseOid = baseOid,
+                                                    slices = slices,
+                                                    onSuccess = onSuccess,
+                                                    onMutated = pmWorkTasksViewModel::refresh,
+                                                )
+                                            },
+                                            onRetry = { batch, refs ->
+                                                swarmPlanViewModel.retry(
+                                                    batch = batch,
+                                                    sliceRefs = refs,
+                                                    sharedTasks = activeWorkTasksForSwarm?.takeIf { it.available }?.snapshot?.tasks,
+                                                    onMutated = pmWorkTasksViewModel::refresh,
+                                                )
+                                            },
                                             onDismissBatchMessage = swarmPlanViewModel::dismissBatchMessage,
                                         ),
+                                        onUnblock = onWorkTaskUnblock,
+                                        workTasksState = activeWorkTasksForSwarm,
+                                        onRefreshWorkTasks = if (activeWorkTasksForSwarm != null) {
+                                            pmWorkTasksViewModel::refresh
+                                        } else {
+                                            null
+                                        },
+                                        onResumeWorkTask = if (activeWorkTasksForSwarm != null && !sessionArchived) {
+                                            onResumeWorkTaskNow
+                                        } else {
+                                            null
+                                        },
+                                        isArchived = sessionArchived,
                                     )
                                 }
                             } else {
@@ -2754,6 +2930,13 @@ fun AgentFlowAppShell(
                                 onSelectFilter = pmWorkTasksViewModel::selectFilter,
                                 onOpenTask = openWorkTask,
                                 onRetry = pmWorkTasksViewModel::refresh,
+                                onUnblock = onWorkTaskUnblock,
+                                canContinueTeam = canMutateWorkTasksNow,
+                                continueTeamDisabledReason = workTaskDisabledReason,
+                                onContinueTeam = onContinuePmTeamNow,
+                                canMutateTasks = canMutateWorkTasksNow,
+                                taskActionDisabledReason = workTaskDisabledReason,
+                                onResumeTask = onResumeWorkTaskNow,
                             )
                         }
                         val previewTask = previewTaskId?.let { id ->
@@ -2762,7 +2945,7 @@ fun AgentFlowAppShell(
                         if (previewTask != null) {
                             val previewDetail = pmWorkTasksState.activeDetail?.takeIf { it.task.id == previewTask.id }
                             com.agentflow.mobile.core.designsystem.components.nara.NaraSheet(
-                                title = previewTask.title,
+                                title = com.agentflow.mobile.core.model.sanitizeWorkTaskEvidenceText(previewTask.title),
                                 sheetId = "pm-work-task-preview:${previewTask.id}",
                                 onDismiss = { previewTaskId = null },
                             ) {
@@ -2783,6 +2966,15 @@ fun AgentFlowAppShell(
                                         pmWorkTasksViewModel.openPastAttempt(previewTask.id, attemptSid)
                                         openSession(attemptSid, cachedMatch?.first ?: key.projectName)
                                     },
+                                    onUnblock = { target ->
+                                        previewTaskId = null
+                                        onWorkTaskUnblock(target)
+                                    },
+                                    connectionStale = sessionOffline ||
+                                        homeState.authExpired ||
+                                        pmWorkTasksState.detailRefreshPendingAfterReconnect,
+                                    scopeMatches = sessionSynced &&
+                                        pmWorkTasksState.parentSessionId == workTasksParentSessionId,
                                 )
                             }
                         }
@@ -3792,24 +3984,31 @@ fun AgentFlowAppShell(
                     isStopping = isStopping,
                     isStopRequested = isStopRequested,
                     isStopUnknown = isStopUnknown,
+                    parentTurnActive = activeSessionParentTurnActive,
                 )
-                val status = when (item.status) {
-                    com.agentflow.mobile.core.model.SubagentStatus.IN_PROGRESS ->
-                        com.agentflow.mobile.core.designsystem.components.nara.NaraAgentItemStatus.RUNNING
-                    com.agentflow.mobile.core.model.SubagentStatus.COMPLETED ->
-                        com.agentflow.mobile.core.designsystem.components.nara.NaraAgentItemStatus.DONE
-                    com.agentflow.mobile.core.model.SubagentStatus.CANCELLED ->
+                val effectivelyUnconfirmed = item.isEffectivelyUnconfirmed(activeSessionParentTurnActive)
+                val effectiveStatusLabel = item.effectiveStatusLabelKo(activeSessionParentTurnActive)
+                val status = when {
+                    effectivelyUnconfirmed ->
                         com.agentflow.mobile.core.designsystem.components.nara.NaraAgentItemStatus.STOPPED
-                    com.agentflow.mobile.core.model.SubagentStatus.FAILED ->
+                    item.status == com.agentflow.mobile.core.model.SubagentStatus.IN_PROGRESS && item.waiting != null ->
+                        com.agentflow.mobile.core.designsystem.components.nara.NaraAgentItemStatus.STOPPED
+                    item.status == com.agentflow.mobile.core.model.SubagentStatus.IN_PROGRESS ->
+                        com.agentflow.mobile.core.designsystem.components.nara.NaraAgentItemStatus.RUNNING
+                    item.status == com.agentflow.mobile.core.model.SubagentStatus.COMPLETED ->
+                        com.agentflow.mobile.core.designsystem.components.nara.NaraAgentItemStatus.DONE
+                    item.status == com.agentflow.mobile.core.model.SubagentStatus.CANCELLED ->
+                        com.agentflow.mobile.core.designsystem.components.nara.NaraAgentItemStatus.STOPPED
+                    item.status == com.agentflow.mobile.core.model.SubagentStatus.FAILED ->
                         com.agentflow.mobile.core.designsystem.components.nara.NaraAgentItemStatus.FAILED
-                    com.agentflow.mobile.core.model.SubagentStatus.UNKNOWN ->
+                    else ->
                         com.agentflow.mobile.core.designsystem.components.nara.NaraAgentItemStatus.STOPPED
                 }
                 val notice = projectSessionState.subagents.noticesByItemId[item.itemId]
                 val statusNote = when {
                     isStopUnknown -> com.agentflow.mobile.ui.screens.NaraStoppedWorkCopy.STOP_UNKNOWN
                     isStopRequested -> com.agentflow.mobile.ui.screens.NaraStoppedWorkCopy.STOP_REQUESTED
-                    item.status == com.agentflow.mobile.core.model.SubagentStatus.IN_PROGRESS &&
+                    item.isActivelyRunning(activeSessionParentTurnActive) &&
                         !canStop && !isStopping -> "관찰 전용"
                     else -> null
                 }
@@ -3818,11 +4017,20 @@ fun AgentFlowAppShell(
                     title = item.title,
                     status = status,
                     meta = listOfNotNull(
-                        item.status.labelKo,
+                        effectiveStatusLabel,
+                        if (!effectivelyUnconfirmed && item.status != com.agentflow.mobile.core.model.SubagentStatus.IN_PROGRESS) {
+                            item.waiting?.labelKo
+                        } else {
+                            null
+                        },
+                        item.model?.takeIf { it.isNotBlank() },
                         item.agentType?.takeIf { it.isNotBlank() },
                     ).joinToString(" · "),
                     detailFields = listOfNotNull(
-                        "상태" to item.status.labelKo,
+                        "상태" to effectiveStatusLabel,
+                        if (!effectivelyUnconfirmed) item.waiting?.let { "대기 사유" to it.labelKo } else null,
+                        if (effectivelyUnconfirmed) "확인 상태" to "확인할 수 없음" else null,
+                        item.model?.takeIf { it.isNotBlank() }?.let { "모델" to it },
                         item.agentType?.takeIf { it.isNotBlank() }?.let { "유형" to it },
                         item.summary?.takeIf { it.isNotBlank() }?.let { "요약" to it },
                     ),

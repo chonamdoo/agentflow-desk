@@ -194,9 +194,9 @@ internal fun WorkspaceScreen(
     val tokens = AgentFlowTokens.colors
     val canRefreshModels = MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
     val writable = !authExpired && online && canRefreshModels
-    var tab by rememberSaveable { mutableStateOf(initialTab) }
+    var tab by rememberSaveable(initialTab) { mutableStateOf(initialTab) }
     var generalRedirectNotice by remember(selected) { mutableStateOf<String?>(null) }
-    var managing by rememberSaveable { mutableStateOf(false) }
+    var managing by rememberSaveable(initialTab) { mutableStateOf(initialTab in projectTools) }
     var showTools by rememberSaveable { mutableStateOf(false) }
     var filter by rememberSaveable { mutableStateOf(ProjectListFilter.ALL) }
     var conversationFilter by rememberSaveable { mutableStateOf(ConversationFilter.ALL) }

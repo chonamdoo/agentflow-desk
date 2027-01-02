@@ -435,6 +435,7 @@ fun ProjectSessionScreen(
     SideEffect { composerWasOpen = lockReason == null || composerStays }
     val isTurnActive = !state.isSending &&
         (session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank())
+    val parentTurnActive = isTurnActive || state.isSending
     val lastSentMsg = state.messages.getOrNull(state.lastSentMessageIndex)
     var localDockStatesByKey by remember(state.sessionId) { mutableStateOf(emptyMap<String, NaraQuestionDockState>()) }
     var localSubmittedExpressKeys by remember(state.sessionId) { mutableStateOf(emptySet<A2UiExpressBlockKey>()) }
@@ -682,7 +683,10 @@ fun ProjectSessionScreen(
         val bodyAvailableHeight = maxHeight
         val totalSubagents = state.subagents.items.size
         val runningSubagents = state.subagents.items.count {
-            it.status == com.agentflow.mobile.core.model.SubagentStatus.IN_PROGRESS
+            it.isActivelyRunning(parentTurnActive)
+        }
+        val unconfirmedSubagents = state.subagents.items.count {
+            it.isEffectivelyUnconfirmed(parentTurnActive)
         }
         val activeLiveSurface = liveSurfaceState?.takeIf { it.available && it.surfaces.isNotEmpty() }
         val liveActivityDevice = activeLiveSurface?.let { ls ->
@@ -885,6 +889,7 @@ fun ProjectSessionScreen(
                         authExpired = authExpired,
                         isArchived = session?.isArchived == true,
                         actions = subagentActions,
+                        parentTurnActive = parentTurnActive,
                     )
                 }
             }
@@ -1344,7 +1349,11 @@ fun ProjectSessionScreen(
                     NaraDeckEntry(
                         id = "subagents",
                         title = "하위 작업 ${totalSubagents}건",
-                        detail = if (runningSubagents > 0) "도는 중 ${runningSubagents}건" else "끝난 작업 포함",
+                        detail = when {
+                            runningSubagents > 0 -> "도는 중 ${runningSubagents}건"
+                            unconfirmedSubagents > 0 -> "확인할 수 없음 ${unconfirmedSubagents}건"
+                            else -> "끝난 작업 포함"
+                        },
                         icon = DsIcons.TabBots,
                         onClick = { subagentSheetOpen = true },
                     ),
@@ -1998,13 +2007,23 @@ fun ProjectSessionScreen(
                     isStopping = isStopping,
                     isStopRequested = isStopRequested,
                     isStopUnknown = isStopUnknown,
+                    parentTurnActive = parentTurnActive,
                 )
-                val status = when (item.status) {
-                    com.agentflow.mobile.core.model.SubagentStatus.IN_PROGRESS -> NaraAgentItemStatus.RUNNING
-                    com.agentflow.mobile.core.model.SubagentStatus.COMPLETED -> NaraAgentItemStatus.DONE
-                    com.agentflow.mobile.core.model.SubagentStatus.CANCELLED -> NaraAgentItemStatus.STOPPED
-                    com.agentflow.mobile.core.model.SubagentStatus.FAILED -> NaraAgentItemStatus.FAILED
-                    com.agentflow.mobile.core.model.SubagentStatus.UNKNOWN -> NaraAgentItemStatus.STOPPED
+                val effectivelyUnconfirmed = item.isEffectivelyUnconfirmed(parentTurnActive)
+                val effectiveStatusLabel = item.effectiveStatusLabelKo(parentTurnActive)
+                val status = when {
+                    effectivelyUnconfirmed -> NaraAgentItemStatus.STOPPED
+                    item.status == com.agentflow.mobile.core.model.SubagentStatus.IN_PROGRESS && item.waiting != null ->
+                        NaraAgentItemStatus.STOPPED
+                    item.status == com.agentflow.mobile.core.model.SubagentStatus.IN_PROGRESS ->
+                        NaraAgentItemStatus.RUNNING
+                    item.status == com.agentflow.mobile.core.model.SubagentStatus.COMPLETED ->
+                        NaraAgentItemStatus.DONE
+                    item.status == com.agentflow.mobile.core.model.SubagentStatus.CANCELLED ->
+                        NaraAgentItemStatus.STOPPED
+                    item.status == com.agentflow.mobile.core.model.SubagentStatus.FAILED ->
+                        NaraAgentItemStatus.FAILED
+                    else -> NaraAgentItemStatus.STOPPED
                 }
                 val statsParts = buildList {
                     item.stats?.durationMs?.let { ms ->
@@ -2014,12 +2033,21 @@ fun ProjectSessionScreen(
                     item.stats?.totalTokens?.let { add("${it} tok") }
                 }
                 val metaParts = buildList {
-                    add(item.status.labelKo)
+                    add(effectiveStatusLabel)
+                    if (!effectivelyUnconfirmed && item.status != com.agentflow.mobile.core.model.SubagentStatus.IN_PROGRESS) {
+                        item.waiting?.let { add(it.labelKo) }
+                    }
                     addAll(statsParts)
+                    item.model?.takeIf { it.isNotBlank() }?.let { add(it) }
                     item.agentType?.takeIf { it.isNotBlank() }?.let { add(it) }
                 }
                 val detailFields = buildList {
-                    add("상태" to item.status.labelKo)
+                    add("상태" to effectiveStatusLabel)
+                    if (!effectivelyUnconfirmed) {
+                        item.waiting?.let { add("대기 사유" to it.labelKo) }
+                    }
+                    if (effectivelyUnconfirmed) add("확인 상태" to "확인할 수 없음")
+                    item.model?.takeIf { it.isNotBlank() }?.let { add("모델" to it) }
                     item.agentType?.takeIf { it.isNotBlank() }?.let { add("유형" to it) }
                     item.stats?.durationMs?.let { ms ->
                         add("지난 시간" to if (ms >= 1_000L) WorkingElapsedFormatter.format(ms) else "${ms}ms")
@@ -2032,8 +2060,7 @@ fun ProjectSessionScreen(
                 val statusNote = when {
                     isStopUnknown -> NaraStoppedWorkCopy.STOP_UNKNOWN
                     isStopRequested -> NaraStoppedWorkCopy.STOP_REQUESTED
-                    item.status == com.agentflow.mobile.core.model.SubagentStatus.IN_PROGRESS &&
-                        !canStop && !isStopping -> "관찰 전용"
+                    item.isActivelyRunning(parentTurnActive) && !canStop && !isStopping -> "관찰 전용"
                     else -> null
                 }
                 NaraAgentRowItem(
@@ -2186,6 +2213,24 @@ internal fun SessionMessageRow(
                     }
                 }
             }
+        }
+        message.role == BotChatRole.SYSTEM && message.noticeCode != null -> {
+            val code = message.noticeCode.orEmpty()
+            val noticeTitle = when (code.lowercase()) {
+                "team_result_missing" -> "팀 결과 확인 필요"
+                else -> if (message.noticeLevel == "warning") "주의 안내" else "알림"
+            }
+            NaraNote(
+                title = noticeTitle,
+                reason = message.content,
+                isError = message.isError,
+                tone = when {
+                    message.isError -> NoticeTone.DANGER
+                    message.noticeLevel == "warning" -> NoticeTone.WARN
+                    else -> NoticeTone.INFO
+                },
+                modifier = Modifier.testTag("session-notice-$code"),
+            )
         }
         message.isError -> {
             NaraNote(

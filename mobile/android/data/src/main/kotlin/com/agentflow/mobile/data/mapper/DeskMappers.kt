@@ -1630,6 +1630,29 @@ object DeskMappers {
                     isError = true,
                 )
             }
+            "notice" -> {
+                val code = obj["code"].primitiveContentOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                val level = obj["level"].primitiveContentOrNull()?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: "info"
+                val rawText = firstNonBlank(
+                    obj["message"].primitiveContentOrNull(),
+                    obj["text"].primitiveContentOrNull(),
+                ).trim()
+                val resolvedText = rawText.ifEmpty {
+                    when (code?.lowercase()) {
+                        "team_result_missing" -> "팀 결과가 빠졌을 수 있어요."
+                        else -> ""
+                    }
+                }
+                if (resolvedText.isEmpty()) null else ProjectSessionMessage(
+                    messageId = id,
+                    role = BotChatRole.SYSTEM,
+                    content = resolvedText,
+                    createdAtEpochMs = createdAtEpochMs,
+                    isError = level == "error",
+                    noticeCode = code ?: "notice",
+                    noticeLevel = level,
+                )
+            }
             "user_question" -> mapUserQuestion(obj)?.let { userQuestion ->
                 ProjectSessionMessage(
                     messageId = id,

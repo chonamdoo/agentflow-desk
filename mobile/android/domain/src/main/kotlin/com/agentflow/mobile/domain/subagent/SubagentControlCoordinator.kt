@@ -142,6 +142,7 @@ class SubagentControlCoordinator {
                 childThreadId = incoming.childThreadId.ifBlank { previous.childThreadId },
                 title = if (incoming.title == "하위 에이전트" && previous.title.isNotBlank()) previous.title else incoming.title,
                 agentType = incoming.agentType ?: previous.agentType,
+                model = incoming.model ?: previous.model,
                 summary = incoming.summary ?: previous.summary,
                 stats = incoming.stats ?: previous.stats,
                 position = if (incoming.position > 0) incoming.position else previous.position,
@@ -202,6 +203,7 @@ class SubagentControlCoordinator {
         isOffline: Boolean,
         authExpired: Boolean,
         isArchived: Boolean,
+        parentTurnActive: Boolean = true,
     ): SubagentStopBeginResult {
         val item = itemsById[itemId] ?: return SubagentStopBeginResult.Denied
         val allowed = SubagentControlPolicy.canShowStopControl(
@@ -213,6 +215,7 @@ class SubagentControlCoordinator {
             isStopping = itemId in stoppingControlByItemId,
             isStopRequested = itemId in stopRequestedItemIds,
             isStopUnknown = itemId in stopUnknownItemIds,
+            parentTurnActive = parentTurnActive,
         )
         if (!allowed) return SubagentStopBeginResult.Denied
         val controlId = item.controlId ?: return SubagentStopBeginResult.Denied

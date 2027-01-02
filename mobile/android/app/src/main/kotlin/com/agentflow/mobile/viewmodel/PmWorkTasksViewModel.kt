@@ -8,12 +8,19 @@ import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.PmWorkTasksException
+import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.WORK_TASK_REQUEST_PREFIX
 import com.agentflow.mobile.core.model.WorkTaskAnswer
+import com.agentflow.mobile.core.model.WorkTaskCompletion
 import com.agentflow.mobile.core.model.WorkTaskDetailSnapshot
 import com.agentflow.mobile.core.model.WorkTaskItem
 import com.agentflow.mobile.core.model.WorkTaskListSnapshot
+import com.agentflow.mobile.core.model.WorkTaskResultBucket
+import com.agentflow.mobile.core.model.WorkTaskResultVerification
 import com.agentflow.mobile.core.model.WorkTaskStatus
+import com.agentflow.mobile.core.model.resolveWorkTaskDetailResultVerification
+import com.agentflow.mobile.core.model.resolveWorkTaskResultBucket
+import com.agentflow.mobile.core.model.workTaskScopeKey
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.PmWorkTasksRepository
@@ -42,6 +49,10 @@ enum class WorkTaskListFilter(val labelKo: String) {
     ALL("전체"),
     NEEDS_REVIEW("확인 필요"),
     RUNNING("진행 중"),
+    SUCCEEDED("성공"),
+    FAILED("실패"),
+    DEFERRED("보류"),
+    MISSING("누락"),
 }
 
 @Immutable
@@ -69,12 +80,41 @@ data class PmWorkTasksUiState(
     val detailError: String? = null,
     val actionError: String? = null,
     val actionNotice: String? = null,
+    val isContinuingPmTeam: Boolean = false,
+    val pmTeamContinueError: String? = null,
+    val resultVerificationByTaskKey: ImmutableMap<String, WorkTaskResultVerification> = persistentMapOf(),
+    val detailRefreshPendingAfterReconnect: Boolean = false,
 ) {
     val tasks: ImmutableList<WorkTaskItem>
         get() = snapshot?.tasks ?: persistentListOf()
 
+    val hasVisibleContent: Boolean
+        get() = snapshot != null && (tasks.isNotEmpty() || snapshot.pm.hasTeamInfo)
+
+    fun taskResultVerification(task: WorkTaskItem): WorkTaskResultVerification {
+        if (task.status != WorkTaskStatus.DONE ||
+            task.completion == WorkTaskCompletion.CHECKS ||
+            task.completion == WorkTaskCompletion.UNKNOWN
+        ) {
+            return WorkTaskResultVerification.PRESENT
+        }
+        val key = workTaskScopeKey(task)
+        resultVerificationByTaskKey[key]?.let { return it }
+        if (detailRefreshPendingAfterReconnect || detailError != null) {
+            return WorkTaskResultVerification.PENDING
+        }
+        val detail = activeDetail
+        if (detail != null && workTaskScopeKey(detail.task) == key) {
+            return resolveWorkTaskDetailResultVerification(task, detail)
+        }
+        return WorkTaskResultVerification.PENDING
+    }
+
+    fun isTaskResultMissing(task: WorkTaskItem): Boolean =
+        taskResultVerification(task) == WorkTaskResultVerification.MISSING
+
     val filteredTasks: List<WorkTaskItem>
-        get() = filterWorkTasks(tasks, filter)
+        get() = filterWorkTasks(tasks, filter, ::taskResultVerification)
 
     val activeTask: WorkTaskItem?
         get() = activeTaskId?.let { id -> tasks.firstOrNull { it.id == id } } ?: activeDetail?.task
@@ -86,12 +126,23 @@ data class PmWorkTasksUiState(
 fun filterWorkTasks(
     tasks: List<WorkTaskItem>,
     filter: WorkTaskListFilter,
+    resultVerification: (WorkTaskItem) -> WorkTaskResultVerification = { WorkTaskResultVerification.PRESENT },
 ): List<WorkTaskItem> = when (filter) {
     WorkTaskListFilter.ALL -> tasks
-    WorkTaskListFilter.NEEDS_REVIEW -> tasks.filter {
-        it.status == WorkTaskStatus.NEEDS_REVIEW || it.status == WorkTaskStatus.UNKNOWN
+    WorkTaskListFilter.NEEDS_REVIEW -> tasks.filter { it.displayStatusTone == StatusTone.NEEDS }
+    WorkTaskListFilter.RUNNING -> tasks.filter { it.displayStatusTone == StatusTone.RUNNING }
+    WorkTaskListFilter.SUCCEEDED -> tasks.filter {
+        resolveWorkTaskResultBucket(it, resultVerification(it)) == WorkTaskResultBucket.SUCCEEDED
     }
-    WorkTaskListFilter.RUNNING -> tasks.filter { it.status == WorkTaskStatus.RUNNING }
+    WorkTaskListFilter.FAILED -> tasks.filter {
+        resolveWorkTaskResultBucket(it, resultVerification(it)) == WorkTaskResultBucket.FAILED
+    }
+    WorkTaskListFilter.DEFERRED -> tasks.filter {
+        resolveWorkTaskResultBucket(it, resultVerification(it)) == WorkTaskResultBucket.DEFERRED
+    }
+    WorkTaskListFilter.MISSING -> tasks.filter {
+        resolveWorkTaskResultBucket(it, resultVerification(it)) == WorkTaskResultBucket.MISSING
+    }
 }
 
 fun computeNewPmAnswerCount(answerCount: Int, lastSeen: Int?): Int {
@@ -108,10 +159,12 @@ fun canMutateWorkTask(
     isPastAttempt: Boolean,
     inFlight: Boolean,
     taskFlag: Boolean,
+    isSessionArchived: Boolean = false,
 ): Boolean = writable &&
     !offline &&
     !authExpired &&
     !estopActive &&
+    !isSessionArchived &&
     hostMode == HostMode.NORMAL &&
     !isPastAttempt &&
     !inFlight &&
@@ -210,12 +263,14 @@ class PmWorkTasksViewModel @Inject constructor(
     private var boundProjectId: String? = null
     private var boundParentSessionId: String? = null
     private var boundAvailable: Boolean = false
+    private var requestedAvailable: Boolean = false
     private var currentlyOnPmSession: Boolean = true
     private var contextGeneration: Long = 0L
     private var listGeneration: Long = 0L
     private var detailGeneration: Long = 0L
     private var refreshJob: Job? = null
     private var detailJob: Job? = null
+    private var resultVerifyJob: Job? = null
     private val lastSeenPmAnswerByKey = mutableMapOf<String, Int>()
 
     init {
@@ -249,7 +304,7 @@ class PmWorkTasksViewModel @Inject constructor(
         if (boundHost == host &&
             boundParentSessionId == cleanParent &&
             boundProjectId == cleanProject &&
-            boundAvailable == available
+            requestedAvailable == available
         ) {
             if (host != null && sessionExpiry.isExpired(host)) {
                 clearForAuthExpiry(UnauthorizedSessionException().message)
@@ -267,6 +322,7 @@ class PmWorkTasksViewModel @Inject constructor(
         detailGeneration += 1L
         refreshJob?.cancel()
         detailJob?.cancel()
+        resultVerifyJob?.cancel()
         if (hostChanged) {
             lastSeenPmAnswerByKey.clear()
         }
@@ -274,6 +330,7 @@ class PmWorkTasksViewModel @Inject constructor(
         boundParentSessionId = cleanParent
         boundProjectId = cleanProject
         boundAvailable = available
+        requestedAvailable = available
 
         if (host == null || cleanParent == null || cleanProject == null) {
             _state.value = PmWorkTasksUiState(available = available)
@@ -309,10 +366,12 @@ class PmWorkTasksViewModel @Inject constructor(
         detailGeneration += 1L
         refreshJob?.cancel()
         detailJob?.cancel()
+        resultVerifyJob?.cancel()
         boundHost = null
         boundProjectId = null
         boundParentSessionId = null
         boundAvailable = false
+        requestedAvailable = false
         currentlyOnPmSession = true
         _state.value = PmWorkTasksUiState()
     }
@@ -327,7 +386,7 @@ class PmWorkTasksViewModel @Inject constructor(
     }
 
     fun dismissActionMessages() {
-        _state.update { it.copy(actionError = null, actionNotice = null) }
+        _state.update { it.copy(actionError = null, actionNotice = null, pmTeamContinueError = null) }
     }
 
     fun selectChoice(requestId: String, optionId: String) {
@@ -473,36 +532,66 @@ class PmWorkTasksViewModel @Inject constructor(
         }
     }
 
+    fun markConnectionStale() {
+        if (boundParentSessionId == null) return
+        _state.update { current ->
+            if (current.detailRefreshPendingAfterReconnect) {
+                current
+            } else {
+                current.copy(detailRefreshPendingAfterReconnect = true)
+            }
+        }
+    }
+
+    fun forceRefreshAfterReconnect() {
+        if (boundHost == null || boundParentSessionId == null || boundProjectId == null) return
+        if (!boundAvailable && !requestedAvailable) return
+        _state.update { current ->
+            current.copy(
+                resultVerificationByTaskKey = persistentMapOf(),
+                detailRefreshPendingAfterReconnect = true,
+            )
+        }
+        refresh(forceReloadDetail = true)
+    }
+
     fun handleRealtimeUpdate(event: DeskRealtimeEvent.WorkTasksUpdated) {
         val parent = boundParentSessionId ?: return
         val project = boundProjectId ?: return
-        if (!boundAvailable) return
+        if (!boundAvailable && !requestedAvailable) return
         val matchesParent = when {
             !event.sessionId.isNullOrBlank() -> event.sessionId == parent
             !event.projectId.isNullOrBlank() -> event.projectId == project
             else -> false
         }
         if (!matchesParent) return
-        val currentRevision = _state.value.snapshot?.revision
-        if (!event.revision.isNullOrBlank() && event.revision == currentRevision) {
+        val currentState = _state.value
+        val currentRevision = currentState.snapshot?.revision
+        val forceAfterReconnect = currentState.detailRefreshPendingAfterReconnect
+        if (!forceAfterReconnect && !event.revision.isNullOrBlank() && event.revision == currentRevision) {
             return
         }
-        refresh()
+        refresh(forceReloadDetail = forceAfterReconnect)
     }
 
     fun refresh() {
+        refresh(forceReloadDetail = false)
+    }
+
+    fun refresh(forceReloadDetail: Boolean) {
         val host = boundHost ?: return
         val parent = boundParentSessionId ?: return
         val project = boundProjectId ?: return
-        if (!boundAvailable) return
+        if (!boundAvailable && !requestedAvailable) return
         if (sessionExpiry.isExpired(host)) {
             clearForAuthExpiry(UnauthorizedSessionException().message)
             return
         }
+        boundAvailable = true
         val ctxGen = contextGeneration
         val reqListGen = ++listGeneration
         refreshJob?.cancel()
-        _state.update { it.copy(isLoading = true) }
+        _state.update { it.copy(available = true, isLoading = true) }
         refreshJob = viewModelScope.launch {
             val result = repository.listWorkTasks(parent)
             if (!isCurrentListRequest(host, parent, project, ctxGen, reqListGen)) return@launch
@@ -517,10 +606,12 @@ class PmWorkTasksViewModel @Inject constructor(
                     }
                     return@onSuccess
                 }
-                applySnapshot(host, parent, snapshot)
+                applySnapshot(host, parent, snapshot, clearVerifiedResults = forceReloadDetail)
                 val activeId = _state.value.activeTaskId
                 if (activeId != null && snapshot.tasks.any { it.id == activeId }) {
                     loadDetail(activeId)
+                } else {
+                    _state.update { it.copy(detailRefreshPendingAfterReconnect = false) }
                 }
             }.onFailure { error ->
                 handleLoadFailure(host, error)
@@ -533,7 +624,7 @@ class PmWorkTasksViewModel @Inject constructor(
         val parent = boundParentSessionId ?: return
         val project = boundProjectId ?: return
         val cleanTaskId = taskId.trim()
-        if (!boundAvailable || cleanTaskId.isEmpty()) return
+        if ((!boundAvailable && !requestedAvailable) || cleanTaskId.isEmpty()) return
         if (sessionExpiry.isExpired(host)) {
             clearForAuthExpiry(UnauthorizedSessionException().message)
             return
@@ -548,14 +639,27 @@ class PmWorkTasksViewModel @Inject constructor(
                 return@launch
             }
             result.onSuccess { detail ->
+                val detailKey = workTaskScopeKey(detail.task)
+                val verification = resolveWorkTaskDetailResultVerification(detail.task, detail)
                 _state.update { current ->
+                    val nextVerificationMap = if (detail.task.status == WorkTaskStatus.DONE) {
+                        (current.resultVerificationByTaskKey + (detailKey to verification)).toImmutableMap()
+                    } else {
+                        current.resultVerificationByTaskKey
+                    }
                     if (current.activeTaskId != cleanTaskId) {
-                        current.copy(isLoadingDetail = false)
+                        current.copy(
+                            isLoadingDetail = false,
+                            resultVerificationByTaskKey = nextVerificationMap,
+                            detailRefreshPendingAfterReconnect = false,
+                        )
                     } else {
                         current.copy(
                             isLoadingDetail = false,
                             activeDetail = detail,
                             detailError = null,
+                            resultVerificationByTaskKey = nextVerificationMap,
+                            detailRefreshPendingAfterReconnect = false,
                         )
                     }
                 }
@@ -564,22 +668,118 @@ class PmWorkTasksViewModel @Inject constructor(
                     clearForAuthExpiry(error.message)
                     return@onFailure
                 }
-                _state.update {
-                    it.copy(
+                _state.update { current ->
+                    val failedTask = current.tasks.firstOrNull { it.id == cleanTaskId }
+                    val nextVerificationMap = if (failedTask != null && failedTask.status == WorkTaskStatus.DONE) {
+                        (current.resultVerificationByTaskKey + (workTaskScopeKey(failedTask) to WorkTaskResultVerification.FAILED)).toImmutableMap()
+                    } else {
+                        current.resultVerificationByTaskKey
+                    }
+                    current.copy(
                         isLoadingDetail = false,
                         detailError = userMessageForError(error),
+                        resultVerificationByTaskKey = nextVerificationMap,
+                        detailRefreshPendingAfterReconnect = false,
                     )
                 }
             }
         }
     }
 
-    fun pauseTask(taskId: String, offline: Boolean, estopActive: Boolean, hostMode: HostMode) {
-        mutateTaskPause(taskId, pause = true, offline = offline, estopActive = estopActive, hostMode = hostMode)
+    fun pauseTask(
+        taskId: String,
+        offline: Boolean,
+        estopActive: Boolean,
+        hostMode: HostMode,
+        isSessionArchived: Boolean = false,
+        onMutated: (() -> Unit)? = null,
+    ) {
+        mutateTaskPause(
+            taskId = taskId,
+            pause = true,
+            offline = offline,
+            estopActive = estopActive,
+            hostMode = hostMode,
+            isSessionArchived = isSessionArchived,
+            onMutated = onMutated,
+        )
     }
 
-    fun resumeTask(taskId: String, offline: Boolean, estopActive: Boolean, hostMode: HostMode) {
-        mutateTaskPause(taskId, pause = false, offline = offline, estopActive = estopActive, hostMode = hostMode)
+    fun resumeTask(
+        taskId: String,
+        offline: Boolean,
+        estopActive: Boolean,
+        hostMode: HostMode,
+        isSessionArchived: Boolean = false,
+        onMutated: (() -> Unit)? = null,
+    ) {
+        mutateTaskPause(
+            taskId = taskId,
+            pause = false,
+            offline = offline,
+            estopActive = estopActive,
+            hostMode = hostMode,
+            isSessionArchived = isSessionArchived,
+            onMutated = onMutated,
+        )
+    }
+
+    fun continuePmTeam(
+        offline: Boolean,
+        estopActive: Boolean,
+        hostMode: HostMode,
+        isSessionArchived: Boolean = false,
+        onContinued: (() -> Unit)? = null,
+    ) {
+        val host = boundHost ?: return
+        val parent = boundParentSessionId ?: return
+        val project = boundProjectId ?: return
+        val current = _state.value
+        if (current.isContinuingPmTeam ||
+            offline ||
+            estopActive ||
+            isSessionArchived ||
+            hostMode != HostMode.NORMAL ||
+            sessionExpiry.isExpired(host) ||
+            !MobileScope.isMobileOwner(host.scope)
+        ) {
+            return
+        }
+        val ctxGen = contextGeneration
+        _state.update {
+            it.copy(
+                isContinuingPmTeam = true,
+                pmTeamContinueError = null,
+                actionError = null,
+                actionNotice = null,
+            )
+        }
+        viewModelScope.launch {
+            val result = repository.continuePmTeam(parent)
+            if (!isSameContext(host, parent, project, ctxGen)) return@launch
+            result.onSuccess {
+                _state.update { state ->
+                    state.copy(
+                        isContinuingPmTeam = false,
+                        pmTeamContinueError = null,
+                        actionNotice = "팀 작업을 이어서 시작했습니다.",
+                    )
+                }
+                refresh()
+                onContinued?.invoke()
+            }.onFailure { error ->
+                if (error is UnauthorizedSessionException) {
+                    clearForAuthExpiry(error.message)
+                    return@onFailure
+                }
+                _state.update { state ->
+                    state.copy(
+                        isContinuingPmTeam = false,
+                        pmTeamContinueError = userMessageForError(error),
+                    )
+                }
+            }
+        }
     }
 
     private fun mutateTaskPause(
@@ -588,12 +788,14 @@ class PmWorkTasksViewModel @Inject constructor(
         offline: Boolean,
         estopActive: Boolean,
         hostMode: HostMode,
+        isSessionArchived: Boolean = false,
+        onMutated: (() -> Unit)? = null,
     ) {
         val host = boundHost ?: return
         val parent = boundParentSessionId ?: return
         val project = boundProjectId ?: return
         val cleanTaskId = taskId.trim()
-        if (cleanTaskId.isEmpty()) return
+        if (cleanTaskId.isEmpty() || isSessionArchived) return
         val current = _state.value
         val task = current.tasks.firstOrNull { it.id == cleanTaskId }
             ?: current.activeDetail?.task?.takeIf { it.id == cleanTaskId }
@@ -609,6 +811,7 @@ class PmWorkTasksViewModel @Inject constructor(
                 isPastAttempt = current.isViewingPastAttempt,
                 inFlight = cleanTaskId in current.inFlightTaskIds,
                 taskFlag = taskFlag,
+                isSessionArchived = isSessionArchived,
             )
         ) {
             return
@@ -645,6 +848,7 @@ class PmWorkTasksViewModel @Inject constructor(
                     )
                 }
                 refresh()
+                onMutated?.invoke()
             }.onFailure { error ->
                 handleActionFailure(host, parent, project, ctxGen, error, removeTaskId = cleanTaskId, removeRequestId = null)
             }
@@ -658,6 +862,7 @@ class PmWorkTasksViewModel @Inject constructor(
         offline: Boolean,
         estopActive: Boolean,
         hostMode: HostMode,
+        isSessionArchived: Boolean = false,
         onSettled: (() -> Unit)? = null,
     ) {
         val host = boundHost ?: return
@@ -688,7 +893,7 @@ class PmWorkTasksViewModel @Inject constructor(
                 estopActive = estopActive,
                 hostMode = hostMode,
                 isPastAttempt = current.isViewingPastAttempt,
-                isTaskArchived = false,
+                isTaskArchived = isSessionArchived,
                 inFlight = requestId in current.inFlightRequestIds,
             )
         ) {
@@ -731,7 +936,9 @@ class PmWorkTasksViewModel @Inject constructor(
         host: HostProfile,
         parent: String,
         snapshot: WorkTaskListSnapshot,
+        clearVerifiedResults: Boolean = false,
     ) {
+        val project = boundProjectId ?: snapshot.projectId
         val key = seenKeyOf(host, parent)
         val serverCount = snapshot.pm.answerCount
         val lastSeen = lastSeenPmAnswerByKey[key]
@@ -741,10 +948,17 @@ class PmWorkTasksViewModel @Inject constructor(
         } else {
             computeNewPmAnswerCount(serverCount, lastSeen)
         }
+        val activeScopeKeys = snapshot.tasks.map(::workTaskScopeKey).toSet()
         _state.update { current ->
             val currentActiveId = current.activeTaskId
             val stillExists = currentActiveId != null && snapshot.tasks.any { it.id == currentActiveId }
+            val retainedVerification = if (clearVerifiedResults) {
+                persistentMapOf()
+            } else {
+                current.resultVerificationByTaskKey.filterKeys { it in activeScopeKeys }.toImmutableMap()
+            }
             current.copy(
+                available = true,
                 isLoading = false,
                 snapshot = snapshot,
                 newPmAnswerCount = nextNewCount,
@@ -754,7 +968,57 @@ class PmWorkTasksViewModel @Inject constructor(
                 loadError = null,
                 loadErrorCode = null,
                 loadErrorHttpStatus = null,
+                resultVerificationByTaskKey = retainedVerification,
             )
+        }
+        val pendingVerifyTasks = snapshot.tasks.filter { task ->
+            if (task.status != WorkTaskStatus.DONE) return@filter false
+            if (task.completion != WorkTaskCompletion.HUMAN_APPROVAL &&
+                task.completion != WorkTaskCompletion.HUMAN_CHOICE
+            ) {
+                return@filter false
+            }
+            val currentVerification = _state.value.resultVerificationByTaskKey[workTaskScopeKey(task)]
+            currentVerification != WorkTaskResultVerification.PRESENT &&
+                currentVerification != WorkTaskResultVerification.MISSING
+        }
+        if (pendingVerifyTasks.isNotEmpty() && project.isNotBlank()) {
+            val ctxGen = contextGeneration
+            resultVerifyJob?.cancel()
+            resultVerifyJob = viewModelScope.launch {
+                for (task in pendingVerifyTasks) {
+                    if (!isSameContext(host, parent, project, ctxGen)) return@launch
+                    val scopeKey = workTaskScopeKey(task)
+                    val existing = _state.value.resultVerificationByTaskKey[scopeKey]
+                    if (existing == WorkTaskResultVerification.PRESENT || existing == WorkTaskResultVerification.MISSING) {
+                        continue
+                    }
+                    repository.getWorkTask(parent, task.id)
+                        .onSuccess { detail ->
+                            if (!isSameContext(host, parent, project, ctxGen)) return@onSuccess
+                            if (workTaskScopeKey(detail.task) == scopeKey) {
+                                val verification = resolveWorkTaskDetailResultVerification(detail.task, detail)
+                                _state.update { cur ->
+                                    cur.copy(
+                                        resultVerificationByTaskKey = (cur.resultVerificationByTaskKey + (scopeKey to verification)).toImmutableMap(),
+                                    )
+                                }
+                            }
+                        }
+                        .onFailure { error ->
+                            if (!isSameContext(host, parent, project, ctxGen)) return@onFailure
+                            if (error is UnauthorizedSessionException) {
+                                clearForAuthExpiry(error.message)
+                                return@onFailure
+                            }
+                            _state.update { cur ->
+                                cur.copy(
+                                    resultVerificationByTaskKey = (cur.resultVerificationByTaskKey + (scopeKey to WorkTaskResultVerification.FAILED)).toImmutableMap(),
+                                )
+                            }
+                        }
+                }
+            }
         }
     }
 
@@ -863,6 +1127,7 @@ class PmWorkTasksViewModel @Inject constructor(
         detailGeneration += 1L
         refreshJob?.cancel()
         detailJob?.cancel()
+        resultVerifyJob?.cancel()
         _state.update {
             PmWorkTasksUiState(
                 hostId = it.hostId,

@@ -1,5 +1,6 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.HostPreview
 import com.agentflow.mobile.core.model.HostProbeResult
@@ -8,15 +9,24 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.PM_WORK_TASKS_CAPABILITY_ID
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.PmWorkTasksException
+import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.core.model.SubagentWaitingKind
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.VpnTransportState
 import com.agentflow.mobile.core.model.WORK_TASK_SESSION_PURPOSE
 import com.agentflow.mobile.core.model.WorkTaskAnswer
 import com.agentflow.mobile.core.model.WorkTaskCompletion
 import com.agentflow.mobile.core.model.WorkTaskContentFormat
+import com.agentflow.mobile.core.model.WorkTaskItem
 import com.agentflow.mobile.core.model.WorkTaskRequestContent
 import com.agentflow.mobile.core.model.WorkTaskRequestType
+import com.agentflow.mobile.core.model.WorkTaskSkillDeliveryChannel
+import com.agentflow.mobile.core.model.WorkTaskSkillDeliveryStatus
 import com.agentflow.mobile.core.model.WorkTaskStatus
+import com.agentflow.mobile.core.model.WorkTaskTeamState
+import com.agentflow.mobile.core.model.WorkTaskUnblockTarget
+import com.agentflow.mobile.core.model.resolveScopedSkillEvidence
+import com.agentflow.mobile.core.model.sanitizeWorkTaskEvidenceText
 import com.agentflow.mobile.core.network.api.BotParityApi
 import com.agentflow.mobile.core.network.api.PmWorkTasksApi
 import com.agentflow.mobile.core.network.di.NetworkModule
@@ -27,6 +37,7 @@ import com.agentflow.mobile.core.network.dto.ProjectDto
 import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDto
 import com.agentflow.mobile.core.network.dto.SessionForkedFromDto
+import com.agentflow.mobile.core.network.dto.SessionItemDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeEventParser
@@ -152,7 +163,23 @@ class PmWorkTasksRepositoryImplTest {
             assertEquals("0123456789abcdef", listed.revision)
             assertEquals(0, listed.pm.answerCount)
             assertNull(listed.pm.latestAnswerAt)
+            assertEquals(1, listed.pm.children?.running)
+            assertEquals(1, listed.pm.children?.done)
+            assertEquals(WorkTaskTeamState.RUNNING, listed.pm.team?.state)
+            assertEquals(1_000_000L, listed.pm.team?.limitTokens)
+            assertFalse(listed.pm.team?.usageComplete == true)
+            assertTrue(listed.pm.team?.formatUsageLabelKo()?.startsWith("약 ") == true)
+            assertTrue(listed.pm.hasTeamInfo)
             assertEquals(6, listed.tasks.size)
+            val surveyTask = listed.tasks.first { it.ref == "survey" }
+            assertEquals(1, surveyTask.children?.running)
+            assertEquals(1, surveyTask.children?.waiting)
+            assertEquals(1, surveyTask.children?.blocked)
+            assertEquals(1, surveyTask.children?.done)
+            assertEquals(1, surveyTask.children?.failed)
+            assertEquals(1, surveyTask.children?.cancelled)
+            assertEquals(1, surveyTask.children?.unconfirmed)
+            assertEquals(WorkTaskTeamState.RUNNING, surveyTask.team?.state)
             val page = listed.tasks.first { it.ref == "page" }
             assertEquals(WorkTaskStatus.WAITING, page.status)
             assertEquals("dependency", page.reason)
@@ -203,6 +230,12 @@ class PmWorkTasksRepositoryImplTest {
             val questionContent = questionOpen.request!!.content as WorkTaskRequestContent.Question
             assertEquals("두 곳의 자료가 있어요", questionContent.context)
             assertEquals(listOf("서울", "부산"), questionOpen.request!!.options.map { it.title })
+            assertEquals(8, questionOpen.childItems.size)
+            assertTrue(questionOpen.childItems.first { it.id == "mate-lead" }.isWatcherRole)
+            assertEquals(17_959L, questionOpen.childItems.first { it.id == "mate-price" }.totalTokens)
+            assertEquals(SubagentWaitingKind.APPROVAL, questionOpen.childItems.first { it.id == "mate-visit" }.waiting)
+            assertEquals(SubagentWaitingKind.USAGE_LIMIT, questionOpen.childItems.first { it.id == "mate-photo" }.waiting)
+            assertTrue(questionOpen.childItems.first { it.id == "mate-forum" }.unconfirmed)
 
             val sendOpen = harness.repo.getWorkTask("session-pm", "slice-mail").getOrThrow()
             assertEquals(WorkTaskRequestType.SEND, sendOpen.request!!.type)
@@ -234,6 +267,109 @@ class PmWorkTasksRepositoryImplTest {
             assertEquals("session-copy-1", retriedDone.attempts[0].sessionId)
             assertEquals(WorkTaskStatus.FAILED, retriedDone.attempts[0].status)
             assertNull(retriedDone.attempts[1].sessionId)
+
+            assertEquals(WorkTaskUnblockTarget.PROJECT_PERMISSION, WorkTaskUnblockTarget.fromWire("project_permission"))
+            assertEquals(WorkTaskUnblockTarget.PERMISSION_LIMITS, WorkTaskUnblockTarget.fromWire("permission_limits"))
+            assertEquals(WorkTaskUnblockTarget.INBOX, WorkTaskUnblockTarget.fromWire("inbox"))
+            assertNull(WorkTaskUnblockTarget.fromWire("unknown_target"))
+            val blockedPerm = WorkTaskItem(
+                id = "b1",
+                ref = "dev",
+                batchId = "plan",
+                kind = "dev",
+                title = "권한 막힘",
+                status = WorkTaskStatus.NEEDS_REVIEW,
+                rawStatus = "needs_review",
+                reason = "worker_permission",
+                unblock = WorkTaskUnblockTarget.PROJECT_PERMISSION,
+            )
+            assertEquals("막힘", blockedPerm.displayStatusLabelKo)
+            assertEquals(StatusTone.NEEDS, blockedPerm.displayStatusTone)
+            val unknownReasonTask = blockedPerm.copy(status = WorkTaskStatus.RUNNING, rawStatus = "running", reason = "future_reason")
+            assertEquals("확인 필요", unknownReasonTask.displayStatusLabelKo)
+
+            val rawSkillEvidence = json.parseToJsonElement(
+                """{"schema":1,"status":"delivered","reason":null,"attempt":1,"turnId":"t-1","provider":"provider-a","skillTransport":"stdio","resumed":false,"compacted":false,"promptDispatched":true,"inlineBodiesSent":false,"promptTruncated":false,"catalogAttached":true,"catalogUnobservable":false,"eventsTruncated":false,"revoked":false,"revokedWithPendingReads":false,"snapshotSha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","projectApprovalVersion":2,"workerReadConfirmed":false,"workerReadStatus":"unobservable","counts":{"listAllowedCount":1,"listDeniedCount":0,"bodyReadAllowedCount":1,"bodyReadDeniedCount":0,"bodyDeliveredAllowedCount":1,"bodyDeliveredDeniedCount":0,"refReadAllowedCount":0,"refReadDeniedCount":0,"refDeliveredAllowedCount":0,"refDeliveredDeniedCount":0,"otherReadDeniedCount":0,"otherDeliveredDeniedCount":0,"unmatchedDeliveryCount":0,"pendingReadCount":0},"skills":[{"skillId":"pdf-guide","status":"delivered","bodyStatus":"delivered","referenceStatus":null,"source":"project_approved","version":"1.2.0","approvalVersion":2,"bodyBytes":512,"bodySha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","referenceBytes":null,"reason":null,"deliveryChannel":"mcp","hostRead":true,"bodyDeliveredToWorker":true,"workerReadConfirmed":false,"workerReadStatus":"unobservable","missing":false,"truncated":false,"unobservable":false},{"skillId":"listed-only","status":"listed","bodyStatus":"listed","referenceStatus":null,"source":"local_project","version":"1.0.0","approvalVersion":1,"bodyBytes":100,"bodySha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","referenceBytes":50,"reason":null,"deliveryChannel":"mcp","hostRead":false,"bodyDeliveredToWorker":false,"workerReadConfirmed":false,"workerReadStatus":"unobservable","missing":false,"truncated":false,"unobservable":false}]}""",
+            )
+            val parsedEvidence = PmWorkTasksMapper.parseSkillEvidence(rawSkillEvidence)
+            assertNotNull(parsedEvidence)
+            assertEquals(WorkTaskSkillDeliveryStatus.DELIVERED, parsedEvidence!!.status)
+            assertFalse(parsedEvidence.workerReadConfirmed)
+            assertEquals("unobservable", parsedEvidence.workerReadStatus)
+            assertEquals(2, parsedEvidence.skills.size)
+            assertEquals(WorkTaskSkillDeliveryChannel.MCP, parsedEvidence.skills[0].deliveryChannel)
+            assertEquals("project_approved", parsedEvidence.skills[0].source)
+            assertEquals(512, parsedEvidence.skills[0].bodyBytes)
+            assertNull(parsedEvidence.skills[1].source)
+            assertNull(parsedEvidence.skills[1].bodyBytes)
+            assertNull(parsedEvidence.skills[1].referenceBytes)
+            assertNotNull(
+                resolveScopedSkillEvidence(
+                    evidence = parsedEvidence,
+                    expectedAttempt = 1,
+                    expectedSessionId = "session-copy",
+                    completion = WorkTaskCompletion.HUMAN_APPROVAL,
+                    scopeMatches = true,
+                    connectionStale = false,
+                ),
+            )
+            assertNull(
+                resolveScopedSkillEvidence(
+                    evidence = parsedEvidence,
+                    expectedAttempt = 2,
+                    expectedSessionId = "session-copy",
+                    completion = WorkTaskCompletion.HUMAN_APPROVAL,
+                    scopeMatches = true,
+                    connectionStale = false,
+                ),
+            )
+            assertNull(
+                resolveScopedSkillEvidence(
+                    evidence = parsedEvidence,
+                    expectedAttempt = 1,
+                    expectedSessionId = "session-copy",
+                    completion = WorkTaskCompletion.CHECKS,
+                    scopeMatches = true,
+                    connectionStale = false,
+                ),
+            )
+            val sanitized = sanitizeWorkTaskEvidenceText("파일 /Users/alice/secret.txt 및 bob@example.com")
+            assertFalse(sanitized.contains("/Users/alice"))
+            assertFalse(sanitized.contains("bob@example.com"))
+
+            val noticeAndSubagentDetail = DeskMappers.mapSessionDetail(
+                SessionDetailResponseDto(
+                    session = SessionDto(id = "session-notice-check", projectId = "proj-1", role = "agent"),
+                    items = listOf(
+                        SessionItemDto(
+                            sessionId = "session-notice-check",
+                            turnId = "turn-1",
+                            position = 0,
+                            item = json.parseToJsonElement(
+                                """{"kind":"notice","id":"n-1","level":"warning","code":"team_result_missing","message":"팀 결과가 빠졌을 수 있어요."}""",
+                            ),
+                        ),
+                        SessionItemDto(
+                            sessionId = "session-notice-check",
+                            turnId = "turn-1",
+                            position = 1,
+                            item = json.parseToJsonElement(
+                                """{"kind":"subagent","id":"sub-1","childThreadId":"th-1","status":"in_progress","description":"가격 조사","model":"sonnet","waiting":"approval","unconfirmed":true}""",
+                            ),
+                        ),
+                    ),
+                ),
+                "session-notice-check",
+            )
+            val noticeMsg = noticeAndSubagentDetail.messages.single()
+            assertEquals(BotChatRole.SYSTEM, noticeMsg.role)
+            assertEquals("team_result_missing", noticeMsg.noticeCode)
+            assertEquals("warning", noticeMsg.noticeLevel)
+            assertEquals("팀 결과가 빠졌을 수 있어요.", noticeMsg.content)
+            val subagent = noticeAndSubagentDetail.subagents.single()
+            assertEquals("sonnet", subagent.model)
+            assertEquals(SubagentWaitingKind.APPROVAL, subagent.waiting)
+            assertTrue(subagent.unconfirmed)
         } finally {
             server.shutdown()
         }
@@ -346,6 +482,10 @@ class PmWorkTasksRepositoryImplTest {
             val answerDenied = readonly.repo.answerWorkRequest("session-1", "wreq-1", WorkTaskAnswer.Approve)
                 .exceptionOrNull() as PmWorkTasksException
             assertEquals(403, answerDenied.httpStatus)
+            val continueDenied = readonly.repo.continuePmTeam("session-pm")
+                .exceptionOrNull() as PmWorkTasksException
+            assertEquals(403, continueDenied.httpStatus)
+            assertEquals("readonly_forbidden", continueDenied.errorCode)
             assertEquals(0, server.requestCount)
 
             val harness = buildHarness(server)
@@ -394,6 +534,19 @@ class PmWorkTasksRepositoryImplTest {
             assertEquals("work_session_archived", archivedErr.errorCode)
             val resumeReq = server.takeRequest()
             assertEquals("/api/sessions/session-pm/work-tasks/slice-copy/resume", resumeReq.path)
+
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"ok":true,"sessionId":"session-pm","turnId":"turn-rec-1","alreadyQueued":false}""",
+                ),
+            )
+            val continued = harness.repo.continuePmTeam("session-pm").getOrThrow()
+            assertEquals("session-pm", continued.sessionId)
+            assertEquals("turn-rec-1", continued.turnId)
+            assertFalse(continued.alreadyQueued)
+            val continueReq = server.takeRequest()
+            assertEquals("POST", continueReq.method)
+            assertEquals("/api/sessions/session-pm/resume-recovery", continueReq.path)
 
             server.enqueue(
                 MockResponse().setResponseCode(503).setBody(

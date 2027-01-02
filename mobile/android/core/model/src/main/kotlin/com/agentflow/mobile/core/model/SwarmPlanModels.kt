@@ -88,6 +88,19 @@ data class SwarmRuntimeConflict(
 )
 
 @Immutable
+data class SwarmPlanWarning(
+    val code: String,
+    val message: String,
+    val unblock: WorkTaskUnblockTarget? = null,
+)
+
+@Immutable
+data class SwarmSliceBlocked(
+    val code: String,
+    val message: String,
+)
+
+@Immutable
 data class SwarmSlice(
     val ref: String,
     val sliceId: String = ref,
@@ -118,12 +131,109 @@ data class SwarmSlice(
     val scopeDrift: ImmutableList<SwarmScopeDrift> = persistentListOf(),
     val includedInIntegration: Boolean = false,
     val retryable: Boolean = false,
+    val startable: Boolean? = null,
+    val blocked: SwarmSliceBlocked? = null,
 ) {
     val effectiveCompletion: String
         get() = completion?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: "checks"
 
     val usesChecks: Boolean
         get() = effectiveCompletion == "checks"
+
+    val isUnknownStatus: Boolean
+        get() = status == SwarmSliceStatus.UNKNOWN
+
+    val isKnownFailedRetryable: Boolean
+        get() = retryable &&
+            ref.isNotBlank() &&
+            (status == SwarmSliceStatus.FAILED || status == SwarmSliceStatus.WITHDRAWN)
+
+    val isRetryEligible: Boolean
+        get() = isKnownFailedRetryable || (retryable && ref.isNotBlank() && isUnknownStatus)
+}
+
+fun matchWorkTaskForSlice(
+    tasks: List<WorkTaskItem>?,
+    batchId: String,
+    slice: SwarmSlice,
+): WorkTaskItem? {
+    if (tasks.isNullOrEmpty()) return null
+    return tasks.firstOrNull { it.id == slice.sliceId }
+        ?: tasks.firstOrNull { it.batchId == batchId && it.ref == slice.ref }
+}
+
+fun isWorkTaskBlockingSwarmRetry(task: WorkTaskItem?): Boolean {
+    if (task == null) return false
+    if (task.status == WorkTaskStatus.DONE ||
+        task.status == WorkTaskStatus.RUNNING
+    ) {
+        return true
+    }
+    val tone = task.displayStatusTone
+    return tone == StatusTone.DONE || tone == StatusTone.RUNNING
+}
+
+fun isSwarmSliceRetryAllowed(
+    slice: SwarmSlice,
+    matchedTask: WorkTaskItem?,
+    hasWorkTaskResume: Boolean = true,
+): Boolean {
+    if (isWorkTaskBlockingSwarmRetry(matchedTask)) return false
+    if (slice.ref.isBlank()) return false
+    if (matchedTask != null) {
+        if (matchedTask.canResume && (hasWorkTaskResume || slice.isRetryEligible)) return true
+        if (matchedTask.status == WorkTaskStatus.NEEDS_REVIEW) return false
+        return matchedTask.status == WorkTaskStatus.FAILED && slice.isRetryEligible
+    }
+    return slice.isRetryEligible
+}
+
+fun isEffectiveUnknownSwarmSlice(
+    slice: SwarmSlice,
+    matchedTask: WorkTaskItem?,
+): Boolean = if (matchedTask != null) {
+    matchedTask.status == WorkTaskStatus.UNKNOWN
+} else {
+    slice.isUnknownStatus
+}
+
+fun effectiveKnownFailedRetryRefs(
+    batch: SwarmBatch,
+    sharedTasks: List<WorkTaskItem>?,
+): List<String> = batch.slices
+    .filter { slice ->
+        val matchedTask = matchWorkTaskForSlice(sharedTasks, batch.batchId, slice)
+        if (matchedTask != null && matchedTask.status != WorkTaskStatus.FAILED) {
+            false
+        } else {
+            slice.isKnownFailedRetryable && isSwarmSliceRetryAllowed(slice, matchedTask, hasWorkTaskResume = false)
+        }
+    }
+    .map { it.ref.trim() }
+    .filter { it.isNotEmpty() }
+
+fun effectiveUnknownSwarmSliceCount(
+    batch: SwarmBatch,
+    sharedTasks: List<WorkTaskItem>?,
+): Int {
+    val fromSlices = batch.slices.count { slice ->
+        val matchedTask = matchWorkTaskForSlice(sharedTasks, batch.batchId, slice)
+        isEffectiveUnknownSwarmSlice(slice, matchedTask)
+    }
+    val fromIntegration = batch.integration.unknownSliceIds.count { sliceId ->
+        val slice = batch.slices.firstOrNull { it.sliceId == sliceId || it.ref == sliceId }
+        val matchedTask = if (slice != null) {
+            matchWorkTaskForSlice(sharedTasks, batch.batchId, slice)
+        } else {
+            sharedTasks?.firstOrNull { it.id == sliceId }
+        }
+        if (matchedTask != null) {
+            matchedTask.status == WorkTaskStatus.UNKNOWN
+        } else {
+            slice == null || slice.isUnknownStatus
+        }
+    }
+    return maxOf(fromSlices, fromIntegration)
 }
 
 @Immutable
@@ -158,6 +268,7 @@ data class SwarmBatch(
     val createdAt: String? = null,
     val updatedAt: String? = null,
     val slices: ImmutableList<SwarmSlice> = persistentListOf(),
+    val warnings: ImmutableList<SwarmPlanWarning> = persistentListOf(),
     val scope: SwarmBatchScope = SwarmBatchScope(),
     val integration: SwarmBatchIntegration = SwarmBatchIntegration(),
 ) {
@@ -166,6 +277,9 @@ data class SwarmBatch(
 
     val hasAnyComposition: Boolean
         get() = slices.any { it.composition != null }
+
+    val hasUnstartableSlice: Boolean
+        get() = slices.any { it.startable == false }
 
     val retryableSliceRefs: List<String>
         get() = slices.filter { it.retryable }.map { it.ref }
@@ -271,6 +385,20 @@ fun swarmPlanErrorMessageKo(
             "지정한 작업 흐름의 검증을 통과하지 못했습니다."
         "composition_needs_managed" ->
             "이 작업 흐름은 관리형 실행 전용이라 PM 계획에서 바로 시작할 수 없습니다."
+        "composition_required" ->
+            "개발 작업에는 작업 흐름을 지정해야 시작할 수 있습니다."
+        "workflow_check_unavailable" ->
+            "작업 흐름을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요."
+        "spec_unavailable" ->
+            "작업별 SPEC 파일을 준비하지 못해 시작하지 않았습니다."
+        "provider_not_selected" ->
+            "작업을 실행할 프로바이더가 선택되지 않았습니다."
+        "unknown_provider" ->
+            "알 수 없는 프로바이더가 지정되었습니다."
+        "provider_disabled" ->
+            "지정한 프로바이더가 비활성화되어 있습니다."
+        "worker_permission" ->
+            "작업자가 혼자 일할 권한이 부족해 시작하지 못했습니다."
         "unsupported_af_coding_provider" ->
             "지원하지 않는 코딩 프로바이더가 지정되었습니다."
         "nothing_to_retry" ->

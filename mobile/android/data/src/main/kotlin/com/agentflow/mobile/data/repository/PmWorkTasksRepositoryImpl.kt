@@ -3,6 +3,7 @@ package com.agentflow.mobile.data.repository
 import com.agentflow.mobile.core.model.EnsureProjectPmResult
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.PmTeamContinueReceipt
 import com.agentflow.mobile.core.model.PmWorkTasksException
 import com.agentflow.mobile.core.model.WORK_TASK_REQUEST_PREFIX
 import com.agentflow.mobile.core.model.WorkTaskAnswer
@@ -122,6 +123,25 @@ class PmWorkTasksRepositoryImpl @Inject constructor(
         sessionId: String,
         taskId: String,
     ): Result<WorkTaskItem> = mutatePause(sessionId = sessionId, taskId = taskId, pause = false)
+
+    override suspend fun continuePmTeam(
+        sessionId: String,
+    ): Result<PmTeamContinueReceipt> = runCatchingSuspend {
+        val cleanSessionId = requireCleanId(sessionId, "session_id")
+        val bound = activeHostBinding(requireWritable = true)
+        val body = unwrapResponse(
+            bound = bound,
+            response = api.continuePmTeam(
+                sessionId = cleanSessionId,
+                binding = bound.binding,
+            ),
+        )
+        PmTeamContinueReceipt(
+            sessionId = body.sessionId.ifBlank { cleanSessionId },
+            turnId = body.turnId?.takeIf { it.isNotBlank() },
+            alreadyQueued = body.alreadyQueued,
+        )
+    }
 
     override suspend fun answerWorkRequest(
         sessionId: String,

@@ -242,7 +242,7 @@ object DeskRealtimeEventParser {
                             timestampEpochMs = timestampMs,
                         )
                     }
-                } else if (kind !in setOf("assistant_message", "agent_message", "user_message", "error", "user_question", "completion_check")) {
+                } else if (kind !in setOf("assistant_message", "agent_message", "user_message", "error", "user_question", "completion_check", "notice")) {
                     null
                 } else {
                     DeskRealtimeEvent.SessionUpdated(

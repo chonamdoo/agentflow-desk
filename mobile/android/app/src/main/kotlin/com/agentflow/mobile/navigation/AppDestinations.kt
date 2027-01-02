@@ -18,7 +18,11 @@ sealed interface AppDestination : NavKey {
 
     @Immutable
     @Serializable
-    data class Projects(val start: ProjectStart = ProjectStart.LIST) : AppDestination
+    data class Projects(
+        val start: ProjectStart = ProjectStart.LIST,
+        val projectId: String? = null,
+        val openPermissionTab: Boolean = false,
+    ) : AppDestination
 
     @Immutable
     @Serializable
@@ -132,7 +136,7 @@ enum class ProjectStart(val title: String) {
 }
 
 @Serializable
-enum class SettingsStart { INDEX, FLOW, CHANNELS }
+enum class SettingsStart { INDEX, FLOW, CHANNELS, ACCESS }
 
 enum class TopLevelTab(
     val destination: AppDestination,
