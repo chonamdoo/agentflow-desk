@@ -12,6 +12,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -62,6 +63,7 @@ internal fun NaraResponsiveNavPane(
     modifier: Modifier = Modifier,
     projectlessSessions: List<ProjectSessionSummary> = emptyList(),
     onNewChat: (() -> Unit)? = null,
+    onAddProject: (() -> Unit)? = null,
     onToggleSessionPin: ((ProjectSessionSummary, Boolean) -> Unit)? = null,
     pinEnabled: Boolean = true,
     updateNoticeLabel: String? = null,
@@ -114,7 +116,6 @@ internal fun NaraResponsiveNavPane(
             NaraRow(
                 title = TopLevelTab.HOME.labelKo,
                 selected = activeKey == AppDestination.Home,
-                leading = { Icon(DsIcons.TabBriefing, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd)) },
                 onClick = {
                     onSelectTab(TopLevelTab.HOME)
                     onCloseDrawer()
@@ -123,7 +124,6 @@ internal fun NaraResponsiveNavPane(
             NaraRow(
                 title = "새 대화",
                 selected = isNewChatActive,
-                leading = { Icon(DsIcons.Compose, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd)) },
                 onClick = {
                     if (onNewChat != null) {
                         onNewChat()
@@ -136,7 +136,6 @@ internal fun NaraResponsiveNavPane(
             NaraRow(
                 title = "검색",
                 selected = activeKey is AppDestination.Search,
-                leading = { Icon(DsIcons.Search, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd)) },
                 onClick = {
                     onOpenDestination(AppDestination.Search())
                     onCloseDrawer()
@@ -147,7 +146,6 @@ internal fun NaraResponsiveNavPane(
                 selected = activeKey == AppDestination.Approvals,
                 trailing = pendingConfirmCount.takeIf { it > 0 }?.toString(),
                 trailingIsWaitingCount = pendingConfirmCount > 0,
-                leading = { Icon(DsIcons.TabApprovals, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd)) },
                 onClick = {
                     onSelectTab(TopLevelTab.APPROVALS)
                     onCloseDrawer()
@@ -156,7 +154,6 @@ internal fun NaraResponsiveNavPane(
             NaraRow(
                 title = "봇",
                 selected = activeKey == AppDestination.Bots,
-                leading = { Icon(DsIcons.TabBots, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd)) },
                 onClick = {
                     onOpenDestination(AppDestination.Bots)
                     onCloseDrawer()
@@ -165,11 +162,33 @@ internal fun NaraResponsiveNavPane(
             NaraRow(
                 title = "프로젝트",
                 selected = activeKey is AppDestination.Projects && !isNewChatActive,
-                leading = { Icon(DsIcons.TabProjects, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd)) },
+                trailingContent = if (projects.isEmpty() && onAddProject != null) {
+                    {
+                        IconButton(
+                            onClick = {
+                                onAddProject()
+                                onCloseDrawer()
+                            },
+                            modifier = Modifier
+                                .size(NaraTouchMetrics.touchTarget)
+                                .testTag("nav-pane-add-project-btn"),
+                        ) {
+                            Icon(
+                                imageVector = DsIcons.Plus,
+                                contentDescription = "프로젝트 추가",
+                                tint = tokens.fg2,
+                                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                            )
+                        }
+                    }
+                } else {
+                    null
+                },
                 onClick = {
                     onSelectTab(TopLevelTab.PROJECTS)
                     onCloseDrawer()
                 },
+                modifier = Modifier.testTag("nav-pane-projects-row"),
             )
             val activeSessionId = (activeKey as? AppDestination.ProjectSession)?.sessionId
             if (pinnedEntries.isNotEmpty()) {
@@ -268,7 +287,6 @@ internal fun NaraResponsiveNavPane(
                 title = "알림",
                 trailing = unreadCount.takeIf { it > 0 }?.toString(),
                 trailingIsWaitingCount = unreadCount > 0,
-                leading = { Icon(DsIcons.Bell, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd)) },
                 onClick = {
                     onOpenDestination(AppDestination.Notifications)
                     onCloseDrawer()
@@ -276,7 +294,6 @@ internal fun NaraResponsiveNavPane(
             )
             NaraRow(
                 title = "사용량",
-                leading = { Icon(DsIcons.Operations, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd)) },
                 onClick = {
                     onOpenUsage()
                     onCloseDrawer()
@@ -299,7 +316,6 @@ internal fun NaraResponsiveNavPane(
             NaraRow(
                 title = "설정",
                 selected = activeKey is AppDestination.Settings,
-                leading = { Icon(DsIcons.Settings, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd)) },
                 trailingContent = settingsNotice?.let {
                     { NaraUpdateNoticeDot(testTag = "nav-pane-settings-update-dot") }
                 },

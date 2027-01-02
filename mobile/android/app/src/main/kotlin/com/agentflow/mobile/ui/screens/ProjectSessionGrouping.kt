@@ -440,7 +440,6 @@ internal fun SessionOverflowSheet(
         androidx.compose.runtime.LaunchedEffect(session.sessionId) { onDismiss() }
         return
     }
-    val tokens = AgentFlowTokens.colors
     NaraSheet(
         title = session.displayTitle.ifBlank { "대화" },
         sheetId = "session-overflow:${session.sessionId}",
@@ -453,14 +452,6 @@ internal fun SessionOverflowSheet(
             if (isPinEligible(session)) {
                 NaraRow(
                     title = if (session.isPinned) "고정 해제" else "고정",
-                    leading = {
-                        Icon(
-                            imageVector = if (session.isPinned) DsIcons.PinFilled else DsIcons.Pin,
-                            contentDescription = null,
-                            tint = tokens.fg2,
-                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
-                        )
-                    },
                     onClick = if (pinEnabled) {
                         {
                             onDismiss()
@@ -475,14 +466,6 @@ internal fun SessionOverflowSheet(
             if (onRename != null) {
                 NaraRow(
                     title = "이름 변경",
-                    leading = {
-                        Icon(
-                            imageVector = DsIcons.EditNote,
-                            contentDescription = null,
-                            tint = tokens.fg2,
-                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
-                        )
-                    },
                     onClick = {
                         onDismiss()
                         onRename()
@@ -492,14 +475,6 @@ internal fun SessionOverflowSheet(
             if (onArchive != null) {
                 NaraRow(
                     title = "보관",
-                    leading = {
-                        Icon(
-                            imageVector = DsIcons.Close,
-                            contentDescription = null,
-                            tint = tokens.fg2,
-                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
-                        )
-                    },
                     onClick = {
                         onDismiss()
                         onArchive()
