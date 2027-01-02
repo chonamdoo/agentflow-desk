@@ -143,7 +143,10 @@ function HandoffCurrentSession({ session, close }: { session: Session; close: ()
     <Row
       icon={<ArrowRightLeft />}
       label={t("palette.handoffSession")}
-      hint={actions.handoffBlocked ?? t("palette.handoffHint")}
+      hint={
+        actions.handoffBlocked ??
+        t(actions.handoffForkSupported ? "palette.handoffHint" : "palette.handoffInThreadHint")
+      }
       value="hand off this session handoff continue another provider switch"
       disabled={actions.handoffBlocked !== null}
       onSelect={() => {

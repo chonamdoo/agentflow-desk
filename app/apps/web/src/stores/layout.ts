@@ -6,6 +6,7 @@ import { shellMetrics } from "@/lib/shell-metrics";
 
 export type RightTab =
   | "work-tasks"
+  | "agents"
   | "schedules"
   | "diff"
   | "files"
@@ -19,6 +20,7 @@ export type RightTab =
 
 const PERSISTABLE_RIGHT_TABS: ReadonlySet<RightTab> = new Set([
   "work-tasks",
+  "agents",
   "schedules",
   "diff",
   "files",
@@ -98,6 +100,7 @@ interface LayoutState {
    * it at that item instead of the end.
    */
   childThread: { sessionId: string; threadId: string; focusItemId?: string } | null;
+  focusedWorkTask: { sessionId: string; taskId: string; seq: number } | null;
   selectedFile: { sessionId: string; path: string; seq: number } | null;
   fileFullScreen: boolean;
   sideChat: { parentSessionId: string; sessionId: string } | null;
@@ -130,6 +133,7 @@ interface LayoutState {
   autoOpenRightForSession: (sessionId: string) => void;
   restoreSavedRightForMirror: () => void;
   openRightTab: (tab: RightTab, sessionId?: string) => void;
+  openWorkTaskDetail: (sessionId: string, taskId: string) => void;
   openFileInPanel: (sessionId: string, path: string) => void;
   openChildThread: (sessionId: string, threadId: string, focusItemId?: string) => void;
   openSideChat: (parentSessionId: string, sessionId: string) => void;
@@ -149,6 +153,7 @@ export const useLayoutStore = create<LayoutState>()(
       rightWidth: null,
       rightTab: "diff",
       childThread: null,
+      focusedWorkTask: null,
       selectedFile: null,
       fileFullScreen: false,
       sideChat: null,
@@ -279,6 +284,7 @@ export const useLayoutStore = create<LayoutState>()(
           const targetSessionId = sessionId ?? s.activeRightSessionId ?? s.shellSessionId;
           return {
             rightTab: tab,
+            ...(tab !== "work-tasks" ? { focusedWorkTask: null } : {}),
             fileFullScreen: false,
             rightOpen: true,
             rightSheetOpen: true,
@@ -294,6 +300,18 @@ export const useLayoutStore = create<LayoutState>()(
           fileFullScreen: true,
           activeRightSessionId: sessionId,
           rightTab: "files",
+          rightOpen: true,
+          rightSheetOpen: true,
+          savedRightPanel: null,
+          rightTabSelectionSeq: s.rightTabSelectionSeq + 1,
+          rightTabSelectedForSessionId: sessionId,
+          pendingExternalRightTab: false,
+        })),
+      openWorkTaskDetail: (sessionId, taskId) =>
+        set((s) => ({
+          focusedWorkTask: { sessionId, taskId, seq: (s.focusedWorkTask?.seq ?? 0) + 1 },
+          activeRightSessionId: sessionId,
+          rightTab: "work-tasks",
           rightOpen: true,
           rightSheetOpen: true,
           savedRightPanel: null,
@@ -352,6 +370,7 @@ export const useLayoutStore = create<LayoutState>()(
       },
       partialize: ({
         childThread: _c,
+        focusedWorkTask: _fwt,
         selectedFile: _sf,
         fileFullScreen: _ffs,
         sideChat: _sc,

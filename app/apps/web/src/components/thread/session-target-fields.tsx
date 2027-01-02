@@ -1,6 +1,7 @@
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { useI18n } from "@/lib/i18n";
 import { useRecheckSetup } from "@/lib/queries";
 import { matchesCombo } from "@/lib/shortcuts";
 
@@ -31,13 +32,17 @@ export function SessionTargetFields({
   showRecheck,
   recheckCommand,
 }: SessionTargetFieldsProps) {
+  const { lang } = useI18n();
   const recheck = useRecheckSetup();
 
   return (
     <>
       <div className="flex flex-col gap-1.5">
         <Label htmlFor={id}>
-          {label} <span className="font-normal text-muted-foreground">Optional</span>
+          {label}{" "}
+          <span className="font-normal text-muted-foreground">
+            {lang === "ko" ? "선택" : "Optional"}
+          </span>
         </Label>
         <Textarea
           id={id}

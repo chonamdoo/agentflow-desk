@@ -28,6 +28,10 @@ import { unifiedConnectorsQuery } from "@/components/channels/unified-connectors
 import { usageKeys } from "@/components/usage/api";
 import { sessionArtifactsKey, sessionFlowKey } from "@/components/workbench/overview-api";
 import {
+  clearObservedSessionAgentsRevisions,
+  handleSessionAgentsWsUpdate,
+} from "@/components/workbench/session-agents-api";
+import {
   sessionWorkItemsHistoryKey,
   sessionWorkItemsKey,
 } from "@/components/workbench/work-items-api";
@@ -594,6 +598,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     clearMissedTranscriptState();
     setSnapshotHost(queryClient, null);
     clearPmWorkTasksClientState();
+    clearObservedSessionAgentsRevisions();
     clearPolicyScopeQueries();
     clearAccountRecoveryQueries();
     void queryClient.cancelQueries({ queryKey: ["auth", "status", "owner-settings"] });
@@ -603,6 +608,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     queryClient.removeQueries({ queryKey: ["session"] });
     queryClient.removeQueries({ queryKey: ["session-record"] });
     queryClient.removeQueries({ queryKey: ["pm-work-tasks"] });
+    queryClient.removeQueries({ queryKey: ["session-agents"] });
     queryClient.removeQueries({ queryKey: updatesKey });
     queryClient.removeQueries({ queryKey: ["about"] });
     queryClient.removeQueries({ queryKey: snapshotKey });
@@ -1567,6 +1573,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
             void queryClient.invalidateQueries({ queryKey: ["host", "status"] });
             void queryClient.invalidateQueries({ queryKey: ["pm-work-tasks"] });
             void queryClient.invalidateQueries({ queryKey: ["session-schedules"] });
+            void queryClient.invalidateQueries({ queryKey: ["session-agents"] });
           }
           break;
         }
@@ -1606,6 +1613,10 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         }
         case "session_schedules": {
           void queryClient.invalidateQueries({ queryKey: ["session-schedules", msg.sessionId] });
+          break;
+        }
+        case "session_agents": {
+          void handleSessionAgentsWsUpdate(queryClient, msg.sessionId, msg.revision);
           break;
         }
         case "events":

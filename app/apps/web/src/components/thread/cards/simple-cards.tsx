@@ -1,4 +1,5 @@
 import {
+  CONTEXT_HANDOFF_NOTICE_CODE,
   type ItemOf,
   type LoginToolId,
   type ProviderAccountsListResponse,
@@ -28,6 +29,11 @@ import {
   reportAccountUnavailable,
   useChatAccountUnavailableForTurn,
 } from "@/components/composer/account-unavailable";
+import {
+  ContextHandoffLine,
+  hopToHandoffStep,
+  parseContextHandoffNoticeData,
+} from "@/components/thread/context-handoff-line";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { effectiveAccountDisplayName, providerAccountsKey } from "@/lib/api/provider-accounts-api";
@@ -44,7 +50,13 @@ import {
   isDuplicateHostReauthError,
   offlineActionErrorMessage,
 } from "@/lib/offline-guard";
-import { useProjectArchived, useSession, useSetupStatus, useSnapshotData } from "@/lib/queries";
+import {
+  useCachedProviders,
+  useProjectArchived,
+  useSession,
+  useSetupStatus,
+  useSnapshotData,
+} from "@/lib/queries";
 import type { TranscriptState } from "@/lib/transcript/reducer";
 import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
@@ -224,6 +236,18 @@ const FULL_TEXT_NOTICES = new Set([
 /** Typed notices render as slim, quiet rows. */
 export function NoticeCard({ item }: { item: ItemOf<"notice"> }) {
   const { t } = useI18n();
+  const providers = useCachedProviders();
+  if (item.code === CONTEXT_HANDOFF_NOTICE_CODE) {
+    const parsedHandoff = parseContextHandoffNoticeData(item);
+    if (parsedHandoff) {
+      return (
+        <ContextHandoffLine
+          sources={parsedHandoff.sources.map((hop) => hopToHandoffStep(hop, providers))}
+          target={hopToHandoffStep(parsedHandoff.target, providers)}
+        />
+      );
+    }
+  }
   const unknown = item.code === UNKNOWN_ITEM_NOTICE ? unknownKindOf(item) : null;
   const code = unknown ?? item.code;
   const warn = item.level === "warning";

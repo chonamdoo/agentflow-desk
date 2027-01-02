@@ -61,6 +61,7 @@ import { cn } from "@/lib/utils";
 import { useResponsiveSnapshot, useVirtualViewport } from "@/lib/viewport";
 import { useComposerStore } from "@/stores/composer";
 import { draftsLocked, type SocketState, useConnectionStore } from "@/stores/connection";
+import { useLayoutStore } from "@/stores/layout";
 import { UnblockLink } from "./unblock-link";
 
 type ResultBucket = "succeeded" | "failed" | "deferred" | "missing";
@@ -1470,6 +1471,8 @@ function PmWorkTasksPanelEnabled({
   const [open, setOpen] = useState(true);
   const [filter, setFilter] = useState<PanelWorkTaskFilter>("all");
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
+  const [handledFocusSeq, setHandledFocusSeq] = useState(0);
+  const focusedWorkTask = useLayoutStore((s) => s.focusedWorkTask);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
   const [syncedSessionId, setSyncedSessionId] = useState(sessionId);
@@ -1482,6 +1485,15 @@ function PmWorkTasksPanelEnabled({
     setExpandedTaskId(null);
     setActionError(null);
     setBusyTaskId(null);
+  }
+  if (
+    focusedWorkTask &&
+    focusedWorkTask.sessionId === sessionId &&
+    focusedWorkTask.seq !== handledFocusSeq
+  ) {
+    setHandledFocusSeq(focusedWorkTask.seq);
+    setFilter("all");
+    setExpandedTaskId(focusedWorkTask.taskId);
   }
 
   const listQuery = useQuery({

@@ -21,6 +21,7 @@ import {
   LimitNotification,
   LimitResume,
   Session,
+  SessionContextHandoff,
   SessionMode,
   SessionStatus,
   Thread,
@@ -28,7 +29,7 @@ import {
 } from "./entities/session";
 import { ProjectExecutionBackend } from "./execution";
 import { UserInput } from "./input";
-import { FollowupsItem } from "./items";
+import { FollowupsItem, NoticeItem } from "./items";
 import { MaterialRef } from "./project-materials";
 import { AfScope, BrokenExecutable, ModelInfoList, RuntimeResponse } from "./provider";
 import { ProviderAccountId } from "./provider-accounts";
@@ -541,6 +542,22 @@ export type HandoffSessionRequest = z.infer<typeof HandoffSessionRequest>;
 /** `POST /api/sessions/:id/handoff` response: the new session (it starts in the background). */
 export const HandoffSessionResponse = z.object({ sessionId: Id });
 export type HandoffSessionResponse = z.infer<typeof HandoffSessionResponse>;
+
+export const ContextHandoffRequest = z.object({
+  provider: ProviderId,
+  model: z.string().trim().min(1).nullable().optional(),
+  accountId: ProviderAccountId.nullable().optional(),
+  effort: ReasoningEffort.nullable().optional(),
+  note: z.string().trim().min(1).max(HANDOFF_NOTE_MAX).optional(),
+});
+export type ContextHandoffRequest = z.infer<typeof ContextHandoffRequest>;
+
+export const ContextHandoffResponse = z.object({
+  session: Session,
+  contextHandoff: SessionContextHandoff,
+  item: NoticeItem,
+});
+export type ContextHandoffResponse = z.infer<typeof ContextHandoffResponse>;
 
 /** Longest focus a review request passes on ("What should it focus on?"). */
 export const REVIEW_FOCUS_MAX = 4_000;

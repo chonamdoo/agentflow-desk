@@ -27,17 +27,19 @@ import { isCapabilityAvailable } from "@/lib/capabilities";
 import { isReadOnlyChat, shownAutonomy } from "@/lib/fork-origin";
 import { t, useI18n } from "@/lib/i18n";
 import { useEnabledProviders, useSession, useSetupStatus, useSnapshotData } from "@/lib/queries";
-import { useHandoffBlocked, useHandoffSession } from "@/lib/session-actions";
+import {
+  contextHandoffErrorMessage,
+  useContextHandoffSession,
+  useHandoffSession,
+  useSessionHandoffState,
+} from "@/lib/session-actions";
+import { cn } from "@/lib/utils";
 import { useUiStore } from "@/stores/ui";
+import { ContextHandoffLine } from "./context-handoff-line";
 import { SessionTargetFields } from "./session-target-fields";
 
-/**
- * The provider and model a handoff starts with: the one asked for, else the first other
- * provider that can run (handing off is mostly about switching, often because this provider hit
- * its limit), else the session's own. Availability comes from the setup `checks`; before they
- * load every provider counts as ready. The same provider keeps the session's model and effort;
- * another starts from its defaults.
- */
+type HandoffMode = "in_thread" | "fork";
+
 export function initialHandoffChoice(
   session: Session,
   providers: readonly ProviderInfo[],
@@ -50,16 +52,15 @@ export function initialHandoffChoice(
       ?.id ??
     session.provider;
   return provider === session.provider
-    ? { provider, model: session.model, effort: session.effort }
-    : { provider, model: null, effort: null };
+    ? {
+        provider,
+        model: session.model,
+        effort: session.effort,
+        accountId: session.accountId ?? null,
+      }
+    : { provider, model: null, effort: null, accountId: null };
 }
 
-/**
- * Why `target` can't continue this session, or null when it can: it must be able to start
- * (`availability`, from the setup checks), and take this session's permissions (the server
- * refuses the same, §9): read-only needs native enforcement, and a session still planning needs
- * plan mode. Read from `ProviderCapabilities`, never the provider's name.
- */
 export function handoffTargetProblem(
   session: Session,
   target: ProviderInfo | undefined,
@@ -80,12 +81,9 @@ export function handoffTargetProblem(
   return null;
 }
 
-/**
- * "Hand off" (§9): continue a session in a new one, on any provider. Opened from the thread
- * header's ⋯ menu, the command palette or another provider's tile in the session's model
- * picker (`useUiStore().handoff`).
- */
 export function HandoffDialog() {
+  const { lang } = useI18n();
+  const isKo = lang === "ko";
   const target = useUiStore((s) => s.handoff);
   const setHandoff = useUiStore((s) => s.setHandoff);
   const session = useSession(target?.sessionId);
@@ -107,9 +105,14 @@ export function HandoffDialog() {
           <DialogContent className="sm:max-w-lg" data-testid="handoff-dialog">
             <DialogHeader>
               <DialogTitle className="flex items-center gap-2">
-                <ArrowRightLeft className="size-4 text-muted-foreground" /> Hand off this session
+                <ArrowRightLeft className="size-4 text-muted-foreground" />
+                {isKo ? "컨텍스트 인계" : "Hand off this session"}
               </DialogTitle>
-              <DialogDescription>Session handoff is currently unavailable.</DialogDescription>
+              <DialogDescription>
+                {isKo
+                  ? "이 서버에서는 컨텍스트 인계 기능을 사용할 수 없어요."
+                  : "Session handoff is currently unavailable."}
+              </DialogDescription>
             </DialogHeader>
           </DialogContent>
         ))}
@@ -126,24 +129,55 @@ function HandoffForm({
   asked: string | null;
   onDone: () => void;
 }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
+  const isKo = lang === "ko";
+  const locale = isKo ? "ko" : "en";
   const providers = useEnabledProviders();
   const checks = useSetupStatus({ staleTime: 60_000 }).data?.checks;
-  // Until the user picks, the default follows the setup checks as they arrive.
+  const { forkSupported, inThreadBlocked, forkBlocked } = useSessionHandoffState(session);
+  const [mode, setMode] = useState<HandoffMode>(() =>
+    !forkSupported || inThreadBlocked === null ? "in_thread" : "fork",
+  );
+  const effectiveMode: HandoffMode = forkSupported ? mode : "in_thread";
   const [picked, setPicked] = useState<ModelChoice | null>(null);
   const choice = picked ?? initialHandoffChoice(session, providers, asked, checks);
   const [note, setNote] = useState("");
+  const [inThreadFailure, setInThreadFailure] = useState<string | null>(null);
   const handoff = useHandoffSession(session);
-  const blocked = useHandoffBlocked(session);
+  const contextHandoff = useContextHandoffSession(session);
   const target = providers.find((p) => p.id === choice.provider);
   const name = target?.displayName ?? choice.provider;
   const availability = providerAvailability(choice.provider, checks);
-  const problem = blocked ?? handoffTargetProblem(session, target, availability);
-  const submit = () => {
+  const pending = effectiveMode === "in_thread" ? contextHandoff.isPending : handoff.isPending;
+  const modeBlocked = effectiveMode === "in_thread" ? inThreadBlocked : forkBlocked;
+  const problem = modeBlocked ?? handoffTargetProblem(session, target, availability);
+
+  const submitInThread = () => {
+    if (problem || contextHandoff.isPending) return;
+    setInThreadFailure(null);
+    contextHandoff.mutate(
+      {
+        provider: choice.provider,
+        ...(choice.model !== undefined ? { model: choice.model } : {}),
+        ...(choice.accountId !== undefined ? { accountId: choice.accountId } : {}),
+        ...(choice.effort !== undefined ? { effort: choice.effort } : {}),
+        ...(note.trim() ? { note: note.trim() } : {}),
+      },
+      {
+        onSuccess: onDone,
+        onError: (err) => {
+          setInThreadFailure(contextHandoffErrorMessage(err, locale));
+        },
+      },
+    );
+  };
+
+  const submitFork = () => {
     if (problem || handoff.isPending) return;
     handoff.mutate(
       {
         provider: choice.provider,
+        ...(choice.accountId ? { accountId: choice.accountId } : {}),
         ...(choice.model ? { model: choice.model } : {}),
         ...(choice.effort ? { effort: choice.effort } : {}),
         ...(note.trim() ? { note: note.trim() } : {}),
@@ -152,57 +186,152 @@ function HandoffForm({
     );
   };
 
+  const submit = effectiveMode === "in_thread" ? submitInThread : submitFork;
+
   return (
-    <DialogContent className="sm:max-w-lg" data-testid="handoff-dialog">
+    <DialogContent className="gap-3 sm:max-w-lg sm:gap-4" data-testid="handoff-dialog">
       <DialogHeader>
         <DialogTitle className="flex items-center gap-2">
-          <ArrowRightLeft className="size-4 text-muted-foreground" /> Hand off this session
+          <ArrowRightLeft className="size-4 text-muted-foreground" />
+          {isKo ? "컨텍스트 인계" : "Hand off this session"}
         </DialogTitle>
         <DialogDescription>
-          Continue the work in a new session, on any provider. It starts from this session's code (a
-          new branch with its uncommitted changes) and a brief of what was done. The conversation
-          itself isn't copied, and this session stays as it is.
+          {effectiveMode === "in_thread"
+            ? isKo
+              ? "같은 대화 안에서 제공자·모델·계정을 바꾸고 대화 문맥을 이어갑니다. 지금까지의 대화와 초안은 그대로 유지됩니다."
+              : "Switch provider, model, or account inside this same conversation while carrying the context forward."
+            : isKo
+              ? "현재 코드와 요약 브리프를 들고 다른 제공자의 새 대화로 분기합니다. 원래 대화는 그대로 남습니다."
+              : "Continue the work in a new session, on any provider. It starts from this session's code and a brief of what was done."}
         </DialogDescription>
       </DialogHeader>
-      <div className="flex flex-col gap-4">
+      <div className="flex flex-col gap-3 sm:gap-4">
+        {forkSupported ? (
+          <div
+            role="tablist"
+            aria-label={isKo ? "인계 방식" : "Handoff mode"}
+            className="grid grid-cols-2 gap-1 rounded-[var(--r-md)] bg-[var(--s2)] p-1"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveMode === "in_thread"}
+              data-testid="handoff-mode-in-thread"
+              disabled={pending}
+              onClick={() => {
+                setMode("in_thread");
+                setInThreadFailure(null);
+              }}
+              className={cn(
+                "nara-focus-inset rounded-[var(--r-sm)] px-2.5 py-1.5 text-[length:var(--t-2xs)] font-medium transition-colors",
+                effectiveMode === "in_thread"
+                  ? "bg-[var(--paper,var(--background))] text-[var(--fg)] shadow-xs"
+                  : "text-[var(--fg3)] hover:text-[var(--fg)]",
+              )}
+            >
+              {isKo ? "같은 대화에서 인계" : "In this conversation"}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveMode === "fork"}
+              data-testid="handoff-mode-fork"
+              disabled={pending}
+              onClick={() => {
+                setMode("fork");
+                setInThreadFailure(null);
+              }}
+              className={cn(
+                "nara-focus-inset rounded-[var(--r-sm)] px-2.5 py-1.5 text-[length:var(--t-2xs)] font-medium transition-colors",
+                effectiveMode === "fork"
+                  ? "bg-[var(--paper,var(--background))] text-[var(--fg)] shadow-xs"
+                  : "text-[var(--fg3)] hover:text-[var(--fg)]",
+              )}
+            >
+              {isKo ? "새 대화로 분기 인계" : "New forked session"}
+            </button>
+          </div>
+        ) : null}
+
         <div className="flex flex-col gap-1.5">
-          <Label>Continue with</Label>
+          <Label>{isKo ? "이어 받을 제공자 · 모델" : "Continue with"}</Label>
           <div className="w-fit rounded-lg border border-border px-1 py-0.5">
             <ModelPicker
               providers={providers}
+              trackAccountSelection
               value={choice}
-              onChange={setPicked}
-              disabled={handoff.isPending}
+              onChange={(next) => {
+                setPicked(next);
+                setInThreadFailure(null);
+              }}
+              disabled={pending}
             />
           </div>
         </div>
         <SessionTargetFields
           id="handoff-note"
-          label="What should it do next?"
+          label={isKo ? "이어 받을 때 전달할 메모" : "What should it do next?"}
           value={note}
           maxLength={HANDOFF_NOTE_MAX}
-          placeholder="Continue where it left off"
-          disabled={handoff.isPending}
-          onChange={setNote}
+          placeholder={
+            isKo ? "다음 차례에 바로 이어서 할 일이나 주의사항" : "Continue where it left off"
+          }
+          disabled={pending}
+          onChange={(val) => {
+            setNote(val);
+            setInThreadFailure(null);
+          }}
           onSubmit={submit}
           problem={problem}
-          showRecheck={Boolean(target && !blocked && !availability.ready)}
+          showRecheck={Boolean(target && !modeBlocked && !availability.ready)}
           recheckCommand={availability.command}
         />
-        {handoff.isPending && (
+        {effectiveMode === "in_thread" && inThreadFailure ? (
+          <ContextHandoffLine
+            sources={[]}
+            target={{ provider: choice.provider, label: choice.model?.trim() || name }}
+            failed
+            failureTitle={
+              isKo
+                ? `${choice.model?.trim() || name}로 컨텍스트를 인계하지 못했어요.`
+                : `Couldn't hand off context to ${choice.model?.trim() || name}.`
+            }
+            failureDetail={inThreadFailure}
+            onCancel={() => {
+              setInThreadFailure(null);
+              onDone();
+            }}
+            onRetry={submitInThread}
+          />
+        ) : null}
+        {pending && (
           <p className="flex items-center gap-1.5 text-xs text-muted-foreground" role="status">
             <Loader2 className="size-3.5 animate-spin" aria-hidden />
-            Writing the handoff brief… This can take a few seconds.
+            {effectiveMode === "in_thread"
+              ? isKo
+                ? "같은 대화에서 컨텍스트 인계를 준비하고 있어요…"
+                : "Preparing in-thread context handoff…"
+              : "Writing the handoff brief… This can take a few seconds."}
           </p>
         )}
       </div>
-      <DialogFooter>
+      <DialogFooter className="pt-2 sm:pt-4">
         <Button variant="ghost" onClick={onDone}>
           {t("ambient.cancel")}
         </Button>
-        <Button onClick={submit} disabled={problem !== null || handoff.isPending}>
-          {handoff.isPending && <Loader2 className="animate-spin" aria-hidden />}
-          Continue in new {name} session
+        <Button
+          data-testid="handoff-submit-btn"
+          onClick={submit}
+          disabled={problem !== null || pending}
+        >
+          {pending && <Loader2 className="animate-spin" aria-hidden />}
+          {effectiveMode === "in_thread"
+            ? isKo
+              ? `${name}로 컨텍스트 인계`
+              : `Hand off to ${name}`
+            : isKo
+              ? `새 ${name} 대화로 분기`
+              : `Continue in new ${name} session`}
         </Button>
       </DialogFooter>
     </DialogContent>

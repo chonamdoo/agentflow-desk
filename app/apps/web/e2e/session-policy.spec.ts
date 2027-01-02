@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { COMPOSER_EDITOR_SELECTOR, expectComposerValue } from "./support/composer";
+import { startProxiedServer } from "./support/proxied-server";
 import { startE2eServer } from "./support/server";
 
 test("blocked discovered default stays visible and a policy change preserves the draft", async ({
@@ -721,6 +722,482 @@ test("real-server thread schedules draft confirm, WS session_schedules live upda
       await page.keyboard.press("Escape");
       await row.hover();
       await page.screenshot({ path: `${shotDir}/04-desktop-pin-light.png` });
+    }
+  } finally {
+    await server.stop();
+  }
+});
+
+test("#5290 (#5272) multi-hop in-thread context handoff A,B,C->D, newline note, secret_detected retry, mobile:readonly 403, and legacy fork tab against real server", async ({
+  page,
+  browser,
+}, testInfo) => {
+  test.setTimeout(150_000);
+  const promptLog = testInfo.outputPath("b5-handoff-prompts.txt");
+  writeFileSync(promptLog, "");
+  const server = await startProxiedServer({
+    env: (base, env) => {
+      const binDir = join(base, "b5-providers");
+      mkdirSync(binDir, { recursive: true });
+      const codexBin = join(binDir, "codex");
+      const claudeBin = join(binDir, "claude");
+      const codexScript = [
+        `#!${process.execPath}`,
+        'const { appendFileSync, readFileSync } = require("node:fs");',
+        "const args = process.argv.slice(2);",
+        'if (args[0] === "--version") { console.log("codex-cli 0.99.0"); process.exit(0); }',
+        'if (args[0] === "login" && args[1] === "status") { console.log("Logged in using ChatGPT"); process.exit(0); }',
+        'if (args[0] === "app-server") {',
+        '  const rl = require("node:readline").createInterface({ input: process.stdin });',
+        '  rl.on("line", (line) => {',
+        '    if (line.includes(\'"method":"initialize"\')) console.log(JSON.stringify({ id: 1, result: {} }));',
+        '    else if (line.includes(\'"method":"account/read"\')) console.log(JSON.stringify({ id: 42, result: { account: { type: "chatgpt", planType: "plus" } } }));',
+        '    else if (line.includes(\'"method":"model/list"\')) { console.log(JSON.stringify({ id: 2, result: { data: [{ model: "gpt-5.4", isDefault: true }, { model: "gpt-5.4-mini" }] } })); process.exit(0); }',
+        "    else console.log(JSON.stringify({ id: 3, result: {} }));",
+        "  });",
+        "} else {",
+        '  const stdin = readFileSync(0, "utf8");',
+        `  appendFileSync(${JSON.stringify(promptLog)}, "CODEX:" + JSON.stringify({ args, stdin }) + "\\n");`,
+        '  console.log(JSON.stringify({ type: "thread.started", thread_id: "b5-codex-thread" }));',
+        '  console.log(JSON.stringify({ type: "item.completed", item: { id: "m-codex", type: "agent_message", text: "codex-handoff-ok" } }));',
+        '  console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 5, output_tokens: 5 } }));',
+        "}",
+      ].join("\n");
+      const claudeScript = [
+        `#!${process.execPath}`,
+        'const { appendFileSync, readFileSync } = require("node:fs");',
+        "const args = process.argv.slice(2);",
+        'if (args[0] === "--version") { console.log("2.1.353 (Claude Code)"); process.exit(0); }',
+        'if (args[0] === "auth" && args[1] === "status") { console.log(JSON.stringify({ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty", apiKeySource: "none", subscriptionType: "max" })); process.exit(0); }',
+        'if (args.includes("--input-format")) {',
+        '  const rl = require("node:readline").createInterface({ input: process.stdin });',
+        '  rl.on("line", () => {',
+        '    console.log(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: "req_1", response: { models: [{ value: "claude-sonnet-4-5", displayName: "Claude Sonnet 4.5", supportedEffortLevels: ["high"] }] } } }));',
+        "    process.exit(0);",
+        "  });",
+        "} else {",
+        '  const pIdx = args.indexOf("-p");',
+        '  const nextArg = pIdx >= 0 ? (args[pIdx + 1] ?? "") : "";',
+        '  const prompt = !nextArg || nextArg.startsWith("--") ? readFileSync(0, "utf8") : nextArg;',
+        `  appendFileSync(${JSON.stringify(promptLog)}, "CLAUDE:" + JSON.stringify({ args, prompt }) + "\\n");`,
+        '  console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "b5-claude-sess" }));',
+        '  console.log(JSON.stringify({ type: "assistant", message: { id: "m-claude", content: [{ type: "text", text: "claude-handoff-ok" }] } }));',
+        '  console.log(JSON.stringify({ type: "result", subtype: "success", session_id: "b5-claude-sess", result: "claude-handoff-ok" }));',
+        "}",
+      ].join("\n");
+      const unifiedBin = join(binDir, "provider-stub");
+      const unifiedScript = [
+        `#!${process.execPath}`,
+        'const { appendFileSync, readFileSync } = require("node:fs");',
+        "const args = process.argv.slice(2);",
+        'if (args.includes("exec") || args[0] === "app-server" || (args[0] === "login" && args[1] === "status")) {',
+        '  if (args[0] === "login" && args[1] === "status") { console.log("Logged in using ChatGPT"); process.exit(0); }',
+        '  if (args[0] === "app-server") {',
+        '    const rl = require("node:readline").createInterface({ input: process.stdin });',
+        '    rl.on("line", (line) => {',
+        '      if (line.includes(\'"method":"initialize"\')) console.log(JSON.stringify({ id: 1, result: {} }));',
+        '      else if (line.includes(\'"method":"account/read"\')) console.log(JSON.stringify({ id: 42, result: { account: { type: "chatgpt", planType: "plus" } } }));',
+        '      else if (line.includes(\'"method":"model/list"\')) { console.log(JSON.stringify({ id: 2, result: { data: [{ model: "gpt-5.4", isDefault: true }, { model: "gpt-5.4-mini" }] } })); process.exit(0); }',
+        "      else console.log(JSON.stringify({ id: 3, result: {} }));",
+        "    });",
+        "  } else {",
+        '    const stdin = readFileSync(0, "utf8");',
+        `    appendFileSync(${JSON.stringify(promptLog)}, "CODEX:" + JSON.stringify({ args, stdin }) + "\\n");`,
+        '    console.log(JSON.stringify({ type: "thread.started", thread_id: "b5-codex-thread" }));',
+        '    console.log(JSON.stringify({ type: "item.completed", item: { id: "m-codex", type: "agent_message", text: "codex-handoff-ok" } }));',
+        '    console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 5, output_tokens: 5 } }));',
+        "  }",
+        "} else {",
+        '  if (args[0] === "--version") { console.log("2.1.353 (Claude Code)"); process.exit(0); }',
+        '  if (args[0] === "auth" && args[1] === "status") { console.log(JSON.stringify({ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty", apiKeySource: "none", subscriptionType: "max" })); process.exit(0); }',
+        '  if (args.includes("--input-format")) {',
+        '    const rl = require("node:readline").createInterface({ input: process.stdin });',
+        '    rl.on("line", () => {',
+        '      console.log(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: "req_1", response: { models: [{ value: "claude-sonnet-4-5", displayName: "Claude Sonnet 4.5", supportedEffortLevels: ["high"] }] } } }));',
+        "      process.exit(0);",
+        "    });",
+        "  } else {",
+        '    const pIdx = args.indexOf("-p");',
+        '    const nextArg = pIdx >= 0 ? (args[pIdx + 1] ?? "") : "";',
+        '    const prompt = !nextArg || nextArg.startsWith("--") ? readFileSync(0, "utf8") : nextArg;',
+        `    appendFileSync(${JSON.stringify(promptLog)}, "CLAUDE:" + JSON.stringify({ args, prompt }) + "\\n");`,
+        '    console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "b5-claude-sess" }));',
+        '    console.log(JSON.stringify({ type: "assistant", message: { id: "m-claude", content: [{ type: "text", text: "claude-handoff-ok" }] } }));',
+        '    console.log(JSON.stringify({ type: "result", subtype: "success", session_id: "b5-claude-sess", result: "claude-handoff-ok" }));',
+        "  }",
+        "}",
+      ].join("\n");
+      writeFileSync(codexBin, `${codexScript}\n`, { mode: 0o755 });
+      writeFileSync(claudeBin, `${claudeScript}\n`, { mode: 0o755 });
+      writeFileSync(unifiedBin, `${unifiedScript}\n`, { mode: 0o755 });
+      return {
+        ...env,
+        PATH: `${binDir}:${env.PATH}`,
+        AFDESK_TEST_PROVIDER_BIN: unifiedBin,
+        AFDESK_TEST_DISCOVERY_BIN_CODEX: codexBin,
+        AFDESK_TEST_DISCOVERY_BIN_CLAUDE: claudeBin,
+        AFDESK_TEST_DISCOVERY_BIN_AGY: join(base, "absent-agy"),
+      };
+    },
+  });
+  const auth = { authorization: `Bearer ${server.token}` };
+  const api = async <T>(method: string, path: string, body?: unknown): Promise<T> => {
+    const res = await page.request.fetch(`${server.url}/api${path}`, {
+      method,
+      headers: auth,
+      data: body,
+    });
+    const text = await res.text();
+    expect(res.ok(), `${method} ${path} ${res.status()}: ${text}`).toBe(true);
+    return JSON.parse(text) as T;
+  };
+  const readBodyLuminance = () =>
+    page.evaluate(() => {
+      const bg = window.getComputedStyle(document.body).backgroundColor;
+      const match = bg.match(/\d+/g);
+      if (!match || match.length < 3) return { bg, lum: -1 };
+      const [r, g, b] = match.slice(0, 3).map(Number);
+      return { bg, lum: Math.round(((r ?? 0) + (g ?? 0) + (b ?? 0)) / 3) };
+    });
+  const applyTheme = async (theme: "light" | "dark") => {
+    await api("PATCH", "/settings", { appearance: { theme, language: "ko" } });
+    await expect
+      .poll(async () => {
+        const { lum } = await readBodyLuminance();
+        return theme === "dark" ? lum >= 0 && lum < 80 : lum > 180;
+      })
+      .toBe(true);
+  };
+  try {
+    await api("POST", "/setup/complete", {});
+    await api("PATCH", "/settings", { appearance: { theme: "light", language: "ko" } });
+    const snap = await api<{ capabilities?: { items?: Record<string, { state?: string }> } }>(
+      "GET",
+      "/snapshot",
+    );
+    expect(snap.capabilities?.items?.["sessions.handoff"]?.state).toBe("available");
+
+    const { project } = await api<{ project: { id: string } }>("POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+    const started = await api<{ session?: { id: string }; sessionId?: string }>(
+      "POST",
+      "/sessions",
+      {
+        projectId: project.id,
+        provider: "codex",
+        model: "gpt-5.4",
+        role: "agent",
+        purpose: "Batch5 다중 인계",
+        input: { text: "인계 시작" },
+      },
+    );
+    const sid = started.session?.id ?? started.sessionId ?? "";
+    expect(sid).toBeTruthy();
+    await expect
+      .poll(
+        async () =>
+          (await api<{ session: { status: string } }>("GET", `/sessions/${sid}`)).session.status,
+        {
+          timeout: 20_000,
+        },
+      )
+      .toBe("idle");
+
+    const hop1 = await api<{
+      session: { id: string; provider: string; model: string | null };
+      contextHandoff: { seqIndex: number; sources: unknown[] };
+    }>("POST", `/sessions/${sid}/context-handoff`, {
+      provider: "codex",
+      model: "gpt-5.4-mini",
+    });
+    expect(hop1.session.id).toBe(sid);
+    expect(hop1.contextHandoff.seqIndex).toBe(1);
+    expect(hop1.contextHandoff.sources).toHaveLength(1);
+
+    const hop2 = await api<{
+      session: { id: string; provider: string; model: string | null };
+      contextHandoff: { seqIndex: number; sources: unknown[] };
+    }>("POST", `/sessions/${sid}/context-handoff`, {
+      provider: "claude",
+      model: "claude-sonnet-4-5",
+    });
+    expect(hop2.session.id).toBe(sid);
+    expect(hop2.contextHandoff.seqIndex).toBe(2);
+    expect(hop2.contextHandoff.sources).toHaveLength(2);
+
+    const overLimitRes = await page.request.post(
+      `${server.url}/api/sessions/${sid}/context-handoff`,
+      {
+        headers: auth,
+        data: {
+          provider: "codex",
+          model: "gpt-5.4",
+          note: "a".repeat(4_001),
+        },
+      },
+    );
+    expect(overLimitRes.status()).toBe(400);
+
+    await page.goto(server.launchUrl);
+    await page.waitForURL((url) => !url.searchParams.has("token"));
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await applyTheme("light");
+    await page.goto(`${server.url}/sessions/${sid}`);
+
+    await page.getByRole("button", { name: "더보기" }).click();
+    await page.getByRole("menuitem", { name: /인계/ }).click();
+
+    const dialog = page.getByTestId("handoff-dialog");
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByTestId("handoff-mode-in-thread")).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await expect(dialog.getByTestId("handoff-mode-fork")).toBeVisible();
+
+    const noteField = dialog.locator("#handoff-note");
+    await expect(noteField).toHaveAttribute("maxlength", "4000");
+
+    const syntheticSecret = ["sk", "ant", "api03", "TestSecretValue1234567890abcdefghij"].join("-");
+    await noteField.fill(`token=${syntheticSecret}`);
+    const secretRespPromise = page.waitForResponse(
+      (r) =>
+        new URL(r.url()).pathname === `/api/sessions/${sid}/context-handoff` &&
+        r.request().method() === "POST",
+    );
+    await dialog.getByTestId("handoff-submit-btn").click();
+    const secretResp = await secretRespPromise;
+    expect(secretResp.status()).toBe(400);
+    const secretBody = (await secretResp.json()) as { error?: { code?: string } };
+    expect(secretBody.error?.code).toBe("secret_detected");
+
+    const failedBanner = dialog.locator(
+      '[data-testid="context-handoff-line"][data-state="failed"]',
+    );
+    await expect(failedBanner).toBeVisible();
+    await expect(failedBanner).toContainText("비밀 값");
+    await expect(failedBanner.getByTestId("context-handoff-cancel")).toBeVisible();
+    await expect(failedBanner.getByTestId("context-handoff-retry")).toBeVisible();
+
+    const shotDir = process.env.AF_B5_SCREENSHOT_DIR;
+    if (shotDir) {
+      mkdirSync(shotDir, { recursive: true });
+      for (const [width, height, label] of [
+        [1280, 800, "1280x800"],
+        [320, 640, "320x640"],
+      ] as const) {
+        await page.setViewportSize({ width, height });
+        for (const theme of ["light", "dark"] as const) {
+          await applyTheme(theme);
+          await expect(failedBanner).toBeVisible();
+          expect(
+            await page.evaluate(
+              () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+            ),
+          ).toBe(true);
+          await page.screenshot({
+            path: join(shotDir, `b5-handoff-error-${label}-${theme}.png`),
+            animations: "disabled",
+          });
+        }
+      }
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await applyTheme("light");
+    }
+
+    const retrySecretPromise = page.waitForResponse(
+      (r) =>
+        new URL(r.url()).pathname === `/api/sessions/${sid}/context-handoff` &&
+        r.request().method() === "POST",
+    );
+    await failedBanner.getByTestId("context-handoff-retry").click();
+    const retrySecretResp = await retrySecretPromise;
+    expect(retrySecretResp.status()).toBe(400);
+    await expect(failedBanner).toBeVisible();
+
+    const multilineNote = "1단계 확인 완료\n2단계 테스트 계속 진행";
+    await noteField.fill(multilineNote);
+    await expect(failedBanner).toHaveCount(0);
+    const okRespPromise = page.waitForResponse(
+      (r) =>
+        new URL(r.url()).pathname === `/api/sessions/${sid}/context-handoff` &&
+        r.request().method() === "POST",
+    );
+    await dialog.getByTestId("handoff-submit-btn").click();
+    const okResp = await okRespPromise;
+    expect(okResp.status()).toBe(200);
+    await expect(dialog).toBeHidden();
+    expect(page.url()).toContain(`/sessions/${sid}`);
+
+    const handoffLines = page.getByTestId("context-handoff-line");
+    await expect(handoffLines.last()).toBeVisible();
+    const lastLineSteps = handoffLines.last().getByTestId("context-handoff-step");
+    await expect(lastLineSteps).toHaveCount(4);
+    await expect(lastLineSteps.nth(0)).toContainText("gpt-5.4");
+    await expect(lastLineSteps.nth(1)).toContainText("gpt-5.4-mini");
+    await expect(lastLineSteps.nth(2)).toContainText("claude-sonnet-4-5");
+    await expect(lastLineSteps.nth(3)).toContainText(/Codex|gpt-5\.4/);
+
+    await page.reload();
+    await expect(
+      page.getByTestId("context-handoff-line").last().getByTestId("context-handoff-step"),
+    ).toHaveCount(4);
+
+    if (shotDir) {
+      for (const [width, height, label] of [
+        [1280, 800, "1280x800"],
+        [320, 640, "320x640"],
+      ] as const) {
+        await page.setViewportSize({ width, height });
+        for (const theme of ["light", "dark"] as const) {
+          await applyTheme(theme);
+          await expect(handoffLines.last()).toBeVisible();
+          expect(
+            await page.evaluate(
+              () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+            ),
+          ).toBe(true);
+          await page.screenshot({
+            path: join(shotDir, `b5-handoff-${label}-${theme}.png`),
+            animations: "disabled",
+          });
+        }
+      }
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await applyTheme("light");
+    }
+
+    await api("POST", `/sessions/${sid}/messages`, { text: "인계 메모 확인" });
+    await expect
+      .poll(
+        async () =>
+          (await api<{ session: { status: string } }>("GET", `/sessions/${sid}`)).session.status,
+        {
+          timeout: 20_000,
+        },
+      )
+      .toBe("idle");
+    const logged = readFileSync(promptLog, "utf8");
+    expect(logged).toContain("[Context Handoff Note]");
+    expect(logged).toContain("1단계 확인 완료");
+    expect(logged).toContain("2단계 테스트 계속 진행");
+
+    const { code } = await api<{ code: string }>("POST", "/network/mobile-pair", {
+      scope: "mobile:readonly",
+      allowLoopback: true,
+    });
+    const paired = await api<{ sessionToken: string; scope: string; boundHost: string }>(
+      "POST",
+      "/auth/pair/exchange",
+      {
+        code,
+        deviceName: "b5-readonly",
+        scope: "mobile:readonly",
+      },
+    );
+    expect(paired.scope).toBe("mobile:readonly");
+    const roHandoffRes = await fetch(
+      `http://${paired.boundHost}/api/sessions/${sid}/context-handoff`,
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${paired.sessionToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ provider: "claude", model: "claude-sonnet-4-5" }),
+      },
+    );
+    expect(roHandoffRes.status).toBe(403);
+    const roHandoffJson = (await roHandoffRes.json()) as { error?: { code?: string } };
+    expect(["forbidden", "readonly_forbidden"]).toContain(roHandoffJson.error?.code);
+
+    const roSessionRes = await fetch(`http://${paired.boundHost}/api/sessions/${sid}`, {
+      headers: { authorization: `Bearer ${paired.sessionToken}` },
+    });
+    expect(roSessionRes.ok).toBe(true);
+    const roSessionJson = (await roSessionRes.json()) as {
+      session: {
+        contextHandoff?: {
+          sources: Array<{ accountDisplayName?: string }>;
+          target: { accountDisplayName?: string };
+        };
+      };
+    };
+    expect(roSessionJson.session.contextHandoff?.sources.length).toBe(3);
+    for (const hop of [
+      ...(roSessionJson.session.contextHandoff?.sources ?? []),
+      ...(roSessionJson.session.contextHandoff?.target
+        ? [roSessionJson.session.contextHandoff.target]
+        : []),
+    ]) {
+      expect(hop.accountDisplayName).toBeUndefined();
+    }
+
+    const roContext = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
+      extraHTTPHeaders: { authorization: `Bearer ${paired.sessionToken}` },
+    });
+    try {
+      const roPage = await roContext.newPage();
+      await roPage.goto(`http://${paired.boundHost}/sessions/${sid}`, {
+        waitUntil: "networkidle",
+      });
+      await roPage.getByRole("button", { name: "더보기" }).click();
+      const roHandoffMenuItem = roPage.getByRole("menuitem", { name: /인계/ });
+      await expect(roHandoffMenuItem).toBeVisible();
+      await expect(roHandoffMenuItem).toHaveAttribute("aria-disabled", "true");
+    } finally {
+      await roContext.close();
+    }
+
+    await page.getByRole("button", { name: "더보기" }).click();
+    await page.getByRole("menuitem", { name: /인계/ }).click();
+    const forkDialog = page.getByTestId("handoff-dialog");
+    await expect(forkDialog).toBeVisible();
+    await forkDialog.getByTestId("handoff-mode-fork").click();
+    await expect(forkDialog.getByTestId("handoff-mode-fork")).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    const forkRespPromise = page.waitForResponse(
+      (r) =>
+        new URL(r.url()).pathname === `/api/sessions/${sid}/handoff` &&
+        r.request().method() === "POST",
+    );
+    await forkDialog.getByTestId("handoff-submit-btn").click();
+    const forkResp = await forkRespPromise;
+    expect(forkResp.status()).toBe(200);
+    const forkJson = (await forkResp.json()) as { sessionId: string };
+    expect(forkJson.sessionId).toBeTruthy();
+    expect(forkJson.sessionId).not.toBe(sid);
+    await expect(forkDialog).toBeHidden();
+    await expect(page).toHaveURL(new RegExp(`/sessions/${forkJson.sessionId}`));
+
+    const clearHandoffCap = server.onPageRequest("/api/snapshot", async (ctx) => {
+      const upstream = await ctx.forward();
+      const body = upstream.json<{
+        capabilities?: { items?: Record<string, unknown> };
+      }>();
+      const items = { ...(body.capabilities?.items ?? {}) };
+      delete items["sessions.handoff"];
+      return {
+        status: upstream.status,
+        json: {
+          ...body,
+          capabilities: {
+            ...(body.capabilities ?? { schema: 1 }),
+            items,
+          },
+        },
+      };
+    });
+    try {
+      await page.goto(`${server.url}/sessions/${sid}`, { waitUntil: "networkidle" });
+      await page.getByRole("button", { name: "더보기" }).click();
+      await expect(page.getByRole("menuitem", { name: /인계/ })).toHaveCount(0);
+    } finally {
+      clearHandoffCap();
     }
   } finally {
     await server.stop();

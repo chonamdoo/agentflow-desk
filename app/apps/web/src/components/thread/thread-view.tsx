@@ -102,7 +102,11 @@ import { useLiveSurfaceStore } from "@/stores/live-surface";
 import { useNewSessionStore } from "@/stores/new-session";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { useUiStore } from "@/stores/ui";
-import { ContextHandoffLine, deriveSessionHandoffSteps } from "./context-handoff-line";
+import {
+  ContextHandoffLine,
+  deriveSessionHandoffSteps,
+  parseContextHandoffNoticeData,
+} from "./context-handoff-line";
 import { FailoverTimelineLine } from "./failover-timeline-line";
 import { FirstMessage } from "./first-message";
 import { McpNotice } from "./mcp-notice";
@@ -703,6 +707,18 @@ export function ThreadView({
       toast.error(errMsg, { id: context?.toastId });
     },
   });
+  const hasInlineContextHandoff = useMemo(() => {
+    const targetSeq = session?.contextHandoff?.seqIndex;
+    if (!targetSeq || !visibleTranscript || !threadId) return false;
+    const ids = visibleTranscript.threads[threadId]?.itemIds ?? [];
+    for (const id of ids) {
+      const item = visibleTranscript.items[id]?.item;
+      if (item?.kind !== "notice") continue;
+      const parsed = parseContextHandoffNoticeData(item);
+      if (parsed && parsed.seqIndex === targetSeq) return true;
+    }
+    return false;
+  }, [session?.contextHandoff?.seqIndex, visibleTranscript, threadId]);
 
   const activeRespondQuestion =
     pendingQuestion && !closedRequestIds.has(pendingQuestion.requestId) ? pendingQuestion : null;
@@ -1137,7 +1153,7 @@ export function ThreadView({
         className="flex min-h-0 flex-1 flex-col"
       >
         {belowHeader}
-        {handoffSteps.length >= 2 && (
+        {handoffSteps.length >= 2 && !hasInlineContextHandoff && (
           <div className="mx-auto w-full max-w-[680px] shrink-0 px-6 pt-2 max-md:px-4">
             <ContextHandoffLine sources={handoffSteps} />
           </div>

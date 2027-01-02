@@ -28,8 +28,9 @@ export function ChildThreadPanel({
   const live = useTranscriptsStore((s) => s.byId[sessionId]);
   const rootItem = useRouterState({ select: (s) => s.location.search.item });
   const item = typeof rootItem === "string" ? rootItem : undefined;
-  const focused = useFocusedTranscript(sessionId, item);
-  const history = item && !hasLoadedRootTurn(live, item) ? focused : undefined;
+  const lookupItem = item ?? focusItemId;
+  const focused = useFocusedTranscript(sessionId, lookupItem);
+  const history = lookupItem && !hasLoadedRootTurn(live, lookupItem) ? focused : undefined;
   const transcript = history?.threads[threadId] ? history : live;
   const thread = transcript?.threads[threadId];
   const parentItem =

@@ -10,6 +10,7 @@ import {
   ChangeLimitResumeRequest,
   CloneProjectResponse,
   CompactSessionResponse,
+  ContextHandoffResponse,
   type CreateEmptyProjectRequest,
   CreateEmptyProjectResponse,
   CreateProjectResponse,
@@ -689,6 +690,8 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       post(`/sessions/${enc(id)}/fork-confirm`, req, (v) => ForkSessionResponse.parse(v)),
     handoffSession: (id, req) =>
       post(`/sessions/${enc(id)}/handoff`, req, (v) => HandoffSessionResponse.parse(v)),
+    contextHandoffSession: (id, req) =>
+      post(`/sessions/${enc(id)}/context-handoff`, req, (v) => ContextHandoffResponse.parse(v)),
     reviewSession: (id, req) =>
       post(`/sessions/${enc(id)}/review`, req, (v) => ReviewSessionResponse.parse(v)),
     startSideChat: (id, req) =>
