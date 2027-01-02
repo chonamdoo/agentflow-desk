@@ -184,23 +184,15 @@ fn parse_input_tokens_details(
         ttl_12h: 0,
     };
     let Some(details) = nested_usage_object(usage_obj, "input_tokens_details")? else {
-        return Ok((0, 0, Some(no_writes)));
+        return Ok((0, 0, None));
     };
     let cached =
         optional_non_negative_i64(details, "input_tokens_details", "cached_tokens")?.unwrap_or(0);
     let total = optional_non_negative_i64(details, "input_tokens_details", "cache_write_tokens")?;
     let Some(ttl) = nested_usage_object(details, "cache_write_tokens_details")? else {
         let writes = total.unwrap_or(0);
-        return Ok((cached, writes, (writes == 0).then_some(no_writes)));
+        return Ok((cached, writes, (total == Some(0)).then_some(no_writes)));
     };
-    if ttl
-        .keys()
-        .any(|key| !matches!(key.as_str(), "ttl_30m_tokens" | "ttl_12h_tokens"))
-    {
-        return Err(DirectApiError::invalid_response(
-            "unknown cache write retention",
-        ));
-    }
     let label = "input_tokens_details.cache_write_tokens_details";
     let short = optional_non_negative_i64(ttl, label, "ttl_30m_tokens")?;
     let long = optional_non_negative_i64(ttl, label, "ttl_12h_tokens")?;
@@ -212,7 +204,7 @@ fn parse_input_tokens_details(
         })?;
     let breakdown = short
         .zip(long)
-        .filter(|_| total.is_none_or(|n| n == sum))
+        .filter(|_| ttl.len() == 2 && total.is_none_or(|n| n == sum))
         .map(|(ttl_30m, ttl_12h)| CacheWriteByTtl { ttl_30m, ttl_12h });
     Ok((cached, total.unwrap_or(0).max(sum), breakdown))
 }

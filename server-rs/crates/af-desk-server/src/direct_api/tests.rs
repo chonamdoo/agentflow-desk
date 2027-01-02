@@ -2258,6 +2258,23 @@ fn parse_response_accepts_live_verified_payloads() {
         );
     }
 
+    example["usage"]
+        .as_object_mut()
+        .unwrap()
+        .remove("input_tokens_details");
+    for details in [
+        None,
+        Some(Value::Null),
+        Some(json!({"cached_tokens": 0})),
+        Some(json!({"cache_write_tokens": null})),
+    ] {
+        if let Some(value) = details {
+            example["usage"]["input_tokens_details"] = value;
+        }
+        let missing = parse_usage(&example);
+        assert_eq!(missing.cache_write_tokens_by_ttl, None);
+        assert!(DeskDb::compute_direct_api_charge_micro_usd(&missing, &rates).is_err());
+    }
     for details in [
         json!({"cache_write_tokens": 0}),
         json!({"cache_write_tokens": 0, "cache_write_tokens_details": null}),
@@ -2273,13 +2290,21 @@ fn parse_response_accepts_live_verified_payloads() {
     assert!(DeskDb::compute_direct_api_charge_micro_usd(&parse_usage(&example), &rates).is_err());
     example["usage"]["input_tokens_details"]["cache_write_tokens_details"] =
         json!({"ttl_30m_tokens": 0, "ttl_12h_tokens": 0, "ttl_24h_tokens": 0});
-    assert!(
-        super::openai_responses::parse_response(&DirectApiHttpResponse {
-            status: 200,
-            body: serde_json::to_vec(&example).unwrap(),
-        })
-        .is_err()
-    );
+    let unknown = parse_usage(&example);
+    assert_eq!(unknown.cache_write_tokens_by_ttl, None);
+    assert!(DeskDb::compute_direct_api_charge_micro_usd(&unknown, &rates).is_err());
+    for (model, expected) in [
+        ("gpt-5", 15_000),
+        ("gpt-5-mini", 3_000),
+        ("gpt-5.4-nano", 2_400),
+        ("gpt-5.4-mini", 9_000),
+    ] {
+        assert_eq!(
+            DeskDb::compute_direct_api_charge_micro_usd(&unknown, &rates_for(model)).unwrap(),
+            expected,
+            "{model}"
+        );
+    }
 
     let openai_cw_details = DirectApiHttpResponse {
         status: 200,
