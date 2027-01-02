@@ -174,9 +174,13 @@ pub fn idb_companion_present() -> bool {
     cfg!(target_os = "macos") && is_executable_file(&tool_path("idb"))
 }
 
+pub fn ios_live_input_tooling_present() -> bool {
+    idb_companion_present() || ios_input_tooling_present()
+}
+
 pub fn prewarm_live_surface_tooling() {
     let _ = android_adb_tooling_present();
-    let _ = idb_companion_present();
+    let _ = ios_live_input_tooling_present();
     if !cfg!(target_os = "macos") {
         return;
     }

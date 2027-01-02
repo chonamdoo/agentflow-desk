@@ -4825,9 +4825,29 @@ async fn d21_s4_s5_ios_bridge_streams_jpeg_rejects_back_and_blocks_unsafe_udid()
     .expect("ios ws");
     let ready = recv_next_message_of_type(&mut ws, "ready").await;
     assert_eq!(ready["state"].as_str(), Some("starting"));
-    let initial_live = recv_next_message_of_type(&mut ws, "state").await;
-    assert_eq!(initial_live["state"].as_str(), Some("live"));
-    let frame_bytes = recv_next_binary_frame(&mut ws).await;
+    let mut saw_live = false;
+    let mut frame_bytes_opt = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !saw_live || frame_bytes_opt.is_none() {
+            match ws.next().await {
+                Some(Ok(Message::Text(txt))) => {
+                    let val: Value = serde_json::from_str(&txt).expect("parse ws json");
+                    if val["type"].as_str() == Some("state") {
+                        assert_eq!(val["state"].as_str(), Some("live"), "{val}");
+                        saw_live = true;
+                    }
+                }
+                Some(Ok(Message::Binary(bytes))) => {
+                    frame_bytes_opt = Some(bytes.to_vec());
+                }
+                Some(Ok(Message::Ping(_))) => continue,
+                other => panic!("unexpected ws item waiting for ios live frame: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for ios live frame");
+    let frame_bytes = frame_bytes_opt.expect("frame bytes");
     let (hdr, _) = decode_live_surface_frame(&frame_bytes).expect("decode afls jpeg");
     assert_eq!(hdr.codec, LiveSurfaceFrameCodec::Jpeg);
     assert_eq!((hdr.width, hdr.height), (1179, 2556));
@@ -4959,6 +4979,321 @@ async fn d21_s4_s5_ios_bridge_streams_jpeg_rejects_back_and_blocks_unsafe_udid()
     assert!(arch_status.is_success(), "{arch_status}");
     let ended = recv_next_message_of_type(&mut ws, "ended").await;
     assert_eq!(ended["surfaceId"].as_str(), Some(surface_id.as_str()));
+
+    if cfg!(target_os = "macos")
+        && (std::path::Path::new("/opt/homebrew/bin/axe").is_file()
+            || std::path::Path::new("/usr/local/bin/axe").is_file())
+    {
+        let ios_only_ctx = af_desk_server::capability::ProbeCtx::default()
+            .with_live_browser_available(false)
+            .with_live_android_available(false)
+            .with_live_ios_available(true);
+        assert_eq!(
+            af_desk_server::capability::capability_state(
+                af_desk_server::capability_status::Capability::LiveRemoteControl,
+                &ios_only_ctx,
+            ),
+            af_desk_server::capability::State::Available
+        );
+    }
+
+    let axe_log = tool_dir.join("axe.log");
+    let axe_stdin_log = tool_dir.join("axe.stdin.log");
+    let fake_axe = tool_dir.join("axe");
+    write_executable(
+        &fake_axe,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nif [ \"$1\" = \"type\" ] && [ \"$2\" = \"--stdin\" ]; then\n  cat > \"{}\"\nfi\nexit 0\n",
+            axe_log.display(),
+            axe_stdin_log.display()
+        ),
+    );
+    let missing_idb = tool_dir.join("missing-idb");
+    bridges.set_test_tool_path("idb", Some(missing_idb));
+    bridges.set_test_tool_path("axe", Some(fake_axe));
+    assert!(bridges.ios_live_input_available());
+
+    let access_fixture: Value = serde_json::from_str(ACCESS_AND_CAPS_FIXTURE).expect("fixture");
+    let expected_lifecycle_forbidden =
+        &access_fixture["projectScopedDeviceLifecycleForbiddenResponse"];
+    let expected_lifecycle_status = StatusCode::from_u16(
+        expected_lifecycle_forbidden["status"]
+            .as_u64()
+            .expect("status") as u16,
+    )
+    .expect("status code");
+    let tailnet_host = "ios-axe.tailnet.ts.net";
+    let (ts_port, ts_stop) = h.spawn_tailscale_ingress(tailnet_host).await;
+    let (ro_token, _) = h.issue_mobile_token(
+        "Readonly iOS",
+        "mobile:readonly",
+        tailnet_host,
+        vec![h.foreign_project_id.clone()],
+    );
+    let (std_token, _) = h.issue_mobile_token(
+        "Standard iOS",
+        "mobile:standard",
+        tailnet_host,
+        vec![h.foreign_project_id.clone()],
+    );
+    let ro_auth = format!("Bearer {ro_token}");
+    let std_auth = format!("Bearer {std_token}");
+
+    let (ro_create_status, ro_create_body) = http_json(
+        ts_port,
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.foreign_session_id),
+        Some(&ro_auth),
+        Some(tailnet_host),
+        None,
+        Some(json!({
+            "kind": "ios",
+            "targetId": udid,
+            "viewerMode": "mobile_single",
+            "maxFps": 10
+        })),
+    )
+    .await;
+    assert_eq!(ro_create_status, StatusCode::FORBIDDEN, "{ro_create_body}");
+
+    let (booted_status, booted_body) = http_json(
+        ts_port,
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.foreign_session_id),
+        Some(&std_auth),
+        Some(tailnet_host),
+        None,
+        Some(json!({
+            "kind": "ios",
+            "targetId": "booted",
+            "viewerMode": "mobile_single",
+            "maxFps": 10
+        })),
+    )
+    .await;
+    assert_eq!(booted_status, expected_lifecycle_status, "{booted_body}");
+    assert_eq!(booted_body["error"]["code"].as_str(), Some("forbidden"));
+    assert_eq!(
+        booted_body["error"]["message"].as_str(),
+        Some("Project-scoped mobile sessions must specify an explicit booted iOS simulator UDID.")
+    );
+
+    let (axe_create_status, axe_created) = http_json(
+        ts_port,
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.foreign_session_id),
+        Some(&std_auth),
+        Some(tailnet_host),
+        None,
+        Some(json!({
+            "kind": "ios",
+            "targetId": udid,
+            "viewerMode": "mobile_single",
+            "maxFps": 10
+        })),
+    )
+    .await;
+    assert_eq!(axe_create_status, StatusCode::CREATED, "{axe_created}");
+    let axe_surface_id = axe_created["surfaceId"]
+        .as_str()
+        .expect("axe surfaceId")
+        .to_string();
+
+    let (_, axe_ticket_body) = http_json(
+        ts_port,
+        Method::POST,
+        &format!("/api/live-surfaces/{axe_surface_id}/ticket"),
+        Some(&std_auth),
+        Some(tailnet_host),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    let axe_ticket = axe_ticket_body["ticket"].as_str().expect("axe ticket");
+    let mut axe_ws = ws_connect(
+        ts_port,
+        &format!("/ws/live-surface?surfaceId={axe_surface_id}&ticket={axe_ticket}"),
+        Some(tailnet_host),
+        None,
+        None,
+    )
+    .await
+    .expect("axe ios ws");
+    let axe_ready = recv_next_message_of_type(&mut axe_ws, "ready").await;
+    let mut axe_live_seen = axe_ready["state"].as_str() == Some("live");
+    let mut axe_frame_seen = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !axe_live_seen || !axe_frame_seen {
+            match axe_ws.next().await {
+                Some(Ok(Message::Text(txt))) => {
+                    let val: Value = serde_json::from_str(&txt).expect("parse ws json");
+                    if val["type"].as_str() == Some("state") {
+                        assert_eq!(val["state"].as_str(), Some("live"), "{val}");
+                        axe_live_seen = true;
+                    }
+                }
+                Some(Ok(Message::Binary(_))) => {
+                    axe_frame_seen = true;
+                }
+                Some(Ok(Message::Ping(_))) => continue,
+                other => panic!("unexpected ws item waiting for axe live frame: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for axe live frame");
+    axe_ws
+        .send(Message::Text(
+            json!({
+                "type": "control.claim",
+                "requestId": "claim-ios-axe",
+                "expectedEpoch": axe_ready["controlEpoch"]
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("claim axe");
+    let axe_ctrl = recv_next_message_of_type(&mut axe_ws, "control.changed").await;
+    let axe_epoch = axe_ctrl["controlEpoch"].as_u64().expect("axe epoch");
+
+    for (input_id, action) in [
+        ("axe-back", json!({ "kind": "key", "key": "back" })),
+        (
+            "axe-scroll",
+            json!({ "kind": "scroll", "point": { "x": 0.5, "y": 0.5 }, "deltaX": 0.0, "deltaY": 10.0 }),
+        ),
+    ] {
+        axe_ws
+            .send(Message::Text(
+                json!({
+                    "type": "input",
+                    "inputId": input_id,
+                    "controlEpoch": axe_epoch,
+                    "isComposing": false,
+                    "action": action
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("send unsupported axe input");
+        let ack = recv_next_message_of_type(&mut axe_ws, "input.ack").await;
+        assert_eq!(ack["accepted"].as_bool(), Some(false), "{ack}");
+        assert_eq!(
+            ack["reasonCode"].as_str(),
+            Some("unsupported_action"),
+            "{ack}"
+        );
+    }
+
+    let secret_stdin_text = "--safe-stdin-value";
+    for (input_id, action) in [
+        (
+            "axe-tap",
+            json!({ "kind": "tap", "point": { "x": 0.5, "y": 0.5 } }),
+        ),
+        (
+            "axe-swipe",
+            json!({
+                "kind": "swipe",
+                "start": { "x": 0.5, "y": 0.8 },
+                "end": { "x": 0.5, "y": 0.2 },
+                "durationMs": 350
+            }),
+        ),
+        ("axe-home", json!({ "kind": "key", "key": "home" })),
+        ("axe-enter", json!({ "kind": "key", "key": "enter" })),
+        (
+            "axe-text",
+            json!({ "kind": "text", "text": secret_stdin_text }),
+        ),
+    ] {
+        axe_ws
+            .send(Message::Text(
+                json!({
+                    "type": "input",
+                    "inputId": input_id,
+                    "controlEpoch": axe_epoch,
+                    "isComposing": false,
+                    "action": action
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("send axe input");
+        let ack = recv_next_message_of_type(&mut axe_ws, "input.ack").await;
+        assert_eq!(ack["accepted"].as_bool(), Some(true), "{ack}");
+    }
+
+    let axe_log_text = fs::read_to_string(&axe_log).expect("read axe log");
+    assert!(
+        axe_log_text.contains(&format!("tap -x 196 -y 426 --udid {udid}")),
+        "{axe_log_text}"
+    );
+    assert!(
+        axe_log_text.contains(&format!(
+            "swipe --start-x 196 --start-y 681 --end-x 196 --end-y 170 --duration 0.350 --udid {udid}"
+        )),
+        "{axe_log_text}"
+    );
+    assert!(
+        axe_log_text.contains(&format!("button home --udid {udid}")),
+        "{axe_log_text}"
+    );
+    assert!(
+        axe_log_text.contains(&format!("key 40 --udid {udid}")),
+        "{axe_log_text}"
+    );
+    assert!(
+        axe_log_text.contains(&format!("type --stdin --udid {udid}")),
+        "{axe_log_text}"
+    );
+    assert!(!axe_log_text.contains(secret_stdin_text), "{axe_log_text}");
+    let axe_stdin_text = fs::read_to_string(&axe_stdin_log).expect("read axe stdin log");
+    assert_eq!(axe_stdin_text, secret_stdin_text);
+
+    bridges.set_test_tool_path("axe", Some(tool_dir.join("missing-axe")));
+    assert!(!bridges.ios_live_input_available());
+    axe_ws
+        .send(Message::Text(
+            json!({
+                "type": "input",
+                "inputId": "axe-missing",
+                "controlEpoch": axe_epoch,
+                "isComposing": false,
+                "action": { "kind": "tap", "point": { "x": 0.5, "y": 0.5 } }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send missing helper tap");
+    let missing_ack = recv_next_message_of_type(&mut axe_ws, "input.ack").await;
+    assert_eq!(
+        missing_ack["accepted"].as_bool(),
+        Some(false),
+        "{missing_ack}"
+    );
+    assert_eq!(
+        missing_ack["reasonCode"].as_str(),
+        Some("unsupported_action"),
+        "{missing_ack}"
+    );
+
+    let (del_axe_status, _) = http_json(
+        ts_port,
+        Method::DELETE,
+        &format!("/api/live-surfaces/{axe_surface_id}"),
+        Some(&std_auth),
+        Some(tailnet_host),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(del_axe_status, StatusCode::OK);
+    let _ = ts_stop.send(true);
 
     let xcrun_text = fs::read_to_string(&xcrun_log).expect("read xcrun log");
     let prefix = format!("simctl io {udid} screenshot --type=jpeg ");
@@ -5387,9 +5722,29 @@ async fn d21_s4_s5_chrome_fake_cdp_streams_frames_emits_live_state_and_dispatche
     .expect("chrome ws");
     let ready = recv_next_message_of_type(&mut ws, "ready").await;
     assert_eq!(ready["state"].as_str(), Some("starting"));
-    let initial_live = recv_next_message_of_type(&mut ws, "state").await;
-    assert_eq!(initial_live["state"].as_str(), Some("live"));
-    let frame_bytes = recv_next_binary_frame(&mut ws).await;
+    let mut saw_live = false;
+    let mut frame_bytes_opt = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !saw_live || frame_bytes_opt.is_none() {
+            match ws.next().await {
+                Some(Ok(Message::Text(txt))) => {
+                    let val: Value = serde_json::from_str(&txt).expect("parse ws json");
+                    if val["type"].as_str() == Some("state") {
+                        assert_eq!(val["state"].as_str(), Some("live"), "{val}");
+                        saw_live = true;
+                    }
+                }
+                Some(Ok(Message::Binary(bytes))) => {
+                    frame_bytes_opt = Some(bytes.to_vec());
+                }
+                Some(Ok(Message::Ping(_))) => continue,
+                other => panic!("unexpected ws item waiting for ios live frame: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for ios live frame");
+    let frame_bytes = frame_bytes_opt.expect("frame bytes");
     let (hdr, _) = decode_live_surface_frame(&frame_bytes).expect("decode afls chrome png");
     assert_eq!(hdr.codec, LiveSurfaceFrameCodec::Png);
     assert_eq!((hdr.width, hdr.height), (1280, 800));

@@ -100,6 +100,30 @@ impl LiveSurfaceBridgeManager {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn ios_live_input_available(&self) -> bool {
+        Self::has_ios_live_input(&self.tool_overrides)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn has_ios_live_input(
+        overrides: &Arc<Mutex<BTreeMap<String, std::path::PathBuf>>>,
+    ) -> bool {
+        let (idb_override, axe_override) = {
+            let map = overrides.lock().unwrap_or_else(|e| e.into_inner());
+            (map.get("idb").cloned(), map.get("axe").cloned())
+        };
+        let has_idb = match idb_override {
+            Some(path) => crate::qa_tooling::is_executable_file(&path),
+            None => crate::qa_tooling::idb_companion_present(),
+        };
+        let has_axe = match axe_override {
+            Some(path) => crate::qa_tooling::is_executable_file(&path),
+            None => crate::qa_tooling::ios_input_tooling_present(),
+        };
+        has_idb || has_axe
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn test_tool_overrides(&self) -> Arc<Mutex<BTreeMap<String, std::path::PathBuf>>> {
         Arc::clone(&self.tool_overrides)
     }
@@ -689,28 +713,57 @@ pub(super) async fn run_status_command(
     args: &[String],
     timeout: Duration,
 ) -> Result<(), String> {
+    run_status_command_with_stdin(program, args, None, timeout).await
+}
+
+pub(super) async fn run_status_command_with_stdin(
+    program: &std::path::Path,
+    args: &[String],
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
     use tokio::process::Command;
 
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(std::process::Stdio::null())
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|err| format!("spawn failed: {err}"))?;
+        .kill_on_drop(true);
+    if stdin_bytes.is_some() {
+        cmd.stdin(std::process::Stdio::piped());
+    } else {
+        cmd.stdin(std::process::Stdio::null());
+    }
+    let mut child = cmd.spawn().map_err(|err| format!("spawn failed: {err}"))?;
 
-    match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(status)) if status.success() => Ok(()),
-        Ok(Ok(status)) => Err(format!("command exited with {status}")),
+    let result = tokio::time::timeout(timeout, async {
+        if let Some(bytes) = stdin_bytes {
+            let Some(mut stdin) = child.stdin.take() else {
+                return Err("missing stdin pipe".to_owned());
+            };
+            stdin
+                .write_all(bytes)
+                .await
+                .map_err(|err| format!("stdin write failed: {err}"))?;
+            drop(stdin);
+        }
+        match child.wait().await {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(format!("command exited with {status}")),
+            Err(err) => Err(format!("wait failed: {err}")),
+        }
+    })
+    .await;
+
+    match result {
+        Ok(Ok(())) => Ok(()),
         Ok(Err(err)) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            Err(format!("wait failed: {err}"))
+            reap_child(&mut child).await;
+            Err(err)
         }
         Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            reap_child(&mut child).await;
             Err("command timed out".to_owned())
         }
     }

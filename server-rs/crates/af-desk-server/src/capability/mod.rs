@@ -675,7 +675,7 @@ fn live_remote_control_state(probe: &ProbeCtx<'_>) -> State {
     let ios_input = live_ios_state(probe) == State::Available
         && probe
             .live_idb_available
-            .unwrap_or_else(crate::qa_tooling::idb_companion_present);
+            .unwrap_or_else(crate::qa_tooling::ios_live_input_tooling_present);
     if live_chrome_state(probe) == State::Available
         || live_android_state(probe) == State::Available
         || ios_input
