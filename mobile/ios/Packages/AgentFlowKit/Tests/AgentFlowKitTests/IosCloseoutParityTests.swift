@@ -208,6 +208,19 @@ final class IosCloseoutParityTests: XCTestCase {
                 "status": "completed",
                 "output": { "text": "{\\"deliveryStatus\\":\\"queued\\"}" }
               }
+            },
+            {
+              "sessionId": "s1",
+              "turnId": "t1",
+              "position": 4,
+              "item": {
+                "id": "notice-1",
+                "kind": "notice",
+                "status": "completed",
+                "level": "warning",
+                "code": "team_result_missing",
+                "message": "팀 결과가 빠졌을 수 있어요. 사용량은 약 12,345토큰이에요."
+              }
             }
           ]
         }
@@ -216,7 +229,14 @@ final class IosCloseoutParityTests: XCTestCase {
         let detail = DtoMapper.mapSessionDetail(dto, fallbackSessionId: "s1")
         let resolved = detail.resolvingCardState(session: detail.session, isResolved: true)
 
-        XCTAssertTrue(detail.messages.isEmpty)
+        XCTAssertEqual(detail.messages.count, 1)
+        let notice = try XCTUnwrap(detail.messages.first)
+        XCTAssertTrue(notice.isNotice)
+        XCTAssertFalse(notice.isError)
+        XCTAssertEqual(notice.role, .system)
+        XCTAssertEqual(notice.noticeLevel, "warning")
+        XCTAssertEqual(notice.content, "팀 결과가 빠졌을 수 있어요. 사용량은 약 12,345토큰이에요.")
+        XCTAssertFalse(notice.content.contains("team_result_missing"))
         XCTAssertEqual(resolved.activityCards.count, 3)
 
         let cmd = resolved.activityCards[0]
@@ -278,6 +298,71 @@ final class IosCloseoutParityTests: XCTestCase {
         XCTAssertTrue(serverFlagCard.hasRedaction)
         XCTAssertEqual(serverFlagCard.title, "echo normal")
         XCTAssertEqual(serverFlagCard.detail, "ok")
+
+        var noticeCursor = DeskRealtimeFrameParser.SessionCursor()
+        let noticeStartedFrame = Data("""
+        {
+          "type": "events",
+          "events": [
+            {
+              "seq": 10,
+              "type": "agent.item.started",
+              "payload": {
+                "sessionId": "s1",
+                "turnId": "t2",
+                "item": {
+                  "id": "notice-rt-1",
+                  "kind": "notice",
+                  "status": "in_progress",
+                  "level": "warning",
+                  "message": "실시간 경고 안내예요."
+                }
+              }
+            }
+          ]
+        }
+        """.utf8)
+        let startedEvents = DeskRealtimeFrameParser.parseSessionEvents(
+            from: noticeStartedFrame,
+            sessionId: "s1",
+            cursor: &noticeCursor
+        )
+        XCTAssertEqual(startedEvents, [.changed(sessionId: "s1")])
+
+        let noticeUpdatedFrame = Data("""
+        {
+          "type": "events",
+          "events": [
+            {
+              "seq": 11,
+              "type": "agent.item.updated",
+              "payload": {
+                "sessionId": "s1",
+                "turnId": "t2",
+                "item": {
+                  "id": "notice-rt-1",
+                  "kind": "notice",
+                  "status": "completed",
+                  "level": "warning",
+                  "message": "실시간 경고 안내예요."
+                }
+              }
+            }
+          ]
+        }
+        """.utf8)
+        let updatedEvents = DeskRealtimeFrameParser.parseSessionEvents(
+            from: noticeUpdatedFrame,
+            sessionId: "s1",
+            cursor: &noticeCursor
+        )
+        XCTAssertEqual(updatedEvents, [.changed(sessionId: "s1")])
+
+        let withdrawnSkill = ComposerDirectoryWithdrawnInfo(reason: "보안 정책으로 철회됨", replacement: "safe-skill-v2")
+        XCTAssertEqual(withdrawnSkill.reason, "보안 정책으로 철회됨")
+        XCTAssertEqual(withdrawnSkill.replacement, "safe-skill-v2")
+        let entry = ComposerDirectoryEntry(name: "old-skill", kind: .skill, withdrawn: withdrawnSkill)
+        XCTAssertEqual(entry.withdrawn?.replacement, "safe-skill-v2")
     }
 
     func testRedactionPreventsHexSuffixAndFreeformScopeTargetBypass() throws {

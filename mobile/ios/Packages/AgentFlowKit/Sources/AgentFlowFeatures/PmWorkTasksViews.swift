@@ -10,6 +10,13 @@ struct PmWorkTasksListView: View {
     let activeTaskSessionId: String?
     let onSelectTask: (PmWorkTask) -> Void
     var onRetry: (() -> Void)? = nil
+    var canContinueTeam: Bool = false
+    var continueTeamDisabledReason: String? = nil
+    var onContinueTeam: (() -> Void)? = nil
+    var canMutateTasks: Bool = false
+    var taskActionDisabledReason: String? = nil
+    var onResumeTask: ((PmWorkTask) -> Void)? = nil
+    var onUnblock: ((PmWorkTaskUnblockTarget) -> Void)? = nil
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -27,13 +34,36 @@ struct PmWorkTasksListView: View {
                 .padding(.bottom, AgentFlowSpace.u2)
             }
 
-            filterBar(palette: palette)
+            if model.hasPmTeamSummary, let pm = model.view?.pm {
+                pmTeamSummaryCard(pm, palette: palette)
+                    .padding(.bottom, AgentFlowSpace.u2)
+            }
+
+            if !model.tasks.isEmpty {
+                PmWorkTaskResultsSummaryCard(
+                    tasks: model.tasks,
+                    verification: model.taskResultVerification(for:)
+                )
                 .padding(.bottom, AgentFlowSpace.u2)
-                .overlay(alignment: .bottom) {
-                    Rectangle()
-                        .fill(palette.line)
-                        .frame(height: AgentFlowBorder.hairline)
-                }
+
+                filterBar(palette: palette)
+                    .padding(.bottom, AgentFlowSpace.u2)
+                    .overlay(alignment: .bottom) {
+                        Rectangle()
+                            .fill(palette.line)
+                            .frame(height: AgentFlowBorder.hairline)
+                    }
+
+                taskOutcomeSummaryBar(palette: palette)
+                    .padding(.vertical, AgentFlowSpace.u1_5)
+            } else if model.hasPmTeamSummary, let pm = model.view?.pm {
+                Text(pm.emptyTasksSummaryKo)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.bottom, AgentFlowSpace.u2)
+                    .accessibilityIdentifier("pm-work-tasks-empty-team-copy")
+            }
 
             if let loadError = model.loadError {
                 NaraNote(
@@ -66,11 +96,15 @@ struct PmWorkTasksListView: View {
     }
 
     private func filterBar(palette: AgentFlowPalette) -> some View {
-        HStack(spacing: AgentFlowSpace.u1) {
-            filterButton(.all, label: "전체 \(model.tasks.count)", palette: palette)
-            filterButton(.needsReview, label: "확인 필요 \(model.needsReviewCount)", palette: palette)
-            filterButton(.running, label: "진행 중 \(model.runningCount)", palette: palette)
-            Spacer(minLength: 0)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: AgentFlowSpace.u1) {
+                filterButton(.all, label: "전체 \(model.tasks.count)", palette: palette)
+                filterButton(.needsReview, label: "확인 필요 \(model.needsReviewCount)", palette: palette)
+                filterButton(.running, label: "진행 중 \(model.runningCount)", palette: palette)
+                if model.missingCount > 0 || model.filter == .missing {
+                    filterButton(.missing, label: "누락 \(model.missingCount)", palette: palette)
+                }
+            }
         }
     }
 
@@ -94,39 +128,172 @@ struct PmWorkTasksListView: View {
     private func taskRow(_ task: PmWorkTask, palette: AgentFlowPalette) -> some View {
         let isActive = activeTaskSessionId != nil && task.sessionId == activeTaskSessionId
         let tone = PmWorkTasksCopy.statusTone(task.status)
+        let verification = model.taskResultVerification(for: task)
+        let evidence = task.resolveEvidence(verification: verification)
         let meta = metaParts(task)
-        return Button {
-            onSelectTask(task)
-        } label: {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u2) {
-                    Text(task.title)
-                        .font(AgentFlowFont.ui.weight(.semibold))
-                        .foregroundStyle(palette.fg)
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                    Text(task.statusLabelKo)
-                        .font(AgentFlowFont.xxs.weight(.medium))
-                        .foregroundStyle(statusColor(tone, palette: palette))
-                        .fixedSize()
-                        .accessibilityIdentifier("pm-work-task-status-\(task.id)")
+        let sanitizedTitle = PmWorkTaskTextSanitizer.sanitize(task.title)
+        let limitStopped = task.team?.isLimitStopped == true
+        let taskBusy = model.busyTaskId == task.id
+        let continueBlockedReason: String? = limitStopped
+            ? (task.continueBlockedReasonKo ?? (canMutateTasks ? nil : taskActionDisabledReason))
+            : nil
+        return VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+            Button {
+                onSelectTask(task)
+            } label: {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                    HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u2) {
+                        Text(sanitizedTitle)
+                            .font(AgentFlowFont.ui.weight(.semibold))
+                            .foregroundStyle(palette.fg)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        Text(task.statusLabelKo)
+                            .font(AgentFlowFont.xxs.weight(.medium))
+                            .foregroundStyle(statusColor(tone, palette: palette))
+                            .fixedSize()
+                            .accessibilityIdentifier("pm-work-task-status-\(task.id)")
+                    }
+                    HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u1_5) {
+                        Text("결과 \(evidence.bucket.labelKo)")
+                            .font(AgentFlowFont.xxxs.weight(.medium))
+                            .foregroundStyle(statusColor(evidence.bucket.tone, palette: palette))
+                            .fixedSize()
+                            .accessibilityIdentifier("pm-result-outcome-\(task.id)")
+                        if !meta.isEmpty {
+                            Text(meta)
+                                .font(AgentFlowFont.xxs.monospacedDigit())
+                                .foregroundStyle(palette.fg3)
+                                .lineLimit(2)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
                 }
-                if !meta.isEmpty {
-                    Text(meta)
-                        .font(AgentFlowFont.xxs.monospacedDigit())
-                        .foregroundStyle(palette.fg3)
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: isCompactTouch ? 44 : 0, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if limitStopped {
+                HStack(spacing: AgentFlowSpace.u2) {
+                    Button(taskBusy ? "이어 하는 중..." : "이어 하기") {
+                        onResumeTask?(task)
+                    }
+                    .buttonStyle(AchromaticPrimaryButtonStyle(fillsWidth: false))
+                    .disabled(!canMutateTasks || !task.canResume || taskBusy || onResumeTask == nil)
+                    .accessibilityIdentifier("pm-work-task-continue-\(task.id)")
+
+                    if let continueBlockedReason, !continueBlockedReason.isEmpty {
+                        Text(continueBlockedReason)
+                            .font(AgentFlowFont.xxxs)
+                            .foregroundStyle(palette.fg3)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("pm-work-task-continue-reason-\(task.id)")
+                    }
                 }
             }
-            .padding(.horizontal, AgentFlowSpace.u1_5)
-            .padding(.vertical, isCompactTouch ? AgentFlowSpace.u3 : AgentFlowSpace.u2_5)
-            .frame(maxWidth: .infinity, minHeight: isCompactTouch ? 44 : 0, alignment: .leading)
-            .background(isActive ? palette.sel : Color.clear)
-            .contentShape(Rectangle())
+            if let unblock = task.unblock, let buttonLabel = unblock.buttonLabelKo, let onUnblock {
+                Button(buttonLabel) {
+                    onUnblock(unblock)
+                }
+                .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
+                .accessibilityIdentifier("pm-unblock-\(unblock.rawValue)")
+            }
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, AgentFlowSpace.u1_5)
+        .padding(.vertical, isCompactTouch ? AgentFlowSpace.u3 : AgentFlowSpace.u2_5)
+        .background(isActive ? palette.sel : Color.clear)
         .accessibilityIdentifier("pm-work-task-row-\(task.id)")
+    }
+
+    private func taskOutcomeSummaryBar(palette: AgentFlowPalette) -> some View {
+        let parts = [
+            "완료 \(model.doneCount)",
+            "실패 \(model.failedCount)",
+            "보류 \(model.pausedCount)",
+            "누락 \(model.missingCount)"
+        ]
+        return Text(parts.joined(separator: " · "))
+            .font(AgentFlowFont.xxxs.monospacedDigit())
+            .foregroundStyle(palette.fg3)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("pm-work-tasks-outcome-summary")
+    }
+
+    @ViewBuilder
+    private func pmTeamSummaryCard(_ pm: PmWorkTaskPmSummary, palette: AgentFlowPalette) -> some View {
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+        let stateLabel = pm.team?.effectiveStateLabelKo(children: pm.children) ?? "팀 상태"
+        let stateTone = pm.team?.effectiveStateTone(children: pm.children) ?? .needs
+        let limitStopped = pm.team?.isLimitStopped == true
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+            HStack(spacing: AgentFlowSpace.u2) {
+                Text(stateLabel)
+                    .font(AgentFlowFont.xxs.weight(.semibold))
+                    .foregroundStyle(statusColor(stateTone, palette: palette))
+                    .accessibilityIdentifier("pm-team-summary-state")
+                Spacer(minLength: 0)
+                if let reason = pm.team?.stopReason?.labelKo {
+                    Text(reason)
+                        .font(AgentFlowFont.xxxs.weight(.medium))
+                        .foregroundStyle(palette.fg3)
+                }
+            }
+            if pm.isChildrenUnobserved {
+                Text("팀원: 확인할 수 없음")
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("pm-team-children-unobserved")
+            } else if let summary = pm.children?.summaryLabelKo {
+                Text("팀원 · \(summary)")
+                    .font(AgentFlowFont.xxs.monospacedDigit())
+                    .foregroundStyle(palette.fg2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("pm-team-children-summary")
+            }
+            if let team = pm.team {
+                Text(team.usageLabelKo)
+                    .font(AgentFlowFont.xxxs.monospacedDigit())
+                    .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("pm-team-usage-summary")
+                if limitStopped {
+                    Text(team.stopReason == .timeout
+                        ? "실행 시간 상한에 도달했어요. 이어 하기로 계속할 수 있어요."
+                        : "사용량 상한에 도달했어요. 이어 하기로 계속할 수 있어요.")
+                        .font(AgentFlowFont.xxxs)
+                        .foregroundStyle(palette.amb)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("pm-team-budget-notice")
+                    if let onContinueTeam {
+                        Button(model.isContinuingPmTeam ? "이어 하는 중..." : "이어 하기", action: onContinueTeam)
+                            .buttonStyle(AchromaticPrimaryButtonStyle(fillsWidth: false))
+                            .disabled(!canContinueTeam || model.isContinuingPmTeam)
+                            .accessibilityIdentifier("pm-team-continue-btn")
+                        if !canContinueTeam, let continueTeamDisabledReason, !continueTeamDisabledReason.isEmpty {
+                            Text(continueTeamDisabledReason)
+                                .font(AgentFlowFont.xxxs)
+                                .foregroundStyle(palette.fg3)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .accessibilityIdentifier("pm-team-continue-reason")
+                        }
+                    }
+                }
+            }
+            if let continueError = model.pmTeamContinueError, !continueError.isEmpty {
+                Text(continueError)
+                    .font(AgentFlowFont.xxxs)
+                    .foregroundStyle(palette.failed)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("pm-team-continue-error")
+            }
+        }
+        .padding(AgentFlowSpace.u2_5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(shape.fill(palette.s1))
+        .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+        .accessibilityIdentifier("pm-team-summary-card")
     }
 
     private func metaParts(_ task: PmWorkTask) -> String {
@@ -134,8 +301,21 @@ struct PmWorkTasksListView: View {
         if let provider = task.provider, !provider.isEmpty {
             parts.append(provider)
         }
-        if let todo = task.todo {
+        if let completionLabel = task.completionLabelKo {
+            parts.append(completionLabel)
+        }
+        if task.isTodoUnobserved {
+            parts.append("할 일 확인할 수 없음")
+        } else if let todo = task.todo {
             parts.append("할 일 \(todo.done)/\(todo.total)")
+        }
+        if task.isChildrenUnobserved {
+            parts.append("팀원 확인할 수 없음")
+        } else if let summary = task.children?.summaryLabelKo {
+            parts.append("팀원 \(summary)")
+        }
+        if let team = task.team {
+            parts.append(team.effectiveStateLabelKo(children: task.children))
         }
         if let elapsed = PmWorkTasksCopy.elapsedText(task.elapsedMs) {
             parts.append(elapsed)
@@ -154,10 +334,63 @@ struct PmWorkTasksListView: View {
     }
 }
 
+struct PmWorkTaskResultsSummaryCard: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let tasks: [PmWorkTask]
+    let verification: (PmWorkTask) -> PmWorkTaskResultVerification
+
+    var body: some View {
+        let plans = PmWorkTasksResultPlanner.splitApprovedPlans(tasks)
+        if !plans.current.isEmpty {
+            let palette = AgentFlowPalette.resolved(for: colorScheme)
+            let counts = PmWorkTasksResultPlanner.summarize(plans.current, verification: verification)
+            let earlierCounts = PmWorkTasksResultPlanner.summarize(plans.earlier, verification: verification)
+            let gateLabel = plans.earlier.isEmpty ? "전체 완료" : "최근 계획 완료"
+            let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                HStack(spacing: AgentFlowSpace.u2) {
+                    Text("결과 요약")
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg)
+                    Spacer(minLength: 0)
+                    if counts.allComplete {
+                        StatusPill(text: gateLabel, tone: .done)
+                            .accessibilityIdentifier("pm-results-all-complete")
+                    }
+                }
+                Text("완료 \(counts.succeeded) · 실패 \(counts.failed) · 보류 \(counts.deferred) · 누락 \(counts.missing)")
+                    .font(AgentFlowFont.xxxs.monospacedDigit())
+                    .foregroundStyle(palette.fg2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("pm-results-current-summary")
+                if earlierCounts.total > 0 {
+                    Text("이전 계획 · 완료 \(earlierCounts.succeeded) · 실패 \(earlierCounts.failed) · 보류 \(earlierCounts.deferred) · 누락 \(earlierCounts.missing)")
+                        .font(AgentFlowFont.xxxs.monospacedDigit())
+                        .foregroundStyle(palette.fg3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(AgentFlowSpace.u2_5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(shape.fill(palette.s1))
+            .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+            .accessibilityIdentifier("pm-results-summary-card")
+        }
+    }
+}
+
 struct PmWorkTasksMobileTriggerBar: View {
     @Environment(\.colorScheme) private var colorScheme
     let count: Int
+    var pmSummary: PmWorkTaskPmSummary? = nil
     let action: () -> Void
+
+    private var labelText: String {
+        if count == 0, let pmSummary, pmSummary.hasTeamInfo {
+            return pmSummary.team?.effectiveStateLabelKo(children: pmSummary.children) ?? "팀 상태"
+        }
+        return "작업 \(count)"
+    }
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -165,7 +398,7 @@ struct PmWorkTasksMobileTriggerBar: View {
             Spacer(minLength: 0)
             Button(action: action) {
                 HStack(spacing: AgentFlowSpace.u1_5) {
-                    Text("작업 \(count)")
+                    Text(labelText)
                         .font(AgentFlowFont.ui.weight(.medium).monospacedDigit())
                         .foregroundStyle(palette.fg)
                 }
@@ -189,68 +422,91 @@ struct PmWorkTaskBackBar: View {
     let unreadCount: Int
     let canMutate: Bool
     let isBusy: Bool
+    var continueDisabledReason: String? = nil
     let onBackToPm: () -> Void
     let onPause: () -> Void
     let onResume: () -> Void
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        HStack(spacing: AgentFlowSpace.u2) {
-            Button(action: onBackToPm) {
-                HStack(spacing: AgentFlowSpace.u1) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
-                    Text("PM 대화")
+        let limitStopped = task?.team?.isLimitStopped == true
+        let barBlockedReason: String? = {
+            guard limitStopped, let task else { return nil }
+            return task.continueBlockedReasonKo ?? (canMutate ? nil : continueDisabledReason)
+        }()
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: AgentFlowSpace.u2) {
+                Button(action: onBackToPm) {
+                    HStack(spacing: AgentFlowSpace.u1) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
+                        Text("PM 대화")
+                            .font(AgentFlowFont.xxs.weight(.medium))
+                        if unreadCount > 0 {
+                            Text("+\(unreadCount)")
+                                .font(AgentFlowFont.xxxs.monospacedDigit())
+                                .foregroundStyle(palette.actionInk)
+                                .padding(.horizontal, AgentFlowSpace.u1_5)
+                                .frame(minWidth: 18, minHeight: 18)
+                                .background(Capsule().fill(palette.action))
+                                .accessibilityIdentifier("work-task-back-to-pm-count")
+                        }
+                    }
+                    .foregroundStyle(palette.fg2)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("work-task-back-to-pm")
+
+                if let task {
+                    Text(task.statusLabelKo)
                         .font(AgentFlowFont.xxs.weight(.medium))
-                    if unreadCount > 0 {
-                        Text("+\(unreadCount)")
-                            .font(AgentFlowFont.xxxs.monospacedDigit())
-                            .foregroundStyle(palette.actionInk)
-                            .padding(.horizontal, AgentFlowSpace.u1_5)
-                            .frame(minWidth: 18, minHeight: 18)
-                            .background(Capsule().fill(palette.action))
-                            .accessibilityIdentifier("work-task-back-to-pm-count")
-                    }
+                        .foregroundStyle(statusColor(PmWorkTasksCopy.statusTone(task.status), palette: palette))
+                        .accessibilityIdentifier("pm-work-task-status-\(task.id)")
                 }
-                .foregroundStyle(palette.fg2)
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("work-task-back-to-pm")
 
-            if let task {
-                Text(task.statusLabelKo)
-                    .font(AgentFlowFont.xxs.weight(.medium))
-                    .foregroundStyle(statusColor(PmWorkTasksCopy.statusTone(task.status), palette: palette))
-                    .accessibilityIdentifier("pm-work-task-status-\(task.id)")
-            }
+                Spacer(minLength: 0)
 
-            Spacer(minLength: 0)
-
-            if let task, task.canPause || task.canResume {
-                Menu {
-                    if task.canPause {
-                        Button("멈추기", action: onPause)
-                            .disabled(!canMutate || isBusy)
+                if let task, limitStopped {
+                    Button(isBusy ? "이어 하는 중..." : "이어 하기", action: onResume)
+                        .buttonStyle(AchromaticPrimaryButtonStyle(fillsWidth: false))
+                        .disabled(!canMutate || isBusy || !task.canResume)
+                        .accessibilityIdentifier("pm-task-continue-\(task.id)")
+                } else if let task, task.canPause || task.canResume {
+                    Menu {
+                        if task.canPause {
+                            Button("멈추기", action: onPause)
+                                .disabled(!canMutate || isBusy)
+                        }
+                        if task.canResume {
+                            Button("이어 하기", action: onResume)
+                                .disabled(!canMutate || isBusy)
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .foregroundStyle(palette.fg2)
+                            .frame(minWidth: AgentFlowComponentSize.controlMd, minHeight: AgentFlowComponentSize.controlMd)
+                            .contentShape(Rectangle())
                     }
-                    if task.canResume {
-                        Button("이어 가기", action: onResume)
-                            .disabled(!canMutate || isBusy)
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .foregroundStyle(palette.fg2)
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
+                    .disabled(!canMutate || isBusy)
+                    .accessibilityLabel("작업 관리")
+                    .accessibilityIdentifier("pm-task-more-\(task.id)")
                 }
-                .disabled(!canMutate || isBusy)
-                .accessibilityLabel("작업 관리")
-                .accessibilityIdentifier("pm-task-more-\(task.id)")
+            }
+            .padding(.horizontal, AgentFlowSpace.u3)
+            .padding(.vertical, AgentFlowSpace.u1_5)
+
+            if let barBlockedReason, !barBlockedReason.isEmpty {
+                Text(barBlockedReason)
+                    .font(AgentFlowFont.xxxs)
+                    .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, AgentFlowSpace.u3)
+                    .padding(.bottom, AgentFlowSpace.u1_5)
+                    .accessibilityIdentifier("work-task-session-continue-reason")
             }
         }
-        .padding(.horizontal, AgentFlowSpace.u3)
-        .padding(.vertical, AgentFlowSpace.u1_5)
         .background(palette.bg)
         .overlay(alignment: .bottom) {
             Rectangle()
@@ -423,7 +679,7 @@ struct PmWorkTaskRequestCard: View {
         let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u2) {
-                Text(request.title)
+                Text(PmWorkTaskTextSanitizer.sanitize(request.title))
                     .font(AgentFlowFont.ui.weight(.semibold))
                     .foregroundStyle(palette.fg)
                 Spacer(minLength: 0)
@@ -476,7 +732,7 @@ struct PmWorkTaskRequestCard: View {
 
             case (.result, .choice(let summary, let options)):
                 if let summary, !summary.isEmpty {
-                    Text(summary)
+                    Text(PmWorkTaskTextSanitizer.sanitize(summary))
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg2)
                 }
@@ -491,7 +747,7 @@ struct PmWorkTaskRequestCard: View {
                             HStack(spacing: AgentFlowSpace.u2) {
                                 Image(systemName: selected ? "largecircle.fill.circle" : "circle")
                                     .foregroundStyle(palette.selectionMark(selected: selected))
-                                Text(option.title)
+                                Text(PmWorkTaskTextSanitizer.sanitize(option.title))
                                     .font(AgentFlowFont.ui)
                                     .foregroundStyle(palette.fg)
                                 Spacer(minLength: 0)
@@ -521,7 +777,7 @@ struct PmWorkTaskRequestCard: View {
                         onExpand: {
                             previewingContent = PmWorkTaskPreviewPayload(
                                 id: "\(request.id)-\(selectedOption.id)",
-                                title: selectedOption.title,
+                                title: PmWorkTaskTextSanitizer.sanitize(selectedOption.title),
                                 format: selectedOption.format,
                                 content: selectedOption.content
                             )
@@ -571,7 +827,7 @@ struct PmWorkTaskRequestCard: View {
             case (.result, .approval(let summary, let format, let content)):
                 let canConfirm = Self.canConfirmApproval(content: content)
                 if let summary, !summary.isEmpty {
-                    Text(summary)
+                    Text(PmWorkTaskTextSanitizer.sanitize(summary))
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg2)
                 }
@@ -582,7 +838,7 @@ struct PmWorkTaskRequestCard: View {
                     onExpand: {
                         previewingContent = PmWorkTaskPreviewPayload(
                             id: "\(request.id)-approval",
-                            title: request.title,
+                            title: PmWorkTaskTextSanitizer.sanitize(request.title),
                             format: format,
                             content: content
                         )
@@ -627,7 +883,7 @@ struct PmWorkTaskRequestCard: View {
 
             case (.question, .question(let context)):
                 if let context, !context.isEmpty {
-                    Text(context)
+                    Text(PmWorkTaskTextSanitizer.sanitize(context))
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg2)
                 }
@@ -642,7 +898,7 @@ struct PmWorkTaskRequestCard: View {
                                 HStack(spacing: AgentFlowSpace.u2) {
                                     Image(systemName: selected ? "largecircle.fill.circle" : "circle")
                                         .foregroundStyle(palette.selectionMark(selected: selected))
-                                    Text(option.title)
+                                    Text(PmWorkTaskTextSanitizer.sanitize(option.title))
                                         .font(AgentFlowFont.ui)
                                         .foregroundStyle(palette.fg)
                                     Spacer(minLength: 0)
@@ -781,6 +1037,8 @@ struct PmWorkTaskDetailSheet: View {
     let errorMessage: String?
     let canMutate: Bool
     let isBusy: Bool
+    var connectionStale: Bool = false
+    var onUnblock: ((PmWorkTaskUnblockTarget) -> Void)? = nil
     let onPause: () -> Void
     let onResume: () -> Void
     let onOpenSession: (String, String) -> Void
@@ -789,6 +1047,21 @@ struct PmWorkTaskDetailSheet: View {
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let sanitizedTaskTitle = PmWorkTaskTextSanitizer.sanitize(task.title)
+        let verification: PmWorkTaskResultVerification = {
+            if !task.requiresDetailResultVerification {
+                return .present
+            }
+            if errorMessage != nil {
+                return .failed
+            }
+            if connectionStale || detail == nil {
+                return .pending
+            }
+            return PmWorkTaskResultVerification.resolve(task: task, detail: detail)
+        }()
+        let evidence = task.resolveEvidence(verification: verification)
+        let limitStopped = task.team?.isLimitStopped == true
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
@@ -801,19 +1074,62 @@ struct PmWorkTaskDetailSheet: View {
                                 .font(AgentFlowFont.xxs)
                                 .foregroundStyle(palette.fg3)
                         }
+                        if let completionLabel = task.completionLabelKo {
+                            Text("· \(completionLabel)")
+                                .font(AgentFlowFont.xxs)
+                                .foregroundStyle(palette.fg3)
+                        }
                         Spacer(minLength: 0)
+                        StatusPill(text: evidence.outcomeLabelKo, tone: evidence.bucket.tone)
+                            .accessibilityIdentifier("pm-work-task-detail-outcome-\(task.id)")
+                    }
+
+                    if evidence.bucket == .missing || verification == .pending || verification == .failed {
+                        NaraNote(
+                            message: evidence.outcomeLabelKo,
+                            reason: evidence.nextActionKo,
+                            tone: verification == .failed ? .failed : .warning
+                        )
+                        .accessibilityIdentifier("pm-work-task-detail-verification-\(task.id)")
                     }
 
                     if !task.waitingFor.isEmpty {
-                        Text("기다리는 작업: \(task.waitingFor.map(\.title).joined(separator: ", "))")
+                        let waitingTitles = task.waitingFor
+                            .map { PmWorkTaskTextSanitizer.sanitize($0.title) }
+                            .joined(separator: ", ")
+                        Text("기다리는 작업: \(waitingTitles)")
                             .font(AgentFlowFont.xxs)
                             .foregroundStyle(palette.fg2)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    if let changed = task.changedFiles {
+                    if task.isChangedFilesUnobserved {
+                        Text("바뀐 파일: 확인할 수 없음")
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                    } else if let changed = task.changedFiles {
                         Text("바뀐 파일 \(changed)개")
                             .font(AgentFlowFont.xxs.monospacedDigit())
                             .foregroundStyle(palette.fg3)
+                    }
+
+                    if let unblock = task.unblock, let unblockGuidance = unblock.guidanceKo {
+                        NaraNote(
+                            message: unblockGuidance,
+                            tone: .warning,
+                            actionTitle: onUnblock != nil ? unblock.buttonLabelKo : nil,
+                            actionIdentifier: "pm-work-task-unblock-action-\(unblock.rawValue)",
+                            onAction: onUnblock.map { handler in { handler(unblock) } }
+                        )
+                        .accessibilityIdentifier("pm-work-task-unblock-\(task.id)")
+                    }
+
+                    if task.team != nil || task.isChildrenUnobserved || (task.children?.total ?? 0) > 0 {
+                        taskTeamDetailCard(palette: palette)
+                    }
+
+                    if let detail, !detail.childItems.isEmpty {
+                        taskChildItemsSection(detail.childItems, palette: palette)
                     }
 
                     if let errorMessage {
@@ -831,14 +1147,18 @@ struct PmWorkTaskDetailSheet: View {
                     }
 
                     if let activity = task.activity, !activity.isEmpty {
-                        Text(activity)
+                        Text(PmWorkTaskTextSanitizer.sanitize(activity))
                             .font(AgentFlowFont.ui)
                             .foregroundStyle(palette.fg)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
 
                     if let result = detail?.result {
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
-                            Text(result.choice.map { "고른 항목: \($0.title)" } ?? result.title)
+                            let resultTitle = result.choice
+                                .map { "고른 항목: \(PmWorkTaskTextSanitizer.sanitize($0.title))" }
+                                ?? PmWorkTaskTextSanitizer.sanitize(result.title)
+                            Text(resultTitle)
                                 .font(AgentFlowFont.ui.weight(.semibold))
                                 .foregroundStyle(palette.fg)
                             switch result.content {
@@ -867,22 +1187,31 @@ struct PmWorkTaskDetailSheet: View {
                             taskId: task.id,
                             attempts: detail.attempts,
                             onOpenAttempt: { sid in
-                                onOpenSession(sid, "\(task.title) · 지난 시도")
+                                onOpenSession(sid, "\(sanitizedTaskTitle) · 지난 시도")
                             }
                         )
                     }
 
-                    if task.canPause || task.canResume {
-                        HStack(spacing: AgentFlowSpace.u2) {
-                            if task.canPause {
-                                Button(isBusy ? "처리 중..." : "멈추기", action: onPause)
-                                    .buttonStyle(SurfaceSecondaryButtonStyle())
-                                    .disabled(!canMutate || isBusy)
+                    if limitStopped || task.canPause || task.canResume {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+                            HStack(spacing: AgentFlowSpace.u2) {
+                                if task.canPause && !limitStopped {
+                                    Button(isBusy ? "처리 중..." : "멈추기", action: onPause)
+                                        .buttonStyle(SurfaceSecondaryButtonStyle())
+                                        .disabled(!canMutate || isBusy)
+                                }
+                                if limitStopped || task.canResume {
+                                    Button(isBusy ? "이어 하는 중..." : "이어 하기", action: onResume)
+                                        .buttonStyle(AchromaticPrimaryButtonStyle())
+                                        .disabled(!canMutate || isBusy || !task.canResume)
+                                        .accessibilityIdentifier("pm-work-task-detail-continue-\(task.id)")
+                                }
                             }
-                            if task.canResume {
-                                Button(isBusy ? "처리 중..." : "이어 가기", action: onResume)
-                                    .buttonStyle(AchromaticPrimaryButtonStyle())
-                                    .disabled(!canMutate || isBusy)
+                            if limitStopped, let reason = task.continueBlockedReasonKo {
+                                Text(reason)
+                                    .font(AgentFlowFont.xxxs)
+                                    .foregroundStyle(palette.fg3)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                         }
                     }
@@ -890,7 +1219,7 @@ struct PmWorkTaskDetailSheet: View {
                 .padding(AgentFlowSpace.u4)
             }
             .screenBackground(palette)
-            .navigationTitle(task.title)
+            .navigationTitle(sanitizedTaskTitle)
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -900,5 +1229,104 @@ struct PmWorkTaskDetailSheet: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func taskTeamDetailCard(palette: AgentFlowPalette) -> some View {
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+        let stateLabel = task.team?.effectiveStateLabelKo(children: task.children) ?? "팀 상태"
+        let limitStopped = task.team?.isLimitStopped == true
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+            HStack(spacing: AgentFlowSpace.u2) {
+                Text(stateLabel)
+                    .font(AgentFlowFont.xxs.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                Spacer(minLength: 0)
+                if let reason = task.team?.stopReason?.labelKo {
+                    Text(reason)
+                        .font(AgentFlowFont.xxxs)
+                        .foregroundStyle(palette.fg3)
+                }
+            }
+            if task.isChildrenUnobserved {
+                Text("팀원: 확인할 수 없음")
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let summary = task.children?.summaryLabelKo {
+                Text("팀원 · \(summary)")
+                    .font(AgentFlowFont.xxs.monospacedDigit())
+                    .foregroundStyle(palette.fg2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let team = task.team {
+                Text(team.usageLabelKo)
+                    .font(AgentFlowFont.xxxs.monospacedDigit())
+                    .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
+                if limitStopped {
+                    Text(team.stopReason == .timeout
+                        ? "실행 시간 상한에 도달했어요. 이어 하기로 계속할 수 있어요."
+                        : "사용량 상한에 도달했어요. 이어 하기로 계속할 수 있어요.")
+                        .font(AgentFlowFont.xxxs)
+                        .foregroundStyle(palette.amb)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(AgentFlowSpace.u2_5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(shape.fill(palette.s1))
+        .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+        .accessibilityIdentifier("pm-work-task-team-\(task.id)")
+    }
+
+    private func taskChildItemsSection(_ items: [PmWorkTaskChildItem], palette: AgentFlowPalette) -> some View {
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+        let parentTeamActive = task.team.map { $0.state == .running || $0.state == .stopping } ?? (task.status == .running)
+        return VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+            Text("팀원 활동 (\(items.count))")
+                .font(AgentFlowFont.xxs.weight(.semibold))
+                .foregroundStyle(palette.fg2)
+            ForEach(items) { item in
+                let isUnconfirmed = item.isEffectivelyUnconfirmed(parentTeamActive: parentTeamActive)
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                    HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u2) {
+                        Text(PmWorkTaskTextSanitizer.sanitize(item.title))
+                            .font(AgentFlowFont.xxs.weight(.medium))
+                            .foregroundStyle(palette.fg)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        Text(item.effectiveStatusLabelKo(parentTeamActive: parentTeamActive))
+                            .font(AgentFlowFont.xxxs.weight(.medium))
+                            .foregroundStyle(isUnconfirmed ? palette.amb : palette.fg3)
+                            .accessibilityIdentifier("pm-task-child-status-\(item.id)")
+                    }
+                    let meta = [
+                        item.role,
+                        item.model.map(PmWorkTaskTextSanitizer.sanitize),
+                        item.totalTokens.map { "\($0.formatted()) 토큰" }
+                    ]
+                        .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                    if !meta.isEmpty {
+                        Text(meta.joined(separator: " · "))
+                            .font(AgentFlowFont.xxxs.monospacedDigit())
+                            .foregroundStyle(palette.fg3)
+                    }
+                    if let summary = item.summary, !summary.isEmpty {
+                        Text(PmWorkTaskTextSanitizer.sanitize(summary))
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(AgentFlowSpace.u2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(shape.fill(palette.s1))
+                .accessibilityIdentifier("pm-work-task-child-\(item.id)")
+            }
+        }
+        .accessibilityIdentifier("pm-work-task-children-\(task.id)")
     }
 }

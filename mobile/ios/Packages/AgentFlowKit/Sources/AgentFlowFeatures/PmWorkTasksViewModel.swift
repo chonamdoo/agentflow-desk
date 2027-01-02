@@ -6,8 +6,12 @@ public enum PmWorkTaskFilter: String, CaseIterable, Sendable, Equatable {
     case all
     case needsReview
     case running
+    case missing
 
-    public func matches(_ task: PmWorkTask) -> Bool {
+    public func matches(
+        _ task: PmWorkTask,
+        verification: PmWorkTaskResultVerification = .present
+    ) -> Bool {
         switch self {
         case .all:
             return true
@@ -20,6 +24,8 @@ public enum PmWorkTaskFilter: String, CaseIterable, Sendable, Equatable {
             }
         case .running:
             return task.status == .running
+        case .missing:
+            return task.resultBucket(verification: verification) == .missing
         }
     }
 }
@@ -89,12 +95,14 @@ public enum PmWorkTasksCopy {
             return UserFacingCopy.errorMessageKo(error)
         }
         switch code {
-        case "mobile_readonly", "readonly_forbidden", "forbidden":
+        case "mobile_readonly", "readonly_forbidden", "forbidden", "mobile_scope_denied", "mobile_forbidden":
             return "보기 전용 연결에서는 작업을 바꿀 수 없어요."
         case "owner_required":
             return "소유자 계정에서만 처리할 수 있어요."
         case "estop_active", "estop_epoch_changed":
             return "전체 정지가 걸려 있어 진행할 수 없어요."
+        case "host_boot_hold", "boot_hold_active":
+            return "컴퓨터가 재개 대기 상태라 지금은 이어 할 수 없어요."
         case "task_already_done":
             return "이미 완료된 작업이에요."
         case "work_task_not_running":
@@ -136,10 +144,16 @@ public final class PmWorkTasksViewModel {
     public private(set) var busyTaskId: String?
     public private(set) var busyRequestId: String?
     public private(set) var loadError: String?
+    public private(set) var loadErrorCode: String?
     public private(set) var loadFailureKind: PmWorkTasksLoadFailure?
     public private(set) var detailError: String?
     public private(set) var actionError: String?
     public private(set) var actionNotice: String?
+    public private(set) var isContinuingPmTeam = false
+    public private(set) var pmTeamContinueError: String?
+    public private(set) var resultVerificationByScopeKey: [String: PmWorkTaskResultVerification] = [:]
+    public private(set) var connectionStale = false
+    public private(set) var detailRefreshPendingAfterReconnect = false
     public private(set) var isFeatureDisabled = false
     public private(set) var isMismatchedOwner = false
     public private(set) var isScopeDenied = false
@@ -152,9 +166,11 @@ public final class PmWorkTasksViewModel {
     private var activePmSessionId: String?
     private var activeCurrentSessionId: String?
     private var activeIsWorkTaskSession = false
+    private var inspectedTaskId: String?
     private var loadGeneration: UInt64 = 0
     private var detailGeneration: UInt64 = 0
     private var needsDetailConfirmation = false
+    private var resultVerifyTask: Task<Void, Never>?
     private let seenStore: PmWorkTasksAnswerSeenStore
 
     public init(seenStore: PmWorkTasksAnswerSeenStore = .shared) {
@@ -169,8 +185,32 @@ public final class PmWorkTasksViewModel {
         view?.tasks ?? []
     }
 
+    public func taskResultVerification(for task: PmWorkTask) -> PmWorkTaskResultVerification {
+        guard task.requiresDetailResultVerification else {
+            return .present
+        }
+        if connectionStale || detailRefreshPendingAfterReconnect {
+            return .pending
+        }
+        if let cached = resultVerificationByScopeKey[task.scopeKey] {
+            return cached
+        }
+        if let detail = selectedDetail, detail.task.scopeKey == task.scopeKey {
+            return PmWorkTaskResultVerification.resolve(task: task, detail: detail)
+        }
+        return .pending
+    }
+
+    public func isTaskResultMissing(_ task: PmWorkTask) -> Bool {
+        taskResultVerification(for: task) == .missing
+    }
+
     public var filteredTasks: [PmWorkTask] {
-        tasks.filter { filter.matches($0) }
+        tasks.filter { filter.matches($0, verification: taskResultVerification(for: $0)) }
+    }
+
+    public var resultsSummary: PmWorkTasksResultsSummary {
+        PmWorkTasksResultPlanner.summarize(tasks, verification: taskResultVerification(for:))
     }
 
     public var needsReviewCount: Int {
@@ -181,8 +221,28 @@ public final class PmWorkTasksViewModel {
         tasks.filter { $0.status == .running }.count
     }
 
+    public var doneCount: Int {
+        resultsSummary.succeeded
+    }
+
+    public var failedCount: Int {
+        resultsSummary.failed
+    }
+
+    public var pausedCount: Int {
+        resultsSummary.deferred
+    }
+
+    public var missingCount: Int {
+        resultsSummary.missing
+    }
+
+    public var hasPmTeamSummary: Bool {
+        view?.pm?.hasTeamInfo == true
+    }
+
     public var shouldShowTaskList: Bool {
-        !isFeatureDisabled && !isMismatchedOwner && !isScopeDenied && !tasks.isEmpty
+        !isFeatureDisabled && !isMismatchedOwner && !isScopeDenied && (!tasks.isEmpty || hasPmTeamSummary)
     }
 
     public var shouldShowEmptyListError: Bool {
@@ -293,6 +353,8 @@ public final class PmWorkTasksViewModel {
     public func resetContext() {
         loadGeneration &+= 1
         detailGeneration &+= 1
+        resultVerifyTask?.cancel()
+        resultVerifyTask = nil
         needsDetailConfirmation = false
         view = nil
         selectedDetail = nil
@@ -302,10 +364,16 @@ public final class PmWorkTasksViewModel {
         busyTaskId = nil
         busyRequestId = nil
         loadError = nil
+        loadErrorCode = nil
         loadFailureKind = nil
         detailError = nil
         actionError = nil
         actionNotice = nil
+        isContinuingPmTeam = false
+        pmTeamContinueError = nil
+        resultVerificationByScopeKey = [:]
+        connectionStale = false
+        detailRefreshPendingAfterReconnect = false
         isFeatureDisabled = false
         isMismatchedOwner = false
         isScopeDenied = false
@@ -317,6 +385,49 @@ public final class PmWorkTasksViewModel {
         activePmSessionId = nil
         activeCurrentSessionId = nil
         activeIsWorkTaskSession = false
+        inspectedTaskId = nil
+    }
+
+    public func setInspectedTaskId(_ taskId: String?) {
+        inspectedTaskId = taskId
+    }
+
+    public func markConnectionStale() {
+        guard activePmSessionId != nil else { return }
+        connectionStale = true
+        if activeIsWorkTaskSession || selectedDetail != nil || inspectedTaskId != nil {
+            detailRefreshPendingAfterReconnect = true
+        }
+    }
+
+    public func forceRefreshAfterReconnect(
+        expectedProjectId: String?,
+        repository: (any PmWorkTasksRepository)?,
+        allowLoad: Bool
+    ) async {
+        guard let pmSessionId = activePmSessionId,
+              let currentSessionId = activeCurrentSessionId else {
+            return
+        }
+        resultVerifyTask?.cancel()
+        resultVerifyTask = nil
+        resultVerificationByScopeKey = [:]
+        connectionStale = true
+        if activeIsWorkTaskSession || selectedDetail != nil || inspectedTaskId != nil {
+            detailRefreshPendingAfterReconnect = true
+        }
+        await load(
+            hostId: activeHostId,
+            authContextKey: activeAuthContextKey,
+            expectedProjectId: expectedProjectId ?? activeProjectId,
+            pmSessionId: pmSessionId,
+            currentSessionId: currentSessionId,
+            isWorkTaskSession: activeIsWorkTaskSession,
+            repository: repository,
+            allowLoad: allowLoad,
+            isKnownPastAttempt: isPastAttempt,
+            forceReloadDetail: true
+        )
     }
 
     public func seedInitialSnapshot(
@@ -362,6 +473,7 @@ public final class PmWorkTasksViewModel {
     public func clearActionFeedback() {
         actionError = nil
         actionNotice = nil
+        pmTeamContinueError = nil
     }
 
     public func load(
@@ -375,7 +487,8 @@ public final class PmWorkTasksViewModel {
         allowLoad: Bool,
         isKnownPastAttempt: Bool = false,
         isOffline: Bool = false,
-        isFeatureDisabled: Bool = false
+        isFeatureDisabled: Bool = false,
+        forceReloadDetail: Bool = false
     ) async {
         let resolvedAuth = authContextKey ?? "offline"
         let switched = activeHostId != hostId
@@ -400,10 +513,16 @@ public final class PmWorkTasksViewModel {
         }
 
         if isFeatureDisabled {
+            resultVerifyTask?.cancel()
+            resultVerifyTask = nil
             view = nil
             selectedDetail = nil
             loadError = nil
+            loadErrorCode = nil
             loadFailureKind = nil
+            resultVerificationByScopeKey = [:]
+            connectionStale = false
+            detailRefreshPendingAfterReconnect = false
             self.isFeatureDisabled = true
             isScopeDenied = false
             isLoading = false
@@ -415,8 +534,12 @@ public final class PmWorkTasksViewModel {
             if isOffline && repository != nil {
                 loadGeneration &+= 1
                 detailGeneration &+= 1
+                resultVerifyTask?.cancel()
+                resultVerifyTask = nil
                 isLoadingDetail = false
+                markConnectionStale()
                 loadFailureKind = .offline
+                loadErrorCode = "offline"
                 loadError = "연결이 끊겨 작업 목록을 불러오지 못했어요."
             }
             return
@@ -424,6 +547,8 @@ public final class PmWorkTasksViewModel {
 
         loadGeneration &+= 1
         let gen = loadGeneration
+        resultVerifyTask?.cancel()
+        resultVerifyTask = nil
         isLoading = true
         loadFailureKind = nil
         self.isFeatureDisabled = false
@@ -448,7 +573,11 @@ public final class PmWorkTasksViewModel {
                 view = nil
                 selectedDetail = nil
                 loadError = nil
+                loadErrorCode = nil
                 loadFailureKind = .scopeChanged
+                resultVerificationByScopeKey = [:]
+                connectionStale = false
+                detailRefreshPendingAfterReconnect = false
                 isMismatchedOwner = true
                 return
             }
@@ -459,6 +588,18 @@ public final class PmWorkTasksViewModel {
                 needsDetailConfirmation = true
             }
             loadError = nil
+            loadErrorCode = nil
+            connectionStale = false
+            let activeScopeKeys = Set(fetched.tasks.map(\.scopeKey))
+            if forceReloadDetail {
+                resultVerificationByScopeKey = [:]
+            } else {
+                resultVerificationByScopeKey = resultVerificationByScopeKey.filter { activeScopeKeys.contains($0.key) }
+            }
+            if let existingDetail = selectedDetail,
+               !fetched.tasks.contains(where: { $0.id == existingDetail.task.id && $0.scopeKey == existingDetail.task.scopeKey }) {
+                selectedDetail = nil
+            }
             view = fetched
             if !isWorkTaskSession, let count = fetched.pm?.answerCount {
                 seenStore.recordSeen(
@@ -482,6 +623,74 @@ public final class PmWorkTasksViewModel {
                 } else {
                     isUnlinkedWorkSession = true
                     selectedDetail = nil
+                    detailRefreshPendingAfterReconnect = false
+                }
+            } else if forceReloadDetail,
+                      let openTaskId = inspectedTaskId ?? selectedDetail?.task.id,
+                      fetched.tasks.contains(where: { $0.id == openTaskId }) {
+                await loadDetailInternal(
+                    taskId: openTaskId,
+                    hostId: hostId,
+                    authContextKey: resolvedAuth,
+                    pmSessionId: pmSessionId,
+                    currentSessionId: currentSessionId,
+                    repository: repository
+                )
+            } else {
+                detailRefreshPendingAfterReconnect = false
+            }
+            let pendingVerifyTasks = fetched.tasks.filter { task in
+                guard task.requiresDetailResultVerification else { return false }
+                let existing = resultVerificationByScopeKey[task.scopeKey]
+                return existing != .present && existing != .missing
+            }
+            if !pendingVerifyTasks.isEmpty {
+                resultVerifyTask = Task { [weak self] in
+                    guard let self else { return }
+                    for task in pendingVerifyTasks {
+                        guard !Task.isCancelled,
+                              self.loadGeneration == gen,
+                              self.activeHostId == hostId,
+                              self.activeAuthContextKey == resolvedAuth,
+                              self.activePmSessionId == pmSessionId,
+                              self.activeCurrentSessionId == currentSessionId else {
+                            return
+                        }
+                        let existing = self.resultVerificationByScopeKey[task.scopeKey]
+                        if existing == .present || existing == .missing {
+                            continue
+                        }
+                        do {
+                            let detail = try await repository.fetchWorkTaskDetail(sessionId: pmSessionId, taskId: task.id)
+                            guard !Task.isCancelled,
+                                  self.loadGeneration == gen,
+                                  self.activeHostId == hostId,
+                                  self.activeAuthContextKey == resolvedAuth,
+                                  self.activePmSessionId == pmSessionId,
+                                  self.activeCurrentSessionId == currentSessionId else {
+                                return
+                            }
+                            if detail.task.scopeKey == task.scopeKey {
+                                self.resultVerificationByScopeKey[task.scopeKey] =
+                                    PmWorkTaskResultVerification.resolve(task: task, detail: detail)
+                            }
+                        } catch is CancellationError {
+                            return
+                        } catch DomainError.noActiveProfile {
+                            guard self.loadGeneration == gen else { return }
+                            self.seenStore.reset()
+                            self.resetContext()
+                            return
+                        } catch {
+                            guard !Task.isCancelled,
+                                  self.loadGeneration == gen,
+                                  self.activeAuthContextKey == resolvedAuth,
+                                  self.activePmSessionId == pmSessionId else {
+                                return
+                            }
+                            self.resultVerificationByScopeKey[task.scopeKey] = .failed
+                        }
+                    }
                 }
             }
         } catch is CancellationError {
@@ -496,17 +705,20 @@ public final class PmWorkTasksViewModel {
                   activePmSessionId == pmSessionId else {
                 return
             }
+            detailRefreshPendingAfterReconnect = false
+            loadErrorCode = code
             switch code {
             case "capability_unavailable":
                 view = nil
                 selectedDetail = nil
-                loadError = nil
-                loadFailureKind = nil
+                loadError = PmWorkTasksCopy.errorMessageKo(DomainError.serverRefused(code: code, message: message))
+                loadFailureKind = .failed
                 self.isFeatureDisabled = true
             case "work_tasks_not_found":
                 view = nil
                 selectedDetail = nil
                 loadError = nil
+                loadErrorCode = nil
                 loadFailureKind = nil
             case "session_not_found":
                 view = nil
@@ -530,10 +742,14 @@ public final class PmWorkTasksViewModel {
                   activePmSessionId == pmSessionId else {
                 return
             }
+            detailRefreshPendingAfterReconnect = false
             if Self.isOfflineTransportError(error) {
+                markConnectionStale()
+                loadErrorCode = "offline"
                 loadFailureKind = .offline
                 loadError = "연결이 끊겨 작업 목록을 불러오지 못했어요."
             } else {
+                loadErrorCode = nil
                 loadFailureKind = .failed
                 loadError = PmWorkTasksCopy.errorMessageKo(error)
             }
@@ -600,6 +816,12 @@ public final class PmWorkTasksViewModel {
             }
             detailError = nil
             selectedDetail = detail
+            connectionStale = false
+            detailRefreshPendingAfterReconnect = false
+            if detail.task.requiresDetailResultVerification {
+                resultVerificationByScopeKey[detail.task.scopeKey] =
+                    PmWorkTaskResultVerification.resolve(task: detail.task, detail: detail)
+            }
             if activeTaskDetail != nil {
                 needsDetailConfirmation = false
             }
@@ -618,6 +840,11 @@ public final class PmWorkTasksViewModel {
                   activePmSessionId == pmSessionId else {
                 return
             }
+            detailRefreshPendingAfterReconnect = false
+            if let failedTask = tasks.first(where: { $0.id == taskId }),
+               failedTask.requiresDetailResultVerification {
+                resultVerificationByScopeKey[failedTask.scopeKey] = .failed
+            }
             detailError = PmWorkTasksCopy.errorMessageKo(error)
         }
     }
@@ -629,18 +856,18 @@ public final class PmWorkTasksViewModel {
         allowLoad: Bool
     ) async {
         guard let pmSessionId = activePmSessionId,
-              let currentSessionId = activeCurrentSessionId,
-              allowLoad,
-              repository != nil else {
+              let currentSessionId = activeCurrentSessionId else {
             return
         }
         switch event {
         case .updated(let payload):
+            guard allowLoad, repository != nil else { return }
             guard payload.matches(sessionId: pmSessionId) else { return }
             if let expectedProjectId, !expectedProjectId.isEmpty, payload.projectId != expectedProjectId {
                 return
             }
-            if payload.revision == view?.revision {
+            let needsForcedReload = connectionStale || detailRefreshPendingAfterReconnect
+            if payload.revision == view?.revision && !needsForcedReload {
                 return
             }
             await load(
@@ -652,22 +879,74 @@ public final class PmWorkTasksViewModel {
                 isWorkTaskSession: activeIsWorkTaskSession,
                 repository: repository,
                 allowLoad: true,
-                isKnownPastAttempt: isPastAttempt
+                isKnownPastAttempt: isPastAttempt,
+                forceReloadDetail: needsForcedReload
             )
         case .resync:
+            guard allowLoad, repository != nil else { return }
+            await forceRefreshAfterReconnect(
+                expectedProjectId: expectedProjectId,
+                repository: repository,
+                allowLoad: true
+            )
+        case .disconnected:
+            markConnectionStale()
+        }
+    }
+
+    public func continuePmTeam(
+        canMutate: Bool,
+        repository: (any PmWorkTasksRepository)?,
+        onContinued: (@MainActor () -> Void)? = nil
+    ) async {
+        guard !isContinuingPmTeam else { return }
+        clearActionFeedback()
+        guard canMutate,
+              busyTaskId == nil,
+              busyRequestId == nil,
+              !isMismatchedOwner,
+              !isPastAttempt,
+              let pmSessionId = activePmSessionId,
+              let authContextKey = activeAuthContextKey,
+              let currentSessionId = activeCurrentSessionId,
+              let repository else {
+            pmTeamContinueError = "지금 상태에서는 팀 작업을 이어 할 수 없어요."
+            return
+        }
+        isContinuingPmTeam = true
+        defer {
+            isContinuingPmTeam = false
+        }
+        do {
+            _ = try await repository.continuePmTeam(sessionId: pmSessionId)
+            guard activeAuthContextKey == authContextKey,
+                  activePmSessionId == pmSessionId,
+                  activeCurrentSessionId == currentSessionId else {
+                return
+            }
+            pmTeamContinueError = nil
+            actionNotice = "팀 작업을 이어서 시작했어요."
             await load(
                 hostId: activeHostId,
-                authContextKey: activeAuthContextKey,
-                expectedProjectId: expectedProjectId,
+                authContextKey: authContextKey,
+                expectedProjectId: activeProjectId,
                 pmSessionId: pmSessionId,
                 currentSessionId: currentSessionId,
                 isWorkTaskSession: activeIsWorkTaskSession,
                 repository: repository,
                 allowLoad: true,
-                isKnownPastAttempt: isPastAttempt
+                isKnownPastAttempt: isPastAttempt,
+                forceReloadDetail: true
             )
-        case .disconnected:
-            break
+            onContinued?()
+        } catch is CancellationError {
+            return
+        } catch {
+            guard activeAuthContextKey == authContextKey,
+                  activePmSessionId == pmSessionId else {
+                return
+            }
+            pmTeamContinueError = PmWorkTasksCopy.errorMessageKo(error)
         }
     }
 
@@ -675,7 +954,8 @@ public final class PmWorkTasksViewModel {
         _ paused: Bool,
         task: PmWorkTask,
         canMutate: Bool,
-        repository: (any PmWorkTasksRepository)?
+        repository: (any PmWorkTasksRepository)?,
+        onMutated: (() -> Void)? = nil
     ) async {
         clearActionFeedback()
         guard canMutate,
@@ -727,7 +1007,8 @@ public final class PmWorkTasksViewModel {
                     request: detail.request,
                     result: detail.result,
                     attempts: detail.attempts,
-                    hasAttemptsField: detail.hasAttemptsField
+                    hasAttemptsField: detail.hasAttemptsField,
+                    childItems: detail.childItems
                 )
             }
             actionNotice = paused ? "작업을 멈췄어요." : "작업을 다시 이어 갔어요."
@@ -742,6 +1023,7 @@ public final class PmWorkTasksViewModel {
                 allowLoad: true,
                 isKnownPastAttempt: isPastAttempt
             )
+            onMutated?()
         } catch is CancellationError {
             return
         } catch {
@@ -759,7 +1041,8 @@ public final class PmWorkTasksViewModel {
         denialReason: String?,
         canMutate: Bool,
         inboxRepository: (any InboxRepository)?,
-        workTasksRepository: (any PmWorkTasksRepository)?
+        workTasksRepository: (any PmWorkTasksRepository)?,
+        onMutated: (() -> Void)? = nil
     ) async {
         clearActionFeedback()
         guard canMutate,
@@ -818,6 +1101,7 @@ public final class PmWorkTasksViewModel {
                 allowLoad: workTasksRepository != nil,
                 isKnownPastAttempt: isPastAttempt
             )
+            onMutated?()
         } catch is CancellationError {
             return
         } catch {
@@ -834,7 +1118,8 @@ public final class PmWorkTasksViewModel {
         response: SessionQuestionResponse,
         canMutate: Bool,
         projectRepository: (any ProjectRepository)?,
-        workTasksRepository: (any PmWorkTasksRepository)?
+        workTasksRepository: (any PmWorkTasksRepository)?,
+        onMutated: (() -> Void)? = nil
     ) async {
         clearActionFeedback()
         guard canMutate,
@@ -885,6 +1170,7 @@ public final class PmWorkTasksViewModel {
                 allowLoad: workTasksRepository != nil,
                 isKnownPastAttempt: isPastAttempt
             )
+            onMutated?()
         } catch is CancellationError {
             return
         } catch {

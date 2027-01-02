@@ -52,6 +52,7 @@ public struct ProjectSessionView: View {
     private let onReturnToParentPm: ((String, String, String) -> Void)?
     private let onInsertIntoParentMainChat: ((String, String) -> Void)?
     private let onOpenProjectDiff: ((String) -> Void)?
+    private let onUnblockWorkTask: ((PmWorkTaskUnblockTarget, String?) -> Void)?
     private let onOpenHostSwitcher: (() -> Void)?
     private let hostResourcesStore: HostResourcesStore?
     private let followupsSettings: FollowupsSettings?
@@ -94,6 +95,7 @@ public struct ProjectSessionView: View {
         onReturnToParentPm: ((String, String, String) -> Void)? = nil,
         onInsertIntoParentMainChat: ((String, String) -> Void)? = nil,
         onOpenProjectDiff: ((String) -> Void)? = nil,
+        onUnblockWorkTask: ((PmWorkTaskUnblockTarget, String?) -> Void)? = nil,
         onOpenHostSwitcher: (() -> Void)? = nil,
         hostResourcesStore: HostResourcesStore? = nil,
         followupsSettings: FollowupsSettings? = nil,
@@ -129,6 +131,7 @@ public struct ProjectSessionView: View {
         self.onReturnToParentPm = onReturnToParentPm
         self.onInsertIntoParentMainChat = onInsertIntoParentMainChat
         self.onOpenProjectDiff = onOpenProjectDiff
+        self.onUnblockWorkTask = onUnblockWorkTask
         self.onOpenHostSwitcher = onOpenHostSwitcher
         self.hostResourcesStore = hostResourcesStore
         self.followupsSettings = followupsSettings
@@ -560,10 +563,74 @@ public struct ProjectSessionView: View {
         }
     }
 
+    private func pmWorkTaskActionDisabledReason(state: ProjectSessionState, disconnected: Bool) -> String? {
+        if disconnected {
+            return "오프라인 상태에서는 작업을 변경할 수 없어요."
+        }
+        if (state.session ?? cachedSession)?.isArchived == true {
+            return "보관된 대화에서는 작업을 변경할 수 없어요."
+        }
+        if estopActive {
+            return "전체 정지 중이라 작업을 변경할 수 없어요."
+        }
+        if hostMode == .quarantine || hostMode == .adopting {
+            return "호스트 점검 중에는 작업을 변경할 수 없어요."
+        }
+        if sessionScope != .standard {
+            return "보기 전용 연결에서는 작업을 변경할 수 없어요."
+        }
+        if pmWorkTasksModel.isPastAttempt {
+            return "이전 시도에서는 작업을 변경할 수 없어요."
+        }
+        return nil
+    }
+
+    private func triggerWorkTasksAndSwarmRefresh() {
+        workItemsRefreshToken &+= 1
+    }
+
+    private func continuePmTeamAction() {
+        let canMutate = pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state))
+        Task {
+            await pmWorkTasksModel.continuePmTeam(
+                canMutate: canMutate,
+                repository: pmWorkTasksRepository,
+                onContinued: {
+                    store.send(.refresh)
+                    triggerWorkTasksAndSwarmRefresh()
+                }
+            )
+        }
+    }
+
+    private func resumeWorkTaskAction(_ task: PmWorkTask) {
+        let canMutate = pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state))
+        Task {
+            await pmWorkTasksModel.setPaused(
+                false,
+                task: task,
+                canMutate: canMutate,
+                repository: pmWorkTasksRepository,
+                onMutated: {
+                    triggerWorkTasksAndSwarmRefresh()
+                }
+            )
+        }
+    }
+
+    private func handleWorkTaskUnblock(_ target: PmWorkTaskUnblockTarget) {
+        guard target.isKnown else { return }
+        closeWorkTaskDetailSheet()
+        closeWorkTasksSheet()
+        let resolvedProjectId = pmWorkTasksModel.view?.projectId ?? sessionProjectId
+        onUnblockWorkTask?(target, resolvedProjectId)
+    }
+
     private func openWorkTaskDetailSheet(taskId: String) {
         closeWorkTasksSheet()
         composerFocused = false
         inspectingWorkTaskId = taskId
+        pmWorkTasksModel.setInspectedTaskId(taskId)
         if let coordinator = sheetCoordinator, coordinator.presentSheet(id: Self.workTaskDetailSheetId) {
             activeWorkTaskDetailSheetId = Self.workTaskDetailSheetId
         }
@@ -574,6 +641,7 @@ public struct ProjectSessionView: View {
 
     private func closeWorkTaskDetailSheet() {
         inspectingWorkTaskId = nil
+        pmWorkTasksModel.setInspectedTaskId(nil)
         if let id = activeWorkTaskDetailSheetId {
             activeWorkTaskDetailSheetId = nil
             sheetCoordinator?.dismissSheet(id: id)
@@ -586,7 +654,7 @@ public struct ProjectSessionView: View {
            !targetSessionId.isEmpty,
            let parentPmId = workTaskParentSessionId {
             let targetProjectId = pmWorkTasksModel.view?.projectId ?? sessionProjectId ?? ""
-            onOpenWorkTaskSession?(targetProjectId, targetSessionId, task.title, parentPmId)
+            onOpenWorkTaskSession?(targetProjectId, targetSessionId, PmWorkTaskTextSanitizer.sanitize(task.title), parentPmId)
             return
         }
         openWorkTaskDetailSheet(taskId: task.id)
@@ -958,6 +1026,203 @@ public struct ProjectSessionView: View {
         return connectionOffline || state.isOffline || linkPausedAt != nil
     }
 
+    @ViewBuilder
+    private func pmWorkTasksRightRail(palette: AgentFlowPalette) -> some View {
+        let disconnectedNow = isDisconnected(state: store.state)
+        let canMutateNow = pmWorkTasksCanMutate(state: store.state, disconnected: disconnectedNow)
+        let disabledReasonNow = pmWorkTaskActionDisabledReason(state: store.state, disconnected: disconnectedNow)
+        let unblockHandler: ((PmWorkTaskUnblockTarget) -> Void)? = onUnblockWorkTask != nil
+            ? { handleWorkTaskUnblock($0) }
+            : nil
+        Rectangle()
+            .fill(palette.line)
+            .frame(width: AgentFlowBorder.hairline)
+        ScrollView {
+            PmWorkTasksListView(
+                model: pmWorkTasksModel,
+                showsHeader: true,
+                isCompactTouch: false,
+                activeTaskSessionId: isWorkTaskSession ? sessionId : nil,
+                onSelectTask: { selectWorkTask($0) },
+                onRetry: { retryWorkTasksLoad() },
+                canContinueTeam: canMutateNow,
+                continueTeamDisabledReason: disabledReasonNow,
+                onContinueTeam: { continuePmTeamAction() },
+                canMutateTasks: canMutateNow,
+                taskActionDisabledReason: disabledReasonNow,
+                onResumeTask: { resumeWorkTaskAction($0) },
+                onUnblock: unblockHandler
+            )
+            .padding(AgentFlowSpace.u3)
+        }
+        .frame(width: NaraLayoutTier.rightPanelWidth)
+        .background(palette.bg)
+    }
+
+    @ViewBuilder
+    private func swarmPlanSectionView(session: ProjectSessionSummary?, disconnected: Bool) -> some View {
+        if session?.role == "pm",
+           let resolvedProjectId = sessionProjectId,
+           !resolvedProjectId.isEmpty,
+           let swarmBatchRepository {
+            makeSwarmPlanSection(
+                projectId: resolvedProjectId,
+                repository: swarmBatchRepository,
+                isArchived: session?.isArchived == true,
+                disconnected: disconnected
+            )
+            .hidesScrollToEndPill(id: "swarm-plan", while: hasProposedSwarmBatch)
+        }
+    }
+
+    private func makeSwarmPlanSection(
+        projectId resolvedProjectId: String,
+        repository: any SwarmBatchRepository,
+        isArchived isArchivedNow: Bool,
+        disconnected: Bool
+    ) -> SwarmPlanSection {
+        let workTasksExpected = pmWorkTasksShouldLoad()
+        let canMutateNow = SwarmPlanViewModel.canMutate(
+            scope: sessionScope,
+            estopActive: estopActive,
+            hostMode: hostMode,
+            isOffline: disconnected,
+            isArchived: isArchivedNow
+        )
+        let blockedReasonNow = SwarmPlanViewModel.blockedReasonKo(
+            scope: sessionScope,
+            estopActive: estopActive,
+            hostMode: hostMode,
+            isOffline: disconnected,
+            isArchived: isArchivedNow
+        )
+        let attachedWorkTasksModel: PmWorkTasksViewModel? = workTasksExpected ? pmWorkTasksModel : nil
+        let refreshWorkTasksHandler: (() -> Void)? = workTasksExpected ? { retryWorkTasksLoad() } : nil
+        let resumeWorkTaskHandler: ((PmWorkTask) -> Void)? = (workTasksExpected && !isArchivedNow)
+            ? { resumeWorkTaskAction($0) }
+            : nil
+        let mutatedHandler: (() -> Void)? = workTasksExpected ? { retryWorkTasksLoad() } : nil
+        let unblockHandler: ((PmWorkTaskUnblockTarget) -> Void)? = onUnblockWorkTask != nil
+            ? { handleWorkTaskUnblock($0) }
+            : nil
+        return SwarmPlanSection(
+            projectId: resolvedProjectId,
+            authContextKey: workItemsAuthContextKey,
+            canMutate: canMutateNow,
+            isSessionArchived: isArchivedNow,
+            blockedReason: blockedReasonNow,
+            refreshTrigger: workItemsRefreshToken,
+            repository: repository,
+            workTasksModel: attachedWorkTasksModel,
+            isWorkTasksExpected: workTasksExpected,
+            onRefreshWorkTasks: refreshWorkTasksHandler,
+            onResumeWorkTask: resumeWorkTaskHandler,
+            onMutated: mutatedHandler,
+            onUnblock: unblockHandler,
+            onProposedChange: { hasProposedSwarmBatch = $0 }
+        )
+    }
+
+    @ViewBuilder
+    private func pmWorkTasksSheetContent() -> some View {
+        let disconnectedNow = isDisconnected(state: store.state)
+        let canMutateNow = pmWorkTasksCanMutate(state: store.state, disconnected: disconnectedNow)
+        let disabledReasonNow = pmWorkTaskActionDisabledReason(state: store.state, disconnected: disconnectedNow)
+        let unblockHandler: ((PmWorkTaskUnblockTarget) -> Void)? = onUnblockWorkTask != nil
+            ? { handleWorkTaskUnblock($0) }
+            : nil
+        NavigationStack {
+            ScrollView {
+                PmWorkTasksListView(
+                    model: pmWorkTasksModel,
+                    showsHeader: false,
+                    isCompactTouch: layoutTier == .phone,
+                    activeTaskSessionId: isWorkTaskSession ? sessionId : nil,
+                    onSelectTask: { selectWorkTask($0) },
+                    onRetry: { retryWorkTasksLoad() },
+                    canContinueTeam: canMutateNow,
+                    continueTeamDisabledReason: disabledReasonNow,
+                    onContinueTeam: { continuePmTeamAction() },
+                    canMutateTasks: canMutateNow,
+                    taskActionDisabledReason: disabledReasonNow,
+                    onResumeTask: { resumeWorkTaskAction($0) },
+                    onUnblock: unblockHandler
+                )
+                .padding(AgentFlowSpace.u4)
+            }
+            .screenBackground(AgentFlowPalette.resolved(for: colorScheme))
+            .navigationTitle("작업 목록")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("닫기", action: closeWorkTasksSheet)
+                }
+            }
+        }
+        #if os(iOS)
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        #endif
+    }
+
+    @ViewBuilder
+    private func pmWorkTaskDetailSheetContent() -> some View {
+        if let taskId = inspectingWorkTaskId,
+           let task = pmWorkTasksModel.tasks.first(where: { $0.id == taskId }) {
+            let detail = pmWorkTasksModel.selectedDetail?.task.id == task.id ? pmWorkTasksModel.selectedDetail : nil
+            let disconnectedNow = isDisconnected(state: store.state)
+            let unblockHandler: ((PmWorkTaskUnblockTarget) -> Void)? = onUnblockWorkTask != nil
+                ? { handleWorkTaskUnblock($0) }
+                : nil
+            PmWorkTaskDetailSheet(
+                task: task,
+                detail: detail,
+                isLoading: pmWorkTasksModel.isLoadingDetail,
+                errorMessage: pmWorkTasksModel.detailError ?? pmWorkTasksModel.actionError,
+                canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: disconnectedNow),
+                isBusy: pmWorkTasksModel.busyTaskId == task.id,
+                connectionStale: disconnectedNow || pmWorkTasksModel.connectionStale || pmWorkTasksModel.detailRefreshPendingAfterReconnect,
+                onUnblock: unblockHandler,
+                onPause: {
+                    Task {
+                        await pmWorkTasksModel.setPaused(
+                            true,
+                            task: task,
+                            canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state)),
+                            repository: pmWorkTasksRepository,
+                            onMutated: { triggerWorkTasksAndSwarmRefresh() }
+                        )
+                    }
+                },
+                onResume: {
+                    Task {
+                        await pmWorkTasksModel.setPaused(
+                            false,
+                            task: task,
+                            canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state)),
+                            repository: pmWorkTasksRepository,
+                            onMutated: { triggerWorkTasksAndSwarmRefresh() }
+                        )
+                    }
+                },
+                onOpenSession: { sid, title in
+                    closeWorkTaskDetailSheet()
+                    guard let parentPmId = workTaskParentSessionId else { return }
+                    let targetProjectId = pmWorkTasksModel.view?.projectId ?? sessionProjectId ?? ""
+                    onOpenWorkTaskSession?(targetProjectId, sid, PmWorkTaskTextSanitizer.sanitize(title), parentPmId)
+                },
+                onClose: closeWorkTaskDetailSheet,
+                onRetry: pmWorkTasksModel.detailError != nil ? {
+                    Task {
+                        await pmWorkTasksModel.loadDetail(taskId: task.id, repository: pmWorkTasksRepository)
+                    }
+                } : nil
+            )
+        }
+    }
+
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         ScrollViewReader { proxy in
@@ -968,22 +1233,7 @@ public struct ProjectSessionView: View {
                     isShown: store.state.messages.contains { $0.id == focus?.anchorMessageId }
                 ))
                 if layoutTier.docksRightPanelInline && pmWorkTasksModel.shouldShowTaskList {
-                    Rectangle()
-                        .fill(palette.line)
-                        .frame(width: AgentFlowBorder.hairline)
-                    ScrollView {
-                        PmWorkTasksListView(
-                            model: pmWorkTasksModel,
-                            showsHeader: true,
-                            isCompactTouch: false,
-                            activeTaskSessionId: isWorkTaskSession ? sessionId : nil,
-                            onSelectTask: selectWorkTask,
-                            onRetry: retryWorkTasksLoad
-                        )
-                        .padding(AgentFlowSpace.u3)
-                    }
-                    .frame(width: NaraLayoutTier.rightPanelWidth)
-                    .background(palette.bg)
+                    pmWorkTasksRightRail(palette: palette)
                 }
             }
             .worktreeConflicts(
@@ -1089,7 +1339,11 @@ public struct ProjectSessionView: View {
                                     denialReason: reason,
                                     canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state)),
                                     inboxRepository: inboxRepository,
-                                    workTasksRepository: pmWorkTasksRepository
+                                    workTasksRepository: pmWorkTasksRepository,
+                                    onMutated: {
+                                        store.send(.refresh)
+                                        triggerWorkTasksAndSwarmRefresh()
+                                    }
                                 )
                             }
                         },
@@ -1100,7 +1354,11 @@ public struct ProjectSessionView: View {
                                     response: response,
                                     canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state)),
                                     projectRepository: projectRepository,
-                                    workTasksRepository: pmWorkTasksRepository
+                                    workTasksRepository: pmWorkTasksRepository,
+                                    onMutated: {
+                                        store.send(.refresh)
+                                        triggerWorkTasksAndSwarmRefresh()
+                                    }
                                 )
                             }
                         }
@@ -1117,30 +1375,12 @@ public struct ProjectSessionView: View {
                         onOpenAttempt: { attemptSessionId in
                             guard let parentPmId = workTaskParentSessionId else { return }
                             let targetProjectId = pmWorkTasksModel.view?.projectId ?? sessionProjectId ?? ""
-                            onOpenWorkTaskSession?(targetProjectId, attemptSessionId, "\(detail.task.title) · 지난 시도", parentPmId)
+                            onOpenWorkTaskSession?(targetProjectId, attemptSessionId, "\(PmWorkTaskTextSanitizer.sanitize(detail.task.title)) · 지난 시도", parentPmId)
                         }
                     )
                 }
 
-                if session?.role == "pm",
-                   let resolvedProjectId = sessionProjectId,
-                   !resolvedProjectId.isEmpty,
-                   let swarmBatchRepository {
-                    SwarmPlanSection(
-                        projectId: resolvedProjectId,
-                        authContextKey: workItemsAuthContextKey,
-                        canMutate: SwarmPlanViewModel.canMutate(
-                            scope: sessionScope,
-                            estopActive: estopActive,
-                            hostMode: hostMode,
-                            isOffline: disconnected
-                        ),
-                        refreshTrigger: workItemsRefreshToken,
-                        repository: swarmBatchRepository,
-                        onProposedChange: { hasProposedSwarmBatch = $0 }
-                    )
-                    .hidesScrollToEndPill(id: "swarm-plan", while: hasProposedSwarmBatch)
-                }
+                swarmPlanSectionView(session: session, disconnected: disconnected)
 
                 if !state.activityCards.isEmpty {
                     activityCardsSection(state.activityCards, palette: palette)
@@ -1376,6 +1616,7 @@ public struct ProjectSessionView: View {
                         unreadCount: pmWorkTasksModel.unreadPmAnswerCount,
                         canMutate: canMutateTask,
                         isBusy: activeTask != nil && pmWorkTasksModel.busyTaskId == activeTask?.id,
+                        continueDisabledReason: pmWorkTaskActionDisabledReason(state: state, disconnected: disconnected),
                         onBackToPm: {
                             let targetProjectId = pmWorkTasksModel.view?.projectId ?? sessionProjectId ?? ""
                             onReturnToParentPm?(targetProjectId, parentPmId, projectName)
@@ -1387,7 +1628,8 @@ public struct ProjectSessionView: View {
                                     true,
                                     task: activeTask,
                                     canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state)),
-                                    repository: pmWorkTasksRepository
+                                    repository: pmWorkTasksRepository,
+                                    onMutated: { triggerWorkTasksAndSwarmRefresh() }
                                 )
                             }
                         },
@@ -1398,7 +1640,8 @@ public struct ProjectSessionView: View {
                                     false,
                                     task: activeTask,
                                     canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state)),
-                                    repository: pmWorkTasksRepository
+                                    repository: pmWorkTasksRepository,
+                                    onMutated: { triggerWorkTasksAndSwarmRefresh() }
                                 )
                             }
                         }
@@ -1555,7 +1798,10 @@ public struct ProjectSessionView: View {
                 let activeDockPayload: NaraQuestionDockPayload? = dockedRespond.map(NaraQuestionDockPayload.from(userQuestion:))
                     ?? dockedA2Ui?.payload
                 if layoutTier == .phone && !hidesAuxForDock && pmWorkTasksModel.shouldShowTaskList {
-                    PmWorkTasksMobileTriggerBar(count: pmWorkTasksModel.tasks.count) {
+                    PmWorkTasksMobileTriggerBar(
+                        count: pmWorkTasksModel.tasks.count,
+                        pmSummary: pmWorkTasksModel.view?.pm
+                    ) {
                         openWorkTasksSheet()
                     }
                 }
@@ -1868,9 +2114,21 @@ public struct ProjectSessionView: View {
             resetQuestionOutcomeState()
             closeSideChatSheet(force: true)
         }
-        .onChange(of: disconnected) { _, nowDisconnected in
-            guard nowDisconnected else { return }
-            recoverCheckingQuestionOutcomesOnDisconnect()
+        .onChange(of: disconnected) { wasDisconnected, nowDisconnected in
+            if nowDisconnected {
+                recoverCheckingQuestionOutcomesOnDisconnect()
+                if workTaskParentSessionId != nil {
+                    pmWorkTasksModel.markConnectionStale()
+                }
+            } else if wasDisconnected, workTaskParentSessionId != nil, pmWorkTasksShouldLoad() {
+                Task {
+                    await pmWorkTasksModel.forceRefreshAfterReconnect(
+                        expectedProjectId: sessionProjectId,
+                        repository: pmWorkTasksRepository,
+                        allowLoad: true
+                    )
+                }
+            }
         }
         .onChange(of: store.state.activeSendToken) { _, _ in
             resolvePendingSentQuotes(state: store.state)
@@ -1961,33 +2219,7 @@ public struct ProjectSessionView: View {
             }
         }
         .sheet(isPresented: $showWorkTasksSheet, onDismiss: closeWorkTasksSheet) {
-            NavigationStack {
-                ScrollView {
-                    PmWorkTasksListView(
-                        model: pmWorkTasksModel,
-                        showsHeader: false,
-                        isCompactTouch: layoutTier == .phone,
-                        activeTaskSessionId: isWorkTaskSession ? sessionId : nil,
-                        onSelectTask: selectWorkTask,
-                        onRetry: retryWorkTasksLoad
-                    )
-                    .padding(AgentFlowSpace.u4)
-                }
-                .screenBackground(AgentFlowPalette.resolved(for: colorScheme))
-                .navigationTitle("작업 목록")
-                #if os(iOS)
-                .navigationBarTitleDisplayMode(.inline)
-                #endif
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("닫기", action: closeWorkTasksSheet)
-                    }
-                }
-            }
-            #if os(iOS)
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
-            #endif
+            pmWorkTasksSheetContent()
         }
         .sheet(
             isPresented: Binding(
@@ -1996,50 +2228,7 @@ public struct ProjectSessionView: View {
             ),
             onDismiss: closeWorkTaskDetailSheet
         ) {
-            if let taskId = inspectingWorkTaskId,
-               let task = pmWorkTasksModel.tasks.first(where: { $0.id == taskId }) {
-                let detail = pmWorkTasksModel.selectedDetail?.task.id == task.id ? pmWorkTasksModel.selectedDetail : nil
-                PmWorkTaskDetailSheet(
-                    task: task,
-                    detail: detail,
-                    isLoading: pmWorkTasksModel.isLoadingDetail,
-                    errorMessage: pmWorkTasksModel.detailError ?? pmWorkTasksModel.actionError,
-                    canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state)),
-                    isBusy: pmWorkTasksModel.busyTaskId == task.id,
-                    onPause: {
-                        Task {
-                            await pmWorkTasksModel.setPaused(
-                                true,
-                                task: task,
-                                canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state)),
-                                repository: pmWorkTasksRepository
-                            )
-                        }
-                    },
-                    onResume: {
-                        Task {
-                            await pmWorkTasksModel.setPaused(
-                                false,
-                                task: task,
-                                canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state)),
-                                repository: pmWorkTasksRepository
-                            )
-                        }
-                    },
-                    onOpenSession: { sid, title in
-                        closeWorkTaskDetailSheet()
-                        guard let parentPmId = workTaskParentSessionId else { return }
-                        let targetProjectId = pmWorkTasksModel.view?.projectId ?? sessionProjectId ?? ""
-                        onOpenWorkTaskSession?(targetProjectId, sid, title, parentPmId)
-                    },
-                    onClose: closeWorkTaskDetailSheet,
-                    onRetry: pmWorkTasksModel.detailError != nil ? {
-                        Task {
-                            await pmWorkTasksModel.loadDetail(taskId: task.id, repository: pmWorkTasksRepository)
-                        }
-                    } : nil
-                )
-            }
+            pmWorkTaskDetailSheetContent()
         }
     }
 
@@ -2763,8 +2952,10 @@ public struct ProjectSessionView: View {
 
     static func deckEntries(state: ProjectSessionState, isTurnInFlight: Bool, now: Date = Date()) -> [DeckEntry] {
         var entries: [DeckEntry] = []
+        let parentTurnActive = isTurnInFlight || state.isSending
         let subagents = currentSubagents(state: state)
-        let runningSubagent = subagents.first { $0.status == .running }
+        let runningSubagent = subagents.first { $0.isActivelyRunning(parentTurnActive: parentTurnActive) }
+        let unconfirmedCount = subagents.count { $0.isEffectivelyUnconfirmed(parentTurnActive: parentTurnActive) }
         let subagentLabel = subagents.isEmpty ? nil : "하위 작업 \(subagents.count)"
         if isTurnInFlight {
             let runDetail = [
@@ -2805,12 +2996,21 @@ public struct ProjectSessionView: View {
             }
         }
         if let subagentLabel {
+            let detailText: String? = {
+                if let runningSubagent {
+                    return runningSubagent.description
+                }
+                if unconfirmedCount > 0 {
+                    return "확인할 수 없음 \(unconfirmedCount)건"
+                }
+                return subagents.last?.description
+            }()
             entries.append(
                 DeckEntry(
                     id: subagentsEntryId,
                     icon: "person.2",
                     title: subagentLabel,
-                    detail: runningSubagent?.description ?? subagents.last?.description
+                    detail: detailText
                 )
             )
         }
@@ -3140,7 +3340,8 @@ public struct ProjectSessionView: View {
         isHiddenByDock: Bool
     ) -> NaraLiveActivityState {
         let subagents = currentSubagents(state: state)
-        let activeAgents = isDisconnected ? 0 : subagents.filter { $0.status == .running }.count
+        let parentTurnActive = state.isTurnInFlight || state.isSending
+        let activeAgents = isDisconnected ? 0 : subagents.filter { $0.isActivelyRunning(parentTurnActive: parentTurnActive) }.count
         let deviceCount = (!isDisconnected && liveSurfaceModel.canDisplayChip) ? liveSurfaceModel.surfaces.count : 0
         return NaraLiveActivityState.resolve(
             deviceCount: deviceCount,
@@ -3158,18 +3359,30 @@ public struct ProjectSessionView: View {
         let connectionAllowsControl = connectionStore.map {
             $0.state.activeProfile != nil && !$0.state.requiresRepair
         } ?? true
+        let parentTurnActive = state.isTurnInFlight
+            || state.isSending
+            || (state.session == nil && cachedSession?.isActiveTurn == true)
         let providerId = (state.session ?? cachedSession)?.provider
         let providerName = providerId.map { ComposerModelFormatters.providerDisplayName($0, providers: providers) }
         return Self.currentSubagents(state: state).map { child in
             let title = [child.description, child.agentType].compactMap { $0 }.first { !$0.isEmpty } ?? "하위 작업"
-            let status: NaraAgentStatus = switch child.status {
-            case .queued: .queued
-            case .running: .running
-            case .completed: .completed
-            case .stopped, .interrupted, .disconnected: .stopped
-            case .failed: .failed
-            case .unknown: .unknown
-            }
+            let effectivelyUnconfirmed = child.isEffectivelyUnconfirmed(parentTurnActive: parentTurnActive)
+            let status: NaraAgentStatus = {
+                if effectivelyUnconfirmed {
+                    return .unknown
+                }
+                if child.status == .running && child.waitingLabelKo != nil {
+                    return .stopped
+                }
+                switch child.status {
+                case .queued: return .queued
+                case .running: return .running
+                case .completed: return .completed
+                case .stopped, .interrupted, .disconnected: return .stopped
+                case .failed: return .failed
+                case .unknown: return .unknown
+                }
+            }()
             let stopPhase = state.subagentStopPhases[child.id]
             let isStopping: Bool
             let stopStatusLabel: String?
@@ -3201,7 +3414,8 @@ public struct ProjectSessionView: View {
                 sessionScope: sessionScope,
                 estopActive: estopActive,
                 hostMode: hostMode,
-                connectionAllowsControl: connectionAllowsControl
+                connectionAllowsControl: connectionAllowsControl,
+                parentTurnActive: parentTurnActive
             )
             let statsText = child.stats.map { stats in
                 [
@@ -3210,12 +3424,21 @@ public struct ProjectSessionView: View {
                     stats.durationMs.map { "\($0)ms" }
                 ].compactMap { $0 }.joined(separator: " · ")
             }.flatMap { $0.isEmpty ? nil : $0 }
-            let detail = [child.summary, statsText].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
+            let detail = [child.model, child.summary, statsText].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
+            let statusLabel: String = {
+                if effectivelyUnconfirmed {
+                    return "확인할 수 없음"
+                }
+                if status == .running {
+                    return "작업 중"
+                }
+                return child.effectiveStatusLabelKo(parentTurnActive: parentTurnActive)
+            }()
             return NaraAgentItem(
                 id: child.id,
                 title: title,
                 status: status,
-                statusLabel: status == .running ? "작업 중" : child.status.labelKo,
+                statusLabel: statusLabel,
                 detail: detail.isEmpty ? nil : detail,
                 providerId: providerId,
                 providerName: providerName,
@@ -3234,11 +3457,15 @@ public struct ProjectSessionView: View {
         let connectionAllowsControl = connectionStore.map {
             $0.state.activeProfile != nil && !$0.state.requiresRepair
         } ?? true
+        let parentTurnActive = state.isTurnInFlight
+            || state.isSending
+            || (state.session == nil && cachedSession?.isActiveTurn == true)
         return SessionProgressObservationCard(
             reportedTodoLists: isSubagentSheet ? [] : state.reportedTodoLists,
             activeTodoPlan: isSubagentSheet ? nil : state.activeTodoPlan,
             observedSubagents: isSubagentSheet ? Self.currentSubagents(state: state) : state.observedSubagents,
             isSubagentSheet: isSubagentSheet,
+            parentTurnActive: parentTurnActive,
             subagentStopPhases: state.subagentStopPhases,
             canStopSubagent: { child in
                 state.canStopSubagent(
@@ -3246,7 +3473,8 @@ public struct ProjectSessionView: View {
                     sessionScope: sessionScope,
                     estopActive: estopActive,
                     hostMode: hostMode,
-                    connectionAllowsControl: connectionAllowsControl
+                    connectionAllowsControl: connectionAllowsControl,
+                    parentTurnActive: parentTurnActive
                 )
             },
             onStopSubagent: { child in
@@ -3298,6 +3526,9 @@ public struct ProjectSessionView: View {
             let connectionAllowsControl = connectionStore.map {
                 $0.state.activeProfile != nil && !$0.state.requiresRepair
             } ?? true
+            let parentTurnActive = state.isTurnInFlight
+                || state.isSending
+                || (state.session == nil && cachedSession?.isActiveTurn == true)
             let subagents = Self.currentSubagents(state: state)
             let hasStoppable = subagents.contains { child in
                 state.canStopSubagent(
@@ -3305,7 +3536,8 @@ public struct ProjectSessionView: View {
                     sessionScope: sessionScope,
                     estopActive: estopActive,
                     hostMode: hostMode,
-                    connectionAllowsControl: connectionAllowsControl
+                    connectionAllowsControl: connectionAllowsControl,
+                    parentTurnActive: parentTurnActive
                 )
             }
             TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -3360,7 +3592,8 @@ public struct ProjectSessionView: View {
             isConnected: hostId != nil && !workItemsIsExpired
         ) && session?.isArchived != true
         let subagents = state.observedSubagents
-        let activeSubagentCount = subagents.count { $0.status == .running || $0.status == .queued }
+        let parentTurnActive = state.isTurnInFlight || state.isSending || session?.isActiveTurn == true
+        let activeSubagentCount = subagents.count { $0.isActivelyRunning(parentTurnActive: parentTurnActive) }
         let failedSubagentCount = subagents.count { $0.status == .failed }
         let agentsTrailing: String = {
             if subagents.isEmpty { return "0명" }
@@ -3564,6 +3797,7 @@ public struct ProjectSessionView: View {
             case .agents:
                 OverviewAgentsSheet(
                     subagents: state.observedSubagents,
+                    parentTurnActive: state.isTurnInFlight || state.isSending || session?.isActiveTurn == true,
                     onClose: { activeThreadOverviewSheet = nil }
                 )
             case .artifacts:
@@ -3801,6 +4035,17 @@ public struct ProjectSessionView: View {
             }
         } else if message.isError {
             NaraNote(message: "실행 오류", reason: message.content, tone: .failed)
+        } else if message.isNotice {
+            let tone: NaraNoteTone = switch message.noticeLevel {
+            case "error": .failed
+            case "warning": .warning
+            default: .neutral
+            }
+            NaraNote(
+                message: message.content,
+                tone: tone
+            )
+            .accessibilityIdentifier("session-notice-\(message.id)")
         } else {
             let coreBlocks = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: message.genuiBlocksJson, agentName: "어시스턴트")
             let partitioned = NaraInlineReportParser.partition(coreBlocks)
@@ -4372,7 +4617,12 @@ public struct ProjectSessionView: View {
 
     private func sessionTranscriptMarkdown() -> String {
         store.state.messages.map { item in
-            let speaker = item.role == .user ? "나" : (item.isError ? "오류" : "어시스턴트")
+            let speaker: String = {
+                if item.role == .user { return "나" }
+                if item.isError { return "오류" }
+                if item.isNotice { return "안내" }
+                return "어시스턴트"
+            }()
             return "### \(speaker)\n\n\(item.content)"
         }.joined(separator: "\n\n")
     }
@@ -4879,6 +5129,7 @@ public struct SessionProgressObservationCard: View {
     private let activeTodoPlan: ActiveTodoPlan?
     private let observedSubagents: [SessionObservedSubagent]
     private let isSubagentSheet: Bool
+    private let parentTurnActive: Bool
     private let subagentStopPhases: [String: SubagentStopPhase]
     private let canStopSubagent: (SessionObservedSubagent) -> Bool
     private let onStopSubagent: ((SessionObservedSubagent) -> Void)?
@@ -4888,6 +5139,7 @@ public struct SessionProgressObservationCard: View {
         activeTodoPlan: ActiveTodoPlan? = nil,
         observedSubagents: [SessionObservedSubagent],
         isSubagentSheet: Bool = false,
+        parentTurnActive: Bool = true,
         subagentStopPhases: [String: SubagentStopPhase] = [:],
         canStopSubagent: @escaping (SessionObservedSubagent) -> Bool = { _ in false },
         onStopSubagent: ((SessionObservedSubagent) -> Void)? = nil
@@ -4896,6 +5148,7 @@ public struct SessionProgressObservationCard: View {
         self.activeTodoPlan = activeTodoPlan
         self.observedSubagents = observedSubagents
         self.isSubagentSheet = isSubagentSheet
+        self.parentTurnActive = parentTurnActive
         self.subagentStopPhases = subagentStopPhases
         self.canStopSubagent = canStopSubagent
         self.onStopSubagent = onStopSubagent
@@ -5023,9 +5276,15 @@ public struct SessionProgressObservationCard: View {
                     ForEach(observedSubagents) { child in
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                             AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
-                                StatusPill(text: child.status.labelKo, tone: child.status.tone)
+                                StatusPill(
+                                    text: child.effectiveStatusLabelKo(parentTurnActive: parentTurnActive),
+                                    tone: child.effectiveStatusTone(parentTurnActive: parentTurnActive)
+                                )
                                 if let agentType = child.agentType, !agentType.isEmpty {
                                     KindTag(agentType)
+                                }
+                                if let model = child.model, !model.isEmpty {
+                                    KindTag(model)
                                 }
                                 KindTag(child.childThreadId)
                             }
@@ -5074,10 +5333,17 @@ public struct SessionProgressObservationCard: View {
 
     private func subagentRow(_ child: SessionObservedSubagent, now: Date, palette: AgentFlowPalette) -> some View {
         let name = [child.description, child.agentType].compactMap { $0 }.first { !$0.isEmpty } ?? "하위 작업"
+        let statusText: String = {
+            if child.isEffectivelyUnconfirmed(parentTurnActive: parentTurnActive) {
+                return "확인할 수 없음"
+            }
+            return Self.sheetStatusLabel(child.status, waiting: child.waitingLabelKo)
+        }()
         let detail = [
+            child.model,
             child.elapsedSeconds(at: now).map { DurationCopy.elapsed(seconds: $0) },
-            Self.sheetStatusLabel(child.status)
-        ].compactMap { $0 }.joined(separator: " · ")
+            statusText
+        ].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
         return VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
             Text(verbatim: name)
                 .font(AgentFlowFont.body)
@@ -5097,10 +5363,14 @@ public struct SessionProgressObservationCard: View {
         )
     }
 
-    private static func sheetStatusLabel(_ status: SessionSubagentLifecycleStatus) -> String {
+    private static func sheetStatusLabel(_ status: SessionSubagentLifecycleStatus, waiting: String? = nil) -> String {
+        if status == .running, let waiting {
+            return waiting
+        }
         switch status {
         case .running: return "하는 중"
         case .completed: return "끝남"
+        case .unknown: return "확인할 수 없음"
         default: return status.labelKo
         }
     }

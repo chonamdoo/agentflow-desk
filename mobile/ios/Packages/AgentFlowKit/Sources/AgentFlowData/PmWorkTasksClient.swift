@@ -81,6 +81,19 @@ package final class LivePmWorkTasksClient: PmWorkTasksRepository, Sendable {
         try await changePause(sessionId: sessionId, taskId: taskId, action: "resume")
     }
 
+    public func continuePmTeam(sessionId: String) async throws -> ResumeRecoveryOutcome {
+        let encodedSession = try Self.encodeSegment(sessionId, field: "sessionId")
+        let response: ResumeRecoveryResponseDTO = try await execute(write: true) { context in
+            try await api.post(
+                baseURL: context.profile.baseURL,
+                path: "/api/sessions/\(encodedSession)/resume-recovery",
+                body: EmptyBody(),
+                bearerToken: context.token
+            )
+        }
+        return DtoMapper.mapResumeRecoveryOutcome(response, fallbackSessionId: sessionId)
+    }
+
     private func changePause(sessionId: String, taskId: String, action: String) async throws -> PmWorkTask {
         let encodedSession = try Self.encodeSegment(sessionId, field: "sessionId")
         let encodedTask = try Self.encodeSegment(taskId, field: "taskId")

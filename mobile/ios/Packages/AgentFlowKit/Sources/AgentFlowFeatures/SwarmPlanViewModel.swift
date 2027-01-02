@@ -22,17 +22,43 @@ public final class SwarmPlanViewModel {
 
     public init() {}
 
-    public static func canMutate(
+    public nonisolated static func canMutate(
         scope: MobileScope?,
         estopActive: Bool,
         hostMode: HostMode?,
-        isOffline: Bool
+        isOffline: Bool,
+        isArchived: Bool = false
     ) -> Bool {
-        guard scope == .standard, !estopActive, !isOffline else { return false }
+        guard scope == .standard, !estopActive, !isOffline, !isArchived else { return false }
         if hostMode == .quarantine || hostMode == .adopting {
             return false
         }
         return true
+    }
+
+    public nonisolated static func blockedReasonKo(
+        scope: MobileScope?,
+        estopActive: Bool,
+        hostMode: HostMode?,
+        isOffline: Bool,
+        isArchived: Bool = false
+    ) -> String? {
+        if isOffline {
+            return "오프라인 상태에서는 계획을 변경할 수 없어요."
+        }
+        if isArchived {
+            return "보관된 대화에서는 계획을 변경하거나 재시도할 수 없어요."
+        }
+        if hostMode == .quarantine || hostMode == .adopting {
+            return "호스트 점검 중에는 계획을 변경할 수 없어요."
+        }
+        if scope != .standard {
+            return "보기만 권한(mobile:readonly)에서는 계획 조회만 가능해요."
+        }
+        if estopActive {
+            return "전체 정지 중이라 계획을 변경할 수 없어요."
+        }
+        return nil
     }
 
     public func markCompositionsShown(for batch: SwarmPlanBatch) {
@@ -117,7 +143,8 @@ public final class SwarmPlanViewModel {
         projectId: String,
         authContextKey: String?,
         repository: (any SwarmBatchRepository)?,
-        canMutate: Bool
+        canMutate: Bool,
+        onMutated: (() -> Void)? = nil
     ) async -> Bool {
         guard canMutate else {
             actionError = SwarmPlanErrorCopy.messageKo(code: "forbidden")
@@ -130,6 +157,7 @@ public final class SwarmPlanViewModel {
             projectId: projectId,
             authContextKey: authContextKey,
             repository: repository,
+            onMutated: onMutated,
             successNotice: { (result: SwarmPlanDecisionResult) in
                 if let dispatch = result.dispatchError {
                     return "계획을 승인했지만 실행 시작에 문제가 생겼어요: \(SwarmPlanErrorCopy.messageKo(code: dispatch.code, fallback: dispatch.message))"
@@ -153,7 +181,8 @@ public final class SwarmPlanViewModel {
         projectId: String,
         authContextKey: String?,
         repository: (any SwarmBatchRepository)?,
-        canMutate: Bool
+        canMutate: Bool,
+        onMutated: (() -> Void)? = nil
     ) async -> Bool {
         guard canMutate else {
             actionError = SwarmPlanErrorCopy.messageKo(code: "forbidden")
@@ -165,6 +194,7 @@ public final class SwarmPlanViewModel {
             projectId: projectId,
             authContextKey: authContextKey,
             repository: repository,
+            onMutated: onMutated,
             successNotice: { (_: SwarmPlanDecisionResult) in
                 "병렬 계획을 거절했어요."
             },
@@ -185,7 +215,8 @@ public final class SwarmPlanViewModel {
         projectId: String,
         authContextKey: String?,
         repository: (any SwarmBatchRepository)?,
-        canMutate: Bool
+        canMutate: Bool,
+        onMutated: (() -> Void)? = nil
     ) async -> Bool {
         guard canMutate else {
             actionError = SwarmPlanErrorCopy.messageKo(code: "forbidden")
@@ -198,6 +229,7 @@ public final class SwarmPlanViewModel {
             projectId: projectId,
             authContextKey: authContextKey,
             repository: repository,
+            onMutated: onMutated,
             successNotice: { (_: SwarmPlanBatch) in
                 "계획을 수정했어요. 바뀐 내용을 확인한 뒤 승인해 주세요."
             },
@@ -220,18 +252,54 @@ public final class SwarmPlanViewModel {
         projectId: String,
         authContextKey: String?,
         repository: (any SwarmBatchRepository)?,
-        canMutate: Bool
+        canMutate: Bool,
+        sharedTasks: [PmWorkTask]? = nil,
+        onMutated: (() -> Void)? = nil
     ) async -> Bool {
         guard canMutate else {
             actionError = SwarmPlanErrorCopy.messageKo(code: "forbidden")
             return false
         }
         guard inFlightBatchId == nil, let repository else { return false }
+        let liveBatch = batches.first { $0.batchId == batch.batchId } ?? batch
+        if liveBatch.planSha != batch.planSha {
+            actionError = "계획 버전이 바뀌어 재시도할 수 없어요. 최신 상태를 확인해 주세요."
+            return false
+        }
+        let allowedRefs = Set(
+            liveBatch.slices.compactMap { slice -> String? in
+                let matched = SwarmPlanWorkTaskBridge.matchWorkTask(
+                    in: sharedTasks,
+                    batchId: liveBatch.batchId,
+                    slice: slice
+                )
+                guard SwarmPlanWorkTaskBridge.isSliceRetryAllowed(
+                    slice: slice,
+                    matchedTask: matched,
+                    hasWorkTaskResume: false
+                ) else {
+                    return nil
+                }
+                let trimmed = slice.ref.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+        )
+        let resolvedRefs: [String] = sliceRefs?
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            ?? SwarmPlanWorkTaskBridge.effectiveKnownFailedRetryRefs(batch: liveBatch, sharedTasks: sharedTasks)
+        guard !liveBatch.isTerminalOrProposed,
+              !resolvedRefs.isEmpty,
+              resolvedRefs.allSatisfy({ allowedRefs.contains($0) }) else {
+            actionError = "다시 시도할 수 있는 상태의 작업만 재시도할 수 있어요."
+            return false
+        }
         return await performMutation(
             batchId: batch.batchId,
             projectId: projectId,
             authContextKey: authContextKey,
             repository: repository,
+            onMutated: onMutated,
             successNotice: { (result: SwarmPlanRetryResult) in
                 if let dispatch = result.dispatchError {
                     return "다시 시도를 요청했지만 실행 시작에 문제가 생겼어요: \(SwarmPlanErrorCopy.messageKo(code: dispatch.code, fallback: dispatch.message))"
@@ -243,7 +311,7 @@ public final class SwarmPlanViewModel {
                     projectId: projectId,
                     batchId: batch.batchId,
                     planSha: batch.planSha,
-                    sliceRefs: sliceRefs
+                    sliceRefs: resolvedRefs
                 )
             }
         )
@@ -254,6 +322,7 @@ public final class SwarmPlanViewModel {
         projectId: String,
         authContextKey: String?,
         repository: any SwarmBatchRepository,
+        onMutated: (() -> Void)? = nil,
         successNotice: (Result) -> String,
         action: () async throws -> Result
     ) async -> Bool {
@@ -274,6 +343,7 @@ public final class SwarmPlanViewModel {
             }
             actionNotice = successNotice(result)
             await load(projectId: projectId, authContextKey: authContextKey, repository: repository)
+            onMutated?()
             return true
         } catch {
             guard activeProjectId == projectId, activeAuthContextKey == resolvedAuth else {

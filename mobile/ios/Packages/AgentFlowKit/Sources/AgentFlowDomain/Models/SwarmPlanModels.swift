@@ -43,6 +43,29 @@ public struct SwarmPlanComposition: Equatable, Sendable, Hashable {
     }
 }
 
+public struct SwarmPlanWarning: Equatable, Sendable, Hashable, Identifiable {
+    public var id: String { "\(code):\(message)" }
+    public let code: String
+    public let message: String
+    public let unblock: PmWorkTaskUnblockTarget?
+
+    public init(code: String, message: String, unblock: PmWorkTaskUnblockTarget? = nil) {
+        self.code = code
+        self.message = message
+        self.unblock = unblock
+    }
+}
+
+public struct SwarmPlanSliceBlocked: Equatable, Sendable, Hashable {
+    public let code: String
+    public let message: String
+
+    public init(code: String, message: String) {
+        self.code = code
+        self.message = message
+    }
+}
+
 public struct SwarmPlanSlice: Equatable, Sendable, Identifiable {
     public var id: String { "\(sliceId):\(ref)" }
     public let ref: String
@@ -59,6 +82,8 @@ public struct SwarmPlanSlice: Equatable, Sendable, Identifiable {
     public let status: String
     public let retryable: Bool
     public let completion: String?
+    public let startable: Bool?
+    public let blocked: SwarmPlanSliceBlocked?
 
     public init(
         ref: String,
@@ -74,7 +99,9 @@ public struct SwarmPlanSlice: Equatable, Sendable, Identifiable {
         state: String,
         status: String,
         retryable: Bool,
-        completion: String? = nil
+        completion: String? = nil,
+        startable: Bool? = nil,
+        blocked: SwarmPlanSliceBlocked? = nil
     ) {
         self.ref = ref
         self.sliceId = sliceId
@@ -90,6 +117,8 @@ public struct SwarmPlanSlice: Equatable, Sendable, Identifiable {
         self.status = status
         self.retryable = retryable
         self.completion = completion
+        self.startable = startable
+        self.blocked = blocked
     }
 
     public var effortDisplayLabel: String {
@@ -128,6 +157,22 @@ public struct SwarmPlanSlice: Equatable, Sendable, Identifiable {
         default: return .idle
         }
     }
+
+    public var isUnknownStatus: Bool {
+        displayStatus.lowercased() == "unknown"
+    }
+
+    public var isKnownFailedRetryable: Bool {
+        let trimmedRef = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard retryable, !trimmedRef.isEmpty else { return false }
+        let normalized = displayStatus.lowercased()
+        return normalized == "failed" || normalized == "withdrawn"
+    }
+
+    public var isRetryEligible: Bool {
+        let trimmedRef = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+        return isKnownFailedRetryable || (retryable && !trimmedRef.isEmpty && isUnknownStatus)
+    }
 }
 
 public struct SwarmPlanBatch: Equatable, Sendable, Identifiable {
@@ -139,6 +184,7 @@ public struct SwarmPlanBatch: Equatable, Sendable, Identifiable {
     public let baseOid: String
     public let boardAvailable: Bool?
     public let slices: [SwarmPlanSlice]
+    public let warnings: [SwarmPlanWarning]
 
     public init(
         batchId: String,
@@ -147,7 +193,8 @@ public struct SwarmPlanBatch: Equatable, Sendable, Identifiable {
         state: String,
         baseOid: String,
         boardAvailable: Bool? = nil,
-        slices: [SwarmPlanSlice]
+        slices: [SwarmPlanSlice],
+        warnings: [SwarmPlanWarning] = []
     ) {
         self.batchId = batchId
         self.planSha = planSha
@@ -156,6 +203,7 @@ public struct SwarmPlanBatch: Equatable, Sendable, Identifiable {
         self.baseOid = baseOid
         self.boardAvailable = boardAvailable
         self.slices = slices
+        self.warnings = warnings
     }
 
     public var hasCompositions: Bool {
@@ -204,6 +252,97 @@ public struct SwarmPlanBatch: Equatable, Sendable, Identifiable {
         case "rejected": return .idle
         default: return .idle
         }
+    }
+
+    public var isTerminalOrProposed: Bool {
+        state == "proposed" || state == "rejected" || state == "completed"
+    }
+}
+
+public enum SwarmPlanWorkTaskBridge {
+    public static func matchWorkTask(
+        in tasks: [PmWorkTask]?,
+        batchId: String,
+        slice: SwarmPlanSlice
+    ) -> PmWorkTask? {
+        guard let tasks, !tasks.isEmpty else { return nil }
+        return tasks.first { $0.id == slice.sliceId }
+            ?? tasks.first { $0.batchId == batchId && $0.ref == slice.ref }
+    }
+
+    public static func isBlockingSwarmRetry(_ task: PmWorkTask?) -> Bool {
+        guard let task else { return false }
+        return task.status == .done || task.status == .running
+    }
+
+    public static func isSliceRetryAllowed(
+        slice: SwarmPlanSlice,
+        matchedTask: PmWorkTask?,
+        hasWorkTaskResume: Bool = true
+    ) -> Bool {
+        if isBlockingSwarmRetry(matchedTask) {
+            return false
+        }
+        guard !slice.ref.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+        if let matchedTask {
+            if matchedTask.status == .needsReview {
+                return matchedTask.canResume && hasWorkTaskResume
+            }
+            if matchedTask.canResume && hasWorkTaskResume {
+                return true
+            }
+            return matchedTask.status == .failed && slice.isRetryEligible
+        }
+        return slice.isRetryEligible
+    }
+
+    public static func isEffectiveUnknownSlice(
+        slice: SwarmPlanSlice,
+        matchedTask: PmWorkTask?
+    ) -> Bool {
+        if let matchedTask {
+            if case .unknown = matchedTask.status {
+                return true
+            }
+            return false
+        }
+        return slice.isUnknownStatus
+    }
+
+    public static func effectiveUnknownCount(
+        batch: SwarmPlanBatch,
+        sharedTasks: [PmWorkTask]?
+    ) -> Int {
+        batch.slices.count { slice in
+            let matched = matchWorkTask(in: sharedTasks, batchId: batch.batchId, slice: slice)
+            return isEffectiveUnknownSlice(slice: slice, matchedTask: matched)
+        }
+    }
+
+    public static func effectiveKnownFailedRetryRefs(
+        batch: SwarmPlanBatch,
+        sharedTasks: [PmWorkTask]?
+    ) -> [String] {
+        batch.slices
+            .filter { slice in
+                let matched = matchWorkTask(in: sharedTasks, batchId: batch.batchId, slice: slice)
+                if let matched, matched.status != .failed {
+                    return false
+                }
+                return slice.isKnownFailedRetryable
+                    && isSliceRetryAllowed(slice: slice, matchedTask: matched, hasWorkTaskResume: false)
+            }
+            .map { $0.ref.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    public static func unknownSliceHintKo(canRetry: Bool) -> String {
+        if canRetry {
+            return "상태를 확인하지 못했습니다. 중복 실행 위험을 확인한 뒤 개별 재시도해 주세요."
+        }
+        return "상태를 확인하지 못해 자동 재시도를 잠갔습니다."
     }
 }
 

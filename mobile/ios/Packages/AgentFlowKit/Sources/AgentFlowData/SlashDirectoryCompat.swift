@@ -1,5 +1,16 @@
 import Foundation
 
+package struct ComposerDirectoryWithdrawnInfo: Hashable, Sendable {
+    package let reason: String
+    package let replacement: String?
+
+    package init(reason: String, replacement: String? = nil) {
+        self.reason = reason
+        let cleanReplacement = replacement?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.replacement = (cleanReplacement?.isEmpty == false) ? cleanReplacement : nil
+    }
+}
+
 package struct ComposerDirectoryEntry: Hashable, Sendable {
     package enum Kind: String, Hashable, Sendable {
         case skill
@@ -9,10 +20,16 @@ package struct ComposerDirectoryEntry: Hashable, Sendable {
 
     package let name: String
     package let kind: Kind
+    package let withdrawn: ComposerDirectoryWithdrawnInfo?
 
-    package init(name: String, kind: Kind) {
+    package init(
+        name: String,
+        kind: Kind,
+        withdrawn: ComposerDirectoryWithdrawnInfo? = nil
+    ) {
         self.name = name
         self.kind = kind
+        self.withdrawn = withdrawn
     }
 }
 

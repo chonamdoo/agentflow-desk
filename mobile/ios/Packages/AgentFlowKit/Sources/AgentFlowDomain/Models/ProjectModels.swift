@@ -757,6 +757,8 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
     public let hasAttachments: Bool
     public let sideChatDelivery: SideChatDeliveryOrigin?
     public let sideChatDeliveryStatus: SideChatDeliveryStatus?
+    public let isNotice: Bool
+    public let noticeLevel: String?
 
     public var restorableUnsentText: String? {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -778,7 +780,9 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
         turnState: SessionMessageTurnState = .sent,
         hasAttachments: Bool? = nil,
         sideChatDelivery: SideChatDeliveryOrigin? = nil,
-        sideChatDeliveryStatus: SideChatDeliveryStatus? = nil
+        sideChatDeliveryStatus: SideChatDeliveryStatus? = nil,
+        isNotice: Bool = false,
+        noticeLevel: String? = nil
     ) {
         self.id = id
         self.threadId = threadId
@@ -795,6 +799,8 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
         self.hasAttachments = hasAttachments ?? !attachments.isEmpty
         self.sideChatDelivery = sideChatDelivery
         self.sideChatDeliveryStatus = sideChatDeliveryStatus
+        self.isNotice = isNotice
+        self.noticeLevel = noticeLevel
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -813,6 +819,8 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
         case hasAttachments
         case sideChatDelivery
         case sideChatDeliveryStatus
+        case isNotice
+        case noticeLevel
     }
 
     public init(from decoder: Decoder) throws {
@@ -832,6 +840,8 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
         let hasAttachments = try container.decodeIfPresent(Bool.self, forKey: .hasAttachments) ?? !attachments.isEmpty
         let sideChatDelivery = try container.decodeIfPresent(SideChatDeliveryOrigin.self, forKey: .sideChatDelivery)
         let sideChatDeliveryStatus = try container.decodeIfPresent(SideChatDeliveryStatus.self, forKey: .sideChatDeliveryStatus)
+        let isNotice = try container.decodeIfPresent(Bool.self, forKey: .isNotice) ?? false
+        let noticeLevel = try container.decodeIfPresent(String.self, forKey: .noticeLevel)
         self.init(
             id: id,
             threadId: threadId,
@@ -847,7 +857,9 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
             turnState: turnState,
             hasAttachments: hasAttachments,
             sideChatDelivery: sideChatDelivery,
-            sideChatDeliveryStatus: sideChatDeliveryStatus
+            sideChatDeliveryStatus: sideChatDeliveryStatus,
+            isNotice: isNotice,
+            noticeLevel: noticeLevel
         )
     }
 }
@@ -1040,6 +1052,9 @@ public struct SessionObservedSubagent: Identifiable, Codable, Sendable, Equatabl
     public let childThreadId: String
     public let status: SessionSubagentLifecycleStatus
     public let agentType: String?
+    public let model: String?
+    public let waiting: String?
+    public let unconfirmed: Bool
     public let description: String?
     public let summary: String?
     public let stats: SessionSubagentStats?
@@ -1053,6 +1068,9 @@ public struct SessionObservedSubagent: Identifiable, Codable, Sendable, Equatabl
         case childThreadId
         case status
         case agentType
+        case model
+        case waiting
+        case unconfirmed
         case description
         case summary
         case stats
@@ -1064,6 +1082,9 @@ public struct SessionObservedSubagent: Identifiable, Codable, Sendable, Equatabl
         childThreadId: String,
         status: SessionSubagentLifecycleStatus,
         agentType: String? = nil,
+        model: String? = nil,
+        waiting: String? = nil,
+        unconfirmed: Bool = false,
         description: String? = nil,
         summary: String? = nil,
         stats: SessionSubagentStats? = nil,
@@ -1077,11 +1098,17 @@ public struct SessionObservedSubagent: Identifiable, Codable, Sendable, Equatabl
         self.startedAt = startedAt
         self.status = status
         self.agentType = agentType
+        let cleanModel = model?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.model = (cleanModel?.isEmpty == false) ? cleanModel : nil
+        let cleanWaiting = waiting?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.waiting = (cleanWaiting?.isEmpty == false) ? cleanWaiting : nil
+        self.unconfirmed = unconfirmed
         self.description = description
         self.summary = summary
         self.stats = stats
         if controllable,
            status == .running,
+           !unconfirmed,
            let controlId,
            !controlId.isEmpty,
            controlId.trimmingCharacters(in: .whitespacesAndNewlines) == controlId {
@@ -1100,6 +1127,11 @@ public struct SessionObservedSubagent: Identifiable, Codable, Sendable, Equatabl
         self.childThreadId = try container.decode(String.self, forKey: .childThreadId)
         self.status = try container.decode(SessionSubagentLifecycleStatus.self, forKey: .status)
         self.agentType = try container.decodeIfPresent(String.self, forKey: .agentType)
+        let cleanModel = try container.decodeIfPresent(String.self, forKey: .model)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.model = (cleanModel?.isEmpty == false) ? cleanModel : nil
+        let cleanWaiting = try container.decodeIfPresent(String.self, forKey: .waiting)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.waiting = (cleanWaiting?.isEmpty == false) ? cleanWaiting : nil
+        self.unconfirmed = try container.decodeIfPresent(Bool.self, forKey: .unconfirmed) ?? false
         self.description = try container.decodeIfPresent(String.self, forKey: .description)
         self.summary = try container.decodeIfPresent(String.self, forKey: .summary)
         self.stats = try container.decodeIfPresent(SessionSubagentStats.self, forKey: .stats)
@@ -1114,6 +1146,11 @@ public struct SessionObservedSubagent: Identifiable, Codable, Sendable, Equatabl
         try container.encode(childThreadId, forKey: .childThreadId)
         try container.encode(status, forKey: .status)
         try container.encodeIfPresent(agentType, forKey: .agentType)
+        try container.encodeIfPresent(model, forKey: .model)
+        try container.encodeIfPresent(waiting, forKey: .waiting)
+        if unconfirmed {
+            try container.encode(unconfirmed, forKey: .unconfirmed)
+        }
         try container.encodeIfPresent(description, forKey: .description)
         try container.encodeIfPresent(summary, forKey: .summary)
         try container.encodeIfPresent(stats, forKey: .stats)
@@ -1122,12 +1159,60 @@ public struct SessionObservedSubagent: Identifiable, Codable, Sendable, Equatabl
     public var effectiveControlId: String? {
         guard controllable,
               status == .running,
+              !unconfirmed,
               let controlId,
               !controlId.isEmpty,
               controlId.trimmingCharacters(in: .whitespacesAndNewlines) == controlId else {
             return nil
         }
         return controlId
+    }
+
+    public var waitingLabelKo: String? {
+        guard let raw = waiting?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty else {
+            return nil
+        }
+        switch raw {
+        case "approval": return "승인 대기"
+        case "usage_limit", "rate_limit", "budget": return "한도 대기"
+        case "turn": return "차례 대기"
+        default: return "대기 중"
+        }
+    }
+
+    public func isEffectivelyUnconfirmed(parentTurnActive: Bool = true) -> Bool {
+        unconfirmed || ((status == .running || status == .queued) && !parentTurnActive)
+    }
+
+    public func isActivelyRunning(parentTurnActive: Bool = true) -> Bool {
+        (status == .running || status == .queued) && !isEffectivelyUnconfirmed(parentTurnActive: parentTurnActive)
+    }
+
+    public func effectiveStatusLabelKo(parentTurnActive: Bool = true) -> String {
+        if isEffectivelyUnconfirmed(parentTurnActive: parentTurnActive) {
+            return "확인할 수 없음"
+        }
+        if status == .running, let waitingLabelKo {
+            return waitingLabelKo
+        }
+        if status == .unknown {
+            return "확인할 수 없음"
+        }
+        return status.labelKo
+    }
+
+    public func effectiveStatusTone(parentTurnActive: Bool = true) -> StatusTone {
+        if isEffectivelyUnconfirmed(parentTurnActive: parentTurnActive) {
+            return .needs
+        }
+        if status == .running && waitingLabelKo != nil {
+            return .needs
+        }
+        if status == .unknown {
+            return .needs
+        }
+        return status.tone
     }
 
     public func strippingControl() -> SessionObservedSubagent {
@@ -1138,6 +1223,9 @@ public struct SessionObservedSubagent: Identifiable, Codable, Sendable, Equatabl
             childThreadId: childThreadId,
             status: status,
             agentType: agentType,
+            model: model,
+            waiting: waiting,
+            unconfirmed: unconfirmed,
             description: description,
             summary: summary,
             stats: stats,
@@ -1148,10 +1236,34 @@ public struct SessionObservedSubagent: Identifiable, Codable, Sendable, Equatabl
     }
 
     public func keepingStart(of earlier: SessionObservedSubagent) -> SessionObservedSubagent {
-        guard startedAt == nil else { return self }
-        var kept = self
-        kept.startedAt = earlier.startedAt
-        return kept
+        mergingRealtimeUpdate(from: earlier)
+    }
+
+    public func mergingRealtimeUpdate(from earlier: SessionObservedSubagent) -> SessionObservedSubagent {
+        let resolvedChildThreadId = childThreadId.isEmpty ? earlier.childThreadId : childThreadId
+        let resolvedDescription: String? = {
+            if let description, !description.isEmpty { return description }
+            return earlier.description
+        }()
+        let resolvedWaiting: String? = (status == .running || status == .queued)
+            ? (waiting ?? earlier.waiting)
+            : nil
+        return SessionObservedSubagent(
+            id: id,
+            turnId: turnId ?? earlier.turnId,
+            childThreadId: resolvedChildThreadId,
+            status: status,
+            agentType: agentType ?? earlier.agentType,
+            model: model ?? earlier.model,
+            waiting: resolvedWaiting,
+            unconfirmed: unconfirmed,
+            description: resolvedDescription,
+            summary: summary ?? earlier.summary,
+            stats: stats ?? earlier.stats,
+            controllable: controllable,
+            controlId: controlId,
+            startedAt: startedAt ?? earlier.startedAt
+        )
     }
 
     public func elapsedSeconds(at now: Date) -> TimeInterval? {

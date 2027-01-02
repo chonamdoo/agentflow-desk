@@ -269,6 +269,12 @@ final class SwarmPlanRealServerTests: XCTestCase {
                 _ = try await readonlyClient.rejectBatch(projectId: projectId, batchId: batchId, planSha: planSha)
             }
 
+            let teamPinFile = repoDir.appendingPathComponent(".agent-flow/team.yaml")
+            try "schema: 1\ncomposition:\n  id: core-stage1\n  version: 1\n".write(
+                to: teamPinFile,
+                atomically: true,
+                encoding: .utf8
+            )
             let revised = try await ownerClient.reviseBatch(
                 projectId: projectId,
                 batchId: batchId,
@@ -429,6 +435,7 @@ final class SwarmPlanRealServerTests: XCTestCase {
                 (doneSliceId, doneRunId, "running", "live"),
             ])
 
+            try? FileManager.default.removeItem(at: teamPinFile)
             let flowBatchId = "batch-flow-\(UUID().uuidString.lowercased())"
             let flowBody: [String: Any] = [
                 "baseOid": baseOid,
@@ -455,6 +462,12 @@ final class SwarmPlanRealServerTests: XCTestCase {
                         "acceptanceCommand": "true",
                         "provider": "claude",
                         "model": "sonnet",
+                        "composition": [
+                            "selector": Self.workflowSelector,
+                            "label": "Demo Flow",
+                            "disposition": "pr",
+                            "sha256": workflowSha,
+                        ],
                     ],
                 ],
             ]
@@ -533,6 +546,11 @@ final class SwarmPlanRealServerTests: XCTestCase {
             XCTAssertEqual(failedSlice.statusTone, .failed)
             XCTAssertTrue(failedSlice.retryable)
 
+            try "schema: 1\ncomposition:\n  id: core-stage1\n  version: 1\n".write(
+                to: teamPinFile,
+                atomically: true,
+                encoding: .utf8
+            )
             let retryResult = try await ownerClient.retryBatch(
                 projectId: projectId,
                 batchId: approveBatchId,
@@ -540,6 +558,144 @@ final class SwarmPlanRealServerTests: XCTestCase {
                 sliceRefs: ["slice-a"]
             )
             XCTAssertEqual(retryResult.slices.count, 1)
+
+            let pmCreated = try await desk.call("POST", "/api/orchestration/projects/\(projectId)/pm", [:])
+            let pmSessionId = try XCTUnwrap((pmCreated["session"] as? [String: Any])?["id"] as? String)
+            let ownerPmClient = LivePmWorkTasksClient(
+                api: ownerPhone.api,
+                profileStore: ownerPhone.profiles,
+                boundHost: ownerPhone.profile
+            )
+            let initialWorkTasks = try await ownerPmClient.fetchWorkTasks(sessionId: pmSessionId)
+            XCTAssertEqual(initialWorkTasks.schema, PmWorkTasksContract.schema)
+            XCTAssertEqual(initialWorkTasks.sessionId, pmSessionId)
+            XCTAssertEqual(initialWorkTasks.projectId, projectId)
+
+            let resumableBefore = try await desk.call("GET", "/api/sessions/resumable")
+            let resumableList = (resumableBefore["sessions"] as? [[String: Any]]) ?? []
+            XCTAssertFalse(resumableList.contains { ($0["id"] as? String) == pmSessionId })
+
+            let ownerWorkspace = WorkspaceClient(
+                api: ownerPhone.api,
+                profiles: ownerPhone.profiles,
+                host: ownerPhone.profile
+            )
+            _ = try await desk.call("PATCH", "/api/settings", [
+                "autonomy": [
+                    "ownerCap": "full",
+                    "unattendedCap": "supervised",
+                    "default": "supervised"
+                ]
+            ])
+            let fetchedLimits = try await ownerWorkspace.fetchPermissionLimitsSettings()
+            XCTAssertEqual(fetchedLimits.ownerCap, "full")
+            XCTAssertEqual(fetchedLimits.unattendedCap, "supervised")
+            XCTAssertEqual(fetchedLimits.defaultAutonomy, "supervised")
+
+            let noticeItemJson = #"{"id":"notice-real-1","kind":"notice","status":"completed","level":"warning","code":"team_result_missing","message":"팀 결과가 빠졌을 수 있어요."}"#
+                .replacingOccurrences(of: "'", with: "''")
+            try desk.sql(
+                "INSERT INTO threads (session_id, id, created_at) VALUES ('\(pmSessionId)', 'thread-pm', '\(now)'); " +
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind) VALUES ('\(pmSessionId)', 'turn-notice-1', 'thread-pm', 'completed', '\(now)', 'user'); " +
+                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) " +
+                "VALUES ('\(pmSessionId)', 'notice-real-1', 'thread-pm', 'turn-notice-1', 1, 'notice', 'completed', '\(noticeItemJson)', '\(now)', '\(now)');"
+            )
+            let pmSessionDetail = try await ownerPhone.repository().fetchSessionDetail(sessionId: pmSessionId)
+            let noticeMsg = try XCTUnwrap(pmSessionDetail.messages.first(where: { $0.isNotice }))
+            XCTAssertEqual(noticeMsg.noticeLevel, "warning")
+            XCTAssertEqual(noticeMsg.content, "팀 결과가 빠졌을 수 있어요.")
+
+            let localReadonlyPhone = try await desk.pair(.readonly)
+            let localReadonlyPm = LivePmWorkTasksClient(
+                api: localReadonlyPhone.api,
+                profileStore: localReadonlyPhone.profiles,
+                boundHost: localReadonlyPhone.profile
+            )
+            let localReadonlySwarm = LiveSwarmBatchClient(
+                api: localReadonlyPhone.api,
+                profileStore: localReadonlyPhone.profiles,
+                boundHost: localReadonlyPhone.profile
+            )
+            await assertRefused("local readonly continue", codes: ["mobile_readonly", "forbidden"]) {
+                _ = try await localReadonlyPm.continuePmTeam(sessionId: pmSessionId)
+            }
+            await assertRefused("local readonly resume", codes: ["mobile_readonly", "forbidden"]) {
+                _ = try await localReadonlyPm.resumeWorkTask(sessionId: pmSessionId, taskId: failedSliceId)
+            }
+            await assertRefused("local readonly retry", codes: ["mobile_readonly", "forbidden"]) {
+                _ = try await localReadonlySwarm.retryBatch(projectId: projectId, batchId: approveBatchId, planSha: approveSha, sliceRefs: ["slice-a"])
+            }
+            await assertRefused("local readonly approve", codes: ["mobile_readonly", "forbidden"]) {
+                _ = try await localReadonlySwarm.approveBatch(projectId: projectId, batchId: approveBatchId, planSha: approveSha, compositionsShown: true)
+            }
+
+            let spoofedPm = LivePmWorkTasksClient(
+                api: readonlyPhone.api,
+                profileStore: readonlyPhone.profiles,
+                boundHost: readonlyPhone.profile
+            )
+            await assertRefused("spoofed readonly continue 403", codes: ["forbidden", "mobile_readonly", "owner_required"]) {
+                _ = try await spoofedPm.continuePmTeam(sessionId: pmSessionId)
+            }
+            await assertRefused("spoofed readonly resume 403", codes: ["forbidden", "mobile_readonly", "owner_required"]) {
+                _ = try await spoofedPm.resumeWorkTask(sessionId: pmSessionId, taskId: failedSliceId)
+            }
+            await assertRefused("spoofed readonly retry 403", codes: ["forbidden", "mobile_readonly", "owner_required"]) {
+                _ = try await readonlyClient.retryBatch(projectId: projectId, batchId: approveBatchId, planSha: approveSha, sliceRefs: ["slice-a"])
+            }
+            await assertRefused("spoofed readonly approve 403", codes: ["forbidden", "mobile_readonly", "owner_required"]) {
+                _ = try await readonlyClient.approveBatch(projectId: projectId, batchId: approveBatchId, planSha: approveSha, compositionsShown: true)
+            }
+
+            let revokedPhone = try await desk.pair(.standard, projectIds: [projectId])
+            let revokedCtx = try await revokedPhone.profiles.boundRequestContext(for: revokedPhone.profile, requireWrite: false)
+            let revokedToken = try XCTUnwrap(revokedCtx.token)
+            var revokeReq = URLRequest(url: desk.baseURL.appendingPathComponent("/api/mobile/devices/current"))
+            revokeReq.httpMethod = "DELETE"
+            revokeReq.setValue("Bearer \(revokedToken)", forHTTPHeaderField: "Authorization")
+            let (_, revokeResp) = try await URLSession.shared.data(for: revokeReq)
+            let revokeStatus = (revokeResp as? HTTPURLResponse)?.statusCode ?? 0
+            XCTAssertTrue((200..<300).contains(revokeStatus), "revokeStatus=\(revokeStatus)")
+
+            let revokedPm = LivePmWorkTasksClient(
+                api: revokedPhone.api,
+                profileStore: revokedPhone.profiles,
+                boundHost: revokedPhone.profile
+            )
+            let revokedSwarm = LiveSwarmBatchClient(
+                api: revokedPhone.api,
+                profileStore: revokedPhone.profiles,
+                boundHost: revokedPhone.profile
+            )
+            func assertUnauthorized(_ label: String, _ op: @MainActor () async throws -> Void) async {
+                do {
+                    try await op()
+                    XCTFail("expected 401 unauthorized for \(label)")
+                } catch DomainError.unauthorized {
+                    return
+                } catch {
+                    XCTFail("expected DomainError.unauthorized for \(label), got \(error)")
+                }
+            }
+            await assertUnauthorized("revoked continue 401") {
+                _ = try await revokedPm.continuePmTeam(sessionId: pmSessionId)
+            }
+            await assertUnauthorized("revoked resume 401") {
+                _ = try await revokedPm.resumeWorkTask(sessionId: pmSessionId, taskId: failedSliceId)
+            }
+            await assertUnauthorized("revoked retry 401") {
+                _ = try await revokedSwarm.retryBatch(projectId: projectId, batchId: approveBatchId, planSha: approveSha, sliceRefs: ["slice-a"])
+            }
+            await assertUnauthorized("revoked approve 401") {
+                _ = try await revokedSwarm.approveBatch(projectId: projectId, batchId: approveBatchId, planSha: approveSha, compositionsShown: true)
+            }
+
+            let turnCountBefore = Int(try desk.sql("SELECT COUNT(*) FROM turns WHERE session_id = '\(pmSessionId)';")) ?? -1
+            let resumedOutcome = try await ownerPmClient.continuePmTeam(sessionId: pmSessionId)
+            XCTAssertTrue(resumedOutcome.ok)
+            XCTAssertEqual(resumedOutcome.sessionId, pmSessionId)
+            let turnCountAfter = Int(try desk.sql("SELECT COUNT(*) FROM turns WHERE session_id = '\(pmSessionId)';")) ?? -1
+            XCTAssertEqual(turnCountAfter, turnCountBefore + 1)
         }
     }
 }
