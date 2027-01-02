@@ -183,7 +183,7 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Any, "/api/sessions/*/schedules/**"),
             route(Verb::Any, "/api/sessions/*/schedule-drafts"),
             route(Verb::Any, "/api/sessions/*/schedule-drafts/**"),
-            route(Verb::Any, "/api/session-schedules"),
+            route(Verb::Get, "/api/session-schedules"),
         ],
         state: stored_reservations_state,
     },
