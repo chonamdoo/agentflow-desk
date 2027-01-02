@@ -2241,6 +2241,14 @@ async fn agy_compat_round2_ssrf_origin_drop_re2_sse_and_stdio_limits() {
         "(?<=a)b",
         "a++",
         r"^(a+)\1$",
+        r"^([a-z0-9-]{1,63}\.){1,20}[a-z]{2,63}$",
+        "[[:foo:]]",
+        "[[:^foo:]]",
+        "[[:]]",
+        "(?P<a>x)(?P<a>y)",
+        "a{99999999999}",
+        "a{1,9999999999}",
+        r"\Q\E*",
     ] {
         assert!(
             !is_re2_safe_pattern(bad),
@@ -2260,6 +2268,10 @@ async fn agy_compat_round2_ssrf_origin_drop_re2_sse_and_stdio_limits() {
         "(?-i:Case)",
         "a{1,1000}",
         "a{0,5}",
+        r"[\w-\.]+",
+        r"[\w-.]+",
+        r"\ ",
+        "(a{100}){0}",
     ] {
         assert!(
             is_re2_safe_pattern(good),

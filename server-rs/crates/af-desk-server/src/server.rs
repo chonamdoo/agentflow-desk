@@ -6734,32 +6734,17 @@ fn attach_cookie<B>(mut response: Response<B>, set_cookie: Option<String>) -> Re
 }
 
 fn is_disallowed_compat_ip(ip: IpAddr) -> bool {
+    if crate::http_primitives::is_forbidden_ip(ip) {
+        return true;
+    }
     match ip {
         IpAddr::V4(v4) => {
             let octets = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_documentation()
-                || v4.is_multicast()
-                || v4.is_unspecified()
-                || octets[0] == 0
-                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
-                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
-                || (octets[0] == 198 && (18..=19).contains(&octets[1]))
+            v4.is_documentation() || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
         }
         IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_disallowed_compat_ip(IpAddr::V4(mapped));
-            }
             let segs = v6.segments();
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (segs[0] & 0xfe00) == 0xfc00
-                || (segs[0] & 0xffc0) == 0xfe80
-                || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+            segs[0] == 0x2001 && segs[1] == 0x0db8
         }
     }
 }

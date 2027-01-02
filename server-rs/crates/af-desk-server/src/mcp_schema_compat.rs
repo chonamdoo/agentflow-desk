@@ -422,10 +422,11 @@ pub async fn stdio_proxy_entry() -> Option<std::process::ExitCode> {
             };
             child_args.push(text);
         }
-        return Some(match run_stdio_compat_proxy(&cmd, &child_args).await {
-            Ok(code) => std::process::ExitCode::from((code.clamp(0, 255)) as u8),
-            Err(_) => std::process::ExitCode::FAILURE,
-        });
+        let exit_code = match run_stdio_compat_proxy(&cmd, &child_args).await {
+            Ok(code) => code.clamp(0, 255),
+            Err(_) => 1,
+        };
+        std::process::exit(exit_code);
     }
     if !is_class_b_disabled()
         && let Ok(exe) = std::env::current_exe()
@@ -636,13 +637,60 @@ fn sanitize_agy_schema_node(node: &mut Value, depth: usize) -> bool {
 struct Re2GroupFrame {
     have_atom: bool,
     prev_was_repeat: bool,
+    last_atom_size: u64,
+    branch_size: u64,
+    alt_max_size: u64,
+}
+
+impl Re2GroupFrame {
+    const fn new() -> Self {
+        Self {
+            have_atom: false,
+            prev_was_repeat: false,
+            last_atom_size: 0,
+            branch_size: 0,
+            alt_max_size: 0,
+        }
+    }
+
+    fn push_atom(&mut self, size: u64) {
+        self.have_atom = true;
+        self.prev_was_repeat = false;
+        self.last_atom_size = size;
+        self.branch_size = self.branch_size.saturating_add(size);
+    }
+
+    fn reset_assertion(&mut self) {
+        self.have_atom = false;
+        self.prev_was_repeat = false;
+        self.last_atom_size = 0;
+    }
+
+    fn reset_alt(&mut self) {
+        self.alt_max_size = self.alt_max_size.max(self.branch_size);
+        self.branch_size = 0;
+        self.last_atom_size = 0;
+        self.have_atom = false;
+        self.prev_was_repeat = false;
+    }
+
+    fn total_size(&self) -> u64 {
+        self.alt_max_size.max(self.branch_size)
+    }
 }
 
 enum Re2Escape {
     Char(char),
     Class,
     Assertion,
-    Quoted,
+    Quoted(u64),
+    EmptyQuoted,
+}
+
+enum RepeatBrace {
+    NotRepeat,
+    Valid(usize, u32, Option<u32>),
+    Invalid,
 }
 
 fn is_go_posix_class(name: &str) -> bool {
@@ -894,10 +942,16 @@ fn parse_re2_escape(bytes: &[u8], i: &mut usize, in_class: bool) -> Option<Re2Es
             if in_class {
                 return None;
             }
+            let content_start = *i;
             while *i < bytes.len() {
                 if bytes[*i] == b'\\' && *i + 1 < bytes.len() && bytes[*i + 1] == b'E' {
+                    let content_len = (*i - content_start) as u64;
                     *i += 2;
-                    return Some(Re2Escape::Quoted);
+                    return Some(if content_len == 0 {
+                        Re2Escape::EmptyQuoted
+                    } else {
+                        Re2Escape::Quoted(content_len)
+                    });
                 }
                 *i += 1;
             }
@@ -978,7 +1032,7 @@ fn parse_re2_escape(bytes: &[u8], i: &mut usize, in_class: bool) -> Option<Re2Es
             }
             char::from_u32(val).map(Re2Escape::Char)
         }
-        b'!'..=b'/' | b':'..=b'@' | b'['..=b'`' | b'{'..=b'~' => {
+        b' ' | b'!'..=b'/' | b':'..=b'@' | b'['..=b'`' | b'{'..=b'~' => {
             Some(Re2Escape::Char(next as char))
         }
         _ => None,
@@ -998,24 +1052,34 @@ fn parse_re2_class_atom(s: &str, bytes: &[u8], i: &mut usize) -> Option<Option<c
         return match parse_re2_escape(bytes, i, true)? {
             Re2Escape::Char(c) => Some(Some(c)),
             Re2Escape::Class => Some(None),
-            Re2Escape::Assertion | Re2Escape::Quoted => None,
+            Re2Escape::Assertion | Re2Escape::Quoted(_) | Re2Escape::EmptyQuoted => None,
         };
     }
     if bytes[*i] == b'[' && *i + 1 < bytes.len() && bytes[*i + 1] == b':' {
+        if bytes.get(*i + 2) == Some(&b']') {
+            return None;
+        }
         let mut start = *i + 2;
         if start < bytes.len() && bytes[start] == b'^' {
+            if bytes.get(start + 1) == Some(&b':') && bytes.get(start + 2) == Some(&b']') {
+                return None;
+            }
             start += 1;
         }
         let mut end = start;
         while end + 1 < bytes.len() && !(bytes[end] == b':' && bytes[end + 1] == b']') {
             end += 1;
         }
-        if end + 1 < bytes.len() && end > start {
+        if end + 1 < bytes.len() {
+            if end == start {
+                return None;
+            }
             let name = std::str::from_utf8(&bytes[start..end]).ok()?;
             if is_go_posix_class(name) {
                 *i = end + 2;
                 return Some(None);
             }
+            return None;
         }
     }
     next_utf8_char(s, i).map(Some)
@@ -1041,10 +1105,12 @@ fn parse_re2_char_class(s: &str, bytes: &[u8], i: &mut usize) -> bool {
         let Some(lo) = parse_re2_class_atom(s, bytes, i) else {
             return false;
         };
-        if *i < bytes.len() && bytes[*i] == b'-' && *i + 1 < bytes.len() && bytes[*i + 1] != b']' {
-            let Some(lo_char) = lo else {
-                return false;
-            };
+        if *i < bytes.len()
+            && bytes[*i] == b'-'
+            && *i + 1 < bytes.len()
+            && bytes[*i + 1] != b']'
+            && let Some(lo_char) = lo
+        {
             *i += 1;
             let Some(Some(hi_char)) = parse_re2_class_atom(s, bytes, i) else {
                 return false;
@@ -1057,57 +1123,63 @@ fn parse_re2_char_class(s: &str, bytes: &[u8], i: &mut usize) -> bool {
     false
 }
 
-fn parse_re2_repeat_brace(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+fn parse_re2_repeat_brace(bytes: &[u8], start: usize) -> RepeatBrace {
     let mut i = start + 1;
     let m_start = i;
     while i < bytes.len() && bytes[i].is_ascii_digit() {
         i += 1;
     }
-    if i == m_start {
-        return None;
+    if i == m_start || i >= bytes.len() {
+        return RepeatBrace::NotRepeat;
     }
-    let m_str = std::str::from_utf8(&bytes[m_start..i]).ok()?;
-    let m = m_str.parse::<u32>().ok()?;
-    if i >= bytes.len() {
-        return None;
-    }
-    let valid = if bytes[i] == b'}' {
-        i += 1;
-        m <= MAX_RE2_REPEAT
-    } else if bytes[i] == b',' {
-        i += 1;
-        if i >= bytes.len() {
-            return None;
-        }
-        if bytes[i] == b'}' {
-            i += 1;
-            m <= MAX_RE2_REPEAT
-        } else {
-            let n_start = i;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            if i == n_start || i >= bytes.len() || bytes[i] != b'}' {
-                return None;
-            }
-            let n_str = std::str::from_utf8(&bytes[n_start..i]).ok()?;
-            let n = n_str.parse::<u32>().ok()?;
-            i += 1;
-            m <= n && n <= MAX_RE2_REPEAT
-        }
-    } else {
-        return None;
+    let Ok(m_str) = std::str::from_utf8(&bytes[m_start..i]) else {
+        return RepeatBrace::Invalid;
     };
-    Some((i, valid))
+    let m_parsed = m_str.parse::<u32>().ok();
+    if bytes[i] == b'}' {
+        i += 1;
+        return match m_parsed {
+            Some(m) if m <= MAX_RE2_REPEAT => RepeatBrace::Valid(i, m, Some(m)),
+            _ => RepeatBrace::Invalid,
+        };
+    }
+    if bytes[i] != b',' {
+        return RepeatBrace::NotRepeat;
+    }
+    i += 1;
+    if i >= bytes.len() {
+        return RepeatBrace::NotRepeat;
+    }
+    if bytes[i] == b'}' {
+        i += 1;
+        return match m_parsed {
+            Some(m) if m <= MAX_RE2_REPEAT => RepeatBrace::Valid(i, m, None),
+            _ => RepeatBrace::Invalid,
+        };
+    }
+    let n_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == n_start || i >= bytes.len() || bytes[i] != b'}' {
+        return RepeatBrace::NotRepeat;
+    }
+    let Ok(n_str) = std::str::from_utf8(&bytes[n_start..i]) else {
+        return RepeatBrace::Invalid;
+    };
+    let n_parsed = n_str.parse::<u32>().ok();
+    i += 1;
+    match (m_parsed, n_parsed) {
+        (Some(m), Some(n)) if m <= n && n <= MAX_RE2_REPEAT => RepeatBrace::Valid(i, m, Some(n)),
+        _ => RepeatBrace::Invalid,
+    }
 }
 
 pub fn is_re2_safe_pattern(pattern: &str) -> bool {
     let bytes = pattern.as_bytes();
     let mut i = 0usize;
-    let mut stack = vec![Re2GroupFrame {
-        have_atom: false,
-        prev_was_repeat: false,
-    }];
+    let mut capture_names: BTreeSet<&str> = BTreeSet::new();
+    let mut stack = vec![Re2GroupFrame::new()];
     while i < bytes.len() {
         let b = bytes[i];
         match b {
@@ -1118,14 +1190,10 @@ pub fn is_re2_safe_pattern(pattern: &str) -> bool {
                 };
                 if let Some(frame) = stack.last_mut() {
                     match esc {
-                        Re2Escape::Assertion => {
-                            frame.have_atom = false;
-                            frame.prev_was_repeat = false;
-                        }
-                        Re2Escape::Char(_) | Re2Escape::Class | Re2Escape::Quoted => {
-                            frame.have_atom = true;
-                            frame.prev_was_repeat = false;
-                        }
+                        Re2Escape::Assertion => frame.reset_assertion(),
+                        Re2Escape::Char(_) | Re2Escape::Class => frame.push_atom(1),
+                        Re2Escape::Quoted(len) => frame.push_atom(len),
+                        Re2Escape::EmptyQuoted => {}
                     }
                 }
             }
@@ -1135,8 +1203,7 @@ pub fn is_re2_safe_pattern(pattern: &str) -> bool {
                     return false;
                 }
                 if let Some(frame) = stack.last_mut() {
-                    frame.have_atom = true;
-                    frame.prev_was_repeat = false;
+                    frame.push_atom(1);
                 }
             }
             b'(' => {
@@ -1149,10 +1216,7 @@ pub fn is_re2_safe_pattern(pattern: &str) -> bool {
                     let tag = bytes[i];
                     if tag == b':' {
                         i += 1;
-                        stack.push(Re2GroupFrame {
-                            have_atom: false,
-                            prev_was_repeat: false,
-                        });
+                        stack.push(Re2GroupFrame::new());
                     } else if tag == b'P' {
                         i += 1;
                         if i >= bytes.len() || bytes[i] != b'<' {
@@ -1170,11 +1234,14 @@ pub fn is_re2_safe_pattern(pattern: &str) -> bool {
                         if i == name_start || i >= bytes.len() {
                             return false;
                         }
+                        let Ok(name) = std::str::from_utf8(&bytes[name_start..i]) else {
+                            return false;
+                        };
+                        if !capture_names.insert(name) {
+                            return false;
+                        }
                         i += 1;
-                        stack.push(Re2GroupFrame {
-                            have_atom: false,
-                            prev_was_repeat: false,
-                        });
+                        stack.push(Re2GroupFrame::new());
                     } else {
                         let mut saw_flag = false;
                         let mut saw_minus = false;
@@ -1201,44 +1268,36 @@ pub fn is_re2_safe_pattern(pattern: &str) -> bool {
                         let close = bytes[i];
                         i += 1;
                         if close == b':' {
-                            stack.push(Re2GroupFrame {
-                                have_atom: false,
-                                prev_was_repeat: false,
-                            });
+                            stack.push(Re2GroupFrame::new());
                         } else if let Some(frame) = stack.last_mut() {
-                            frame.have_atom = false;
-                            frame.prev_was_repeat = false;
+                            frame.reset_assertion();
                         }
                     }
                 } else {
-                    stack.push(Re2GroupFrame {
-                        have_atom: false,
-                        prev_was_repeat: false,
-                    });
+                    stack.push(Re2GroupFrame::new());
                 }
             }
             b')' => {
                 if stack.len() <= 1 {
                     return false;
                 }
-                stack.pop();
+                let Some(popped) = stack.pop() else {
+                    return false;
+                };
                 if let Some(frame) = stack.last_mut() {
-                    frame.have_atom = true;
-                    frame.prev_was_repeat = false;
+                    frame.push_atom(popped.total_size());
                 }
                 i += 1;
             }
             b'|' => {
                 if let Some(frame) = stack.last_mut() {
-                    frame.have_atom = false;
-                    frame.prev_was_repeat = false;
+                    frame.reset_alt();
                 }
                 i += 1;
             }
             b'^' | b'$' => {
                 if let Some(frame) = stack.last_mut() {
-                    frame.have_atom = false;
-                    frame.prev_was_repeat = false;
+                    frame.reset_assertion();
                 }
                 i += 1;
             }
@@ -1258,16 +1317,29 @@ pub fn is_re2_safe_pattern(pattern: &str) -> bool {
                 }
                 frame.prev_was_repeat = true;
             }
-            b'{' => {
-                if let Some((next_i, valid)) = parse_re2_repeat_brace(bytes, i) {
-                    if !valid {
-                        return false;
-                    }
+            b'{' => match parse_re2_repeat_brace(bytes, i) {
+                RepeatBrace::Invalid => return false,
+                RepeatBrace::Valid(next_i, min_val, max_opt) => {
                     let Some(frame) = stack.last_mut() else {
                         return false;
                     };
                     if !frame.have_atom || frame.prev_was_repeat {
                         return false;
+                    }
+                    let count = u64::from(max_opt.unwrap_or(min_val));
+                    if count > 0 {
+                        let product = frame.last_atom_size.saturating_mul(count);
+                        if product > u64::from(MAX_RE2_REPEAT) {
+                            return false;
+                        }
+                        frame.branch_size = frame
+                            .branch_size
+                            .saturating_sub(frame.last_atom_size)
+                            .saturating_add(product);
+                        frame.last_atom_size = product;
+                    } else {
+                        frame.branch_size = frame.branch_size.saturating_sub(frame.last_atom_size);
+                        frame.last_atom_size = 0;
                     }
                     i = next_i;
                     if i < bytes.len() && bytes[i] == b'?' {
@@ -1277,21 +1349,20 @@ pub fn is_re2_safe_pattern(pattern: &str) -> bool {
                         return false;
                     }
                     frame.prev_was_repeat = true;
-                } else {
+                }
+                RepeatBrace::NotRepeat => {
                     if let Some(frame) = stack.last_mut() {
-                        frame.have_atom = true;
-                        frame.prev_was_repeat = false;
+                        frame.push_atom(1);
                     }
                     i += 1;
                 }
-            }
+            },
             _ => {
                 if next_utf8_char(pattern, &mut i).is_none() {
                     return false;
                 }
                 if let Some(frame) = stack.last_mut() {
-                    frame.have_atom = true;
-                    frame.prev_was_repeat = false;
+                    frame.push_atom(1);
                 }
             }
         }
@@ -1772,7 +1843,14 @@ pub async fn run_stdio_compat_proxy(command: &str, args: &[String]) -> Result<i3
                 break Ok(code);
             }
             _ = wait_termination_signal() => {
-                break Ok(terminate_stdio_child(&mut child).await);
+                if !in_done {
+                    in_task.abort();
+                    in_done = true;
+                }
+                match tokio::time::timeout(STDIO_SHUTDOWN_GRACE, child.wait()).await {
+                    Ok(Ok(status)) => break Ok(status.code().unwrap_or(1)),
+                    _ => break Ok(terminate_stdio_child(&mut child).await),
+                }
             }
             res = &mut in_task, if !in_done => {
                 in_done = true;
@@ -1797,14 +1875,22 @@ pub async fn run_stdio_compat_proxy(command: &str, args: &[String]) -> Result<i3
             }
         }
     };
+    let mut final_result = exit_result;
     if !out_done {
-        let _ = tokio::time::timeout(STDIO_DRAIN_TIMEOUT, &mut out_task).await;
-        out_task.abort();
+        match tokio::time::timeout(STDIO_DRAIN_TIMEOUT, &mut out_task).await {
+            Ok(Ok(Some(err))) => {
+                if err != "stdout closed" && final_result.is_ok() {
+                    final_result = Err(err);
+                }
+            }
+            Ok(_) => {}
+            Err(_) => out_task.abort(),
+        }
     }
     if !in_done {
         in_task.abort();
     }
-    exit_result
+    final_result
 }
 
 fn eol_byte_len(line: &[u8]) -> usize {
@@ -2190,27 +2276,29 @@ async fn forward_plain_http(req: McpHttpForwardRequest) -> Result<McpHttpForward
         .port_or_known_default()
         .ok_or_else(|| "missing upstream port".to_string())?;
     let connect_host = host.trim_matches(['[', ']']);
-    let addr = if let Ok(ip) = connect_host.parse::<std::net::IpAddr>() {
+    let addrs: Vec<SocketAddr> = if let Ok(ip) = connect_host.parse::<std::net::IpAddr>() {
         if !ip.is_loopback() {
             return Err("plain HTTP upstream IP must be loopback".to_string());
         }
-        SocketAddr::new(ip, port)
+        vec![SocketAddr::new(ip, port)]
     } else {
+        let resolved: Vec<SocketAddr> = tokio::net::lookup_host((connect_host, port))
+            .await
+            .map_err(|err| err.to_string())?
+            .collect();
+        if resolved.is_empty()
+            || resolved
+                .iter()
+                .any(|candidate| !candidate.ip().is_loopback())
         {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((connect_host, port))
-                .await
-                .map_err(|err| err.to_string())?
-                .collect();
-            if addrs.is_empty() || addrs.iter().any(|candidate| !candidate.ip().is_loopback()) {
-                return Err(
-                    "plain HTTP upstream DNS lookup must resolve only to loopback addresses"
-                        .to_string(),
-                );
-            }
-            addrs[0]
+            return Err(
+                "plain HTTP upstream DNS lookup must resolve only to loopback addresses"
+                    .to_string(),
+            );
         }
+        resolved
     };
-    let stream = tokio::time::timeout(COMPAT_CONNECT_TIMEOUT, TcpStream::connect(addr))
+    let stream = tokio::time::timeout(COMPAT_CONNECT_TIMEOUT, TcpStream::connect(addrs.as_slice()))
         .await
         .map_err(|_| "upstream connect timed out".to_string())?
         .map_err(|err| err.to_string())?;
