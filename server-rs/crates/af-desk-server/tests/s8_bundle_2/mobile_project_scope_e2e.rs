@@ -1406,6 +1406,21 @@ async fn issue_2777_approval_deny_ticket_dispatch_and_kill_switch_scope_guards()
     );
 
     for token in STANDARD_PHONES {
+        for (bot, expected) in [
+            ("bot-alpha", StatusCode::FORBIDDEN),
+            ("bot-bravosecret", StatusCode::NOT_FOUND),
+        ] {
+            let (status, _, raw) = send_json(
+                fx.port,
+                token,
+                "POST",
+                &format!("/api/bots/{bot}/workflow-trials"),
+                Some(&json!({"assist":{"mode":"draft","intent":"secret-marker"}})),
+            )
+            .await;
+            assert_eq!(status, expected, "{raw}");
+            assert!(!raw.contains("secret-marker"));
+        }
         let (sc_mismatch_st, _, sc_mismatch_raw) = send_json(
             fx.port,
             token,

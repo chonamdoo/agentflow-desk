@@ -388,7 +388,7 @@ pub fn workflow_has_model(steps: &[Value]) -> bool {
     steps.iter().any(|step| step["kind"] == "bot_turn")
 }
 
-fn policy_pin(c: &Connection, id: &str) -> Result<Value, DbError> {
+pub(crate) fn policy_pin(c: &Connection, id: &str) -> Result<Value, DbError> {
     let bot = get_bot_on_conn(c, id)?;
     if bot["botId"] != id
         || bot["state"] != "active"

@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 use crate::BotsDb;
 use crate::bot_workflows::{
     bot_info, cf, check_estop, compute_behavior_sha256, effective_policy_epoch, get_def_json, jstr,
-    upsert_def_on_tx, verify_policy_pins, workflow_has_model, workflow_policy_pins,
+    policy_pin, upsert_def_on_tx, verify_policy_pins, workflow_has_model, workflow_policy_pins,
 };
 use crate::write_bots::canonical_json_string;
 use af_desk_db_core::{
@@ -16,6 +16,8 @@ pub const TRIAL_BADGE_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
 pub const STAGE1_WALL_TIMEOUT_MS: i64 = 25_000;
 pub const MODEL_WALL_TIMEOUT_MS: i64 = 600_000;
 pub const MODEL_STEP_TIMEOUT_MS: i64 = 90_000;
+pub const ASSIST_WALL_TIMEOUT_MS: i64 = 900_000;
+pub const ASSIST_CALL_LIMIT: i64 = 24;
 pub const MODEL_CALL_LIMIT: i64 = 12;
 
 pub fn trial_wall_cap(steps: &[Value]) -> i64 {
@@ -95,11 +97,17 @@ pub fn check_trial_model_call(
                 .as_deref()
                 .ok_or_else(|| trial_bad("No locked spec"))?,
         )?;
+        let tools: Value = serde_json::from_str(&row.tools_json)?;
+        let cap = if tools["requiresHoldout"] == true {
+            ASSIST_CALL_LIMIT
+        } else {
+            MODEL_CALL_LIMIT
+        };
         let limit = spec
             .pointer("/limits/maxModelCalls")
             .and_then(Value::as_i64)
-            .unwrap_or(MODEL_CALL_LIMIT)
-            .min(MODEL_CALL_LIMIT);
+            .unwrap_or(cap)
+            .min(cap);
         if row.model_calls >= limit
             || spec
                 .pointer("/limits/maxTokens")
@@ -327,6 +335,7 @@ pub struct CreateTrialInput {
     pub locked_spec_sha256: String,
     pub wall_ms: i64,
     pub start_immediately: bool,
+    pub requires_holdout: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -356,7 +365,20 @@ pub struct TrialEffectWrite {
 }
 
 #[derive(Debug, Clone)]
+pub struct TrialAttemptSummary {
+    pub attempt: i64,
+    pub role: &'static str,
+    pub steps: Value,
+    pub behavior: String,
+    pub status: String,
+    pub observation: Option<Value>,
+    pub started: i64,
+    pub ended: i64,
+}
+
+#[derive(Debug, Clone)]
 pub struct RecordTrialExecutionInput {
+    pub history: Vec<TrialAttemptSummary>,
     pub bot_id: String,
     pub trial_id: String,
     pub expected_generation: i64,
@@ -924,7 +946,12 @@ impl BotsDb<'_> {
                 if workflow_has_model(steps) {
                     tools["botPolicyPins"] = workflow_policy_pins(tx, &bid, steps)?;
                 }
-                let effective_wall_ms = input.wall_ms.clamp(1, trial_wall_cap(steps));
+                if input.requires_holdout {
+                    tools["requiresHoldout"] = json!(true);
+                    tools["botPolicyPins"][&bid] = policy_pin(tx, &bid)?;
+                }
+                let cap = if input.requires_holdout { ASSIST_WALL_TIMEOUT_MS } else { trial_wall_cap(steps) };
+                let effective_wall_ms = input.wall_ms.clamp(1, cap);
                 let deadline_at = input
                     .start_immediately
                     .then_some(now.saturating_add(effective_wall_ms));
@@ -1213,6 +1240,29 @@ impl BotsDb<'_> {
                         )
                     };
 
+                let tools: Value = serde_json::from_str(&row.tools_json)?;
+                let assisted = tools["requiresHoldout"] == true;
+                if assisted {
+                    let mut draft: Value = serde_json::from_str(row.draft_definition_json.as_deref().ok_or_else(||trial_bad("Missing draft"))?)?;
+                    draft["steps"] = input.steps_json.clone();
+                    if compute_behavior_sha256(&draft) != input.behavior_sha256 {
+                        return Err(trial_bad("Draft behavior mismatch"));
+                    }
+                    if emit_receipt && (input.input_role != "visible" || input.attempt_status != "passed" || !input.history.iter().any(|a|
+                        a.role == "hidden" && a.status == "passed" && a.attempt == input.attempt && a.behavior == input.behavior_sha256 && a.steps == input.steps_json
+                    )) {
+                        return Err(trial_bad("Missing matching holdout"));
+                    }
+                    if !drifted {
+                        tx.execute("UPDATE workflow_trials SET draft_definition_json=?2 WHERE trial_id=?1",params![row.trial_id,serde_json::to_string(&draft)?])?;
+                    }
+                    for a in &input.history {
+                        tx.execute("INSERT INTO workflow_trial_attempts
+                            (trial_id, attempt, input_role, steps_json, behavior_sha256, status, observation_json, evidence_json, acceptance_json, started_at, ended_at)
+                            VALUES (?1,?2,?3,?4,?5,?6,?7,'[]','[]',?8,?9)",
+                            params![row.trial_id,a.attempt,a.role,serde_json::to_string(&a.steps)?,a.behavior,a.status,a.observation.as_ref().map(serde_json::to_string).transpose()?,a.started,a.ended])?;
+                    }
+                }
                 let steps_str = serde_json::to_string(&input.steps_json)?;
                 let obs_str = input
                     .observation_json
@@ -1320,6 +1370,7 @@ impl BotsDb<'_> {
                         "triggerProfile": row.trigger_profile,
                         "evidence": input.evidence_counts,
                         "attempts": input.attempt,
+                        "inputCoverage": if assisted { "visible_and_hidden" } else { "visible" },
                         "modelCalls": row.model_calls,
                         "botPolicyPins":trial_pins(&row)?,
                         "issuedAt": now,

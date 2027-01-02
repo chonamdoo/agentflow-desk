@@ -12268,3 +12268,219 @@ printf '%s\n' '{{"type":"result","subtype":"success","result":"{{\"ok\":true}}",
     );
     h.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn u18_pr5_assist_is_bounded_and_requires_both_inputs() {
+    let Ok(mode) = std::env::var("WF_ASSIST_TEST_MODE") else {
+        for mode in ["default", "AFDESK_B_OFF", "AF_B_OFF", "enabled"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "u18_pr5_assist_is_bounded_and_requires_both_inputs",
+                    "--nocapture",
+                ])
+                .env("WF_ASSIST_TEST_MODE", mode)
+                .env(
+                    "AFDESK_WORKFLOW_TRIAL_REPAIR",
+                    if mode == "default" { "0" } else { "1" },
+                );
+            if mode.ends_with("_OFF") {
+                child.env(mode, "1");
+            }
+            assert!(child.status().unwrap().success(), "{mode}");
+        }
+        return;
+    };
+    let h = TestHarness::start("u18-pr5", HostMode::Normal).await;
+    let db = h.open_db();
+    let bot = "bot-assist";
+    db.create_bot(&json!({"botId":bot,"slug":bot,"displayName":"Assist","role":"assistant","agentHarness":"claude","autonomyLevel":1})).unwrap();
+    let path = format!("/api/bots/{bot}/workflow-trials");
+    let log = h.root.join("calls");
+    let prompt = h.root.join("prompt");
+    let hold = h.root.join("hold");
+    let reply = h.root.join("reply");
+    let fake = h.root.join("fake-turn");
+    fs::write(
+        &fake,
+        format!(
+            r#"#!/bin/sh
+set -eu
+cat > '{}'
+echo call >> '{}'
+while [ -f '{}' ]; do sleep 0.03; done
+cat '{}'
+"#,
+            prompt.display(),
+            log.display(),
+            hold.display(),
+            reply.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    h.server.set_test_provider_bin(Some(fake));
+    let respond = |value: Value| {
+        fs::write(&reply,json!({"type":"result","subtype":"success","result":value.to_string(),"usage":{"input_tokens":10,"output_tokens":4}}).to_string()+"\n").unwrap()
+    };
+    let calls = || fs::read_to_string(&log).unwrap_or_default().lines().count();
+    let extract = json!({"kind":"extract","stepName":"pick","sourceStateKey":"doc","pointer":"/title","valueType":"string","outputKey":"picked"});
+    let mut bad = extract.clone();
+    bad["pointer"] = json!("/missing");
+    respond(json!({"steps":[extract]}));
+    let request = json!({
+        "source":{"kind":"definition","steps":[]},
+        "initialState":{"doc":{"title":"yes","first":"yes"}},
+        "lockedSpec":{"schema":1,"allowedToolIds":["data.compute"],"limits":{"maxAttempts":2,"maxModelCalls":3,"wallMs":900000},"acceptance":[{"kind":"state_equals","stateKey":"picked","expected":"yes"}]},
+        "assist":{"mode":"draft","intent":"Select title {observation} {task}","hidden":{"initialState":{"doc":{"title":"yes","first":"hidden-sentinel"}}}}
+    });
+    let (st, draft) = h.req(Method::POST, &path, Some(request.clone())).await;
+    if mode != "enabled"
+        || std::env::var("AFDESK_B_OFF").as_deref() == Ok("1")
+        || std::env::var("AF_B_OFF").as_deref() == Ok("1")
+    {
+        assert_eq!(calls(), 0, "{mode} called CLI");
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{draft}");
+        assert_eq!(draft["error"]["code"], "capability_unavailable");
+        h.shutdown().await;
+        return;
+    }
+    assert_eq!(st, StatusCode::ACCEPTED, "{draft}");
+    assert_eq!(draft["trial"]["status"], "passed", "{draft}");
+    assert_eq!(
+        draft["trial"]["verifiedTrialReceipt"]["inputCoverage"],
+        "visible_and_hidden"
+    );
+    assert_eq!(draft["trial"]["attempts"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        draft["trial"]["verifiedTrialReceipt"]["evidence"]["taint"],
+        1
+    );
+    assert_eq!(
+        draft["trial"]["verifiedTrialReceipt"]["evidence"]["authorityCeiling"],
+        1
+    );
+    assert_eq!(calls(), 1);
+    let sent = fs::read_to_string(&prompt).unwrap();
+    assert!(
+        sent.contains("{observation} {task}") && !sent.contains("hidden-sentinel"),
+        "{sent}"
+    );
+    let mut repair = request.clone();
+    repair["assist"]["mode"] = json!("repair");
+    repair["source"]["steps"] = json!([bad]);
+    let (_, fixed) = h.req(Method::POST, &path, Some(repair.clone())).await;
+    assert_eq!(fixed["trial"]["status"], "passed", "{fixed}");
+    assert_eq!(fixed["trial"]["attempt"], 2);
+    assert_eq!(fixed["trial"]["usage"]["modelCalls"], 1);
+    assert_eq!(fixed["trial"]["draftDefinition"]["steps"], json!([extract]));
+    assert_eq!(calls(), 2);
+    let sent = fs::read_to_string(&prompt).unwrap();
+    assert!(
+        !sent.contains("hidden-sentinel")
+            && sent.find("Failure observation").unwrap()
+                < sent.find("E_EXTRACT_PATH_MISSING").unwrap(),
+        "{sent}"
+    );
+    let mut already = repair.clone();
+    already["source"]["steps"] = json!([extract]);
+    let (_, done) = h.req(Method::POST, &path, Some(already)).await;
+    assert_eq!(done["trial"]["status"], "passed", "{done}");
+    assert_eq!(calls(), 2);
+    let mut decoy = extract.clone();
+    decoy["pointer"] = json!("/first");
+    respond(json!({"steps":[decoy]}));
+    let (_, failed) = h.req(Method::POST, &path, Some(request.clone())).await;
+    assert_eq!(failed["trial"]["reasonCode"], "holdout_failed", "{failed}");
+    assert!(failed["trial"]["verifiedTrialReceipt"].is_null());
+    assert!(!failed.to_string().contains("hidden-sentinel"));
+    assert_eq!(calls(), 3);
+    respond(json!({"steps":[bad]}));
+    let (_, exhausted) = h.req(Method::POST, &path, Some(request.clone())).await;
+    assert_eq!(exhausted["trial"]["status"], "exhausted", "{exhausted}");
+    assert_eq!(calls(), 5);
+    let mut locked = repair.clone();
+    let check =
+        json!({"kind":"check","stepName":"check","predicate":{"op":"exists","stateKey":"doc"}});
+    locked["source"]["steps"] = json!([check, bad]);
+    locked["lockedSpec"]["protectedSteps"] = json!([{"kind":"check","stepSha256":af_desk_db::workflow_trials::compute_canonical_sha256(&check)}]);
+    for proposal in [
+        json!({"steps":[extract]}),
+        json!({"steps":[check,extract],"lockedSpec":{}}),
+    ] {
+        respond(proposal);
+        let (_, res) = h.req(Method::POST, &path, Some(locked.clone())).await;
+        assert_eq!(res["trial"]["reasonCode"], "invariant_violation", "{res}");
+        assert!(res["trial"]["verifiedTrialReceipt"].is_null());
+    }
+    let mut limited = request.clone();
+    limited["lockedSpec"]["limits"]["maxModelCalls"] = json!(0);
+    let before = calls();
+    let (_, budget) = h.req(Method::POST, &path, Some(limited)).await;
+    assert_eq!(
+        budget["trial"]["reasonCode"], "workflow_model_limit",
+        "{budget}"
+    );
+    assert_eq!(calls(), before);
+    assert!(db.list_bot_workflow_definitions(bot).unwrap().is_empty());
+    let id = fixed["trial"]["trialId"].as_str().unwrap();
+    let (st, adopted) = h
+        .req(
+            Method::POST,
+            &format!("{path}/{id}/adopt"),
+            Some(json!({"expectedRevision":fixed["trial"]["revision"],"name":"Verified"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{adopted}");
+    assert_eq!(adopted["workflow"]["definition"]["steps"], json!([extract]));
+
+    for stop in ["cancel", "estop"] {
+        fs::write(&hold, "block").unwrap();
+        let before = calls();
+        let mut req = request.clone();
+        req["requestId"] = json!(stop);
+        let action = async {
+            while calls() == before {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let id: String = db
+                .with_conn(|c| {
+                    Ok(c.query_row(
+                        "SELECT trial_id FROM workflow_trials WHERE request_id=?1",
+                        [stop],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap();
+            let endpoint = if stop == "cancel" {
+                format!("{path}/{id}/cancel")
+            } else {
+                "/api/bots/estop".to_string()
+            };
+            let (status, res) = h
+                .req(Method::POST, &endpoint, Some(json!({"enabled":true})))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{res}");
+        };
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(h.req(Method::POST, &path, Some(req)), action)
+        })
+        .await;
+        fs::remove_file(&hold).unwrap();
+        let ((_, res), ()) = result.unwrap();
+        assert_eq!(
+            res["trial"]["reasonCode"],
+            if stop == "cancel" {
+                "cancelled_by_owner"
+            } else {
+                "estop_active"
+            },
+            "{res}"
+        );
+        assert!(res["trial"]["verifiedTrialReceipt"].is_null());
+        assert_eq!(calls(), before + 1);
+    }
+    h.shutdown().await;
+}

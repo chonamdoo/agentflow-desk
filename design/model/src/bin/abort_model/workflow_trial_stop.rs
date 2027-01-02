@@ -66,6 +66,8 @@ struct TrialState {
     inflight_gen: u8,
     pass_prepared_gen: u8,
     locked_pass: bool,
+    hidden_pass: bool,
+    disabled_dispatch: bool,
     receipt: ReceiptState,
     receipt_gen: u8,
     adopt_a: AdoptPhase,
@@ -88,6 +90,8 @@ const INIT: TrialState = TrialState {
     inflight_gen: 0,
     pass_prepared_gen: 0,
     locked_pass: false,
+    hidden_pass: false,
+    disabled_dispatch: false,
     receipt: ReceiptState::None,
     receipt_gen: 0,
     adopt_a: AdoptPhase::Idle,
@@ -100,6 +104,8 @@ const INIT: TrialState = TrialState {
 #[derive(Clone, Copy)]
 pub struct Cfg {
     ignore_stop: Option<Stop>,
+    check_hidden: bool,
+    gate_assist: bool,
     pub check_cancel_before_call: bool,
     pub reserve_before_call: bool,
     pub block_real_effects: bool,
@@ -112,6 +118,8 @@ pub struct Cfg {
 impl Cfg {
     pub const FIXED: Self = Self {
         ignore_stop: None,
+        check_hidden: true,
+        gate_assist: true,
         check_cancel_before_call: true,
         reserve_before_call: true,
         block_real_effects: true,
@@ -123,6 +131,12 @@ impl Cfg {
 }
 
 fn check_state(next: &TrialState) -> Option<&'static str> {
+    if next.disabled_dispatch {
+        return Some("WTS12");
+    }
+    if next.locked_pass && !next.hidden_pass {
+        return Some("WTS11");
+    }
     if next.attempts > MAX_ATTEMPTS || next.model_calls > MAX_MODEL_CALLS || next.real_effects > 0 {
         return Some("WTS2");
     }
@@ -394,6 +408,19 @@ fn trans(s: &TrialState, c: &Cfg) -> Vec<Step<TrialState>> {
             let can_call = s.model_calls < MAX_MODEL_CALLS && s.attempts <= MAX_ATTEMPTS;
             if can_call {
                 let mut called = *s;
+                let mut disabled = *s;
+                disabled.status = Status::Failed;
+                if !c.gate_assist {
+                    disabled.model_calls += 1;
+                    disabled.disabled_dispatch = true;
+                }
+                emit(
+                    &mut out,
+                    s,
+                    StepKind::Env,
+                    "제안 비활성 상태에서 요청",
+                    disabled,
+                );
                 called.model_calls += 1;
                 called.inflight_gen = s.generation;
                 emit(
@@ -505,6 +532,7 @@ fn trans(s: &TrialState, c: &Cfg) -> Vec<Step<TrialState>> {
             swapped.generation += 1;
             swapped.attempts = 1;
             swapped.locked_pass = false;
+            swapped.hidden_pass = false;
             swapped.receipt = ReceiptState::None;
             emit(
                 &mut out,
@@ -548,6 +576,7 @@ fn trans(s: &TrialState, c: &Cfg) -> Vec<Step<TrialState>> {
                 restarted.inflight_gen = 0;
                 restarted.pass_prepared_gen = 0;
                 restarted.locked_pass = false;
+                restarted.hidden_pass = false;
                 emit(
                     &mut out,
                     s,
@@ -599,6 +628,15 @@ fn trans(s: &TrialState, c: &Cfg) -> Vec<Step<TrialState>> {
 
             let mut pass_res = *s;
             pass_res.inflight_gen = 0;
+            pass_res.locked_pass = !c.check_hidden;
+            emit(
+                &mut out,
+                s,
+                StepKind::Env,
+                "공개 통과, 확인 입력 실패",
+                pass_res,
+            );
+            pass_res.hidden_pass = true;
             pass_res.locked_pass = true;
             emit(
                 &mut out,
@@ -735,7 +773,7 @@ pub fn check(tr: bool) -> bool {
     println!("=== U18 시범 실행 중단·재시작·세대·단일 소비 모델 (workflow_trial_stop) ===");
     let base_ok = base.viol.is_empty() && base.bad.is_empty() && base.cycle.is_none();
     println!(
-        "  설계(보호 11종 모두 켬): 상태 {}개, 전이 {}개, 반례 {}건, 순환 {}",
+        "  설계(보호 13종 모두 켬): 상태 {}개, 전이 {}개, 반례 {}건, 순환 {}",
         base.states,
         base.transitions,
         base.viol.len() + base.bad.len(),
@@ -758,7 +796,7 @@ pub fn check(tr: bool) -> bool {
     }
     allok &= base_ok;
 
-    let mutations: [(&str, Cfg, &str); 11] = [
+    let mutations: [(&str, Cfg, &str); 13] = [
         (
             "취소 전 확인 끔(WTS1)",
             Cfg {
@@ -846,6 +884,22 @@ pub fn check(tr: bool) -> bool {
                 ..Cfg::FIXED
             },
             "WTS10",
+        ),
+        (
+            "확인 입력 검사 끔(WTS11)",
+            Cfg {
+                check_hidden: false,
+                ..Cfg::FIXED
+            },
+            "WTS11",
+        ),
+        (
+            "제안 비활성 검사 끔(WTS12)",
+            Cfg {
+                gate_assist: false,
+                ..Cfg::FIXED
+            },
+            "WTS12",
         ),
     ];
 
