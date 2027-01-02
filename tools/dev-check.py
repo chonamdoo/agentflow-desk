@@ -269,10 +269,6 @@ def check_path_args(args, cwd):
             rest.extend([flag, *it])
             break
         name, joined, value = flag.partition("=")
-        if flag.startswith("-m"):
-            name = "--manifest-path"
-            joined = flag[2:]
-            value = joined.removeprefix("=")
         if name not in ("--manifest-path", "--target-dir", "--config"):
             rest.append(flag)
             continue

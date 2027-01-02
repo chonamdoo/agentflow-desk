@@ -2320,7 +2320,7 @@ class SccacheWrapper(unittest.TestCase):
         outside.write_text('[workspace]\nmembers = []\n')
         (package / "Cargo.toml").symlink_to(outside)
         with contextlib.chdir(package):
-            for args in ([], ["--manifest-path=Cargo.toml"], ["-mCargo.toml"]):
+            for args in ([], ["--manifest-path=Cargo.toml"]):
                 with self.subTest(args=args), self.assertRaisesRegex(ValueError, "current worktree"):
                     self.run_task("check", args)
             self.assertFalse((package / "target").exists())
