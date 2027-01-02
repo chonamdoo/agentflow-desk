@@ -778,6 +778,8 @@ pub fn summarize_product_catalog_events(
                             | "pending_read_expired"
                             | "budget_exhausted"
                             | "integrity_mismatch"
+                            | "excluded_security"
+                            | "excluded_capacity"
                             | "unknown_file"
                             | "revoked",
                     )
@@ -3446,24 +3448,16 @@ impl ProductSkillCatalogState {
                     return Err(ProductSkillCatalogError::Revoked);
                 }
                 Err(err) => {
-                    let (reason, catalog_err) = match err {
+                    let catalog_err = match err {
                         ProjectSkillVerifyError::Excluded(ProjectSkillExclusionKind::Security(
                             _,
-                        )) => (
-                            "excluded_security",
-                            ProductSkillCatalogError::ExcludedSecurity,
-                        ),
+                        )) => ProductSkillCatalogError::ExcludedSecurity,
                         ProjectSkillVerifyError::Excluded(ProjectSkillExclusionKind::Capacity(
                             _,
-                        )) => (
-                            "excluded_capacity",
-                            ProductSkillCatalogError::ExcludedCapacity,
-                        ),
-                        _ => (
-                            "integrity_mismatch",
-                            ProductSkillCatalogError::IntegrityMismatch,
-                        ),
+                        )) => ProductSkillCatalogError::ExcludedCapacity,
+                        _ => ProductSkillCatalogError::IntegrityMismatch,
                     };
+                    let reason = catalog_host::error_reason(&catalog_err);
                     Self::remove_pending_reservation(
                         &mut state.pending_reads,
                         &key,

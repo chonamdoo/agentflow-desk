@@ -4153,9 +4153,8 @@ async fn mixed_product_and_project_catalog_v3_fixed_name_order_prompt_invariance
 #[tokio::test]
 async fn approved_project_skills_4775_mixed_selection_isolation_and_exclusion_diagnostics() {
     use af_desk_server::agent_instructions::project_skill_trust::{
-        PROJECT_APPROVED_CATALOG_SOURCE, ProjectSkillExclusionKind, ProjectSkillExposureSnapshot,
-        ProjectSkillVerifyError, persist_project_skill_exposures, project_verify_error_reason,
-        resume_token_needs_project_skill_reseed,
+        PROJECT_APPROVED_CATALOG_SOURCE, ProjectSkillExposureSnapshot,
+        persist_project_skill_exposures, resume_token_needs_project_skill_reseed,
     };
     use af_desk_server::agent_instructions::{
         ProjectSkillCatalogContext, resolve_worker_product_skill_catalog_for_project,
@@ -4163,6 +4162,7 @@ async fn approved_project_skills_4775_mixed_selection_isolation_and_exclusion_di
     use af_desk_server::config::{Config, HostMode};
     use af_desk_server::server::spawn_server;
     use af_desk_server::session_runner::resolve_session_turn_instructions_with_receipts;
+    use af_desk_server::skill_mcp::ProductSkillCatalogFileKind;
     use af_desk_server::skill_mcp::maybe_prepare_product_catalog_skill_mcp_with_af_bin_and_project_db;
     use af_skill_bundle::store::MAX_TEXT_FILE_BYTES;
 
@@ -4678,17 +4678,209 @@ async fn approved_project_skills_4775_mixed_selection_isolation_and_exclusion_di
     );
     fs::write(&ref_path, form_ref).expect("restore ref");
 
-    assert_eq!(
-        project_verify_error_reason(ProjectSkillVerifyError::Excluded(
-            ProjectSkillExclusionKind::Security("symlink_rejected")
-        )),
-        "project_skills_excluded_security"
+    #[cfg(unix)]
+    {
+        let socket_active = maybe_prepare_product_catalog_skill_mcp_with_af_bin_and_project_db(
+            &data_dir,
+            &v3_af,
+            SupportedProvider::Claude,
+            snap_a,
+            (MAX_AUTO_SKILLS_PROMPT_BYTES * 4) as u64,
+            &[],
+            Arc::clone(&db),
+        )
+        .expect("socket active");
+        let manifest_raw = fs::read(&socket_active.manifest_path).expect("read socket manifest");
+        let socket_grant = sha256_lower_hex(&manifest_raw);
+        let manifest_json: Value =
+            serde_json::from_slice(&manifest_raw).expect("parse socket manifest");
+        let socket_host_key = manifest_json["host_key"].as_str().expect("socket host_key");
+
+        assert_eq!(
+            raw_skill_host_rpc(
+                socket_host_key,
+                &json!({"grant": socket_grant, "op": "read", "name": "a0-customer-form", "rel": "SKILL.md"}),
+            )
+            .expect("body read"),
+            b"ok\n"
+        );
+        assert_eq!(
+            raw_skill_host_rpc(
+                socket_host_key,
+                &json!({"grant": socket_grant, "op": "delivered", "name": "a0-customer-form", "rel": "SKILL.md"}),
+            )
+            .expect("body delivered"),
+            b"ok\n"
+        );
+
+        fs::remove_file(&ref_path).expect("remove ref for socket read security");
+        std::os::unix::fs::symlink(&outside_secret, &ref_path).expect("symlink ref for read");
+        assert_eq!(
+            raw_skill_host_rpc(
+                socket_host_key,
+                &json!({"grant": socket_grant, "op": "read", "name": "a0-customer-form", "rel": "references/template.md"}),
+            )
+            .expect("ref read security"),
+            b"no\n"
+        );
+        fs::remove_file(&ref_path).expect("remove symlink ref after read");
+
+        fs::write(&ref_path, &oversized).expect("oversized ref for read");
+        assert_eq!(
+            raw_skill_host_rpc(
+                socket_host_key,
+                &json!({"grant": socket_grant, "op": "read", "name": "a0-customer-form", "rel": "references/template.md"}),
+            )
+            .expect("ref read capacity"),
+            b"no\n"
+        );
+
+        fs::write(&ref_path, form_ref).expect("restore ref before delivered security");
+        assert_eq!(
+            raw_skill_host_rpc(
+                socket_host_key,
+                &json!({"grant": socket_grant, "op": "read", "name": "a0-customer-form", "rel": "references/template.md"}),
+            )
+            .expect("ref read ok before security tamper"),
+            b"ok\n"
+        );
+        fs::remove_file(&ref_path).expect("remove ref before delivered symlink");
+        std::os::unix::fs::symlink(&outside_secret, &ref_path).expect("symlink ref for delivered");
+        assert_eq!(
+            raw_skill_host_rpc(
+                socket_host_key,
+                &json!({"grant": socket_grant, "op": "delivered", "name": "a0-customer-form", "rel": "references/template.md"}),
+            )
+            .expect("ref delivered security"),
+            b"no\n"
+        );
+        fs::remove_file(&ref_path).expect("remove symlink ref after delivered");
+
+        fs::write(&ref_path, form_ref).expect("restore ref before delivered capacity");
+        assert_eq!(
+            raw_skill_host_rpc(
+                socket_host_key,
+                &json!({"grant": socket_grant, "op": "read", "name": "a0-customer-form", "rel": "references/template.md"}),
+            )
+            .expect("ref read ok before capacity tamper"),
+            b"ok\n"
+        );
+        fs::write(&ref_path, &oversized).expect("oversized ref for delivered");
+        assert_eq!(
+            raw_skill_host_rpc(
+                socket_host_key,
+                &json!({"grant": socket_grant, "op": "delivered", "name": "a0-customer-form", "rel": "references/template.md"}),
+            )
+            .expect("ref delivered capacity"),
+            b"no\n"
+        );
+        fs::write(&ref_path, form_ref).expect("restore ref after delivered checks");
+
+        let events = socket_active.product_catalog_events();
+        for (op, reason) in [
+            (ProductSkillCatalogOpKind::Read, "excluded_security"),
+            (ProductSkillCatalogOpKind::Read, "excluded_capacity"),
+            (ProductSkillCatalogOpKind::Delivered, "excluded_security"),
+            (ProductSkillCatalogOpKind::Delivered, "excluded_capacity"),
+        ] {
+            assert!(
+                events.iter().any(|e| {
+                    e.op == op
+                        && e.outcome == ProductSkillCatalogOutcome::Denied
+                        && e.skill_id.as_deref() == Some("a0-customer-form")
+                        && e.file_kind == Some(ProductSkillCatalogFileKind::Reference)
+                        && e.reason == Some(reason)
+                }),
+                "missing event op={op:?} reason={reason}"
+            );
+        }
+        let obs = socket_active
+            .take_product_catalog_observation()
+            .expect("socket observation");
+        assert_eq!(obs.pending_read_count, 0);
+        assert!(!obs.unobservable);
+        assert!(obs.events.iter().any(|e| {
+            e.op == "delivered" && e.outcome == "denied" && e.reason == Some("excluded_security")
+        }));
+        assert!(obs.events.iter().any(|e| {
+            e.op == "delivered" && e.outcome == "denied" && e.reason == Some("excluded_capacity")
+        }));
+        drop(socket_active);
+    }
+
+    let over_cap_dir = tmp.root.join("over-cap-data");
+    fs::create_dir_all(&over_cap_dir).expect("over cap dir");
+    let over_cap_db = Arc::new(
+        DeskDb::open(
+            &over_cap_dir.join("agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open over cap db"),
     );
-    assert_eq!(
-        project_verify_error_reason(ProjectSkillVerifyError::Excluded(
-            ProjectSkillExclusionKind::Capacity("file_too_large")
-        )),
-        "project_skills_excluded_capacity"
+    let (over_cap_proj, _) = over_cap_db
+        .create_project(&json!({ "name": "OverCap", "path": ws_a.display().to_string() }))
+        .expect("over cap project");
+    let (over_cap_sess, _) = over_cap_db
+        .create_session(
+            &json!({
+                "projectId": over_cap_proj.id,
+                "role": "worker",
+                "title": "over-cap-4775",
+                "provider": "claude",
+                "cwd": ws_a.display().to_string(),
+                "permissionMode": "supervised",
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("over cap session");
+    let over_cap_approvals: Vec<Value> = (0..25)
+        .map(|i| {
+            json!({
+                "slug": format!("cap-skill-{i:02}"),
+                "source": ".agent-flow/skills",
+                "sha256": format!("sha256:{}", "a".repeat(64)),
+                "scope": "b".repeat(64)
+            })
+        })
+        .collect();
+    fs::write(
+        over_cap_dir.join("settings.json"),
+        serde_json::to_vec(&json!({
+            "projects": {
+                (&over_cap_proj.id): {
+                    "approvedSkills": over_cap_approvals,
+                    "approvedSkillsVersion": 1
+                }
+            }
+        }))
+        .expect("encode over cap settings"),
+    )
+    .expect("write over cap settings");
+    let over_cap_prep = prepare_session_turn_context_with_skill_mcp_options(
+        &over_cap_db,
+        &over_cap_dir,
+        &over_cap_sess,
+        &ws_a.display().to_string(),
+        "작업을 도와줘",
+        opts.clone(),
+    )
+    .await;
+    assert!(
+        over_cap_prep
+            .effective_prompt
+            .contains("reason=project_skills_excluded_capacity"),
+        "prompt={}",
+        over_cap_prep.effective_prompt
+    );
+    assert!(
+        over_cap_prep
+            .effective_prompt
+            .contains("approved project skills were excluded by size or count limits")
+    );
+    assert!(
+        !over_cap_prep
+            .effective_prompt
+            .contains("CUSTOMER_FORM_SECRET_4775")
     );
 
     let proj_snap = snap_a.project_catalog.as_ref().expect("project catalog");

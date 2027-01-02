@@ -5977,9 +5977,6 @@ fn format_project_skill_catalog_unavailable_note(reason: &str) -> String {
         "project_skills_excluded_capacity" => {
             "approved project skills were excluded by size or count limits"
         }
-        "project_skills_excluded" => {
-            "approved project skills were excluded by security or size checks"
-        }
         _ => "approved project skills could not be verified",
     };
     format!("Project approved skills unavailable (reason={reason}): {detail}.")
