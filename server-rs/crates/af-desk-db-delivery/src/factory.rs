@@ -1603,6 +1603,145 @@ fn raise_factory_digest_notice_on_conn(
     Ok(())
 }
 
+pub fn set_project_factory_mode_on_tx(
+    tx: &Connection,
+    project_id: &str,
+    mode: &str,
+    limits: Option<&Value>,
+    tuning_patch: FactoryTuningPatch,
+    enabled_at_ts: i64,
+    writer: LimitsWriter,
+) -> Result<Value, DbError> {
+    let Some(canonical_mode) = normalize_factory_autonomy_mode(mode) else {
+        return Err(DbError::InvalidInput {
+            code: "invalid_autonomy_mode",
+            message: format!(
+                "Invalid autonomy mode '{}': expected manual|assisted|software_factory|dark_factory",
+                mode.trim()
+            ),
+        });
+    };
+    let pid = project_id.to_string();
+    let now = now_iso();
+    let current_project = ensure_active_project_on_conn(tx, &pid)?;
+    let was_autonomous = matches!(
+        current_project.autonomy_mode.as_str(),
+        "software_factory" | "dark_factory"
+    );
+    let is_autonomous = matches!(canonical_mode, "software_factory" | "dark_factory");
+    let new_limits = limits
+        .map(|requested| {
+            limits_to_store(current_project.factory_limits.as_ref(), requested, writer)
+        })
+        .transpose()?;
+    tx.execute(
+        "UPDATE projects SET autonomy_mode = ?1, updated_at = ?2 WHERE id = ?3",
+        params![canonical_mode, now, pid],
+    )?;
+    if let Some(new_limits) = new_limits.as_ref() {
+        let encoded = new_limits.as_ref().map(serde_json::to_string).transpose()?;
+        tx.execute(
+            "UPDATE projects SET factory_limits = ?1, updated_at = ?2 WHERE id = ?3",
+            params![encoded, now, pid],
+        )?;
+    }
+    let existing_loop: Option<String> = tx
+        .query_row(
+            "SELECT loop FROM factory_loops WHERE project_id = ?1",
+            [&pid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let mut loop_obj = parse_existing_loop_object(existing_loop);
+    if let Some(map) = loop_obj.as_object_mut() {
+        map.insert(
+            "mode".to_string(),
+            Value::String(canonical_mode.to_string()),
+        );
+        if tuning_patch.spot_check_percent.is_some() || tuning_patch.learn_from_reviews.is_some() {
+            let tuning = map.entry("tuning").or_insert_with(|| json!({}));
+            if !tuning.is_object() {
+                *tuning = json!({});
+            }
+            if let Some(object) = tuning.as_object_mut() {
+                if let Some(percent) = tuning_patch.spot_check_percent {
+                    object.insert("spotCheckPercent".into(), json!(percent));
+                }
+                if let Some(learn) = tuning_patch.learn_from_reviews {
+                    match learn {
+                        Some(enabled) => {
+                            object.insert("learnFromReviews".into(), json!(enabled));
+                        }
+                        None => {
+                            object.remove("learnFromReviews");
+                        }
+                    }
+                }
+            }
+        }
+        match new_limits {
+            None => {}
+            Some(None) => {
+                map.remove("limits");
+            }
+            Some(Some(new_limits)) => {
+                map.insert("limits".to_string(), new_limits);
+            }
+        }
+        if is_autonomous {
+            if !was_autonomous || !map.contains_key("factoryEnabledAt") {
+                map.insert("factoryEnabledAt".to_string(), Value::from(enabled_at_ts));
+            }
+        } else {
+            map.remove("factoryEnabledAt");
+            map.remove("worker");
+            map.remove("workerRefusal");
+            map.remove("drain");
+        }
+    }
+    let is_draining = is_autonomous
+        && !current_project.kill_switch
+        && parse_factory_drain(loop_obj.get("drain")).is_some();
+    let loop_state = if current_project.kill_switch {
+        "stopped"
+    } else if is_draining {
+        "draining"
+    } else {
+        "idle"
+    };
+    let loop_json = serde_json::to_string(&loop_obj)?;
+    tx.execute(
+        "INSERT INTO factory_loops (project_id, state, loop, updated_at) \
+         VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT(project_id) DO UPDATE SET state = excluded.state, loop = excluded.loop, updated_at = excluded.updated_at",
+        params![pid, loop_state, loop_json, now],
+    )?;
+    let updated_project = get_project_on_conn(tx, &pid)?;
+    append_event_on_conn(
+        tx,
+        None,
+        "project.updated",
+        &json!({ "project": updated_project }),
+    )?;
+    append_event_on_conn(
+        tx,
+        None,
+        "factory.loop.updated",
+        &json!({ "projectId": pid, "state": loop_state, "mode": canonical_mode }),
+    )?;
+    Ok(json!({
+        "ok": true,
+        "projectId": pid,
+        "mode": canonical_mode,
+        "autonomyMode": canonical_mode,
+        "factoryLimits": updated_project.factory_limits.as_ref().map(filter_known_factory_limit_keys),
+        "state": loop_state,
+        "loop": filter_loop_limits_for_response(&loop_obj),
+        "updatedAt": now,
+        "project": updated_project
+    }))
+}
+
 impl crate::DeliveryDb<'_> {
     /// Atomically updates `projects.autonomy_mode`, optional `projects.factory_limits`, and synchronizes `factory_loops`.
     #[cfg(any(test, feature = "test-support"))]
@@ -1664,138 +1803,17 @@ impl crate::DeliveryDb<'_> {
         enabled_at_ts: i64,
         writer: LimitsWriter,
     ) -> Result<Value, DbError> {
-        let Some(canonical_mode) = normalize_factory_autonomy_mode(mode) else {
-            return Err(DbError::InvalidInput {
-                code: "invalid_autonomy_mode",
-                message: format!(
-                    "Invalid autonomy mode '{}': expected manual|assisted|software_factory|dark_factory",
-                    mode.trim()
-                ),
-            });
-        };
-        let pid = project_id.to_string();
-        let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let current_project = ensure_active_project_on_conn(tx, &pid)?;
-                let was_autonomous = matches!(
-                    current_project.autonomy_mode.as_str(),
-                    "software_factory" | "dark_factory"
-                );
-                let is_autonomous = matches!(canonical_mode, "software_factory" | "dark_factory");
-                let new_limits = limits
-                    .map(|requested| {
-                        limits_to_store(current_project.factory_limits.as_ref(), requested, writer)
-                    })
-                    .transpose()?;
-                tx.execute(
-                    "UPDATE projects SET autonomy_mode = ?1, updated_at = ?2 WHERE id = ?3",
-                    params![canonical_mode, now, pid],
-                )?;
-                if let Some(new_limits) = new_limits.as_ref() {
-                    let encoded = new_limits.as_ref().map(serde_json::to_string).transpose()?;
-                    tx.execute(
-                        "UPDATE projects SET factory_limits = ?1, updated_at = ?2 WHERE id = ?3",
-                        params![encoded, now, pid],
-                    )?;
-                }
-                let existing_loop: Option<String> = tx
-                    .query_row(
-                        "SELECT loop FROM factory_loops WHERE project_id = ?1",
-                        [&pid],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let mut loop_obj = parse_existing_loop_object(existing_loop);
-                if let Some(map) = loop_obj.as_object_mut() {
-                    map.insert("mode".to_string(), Value::String(canonical_mode.to_string()));
-                    if tuning_patch.spot_check_percent.is_some()
-                        || tuning_patch.learn_from_reviews.is_some()
-                    {
-                        let tuning = map.entry("tuning").or_insert_with(|| json!({}));
-                        if !tuning.is_object() {
-                            *tuning = json!({});
-                        }
-                        if let Some(object) = tuning.as_object_mut() {
-                            if let Some(percent) = tuning_patch.spot_check_percent {
-                                object.insert("spotCheckPercent".into(), json!(percent));
-                            }
-                            if let Some(learn) = tuning_patch.learn_from_reviews {
-                                match learn {
-                                    Some(enabled) => {
-                                        object.insert("learnFromReviews".into(), json!(enabled));
-                                    }
-                                    None => {
-                                        object.remove("learnFromReviews");
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    match new_limits {
-                        None => {}
-                        Some(None) => {
-                            map.remove("limits");
-                        }
-                        Some(Some(new_limits)) => {
-                            map.insert("limits".to_string(), new_limits);
-                        }
-                    }
-                    if is_autonomous {
-                        if !was_autonomous || !map.contains_key("factoryEnabledAt") {
-                            map.insert(
-                                "factoryEnabledAt".to_string(),
-                                Value::from(enabled_at_ts),
-                            );
-                        }
-                    } else {
-                        map.remove("factoryEnabledAt");
-                        map.remove("worker");
-                        map.remove("workerRefusal");
-                        map.remove("drain");
-                    }
-                }
-                let is_draining = is_autonomous
-                    && !current_project.kill_switch
-                    && parse_factory_drain(loop_obj.get("drain")).is_some();
-                let loop_state = if current_project.kill_switch {
-                    "stopped"
-                } else if is_draining {
-                    "draining"
-                } else {
-                    "idle"
-                };
-                let loop_json = serde_json::to_string(&loop_obj)?;
-                tx.execute(
-                    "INSERT INTO factory_loops (project_id, state, loop, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4) \
-                     ON CONFLICT(project_id) DO UPDATE SET state = excluded.state, loop = excluded.loop, updated_at = excluded.updated_at",
-                    params![pid, loop_state, loop_json, now],
-                )?;
-                let updated_project = get_project_on_conn(tx, &pid)?;
-                append_event_on_conn(
+                set_project_factory_mode_on_tx(
                     tx,
-                    None,
-                    "project.updated",
-                    &json!({ "project": updated_project }),
-                )?;
-                append_event_on_conn(
-                    tx,
-                    None,
-                    "factory.loop.updated",
-                    &json!({ "projectId": pid, "state": loop_state, "mode": canonical_mode }),
-                )?;
-                Ok(json!({
-                    "ok": true,
-                    "projectId": pid,
-                    "mode": canonical_mode,
-                    "autonomyMode": canonical_mode,
-                    "factoryLimits": updated_project.factory_limits.as_ref().map(filter_known_factory_limit_keys),
-                    "state": loop_state,
-                    "loop": filter_loop_limits_for_response(&loop_obj),
-                    "updatedAt": now,
-                    "project": updated_project
-                }))
+                    project_id,
+                    mode,
+                    limits,
+                    tuning_patch,
+                    enabled_at_ts,
+                    writer,
+                )
             })
         })
     }
