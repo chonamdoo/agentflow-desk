@@ -2202,7 +2202,17 @@ fun AgentFlowAppShell(
                             pmWorkTasksState.loadError != null
                         val hasWorkTasksPanel = workTasksParentSessionId != null &&
                             pmWorkTasksState.available &&
-                            ((pmWorkTasksState.snapshot != null && pmWorkTasksState.tasks.isNotEmpty()) || hasWorkTasksError)
+                            (pmWorkTasksState.hasVisibleContent || hasWorkTasksError)
+                        val onWorkTaskUnblock: (com.agentflow.mobile.core.model.WorkTaskUnblockTarget) -> Unit = { target ->
+                            when (target) {
+                                com.agentflow.mobile.core.model.WorkTaskUnblockTarget.INBOX ->
+                                    selectTab(TopLevelTab.APPROVALS)
+                                com.agentflow.mobile.core.model.WorkTaskUnblockTarget.PROJECT_PERMISSION ->
+                                    push(AppDestination.Projects(ProjectStart.MANAGE))
+                                com.agentflow.mobile.core.model.WorkTaskUnblockTarget.PERMISSION_LIMITS ->
+                                    push(AppDestination.Settings())
+                            }
+                        }
                         val effectiveHostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL
                         val estopActiveNow = snapshot?.estop?.active == true
                         val openWorkTask: (com.agentflow.mobile.core.model.WorkTaskItem) -> Unit = { task ->
@@ -2375,6 +2385,10 @@ fun AgentFlowAppShell(
                                         },
                                         detailError = pmWorkTasksState.detailError,
                                         onRetryDetail = { pmWorkTasksViewModel.loadDetail(currentTaskForView.id) },
+                                        onUnblock = onWorkTaskUnblock,
+                                        connectionStale = sessionOffline || homeState.authExpired,
+                                        scopeMatches = sessionSynced &&
+                                            pmWorkTasksState.parentSessionId == workTasksParentSessionId,
                                     )
                                 }
                             } else {
@@ -2388,6 +2402,7 @@ fun AgentFlowAppShell(
                                         onSelectFilter = pmWorkTasksViewModel::selectFilter,
                                         onOpenTask = openWorkTask,
                                         onRetry = pmWorkTasksViewModel::refresh,
+                                        onUnblock = onWorkTaskUnblock,
                                     )
                                 }
                             } else {
@@ -2399,6 +2414,7 @@ fun AgentFlowAppShell(
                                         taskCount = pmWorkTasksState.tasks.size,
                                         onClick = { showWorkTasksSheet = true },
                                         loadFailed = hasWorkTasksError,
+                                        pmSummary = pmWorkTasksState.snapshot?.pm,
                                     )
                                 }
                             } else {
@@ -2567,6 +2583,7 @@ fun AgentFlowAppShell(
                                             onRetry = swarmPlanViewModel::retry,
                                             onDismissBatchMessage = swarmPlanViewModel::dismissBatchMessage,
                                         ),
+                                        onUnblock = onWorkTaskUnblock,
                                     )
                                 }
                             } else {
@@ -2754,6 +2771,7 @@ fun AgentFlowAppShell(
                                 onSelectFilter = pmWorkTasksViewModel::selectFilter,
                                 onOpenTask = openWorkTask,
                                 onRetry = pmWorkTasksViewModel::refresh,
+                                onUnblock = onWorkTaskUnblock,
                             )
                         }
                         val previewTask = previewTaskId?.let { id ->
@@ -2783,6 +2801,13 @@ fun AgentFlowAppShell(
                                         pmWorkTasksViewModel.openPastAttempt(previewTask.id, attemptSid)
                                         openSession(attemptSid, cachedMatch?.first ?: key.projectName)
                                     },
+                                    onUnblock = { target ->
+                                        previewTaskId = null
+                                        onWorkTaskUnblock(target)
+                                    },
+                                    connectionStale = sessionOffline || homeState.authExpired,
+                                    scopeMatches = sessionSynced &&
+                                        pmWorkTasksState.parentSessionId == workTasksParentSessionId,
                                 )
                             }
                         }
@@ -3819,10 +3844,16 @@ fun AgentFlowAppShell(
                     status = status,
                     meta = listOfNotNull(
                         item.status.labelKo,
+                        item.waiting?.labelKo,
+                        if (item.unconfirmed) "미확인" else null,
+                        item.model?.takeIf { it.isNotBlank() },
                         item.agentType?.takeIf { it.isNotBlank() },
                     ).joinToString(" · "),
                     detailFields = listOfNotNull(
                         "상태" to item.status.labelKo,
+                        item.waiting?.let { "대기 사유" to it.labelKo },
+                        if (item.unconfirmed) "확인 상태" to "미확인" else null,
+                        item.model?.takeIf { it.isNotBlank() }?.let { "모델" to it },
                         item.agentType?.takeIf { it.isNotBlank() }?.let { "유형" to it },
                         item.summary?.takeIf { it.isNotBlank() }?.let { "요약" to it },
                     ),

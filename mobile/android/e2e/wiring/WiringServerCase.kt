@@ -16,11 +16,13 @@ import com.agentflow.mobile.data.repository.DeskRealtimeRepositoryImpl
 import com.agentflow.mobile.data.repository.DeskSnapshotRepositoryImpl
 import com.agentflow.mobile.data.repository.EvidenceRepositoryImpl
 import com.agentflow.mobile.data.repository.PersonalAssistRepositoryImpl
+import com.agentflow.mobile.data.repository.PmWorkTasksRepositoryImpl
 import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
 import com.agentflow.mobile.data.repository.RoomOutbox
 import com.agentflow.mobile.data.repository.RoomRepositoryImpl
 import com.agentflow.mobile.data.repository.SessionDetailCache
 import com.agentflow.mobile.data.repository.SessionParityRepositoryImpl
+import com.agentflow.mobile.data.repository.SwarmBatchRepositoryImpl
 import com.agentflow.mobile.data.repository.UsageRepositoryImpl
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import java.io.File
@@ -94,6 +96,19 @@ abstract class WiringServerCase {
         val parity = SessionParityRepositoryImpl(hosts, registry, NetworkModule.provideBotParityApi(retrofit), expiry, json)
         val usage = UsageRepositoryImpl(hosts, api, registry)
         val personal = PersonalAssistRepositoryImpl(hosts, registry, expiry, NetworkModule.providePersonalAssistApi(retrofit))
+        val pmWorkTasks = PmWorkTasksRepositoryImpl(
+            hosts,
+            NetworkModule.providePmWorkTasksApi(retrofit),
+            NetworkModule.provideBotParityApi(retrofit),
+            registry,
+            expiry,
+        )
+        val swarmBatches = SwarmBatchRepositoryImpl(
+            hosts,
+            NetworkModule.provideSwarmBatchApi(retrofit),
+            registry,
+            expiry,
+        )
         val rooms = RoomRepositoryImpl(
             hosts,
             api,

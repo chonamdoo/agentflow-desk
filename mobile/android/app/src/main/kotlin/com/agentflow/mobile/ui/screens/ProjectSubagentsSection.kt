@@ -2,6 +2,8 @@ package com.agentflow.mobile.ui.screens
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
@@ -96,6 +98,7 @@ internal fun ProjectSubagentsSection(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SubagentItemCard(
     item: SubagentItem,
@@ -132,11 +135,26 @@ private fun SubagentItemCard(
                 )
             }
 
-            Row(
+            FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             ) {
                 item.agentType?.let { MonoTag(it) }
+                item.model?.let { MonoTag(it) }
+                item.waiting?.let { waitingKind ->
+                    StatusPill(
+                        text = waitingKind.labelKo,
+                        tone = StatusTone.NEEDS,
+                        modifier = Modifier.testTag("subagent_waiting_${item.itemId}"),
+                    )
+                }
+                if (item.unconfirmed) {
+                    StatusPill(
+                        text = "미확인",
+                        tone = StatusTone.NEEDS,
+                        modifier = Modifier.testTag("subagent_unconfirmed_${item.itemId}"),
+                    )
+                }
                 if (item.status == SubagentStatus.IN_PROGRESS && !showStopButton && !isStopping && !isStopRequested && !isStopUnknown) {
                     StatusPill(
                         text = "관찰 전용",

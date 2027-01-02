@@ -38,6 +38,19 @@ data class SwarmRuntimeConflictDto(
 )
 
 @Serializable
+data class SwarmPlanWarningDto(
+    val code: String = "",
+    val message: String = "",
+    val unblock: String? = null,
+)
+
+@Serializable
+data class SwarmSliceBlockedDto(
+    val code: String = "",
+    val message: String = "",
+)
+
+@Serializable
 data class SwarmSliceDto(
     val ref: String = "",
     val sliceId: String? = null,
@@ -71,6 +84,8 @@ data class SwarmSliceDto(
     val scopeDrift: List<SwarmScopeDriftDto> = emptyList(),
     val includedInIntegration: Boolean = false,
     val retryable: Boolean = false,
+    val startable: Boolean? = null,
+    val blocked: SwarmSliceBlockedDto? = null,
 )
 
 @Serializable
@@ -105,6 +120,7 @@ data class SwarmBatchDto(
     val createdAt: String? = null,
     val updatedAt: String? = null,
     val slices: List<SwarmSliceDto> = emptyList(),
+    val warnings: List<SwarmPlanWarningDto> = emptyList(),
     val scope: SwarmBatchScopeDto? = null,
     val integration: SwarmBatchIntegrationDto? = null,
 )

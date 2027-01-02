@@ -8,12 +8,13 @@ import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.PmWorkTasksException
+import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.WORK_TASK_REQUEST_PREFIX
 import com.agentflow.mobile.core.model.WorkTaskAnswer
 import com.agentflow.mobile.core.model.WorkTaskDetailSnapshot
 import com.agentflow.mobile.core.model.WorkTaskItem
 import com.agentflow.mobile.core.model.WorkTaskListSnapshot
-import com.agentflow.mobile.core.model.WorkTaskStatus
+import com.agentflow.mobile.core.model.WorkTaskResultBucket
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.PmWorkTasksRepository
@@ -42,6 +43,10 @@ enum class WorkTaskListFilter(val labelKo: String) {
     ALL("전체"),
     NEEDS_REVIEW("확인 필요"),
     RUNNING("진행 중"),
+    SUCCEEDED("성공"),
+    FAILED("실패"),
+    DEFERRED("보류"),
+    MISSING("누락"),
 }
 
 @Immutable
@@ -73,6 +78,9 @@ data class PmWorkTasksUiState(
     val tasks: ImmutableList<WorkTaskItem>
         get() = snapshot?.tasks ?: persistentListOf()
 
+    val hasVisibleContent: Boolean
+        get() = snapshot != null && (tasks.isNotEmpty() || snapshot.pm.hasTeamInfo)
+
     val filteredTasks: List<WorkTaskItem>
         get() = filterWorkTasks(tasks, filter)
 
@@ -88,10 +96,12 @@ fun filterWorkTasks(
     filter: WorkTaskListFilter,
 ): List<WorkTaskItem> = when (filter) {
     WorkTaskListFilter.ALL -> tasks
-    WorkTaskListFilter.NEEDS_REVIEW -> tasks.filter {
-        it.status == WorkTaskStatus.NEEDS_REVIEW || it.status == WorkTaskStatus.UNKNOWN
-    }
-    WorkTaskListFilter.RUNNING -> tasks.filter { it.status == WorkTaskStatus.RUNNING }
+    WorkTaskListFilter.NEEDS_REVIEW -> tasks.filter { it.displayStatusTone == StatusTone.NEEDS }
+    WorkTaskListFilter.RUNNING -> tasks.filter { it.displayStatusTone == StatusTone.RUNNING }
+    WorkTaskListFilter.SUCCEEDED -> tasks.filter { it.resultBucket == WorkTaskResultBucket.SUCCEEDED }
+    WorkTaskListFilter.FAILED -> tasks.filter { it.resultBucket == WorkTaskResultBucket.FAILED }
+    WorkTaskListFilter.DEFERRED -> tasks.filter { it.resultBucket == WorkTaskResultBucket.DEFERRED }
+    WorkTaskListFilter.MISSING -> tasks.filter { it.resultBucket == WorkTaskResultBucket.MISSING }
 }
 
 fun computeNewPmAnswerCount(answerCount: Int, lastSeen: Int?): Int {

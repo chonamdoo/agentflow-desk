@@ -55,6 +55,7 @@ import com.agentflow.mobile.core.model.SwarmBatch
 import com.agentflow.mobile.core.model.SwarmBatchState
 import com.agentflow.mobile.core.model.SwarmSlice
 import com.agentflow.mobile.core.model.SwarmSlicePatch
+import com.agentflow.mobile.core.model.WorkTaskUnblockTarget
 import com.agentflow.mobile.ui.components.hidesScrollToEnd
 import com.agentflow.mobile.viewmodel.SwarmPlanActions
 import com.agentflow.mobile.viewmodel.SwarmPlanUiState
@@ -161,6 +162,7 @@ internal fun SwarmPlanSection(
     hostMode: HostMode,
     actions: SwarmPlanActions,
     modifier: Modifier = Modifier,
+    onUnblock: ((WorkTaskUnblockTarget) -> Unit)? = null,
 ) {
     if (state.batches.isEmpty() && state.loadError == null && !state.isLoading) {
         return
@@ -405,6 +407,7 @@ internal fun SwarmPlanSection(
                     }
                 },
                 compositionsDisplayed = compositionsReady,
+                onUnblock = onUnblock,
             )
         }
     }
@@ -425,6 +428,7 @@ private fun SwarmPlanCard(
     onEdit: () -> Unit,
     onReject: () -> Unit,
     onRetry: () -> Unit,
+    onUnblock: ((WorkTaskUnblockTarget) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val slicesWithComposition = remember(batch.batchId, batch.planSha, batch.slices) {
@@ -509,6 +513,36 @@ private fun SwarmPlanCard(
             }
         }
 
+        if (batch.state == SwarmBatchState.PROPOSED && batch.warnings.isNotEmpty()) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+            ) {
+                batch.warnings.forEach { warning ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("swarm-batch-warning-${warning.code}"),
+                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                    ) {
+                        NoticeBox(
+                            title = "실행 전 안내",
+                            body = warning.message,
+                            tone = NoticeTone.WARN,
+                        )
+                        val target = warning.unblock
+                        if (target != null && onUnblock != null) {
+                            SecondaryActionButton(
+                                label = target.labelKo,
+                                onClick = { onUnblock(target) },
+                                modifier = Modifier.testTag("pm-unblock-${target.wire}"),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         if (batch.hasAnyComposition && !compositionsDisplayed && batch.canApproveOrReviseOrReject) {
             Text(
                 text = "작업 흐름 정보를 확인하는 중…",
@@ -525,7 +559,9 @@ private fun SwarmPlanCard(
                 PrimaryActionButton(
                     label = if (inFlight) "처리 중…" else "승인",
                     onClick = onApprove,
-                    enabled = canApproveOrReviseOrRetry && (!batch.hasAnyComposition || compositionsDisplayed),
+                    enabled = canApproveOrReviseOrRetry &&
+                        !batch.hasUnstartableSlice &&
+                        (!batch.hasAnyComposition || compositionsDisplayed),
                     modifier = Modifier
                         .weight(1f)
                         .testTag("swarm-plan-approve-${batch.batchId}"),
@@ -639,6 +675,14 @@ private fun SwarmSliceRow(slice: SwarmSlice) {
                     modifier = Modifier.testTag("swarm-plan-composition-empty-${slice.ref}"),
                 )
             }
+        }
+        if (slice.startable == false || slice.blocked != null) {
+            NoticeBox(
+                title = "시작 불가",
+                body = slice.blocked?.message?.takeIf { it.isNotBlank() } ?: "지금은 이 작업을 시작할 수 없어요.",
+                tone = NoticeTone.WARN,
+                modifier = Modifier.testTag("swarm-slice-blocked-${slice.ref}"),
+            )
         }
     }
 }

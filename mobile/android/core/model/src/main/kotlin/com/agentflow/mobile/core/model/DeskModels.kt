@@ -1203,6 +1203,8 @@ data class ProjectSessionMessage(
     val content: String,
     val createdAtEpochMs: Long = 0L,
     val isError: Boolean = false,
+    val noticeCode: String? = null,
+    val noticeLevel: String? = null,
     val genuiBlocks: ImmutableList<GenUiGateResult> = persistentListOf(),
     val renderedFenceIndices: ImmutableList<Int> = persistentListOf(),
     val userQuestion: SessionUserQuestion? = null,

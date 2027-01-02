@@ -13,9 +13,48 @@ import retrofit2.http.Path
 import retrofit2.http.Tag
 
 @Serializable
+data class WorkTaskChildrenCountsDto(
+    val running: Int = 0,
+    val waiting: Int = 0,
+    val blocked: Int = 0,
+    val done: Int = 0,
+    val failed: Int = 0,
+    val cancelled: Int = 0,
+    val unconfirmed: Int = 0,
+)
+
+@Serializable
+data class WorkTaskTeamSummaryDto(
+    val state: String = "",
+    val stopReason: String? = null,
+    val usedTokens: Long = 0L,
+    val limitTokens: Long = 0L,
+    val usageComplete: Boolean = false,
+)
+
+@Serializable
+data class WorkTaskChildItemDto(
+    val id: String = "",
+    val parentId: String? = null,
+    val title: String = "",
+    val role: String? = null,
+    val model: String? = null,
+    val status: String = "",
+    val waiting: String? = null,
+    val unconfirmed: Boolean = false,
+    val summary: String? = null,
+    val totalTokens: Long? = null,
+    val startedAt: String? = null,
+    val endedAt: String? = null,
+)
+
+@Serializable
 data class WorkTaskPmSummaryDto(
     val answerCount: Int = 0,
     val latestAnswerAt: String? = null,
+    val children: WorkTaskChildrenCountsDto? = null,
+    val team: WorkTaskTeamSummaryDto? = null,
+    val unobserved: List<String> = emptyList(),
 )
 
 @Serializable
@@ -79,6 +118,7 @@ data class WorkTaskAttemptDto(
     val reason: String? = null,
     val startedAt: String? = null,
     val endedAt: String? = null,
+    val skillEvidence: JsonElement? = null,
 )
 
 @Serializable
@@ -106,7 +146,12 @@ data class WorkTaskItemDto(
     val elapsedMs: Long? = null,
     val canPause: Boolean = false,
     val canResume: Boolean = false,
+    val unblock: String? = null,
+    val children: WorkTaskChildrenCountsDto? = null,
+    val team: WorkTaskTeamSummaryDto? = null,
+    val unobserved: List<String> = emptyList(),
     val request: WorkTaskRequestSummaryDto? = null,
+    val skillEvidence: JsonElement? = null,
 )
 
 @Serializable
@@ -125,6 +170,7 @@ data class WorkTaskDetailResponseDto(
     val request: WorkTaskRequestDetailDto? = null,
     val result: WorkTaskResultDto? = null,
     val attempts: List<WorkTaskAttemptDto>? = null,
+    val childItems: List<WorkTaskChildItemDto> = emptyList(),
 )
 
 @Serializable

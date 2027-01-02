@@ -35,6 +35,23 @@ enum class SubagentStatus(
     }
 }
 
+enum class SubagentWaitingKind(
+    val wire: String,
+    val labelKo: String,
+) {
+    TURN("turn", "차례 대기"),
+    APPROVAL("approval", "승인 대기"),
+    USAGE_LIMIT("usage_limit", "한도 대기"),
+    ;
+
+    companion object {
+        fun fromWire(raw: String?): SubagentWaitingKind? {
+            val normalized = raw?.trim()?.lowercase().orEmpty()
+            return entries.firstOrNull { it.wire == normalized }
+        }
+    }
+}
+
 @Immutable
 data class SubagentStats(
     val totalTokens: Long? = null,
@@ -50,7 +67,10 @@ data class SubagentItem(
     val childThreadId: String,
     val title: String,
     val agentType: String? = null,
+    val model: String? = null,
     val status: SubagentStatus = SubagentStatus.UNKNOWN,
+    val waiting: SubagentWaitingKind? = null,
+    val unconfirmed: Boolean = false,
     val summary: String? = null,
     val stats: SubagentStats? = null,
     val controllable: Boolean = false,
@@ -222,6 +242,9 @@ object SubagentJsonParser {
         val description = obj.optionalTrimmedString("description")
         val agentType = obj.optionalTrimmedString("agentType")
             ?: threadAgentType?.trim()?.takeIf { it.isNotEmpty() }
+        val model = obj.optionalTrimmedString("model")
+        val waiting = SubagentWaitingKind.fromWire(obj.optionalTrimmedString("waiting"))
+        val unconfirmed = obj.optionalBoolean("unconfirmed") == true
         val title = description
             ?: threadTitle?.trim()?.takeIf { it.isNotEmpty() }
             ?: agentType
@@ -257,7 +280,10 @@ object SubagentJsonParser {
             childThreadId = childThreadId,
             title = title,
             agentType = agentType,
+            model = model,
             status = status,
+            waiting = waiting,
+            unconfirmed = unconfirmed,
             summary = summary,
             stats = stats,
             controllable = validControlId != null,

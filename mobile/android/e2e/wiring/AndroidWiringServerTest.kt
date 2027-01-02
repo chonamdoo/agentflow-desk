@@ -60,6 +60,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AccountFailoverUiState
 import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotCharacterState
+import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotControlPolicy
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.CardState
@@ -87,6 +88,7 @@ import com.agentflow.mobile.core.model.PersonalActionSummaryModel
 import com.agentflow.mobile.core.model.PersonalContactField
 import com.agentflow.mobile.core.model.PersonalWebHandoffState
 import com.agentflow.mobile.core.model.ProjectSessionDetail
+import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProviderCliToolStatus
 import com.agentflow.mobile.core.model.ProviderEntry
 import com.agentflow.mobile.core.model.ProviderFailoverSlice
@@ -95,8 +97,34 @@ import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.ServerDeskUpdateStatus
 import com.agentflow.mobile.core.model.SessionOverviewFormatter
 import com.agentflow.mobile.core.model.SessionSchedulesSnapshot
+import com.agentflow.mobile.core.model.SubagentStatus
+import com.agentflow.mobile.core.model.SubagentWaitingKind
+import com.agentflow.mobile.core.model.SwarmBatch
+import com.agentflow.mobile.core.model.SwarmBatchState
+import com.agentflow.mobile.core.model.SwarmPlanWarning
+import com.agentflow.mobile.core.model.SwarmSlice
+import com.agentflow.mobile.core.model.SwarmSliceBlocked
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.UpdatesUiState
+import com.agentflow.mobile.core.model.WorkTaskChildItem
+import com.agentflow.mobile.core.model.WorkTaskChildrenCounts
+import com.agentflow.mobile.core.model.WorkTaskCompletion
+import com.agentflow.mobile.core.model.WorkTaskDetailSnapshot
+import com.agentflow.mobile.core.model.WorkTaskItem
+import com.agentflow.mobile.core.model.WorkTaskListSnapshot
+import com.agentflow.mobile.core.model.WorkTaskPmSummary
+import com.agentflow.mobile.core.model.WorkTaskRequestContent
+import com.agentflow.mobile.core.model.WorkTaskRequestType
+import com.agentflow.mobile.core.model.WorkTaskResult
+import com.agentflow.mobile.core.model.WorkTaskSkillDeliveryChannel
+import com.agentflow.mobile.core.model.WorkTaskSkillDeliveryStatus
+import com.agentflow.mobile.core.model.WorkTaskSkillEvidence
+import com.agentflow.mobile.core.model.WorkTaskSkillEvidenceCounts
+import com.agentflow.mobile.core.model.WorkTaskSkillEvidenceEntry
+import com.agentflow.mobile.core.model.WorkTaskStatus
+import com.agentflow.mobile.core.model.WorkTaskTeamState
+import com.agentflow.mobile.core.model.WorkTaskTeamSummary
+import com.agentflow.mobile.core.model.WorkTaskUnblockTarget
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.dto.CapabilitiesSnapshotDto
@@ -162,11 +190,15 @@ import com.agentflow.mobile.ui.screens.BotThreadScreen
 import com.agentflow.mobile.ui.screens.ImageEnginePickerFields
 import com.agentflow.mobile.ui.screens.NotificationsScreen
 import com.agentflow.mobile.ui.screens.PersonalAssistantScreen
+import com.agentflow.mobile.ui.screens.PmWorkTaskDetailHeaderCard
+import com.agentflow.mobile.ui.screens.PmWorkTasksListContent
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.ProviderCliUpdatesReadOnlySection
 import com.agentflow.mobile.ui.screens.RegisteredHostsCard
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
+import com.agentflow.mobile.ui.screens.SessionMessageRow
 import com.agentflow.mobile.ui.screens.SettingsScreen
+import com.agentflow.mobile.ui.screens.SwarmPlanSection
 import com.agentflow.mobile.ui.screens.UpdateStatusSection
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.ui.screens.roomMemberState
@@ -175,11 +207,14 @@ import com.agentflow.mobile.viewmodel.ConnectionViewModel
 import com.agentflow.mobile.viewmodel.HomeViewModel
 import com.agentflow.mobile.viewmodel.NotificationsViewModel
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
+import com.agentflow.mobile.viewmodel.PmWorkTasksUiState
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
 import com.agentflow.mobile.viewmodel.SessionOverviewViewModel
 import com.agentflow.mobile.viewmodel.SessionParityViewModel
+import com.agentflow.mobile.viewmodel.SwarmPlanActions
+import com.agentflow.mobile.viewmodel.SwarmPlanUiState
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import java.io.File
 import java.io.FileOutputStream
@@ -2708,6 +2743,238 @@ class AndroidWiringServerTest : WiringServerCase() {
             "따로 물어본 대화 안에서는 다시 따로 물어볼 수 없어요.",
             nested.exceptionOrNull()?.message,
         )
+
+        val pmSessionId = call(
+            "POST",
+            "/api/orchestration/projects/$projectId/pm",
+            "{}",
+        ).getValue("session").jsonObject.text("id")
+        val liveWorkTasks = runBlocking { device.pmWorkTasks.listWorkTasks(pmSessionId).getOrThrow() }
+        assertEquals("desk-work-tasks/1", liveWorkTasks.schema)
+        assertEquals(pmSessionId, liveWorkTasks.sessionId)
+        assertEquals(projectId, liveWorkTasks.projectId)
+        assertEquals(0, liveWorkTasks.pm.answerCount)
+        assertTrue(liveWorkTasks.tasks.isEmpty())
+        val liveBatches = runBlocking { device.swarmBatches.listBatches(projectId).getOrThrow() }
+        assertTrue(liveBatches.isEmpty())
+
+        val readonlyDevice = Device(pairedToken(MobileScope.MOBILE_READONLY), MobileScope.MOBILE_READONLY.wire)
+        val readonlyListed = runBlocking { readonlyDevice.pmWorkTasks.listWorkTasks(pmSessionId).getOrThrow() }
+        assertEquals(pmSessionId, readonlyListed.sessionId)
+        val readonlyPause = runBlocking { readonlyDevice.pmWorkTasks.pauseWorkTask(pmSessionId, "slice-blocked") }
+        assertTrue(readonlyPause.isFailure)
+
+        val skillEvidence = WorkTaskSkillEvidence(
+            status = WorkTaskSkillDeliveryStatus.DELIVERED,
+            attempt = 1,
+            provider = "provider-a",
+            workerReadConfirmed = false,
+            workerReadStatus = "unobservable",
+            counts = WorkTaskSkillEvidenceCounts(listAllowedCount = 1, bodyDeliveredAllowedCount = 1),
+            skills = persistentListOf(
+                WorkTaskSkillEvidenceEntry(
+                    skillId = "pdf-guide",
+                    status = WorkTaskSkillDeliveryStatus.DELIVERED,
+                    bodyStatus = WorkTaskSkillDeliveryStatus.DELIVERED,
+                    source = "project_approved",
+                    version = "1.2.0",
+                    approvalVersion = 2,
+                    bodyBytes = 512,
+                    deliveryChannel = WorkTaskSkillDeliveryChannel.MCP,
+                    hostRead = true,
+                    bodyDeliveredToWorker = true,
+                    workerReadConfirmed = false,
+                    workerReadStatus = "unobservable",
+                ),
+            ),
+        )
+        val doneTask = WorkTaskItem(
+            id = "slice-copy",
+            ref = "copy",
+            batchId = "plan-1",
+            kind = "ad",
+            title = "광고 문구",
+            status = WorkTaskStatus.DONE,
+            rawStatus = "done",
+            completion = WorkTaskCompletion.HUMAN_APPROVAL,
+            provider = "provider-a",
+            model = "model-a",
+            attempt = 1,
+            sessionId = "session-copy",
+            children = WorkTaskChildrenCounts(running = 1, done = 1),
+            team = WorkTaskTeamSummary(
+                state = WorkTaskTeamState.RUNNING,
+                rawState = "running",
+                usedTokens = 4_200L,
+                limitTokens = 1_000_000L,
+                usageComplete = false,
+            ),
+            skillEvidence = skillEvidence,
+        )
+        val blockedTask = WorkTaskItem(
+            id = "slice-blocked",
+            ref = "dev",
+            batchId = "plan-1",
+            kind = "dev",
+            title = "코드 작업",
+            status = WorkTaskStatus.NEEDS_REVIEW,
+            rawStatus = "needs_review",
+            reason = "worker_permission",
+            completion = WorkTaskCompletion.CHECKS,
+            provider = "provider-a",
+            unblock = WorkTaskUnblockTarget.PROJECT_PERMISSION,
+            unobserved = persistentListOf("children", "changedFiles"),
+        )
+        val batch4Snapshot = liveWorkTasks.copy(
+            pm = WorkTaskPmSummary(
+                answerCount = liveWorkTasks.pm.answerCount,
+                children = WorkTaskChildrenCounts(running = 1, done = 1),
+                team = WorkTaskTeamSummary(
+                    state = WorkTaskTeamState.RUNNING,
+                    rawState = "running",
+                    usedTokens = 4_200L,
+                    limitTokens = 1_000_000L,
+                    usageComplete = false,
+                ),
+            ),
+            tasks = persistentListOf(doneTask, blockedTask),
+        )
+        val detailSnapshot = WorkTaskDetailSnapshot(
+            task = doneTask,
+            result = WorkTaskResult(
+                type = WorkTaskRequestType.RESULT,
+                rawType = "result",
+                title = "광고 문구 확정",
+                content = WorkTaskRequestContent.Approval(content = "확정 문구"),
+            ),
+            childItems = persistentListOf(
+                WorkTaskChildItem(
+                    id = "mate-lead",
+                    title = "조사 진행",
+                    role = "coordinator",
+                    status = SubagentStatus.IN_PROGRESS,
+                    rawStatus = "in_progress",
+                ),
+                WorkTaskChildItem(
+                    id = "mate-visit",
+                    title = "매장 조사",
+                    status = SubagentStatus.IN_PROGRESS,
+                    rawStatus = "in_progress",
+                    waiting = SubagentWaitingKind.APPROVAL,
+                    unconfirmed = true,
+                ),
+            ),
+        )
+        val batchWithWarningAndBlocked = SwarmBatch(
+            batchId = "batch-4",
+            planSha = "abcdef0123456789",
+            state = SwarmBatchState.PROPOSED,
+            slices = persistentListOf(
+                SwarmSlice(
+                    ref = "dev",
+                    task = "코드 수정",
+                    provider = "provider-a",
+                    model = "model-a",
+                    startable = false,
+                    blocked = SwarmSliceBlocked("composition_required", "작업 흐름을 지정해 주세요."),
+                ),
+            ),
+            warnings = persistentListOf(
+                SwarmPlanWarning(
+                    code = "worker_permission",
+                    message = "권한 상한 때문에 자동 작업이 막힐 수 있어요.",
+                    unblock = WorkTaskUnblockTarget.PERMISSION_LIMITS,
+                ),
+            ),
+        )
+        val clickedUnblocks = mutableListOf<WorkTaskUnblockTarget>()
+        compose.setContent {
+            AgentFlowTheme {
+                CompositionLocalProvider(LocalCursorBlinkEnabled provides false) {
+                    Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                        PmWorkTasksListContent(
+                            state = PmWorkTasksUiState(
+                                hostId = device.host.id,
+                                projectId = projectId,
+                                parentSessionId = pmSessionId,
+                                available = true,
+                                snapshot = batch4Snapshot,
+                            ),
+                            activeSessionId = pmSessionId,
+                            showHeader = true,
+                            onSelectFilter = {},
+                            onOpenTask = {},
+                            onUnblock = { clickedUnblocks += it },
+                        )
+                        PmWorkTaskDetailHeaderCard(
+                            task = doneTask,
+                            detail = detailSnapshot,
+                            isPastAttempt = false,
+                            disabledReason = null,
+                            isBusy = false,
+                            actionError = null,
+                            actionNotice = null,
+                            selectedChoiceId = null,
+                            onSelectChoice = { _, _ -> },
+                            onAnswer = { _, _ -> },
+                            onUnblock = { clickedUnblocks += it },
+                        )
+                        SwarmPlanSection(
+                            state = SwarmPlanUiState(
+                                hostId = device.host.id,
+                                projectId = projectId,
+                                canEdit = true,
+                                batches = persistentListOf(batchWithWarningAndBlocked),
+                            ),
+                            canEdit = true,
+                            authExpired = false,
+                            isOffline = false,
+                            estopActive = false,
+                            hostMode = HostMode.NORMAL,
+                            actions = SwarmPlanActions(),
+                            onUnblock = { clickedUnblocks += it },
+                        )
+                        SessionMessageRow(
+                            message = ProjectSessionMessage(
+                                messageId = "notice-team-1",
+                                role = BotChatRole.SYSTEM,
+                                content = "팀 결과가 빠졌을 수 있어요.",
+                                noticeCode = "team_result_missing",
+                                noticeLevel = "warning",
+                            ),
+                            onChoiceSubmit = null,
+                        )
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("pm-results-summary-card").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("pm-results-overall-gate").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("pm-team-summary").performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithText("약 4,200 / 1,000,000 tok", substring = true)[0].performScrollTo().assertIsDisplayed()
+        compose.onNode(hasTestTag("pm-work-task-status-slice-blocked") and hasText("막힘")).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("pm-unblock-project_permission").performScrollTo().performClick()
+        compose.onNodeWithTag("pm-result-evidence-slice-copy").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("pm-result-skill-evidence-slice-copy").performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithText("전달 확인")[0].performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithText("읽음 미확인")[0].performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithText("pdf-guide")[0].performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("pm-task-team-slice-copy").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("pm-task-child-mate-lead").performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithText("감독")[0].performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("pm-task-child-mate-visit").performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithText("승인 대기")[0].performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("swarm-batch-warning-worker_permission").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("pm-unblock-permission_limits").performScrollTo().performClick()
+        compose.onNodeWithTag("swarm-slice-blocked-dev").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("swarm-plan-approve-batch-4").performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithTag("session-notice-team_result_missing").performScrollTo().assertIsDisplayed()
+        assertEquals(
+            listOf(WorkTaskUnblockTarget.PROJECT_PERMISSION, WorkTaskUnblockTarget.PERMISSION_LIMITS),
+            clickedUnblocks,
+        )
+        assertFalse(TurnJumpRailDefaults.SHOW_ON_MOBILE)
+        compose.onAllNodesWithTag("project-session-pin-toggle").assertCountEquals(0)
     }
 }
 

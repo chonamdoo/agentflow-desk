@@ -11,11 +11,14 @@ import com.agentflow.mobile.core.model.SwarmBatchScope
 import com.agentflow.mobile.core.model.SwarmBatchState
 import com.agentflow.mobile.core.model.SwarmDispatchError
 import com.agentflow.mobile.core.model.SwarmPlanException
+import com.agentflow.mobile.core.model.SwarmPlanWarning
 import com.agentflow.mobile.core.model.SwarmRuntimeConflict
 import com.agentflow.mobile.core.model.SwarmScopeDrift
 import com.agentflow.mobile.core.model.SwarmSlice
+import com.agentflow.mobile.core.model.SwarmSliceBlocked
 import com.agentflow.mobile.core.model.SwarmSlicePatch
 import com.agentflow.mobile.core.model.SwarmSliceStatus
+import com.agentflow.mobile.core.model.WorkTaskUnblockTarget
 import com.agentflow.mobile.core.model.swarmPlanErrorMessageKo
 import com.agentflow.mobile.core.network.api.PlanCompositionDto
 import com.agentflow.mobile.core.network.api.SwarmBatchApi
@@ -23,8 +26,10 @@ import com.agentflow.mobile.core.network.api.SwarmBatchDto
 import com.agentflow.mobile.core.network.api.SwarmBatchIntegrationDto
 import com.agentflow.mobile.core.network.api.SwarmBatchScopeDto
 import com.agentflow.mobile.core.network.api.SwarmDispatchErrorDto
+import com.agentflow.mobile.core.network.api.SwarmPlanWarningDto
 import com.agentflow.mobile.core.network.api.SwarmRuntimeConflictDto
 import com.agentflow.mobile.core.network.api.SwarmScopeDriftDto
+import com.agentflow.mobile.core.network.api.SwarmSliceBlockedDto
 import com.agentflow.mobile.core.network.api.SwarmSliceDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostEndpoint
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
@@ -269,9 +274,31 @@ class SwarmBatchRepositoryImpl @Inject constructor(
         createdAt = dto.createdAt,
         updatedAt = dto.updatedAt,
         slices = dto.slices.map(::mapSlice).toImmutableList(),
+        warnings = dto.warnings.mapNotNull(::mapWarning).toImmutableList(),
         scope = dto.scope?.let(::mapScope) ?: SwarmBatchScope(),
         integration = dto.integration?.let(::mapIntegration) ?: SwarmBatchIntegration(),
     )
+
+    private fun mapWarning(dto: SwarmPlanWarningDto): SwarmPlanWarning? {
+        val cleanCode = dto.code.trim()
+        val cleanMessage = dto.message.trim()
+        if (cleanCode.isEmpty() && cleanMessage.isEmpty()) return null
+        return SwarmPlanWarning(
+            code = cleanCode.ifEmpty { "warning" },
+            message = cleanMessage.ifEmpty { cleanCode },
+            unblock = WorkTaskUnblockTarget.fromWire(dto.unblock),
+        )
+    }
+
+    private fun mapSliceBlocked(dto: SwarmSliceBlockedDto): SwarmSliceBlocked? {
+        val cleanCode = dto.code.trim()
+        val cleanMessage = dto.message.trim()
+        if (cleanCode.isEmpty() && cleanMessage.isEmpty()) return null
+        return SwarmSliceBlocked(
+            code = cleanCode.ifEmpty { "blocked" },
+            message = cleanMessage.ifEmpty { cleanCode },
+        )
+    }
 
     private fun mapSlice(dto: SwarmSliceDto): SwarmSlice {
         val resolvedRef = dto.ref.takeIf { it.isNotBlank() } ?: dto.sliceId.orEmpty()
@@ -305,6 +332,8 @@ class SwarmBatchRepositoryImpl @Inject constructor(
             scopeDrift = dto.scopeDrift.map(::mapScopeDrift).toImmutableList(),
             includedInIntegration = dto.includedInIntegration,
             retryable = dto.retryable,
+            startable = dto.startable,
+            blocked = dto.blocked?.let(::mapSliceBlocked),
         )
     }
 

@@ -2015,11 +2015,17 @@ fun ProjectSessionScreen(
                 }
                 val metaParts = buildList {
                     add(item.status.labelKo)
+                    item.waiting?.let { add(it.labelKo) }
+                    if (item.unconfirmed) add("미확인")
                     addAll(statsParts)
+                    item.model?.takeIf { it.isNotBlank() }?.let { add(it) }
                     item.agentType?.takeIf { it.isNotBlank() }?.let { add(it) }
                 }
                 val detailFields = buildList {
                     add("상태" to item.status.labelKo)
+                    item.waiting?.let { add("대기 사유" to it.labelKo) }
+                    if (item.unconfirmed) add("확인 상태" to "미확인")
+                    item.model?.takeIf { it.isNotBlank() }?.let { add("모델" to it) }
                     item.agentType?.takeIf { it.isNotBlank() }?.let { add("유형" to it) }
                     item.stats?.durationMs?.let { ms ->
                         add("지난 시간" to if (ms >= 1_000L) WorkingElapsedFormatter.format(ms) else "${ms}ms")
@@ -2186,6 +2192,19 @@ internal fun SessionMessageRow(
                     }
                 }
             }
+        }
+        message.role == BotChatRole.SYSTEM && message.noticeCode != null -> {
+            val code = message.noticeCode.orEmpty()
+            val noticeTitle = when (code.lowercase()) {
+                "team_result_missing" -> "팀 결과 확인 필요"
+                else -> if (message.noticeLevel == "warning") "주의 안내" else "알림"
+            }
+            NaraNote(
+                title = noticeTitle,
+                reason = message.content,
+                isError = message.isError,
+                modifier = Modifier.testTag("session-notice-$code"),
+            )
         }
         message.isError -> {
             NaraNote(
