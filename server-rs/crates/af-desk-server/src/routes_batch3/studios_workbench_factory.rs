@@ -12066,6 +12066,40 @@ mod workbench_conflict_commit_tests {
             "{body_user_repo}"
         );
 
+        let af_dir = repo.join(".agent-flow");
+        fs::create_dir_all(&af_dir).expect("mkdir .agent-flow");
+        fs::write(af_dir.join("INSTRUCTIONS.md"), "rules v1\n").expect("write instructions");
+        run_git(&["add", ".agent-flow/INSTRUCTIONS.md"]);
+        run_git(&["commit", "-m", "add agent-flow instructions"]);
+        run_git(&["checkout", "--", "."]);
+        fs::write(af_dir.join("INSTRUCTIONS.md"), "rules v2\n").expect("edit instructions");
+        let resp_af_rule = try_handle_batch3(&Method::POST, &route, &ctx)
+            .await
+            .expect("agent-flow rule diff response");
+        assert_eq!(resp_af_rule.status(), StatusCode::OK);
+        let body_af_rule: Value = serde_json::from_slice(
+            &resp_af_rule
+                .into_body()
+                .collect()
+                .await
+                .expect("collect")
+                .to_bytes(),
+        )
+        .expect("json");
+        assert_eq!(
+            body_af_rule["riskBriefing"]["riskTier"], "human_required",
+            "{body_af_rule}"
+        );
+        assert_eq!(
+            body_af_rule["riskBriefing"]["hardestToUndoPaths"][0]["path"],
+            ".agent-flow/INSTRUCTIONS.md",
+            "{body_af_rule}"
+        );
+        assert_eq!(
+            body_af_rule["riskBriefing"]["hardestToUndoPaths"][0]["reason"], "policy_path",
+            "{body_af_rule}"
+        );
+
         run_git(&["checkout", "--", "."]);
         run_git(&["mv", "docs/before.md", "docs/after.md"]);
         let resp_rename = try_handle_batch3(&Method::POST, &route, &ctx)
@@ -12781,6 +12815,147 @@ mod workbench_conflict_commit_tests {
         );
         assert!(ext.diff_incomplete);
         assert_eq!(ext.risk_tier, af_review_gate::tier::RiskTier::HumanRequired);
+
+        let self_root = base.join("self-repo");
+        let self_app = self_root.join("app");
+        let deleted_wt = base.join("deleted-wt");
+        for rel in [
+            "app/index.ts",
+            "server-rs/crates/af-desk-server/Cargo.toml",
+            "server-rs/crates/af-review-gate/Cargo.toml",
+            "design/SPEC/CONTRACTS.md",
+        ] {
+            let p = self_root.join(rel);
+            fs::create_dir_all(p.parent().expect("parent")).expect("mkdir self");
+            fs::write(&p, "fixture\n").expect("write self");
+        }
+        let run_self_git = |args: &[&str]| {
+            let out = crate::git_env::git_std_command()
+                .args(args)
+                .current_dir(&self_root)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+                .expect("git self");
+            assert!(out.status.success(), "git self {:?} failed", args);
+        };
+        run_self_git(&["init", "-b", "main"]);
+        run_self_git(&["add", "."]);
+        run_self_git(&["commit", "-m", "init self repo"]);
+        run_self_git(&[
+            "worktree",
+            "add",
+            "-b",
+            "hist-wt",
+            deleted_wt.to_str().expect("wt str"),
+        ]);
+        let (self_proj, _) = db
+            .create_project(&json!({
+                "id": "p-self-hist",
+                "name": "p-self-hist",
+                "path": self_app.to_string_lossy(),
+            }))
+            .expect("self project");
+        let (wt_session, _) = db
+            .create_session(
+                &json!({
+                    "projectId": self_proj.id,
+                    "role": "agent",
+                    "startedBy": { "kind": "user" },
+                    "purpose": "deleted worktree historical diff",
+                    "provider": "codex",
+                    "cwd": deleted_wt.to_string_lossy(),
+                    "worktreePath": deleted_wt.to_string_lossy(),
+                    "baseBranch": "main",
+                }),
+                UsageInitiatorKind::Owner,
+            )
+            .expect("wt session");
+        let wt_turn = db
+            .append_session_turn_message(
+                &wt_session.id,
+                "messages",
+                &json!({ "text": "edit contracts" }),
+                TurnOrigin::Owner,
+            )
+            .expect("wt turn");
+        let wt_turn_id = wt_turn["turnId"].as_str().expect("wt turnId").to_string();
+        let wt_thread_id = wt_turn["threadId"]
+            .as_str()
+            .expect("wt threadId")
+            .to_string();
+        let wt_contract_abs = deleted_wt
+            .join("design/SPEC/CONTRACTS.md")
+            .to_string_lossy()
+            .into_owned();
+        let wt_item_data = json!({
+            "kind": "assistant_message",
+            "text": "updated contracts",
+            "fileEvidence": {
+                "truncated": false,
+                "files": [
+                    {
+                        "state": "applied",
+                        "action": "edit",
+                        "path": wt_contract_abs,
+                        "patch": "@@ -1 +1 @@\n-old\n+new\n"
+                    }
+                ]
+            }
+        });
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO items (id, session_id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+                 VALUES ('item-evidence-wt-1', ?1, ?2, ?3, 99, 'assistant_message', 'completed', ?4, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
+                af_desk_db::rusqlite::params![
+                    wt_session.id,
+                    wt_thread_id,
+                    wt_turn_id,
+                    serde_json::to_string(&wt_item_data).expect("wt item json")
+                ],
+            )?;
+            Ok(())
+        })
+        .expect("insert wt evidence item");
+        fs::remove_dir_all(&deleted_wt).expect("delete worktree dir");
+        let wt_route = format!("/api/sessions/{}/diff", wt_session.id);
+        let wt_payload = serde_json::to_vec(&json!({ "kind": "turn", "turnId": wt_turn_id }))
+            .expect("wt payload");
+        let wt_ctx = Batch3Context {
+            body: &wt_payload,
+            ..ctx
+        };
+        let resp_wt = try_handle_batch3(&Method::POST, &wt_route, &wt_ctx)
+            .await
+            .expect("deleted worktree historical diff");
+        assert_eq!(resp_wt.status(), StatusCode::OK);
+        let body_wt: Value = serde_json::from_slice(
+            &resp_wt
+                .into_body()
+                .collect()
+                .await
+                .expect("collect")
+                .to_bytes(),
+        )
+        .expect("json");
+        assert_eq!(
+            body_wt["riskBriefing"]["riskTier"], "human_required",
+            "{body_wt}"
+        );
+        assert_eq!(
+            body_wt["riskBriefing"]["diffIncomplete"], false,
+            "{body_wt}"
+        );
+        assert_eq!(
+            body_wt["riskBriefing"]["hardestToUndoPaths"][0]["path"], "design/SPEC/CONTRACTS.md",
+            "{body_wt}"
+        );
+        assert_eq!(
+            body_wt["riskBriefing"]["hardestToUndoPaths"][0]["reason"], "policy_path",
+            "{body_wt}"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

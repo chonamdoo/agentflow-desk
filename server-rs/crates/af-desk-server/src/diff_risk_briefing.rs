@@ -42,10 +42,9 @@ const EXTRA_HARD_TO_UNDO_GLOBS: [&str; 6] = [
     "**/policy.*",
 ];
 
-const REPO_SPECIFIC_GLOBS: [&str; 17] = [
+const REPO_SPECIFIC_GLOBS: [&str; 16] = [
     "tools/lint-diff.sh",
     "tools/check-adr-ci.sh",
-    ".agent-flow/**",
     "server-rs/crates/af-adr-lint/**",
     "server-rs/crates/af-arch-lint/**",
     "server-rs/crates/af-diff-text/**",
@@ -167,7 +166,28 @@ pub struct RiskBriefingRequest {
     pub lookup_error: bool,
 }
 
+async fn resolve_project_policy_root(project: Option<&ProjectRecord>) -> Option<PathBuf> {
+    let proj = project.filter(|p| !p.path.trim().is_empty())?;
+    let proj_path = PathBuf::from(&proj.path);
+    match crate::git_checkpoint::git_top_level(&proj_path).await {
+        Ok(top) => Some(top),
+        Err(_) => Some(proj_path),
+    }
+}
+
 pub async fn compute_risk_briefing_async(req: RiskBriefingRequest) -> Option<RiskBriefing> {
+    let fallback_policy_root = match req.repo_root.as_deref() {
+        Some(root) if root.exists() => {
+            if is_agentflow_desk_repo(Some(root))
+                || crate::git_checkpoint::git_top_level(root).await.is_ok()
+            {
+                None
+            } else {
+                resolve_project_policy_root(req.project.as_ref()).await
+            }
+        }
+        _ => resolve_project_policy_root(req.project.as_ref()).await,
+    };
     tokio::task::spawn_blocking(move || {
         let (configured_hash, configured_commands, commands_visible) = match req.project.as_ref() {
             Some(proj) => crate::completion_checks::project_check_commands_and_hash_for_actor(
@@ -182,20 +202,27 @@ pub async fn compute_risk_briefing_async(req: RiskBriefingRequest) -> Option<Ris
             .as_deref()
             .and_then(|root| std::fs::canonicalize(root).ok())
             .or(req.repo_root);
-        build_risk_briefing(&RiskBriefingInput {
-            files: &req.files,
-            repo_root: canonical_root.as_deref(),
-            diff_incomplete: req.diff_incomplete,
-            configured_commands: &configured_commands,
-            configured_hash: configured_hash.as_deref(),
-            hide_commands: !commands_visible,
-            latest_chain: req.latest_chain.as_ref(),
-            latest_non_check_turn_id: req.latest_non_check_turn_id.as_deref(),
-            target_turn_id: req.target_turn_id.as_deref(),
-            current_code_fingerprint: req.current_code_fingerprint.as_deref(),
-            enforce_code_fingerprint: req.enforce_code_fingerprint,
-            lookup_error: req.lookup_error,
-        })
+        let fallback_policy_root = fallback_policy_root
+            .as_deref()
+            .and_then(|root| std::fs::canonicalize(root).ok())
+            .or(fallback_policy_root);
+        build_risk_briefing_with_policy_root(
+            &RiskBriefingInput {
+                files: &req.files,
+                repo_root: canonical_root.as_deref(),
+                diff_incomplete: req.diff_incomplete,
+                configured_commands: &configured_commands,
+                configured_hash: configured_hash.as_deref(),
+                hide_commands: !commands_visible,
+                latest_chain: req.latest_chain.as_ref(),
+                latest_non_check_turn_id: req.latest_non_check_turn_id.as_deref(),
+                target_turn_id: req.target_turn_id.as_deref(),
+                current_code_fingerprint: req.current_code_fingerprint.as_deref(),
+                enforce_code_fingerprint: req.enforce_code_fingerprint,
+                lookup_error: req.lookup_error,
+            },
+            fallback_policy_root.as_deref(),
+        )
     })
     .await
     .ok()
@@ -217,7 +244,14 @@ pub fn latest_non_check_turn_id(
 }
 
 pub fn build_risk_briefing(input: &RiskBriefingInput<'_>) -> RiskBriefing {
-    let policy = briefing_policy(input.repo_root);
+    build_risk_briefing_with_policy_root(input, None)
+}
+
+fn build_risk_briefing_with_policy_root(
+    input: &RiskBriefingInput<'_>,
+    policy_repo_root: Option<&Path>,
+) -> RiskBriefing {
+    let policy = briefing_policy(input.repo_root, policy_repo_root);
     let (manifest, has_external_path) =
         manifest_from_diff_files(input.files, input.repo_root, input.diff_incomplete, &policy);
     let outcome = classify_tier(&manifest, &policy);
@@ -262,9 +296,11 @@ fn is_agentflow_desk_repo(repo_root: Option<&Path>) -> bool {
         && has_regular_file("server-rs/crates/af-review-gate/Cargo.toml")
 }
 
-fn briefing_policy(repo_root: Option<&Path>) -> GatePolicy {
+fn briefing_policy(repo_root: Option<&Path>, policy_repo_root: Option<&Path>) -> GatePolicy {
     let mut policy = GatePolicy::default();
-    if !is_agentflow_desk_repo(repo_root) {
+    let is_self_repo =
+        is_agentflow_desk_repo(repo_root) || is_agentflow_desk_repo(policy_repo_root);
+    if !is_self_repo {
         policy
             .policy_paths
             .retain(|glob| !REPO_SPECIFIC_GLOBS.contains(&glob.as_str()));
