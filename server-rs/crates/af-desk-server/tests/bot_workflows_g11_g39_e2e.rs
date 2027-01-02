@@ -3309,7 +3309,9 @@ async fn workflow_delegate_af_failed_tamper_never_seals() {
             "repoId": "proj-wf-tamper",
             "taskSummary": "Tamper test",
             "outputKey": "af_out"
-        }]),
+        },
+        {"stepName":"approve","kind":"ask_owner","question":"send?","outputKey":"approval"},
+        {"stepName":"send","kind":"effect_send","connectionId":"test","effectKind":"mail.send","targetRef":"alice@example.com","contentStateKey":"body","approvalStateKey":"approval","outputKey":"sent"}]),
     )
     .await;
     let (st, started) = h
@@ -3339,6 +3341,10 @@ async fn workflow_delegate_af_failed_tamper_never_seals() {
     let failed = wait_workflow_status(&h, &run_id, "FAILED").await;
     assert_eq!(failed["workflowRun"]["completedSteps"], 0);
     let db = h.open_db();
+    assert_eq!(failed["handoffs"].as_array().unwrap().len(), 1);
+    let attempted:i64=db.with_conn(|c|Ok(c.query_row(
+        "SELECT count(*) FROM workflow_step_executions WHERE workflow_run_id=?1 AND kind='effect_send'",[&run_id],|row|row.get(0))?)).unwrap();
+    assert_eq!(attempted, 0);
     let dels = db
         .list_af_delegations(Some("proj-wf-tamper"), Some(&bot_id))
         .expect("list dels");
@@ -13235,4 +13241,474 @@ cat '{}'
         }
     }
     h.shutdown().await;
+}
+
+#[cfg(feature = "test-support")]
+mod u18_pr7 {
+    include!("s8_bundle_2/personal_reply_fixture.rs");
+
+    async fn approve_action(port: u16, env: &SeededEnv, body: &str) -> Value {
+        let channel = body == "channel";
+        let payload = if channel {
+            json!({"workspaceId":"T_WS1","channelId":"C_REPLY","threadTs":"1700000600.000100","botId":"B_BOT1","text":body})
+        } else {
+            json!({"to":["alice@example.com"],"subject":"Report","body":body,"replyToMessageId":"orig-99","threadId":"thread-99"})
+        };
+        let (st,draft)=owner_req(port,"POST","/api/personal-connections/reply-drafts",Some(json!({
+            "connectionId":if channel{&env.slack_conn_id}else{&env.gmail_conn_1},"botId":env.bot_id,"conversationId":env.conversation_id,
+            "actionKind":if channel{"channel.send"}else{"mail.send"},"payload":payload
+        }))).await;
+        assert_eq!(st, StatusCode::CREATED, "{draft}");
+        let id = draft["draft"]["draftId"].as_str().unwrap();
+        let (st, req) = owner_req(
+            port,
+            "POST",
+            &format!("/api/personal-connections/reply-drafts/{id}/request-send"),
+            Some(json!({"deviceScope":"local_only"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{req}");
+        let action = &req["action"];
+        let mut proof = bound_proof(action);
+        let aid = action["actionId"].as_str().unwrap();
+        let (st, res) = owner_req(
+            port,
+            "POST",
+            &format!("/api/personal-connections/actions/{aid}/approve"),
+            Some(proof.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{res}");
+        proof["actionId"] = json!(aid);
+        proof["approved"] = json!(true);
+        proof
+    }
+
+    #[tokio::test]
+    async fn content_target_single_consumption_and_lost_response() {
+        let provider = SyntheticProvider::start(ProviderMode::Normal).await;
+        let h = TestHarness::start("workflow-send").await;
+        let port = h.port();
+        let env = seed_env(&h, provider.addr).await;
+        let bot = &env.bot_id;
+        assert_ne!(env.gmail_conn_1, env.gmail_conn_2);
+        grant_send(
+            port,
+            &env.gmail_conn_1,
+            bot,
+            &env.conversation_id,
+            "mail.send",
+        )
+        .await;
+        grant_send(
+            port,
+            &env.slack_conn_id,
+            bot,
+            &env.conversation_id,
+            "channel.send",
+        )
+        .await;
+        let db = h.db();
+        let path = format!("/api/bots/{bot}/workflows");
+        let trials = format!("/api/bots/{bot}/workflow-trials");
+        let ask = json!({"stepName":"approve","kind":"ask_owner","question":"send?","outputKey":"approval"});
+        let send = json!({"kind":"effect_send","stepName":"send-mail","effectKind":"mail.send","connectionId":env.gmail_conn_1,"contentStateKey":"body","targetStateKey":"recipient","approvalStateKey":"approval","outputKey":"receipt"});
+        for steps in [json!([send]), json!([ask, send, send])] {
+            let (st, v) = owner_req(
+                port,
+                "POST",
+                &path,
+                Some(json!({"name":"invalid","trigger":{"type":"manual"},"steps":steps})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+            assert_eq!(v["error"]["code"], "invalid_workflow_definition");
+            let (st, v) = owner_req(
+                port,
+                "POST",
+                &trials,
+                Some(json!({"source":{"kind":"definition","steps":steps}})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+            assert_eq!(v["error"]["code"], "invalid_workflow_definition");
+        }
+        for (kind, target, body) in [
+            ("mail.send", "a@x.com,b@x.com", "report".to_string()),
+            ("mail.send", "alice@example.com", "x".repeat(32_769)),
+            ("channel.send", "C_REPLY", "x".repeat(16_385)),
+            ("channel.send", "C bad", "report".to_string()),
+            ("mail.send", "alice@example.com", "a\0b".to_string()),
+        ] {
+            let mut step = send.clone();
+            step["effectKind"] = json!(kind);
+            if kind == "channel.send" {
+                step["connectionId"] = json!(env.slack_conn_id);
+            }
+            let init = json!({"body":body,"recipient":target});
+            let steps = json!([ask, step]);
+            let (st, v) = owner_req(
+                port,
+                "POST",
+                &trials,
+                Some(json!({"source":{"kind":"definition","steps":steps},"initialState":init})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::ACCEPTED, "{v}");
+            assert_eq!(v["trial"]["status"], "blocked", "{v}");
+            assert!(v["trial"]["verifiedTrialReceipt"].is_null());
+            assert_eq!(v["trial"]["effects"], json!([]));
+            let def = db
+                .create_bot_workflow_definition(
+                    bot,
+                    &json!({"name":"denied","trigger":{"type":"manual"},"steps":steps}),
+                )
+                .unwrap();
+            let start = db
+                .start_bot_workflow_run_with_delegate_af(
+                    bot,
+                    def["workflowId"].as_str().unwrap(),
+                    &json!({"initialState":init}),
+                )
+                .unwrap();
+            let rid = start["workflowRun"]["workflowRunId"].as_str().unwrap();
+            let hid = start["outcome"]["pendingHandoff"]["handoffId"]
+                .as_str()
+                .unwrap();
+            assert!(db.list_workflow_steps(rid).unwrap()["handoffs"][0]["goal"]["send"].is_null());
+            let result = db
+                .complete_workflow_handoff_and_advance(rid, hid, &json!({"approved":true}))
+                .unwrap();
+            assert_eq!(result["workflowRun"]["status"], "NEEDS_YOU");
+            assert!(db.take_workflow_send(rid, hid).unwrap().is_none());
+            assert_eq!(provider.total_writes(), 0);
+        }
+        let mut used = Value::Null;
+        for (case, expected) in [
+            ("body", 0),
+            ("recipient", 0),
+            ("taint", 0),
+            ("success", 1),
+            ("repeat", 1),
+            ("channel", 2),
+            ("uncertain", 3),
+        ] {
+            let normalized = matches!(case, "success" | "repeat");
+            let body = if normalized { "a\r\nb" } else { case };
+            let recipient = if normalized {
+                "Alice@Example.com"
+            } else {
+                "alice@example.com"
+            };
+            let init = json!({"body":body,"recipient":recipient,"change":{"body":"Body","recipient":"Alice@example.com"}});
+            let mut steps = vec![ask.clone()];
+            if matches!(case, "body" | "recipient") {
+                steps.push(json!({"stepName":"change","kind":"extract","sourceStateKey":"change","pointer":format!("/{case}"),"valueType":"string","outputKey":case}));
+            }
+            let mut effect = send.clone();
+            if case == "channel" {
+                effect["effectKind"] = json!("channel.send");
+                effect["connectionId"] = json!(env.slack_conn_id);
+                effect.as_object_mut().unwrap().remove("targetStateKey");
+                effect["targetRef"] = json!("C_REPLY");
+            }
+            steps.push(effect);
+            steps.push(json!({"kind":"check","stepName":"verify_receipt","predicate":{"stateKey":"receipt","op":"exists"}}));
+            let before = provider.total_writes();
+            let mut trial_steps = steps.clone();
+            if case == "taint" {
+                trial_steps.insert(0,json!({"kind":"review","goalPrompt":"review","stepName":"review","outputKey":"reviewed"}));
+            }
+            let (st, v) = owner_req(
+                port,
+                "POST",
+                &trials,
+                Some(
+                    json!({"source":{"kind":"definition","steps":trial_steps},"initialState":init}),
+                ),
+            )
+            .await;
+            assert_eq!(st, StatusCode::ACCEPTED, "{case} {v}");
+            let trial = &v["trial"];
+            if matches!(case, "body" | "recipient" | "taint") {
+                assert_eq!(trial["status"], "blocked", "{case} {v}");
+                assert!(trial["verifiedTrialReceipt"].is_null());
+                assert_eq!(trial["effects"], json!([]));
+            } else {
+                assert_eq!(trial["status"], "passed", "{v}");
+                assert_eq!(trial["effects"][0]["dispatchable"], false);
+                assert_eq!(
+                    trial["effects"][0]["payloadSha256"],
+                    super::sha256_lower_hex(body.replace("\r\n", "\n").as_bytes())
+                );
+                assert!(!trial["effects"].to_string().contains("alice@"));
+            }
+            assert_eq!(provider.total_writes(), before);
+            let (st, v) = owner_req(
+                port,
+                "POST",
+                &path,
+                Some(json!({"name":case,"trigger":{"type":"manual"},"steps":steps})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{v}");
+            let wid = v["workflow"]["workflowId"].as_str().unwrap();
+            let (st, v) = owner_req(
+                port,
+                "POST",
+                &format!("{path}/{wid}/run"),
+                Some(json!({"initialState":init,"taint":i64::from(case=="taint")})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{v}");
+            let rid = v["workflowRun"]["workflowRunId"].as_str().unwrap();
+            let trace = db.list_workflow_steps(rid).unwrap();
+            let handoff = &trace["handoffs"][0];
+            let hid = handoff["handoffId"].as_str().unwrap();
+            let bound = &handoff["goal"]["send"];
+            assert_eq!(
+                bound["contentSha256"],
+                super::sha256_lower_hex(body.replace("\r\n", "\n").as_bytes())
+            );
+            assert_eq!(
+                bound["targetRef"],
+                if case == "channel" {
+                    "C_REPLY"
+                } else {
+                    "alice@example.com"
+                }
+            );
+            let mut proof = if case == "repeat" {
+                used.clone()
+            } else {
+                approve_action(port, &env, body).await
+            };
+            proof["send"] = bound.clone();
+            if case == "success" {
+                used = proof.clone();
+            }
+            if case == "uncertain" {
+                provider.set_mode(ProviderMode::DropAfterWrite);
+            }
+            let complete =
+                format!("/api/bots/workflows/{rid}/handoffs/{hid}/complete?includeDelegation=1");
+            let (st, v) = owner_req(port, "POST", &complete, Some(proof.clone())).await;
+            assert_eq!(st, StatusCode::OK, "{case} {v}");
+            let status = if matches!(case, "success" | "channel") {
+                "SUCCEEDED"
+            } else {
+                "NEEDS_YOU"
+            };
+            assert_eq!(v["workflowRun"]["status"], status, "{case} {v}");
+            if case == "uncertain" {
+                assert!(v.to_string().contains("outcome_uncertain"), "{v}");
+            }
+            if case == "taint" {
+                assert!(v.to_string().contains("E_POLICY_ASK_CEILING"), "{v}");
+            }
+            assert_eq!(provider.total_writes(), expected, "{case} {v}");
+            let (st, _) = owner_req(port, "POST", &complete, Some(proof.clone())).await;
+            assert!(!st.is_success());
+            let aid = proof["actionId"].as_str().unwrap();
+            let (st, v) = owner_req(
+                port,
+                "POST",
+                &format!("/api/personal-connections/actions/{aid}/execute"),
+                Some(bound_proof(&proof)),
+            )
+            .await;
+            assert!(!st.is_success(), "{case} {v}");
+            assert_eq!(provider.total_writes(), expected);
+            if case == "uncertain" {
+                db.start_personal_workflow_server().unwrap();
+                assert_eq!(
+                    db.list_workflow_steps(rid).unwrap()["workflowRun"]["status"],
+                    "NEEDS_YOU"
+                );
+                assert!(db.take_workflow_send(rid, hid).unwrap().is_none());
+            }
+        }
+        assert_eq!(provider.gmail_writes(), 2);
+        assert_eq!(provider.slack_writes(), 1);
+        assert_eq!(provider.lookups(), 0);
+        {
+            let records = provider.records.lock().unwrap();
+            let mail = &records.gmail_sends[0];
+            assert_eq!(mail.effect_id, used["effectId"]);
+            assert_eq!(mail.auth, "Bearer gmail-token-acct-1");
+            assert_eq!(mail.thread_id.as_deref(), Some("thread-99"));
+            assert!(mail.raw_mime.contains("To: alice@example.com"));
+            assert_eq!(records.slack_sends[0].raw_payload["channel"], "C_REPLY");
+        }
+        h.shutdown().await;
+        provider.stop();
+    }
+
+    #[tokio::test]
+    async fn dispatch_guards_and_durable_outcome_before_continuation() {
+        use af_desk_db::personal_connections::actions::{
+            ClaimPersonalActionInput, FinalizePersonalActionInput, PersonalActionActor,
+            PersonalActionActorKind, PersonalActionOutcome,
+        };
+        let provider = SyntheticProvider::start(ProviderMode::Normal).await;
+        let h = TestHarness::start("workflow-send-stops").await;
+        let env = seed_env(&h, provider.addr).await;
+        let bot = &env.bot_id;
+        grant_send(
+            h.port(),
+            &env.gmail_conn_1,
+            bot,
+            &env.conversation_id,
+            "mail.send",
+        )
+        .await;
+        let db = h.db();
+        let (owner, _) = db.personal_install_owner(false).unwrap().unwrap();
+        let actor = PersonalActionActor {
+            kind: PersonalActionActorKind::LocalOwner,
+            actor: "desktop_owner:local-human".into(),
+            device_id: "desktop_owner:local-human".into(),
+        };
+        let boot: String = db
+            .with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT boot FROM personal_workflow_server WHERE singleton=1",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        for case in ["cancel", "expiry", "edit", "late", "after", "estop"] {
+            let mut proof = approve_action(h.port(), &env, case).await;
+            let def=db.create_bot_workflow_definition(bot,&json!({"name":case,"trigger":{"type":"manual"},"steps":[
+                {"kind":"ask_owner","stepName":"approval","outputKey":"approval","question":"send?","deadlineMs":if case=="expiry"{2000}else{60000}},
+                {"kind":"effect_send","stepName":"send","effectKind":"mail.send","connectionId":env.gmail_conn_1,"contentStateKey":"body","targetRef":"alice@example.com","approvalStateKey":"approval","outputKey":"receipt"},
+                {"kind":"check","stepName":"after","predicate":{"stateKey":"receipt","op":"exists"}}
+            ]})).unwrap();
+            let wid = def["workflowId"].as_str().unwrap();
+            let start = db
+                .start_bot_workflow_run_with_delegate_af(
+                    bot,
+                    wid,
+                    &json!({"initialState":{"body":case}}),
+                )
+                .unwrap();
+            let rid = start["workflowRun"]["workflowRunId"].as_str().unwrap();
+            let hid = start["outcome"]["pendingHandoff"]["handoffId"]
+                .as_str()
+                .unwrap();
+            proof["send"] =
+                db.list_workflow_steps(rid).unwrap()["handoffs"][0]["goal"]["send"].clone();
+            db.complete_workflow_handoff_and_advance(rid, hid, &proof)
+                .unwrap();
+            let send = db.take_workflow_send(rid, hid).unwrap().unwrap();
+            let lease = send.lease_id;
+            let aid = send.action_id;
+            db.claim_personal_action_lease(
+                ClaimPersonalActionInput {
+                    owner: owner.clone(),
+                    actor: actor.clone(),
+                    boot_id: boot.clone(),
+                    lease_id: lease.clone(),
+                    action_id: aid.clone(),
+                    approval_id: send.approval_id,
+                    canonical_payload_sha256: send.canonical_payload_sha256,
+                    permission_version: send.permission_version,
+                    effect_id: send.effect_id,
+                },
+                |_| false,
+            )
+            .unwrap();
+            let edit = || {
+                db.update_bot_workflow_definition(bot, wid, &json!({"name":"changed"}))
+                    .unwrap()
+            };
+            match case {
+                "cancel" => {
+                    db.cancel_workflow_run(rid).unwrap();
+                }
+                "edit" => {
+                    edit();
+                }
+                "expiry" => tokio::time::sleep(std::time::Duration::from_millis(2050)).await,
+                "estop" => {
+                    db.set_estop(true).unwrap();
+                }
+                _ => {}
+            }
+            let validation =
+                db.revalidate_and_mark_dispatch_attempted(&owner, &actor, &boot, &aid, &lease);
+            let success = matches!(case, "late" | "after");
+            if success {
+                validation.unwrap();
+                if case == "late" {
+                    db.cancel_workflow_run(rid).unwrap();
+                } else {
+                    edit();
+                }
+                db.finalize_personal_action_outcome(FinalizePersonalActionInput {
+                    owner: &owner,
+                    actor: &actor,
+                    action_id: &aid,
+                    lease_id: &lease,
+                    outcome: PersonalActionOutcome::Succeeded,
+                    outcome_code: "sent",
+                    external_ref: None,
+                    external_link: None,
+                    confirmed_start: None,
+                    confirmed_end: None,
+                })
+                .unwrap();
+            } else {
+                assert!(validation.is_err(), "{case}");
+                let clean:bool=db.with_conn(|c|Ok(c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM personal_action_approvals p JOIN personal_action_audit a USING(action_id)
+                     WHERE p.action_id=?1 AND p.payload_json IS NULL AND p.state='failed_confirmed'
+                       AND p.dispatch_attempted_at IS NULL AND a.event_kind='failed_confirmed' AND a.outcome_code=p.outcome_code)",
+                    [&aid],|row|row.get(0))?)).unwrap();
+                assert!(clean, "{case}");
+            }
+            let result = db.finish_workflow_send(rid, &lease);
+            if case == "after" {
+                assert!(matches!(
+                    result,
+                    Err(af_desk_db::DbError::Conflict {
+                        code: "handoff_stale_step",
+                        ..
+                    })
+                ));
+            } else {
+                result.unwrap();
+            }
+            let trace = db.list_workflow_steps(rid).unwrap();
+            assert_eq!(
+                trace["workflowRun"]["status"],
+                if matches!(case, "cancel" | "late") {
+                    "CANCELLED"
+                } else {
+                    "NEEDS_YOU"
+                },
+                "{case}"
+            );
+            let (closed,output,after):(bool,String,i64)=db.with_conn(|c|Ok(c.query_row(
+                "SELECT w.closed,x.output_json,(SELECT COUNT(*) FROM workflow_step_executions WHERE workflow_run_id=w.run_id AND step_index>1)
+                 FROM workflow_send_approvals w JOIN workflow_step_executions x ON x.workflow_run_id=w.run_id AND x.step_index=w.step_index
+                 WHERE w.lease_id=?1",[&lease],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?)).unwrap();
+            assert!(closed, "{case}");
+            assert_eq!(after, 0);
+            assert_eq!(
+                serde_json::from_str::<Value>(&output).unwrap()["status"],
+                if success {
+                    "succeeded"
+                } else {
+                    "failed_confirmed"
+                },
+                "{case}"
+            );
+            assert!(db.take_workflow_send(rid, hid).unwrap().is_none());
+            assert_eq!(provider.total_writes(), 0);
+        }
+        h.shutdown().await;
+        provider.stop();
+    }
 }
