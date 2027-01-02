@@ -395,7 +395,7 @@ PM의 답만 멈췄는데 작업도 잇지 않음                        상태 
     성질별 반례 수: S6=136  순환=0
 
 == #4835: 팀 전체 멈춤과 남은 수 확인 모델 ==
-팀 전체 멈춤 모델  상태 134290  전이 432056  반례 0  순환 0
+팀 전체 멈춤 모델  상태 133666  전이 429872  반례 0  순환 0
   도달 both_members_stopped
   도달 finished_result_kept
   도달 late_member_stopped
@@ -403,6 +403,7 @@ PM의 답만 멈췄는데 작업도 잇지 않음                        상태 
   도달 archived_after_stop
   도달 next_turn_after_budget_stop
   도달 per_member_stop_used
+  도달 late_interrupt_after_leader
   도달 outside_process_ended
   도달 late_outside_process_listed
   도달 outside_survivor_reported
@@ -413,7 +414,7 @@ PM의 답만 멈췄는데 작업도 잇지 않음                        상태 
   도달 unread_orphan_missed
   도달 child_born_after_group_end_ended
   도달 group_mate_reported_not_stopped
-팀 전체 멈춤 도달 가능성: 17 / 17
+팀 전체 멈춤 도달 가능성: 18 / 18
   LeaderStopIsEnough -> TS1
   BudgetStopsLeaderOnly -> TS1
   TrustKnownMembersOnly -> TS1
@@ -422,6 +423,8 @@ PM의 답만 멈췄는데 작업도 잇지 않음                        상태 
   NoGateDuringStop -> TS3
   NewTurnBeforeVerdict -> TS3
   SkipMemberStop -> TS4
+  FreezeInterruptList -> TS4
+  InterruptMemberFirst -> TS4
   CancelFinishedMember -> TS5
   EndGroupOnly -> TS6
   SkipReadAtStart -> TS6
@@ -438,7 +441,7 @@ PM의 답만 멈췄는데 작업도 잇지 않음                        상태 
   CountByPidOnly -> TS8
   WaitForMemberForever -> L_TS
   LeaveItemsRunning -> L_TS
-팀 전체 멈춤 변이 검출: 24 / 24
+팀 전체 멈춤 변이 검출: 26 / 26
 budget stop WholeSession: 3 counterexamples
 budget stop DropQueue: 5 counterexamples
 budget stop LeaveOldCard: 3 counterexamples

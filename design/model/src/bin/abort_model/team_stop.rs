@@ -126,6 +126,8 @@ enum Mutation {
     TrustKnownMembersOnly,
     SuccessWithoutCheck,
     SkipMemberStop,
+    FreezeInterruptList,
+    InterruptMemberFirst,
     NoGateDuringStop,
     CancelFinishedMember,
     NewTurnBeforeVerdict,
@@ -147,7 +149,7 @@ enum Mutation {
     UnsureIsGone,
 }
 
-const MUTATIONS: [(Mutation, &str); 24] = [
+const MUTATIONS: [(Mutation, &str); 26] = [
     (Mutation::LeaderStopIsEnough, "TS1"),
     (Mutation::BudgetStopsLeaderOnly, "TS1"),
     (Mutation::TrustKnownMembersOnly, "TS1"),
@@ -156,6 +158,8 @@ const MUTATIONS: [(Mutation, &str); 24] = [
     (Mutation::NoGateDuringStop, "TS3"),
     (Mutation::NewTurnBeforeVerdict, "TS3"),
     (Mutation::SkipMemberStop, "TS4"),
+    (Mutation::FreezeInterruptList, "TS4"),
+    (Mutation::InterruptMemberFirst, "TS4"),
     (Mutation::CancelFinishedMember, "TS5"),
     (Mutation::EndGroupOnly, "TS6"),
     (Mutation::SkipReadAtStart, "TS6"),
@@ -277,6 +281,9 @@ fn violation(prev: &State, next: &State) -> Option<&'static str> {
     }
     if !prev.new_turn && next.new_turn && (team_running(prev) || prev.gate || prev.archived) {
         return Some("TS3 멈추는 사이 새 턴이 시작됨");
+    }
+    if !next.leader_sent && next.sent != prev.sent {
+        return Some("TS4 리더보다 먼저 팀원에게 멈춤을 보냄");
     }
     if next.channel == Some(Channel::PerMember)
         && !next.restarted
@@ -664,12 +671,18 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
                 next,
             );
         }
-        let per_member = s.channel == Some(Channel::PerMember) && m != Mutation::SkipMemberStop;
+        let per_member = s.channel == Some(Channel::PerMember)
+            && m != Mutation::SkipMemberStop
+            && !(m == Mutation::FreezeInterruptList && s.leader_sent && s.late_start);
         for i in 0..2 {
             if s.members[i] != Member::Running || s.group_ended || s.restarted {
                 continue;
             }
-            if s.known[i] && !s.sent[i] && per_member {
+            if s.known[i]
+                && !s.sent[i]
+                && per_member
+                && (s.leader_sent || m == Mutation::InterruptMemberFirst)
+            {
                 let mut next = *s;
                 next.sent[i] = true;
                 push(
@@ -884,7 +897,7 @@ pub(super) fn check(show_trace: bool) -> bool {
     );
 
     type Goal = (&'static str, fn(&State) -> bool);
-    let goals: [Goal; 17] = [
+    let goals: [Goal; 18] = [
         ("both_members_stopped", |s| {
             s.verdict == Verdict::Stopped && s.members == [Member::Stopped; 2]
         }),
@@ -903,6 +916,12 @@ pub(super) fn check(show_trace: bool) -> bool {
         }),
         ("per_member_stop_used", |s| {
             s.channel == Some(Channel::PerMember)
+                && s.sent == [true; 2]
+                && s.verdict == Verdict::Stopped
+        }),
+        ("late_interrupt_after_leader", |s| {
+            s.late_start
+                && !s.leader_running
                 && s.sent == [true; 2]
                 && s.verdict == Verdict::Stopped
         }),
