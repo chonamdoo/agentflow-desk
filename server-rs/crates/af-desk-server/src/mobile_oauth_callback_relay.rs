@@ -589,6 +589,36 @@ pub async fn handle_callback_relay(
         );
     }
 
+    let live_profile_dir =
+        crate::routes_batch2::providers_secrets::normalized_profile_dir_for_binding(
+            ctx.data_dir,
+            &acc,
+        );
+    if !callback_session_binding_matches(
+        &session.provider_id,
+        session.profile_dir.as_deref(),
+        &provider_kind,
+        live_profile_dir.as_ref().ok().map(Option::as_deref),
+    ) {
+        record_relay_audit(
+            ctx,
+            &provider_kind,
+            &session.account_id,
+            device_id,
+            "denied",
+            Some("login_attempt_stale"),
+            session.auth_generation as i64,
+        )
+        .await;
+        return json_error_opts(
+            StatusCode::CONFLICT,
+            "login_attempt_stale",
+            "Login attempt is stale because the account provider or profile directory changed.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+
     if let Err(err) = ctx
         .state
         .provider_login_sessions
@@ -777,6 +807,16 @@ pub async fn handle_callback_relay(
             ctx.skip_csp,
         ),
     }
+}
+
+fn callback_session_binding_matches(
+    session_provider_id: &str,
+    session_profile_dir: Option<&std::path::Path>,
+    live_provider_kind: &str,
+    live_profile_dir: Option<Option<&std::path::Path>>,
+) -> bool {
+    session_provider_id == live_provider_kind
+        && live_profile_dir.is_some_and(|dir| dir == session_profile_dir)
 }
 
 #[cfg(test)]
@@ -1121,5 +1161,47 @@ mod tests {
             assert!(!err.message().contains(expected));
             assert!(!err.message().contains("wrong-state-secret"));
         }
+    }
+
+    #[test]
+    fn callback_session_binding_rejects_provider_or_profile_dir_drift() {
+        let dir_a = std::path::Path::new("/data/profiles/acc-a");
+        let dir_b = std::path::Path::new("/data/profiles/acc-b");
+        assert!(callback_session_binding_matches(
+            "provider-alpha",
+            Some(dir_a),
+            "provider-alpha",
+            Some(Some(dir_a)),
+        ));
+        assert!(callback_session_binding_matches(
+            "provider-alpha",
+            None,
+            "provider-alpha",
+            Some(None),
+        ));
+        assert!(!callback_session_binding_matches(
+            "provider-alpha",
+            Some(dir_a),
+            "provider-beta",
+            Some(Some(dir_a)),
+        ));
+        assert!(!callback_session_binding_matches(
+            "provider-alpha",
+            Some(dir_a),
+            "provider-alpha",
+            Some(Some(dir_b)),
+        ));
+        assert!(!callback_session_binding_matches(
+            "provider-alpha",
+            Some(dir_a),
+            "provider-alpha",
+            Some(None),
+        ));
+        assert!(!callback_session_binding_matches(
+            "provider-alpha",
+            Some(dir_a),
+            "provider-alpha",
+            None,
+        ));
     }
 }

@@ -2776,6 +2776,15 @@ pub async fn handle(
     if let Some(tool) = path.strip_prefix("/setup/login/")
         && *method == Method::POST
     {
+        if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+            return Some(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Setup actions require host owner access.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         let Some((command, args)) = crate::setup_status::login_command_spec(tool) else {
             return Some(json_error_opts(
                 StatusCode::BAD_REQUEST,
@@ -2801,6 +2810,15 @@ pub async fn handle(
     }
 
     if path == "/setup/complete" && *method == Method::POST {
+        if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+            return Some(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Setup actions require host owner access.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
             Ok(body) => body,
             Err(response) => return Some(*response),
@@ -5949,6 +5967,27 @@ fn validate_create_provider_account_profile_input_for_host(
     verify_existing_profile_components(data_dir, &rel_components)
 }
 
+pub(crate) fn normalized_profile_dir_for_binding(
+    data_dir: &Path,
+    account: &Value,
+) -> Result<Option<PathBuf>, String> {
+    if account.get("profileIsolation").and_then(Value::as_str) != Some("isolated_dir") {
+        return Ok(None);
+    }
+    let Some(raw) = account.get("profileDir").and_then(Value::as_str) else {
+        return Err("isolated_dir account is missing profileDir".to_string());
+    };
+    let (canonical_data_dir, rel_components) = resolve_isolated_profile_components(data_dir, raw)
+        .map_err(|err| match err {
+        ProfileDirError::Invalid(msg) | ProfileDirError::Io(msg) => msg,
+    })?;
+    let mut normalized = canonical_data_dir;
+    for seg in rel_components {
+        normalized.push(seg);
+    }
+    Ok(Some(normalized))
+}
+
 fn ensure_isolated_profile_dir(
     data_dir: &Path,
     account: &Value,
@@ -6205,19 +6244,29 @@ fn map_probe_verification_state(
     }
 }
 
-fn build_post_login_verify_hook(
+struct PostLoginVerifyTarget {
     provider: SupportedProvider,
+    account_id: String,
+    expected_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    expected_profile_dir: Option<PathBuf>,
+}
+
+fn build_post_login_verify_hook(
     db: &std::sync::Arc<af_desk_db::DeskDb>,
     state: &std::sync::Arc<crate::batch2_state::Batch2State>,
     data_dir: &Path,
-    account_id: &str,
-    expected_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    target: PostLoginVerifyTarget,
     probe_env: SetupProbeEnv,
 ) -> crate::provider_login_sessions::VerifyAfterExitHook {
     let verify_db = std::sync::Arc::clone(db);
     let verify_state = std::sync::Arc::clone(state);
     let verify_data_dir = data_dir.to_path_buf();
-    let verify_id = account_id.to_string();
+    let PostLoginVerifyTarget {
+        provider,
+        account_id: verify_id,
+        expected_gen,
+        expected_profile_dir,
+    } = target;
     Box::new(move || {
         Box::pin(async move {
             let expected = expected_gen.load(std::sync::atomic::Ordering::SeqCst);
@@ -6242,6 +6291,31 @@ fn build_post_login_verify_hook(
                         af_protocol::provider_login::ProviderLoginVerificationState::Unverified,
                     reason_code: Some("account_unavailable".to_owned()),
                     message: Some("Account is archived.".to_owned()),
+                };
+            }
+            if latest_acc.get("providerKind").and_then(Value::as_str) != Some(provider.id()) {
+                return crate::provider_login_sessions::ProviderLoginVerificationResult {
+                    verified: false,
+                    verification_state:
+                        af_protocol::provider_login::ProviderLoginVerificationState::Unverified,
+                    reason_code: Some("login_attempt_stale".to_owned()),
+                    message: Some(
+                        "Account provider changed before verification completed.".to_owned(),
+                    ),
+                };
+            }
+            if normalized_profile_dir_for_binding(&verify_data_dir, &latest_acc).ok()
+                != Some(expected_profile_dir)
+            {
+                return crate::provider_login_sessions::ProviderLoginVerificationResult {
+                    verified: false,
+                    verification_state:
+                        af_protocol::provider_login::ProviderLoginVerificationState::Unverified,
+                    reason_code: Some("login_attempt_stale".to_owned()),
+                    message: Some(
+                        "Account profile directory changed before verification completed."
+                            .to_owned(),
+                    ),
                 };
             }
             let acc_gen = latest_acc
@@ -6492,10 +6566,30 @@ async fn handle_provider_login_session(
             ctx.skip_csp,
         ),
         ProviderLoginCommandRequest::Status { attempt_id } => {
+            let live_profile_dir = account_opt
+                .as_ref()
+                .map(|acc| normalized_profile_dir_for_binding(ctx.data_dir, acc));
+            let binding = match &live_profile_dir {
+                Some(Ok(dir)) => crate::provider_login_sessions::LoginAttemptBindingCheck::Valid {
+                    provider_id: &kind,
+                    profile_dir: dir.as_deref(),
+                },
+                Some(Err(_)) => crate::provider_login_sessions::LoginAttemptBindingCheck::Invalid,
+                None => crate::provider_login_sessions::LoginAttemptBindingCheck::Valid {
+                    provider_id: &kind,
+                    profile_dir: None,
+                },
+            };
             match ctx
                 .state
                 .provider_login_sessions
-                .status(&acc_id, &attempt_id, &owner_session, auth_generation)
+                .status_with_binding(
+                    &acc_id,
+                    &attempt_id,
+                    &owner_session,
+                    auth_generation,
+                    binding,
+                )
                 .await
             {
                 Ok(resp) => json_response_opts(StatusCode::OK, &resp, ctx.csp_host, ctx.skip_csp),
@@ -6656,14 +6750,27 @@ async fn handle_provider_login_session(
                 } else {
                     None
                 };
+            let bound_profile_dir = if let Some(ref acc) = account_opt {
+                match normalized_profile_dir_for_binding(ctx.data_dir, acc) {
+                    Ok(dir) => dir,
+                    Err(msg) => {
+                        return profile_dir_error_response(ProfileDirError::Invalid(msg), ctx);
+                    }
+                }
+            } else {
+                None
+            };
             let verify_after_exit = account_opt.as_ref().map(|_| {
                 build_post_login_verify_hook(
-                    provider,
                     ctx.db,
                     ctx.state,
                     ctx.data_dir,
-                    &acc_id,
-                    active_gen,
+                    PostLoginVerifyTarget {
+                        provider,
+                        account_id: acc_id.clone(),
+                        expected_gen: active_gen,
+                        expected_profile_dir: bound_profile_dir.clone(),
+                    },
                     probe_env,
                 )
             });
@@ -6671,6 +6778,7 @@ async fn handle_provider_login_session(
                 account_id: acc_id.clone(),
                 owner_session: owner_session.clone(),
                 auth_generation,
+                profile_dir: bound_profile_dir,
                 spec,
             };
             let allow_mobile_device_code = is_mobile_standard_account_management_enabled(ctx);

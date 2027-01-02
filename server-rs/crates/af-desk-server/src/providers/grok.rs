@@ -1760,7 +1760,7 @@ impl SetupProbe for GrokAdapter {
         let login = fix_cmd("login", desc.setup.login_command, None);
         let (ver_run, run) = tokio::join!(
             run_cli_command(&bin, &["--version"], env),
-            run_cli_command(&bin, &["whoami"], env),
+            run_cli_command(&bin, &["whoami", "--format", "json"], env),
         );
         if !ver_run.timed_out && ver_run.code == Some(0) {
             check.version = crate::setup_status::parse_version(&ver_run.stdout);
@@ -1772,8 +1772,29 @@ impl SetupProbe for GrokAdapter {
                 "{} 로그인 상태 확인 시간이 초과되었습니다",
                 desc.setup.label
             );
-            check.detail = Some(format_run_detail("grok whoami", &run));
+            check.detail = Some(format_run_detail("grok whoami --format json", &run));
             check.fix = Some(login);
+        } else if let Some(status) = parse_grok_whoami_json(&run.stdout) {
+            check.account = status.email.clone();
+            if status.api_key_auth {
+                check.state = "warning".to_string();
+                check.logged_in = Some(false);
+                check.auth_method = Some("api_key".to_string());
+                check.message = format!(
+                    "{} 구독 로그인 대신 API 키 또는 다른 인증 경로가 감지되었습니다",
+                    desc.setup.label
+                );
+                check.fix = Some(login);
+            } else if !status.authenticated {
+                check.state = "missing".to_string();
+                check.logged_in = Some(false);
+                check.message = "Grok Build 로그인이 필요합니다".to_string();
+                check.fix = Some(login);
+            } else {
+                check.state = "ok".to_string();
+                check.logged_in = Some(true);
+                check.message = "로그인됨".to_string();
+            }
         } else {
             let (state, logged_in, message) =
                 parse_grok_whoami_status(run.code, &run.stdout, &run.stderr);
@@ -1784,7 +1805,7 @@ impl SetupProbe for GrokAdapter {
                 check.fix = Some(login);
             }
             if state == "warning" {
-                check.detail = Some(format_run_detail("grok whoami", &run));
+                check.detail = Some(format_run_detail("grok whoami --format json", &run));
             }
         }
         check.duration_ms = elapsed_ms(started);
@@ -3153,6 +3174,59 @@ esac
         assert_eq!(fallback_models.len(), 2);
         assert_eq!(fallback_models[0]["efforts"], json!([]));
         assert_eq!(fallback_models[0]["defaultEffort"], Value::Null);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn setup_probe_parses_json_whoami_and_rejects_api_key_auth() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("af-grok-setup-probe-{}", uuid::Uuid::new_v4()));
+        let bin_dir = dir.join("bin");
+        let home_dir = dir.join("home");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        fs::create_dir_all(&home_dir).expect("mkdir home");
+        let bin = bin_dir.join("grok");
+        let env = SetupProbeEnv::for_isolated_path(bin_dir, home_dir, Duration::from_secs(5));
+
+        fs::write(
+            &bin,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'grok 0.5.0'; exit 0; fi\nif [ \"$1\" = \"whoami\" ] && [ \"$2\" = \"--format\" ] && [ \"$3\" = \"json\" ]; then echo '{\"isAuthenticated\":true,\"authMethod\":\"oauth\",\"email\":\"user@example.com\"}'; exit 0; fi\nexit 1\n",
+        )
+        .expect("write ok grok");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod ok grok");
+        let ok = GrokAdapter.probe(&env).await;
+        assert!(ok.installed);
+        assert_eq!(ok.state, "ok");
+        assert_eq!(ok.logged_in, Some(true));
+        assert_eq!(ok.account.as_deref(), Some("user@example.com"));
+        assert_eq!(ok.version.as_deref(), Some("0.5.0"));
+
+        fs::write(
+            &bin,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'grok 0.5.0'; exit 0; fi\necho '{\"isAuthenticated\":true,\"authMethod\":\"api_key\"}'\n",
+        )
+        .expect("write api_key grok");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod api_key grok");
+        let api_key = GrokAdapter.probe(&env).await;
+        assert!(api_key.installed);
+        assert_eq!(api_key.state, "warning");
+        assert_eq!(api_key.logged_in, Some(false));
+        assert_eq!(api_key.auth_method.as_deref(), Some("api_key"));
+
+        fs::write(
+            &bin,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'grok 0.5.0'; exit 0; fi\necho '{\"isAuthenticated\":false}'\n",
+        )
+        .expect("write unauth grok");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod unauth grok");
+        let unauth = GrokAdapter.probe(&env).await;
+        assert!(unauth.installed);
+        assert_eq!(unauth.state, "missing");
+        assert_eq!(unauth.logged_in, Some(false));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
