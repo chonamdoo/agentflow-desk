@@ -1986,6 +1986,24 @@ impl EncryptedRemoteSessionHub {
         }
     }
 
+    pub fn seed_device_cursor_floor(
+        &mut self,
+        session: &VerifiedRemoteSession,
+        client_seq: u64,
+        server_seq: u64,
+    ) {
+        if let Some(coord) = self.device_coordinators.get_mut(session.device_id())
+            && coord.is_write_allowed(session.connection_generation())
+        {
+            if client_seq > coord.cursor().client_seq {
+                let _ = coord.advance_client_seq(session.connection_generation(), client_seq);
+            }
+            if server_seq > coord.cursor().server_seq {
+                let _ = coord.advance_server_seq(session.connection_generation(), server_seq);
+            }
+        }
+    }
+
     pub fn next_expected_generation(&self, device_id: &str) -> u64 {
         self.allocate_next_generation(device_id)
     }
@@ -2604,13 +2622,15 @@ impl EncryptedRemoteSessionHub {
         });
         let handle = RemoteChannelHandle::new(secure_transport);
         let cancel = self.register_session(session.clone(), handle.clone())?;
-        if activate_immediately
-            && let Err(err) =
+        if activate_immediately {
+            if let Err(err) =
                 self.activate_device_generation(&record.device_id, candidate_generation)
-        {
-            self.sessions.remove(session.connection_id());
-            handle.close();
-            return Err(err);
+            {
+                self.sessions.remove(session.connection_id());
+                handle.close();
+                return Err(err);
+            }
+            self.seed_device_cursor_floor(&session, acked_client_seq, server_seq);
         }
         self.revoked_ticket_hashes
             .insert(ticket_hash, ticket.expires_at_ms);
@@ -7631,6 +7651,9 @@ mod tests {
         let ticket_to_revoke = hub1
             .issue_resume_ticket_durable(&db, &session1, 2, 3, now_ms + 1_100)
             .unwrap();
+        let ticket_cold_restart = hub1
+            .issue_resume_ticket_durable(&db, &session1, 5, 7, now_ms + 1_200)
+            .unwrap();
 
         let make_resume = |hub: &EncryptedRemoteSessionHub,
                            conn_id: &str,
@@ -7712,12 +7735,140 @@ mod tests {
             Err(RemoteIngressError::DeviceRevoked)
         ));
 
+        let make_resume_with_cursor = |hub: &EncryptedRemoteSessionHub,
+                                       conn_id: &str,
+                                       sid_byte: u8,
+                                       tkt: RemoteResumptionTicketEnvelope,
+                                       c_seq: u64,
+                                       s_seq: u64,
+                                       ts: u64| {
+            let mut init = NoiseInitiator::new(&device_noise, pin.clone()).unwrap();
+            let msg1 = init.write_msg1().unwrap();
+            let sid = [sid_byte; REMOTE_SESSION_ID_LEN];
+            let pending = hub
+                .begin_handshake(
+                    HostMode::Normal,
+                    &host_noise,
+                    &msg1,
+                    sid,
+                    conn_id.to_owned(),
+                    ts / 1_000,
+                    RekeyPolicy::default(),
+                )
+                .unwrap();
+            let (mut client, hash) = init
+                .read_msg2(&pending.msg2, sid, 1, ts / 1_000, RekeyPolicy::default())
+                .unwrap();
+            let mut payload = RemoteResumePayload {
+                protocol_version: REMOTE_PROTOCOL_VERSION,
+                host_id: host_id.to_owned(),
+                host_key_epoch: 1,
+                device_id: device_id.to_owned(),
+                device_key_epoch: 1,
+                permission_epoch: 1,
+                role: RemoteRole::MobileStandard,
+                ticket: tkt,
+                last_client_seq: c_seq,
+                last_server_seq: s_seq,
+                noise_handshake_hash: RedactedArray(hash),
+                signature: RedactedBytes(Vec::new()),
+            };
+            let tx = resume_signing_transcript(&payload).unwrap();
+            payload.signature = RedactedBytes(device_identity.sign(&tx).unwrap().to_vec());
+            let ct = client
+                .encrypt_control_frame(
+                    RemoteFrameKind::Resume,
+                    &payload.encode().unwrap(),
+                    ts / 1_000,
+                )
+                .unwrap();
+            (pending, ct)
+        };
+        let (cold_pending, cold_ct) = make_resume_with_cursor(
+            &hub2,
+            "conn-cold-1",
+            0x45,
+            ticket_cold_restart,
+            5,
+            7,
+            now_ms + 3_100,
+        );
+        let cold_completed = hub2
+            .finish_encrypted_auth_or_resume_frame(
+                Some(&db),
+                HostMode::Normal,
+                cold_pending,
+                &cold_ct,
+                &challenge,
+                false,
+                now_ms + 3_100,
+            )
+            .unwrap();
+        let CompletedHandshake::Resume {
+            session: cold_sess,
+            acked_client_seq: cold_c,
+            server_seq: cold_s,
+            resync_required: cold_resync,
+            previous_generation: cold_prev_gen,
+            ..
+        } = cold_completed
+        else {
+            panic!("expected cold Resume completion");
+        };
+        assert!(cold_resync);
+        assert_eq!((cold_c, cold_s), (5, 7));
+        assert_eq!(cold_prev_gen, None);
+        let next_cold_ticket = hub2
+            .issue_resume_ticket_durable(&db, &cold_sess, cold_c, cold_s, now_ms + 3_100)
+            .unwrap();
+        hub2.activate_candidate_generation(&cold_sess, cold_prev_gen.unwrap_or(0), now_ms + 3_150)
+            .unwrap();
+        hub2.seed_device_cursor_floor(&cold_sess, cold_c, cold_s);
+        assert_eq!(
+            hub2.device_cursor(device_id),
+            af_remote_secure::CursorState {
+                client_seq: 5,
+                server_seq: 7,
+            }
+        );
+        let (cold_next_pending, cold_next_ct) = make_resume_with_cursor(
+            &hub2,
+            "conn-cold-2",
+            0x46,
+            next_cold_ticket,
+            5,
+            7,
+            now_ms + 3_200,
+        );
+        let cold_next = hub2
+            .finish_encrypted_auth_or_resume_frame(
+                Some(&db),
+                HostMode::Normal,
+                cold_next_pending,
+                &cold_next_ct,
+                &challenge,
+                true,
+                now_ms + 3_200,
+            )
+            .unwrap();
+        let CompletedHandshake::Resume {
+            acked_client_seq: next_c,
+            server_seq: next_s,
+            resync_required: next_resync,
+            ..
+        } = cold_next
+        else {
+            panic!("expected follow-up Resume after cold restart");
+        };
+        assert_eq!((next_c, next_s), (5, 7));
+        assert!(!next_resync);
+
         let (db_rev, hub_rev) = hub1
             .revoke_device_durable(&db, device_id, "owner-local", now_ms + 4_000)
             .unwrap();
         assert_eq!(db_rev.new_device_key_epoch, 2);
         assert!(hub_rev.transport_closed);
-        assert_eq!(hub_rev.invalidated_tickets, 1);
+        assert_eq!(hub_rev.invalidated_tickets, 2);
 
         let mut hub3 = make_hub();
         assert_eq!(

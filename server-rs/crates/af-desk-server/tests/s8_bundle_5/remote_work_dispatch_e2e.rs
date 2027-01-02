@@ -4622,6 +4622,9 @@ async fn issue_5347_s2_a3_real_server_and_real_relay_streaming_ws_sse_resume_and
         .clone()
         .expect("AuthOk ticket");
 
+    let mut client_frames_sent = 0u64;
+    let mut server_frames_received = 0u64;
+
     for sid in 1u32..=5 {
         let (rk1, open_ct) = client1
             .encrypt_frame_auto_rekey(
@@ -4636,6 +4639,7 @@ async fn issue_5347_s2_a3_real_server_and_real_relay_streaming_ws_sse_resume_and
             ws1.send(Message::Binary(rk.into())).await.unwrap();
         }
         ws1.send(Message::Binary(open_ct.into())).await.unwrap();
+        client_frames_sent += 1;
         let (rk2, end_ct) = client1
             .encrypt_frame_auto_rekey(RemoteFrameKind::End, 0, sid, &[], now_ms() / 1_000)
             .unwrap();
@@ -4643,6 +4647,7 @@ async fn issue_5347_s2_a3_real_server_and_real_relay_streaming_ws_sse_resume_and
             ws1.send(Message::Binary(rk.into())).await.unwrap();
         }
         ws1.send(Message::Binary(end_ct.into())).await.unwrap();
+        client_frames_sent += 1;
         let mut saw_resp = false;
         let mut saw_end = false;
         while !(saw_resp && saw_end) {
@@ -4653,6 +4658,9 @@ async fn issue_5347_s2_a3_real_server_and_real_relay_streaming_ws_sse_resume_and
                 .unwrap()
                 .into_data();
             let frame = client1.decrypt_frame(&ct).unwrap();
+            if frame.header.kind != RemoteFrameKind::Rekey {
+                server_frames_received += 1;
+            }
             match frame.header.kind {
                 RemoteFrameKind::HttpResponse if frame.header.stream_id == sid => saw_resp = true,
                 RemoteFrameKind::End if frame.header.stream_id == sid => saw_end = true,
@@ -4686,6 +4694,7 @@ async fn issue_5347_s2_a3_real_server_and_real_relay_streaming_ws_sse_resume_and
         ws1.send(Message::Binary(rk.into())).await.unwrap();
     }
     ws1.send(Message::Binary(b_open_ct.into())).await.unwrap();
+    client_frames_sent += 1;
     let (rk_b2, b_end_ct) = client1
         .encrypt_frame_auto_rekey(RemoteFrameKind::End, 0, 20, &[], now_ms() / 1_000)
         .unwrap();
@@ -4693,6 +4702,7 @@ async fn issue_5347_s2_a3_real_server_and_real_relay_streaming_ws_sse_resume_and
         ws1.send(Message::Binary(rk.into())).await.unwrap();
     }
     ws1.send(Message::Binary(b_end_ct.into())).await.unwrap();
+    client_frames_sent += 1;
     let mut big_total = 0usize;
     let mut saw_host_rekey = false;
     loop {
@@ -4703,6 +4713,9 @@ async fn issue_5347_s2_a3_real_server_and_real_relay_streaming_ws_sse_resume_and
             .unwrap()
             .into_data();
         let frame = client1.decrypt_frame(&ct).unwrap();
+        if frame.header.kind != RemoteFrameKind::Rekey {
+            server_frames_received += 1;
+        }
         match frame.header.kind {
             RemoteFrameKind::Rekey => saw_host_rekey = true,
             RemoteFrameKind::HttpDataResponse if frame.header.stream_id == 20 => {
@@ -4734,6 +4747,7 @@ async fn issue_5347_s2_a3_real_server_and_real_relay_streaming_ws_sse_resume_and
         ws1.send(Message::Binary(rk.into())).await.unwrap();
     }
     ws1.send(Message::Binary(ws_open_ct.into())).await.unwrap();
+    client_frames_sent += 1;
     loop {
         let ct = tokio::time::timeout(Duration::from_secs(3), ws1.next())
             .await
@@ -4742,6 +4756,9 @@ async fn issue_5347_s2_a3_real_server_and_real_relay_streaming_ws_sse_resume_and
             .unwrap()
             .into_data();
         let frame = client1.decrypt_frame(&ct).unwrap();
+        if frame.header.kind != RemoteFrameKind::Rekey {
+            server_frames_received += 1;
+        }
         if frame.header.kind == RemoteFrameKind::WsAccept && frame.header.stream_id == 30 {
             break;
         }
@@ -4765,7 +4782,38 @@ async fn issue_5347_s2_a3_real_server_and_real_relay_streaming_ws_sse_resume_and
             ws1.send(Message::Binary(r.into())).await.unwrap();
         }
         ws1.send(Message::Binary(ct.into())).await.unwrap();
+        client_frames_sent += 1;
         off = end;
+    }
+    let (rk_ws_sync, ws_sync_ct) = client1
+        .encrypt_frame_auto_rekey(RemoteFrameKind::Ping, 0, 0, b"ws-ok", now_ms() / 1_000)
+        .unwrap();
+    if let Some(r) = rk_ws_sync {
+        ws1.send(Message::Binary(r.into())).await.unwrap();
+    }
+    ws1.send(Message::Binary(ws_sync_ct.into())).await.unwrap();
+    client_frames_sent += 1;
+    loop {
+        let ct = tokio::time::timeout(Duration::from_secs(3), ws1.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data();
+        let frame = client1.decrypt_frame(&ct).unwrap();
+        if frame.header.kind != RemoteFrameKind::Rekey {
+            server_frames_received += 1;
+        }
+        match frame.header.kind {
+            RemoteFrameKind::Error if frame.header.stream_id == 30 => {
+                panic!(
+                    "fragmented UTF-8 WsText must not error: {}",
+                    String::from_utf8_lossy(&frame.payload)
+                );
+            }
+            RemoteFrameKind::Pong if frame.payload == b"ws-ok" => break,
+            _ => {}
+        }
     }
     let (rk_wc, wc_ct) = client1
         .encrypt_frame_auto_rekey(RemoteFrameKind::WsClose, 0, 30, &[], now_ms() / 1_000)
@@ -4774,6 +4822,7 @@ async fn issue_5347_s2_a3_real_server_and_real_relay_streaming_ws_sse_resume_and
         ws1.send(Message::Binary(r.into())).await.unwrap();
     }
     ws1.send(Message::Binary(wc_ct.into())).await.unwrap();
+    client_frames_sent += 1;
 
     let sse_open = serde_json::to_vec(&json!({
         "target": format!("/api/bots/{bot_id}/computer/stream?once=1"),
@@ -4788,6 +4837,7 @@ async fn issue_5347_s2_a3_real_server_and_real_relay_streaming_ws_sse_resume_and
         ws1.send(Message::Binary(r.into())).await.unwrap();
     }
     ws1.send(Message::Binary(s_open_ct.into())).await.unwrap();
+    client_frames_sent += 1;
     let (rk_s2, s_end_ct) = client1
         .encrypt_frame_auto_rekey(RemoteFrameKind::End, 0, 40, &[], now_ms() / 1_000)
         .unwrap();
@@ -4795,6 +4845,7 @@ async fn issue_5347_s2_a3_real_server_and_real_relay_streaming_ws_sse_resume_and
         ws1.send(Message::Binary(r.into())).await.unwrap();
     }
     ws1.send(Message::Binary(s_end_ct.into())).await.unwrap();
+    client_frames_sent += 1;
     let mut saw_sse_data = false;
     loop {
         let ct = tokio::time::timeout(Duration::from_secs(3), ws1.next())
@@ -4804,19 +4855,62 @@ async fn issue_5347_s2_a3_real_server_and_real_relay_streaming_ws_sse_resume_and
             .unwrap()
             .into_data();
         let frame = client1.decrypt_frame(&ct).unwrap();
+        if frame.header.kind != RemoteFrameKind::Rekey {
+            server_frames_received += 1;
+        }
         match frame.header.kind {
             RemoteFrameKind::SseData if frame.header.stream_id == 40 => saw_sse_data = true,
             RemoteFrameKind::End if frame.header.stream_id == 40 => break,
+            RemoteFrameKind::Error
+                if frame.header.stream_id == 30 || frame.header.stream_id == 40 =>
+            {
+                panic!(
+                    "unexpected stream error: {}",
+                    String::from_utf8_lossy(&frame.payload)
+                );
+            }
             _ => {}
         }
     }
     assert!(saw_sse_data);
+
+    let (rk_fin, fin_ct) = client1
+        .encrypt_frame_auto_rekey(
+            RemoteFrameKind::Ping,
+            0,
+            0,
+            b"cursor-sync",
+            now_ms() / 1_000,
+        )
+        .unwrap();
+    if let Some(r) = rk_fin {
+        ws1.send(Message::Binary(r.into())).await.unwrap();
+    }
+    ws1.send(Message::Binary(fin_ct.into())).await.unwrap();
+    client_frames_sent += 1;
+    loop {
+        let ct = tokio::time::timeout(Duration::from_secs(3), ws1.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data();
+        let frame = client1.decrypt_frame(&ct).unwrap();
+        if frame.header.kind != RemoteFrameKind::Rekey {
+            server_frames_received += 1;
+        }
+        if frame.header.kind == RemoteFrameKind::Pong && frame.payload == b"cursor-sync" {
+            break;
+        }
+    }
 
     let cursor = state
         .encrypted_remote_hub
         .lock()
         .unwrap()
         .device_cursor("dev-s2a3-e2e");
+    assert_eq!(client_frames_sent, cursor.client_seq);
+    assert_eq!(server_frames_received, cursor.server_seq);
     let mut ws2 = connect_client_ws("jti-s2a3-2", "c2").await;
     let mut init2 = NoiseInitiator::new(&device_noise, host_pin.clone()).unwrap();
     ws2.send(Message::Binary(init2.write_msg1().unwrap().into()))

@@ -136,6 +136,10 @@ pub const REMOTE_RELAY_REGION_ENV_VAR: &str = "AFDESK_REMOTE_RELAY_REGION";
 pub const RELAY_HOST_WS_PATH: &str = "/v1/relay/host";
 pub const SEOUL_REGION: &str = "asia-northeast3";
 const RELAY_ENVELOPE_HEADER_LEN: usize = 1 + 1 + 16 + 4;
+const MIN_RELAY_MAX_FRAME_BYTES: usize = RELAY_ENVELOPE_HEADER_LEN
+    + REMOTE_INNER_HEADER_LEN
+    + REMOTE_INNER_CHUNK_MAX_BYTES
+    + REMOTE_AEAD_TAG_LEN;
 const RELAY_PROTOCOL_BYTE_VERSION: u8 = 1;
 const ROUTE_ID_LEN: usize = 16;
 const ENVELOPE_DATA: u8 = 0x01;
@@ -824,6 +828,13 @@ struct OutgoingRelayFrame {
     stream_kind: OutgoingStreamKind,
     close_stream: bool,
     payload: OutgoingPayload,
+}
+
+struct StreamAbortNotice {
+    route_id: RouteId,
+    connection_id: String,
+    stream_id: u32,
+    stream_kind: OutgoingStreamKind,
 }
 
 enum RouteStage {
@@ -1559,12 +1570,28 @@ async fn connect_and_serve_once(
     idle_check.tick().await;
     let mut last_inbound = tokio::time::Instant::now();
     let (reply_tx, mut reply_rx) = mpsc::channel::<OutgoingRelayFrame>(OUTGOING_REPLY_QUEUE_DEPTH);
+    let (abort_tx, mut abort_rx) = mpsc::unbounded_channel::<StreamAbortNotice>();
     let dispatch_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_DISPATCH));
     let mut stream_tasks = JoinSet::new();
     let mut prefer_incoming = false;
 
     let outcome = loop {
         while stream_tasks.try_join_next().is_some() {}
+        let mut abort_io_failed = false;
+        while let Ok(abort) = abort_rx.try_recv() {
+            if handle_stream_abort_notice(state, &mut routes, &mut ws, abort, max_payload).await
+                == SendStatus::IoFailed
+            {
+                abort_io_failed = true;
+                break;
+            }
+        }
+        if abort_io_failed {
+            break SessionOutcome::Disconnected {
+                was_connected: true,
+                error_code: "relay_write_timeout".to_owned(),
+            };
+        }
         sweep_cancelled_routes(state, &mut routes);
         sweep_expired_pending_http(state, &mut routes, tokio::time::Instant::now());
         refresh_active_sessions(state, status);
@@ -1641,6 +1668,7 @@ async fn connect_and_serve_once(
                             ws: &mut ws,
                             max_payload,
                             reply_tx: &reply_tx,
+                            abort_tx: &abort_tx,
                             dispatch_sem: &dispatch_sem,
                             stream_tasks: &mut stream_tasks,
                         };
@@ -1721,7 +1749,7 @@ async fn authenticate_with_relay(
     if challenge.protocol != REMOTE_PROTOCOL_NAME || challenge.role != "host" {
         return Err(AuthFailure::Rejected("unsupported_subprotocol".to_owned()));
     }
-    if challenge.max_frame_bytes <= RELAY_ENVELOPE_HEADER_LEN
+    if challenge.max_frame_bytes < MIN_RELAY_MAX_FRAME_BYTES
         || challenge.max_frame_bytes > REMOTE_OUTER_FRAME_MAX_BYTES
     {
         return Err(AuthFailure::Rejected("invalid_max_frame_bytes".to_owned()));
@@ -1777,7 +1805,7 @@ async fn authenticate_with_relay(
     if let Ok(ok) = serde_json::from_str::<HostAuthOk>(&reply)
         && ok.status == "ok"
     {
-        if ok.max_frame_bytes <= RELAY_ENVELOPE_HEADER_LEN
+        if ok.max_frame_bytes < MIN_RELAY_MAX_FRAME_BYTES
             || ok.max_frame_bytes > REMOTE_OUTER_FRAME_MAX_BYTES
         {
             return Err(AuthFailure::Rejected("invalid_max_frame_bytes".to_owned()));
@@ -1916,72 +1944,122 @@ fn encrypted_frame_wire_len(payload_len: usize) -> usize {
         .saturating_add(REMOTE_AEAD_TAG_LEN)
 }
 
-async fn send_encrypted_frame(
-    state: &Arc<ServerState>,
-    ws: &mut RelayWsStream,
+struct EncryptedRouteTarget<'a> {
+    state: &'a Arc<ServerState>,
     route_id: RouteId,
-    handle: &RemoteChannelHandle,
-    session: &VerifiedRemoteSession,
+    handle: &'a RemoteChannelHandle,
+    session: &'a VerifiedRemoteSession,
+    max_payload: usize,
+}
+
+async fn send_encrypted_frame(
+    ws: &mut RelayWsStream,
+    target: &EncryptedRouteTarget<'_>,
     kind: RemoteFrameKind,
     flags: u16,
     stream_id: u32,
     payload: &[u8],
-    max_payload: usize,
 ) -> SendStatus {
-    if encrypted_frame_wire_len(payload.len()) > max_payload
-        || encrypted_frame_wire_len(8) > max_payload
+    if encrypted_frame_wire_len(payload.len()) > target.max_payload
+        || encrypted_frame_wire_len(8) > target.max_payload
     {
         return SendStatus::LocalDrop;
     }
     let Ok((rekey_ct, frame_ct)) =
-        handle.encrypt_frame_auto_rekey(kind, flags, stream_id, payload, unix_now_secs())
+        target
+            .handle
+            .encrypt_frame_auto_rekey(kind, flags, stream_id, payload, unix_now_secs())
     else {
         return SendStatus::LocalDrop;
     };
-    if let Ok(mut hub) = state.encrypted_remote_hub.lock() {
-        hub.record_server_frame_sent(session);
+    if let Ok(mut hub) = target.state.encrypted_remote_hub.lock() {
+        hub.record_server_frame_sent(target.session);
     }
     if let Some(rekey_bytes) = rekey_ct {
-        let rekey_status = send_route_data(ws, route_id, &rekey_bytes, max_payload).await;
+        let rekey_status =
+            send_route_data(ws, target.route_id, &rekey_bytes, target.max_payload).await;
         if rekey_status != SendStatus::Sent {
-            disconnect_active_session(state, handle, session);
+            disconnect_active_session(target.state, target.handle, target.session);
             return rekey_status;
         }
     }
-    let status = send_route_data(ws, route_id, &frame_ct, max_payload).await;
+    let status = send_route_data(ws, target.route_id, &frame_ct, target.max_payload).await;
     if status != SendStatus::Sent {
-        disconnect_active_session(state, handle, session);
+        disconnect_active_session(target.state, target.handle, target.session);
     }
     status
 }
 
 async fn send_encrypted_error(
-    state: &Arc<ServerState>,
     ws: &mut RelayWsStream,
-    route_id: RouteId,
-    handle: &RemoteChannelHandle,
-    session: &VerifiedRemoteSession,
+    target: &EncryptedRouteTarget<'_>,
     stream_id: u32,
     code: &str,
     message: String,
-    max_payload: usize,
 ) -> SendStatus {
     if let Ok(payload) = serde_json::to_vec(&TunnelErrorPayload { code, message }) {
-        return send_encrypted_frame(
-            state,
-            ws,
-            route_id,
-            handle,
-            session,
-            RemoteFrameKind::Error,
-            0,
-            stream_id,
-            &payload,
-            max_payload,
-        )
-        .await;
+        return send_encrypted_frame(ws, target, RemoteFrameKind::Error, 0, stream_id, &payload)
+            .await;
     }
     SendStatus::LocalDrop
+}
+
+async fn handle_stream_abort_notice(
+    state: &Arc<ServerState>,
+    routes: &mut BTreeMap<RouteId, RouteEntry>,
+    ws: &mut RelayWsStream,
+    abort: StreamAbortNotice,
+    max_payload: usize,
+) -> SendStatus {
+    let Some(entry) = routes.get_mut(&abort.route_id) else {
+        return SendStatus::LocalDrop;
+    };
+    let RouteStage::Authenticated {
+        handle,
+        session,
+        cancellation,
+        active_http,
+        active_ws,
+        active_sse,
+        ..
+    } = &mut entry.stage
+    else {
+        return SendStatus::LocalDrop;
+    };
+    if session.connection_id() != abort.connection_id || cancellation.is_cancelled() {
+        return SendStatus::LocalDrop;
+    }
+    let removed = match abort.stream_kind {
+        OutgoingStreamKind::Http => active_http.remove(&abort.stream_id).is_some(),
+        OutgoingStreamKind::Ws => active_ws.remove(&abort.stream_id).is_some(),
+        OutgoingStreamKind::Sse => active_sse.remove(&abort.stream_id).is_some(),
+    };
+    if !removed {
+        return SendStatus::LocalDrop;
+    }
+    close_tunnel_stream(state, &abort.connection_id, abort.stream_id);
+    let trusted = state
+        .encrypted_remote_hub
+        .lock()
+        .is_ok_and(|hub| hub.verify_session_trust(session, unix_now_ms()).is_ok());
+    if !trusted {
+        return SendStatus::LocalDrop;
+    }
+    let target = EncryptedRouteTarget {
+        state,
+        route_id: abort.route_id,
+        handle,
+        session,
+        max_payload,
+    };
+    send_encrypted_error(
+        ws,
+        &target,
+        abort.stream_id,
+        "stream_send_timeout",
+        "remote stream send timed out".to_owned(),
+    )
+    .await
 }
 
 async fn flush_outgoing_relay_frame(
@@ -2040,20 +2118,16 @@ async fn flush_outgoing_relay_frame(
     }
     let handle = handle.clone();
     let session = session.clone();
-    match reply.payload {
+    let target = EncryptedRouteTarget {
+        state,
+        route_id: reply.route_id,
+        handle: &handle,
+        session: &session,
+        max_payload,
+    };
+    let sent = match reply.payload {
         OutgoingPayload::Error { code, message } => {
-            send_encrypted_error(
-                state,
-                ws,
-                reply.route_id,
-                &handle,
-                &session,
-                reply.stream_id,
-                code,
-                message,
-                max_payload,
-            )
-            .await
+            send_encrypted_error(ws, &target, reply.stream_id, code, message).await
         }
         OutgoingPayload::HttpResponseMeta { status, headers } => {
             let meta = TunnelHttpResponseMeta { status, headers };
@@ -2065,121 +2139,89 @@ async fn flush_outgoing_relay_frame(
                 active_http.remove(&reply.stream_id);
                 close_tunnel_stream(state, &reply.connection_id, reply.stream_id);
                 return send_encrypted_error(
-                    state,
                     ws,
-                    reply.route_id,
-                    &handle,
-                    &session,
+                    &target,
                     reply.stream_id,
                     "response_headers_too_large",
                     "response headers exceed tunnel limit".to_owned(),
-                    max_payload,
                 )
                 .await;
             };
-            let sent = send_encrypted_frame(
-                state,
+            let meta_sent = send_encrypted_frame(
                 ws,
-                reply.route_id,
-                &handle,
-                &session,
+                &target,
                 RemoteFrameKind::HttpResponse,
                 0,
                 reply.stream_id,
                 &meta_bytes,
-                max_payload,
             )
             .await;
-            if sent == SendStatus::LocalDrop {
+            if meta_sent == SendStatus::LocalDrop {
                 active_http.remove(&reply.stream_id);
                 close_tunnel_stream(state, &reply.connection_id, reply.stream_id);
                 return send_encrypted_error(
-                    state,
                     ws,
-                    reply.route_id,
-                    &handle,
-                    &session,
+                    &target,
                     reply.stream_id,
                     "response_headers_too_large",
                     "response headers exceed tunnel limit".to_owned(),
-                    max_payload,
                 )
                 .await;
             }
-            sent
+            meta_sent
         }
         OutgoingPayload::HttpResponseChunk(chunk) => {
             send_encrypted_frame(
-                state,
                 ws,
-                reply.route_id,
-                &handle,
-                &session,
+                &target,
                 RemoteFrameKind::HttpDataResponse,
                 0,
                 reply.stream_id,
                 &chunk,
-                max_payload,
             )
             .await
         }
         OutgoingPayload::SseData(chunk) => {
             send_encrypted_frame(
-                state,
                 ws,
-                reply.route_id,
-                &handle,
-                &session,
+                &target,
                 RemoteFrameKind::SseData,
                 0,
                 reply.stream_id,
                 &chunk,
-                max_payload,
             )
             .await
         }
         OutgoingPayload::WsAccept => {
             send_encrypted_frame(
-                state,
                 ws,
-                reply.route_id,
-                &handle,
-                &session,
+                &target,
                 RemoteFrameKind::WsAccept,
                 0,
                 reply.stream_id,
                 &[],
-                max_payload,
             )
             .await
         }
         OutgoingPayload::WsText { flags, data } => {
             send_encrypted_frame(
-                state,
                 ws,
-                reply.route_id,
-                &handle,
-                &session,
+                &target,
                 RemoteFrameKind::WsText,
                 flags,
                 reply.stream_id,
                 &data,
-                max_payload,
             )
             .await
         }
         OutgoingPayload::WsBinary { flags, data } => {
             send_encrypted_frame(
-                state,
                 ws,
-                reply.route_id,
-                &handle,
-                &session,
+                &target,
                 RemoteFrameKind::WsBinary,
                 flags,
                 reply.stream_id,
                 &data,
-                max_payload,
             )
             .await
         }
@@ -2187,35 +2229,25 @@ async fn flush_outgoing_relay_frame(
             let close_payload = code.map(u16::to_be_bytes);
             let slice = close_payload.as_ref().map_or(&[][..], |b| &b[..]);
             send_encrypted_frame(
-                state,
                 ws,
-                reply.route_id,
-                &handle,
-                &session,
+                &target,
                 RemoteFrameKind::WsClose,
                 0,
                 reply.stream_id,
                 slice,
-                max_payload,
             )
             .await
         }
         OutgoingPayload::StreamEnd => {
-            send_encrypted_frame(
-                state,
-                ws,
-                reply.route_id,
-                &handle,
-                &session,
-                RemoteFrameKind::End,
-                0,
-                reply.stream_id,
-                &[],
-                max_payload,
-            )
-            .await
+            send_encrypted_frame(ws, &target, RemoteFrameKind::End, 0, reply.stream_id, &[]).await
         }
+    };
+    if sent == SendStatus::LocalDrop
+        && let Some(entry) = routes.remove(&reply.route_id)
+    {
+        disconnect_route(state, entry);
     }
+    sent
 }
 
 struct RouteLoopContext<'a> {
@@ -2225,6 +2257,7 @@ struct RouteLoopContext<'a> {
     ws: &'a mut RelayWsStream,
     max_payload: usize,
     reply_tx: &'a mpsc::Sender<OutgoingRelayFrame>,
+    abort_tx: &'a mpsc::UnboundedSender<StreamAbortNotice>,
     dispatch_sem: &'a Arc<Semaphore>,
     stream_tasks: &'a mut JoinSet<()>,
 }
@@ -2485,7 +2518,11 @@ async fn handle_route_data(
                             cancellation,
                             RemoteFrameKind::ResumeOk,
                             encoded_ok,
-                            requires_activation.then_some(previous_generation.unwrap_or(0)),
+                            requires_activation.then_some((
+                                previous_generation.unwrap_or(0),
+                                acked_client_seq,
+                                server_seq,
+                            )),
                         )
                     }
                 };
@@ -2511,10 +2548,16 @@ async fn handle_route_data(
                     return SendStatus::IoFailed;
                 }
             }
-            if let Some(prev_gen) = deferred_activation {
+            if let Some((prev_gen, floor_c, floor_s)) = deferred_activation {
                 let activated = ctx.state.encrypted_remote_hub.lock().is_ok_and(|mut hub| {
-                    hub.activate_candidate_generation(&session, prev_gen, unix_now_ms())
-                        .is_ok()
+                    if hub
+                        .activate_candidate_generation(&session, prev_gen, unix_now_ms())
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    hub.seed_device_cursor_floor(&session, floor_c, floor_s);
+                    true
                 });
                 if !activated {
                     disconnect_active_session(ctx.state, &handle, &session);
@@ -2561,19 +2604,22 @@ async fn handle_route_data(
                 };
                 hub.parse_and_validate_inner_frame(&session, host_mode, &inner, unix_now_ms())
             };
+            let route_target = EncryptedRouteTarget {
+                state: ctx.state,
+                route_id,
+                handle: &handle,
+                session: &session,
+                max_payload: ctx.max_payload,
+            };
             let frame = match validated {
                 Ok(v) => v,
                 Err(err) => {
                     let sent = send_encrypted_error(
-                        ctx.state,
                         ctx.ws,
-                        route_id,
-                        &handle,
-                        &session,
+                        &route_target,
                         inner.header.stream_id,
                         err.error_code(),
                         err.message(),
-                        ctx.max_payload,
                     )
                     .await;
                     if matches!(
@@ -2616,15 +2662,11 @@ async fn handle_route_data(
                     if is_streaming_http_path(&path) {
                         close_tunnel_stream(ctx.state, session.connection_id(), stream_id);
                         send_status = send_encrypted_error(
-                            ctx.state,
                             ctx.ws,
-                            route_id,
-                            &handle,
-                            &session,
+                            &route_target,
                             stream_id,
                             "streaming_not_supported_over_http",
                             "streaming endpoints are not supported via HttpOpen".to_owned(),
-                            ctx.max_payload,
                         )
                         .await;
                     } else {
@@ -2636,15 +2678,11 @@ async fn handle_route_data(
                             Err(_) => {
                                 close_tunnel_stream(ctx.state, session.connection_id(), stream_id);
                                 send_status = send_encrypted_error(
-                                    ctx.state,
                                     ctx.ws,
-                                    route_id,
-                                    &handle,
-                                    &session,
+                                    &route_target,
                                     stream_id,
                                     "forbidden_remote_target",
                                     "invalid uri".to_owned(),
-                                    ctx.max_payload,
                                 )
                                 .await;
                             }
@@ -2702,15 +2740,11 @@ async fn handle_route_data(
                         pending_http.remove(&stream_id);
                         close_tunnel_stream(ctx.state, session.connection_id(), stream_id);
                         send_status = send_encrypted_error(
-                            ctx.state,
                             ctx.ws,
-                            route_id,
-                            &handle,
-                            &session,
+                            &route_target,
                             stream_id,
                             "payload_too_large",
                             "request body exceeds tunnel limit".to_owned(),
-                            ctx.max_payload,
                         )
                         .await;
                     }
@@ -2790,18 +2824,9 @@ async fn handle_route_data(
                     if let Some((code, message)) = error_to_send {
                         active_ws.remove(&stream_id);
                         close_tunnel_stream(ctx.state, session.connection_id(), stream_id);
-                        send_status = send_encrypted_error(
-                            ctx.state,
-                            ctx.ws,
-                            route_id,
-                            &handle,
-                            &session,
-                            stream_id,
-                            code,
-                            message,
-                            ctx.max_payload,
-                        )
-                        .await;
+                        send_status =
+                            send_encrypted_error(ctx.ws, &route_target, stream_id, code, message)
+                                .await;
                     }
                 }
                 ValidatedTunnelFrame::StreamControl {
@@ -2852,16 +2877,12 @@ async fn handle_route_data(
                     ..
                 } => {
                     send_status = send_encrypted_frame(
-                        ctx.state,
                         ctx.ws,
-                        route_id,
-                        &handle,
-                        &session,
+                        &route_target,
                         RemoteFrameKind::Pong,
                         0,
                         0,
                         &inner.payload,
-                        ctx.max_payload,
                     )
                     .await;
                 }
@@ -2962,18 +2983,33 @@ struct StreamHttpTaskParams {
     dispatch_timeout: Duration,
     cancel_rx: oneshot::Receiver<()>,
     reply_tx: mpsc::Sender<OutgoingRelayFrame>,
+    abort_tx: mpsc::UnboundedSender<StreamAbortNotice>,
 }
 
 async fn send_reply_with_cancel(
     reply_tx: &mpsc::Sender<OutgoingRelayFrame>,
+    abort_tx: &mpsc::UnboundedSender<StreamAbortNotice>,
     cancel_rx: &mut oneshot::Receiver<()>,
     timeout: Duration,
     frame: OutgoingRelayFrame,
 ) -> bool {
+    let abort = StreamAbortNotice {
+        route_id: frame.route_id,
+        connection_id: frame.connection_id.clone(),
+        stream_id: frame.stream_id,
+        stream_kind: frame.stream_kind,
+    };
     tokio::select! {
         biased;
         _ = &mut *cancel_rx => false,
-        res = tokio::time::timeout(timeout, reply_tx.send(frame)) => matches!(res, Ok(Ok(()))),
+        res = tokio::time::timeout(timeout, reply_tx.send(frame)) => match res {
+            Ok(Ok(())) => true,
+            Ok(Err(_)) => false,
+            Err(_) => {
+                let _ = abort_tx.send(abort);
+                false
+            }
+        },
     }
 }
 
@@ -2994,16 +3030,19 @@ async fn spawn_http_dispatch(
     } = req;
     let Ok(permit) = Arc::clone(ctx.dispatch_sem).try_acquire_owned() else {
         close_tunnel_stream(ctx.state, session.connection_id(), stream_id);
-        return send_encrypted_error(
-            ctx.state,
-            ctx.ws,
+        let target = EncryptedRouteTarget {
+            state: ctx.state,
             route_id,
             handle,
             session,
+            max_payload: ctx.max_payload,
+        };
+        return send_encrypted_error(
+            ctx.ws,
+            &target,
             stream_id,
             "dispatch_overloaded",
             "too many concurrent tunnel requests".to_owned(),
-            ctx.max_payload,
         )
         .await;
     };
@@ -3012,6 +3051,7 @@ async fn spawn_http_dispatch(
     let session_owned = session.clone();
     let connection_id = session.connection_id().to_owned();
     let reply_tx = ctx.reply_tx.clone();
+    let abort_tx = ctx.abort_tx.clone();
     let dispatch_timeout = ctx.creds.dispatch_timeout;
     let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
     active_http.insert(stream_id, cancel_tx);
@@ -3031,6 +3071,7 @@ async fn spawn_http_dispatch(
             dispatch_timeout,
             cancel_rx,
             reply_tx,
+            abort_tx,
         })
         .await;
     });
@@ -3051,6 +3092,7 @@ async fn stream_http_dispatch(params: StreamHttpTaskParams) {
         dispatch_timeout,
         mut cancel_rx,
         reply_tx,
+        abort_tx,
     } = params;
     let dispatch_res = tokio::select! {
         biased;
@@ -3065,6 +3107,7 @@ async fn stream_http_dispatch(params: StreamHttpTaskParams) {
         Ok(Err(_)) => {
             let _ = send_reply_with_cancel(
                 &reply_tx,
+                &abort_tx,
                 &mut cancel_rx,
                 STREAM_SEND_IDLE_TIMEOUT,
                 OutgoingRelayFrame {
@@ -3085,6 +3128,7 @@ async fn stream_http_dispatch(params: StreamHttpTaskParams) {
         Err(_) => {
             let _ = send_reply_with_cancel(
                 &reply_tx,
+                &abort_tx,
                 &mut cancel_rx,
                 STREAM_SEND_IDLE_TIMEOUT,
                 OutgoingRelayFrame {
@@ -3106,6 +3150,7 @@ async fn stream_http_dispatch(params: StreamHttpTaskParams) {
     if is_event_stream_content_type(resp.headers()) {
         let _ = send_reply_with_cancel(
             &reply_tx,
+            &abort_tx,
             &mut cancel_rx,
             STREAM_SEND_IDLE_TIMEOUT,
             OutgoingRelayFrame {
@@ -3135,6 +3180,7 @@ async fn stream_http_dispatch(params: StreamHttpTaskParams) {
         .collect();
     if !send_reply_with_cancel(
         &reply_tx,
+        &abort_tx,
         &mut cancel_rx,
         STREAM_SEND_IDLE_TIMEOUT,
         OutgoingRelayFrame {
@@ -3167,6 +3213,7 @@ async fn stream_http_dispatch(params: StreamHttpTaskParams) {
             Err(_) => {
                 let _ = send_reply_with_cancel(
                     &reply_tx,
+                    &abort_tx,
                     &mut cancel_rx,
                     STREAM_SEND_IDLE_TIMEOUT,
                     OutgoingRelayFrame {
@@ -3188,6 +3235,7 @@ async fn stream_http_dispatch(params: StreamHttpTaskParams) {
         let Ok(frame) = frame_res else {
             let _ = send_reply_with_cancel(
                 &reply_tx,
+                &abort_tx,
                 &mut cancel_rx,
                 STREAM_SEND_IDLE_TIMEOUT,
                 OutgoingRelayFrame {
@@ -3209,6 +3257,7 @@ async fn stream_http_dispatch(params: StreamHttpTaskParams) {
             if total_bytes.saturating_add(data.len()) > MAX_STREAMED_HTTP_RESPONSE_BYTES {
                 let _ = send_reply_with_cancel(
                     &reply_tx,
+                    &abort_tx,
                     &mut cancel_rx,
                     STREAM_SEND_IDLE_TIMEOUT,
                     OutgoingRelayFrame {
@@ -3232,6 +3281,7 @@ async fn stream_http_dispatch(params: StreamHttpTaskParams) {
                 let piece = data.split_to(take);
                 if !send_reply_with_cancel(
                     &reply_tx,
+                    &abort_tx,
                     &mut cancel_rx,
                     STREAM_SEND_IDLE_TIMEOUT,
                     OutgoingRelayFrame {
@@ -3252,6 +3302,7 @@ async fn stream_http_dispatch(params: StreamHttpTaskParams) {
     }
     let _ = send_reply_with_cancel(
         &reply_tx,
+        &abort_tx,
         &mut cancel_rx,
         STREAM_SEND_IDLE_TIMEOUT,
         OutgoingRelayFrame {
@@ -3488,6 +3539,7 @@ fn spawn_sse_stream(
     let session_owned = session.clone();
     let connection_id = session.connection_id().to_owned();
     let reply_tx = ctx.reply_tx.clone();
+    let abort_tx = ctx.abort_tx.clone();
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
     active_sse.insert(stream_id, cancel_tx);
 
@@ -3658,6 +3710,7 @@ fn spawn_sse_stream(
                     let piece = data.split_to(take);
                     if !send_reply_with_cancel(
                         &reply_tx,
+                        &abort_tx,
                         &mut cancel_rx,
                         STREAM_SEND_IDLE_TIMEOUT,
                         OutgoingRelayFrame {
@@ -6329,6 +6382,52 @@ mod tests {
             )
             .unwrap();
 
+        let (rk_ws_sync, ws_sync_ct) = client1
+            .encrypt_frame_auto_rekey(RemoteFrameKind::Ping, 0, 0, b"ws10-ok", unix_now_secs())
+            .unwrap();
+        if let Some(rk) = rk_ws_sync {
+            relay
+                .to_host_tx
+                .send(
+                    encode_relay_envelope(ENVELOPE_DATA, route1, &rk, REMOTE_OUTER_FRAME_MAX_BYTES)
+                        .unwrap()
+                        .to_vec(),
+                )
+                .unwrap();
+        }
+        relay
+            .to_host_tx
+            .send(
+                encode_relay_envelope(
+                    ENVELOPE_DATA,
+                    route1,
+                    &ws_sync_ct,
+                    REMOTE_OUTER_FRAME_MAX_BYTES,
+                )
+                .unwrap()
+                .to_vec(),
+            )
+            .unwrap();
+        loop {
+            let (_, _, ct) =
+                tokio::time::timeout(Duration::from_secs(3), relay.from_host_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let frame = client1.decrypt_frame(&ct).unwrap();
+            match frame.header.kind {
+                RemoteFrameKind::Rekey => saw_host_rekey = true,
+                RemoteFrameKind::Error if frame.header.stream_id == 10 => {
+                    panic!(
+                        "fragmented UTF-8 or empty WsText must not error: {}",
+                        String::from_utf8_lossy(&frame.payload)
+                    );
+                }
+                RemoteFrameKind::Pong if frame.payload == b"ws10-ok" => break,
+                _ => {}
+            }
+        }
+
         let (rk_close, ws_close_ct) = client1
             .encrypt_frame_auto_rekey(RemoteFrameKind::WsClose, 0, 10, &[], unix_now_secs())
             .unwrap();
@@ -7267,5 +7366,51 @@ mod tests {
         relay.stop().await;
         state.release_lock();
         let _ = fs::remove_dir_all(&dir);
+
+        let small_dir = make_temp_dir("small-max-frame");
+        let small_signing = HostRelaySigningKey::ed25519_seed([0x49u8; 32]);
+        let small_pub = small_signing.ed25519_public_key_bytes().unwrap();
+        let mut small_allow = HashMap::new();
+        small_allow.insert("host-seoul-test".to_owned(), small_pub);
+        let mut small_cfg =
+            RelayConfig::with_ed25519_allowlist("127.0.0.1:0".parse().unwrap(), small_allow);
+        small_cfg.client_ticket_secret = Some(SecretBytes::new(vec![0x77u8; 32]));
+        small_cfg.max_frame_bytes = 8 * 1024;
+        let small_relay = RelayServer::start(small_cfg)
+            .await
+            .expect("start small-frame relay");
+        let small_addr = small_relay.local_addr();
+        let small_state = Arc::new(
+            ServerState::from_config_for_addr(
+                isolated_config(&small_dir, HostMode::Normal),
+                "127.0.0.1:0".parse().unwrap(),
+                None,
+            )
+            .await
+            .expect("small server state"),
+        );
+        small_state.remote_relay_egress.configure_for_test(
+            make_relay_cfg(
+                &small_dir,
+                format!("ws://{small_addr}{RELAY_HOST_WS_PATH}"),
+                small_addr.to_string(),
+            ),
+            small_signing,
+            Arc::new(NoiseStaticKeypair::generate().unwrap()),
+        );
+        small_state.remote_relay_egress.start(&small_state);
+        let rej = wait_for_state(
+            &small_state.remote_relay_egress,
+            RemoteRelayConnectionState::Rejected,
+        )
+        .await;
+        assert_eq!(
+            rej.last_error_code.as_deref(),
+            Some("invalid_max_frame_bytes")
+        );
+        small_state.remote_relay_egress.shutdown().await;
+        small_relay.shutdown().await;
+        small_state.release_lock();
+        let _ = fs::remove_dir_all(&small_dir);
     }
 }
