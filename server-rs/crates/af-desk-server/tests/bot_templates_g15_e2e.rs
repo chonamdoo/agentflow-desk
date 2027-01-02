@@ -1333,11 +1333,27 @@ async fn local_folder_import_lists_previews_and_installs_without_secrets() {
         "{preview}"
     );
     assert_eq!(preview["suggestedSummary"], "회의 메모를 정리해요");
+    assert_eq!(preview["policyEpoch"], 1);
     assert_eq!(preview["installPreview"]["hasBlockers"], false);
     let text = preview.to_string();
     assert!(!text.contains(&secret), "{text}");
     assert!(!text.contains(&hidden), "{text}");
     assert!(!text.contains("바깥"), "{text}");
+
+    let mobile_std = pair_mobile_token(p, "mobile:standard", "PhoneLocalImportStd").await;
+    let mobile_ro = pair_mobile_token(p, "mobile:readonly", "PhoneLocalImportRo").await;
+    for token in [&mobile_ro, &mobile_std] {
+        let (st, denied) = req_json_with_token(
+            p,
+            token,
+            "POST",
+            "/api/bots/import/local/preview",
+            Some(source.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{denied}");
+        assert_eq!(denied["error"]["code"], "forbidden");
+    }
 
     let intent = preview["intentId"].clone();
     let sha = preview["previewSha256"].clone();
@@ -1345,7 +1361,11 @@ async fn local_folder_import_lists_previews_and_installs_without_secrets() {
         p,
         "POST",
         "/api/bots/packs/install-approvals",
-        Some(json!({ "intentId": intent, "payloadSha256": sha })),
+        Some(json!({
+            "intentId": intent,
+            "payloadSha256": sha,
+            "policyEpoch": preview["policyEpoch"],
+        })),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{approval}");
@@ -1368,6 +1388,7 @@ async fn local_folder_import_lists_previews_and_installs_without_secrets() {
             "intentId": intent,
             "previewSha256": sha,
             "approvalId": approval_id,
+            "policyEpoch": preview["policyEpoch"],
             "files": preview["files"],
         })),
     )
@@ -1387,11 +1408,156 @@ async fn local_folder_import_lists_previews_and_installs_without_secrets() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["policyEpoch"], 1);
     assert_eq!(renamed["suggestedName"], "번역 봇");
     assert!(
         !renamed["suggestedInstructionsMd"]
             .to_string()
             .contains("name:")
+    );
+
+    let (st, estop_on) = req_json(
+        p,
+        "POST",
+        "/api/bots/estop",
+        Some(json!({ "enabled": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{estop_on}");
+    let (st, estop_off) = req_json(
+        p,
+        "POST",
+        "/api/bots/estop",
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{estop_off}");
+    let bumped_db = af_desk_db::DeskDb::open(
+        &h.root.join("data").join("agentflow.db"),
+        Some(&migrations_dir()),
+    )
+    .expect("open db");
+    let bumped_epoch = bumped_db.current_policy_epoch().expect("policy epoch");
+    drop(bumped_db);
+    assert!(
+        bumped_epoch > 1,
+        "expected bumped epoch > 1, got {bumped_epoch}"
+    );
+
+    let (st, bumped_preview) = req_json(
+        p,
+        "POST",
+        "/api/bots/import/local/preview",
+        Some(source.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{bumped_preview}");
+    assert_eq!(bumped_preview["ok"], true);
+    assert_eq!(
+        bumped_preview["policyEpoch"].as_i64(),
+        Some(bumped_epoch),
+        "{bumped_preview}"
+    );
+    let bumped_intent = bumped_preview["intentId"].clone();
+    let bumped_sha = bumped_preview["previewSha256"].clone();
+    for stale_epoch in [1, bumped_epoch - 1] {
+        let (st, stale_appr) = req_json(
+            p,
+            "POST",
+            "/api/bots/packs/install-approvals",
+            Some(json!({
+                "intentId": bumped_intent,
+                "payloadSha256": bumped_sha,
+                "policyEpoch": stale_epoch,
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::CONFLICT,
+            "stale_epoch={stale_epoch}: {stale_appr}"
+        );
+        assert_eq!(stale_appr["error"]["code"], "policy_epoch_mismatch");
+    }
+    let (st, bumped_approval) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/install-approvals",
+        Some(json!({
+            "intentId": bumped_intent,
+            "payloadSha256": bumped_sha,
+            "policyEpoch": bumped_preview["policyEpoch"],
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{bumped_approval}");
+    assert_eq!(bumped_approval["approval"]["policyEpoch"], bumped_epoch);
+    let bumped_approval_id = bumped_approval["approval"]["approvalId"]
+        .as_str()
+        .expect("bumped approvalId");
+    let (st, bumped_approved) = req_json(
+        p,
+        "POST",
+        &format!("/api/bots/packs/install-approvals/{bumped_approval_id}/approve"),
+        Some(json!({})),
+    )
+    .await;
+    assert!(st.is_success(), "{bumped_approved}");
+    for stale_epoch in [1, bumped_epoch - 1] {
+        let (st, stale_commit) = req_json(
+            p,
+            "POST",
+            "/api/bots/packs/commit",
+            Some(json!({
+                "intentId": bumped_intent,
+                "previewSha256": bumped_sha,
+                "approvalId": bumped_approval_id,
+                "policyEpoch": stale_epoch,
+                "files": bumped_preview["files"],
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::CONFLICT,
+            "stale_epoch={stale_epoch}: {stale_commit}"
+        );
+        assert_eq!(stale_commit["error"]["code"], "policy_epoch_mismatch");
+    }
+    let (st, missing_epoch_commit) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/commit",
+        Some(json!({
+            "intentId": bumped_intent,
+            "previewSha256": bumped_sha,
+            "approvalId": bumped_approval_id,
+            "files": bumped_preview["files"],
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{missing_epoch_commit}");
+    assert_eq!(
+        missing_epoch_commit["error"]["code"],
+        "policy_epoch_mismatch"
+    );
+    let (st, bumped_committed) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/commit",
+        Some(json!({
+            "intentId": bumped_intent,
+            "previewSha256": bumped_sha,
+            "approvalId": bumped_approval_id,
+            "policyEpoch": bumped_preview["policyEpoch"],
+            "files": bumped_preview["files"],
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{bumped_committed}");
+    assert!(
+        bumped_committed["botId"].as_str().is_some(),
+        "{bumped_committed}"
     );
 
     let body_line = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj";
