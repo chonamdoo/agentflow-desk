@@ -37,7 +37,7 @@ enum class WorkTaskTeamState(
     STOPPING("stopping", "멈추는 중", StatusTone.NEEDS),
     STOPPED("stopped", "멈춤", StatusTone.IDLE),
     FINISHED("finished", "종료", StatusTone.DONE),
-    UNKNOWN("unknown", "확인 필요", StatusTone.NEEDS),
+    UNKNOWN("unknown", "확인할 수 없음", StatusTone.NEEDS),
     ;
 
     companion object {
@@ -98,6 +98,13 @@ data class WorkTaskTeamSummary(
     val limitTokens: Long = 0L,
     val usageComplete: Boolean = false,
 ) {
+    val isLimitStopped: Boolean
+        get() = state == WorkTaskTeamState.STOPPED &&
+            (stopReason == WorkTaskTeamStopReason.BUDGET || stopReason == WorkTaskTeamStopReason.TIMEOUT)
+
+    val stopReasonLabelKo: String?
+        get() = stopReason?.labelKo ?: rawStopReason?.takeIf { it.isNotBlank() }?.let { "확인할 수 없음" }
+
     fun formatUsageLabelKo(): String {
         val prefix = if (usageComplete) "" else "약 "
         val used = String.format(Locale.US, "%,d", usedTokens.coerceAtLeast(0L))
@@ -130,6 +137,23 @@ data class WorkTaskChildItem(
 ) {
     val isWatcherRole: Boolean
         get() = role?.trim()?.lowercase() in WORK_TASK_WATCHER_ROLES
+
+    fun isEffectivelyUnconfirmed(parentTeamActive: Boolean = true): Boolean =
+        unconfirmed || (status == SubagentStatus.IN_PROGRESS && !parentTeamActive)
+
+    fun effectiveStatusLabelKo(parentTeamActive: Boolean = true): String = when {
+        isEffectivelyUnconfirmed(parentTeamActive) -> "확인할 수 없음"
+        status == SubagentStatus.IN_PROGRESS && waiting != null -> waiting.labelKo
+        status == SubagentStatus.UNKNOWN -> "확인할 수 없음"
+        else -> status.labelKo
+    }
+
+    fun effectiveStatusTone(parentTeamActive: Boolean = true): StatusTone = when {
+        isEffectivelyUnconfirmed(parentTeamActive) -> StatusTone.NEEDS
+        status == SubagentStatus.IN_PROGRESS && waiting != null -> StatusTone.NEEDS
+        status == SubagentStatus.UNKNOWN -> StatusTone.NEEDS
+        else -> status.statusTone
+    }
 }
 
 enum class WorkTaskSkillDeliveryStatus(
@@ -260,7 +284,10 @@ data class WorkTaskSkillEvidence(
     val workerReadStatus: String = "unobservable",
     val counts: WorkTaskSkillEvidenceCounts = WorkTaskSkillEvidenceCounts(),
     val skills: ImmutableList<WorkTaskSkillEvidenceEntry> = persistentListOf(),
-)
+) {
+    val isSelectiveUnsupported: Boolean
+        get() = reason == "skill_transport_unsupported" || reason == "skill_mcp_v2_unsupported"
+}
 
 enum class WorkTaskResultBucket(
     val labelKo: String,
@@ -303,7 +330,10 @@ data class WorkTaskEvidenceSummary(
     val runRecordLabel: String? = null,
     val nextAction: String,
     val reuseNote: String? = null,
-)
+) {
+    val submitChipLabel: String
+        get() = if (submitSupport == "지원함") "제출 지원" else submitSupport
+}
 
 enum class WorkTaskStatus(
     val wire: String,
@@ -382,7 +412,7 @@ data class WorkTaskPmSummary(
         get() = "children" in unobserved
 
     val hasTeamInfo: Boolean
-        get() = team != null || (children?.hasAny == true) || unobserved.isNotEmpty()
+        get() = team != null || (children?.hasAny == true) || isChildrenUnobserved
 }
 
 @Immutable
@@ -588,6 +618,9 @@ data class WorkTaskItem(
     val isChildrenUnobserved: Boolean
         get() = "children" in unobserved
 
+    val isTodoUnobserved: Boolean
+        get() = "todo" in unobserved
+
     val isChangedFilesUnobserved: Boolean
         get() = "changedFiles" in unobserved
 
@@ -641,6 +674,25 @@ data class WorkTaskAnswerReceipt(
     val requestId: String,
     val idempotentReplay: Boolean = false,
 )
+
+@Immutable
+data class PmTeamContinueReceipt(
+    val sessionId: String,
+    val turnId: String? = null,
+    val alreadyQueued: Boolean = false,
+)
+
+fun workTaskContinueBlockedReasonKo(task: WorkTaskItem): String? {
+    if (task.canResume) return null
+    return when {
+        task.status == WorkTaskStatus.NEEDS_REVIEW ->
+            "먼저 확인 요청에 답해야 이어 할 수 있어요"
+        task.waitingFor.isNotEmpty() ->
+            "선행 작업이 끝난 뒤 이어 할 수 있어요"
+        else ->
+            "지금은 이어 할 수 없는 상태예요"
+    }
+}
 
 class PmWorkTasksException(
     val httpStatus: Int,
@@ -922,7 +974,9 @@ fun pmWorkTasksErrorMessageKo(
         "work_request_needs_answer" -> "작업 요청은 해당 작업 대화에서 직접 답해야 닫힙니다."
         "invalid_question_answer" -> "올바른 선택이나 답변 내용을 입력해 주세요."
         "owner_required" -> "소유자만 이 작업을 처리할 수 있습니다."
-        "readonly_forbidden", "forbidden", "mobile_readonly" -> "보기만 권한에서는 변경하거나 답할 수 없습니다."
+        "readonly_forbidden", "forbidden", "mobile_readonly", "mobile_scope_denied", "mobile_forbidden" ->
+            "보기만 권한에서는 변경하거나 답할 수 없습니다."
+        "host_boot_hold", "boot_hold_active" -> "컴퓨터가 재개 대기 상태라 지금은 이어 할 수 없습니다."
         "project_forbidden" -> "이 프로젝트에 접근할 권한이 없습니다."
         "project_not_found", "session_not_found" -> "대상을 찾을 수 없습니다 (HTTP 404)."
         else -> serverErrorMessageKo(errorCode, fallbackMessage)

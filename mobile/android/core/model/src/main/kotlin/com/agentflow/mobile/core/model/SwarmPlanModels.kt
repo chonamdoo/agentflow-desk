@@ -139,6 +139,97 @@ data class SwarmSlice(
 
     val usesChecks: Boolean
         get() = effectiveCompletion == "checks"
+
+    val isUnknownStatus: Boolean
+        get() = status == SwarmSliceStatus.UNKNOWN
+
+    val isKnownFailedRetryable: Boolean
+        get() = retryable &&
+            ref.isNotBlank() &&
+            (status == SwarmSliceStatus.FAILED || status == SwarmSliceStatus.WITHDRAWN)
+
+    val isRetryEligible: Boolean
+        get() = isKnownFailedRetryable || (retryable && ref.isNotBlank() && isUnknownStatus)
+}
+
+fun matchWorkTaskForSlice(
+    tasks: List<WorkTaskItem>?,
+    batchId: String,
+    slice: SwarmSlice,
+): WorkTaskItem? {
+    if (tasks.isNullOrEmpty()) return null
+    return tasks.firstOrNull { it.id == slice.sliceId }
+        ?: tasks.firstOrNull { it.batchId == batchId && it.ref == slice.ref }
+}
+
+fun isWorkTaskBlockingSwarmRetry(task: WorkTaskItem?): Boolean {
+    if (task == null) return false
+    if (task.status == WorkTaskStatus.DONE ||
+        task.status == WorkTaskStatus.RUNNING ||
+        task.status == WorkTaskStatus.NEEDS_REVIEW
+    ) {
+        return true
+    }
+    val tone = task.displayStatusTone
+    return tone == StatusTone.DONE || tone == StatusTone.RUNNING
+}
+
+fun isSwarmSliceRetryAllowed(
+    slice: SwarmSlice,
+    matchedTask: WorkTaskItem?,
+    hasWorkTaskResume: Boolean = true,
+): Boolean {
+    if (isWorkTaskBlockingSwarmRetry(matchedTask)) return false
+    if (slice.ref.isBlank()) return false
+    if (matchedTask != null) {
+        if (matchedTask.canResume && (hasWorkTaskResume || slice.isRetryEligible)) return true
+        return matchedTask.status == WorkTaskStatus.FAILED && slice.isRetryEligible
+    }
+    return slice.isRetryEligible
+}
+
+fun isEffectiveUnknownSwarmSlice(
+    slice: SwarmSlice,
+    matchedTask: WorkTaskItem?,
+): Boolean = if (matchedTask != null) {
+    matchedTask.status == WorkTaskStatus.UNKNOWN
+} else {
+    slice.isUnknownStatus
+}
+
+fun effectiveKnownFailedRetryRefs(
+    batch: SwarmBatch,
+    sharedTasks: List<WorkTaskItem>?,
+): List<String> = batch.slices
+    .filter { slice ->
+        val matchedTask = matchWorkTaskForSlice(sharedTasks, batch.batchId, slice)
+        slice.isKnownFailedRetryable && isSwarmSliceRetryAllowed(slice, matchedTask, hasWorkTaskResume = false)
+    }
+    .map { it.ref.trim() }
+    .filter { it.isNotEmpty() }
+
+fun effectiveUnknownSwarmSliceCount(
+    batch: SwarmBatch,
+    sharedTasks: List<WorkTaskItem>?,
+): Int {
+    val fromSlices = batch.slices.count { slice ->
+        val matchedTask = matchWorkTaskForSlice(sharedTasks, batch.batchId, slice)
+        isEffectiveUnknownSwarmSlice(slice, matchedTask)
+    }
+    val fromIntegration = batch.integration.unknownSliceIds.count { sliceId ->
+        val slice = batch.slices.firstOrNull { it.sliceId == sliceId || it.ref == sliceId }
+        val matchedTask = if (slice != null) {
+            matchWorkTaskForSlice(sharedTasks, batch.batchId, slice)
+        } else {
+            sharedTasks?.firstOrNull { it.id == sliceId }
+        }
+        if (matchedTask != null) {
+            matchedTask.status == WorkTaskStatus.UNKNOWN
+        } else {
+            slice == null || slice.isUnknownStatus
+        }
+    }
+    return maxOf(fromSlices, fromIntegration)
 }
 
 @Immutable

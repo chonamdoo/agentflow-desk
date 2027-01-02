@@ -89,6 +89,26 @@ data class SubagentItem(
 
     fun withoutControl(): SubagentItem =
         if (!controllable && controlId == null) this else copy(controllable = false, controlId = null)
+
+    fun isEffectivelyUnconfirmed(parentTurnActive: Boolean = true): Boolean =
+        unconfirmed || (status == SubagentStatus.IN_PROGRESS && !parentTurnActive)
+
+    fun isActivelyRunning(parentTurnActive: Boolean = true): Boolean =
+        status == SubagentStatus.IN_PROGRESS && !isEffectivelyUnconfirmed(parentTurnActive)
+
+    fun effectiveStatusLabelKo(parentTurnActive: Boolean = true): String = when {
+        isEffectivelyUnconfirmed(parentTurnActive) -> "확인할 수 없음"
+        status == SubagentStatus.IN_PROGRESS && waiting != null -> waiting.labelKo
+        status == SubagentStatus.UNKNOWN -> "확인할 수 없음"
+        else -> status.labelKo
+    }
+
+    fun effectiveStatusTone(parentTurnActive: Boolean = true): StatusTone = when {
+        isEffectivelyUnconfirmed(parentTurnActive) -> StatusTone.NEEDS
+        status == SubagentStatus.IN_PROGRESS && waiting != null -> StatusTone.NEEDS
+        status == SubagentStatus.UNKNOWN -> StatusTone.NEEDS
+        else -> status.statusTone
+    }
 }
 
 enum class SubagentStopOutcomeStatus(val wire: String) {
@@ -211,6 +231,7 @@ object SubagentControlPolicy {
         isStopping: Boolean,
         isStopRequested: Boolean,
         isStopUnknown: Boolean,
+        parentTurnActive: Boolean = true,
     ): Boolean =
         canWrite &&
             !isOffline &&
@@ -219,6 +240,7 @@ object SubagentControlPolicy {
             !isStopping &&
             !isStopRequested &&
             !isStopUnknown &&
+            !item.isEffectivelyUnconfirmed(parentTurnActive) &&
             item.hasValidControlId
 }
 

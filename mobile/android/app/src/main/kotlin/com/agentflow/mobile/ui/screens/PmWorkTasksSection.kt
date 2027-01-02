@@ -69,6 +69,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.core.model.SubagentStatus
 import com.agentflow.mobile.core.model.WorkTaskAnswer
 import com.agentflow.mobile.core.model.WorkTaskAttempt
 import com.agentflow.mobile.core.model.WorkTaskChildItem
@@ -84,6 +85,8 @@ import com.agentflow.mobile.core.model.WorkTaskResult
 import com.agentflow.mobile.core.model.WorkTaskSkillDeliveryChannel
 import com.agentflow.mobile.core.model.WorkTaskSkillDeliveryStatus
 import com.agentflow.mobile.core.model.WorkTaskSkillEvidence
+import com.agentflow.mobile.core.model.WorkTaskStatus
+import com.agentflow.mobile.core.model.WorkTaskTeamState
 import com.agentflow.mobile.core.model.WorkTaskTeamSummary
 import com.agentflow.mobile.core.model.WorkTaskTodoProgress
 import com.agentflow.mobile.core.model.WorkTaskUnblockTarget
@@ -92,6 +95,7 @@ import com.agentflow.mobile.core.model.resolveWorkTaskEvidence
 import com.agentflow.mobile.core.model.sanitizeWorkTaskEvidenceText
 import com.agentflow.mobile.core.model.splitApprovedWorkTaskPlans
 import com.agentflow.mobile.core.model.summarizeWorkTaskResults
+import com.agentflow.mobile.core.model.workTaskContinueBlockedReasonKo
 import com.agentflow.mobile.core.model.workTaskSkillSourceLabelKo
 import com.agentflow.mobile.core.model.workTaskSkillUnobservableNoteKo
 import com.agentflow.mobile.viewmodel.PmWorkTasksUiState
@@ -203,9 +207,14 @@ fun PmWorkTasksBackBar(
     showListToggle: Boolean = false,
     taskCount: Int = 0,
     onOpenList: (() -> Unit)? = null,
+    continueDisabledReason: String? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     var menuOpen by remember { mutableStateOf(false) }
+    val limitStoppedTask = task?.takeIf { !isPastAttempt && !isUnverified && it.team?.isLimitStopped == true }
+    val barContinueBlockedReason = limitStoppedTask?.let { stoppedTask ->
+        workTaskContinueBlockedReasonKo(stoppedTask) ?: if (!canResume) continueDisabledReason else null
+    }
     Column(modifier = modifier.fillMaxWidth().background(tokens.bg)) {
         Row(
             modifier = Modifier
@@ -276,7 +285,14 @@ fun PmWorkTasksBackBar(
                         modifier = Modifier.testTag("pm-work-tasks-toggle"),
                     )
                 }
-                if (!isPastAttempt && !isUnverified && task != null && (canPause || canResume)) {
+                if (limitStoppedTask != null) {
+                    PrimaryActionButton(
+                        label = if (isBusy) "이어 하는 중…" else "이어 하기",
+                        enabled = canResume && !isBusy && limitStoppedTask.canResume,
+                        onClick = onResume,
+                        modifier = Modifier.testTag("work-task-session-continue"),
+                    )
+                } else if (!isPastAttempt && !isUnverified && task != null && (canPause || canResume)) {
                     Box {
                         IconButton(
                             onClick = { menuOpen = true },
@@ -318,6 +334,17 @@ fun PmWorkTasksBackBar(
                     }
                 }
             }
+        }
+        if (!barContinueBlockedReason.isNullOrBlank()) {
+            Text(
+                text = barContinueBlockedReason,
+                style = MaterialTheme.typography.labelSmall,
+                color = tokens.fg3,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u)
+                    .testTag("work-task-session-continue-reason"),
+            )
         }
         HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
     }
@@ -435,28 +462,36 @@ internal fun formatWorkTaskChildrenSummaryKo(
     val parts = buildList {
         if (children.running > 0) add("진행 ${children.running}")
         if (children.waiting > 0) add("대기 ${children.waiting}")
-        if (children.blocked > 0) add("막힘 ${children.blocked}")
+        if (children.blocked > 0) add("한도 막힘 ${children.blocked}")
         if (children.done > 0) add("완료 ${children.done}")
         if (children.failed > 0) add("실패 ${children.failed}")
         if (children.cancelled > 0) add("취소 ${children.cancelled}")
-        if (children.unconfirmed > 0) add("미확인 ${children.unconfirmed}")
+        if (children.unconfirmed > 0) add("확인할 수 없음 ${children.unconfirmed}")
     }
     return if (parts.isEmpty()) null else "팀원 ${parts.joinToString(" · ")}"
 }
 
 @Composable
-private fun PmTeamSummaryStrip(
+fun PmTeamSummaryStrip(
     team: WorkTaskTeamSummary?,
     children: WorkTaskChildrenCounts?,
     isChildrenUnobserved: Boolean,
     title: String = "팀 상태",
     testTag: String = "pm-team-summary",
+    canContinueTeam: Boolean = false,
+    isContinuingTeam: Boolean = false,
+    continueDisabledReason: String? = null,
+    continueError: String? = null,
+    onContinueTeam: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val childrenText = formatWorkTaskChildrenSummaryKo(children, isChildrenUnobserved)
     if (team == null && childrenText == null) return
     val tokens = AgentFlowTokens.colors
     val shape = RoundedCornerShape(AgentFlowRadius.md)
+    val stateLabel = team?.state?.labelKo ?: "확인할 수 없음"
+    val stateTone = team?.state?.tone ?: StatusTone.NEEDS
+    val limitStopped = team?.isLimitStopped == true
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -478,15 +513,17 @@ private fun PmTeamSummaryStrip(
                 fontWeight = FontWeight.SemiBold,
                 color = tokens.fg,
             )
-            team?.let { t ->
-                StatusPill(text = t.state.labelKo, tone = t.state.tone)
-            }
+            StatusPill(
+                text = stateLabel,
+                tone = stateTone,
+                modifier = Modifier.testTag("$testTag-state"),
+            )
         }
         team?.let { t ->
             val teamMeta = buildList {
                 add(t.formatUsageLabelKo())
                 if (!t.usageComplete) add("확정 전 어림값")
-                t.stopReason?.let { add(it.labelKo) } ?: t.rawStopReason?.let { add(it) }
+                t.stopReasonLabelKo?.let { add(it) }
             }.joinToString(" · ")
             Text(
                 text = teamMeta,
@@ -501,9 +538,34 @@ private fun PmTeamSummaryStrip(
                 color = tokens.fg3,
             )
         }
+        if (limitStopped && onContinueTeam != null) {
+            PrimaryActionButton(
+                label = if (isContinuingTeam) "이어 하는 중…" else "이어 하기",
+                enabled = canContinueTeam && !isContinuingTeam,
+                onClick = onContinueTeam,
+                modifier = Modifier.testTag("pm-team-continue-btn"),
+            )
+            if (!canContinueTeam && !continueDisabledReason.isNullOrBlank()) {
+                Text(
+                    text = continueDisabledReason,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tokens.fg3,
+                    modifier = Modifier.testTag("pm-team-continue-reason"),
+                )
+            }
+        }
+        if (!continueError.isNullOrBlank()) {
+            Text(
+                text = continueError,
+                style = MaterialTheme.typography.labelSmall,
+                color = tokens.failed,
+                modifier = Modifier.testTag("pm-team-continue-error"),
+            )
+        }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PmWorkTasksListContent(
     state: PmWorkTasksUiState,
@@ -513,6 +575,12 @@ fun PmWorkTasksListContent(
     onOpenTask: (WorkTaskItem) -> Unit,
     onRetry: (() -> Unit)? = null,
     onUnblock: ((WorkTaskUnblockTarget) -> Unit)? = null,
+    canContinueTeam: Boolean = false,
+    continueTeamDisabledReason: String? = null,
+    onContinueTeam: (() -> Unit)? = null,
+    canMutateTasks: Boolean = false,
+    taskActionDisabledReason: String? = null,
+    onResumeTask: ((WorkTaskItem) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -553,6 +621,11 @@ fun PmWorkTasksListContent(
                 team = pmSummary.team,
                 children = pmSummary.children,
                 isChildrenUnobserved = pmSummary.isChildrenUnobserved,
+                canContinueTeam = canContinueTeam,
+                isContinuingTeam = state.isContinuingPmTeam,
+                continueDisabledReason = continueTeamDisabledReason,
+                continueError = state.pmTeamContinueError,
+                onContinueTeam = onContinueTeam,
             )
         }
         if (tasks.isNotEmpty()) {
@@ -619,11 +692,23 @@ fun PmWorkTasksListContent(
                         val isActive = task.id == state.activeTaskId ||
                             (activeSessionId != null && task.sessionId == activeSessionId)
                         val evidence = resolveWorkTaskEvidence(task)
+                        val taskBusy = task.id in state.inFlightTaskIds
+                        val limitStopped = task.team?.isLimitStopped == true
+                        val continueBlockedReason = if (limitStopped) {
+                            workTaskContinueBlockedReasonKo(task) ?: if (!canMutateTasks) taskActionDisabledReason else null
+                        } else {
+                            null
+                        }
                         val meta = buildList {
                             if (task.provider.isNotBlank()) add(task.provider)
                             add(evidence.workKindLabel)
                             add("시도 ${task.attempt}")
-                            task.todo?.let { add("할 일 ${it.done}/${it.total}") }
+                            val taskTodo = task.todo
+                            if (taskTodo != null) {
+                                add("할 일 ${taskTodo.done}/${taskTodo.total}")
+                            } else if (task.isTodoUnobserved) {
+                                add("할 일 확인할 수 없음")
+                            }
                             formatWorkTaskElapsedKo(task.elapsedMs)?.let { add(it) }
                             if (task.isChangedFilesUnobserved) {
                                 add("변경 파일 확인할 수 없음")
@@ -662,10 +747,10 @@ fun PmWorkTasksListContent(
                                     modifier = Modifier.testTag("pm-work-task-status-${task.id}"),
                                 )
                             }
-                            Row(
+                            FlowRow(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-                                verticalAlignment = Alignment.CenterVertically,
+                                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                             ) {
                                 Text(
                                     text = "결과 ${evidence.bucket.labelKo}",
@@ -673,26 +758,61 @@ fun PmWorkTasksListContent(
                                     fontWeight = FontWeight.Medium,
                                     color = workTaskToneColor(evidence.bucket.tone),
                                     maxLines = 1,
-                                    modifier = Modifier.testTag("pm-result-outcome-${task.id}"),
+                                    modifier = Modifier
+                                        .align(Alignment.CenterVertically)
+                                        .testTag("pm-result-outcome-${task.id}"),
                                 )
+                                if (evidence.submitTone != StatusTone.IDLE) {
+                                    StatusPill(
+                                        text = evidence.submitChipLabel,
+                                        tone = evidence.submitTone,
+                                        modifier = Modifier
+                                            .align(Alignment.CenterVertically)
+                                            .testTag("pm-result-submit-support-${task.id}"),
+                                    )
+                                }
                                 if (meta.isNotEmpty()) {
                                     Text(
                                         text = meta,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = tokens.fg3,
-                                        maxLines = 1,
+                                        maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
+                                        modifier = Modifier.align(Alignment.CenterVertically),
                                     )
                                 }
                             }
-                            val unblockTarget = task.unblock
-                            if (unblockTarget != null && onUnblock != null) {
-                                SecondaryActionButton(
-                                    label = unblockTarget.labelKo,
-                                    onClick = { onUnblock(unblockTarget) },
-                                    modifier = Modifier.testTag("pm-unblock-${unblockTarget.wire}"),
-                                )
+                            if (limitStopped) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                                ) {
+                                    PrimaryActionButton(
+                                        label = if (taskBusy) "이어 하는 중…" else "이어 하기",
+                                        enabled = canMutateTasks && task.canResume && !taskBusy && onResumeTask != null,
+                                        onClick = { onResumeTask?.invoke(task) },
+                                        modifier = Modifier.testTag("pm-work-task-continue-${task.id}"),
+                                    )
+                                    if (!continueBlockedReason.isNullOrBlank()) {
+                                        Text(
+                                            text = continueBlockedReason,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = tokens.fg3,
+                                            modifier = Modifier
+                                                .align(Alignment.CenterVertically)
+                                                .testTag("pm-work-task-continue-reason-${task.id}"),
+                                        )
+                                    }
+                                }
+                            } else {
+                                val unblockTarget = task.unblock
+                                if (unblockTarget != null && onUnblock != null) {
+                                    SecondaryActionButton(
+                                        label = unblockTarget.labelKo,
+                                        onClick = { onUnblock(unblockTarget) },
+                                        modifier = Modifier.testTag("pm-unblock-${unblockTarget.wire}"),
+                                    )
+                                }
                             }
                         }
                         HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
@@ -712,6 +832,12 @@ fun PmWorkTasksSheet(
     onOpenTask: (WorkTaskItem) -> Unit,
     onRetry: (() -> Unit)? = null,
     onUnblock: ((WorkTaskUnblockTarget) -> Unit)? = null,
+    canContinueTeam: Boolean = false,
+    continueTeamDisabledReason: String? = null,
+    onContinueTeam: (() -> Unit)? = null,
+    canMutateTasks: Boolean = false,
+    taskActionDisabledReason: String? = null,
+    onResumeTask: ((WorkTaskItem) -> Unit)? = null,
 ) {
     NaraSheet(
         title = "작업 목록",
@@ -742,6 +868,12 @@ fun PmWorkTasksSheet(
                 } else {
                     null
                 },
+                canContinueTeam = canContinueTeam,
+                continueTeamDisabledReason = continueTeamDisabledReason,
+                onContinueTeam = onContinueTeam,
+                canMutateTasks = canMutateTasks,
+                taskActionDisabledReason = taskActionDisabledReason,
+                onResumeTask = onResumeTask,
             )
         }
     }
@@ -755,6 +887,12 @@ fun PmWorkTasksRightRail(
     onOpenTask: (WorkTaskItem) -> Unit,
     onRetry: (() -> Unit)? = null,
     onUnblock: ((WorkTaskUnblockTarget) -> Unit)? = null,
+    canContinueTeam: Boolean = false,
+    continueTeamDisabledReason: String? = null,
+    onContinueTeam: (() -> Unit)? = null,
+    canMutateTasks: Boolean = false,
+    taskActionDisabledReason: String? = null,
+    onResumeTask: ((WorkTaskItem) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -773,6 +911,12 @@ fun PmWorkTasksRightRail(
             onOpenTask = onOpenTask,
             onRetry = onRetry,
             onUnblock = onUnblock,
+            canContinueTeam = canContinueTeam,
+            continueTeamDisabledReason = continueTeamDisabledReason,
+            onContinueTeam = onContinueTeam,
+            canMutateTasks = canMutateTasks,
+            taskActionDisabledReason = taskActionDisabledReason,
+            onResumeTask = onResumeTask,
         )
     }
 }
@@ -848,6 +992,9 @@ fun PmWorkTaskDetailHeaderCard(
             if (effectiveTask.provider.isNotBlank()) add(effectiveTask.provider)
             effectiveTask.model?.takeIf { it.isNotBlank() }?.let { add(sanitizeWorkTaskEvidenceText(it)) }
             if (effectiveTask.attempt > 1) add("시도 ${effectiveTask.attempt}")
+            if (effectiveTask.todo == null && effectiveTask.isTodoUnobserved) {
+                add("할 일 확인할 수 없음")
+            }
             if (effectiveTask.isChangedFilesUnobserved) {
                 add("변경 파일 확인할 수 없음")
             } else {
@@ -928,7 +1075,7 @@ fun PmWorkTaskDetailHeaderCard(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = completedResult.title,
+                        text = sanitizeWorkTaskEvidenceText(completedResult.title),
                         style = MaterialTheme.typography.titleSmall,
                         color = tokens.fg,
                         modifier = Modifier.weight(1f),
@@ -937,7 +1084,7 @@ fun PmWorkTaskDetailHeaderCard(
                 }
                 completedResult.choice?.let { picked ->
                     Text(
-                        text = "선택한 결과: ${picked.title}",
+                        text = "선택한 결과: ${sanitizeWorkTaskEvidenceText(picked.title)}",
                         style = MaterialTheme.typography.bodyMedium,
                         color = tokens.fg2,
                     )
@@ -960,7 +1107,7 @@ fun PmWorkTaskDetailHeaderCard(
                 HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
                 attempts.forEach { attempt ->
                     val label = "시도 ${attempt.attempt} · ${attempt.status.labelKo}"
-                    val sub = attempt.reason?.takeIf { it.isNotBlank() }
+                    val sub = attempt.reason?.takeIf { it.isNotBlank() }?.let(::sanitizeWorkTaskEvidenceText)
                     val openable = !attempt.sessionId.isNullOrBlank()
                     val attemptEvidence = resolveScopedSkillEvidence(
                         evidence = attempt.skillEvidence,
@@ -1114,6 +1261,7 @@ private fun WorkTaskEvidencePairRow(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun WorkTaskSkillEvidenceSection(
     evidence: WorkTaskSkillEvidence?,
@@ -1126,8 +1274,9 @@ private fun WorkTaskSkillEvidenceSection(
     val tokens = AgentFlowTokens.colors
     val statusLabel: String
     val statusTone: StatusTone
-    val note: String?
+    val note: String
     val countsText: String?
+    val selectiveUnsupported = evidence?.isSelectiveUnsupported == true
 
     if (evidence == null) {
         statusLabel = "미확인"
@@ -1184,27 +1333,47 @@ private fun WorkTaskSkillEvidenceSection(
             .testTag(testTag),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
     ) {
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
         ) {
-            Text("스킬 근거", style = MaterialTheme.typography.labelSmall, color = tokens.fg3)
+            Text(
+                text = "스킬 근거",
+                style = MaterialTheme.typography.labelSmall,
+                color = tokens.fg3,
+                modifier = Modifier.align(Alignment.CenterVertically),
+            )
             Text(
                 text = statusLabel,
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.SemiBold,
                 color = workTaskToneColor(statusTone),
+                modifier = Modifier.align(Alignment.CenterVertically),
             )
-            Text("읽음 미확인", style = MaterialTheme.typography.labelSmall, color = tokens.fg3)
-        }
-        if (note != null) {
+            if (selectiveUnsupported) {
+                StatusPill(
+                    text = "선택형 미지원",
+                    tone = StatusTone.IDLE,
+                    modifier = Modifier
+                        .align(Alignment.CenterVertically)
+                        .testTag("pm-skill-selective-unsupported"),
+                )
+            }
             Text(
-                text = note,
+                text = "읽음 미확인",
                 style = MaterialTheme.typography.labelSmall,
                 color = tokens.fg3,
+                modifier = Modifier
+                    .align(Alignment.CenterVertically)
+                    .testTag("pm-skill-read-unconfirmed"),
             )
         }
+        Text(
+            text = note,
+            style = MaterialTheme.typography.labelSmall,
+            color = tokens.fg3,
+        )
         if (countsText != null) {
             Text(
                 text = countsText,
@@ -1291,11 +1460,15 @@ private fun WorkTaskTeamDetailSection(
             testTag = "pm-task-team-summary-${task.id}",
         )
         if (childItems.isNotEmpty()) {
+            val parentTeamActive = task.status == WorkTaskStatus.RUNNING ||
+                task.team?.state == WorkTaskTeamState.RUNNING ||
+                task.team?.state == WorkTaskTeamState.STOPPING
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             ) {
                 childItems.forEach { child ->
+                    val childUnconfirmed = child.isEffectivelyUnconfirmed(parentTeamActive)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1317,7 +1490,11 @@ private fun WorkTaskTeamDetailSection(
                                 color = tokens.fg,
                                 modifier = Modifier.weight(1f).padding(end = AgentFlowSpacing.s1_5u),
                             )
-                            StatusPill(text = child.status.labelKo, tone = child.status.statusTone)
+                            StatusPill(
+                                text = child.effectiveStatusLabelKo(parentTeamActive),
+                                tone = child.effectiveStatusTone(parentTeamActive),
+                                modifier = Modifier.testTag("pm-task-child-status-${child.id}"),
+                            )
                         }
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
@@ -1329,9 +1506,8 @@ private fun WorkTaskTeamDetailSection(
                                 child.role?.let { MonoTag(it) }
                             }
                             child.model?.let { MonoTag(sanitizeWorkTaskEvidenceText(it)) }
-                            child.waiting?.let { StatusPill(text = it.labelKo, tone = StatusTone.NEEDS) }
-                            if (child.unconfirmed) {
-                                StatusPill(text = "미확인", tone = StatusTone.NEEDS)
+                            if (!childUnconfirmed && child.status != SubagentStatus.IN_PROGRESS) {
+                                child.waiting?.let { StatusPill(text = it.labelKo, tone = StatusTone.NEEDS) }
                             }
                             child.totalTokens?.let { tok ->
                                 MonoTag("${String.format(Locale.US, "%,d", tok)} tok")

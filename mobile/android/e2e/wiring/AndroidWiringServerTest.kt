@@ -18,6 +18,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -87,6 +88,7 @@ import com.agentflow.mobile.core.model.PersonalActionState
 import com.agentflow.mobile.core.model.PersonalActionSummaryModel
 import com.agentflow.mobile.core.model.PersonalContactField
 import com.agentflow.mobile.core.model.PersonalWebHandoffState
+import com.agentflow.mobile.core.model.PmWorkTasksException
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProviderCliToolStatus
@@ -97,13 +99,17 @@ import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.ServerDeskUpdateStatus
 import com.agentflow.mobile.core.model.SessionOverviewFormatter
 import com.agentflow.mobile.core.model.SessionSchedulesSnapshot
+import com.agentflow.mobile.core.model.SubagentItem
 import com.agentflow.mobile.core.model.SubagentStatus
 import com.agentflow.mobile.core.model.SubagentWaitingKind
 import com.agentflow.mobile.core.model.SwarmBatch
+import com.agentflow.mobile.core.model.SwarmBatchIntegration
 import com.agentflow.mobile.core.model.SwarmBatchState
+import com.agentflow.mobile.core.model.SwarmPlanException
 import com.agentflow.mobile.core.model.SwarmPlanWarning
 import com.agentflow.mobile.core.model.SwarmSlice
 import com.agentflow.mobile.core.model.SwarmSliceBlocked
+import com.agentflow.mobile.core.model.SwarmSliceStatus
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.UpdatesUiState
 import com.agentflow.mobile.core.model.WorkTaskChildItem
@@ -123,8 +129,10 @@ import com.agentflow.mobile.core.model.WorkTaskSkillEvidenceCounts
 import com.agentflow.mobile.core.model.WorkTaskSkillEvidenceEntry
 import com.agentflow.mobile.core.model.WorkTaskStatus
 import com.agentflow.mobile.core.model.WorkTaskTeamState
+import com.agentflow.mobile.core.model.WorkTaskTeamStopReason
 import com.agentflow.mobile.core.model.WorkTaskTeamSummary
 import com.agentflow.mobile.core.model.WorkTaskUnblockTarget
+import com.agentflow.mobile.core.model.WorkTaskWaitingFor
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.dto.CapabilitiesSnapshotDto
@@ -159,6 +167,7 @@ import com.agentflow.mobile.domain.repository.ImageEngine
 import com.agentflow.mobile.domain.repository.NotificationReadStore
 import com.agentflow.mobile.domain.repository.PersonalAssistResult
 import com.agentflow.mobile.domain.repository.SessionExpiry
+import com.agentflow.mobile.domain.subagent.SubagentUiState
 import com.agentflow.mobile.domain.usecase.ConnectRemoteHostUseCase
 import com.agentflow.mobile.domain.usecase.LoadHomeDashboardUseCase
 import com.agentflow.mobile.domain.usecase.OrderApprovalsNarrowFirstUseCase
@@ -190,9 +199,12 @@ import com.agentflow.mobile.ui.screens.BotThreadScreen
 import com.agentflow.mobile.ui.screens.ImageEnginePickerFields
 import com.agentflow.mobile.ui.screens.NotificationsScreen
 import com.agentflow.mobile.ui.screens.PersonalAssistantScreen
+import com.agentflow.mobile.ui.screens.PmTeamSummaryStrip
 import com.agentflow.mobile.ui.screens.PmWorkTaskDetailHeaderCard
+import com.agentflow.mobile.ui.screens.PmWorkTasksBackBar
 import com.agentflow.mobile.ui.screens.PmWorkTasksListContent
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
+import com.agentflow.mobile.ui.screens.ProjectSubagentsSection
 import com.agentflow.mobile.ui.screens.ProviderCliUpdatesReadOnlySection
 import com.agentflow.mobile.ui.screens.RegisteredHostsCard
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
@@ -208,6 +220,8 @@ import com.agentflow.mobile.viewmodel.HomeViewModel
 import com.agentflow.mobile.viewmodel.NotificationsViewModel
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
 import com.agentflow.mobile.viewmodel.PmWorkTasksUiState
+import com.agentflow.mobile.viewmodel.PmWorkTasksViewModel
+import com.agentflow.mobile.viewmodel.ProjectSessionSubagentActions
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
@@ -2715,6 +2729,7 @@ class AndroidWiringServerTest : WiringServerCase() {
     }
 
     @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun sideChatCreatesReadOnlyChildWithoutParentTurnAndBlocksNested() {
         val workDir = File(root, "side-chat-work").apply { mkdirs() }
         val projectId = call(
@@ -2757,12 +2772,63 @@ class AndroidWiringServerTest : WiringServerCase() {
         assertTrue(liveWorkTasks.tasks.isEmpty())
         val liveBatches = runBlocking { device.swarmBatches.listBatches(projectId).getOrThrow() }
         assertTrue(liveBatches.isEmpty())
+        val resumableBefore = call("GET", "/api/sessions/resumable").getValue("sessions").jsonArray
+        assertTrue(resumableBefore.none { it.jsonObject.text("id") == pmSessionId })
+        assertEquals("0", sqlite("SELECT COUNT(*) FROM turns WHERE session_id='$pmSessionId';"))
 
-        val readonlyDevice = Device(pairedToken(MobileScope.MOBILE_READONLY), MobileScope.MOBILE_READONLY.wire)
+        val readonlyToken = pairedToken(MobileScope.MOBILE_READONLY)
+        val readonlyDevice = Device(readonlyToken, MobileScope.MOBILE_READONLY.wire)
+        val staleReadonly = Device(readonlyToken, MobileScope.MOBILE_STANDARD.wire)
         val readonlyListed = runBlocking { readonlyDevice.pmWorkTasks.listWorkTasks(pmSessionId).getOrThrow() }
         assertEquals(pmSessionId, readonlyListed.sessionId)
-        val readonlyPause = runBlocking { readonlyDevice.pmWorkTasks.pauseWorkTask(pmSessionId, "slice-blocked") }
-        assertTrue(readonlyPause.isFailure)
+        val localReadonlyContinue = runBlocking {
+            readonlyDevice.pmWorkTasks.continuePmTeam(pmSessionId)
+        }.exceptionOrNull() as PmWorkTasksException
+        assertEquals(403, localReadonlyContinue.httpStatus)
+        val localReadonlyResume = runBlocking {
+            readonlyDevice.pmWorkTasks.resumeWorkTask(pmSessionId, "slice-blocked")
+        }.exceptionOrNull() as PmWorkTasksException
+        assertEquals(403, localReadonlyResume.httpStatus)
+        val localReadonlyRetry = runBlocking {
+            readonlyDevice.swarmBatches.retryBatch(projectId, "batch-4", "abcdef0123456789", listOf("dev"))
+        }.exceptionOrNull() as SwarmPlanException
+        assertEquals(403, localReadonlyRetry.httpStatus)
+        val localReadonlyApprove = runBlocking {
+            readonlyDevice.swarmBatches.approveBatch(projectId, "batch-4", "abcdef0123456789", true)
+        }.exceptionOrNull() as SwarmPlanException
+        assertEquals(403, localReadonlyApprove.httpStatus)
+
+        val serverReadonlyContinue = runBlocking {
+            staleReadonly.pmWorkTasks.continuePmTeam(pmSessionId)
+        }.exceptionOrNull() as PmWorkTasksException
+        assertEquals(403, serverReadonlyContinue.httpStatus)
+        val serverReadonlyResume = runBlocking {
+            staleReadonly.pmWorkTasks.resumeWorkTask(pmSessionId, "slice-blocked")
+        }.exceptionOrNull() as PmWorkTasksException
+        assertEquals(403, serverReadonlyResume.httpStatus)
+        val serverReadonlyRetry = runBlocking {
+            staleReadonly.swarmBatches.retryBatch(projectId, "batch-4", "abcdef0123456789", listOf("dev"))
+        }.exceptionOrNull() as SwarmPlanException
+        assertEquals(403, serverReadonlyRetry.httpStatus)
+        val serverReadonlyApprove = runBlocking {
+            staleReadonly.swarmBatches.approveBatch(projectId, "batch-4", "abcdef0123456789", true)
+        }.exceptionOrNull() as SwarmPlanException
+        assertEquals(403, serverReadonlyApprove.httpStatus)
+        assertTrue(staleReadonly.answered.any { it == "403 /api/sessions/$pmSessionId/resume-recovery" })
+        assertTrue(staleReadonly.answered.any { it == "403 /api/sessions/$pmSessionId/work-tasks/slice-blocked/resume" })
+        assertTrue(staleReadonly.answered.any { it == "403 /api/projects/$projectId/swarm/batches/batch-4/retry" })
+        assertTrue(staleReadonly.answered.any { it == "403 /api/projects/$projectId/swarm/batches/batch-4/approve" })
+
+        val pmVm = PmWorkTasksViewModel(device.pmWorkTasks).apply {
+            bind(
+                host = device.host,
+                parentSessionId = pmSessionId,
+                projectId = projectId,
+                available = true,
+                onPmSession = true,
+            )
+        }
+        await { !pmVm.state.value.isLoading && pmVm.state.value.snapshot != null }
 
         val skillEvidence = WorkTaskSkillEvidence(
             status = WorkTaskSkillDeliveryStatus.DELIVERED,
@@ -2788,12 +2854,20 @@ class AndroidWiringServerTest : WiringServerCase() {
                 ),
             ),
         )
+        val selectiveUnsupportedEvidence = WorkTaskSkillEvidence(
+            status = WorkTaskSkillDeliveryStatus.UNOBSERVABLE,
+            reason = "skill_transport_unsupported",
+            attempt = 1,
+            provider = "provider-b",
+            workerReadConfirmed = false,
+            workerReadStatus = "unobservable",
+        )
         val doneTask = WorkTaskItem(
             id = "slice-copy",
             ref = "copy",
             batchId = "plan-1",
             kind = "ad",
-            title = "광고 문구",
+            title = "광고 문구 /Users/alice/secret.txt",
             status = WorkTaskStatus.DONE,
             rawStatus = "done",
             completion = WorkTaskCompletion.HUMAN_APPROVAL,
@@ -2811,6 +2885,91 @@ class AndroidWiringServerTest : WiringServerCase() {
             ),
             skillEvidence = skillEvidence,
         )
+        val unsupportedMcpTask = WorkTaskItem(
+            id = "slice-mcp-unsupported",
+            ref = "draft",
+            batchId = "plan-1",
+            kind = "ad",
+            title = "외부 초안",
+            status = WorkTaskStatus.NEEDS_REVIEW,
+            rawStatus = "needs_review",
+            reason = "provider_mcp_unsupported",
+            completion = WorkTaskCompletion.HUMAN_APPROVAL,
+            provider = "provider-c",
+            attempt = 1,
+            sessionId = "session-draft",
+        )
+        val selectiveTask = WorkTaskItem(
+            id = "slice-selective",
+            ref = "selective",
+            batchId = "plan-1",
+            kind = "ad",
+            title = "선택형 확인",
+            status = WorkTaskStatus.NEEDS_REVIEW,
+            rawStatus = "needs_review",
+            reason = "result",
+            completion = WorkTaskCompletion.HUMAN_APPROVAL,
+            provider = "provider-b",
+            attempt = 1,
+            sessionId = "session-selective",
+            team = WorkTaskTeamSummary(
+                state = WorkTaskTeamState.FINISHED,
+                rawState = "finished",
+                usedTokens = 12_000L,
+                limitTokens = 100_000L,
+                usageComplete = true,
+            ),
+            skillEvidence = selectiveUnsupportedEvidence,
+        )
+        val needsReviewStoppedTask = WorkTaskItem(
+            id = "slice-review-stop",
+            ref = "review-stop",
+            batchId = "plan-1",
+            kind = "ad",
+            title = "확인 대기 멈춤",
+            status = WorkTaskStatus.NEEDS_REVIEW,
+            rawStatus = "needs_review",
+            reason = "result",
+            completion = WorkTaskCompletion.HUMAN_APPROVAL,
+            provider = "provider-a",
+            attempt = 1,
+            sessionId = "session-review-stop",
+            canResume = false,
+            team = WorkTaskTeamSummary(
+                state = WorkTaskTeamState.STOPPED,
+                rawState = "stopped",
+                stopReason = WorkTaskTeamStopReason.BUDGET,
+                rawStopReason = "budget",
+                usedTokens = 100_000L,
+                limitTokens = 100_000L,
+                usageComplete = false,
+            ),
+        )
+        val waitingStoppedTask = WorkTaskItem(
+            id = "slice-wait-stop",
+            ref = "wait-stop",
+            batchId = "plan-1",
+            kind = "ad",
+            title = "선행 작업 대기 멈춤",
+            status = WorkTaskStatus.WAITING,
+            rawStatus = "waiting",
+            reason = "dependency",
+            waitingFor = persistentListOf(WorkTaskWaitingFor(ref = "copy", title = "광고 문구")),
+            completion = WorkTaskCompletion.HUMAN_APPROVAL,
+            provider = "provider-a",
+            attempt = 1,
+            sessionId = "session-wait-stop",
+            canResume = false,
+            team = WorkTaskTeamSummary(
+                state = WorkTaskTeamState.STOPPED,
+                rawState = "stopped",
+                stopReason = WorkTaskTeamStopReason.TIMEOUT,
+                rawStopReason = "timeout",
+                usedTokens = 50_000L,
+                limitTokens = 100_000L,
+                usageComplete = true,
+            ),
+        )
         val blockedTask = WorkTaskItem(
             id = "slice-blocked",
             ref = "dev",
@@ -2823,9 +2982,25 @@ class AndroidWiringServerTest : WiringServerCase() {
             completion = WorkTaskCompletion.CHECKS,
             provider = "provider-a",
             unblock = WorkTaskUnblockTarget.PROJECT_PERMISSION,
-            unobserved = persistentListOf("children", "changedFiles"),
+            unobserved = persistentListOf("todo", "children", "changedFiles"),
         )
-        val batch4Snapshot = liveWorkTasks.copy(
+        val zeroTasksPmSnapshot = liveWorkTasks.copy(
+            pm = WorkTaskPmSummary(
+                answerCount = 0,
+                children = WorkTaskChildrenCounts(blocked = 1, unconfirmed = 1),
+                team = WorkTaskTeamSummary(
+                    state = WorkTaskTeamState.STOPPED,
+                    rawState = "stopped",
+                    stopReason = WorkTaskTeamStopReason.BUDGET,
+                    rawStopReason = "budget",
+                    usedTokens = 1_000_000L,
+                    limitTokens = 1_000_000L,
+                    usageComplete = false,
+                ),
+            ),
+            tasks = persistentListOf(),
+        )
+        val batch4TasksSnapshot = liveWorkTasks.copy(
             pm = WorkTaskPmSummary(
                 answerCount = liveWorkTasks.pm.answerCount,
                 children = WorkTaskChildrenCounts(running = 1, done = 1),
@@ -2837,7 +3012,13 @@ class AndroidWiringServerTest : WiringServerCase() {
                     usageComplete = false,
                 ),
             ),
-            tasks = persistentListOf(doneTask, blockedTask),
+            tasks = persistentListOf(
+                doneTask,
+                unsupportedMcpTask,
+                needsReviewStoppedTask,
+                waitingStoppedTask,
+                blockedTask,
+            ),
         )
         val detailSnapshot = WorkTaskDetailSnapshot(
             task = doneTask,
@@ -2861,7 +3042,19 @@ class AndroidWiringServerTest : WiringServerCase() {
                     status = SubagentStatus.IN_PROGRESS,
                     rawStatus = "in_progress",
                     waiting = SubagentWaitingKind.APPROVAL,
-                    unconfirmed = true,
+                    unconfirmed = false,
+                ),
+            ),
+        )
+        val endedTurnDetailSnapshot = WorkTaskDetailSnapshot(
+            task = selectiveTask,
+            childItems = persistentListOf(
+                WorkTaskChildItem(
+                    id = "mate-ended-unconfirmed",
+                    title = "종료 후 미확인 팀원",
+                    status = SubagentStatus.IN_PROGRESS,
+                    rawStatus = "in_progress",
+                    unconfirmed = false,
                 ),
             ),
         )
@@ -2882,93 +3075,500 @@ class AndroidWiringServerTest : WiringServerCase() {
             warnings = persistentListOf(
                 SwarmPlanWarning(
                     code = "worker_permission",
-                    message = "권한 상한 때문에 자동 작업이 막힐 수 있어요.",
+                    message = "권한 상한 때문에 /Users/alice/repo 자동 작업이 막힐 수 있어요.",
                     unblock = WorkTaskUnblockTarget.PERMISSION_LIMITS,
                 ),
             ),
         )
+        val ssotBatch = SwarmBatch(
+            batchId = "batch-ssot",
+            planSha = "fedcba9876543210",
+            state = SwarmBatchState.PARTIAL_FAILURE,
+            slices = persistentListOf(
+                SwarmSlice(
+                    ref = "s-done",
+                    sliceId = "task-ssot-done",
+                    status = SwarmSliceStatus.UNKNOWN,
+                    task = "이미 완료된 작업",
+                    provider = "provider-a",
+                    model = "model-a",
+                    retryable = true,
+                ),
+                SwarmSlice(
+                    ref = "s-running",
+                    sliceId = "task-ssot-running",
+                    status = SwarmSliceStatus.FAILED,
+                    task = "실행 중 작업",
+                    provider = "provider-a",
+                    model = "model-a",
+                    retryable = true,
+                ),
+                SwarmSlice(
+                    ref = "s-review",
+                    sliceId = "task-ssot-review",
+                    status = SwarmSliceStatus.FAILED,
+                    task = "확인 필요 작업",
+                    provider = "provider-a",
+                    model = "model-a",
+                    retryable = true,
+                ),
+                SwarmSlice(
+                    ref = "s-failed",
+                    sliceId = "task-ssot-failed",
+                    status = SwarmSliceStatus.FAILED,
+                    task = "실패 재시도 대상",
+                    provider = "provider-a",
+                    model = "model-a",
+                    retryable = true,
+                ),
+                SwarmSlice(
+                    ref = "s-unknown",
+                    sliceId = "task-ssot-unknown",
+                    status = SwarmSliceStatus.UNKNOWN,
+                    task = "미확인 슬라이스",
+                    provider = "provider-a",
+                    model = "model-a",
+                    retryable = true,
+                ),
+            ),
+            integration = SwarmBatchIntegration(
+                unknownSliceIds = persistentListOf("task-ssot-done", "task-ssot-unknown"),
+            ),
+        )
+        val ssotTasks = persistentListOf(
+            WorkTaskItem(
+                id = "task-ssot-done",
+                ref = "s-done",
+                batchId = "batch-ssot",
+                kind = "dev",
+                title = "이미 완료된 작업",
+                status = WorkTaskStatus.DONE,
+                rawStatus = "done",
+                runId = "run-1",
+            ),
+            WorkTaskItem(
+                id = "task-ssot-running",
+                ref = "s-running",
+                batchId = "batch-ssot",
+                kind = "dev",
+                title = "실행 중 작업",
+                status = WorkTaskStatus.RUNNING,
+                rawStatus = "running",
+            ),
+            WorkTaskItem(
+                id = "task-ssot-review",
+                ref = "s-review",
+                batchId = "batch-ssot",
+                kind = "ad",
+                title = "확인 필요 작업",
+                status = WorkTaskStatus.NEEDS_REVIEW,
+                rawStatus = "needs_review",
+                canResume = false,
+            ),
+            WorkTaskItem(
+                id = "task-ssot-failed",
+                ref = "s-failed",
+                batchId = "batch-ssot",
+                kind = "dev",
+                title = "실패 재시도 대상",
+                status = WorkTaskStatus.FAILED,
+                rawStatus = "failed",
+                canResume = true,
+            ),
+        )
+        val ssotOnlyReviewBatch = ssotBatch.copy(
+            batchId = "batch-review-only",
+            slices = persistentListOf(
+                SwarmSlice(
+                    ref = "s-review",
+                    sliceId = "task-ssot-review",
+                    status = SwarmSliceStatus.FAILED,
+                    task = "확인 필요 작업",
+                    provider = "provider-a",
+                    model = "model-a",
+                    retryable = true,
+                ),
+            ),
+            integration = SwarmBatchIntegration(),
+        )
         val clickedUnblocks = mutableListOf<WorkTaskUnblockTarget>()
+        val recordedBulkRetries = mutableListOf<Pair<String, List<String>?>>()
+        val recordedTaskResumes = mutableListOf<String>()
+        val evidenceDir = (
+            System.getenv("AF_BATCH4_EVIDENCE_DIR")
+                ?: System.getProperty("af.batch4.evidence.dir")
+                ?: System.getenv("AF_EVIDENCE_DIR")
+                ?: System.getProperty("af.evidence.dir")
+            )
+            ?.takeIf { it.isNotBlank() }
+            ?.let(::File)
+        var darkThemeMode by mutableStateOf(false)
+        var batch4Surface by mutableStateOf("pm_team_zero")
+        var pmCanContinue by mutableStateOf(false)
+        var backBarTask by mutableStateOf(needsReviewStoppedTask)
+        var swarmCanEdit by mutableStateOf(true)
+        var swarmWorkTasksOverride by mutableStateOf(
+            PmWorkTasksUiState(
+                hostId = device.host.id,
+                projectId = projectId,
+                parentSessionId = pmSessionId,
+                available = true,
+                snapshot = liveWorkTasks.copy(tasks = ssotTasks),
+            ),
+        )
+
+        fun captureBatch4Pair(baseName: String) {
+            val outDir = evidenceDir ?: return
+            outDir.mkdirs()
+            listOf(false to "light", true to "dark").forEach { (dark, suffix) ->
+                compose.runOnIdle { darkThemeMode = dark }
+                compose.waitForIdle()
+                val bitmap = compose.runOnIdle {
+                    val views = WindowInspector.getGlobalWindowViews().filter { it.width > 0 && it.height > 0 }
+                    val rootView = views.first()
+                    val rootLoc = IntArray(2)
+                    rootView.getLocationOnScreen(rootLoc)
+                    Bitmap.createBitmap(rootView.width, rootView.height, Bitmap.Config.ARGB_8888).also { bmp ->
+                        val canvas = Canvas(bmp)
+                        views.forEach { view ->
+                            val loc = IntArray(2)
+                            view.getLocationOnScreen(loc)
+                            canvas.save()
+                            canvas.translate((loc[0] - rootLoc[0]).toFloat(), (loc[1] - rootLoc[1]).toFloat())
+                            view.draw(canvas)
+                            canvas.restore()
+                        }
+                    }
+                }
+                FileOutputStream(File(outDir, "$baseName-$suffix.png")).use { out ->
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+            }
+            compose.runOnIdle { darkThemeMode = false }
+            compose.waitForIdle()
+        }
+
         compose.setContent {
-            AgentFlowTheme {
+            val livePmState by pmVm.state.collectAsState()
+            AgentFlowTheme(darkTheme = darkThemeMode) {
                 CompositionLocalProvider(LocalCursorBlinkEnabled provides false) {
-                    Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                        PmWorkTasksListContent(
-                            state = PmWorkTasksUiState(
-                                hostId = device.host.id,
-                                projectId = projectId,
-                                parentSessionId = pmSessionId,
-                                available = true,
-                                snapshot = batch4Snapshot,
-                            ),
-                            activeSessionId = pmSessionId,
-                            showHeader = true,
-                            onSelectFilter = {},
-                            onOpenTask = {},
-                            onUnblock = { clickedUnblocks += it },
-                        )
-                        PmWorkTaskDetailHeaderCard(
-                            task = doneTask,
-                            detail = detailSnapshot,
-                            isPastAttempt = false,
-                            disabledReason = null,
-                            isBusy = false,
-                            actionError = null,
-                            actionNotice = null,
-                            selectedChoiceId = null,
-                            onSelectChoice = { _, _ -> },
-                            onAnswer = { _, _ -> },
-                            onUnblock = { clickedUnblocks += it },
-                        )
-                        SwarmPlanSection(
-                            state = SwarmPlanUiState(
-                                hostId = device.host.id,
-                                projectId = projectId,
-                                canEdit = true,
-                                batches = persistentListOf(batchWithWarningAndBlocked),
-                            ),
-                            canEdit = true,
-                            authExpired = false,
-                            isOffline = false,
-                            estopActive = false,
-                            hostMode = HostMode.NORMAL,
-                            actions = SwarmPlanActions(),
-                            onUnblock = { clickedUnblocks += it },
-                        )
-                        SessionMessageRow(
-                            message = ProjectSessionMessage(
-                                messageId = "notice-team-1",
-                                role = BotChatRole.SYSTEM,
-                                content = "팀 결과가 빠졌을 수 있어요.",
-                                noticeCode = "team_result_missing",
-                                noticeLevel = "warning",
-                            ),
-                            onChoiceSubmit = null,
-                        )
+                    Surface(
+                        modifier = Modifier.fillMaxSize(),
+                        color = AgentFlowTokens.colors.bg,
+                    ) {
+                        key(batch4Surface) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(AgentFlowSpacing.s3u),
+                            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+                        ) {
+                            when (batch4Surface) {
+                                "pm_team_zero" -> {
+                                    PmWorkTasksListContent(
+                                        state = livePmState.copy(
+                                            available = true,
+                                            isLoading = false,
+                                            snapshot = zeroTasksPmSnapshot,
+                                        ),
+                                        activeSessionId = pmSessionId,
+                                        showHeader = true,
+                                        onSelectFilter = {},
+                                        onOpenTask = {},
+                                        canContinueTeam = pmCanContinue,
+                                        continueTeamDisabledReason = if (pmCanContinue) null else "보기만 권한에서는 처리할 수 없습니다.",
+                                        onContinueTeam = {
+                                            pmVm.continuePmTeam(
+                                                offline = false,
+                                                estopActive = false,
+                                                hostMode = HostMode.NORMAL,
+                                            )
+                                        },
+                                    )
+                                    PmTeamSummaryStrip(
+                                        team = null,
+                                        children = null,
+                                        isChildrenUnobserved = true,
+                                        title = "미관찰 팀 상태",
+                                        testTag = "pm-team-unobserved-strip",
+                                    )
+                                    PmTeamSummaryStrip(
+                                        team = WorkTaskTeamSummary(
+                                            state = WorkTaskTeamState.UNKNOWN,
+                                            rawState = "future_state",
+                                            stopReason = null,
+                                            rawStopReason = "future_stop_reason",
+                                            usedTokens = 250L,
+                                            limitTokens = 1_000L,
+                                            usageComplete = true,
+                                        ),
+                                        children = null,
+                                        isChildrenUnobserved = false,
+                                        title = "미지 팀 상태",
+                                        testTag = "pm-team-unknown-strip",
+                                    )
+                                }
+                                "pm_tasks_continue" -> {
+                                    PmWorkTasksBackBar(
+                                        task = backBarTask,
+                                        isPastAttempt = false,
+                                        newPmAnswerCount = 0,
+                                        canPause = false,
+                                        canResume = true,
+                                        isBusy = false,
+                                        onBackToPm = {},
+                                        onPause = {},
+                                        onResume = {},
+                                    )
+                                    PmWorkTasksListContent(
+                                        state = PmWorkTasksUiState(
+                                            hostId = device.host.id,
+                                            projectId = projectId,
+                                            parentSessionId = pmSessionId,
+                                            available = true,
+                                            snapshot = batch4TasksSnapshot,
+                                        ),
+                                        activeSessionId = pmSessionId,
+                                        showHeader = true,
+                                        onSelectFilter = {},
+                                        onOpenTask = {},
+                                        onUnblock = { clickedUnblocks += it },
+                                        canMutateTasks = true,
+                                        onResumeTask = { recordedTaskResumes += it.id },
+                                    )
+                                }
+                                "pm_detail_skill_team" -> {
+                                    PmWorkTaskDetailHeaderCard(
+                                        task = doneTask,
+                                        detail = detailSnapshot,
+                                        isPastAttempt = false,
+                                        disabledReason = null,
+                                        isBusy = false,
+                                        actionError = null,
+                                        actionNotice = null,
+                                        selectedChoiceId = null,
+                                        onSelectChoice = { _, _ -> },
+                                        onAnswer = { _, _ -> },
+                                        onUnblock = { clickedUnblocks += it },
+                                    )
+                                    PmWorkTaskDetailHeaderCard(
+                                        task = selectiveTask,
+                                        detail = endedTurnDetailSnapshot,
+                                        isPastAttempt = false,
+                                        disabledReason = null,
+                                        isBusy = false,
+                                        actionError = null,
+                                        actionNotice = null,
+                                        selectedChoiceId = null,
+                                        onSelectChoice = { _, _ -> },
+                                        onAnswer = { _, _ -> },
+                                    )
+                                    ProjectSubagentsSection(
+                                        state = SubagentUiState(
+                                            items = persistentListOf(
+                                                SubagentItem(
+                                                    itemId = "sub-ended-1",
+                                                    sessionId = pmSessionId,
+                                                    childThreadId = "child-ended-1",
+                                                    title = "종료 턴 미확인 하위 작업",
+                                                    status = SubagentStatus.IN_PROGRESS,
+                                                    unconfirmed = false,
+                                                    controllable = true,
+                                                    controlId = "ctrl-ended-1",
+                                                ),
+                                            ),
+                                        ),
+                                        canWrite = true,
+                                        isOffline = false,
+                                        authExpired = false,
+                                        isArchived = false,
+                                        actions = ProjectSessionSubagentActions(),
+                                        parentTurnActive = false,
+                                    )
+                                }
+                                "swarm_ssot_warnings" -> {
+                                    SwarmPlanSection(
+                                        state = SwarmPlanUiState(
+                                            hostId = device.host.id,
+                                            projectId = projectId,
+                                            canEdit = swarmCanEdit,
+                                            batches = persistentListOf(
+                                                batchWithWarningAndBlocked,
+                                                ssotBatch,
+                                                ssotOnlyReviewBatch,
+                                            ),
+                                        ),
+                                        canEdit = swarmCanEdit,
+                                        authExpired = false,
+                                        isOffline = false,
+                                        estopActive = false,
+                                        hostMode = HostMode.NORMAL,
+                                        actions = SwarmPlanActions(
+                                            onRetry = { batch, refs ->
+                                                recordedBulkRetries += batch.batchId to refs
+                                            },
+                                        ),
+                                        onUnblock = { clickedUnblocks += it },
+                                        workTasksState = swarmWorkTasksOverride,
+                                        onResumeWorkTask = { recordedTaskResumes += it.id },
+                                    )
+                                    SessionMessageRow(
+                                        message = ProjectSessionMessage(
+                                            messageId = "notice-team-1",
+                                            role = BotChatRole.SYSTEM,
+                                            content = "팀 결과가 빠졌을 수 있어요.",
+                                            noticeCode = "team_result_missing",
+                                            noticeLevel = "warning",
+                                        ),
+                                        onChoiceSubmit = null,
+                                    )
+                                }
+                            }
+                        }
+                        }
                     }
                 }
             }
         }
+
+        compose.onNodeWithTag("pm-team-summary").assertIsDisplayed()
+        compose.onNodeWithText("개별 작업 목록 없이 PM 팀이 동작하고 있습니다.").assertIsDisplayed()
+        compose.onNodeWithTag("pm-team-continue-btn").assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithTag("pm-team-continue-reason").assertIsDisplayed()
+        compose.onNode(hasTestTag("pm-team-unobserved-strip-state") and hasText("확인할 수 없음")).assertIsDisplayed()
+        compose.onNodeWithText("팀원 확인할 수 없음").assertIsDisplayed()
+        compose.onNode(hasTestTag("pm-team-unknown-strip-state") and hasText("확인할 수 없음")).assertIsDisplayed()
+        compose.onAllNodesWithText("future_stop_reason", substring = true).assertCountEquals(0)
+        compose.runOnIdle { pmCanContinue = true }
+        compose.waitForIdle()
+        captureBatch4Pair("batch4-pm-team-zero-tasks")
+        compose.onNodeWithTag("pm-team-continue-btn").assertIsEnabled().performClick()
+        await {
+            device.answered.any { it == "200 /api/sessions/$pmSessionId/resume-recovery" } &&
+                sqlite("SELECT COUNT(*) FROM turns WHERE session_id='$pmSessionId';") == "1"
+        }
+
+        compose.runOnIdle { batch4Surface = "pm_tasks_continue" }
+        compose.waitForIdle()
+        captureBatch4Pair("batch4-pm-tasks-continue-reasons")
         compose.onNodeWithTag("pm-results-summary-card").performScrollTo().assertIsDisplayed()
         compose.onNodeWithTag("pm-results-overall-gate").performScrollTo().assertIsDisplayed()
-        compose.onNodeWithTag("pm-team-summary").performScrollTo().assertIsDisplayed()
         compose.onAllNodesWithText("약 4,200 / 1,000,000 tok", substring = true)[0].performScrollTo().assertIsDisplayed()
-        compose.onNode(hasTestTag("pm-work-task-status-slice-blocked") and hasText("막힘")).performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithText("/Users/alice", substring = true).assertCountEquals(0)
+        compose.onNodeWithText("[경로 숨김]", substring = true).performScrollTo().assertIsDisplayed()
+        compose.onNode(
+            hasTestTag("pm-result-submit-support-slice-copy") and hasText("제출 지원"),
+            useUnmergedTree = true,
+        ).assertIsDisplayed()
+        compose.onNode(
+            hasTestTag("pm-result-submit-support-slice-mcp-unsupported") and hasText("결과 제출 불가"),
+            useUnmergedTree = true,
+        ).assertIsDisplayed()
+        compose.onNodeWithTag("work-task-session-continue").performScrollTo().assertIsNotEnabled()
+        compose.onNode(hasTestTag("work-task-session-continue-reason") and hasText("먼저 확인 요청에 답해야 이어 할 수 있어요")).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("pm-work-task-continue-slice-review-stop").performScrollTo().assertIsNotEnabled()
+        compose.onNode(
+            hasTestTag("pm-work-task-continue-reason-slice-review-stop") and hasText("먼저 확인 요청에 답해야 이어 할 수 있어요"),
+            useUnmergedTree = true,
+        ).assertIsDisplayed()
+        compose.onNodeWithTag("pm-work-task-continue-slice-wait-stop").performScrollTo().assertIsNotEnabled()
+        compose.onNode(
+            hasTestTag("pm-work-task-continue-reason-slice-wait-stop") and hasText("선행 작업이 끝난 뒤 이어 할 수 있어요"),
+            useUnmergedTree = true,
+        ).assertIsDisplayed()
+        compose.onNodeWithTag("pm-work-task-row-slice-blocked").performScrollTo().assertIsDisplayed()
+        compose.onNode(
+            hasTestTag("pm-work-task-status-slice-blocked") and hasText("막힘"),
+            useUnmergedTree = true,
+        ).assertIsDisplayed()
+        compose.onNodeWithText("할 일 확인할 수 없음", substring = true, useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithTag("pm-unblock-project_permission").performScrollTo().performClick()
+        compose.runOnIdle { backBarTask = waitingStoppedTask }
+        compose.waitForIdle()
+        compose.onNode(hasTestTag("work-task-session-continue-reason") and hasText("선행 작업이 끝난 뒤 이어 할 수 있어요")).performScrollTo().assertIsDisplayed()
+
+        compose.runOnIdle { batch4Surface = "pm_detail_skill_team" }
+        compose.waitForIdle()
+        captureBatch4Pair("batch4-pm-detail-skill-team")
         compose.onNodeWithTag("pm-result-evidence-slice-copy").performScrollTo().assertIsDisplayed()
         compose.onNodeWithTag("pm-result-skill-evidence-slice-copy").performScrollTo().assertIsDisplayed()
         compose.onAllNodesWithText("전달 확인")[0].performScrollTo().assertIsDisplayed()
-        compose.onAllNodesWithText("읽음 미확인")[0].performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithTag("pm-skill-read-unconfirmed")[0].performScrollTo().assertIsDisplayed()
         compose.onAllNodesWithText("pdf-guide")[0].performScrollTo().assertIsDisplayed()
         compose.onNodeWithTag("pm-task-team-slice-copy").performScrollTo().assertIsDisplayed()
         compose.onNodeWithTag("pm-task-child-mate-lead").performScrollTo().assertIsDisplayed()
         compose.onAllNodesWithText("감독")[0].performScrollTo().assertIsDisplayed()
-        compose.onNodeWithTag("pm-task-child-mate-visit").performScrollTo().assertIsDisplayed()
-        compose.onAllNodesWithText("승인 대기")[0].performScrollTo().assertIsDisplayed()
+        compose.onNode(hasTestTag("pm-task-child-status-mate-visit") and hasText("승인 대기")).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("pm-skill-selective-unsupported").performScrollTo().assertIsDisplayed()
+        compose.onNode(hasTestTag("pm-task-child-status-mate-ended-unconfirmed") and hasText("확인할 수 없음")).performScrollTo().assertIsDisplayed()
+        compose.onNode(hasTestTag("subagent_status_sub-ended-1") and hasText("확인할 수 없음")).performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithTag("subagent_stop_btn_sub-ended-1").assertCountEquals(0)
+        compose.onAllNodesWithText("시작하는 중", substring = true).assertCountEquals(0)
+
+        compose.runOnIdle { batch4Surface = "swarm_ssot_warnings" }
+        compose.waitForIdle()
+        captureBatch4Pair("batch4-swarm-ssot-warnings")
         compose.onNodeWithTag("swarm-batch-warning-worker_permission").performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithText("/Users/alice", substring = true).assertCountEquals(0)
         compose.onNodeWithTag("pm-unblock-permission_limits").performScrollTo().performClick()
         compose.onNodeWithTag("swarm-slice-blocked-dev").performScrollTo().assertIsDisplayed()
         compose.onNodeWithTag("swarm-plan-approve-batch-4").performScrollTo().assertIsNotEnabled()
+        compose.onNode(hasTestTag("swarm-slice-status-s-done") and hasText("완료")).performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithTag("swarm-slice-unknown-hint-s-done").assertCountEquals(0)
+        compose.onAllNodesWithTag("swarm-slice-retry-s-done").assertCountEquals(0)
+        compose.onNode(hasTestTag("swarm-slice-status-s-running") and hasText("진행 중")).performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithTag("swarm-slice-retry-s-running").assertCountEquals(0)
+        compose.onAllNodesWithTag("swarm-slice-retry-s-review").assertCountEquals(0)
+        compose.onAllNodesWithTag("swarm-plan-retry-batch-review-only").assertCountEquals(0)
+        compose.onNodeWithTag("swarm-slice-unknown-hint-s-unknown").performScrollTo().assertIsDisplayed()
+        compose.onNode(hasTestTag("swarm-batch-unknown-count-batch-ssot") and hasText("1건", substring = true)).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("swarm-slice-retry-s-failed").performScrollTo().assertIsEnabled().performClick()
+        assertEquals(listOf("task-ssot-failed"), recordedTaskResumes)
+        compose.onNodeWithTag("swarm-plan-retry-batch-ssot").performScrollTo().assertIsEnabled().performClick()
+        assertEquals(listOf("batch-ssot" to listOf("s-failed")), recordedBulkRetries)
         compose.onNodeWithTag("session-notice-team_result_missing").performScrollTo().assertIsDisplayed()
+
+        compose.runOnIdle {
+            swarmWorkTasksOverride = PmWorkTasksUiState(
+                hostId = device.host.id,
+                projectId = projectId,
+                parentSessionId = pmSessionId,
+                available = true,
+                isLoading = true,
+                snapshot = null,
+            )
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("swarm-plan-retry-batch-ssot").performScrollTo().assertIsNotEnabled()
+        compose.runOnIdle {
+            swarmWorkTasksOverride = PmWorkTasksUiState(
+                hostId = device.host.id,
+                projectId = projectId,
+                parentSessionId = pmSessionId,
+                available = true,
+                isLoading = false,
+                snapshot = null,
+                loadError = "정본 조회 실패",
+            )
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("swarm-work-tasks-load-error").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("swarm-plan-retry-batch-ssot").performScrollTo().assertIsNotEnabled()
+        compose.runOnIdle {
+            swarmWorkTasksOverride = PmWorkTasksUiState(
+                hostId = device.host.id,
+                projectId = projectId,
+                parentSessionId = pmSessionId,
+                available = true,
+                snapshot = liveWorkTasks.copy(tasks = ssotTasks),
+            )
+            swarmCanEdit = false
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("swarm-plan-blocked-note").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("swarm-plan-retry-batch-ssot").performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithTag("swarm-slice-retry-s-failed").performScrollTo().assertIsNotEnabled()
         assertEquals(
             listOf(WorkTaskUnblockTarget.PROJECT_PERMISSION, WorkTaskUnblockTarget.PERMISSION_LIMITS),
             clickedUnblocks,

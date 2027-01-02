@@ -173,6 +173,7 @@ import com.agentflow.mobile.viewmodel.WorkTaskSessionLock
 import com.agentflow.mobile.viewmodel.canMutateWorkTask
 import com.agentflow.mobile.viewmodel.resolveWorkTaskActionDisabledReason
 import com.agentflow.mobile.viewmodel.resolveWorkTaskSessionLock
+import com.agentflow.mobile.ui.screens.PmTeamSummaryStrip
 import com.agentflow.mobile.ui.screens.PmWorkTaskDetailHeaderCard
 import com.agentflow.mobile.ui.screens.PmWorkTasksBackBar
 import com.agentflow.mobile.ui.screens.PmWorkTasksMobileTriggerLine
@@ -2248,6 +2249,34 @@ fun AgentFlowAppShell(
                             isPastAttempt = isPastAttemptView,
                             isTaskArchived = sessionArchived,
                         )
+                        val canMutateWorkTasksNow = allowEdit &&
+                            sessionSynced &&
+                            !sessionOffline &&
+                            !homeState.authExpired &&
+                            !estopActiveNow &&
+                            effectiveHostMode == com.agentflow.mobile.core.model.HostMode.NORMAL &&
+                            !isPastAttemptView &&
+                            !sessionArchived
+                        val onContinuePmTeamNow: () -> Unit = {
+                            pmWorkTasksViewModel.continuePmTeam(
+                                offline = sessionOffline,
+                                estopActive = estopActiveNow,
+                                hostMode = effectiveHostMode,
+                                isSessionArchived = sessionArchived,
+                                onContinued = {
+                                    projectSessionViewModel.refresh()
+                                    homeViewModel.refresh()
+                                },
+                            )
+                        }
+                        val onResumeWorkTaskNow: (com.agentflow.mobile.core.model.WorkTaskItem) -> Unit = { task ->
+                            pmWorkTasksViewModel.resumeTask(
+                                taskId = task.id,
+                                offline = sessionOffline,
+                                estopActive = estopActiveNow,
+                                hostMode = effectiveHostMode,
+                            )
+                        }
                         val workTaskComposerPlaceholder = when {
                             isPastAttemptView -> null
                             currentTaskForView != null -> "${currentTaskForView.title} 담당에게 메시지"
@@ -2341,6 +2370,7 @@ fun AgentFlowAppShell(
                                                 )
                                             }
                                         },
+                                        continueDisabledReason = workTaskDisabledReason,
                                     )
                                 }
                             } else {
@@ -2403,6 +2433,12 @@ fun AgentFlowAppShell(
                                         onOpenTask = openWorkTask,
                                         onRetry = pmWorkTasksViewModel::refresh,
                                         onUnblock = onWorkTaskUnblock,
+                                        canContinueTeam = canMutateWorkTasksNow,
+                                        continueTeamDisabledReason = workTaskDisabledReason,
+                                        onContinueTeam = onContinuePmTeamNow,
+                                        canMutateTasks = canMutateWorkTasksNow,
+                                        taskActionDisabledReason = workTaskDisabledReason,
+                                        onResumeTask = onResumeWorkTaskNow,
                                     )
                                 }
                             } else {
@@ -2410,12 +2446,34 @@ fun AgentFlowAppShell(
                             },
                             pmWorkTasksAboveComposerSlot = if (hasWorkTasksPanel) {
                                 {
-                                    PmWorkTasksMobileTriggerLine(
-                                        taskCount = pmWorkTasksState.tasks.size,
-                                        onClick = { showWorkTasksSheet = true },
-                                        loadFailed = hasWorkTasksError,
-                                        pmSummary = pmWorkTasksState.snapshot?.pm,
-                                    )
+                                    val pmSummaryNow = pmWorkTasksState.snapshot?.pm
+                                    if (pmWorkTasksState.tasks.isEmpty() &&
+                                        !hasWorkTasksError &&
+                                        pmSummaryNow != null &&
+                                        pmSummaryNow.hasTeamInfo
+                                    ) {
+                                        PmTeamSummaryStrip(
+                                            team = pmSummaryNow.team,
+                                            children = pmSummaryNow.children,
+                                            isChildrenUnobserved = pmSummaryNow.isChildrenUnobserved,
+                                            canContinueTeam = canMutateWorkTasksNow,
+                                            isContinuingTeam = pmWorkTasksState.isContinuingPmTeam,
+                                            continueDisabledReason = workTaskDisabledReason,
+                                            continueError = pmWorkTasksState.pmTeamContinueError,
+                                            onContinueTeam = onContinuePmTeamNow,
+                                            modifier = Modifier.padding(
+                                                horizontal = AgentFlowSpacing.s3u,
+                                                vertical = AgentFlowSpacing.s1_5u,
+                                            ),
+                                        )
+                                    } else {
+                                        PmWorkTasksMobileTriggerLine(
+                                            taskCount = pmWorkTasksState.tasks.size,
+                                            onClick = { showWorkTasksSheet = true },
+                                            loadFailed = hasWorkTasksError,
+                                            pmSummary = pmSummaryNow,
+                                        )
+                                    }
                                 }
                             } else {
                                 null
@@ -2568,6 +2626,24 @@ fun AgentFlowAppShell(
                                 swarmPlanState.projectId == pmSessionProjectId
                             ) {
                                 {
+                                    val activeWorkTasksForSwarm = if (workTasksParentSessionId != null && workTasksAvailable) {
+                                        if (pmWorkTasksState.parentSessionId == workTasksParentSessionId &&
+                                            pmWorkTasksState.projectId == pmSessionProjectId &&
+                                            pmWorkTasksState.available
+                                        ) {
+                                            pmWorkTasksState
+                                        } else {
+                                            com.agentflow.mobile.viewmodel.PmWorkTasksUiState(
+                                                hostId = homeState.activeHost?.id,
+                                                projectId = pmSessionProjectId,
+                                                parentSessionId = workTasksParentSessionId,
+                                                available = true,
+                                                isLoading = true,
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    }
                                     SwarmPlanSection(
                                         state = swarmPlanState,
                                         canEdit = allowEdit && sessionSynced,
@@ -2580,10 +2656,27 @@ fun AgentFlowAppShell(
                                             onApprove = swarmPlanViewModel::approve,
                                             onReject = swarmPlanViewModel::reject,
                                             onRevise = swarmPlanViewModel::revise,
-                                            onRetry = swarmPlanViewModel::retry,
+                                            onRetry = { batch, refs ->
+                                                swarmPlanViewModel.retry(
+                                                    batch = batch,
+                                                    sliceRefs = refs,
+                                                    sharedTasks = activeWorkTasksForSwarm?.snapshot?.tasks,
+                                                )
+                                            },
                                             onDismissBatchMessage = swarmPlanViewModel::dismissBatchMessage,
                                         ),
                                         onUnblock = onWorkTaskUnblock,
+                                        workTasksState = activeWorkTasksForSwarm,
+                                        onRefreshWorkTasks = if (activeWorkTasksForSwarm != null) {
+                                            pmWorkTasksViewModel::refresh
+                                        } else {
+                                            null
+                                        },
+                                        onResumeWorkTask = if (activeWorkTasksForSwarm != null) {
+                                            onResumeWorkTaskNow
+                                        } else {
+                                            null
+                                        },
                                     )
                                 }
                             } else {
@@ -2772,6 +2865,12 @@ fun AgentFlowAppShell(
                                 onOpenTask = openWorkTask,
                                 onRetry = pmWorkTasksViewModel::refresh,
                                 onUnblock = onWorkTaskUnblock,
+                                canContinueTeam = canMutateWorkTasksNow,
+                                continueTeamDisabledReason = workTaskDisabledReason,
+                                onContinueTeam = onContinuePmTeamNow,
+                                canMutateTasks = canMutateWorkTasksNow,
+                                taskActionDisabledReason = workTaskDisabledReason,
+                                onResumeTask = onResumeWorkTaskNow,
                             )
                         }
                         val previewTask = previewTaskId?.let { id ->

@@ -74,6 +74,8 @@ data class PmWorkTasksUiState(
     val detailError: String? = null,
     val actionError: String? = null,
     val actionNotice: String? = null,
+    val isContinuingPmTeam: Boolean = false,
+    val pmTeamContinueError: String? = null,
 ) {
     val tasks: ImmutableList<WorkTaskItem>
         get() = snapshot?.tasks ?: persistentListOf()
@@ -337,7 +339,7 @@ class PmWorkTasksViewModel @Inject constructor(
     }
 
     fun dismissActionMessages() {
-        _state.update { it.copy(actionError = null, actionNotice = null) }
+        _state.update { it.copy(actionError = null, actionNotice = null, pmTeamContinueError = null) }
     }
 
     fun selectChoice(requestId: String, optionId: String) {
@@ -590,6 +592,64 @@ class PmWorkTasksViewModel @Inject constructor(
 
     fun resumeTask(taskId: String, offline: Boolean, estopActive: Boolean, hostMode: HostMode) {
         mutateTaskPause(taskId, pause = false, offline = offline, estopActive = estopActive, hostMode = hostMode)
+    }
+
+    fun continuePmTeam(
+        offline: Boolean,
+        estopActive: Boolean,
+        hostMode: HostMode,
+        isSessionArchived: Boolean = false,
+        onContinued: (() -> Unit)? = null,
+    ) {
+        val host = boundHost ?: return
+        val parent = boundParentSessionId ?: return
+        val project = boundProjectId ?: return
+        val current = _state.value
+        if (current.isContinuingPmTeam ||
+            offline ||
+            estopActive ||
+            isSessionArchived ||
+            hostMode != HostMode.NORMAL ||
+            sessionExpiry.isExpired(host) ||
+            !MobileScope.isMobileOwner(host.scope)
+        ) {
+            return
+        }
+        val ctxGen = contextGeneration
+        _state.update {
+            it.copy(
+                isContinuingPmTeam = true,
+                pmTeamContinueError = null,
+                actionError = null,
+                actionNotice = null,
+            )
+        }
+        viewModelScope.launch {
+            val result = repository.continuePmTeam(parent)
+            if (!isSameContext(host, parent, project, ctxGen)) return@launch
+            result.onSuccess {
+                _state.update { state ->
+                    state.copy(
+                        isContinuingPmTeam = false,
+                        pmTeamContinueError = null,
+                        actionNotice = "팀 작업을 이어서 시작했습니다.",
+                    )
+                }
+                refresh()
+                onContinued?.invoke()
+            }.onFailure { error ->
+                if (error is UnauthorizedSessionException) {
+                    clearForAuthExpiry(error.message)
+                    return@onFailure
+                }
+                _state.update { state ->
+                    state.copy(
+                        isContinuingPmTeam = false,
+                        pmTeamContinueError = userMessageForError(error),
+                    )
+                }
+            }
+        }
     }
 
     private fun mutateTaskPause(

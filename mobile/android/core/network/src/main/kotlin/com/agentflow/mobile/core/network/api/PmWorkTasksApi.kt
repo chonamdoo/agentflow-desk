@@ -1,6 +1,7 @@
 package com.agentflow.mobile.core.network.api
 
 import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
+import com.agentflow.mobile.core.network.dto.ResumeRecoveryResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDto
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import kotlinx.serialization.Serializable
@@ -222,4 +223,11 @@ interface PmWorkTasksApi {
         @Body body: EmptyJsonBodyDto = EmptyJsonBodyDto(),
         @Tag binding: HostBinding? = null,
     ): Response<WorkTaskMutationResponseDto>
+
+    @POST("/api/sessions/{sessionId}/resume-recovery")
+    suspend fun continuePmTeam(
+        @Path("sessionId") sessionId: String,
+        @Body body: EmptyJsonBodyDto = EmptyJsonBodyDto(),
+        @Tag binding: HostBinding? = null,
+    ): Response<ResumeRecoveryResponseDto>
 }

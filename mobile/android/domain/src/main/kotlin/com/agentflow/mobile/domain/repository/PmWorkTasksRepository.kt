@@ -1,6 +1,7 @@
 package com.agentflow.mobile.domain.repository
 
 import com.agentflow.mobile.core.model.EnsureProjectPmResult
+import com.agentflow.mobile.core.model.PmTeamContinueReceipt
 import com.agentflow.mobile.core.model.WorkTaskAnswer
 import com.agentflow.mobile.core.model.WorkTaskAnswerReceipt
 import com.agentflow.mobile.core.model.WorkTaskDetailSnapshot
@@ -32,4 +33,8 @@ interface PmWorkTasksRepository {
         requestId: String,
         answer: WorkTaskAnswer,
     ): Result<WorkTaskAnswerReceipt>
+
+    suspend fun continuePmTeam(
+        sessionId: String,
+    ): Result<PmTeamContinueReceipt>
 }

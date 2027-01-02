@@ -55,8 +55,16 @@ import com.agentflow.mobile.core.model.SwarmBatch
 import com.agentflow.mobile.core.model.SwarmBatchState
 import com.agentflow.mobile.core.model.SwarmSlice
 import com.agentflow.mobile.core.model.SwarmSlicePatch
+import com.agentflow.mobile.core.model.WorkTaskItem
 import com.agentflow.mobile.core.model.WorkTaskUnblockTarget
+import com.agentflow.mobile.core.model.effectiveKnownFailedRetryRefs
+import com.agentflow.mobile.core.model.effectiveUnknownSwarmSliceCount
+import com.agentflow.mobile.core.model.isEffectiveUnknownSwarmSlice
+import com.agentflow.mobile.core.model.isSwarmSliceRetryAllowed
+import com.agentflow.mobile.core.model.matchWorkTaskForSlice
+import com.agentflow.mobile.core.model.sanitizeWorkTaskEvidenceText
 import com.agentflow.mobile.ui.components.hidesScrollToEnd
+import com.agentflow.mobile.viewmodel.PmWorkTasksUiState
 import com.agentflow.mobile.viewmodel.SwarmPlanActions
 import com.agentflow.mobile.viewmodel.SwarmPlanUiState
 
@@ -163,8 +171,18 @@ internal fun SwarmPlanSection(
     actions: SwarmPlanActions,
     modifier: Modifier = Modifier,
     onUnblock: ((WorkTaskUnblockTarget) -> Unit)? = null,
+    workTasksState: PmWorkTasksUiState? = null,
+    onRefreshWorkTasks: (() -> Unit)? = null,
+    onResumeWorkTask: ((WorkTaskItem) -> Unit)? = null,
 ) {
-    if (state.batches.isEmpty() && state.loadError == null && !state.isLoading) {
+    val activeWorkTasks = workTasksState?.takeIf { it.available }
+    val sharedTasks = activeWorkTasks?.snapshot?.tasks
+    val workTasksPending = activeWorkTasks != null &&
+        (activeWorkTasks.isLoading || (activeWorkTasks.snapshot == null && activeWorkTasks.loadError == null))
+    val workTasksLoadFailed = activeWorkTasks != null && activeWorkTasks.loadError != null
+    val workTasksBusy = activeWorkTasks != null && activeWorkTasks.inFlightTaskIds.isNotEmpty()
+    val workTasksLocked = workTasksPending || workTasksLoadFailed || workTasksBusy
+    if (state.batches.isEmpty() && state.loadError == null && !state.isLoading && !workTasksLoadFailed) {
         return
     }
     val tokens = AgentFlowTokens.colors
@@ -343,8 +361,11 @@ internal fun SwarmPlanSection(
             )
             SecondaryActionButton(
                 label = "새로고침",
-                onClick = actions.onRefresh,
-                enabled = !state.isLoading && !authExpired,
+                onClick = {
+                    actions.onRefresh()
+                    onRefreshWorkTasks?.invoke()
+                },
+                enabled = !state.isLoading && !workTasksPending && !authExpired,
                 modifier = Modifier.testTag("swarm-plan-refresh"),
             )
         }
@@ -357,6 +378,17 @@ internal fun SwarmPlanSection(
                 onAction = if (authExpired) null else actions.onRefresh,
                 isError = true,
                 modifier = Modifier.testTag("swarm-plan-load-error"),
+            )
+        }
+
+        if (workTasksLoadFailed) {
+            NaraNote(
+                title = "작업 목록 정본을 불러오지 못했어요",
+                reason = "작업 목록 정본을 불러오지 못해 스웜 실행·재시도를 잠갔어요. 새로고침 후 다시 확인하세요.",
+                actionLabel = if (authExpired || onRefreshWorkTasks == null) null else "다시 시도",
+                onAction = if (authExpired) null else onRefreshWorkTasks,
+                isError = true,
+                modifier = Modifier.testTag("swarm-work-tasks-load-error"),
             )
         }
 
@@ -380,13 +412,27 @@ internal fun SwarmPlanSection(
         state.batches.forEach { batch ->
             val inFlight = batch.batchId in state.inFlightBatchIds
             val compositionsReady = displayedCompositionKeys[batch.compositionKey] == true
+            val bulkRetryRefs = if (batch.canApproveOrReviseOrReject) {
+                emptyList()
+            } else {
+                effectiveKnownFailedRetryRefs(batch, sharedTasks)
+            }
+            val unknownCount = if (batch.canApproveOrReviseOrReject) {
+                0
+            } else {
+                effectiveUnknownSwarmSliceCount(batch, sharedTasks)
+            }
             SwarmPlanCard(
                 batch = batch,
-                inFlight = inFlight,
-                canApproveOrReviseOrRetry = canMutateNormal && !inFlight,
-                canReject = canReject && !inFlight,
+                sharedTasks = sharedTasks,
+                bulkRetryRefs = bulkRetryRefs,
+                unknownCount = unknownCount,
+                inFlight = inFlight || workTasksBusy,
+                canApproveOrReviseOrRetry = canMutateNormal && !inFlight && !workTasksLocked,
+                canReject = canReject && !inFlight && !workTasksLocked,
                 errorMessage = state.batchErrors[batch.batchId],
                 noticeMessage = state.batchNotices[batch.batchId],
+                hasWorkTaskResume = onResumeWorkTask != null,
                 onCompositionsDisplayed = {
                     displayedCompositionKeys[batch.compositionKey] = true
                 },
@@ -401,9 +447,21 @@ internal fun SwarmPlanSection(
                 onEdit = { editingBatch = batch },
                 onReject = { openRejectConfirm(batch) },
                 onRetry = {
-                    val refs = batch.retryableSliceRefs
-                    if (refs.isNotEmpty()) {
-                        actions.onRetry(batch, refs)
+                    if (bulkRetryRefs.isNotEmpty() && !workTasksLocked && canMutateNormal && !inFlight) {
+                        actions.onRetry(batch, bulkRetryRefs)
+                    }
+                },
+                onRetrySlice = { slice, matchedTask ->
+                    if (!workTasksLocked &&
+                        canMutateNormal &&
+                        !inFlight &&
+                        isSwarmSliceRetryAllowed(slice, matchedTask, hasWorkTaskResume = onResumeWorkTask != null)
+                    ) {
+                        if (matchedTask?.canResume == true && onResumeWorkTask != null) {
+                            onResumeWorkTask(matchedTask)
+                        } else {
+                            actions.onRetry(batch, listOf(slice.ref))
+                        }
                     }
                 },
                 compositionsDisplayed = compositionsReady,
@@ -417,17 +475,22 @@ internal fun SwarmPlanSection(
 @Composable
 private fun SwarmPlanCard(
     batch: SwarmBatch,
+    sharedTasks: List<WorkTaskItem>?,
+    bulkRetryRefs: List<String>,
+    unknownCount: Int,
     inFlight: Boolean,
     canApproveOrReviseOrRetry: Boolean,
     canReject: Boolean,
     errorMessage: String?,
     noticeMessage: String?,
+    hasWorkTaskResume: Boolean,
     compositionsDisplayed: Boolean,
     onCompositionsDisplayed: () -> Unit,
     onApprove: () -> Unit,
     onEdit: () -> Unit,
     onReject: () -> Unit,
     onRetry: () -> Unit,
+    onRetrySlice: (SwarmSlice, WorkTaskItem?) -> Unit,
     onUnblock: ((WorkTaskUnblockTarget) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -509,8 +572,32 @@ private fun SwarmPlanCard(
             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
         ) {
             batch.slices.forEach { slice ->
-                SwarmSliceRow(slice = slice)
+                val matchedTask = matchWorkTaskForSlice(sharedTasks, batch.batchId, slice)
+                val sliceIsUnknown = !batch.canApproveOrReviseOrReject &&
+                    isEffectiveUnknownSwarmSlice(slice, matchedTask)
+                val sliceCanRetry = !batch.canApproveOrReviseOrReject &&
+                    batch.state != SwarmBatchState.REJECTED &&
+                    batch.state != SwarmBatchState.COMPLETED &&
+                    isSwarmSliceRetryAllowed(slice, matchedTask, hasWorkTaskResume = hasWorkTaskResume)
+                SwarmSliceRow(
+                    slice = slice,
+                    matchedTask = matchedTask,
+                    isProposed = batch.canApproveOrReviseOrReject,
+                    sliceIsUnknown = sliceIsUnknown,
+                    sliceCanRetry = sliceCanRetry,
+                    retryEnabled = canApproveOrReviseOrRetry,
+                    onRetrySlice = { onRetrySlice(slice, matchedTask) },
+                )
             }
+        }
+
+        if (!batch.canApproveOrReviseOrReject && unknownCount > 0) {
+            Text(
+                text = "상태를 확인하지 못한 작업 ${unknownCount}건은 일괄 재시도에서 제외됩니다.",
+                style = MaterialTheme.typography.labelSmall,
+                color = tokens.fg3,
+                modifier = Modifier.testTag("swarm-batch-unknown-count-${batch.batchId}"),
+            )
         }
 
         if (batch.state == SwarmBatchState.PROPOSED && batch.warnings.isNotEmpty()) {
@@ -527,7 +614,7 @@ private fun SwarmPlanCard(
                     ) {
                         NoticeBox(
                             title = "실행 전 안내",
-                            body = warning.message,
+                            body = sanitizeWorkTaskEvidenceText(warning.message),
                             tone = NoticeTone.WARN,
                         )
                         val target = warning.unblock
@@ -551,6 +638,17 @@ private fun SwarmPlanCard(
             )
         }
 
+        val anySliceCanRetry = !batch.canApproveOrReviseOrReject &&
+            batch.state != SwarmBatchState.REJECTED &&
+            batch.state != SwarmBatchState.COMPLETED &&
+            batch.slices.any { slice ->
+                val matchedTask = matchWorkTaskForSlice(sharedTasks, batch.batchId, slice)
+                isSwarmSliceRetryAllowed(slice, matchedTask, hasWorkTaskResume = hasWorkTaskResume)
+            }
+        val canBatchBulkRetry = !batch.canApproveOrReviseOrReject &&
+            batch.state != SwarmBatchState.REJECTED &&
+            batch.state != SwarmBatchState.COMPLETED &&
+            bulkRetryRefs.isNotEmpty()
         if (batch.canApproveOrReviseOrReject) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -583,16 +681,16 @@ private fun SwarmPlanCard(
                     .fillMaxWidth()
                     .testTag("swarm-plan-reject-${batch.batchId}"),
             )
-        } else if (batch.canRetry) {
+        } else if (canBatchBulkRetry) {
             PrimaryActionButton(
                 label = if (inFlight) "재시도 중…" else "다시 시도",
                 onClick = onRetry,
-                enabled = canApproveOrReviseOrRetry && batch.retryableSliceRefs.isNotEmpty(),
+                enabled = canApproveOrReviseOrRetry,
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("swarm-plan-retry-${batch.batchId}"),
             )
-        } else if (batch.state == SwarmBatchState.PARTIAL_FAILURE) {
+        } else if (batch.state == SwarmBatchState.PARTIAL_FAILURE && !anySliceCanRetry) {
             Text(
                 text = "다시 시도할 수 있는 작업이 없습니다.",
                 style = MaterialTheme.typography.bodySmall,
@@ -610,8 +708,18 @@ private fun SwarmPlanCard(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun SwarmSliceRow(slice: SwarmSlice) {
+private fun SwarmSliceRow(
+    slice: SwarmSlice,
+    matchedTask: WorkTaskItem?,
+    isProposed: Boolean,
+    sliceIsUnknown: Boolean,
+    sliceCanRetry: Boolean,
+    retryEnabled: Boolean,
+    onRetrySlice: () -> Unit,
+) {
     val tokens = AgentFlowTokens.colors
+    val displayedLabel = matchedTask?.displayStatusLabelKo ?: slice.status.labelKo
+    val displayedTone = matchedTask?.displayStatusTone ?: slice.status.tone
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -630,7 +738,19 @@ private fun SwarmSliceRow(slice: SwarmSlice) {
                 color = tokens.fg,
                 modifier = Modifier.weight(1f),
             )
-            StatusPill(text = slice.status.labelKo, tone = slice.status.tone)
+            StatusPill(
+                text = displayedLabel,
+                tone = displayedTone,
+                modifier = Modifier.testTag("swarm-slice-status-${slice.ref}"),
+            )
+        }
+        if (sliceCanRetry) {
+            SecondaryActionButton(
+                label = "이 작업 다시 시도",
+                onClick = onRetrySlice,
+                enabled = retryEnabled,
+                modifier = Modifier.testTag("swarm-slice-retry-${slice.ref}"),
+            )
         }
         if (slice.task.isNotBlank()) {
             Text(
@@ -676,10 +796,23 @@ private fun SwarmSliceRow(slice: SwarmSlice) {
                 )
             }
         }
+        if (!isProposed && sliceIsUnknown) {
+            Text(
+                text = if (slice.retryable) {
+                    "상태를 확인하지 못했습니다. 중복 실행 위험을 확인한 뒤 개별 재시도해 주세요."
+                } else {
+                    "상태를 확인하지 못해 자동 재시도를 잠갔습니다."
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = tokens.fg3,
+                modifier = Modifier.testTag("swarm-slice-unknown-hint-${slice.ref}"),
+            )
+        }
         if (slice.startable == false || slice.blocked != null) {
             NoticeBox(
                 title = "시작 불가",
-                body = slice.blocked?.message?.takeIf { it.isNotBlank() } ?: "지금은 이 작업을 시작할 수 없어요.",
+                body = slice.blocked?.message?.takeIf { it.isNotBlank() }?.let(::sanitizeWorkTaskEvidenceText)
+                    ?: "지금은 이 작업을 시작할 수 없어요.",
                 tone = NoticeTone.WARN,
                 modifier = Modifier.testTag("swarm-slice-blocked-${slice.ref}"),
             )

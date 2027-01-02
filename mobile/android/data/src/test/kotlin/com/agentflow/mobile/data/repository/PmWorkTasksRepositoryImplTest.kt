@@ -482,6 +482,10 @@ class PmWorkTasksRepositoryImplTest {
             val answerDenied = readonly.repo.answerWorkRequest("session-1", "wreq-1", WorkTaskAnswer.Approve)
                 .exceptionOrNull() as PmWorkTasksException
             assertEquals(403, answerDenied.httpStatus)
+            val continueDenied = readonly.repo.continuePmTeam("session-pm")
+                .exceptionOrNull() as PmWorkTasksException
+            assertEquals(403, continueDenied.httpStatus)
+            assertEquals("readonly_forbidden", continueDenied.errorCode)
             assertEquals(0, server.requestCount)
 
             val harness = buildHarness(server)
@@ -530,6 +534,19 @@ class PmWorkTasksRepositoryImplTest {
             assertEquals("work_session_archived", archivedErr.errorCode)
             val resumeReq = server.takeRequest()
             assertEquals("/api/sessions/session-pm/work-tasks/slice-copy/resume", resumeReq.path)
+
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"ok":true,"sessionId":"session-pm","turnId":"turn-rec-1","alreadyQueued":false}""",
+                ),
+            )
+            val continued = harness.repo.continuePmTeam("session-pm").getOrThrow()
+            assertEquals("session-pm", continued.sessionId)
+            assertEquals("turn-rec-1", continued.turnId)
+            assertFalse(continued.alreadyQueued)
+            val continueReq = server.takeRequest()
+            assertEquals("POST", continueReq.method)
+            assertEquals("/api/sessions/session-pm/resume-recovery", continueReq.path)
 
             server.enqueue(
                 MockResponse().setResponseCode(503).setBody(

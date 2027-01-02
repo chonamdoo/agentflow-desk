@@ -9,6 +9,10 @@ import com.agentflow.mobile.core.model.SwarmBatch
 import com.agentflow.mobile.core.model.SwarmBatchState
 import com.agentflow.mobile.core.model.SwarmPlanException
 import com.agentflow.mobile.core.model.SwarmSlicePatch
+import com.agentflow.mobile.core.model.WorkTaskItem
+import com.agentflow.mobile.core.model.effectiveKnownFailedRetryRefs
+import com.agentflow.mobile.core.model.isSwarmSliceRetryAllowed
+import com.agentflow.mobile.core.model.matchWorkTaskForSlice
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.SessionExpiry
@@ -311,7 +315,11 @@ class SwarmPlanViewModel @Inject constructor(
         }
     }
 
-    fun retry(batch: SwarmBatch, sliceRefs: List<String>? = null) {
+    fun retry(
+        batch: SwarmBatch,
+        sliceRefs: List<String>? = null,
+        sharedTasks: List<WorkTaskItem>? = null,
+    ) {
         val host = boundHost ?: return
         val projectId = boundProjectId ?: return
         if (sessionExpiry.isExpired(host)) {
@@ -327,12 +335,22 @@ class SwarmPlanViewModel @Inject constructor(
             setBatchError(batch.batchId, "계획 버전이 바뀌어 재시도할 수 없습니다. 최신 상태를 확인해 주세요.")
             return
         }
-        val retryableRefs = liveBatch.retryableSliceRefs.toSet()
+        val allowedRefs = liveBatch.slices
+            .filter { slice ->
+                val matchedTask = matchWorkTaskForSlice(sharedTasks, liveBatch.batchId, slice)
+                isSwarmSliceRetryAllowed(slice, matchedTask, hasWorkTaskResume = false)
+            }
+            .map { it.ref.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
         val resolvedRefs = sliceRefs
             ?.map { it.trim() }
             ?.filter { it.isNotEmpty() }
-            ?: liveBatch.retryableSliceRefs
-        if (!liveBatch.canRetry || resolvedRefs.isEmpty() || resolvedRefs.any { it !in retryableRefs }) {
+            ?: effectiveKnownFailedRetryRefs(liveBatch, sharedTasks)
+        val canBatchRetryState = liveBatch.state != SwarmBatchState.PROPOSED &&
+            liveBatch.state != SwarmBatchState.REJECTED &&
+            liveBatch.state != SwarmBatchState.COMPLETED
+        if (!canBatchRetryState || resolvedRefs.isEmpty() || resolvedRefs.any { it !in allowedRefs }) {
             setBatchError(batch.batchId, "다시 시도할 수 있는 상태의 작업만 재시도할 수 있습니다.")
             return
         }
