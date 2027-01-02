@@ -97,8 +97,18 @@ async fn reply(
     }
 }
 
+fn limit_mobile_links(ctx: &Batch3Context<'_>, body: &mut Value) {
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert(
+            "denyLinkSteps".into(),
+            Value::Bool(!crate::http_primitives::is_owner_approval_actor(ctx.actor)),
+        );
+    }
+}
+
 fn parse_def(ctx: &Batch3Context<'_>) -> Result<Value, Box<Response<Full<Bytes>>>> {
-    let body = ctx.parse_json()?;
+    let mut body = ctx.parse_json()?;
+    limit_mobile_links(ctx, &mut body);
     if let Some(tr) = body.get("trigger").and_then(Value::as_object)
         && tr.get("type").and_then(Value::as_str) == Some("schedule")
     {
@@ -232,10 +242,11 @@ pub async fn handle_bot_workflows_subroute(
     };
     if is_run {
         let host_mode = ctx.host_state.current_mode();
-        let body = match ctx.parse_json_or_empty() {
+        let mut body = match ctx.parse_json_or_empty() {
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        limit_mobile_links(ctx, &mut body);
         if body["dryRun"] == Value::Bool(true) {
             let r = run_db(ctx.db, move |db| {
                 db.dry_run_bot_workflow_definition(&bid, &wf_id)
@@ -408,6 +419,22 @@ pub async fn handle_bot_workflows_subroute(
                     &format!("Workflow step kind `{blocked_kind}` is not available yet"),
                 ));
             }
+        }
+        if def["definition"]["steps"]
+            .as_array()
+            .is_some_and(|steps| steps.iter().any(|step| step["kind"] == "bounded_repair"))
+            && let crate::capability::State::Unavailable(reason) =
+                crate::capability::capability_state(
+                    crate::capability::Capability::BotsWorkflowBoundedRepair,
+                    &crate::capability::ProbeCtx::default(),
+                )
+        {
+            return Some(crate::capability::unavailable_response(
+                crate::capability::Capability::BotsWorkflowBoundedRepair,
+                reason,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
         }
         if is_executable_delegate_af_request(&def, &body)
             && let crate::capability::State::Unavailable(reason) =

@@ -50,10 +50,10 @@ fn memory_restore_review_state(probe: &ProbeCtx<'_>) -> State {
     }
 }
 
-pub const UNSHIP_TRIGGER: &str = "Remove bots.workflow_trial_repair, workflow_trial/assist.rs, the model.rs proposal branch, mod.rs TrialModel::context and assisted, workflow_trials.rs requiresHoldout and history, and the routes plan after owner approval if 50 trials show at least 90% first-pass success or less than 10 percentage points of repair lift, or four providers offer equivalent bounded repair (ADR-0002). After removal the behavior must equal AFDESK_B_OFF=1.";
+pub const UNSHIP_TRIGGER: &str = "Remove bots.workflow_trial_repair, workflow_trial/assist.rs, the model.rs proposal branch, mod.rs TrialModel::context and assisted, workflow_trials.rs requiresHoldout and history, and the routes plan after owner approval if 50 trials show at least 90% first-pass success or less than 10 percentage points of repair lift, or four providers offer equivalent bounded repair (ADR-0002). Remove bots.workflow_bounded_repair and workflow_runtime/bounded_repair.rs with owner approval if 50 runs show less than 10% repair success or at least 95% first-pass success, or four providers enforce equivalent constraints and limits. After removal the behavior must equal AFDESK_B_OFF=1.";
 
-fn trial_repair_state(_: &ProbeCtx<'_>) -> State {
-    if std::env::var_os("AFDESK_WORKFLOW_TRIAL_REPAIR").as_deref() == Some("1".as_ref())
+fn repair_state(opt_in: &str) -> State {
+    if std::env::var_os(opt_in).as_deref() == Some("1".as_ref())
         && !["AFDESK_B_OFF", "AF_B_OFF"]
             .iter()
             .any(|k| std::env::var_os(k).as_deref() == Some("1".as_ref()))
@@ -64,7 +64,20 @@ fn trial_repair_state(_: &ProbeCtx<'_>) -> State {
     }
 }
 
+fn trial_repair_state(_: &ProbeCtx<'_>) -> State {
+    repair_state("AFDESK_WORKFLOW_TRIAL_REPAIR")
+}
+
+fn bounded_repair_state(_: &ProbeCtx<'_>) -> State {
+    repair_state("AFDESK_WORKFLOW_BOUNDED_REPAIR")
+}
+
 pub(super) const ROWS: &[Row] = &[
+    Row {
+        capability: Capability::BotsWorkflowBoundedRepair,
+        routes: &[],
+        state: bounded_repair_state,
+    },
     Row {
         capability: Capability::BotsWorkflowTrialRepair,
         routes: &[],

@@ -10112,6 +10112,14 @@ async fn verify_trial_protection(
         "initialState": {"summaryText": "ok"}
     }))).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{trial}");
+    assert_eq!(trial["trial"]["status"], "blocked", "{trial}");
+    assert_eq!(trial["trial"]["reasonCode"], "E_POLICY_ASK_CEILING");
+    assert!(trial["trial"]["verifiedTrialReceipt"].is_null());
+    let (status, trial) = h.req(Method::POST, &path, Some(json!({
+        "source": {"kind": "workflow", "workflowId": saved_id, "definition": {"steps": [check]}},
+        "initialState": {"summaryText": "ok"}
+    }))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{trial}");
     let trial = &trial["trial"];
     assert_eq!(trial["draftDefinition"]["skillIds"], json!(["skill-a"]));
     assert_eq!(trial["triggerProfile"], "schedule");
@@ -11014,6 +11022,13 @@ async fn u18_pr3_model_free_trial_engine_isolation_fences_receipts_and_auth() {
             )
             .await;
         assert_eq!(st, expected_write, "{scope} {allowed_proj} POST");
+        if allowed_proj == proj_id {
+            let (st,res)=h.req_with_token(Method::POST,&format!("/api/bots/{bot_id}/workflows"),Some(tok),Some(json!({
+                "name":"remote","denyLinkSteps":false,
+                "steps":[{"kind":"code","command":"links.check","stepName":"verify","outputKey":"result"}]
+            }))).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{scope} {res}");
+        }
         let (st, _) = h
             .req_with_token(
                 Method::DELETE,
@@ -12048,7 +12063,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","result":"{{\"ok\":true}}",
     let mut empty = step.clone();
     empty.as_object_mut().unwrap().remove("inputStateKeys");
     for (draft, expected) in [
-        (json!([legacy, review, write, empty]), StatusCode::ACCEPTED),
+        (json!([legacy, review, empty, write]), StatusCode::ACCEPTED),
         (
             json!([legacy, empty, review, write]),
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -12066,13 +12081,15 @@ printf '%s\n' '{{"type":"result","subtype":"success","result":"{{\"ok\":true}}",
             .await;
         assert_eq!(status, expected, "{mixed}");
         if status == StatusCode::ACCEPTED {
-            assert_eq!(mixed["trial"]["status"], "passed", "{mixed}");
+            assert_eq!(mixed["trial"]["status"], "blocked", "{mixed}");
+            assert_eq!(mixed["trial"]["reasonCode"], "E_POLICY_ASK_CEILING");
+            assert!(mixed["trial"]["verifiedTrialReceipt"].is_null());
             assert_eq!(mixed["trial"]["usage"]["modelCalls"], 2);
             assert_eq!(mixed["trial"]["steps"][0]["output"]["output"], json!([3]));
             assert_eq!(
-                mixed["trial"]["steps"][3]["inputSha256"],
+                mixed["trial"]["steps"][2]["inputSha256"],
                 af_desk_db::workflow_trials::compute_canonical_sha256(&json!({
-                    "kind":"bot_turn","stepIndex":3,"step":empty,"state":{}
+                    "kind":"bot_turn","stepIndex":2,"step":empty,"state":{}
                 }))
             );
         } else {
@@ -12651,6 +12668,530 @@ cat '{}'
         );
         assert!(res["trial"]["verifiedTrialReceipt"].is_null());
         assert_eq!(calls(), before + 1);
+    }
+    h.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn u18_pr6_link_verifier_and_bounded_repair() {
+    let Ok(mode) = std::env::var("WF_LINK_TEST_MODE") else {
+        for mode in ["default", "AF_B_OFF", "AFDESK_B_OFF", "enabled"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "u18_pr6_link_verifier_and_bounded_repair",
+                    "--nocapture",
+                ])
+                .env("WF_LINK_TEST_MODE", mode)
+                .env_remove("AFDESK_WORKFLOW_BOUNDED_REPAIR");
+            if mode != "default" {
+                child.env("AFDESK_WORKFLOW_BOUNDED_REPAIR", "1");
+            }
+            if mode.ends_with("_OFF") {
+                child.env(mode, "1");
+            }
+            assert!(child.status().unwrap().success(), "{mode}");
+        }
+        return;
+    };
+    let h = TestHarness::start("u18-pr6", HostMode::Normal).await;
+    let db = h.open_db();
+    let bot = "bot-link-checker";
+    db.create_bot(&json!({"botId":bot,"slug":bot,"displayName":"Verifier","role":"assistant","agentHarness":"claude","autonomyLevel":3})).unwrap();
+    let fake = h.root.join("fake-link-repair");
+    let log = h.root.join("calls");
+    let reply = h.root.join("reply");
+    let hold = h.root.join("hold");
+    fs::write(
+        &fake,
+        format!(
+            r#"#!/bin/sh
+set -eu
+cat >> '{}'
+echo >> '{}'
+while [ -f '{}' ]; do sleep 0.03; done
+cat '{}'
+"#,
+            log.display(),
+            log.display(),
+            hold.display(),
+            reply.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    h.server.set_test_provider_bin(Some(fake));
+    let respond = |body: &str| {
+        fs::write(&reply,json!({"type":"result","subtype":"success","result":json!({"body":body}).to_string(),"usage":{"input_tokens":10,"output_tokens":4}}).to_string()+"\n").unwrap()
+    };
+    let code =
+        json!({"kind":"code","stepName":"verify","command":"links.check","outputKey":"report"});
+    let repair = json!({"kind":"bounded_repair","stepName":"repair","strategy":"same_session_retry","sourceStateKey":"input","outputKey":"fixed","maxAttempts":3,"preserve":["text_outside_href","link_count"]});
+    let review =
+        json!({"kind":"review","stepName":"review","goalPrompt":"review","outputKey":"reviewed"});
+    let ask =
+        json!({"kind":"ask_owner","stepName":"ask","question":"publish?","outputKey":"approved"});
+    let original = r#"<a href="https://broken.invalid/">Read</a>"#;
+    let fixed = original.replace("broken", "fixed");
+    let path = format!("/api/bots/{bot}/workflows");
+    let trial = format!("/api/bots/{bot}/workflow-trials");
+    let run = |id: &str| format!("{path}/{id}/run");
+    let input = |body: &str| Some(json!({"initialState":{"input":body}}));
+    let wid = create_delegate_workflow(&h, bot, json!([repair, review, ask])).await;
+    if mode != "enabled"
+        || std::env::var("AFDESK_B_OFF").as_deref() == Ok("1")
+        || std::env::var("AF_B_OFF").as_deref() == Ok("1")
+    {
+        let (st, err) = h.req(Method::POST, &run(&wid), input(original)).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{mode} {err}");
+        assert!(!log.exists());
+        h.shutdown().await;
+        return;
+    }
+    for (key, bad) in [
+        ("maxAttempts", json!(4)),
+        ("maxAttempts", json!(0)),
+        ("preserve", json!(["link_count"])),
+        ("strategy", json!("other")),
+    ] {
+        let mut step = repair.clone();
+        step[key] = bad;
+        let (st, err) = h
+            .req(
+                Method::POST,
+                &path,
+                Some(json!({"name":"invalid","steps":[step]})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    }
+    let mut command = code.clone();
+    command["command"] = json!("shell.run");
+    let (st, err) = h
+        .req(
+            Method::POST,
+            &path,
+            Some(json!({"name":"invalid","steps":[command]})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    let stub = json!({"statuses":{"https://broken.invalid/":404,"https://fixed.invalid/":200},"attempts":[fixed]});
+    let (st,res)=h.req(Method::POST,&trial,Some(json!({"source":{"kind":"definition","steps":[code,repair]},"initialState":{"input":original},"stubs":{"verify":stub,"repair":stub}}))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    assert_eq!(res["trial"]["status"], "passed", "{res}");
+    assert_eq!(
+        res["trial"]["steps"][0]["output"]["output"]["status"],
+        "found"
+    );
+    assert_eq!(res["trial"]["steps"][1]["output"]["output"], fixed);
+    let evidence = &res["trial"]["verifiedTrialReceipt"]["evidence"];
+    assert_eq!(evidence["taint"], 1, "{res}");
+    assert_eq!(evidence["authorityCeiling"], 1);
+    let write = json!({"kind":"file","stepName":"save","mode":"write","relPath":"checked.md","contentFromStateKey":"input","outputKey":"saved"});
+    let ai =
+        json!({"kind":"ai","stepName":"draft","goalPrompt":"Draft a link","outputKey":"article"});
+    for (trigger, steps) in [
+        (json!({"type":"manual"}), json!([repair, write])),
+        (json!({"type":"manual"}), json!([code, ai, write])),
+        (json!({"type":"schedule","cron":"0 9 * * *"}), json!([code])),
+        (json!({"type":"manual"}), json!([repair, code])),
+    ] {
+        let (st, res) = h
+            .req(
+                Method::POST,
+                &trial,
+                Some(json!({
+                    "triggerProfile":trigger["type"],
+                    "source":{"kind":"definition","trigger":trigger,"steps":steps},
+                    "initialState":{"input":original},"stubs":{"verify":stub,"repair":stub}
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+        assert_eq!(res["trial"]["status"], "blocked", "{res}");
+        assert_eq!(res["trial"]["reasonCode"], "E_POLICY_ASK_CEILING");
+        assert!(res["trial"]["verifiedTrialReceipt"].is_null());
+    }
+    assert!(!log.exists());
+    for (input, reason) in [
+        (
+            "[missing](https://unknown.invalid/)".to_owned(),
+            "links_check_error",
+        ),
+        ("https://fixed.invalid/ ".repeat(17), "links_check_error"),
+        ("<a href='file:///local'>no</a>".to_owned(), "links_blocked"),
+        ("See javascript: alert(1)".to_owned(), "links_blocked"),
+        ("javascript:".to_owned(), "links_blocked"),
+    ] {
+        let (st,res)=h.req(Method::POST,&trial,Some(json!({"source":{"kind":"definition","steps":[code]},"initialState":{"input":input},"stubs":{"verify":stub}}))).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+        assert_eq!(res["trial"]["reasonCode"], reason, "{res}");
+        assert_eq!(res["trial"]["steps"][0]["output"]["status"], "error");
+        assert!(res["trial"]["verifiedTrialReceipt"].is_null());
+    }
+    let verify = create_delegate_workflow(&h, bot, json!([code])).await;
+    for target in [
+        "http://127.1",
+        "https://[::ffff:127.0.0.1]",
+        "http://10.0.0.1",
+        "http://192.168.0.1",
+        "http://172.31.2.3",
+        "http://100.64.0.1",
+        "http://169.254.169.254",
+        "http://[fe80::1]",
+        "http://[fc00::1]",
+        "http://[::1]",
+        "http://[::]",
+        "http://0.0.0.0",
+        "http://224.1.2.3",
+        "http://255.255.255.255",
+        "file:///etc/hosts",
+        "ftp://host",
+        "javascript:alert",
+        "data:text/plain,test",
+        "https://redirect.invalid/",
+        "https://mixed.invalid/",
+    ] {
+        let (st, res) = h
+            .req(
+                Method::POST,
+                &run(&verify),
+                input(&format!("[link]({target})")),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{res}");
+        let rid = res["workflowRun"]["workflowRunId"].as_str().unwrap();
+        let trace = wait_workflow_status(&h, rid, "NEEDS_YOU").await;
+        assert!(
+            trace.to_string().contains("links_blocked"),
+            "{target} {trace}"
+        );
+    }
+    let (_, res) = h
+        .req(Method::POST, &run(&verify), input("https://cycle.invalid/"))
+        .await;
+    let trace = wait_workflow_status(
+        &h,
+        res["workflowRun"]["workflowRunId"].as_str().unwrap(),
+        "NEEDS_YOU",
+    )
+    .await;
+    assert!(trace.to_string().contains("links_check_error"), "{trace}");
+    for (target, expected) in [(original, "found"), (&fixed, "clean")] {
+        let (_, res) = h.req(Method::POST, &run(&verify), input(target)).await;
+        let trace = wait_workflow_status(
+            &h,
+            res["workflowRun"]["workflowRunId"].as_str().unwrap(),
+            "SUCCEEDED",
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_str::<Value>(trace["workflowRun"]["stateJson"].as_str().unwrap())
+                .unwrap()["report"]["status"],
+            expected,
+            "{trace}"
+        );
+    }
+    assert!(!log.exists());
+    let extract = json!({"kind":"extract","stepName":"pick","sourceStateKey":"article","pointer":"/output","valueType":"string","outputKey":"body"});
+    let mut review_extract = extract.clone();
+    review_extract["sourceStateKey"] = json!("reviewed");
+    let mut extracted = code.clone();
+    extracted["sourceStateKey"] = json!("body");
+    let turn = json!({"kind":"bot_turn","stepName":"answer","goalPrompt":"Reply","assigneeBotId":bot,"outputKey":"answer"});
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    h.server
+        .set_test_workflow_step_runner(Some(std::sync::Arc::new(ScriptedWorkflowRunner {
+            calls: std::sync::Arc::clone(&calls),
+            responder: std::sync::Arc::new(|req| {
+                if req.kind == af_desk_db::ModelHandoffKind::Review {
+                    return Ok(
+                        af_desk_server::workflow_runtime::WorkflowStepResult::review(
+                            req.generation,
+                            af_desk_db::ModelHandoffReviewVerdict::Pass,
+                            "Reviewed link",
+                            Vec::new(),
+                            json!("https://fixed.invalid/"),
+                        ),
+                    );
+                }
+                Ok(af_desk_server::workflow_runtime::WorkflowStepResult::ai(
+                    req.generation,
+                    "Drafted link",
+                    json!("https://fixed.invalid/"),
+                ))
+            }),
+        })));
+    respond(&fixed);
+    for steps in [
+        json!([review, review_extract, extracted]),
+        json!([review, review_extract, extracted, turn]),
+        json!([ai, code]),
+        json!([ai, extract, extracted]),
+        json!([ai, code, turn]),
+    ] {
+        let (st, res) = h
+            .req(
+                Method::POST,
+                &trial,
+                Some(json!({
+                    "source":{"kind":"definition","steps":steps},
+                    "initialState":{"input":fixed},
+                    "stubs":{"draft":{"output":fixed},"review":{"output":fixed},"verify":stub}
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+        assert_eq!(res["trial"]["status"], "blocked", "{res}");
+        assert_eq!(res["trial"]["reasonCode"], "E_POLICY_ASK_CEILING", "{res}");
+        assert!(res["trial"]["verifiedTrialReceipt"].is_null());
+        let first = steps[0]["stepName"].as_str().unwrap().to_owned();
+        let live = create_delegate_workflow(&h, bot, steps).await;
+        let (st, res) = h.req(Method::POST, &run(&live), input(&fixed)).await;
+        assert_eq!(st, StatusCode::CREATED, "{res}");
+        let rid = res["workflowRun"]["workflowRunId"].as_str().unwrap();
+        if first == "review" {
+            let hid = res["outcome"]["pendingHandoff"]["handoffId"]
+                .as_str()
+                .unwrap();
+            let (st, queued) = h
+                .req(
+                    Method::POST,
+                    &format!("/api/bots/workflows/{rid}/handoffs/{hid}/complete"),
+                    Some(json!({"approved":true,"generation":1})),
+                )
+                .await;
+            assert_eq!(st, StatusCode::OK, "{queued}");
+            assert_eq!(queued["status"], "queued_for_review_execution");
+        }
+        let trace = wait_workflow_status(&h, rid, "NEEDS_YOU").await;
+        assert!(
+            trace.to_string().contains("E_POLICY_ASK_CEILING"),
+            "{trace}"
+        );
+        assert_eq!(trace["workflowRun"]["taint"], 1);
+        assert_eq!(trace["workflowRun"]["authorityCeiling"], 1);
+        let mut sent = calls.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1, first);
+        sent.clear();
+    }
+    h.server.set_test_workflow_step_runner(None);
+    let (st, legacy) = h
+        .req(
+            Method::POST,
+            &trial,
+            Some(json!({
+                "source":{"kind":"definition","steps":[review,write]},
+                "initialState":{"input":fixed}
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{legacy}");
+    assert_eq!(legacy["trial"]["status"], "passed", "{legacy}");
+    assert_eq!(
+        legacy["trial"]["verifiedTrialReceipt"]["evidence"]["taint"],
+        0
+    );
+    for (steps, expected) in [
+        (json!([review, review_extract, extracted]), "NEEDS_YOU"),
+        (json!([review, write]), "SUCCEEDED"),
+    ] {
+        let live = create_delegate_workflow(&h, bot, steps).await;
+        let started = db
+            .start_bot_workflow_run_with_delegate_af(
+                bot,
+                &live,
+                &json!({"initialState":{"input":fixed}}),
+            )
+            .unwrap();
+        let rid = started["workflowRun"]["workflowRunId"].as_str().unwrap();
+        let hid = started["outcome"]["pendingHandoff"]["handoffId"]
+            .as_str()
+            .unwrap();
+        db.complete_workflow_handoff_and_advance_with_delegate_af(
+            rid,
+            hid,
+            &json!({"approved":true,"output":fixed}),
+        )
+        .unwrap();
+        let trace = db.list_workflow_steps(rid).unwrap();
+        assert_eq!(trace["workflowRun"]["status"], expected, "{trace}");
+        if expected == "NEEDS_YOU" {
+            assert!(
+                trace.to_string().contains("E_POLICY_ASK_CEILING"),
+                "{trace}"
+            );
+        }
+    }
+    let count = || {
+        fs::read_to_string(&log)
+            .unwrap_or_default()
+            .matches("Repair only the broken")
+            .count()
+    };
+    for (proposal, reason, attempts) in [
+        ("Read", "invariant_violation", 1),
+        (
+            r#"<a href="https://fixed.invalid/">Changed</a>"#,
+            "invariant_violation",
+            1,
+        ),
+        (original, "attempt_limit", 3),
+    ] {
+        respond(proposal);
+        let before = count();
+        let (_, res) = h.req(Method::POST, &run(&wid), input(original)).await;
+        let rid = res["workflowRun"]["workflowRunId"].as_str().unwrap();
+        let trace = wait_workflow_status(&h, rid, "NEEDS_YOU").await;
+        assert!(trace.to_string().contains(reason), "{trace}");
+        assert_eq!(count() - before, attempts);
+        let recorded: i64 = db
+            .with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT SUM(llm_calls) FROM workflow_step_executions WHERE workflow_run_id=?1",
+                    [rid],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(recorded, attempts as i64);
+        let downstream:i64=db.with_conn(|c|Ok(c.query_row("SELECT (SELECT COUNT(*) FROM workflow_step_executions WHERE workflow_run_id=?1 AND step_index>0)+(SELECT COUNT(*) FROM workflow_handoffs WHERE workflow_run_id=?1 AND step_index>0)",[rid],|r|r.get(0))?)).unwrap();
+        assert_eq!(downstream, 0);
+    }
+    let mut selected = repair.clone();
+    selected["sourceStateKey"] = json!("article");
+    let clean = create_delegate_workflow(&h, bot, json!([selected])).await;
+    let before = count();
+    let (_, res) = h
+        .req(
+            Method::POST,
+            &run(&clean),
+            Some(json!({"initialState":{"article":fixed,"input":original}})),
+        )
+        .await;
+    wait_workflow_status(
+        &h,
+        res["workflowRun"]["workflowRunId"].as_str().unwrap(),
+        "SUCCEEDED",
+    )
+    .await;
+    assert_eq!(count(), before);
+    let single = create_delegate_workflow(&h, bot, json!([repair])).await;
+    for (size, padding) in [(8000, "\""), (8192, "\""), (8192, "\u{1}"), (8193, "\"")] {
+        let mut body = format!("<p>Data: see {fixed}</p>");
+        body.push_str(&padding.repeat(size - body.len()));
+        let (st, res) = h
+            .req(
+                Method::POST,
+                &trial,
+                Some(json!({
+                    "source":{"kind":"definition","steps":[repair]},
+                    "initialState":{"input":body},"stubs":{"repair":stub}
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+        let (st, live) = h.req(Method::POST, &run(&single), input(&body)).await;
+        assert_eq!(st, StatusCode::CREATED, "{live}");
+        let rid = live["workflowRun"]["workflowRunId"].as_str().unwrap();
+        if size <= 8192 {
+            assert_eq!(res["trial"]["status"], "passed", "{size} {res}");
+            assert_eq!(res["trial"]["steps"][0]["output"]["output"], body);
+            let trace = wait_workflow_status(&h, rid, "SUCCEEDED").await;
+            let state: Value =
+                serde_json::from_str(trace["workflowRun"]["stateJson"].as_str().unwrap()).unwrap();
+            assert_eq!(state["fixed"], body);
+        } else {
+            assert_eq!(res["trial"]["reasonCode"], "links_check_error");
+            assert!(res["trial"]["verifiedTrialReceipt"].is_null());
+            let trace = wait_workflow_status(&h, rid, "NEEDS_YOU").await;
+            assert!(trace.to_string().contains("links_check_error"), "{trace}");
+        }
+        assert_eq!(count(), before);
+    }
+    let mut large = String::new();
+    for i in 0..16 {
+        large.push_str(&format!(
+            "[{i}](https://broken.invalid/{i}/{}) ",
+            "x".repeat(410)
+        ));
+    }
+    large.push_str(&"y".repeat(7215 - large.len()));
+    respond(&large);
+    let (_, res) = h.req(Method::POST, &run(&wid), input(&large)).await;
+    let trace = wait_workflow_status(
+        &h,
+        res["workflowRun"]["workflowRunId"].as_str().unwrap(),
+        "NEEDS_YOU",
+    )
+    .await;
+    assert!(trace.to_string().contains("attempt_limit"), "{trace}");
+    assert_eq!(count() - before, 3);
+    let prompts = fs::read_to_string(&log).unwrap();
+    assert_eq!(prompts.matches(&large).count(), 3);
+    fs::write(&reply,json!({"type":"result","subtype":"success","result":"not valid JSON","usage":{"input_tokens":10,"output_tokens":4}}).to_string()+"\n").unwrap();
+    let (_, res) = h.req(Method::POST, &run(&single), input(original)).await;
+    let trace = wait_workflow_status(
+        &h,
+        res["workflowRun"]["workflowRunId"].as_str().unwrap(),
+        "NEEDS_YOU",
+    )
+    .await;
+    assert!(trace.to_string().contains("invariant_violation"), "{trace}");
+    assert_eq!(count() - before, 4);
+    respond(&fixed);
+    let (_, res) = h.req(Method::POST, &run(&single), input(original)).await;
+    let trace = wait_workflow_status(
+        &h,
+        res["workflowRun"]["workflowRunId"].as_str().unwrap(),
+        "SUCCEEDED",
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(trace["workflowRun"]["stateJson"].as_str().unwrap()).unwrap()
+            ["fixed"],
+        fixed,
+        "{trace}"
+    );
+    respond(original);
+    for estop in [false, true] {
+        let before = count();
+        fs::write(&hold, "wait").unwrap();
+        let (_, res) = h.req(Method::POST, &run(&wid), input(original)).await;
+        let rid = res["workflowRun"]["workflowRunId"].as_str().unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        while count() == before {
+            assert!(Instant::now() < until);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        if estop {
+            let (st, res) = h
+                .req(
+                    Method::POST,
+                    "/api/bots/estop",
+                    Some(json!({"enabled":true})),
+                )
+                .await;
+            assert_eq!(st, StatusCode::OK, "{res}");
+        } else {
+            db.cancel_workflow_run(rid).unwrap();
+        }
+        fs::remove_file(&hold).unwrap();
+        loop {
+            let active:bool=db.with_conn(|c|Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM workflow_model_handoff_claims WHERE workflow_run_id=?1 AND status='claimed')",[rid],|row|row.get(0))?)).unwrap();
+            if !active {
+                break;
+            }
+            assert!(Instant::now() < until);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(count(), before + 1);
+        if estop {
+            wait_workflow_status(&h, rid, "NEEDS_YOU").await;
+        }
     }
     h.shutdown().await;
 }

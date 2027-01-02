@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 use crate::BotsDb;
 pub use crate::bot_workflows::MAX_HANDED_INPUT_BYTES;
 use crate::bot_workflows::{
-    RunState, cap_value, check_estop, check_run_policy_pins, effective_policy_epoch,
-    workflow_has_model,
+    RunState, cap_value, check_estop, check_run_policy_pins, effective_policy_epoch, pinned_steps,
+    server_step, step_taints_model_output,
 };
 use crate::bot_workflows::{
     execute_steps, jstr, latest_handoff_generation_on_conn, load_pinned_workflow_steps_on_conn,
@@ -855,7 +855,7 @@ impl BotWorkflowModelHandoffStore for BotsDb<'_> {
                     });
                 }
                 let steps = load_pinned_workflow_steps_on_conn(tx, &run, &rs)?;
-                if workflow_has_model(&steps) {
+                if pinned_steps(&steps) {
                     check_run_policy_pins(tx, &rs.run_id)?;
                 }
                 validate_handoff_matches_step(&steps, rs.cur, kind.as_str(), &goal_json)?;
@@ -989,7 +989,6 @@ impl BotWorkflowModelHandoffStore for BotsDb<'_> {
         let files = self.file_step_scope();
         let (capped_findings, _, _) =
             cap_value(Value::Array(input.findings.clone()), MAX_FINDINGS_BYTES);
-        let (mut capped_output, _, _) = cap_value(input.output.clone(), MAX_HANDED_INPUT_BYTES);
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 check_estop(tx)?;
@@ -1090,13 +1089,31 @@ impl BotWorkflowModelHandoffStore for BotsDb<'_> {
                     });
                 }
                 let steps = load_pinned_workflow_steps_on_conn(tx, &run, &rs)?;
-                if workflow_has_model(&steps) {
+                if pinned_steps(&steps) {
                     check_run_policy_pins(tx, &rs.run_id)?;
                 }
                 validate_handoff_matches_step(&steps, rs.cur, claim.kind.as_str(), &goal_json)?;
 
                 let completed_at = input.now_ms.max(claim.claimed_at);
                 let verdict_str = input.verdict.map(ModelHandoffReviewVerdict::as_str);
+                let step_kind = jstr(&steps[rs.cur], "kind");
+                let link_step = matches!(step_kind, "code" | "bounded_repair");
+                let mut capped_output = if link_step {
+                    let size = if step_kind == "bounded_repair" {
+                        input.output.as_str().map_or(usize::MAX, str::len)
+                    } else {
+                        serde_json::to_vec(&input.output)?.len()
+                    };
+                    if size > MAX_HANDED_INPUT_BYTES {
+                        return Err(DbError::InvalidInput {
+                            code: "links_check_error",
+                            message: "Link result exceeds the byte limit".into(),
+                        });
+                    }
+                    input.output.clone()
+                } else {
+                    cap_value(input.output.clone(), MAX_HANDED_INPUT_BYTES).0
+                };
                 let mut envelope = json!({
                     "schema": 1,
                     "kind": claim.kind.as_str(),
@@ -1109,7 +1126,7 @@ impl BotWorkflowModelHandoffStore for BotsDb<'_> {
                     "output": capped_output,
                 });
                 let mut envelope_json = serde_json::to_string(&envelope)?;
-                if envelope_json.len() > MAX_HANDED_INPUT_BYTES {
+                if !link_step && envelope_json.len() > MAX_HANDED_INPUT_BYTES {
                     let overhead = envelope_json
                         .len()
                         .saturating_sub(serde_json::to_string(&envelope["output"])?.len());
@@ -1151,16 +1168,16 @@ impl BotWorkflowModelHandoffStore for BotsDb<'_> {
                 rs.state
                     .insert("lastHandoffOutput".to_string(), envelope.clone());
                 if let Some(ok) = output_key {
-                    let result = if step["kind"] == "bot_turn" { &envelope["output"] } else { &envelope };
+                    let result = if server_step(step) { &envelope["output"] } else { &envelope };
                     rs.state.insert(ok.to_string(), result.clone());
                 }
-                if step["kind"] == "bot_turn" {
-                    let assigned = get_bot_on_conn(tx, jstr(step, "assigneeBotId"))?;
+                if step_taints_model_output(step_kind, &steps) {
                     let owner = get_bot_on_conn(tx, &rs.bot_id)?;
-                    rs.taint = 1;
-                    rs.ceil = rs.ceil.min(1)
-                        .min(assigned["autonomyLevel"].as_i64().unwrap_or(0))
-                        .min(owner["autonomyLevel"].as_i64().unwrap_or(0));
+                    rs.restrict_model_output(&owner);
+                    if step_kind == "bot_turn" {
+                        let assigned = get_bot_on_conn(tx, jstr(step, "assigneeBotId"))?;
+                        rs.ceil = rs.ceil.min(assigned["autonomyLevel"].as_i64().unwrap_or(0));
+                    }
                 }
                 let step_out = json!({
                     "stepName": step_name,
@@ -1234,7 +1251,7 @@ impl BotWorkflowModelHandoffStore for BotsDb<'_> {
                     "succeeded",
                     &handoff_input_sha,
                     &step_out,
-                    (1, claim.claimed_at, completed_at),
+                    (i64::from(!link_step), claim.claimed_at, completed_at),
                 )?;
                 let next_cur = rs.cur + 1;
                 let next_comp = (rs.comp + 1).min(steps.len());
@@ -1323,7 +1340,24 @@ impl BotWorkflowModelHandoffStore for BotsDb<'_> {
                     });
                 }
                 let completed_at = input.now_ms.max(claim.claimed_at);
-                let (next_claim_status, next_run_status, event_name) = if input.uncertain_dispatch {
+                let goal: String = tx.query_row(
+                    "SELECT goal_json FROM workflow_handoffs WHERE handoff_id=?1",
+                    [&claim.handoff_id],
+                    |r| r.get(0),
+                )?;
+                let fail_input_sha = crate::bot_workflows::compute_goal_json_input_sha256(&goal);
+                let parsed: Value = serde_json::from_str(&goal)?;
+                let step_kind = parsed["kind"].as_str().unwrap_or(claim.kind.as_str());
+                let (next_claim_status, next_run_status, event_name) = if input.uncertain_dispatch
+                    || step_kind == "bounded_repair"
+                    || matches!(
+                        error_code,
+                        "attempt_limit"
+                            | "invariant_violation"
+                            | "capability_unavailable"
+                            | "links_check_error"
+                            | "links_blocked"
+                    ) {
                     ("needs_you", "NEEDS_YOU", "workflow.model_handoff.needs_you")
                 } else {
                     ("failed", "FAILED", "workflow.model_handoff.failed")
@@ -1375,12 +1409,15 @@ impl BotWorkflowModelHandoffStore for BotsDb<'_> {
                     } else {
                         "failed"
                     };
-                    let out = json!({
+                    let mut out = json!({
                         "claimId": claim.claim_id,
                         "handoffId": claim.handoff_id,
                         "errorCode": error_code,
                         "uncertainDispatch": input.uncertain_dispatch,
                     });
+                    if matches!(error_code, "links_check_error" | "links_blocked") {
+                        out["status"] = json!("error");
+                    }
                     let out_str = serde_json::to_string(&out)?;
                     let out_sha = sha256_lower_hex(out_str.as_bytes());
                     let attempt: i64 = tx.query_row(
@@ -1389,20 +1426,6 @@ impl BotWorkflowModelHandoffStore for BotsDb<'_> {
                         params![claim.workflow_run_id, claim.step_index],
                         |r| r.get(0),
                     )?;
-                    let goal: String = tx.query_row(
-                        "SELECT goal_json FROM workflow_handoffs WHERE handoff_id=?1",
-                        [&claim.handoff_id],
-                        |r| r.get(0),
-                    )?;
-                    let fail_input_sha =
-                        crate::bot_workflows::compute_goal_json_input_sha256(&goal);
-                    let step_kind = if serde_json::from_str::<Value>(&goal)
-                        .is_ok_and(|v| v["kind"] == "bot_turn")
-                    {
-                        "bot_turn"
-                    } else {
-                        claim.kind.as_str()
-                    };
                     tx.execute(
                         "INSERT INTO workflow_step_executions \
                          (workflow_run_id,step_index,attempt,kind,status,input_sha256,\

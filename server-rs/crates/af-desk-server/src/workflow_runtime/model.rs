@@ -3,7 +3,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use af_desk_db::bot_workflows::{MAX_HANDED_INPUT_BYTES, check_run_policy_pins};
+use af_desk_db::bot_workflows::{
+    MAX_HANDED_INPUT_BYTES, check_repair_launch, check_run_policy_pins,
+};
 use af_desk_db::rusqlite::{Connection, params};
 use af_desk_db::workflow_trials::{
     MODEL_STEP_TIMEOUT_MS, check_trial_model_call, record_trial_tokens,
@@ -40,7 +42,7 @@ use crate::stop_guard::enforce_stop_policy;
 use crate::utility_model::{
     AuxiliaryUsageOutcome, AuxiliaryUsageRecord, record_auxiliary_usage_best_effort,
 };
-use crate::workflow_trial::TrialModel;
+use crate::workflow_trial::{TrialModel, links::bounded_repair_enabled};
 
 pub(crate) struct TrialCaller {
     pub runtime: BotChatRuntime,
@@ -60,17 +62,35 @@ impl Drop for Scratch {
     }
 }
 
-enum Source<'a> {
+pub(super) enum Source<'a> {
     Trial(&'a TrialCaller),
     Live(&'a WorkflowStepExecutionRequest),
+    Repair(&'a WorkflowStepExecutionRequest),
 }
 
 impl Source<'_> {
     fn check_on_conn(&self, c: &Connection, reserve: bool) -> Result<(), DbError> {
         match self {
             Self::Trial(t) => check_trial_model_call(c, &t.owner, &t.id, t.generation, reserve),
-            Self::Live(req) => {
+            Self::Live(req) | Self::Repair(req) => {
+                if matches!(self, Self::Repair(_)) && !bounded_repair_enabled() {
+                    return Err(DbError::Forbidden {
+                        code: "capability_unavailable",
+                        message: "Repair disabled".into(),
+                    });
+                }
                 check_run_policy_pins(c, &req.workflow_run_id)?;
+                if reserve && matches!(self, Self::Repair(_)) {
+                    let goal: Value = serde_json::from_str(&req.goal_json)?;
+                    check_repair_launch(
+                        c,
+                        &req.workflow_run_id,
+                        req.step_index,
+                        goal["operation"]["maxAttempts"]
+                            .as_i64()
+                            .unwrap_or_default(),
+                    )?;
+                }
                 let active: bool = c.query_row(
                     "SELECT EXISTS(
                         SELECT 1 FROM workflow_model_handoff_claims m
@@ -189,7 +209,32 @@ fn target(db: &DeskDb, id: &str) -> Result<(String, Option<String>, Option<Strin
     resolve_bot_provider_target(db, id).map_err(reason)
 }
 
-async fn call(
+pub(super) fn check_link_scope(
+    rt: &BotChatRuntime,
+    req: &WorkflowStepExecutionRequest,
+    repair: bool,
+) -> Result<(), &'static str> {
+    let db = &rt.db;
+    let source = if repair {
+        Source::Repair(req)
+    } else {
+        Source::Live(req)
+    };
+    db.with_conn(|c| source.check_on_conn(c, false))
+        .map_err(reason)?;
+    let bot = db.get_bot(&req.bot_id).map_err(reason)?;
+    enforce_stop_policy(
+        db,
+        rt.state.env.current_host_mode(),
+        is_bot_scope_paused(db, &req.bot_id),
+        bot["projectId"]
+            .as_str()
+            .is_some_and(|p| is_project_scope_paused(db, p)),
+    )
+    .map_err(|r| r.as_str())
+}
+
+pub(super) async fn call(
     rt: &BotChatRuntime,
     source: Source<'_>,
     step: &Value,
@@ -201,7 +246,7 @@ async fn call(
     let deadline = Instant::now() + budget;
     let owner = match &source {
         Source::Trial(t) => &t.owner,
-        Source::Live(req) => &req.bot_id,
+        Source::Live(req) | Source::Repair(req) => &req.bot_id,
     };
     let db = &rt.db;
     let assigned = if step["kind"] == "ai" {
@@ -222,9 +267,12 @@ async fn call(
                 .map_err(reason)?
                 .project_id
         }
-        Source::Live(_) => parent["projectId"].as_str().map(str::to_owned),
+        Source::Live(_) | Source::Repair(_) => parent["projectId"].as_str().map(str::to_owned),
     };
     let check_scope = || {
+        if matches!(source, Source::Repair(_)) && !bounded_repair_enabled() {
+            return Err("capability_unavailable");
+        }
         if let Source::Trial(t) = &source
             && t.enabled.is_some_and(|enabled| !enabled())
         {
@@ -303,7 +351,8 @@ async fn call(
         env_remove: acc.env_remove,
     };
     let proposal = matches!(&source, Source::Trial(t) if t.role=="proposal");
-    let response = if proposal || step["kind"] == "bot_turn" {
+    let response = if proposal || matches!(&source, Source::Repair(_)) || step["kind"] == "bot_turn"
+    {
         "a single JSON object"
     } else {
         "a single JSON value"
@@ -313,7 +362,13 @@ async fn call(
         bot["role"],
         bot["instructionsMd"].as_str().unwrap_or("")
     );
-    let prompt = if proposal {
+    let prompt = if matches!(&source, Source::Repair(_)) {
+        let header = json!({"goal":step["goalPrompt"],"session":inputs["session"],"history":inputs["history"]});
+        format!(
+            "{header}\nBody:\n{}",
+            inputs["body"].as_str().ok_or("workflow_invalid_input")?
+        )
+    } else if proposal {
         step["goalPrompt"]
             .as_str()
             .ok_or("workflow_invalid_input")?
@@ -322,7 +377,9 @@ async fn call(
         json!({"goal":step["goalPrompt"],"outputSchema":step["outputSchema"],"input":inputs})
             .to_string()
     };
-    if (proposal || step["kind"] == "bot_turn") && prompt.len() > MAX_HANDED_INPUT_BYTES {
+    if (proposal || step["kind"] == "bot_turn") && prompt.len() > MAX_HANDED_INPUT_BYTES
+        || matches!(source, Source::Repair(_)) && prompt.len() > MAX_WORKFLOW_OUTPUT_BYTES
+    {
         return Err("workflow_input_too_large");
     }
     let instructions = TurnInstructions::with_bot_identity(
@@ -497,7 +554,7 @@ async fn call(
                 source.check_on_conn(tx, false)?;
                 match &source {
                     Source::Trial(t) => record_trial_tokens(tx, &t.id, t.generation, tokens),
-                    Source::Live(_) => Ok(true),
+                    Source::Live(_) | Source::Repair(_) => Ok(true),
                 }
             })
         })
