@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -8,7 +9,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use crate::admission::{HostKeyFingerprint, random_route_id};
 use crate::config::RelayConfig;
 use crate::metrics::RelayMetrics;
-use crate::quota::{KeyedRateLimiter, TokenBucket};
+use crate::quota::TokenBucket;
 use crate::relay_protocol::{
     ClientAttachedPayload, ClientDetachedPayload, EnvelopeKind, RelayEnvelope, RouteId,
 };
@@ -16,6 +17,18 @@ use crate::relay_protocol::{
 const RECENT_SESSION_TTL: Duration = Duration::from_secs(120);
 const MIN_CONTROL_QUEUE_DEPTH: usize = 64;
 const MAX_CONTROL_QUEUE_DEPTH: usize = 16_384;
+const HOST_SHARDS: usize = 64;
+const INTERACTIVE_MAX_PAYLOAD_BYTES: usize = 2 * 1024;
+const WRR_FAST_WEIGHT: u8 = 4;
+
+fn shard_index(host_id: &str) -> usize {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in host_id.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    (hash as usize) & (HOST_SHARDS - 1)
+}
 
 struct ClientSlot {
     session_slot: String,
@@ -34,7 +47,11 @@ struct QueuedOutbound {
 }
 
 struct OutboundQueueState {
-    entries: VecDeque<QueuedOutbound>,
+    fast_queue: VecDeque<QueuedOutbound>,
+    fast_route_counts: HashMap<RouteId, usize>,
+    bulk_routes: VecDeque<RouteId>,
+    bulk_queues: HashMap<RouteId, VecDeque<QueuedOutbound>>,
+    fast_streak: u8,
     control_len: usize,
     data_len: usize,
     control_cap: usize,
@@ -43,8 +60,67 @@ struct OutboundQueueState {
 }
 
 impl OutboundQueueState {
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.fast_queue.is_empty() && self.bulk_routes.is_empty() && self.bulk_queues.is_empty()
+    }
+
+    fn pop_fast(&mut self) -> Option<QueuedOutbound> {
+        let item = self.fast_queue.pop_front()?;
+        let route_id = item.envelope.route_id;
+        if let Some(count) = self.fast_route_counts.get_mut(&route_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.fast_route_counts.remove(&route_id);
+            }
+        }
+        Some(item)
+    }
+
+    fn pop_eligible_bulk(&mut self) -> Option<QueuedOutbound> {
+        let count = self.bulk_routes.len();
+        for _ in 0..count {
+            let route_id = self.bulk_routes.pop_front()?;
+            let blocked_by_fast = self.fast_route_counts.get(&route_id).copied().unwrap_or(0) > 0;
+            if blocked_by_fast {
+                self.bulk_routes.push_back(route_id);
+                continue;
+            }
+            let Some(queue) = self.bulk_queues.get_mut(&route_id) else {
+                continue;
+            };
+            let Some(item) = queue.pop_front() else {
+                self.bulk_queues.remove(&route_id);
+                continue;
+            };
+            if queue.is_empty() {
+                self.bulk_queues.remove(&route_id);
+            } else {
+                self.bulk_routes.push_back(route_id);
+            }
+            return Some(item);
+        }
+        None
+    }
+
     fn pop(&mut self) -> Option<RelayEnvelope> {
-        let item = self.entries.pop_front()?;
+        let item = if self.fast_queue.is_empty() {
+            self.fast_streak = 0;
+            self.pop_eligible_bulk()?
+        } else if self.bulk_routes.is_empty() {
+            self.fast_streak = 0;
+            self.pop_fast()?
+        } else if self.fast_streak >= WRR_FAST_WEIGHT {
+            if let Some(bulk_item) = self.pop_eligible_bulk() {
+                self.fast_streak = 0;
+                bulk_item
+            } else {
+                self.pop_fast()?
+            }
+        } else {
+            self.fast_streak = self.fast_streak.saturating_add(1);
+            self.pop_fast()?
+        };
         if item.is_control {
             self.control_len = self.control_len.saturating_sub(1);
         } else {
@@ -54,10 +130,28 @@ impl OutboundQueueState {
     }
 
     fn push(&mut self, envelope: RelayEnvelope, is_control: bool) {
-        self.entries.push_back(QueuedOutbound {
-            envelope,
-            is_control,
-        });
+        let route_id = envelope.route_id;
+        let is_bulk = !is_control && envelope.payload.len() > INTERACTIVE_MAX_PAYLOAD_BYTES;
+        if let Some(queue) = self.bulk_queues.get_mut(&route_id) {
+            queue.push_back(QueuedOutbound {
+                envelope,
+                is_control,
+            });
+        } else if is_bulk {
+            let mut queue = VecDeque::new();
+            queue.push_back(QueuedOutbound {
+                envelope,
+                is_control,
+            });
+            self.bulk_queues.insert(route_id, queue);
+            self.bulk_routes.push_back(route_id);
+        } else {
+            self.fast_queue.push_back(QueuedOutbound {
+                envelope,
+                is_control,
+            });
+            *self.fast_route_counts.entry(route_id).or_insert(0) += 1;
+        }
         if is_control {
             self.control_len = self.control_len.saturating_add(1);
         } else {
@@ -132,7 +226,11 @@ pub struct OutboundMerger {
 fn outbound_channel(control_cap: usize, data_cap: usize) -> (OutboundSender, OutboundMerger) {
     let inner = Arc::new(OutboundQueueInner {
         state: Mutex::new(OutboundQueueState {
-            entries: VecDeque::new(),
+            fast_queue: VecDeque::new(),
+            fast_route_counts: HashMap::new(),
+            bulk_routes: VecDeque::new(),
+            bulk_queues: HashMap::new(),
+            fast_streak: 0,
             control_len: 0,
             data_len: 0,
             control_cap,
@@ -153,7 +251,11 @@ impl Drop for OutboundMerger {
     fn drop(&mut self) {
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         state.closed = true;
-        state.entries.clear();
+        state.fast_queue.clear();
+        state.fast_route_counts.clear();
+        state.bulk_routes.clear();
+        state.bulk_queues.clear();
+        state.fast_streak = 0;
         state.control_len = 0;
         state.data_len = 0;
     }
@@ -196,6 +298,8 @@ struct HostSlot {
     key_fingerprint: HostKeyFingerprint,
     outbound: OutboundSender,
     shutdown_tx: Option<oneshot::Sender<&'static str>>,
+    outbound_frame_bucket: TokenBucket,
+    outbound_byte_bucket: TokenBucket,
     clients: HashMap<RouteId, ClientSlot>,
     session_routes: HashMap<String, RouteId>,
     pending_handovers: HashMap<String, RouteId>,
@@ -261,10 +365,8 @@ impl HostSlot {
     }
 }
 
-struct HubState {
-    next_generation: u64,
+struct HostShard {
     hosts: HashMap<String, HostSlot>,
-    total_clients: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,34 +422,51 @@ pub struct AttachedClient {
 pub struct RelayHub {
     config: RelayConfig,
     metrics: Arc<RelayMetrics>,
-    host_outbound_frame_limiter: KeyedRateLimiter<String>,
-    host_outbound_byte_limiter: KeyedRateLimiter<String>,
-    state: Mutex<HubState>,
+    shards: Box<[Mutex<HostShard>; HOST_SHARDS]>,
+    next_generation: AtomicU64,
+    total_hosts: AtomicUsize,
+    total_clients: AtomicUsize,
     drain_tx: watch::Sender<bool>,
 }
 
 impl RelayHub {
     pub fn new(config: RelayConfig, metrics: Arc<RelayMetrics>) -> Self {
-        let host_cap = config.max_hosts.max(1);
-        let host_outbound_frame_limiter = KeyedRateLimiter::new(
-            host_cap,
-            u64::from(config.host_rate_burst),
-            u64::from(config.host_rate_per_sec),
-        );
-        let host_outbound_byte_limiter =
-            KeyedRateLimiter::new(host_cap, config.host_byte_burst, config.host_bytes_per_sec);
+        let shards = std::array::from_fn(|_| {
+            Mutex::new(HostShard {
+                hosts: HashMap::new(),
+            })
+        });
         let (drain_tx, _) = watch::channel(false);
         Self {
             config,
             metrics,
-            host_outbound_frame_limiter,
-            host_outbound_byte_limiter,
-            state: Mutex::new(HubState {
-                next_generation: 1,
-                hosts: HashMap::new(),
-                total_clients: 0,
-            }),
+            shards: Box::new(shards),
+            next_generation: AtomicU64::new(1),
+            total_hosts: AtomicUsize::new(0),
+            total_clients: AtomicUsize::new(0),
             drain_tx,
+        }
+    }
+
+    fn shard_for(&self, host_id: &str) -> &Mutex<HostShard> {
+        &self.shards[shard_index(host_id)]
+    }
+
+    fn try_reserve_counter(counter: &AtomicUsize, limit: usize) -> Option<usize> {
+        let mut current = counter.load(Ordering::Acquire);
+        loop {
+            if current >= limit {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(current + 1),
+                Err(observed) => current = observed,
+            }
         }
     }
 
@@ -376,34 +495,49 @@ impl RelayHub {
         let (outbound_tx, outbound_rx) =
             outbound_channel(self.control_queue_depth(), self.config.max_queue_depth);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let now = Instant::now();
         let mut evicted_host: Option<HostSlot> = None;
 
         let generation = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = state.hosts.get(&host_id) {
+            let mut shard = self
+                .shard_for(&host_id)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = shard.hosts.get(&host_id) {
                 if !replace_existing || existing.key_fingerprint != key_fingerprint {
                     self.metrics.inc_rejected_host_slot_occupied();
                     return Err(RegisterHostError::SlotOccupied);
                 }
-                let removed = state.hosts.remove(&host_id);
-                if let Some(slot) = removed {
-                    state.total_clients = state.total_clients.saturating_sub(slot.clients.len());
+                if let Some(slot) = shard.hosts.remove(&host_id) {
+                    let removed_clients = slot.clients.len();
+                    if removed_clients > 0 {
+                        self.total_clients
+                            .fetch_sub(removed_clients, Ordering::AcqRel);
+                        self.metrics.sub_active_clients(removed_clients);
+                    }
                     evicted_host = Some(slot);
                 }
-            } else if state.hosts.len() >= self.config.max_hosts {
+            } else if Self::try_reserve_counter(&self.total_hosts, self.config.max_hosts).is_none()
+            {
                 self.metrics.inc_rejected_host_limit();
                 return Err(RegisterHostError::HostLimitReached);
+            } else {
+                self.metrics.inc_active_hosts();
             }
 
-            let generation = state.next_generation;
-            state.next_generation = state.next_generation.saturating_add(1);
-            state.hosts.insert(
+            let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+            shard.hosts.insert(
                 host_id.clone(),
                 HostSlot {
                     generation,
                     key_fingerprint,
                     outbound: outbound_tx,
                     shutdown_tx: Some(shutdown_tx),
+                    outbound_frame_bucket: TokenBucket::new(
+                        f64::from(self.config.host_rate_burst),
+                        now,
+                    ),
+                    outbound_byte_bucket: TokenBucket::new(self.config.host_byte_burst as f64, now),
                     clients: HashMap::new(),
                     session_routes: HashMap::new(),
                     pending_handovers: HashMap::new(),
@@ -412,8 +546,6 @@ impl RelayHub {
                     next_recent_generation: 1,
                 },
             );
-            self.metrics.set_active_hosts(state.hosts.len());
-            self.metrics.set_active_clients(state.total_clients);
             generation
         };
 
@@ -438,27 +570,32 @@ impl RelayHub {
 
     pub fn unregister_host(&self, host_id: &str, generation: u64) {
         let removed = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let should_remove = state
+            let mut shard = self
+                .shard_for(host_id)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let should_remove = shard
                 .hosts
                 .get(host_id)
                 .is_some_and(|slot| slot.generation == generation);
             if !should_remove {
                 return;
             }
-            let slot = state.hosts.remove(host_id);
+            let slot = shard.hosts.remove(host_id);
             if let Some(ref s) = slot {
-                state.total_clients = state.total_clients.saturating_sub(s.clients.len());
+                self.total_hosts.fetch_sub(1, Ordering::AcqRel);
+                self.metrics.dec_active_hosts();
+                let removed_clients = s.clients.len();
+                if removed_clients > 0 {
+                    self.total_clients
+                        .fetch_sub(removed_clients, Ordering::AcqRel);
+                    self.metrics.sub_active_clients(removed_clients);
+                }
             }
-            self.metrics.set_active_hosts(state.hosts.len());
-            self.metrics.set_active_clients(state.total_clients);
             slot
         };
 
         if let Some(mut slot) = removed {
-            let host_key = host_id.to_string();
-            self.host_outbound_frame_limiter.remove(&host_key);
-            self.host_outbound_byte_limiter.remove(&host_key);
             for (_, mut client) in slot.clients.drain() {
                 if let Some(sig) = client.shutdown_tx.take() {
                     let _ = sig.send("host_offline");
@@ -479,13 +616,11 @@ impl RelayHub {
         let now = Instant::now();
 
         let (host_generation, handover, requires_activation, promoted_rx, displaced_pending) = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let HubState {
-                hosts,
-                total_clients,
-                ..
-            } = &mut *state;
-            let Some(host) = hosts.get_mut(host_id) else {
+            let mut shard = self
+                .shard_for(host_id)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(host) = shard.hosts.get_mut(host_id) else {
                 self.metrics.inc_rejected_host_offline();
                 return Err(AttachClientError::HostOffline);
             };
@@ -493,37 +628,6 @@ impl RelayHub {
             let active_route = host.session_routes.get(&session_slot).copied();
             let existing_pending = host.pending_handovers.get(&session_slot).copied();
             let is_pending_handover = active_route.is_some();
-
-            let adds_slot = usize::from(existing_pending.is_none());
-            let host_occupied = host
-                .clients
-                .values()
-                .filter(|c| !c.is_pending_handover)
-                .count()
-                .saturating_add(host.pending_handovers.len());
-            if host_occupied.saturating_add(adds_slot) > self.config.max_clients_per_host {
-                self.metrics.inc_rejected_client_limit();
-                return Err(AttachClientError::HostClientLimit);
-            }
-            if total_clients.saturating_add(adds_slot) > self.config.max_total_clients {
-                self.metrics.inc_rejected_client_limit();
-                return Err(AttachClientError::GlobalClientLimit);
-            }
-
-            let handover = is_pending_handover || host.had_recent_session(&session_slot, now);
-
-            let attached_payload = serde_json::to_vec(&ClientAttachedPayload {
-                session_slot: session_slot.clone(),
-                client_conn_id: client_conn_id.clone(),
-                handover,
-                requires_activation: is_pending_handover,
-            })
-            .map_err(|_| AttachClientError::Backpressure)?;
-            let attached_env = RelayEnvelope::control(
-                EnvelopeKind::ClientAttached,
-                route_id,
-                Bytes::from(attached_payload),
-            );
 
             let superseded_env = if let Some(prev_id) = existing_pending {
                 host.clients.get(&prev_id).and_then(|prev_slot| {
@@ -548,8 +652,50 @@ impl RelayHub {
                 None
             };
 
+            let adds_slot = usize::from(superseded_env.is_none());
+            let host_occupied = host
+                .clients
+                .values()
+                .filter(|c| !c.is_pending_handover)
+                .count()
+                .saturating_add(host.pending_handovers.len());
+            if host_occupied.saturating_add(adds_slot) > self.config.max_clients_per_host {
+                self.metrics.inc_rejected_client_limit();
+                return Err(AttachClientError::HostClientLimit);
+            }
+
+            let handover = is_pending_handover || host.had_recent_session(&session_slot, now);
+
+            let attached_payload = serde_json::to_vec(&ClientAttachedPayload {
+                session_slot: session_slot.clone(),
+                client_conn_id: client_conn_id.clone(),
+                handover,
+                requires_activation: is_pending_handover,
+            })
+            .map_err(|_| AttachClientError::Backpressure)?;
+            let attached_env = RelayEnvelope::control(
+                EnvelopeKind::ClientAttached,
+                route_id,
+                Bytes::from(attached_payload),
+            );
+
+            let reserved_global_slot = if adds_slot == 1 {
+                if Self::try_reserve_counter(&self.total_clients, self.config.max_total_clients)
+                    .is_none()
+                {
+                    self.metrics.inc_rejected_client_limit();
+                    return Err(AttachClientError::GlobalClientLimit);
+                }
+                true
+            } else {
+                false
+            };
+
             let displaced = if let Some((prev_id, env)) = superseded_env {
                 if !host.outbound.try_send_control_pair(env, attached_env) {
+                    if reserved_global_slot {
+                        self.total_clients.fetch_sub(1, Ordering::AcqRel);
+                    }
                     self.metrics.inc_backpressure_disconnect();
                     return Err(AttachClientError::Backpressure);
                 }
@@ -557,6 +703,9 @@ impl RelayHub {
                 host.clients.remove(&prev_id)
             } else {
                 if !host.outbound.try_send_control(attached_env) {
+                    if reserved_global_slot {
+                        self.total_clients.fetch_sub(1, Ordering::AcqRel);
+                    }
                     self.metrics.inc_backpressure_disconnect();
                     return Err(AttachClientError::Backpressure);
                 }
@@ -589,11 +738,10 @@ impl RelayHub {
                 host.session_routes.insert(session_slot, route_id);
             }
 
-            if displaced.is_none() {
-                *total_clients = total_clients.saturating_add(1);
+            if reserved_global_slot {
+                self.metrics.inc_active_clients();
             }
             let host_generation = host.generation;
-            self.metrics.set_active_clients(*total_clients);
             (
                 host_generation,
                 handover,
@@ -631,13 +779,11 @@ impl RelayHub {
         route_id: RouteId,
     ) -> Result<(), ActivateRouteError> {
         let (promoted_tx, old_client) = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let HubState {
-                hosts,
-                total_clients,
-                ..
-            } = &mut *state;
-            let Some(host) = hosts.get_mut(host_id) else {
+            let mut shard = self
+                .shard_for(host_id)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(host) = shard.hosts.get_mut(host_id) else {
                 return Err(ActivateRouteError::HostOffline);
             };
             if host.generation != host_generation {
@@ -703,13 +849,13 @@ impl RelayHub {
             let displaced = if let Some(old_id) = old_to_remove {
                 let removed = host.clients.remove(&old_id);
                 if removed.is_some() {
-                    *total_clients = total_clients.saturating_sub(1);
+                    self.total_clients.fetch_sub(1, Ordering::AcqRel);
+                    self.metrics.sub_active_clients(1);
                 }
                 removed
             } else {
                 None
             };
-            self.metrics.set_active_clients(*total_clients);
             (promoted_tx, displaced)
         };
 
@@ -734,13 +880,11 @@ impl RelayHub {
     ) {
         let max_recent = self.config.max_clients_per_host.saturating_mul(4).max(16);
         let control_failed = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let HubState {
-                hosts,
-                total_clients,
-                ..
-            } = &mut *state;
-            let Some(host) = hosts.get_mut(host_id) else {
+            let mut shard = self
+                .shard_for(host_id)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(host) = shard.hosts.get_mut(host_id) else {
                 return;
             };
             if host.generation != host_generation {
@@ -759,8 +903,8 @@ impl RelayHub {
                 }
                 host.record_recent_session(client.session_slot.clone(), Instant::now(), max_recent);
             }
-            *total_clients = total_clients.saturating_sub(1);
-            self.metrics.set_active_clients(*total_clients);
+            self.total_clients.fetch_sub(1, Ordering::AcqRel);
+            self.metrics.sub_active_clients(1);
 
             let mut failed = false;
             if let Ok(bytes) = serde_json::to_vec(&ClientDetachedPayload {
@@ -799,8 +943,11 @@ impl RelayHub {
         }
 
         let now = Instant::now();
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(host) = state.hosts.get_mut(host_id) else {
+        let mut shard = self
+            .shard_for(host_id)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(host) = shard.hosts.get_mut(host_id) else {
             return Err(ForwardError::HostOffline);
         };
         if host.generation != host_generation {
@@ -850,28 +997,35 @@ impl RelayHub {
             self.metrics.inc_rejected_oversized();
             return Err(ForwardError::Oversized);
         }
-        let host_key = host_id.to_string();
-        if !self.host_outbound_frame_limiter.allow(host_key.clone(), 1)
-            || !self
-                .host_outbound_byte_limiter
-                .allow(host_key, payload_len as u64)
-        {
-            self.metrics.inc_rejected_rate_limit();
-            return Err(ForwardError::RateLimited);
-        }
 
+        let now = Instant::now();
         let slow_client: Option<ClientSlot> = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let HubState {
-                hosts,
-                total_clients,
-                ..
-            } = &mut *state;
-            let Some(host) = hosts.get_mut(host_id) else {
+            let mut shard = self
+                .shard_for(host_id)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(host) = shard.hosts.get_mut(host_id) else {
                 return Err(ForwardError::HostOffline);
             };
             if host.generation != host_generation {
                 return Err(ForwardError::HostOffline);
+            }
+            let frame_ok = host.outbound_frame_bucket.take(
+                1.0,
+                f64::from(self.config.host_rate_burst),
+                f64::from(self.config.host_rate_per_sec),
+                now,
+            );
+            let byte_ok = frame_ok
+                && host.outbound_byte_bucket.take(
+                    payload_len as f64,
+                    self.config.host_byte_burst as f64,
+                    self.config.host_bytes_per_sec as f64,
+                    now,
+                );
+            if !byte_ok {
+                self.metrics.inc_rejected_rate_limit();
+                return Err(ForwardError::RateLimited);
             }
             let Some(client) = host.clients.get(&envelope.route_id) else {
                 return Ok(false);
@@ -895,8 +1049,8 @@ impl RelayHub {
                         {
                             host.session_routes.remove(&c.session_slot);
                         }
-                        *total_clients = total_clients.saturating_sub(1);
-                        self.metrics.set_active_clients(*total_clients);
+                        self.total_clients.fetch_sub(1, Ordering::AcqRel);
+                        self.metrics.sub_active_clients(1);
 
                         if let Ok(bytes) = serde_json::to_vec(&ClientDetachedPayload {
                             session_slot: c.session_slot.clone(),
@@ -933,11 +1087,14 @@ mod tests {
 
     #[test]
     fn recent_session_bookkeeping_is_generation_tagged_and_bounded() {
+        let t0 = Instant::now();
         let mut slot = HostSlot {
             generation: 1,
             key_fingerprint: HostKeyFingerprint::Hmac([0u8; 32]),
             outbound: outbound_channel(4, 4).0,
             shutdown_tx: None,
+            outbound_frame_bucket: TokenBucket::new(100.0, t0),
+            outbound_byte_bucket: TokenBucket::new(1024.0, t0),
             clients: HashMap::new(),
             session_routes: HashMap::new(),
             pending_handovers: HashMap::new(),
@@ -945,7 +1102,6 @@ mod tests {
             recent_order: VecDeque::new(),
             next_recent_generation: 1,
         };
-        let t0 = Instant::now();
         slot.record_recent_session("s1".to_string(), t0, 2);
         slot.record_recent_session("s1".to_string(), t0, 2);
         slot.record_recent_session("s2".to_string(), t0, 2);
@@ -1166,7 +1322,7 @@ mod tests {
         {
             let state = tx.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             assert!(state.closed);
-            assert!(state.entries.is_empty());
+            assert!(state.is_empty());
             assert_eq!(state.control_len, 0);
             assert_eq!(state.data_len, 0);
         }
@@ -1298,5 +1454,253 @@ mod tests {
         assert_eq!(detached_count, expected_total);
         assert!(accepted_data_count > 0);
         assert_eq!(received_data_count, accepted_data_count);
+    }
+
+    #[tokio::test]
+    async fn wrr_prioritizes_interactive_and_control_while_preserving_per_route_order() {
+        let (tx, mut rx) = outbound_channel(64, 256);
+        let bulk_route = [1u8; 16];
+        let fast_route = [2u8; 16];
+        let ctrl_route = [3u8; 16];
+
+        for seq in 0u8..12 {
+            let mut buf = vec![0x11u8; 16 * 1024];
+            buf[0] = seq;
+            assert!(tx.try_send_data(RelayEnvelope::data(bulk_route, Bytes::from(buf))));
+        }
+        assert!(tx.try_send_control(RelayEnvelope::control(
+            EnvelopeKind::ClientDetached,
+            bulk_route,
+            Bytes::from_static(b"bulk-detach"),
+        )));
+
+        for seq in 0u8..8 {
+            assert!(
+                tx.try_send_data(RelayEnvelope::data(fast_route, Bytes::from(vec![seq; 128]),))
+            );
+        }
+        assert!(tx.try_send_control(RelayEnvelope::control(
+            EnvelopeKind::ClientAttached,
+            ctrl_route,
+            Bytes::from_static(b"ctrl-attach"),
+        )));
+        drop(tx);
+
+        let mut popped = Vec::new();
+        while let Some(env) = rx.next().await {
+            popped.push(env);
+        }
+        assert_eq!(popped.len(), 22);
+
+        let mut fast_positions = Vec::new();
+        let mut bulk_seqs = Vec::new();
+        let mut bulk_detach_pos = None;
+        let mut last_bulk_data_pos = 0usize;
+        let mut ctrl_pos = None;
+
+        for (idx, env) in popped.iter().enumerate() {
+            if env.route_id == fast_route {
+                fast_positions.push((idx, env.payload[0]));
+            } else if env.route_id == bulk_route {
+                if env.kind == EnvelopeKind::Data {
+                    bulk_seqs.push(env.payload[0]);
+                    last_bulk_data_pos = idx;
+                } else if env.kind == EnvelopeKind::ClientDetached {
+                    bulk_detach_pos = Some(idx);
+                }
+            } else if env.route_id == ctrl_route {
+                ctrl_pos = Some(idx);
+            }
+        }
+
+        assert_eq!(fast_positions.len(), 8);
+        assert_eq!(fast_positions[0].0, 0);
+        assert!(fast_positions.last().unwrap().0 <= 10);
+        for (i, (_, seq)) in fast_positions.iter().enumerate() {
+            assert_eq!(*seq, i as u8);
+        }
+        assert!(ctrl_pos.unwrap() <= 11);
+        assert_eq!(bulk_seqs, (0u8..12).collect::<Vec<_>>());
+        assert!(bulk_detach_pos.unwrap() > last_bulk_data_pos);
+    }
+
+    #[tokio::test]
+    async fn wrr_never_lets_bulk_overtake_earlier_fast_frame_on_same_route() {
+        let (tx, mut rx) = outbound_channel(64, 256);
+        let route_a = [0xAAu8; 16];
+        let route_b = [0xBBu8; 16];
+
+        for i in 0u8..5 {
+            assert!(tx.try_send_data(RelayEnvelope::data(route_b, Bytes::from(vec![i; 64]))));
+        }
+        assert!(tx.try_send_control(RelayEnvelope::control(
+            EnvelopeKind::ClientAttached,
+            route_a,
+            Bytes::from_static(b"attach-a"),
+        )));
+        assert!(tx.try_send_data(RelayEnvelope::data(
+            route_a,
+            Bytes::from(vec![0x55u8; 16 * 1024]),
+        )));
+        drop(tx);
+
+        let mut seen_attach_a = false;
+        let mut seen_data_a = false;
+        while let Some(env) = rx.next().await {
+            if env.route_id == route_a {
+                match env.kind {
+                    EnvelopeKind::ClientAttached => {
+                        assert!(!seen_data_a);
+                        seen_attach_a = true;
+                    }
+                    EnvelopeKind::Data => {
+                        assert!(seen_attach_a);
+                        seen_data_a = true;
+                    }
+                    _ => panic!("unexpected kind"),
+                }
+            }
+        }
+        assert!(seen_attach_a && seen_data_a);
+    }
+
+    #[tokio::test]
+    async fn wrr_round_robins_multiple_bulk_routes_without_starvation() {
+        let (tx, mut rx) = outbound_channel(16, 64);
+        let r1 = [1u8; 16];
+        let r2 = [2u8; 16];
+
+        for i in 0u8..4 {
+            let mut p1 = vec![0x11u8; 8 * 1024];
+            p1[0] = i;
+            assert!(tx.try_send_data(RelayEnvelope::data(r1, Bytes::from(p1))));
+        }
+        for i in 0u8..4 {
+            let mut p2 = vec![0x22u8; 8 * 1024];
+            p2[0] = i;
+            assert!(tx.try_send_data(RelayEnvelope::data(r2, Bytes::from(p2))));
+        }
+        drop(tx);
+
+        let mut order = Vec::new();
+        while let Some(env) = rx.next().await {
+            order.push((env.route_id[0], env.payload[0]));
+        }
+        assert_eq!(
+            order,
+            vec![
+                (1, 0),
+                (2, 0),
+                (1, 1),
+                (2, 1),
+                (1, 2),
+                (2, 2),
+                (1, 3),
+                (2, 3),
+            ]
+        );
+    }
+
+    #[test]
+    fn sharded_hub_enforces_host_and_client_limits_concurrently() {
+        let mut secrets = HashMap::new();
+        for i in 0..32 {
+            let mut key = vec![0u8; 32];
+            key[0] = i as u8;
+            key[31] = 0xAA;
+            secrets.insert(format!("host-{i}"), crate::config::SecretBytes::new(key));
+        }
+        let mut cfg = RelayConfig::with_hmac_allowlist("127.0.0.1:0".parse().unwrap(), secrets);
+        cfg.client_ticket_secret = Some(crate::config::SecretBytes::new(vec![0x77u8; 32]));
+        cfg.max_hosts = 8;
+        cfg.max_clients_per_host = 4;
+        cfg.max_total_clients = 12;
+        let metrics = Arc::new(RelayMetrics::new());
+        let hub = Arc::new(RelayHub::new(cfg, Arc::clone(&metrics)));
+
+        let hosts: Arc<Mutex<Vec<RegisteredHost>>> = Arc::new(Mutex::new(Vec::new()));
+        std::thread::scope(|s| {
+            for i in 0..32 {
+                let hub = Arc::clone(&hub);
+                let hosts = Arc::clone(&hosts);
+                s.spawn(move || {
+                    if let Ok(reg) = hub.register_host(
+                        format!("host-{i}"),
+                        HostKeyFingerprint::Hmac([i as u8; 32]),
+                        false,
+                    ) {
+                        hosts.lock().unwrap().push(reg);
+                    }
+                });
+            }
+        });
+        let registered = hosts.lock().unwrap();
+        assert_eq!(registered.len(), 8);
+        assert_eq!(metrics.snapshot().active_hosts, 8);
+
+        let clients: Arc<Mutex<Vec<AttachedClient>>> = Arc::new(Mutex::new(Vec::new()));
+        std::thread::scope(|s| {
+            for reg in registered.iter() {
+                for slot_idx in 0..4 {
+                    let hub = Arc::clone(&hub);
+                    let clients = Arc::clone(&clients);
+                    let host_id = reg.host_id.clone();
+                    s.spawn(move || {
+                        if let Ok(c) = hub.attach_client(
+                            &host_id,
+                            format!("slot-{slot_idx}"),
+                            format!("conn-{slot_idx}"),
+                        ) {
+                            clients.lock().unwrap().push(c);
+                        }
+                    });
+                }
+            }
+        });
+        let attached = clients.lock().unwrap();
+        assert_eq!(attached.len(), 12);
+        assert_eq!(metrics.snapshot().active_clients, 12);
+
+        for reg in registered.iter() {
+            hub.unregister_host(&reg.host_id, reg.generation);
+        }
+        assert_eq!(metrics.snapshot().active_hosts, 0);
+        assert_eq!(metrics.snapshot().active_clients, 0);
+    }
+
+    #[test]
+    fn default_config_host_rate_limits_allow_4mib_burst() {
+        let mut secrets = HashMap::new();
+        secrets.insert(
+            "host-1".to_string(),
+            crate::config::SecretBytes::new(vec![0x11u8; 32]),
+        );
+        let mut cfg = RelayConfig::with_hmac_allowlist("127.0.0.1:0".parse().unwrap(), secrets);
+        cfg.client_ticket_secret = Some(crate::config::SecretBytes::new(vec![0x33u8; 32]));
+        let metrics = Arc::new(RelayMetrics::new());
+        let hub = RelayHub::new(cfg, Arc::clone(&metrics));
+        let host = hub
+            .register_host(
+                "host-1".to_string(),
+                HostKeyFingerprint::Hmac([1u8; 32]),
+                false,
+            )
+            .unwrap();
+        let mut client = hub
+            .attach_client("host-1", "s1".to_string(), "c1".to_string())
+            .unwrap();
+        let chunk = Bytes::from(vec![0x7Au8; 16 * 1024]);
+        for _ in 0..256 {
+            let sent = hub
+                .forward_host_to_client(
+                    "host-1",
+                    host.generation,
+                    RelayEnvelope::data(client.route_id, chunk.clone()),
+                )
+                .unwrap();
+            assert!(sent);
+            assert_eq!(client.rx.try_recv().unwrap().len(), 16 * 1024);
+        }
+        assert_eq!(metrics.snapshot().rejected_rate_limit, 0);
     }
 }

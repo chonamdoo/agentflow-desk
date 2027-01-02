@@ -2,11 +2,11 @@ use std::fmt;
 
 use af_protocol::{
     REMOTE_AEAD_TAG_LEN, REMOTE_CHALLENGE_LEN, REMOTE_HANDSHAKE_HASH_LEN, REMOTE_INNER_HEADER_LEN,
-    REMOTE_NOISE_MAX_MESSAGE_BYTES, REMOTE_REKEY_AFTER_BYTES, REMOTE_REKEY_AFTER_MESSAGES,
-    REMOTE_REKEY_AFTER_SECS, REMOTE_RELAY_RECORD_MAX_CIPHERTEXT_BYTES, REMOTE_SESSION_ID_LEN,
-    REMOTE_TICKET_ID_LEN, REMOTE_X25519_KEY_LEN, RemoteAuthOkPayload, RemoteAuthPayload,
-    RemoteDirection, RemoteFrameKind, RemoteInnerFrame, RemoteResumeOkPayload, RemoteResumePayload,
-    RemoteRole,
+    REMOTE_NOISE_MAX_MESSAGE_BYTES, REMOTE_PROTOCOL_VERSION, REMOTE_REKEY_AFTER_BYTES,
+    REMOTE_REKEY_AFTER_MESSAGES, REMOTE_REKEY_AFTER_SECS, REMOTE_RELAY_RECORD_MAX_CIPHERTEXT_BYTES,
+    REMOTE_SESSION_ID_LEN, REMOTE_TICKET_ID_LEN, REMOTE_X25519_KEY_LEN, RemoteAuthOkPayload,
+    RemoteAuthPayload, RemoteDirection, RemoteFrameKind, RemoteInnerFrame, RemoteInnerHeader,
+    RemoteResumeOkPayload, RemoteResumePayload, RemoteRole,
 };
 use snow::TransportState;
 use subtle::ConstantTimeEq;
@@ -663,6 +663,8 @@ pub struct SecureTransport {
     send_epoch_started_at_secs: u64,
     rekey_policy: RekeyPolicy,
     handshake_proof: Option<VerifiedNoiseHandshakeProof>,
+    send_scratch: Zeroizing<Vec<u8>>,
+    recv_scratch: Zeroizing<Vec<u8>>,
     closed: bool,
 }
 
@@ -708,6 +710,8 @@ impl SecureTransport {
             send_epoch_started_at_secs: now_secs,
             rekey_policy,
             handshake_proof: None,
+            send_scratch: Zeroizing::new(Vec::new()),
+            recv_scratch: Zeroizing::new(Vec::new()),
             closed: false,
         }
     }
@@ -728,6 +732,8 @@ impl SecureTransport {
             send_epoch_started_at_secs: 0,
             rekey_policy: RekeyPolicy::default(),
             handshake_proof: None,
+            send_scratch: Zeroizing::new(Vec::new()),
+            recv_scratch: Zeroizing::new(Vec::new()),
             closed: true,
         }
     }
@@ -740,6 +746,12 @@ impl SecureTransport {
         self.closed = true;
         self.session_id.zeroize();
         self.handshake_proof = None;
+        let send_cap = self.send_scratch.capacity();
+        self.send_scratch.resize(send_cap, 0);
+        self.send_scratch.zeroize();
+        let recv_cap = self.recv_scratch.capacity();
+        self.recv_scratch.resize(recv_cap, 0);
+        self.recv_scratch.zeroize();
         if let Some(mut state) = self.inner.take() {
             let zero = [0u8; 32];
             state.rekey_manually(Some(&zero), Some(&zero));
@@ -859,23 +871,59 @@ impl SecureTransport {
         Ok(next_epoch)
     }
 
-    fn encrypt_frame_raw(
+    fn encrypt_frame_raw_into(
         &mut self,
         kind: RemoteFrameKind,
         flags: u16,
         stream_id: u32,
         payload: &[u8],
-    ) -> Result<Vec<u8>, SecureError> {
-        let next_seq = self
-            .send_seq
-            .checked_add(1)
-            .ok_or(SecureError::CounterExhausted)?;
-        let frame = RemoteInnerFrame::new(kind, flags, stream_id, next_seq, payload.to_vec())?;
-        let plaintext = Zeroizing::new(frame.encode()?);
-        let cipher_len = plaintext.len().saturating_add(REMOTE_AEAD_TAG_LEN);
+        out: &mut Vec<u8>,
+    ) -> Result<(), SecureError> {
+        let next_seq = match self.send_seq.checked_add(1) {
+            Some(seq) => seq,
+            None => {
+                out.clear();
+                return Err(SecureError::CounterExhausted);
+            }
+        };
+        let payload_length = match u32::try_from(payload.len()) {
+            Ok(len) => len,
+            Err(_) => {
+                out.clear();
+                return Err(SecureError::Wire(
+                    af_protocol::RemoteWireError::FrameTooLarge {
+                        kind: if kind.is_control() {
+                            "control_frame"
+                        } else {
+                            "inner_chunk"
+                        },
+                        len: payload.len(),
+                        max: kind.max_payload_bytes(),
+                    },
+                ));
+            }
+        };
+        let header = RemoteInnerHeader {
+            version: REMOTE_PROTOCOL_VERSION,
+            kind,
+            flags,
+            stream_id,
+            sequence: next_seq,
+            payload_length,
+        };
+        let header_bytes = match header.encode() {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                out.clear();
+                return Err(SecureError::Wire(err));
+            }
+        };
+        let plain_len = REMOTE_INNER_HEADER_LEN.saturating_add(payload.len());
+        let cipher_len = plain_len.saturating_add(REMOTE_AEAD_TAG_LEN);
         if cipher_len > REMOTE_RELAY_RECORD_MAX_CIPHERTEXT_BYTES
             || cipher_len > REMOTE_NOISE_MAX_MESSAGE_BYTES
         {
+            out.clear();
             return Err(SecureError::Wire(
                 af_protocol::RemoteWireError::FrameTooLarge {
                     kind: "relay_record",
@@ -890,16 +938,68 @@ impl SecureTransport {
             direction: self.outgoing_direction(),
         }
         .encode();
-        let state = self.inner.as_mut().ok_or(SecureError::SessionClosed)?;
-        let mut out = vec![0u8; cipher_len];
-        let written = state
-            .write_message_with_additional_data(&aad, &plaintext, &mut out)
-            .map_err(|_| SecureError::EncryptFailed)?;
+        let Some(state) = self.inner.as_mut() else {
+            out.clear();
+            return Err(SecureError::SessionClosed);
+        };
+        self.send_scratch.clear();
+        self.send_scratch.reserve(plain_len);
+        self.send_scratch.extend_from_slice(&header_bytes);
+        self.send_scratch.extend_from_slice(payload);
+        if out.len() < cipher_len {
+            out.resize(cipher_len, 0);
+        } else {
+            out.truncate(cipher_len);
+        }
+        let written = match state.write_message_with_additional_data(&aad, &self.send_scratch, out)
+        {
+            Ok(len) => len,
+            Err(_) => {
+                out.clear();
+                return Err(SecureError::EncryptFailed);
+            }
+        };
         out.truncate(written);
         self.send_seq = next_seq;
         self.send_messages = self.send_messages.saturating_add(1);
         self.send_bytes = self.send_bytes.saturating_add(payload.len() as u64);
+        Ok(())
+    }
+
+    fn encrypt_frame_raw(
+        &mut self,
+        kind: RemoteFrameKind,
+        flags: u16,
+        stream_id: u32,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, SecureError> {
+        let mut out = Vec::new();
+        self.encrypt_frame_raw_into(kind, flags, stream_id, payload, &mut out)?;
         Ok(out)
+    }
+
+    pub fn encrypt_frame_into(
+        &mut self,
+        kind: RemoteFrameKind,
+        flags: u16,
+        stream_id: u32,
+        payload: &[u8],
+        now_secs: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<(), SecureError> {
+        if self.closed {
+            out.clear();
+            return Err(SecureError::SessionClosed);
+        }
+        if kind == RemoteFrameKind::Rekey {
+            out.clear();
+            return Err(SecureError::FrameTypeMismatch);
+        }
+        if self.needs_send_rekey(now_secs, payload.len()) {
+            out.clear();
+            return Err(SecureError::RekeyRequired);
+        }
+        self.encrypt_frame_raw_into(kind, flags, stream_id, payload, out)
     }
 
     pub fn encrypt_frame(
@@ -910,19 +1010,15 @@ impl SecureTransport {
         payload: &[u8],
         now_secs: u64,
     ) -> Result<Vec<u8>, SecureError> {
-        if self.closed {
-            return Err(SecureError::SessionClosed);
-        }
-        if kind == RemoteFrameKind::Rekey {
-            return Err(SecureError::FrameTypeMismatch);
-        }
-        if self.needs_send_rekey(now_secs, payload.len()) {
-            return Err(SecureError::RekeyRequired);
-        }
-        self.encrypt_frame_raw(kind, flags, stream_id, payload)
+        let mut out = Vec::new();
+        self.encrypt_frame_into(kind, flags, stream_id, payload, now_secs, &mut out)?;
+        Ok(out)
     }
 
-    pub fn decrypt_frame(&mut self, ciphertext: &[u8]) -> Result<RemoteInnerFrame, SecureError> {
+    pub fn decrypt_frame_slice(
+        &mut self,
+        ciphertext: &[u8],
+    ) -> Result<(RemoteInnerHeader, &[u8]), SecureError> {
         if self.closed {
             return Err(SecureError::SessionClosed);
         }
@@ -951,29 +1047,47 @@ impl SecureTransport {
             direction: self.incoming_direction(),
         }
         .encode();
-        let mut plain = Zeroizing::new(vec![0u8; ciphertext.len() - REMOTE_AEAD_TAG_LEN]);
-        let state = self.inner.as_mut().ok_or(SecureError::SessionClosed)?;
-        let plain_len = match state.read_message_with_additional_data(&aad, ciphertext, &mut plain)
-        {
-            Ok(len) => len,
-            Err(_) => {
+        let plain_cap = ciphertext.len() - REMOTE_AEAD_TAG_LEN;
+        if self.recv_scratch.len() < plain_cap {
+            self.recv_scratch.resize(plain_cap, 0);
+        } else {
+            self.recv_scratch.truncate(plain_cap);
+        }
+        let plain_len = {
+            let Some(state) = self.inner.as_mut() else {
                 self.zeroize_secrets();
-                return Err(SecureError::DecryptFailed);
+                return Err(SecureError::SessionClosed);
+            };
+            match state.read_message_with_additional_data(&aad, ciphertext, &mut self.recv_scratch)
+            {
+                Ok(len) => len,
+                Err(_) => {
+                    self.zeroize_secrets();
+                    return Err(SecureError::DecryptFailed);
+                }
             }
         };
-        let frame = match RemoteInnerFrame::decode(&plain[..plain_len]) {
-            Ok(frame) => frame,
-            Err(err) => {
-                self.zeroize_secrets();
-                return Err(SecureError::Wire(err));
-            }
-        };
-        if let Err(err) = self.recv_tracker.accept(frame.header.sequence) {
+        let (header, rekey_bytes) =
+            match RemoteInnerFrame::decode_borrowed(&self.recv_scratch[..plain_len]) {
+                Ok((header, payload)) => {
+                    let rekey_bytes = if header.kind == RemoteFrameKind::Rekey {
+                        Some(<[u8; 8]>::try_from(payload).ok())
+                    } else {
+                        None
+                    };
+                    (header, rekey_bytes)
+                }
+                Err(err) => {
+                    self.zeroize_secrets();
+                    return Err(SecureError::Wire(err));
+                }
+            };
+        if let Err(err) = self.recv_tracker.accept(header.sequence) {
             self.zeroize_secrets();
             return Err(err);
         }
-        if frame.header.kind == RemoteFrameKind::Rekey {
-            let Ok(bytes) = <[u8; 8]>::try_from(frame.payload.as_slice()) else {
+        if let Some(maybe_bytes) = rekey_bytes {
+            let Some(bytes) = maybe_bytes else {
                 self.zeroize_secrets();
                 return Err(SecureError::DecryptFailed);
             };
@@ -983,15 +1097,40 @@ impl SecureTransport {
                 return Err(SecureError::DecryptFailed);
             }
             self.rekey_incoming()?;
-            return Ok(frame);
+            return Ok((
+                header,
+                &self.recv_scratch[REMOTE_INNER_HEADER_LEN..plain_len],
+            ));
         }
         if rekey_limit_reached {
             self.zeroize_secrets();
             return Err(SecureError::RekeyRequired);
         }
+        let payload_len = plain_len - REMOTE_INNER_HEADER_LEN;
         self.recv_messages = self.recv_messages.saturating_add(1);
-        self.recv_bytes = self.recv_bytes.saturating_add(frame.payload.len() as u64);
-        Ok(frame)
+        self.recv_bytes = self.recv_bytes.saturating_add(payload_len as u64);
+        Ok((
+            header,
+            &self.recv_scratch[REMOTE_INNER_HEADER_LEN..plain_len],
+        ))
+    }
+
+    pub fn decrypt_frame_into(
+        &mut self,
+        ciphertext: &[u8],
+        out_payload: &mut Vec<u8>,
+    ) -> Result<RemoteInnerHeader, SecureError> {
+        out_payload.clear();
+        let (header, payload) = self.decrypt_frame_slice(ciphertext)?;
+        out_payload.reserve(payload.len());
+        out_payload.extend_from_slice(payload);
+        Ok(header)
+    }
+
+    pub fn decrypt_frame(&mut self, ciphertext: &[u8]) -> Result<RemoteInnerFrame, SecureError> {
+        let mut payload = Vec::new();
+        let header = self.decrypt_frame_into(ciphertext, &mut payload)?;
+        Ok(RemoteInnerFrame { header, payload })
     }
 
     pub fn decrypt_expected_control_frame(

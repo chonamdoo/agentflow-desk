@@ -1242,3 +1242,70 @@ async fn rejects_absolute_uri_and_connect_method() {
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn default_config_forwards_4mib_response_burst_without_disconnecting_host() {
+    let (kp, pubkey) = make_ed25519_keypair();
+    let mut allowlist = HashMap::new();
+    allowlist.insert("host-1".to_string(), pubkey);
+    let max_payload = DEFAULT_MAX_FRAME_BYTES - RELAY_ENVELOPE_HEADER_LEN;
+    let server = RelayServer::start(dev_ed25519_config(allowlist))
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+
+    let mut host = connect_ws(addr, "/v1/relay/host").await;
+    auth_host_ed25519(&mut host, "host-1", &kp, false)
+        .await
+        .unwrap();
+
+    let mut client = connect_ws(addr, "/v1/relay/client").await;
+    auth_client(
+        &mut client,
+        "host-1",
+        "s-burst-4m",
+        "c-burst-4m",
+        test_client_ticket("host-1", "s-burst-4m"),
+    )
+    .await
+    .unwrap();
+    let attached = recv_envelope(&mut host, max_payload).await;
+    assert_eq!(attached.kind, EnvelopeKind::ClientAttached);
+    let route_id = attached.route_id;
+
+    let total_frames: usize = 256;
+    let chunk_size: usize = 16 * 1024;
+    let reader = tokio::spawn(async move {
+        let mut received = 0usize;
+        while received < total_frames {
+            let payload = recv_binary(&mut client).await;
+            assert_eq!(payload.len(), chunk_size);
+            assert_eq!(payload[0], (received & 0xff) as u8);
+            received += 1;
+        }
+        client
+    });
+
+    for idx in 0..total_frames {
+        let mut data = vec![0x5Au8; chunk_size];
+        data[0] = (idx & 0xff) as u8;
+        let encoded = RelayEnvelope::data(route_id, Bytes::from(data))
+            .encode(max_payload)
+            .unwrap();
+        host.send(Message::Binary(encoded)).await.unwrap();
+    }
+
+    let mut client = reader.await.unwrap();
+    let sentinel = Bytes::from_static(b"after-4mib-burst");
+    let encoded_sentinel = RelayEnvelope::data(route_id, sentinel.clone())
+        .encode(max_payload)
+        .unwrap();
+    host.send(Message::Binary(encoded_sentinel)).await.unwrap();
+    assert_eq!(recv_binary(&mut client).await, sentinel);
+    assert_eq!(server.metrics().snapshot().rejected_rate_limit, 0);
+
+    let _ = client.close(None).await;
+    let _ = host.close(None).await;
+    wait_for_zero_active(&server).await;
+    server.shutdown().await;
+}

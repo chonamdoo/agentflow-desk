@@ -1644,3 +1644,83 @@ fn duplicate_resume_payload_rejected_per_handshake() {
         ticket_a.ticket_id.as_bytes()
     );
 }
+
+#[test]
+fn zero_alloc_encrypt_and_decrypt_into_reuses_buffers_and_clears_on_error() {
+    let fixture = TestFixture::new();
+    let (mut client, mut server, _) = fixture.handshake(
+        [0x44u8; REMOTE_SESSION_ID_LEN],
+        1_000,
+        RekeyPolicy::default(),
+    );
+
+    let mut cipher_buf = Vec::with_capacity(REMOTE_INNER_CHUNK_MAX_BYTES + 64);
+    let mut plain_buf = Vec::with_capacity(REMOTE_INNER_CHUNK_MAX_BYTES);
+    let initial_cipher_cap = cipher_buf.capacity();
+    let initial_plain_cap = plain_buf.capacity();
+
+    for idx in 0u8..32 {
+        let payload = vec![idx.wrapping_mul(17); REMOTE_INNER_CHUNK_MAX_BYTES];
+        client
+            .encrypt_frame_into(
+                RemoteFrameKind::HttpData,
+                0x0001,
+                7,
+                &payload,
+                1_000,
+                &mut cipher_buf,
+            )
+            .unwrap();
+        let header = server
+            .decrypt_frame_into(&cipher_buf, &mut plain_buf)
+            .unwrap();
+        assert_eq!(header.kind, RemoteFrameKind::HttpData);
+        assert_eq!(header.flags, 0x0001);
+        assert_eq!(header.stream_id, 7);
+        assert_eq!(header.sequence, u64::from(idx) + 1);
+        assert_eq!(plain_buf, payload);
+    }
+
+    assert_eq!(cipher_buf.capacity(), initial_cipher_cap);
+    assert_eq!(plain_buf.capacity(), initial_plain_cap);
+
+    let slice_payload = b"borrowed-slice-check";
+    client
+        .encrypt_frame_into(
+            RemoteFrameKind::WsBinary,
+            0,
+            9,
+            slice_payload,
+            1_000,
+            &mut cipher_buf,
+        )
+        .unwrap();
+    let (slice_header, slice_bytes) = server.decrypt_frame_slice(&cipher_buf).unwrap();
+    assert_eq!(slice_header.kind, RemoteFrameKind::WsBinary);
+    assert_eq!(slice_header.stream_id, 9);
+    assert_eq!(slice_bytes, slice_payload);
+
+    let oversized = vec![0xEEu8; REMOTE_INNER_CHUNK_MAX_BYTES + 1];
+    assert!(
+        client
+            .encrypt_frame_into(
+                RemoteFrameKind::HttpData,
+                0,
+                1,
+                &oversized,
+                1_000,
+                &mut cipher_buf,
+            )
+            .is_err()
+    );
+    assert!(cipher_buf.is_empty());
+
+    let mut tampered = vec![0xFFu8; 64];
+    tampered[0] ^= 0x01;
+    assert_eq!(
+        server.decrypt_frame_into(&tampered, &mut plain_buf),
+        Err(SecureError::DecryptFailed)
+    );
+    assert!(plain_buf.is_empty());
+    assert!(server.is_closed());
+}
