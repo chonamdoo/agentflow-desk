@@ -45,8 +45,8 @@ use crate::event_hub::sync_db_events_and_notify;
 use crate::features::af_cli::delegation::{
     AfDelegationApprovalBinding, AfDelegationOutcome, AfDelegationParams, DelegationOrigin,
     abort_af_delegation_best_effort, check_project_allows_code_delegation,
-    extract_delegation_target_paths, lookup_and_abort_cancelled_workflow_delegation,
-    send_af_abort_and_record, start_af_delegation,
+    extract_delegation_target_paths, lookup_and_abort_cancelled_workflow_delegation_with_shutdown,
+    send_af_abort_and_record_with_shutdown, start_af_delegation,
 };
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::{parse_query_map, resolve_contained_path, run_db};
@@ -5609,6 +5609,7 @@ pub async fn handle(
             let b3 = Arc::clone(ctx.state);
             let data_dir = ctx.data_dir.to_path_buf();
             let rid = run_id.to_string();
+            let shutdown_rx = ctx.state.subscribe_shutdown();
             let res = tokio::spawn(async move {
                 let rid_tx = rid.clone();
                 let cancel_result =
@@ -5635,13 +5636,14 @@ pub async fn handle(
                         match project {
                             Ok(project) if Path::new(&project.path).is_dir() => {
                                 let project_path = PathBuf::from(project.path);
-                                send_af_abort_and_record(
+                                send_af_abort_and_record_with_shutdown(
                                     &db,
                                     &realtime,
                                     &data_dir,
                                     &project_path,
                                     &rec.delegation_id,
                                     &af_run_id,
+                                    shutdown_rx.clone(),
                                 )
                                 .await;
                             }
@@ -5673,8 +5675,12 @@ pub async fn handle(
                             ),
                         }
                     } else if target.prev_status == af_desk_db::AF_DELEGATION_STATUS_NEEDS_YOU {
-                        lookup_and_abort_cancelled_workflow_delegation(
-                            &db, &realtime, &data_dir, rec,
+                        lookup_and_abort_cancelled_workflow_delegation_with_shutdown(
+                            &db,
+                            &realtime,
+                            &data_dir,
+                            rec,
+                            shutdown_rx.clone(),
                         )
                         .await;
                     }

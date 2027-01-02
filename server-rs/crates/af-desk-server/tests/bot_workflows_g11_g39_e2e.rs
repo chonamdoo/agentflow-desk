@@ -7120,6 +7120,108 @@ exit 0
         )
         .await;
     assert_eq!(st, StatusCode::NOT_FOUND, "{missing_cancel}");
+
+    let (st, poll_orphan_started) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{del_wf_id}/run"),
+            Some(json!({ "dryRun": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{poll_orphan_started}");
+    let poll_orphan_run_id = poll_orphan_started["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("poll orphan run id")
+        .to_string();
+    let poll_orphan_def_sha = poll_orphan_started["workflowRun"]["definitionSha256"]
+        .as_str()
+        .expect("poll orphan def sha")
+        .to_string();
+    let poll_orphan_hid = poll_orphan_started["outcome"]["pendingHandoff"]["handoffId"]
+        .as_str()
+        .expect("poll orphan hid")
+        .to_string();
+    let poll_orphan_del_id = "del-poller-orphan-failed".to_string();
+    db.create_af_delegation(&af_desk_db::CreateAfDelegationInput {
+        delegation_id: Some(poll_orphan_del_id.clone()),
+        request_id: "0190a1b2-c3d4-7e5f-8a9b-000000005258".to_string(),
+        bot_id: bot_id.clone(),
+        run_id: format!("wf:{poll_orphan_run_id}:0"),
+        step_id: "af_delegate:poll_orphan".to_string(),
+        repo_id: "proj-wf-cancel-abort".to_string(),
+        task: "poller orphan on FAILED workflow".to_string(),
+        taint: false,
+        af_run_id: Some("af-run-poller-orphan-failed".to_string()),
+        status: af_desk_db::AF_DELEGATION_STATUS_RUNNING.to_string(),
+        receipt_json: Some(json!({ "originWorkflowRunId": poll_orphan_run_id })),
+    })
+    .expect("create poller orphan delegation");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE workflow_runs SET status = 'FAILED' WHERE workflow_run_id = ?1",
+            [&poll_orphan_run_id],
+        )?;
+        let now = af_desk_db::write::now_millis();
+        conn.execute(
+            "INSERT INTO workflow_af_delegations (
+                workflow_run_id, step_index, generation, definition_sha256,
+                handoff_id, delegation_id, created_at, updated_at
+            ) VALUES (?1, 0, 1, ?2, ?3, ?4, ?5, ?5)",
+            af_desk_db::rusqlite::params![
+                poll_orphan_run_id,
+                poll_orphan_def_sha,
+                poll_orphan_hid,
+                poll_orphan_del_id,
+                now,
+            ],
+        )?;
+        Ok(())
+    })
+    .expect("link poller orphan delegation to FAILED workflow");
+    af_desk_server::features::af_cli::delegation::poll_af_delegation_until_terminal(
+        af_desk_server::features::af_cli::delegation::AfDelegationPollContext {
+            db: std::sync::Arc::new(h.open_db()),
+            realtime: std::sync::Arc::new(af_desk_server::event_hub::Batch4State::default()),
+            data_dir: h.data_dir.clone(),
+            project_id: "proj-wf-cancel-abort".to_string(),
+            project_name: "WF Cancel Abort".to_string(),
+            project_path: repo.clone(),
+            delegation_id: poll_orphan_del_id.clone(),
+            request_id: "0190a1b2-c3d4-7e5f-8a9b-000000005258".to_string(),
+            af_run_id: "af-run-poller-orphan-failed".to_string(),
+            initial_status: af_desk_db::AF_DELEGATION_STATUS_RUNNING.to_string(),
+            initial_branch: None,
+            initial_worktree: None,
+            origin: af_desk_server::features::af_cli::delegation::DelegationOrigin::Workflow {
+                bot_id: bot_id.clone(),
+                workflow_run_id: poll_orphan_run_id.clone(),
+                handoff_id: poll_orphan_hid,
+            },
+            shutdown_rx: None,
+        },
+        Duration::from_millis(20),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    )
+    .await;
+    let poll_orphan_rec = db
+        .get_af_delegation(&poll_orphan_del_id)
+        .expect("get poller orphan delegation");
+    assert_eq!(
+        poll_orphan_rec.status,
+        af_desk_db::AF_DELEGATION_STATUS_CANCELLED
+    );
+    let poll_orphan_receipt = poll_orphan_rec.receipt_json.expect("poller orphan receipt");
+    assert_eq!(
+        poll_orphan_receipt["reason"],
+        "workflow_cancelled_after_terminal"
+    );
+    assert_eq!(poll_orphan_receipt["afAbort"], "ok");
+    let poller_abort_log = fs::read_to_string(h.root.join("af-abort.log")).expect("af-abort.log");
+    assert!(
+        poller_abort_log.contains("--run af-run-poller-orphan-failed"),
+        "poller must abort orphan delegation on FAILED workflow: {poller_abort_log}"
+    );
     h.shutdown().await;
 }
 
@@ -7624,6 +7726,9 @@ if [ "$cmd" = "abort" ]; then
       sleep 2
       exit 0
     fi
+    while [ ! -f "$ROOT/once-retry-release" ]; do
+      sleep 0.02
+    done
   fi
   exit 0
 fi
@@ -7645,7 +7750,7 @@ exit 0
     )
     .await;
     h.server
-        .set_test_af_abort_timings(Some(Duration::from_millis(150)), Some(80));
+        .set_test_af_abort_timings(Some(Duration::from_millis(150)), Some(400));
     let (st, scoped_pair) = h
         .req(
             Method::POST,
@@ -7835,6 +7940,7 @@ exit 0
     assert_eq!(first_receipt["afAbortReason"], "af_abort_timeout");
     assert_eq!(first_receipt["afAbortAttempts"], 1);
     assert!(first_receipt["afAbortNextRetryAt"].as_i64().is_some());
+    fs::write(h.root.join("once-retry-release"), "go").expect("release once timeout retry");
 
     let once_deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -7959,6 +8065,60 @@ exit 0
         .count();
     assert_eq!(once_calls, 2, "{final_timeout_log}");
     assert_eq!(always_calls, 3, "{final_timeout_log}");
+    let reenter = db
+        .mark_cancelled_af_delegation_abort_pending(
+            &always_del_id,
+            "af-run-always-timeout",
+            "workflow_cancelled",
+        )
+        .expect("reenter check");
+    assert!(
+        !reenter,
+        "exhausted failed afAbort row must never re-enter pending"
+    );
+    let after_reenter = db
+        .get_af_delegation(&always_del_id)
+        .expect("get always after reenter attempt");
+    let after_reenter_receipt = after_reenter.receipt_json.expect("receipt after reenter");
+    assert_eq!(after_reenter_receipt["afAbort"], "failed");
+    assert_eq!(after_reenter_receipt["afAbortReason"], "af_abort_timeout");
+    assert_eq!(after_reenter_receipt["afAbortAttempts"], 3);
+    let preserve_del_id = "del-preserve-terminal-reason".to_string();
+    db.create_af_delegation(&af_desk_db::CreateAfDelegationInput {
+        delegation_id: Some(preserve_del_id.clone()),
+        request_id: "0190a1b2-c3d4-7e5f-8a9b-000000005259".to_string(),
+        bot_id: bot_id.clone(),
+        run_id: "wf:preserve-reason:0".to_string(),
+        step_id: "af_delegate:preserve".to_string(),
+        repo_id: "proj-wf-cancel-boot".to_string(),
+        task: "preserve terminal reason".to_string(),
+        taint: false,
+        af_run_id: None,
+        status: af_desk_db::AF_DELEGATION_STATUS_CANCELLED.to_string(),
+        receipt_json: Some(json!({
+            "terminalStatus": "cancelled",
+            "reason": "workflow_cancelled_after_terminal",
+            "afAbort": "pending"
+        })),
+    })
+    .expect("seed preserve terminal reason row");
+    assert!(
+        db.bind_cancelled_af_delegation_run_id_for_abort(
+            &preserve_del_id,
+            "af-run-preserve-reason",
+            "workflow_cancelled",
+        )
+        .expect("bind preserve row")
+    );
+    let preserved_receipt = db
+        .get_af_delegation(&preserve_del_id)
+        .expect("get preserved row")
+        .receipt_json
+        .expect("preserved receipt");
+    assert_eq!(
+        preserved_receipt["reason"],
+        "workflow_cancelled_after_terminal"
+    );
     h.shutdown().await;
 }
 

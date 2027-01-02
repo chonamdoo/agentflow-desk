@@ -1762,17 +1762,21 @@ impl BotsDb<'_> {
                     "UPDATE af_delegations
                      SET af_run_id = COALESCE(af_run_id, ?2),
                          receipt_json = json_set(
-                             json_remove(COALESCE(receipt_json, '{}'), '$.afAbortNextRetryAt'),
+                             json_remove(COALESCE(receipt_json, '{}'), '$.afAbortReason', '$.afAbortNextRetryAt'),
                              '$.afRunId', COALESCE(af_run_id, ?2),
                              '$.afAbort', 'pending',
                              '$.verificationPending', json('false'),
                              '$.terminalStatus', 'cancelled',
-                             '$.reason', ?3
+                             '$.reason', CASE
+                                 WHEN json_extract(receipt_json, '$.reason') = 'workflow_cancelled_after_terminal'
+                                     THEN 'workflow_cancelled_after_terminal'
+                                 ELSE ?3
+                             END
                          )
                      WHERE delegation_id = ?1
                        AND status = 'CANCELLED'
                        AND (af_run_id IS NULL OR af_run_id = ?2)
-                       AND COALESCE(json_extract(receipt_json, '$.afAbort'), '') NOT IN ('ok', 'pending')",
+                       AND COALESCE(json_extract(receipt_json, '$.afAbort'), '') NOT IN ('ok', 'pending', 'failed')",
                     params![delegation_id, af_run_id, reason],
                 )?;
                 if changed == 1 {
@@ -1938,7 +1942,11 @@ impl BotsDb<'_> {
                              '$.afAbort', 'pending',
                              '$.verificationPending', json('false'),
                              '$.terminalStatus', 'cancelled',
-                             '$.reason', ?3
+                             '$.reason', CASE
+                                 WHEN json_extract(receipt_json, '$.reason') = 'workflow_cancelled_after_terminal'
+                                     THEN 'workflow_cancelled_after_terminal'
+                                 ELSE ?3
+                             END
                          )
                      WHERE delegation_id = ?1
                        AND status = 'CANCELLED'
@@ -1984,7 +1992,7 @@ impl BotsDb<'_> {
                  JOIN af_delegations AS d
                    ON d.delegation_id = l.delegation_id
                   AND d.bot_id = r.bot_id
-                 WHERE r.status = 'CANCELLED'
+                 WHERE r.status IN ('CANCELLED', 'FAILED', 'SUCCEEDED')
                    AND d.status IN ('PENDING', 'SUBMITTED', 'RUNNING', 'NEEDS_YOU')
                    AND COALESCE(json_extract(d.receipt_json, '$.afAbort'), '') NOT IN ('ok', 'failed', 'unknown')
                    AND (
