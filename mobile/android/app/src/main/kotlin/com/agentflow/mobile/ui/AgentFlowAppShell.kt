@@ -675,8 +675,12 @@ fun AgentFlowAppShell(
         healthStudioViewModel.messages.collect { snackbarHostState.showAgentFlowSnackbar(it) }
     }
     DisposableEffect(homeViewModel, roomThreadViewModel) {
+        homeViewModel.beginRoomList = roomThreadViewModel::beginRead
         homeViewModel.onRoomsLoaded = roomThreadViewModel::observeRoomList
-        onDispose { homeViewModel.onRoomsLoaded = {} }
+        onDispose {
+            homeViewModel.beginRoomList = { null }
+            homeViewModel.onRoomsLoaded = { rooms, _ -> rooms }
+        }
     }
     LaunchedEffect(roomThreadViewModel) {
         roomThreadViewModel.roomMutated.collect { homeViewModel.refresh() }

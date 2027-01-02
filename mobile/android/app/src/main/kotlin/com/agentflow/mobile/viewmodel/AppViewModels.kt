@@ -170,6 +170,7 @@ import com.agentflow.mobile.domain.mvi.HomeReducer
 import com.agentflow.mobile.domain.mvi.HomeUiEffect
 import com.agentflow.mobile.domain.mvi.HomeUiIntent
 import com.agentflow.mobile.domain.mvi.HomeUiState
+import com.agentflow.mobile.domain.mvi.RoomReadStamp
 import com.agentflow.mobile.domain.mvi.InboxReducer
 import com.agentflow.mobile.domain.mvi.InboxUiEffect
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
@@ -291,7 +292,8 @@ class HomeViewModel internal constructor(
 
     private val mutableState = MutableStateFlow(HomeUiState())
     val state: StateFlow<HomeUiState> = mutableState.asStateFlow()
-    internal var onRoomsLoaded: (List<RoomSummary>) -> Unit = {}
+    internal var beginRoomList: () -> RoomReadStamp? = { null }
+    internal var onRoomsLoaded: (List<RoomSummary>, RoomReadStamp?) -> List<RoomSummary> = { rooms, _ -> rooms }
 
     private val effectChannel = Channel<HomeUiEffect>(Channel.BUFFERED)
     val effects: Flow<HomeUiEffect> = effectChannel.receiveAsFlow()
@@ -492,6 +494,7 @@ class HomeViewModel internal constructor(
         if (sessionExpiry.isExpired(host)) return
         val generation = ++refreshGeneration
         mutableState.value = HomeReducer.reduce(mutableState.value, HomeUiIntent.Refresh).state
+        val started = beginRoomList()
         val result = loadHomeDashboard(forceFresh = forceFresh)
         if (host != hostRepository.activeProfile.value || host != mutableState.value.activeHost) return
         if (result.exceptionOrNull() is UnauthorizedSessionException) {
@@ -505,10 +508,9 @@ class HomeViewModel internal constructor(
                 lastRefreshSucceeded.value = true
                 updateCanSlowPoll()
                 val mergedSnapshot = applyPinOverridesToSnapshot(
-                    snapshot = snapshot,
+                    snapshot = snapshot.copy(rooms = onRoomsLoaded(snapshot.rooms, started)),
                     overrides = activePinOverridesForHost(host),
                 )
-                onRoomsLoaded(mergedSnapshot.rooms)
                 mutableState.value = HomeReducer.reduce(
                     mutableState.value,
                     HomeUiIntent.SnapshotLoaded(mergedSnapshot),

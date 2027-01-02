@@ -13,6 +13,7 @@ import com.agentflow.mobile.core.model.RoomReplyTarget
 import com.agentflow.mobile.core.model.RoomSendMode
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.domain.mvi.RoomMemberEdit
+import com.agentflow.mobile.domain.mvi.RoomReadStamp
 import com.agentflow.mobile.domain.mvi.editSource
 import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.mvi.RoomThreadUiState
@@ -631,11 +632,23 @@ class RoomThreadViewModel @Inject constructor(
         }
     }
 
-    private fun detailObserver(roomId: String, read: Job? = null): RoomDetailObserver {
+    private var readOrder = 0L
+
+    internal fun beginRead(): RoomReadStamp = mutableState.value.readStamp(++readOrder)
+
+    private fun detailObserver(
+        roomId: String,
+        read: Job? = null,
+        forDisplay: Boolean = true,
+        membersOnly: Boolean = false,
+    ): RoomDetailObserver {
         val epoch = connection
+        val started = beginRead()
         return RoomDetailObserver { incoming ->
             if (connection == epoch && incoming.roomId == roomId) {
-                mutableState.value = RoomThreadReducer.receiveDetail(mutableState.value, incoming, read?.isActive != false)
+                mutableState.value = RoomThreadReducer.receiveDetail(
+                    mutableState.value, incoming, forDisplay && read?.isActive != false, started, membersOnly,
+                )
             }
         }
     }
@@ -643,13 +656,21 @@ class RoomThreadViewModel @Inject constructor(
     private fun RoomDetailObserver.observed(detail: RoomSummary?): Boolean =
         detail != null && received?.editSource() == detail.editSource()
 
-    private suspend fun readRoom(roomId: String): Result<RoomSummary> {
-        val observer = detailObserver(roomId, kotlin.coroutines.coroutineContext[Job])
+    private suspend fun readRoom(
+        roomId: String,
+        forDisplay: Boolean = true,
+        membersOnly: Boolean = false,
+    ): Result<RoomSummary> {
+        val observer = detailObserver(roomId, kotlin.coroutines.coroutineContext[Job], forDisplay, membersOnly)
         return withContext(observer) { roomRepository.getRoom(roomId) }.onSuccess(observer.receive)
     }
 
-    fun observeRoomList(rooms: List<RoomSummary>) {
-        mutableState.value = RoomThreadReducer.observeRoomList(mutableState.value, rooms)
+    internal fun observeRoomList(rooms: List<RoomSummary>, started: RoomReadStamp?): List<RoomSummary> {
+        val current = mutableState.value
+        val stamp = started ?: current.readStamp(Long.MIN_VALUE)
+        val next = RoomThreadReducer.observeRoomList(current, rooms, stamp)
+        mutableState.value = next
+        return rooms.map { RoomThreadReducer.displayRoom(next, it) }
     }
 
     fun editMembers(open: Boolean) {
@@ -664,7 +685,7 @@ class RoomThreadViewModel @Inject constructor(
         val request = ++memberRequest
         mutableState.value = RoomThreadReducer.startMemberRead(current, request)
         memberReadJob = viewModelScope.launch {
-            val result = readRoom(roomId)
+            val result = readRoom(roomId, membersOnly = true)
             ensureActive()
             val active = mutableState.value
             if (active.memberRead?.request != request || active.roomId != roomId) return@launch
@@ -702,7 +723,7 @@ class RoomThreadViewModel @Inject constructor(
         val activeConnection = connection
         mutableState.value = RoomThreadReducer.updateStarted(current, roomId = roomId)
         viewModelScope.launch {
-            val checked = if (botIds != null) readRoom(roomId) else null
+            val checked = if (botIds != null) readRoom(roomId, forDisplay = false) else null
             if (connection != activeConnection) return@launch
             ensureActive()
             val conflict = checked?.getOrNull()?.let { !mutableState.value.canReplaceMembers(edit, it) } == true
@@ -758,12 +779,15 @@ class RoomThreadViewModel @Inject constructor(
         val roomId = current.roomId ?: current.room?.roomId ?: return
         if (roomId in current.stoppingRoomIds || current.isStopping) return
         mutableState.value = RoomThreadReducer.stopStarted(current, roomId = roomId)
+        val started = beginRead()
         val epoch = connection
         viewModelScope.launch {
             roomRepository.stopRoom(roomId = roomId, reason = reason, botId = botId)
                 .onSuccess { updated ->
                     if (epoch != connection) return@onSuccess
-                    mutableState.value = RoomThreadReducer.stopSucceeded(mutableState.value, updated, roomId, current.room)
+                    mutableState.value = RoomThreadReducer.stopSucceeded(
+                        mutableState.value, updated, roomId, current.room, started,
+                    )
                     mutatedChannel.trySend(roomId)
                     val feedback = if (botId.isNullOrBlank()) "그룹 대화를 멈췄습니다" else "선택한 봇과 그룹 대화를 멈췄습니다"
                     messageChannel.trySend(feedback)

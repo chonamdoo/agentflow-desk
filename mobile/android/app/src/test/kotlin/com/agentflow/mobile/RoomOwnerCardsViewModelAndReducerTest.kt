@@ -27,6 +27,7 @@ import com.agentflow.mobile.core.model.RoomMessagesPage
 import com.agentflow.mobile.core.model.RoomOwnerCard
 import com.agentflow.mobile.core.model.RoomOwnerCardKind
 import com.agentflow.mobile.core.model.RoomOwnerCardStatus
+import com.agentflow.mobile.core.model.RoomProgressState
 import com.agentflow.mobile.core.model.RoomReplyTarget
 import com.agentflow.mobile.core.model.RoomSendMode
 import com.agentflow.mobile.core.model.RoomSendResult
@@ -1339,6 +1340,88 @@ class RoomOwnerCardsViewModelAndReducerTest {
             ),
         )
         assertEquals(RoomReplyTarget.Auto, afterRealtimeMemberRemoved.replyTarget)
+    }
+
+    @Test
+    fun olderResponseDoesNotReplaceNewMembersOrRestoreProcessedCards() {
+        val pending = RoomOwnerCard(cardId = "x", roomId = "r")
+        val base = RoomSummary(
+            roomId = "r", name = "방", mode = "normal", memberCount = 2, turnSeq = 7,
+            maxHops = 6, chainStatus = "running", state = "ACTIVE", members = listOf("a", "b"), ownerCards = listOf(pending),
+        )
+        val extra = base.copy(memberCount = 3, members = base.members + "c")
+        val start = RoomThreadReducer.opening("r", base)
+        val list = RoomThreadReducer.observeRoomList(
+            RoomThreadReducer.receiveDetail(start, base.copy(ownerCards = emptyList()), stamp = start.readStamp(1)),
+            listOf(extra),
+            start.readStamp(3),
+        )
+        val projected = RoomThreadReducer.receiveDetail(list, base, stamp = list.readStamp(2))
+        val restored = RoomThreadReducer.displayRoom(projected, base)
+        assertEquals(extra.members, restored.members)
+        assertEquals(base.ownerCards, restored.ownerCards)
+        val received = RoomThreadReducer.receiveDetail(start, extra, stamp = start.readStamp(3))
+        val stopped = RoomThreadReducer.stopSucceeded(
+            received, base.copy(state = "HALTED"), requested = base, stamp = start.readStamp(1),
+        )
+        assertEquals(extra.members, stopped.room?.members)
+        assertEquals("HALTED", stopped.room?.state)
+        val delayed = RoomThreadReducer.observeRoomList(received, listOf(base), start.readStamp(1))
+        assertEquals(extra.members, RoomThreadReducer.displayDetail(delayed, extra).room?.members)
+        val slow = RoomThreadReducer.startMemberRead(start, 6)
+        val fresh = RoomThreadReducer.receiveDetail(slow, extra, stamp = start.readStamp(3))
+        val old = RoomThreadReducer.receiveDetail(fresh, base, stamp = start.readStamp(2))
+        assertNull(RoomThreadReducer.finishMemberRead(old, 6, base, detailObserved = true).memberRead?.source)
+        assertEquals(extra.members, RoomThreadReducer.displayDetail(old, base).room?.members)
+        val reading = RoomThreadReducer.startMemberRead(RoomThreadReducer.cardCommitStarted(received, "x"), 9)
+        val settled = RoomThreadReducer.cardCommitSucceeded(reading, "x", RoomCardCommitResult(extra))
+        val late = RoomThreadReducer.finishMemberRead(settled, 9, extra)
+        val message = DeskRealtimeEvent.RoomMessageReceived(
+            roomId = "r", turnSeq = 7, message = RoomMessage("latest", "r", senderRole = "user"),
+            timestampEpochMs = 1_000L,
+        )
+        val displayed = RoomThreadReducer.applyRealtime(late.copy(memberRead = null), message)
+        assertFalse(displayed.room?.ownerCards?.any { it.cardId == "x" && !it.status.isSettled } == true)
+        val away = RoomThreadReducer.switchRoom(RoomThreadReducer.sendStarted(displayed), "elsewhere")
+        val delivered = RoomThreadReducer.sendSucceeded(away, extra.copy(turnSeq = 8), null)
+        val returned = RoomThreadReducer.switchRoom(delivered, "r", base)
+        assertEquals(extra.members, returned.room?.members)
+        assertEquals(8, returned.room?.turnSeq)
+    }
+
+    @Test
+    fun terminalMessageDuringRefreshReconcilesRecipientAndProgressWithoutLosingDraft() {
+        val base = RoomSummary(
+            roomId = "r", name = "방", mode = "normal", memberCount = 3, turnSeq = 7,
+            maxHops = 6, chainStatus = "running", state = "ACTIVE", members = listOf("a", "b", "c"),
+        )
+        val current = RoomThreadReducer.selectReplyTarget(
+            RoomThreadReducer.opening("r", base).copy(
+                composerInput = "수정 중",
+                activeProgress = RoomProgressState(roomId = "r", botId = "a", displayName = "A"),
+                awaitingReplySinceMs = 123,
+            ),
+            RoomReplyTarget.Bot("c", "C"),
+        )
+        val removed = base.copy(turnSeq = 8, members = listOf("a", "b"), memberCount = 2)
+        val received = RoomThreadReducer.receiveDetail(current, removed)
+        for (seq in listOf(8, 7)) {
+            val next = RoomThreadReducer.applyRealtime(
+                received,
+                DeskRealtimeEvent.RoomMessageReceived(
+                    roomId = "r", turnSeq = seq, timestampEpochMs = 2_000L,
+                    message = RoomMessage("done", "r", senderRole = "assistant", senderBotId = "a"),
+                ),
+            )
+            assertEquals(removed.members, next.room?.members)
+            assertEquals(removed.turnSeq, next.room?.turnSeq)
+            assertEquals(RoomReplyTarget.Auto, next.replyTarget)
+            assertEquals(RoomReplyTarget.Auto, next.draftsByRoomId["r"]?.replyTarget)
+            assertEquals("수정 중", next.draftsByRoomId["r"]?.composerInput)
+            assertNull(next.activeProgress)
+            assertNull(next.awaitingReplySinceMs)
+            assertTrue("done" in next.terminalMessageIds)
+        }
     }
 
     @Test
