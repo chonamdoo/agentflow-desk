@@ -2940,7 +2940,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - **③ 예약과 시작.** 예약은 `session_restart_continues`에 대화마다 한 행이다(§20.2).
   1. **예약.** ①의 2와 같은 트랜잭션에서, 이번에 켤 때 끊긴 턴에만 `pending`을 남긴다. 예약이 없는 턴은 스스로 시작하지 않는다. 그래서 기능을 켜기 전의 옛 기록은 시작하지 않는다.
   2. **닫기.** 아래 표의 까닭이 있으면 예약을 `closed`로 닫고 시작하지 않는다. 프로젝트 멈춤, 보관, 비상 정지는 그것을 저장하는 트랜잭션에서 바로 닫는다. 켤 때 이미 멈춘 프로젝트의 예약은 처음부터 `closed`로 남긴다. 까닭이 나중에 풀려도 다시 열지 않는다. 사람이 `이어 하기`를 눌러야 한다.
-  3. **프로세스.** 이전 프로세스가 0개인지 확인한다(`session_cli_processes`). 자동 시작, PM 깨우기, 줄 선 말, 사람의 시작이 같은 검사를 쓴다(`server-rs/crates/af-desk-server/src/session_cli_process.rs:526`, `try_refresh_unverified_for_session`). 확인하기 전에는 예약을 `pending`으로 두고, 세션 응답에 선택 필드 `stopping: true`를 싣는다. 다시 켠 뒤에도 같다. 사람은 `POST /api/sessions/:id/interrupt`를 다시 보내 다시 멈추거나, 본문에 `checkOnly: true`를 넣어 신호 없이 다시 확인한다.
+  3. **프로세스.** 이전 프로세스가 0개인지 확인한다(`session_cli_processes`). 자동 시작, PM 깨우기, 줄 선 말, 사람의 시작이 같은 검사를 쓴다(`server-rs/crates/af-desk-server/src/session_cli_process.rs:527`, `try_refresh_unverified_for_session`). 확인하기 전에는 예약을 `pending`으로 두고, 세션 응답에 선택 필드 `stopping: true`를 싣는다. 다시 켠 뒤에도 같다. 사람은 `POST /api/sessions/:id/interrupt`를 다시 보내 다시 멈추거나, 본문에 `checkOnly: true`를 넣어 신호 없이 다시 확인한다.
      - **답하는 때(`#4989`).** `interrupt`와 `stop`은 CLI와 그 목록(§54.7)이 끝났는지 확인한 뒤 답한다. 기다리는 시간에는 상한이 있고, 넘으면 `stopping: true`로 답한다. 세션 잠금을 놓고 기다린다.
      - **세는 행.** `unverified_at`이 있는 행과, 턴이 이미 `interrupted`·`failed`·`completed`인데 남은 행이다. 도는 턴의 행은 세지 않는다.
      - **PID 안내.** `stopping: true`이면 세션 조회, `interrupt`, `checkOnly` 응답에 선택 필드 `leftProcesses`(`[{"pid","name"}]`)와 `howToEnd`(직접 끝내는 방법)를 함께 싣는다. `409 previous_cli_unverified`의 `message`에도 같은 안내가 있다. 안내는 `ps -p`로 같은 프로그램인지 본 뒤 `kill`, 그래도 남으면 `kill -9`, 다시 확인하기 순서다.
