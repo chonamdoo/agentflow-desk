@@ -2,8 +2,10 @@ import type { InboxItem } from "@codeden/contracts";
 import { BellRing, Hourglass, X } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
+import { InvisibleCharsWarning } from "@/components/common/invisible-chars-warning";
 import { Button } from "@/components/ui/button";
 import { type MessageKey, useI18n } from "@/lib/i18n";
+import { countInvisibleControlChars, formatVisibleApprovalText } from "@/lib/invisible-chars";
 
 const headingKey: Partial<Record<InboxItem["kind"], MessageKey>> = {
   approval: "approval.needed",
@@ -28,6 +30,7 @@ export function AttentionToast(props: AttentionToastProps) {
   const [offer, setOffer] = useState<"offer" | "on" | "none">(
     props.offerNotifications ? "offer" : "none",
   );
+  const invisibleCount = countInvisibleControlChars([item.title]);
   return (
     <div
       data-testid="attention-toast"
@@ -42,7 +45,15 @@ export function AttentionToast(props: AttentionToastProps) {
           <div className="text-[length:var(--t-ui)] font-semibold">
             {t(headingKey[item.kind] ?? "attention.waitingOnYou")}
           </div>
-          <div className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">{item.title}</div>
+          <div className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">
+            {formatVisibleApprovalText(item.title)}
+          </div>
+          <InvisibleCharsWarning
+            count={invisibleCount}
+            compact
+            testId="attention-toast-invisible-chars-warning"
+            className="mt-1.5"
+          />
         </div>
         <Button
           size="sm"

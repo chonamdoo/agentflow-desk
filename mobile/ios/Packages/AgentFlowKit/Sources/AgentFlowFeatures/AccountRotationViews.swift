@@ -89,36 +89,37 @@ struct NoUsableAccountNote: View {
 }
 
 struct SessionFailoverLine: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.providerDirectory) private var providers
-    let event: ProviderFailoverNotification
+    let events: [ProviderFailoverNotification]
+    let onCancel: (() -> Void)?
+    let onRetry: (() -> Void)?
+
+    init(
+        event: ProviderFailoverNotification,
+        onCancel: (() -> Void)? = nil,
+        onRetry: (() -> Void)? = nil
+    ) {
+        self.events = [event]
+        self.onCancel = onCancel
+        self.onRetry = onRetry
+    }
+
+    init(
+        events: [ProviderFailoverNotification],
+        onCancel: (() -> Void)? = nil,
+        onRetry: (() -> Void)? = nil
+    ) {
+        self.events = events
+        self.onCancel = onCancel
+        self.onRetry = onRetry
+    }
 
     var body: some View {
-        let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let line = FailoverTimelineLine(event, providers: providers)
-        HStack(spacing: AgentFlowSpace.u2) {
-            Image(systemName: "arrow.triangle.2.circlepath")
-                .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
-                .frame(width: AgentFlowComponentSize.iconMd)
-            if let to = line.to, !dynamicTypeSize.isAccessibilitySize {
-                HStack(spacing: 0) {
-                    Text(line.from).truncationMode(.tail)
-                    Text(line.cause).layoutPriority(1)
-                    Text(to).truncationMode(.tail)
-                    Text(line.outcome).layoutPriority(1)
-                }
-                .lineLimit(1)
-            } else {
-                Text(line.text).fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 0)
-        }
-        .font(AgentFlowFont.xxs)
-        .foregroundStyle(palette.fg3)
-        .frame(minHeight: AgentFlowSpace.u7)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(line.text)
-        .accessibilityIdentifier("session-failover-line")
+        let chain = ModelHandoffChain.from(events: events, providers: providers)
+        NaraModelHandoffView(
+            chain: chain,
+            onCancel: onCancel,
+            onRetry: onRetry
+        )
     }
 }

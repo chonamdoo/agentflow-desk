@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
+import { InvisibleCharsWarning } from "@/components/common/invisible-chars-warning";
 import {
   AccountUnavailableNotice,
   isAccountBlockedCode,
@@ -36,6 +37,7 @@ import {
 } from "@/lib/client-message-id";
 import { copyWithFeedback } from "@/lib/copy";
 import { useI18n } from "@/lib/i18n";
+import { countInvisibleControlChars } from "@/lib/invisible-chars";
 import {
   createOfflineApiError,
   isClientDisconnected,
@@ -56,8 +58,12 @@ export function PlanCard({ item }: { item: ItemOf<"plan"> }) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const long = item.text.length > 700;
+  const invisibleCount = countInvisibleControlChars([item.text]);
   return (
-    <div className="overflow-hidden rounded-xl border border-border bg-card">
+    <div
+      data-testid={`plan-card-${item.id}`}
+      className="overflow-hidden rounded-xl border border-border bg-card"
+    >
       <div className="flex items-center gap-2 border-b border-border px-3.5 py-2">
         <ClipboardList className="size-4 text-primary" />
         <span className="text-2xs font-semibold tracking-wider text-muted-foreground uppercase">
@@ -72,8 +78,18 @@ export function PlanCard({ item }: { item: ItemOf<"plan"> }) {
           {t("setup.copy")}
         </Button>
       </div>
+      {invisibleCount > 0 ? (
+        <div className="px-4 pt-3">
+          <InvisibleCharsWarning
+            count={invisibleCount}
+            testId="plan-card-invisible-chars-warning"
+          />
+        </div>
+      ) : null}
       <div className={cn("relative px-4 py-3", long && !expanded && "max-h-64 overflow-hidden")}>
-        <Markdown streaming={item.status === "in_progress"}>{item.text}</Markdown>
+        <Markdown streaming={item.status === "in_progress"} visualizeInvisibleChars>
+          {item.text}
+        </Markdown>
         {long && !expanded && (
           <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-card to-transparent" />
         )}

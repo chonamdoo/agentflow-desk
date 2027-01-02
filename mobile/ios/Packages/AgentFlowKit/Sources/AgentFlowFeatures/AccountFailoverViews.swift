@@ -353,6 +353,12 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
         let accounts = slice.allAccounts
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack(spacing: AgentFlowSpace.u2) {
+                ProviderBrandBadge(
+                    providerId: slice.provider.wire,
+                    displayName: slice.providerName,
+                    size: 22,
+                    showTile: false
+                )
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                     Text("\(slice.providerName) (\(accounts.count))")
                         .font(AgentFlowFont.ui.weight(.semibold))
@@ -395,36 +401,47 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
                     let recovery = AccountRecoveryClassifier.classify(account)
                     let billingDetail = slice.billingInactiveDetail(for: account)
                     let subtitle = billingDetail ?? recovery?.title ?? quotaSummaryLine(for: account)
-                    HStack(spacing: AgentFlowSpace.u2) {
-                        VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                            HStack(spacing: AgentFlowSpace.u1) {
-                                Text(account.displayLabel)
-                                    .font(AgentFlowFont.ui)
-                                    .foregroundStyle(palette.fg)
-                                    .lineLimit(1)
+                    let primaryWindow = account.quotaWindows.first
+                    let barPercent = primaryWindow?.remainingPercent ?? account.remainingPercent
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                        HStack(spacing: AgentFlowSpace.u2) {
+                            VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                                HStack(spacing: AgentFlowSpace.u1) {
+                                    Text(account.displayLabel)
+                                        .font(AgentFlowFont.ui.weight(.medium))
+                                        .foregroundStyle(palette.fg)
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    if selectedAccountId == account.id {
+                                        StatusPill(text: "새 대화 선택됨", tone: .done)
+                                            .fixedSize()
+                                            .layoutPriority(1)
+                                    }
+                                    if billingDetail != nil {
+                                        StatusPill(text: OwnerAutoRotateCopy.billingBadge, tone: .idle)
+                                            .fixedSize()
+                                            .layoutPriority(1)
+                                    }
+                                }
+                                Text(subtitle)
+                                    .font(AgentFlowFont.monoSmall)
+                                    .foregroundStyle(billingDetail == nil && (account.isLimited || recovery != nil) ? palette.failed : palette.fg3)
                                     .fixedSize(horizontal: false, vertical: true)
-                                if selectedAccountId == account.id {
-                                    StatusPill(text: "새 대화 선택됨", tone: .done)
-                                        .fixedSize()
-                                        .layoutPriority(1)
-                                }
-                                if billingDetail != nil {
-                                    StatusPill(text: OwnerAutoRotateCopy.billingBadge, tone: .idle)
-                                        .fixedSize()
-                                        .layoutPriority(1)
-                                }
                             }
-                            Text(subtitle)
-                                .font(AgentFlowFont.monoSmall)
-                                .foregroundStyle(billingDetail == nil && (account.isLimited || recovery != nil) ? palette.failed : palette.fg3)
-                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                            Button("상세") { onSelectAccount(account) }
+                                .buttonStyle(SurfaceSecondaryButtonStyle())
+                                .fixedSize()
+                                .layoutPriority(1)
+                                .accessibilityIdentifier("connected-account-detail-\(account.provider.wire)-\(account.id)")
                         }
-                        Spacer(minLength: 0)
-                        Button("상세") { onSelectAccount(account) }
-                            .buttonStyle(SurfaceSecondaryButtonStyle())
-                            .fixedSize()
-                            .layoutPriority(1)
-                            .accessibilityIdentifier("connected-account-detail-\(account.provider.wire)-\(account.id)")
+                        if !account.isApiKeyBilling, let barPercent {
+                            NaraUsageLimitBar(
+                                label: account.displayLabel,
+                                remainingPercent: barPercent,
+                                timeRemainingFraction: nil
+                            )
+                        }
                     }
                     .frame(minHeight: 44)
                     .accessibilityElement(children: .contain)
@@ -515,7 +532,7 @@ private struct ConnectedAccountDetailSheet: View {
                     managementButtons(management)
                 }
                 Text(management == nil
-                    ? "\(hostName)의 설정 → 모델 · 계정에서 공식 로그인, 별칭 변경, 로그아웃 및 프로젝트 기본값을 관리합니다. 모바일에는 CLI 자격 증명을 전송하지 않습니다."
+                    ? "\(hostName)의 설정 → 프로바이더와 계정에서 공식 로그인, 별칭 변경, 로그아웃 및 프로젝트 기본값을 관리합니다. 모바일에는 CLI 자격 증명을 전송하지 않습니다."
                     : "별칭과 프로젝트 기본값은 \(hostName)에서 바꿉니다. 로그인 정보는 휴대폰에 저장하지 않습니다.")
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)

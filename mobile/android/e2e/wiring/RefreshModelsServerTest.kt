@@ -173,7 +173,7 @@ class RefreshModelsServerTest : WiringServerCase() {
                 }
             }
         }
-        compose.onNodeWithText("기본 모델").performClick()
+        compose.onNodeWithText("자동").performClick()
         compose.waitUntil(10_000) {
             compose.onAllNodesWithText("AGY 모델 다시 불러오기").fetchSemanticsNodes().isNotEmpty()
         }

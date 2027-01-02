@@ -2,6 +2,7 @@ import type { OutboundSendPreview } from "@codeden/contracts";
 import { Send } from "lucide-react";
 import type { OutboundSendProblem } from "@/components/bots/outbound-send";
 import type { useI18n } from "@/lib/i18n";
+import { formatVisibleApprovalText } from "@/lib/invisible-chars";
 
 export interface ApprovalSendPreviewCardProps {
   readonly preview: OutboundSendPreview;
@@ -57,10 +58,13 @@ export function ApprovalSendPreviewCard({ preview, cardId }: ApprovalSendPreview
           className="font-mono break-all text-foreground"
           data-testid={`send-preview-target-${cardId}`}
         >
-          [{sendChannelName(preview)}] {preview.recipientsOrTarget.join(", ")}
+          [{sendChannelName(preview)}]{" "}
+          {formatVisibleApprovalText(preview.recipientsOrTarget.join(", "))}
         </dd>
         <dt className="font-semibold text-muted-foreground">계정</dt>
-        <dd className="font-mono break-all text-foreground">{preview.accountLabel}</dd>
+        <dd className="font-mono break-all text-foreground">
+          {formatVisibleApprovalText(preview.accountLabel)}
+        </dd>
         {preview.subject ? (
           <>
             <dt className="font-semibold text-muted-foreground">제목</dt>
@@ -68,7 +72,7 @@ export function ApprovalSendPreviewCard({ preview, cardId }: ApprovalSendPreview
               className="font-medium break-all text-foreground"
               data-testid={`send-preview-subject-${cardId}`}
             >
-              {preview.subject}
+              {formatVisibleApprovalText(preview.subject)}
             </dd>
           </>
         ) : null}
@@ -81,7 +85,7 @@ export function ApprovalSendPreviewCard({ preview, cardId }: ApprovalSendPreview
         </dd>
       </dl>
       <div className="mt-2 rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--sunk)] p-2.5 text-[length:var(--t-2xs)] leading-relaxed whitespace-pre-wrap text-foreground">
-        {preview.bodyPreview}
+        {formatVisibleApprovalText(preview.bodyPreview)}
       </div>
     </div>
   );

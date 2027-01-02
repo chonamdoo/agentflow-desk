@@ -20,7 +20,7 @@ use crate::schema::{
 
 const MAX_ADAPTER_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ADAPTER_STDERR_BYTES: usize = 64 * 1024;
-const MAX_CONCURRENT_ADAPTERS: usize = 4;
+pub(crate) const MAX_CONCURRENT_ADAPTERS: usize = 4;
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

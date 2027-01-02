@@ -17,6 +17,7 @@ import android.speech.SpeechRecognizer
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresApi
+import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -240,6 +241,29 @@ internal fun createSpeechRecognizerIntent(languageTag: String): Intent =
         .putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
         .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+
+@StringRes
+internal fun speechServiceStatusRes(backend: AndroidSpeechBackend): Int = when (backend) {
+    AndroidSpeechBackend.ON_DEVICE_SERVICE,
+    AndroidSpeechBackend.NETWORK_SERVICE,
+    AndroidSpeechBackend.INTENT_ACTIVITY,
+    -> R.string.voice_speech_service_available
+    AndroidSpeechBackend.UNAVAILABLE -> R.string.voice_speech_service_unavailable
+}
+
+internal fun resolveDeviceSpeechBackend(context: Context): AndroidSpeechBackend = runCatching {
+    val isRecognitionAvailable = SpeechRecognizer.isRecognitionAvailable(context)
+    val isOnDeviceAvailable = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        isOnDeviceSpeechAvailableApi33(context)
+    val hasIntentActivity = createSpeechRecognizerIntent(resolveVoiceLanguageTag())
+        .resolveActivity(context.packageManager) != null
+    resolveSpeechBackend(
+        sdkInt = Build.VERSION.SDK_INT,
+        isRecognitionAvailable = isRecognitionAvailable,
+        isOnDeviceAvailable = isOnDeviceAvailable,
+        hasRecognizeIntentActivity = hasIntentActivity,
+    )
+}.getOrDefault(AndroidSpeechBackend.UNAVAILABLE)
 
 internal data class VoiceDestination(
     val hostId: String?,

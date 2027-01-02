@@ -68,6 +68,8 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraPickItem
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
+import com.agentflow.mobile.core.designsystem.components.nara.NaraUnsupportedCapabilityReason
+import com.agentflow.mobile.core.designsystem.components.nara.NaraUnsupportedCapabilityStyle
 import com.agentflow.mobile.core.designsystem.components.nara.naraFocusBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
@@ -510,7 +512,12 @@ internal fun AccountFields(
             )
         }
         providers.filterNot { it.usesLogin }.forEach { option ->
-            NaraRow(title = option.displayName, subtitle = "이 프로바이더는 로그인 계정을 쓰지 않습니다.")
+            NaraUnsupportedCapabilityReason(
+                label = option.displayName,
+                reason = "로그인 계정을 쓰지 않아 계정을 추가할 수 없어요.",
+                style = NaraUnsupportedCapabilityStyle.ROW,
+                testTag = "account-dialog-unsupported-${option.id.wire}",
+            )
         }
     }
     val rawText = nameValue?.text ?: name
@@ -574,22 +581,44 @@ internal fun ImageDialog(
             failure != null -> NaraRow(failure.orEmpty(), subtitle = "다시 시도", onClick = { retry++ })
             engines == null -> Text("이미지 모델 확인 중")
             else -> {
-                val options = buildList {
-                    add(NaraPickItem(id = "auto", title = "자동 선택"))
-                    engines.orEmpty().filter { it.available }.forEach { engine ->
-                        add(NaraPickItem(id = engine.id, title = engine.label, subtitle = if (engine.active) "사용 중" else null))
-                    }
-                }
-                NaraPick(
-                    items = options,
-                    selectedId = selected,
-                    onSelect = { if (writable && !busy) selected = it.id },
-                    searchPlaceholder = "이미지 모델 찾기",
+                ImageEnginePickerFields(
+                    engines = engines.orEmpty(),
+                    selected = selected,
+                    writable = writable,
+                    busy = busy,
+                    onSelect = { selected = it },
                 )
-                engines.orEmpty().filterNot { it.available }.forEach { engine ->
-                    NaraRow(title = engine.label, subtitle = "사용할 수 없음")
-                }
             }
         }
+    }
+}
+
+@Composable
+internal fun ImageEnginePickerFields(
+    engines: List<ImageEngine>,
+    selected: String?,
+    writable: Boolean,
+    busy: Boolean,
+    onSelect: (String) -> Unit,
+) {
+    val options = buildList {
+        add(NaraPickItem(id = "auto", title = "자동 선택"))
+        engines.filter { it.available }.forEach { engine ->
+            add(NaraPickItem(id = engine.id, title = engine.label, subtitle = if (engine.active) "사용 중" else null))
+        }
+    }
+    NaraPick(
+        items = options,
+        selectedId = selected,
+        onSelect = { if (writable && !busy) onSelect(it.id) },
+        searchPlaceholder = "이미지 모델 찾기",
+    )
+    engines.filterNot { it.available }.forEach { engine ->
+        NaraUnsupportedCapabilityReason(
+            label = engine.label,
+            reason = "이 컴퓨터에서 사용할 수 없는 이미지 모델이에요.",
+            style = NaraUnsupportedCapabilityStyle.ROW,
+            testTag = "image-dialog-unsupported-${engine.id}",
+        )
     }
 }

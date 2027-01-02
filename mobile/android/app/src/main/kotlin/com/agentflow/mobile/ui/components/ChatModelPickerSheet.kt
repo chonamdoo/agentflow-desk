@@ -85,6 +85,8 @@ import com.agentflow.mobile.core.designsystem.components.ProviderAccountBadge
 import com.agentflow.mobile.core.designsystem.components.SnackbarTone
 import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetController
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
+import com.agentflow.mobile.core.designsystem.components.nara.NaraUnsupportedCapabilityReason
+import com.agentflow.mobile.core.designsystem.components.nara.NaraUnsupportedCapabilityStyle
 import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
 import com.agentflow.mobile.core.designsystem.components.showAgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
@@ -97,7 +99,9 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTypeScale
 import com.agentflow.mobile.core.model.AccountDisplayEntry
 import com.agentflow.mobile.core.model.AccountNameRules
+import com.agentflow.mobile.core.model.ChatModelDroppedRegistry
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.DroppedModelsSummary
 import com.agentflow.mobile.core.model.FavoriteModel
 import com.agentflow.mobile.core.model.ModelServiceTier
 import com.agentflow.mobile.core.model.ProviderDirectory
@@ -115,6 +119,7 @@ private data class PickerRailItem(
 private fun accountTabKey(providerId: String, accountId: String): String = "acct:$providerId:$accountId"
 
 private const val FAVORITES_TAB = "favorites"
+private const val ALL_DROPPED_TAB = "all-dropped"
 private const val MODEL_PICKER_SHEET_ID = "model-picker-sheet"
 
 @Immutable
@@ -273,6 +278,7 @@ internal fun ChatModelPickerSheet(
     currentServiceTier: String? = null,
     showServiceTier: Boolean = true,
     currentHostLoginInUse: Boolean = false,
+    droppedModels: DroppedModelsSummary? = null,
 ) {
     val controller = LocalNaraSheetController.current
     val currentOnDismiss by rememberUpdatedState(onDismiss)
@@ -311,6 +317,7 @@ internal fun ChatModelPickerSheet(
             currentServiceTier = currentServiceTier,
             showServiceTier = showServiceTier,
             currentHostLoginInUse = currentHostLoginInUse,
+            droppedModels = droppedModels,
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(max = 560.dp)
@@ -342,6 +349,7 @@ internal fun ChatModelPickerContent(
     showServiceTier: Boolean = true,
     showAccountContext: Boolean = true,
     currentHostLoginInUse: Boolean = false,
+    droppedModels: DroppedModelsSummary? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val providers = LocalProviderDirectory.current
@@ -555,13 +563,37 @@ internal fun ChatModelPickerContent(
         }
         return railItems.firstOrNull { it.providerId == pKey }?.tabKey
     }
-    val initialTab = (if (selected != null) railTabFor(selected.provider, selected.accountId) else null)
-        ?: visibleChoices.firstOrNull(::isDefault)?.let { railTabFor(it.provider, it.accountId) }
-        ?: FAVORITES_TAB.takeIf { starred.isNotEmpty() }
-        ?: activeAccount.providerKey?.takeUnless { isCurrentExplicitHostDefault && !accountDirectory.isLoaded }?.let { railTabFor(it, activeAccount.accountId) }
-        ?: railItems.firstOrNull()?.takeUnless { isCurrentExplicitHostDefault && !accountDirectory.isLoaded }?.tabKey
-        ?: FAVORITES_TAB
-    val tab = pickedTab?.takeIf { id -> id == FAVORITES_TAB || railItems.any { it.tabKey == id } } ?: initialTab
+    val effectiveDropped = remember(droppedModels, result, rawChoices) {
+        when {
+            droppedModels != null -> droppedModels
+            result?.isSuccess == true -> ChatModelDroppedRegistry.resolveFor(rawChoices)
+            else -> DroppedModelsSummary.EMPTY
+        }
+    }
+    val allModelsDropped = result?.isSuccess == true && rawChoices.isEmpty() && effectiveDropped.count > 0
+    val droppedProviderTab = effectiveDropped.byProvider.keys.firstNotNullOfOrNull { railTabFor(it, null) }
+    val initialTab = if (allModelsDropped) {
+        (if (selected != null) {
+            railTabFor(selected.provider, selected.accountId)?.takeIf {
+                effectiveDropped.countForProvider(providers.keyOf(selected.provider)) > 0
+            }
+        } else {
+            null
+        })
+            ?: droppedProviderTab
+            ?: ALL_DROPPED_TAB
+    } else {
+        (if (selected != null) railTabFor(selected.provider, selected.accountId) else null)
+            ?: visibleChoices.firstOrNull(::isDefault)?.let { railTabFor(it.provider, it.accountId) }
+            ?: FAVORITES_TAB.takeIf { starred.isNotEmpty() }
+            ?: activeAccount.providerKey?.takeUnless { isCurrentExplicitHostDefault && !accountDirectory.isLoaded }?.let { railTabFor(it, activeAccount.accountId) }
+            ?: railItems.firstOrNull()?.takeUnless { isCurrentExplicitHostDefault && !accountDirectory.isLoaded }?.tabKey
+            ?: FAVORITES_TAB
+    }
+    val tab = when {
+        allModelsDropped && pickedTab == FAVORITES_TAB -> initialTab
+        else -> pickedTab?.takeIf { id -> id == FAVORITES_TAB || railItems.any { it.tabKey == id } } ?: initialTab
+    }
     val selectedRailItem = railItems.firstOrNull { it.tabKey == tab }
     val searching = query.isNotBlank()
     val shown = when {
@@ -605,6 +637,16 @@ internal fun ChatModelPickerContent(
         }
     }
     val keyboardOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val droppedScopeProvider = selectedRailItem?.providerId?.takeUnless { searching || tab == FAVORITES_TAB }
+    val scopedDroppedNotice = remember(effectiveDropped, droppedScopeProvider) {
+        effectiveDropped.pickerNoticeLineKo(droppedScopeProvider)
+    }
+    val scopedAllDroppedMessage = remember(effectiveDropped, droppedScopeProvider, allModelsDropped, tab) {
+        effectiveDropped.allDroppedMessageKo(droppedScopeProvider)
+            ?: effectiveDropped.allDroppedMessageKo(null).takeIf {
+                allModelsDropped && (tab == ALL_DROPPED_TAB || effectiveDropped.unattributedCount > 0)
+            }
+    }
 
     BoxWithConstraints(
         modifier = modifier
@@ -676,21 +718,62 @@ internal fun ChatModelPickerContent(
                         )
                     }
                 }
+                if (result?.isSuccess == true && !scopedDroppedNotice.isNullOrBlank() && shown.isNotEmpty()) {
+                    item(key = "dropped-models-notice") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(AgentFlowRadius.md))
+                                .background(tokens.s2, RoundedCornerShape(AgentFlowRadius.md))
+                                .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s1_5u)
+                                .semantics(mergeDescendants = true) {}
+                                .testTag("model-picker-dropped-models-notice"),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = DsIcons.Info,
+                                contentDescription = null,
+                                tint = tokens.fg3,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = scopedDroppedNotice,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = tokens.fg2,
+                                maxLines = 4,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
                 when {
                     result == null -> item(key = "loading") { ModelsLoading() }
                     result.isFailure -> modelsFailed(result.exceptionOrNull()?.message.orEmpty(), retryEnabled, onRetry)
                     shown.isEmpty() -> item(key = "empty") {
-                        Text(
-                            text = when {
-                                searching -> "찾는 모델이 없어요"
-                                tab == FAVORITES_TAB -> "별표를 누르면 여기에 모여요"
-                                visibleChoices.isEmpty() -> "선택할 수 있는 구독 모델이 없습니다"
-                                else -> "불러온 모델이 없어요"
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.fg3,
-                            modifier = Modifier.padding(AgentFlowSpacing.s2u),
-                        )
+                        if (!searching && tab != FAVORITES_TAB && !scopedAllDroppedMessage.isNullOrBlank()) {
+                            NoticeBox(
+                                title = "표시할 수 없는 모델이 있어요",
+                                body = scopedAllDroppedMessage,
+                                tone = NoticeTone.WARN,
+                                modifier = Modifier
+                                    .padding(AgentFlowSpacing.s1u)
+                                    .testTag("model-picker-dropped-models-notice"),
+                            )
+                        } else {
+                            Text(
+                                text = when {
+                                    searching -> "찾는 모델이 없어요"
+                                    tab == FAVORITES_TAB -> "별표를 누르면 여기에 모여요"
+                                    visibleChoices.isEmpty() -> "선택할 수 있는 구독 모델이 없습니다"
+                                    else -> "불러온 모델이 없어요"
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = tokens.fg3,
+                                modifier = Modifier.padding(AgentFlowSpacing.s2u),
+                            )
+                        }
                     }
                     else -> items(shown, key = { "${providers.keyOf(it.provider)}:${it.accountId}:${it.model}" }) { option ->
                         val key = option.favoriteKey()
@@ -1241,6 +1324,13 @@ private fun ModelOptions(
             )
             if (effortOpen && active != null && efforts.isNotEmpty()) {
                 EffortChoices(active.effort, efforts) { onSelectEffort(active.withEffort(it)) }
+            }
+            if (active != null && efforts.isEmpty()) {
+                NaraUnsupportedCapabilityReason(
+                    reason = "이 모델은 생각하는 정도 조절을 지원하지 않아요.",
+                    style = NaraUnsupportedCapabilityStyle.INLINE,
+                    testTag = "model-picker-effort-unsupported",
+                )
             }
             if (showServiceTier && active != null && serviceTiers.isNotEmpty()) {
                 HorizontalDivider(Modifier.padding(start = AgentFlowSpacing.s3u), AgentFlowBorder.hairline, tokens.line)

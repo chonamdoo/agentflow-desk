@@ -7,6 +7,7 @@ import {
   Streamdown,
   type StreamdownProps,
 } from "streamdown";
+import { formatVisibleApprovalText } from "@/lib/invisible-chars";
 import { cn } from "@/lib/utils";
 import { LinkConfirmDialog } from "./link-confirm-dialog";
 import { MarkdownImage, MarkdownSource } from "./markdown-image";
@@ -41,7 +42,34 @@ function rehypePlugins() {
   return [raw, [plugin, { ...schema, protocols: { ...schema.protocols, src } }], harden];
 }
 
+type HastNode = {
+  type?: string;
+  value?: unknown;
+  children?: HastNode[];
+};
+
+function visitHastTextNodes(node: HastNode): void {
+  if (node.type === "text" && typeof node.value === "string") {
+    node.value = formatVisibleApprovalText(node.value);
+    return;
+  }
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) {
+      visitHastTextNodes(child);
+    }
+  }
+}
+
+function rehypeVisualizeInvisibleChars() {
+  return (tree: HastNode) => {
+    visitHastTextNodes(tree);
+  };
+}
+
 const rehype = rehypePlugins() as NonNullable<StreamdownProps["rehypePlugins"]>;
+const rehypeWithInvisibleChars = [...rehype, rehypeVisualizeInvisibleChars] as NonNullable<
+  StreamdownProps["rehypePlugins"]
+>;
 
 /** Renderer options a page of docs needs: its own links and headings, nothing clipped. */
 export type MarkdownOptions = Pick<
@@ -55,12 +83,14 @@ export const Markdown = memo(function Markdown({
   streaming = false,
   className,
   options,
+  visualizeInvisibleChars = false,
 }: {
   children: string;
   streaming?: boolean;
   className?: string;
   /** Keep it stable (a module constant), or the memo re-renders every time. */
   options?: MarkdownOptions;
+  visualizeInvisibleChars?: boolean;
 }) {
   const own = options?.components;
   // A page's own components never replace the image guard.
@@ -74,7 +104,7 @@ export const Markdown = memo(function Markdown({
       isAnimating={streaming}
       mode={streaming ? "streaming" : "static"}
       components={components}
-      rehypePlugins={rehype}
+      rehypePlugins={visualizeInvisibleChars ? rehypeWithInvisibleChars : rehype}
       linkSafety={linkSafety}
       caret={streaming ? "block" : undefined}
     >

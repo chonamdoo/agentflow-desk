@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use syn::punctuated::Punctuated;
 
@@ -83,11 +85,36 @@ pub fn run_agy_terms_check(
     rule_id: &str,
     mode: AgyCheckMode,
 ) -> Result<CheckPayload, String> {
-    let mut em = Emitter {
-        rule_id: rule_id.into(),
-        seen: BTreeSet::new(),
-        out: Vec::new(),
-    };
+    let mut results = run_agy_terms_checks_batch(target_dir, &[(rule_id, mode)])?;
+    Ok(results.pop().unwrap_or_else(|| CheckPayload {
+        schema_version: CHECK_PROTOCOL_VERSION.into(),
+        violations: Vec::new(),
+    }))
+}
+
+pub fn run_agy_terms_checks_batch(
+    target_dir: &Path,
+    rules: &[(&str, AgyCheckMode)],
+) -> Result<Vec<CheckPayload>, String> {
+    run_agy_terms_checks_batch_bounded(
+        target_dir,
+        rules,
+        crate::adapter::MAX_CONCURRENT_ADAPTERS,
+        None,
+    )
+}
+
+pub(crate) fn run_agy_terms_checks_batch_bounded(
+    target_dir: &Path,
+    rules: &[(&str, AgyCheckMode)],
+    max_workers: usize,
+    timeout: Option<Duration>,
+) -> Result<Vec<CheckPayload>, String> {
+    if rules.is_empty() {
+        return Ok(Vec::new());
+    }
+    let deadline = timeout.map(|d| Instant::now() + d);
+    let want_keychain = rules.iter().any(|&(_, m)| m == AgyCheckMode::Keychain);
     let (mut files, mut stack) = (Vec::new(), vec![target_dir.join("server-rs/crates")]);
     while let Some(dir) = stack.pop() {
         if !dir.is_dir() {
@@ -114,41 +141,112 @@ pub fn run_agy_terms_check(
         }
     }
     let ws = target_dir.join("server-rs/Cargo.toml");
-    if mode == AgyCheckMode::Keychain && ws.is_file() {
+    if want_keychain && ws.is_file() {
         files.push(("server-rs/Cargo.toml".into(), ws));
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
-    for (rel, full) in files {
-        let toml = rel.ends_with("/Cargo.toml") || rel == "server-rs/Cargo.toml";
-        let mut p = rel.split('/');
-        let excl = matches!(
-            (p.next(), p.next(), p.next(), p.next()),
-            (
-                Some("server-rs"),
-                Some("crates"),
-                Some(_),
-                Some("tests" | "benches" | "examples")
-            )
-        );
-        if (toml && mode != AgyCheckMode::Keychain) || (!toml && (!rel.ends_with(".rs") || excl)) {
-            continue;
-        }
-        let raw = fs::read_to_string(&full).map_err(|e| format!("read {}: {e}", full.display()))?;
-        if toml {
-            check_cargo_toml(&rel, &raw, &mut em);
-            continue;
-        }
-        let ast = syn::parse_file(&raw).map_err(|e| format!("parse Rust file '{rel}': {e}"))?;
-        let pat_only = rel == PATTERNS_SELF_PATH && !matches!(mode, AgyCheckMode::Fs | AgyCheckMode::LaunchSite)
-            && ast.items.iter().all(|i| matches!(i, syn::Item::Const(c) if matches!(&*c.expr, syn::Expr::Lit(l) if matches!(l.lit, syn::Lit::Str(_)))));
-        if !pat_only {
-            checks::check_rust_file(mode, &rel, &ast, &mut em);
+
+    let work: Vec<(String, std::path::PathBuf, bool)> = files
+        .into_iter()
+        .filter_map(|(rel, full)| {
+            let toml = rel.ends_with("/Cargo.toml") || rel == "server-rs/Cargo.toml";
+            let mut p = rel.split('/');
+            let excl = matches!(
+                (p.next(), p.next(), p.next(), p.next()),
+                (
+                    Some("server-rs"),
+                    Some("crates"),
+                    Some(_),
+                    Some("tests" | "benches" | "examples")
+                )
+            );
+            if (toml && !want_keychain) || (!toml && (!rel.ends_with(".rs") || excl)) {
+                None
+            } else {
+                Some((rel, full, toml))
+            }
+        })
+        .collect();
+
+    let process_chunk =
+        |chunk: &[(String, std::path::PathBuf, bool)]| -> Result<Vec<Emitter>, String> {
+            let mut ems: Vec<Emitter> = rules.iter().map(|&(id, _)| Emitter::new(id)).collect();
+            for (rel, full, toml) in chunk {
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Err("adapter_timeout: agy batch check exceeded timeout".to_string());
+                }
+                let raw = fs::read_to_string(full)
+                    .map_err(|e| format!("read {}: {e}", full.display()))?;
+                if *toml {
+                    for (idx, &(_, mode)) in rules.iter().enumerate() {
+                        if mode == AgyCheckMode::Keychain {
+                            check_cargo_toml(rel, &raw, &mut ems[idx]);
+                        }
+                    }
+                    continue;
+                }
+                let ast =
+                    syn::parse_file(&raw).map_err(|e| format!("parse Rust file '{rel}': {e}"))?;
+                let is_patterns_self = rel == PATTERNS_SELF_PATH;
+                let all_const_str = is_patterns_self
+                && ast.items.iter().all(|i| {
+                    matches!(i, syn::Item::Const(c) if matches!(&*c.expr, syn::Expr::Lit(l) if matches!(l.lit, syn::Lit::Str(_))))
+                });
+                for (idx, &(_, mode)) in rules.iter().enumerate() {
+                    let pat_only = is_patterns_self
+                        && !matches!(mode, AgyCheckMode::Fs | AgyCheckMode::LaunchSite)
+                        && all_const_str;
+                    if !pat_only {
+                        checks::check_rust_file(mode, rel, &ast, &mut ems[idx]);
+                    }
+                }
+            }
+            Ok(ems)
+        };
+
+    let n_threads = thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(max_workers.max(1))
+        .min(work.len().max(1));
+
+    let chunk_results: Vec<Result<Vec<Emitter>, String>> = if work.len() <= 8 || n_threads <= 1 {
+        vec![process_chunk(&work)]
+    } else {
+        let chunk_size = work.len().div_ceil(n_threads).max(1);
+        thread::scope(|scope| {
+            let handles: Vec<_> = work
+                .chunks(chunk_size)
+                .map(|chunk| scope.spawn(move || process_chunk(chunk)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("agy check worker panicked".to_string()))
+                })
+                .collect()
+        })
+    };
+
+    let mut merged: Vec<Emitter> = rules.iter().map(|&(id, _)| Emitter::new(id)).collect();
+    for res in chunk_results {
+        let ems = res?;
+        for (dst, src) in merged.iter_mut().zip(ems) {
+            for v in src.into_violations() {
+                if dst.seen.insert((v.path.clone(), v.line, v.message.clone())) {
+                    dst.out.push(v);
+                }
+            }
         }
     }
-    Ok(CheckPayload {
-        schema_version: CHECK_PROTOCOL_VERSION.into(),
-        violations: em.out,
-    })
+
+    Ok(merged
+        .into_iter()
+        .map(|em| CheckPayload {
+            schema_version: CHECK_PROTOCOL_VERSION.into(),
+            violations: em.into_violations(),
+        })
+        .collect())
 }
 
 pub(crate) struct Emitter {

@@ -199,12 +199,149 @@ public struct FailoverTimelineLine: Sendable, Equatable {
     }
 }
 
+public struct ModelHandoffStep: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let provider: String?
+    public let accountBadge: String?
+    public let label: String
+
+    public init(
+        id: String? = nil,
+        provider: String? = nil,
+        accountBadge: String? = nil,
+        label: String
+    ) {
+        self.provider = provider
+        self.accountBadge = accountBadge
+        self.label = label
+        self.id = id ?? "\(provider ?? "")|\(accountBadge ?? "")|\(label)"
+    }
+
+    public static func badgeText(accountLabel: String?, provider: String?) -> String? {
+        let source = [accountLabel, provider]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        guard let source else { return nil }
+        let scalars = source.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }
+        guard !scalars.isEmpty else { return nil }
+        let prefix = String(String.UnicodeScalarView(scalars.prefix(2))).uppercased()
+        return prefix.isEmpty ? nil : prefix
+    }
+}
+
+public struct ModelHandoffChain: Sendable, Equatable {
+    public static let noAvailableTargetLabel = "전환할 계정 없음"
+
+    public let steps: [ModelHandoffStep]
+    public let failedTarget: String?
+    public let detailText: String?
+
+    public init(
+        steps: [ModelHandoffStep],
+        failedTarget: String? = nil,
+        detailText: String? = nil
+    ) {
+        self.steps = steps
+        self.failedTarget = failedTarget
+        self.detailText = detailText
+    }
+
+    public var isFailure: Bool {
+        guard let failedTarget else { return false }
+        return !failedTarget.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public static func from(
+        events: [ProviderFailoverNotification],
+        providers: ProviderDirectory,
+        now: Date = Date(),
+        timeZone: TimeZone = .current
+    ) -> ModelHandoffChain {
+        var collected: [ModelHandoffStep] = []
+        var failureTarget: String?
+        var detail: String?
+
+        func appendIfDistinct(_ step: ModelHandoffStep) {
+            if let last = collected.last,
+               last.label == step.label,
+               last.provider == step.provider,
+               last.accountBadge == step.accountBadge {
+                return
+            }
+            let indexedId = "\(collected.count)-\(step.provider ?? "")-\(step.label)"
+            collected.append(
+                ModelHandoffStep(
+                    id: indexedId,
+                    provider: step.provider,
+                    accountBadge: step.accountBadge,
+                    label: step.label
+                )
+            )
+        }
+
+        for event in events {
+            let line = FailoverTimelineLine(event, providers: providers, now: now, timeZone: timeZone)
+            let fromStep = ModelHandoffStep(
+                provider: event.fromProvider,
+                accountBadge: ModelHandoffStep.badgeText(
+                    accountLabel: event.fromAccountLabel,
+                    provider: event.fromProvider
+                ),
+                label: line.from
+            )
+            appendIfDistinct(fromStep)
+            if event.reason == "all_exhausted" {
+                failureTarget = Self.noAvailableTargetLabel
+                detail = line.text
+            } else if event.hasDestination, let toName = line.to {
+                let toStep = ModelHandoffStep(
+                    provider: event.toProvider ?? event.fromProvider,
+                    accountBadge: ModelHandoffStep.badgeText(
+                        accountLabel: event.toAccountLabel,
+                        provider: event.toProvider ?? event.fromProvider
+                    ),
+                    label: toName
+                )
+                appendIfDistinct(toStep)
+                failureTarget = nil
+                detail = nil
+            } else {
+                failureTarget = Self.noAvailableTargetLabel
+                detail = line.text
+            }
+        }
+        return ModelHandoffChain(
+            steps: collected,
+            failedTarget: failureTarget,
+            detailText: detail
+        )
+    }
+}
+
 public struct SessionFailoverNotice: Sendable, Equatable {
-    public let event: ProviderFailoverNotification
+    public let events: [ProviderFailoverNotification]
     public let anchorMessageId: String?
 
+    public var event: ProviderFailoverNotification {
+        events[events.count - 1]
+    }
+
     public init(event: ProviderFailoverNotification, anchorMessageId: String?) {
-        self.event = event
+        self.events = [event]
         self.anchorMessageId = anchorMessageId
+    }
+
+    public init(events: [ProviderFailoverNotification], anchorMessageId: String?) {
+        precondition(!events.isEmpty)
+        self.events = events
+        self.anchorMessageId = anchorMessageId
+    }
+
+    public func appending(_ nextEvent: ProviderFailoverNotification, anchorMessageId: String?) -> SessionFailoverNotice {
+        var next = events
+        if next.last != nextEvent {
+            next.append(nextEvent)
+        }
+        return SessionFailoverNotice(events: next, anchorMessageId: anchorMessageId)
     }
 }

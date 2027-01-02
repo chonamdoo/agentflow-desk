@@ -280,6 +280,7 @@ fun AppReleaseUpdateScreen(
     host: com.agentflow.mobile.core.model.HostProfile? = null,
     updatesState: com.agentflow.mobile.core.model.UpdatesUiState? = null,
     onRefreshUpdates: (() -> Unit)? = null,
+    isOnline: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
 
@@ -323,6 +324,7 @@ fun AppReleaseUpdateScreen(
                     updatesState = updatesState,
                     onRefreshUpdates = onRefreshUpdates ?: {},
                     showRefreshButton = host != null,
+                    isOnline = isOnline,
                 )
             }
         }

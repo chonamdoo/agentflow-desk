@@ -666,6 +666,7 @@ struct HomeAttentionCardsSection: View {
     let cards: [BoardCard]
     let totalAttentionCount: Int
     let estopActive: Bool
+    var bots: BotsStore? = nil
     @Binding var isExpanded: Bool
     let onOpenCard: (BoardCard) -> Void
     let onOpenConfirmations: () -> Void
@@ -673,6 +674,7 @@ struct HomeAttentionCardsSection: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let previewCards = Array(cards.prefix(3))
+        let botsById = Dictionary((bots?.state.bots ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let hasNeedsYou = previewCards.contains { $0.cardState == .needsYou }
 
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
@@ -718,6 +720,7 @@ struct HomeAttentionCardsSection: View {
                             HStack(spacing: AgentFlowSpace.u3) {
                                 BotCharacterView(
                                     seed: card.characterSeed,
+                                    preset: botsById[card.characterSeed]?.resolvedAvatarPreset,
                                     state: estopActive ? .estopped : card.botCharacterState,
                                     size: 28,
                                     groundColor: palette.s1
@@ -1118,27 +1121,36 @@ struct HomeQuickAccessSheet: View {
                             .accessibilityAddTraits(.isHeader)
                             .accessibilityIdentifier("home-drawer-general-header")
                         ForEach(groups.generalSessions) { session in
-                            HStack(spacing: 0) {
-                                Button {
-                                    onOpenSession?(session, nil)
-                                } label: {
-                                    HStack(spacing: AgentFlowSpace.u3) {
+                            Button {
+                                onOpenSession?(session, nil)
+                            } label: {
+                                HStack(spacing: AgentFlowSpace.u2) {
+                                    if session.isPinned {
+                                        Image(systemName: "pin.fill")
+                                            .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
+                                            .frame(width: AgentFlowComponentSize.iconLg)
+                                            .foregroundStyle(palette.fg2)
+                                            .accessibilityLabel("고정됨")
+                                    } else {
                                         Image(systemName: "bubble.left")
                                             .frame(width: AgentFlowComponentSize.iconLg)
                                             .foregroundStyle(palette.fg3)
-                                        Text(ProjectSessionProjection.displayTitle(for: session))
-                                            .lineLimit(1)
-                                            .truncationMode(.tail)
-                                        Spacer(minLength: 0)
                                     }
-                                    .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
-                                    .contentShape(Rectangle())
+                                    Text(ProjectSessionProjection.displayTitle(for: session))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                    Spacer(minLength: 0)
                                 }
-                                .accessibilityIdentifier("home-drawer-general-session-\(session.id)")
-                                if canEditWorkspace, let onTogglePin {
-                                    NaraConversationPinButton(session: session) {
+                                .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
+                                .contentShape(Rectangle())
+                            }
+                            .accessibilityIdentifier("home-drawer-general-session-\(session.id)")
+                            .contextMenu {
+                                if canEditWorkspace, !session.isArchived, let onTogglePin {
+                                    Button(session.isPinned ? "고정 해제" : "고정") {
                                         onTogglePin(session)
                                     }
+                                    .accessibilityIdentifier("conversation-pin-toggle-\(session.id)")
                                 }
                             }
                         }
@@ -1165,31 +1177,40 @@ struct HomeQuickAccessSheet: View {
                                         .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
                                 }
                                 ForEach(projectSessions) { entry in
-                                    HStack(spacing: 0) {
-                                        Button {
-                                            onOpenSession?(entry.session, project)
-                                        } label: {
-                                            HStack(spacing: AgentFlowSpace.u2) {
+                                    Button {
+                                        onOpenSession?(entry.session, project)
+                                    } label: {
+                                        HStack(spacing: AgentFlowSpace.u2) {
+                                            if entry.session.isPinned {
+                                                Image(systemName: "pin.fill")
+                                                    .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
+                                                    .frame(width: AgentFlowComponentSize.iconLg)
+                                                    .foregroundStyle(palette.fg2)
+                                                    .accessibilityLabel("고정됨")
+                                            } else {
                                                 Image(systemName: "bubble.left")
                                                     .font(.system(size: AgentFlowComponentSize.iconSm))
                                                     .frame(width: AgentFlowComponentSize.iconLg)
                                                     .foregroundStyle(palette.fg3)
-                                                Text(ProjectSessionProjection.displayTitle(for: entry.session))
-                                                    .font(AgentFlowFont.ui)
-                                                    .foregroundStyle(palette.fg2)
-                                                    .lineLimit(1)
-                                                    .truncationMode(.tail)
-                                                Spacer(minLength: 0)
                                             }
-                                            .padding(.leading, AgentFlowSpace.u4)
-                                            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
-                                            .contentShape(Rectangle())
+                                            Text(ProjectSessionProjection.displayTitle(for: entry.session))
+                                                .font(AgentFlowFont.ui)
+                                                .foregroundStyle(palette.fg2)
+                                                .lineLimit(1)
+                                                .truncationMode(.tail)
+                                            Spacer(minLength: 0)
                                         }
-                                        .accessibilityIdentifier("home-drawer-project-session-\(entry.session.id)")
-                                        if canEditWorkspace, let onTogglePin {
-                                            NaraConversationPinButton(session: entry.session) {
+                                        .padding(.leading, AgentFlowSpace.u4)
+                                        .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .accessibilityIdentifier("home-drawer-project-session-\(entry.session.id)")
+                                    .contextMenu {
+                                        if canEditWorkspace, !entry.session.isArchived, let onTogglePin {
+                                            Button(entry.session.isPinned ? "고정 해제" : "고정") {
                                                 onTogglePin(entry.session)
                                             }
+                                            .accessibilityIdentifier("conversation-pin-toggle-\(entry.session.id)")
                                         }
                                     }
                                 }
@@ -1347,11 +1368,10 @@ struct HomeQuickAccessSheet: View {
                             ZStack(alignment: .topTrailing) {
                                 BotCharacterView(
                                     identity: bot.visualIdentity,
-                                    preset: bot.avatarPreset,
+                                    preset: bot.resolvedAvatarPreset,
                                     state: estopActive ? .estopped : bot.state,
                                     size: 36,
-                                    groundColor: palette.drawerSurface,
-                                    showPip: false
+                                    groundColor: palette.drawerSurface
                                 )
                                 if bot.pendingApprovals > 0 {
                                     Circle()

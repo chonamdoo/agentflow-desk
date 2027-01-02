@@ -3322,6 +3322,35 @@ public struct SessionChoiceSendFailure: Sendable, Equatable {
     }
 }
 
+public struct FailoverRetryPayload: Sendable, Equatable {
+    public let text: String
+    public let model: ComposerModel?
+    public let attachments: [ChatAttachmentDraft]
+    public let materialRef: MaterialRef?
+    public let quoteRefs: [QuoteRef]
+    public let clientMessageId: String?
+
+    public init(
+        text: String,
+        model: ComposerModel? = nil,
+        attachments: [ChatAttachmentDraft] = [],
+        materialRef: MaterialRef? = nil,
+        quoteRefs: [QuoteRef] = [],
+        clientMessageId: String? = nil
+    ) {
+        self.text = text
+        self.model = model
+        self.attachments = attachments
+        self.materialRef = materialRef
+        self.quoteRefs = quoteRefs
+        self.clientMessageId = clientMessageId
+    }
+
+    public var hasContent: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+    }
+}
+
 public struct ProjectSessionState: Sendable, Equatable {
     public static let maxAwaitingReplyIdlePolls = 4
 
@@ -3392,6 +3421,7 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var nextSendToken: Int
     public var activeSendIsChoice: Bool
     public var activeSendDefaultReset: Bool
+    public var activeSendPreservesDraft = false
     public var sessionsSendingElsewhere: Set<String> = []
     public var confirmedChoiceCount: Int
     public var lastChoiceSendFailure: SessionChoiceSendFailure? = nil
@@ -3401,6 +3431,11 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var deliveryBySessionId: [String: SessionDelivery] = [:]
     public var retiredSendToken = 0
     public var failoverNotice: SessionFailoverNotice?
+    public var failoverRetryPayload: FailoverRetryPayload?
+    public var activeRetryFailoverNotice: SessionFailoverNotice? = nil
+    public var activeRetryFailoverPayload: FailoverRetryPayload? = nil
+    public var lastSubmittedPayloadBySessionId: [String: FailoverRetryPayload] = [:]
+    public var realtimeOverviewRevision: UInt64 = 0
 
     public init(
         sessionId: String = "",
@@ -3625,8 +3660,10 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case forceRefresh
     case realtimeResync
     case realtimeChanged
+    case realtimeSchedulesUpdated(sessionId: String)
     case realtimeFailover(sessionId: String, event: ProviderFailoverNotification)
     case clearFailoverNotice
+    case retryFailoverMessage
     case loaded(ProjectSessionDetail, generation: Int)
     case loadFailed(String, generation: Int)
     case loadUnavailable(statusCode: Int?, code: String?, message: String, generation: Int)
@@ -3822,6 +3859,11 @@ public struct ProjectSessionReducer: MviReducer {
                 next.projectName = projectName
                 next.movedSession = nil
                 next.failoverNotice = nil
+                next.failoverRetryPayload = nil
+                next.activeRetryFailoverNotice = nil
+                next.activeRetryFailoverPayload = nil
+                next.activeSendPreservesDraft = false
+                next.realtimeOverviewRevision = 0
                 next.session = cachedSession
                 next.messages = []
                 next.reportedTodoLists = []
@@ -3902,9 +3944,15 @@ public struct ProjectSessionReducer: MviReducer {
             return ReduceResult(state: next, effects: [.fetchSession(sessionId: next.sessionId, generation: next.loadGeneration)])
 
         case .realtimeResync, .realtimeChanged:
-            if intent == .realtimeResync { next.failoverNotice = nil }
+            if intent == .realtimeResync {
+                next.failoverNotice = nil
+                next.failoverRetryPayload = nil
+                next.activeRetryFailoverNotice = nil
+                next.activeRetryFailoverPayload = nil
+            }
             guard !next.sessionId.isEmpty else { return ReduceResult(state: next) }
             next.isRealtimeConnected = true
+            next.realtimeOverviewRevision &+= 1
             Self.stripSubagentControlsOnly(in: &next)
             if next.isFetching {
                 next.hasPendingResync = true
@@ -3951,6 +3999,9 @@ public struct ProjectSessionReducer: MviReducer {
                 : detail.session.withLinkedCardState(resolvedCardState)
             if detail.session.isArchived {
                 next.failoverNotice = nil
+                next.failoverRetryPayload = nil
+                next.activeRetryFailoverNotice = nil
+                next.activeRetryFailoverPayload = nil
             }
             let remoteModelChanged = previousSession.map {
                 $0.provider != detail.session.provider
@@ -4062,6 +4113,9 @@ public struct ProjectSessionReducer: MviReducer {
             next.errorMessage = nil
             next.accessState = .unavailable(statusCode: statusCode, code: code)
             next.failoverNotice = nil
+            next.failoverRetryPayload = nil
+            next.activeRetryFailoverNotice = nil
+            next.activeRetryFailoverPayload = nil
             next.isSending = false
             next.isInterrupting = false
             if next.hasPendingResync, !next.sessionId.isEmpty {
@@ -4389,6 +4443,7 @@ public struct ProjectSessionReducer: MviReducer {
             next.activeSendToken = token
             next.activeSendIsChoice = false
             next.activeSendDefaultReset = isDefaultReset
+            next.activeSendPreservesDraft = false
             next.activeSendModel = next.selectedModel
             next.isSending = true
             next.sendingAttachmentCount = next.attachments.count
@@ -4409,6 +4464,18 @@ public struct ProjectSessionReducer: MviReducer {
                     materialRef: attachedRef,
                     quoteRefs: quoteRefs
                 )
+            )
+            next.failoverNotice = nil
+            next.failoverRetryPayload = nil
+            next.activeRetryFailoverNotice = nil
+            next.activeRetryFailoverPayload = nil
+            next.lastSubmittedPayloadBySessionId[next.sessionId] = FailoverRetryPayload(
+                text: effectiveText,
+                model: next.selectedModel,
+                attachments: next.attachments,
+                materialRef: attachedRef,
+                quoteRefs: quoteRefs,
+                clientMessageId: clientMessageId
             )
             next.clientMessageIdsBySendToken[token] = clientMessageId
             next.pendingSubmissionsBySessionId[next.sessionId, default: []].append(
@@ -4502,6 +4569,7 @@ public struct ProjectSessionReducer: MviReducer {
             next.activeSendToken = token
             next.activeSendIsChoice = false
             next.activeSendDefaultReset = isDefaultReset
+            next.activeSendPreservesDraft = false
             next.activeSendModel = next.selectedModel
             next.isSending = true
             next.sendingAttachmentCount = next.attachments.count
@@ -4521,6 +4589,18 @@ public struct ProjectSessionReducer: MviReducer {
                     materialRef: attachedRef,
                     quoteRefs: canonicalQuotes
                 )
+            )
+            next.failoverNotice = nil
+            next.failoverRetryPayload = nil
+            next.activeRetryFailoverNotice = nil
+            next.activeRetryFailoverPayload = nil
+            next.lastSubmittedPayloadBySessionId[next.sessionId] = FailoverRetryPayload(
+                text: effectiveText,
+                model: next.selectedModel,
+                attachments: next.attachments,
+                materialRef: attachedRef,
+                quoteRefs: canonicalQuotes,
+                clientMessageId: clientMessageId
             )
             next.clientMessageIdsBySendToken[token] = clientMessageId
             next.pendingSubmissionsBySessionId[next.sessionId, default: []].append(
@@ -4628,14 +4708,18 @@ public struct ProjectSessionReducer: MviReducer {
             let sentDefaultReset = reconciledPending?.sentDefaultReset
                 ?? (matchesActiveSend && next.activeSendDefaultReset)
             let sentModel = reconciledPending?.sentModel ?? (matchesActiveSend ? next.activeSendModel : nil)
+            let preservesDraft = matchesActiveSend && next.activeSendPreservesDraft
             next.activeSendToken = nil
             if matchesActiveSend {
                 next.activeSendDefaultReset = false
+                next.activeSendPreservesDraft = false
                 next.activeSendModel = nil
+                next.activeRetryFailoverNotice = nil
+                next.activeRetryFailoverPayload = nil
             }
             next.isSending = false
             if sentDefaultReset {
-                if next.selectedModel?.isDefaultReset == true {
+                if !preservesDraft, next.selectedModel?.isDefaultReset == true {
                     next.selectedModel = nil
                 }
                 if let currentSession = next.session {
@@ -4643,8 +4727,10 @@ public struct ProjectSessionReducer: MviReducer {
                         .withModel(ComposerModel.defaultModelId)
                         .withServiceTier(nil)
                 }
-            } else if let sentModel, next.selectedModel == sentModel {
-                next.selectedModel = nil
+            } else if let sentModel, preservesDraft || next.selectedModel == sentModel {
+                if !preservesDraft, next.selectedModel == sentModel {
+                    next.selectedModel = nil
+                }
                 if let currentSession = next.session {
                     let resolvedTier: String?
                     if let tier = ModelServiceTier.normalizedSelectedId(sentModel.serviceTier) {
@@ -4687,7 +4773,7 @@ public struct ProjectSessionReducer: MviReducer {
             next.liveProgressLabel = nil
             next.hasPendingResync = false
             next.sendingAttachmentCount = 0
-            if !next.activeSendIsChoice {
+            if !next.activeSendIsChoice && !preservesDraft {
                 next.attachedQuotes = []
                 next.recallSendRefusal = nil
             }
@@ -4695,7 +4781,7 @@ public struct ProjectSessionReducer: MviReducer {
             if next.activeSendIsChoice {
                 next.confirmedChoiceCount += 1
                 next.lastChoiceSendFailure = nil
-            } else if !reconciledFromPending {
+            } else if !reconciledFromPending && !preservesDraft {
                 if next.composerText.trimmingCharacters(in: .whitespacesAndNewlines) == sentText {
                     next.composerText = ""
                 }
@@ -4756,6 +4842,7 @@ public struct ProjectSessionReducer: MviReducer {
             next.activeSendToken = nil
             next.activeSendIsChoice = false
             next.activeSendDefaultReset = false
+            next.activeSendPreservesDraft = false
             next.activeSendModel = nil
             next.isSending = false
             next.sendingAttachmentCount = 0
@@ -4822,12 +4909,22 @@ public struct ProjectSessionReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             let wasChoice = next.activeSendIsChoice || failedChoiceContext != nil
+            let wasPreservingDraft = next.activeSendPreservesDraft
+            let retryNoticeToRestore = next.activeRetryFailoverNotice
+            let retryPayloadToRestore = next.activeRetryFailoverPayload
             next.activeSendToken = nil
             next.activeSendIsChoice = false
             next.activeSendDefaultReset = false
+            next.activeSendPreservesDraft = false
             next.activeSendModel = nil
+            next.activeRetryFailoverNotice = nil
+            next.activeRetryFailoverPayload = nil
             next.isSending = false
             next.sendingAttachmentCount = 0
+            if wasPreservingDraft {
+                next.failoverNotice = retryNoticeToRestore
+                next.failoverRetryPayload = retryPayloadToRestore
+            }
             if wasChoice {
                 next.lastChoiceSendFailure = SessionChoiceSendFailure(
                     sendToken: sendToken,
@@ -4988,6 +5085,9 @@ public struct ProjectSessionReducer: MviReducer {
             next.isRealtimeConnected = true
             next.isDeleted = true
             next.failoverNotice = nil
+            next.failoverRetryPayload = nil
+            next.activeRetryFailoverNotice = nil
+            next.activeRetryFailoverPayload = nil
             next.isInterrupting = false
             next.isAwaitingReply = false
             next.awaitingReplyBaselineCount = nil
@@ -5009,25 +5109,166 @@ public struct ProjectSessionReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             next.isRealtimeConnected = true
-            next.failoverNotice = SessionFailoverNotice(
-                event: event,
-                anchorMessageId: next.messages.last(where: { !($0.role == .user && $0.turnState == .queued) })?.id
-            )
+            let anchorId = next.messages.last(where: { !($0.role == .user && $0.turnState == .queued) })?.id
+            if let existing = next.failoverNotice {
+                next.failoverNotice = existing.appending(event, anchorMessageId: anchorId)
+            } else {
+                next.failoverNotice = SessionFailoverNotice(
+                    event: event,
+                    anchorMessageId: anchorId
+                )
+            }
+            let isFailureEvent = event.reason == "all_exhausted" || !event.hasDestination
+            if isFailureEvent {
+                next.failoverRetryPayload = nil
+                let lastUser = next.messages.last(where: { $0.role == .user && $0.turnState.isSent })
+                let submitted = next.lastSubmittedPayloadBySessionId[eventSessionId]
+                if let lastUser {
+                    let lastUserText = lastUser.restorableUnsentText ?? lastUser.content
+                    let matchesSubmitted: Bool
+                    if let submitted, submitted.hasContent {
+                        if let submittedId = submitted.clientMessageId, let msgId = lastUser.clientMessageId {
+                            matchesSubmitted = submittedId == msgId
+                        } else if lastUser.clientMessageId == nil {
+                            matchesSubmitted = submitted.text == lastUserText
+                        } else {
+                            matchesSubmitted = false
+                        }
+                    } else {
+                        matchesSubmitted = false
+                    }
+                    if matchesSubmitted, let submitted {
+                        next.failoverRetryPayload = submitted
+                    } else if !lastUser.hasAttachments && lastUser.attachments.isEmpty {
+                        let candidate = FailoverRetryPayload(
+                            text: lastUserText,
+                            clientMessageId: lastUser.clientMessageId
+                        )
+                        if candidate.hasContent {
+                            next.failoverRetryPayload = candidate
+                        }
+                    }
+                } else if let submitted, submitted.hasContent {
+                    next.failoverRetryPayload = submitted
+                }
+            } else {
+                next.failoverRetryPayload = nil
+            }
             return ReduceResult(state: next)
 
         case .clearFailoverNotice:
             next.failoverNotice = nil
+            next.failoverRetryPayload = nil
+            next.activeRetryFailoverNotice = nil
+            next.activeRetryFailoverPayload = nil
+            return ReduceResult(state: next)
+
+        case .retryFailoverMessage:
+            guard !next.sessionId.isEmpty,
+                  !next.isDeleted,
+                  !next.accessState.isUnavailable,
+                  next.session?.isArchived != true,
+                  !next.isSendBusy,
+                  !next.isTurnInFlight,
+                  let payload = next.failoverRetryPayload,
+                  payload.hasContent else {
+                return ReduceResult(state: next)
+            }
+            next.activeRetryFailoverNotice = next.failoverNotice
+            next.activeRetryFailoverPayload = payload
+            next.failoverNotice = nil
+            next.failoverRetryPayload = nil
+            next.nextSendToken += 1
+            let token = next.nextSendToken
+            let retryModel = payload.model
+            next.activeSendToken = token
+            next.activeSendIsChoice = false
+            next.activeSendDefaultReset = retryModel?.isDefaultReset == true
+            next.activeSendPreservesDraft = true
+            next.activeSendModel = retryModel
+            next.isSending = true
+            next.sendingAttachmentCount = payload.attachments.count
+            next.materialSendRefusal = nil
+            next.recallSendRefusal = nil
+            next.errorMessage = nil
+            next.followups = nil
+            next.followupIndex = 0
+            let clientMessageId = UUID().uuidString
+            next.clientMessageIdsBySendToken[token] = clientMessageId
+            next.lastSubmittedPayloadBySessionId[next.sessionId] = FailoverRetryPayload(
+                text: payload.text,
+                model: retryModel,
+                attachments: payload.attachments,
+                materialRef: payload.materialRef,
+                quoteRefs: payload.quoteRefs,
+                clientMessageId: clientMessageId
+            )
+            if !payload.quoteRefs.isEmpty {
+                return ReduceResult(
+                    state: next,
+                    effects: [
+                        .postMessageWithRecall(
+                            sessionId: next.sessionId,
+                            text: payload.text,
+                            sendToken: token,
+                            model: retryModel,
+                            attachments: payload.attachments,
+                            materialRef: payload.materialRef,
+                            quoteRefs: payload.quoteRefs,
+                            clientMessageId: clientMessageId
+                        )
+                    ]
+                )
+            }
+            if let materialRef = payload.materialRef {
+                return ReduceResult(
+                    state: next,
+                    effects: [
+                        .postMessageWithMaterial(
+                            sessionId: next.sessionId,
+                            text: payload.text,
+                            sendToken: token,
+                            model: retryModel,
+                            attachments: payload.attachments,
+                            materialRef: materialRef,
+                            clientMessageId: clientMessageId
+                        )
+                    ]
+                )
+            }
+            return ReduceResult(
+                state: next,
+                effects: [
+                    .postMessage(
+                        sessionId: next.sessionId,
+                        text: payload.text,
+                        sendToken: token,
+                        model: retryModel,
+                        attachments: payload.attachments,
+                        clientMessageId: clientMessageId
+                    )
+                ]
+            )
+
+        case .realtimeSchedulesUpdated(let eventSessionId):
+            guard !next.sessionId.isEmpty, next.sessionId == eventSessionId, !next.isDeleted else {
+                return ReduceResult(state: next)
+            }
+            next.isRealtimeConnected = true
+            next.realtimeOverviewRevision &+= 1
             return ReduceResult(state: next)
 
         case .realtimeAutonomyUpdated(let eventSessionId, let autonomy):
             guard next.sessionId == eventSessionId, !next.isDeleted else { return ReduceResult(state: next) }
             next.isRealtimeConnected = true
+            next.realtimeOverviewRevision &+= 1
             next.session = next.session?.withAutonomy(autonomy)
             return ReduceResult(state: next)
 
         case .realtimePinnedUpdated(let eventSessionId, let pinnedAt):
             guard next.sessionId == eventSessionId, !next.isDeleted else { return ReduceResult(state: next) }
             next.isRealtimeConnected = true
+            next.realtimeOverviewRevision &+= 1
             next.session = next.session?.withPinnedAt(pinnedAt)
             return ReduceResult(state: next)
 
@@ -5067,6 +5308,9 @@ public struct ProjectSessionReducer: MviReducer {
             }
             next.isRealtimeConnected = false
             next.failoverNotice = nil
+            next.failoverRetryPayload = nil
+            next.activeRetryFailoverNotice = nil
+            next.activeRetryFailoverPayload = nil
             next.followups = nil
             Self.stripAndExpireSubagentControls(in: &next)
             return ReduceResult(state: next)
@@ -5092,6 +5336,7 @@ public struct ProjectSessionReducer: MviReducer {
 
         case .realtimeTerminal(let turnId):
             next.isRealtimeConnected = true
+            next.realtimeOverviewRevision &+= 1
             if let turnId = turnId?.trimmingCharacters(in: .whitespacesAndNewlines), !turnId.isEmpty {
                 next.livenessGuard.markTurnTerminal(turnId)
             }
@@ -5188,8 +5433,18 @@ public struct ProjectSessionReducer: MviReducer {
                 clientMessageId: clientMessageId
             )
         }
+        next.failoverNotice = nil
+        next.failoverRetryPayload = nil
+        next.activeRetryFailoverNotice = nil
+        next.activeRetryFailoverPayload = nil
+        next.lastSubmittedPayloadBySessionId[next.sessionId] = FailoverRetryPayload(
+            text: trimmed,
+            model: next.selectedModel,
+            clientMessageId: clientMessageId
+        )
         next.activeSendToken = token
         next.activeSendIsChoice = true
+        next.activeSendPreservesDraft = false
         next.lastChoiceSendFailure = nil
         next.activeSendDefaultReset = next.selectedModel?.isDefaultReset == true
         next.activeSendModel = next.selectedModel

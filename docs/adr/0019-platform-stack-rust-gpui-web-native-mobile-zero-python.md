@@ -64,7 +64,7 @@ scope: agentflow-desk (server-rs, crates, experiments/desk-gpui, app/apps/web, m
 
 | 위치 | 현재 용도 | 구분 | 후속 제거 계획 |
 |---|---|---|---|
-| `.agent-flow/checks/rust-module-graph.sh` | `af-arch-lint` Stage 9 모듈 의존 그래프 추출기(인라인 `python3` heredoc) | 저장소 내 잔여 셸-인라인 `python3` | 별도 PR에서 `af-arch-lint` Rust 크레이트 내부 그래프 추출기로 이관 후 셸 어댑터의 `python3` 호출을 제거한다. |
+| `.agent-flow/checks/rust-module-graph.sh` | `af-arch-lint` Stage 9 모듈 의존 그래프 추출기(기본은 `af-arch-lint rust-module-graph` Rust 내장 경로, `$AF_ARCH_LINT_BIN` 미지정 시 인라인 `python3` 폴백) | 저장소 내 잔여 셸-인라인 `python3`(폴백 전용) | `#157`에서 Rust 추출기 이관을 완료했다. 바이너리 없이 셸 스크립트를 직접 호출하는 경로가 사라지면 인라인 `python3` 폴백을 삭제한다. |
 | `deploy/vm/{afdesk-hostctl,backup-status.sh,check-sockets.sh,provision.sh,test-bk1.sh,test-gcp.sh,test-static.sh}`, `deploy/vm/gcp/{backup-status.sh,cloud-host.sh,firewall-zero-ingress.sh,restore-volume.sh,snapshot-schedule.sh}` | Ubuntu VM 배포·호스트 상태·소켓 점검 셸 스크립트(인라인 `python3`) | 저장소 내 잔여 셸-인라인 `python3` | `ADR-0017` D4(`deploy/vm` 순수 Rust 전환) 후속 PR에서 Rust CLI로 일괄 치환한다. |
 | `.github/workflows/skills-overlap-ci.yml` (`skillevaluator==1.2.1`) | GitHub Actions 러너에 `uv tool install`로 설치하는 외부 PyPI CLI(Tier 1 검사) | 외부 서드파티 CI 바이너리 | 핵심 중복 검사는 이미 `desk-skills check-overlap`(Rust)이 수행한다. Tier 1 규칙을 `af-skill-bundle`·`af-skills-mcp`로 흡수한 뒤 `setup-uv`와 `skillevaluator` 설치 단계를 삭제한다. |
 

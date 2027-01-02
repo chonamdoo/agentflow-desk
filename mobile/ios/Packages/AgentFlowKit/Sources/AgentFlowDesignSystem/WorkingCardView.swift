@@ -232,6 +232,7 @@ public struct WorkingCardModel: Identifiable, Sendable, Equatable, Hashable {
     public let isPlain: Bool
     public let botName: String?
     public let botIdentity: BotVisualIdentity?
+    public let botPreset: BotProfilePreset?
     public let stage: WorkingStage
     public let state: WorkingCardState
     public let elapsedSeconds: Double
@@ -247,6 +248,7 @@ public struct WorkingCardModel: Identifiable, Sendable, Equatable, Hashable {
         isPlain: Bool = false,
         botName: String? = nil,
         botIdentity: BotVisualIdentity? = nil,
+        botPreset: BotProfilePreset? = nil,
         stage: WorkingStage,
         state: WorkingCardState,
         elapsedSeconds: Double,
@@ -261,6 +263,7 @@ public struct WorkingCardModel: Identifiable, Sendable, Equatable, Hashable {
         self.isPlain = isPlain
         self.botName = isPlain ? nil : botName
         self.botIdentity = isPlain ? nil : (botIdentity ?? botName.map { BotVisualIdentity.derived(from: $0) })
+        self.botPreset = isPlain ? nil : botPreset
         self.stage = stage
         self.state = state
         self.elapsedSeconds = max(0, elapsedSeconds)
@@ -513,6 +516,7 @@ public struct WorkingCardView: View {
             if !model.isPlain, let botIdentity = model.botIdentity {
                 BotCharacterView(
                     identity: botIdentity,
+                    preset: model.botPreset,
                     state: model.state.botCharacterState,
                     size: 26,
                     groundColor: botGround

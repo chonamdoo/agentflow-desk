@@ -1,8 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
+import { InvisibleCharsWarning } from "@/components/common/invisible-chars-warning";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { type MessageKey, useI18n } from "@/lib/i18n";
+import { countInvisibleControlChars, formatVisibleApprovalText } from "@/lib/invisible-chars";
 import { useConnectionStore } from "@/stores/connection";
 import { ToneBadge, type ToneKey } from "./bot-design-tokens";
 import {
@@ -641,6 +643,7 @@ export function BotDashboardPanel({
                 <ul className="space-y-1">
                   {dashboard.decisionItems.map((item) => {
                     const statusBadge = decisionStatusBadge(item.status, t);
+                    const invisibleCount = countInvisibleControlChars([item.title, item.reason]);
                     return (
                       <li
                         key={item.itemId}
@@ -649,7 +652,7 @@ export function BotDashboardPanel({
                       >
                         <div className="flex items-center justify-between gap-2">
                           <span className="min-w-0 flex-1 font-medium text-foreground [overflow-wrap:anywhere]">
-                            {item.title}
+                            {formatVisibleApprovalText(item.title)}
                           </span>
                           {item.status === "open" && !effectiveReadOnly ? (
                             <Button
@@ -673,9 +676,15 @@ export function BotDashboardPanel({
                         </div>
                         {item.reason && (
                           <p className="text-2xs text-muted-foreground [overflow-wrap:anywhere]">
-                            {item.reason}
+                            {formatVisibleApprovalText(item.reason)}
                           </p>
                         )}
+                        <InvisibleCharsWarning
+                          count={invisibleCount}
+                          compact
+                          testId={`bot-dashboard-decision-invisible-chars-warning-${item.itemId}`}
+                          className="mt-1"
+                        />
                       </li>
                     );
                   })}

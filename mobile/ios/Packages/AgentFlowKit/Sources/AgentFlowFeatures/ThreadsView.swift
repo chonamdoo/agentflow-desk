@@ -5,60 +5,19 @@ import AgentFlowDomain
 import SwiftUI
 
 public enum NaraBotFaceMapper {
-    public static let allowedSilhouettes: [BotSilhouette] = [.circle, .drop, .tri, .cloud]
-
-    public static func canonicalSeed(slug: String, id: String) -> String {
-        let trimmed = slug.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? id : trimmed
+    public static func canonicalSeed(id: String) -> String {
+        id
     }
 
-    public static func silhouette(for seed: String, preset: BotProfilePreset? = nil) -> BotSilhouette {
-        let raw: BotSilhouette
-        if let preset {
-            switch preset {
-            case .circle, .hexagon, .star, .gem:
-                raw = .circle
-            case .drop, .egg, .leaf, .ghost:
-                raw = .drop
-            case .triangle, .shield, .cat, .rabbit:
-                raw = .tri
-            case .cloud, .flower, .heart, .bear:
-                raw = .cloud
-            }
-        } else {
-            raw = BotVisualIdentity.derived(from: seed).silhouette
-        }
-        switch raw {
-        case .circle, .hex:
-            return .circle
-        case .drop, .egg:
-            return .drop
-        case .tri, .shield:
-            return .tri
-        case .cloud:
-            return .cloud
-        }
-    }
-
-    public static func hueIndex(for seed: String, preset: BotProfilePreset? = nil) -> Int {
-        let base = preset.map { ($0.rawValue % 7) + 1 } ?? BotVisualIdentity.derived(from: seed).hueIndex
-        switch base {
-        case 1, 2:
-            return 1
-        case 3:
-            return 3
-        case 4, 6:
-            return 4
-        default:
-            return 5
-        }
+    public static func preset(for seed: String, preset: BotProfilePreset? = nil) -> BotProfilePreset {
+        preset ?? BotProfilePreset.resolve(avatarSeed: seed, fallbackKey: seed)
     }
 
     public static func identity(for seed: String, preset: BotProfilePreset? = nil) -> BotVisualIdentity {
-        BotVisualIdentity(
-            silhouette: silhouette(for: seed, preset: preset),
-            hueIndex: hueIndex(for: seed, preset: preset)
-        )
+        let resolved = Self.preset(for: seed, preset: preset)
+        let all = BotSilhouette.allCases
+        let index = resolved.rawValue % all.count
+        return BotVisualIdentity(silhouette: all[index], hueIndex: index + 1)
     }
 }
 
@@ -68,15 +27,17 @@ struct NaraBotFace: View {
     var state: BotCharacterState = .idle
     var size: CGFloat = AgentFlowComponentSize.avatarSm
     var groundColor: Color? = nil
+    var showPip = false
 
     var body: some View {
+        let resolvedPreset = NaraBotFaceMapper.preset(for: seed, preset: preset)
         BotCharacterView(
-            identity: NaraBotFaceMapper.identity(for: seed, preset: preset),
-            preset: nil,
+            identity: NaraBotFaceMapper.identity(for: seed, preset: resolvedPreset),
+            preset: resolvedPreset,
             state: state,
             size: size,
             groundColor: groundColor,
-            showPip: false
+            showPip: showPip
         )
     }
 }
@@ -104,7 +65,8 @@ struct NaraRemoteBotFace: View {
                         preset: preset,
                         state: state,
                         size: size,
-                        groundColor: groundColor
+                        groundColor: groundColor,
+                        showPip: state != .idle
                     )
                 }
             }
@@ -115,7 +77,8 @@ struct NaraRemoteBotFace: View {
                 preset: preset,
                 state: state,
                 size: size,
-                groundColor: groundColor
+                groundColor: groundColor,
+                showPip: state != .idle
             )
         }
     }
@@ -198,9 +161,9 @@ public struct ThreadsView: View {
     private func botFace(_ bot: BotSummary, palette: AgentFlowPalette, size: CGFloat = AgentFlowComponentSize.avatarMd) -> some View {
         NaraRemoteBotFace(
             url: bot.avatarURL,
-            seed: NaraBotFaceMapper.canonicalSeed(slug: bot.slug, id: bot.id),
-            preset: bot.avatarPreset,
-            state: bot.state,
+            seed: bot.id,
+            preset: bot.resolvedAvatarPreset,
+            state: estopActive ? .estopped : bot.state,
             size: size,
             groundColor: palette.s1
         )
@@ -516,7 +479,8 @@ public struct ThreadsView: View {
             CreateRoomSheetView(
                 bots: state.bots,
                 isCreating: state.isCreatingRoom,
-                errorMessage: state.roomActionError
+                errorMessage: state.roomActionError,
+                estopActive: estopActive
             ) { roomName, mode, botIds, starterPrompt in
                 bots.send(
                     .createRoom(
@@ -1145,8 +1109,8 @@ public struct BotLiveRunView: View {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 HStack(spacing: AgentFlowSpace.u3) {
                     NaraBotFace(
-                        seed: botSummary.map { NaraBotFaceMapper.canonicalSeed(slug: $0.slug, id: $0.id) } ?? botId,
-                        preset: botSummary?.avatarPreset,
+                        seed: botId,
+                        preset: botSummary?.resolvedAvatarPreset ?? BotProfilePreset.resolve(avatarSeed: nil, fallbackKey: botId),
                         state: header.character,
                         size: AgentFlowComponentSize.avatarMd,
                         groundColor: palette.bg
@@ -1286,6 +1250,7 @@ public struct BotLiveRunView: View {
                             botId: botId,
                             botName: botName,
                             botIdentity: botSummary?.visualIdentity,
+                            botPreset: botSummary?.resolvedAvatarPreset,
                             elapsedSeconds: elapsed,
                             silenceSeconds: silence,
                             userStopped: currentTurnWasStopped
@@ -1301,6 +1266,7 @@ public struct BotLiveRunView: View {
                     botId: botId,
                     botName: botName,
                     botIdentity: botSummary?.visualIdentity,
+                    botPreset: botSummary?.resolvedAvatarPreset,
                     elapsedSeconds: finishedElapsedSeconds,
                     silenceSeconds: 0,
                     userStopped: currentTurnWasStopped
@@ -2621,8 +2587,8 @@ public struct BotLiveRunView: View {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     HStack(spacing: AgentFlowSpace.u3) {
                         NaraBotFace(
-                            seed: NaraBotFaceMapper.canonicalSeed(slug: botSummary.slug, id: botSummary.id),
-                            preset: botSummary.avatarPreset,
+                            seed: botSummary.id,
+                            preset: botSummary.resolvedAvatarPreset,
                             state: header.character,
                             size: AgentFlowComponentSize.avatarMd,
                             groundColor: palette.s1
@@ -3008,6 +2974,7 @@ public enum WorkingCardMapper {
         botId: String,
         botName: String,
         botIdentity: BotVisualIdentity? = nil,
+        botPreset: BotProfilePreset? = nil,
         isPlain: Bool = false,
         elapsedSeconds: Double,
         silenceSeconds: Double = 0,
@@ -3038,7 +3005,8 @@ public enum WorkingCardMapper {
             id: sessionState.activeRunId ?? botId,
             isPlain: isPlain,
             botName: isPlain ? nil : botName,
-            botIdentity: isPlain ? nil : (botIdentity ?? NaraBotFaceMapper.identity(for: botId)),
+            botIdentity: isPlain ? nil : (botIdentity ?? NaraBotFaceMapper.identity(for: botId, preset: botPreset)),
+            botPreset: isPlain ? nil : (botPreset ?? BotProfilePreset.resolve(avatarSeed: nil, fallbackKey: botId)),
             stage: stage,
             state: cardState,
             elapsedSeconds: elapsedSeconds,
@@ -3133,6 +3101,7 @@ public enum WorkingCardMapper {
                 isPlain: false,
                 botName: bot.displayName,
                 botIdentity: bot.visualIdentity,
+                botPreset: bot.resolvedAvatarPreset,
                 stage: stage,
                 state: cardState,
                 elapsedSeconds: elapsed,

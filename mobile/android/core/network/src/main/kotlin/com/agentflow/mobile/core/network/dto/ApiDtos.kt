@@ -1,10 +1,14 @@
 package com.agentflow.mobile.core.network.dto
 
+import com.agentflow.mobile.core.model.ChatModelDroppedRegistry
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.BotToolEventInput
+import com.agentflow.mobile.core.model.DroppedModelEntry
+import com.agentflow.mobile.core.model.DroppedModelsSummary
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.descriptors.SerialDescriptor
@@ -1094,8 +1098,104 @@ data class QaEvidenceListDto(
     val records: List<QaEvidenceRecordDto> = emptyList(),
 )
 
+@Serializable(with = ChatModelsResponseDtoSerializer::class)
+data class ChatModelsResponseDto(
+    val models: List<ChatModelOption> = emptyList(),
+    val dropped: DroppedModelsSummary = DroppedModelsSummary.EMPTY,
+)
+
 @Serializable
-data class ChatModelsResponseDto(val models: List<ChatModelOption> = emptyList())
+private data class ChatModelsWireSurrogate(
+    val models: List<ChatModelOption> = emptyList(),
+)
+
+object ChatModelsResponseDtoSerializer : KSerializer<ChatModelsResponseDto> {
+    private val surrogate = ChatModelsWireSurrogate.serializer()
+    override val descriptor: SerialDescriptor = surrogate.descriptor
+
+    override fun serialize(encoder: Encoder, value: ChatModelsResponseDto) {
+        encoder.encodeSerializableValue(surrogate, ChatModelsWireSurrogate(models = value.models))
+    }
+
+    override fun deserialize(decoder: Decoder): ChatModelsResponseDto {
+        val jsonDecoder = decoder as? JsonDecoder ?: run {
+            val decoded = decoder.decodeSerializableValue(surrogate)
+            val list = ArrayList(decoded.models)
+            ChatModelDroppedRegistry.record(list, DroppedModelsSummary.EMPTY)
+            return ChatModelsResponseDto(models = list)
+        }
+        val root = jsonDecoder.decodeJsonElement() as? JsonObject
+            ?: throw SerializationException("Expected JSON object for ChatModelsResponseDto")
+        val modelsArray = root["models"] as? JsonArray
+            ?: throw SerializationException("Expected 'models' JSON array in ChatModelsResponseDto")
+        val validModels = ArrayList<ChatModelOption>()
+        val droppedEntries = ArrayList<DroppedModelEntry>()
+        val seenDroppedKeys = HashSet<String>()
+
+        fun addDropped(accountId: String?, provider: String?, model: String?) {
+            val cleanAccountId = accountId?.trim()?.takeIf { it.isNotEmpty() }
+            val cleanProvider = provider?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            val cleanModel = model?.trim().orEmpty()
+            val dedupeKey = if (cleanModel.isNotEmpty()) {
+                "${cleanAccountId.orEmpty()}:${cleanProvider.orEmpty()}:$cleanModel"
+            } else {
+                ""
+            }
+            if (dedupeKey.isNotEmpty() && !seenDroppedKeys.add(dedupeKey)) {
+                return
+            }
+            droppedEntries.add(
+                DroppedModelEntry(
+                    id = cleanModel,
+                    provider = cleanProvider,
+                    accountId = cleanAccountId,
+                    reason = DroppedModelsSummary.UNREADABLE_REASON_KO,
+                ),
+            )
+        }
+
+        modelsArray.forEach { element ->
+            val decoded = runCatching {
+                jsonDecoder.json.decodeFromJsonElement(ChatModelOption.serializer(), element)
+            }.getOrNull()
+            if (decoded != null && decoded.provider.isNotBlank() && decoded.model.isNotBlank()) {
+                validModels.add(decoded)
+            } else {
+                val obj = element as? JsonObject
+                addDropped(
+                    accountId = stringField(obj, "accountId"),
+                    provider = stringField(obj, "provider"),
+                    model = stringField(obj, "model"),
+                )
+            }
+        }
+
+        val totalCount = droppedEntries.size
+        val byProvider = LinkedHashMap<String, Int>()
+        droppedEntries.forEach { entry ->
+            val key = entry.provider ?: return@forEach
+            byProvider[key] = (byProvider[key] ?: 0) + 1
+        }
+        val summary = if (totalCount > 0) {
+            DroppedModelsSummary(
+                count = totalCount,
+                entries = droppedEntries.toList(),
+                byProvider = byProvider.toMap(),
+                fallbackReason = DroppedModelsSummary.UNREADABLE_REASON_KO,
+            )
+        } else {
+            DroppedModelsSummary.EMPTY
+        }
+        ChatModelDroppedRegistry.record(validModels, summary)
+        return ChatModelsResponseDto(models = validModels, dropped = summary)
+    }
+
+    private fun stringField(obj: JsonObject?, key: String): String? {
+        val primitive = obj?.get(key) as? JsonPrimitive ?: return null
+        if (!primitive.isString) return null
+        return primitive.content.trim().takeIf { it.isNotEmpty() }
+    }
+}
 
 @Serializable
 data class ChatModelSelectionDto(
