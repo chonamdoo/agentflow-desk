@@ -3440,18 +3440,18 @@ pub fn cancel_active_turn(state: &SessionRuntimeState, session_id: &str) -> bool
 }
 
 pub struct CancelledTurn {
-    cli_settled_rx: Option<oneshot::Receiver<()>>,
+    cli_settled_rx: Option<oneshot::Receiver<bool>>,
 }
 
 impl CancelledTurn {
     pub async fn cli_settled(self) -> bool {
         let Some(settled) = self.cli_settled_rx else {
-            return true;
+            return false;
         };
         let limit = cancel_timeout_duration()
             + crate::cli_turn_types::pgid_reap_grace_duration() * 3
             + STOP_CONFIRM_MARGIN;
-        tokio::time::timeout(limit, settled).await.is_ok()
+        matches!(tokio::time::timeout(limit, settled).await, Ok(Ok(true)))
     }
 }
 
@@ -9846,7 +9846,37 @@ fn spawn_session_turn_shadow(args: SessionTurnShadowArgs<'_>) {
     });
 }
 
-type CliSettledSignal = Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>;
+type CliSettledSignal = std::sync::Mutex<Option<TurnSettlement>>;
+
+struct TurnSettlement {
+    tx: oneshot::Sender<bool>,
+    cleanups: Vec<oneshot::Receiver<bool>>,
+}
+
+impl TurnSettlement {
+    fn track_cleanup(&mut self) -> oneshot::Sender<bool> {
+        let (tx, rx) = oneshot::channel();
+        self.cleanups.push(rx);
+        tx
+    }
+
+    fn hand_off(mut self) -> oneshot::Sender<bool> {
+        if self.cleanups.is_empty() {
+            return self.tx;
+        }
+        let tx = self.track_cleanup();
+        tokio::spawn(self.reply());
+        tx
+    }
+
+    async fn reply(self) {
+        let mut settled = true;
+        for cleanup in self.cleanups {
+            settled &= matches!(cleanup.await, Ok(true));
+        }
+        let _ = self.tx.send(settled);
+    }
+}
 
 struct GatedSessionAttemptCtx<'a> {
     cli_settled: &'a CliSettledSignal,
@@ -10002,6 +10032,35 @@ async fn refresh_session_skill_mcp_for_retry(
     }
     *session_skill_mcp = refreshed.skill_mcp;
     true
+}
+
+struct AttemptApprovalGuard(Option<crate::tool_approvals::TurnToolApprovalContext>);
+
+impl AttemptApprovalGuard {
+    fn mark_closed(&self) {
+        if let Some(ctx) = &self.0 {
+            ctx.attempt.mark_closed();
+        }
+    }
+
+    async fn finish(mut self, reason: &'static str, settled: Option<oneshot::Sender<bool>>) {
+        if let Some(ctx) = self.0.take() {
+            let _ = ctx.close_and_expire(reason, settled).await;
+        } else if let Some(tx) = settled {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+impl Drop for AttemptApprovalGuard {
+    fn drop(&mut self) {
+        self.mark_closed();
+        if let Some(ctx) = self.0.take()
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            drop(ctx.close_and_expire("turn_cancelled", None));
+        }
+    }
 }
 
 async fn run_gated_session_turn_attempt(
@@ -10303,6 +10362,11 @@ async fn run_gated_session_turn_attempt(
         record_root,
     });
     let known_secrets_for_progress = Arc::clone(&known_secrets);
+    let attempt_tool_approval = ctx
+        .tool_approval_ctx
+        .clone()
+        .map(|approval| approval.for_attempt(record_redactor(known_secrets)));
+    let approval_guard = AttemptApprovalGuard(attempt_tool_approval.clone());
     let mut outcome = {
         let mut cli_fut = std::pin::pin!(run_turn_with_live_progress_and_control(
             cli,
@@ -10310,12 +10374,7 @@ async fn run_gated_session_turn_attempt(
             handles,
             TurnExecutionControl {
                 evidence_sink: Some(Arc::clone(evidence_sink)),
-                tool_approval: ctx.tool_approval_ctx.clone().map(|approval| {
-                    crate::tool_approvals::TurnToolApprovalContext {
-                        redact_for_record: record_redactor(known_secrets),
-                        ..approval
-                    }
-                }),
+                tool_approval: attempt_tool_approval,
                 live_progress: Some(LiveProgressStreamConfig {
                     tx: live_progress_tx,
                     initial_todos,
@@ -10381,14 +10440,24 @@ async fn run_gated_session_turn_attempt(
         }
     };
     family.end();
+    approval_guard.mark_closed();
     if !matches!(outcome, GatedSessionAttemptOutcome::Finished(_)) {
         crate::session_cli_process::end_cut_turn(ctx.db, ctx.session_id, ctx.turn_id).await;
         let settled = ctx
             .cli_settled
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        drop(settled);
+            .take()
+            .map(TurnSettlement::hand_off);
+        approval_guard.finish("turn_cancelled", settled).await;
+    } else {
+        let cleanup = ctx
+            .cli_settled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .map(TurnSettlement::track_cleanup);
+        approval_guard.finish("process_exited", cleanup).await;
     }
     let drain_report =
         drain_live_progress_consumer(live_progress_handle, &handled, LIVE_PROGRESS_DRAIN_TIMEOUT)
@@ -12430,9 +12499,9 @@ pub fn spawn_session_turn_holding_workspace(
         keep_turn_rights_until_start(&params, provenance);
     }
 
-    let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
     let (done_tx, done_rx) = oneshot::channel::<()>();
-    let (cli_settled_tx, cli_settled_rx) = oneshot::channel::<()>();
+    let (cli_settled_tx, cli_settled_rx) = oneshot::channel::<bool>();
     {
         let mut guard = params
             .state
@@ -12527,12 +12596,18 @@ pub fn spawn_session_turn_holding_workspace(
         );
         let (db, realtime) = (params.db, params.realtime);
         tokio::spawn(async move { sync_db_events_and_notify(&db, &realtime).await });
+        let _ = cli_settled_tx.send(true);
         return;
     }
 
-    tokio::spawn(async move {
-        let _done_tx = done_tx;
-        let cli_settled: CliSettledSignal = Arc::new(std::sync::Mutex::new(Some(cli_settled_tx)));
+    async fn run_registered_turn(
+        params: SpawnTurnParams,
+        provenance: crate::policy_shadow::TurnProvenance,
+        held_workspace: Option<crate::workspace_isolation::WorkspaceWriteLease>,
+        authorized_estop_epoch: i64,
+        mut cancel_rx: oneshot::Receiver<()>,
+        cli_settled: &CliSettledSignal,
+    ) {
         let SpawnTurnParams {
             db,
             state,
@@ -14733,12 +14808,13 @@ pub fn spawn_session_turn_holding_workspace(
                 execution_cwd: None,
                 shell_sandboxed: matches!(permission.policy(), TurnPermissionPolicy::Supervised),
                 redact_for_record: record_redactor(Arc::default()),
+                attempt: Arc::default(),
             });
         let first_output_recorder =
             TurnFirstOutputRecorder::new(stage_timing.mark_execution_started());
         let first_prefix_sha256 = prefix_sha256.clone();
         let attempt_ctx = GatedSessionAttemptCtx {
-            cli_settled: &cli_settled,
+            cli_settled,
             db: &db,
             state: &state,
             realtime: &realtime,
@@ -17696,6 +17772,29 @@ pub fn spawn_session_turn_holding_workspace(
         }
         if !has_active_turn(&state, &session.id) {
             drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+        }
+    }
+
+    tokio::spawn(async move {
+        let _done_tx = done_tx;
+        let cli_settled = std::sync::Mutex::new(Some(TurnSettlement {
+            tx: cli_settled_tx,
+            cleanups: Vec::new(),
+        }));
+        run_registered_turn(
+            params,
+            provenance,
+            held_workspace,
+            authorized_estop_epoch,
+            cancel_rx,
+            &cli_settled,
+        )
+        .await;
+        if let Some(settlement) = cli_settled
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            settlement.reply().await;
         }
     });
 }
