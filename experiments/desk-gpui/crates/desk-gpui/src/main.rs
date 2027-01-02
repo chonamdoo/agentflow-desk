@@ -15586,6 +15586,76 @@ impl DeskApp {
                             );
                         }
                     }
+                    if self.pm_work_tasks_state.device_read_only
+                        || self.pm_work_tasks_state.error_blocks_writes
+                        || self.pm_work_tasks_state.error.is_some()
+                    {
+                        self.pm_work_tasks_state.pending_resume_task_ids.clear();
+                    } else if self.pm_work_tasks_state.busy_task_id.is_none()
+                        && !self.pm_work_tasks_state.pending_resume_task_ids.is_empty()
+                    {
+                        while let Some(next_tid) =
+                            self.pm_work_tasks_state.pending_resume_task_ids.pop_front()
+                        {
+                            let next_task = self
+                                .pm_work_tasks_state
+                                .list
+                                .as_ref()
+                                .and_then(|l| l.tasks.iter().find(|t| t.id == next_tid))
+                                .cloned();
+                            let Some(task) = next_task else {
+                                continue;
+                            };
+                            let known_status = matches!(
+                                task.status.as_str(),
+                                "not_started"
+                                    | "waiting"
+                                    | "running"
+                                    | "needs_review"
+                                    | "paused"
+                                    | "failed"
+                                    | "done"
+                            );
+                            let status = task.effective_status();
+                            if !known_status
+                                || !task.can_resume
+                                || matches!(
+                                    status,
+                                    desk_protocol::WorkTaskStatus::Done
+                                        | desk_protocol::WorkTaskStatus::Running
+                                )
+                            {
+                                continue;
+                            }
+                            let task_sid = task
+                                .session_id
+                                .as_deref()
+                                .or(self.active_session_id.as_deref())
+                                .unwrap_or_default();
+                            let guard = self.pm_work_task_action_guard(task_sid);
+                            if !self.pm_work_tasks_state.can_mutate(
+                                self.capabilities.as_ref(),
+                                guard,
+                                self.active_session_id.as_deref(),
+                            ) {
+                                self.pm_work_tasks_state.pending_resume_task_ids.clear();
+                                break;
+                            }
+                            if let Some((c, p, tid, mseq)) =
+                                self.pm_work_tasks_state.begin_mutation(&next_tid)
+                            {
+                                self.backend.mutate_pm_work_task(
+                                    c,
+                                    p,
+                                    tid,
+                                    mseq,
+                                    pm_work_tasks::PmWorkTaskMutationAction::Resume,
+                                    self.display_lang,
+                                );
+                                break;
+                            }
+                        }
+                    }
                     cx.notify();
                 }
             }
@@ -15643,13 +15713,12 @@ impl DeskApp {
                         );
                 }
                 if mutation_ok {
-                    if self.pm_work_tasks_state.loading
-                        || self.pm_work_tasks_state.device_read_only
+                    if self.pm_work_tasks_state.device_read_only
                         || self.pm_work_tasks_state.error_blocks_writes
                         || self.pm_work_tasks_state.error.is_some()
                     {
                         self.pm_work_tasks_state.pending_resume_task_ids.clear();
-                    } else {
+                    } else if !self.pm_work_tasks_state.loading {
                         while let Some(next_tid) =
                             self.pm_work_tasks_state.pending_resume_task_ids.pop_front()
                         {
@@ -20340,6 +20409,8 @@ impl DeskApp {
                     );
                     if let Some(skills) = skills {
                         pane.set_bot_skills(&bot_id, skills, cx);
+                    } else {
+                        pane.clear_bot_skills(&bot_id, cx);
                     }
                     pane.set_workflows(&bot_id, workflows, workflow_runs, cx);
                     if allow_model_snapshot {
@@ -20636,6 +20707,9 @@ impl DeskApp {
                         }
                     }
                     None => {
+                        self.bots_pane.update(cx, |pane, cx| {
+                            pane.clear_bot_skills(&bot_id, cx);
+                        });
                         if self.show_workflow_modal {
                             self.workflow_modal.update(cx, |modal, cx| {
                                 if modal.state.bot_id == bot_id {

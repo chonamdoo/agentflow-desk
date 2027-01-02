@@ -525,18 +525,28 @@ fn starts_with_any_path_root(s: &str, prev: Option<char>) -> Option<(usize, char
 }
 
 fn segment_has_file_ext(seg: &str) -> bool {
-    let Some((_, ext)) = seg.rsplit_once('.') else {
+    let trimmed = seg.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+    let Some((_, ext)) = trimmed.rsplit_once('.') else {
         return false;
     };
     !ext.is_empty() && ext.len() <= 6 && ext.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-fn looks_like_spaced_path_continuation(rest_after_space: &str, sep: char, cur_seg: &str) -> bool {
+fn looks_like_spaced_path_continuation(
+    rest_after_space: &str,
+    sep: char,
+    cur_seg: &str,
+    open_parens: usize,
+) -> bool {
+    let rest_after_space = rest_after_space.trim_start_matches(' ');
     if rest_after_space.is_empty() {
         return false;
     }
     let first = rest_after_space.chars().next().unwrap_or('\n');
-    if first.is_whitespace() || is_path_hard_delim(first) || first == '/' || first == '\\' {
+    if first.is_whitespace() || first == '/' || first == '\\' {
+        return false;
+    }
+    if is_path_hard_delim(first) && !(first == ')' && open_parens > 0) {
         return false;
     }
     if starts_with_any_path_root(rest_after_space, Some(' ')).is_some() {
@@ -544,7 +554,18 @@ fn looks_like_spaced_path_continuation(rest_after_space: &str, sep: char, cur_se
     }
     let mut prev = ' ';
     let mut span_end = rest_after_space.len();
+    let mut parens = open_parens;
     for (idx, ch) in rest_after_space.char_indices() {
+        if ch == '(' {
+            parens = parens.saturating_add(1);
+            prev = ch;
+            continue;
+        }
+        if ch == ')' && parens > 0 {
+            parens -= 1;
+            prev = ch;
+            continue;
+        }
         if is_path_hard_delim(ch) || ch == ':' {
             span_end = idx;
             break;
@@ -570,11 +591,41 @@ fn looks_like_spaced_path_continuation(rest_after_space: &str, sep: char, cur_se
         .any(|tok| !tok.is_empty() && !tok.contains('@') && segment_has_file_ext(tok))
 }
 
-fn consume_local_path_end(text: &str, start: usize, root_len: usize, sep: char) -> usize {
+fn consume_local_path_end(
+    text: &str,
+    start: usize,
+    root_len: usize,
+    sep: char,
+    prev: Option<char>,
+) -> usize {
+    if let Some(quote) = prev.filter(|c| matches!(c, '"' | '\'' | '`')) {
+        let mut qpos = start + root_len;
+        while qpos < text.len() {
+            let ch = text[qpos..].chars().next().unwrap_or('\n');
+            if ch == quote {
+                return qpos;
+            }
+            if matches!(ch, '\n' | '\r' | '\t') {
+                break;
+            }
+            qpos += ch.len_utf8();
+        }
+    }
     let mut pos = start + root_len;
     let mut seg_start = pos;
+    let mut open_parens = 0usize;
     while pos < text.len() {
         let ch = text[pos..].chars().next().unwrap_or('\n');
+        if ch == '(' {
+            open_parens = open_parens.saturating_add(1);
+            pos += ch.len_utf8();
+            continue;
+        }
+        if ch == ')' && open_parens > 0 {
+            open_parens -= 1;
+            pos += ch.len_utf8();
+            continue;
+        }
         if is_path_hard_delim(ch) {
             break;
         }
@@ -584,7 +635,7 @@ fn consume_local_path_end(text: &str, start: usize, root_len: usize, sep: char) 
         if ch == ' ' {
             let after_space = &text[pos + 1..];
             let cur_seg = &text[seg_start..pos];
-            if looks_like_spaced_path_continuation(after_space, sep, cur_seg) {
+            if looks_like_spaced_path_continuation(after_space, sep, cur_seg, open_parens) {
                 pos += 1;
                 continue;
             }
@@ -607,7 +658,7 @@ fn mask_local_paths(text: &str) -> String {
     let mut prev: Option<char> = None;
     while pos < text.len() {
         if let Some((root_len, sep)) = starts_with_any_path_root(&text[pos..], prev) {
-            let end = consume_local_path_end(text, pos, root_len, sep);
+            let end = consume_local_path_end(text, pos, root_len, sep, prev);
             if end > pos + root_len {
                 out.push_str("[경로 숨김]");
                 prev = Some(']');
@@ -979,7 +1030,6 @@ impl PmWorkTasksUiState {
         self.error = None;
         self.error_blocks_writes = false;
         self.busy_task_id = None;
-        self.continuing_team_session_id = None;
         self.pending_resume_task_ids.clear();
         self.action_error = None;
         self.sheet_open = false;
@@ -1006,7 +1056,6 @@ impl PmWorkTasksUiState {
             self.detail_in_flight_revision = None;
             self.error_blocks_writes = false;
             self.busy_task_id = None;
-            self.continuing_team_session_id = None;
             self.pending_resume_task_ids.clear();
             self.filter = PmWorkTaskFilter::All;
             self.sheet_open = false;
@@ -3963,6 +4012,37 @@ mod tests {
             sanitize_pm_display_text("파일 \"/Users/alice/계약 기밀자료.pdf\" 확인"),
             "파일 \"[경로 숨김]\" 확인"
         );
+        assert_eq!(
+            sanitize_pm_display_text("파일 /Users/alice/계약  기밀자료.pdf 확인"),
+            "파일 [경로 숨김] 확인"
+        );
+        assert_eq!(
+            sanitize_pm_display_text("파일 /Users/alice/보고서 (최종).pdf 확인"),
+            "파일 [경로 숨김] 확인"
+        );
+        assert_eq!(
+            sanitize_pm_display_text("파일 \"/Users/alice/인사 평가 최종본\" 확인"),
+            "파일 \"[경로 숨김]\" 확인"
+        );
+        assert_eq!(
+            sanitize_pm_display_text("(/Users/alice/plan.pdf) 확인"),
+            "([경로 숨김]) 확인"
+        );
+        let mut recovery_lock_state = PmWorkTasksUiState::default();
+        recovery_lock_state.continuing_team_session_id = Some("session-a".to_string());
+        recovery_lock_state.clear_active_scope();
+        assert_eq!(
+            recovery_lock_state.continuing_team_session_id.as_deref(),
+            Some("session-a")
+        );
+        let _ = recovery_lock_state
+            .begin_list_load("session-b".to_string(), Some("project-1".to_string()));
+        assert_eq!(
+            recovery_lock_state.continuing_team_session_id.as_deref(),
+            Some("session-a")
+        );
+        recovery_lock_state.on_connection_change(2);
+        assert_eq!(recovery_lock_state.continuing_team_session_id, None);
         assert_eq!(
             sanitize_pm_display_text("파일 \"/Users/alice/May Payroll Report.pdf\" 확인"),
             "파일 \"[경로 숨김]\" 확인"

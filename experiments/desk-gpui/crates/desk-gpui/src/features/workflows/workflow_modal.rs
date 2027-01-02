@@ -429,6 +429,11 @@ impl WorkflowModalState {
                 if saved_skills.iter().any(|s| s == skill_id) {
                     continue;
                 }
+                if self.skills_load_failed {
+                    return Err(
+                        "봇 스킬 목록을 불러오지 못해 새 스킬을 연결할 수 없습니다.".to_string()
+                    );
+                }
                 if !self.skills_loaded {
                     return Err(
                         "봇 스킬 상태를 확인하는 중이어서 새 스킬을 연결할 수 없습니다."

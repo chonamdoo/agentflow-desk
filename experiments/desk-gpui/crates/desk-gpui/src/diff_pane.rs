@@ -5200,16 +5200,16 @@ impl DiffPane {
                                                     is_active,
                                                     is_match,
                                                 )
-                                                    .when(analysis_enabled, |row| {
-                                                        row.cursor_pointer()
-                                                            .hover(|s| s.bg(rgb(palette.s2)))
-                                                            .on_click(cx.listener(
-                                                                move |pane, _, window, cx| {
-                                                                    pane.select_analysis_row(ix);
-                                                                    pane.focus_filter(window, cx);
-                                                                },
-                                                            ))
-                                                    }),
+                                                .when(analysis_enabled, |row| {
+                                                    row.cursor_pointer()
+                                                        .hover(|s| s.bg(rgb(palette.s2)))
+                                                        .on_click(cx.listener(
+                                                            move |pane, _, window, cx| {
+                                                                pane.select_analysis_row(ix);
+                                                                pane.focus_filter(window, cx);
+                                                            },
+                                                        ))
+                                                }),
                                             );
                                         }
                                         out

@@ -3648,7 +3648,9 @@ fn format_chart_number(val: f64) -> String {
 }
 
 fn finite_chart_number(obj: &serde_json::Map<String, Value>, key: &str) -> Option<f64> {
-    obj.get(key).and_then(Value::as_f64).filter(|v| v.is_finite())
+    obj.get(key)
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
 }
 
 pub fn parse_chart_preview(input: &str) -> Option<ParsedChart> {
@@ -3770,10 +3772,7 @@ fn parse_chart_preview_from_value(input: &str, value: &Value) -> Option<ParsedCh
         if raw_items.is_empty() {
             continue;
         }
-        let raw_max = raw_items
-            .iter()
-            .map(|(_, m, _)| *m)
-            .fold(0.0_f64, f64::max);
+        let raw_max = raw_items.iter().map(|(_, m, _)| *m).fold(0.0_f64, f64::max);
         let max_val = if raw_max > 0.0 { raw_max } else { 1.0 };
         let items = raw_items
             .into_iter()

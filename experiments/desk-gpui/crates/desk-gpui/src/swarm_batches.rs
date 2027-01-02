@@ -1470,7 +1470,6 @@ impl SwarmBatchesState {
                         let trimmed = s.slice_ref.trim();
                         (raw_allowed && s.is_retry_eligible())
                             || (allow_pm_override
-                                && s.status != SwarmBatchSliceStatus::Running
                                 && pm_overrides.is_some_and(|set| set.contains(trimmed)))
                     })
                     .map(|s| s.slice_ref.trim())

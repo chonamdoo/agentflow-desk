@@ -7539,6 +7539,15 @@ impl BotsPane {
         cx.notify();
     }
 
+    pub fn clear_bot_skills(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        if self.skills_by_bot.remove(bot_id).is_some() {
+            if self.selection.selected_bot_id() == Some(bot_id) {
+                self.slash_skill_active_index = 0;
+            }
+            cx.notify();
+        }
+    }
+
     pub fn apply_skill_release_result(
         &mut self,
         bot_id: &str,

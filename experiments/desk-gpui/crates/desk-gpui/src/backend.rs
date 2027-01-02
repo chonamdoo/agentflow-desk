@@ -3539,20 +3539,65 @@ fn build_from_discovered(
     })))
 }
 
+fn extract_other_plan_body(v: &serde_json::Value) -> Option<String> {
+    let kind = v
+        .get("kind")
+        .or_else(|| v.get("type"))
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    if kind.as_deref() != Some("plan") {
+        return None;
+    }
+    for key in ["text", "body", "plan", "content", "markdown"] {
+        if let Some(raw) = v.get(key).and_then(serde_json::Value::as_str) {
+            let trimmed = raw.trim();
+            if !desk_protocol::is_empty_plan_body(trimmed) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    let steps = v
+        .get("steps")
+        .or_else(|| v.get("items"))
+        .and_then(serde_json::Value::as_array)?;
+    let lines: Vec<String> = steps
+        .iter()
+        .filter_map(|s| {
+            s.as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    ["text", "step", "title", "description"]
+                        .iter()
+                        .find_map(|k| {
+                            s.get(*k)
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::trim)
+                                .filter(|t| !t.is_empty())
+                                .map(str::to_string)
+                        })
+                })
+        })
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let joined = lines.join("\n");
+    (!desk_protocol::is_empty_plan_body(&joined)).then_some(joined)
+}
+
 pub fn extract_snapshot_plans_by_turn(
     snap: &SessionSnapshot,
 ) -> (Option<String>, HashMap<String, String>) {
     let mut plans_by_turn: HashMap<String, String> = HashMap::new();
-    let mut empty_days = HashSet::new();
-    let mut extract_plan = |rec: &desk_protocol::ItemRecord| -> Option<String> {
+    let extract_plan = |rec: &desk_protocol::ItemRecord| -> Option<String> {
         match &rec.item {
             Item::Plan(p) => {
                 let trimmed = p.text.trim();
                 (!desk_protocol::is_empty_plan_body(trimmed)).then(|| trimmed.to_string())
             }
-            Item::Other(_) => item_to_view(rec, None, &mut empty_days)
-                .filter(|v| v.badge == "계획" && !desk_protocol::is_empty_plan_body(&v.body))
-                .map(|v| v.body),
+            Item::Other(v) => extract_other_plan_body(v),
             _ => None,
         }
     };
@@ -26840,6 +26885,37 @@ Idle: 2
                 .begin("tool-approval:req-plan-t1", true)
                 .is_some(),
             "turn-1 ExitPlanMode must still resolve turn-1 Item::Plan"
+        );
+        let mut empty_other_snap = snap.clone();
+        empty_other_snap.turns = vec![snap.turns[0].clone()];
+        empty_other_snap.items = vec![
+            ItemRecord {
+                turn_id: "turn-1".to_string(),
+                position: 1,
+                item: Item::Other(serde_json::json!({
+                    "kind": "plan",
+                    "title": "계획 준비 중",
+                    "steps": []
+                })),
+                ..snap.items[0].clone()
+            },
+            ItemRecord {
+                turn_id: "turn-3".to_string(),
+                position: 2,
+                item: Item::Other(serde_json::json!({
+                    "kind": "plan",
+                    "title": "4단계 계획",
+                    "steps": ["조사", "구현", "검증", "배포"]
+                })),
+                ..snap.items[0].clone()
+            },
+        ];
+        let (latest_other, map_other) = extract_snapshot_plans_by_turn(&empty_other_snap);
+        assert_eq!(latest_other, None);
+        assert!(!map_other.contains_key("turn-1"));
+        assert_eq!(
+            map_other.get("turn-3").map(String::as_str),
+            Some("조사\n구현\n검증\n배포")
         );
     }
 
