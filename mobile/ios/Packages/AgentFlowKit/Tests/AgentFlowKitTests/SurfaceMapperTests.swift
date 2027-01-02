@@ -326,7 +326,7 @@ final class SurfaceMapperTests: XCTestCase {
         let secJson = """
         {"approvals":[{"approvalId":"apr_sec_1","botId":"b1","runId":"r1","actionClass":"write_scoped",
           "tool":"ExitPlanMode","payloadSha256":"abc","policyEpoch":1,"reversible":true,
-          "securityWarning":"외부 스크립트 실행이 감지됐어요.","turnHasNonEmptyPlan":false}]}
+          "securityWarning":"외부 스크립트 실행이 감지됐어요."}]}
         """
         let secList = try decode(ApprovalsListResponseDTO.self, secJson)
         let secMapped = DtoMapper.mapApproval(secList.approvals[0])
@@ -345,20 +345,10 @@ final class SurfaceMapperTests: XCTestCase {
         XCTAssertFalse(PlanApprovalValidator.hasNonEmptyPlan(text: "{}"))
         XCTAssertFalse(PlanApprovalValidator.hasNonEmptyPlan(text: #"{"plan":"   "}"#))
         XCTAssertTrue(PlanApprovalValidator.hasNonEmptyPlan(text: #"{"plan":"ship"}"#))
-        XCTAssertFalse(
-            PlanApprovalValidator.canApprovePlan(
-                isPlanApproval: true,
-                turnHasNonEmptyPlan: false,
-                rawToolInput: #"{"plan":"ship"}"#
-            )
-        )
-        XCTAssertTrue(
-            PlanApprovalValidator.canApprovePlan(
-                isPlanApproval: true,
-                turnHasNonEmptyPlan: true,
-                rawToolInput: #"{"plan":"ship"}"#
-            )
-        )
+        XCTAssertTrue(PlanApprovalValidator.hasNonEmptyPlan(text: "수정"))
+        XCTAssertFalse(PlanApprovalValidator.canApprovePlan(isPlanApproval: true, rawToolInput: nil))
+        XCTAssertFalse(PlanApprovalValidator.canApprovePlan(isPlanApproval: true, rawToolInput: "{}"))
+        XCTAssertTrue(PlanApprovalValidator.canApprovePlan(isPlanApproval: true, rawToolInput: #"{"plan":"ship"}"#))
 
         let sessionDetailJson = """
         {"session":{"id":"sess-inline","projectId":"p1","title":"t","status":"running","createdAt":1000,"updatedAt":2000},

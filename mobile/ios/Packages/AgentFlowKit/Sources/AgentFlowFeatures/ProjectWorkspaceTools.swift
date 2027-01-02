@@ -1291,7 +1291,7 @@ private struct ProjectSkillApprovalSheet: View {
     }
 
     private var isDirty: Bool {
-        snapshot != nil && selectedKeys != savedKeys
+        snapshot?.version != nil && selectedKeys != savedKeys
     }
 
     var body: some View {
@@ -1393,8 +1393,8 @@ private struct ProjectSkillApprovalSheet: View {
                     }
                 } else {
                     EmptyStateCard(
-                        title: "이 서버에서는 프로젝트 스킬 승인을 제공하지 않아요",
-                        detail: "서버를 업데이트하면 프로젝트별 스킬 승인을 관리할 수 있어요."
+                        title: "프로젝트 스킬 승인은 데스크톱 소유자 전용 설정이에요",
+                        detail: "이 호스트에서 프로젝트 스킬 승인 정보(projectTrust)를 제공하지 않아 모바일에서 변경할 수 없어요."
                     )
                 }
             }
@@ -1426,6 +1426,11 @@ private struct ProjectSkillApprovalSheet: View {
 
     private func saveApprovals() {
         guard canMutate, let snapshot, !isSaving else { return }
+        guard let expectedVersion = snapshot.version else {
+            statusTone = .failed
+            statusMessage = "승인 버전을 확인하지 못해 저장할 수 없어요. 새로고침해 주세요."
+            return
+        }
         isSaving = true
         statusMessage = nil
         let approvalsToSave = snapshot.candidates
@@ -1438,7 +1443,7 @@ private struct ProjectSkillApprovalSheet: View {
                 try await client.saveProjectSkillApprovals(
                     projectId: project.id,
                     approvals: approvalsToSave,
-                    expectedVersion: snapshot.version
+                    expectedVersion: expectedVersion
                 )
                 guard !Task.isCancelled else { return }
                 statusTone = .neutral

@@ -1039,24 +1039,4 @@ extension WorkspaceClient {
             )
         }
     }
-
-    package func providerModelsDiscovery() async throws -> [String: ProviderModelDiscoveryStatus] {
-        try await execute { context in
-            let dto: ProviderModelsListResponseDTO = try await api.get(
-                baseURL: context.profile.baseURL,
-                path: "/api/providers/models",
-                bearerToken: context.token
-            )
-            var result: [String: ProviderModelDiscoveryStatus] = [:]
-            for entry in dto.providers ?? [] {
-                guard let id = entry.id?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !id.isEmpty,
-                      let status = entry.capabilities?.modelDiscoveryStatus else {
-                    continue
-                }
-                result[id.lowercased()] = status
-            }
-            return result
-        }
-    }
 }

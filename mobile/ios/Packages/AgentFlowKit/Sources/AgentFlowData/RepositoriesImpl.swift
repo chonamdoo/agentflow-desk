@@ -2114,34 +2114,37 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     }
 
     public func fetchSessionDetail(sessionId: String) async throws -> ProjectSessionDetail {
-        let (profile, token) = try await activeContext()
+        let context = try await profileStore.activeRequestContext()
         let encodedSession = try encodedSegment(sessionId, field: "sessionId")
-        let body = try await apiClient.getData(
-            baseURL: profile.baseURL,
-            path: "/api/sessions/\(encodedSession)",
-            bearerToken: token,
-            accept: "application/json",
-            classifySessionRead: true
-        ).data
-        let dto = try SessionDetailResponseDTO.isolatingGenuiBlocks(in: body) {
-            try apiClient.decode(SessionDetailResponseDTO.self, from: $0)
-        }
-        let detail = DtoMapper.mapSessionDetail(dto, fallbackSessionId: sessionId)
-        guard let afRun = detail.session.afRun, !afRun.isEmpty else {
-            return detail.resolvingCardState(session: detail.session, isResolved: detail.session.linkedCardState != nil)
-        }
-        do {
-            let snapshot: SnapshotResponseDTO = try await apiClient.get(
-                baseURL: profile.baseURL,
-                path: "/api/snapshot",
-                bearerToken: token
-            )
-            let resolvedCardState = DtoMapper.mapAfRunStates(snapshot.af).byRun[afRun]
-            return detail.resolvingCardState(session: detail.session.withLinkedCardState(resolvedCardState), isResolved: true)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            return detail.resolvingCardState(session: detail.session, isResolved: detail.session.linkedCardState != nil)
+        return try await profileStore.executeIsolated(context: context) { pinned in
+            let body = try await apiClient.getData(
+                baseURL: pinned.profile.baseURL,
+                path: "/api/sessions/\(encodedSession)/snapshot",
+                queryItems: [URLQueryItem(name: "turns", value: "20")],
+                bearerToken: pinned.token,
+                accept: "application/json",
+                classifySessionRead: true
+            ).data
+            let dto = try SessionDetailResponseDTO.isolatingGenuiBlocks(in: body) {
+                try apiClient.decode(SessionDetailResponseDTO.self, from: $0)
+            }
+            let detail = DtoMapper.mapSessionDetail(dto, fallbackSessionId: sessionId)
+            guard let afRun = detail.session.afRun, !afRun.isEmpty else {
+                return detail.resolvingCardState(session: detail.session, isResolved: detail.session.linkedCardState != nil)
+            }
+            do {
+                let snapshot: SnapshotResponseDTO = try await apiClient.get(
+                    baseURL: pinned.profile.baseURL,
+                    path: "/api/snapshot",
+                    bearerToken: pinned.token
+                )
+                let resolvedCardState = DtoMapper.mapAfRunStates(snapshot.af).byRun[afRun]
+                return detail.resolvingCardState(session: detail.session.withLinkedCardState(resolvedCardState), isResolved: true)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                return detail.resolvingCardState(session: detail.session, isResolved: detail.session.linkedCardState != nil)
+            }
         }
     }
 

@@ -359,7 +359,6 @@ public struct ApprovalsListResponseDTO: Decodable, Sendable {
         public let sendPreview: OutboundSendPreviewDTO?
         public let skillScript: SkillScriptApprovalDTO?
         public let securityWarning: String?
-        public let turnHasNonEmptyPlan: Bool?
     }
 
     public struct NeedsYouCardDTO: Decodable, Sendable {
@@ -389,7 +388,6 @@ public struct ApprovalsListResponseDTO: Decodable, Sendable {
         public let createdAt: FlexibleTimestamp?
         public let expiresAt: FlexibleTimestamp?
         public let securityWarning: String?
-        public let turnHasNonEmptyPlan: Bool?
     }
 
     public let approvals: [ApprovalItemDTO]
@@ -1018,7 +1016,9 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
             queuedMessages: queuedMessages,
             activeTodoPlan: activeTodoPlan,
             turnTiming: turnTiming,
-            workTasks: workTasks
+            workTasks: workTasks,
+            hasMoreTurns: hasMoreTurns,
+            earlierTurns: earlierTurns
         )
     }
 }
@@ -1340,10 +1340,10 @@ enum DtoMapper {
         let actionClass = ActionClass(rawValue: dto.actionClass) ?? .writeExternal
         let skillScript = (dto.skillScript ?? card?.skillScript).map(mapSkillScript)
         let authorityTool = dto.tool ?? dto.summary?.tool ?? card?.descriptor?.tool ?? card?.summary?.tool ?? actionClass.rawValue
-        let explanation = dto.explanation ?? "Pending human review."
+        let rawExplanation = dto.explanation
+        let explanation = rawExplanation ?? "Pending human review."
         let isPlanApproval = PlanApprovalValidator.isPlanTool(authorityTool) || PlanApprovalValidator.isPlanTitle(dto.title)
-        let turnHasPlan = dto.turnHasNonEmptyPlan ?? true
-        let isEmptyPlan = isPlanApproval && (!turnHasPlan || !PlanApprovalValidator.hasNonEmptyPlan(text: explanation))
+        let isEmptyPlan = !PlanApprovalValidator.canApprovePlan(isPlanApproval: isPlanApproval, rawToolInput: rawExplanation)
         return ApprovalRequest(
             id: dto.approvalId,
             cardId: dto.cardId ?? card?.cardId,
@@ -1369,8 +1369,7 @@ enum DtoMapper {
             awaitingSend: awaitingSend,
             securityWarning: dto.securityWarning ?? card?.securityWarning,
             isPlanApproval: isPlanApproval,
-            isEmptyPlanApproval: isEmptyPlan,
-            turnHasNonEmptyPlan: turnHasPlan
+            isEmptyPlanApproval: isEmptyPlan
         )
     }
 
@@ -1431,7 +1430,6 @@ enum DtoMapper {
         let isPlanApproval = PlanApprovalValidator.isPlanTool(dataToolName)
             || dataAction?.caseInsensitiveCompare("plan") == .orderedSame
             || PlanApprovalValidator.isPlanTitle(dto.title)
-        let dataTurnHasPlan = dataObj?["turnHasNonEmptyPlan"]?.boolValue ?? true
         let planInputCandidate: String? = {
             if let toolInput = dataObj?["toolInput"] ?? dataObj?["tool_input"],
                let encoded = try? JSONEncoder().encode(toolInput) {
@@ -1439,7 +1437,7 @@ enum DtoMapper {
             }
             return dto.body
         }()
-        let isEmptyPlan = isPlanApproval && (!dataTurnHasPlan || !(planInputCandidate.map { PlanApprovalValidator.hasNonEmptyPlan(text: $0) } ?? false))
+        let isEmptyPlan = !PlanApprovalValidator.canApprovePlan(isPlanApproval: isPlanApproval, rawToolInput: planInputCandidate)
         return ApprovalRequest(
             id: dto.id,
             cardId: nil,
@@ -1466,8 +1464,7 @@ enum DtoMapper {
             inboxKind: dto.kind,
             securityWarning: dto.securityWarning ?? dataWarning,
             isPlanApproval: isPlanApproval,
-            isEmptyPlanApproval: isEmptyPlan,
-            turnHasNonEmptyPlan: dataTurnHasPlan
+            isEmptyPlanApproval: isEmptyPlan
         )
     }
 
@@ -1894,13 +1891,22 @@ extension DtoMapper {
             )
         }
         let receipt = dto.verifiedTrialReceipt.map { r in
-            WorkflowTrialReceiptSummary(
+            let renderedPins: [String: String]? = r.botPolicyPins.map { pins in
+                pins.mapValues { value in
+                    if let text = value.stringValue { return text }
+                    if let data = try? JSONEncoder().encode(value) {
+                        return String(decoding: data, as: UTF8.self)
+                    }
+                    return String(describing: value)
+                }
+            }
+            return WorkflowTrialReceiptSummary(
                 behaviorSha256: r.behaviorSha256,
                 policyEpoch: r.policyEpoch,
                 toolsSha256: r.toolsSha256,
                 adoptionExpiresAt: r.adoptionExpiresAt,
                 badgeExpiresAt: r.badgeExpiresAt,
-                botPolicyPins: r.botPolicyPins
+                botPolicyPins: renderedPins
             )
         }
         return WorkflowTrialDetail(
@@ -1925,7 +1931,7 @@ extension DtoMapper {
     static func mapProjectSkillTrust(_ dto: ProjectSkillListResponseDTO) -> ProjectSkillTrustSnapshot? {
         guard let trust = dto.projectTrust else { return nil }
         return ProjectSkillTrustSnapshot(
-            version: trust.version ?? 0,
+            version: trust.version,
             limit: trust.limit ?? 0,
             saved: (trust.saved ?? []).map {
                 ProjectSkillApprovalEntry(source: $0.source, slug: $0.slug, sha256: $0.sha256)
@@ -2302,6 +2308,33 @@ public struct WorkflowTrialResponseDTO: Decodable, Sendable {
         public let status: String?
         public let displayState: String?
         public let reasonCode: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case index
+            case stepIndex
+            case name
+            case stepName
+            case kind
+            case state
+            case status
+            case displayState
+            case errorCode
+            case reasonCode
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.stepIndex = try c.decodeIfPresent(Int.self, forKey: .index)
+                ?? c.decodeIfPresent(Int.self, forKey: .stepIndex)
+            self.stepName = try c.decodeIfPresent(String.self, forKey: .name)
+                ?? c.decodeIfPresent(String.self, forKey: .stepName)
+            self.kind = try c.decodeIfPresent(String.self, forKey: .kind)
+            self.status = try c.decodeIfPresent(String.self, forKey: .state)
+                ?? c.decodeIfPresent(String.self, forKey: .status)
+            self.displayState = try c.decodeIfPresent(String.self, forKey: .displayState)
+            self.reasonCode = try c.decodeIfPresent(String.self, forKey: .errorCode)
+                ?? c.decodeIfPresent(String.self, forKey: .reasonCode)
+        }
     }
 
     public struct ReceiptDTO: Decodable, Sendable {
@@ -2310,7 +2343,7 @@ public struct WorkflowTrialResponseDTO: Decodable, Sendable {
         public let toolsSha256: String?
         public let adoptionExpiresAt: Int64?
         public let badgeExpiresAt: Int64?
-        public let botPolicyPins: [String: String]?
+        public let botPolicyPins: [String: JsonValue]?
     }
 
     public struct TrialDTO: Decodable, Sendable {

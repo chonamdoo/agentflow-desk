@@ -5,6 +5,7 @@ public enum NaraApprovalWarningKind: String, Sendable, Equatable, Hashable {
     case securityWarning
     case hiddenCharacters
     case taintedInput
+    case emptyPlanBlocked
 }
 
 public struct NaraApprovalWarningReason: Identifiable, Sendable, Equatable, Hashable {
@@ -148,7 +149,7 @@ public struct NaraApprovalWarningSlot: View {
                     .foregroundStyle(palette.fg2)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if reason.hiddenCharacterCount > 0 {
+            if reason.kind != .hiddenCharacters && reason.hiddenCharacterCount > 0 {
                 Text(verbatim: "숨은 제어·방향 문자 \(reason.hiddenCharacterCount)개를 코드로 표시했어요.")
                     .font(AgentFlowFont.xxxs.weight(.medium))
                     .foregroundStyle(palette.amb)
@@ -353,6 +354,35 @@ public struct NaraConfirmDangerView: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            ViewThatFits(in: .vertical) {
+                detailsContent(palette: palette)
+                ScrollView {
+                    detailsContent(palette: palette)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+            }
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: AgentFlowSpace.u2) {
+                    cancelButton
+                    confirmButton
+                }
+                VStack(spacing: AgentFlowSpace.u2) {
+                    confirmButton
+                    cancelButton
+                }
+            }
+        }
+        .padding(AgentFlowSpace.u4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .naraDialogSurface(scheme: colorScheme)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("nara-confirm-danger-\(model.id)")
+    }
+
+    @ViewBuilder
+    private func detailsContent(palette: AgentFlowPalette) -> some View {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             Text(verbatim: model.title)
                 .font(AgentFlowFont.h2)
                 .foregroundStyle(palette.fg)
@@ -387,23 +417,8 @@ public struct NaraConfirmDangerView: View {
                 }
                 .padding(.vertical, AgentFlowSpace.u1)
             }
-
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: AgentFlowSpace.u2) {
-                    cancelButton
-                    confirmButton
-                }
-                VStack(spacing: AgentFlowSpace.u2) {
-                    confirmButton
-                    cancelButton
-                }
-            }
         }
-        .padding(AgentFlowSpace.u4)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .naraDialogSurface(scheme: colorScheme)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("nara-confirm-danger-\(model.id)")
     }
 
     private var confirmButton: some View {

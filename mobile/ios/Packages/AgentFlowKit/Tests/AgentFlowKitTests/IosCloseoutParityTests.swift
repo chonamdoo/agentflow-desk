@@ -861,17 +861,26 @@ final class IosCloseoutParityTests: XCTestCase {
         let trialJson = """
         {"trial":{"trialId":"tr-1","botId":"bot-1","status":"passed","revision":3,"generation":1,"attempt":1,
           "usage":{"modelCalls":2,"tokens":500,"elapsedMs":1200},
-          "steps":[{"stepIndex":0,"stepName":"점검","kind":"llm","status":"succeeded","displayState":"succeeded"}],
+          "steps":[{"index":0,"name":"점검","kind":"llm","state":"succeeded","displayState":"succeeded","errorCode":null}],
           "verifiedTrialReceipt":{"behaviorSha256":"sha-b","policyEpoch":2}}}
         """
         let trialDto = try JSONDecoder().decode(WorkflowTrialResponseDTO.self, from: Data(trialJson.utf8))
         let trial = DtoMapper.mapWorkflowTrial(trialDto.trial)
         XCTAssertEqual(trial.trialId, "tr-1")
         XCTAssertNil(trial.verifiedTrialReceipt?.botPolicyPins)
+        XCTAssertEqual(trial.steps.first?.stepName, "점검")
         XCTAssertEqual(trial.steps.first?.displayState, .succeeded)
 
+        let desktopTrialPinsJson = """
+        {"trial":{"trialId":"tr-2","botId":"bot-1","status":"passed",
+          "verifiedTrialReceipt":{"behaviorSha256":"sha-b","policyEpoch":2,"botPolicyPins":{"maxRisk":2,"allowedTools":["read"]}}}}
+        """
+        let desktopTrialDto = try JSONDecoder().decode(WorkflowTrialResponseDTO.self, from: Data(desktopTrialPinsJson.utf8))
+        let desktopTrial = DtoMapper.mapWorkflowTrial(desktopTrialDto.trial)
+        XCTAssertEqual(desktopTrial.verifiedTrialReceipt?.botPolicyPins?["maxRisk"], "2")
+
         let skillTrust = ProjectSkillTrustSnapshot(
-            version: 1,
+            version: nil,
             limit: 20,
             saved: [ProjectSkillApprovalEntry(source: ".claude/skills", slug: "deploy", sha256: "abc")],
             candidates: [
@@ -888,8 +897,13 @@ final class IosCloseoutParityTests: XCTestCase {
             ],
             issues: []
         )
+        XCTAssertNil(skillTrust.version)
         let evaluated = ProjectSkillTrustEvaluation.evaluate(trust: skillTrust, isError: false)
-        XCTAssertTrue(evaluated.isSlashSkillAllowed("deploy"))
-        XCTAssertFalse(evaluated.isSlashSkillAllowed("untrusted"))
+        XCTAssertTrue(evaluated.isSlashSkillAllowed("deploy", source: ".claude/skills"))
+        XCTAssertFalse(evaluated.isSlashSkillAllowed("untrusted", source: ".claude/skills"))
+        let failedTrust = ProjectSkillTrustEvaluation.evaluate(trust: nil, isError: true)
+        XCTAssertTrue(failedTrust.isSlashSkillAllowed("my-user-skill", source: "user"))
+        XCTAssertTrue(failedTrust.isSlashSkillAllowed("bundled-skill", source: "bundled"))
+        XCTAssertFalse(failedTrust.isSlashSkillAllowed("repo-skill", source: ".claude/skills"))
     }
 }

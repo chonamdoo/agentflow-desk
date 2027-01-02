@@ -85,7 +85,6 @@ struct SessionToolRecord: Decodable, Sendable {
     let projectId: String?
     let executionCwd: String?
     let securityWarning: String?
-    let turnHasNonEmptyPlan: Bool?
     let createdAt: FlexibleTimestamp
     let expiresAt: FlexibleTimestamp
 
@@ -126,9 +125,7 @@ struct SessionToolRecord: Decodable, Sendable {
         }
         let target = "프로젝트: \(projectLabel)\n실행 폴더: \(cwd ?? "확인할 수 없음")"
         let isPlanTool = PlanApprovalValidator.isPlanTool(toolName)
-        let hasPlanBody = PlanApprovalValidator.hasNonEmptyPlan(text: rawEncodedInput)
-        let effectiveTurnHasPlan = turnHasNonEmptyPlan ?? true
-        let emptyPlanBlocked = isPlanTool && (!hasPlanBody || !effectiveTurnHasPlan)
+        let emptyPlanBlocked = !PlanApprovalValidator.canApprovePlan(isPlanApproval: isPlanTool, rawToolInput: rawEncodedInput)
         let cleanWarning = securityWarning?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedWarning = (cleanWarning?.isEmpty == false) ? cleanWarning : nil
         let binding = SessionToolBinding(
@@ -142,7 +139,7 @@ struct SessionToolRecord: Decodable, Sendable {
             securityWarning: resolvedWarning,
             isPlanApproval: isPlanTool,
             isEmptyPlanApproval: emptyPlanBlocked,
-            turnHasNonEmptyPlan: effectiveTurnHasPlan
+            rawHiddenCharacterCount: scannedInput.count
         )
         let riskLabel = UserFacingCopy.toolRiskLevelLabelKo(riskLevel)
         return ApprovalRequest(
@@ -155,7 +152,7 @@ struct SessionToolRecord: Decodable, Sendable {
             securityWarning: resolvedWarning,
             isPlanApproval: isPlanTool,
             isEmptyPlanApproval: emptyPlanBlocked,
-            turnHasNonEmptyPlan: effectiveTurnHasPlan
+            rawHiddenCharacterCount: scannedInput.count
         )
     }
 }

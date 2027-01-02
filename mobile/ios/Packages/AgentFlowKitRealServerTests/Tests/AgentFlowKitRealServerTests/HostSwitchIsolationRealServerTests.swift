@@ -433,8 +433,26 @@ final class HostSwitchIsolationRealServerTests: XCTestCase {
         try await profileStore.saveProfile(profileA, bearerToken: pairA2.token)
         _ = try await profileStore.selectProfile(id: profileA.id)
 
+        let genBeforeRepair = await profileStore.currentGuardSnapshot().pairedGeneration
+        let repairGate = RealServerPauseGate()
+        RealServerForwardingGateProtocol.installGate(port: portA, path: "/api/mobile/devices", gate: repairGate)
+        let repairInFlight = Task {
+            try await surfaceRepo.fetchDevices()
+        }
+        await repairGate.waitUntilEntered()
+        let pairA3 = try await pairMobile(server: serverA, scope: "mobile:standard", deviceName: "iPhone-Host-A-v3")
+        try await profileStore.saveProfile(profileA, bearerToken: pairA3.token)
+        let genAfterRepair = await profileStore.currentGuardSnapshot().pairedGeneration
+        XCTAssertGreaterThan(genAfterRepair, genBeforeRepair)
+        await repairGate.release()
+        do {
+            _ = try await repairInFlight.value
+            XCTFail("Delayed Host A response from previous pairedGeneration must be rejected after re-pair")
+        } catch let error as DomainError {
+            XCTAssertEqual(error, .noActiveProfile)
+        }
         let hostADevicesAfterReturn = try await surfaceRepo.fetchDevices()
-        XCTAssertTrue(hostADevicesAfterReturn.devices.contains { $0.label == "iPhone-Host-A-v2" })
+        XCTAssertTrue(hostADevicesAfterReturn.devices.contains { $0.label == "iPhone-Host-A-v3" })
         XCTAssertFalse(hostADevicesAfterReturn.devices.contains { $0.label == "iPhone-Host-B-std" })
 
         let hostAFailoverAfterReturn = try await failoverRepo.load()
@@ -447,7 +465,7 @@ final class HostSwitchIsolationRealServerTests: XCTestCase {
         }
 
         let allRecords = RealServerForwardingGateProtocol.recorded()
-        let allowedTokensA: Set<String> = ["Bearer \(pairA1.token)", "Bearer \(pairA2.token)"]
+        let allowedTokensA: Set<String> = ["Bearer \(pairA1.token)", "Bearer \(pairA2.token)", "Bearer \(pairA3.token)"]
         let allowedTokensB: Set<String> = ["Bearer \(pairBStd.token)", "Bearer \(pairBReadOnly.token)"]
 
         let recordsA = allRecords.filter { $0.port == portA }

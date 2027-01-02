@@ -4040,16 +4040,30 @@ public struct ProjectSessionReducer: MviReducer {
                       provider != next.selectedModel?.provider {
                 next.selectedModel = ComposerModel.defaultReset(provider: provider)
             }
-            next.messages = detail.messages
-            if next.inFlightEarlierTurnsCursor == nil {
-                if detail.hasMoreTurns {
-                    next.earlierTurnsState = .idle(hasMore: true, earlierCount: detail.earlierTurns)
-                } else if !detail.messages.isEmpty {
-                    next.earlierTurnsState = .end
-                } else {
-                    next.earlierTurnsState = .idle(hasMore: false, earlierCount: 0)
+            let incomingIds = Set(detail.messages.map(\.id))
+            let preservedEarlierPrefix: [ProjectSessionMessage] = {
+                guard !next.messages.isEmpty,
+                      !detail.messages.isEmpty,
+                      let overlapIndex = next.messages.firstIndex(where: { incomingIds.contains($0.id) }),
+                      overlapIndex > 0 else {
+                    return []
                 }
-                next.oldestTurnId = detail.oldestTurnId ?? detail.messages.first(where: { $0.turnId?.isEmpty == false })?.turnId
+                return Array(next.messages[..<overlapIndex])
+            }()
+            if !preservedEarlierPrefix.isEmpty {
+                next.messages = preservedEarlierPrefix + detail.messages
+            } else {
+                next.messages = detail.messages
+                if next.inFlightEarlierTurnsCursor == nil {
+                    if detail.hasMoreTurns {
+                        next.earlierTurnsState = .idle(hasMore: true, earlierCount: detail.earlierTurns)
+                    } else if !detail.messages.isEmpty {
+                        next.earlierTurnsState = .end
+                    } else {
+                        next.earlierTurnsState = .idle(hasMore: false, earlierCount: 0)
+                    }
+                    next.oldestTurnId = detail.oldestTurnId ?? detail.messages.first(where: { $0.turnId?.isEmpty == false })?.turnId
+                }
             }
             if let pendingLabel = detail.pendingToolProgressLabel, !pendingLabel.isEmpty, next.session?.isActiveTurn == true {
                 next.liveProgressLabel = pendingLabel

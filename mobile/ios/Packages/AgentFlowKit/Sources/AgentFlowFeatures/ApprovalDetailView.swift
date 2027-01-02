@@ -295,15 +295,6 @@ public struct ApprovalDetailView: View {
                 NaraApprovalWarningSlot(model: unifiedWarning)
             }
 
-            if approval.isPlanApprovalBlockedByEmptyBody {
-                NaraNote(
-                    message: "빈 계획은 승인할 수 없어요",
-                    reason: "계획 본문이 비어 있어 승인이 차단됐어요. 수정 요청하거나 계획을 그만둘 수 있어요.",
-                    tone: .warning
-                )
-                .accessibilityIdentifier("approval-empty-plan-blocked")
-            }
-
             if let tool = approval.sessionTool {
                 let scannedCommand = NaraInvisibleCharacterScanner.scan(approval.botExplanation)
                 Text(verbatim: approval.authorityTarget)
@@ -407,13 +398,14 @@ public struct ApprovalDetailView: View {
             )
         }
         let bodyScan = NaraInvisibleCharacterScanner.scan("\(approval.title)\n\(approval.authorityTarget)\n\(approval.botExplanation)")
-        if bodyScan.hasHiddenCharacters {
+        let hiddenTotal = max(bodyScan.count, approval.rawHiddenCharacterCount)
+        if hiddenTotal > 0 {
             reasons.append(
                 NaraApprovalWarningReason(
                     kind: .hiddenCharacters,
                     title: "숨은 문자 감지",
-                    summary: "화면에 보이지 않는 제어·방향 문자 \(bodyScan.count)개가 포함돼 코드로 표시했어요.",
-                    hiddenCharacterCount: bodyScan.count
+                    summary: "화면에 보이지 않는 제어·방향 문자 \(hiddenTotal)개가 포함돼 코드로 표시했어요.",
+                    hiddenCharacterCount: hiddenTotal
                 )
             )
         }
@@ -423,6 +415,15 @@ public struct ApprovalDetailView: View {
                     kind: .taintedInput,
                     title: "외부 입력이 섞인 요청",
                     summary: "봇이 읽은 외부 내용이 영향을 줬을 수 있습니다."
+                )
+            )
+        }
+        if approval.isPlanApprovalBlockedByEmptyBody {
+            reasons.append(
+                NaraApprovalWarningReason(
+                    kind: .emptyPlanBlocked,
+                    title: "빈 계획은 승인할 수 없어요",
+                    summary: "계획 본문이 비어 있어 승인이 차단됐어요. 수정 요청하거나 계획을 그만둘 수 있어요."
                 )
             )
         }

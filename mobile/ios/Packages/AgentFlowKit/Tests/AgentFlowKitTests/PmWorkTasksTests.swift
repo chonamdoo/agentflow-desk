@@ -1463,39 +1463,6 @@ final class PmWorkTasksTests: XCTestCase {
         )
         XCTAssertEqual(warningModel.reasons.count, 2)
         XCTAssertEqual(warningModel.totalHiddenCharacterCount, 2)
-        let rowModel = NaraPmTaskRowModel(
-            id: "task-p1",
-            title: "PM 작업",
-            statusLabel: "진행 중",
-            statusTone: .running,
-            summary: "요약 1줄"
-        )
-        XCTAssertEqual(rowModel.statusLabel, "진행 중")
-        let confirmModel = NaraConfirmDangerModel(
-            id: "confirm-p1",
-            title: "파괴적 작업 확인",
-            summary: "원본 파일 변경",
-            confirmLabel: "승인",
-            cancelLabel: "취소"
-        )
-        XCTAssertEqual(confirmModel.confirmLabel, "승인")
-        let scheduleModel = NaraThreadScheduleRowModel(
-            id: "sched-1",
-            name: "매일 점검",
-            statusLabel: "활성",
-            statusTone: .done,
-            isEnabled: true
-        )
-        XCTAssertTrue(scheduleModel.isEnabled)
-        let toastModel = NaraAttentionToastModel(
-            targetId: "apr-1",
-            title: "승인 확인",
-            summary: "보안 주의 승인 대기",
-            hasSecurityWarning: true,
-            openLabel: "열기"
-        )
-        XCTAssertEqual(toastModel.targetId, "apr-1")
-        XCTAssertTrue(toastModel.hasSecurityWarning)
 
         var sessionState = ProjectSessionState(
             sessionId: "sess-turns",
@@ -1543,5 +1510,37 @@ final class PmWorkTasksTests: XCTestCase {
         sessionState = loadedResult.state
         XCTAssertEqual(sessionState.earlierTurnsState, .end)
         XCTAssertEqual(sessionState.messages.first?.id, "msg-1")
+
+        let refreshDetail = ProjectSessionDetail(
+            session: ProjectSessionSummary(
+                id: "sess-turns",
+                projectId: "p1",
+                title: "t",
+                status: "idle"
+            ),
+            messages: [
+                ProjectSessionMessage(
+                    id: "msg-10",
+                    turnId: "turn-10",
+                    role: .user,
+                    content: "최신",
+                    createdAt: Date(timeIntervalSince1970: 100)
+                ),
+                ProjectSessionMessage(
+                    id: "msg-11",
+                    turnId: "turn-11",
+                    role: .assistant,
+                    content: "응답",
+                    createdAt: Date(timeIntervalSince1970: 110)
+                )
+            ],
+            hasMoreTurns: true,
+            earlierTurns: 3,
+            oldestTurnId: "turn-10"
+        )
+        let refreshed = reducer.reduce(state: sessionState, intent: .loaded(refreshDetail, generation: sessionState.loadGeneration))
+        XCTAssertEqual(refreshed.state.messages.map(\.id), ["msg-1", "msg-10", "msg-11"])
+        XCTAssertEqual(refreshed.state.earlierTurnsState, .end)
+        XCTAssertEqual(refreshed.state.oldestTurnId, "turn-1")
     }
 }

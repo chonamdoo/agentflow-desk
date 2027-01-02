@@ -972,7 +972,9 @@ struct OverviewRightPanelView: View {
                     && (stores.hostMode.state.status?.mode == nil || stores.hostMode.state.status?.mode == .normal)
                     && !isAgentsOffline
                     && matchedSession?.isArchived != true
-                let subagentStopSupported = providers.entry(matchedSession?.provider)?.subagentStop == true
+                let sessionState = stores.projectSession.state
+                let parentTurnActive = sessionState.sessionId == activeSession.sessionId
+                    && (sessionState.isTurnInFlight || sessionState.isSending || matchedSession?.isActiveTurn == true)
                 OverviewAgentsSheet(
                     agentsModel: model.agentsViewModel,
                     isAvailableNow: { stores.projects.state.serverCapabilities.supportsSessionAgents },
@@ -982,11 +984,24 @@ struct OverviewRightPanelView: View {
                     authContextKey: authContextKey,
                     workspace: stores.connection.state.workspace,
                     canMutate: canControlAgents,
-                    subagentStopSupported: subagentStopSupported,
-                    onStopAgent: canControlAgents ? { agent in
+                    resolveStoppableControlItemId: canControlAgents ? { agent in
+                        OverviewAgentsSheet.resolveStoppableControlItemId(
+                            for: agent,
+                            activeSessionId: activeSession.sessionId,
+                            sessionState: sessionState,
+                            fallbackProvider: matchedSession?.provider,
+                            providers: providers,
+                            sessionScope: stores.connection.state.activeProfile?.scope,
+                            estopActive: stores.halt.state.estop.active,
+                            hostMode: stores.hostMode.state.status?.mode,
+                            connectionAllowsControl: stores.connection.state.canEditWorkspace,
+                            parentTurnActive: parentTurnActive
+                        )
+                    } : nil,
+                    onStopSubagentItemId: canControlAgents ? { controlItemId in
                         stores.projectSession.send(
                             .stopSubagent(
-                                itemId: agent.id,
+                                itemId: controlItemId,
                                 sessionScope: stores.connection.state.activeProfile?.scope,
                                 estopActive: stores.halt.state.estop.active,
                                 hostMode: stores.hostMode.state.status?.mode,
@@ -1965,6 +1980,48 @@ struct OverviewSchedulesSheet: View {
 }
 
 struct OverviewAgentsSheet: View {
+    static func resolveStoppableControlItemId(
+        for agent: SessionAgentItem,
+        activeSessionId: String,
+        sessionState: ProjectSessionState,
+        fallbackProvider: String?,
+        providers: ProviderDirectory,
+        sessionScope: MobileScope?,
+        estopActive: Bool,
+        hostMode: HostMode?,
+        connectionAllowsControl: Bool,
+        parentTurnActive: Bool
+    ) -> String? {
+        guard sessionState.sessionId == activeSessionId,
+              case .teammate(let targetSid, let threadId, let turnId, let itemId) = agent.target,
+              targetSid == activeSessionId else {
+            return nil
+        }
+        let providerKey = agent.provider ?? fallbackProvider
+        guard providers.entry(providerKey)?.subagentStop != false else {
+            return nil
+        }
+        guard let matchedId = SessionAgentTargetResolver.resolveTeammateSubagentId(
+            targetItemId: itemId,
+            targetTurnId: turnId,
+            targetThreadId: threadId,
+            in: sessionState.observedSubagents
+        ),
+              let child = sessionState.observedSubagents.first(where: { $0.id == matchedId }),
+              child.effectiveControlId != nil,
+              sessionState.canStopSubagent(
+                child,
+                sessionScope: sessionScope,
+                estopActive: estopActive,
+                hostMode: hostMode,
+                connectionAllowsControl: connectionAllowsControl,
+                parentTurnActive: parentTurnActive
+              ) else {
+            return nil
+        }
+        return child.id
+    }
+
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.providerDirectory) private var providers
     let agentsModel: SessionAgentsViewModel
@@ -1975,8 +2032,8 @@ struct OverviewAgentsSheet: View {
     let authContextKey: String?
     let workspace: WorkspaceClient?
     var canMutate: Bool = false
-    var subagentStopSupported: Bool = false
-    var onStopAgent: ((SessionAgentItem) -> Void)? = nil
+    var resolveStoppableControlItemId: ((SessionAgentItem) -> String?)? = nil
+    var onStopSubagentItemId: ((String) -> Void)? = nil
     var onSendInstruction: ((SessionAgentItem, String) async throws -> Void)? = nil
     var onUnauthorized: (@MainActor () -> Void)? = nil
     var onCapabilityUnavailable: (@MainActor () -> Void)? = nil
@@ -2363,8 +2420,9 @@ struct OverviewAgentsSheet: View {
             default: return .idle
             }
         }()
-        let providerSupportsStop = item.provider.flatMap { providers.entry($0)?.subagentStop } ?? subagentStopSupported
-        let canStopNow = canMutate && !isOffline && isRunning && providerSupportsStop && onStopAgent != nil
+        let stoppableControlItemId = (canMutate && !isOffline && isRunning)
+            ? resolveStoppableControlItemId?(item)
+            : nil
         let canOpenFull = item.target?.isNavigable == true && onSelectTarget != nil
         let canSendDirective = canMutate && !isOffline && onSendInstruction != nil && (item.target?.isNavigable == true)
         let logShape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
@@ -2393,9 +2451,9 @@ struct OverviewAgentsSheet: View {
                     }
                 }
                 Spacer(minLength: AgentFlowSpace.u2)
-                if canStopNow {
+                if let controlItemId = stoppableControlItemId, let onStopSubagentItemId {
                     Button {
-                        onStopAgent?(item)
+                        onStopSubagentItemId(controlItemId)
                     } label: {
                         Image(systemName: "stop.fill")
                             .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))

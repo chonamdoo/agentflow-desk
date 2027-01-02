@@ -4154,30 +4154,46 @@ public struct ProjectSessionView: View {
                 )
             case .agents:
                 if canDisplaySessionAgents {
-                    let currentSession = store.state.session ?? cachedSession
+                    let liveState = store.state
+                    let currentSession = liveState.session ?? cachedSession
                     let connectionAllowsControl = connectionStore.map {
                         $0.state.activeProfile != nil && !$0.state.requiresRepair && $0.state.canEditWorkspace
                     } ?? (sessionScope == .standard)
                     let canControlAgents = connectionAllowsControl
                         && !estopActive
                         && (hostMode == nil || hostMode == .normal)
-                        && !isDisconnected(state: store.state)
+                        && !isDisconnected(state: liveState)
                         && currentSession?.isArchived != true
-                    let subagentStopSupported = providers.entry(currentSession?.provider)?.subagentStop == true
+                    let parentTurnActive = liveState.isTurnInFlight
+                        || liveState.isSending
+                        || (liveState.session == nil && cachedSession?.isActiveTurn == true)
                     OverviewAgentsSheet(
                         agentsModel: threadOverviewModel.agentsViewModel,
                         isAvailableNow: { projectsStore?.state.serverCapabilities.supportsSessionAgents == true },
-                        isOffline: isDisconnected(state: store.state),
+                        isOffline: isDisconnected(state: liveState),
                         sessionId: sessionId,
                         hostId: hostId,
                         authContextKey: currentEffectiveAuthContextKey,
                         workspace: connectionStore?.state.workspace,
                         canMutate: canControlAgents,
-                        subagentStopSupported: subagentStopSupported,
-                        onStopAgent: canControlAgents ? { agent in
+                        resolveStoppableControlItemId: canControlAgents ? { agent in
+                            OverviewAgentsSheet.resolveStoppableControlItemId(
+                                for: agent,
+                                activeSessionId: sessionId,
+                                sessionState: liveState,
+                                fallbackProvider: currentSession?.provider,
+                                providers: providers,
+                                sessionScope: sessionScope,
+                                estopActive: estopActive,
+                                hostMode: hostMode,
+                                connectionAllowsControl: connectionAllowsControl,
+                                parentTurnActive: parentTurnActive
+                            )
+                        } : nil,
+                        onStopSubagentItemId: canControlAgents ? { controlItemId in
                             store.send(
                                 .stopSubagent(
-                                    itemId: agent.id,
+                                    itemId: controlItemId,
                                     sessionScope: sessionScope,
                                     estopActive: estopActive,
                                     hostMode: hostMode,

@@ -182,15 +182,11 @@ public enum PlanApprovalValidator {
 
     public static func canApprovePlan(
         isPlanApproval: Bool,
-        turnHasNonEmptyPlan: Bool,
         rawToolInput: String?
     ) -> Bool {
         guard isPlanApproval else { return true }
-        guard turnHasNonEmptyPlan else { return false }
-        if let rawToolInput {
-            return hasNonEmptyPlan(text: rawToolInput)
-        }
-        return true
+        guard let rawToolInput else { return false }
+        return hasNonEmptyPlan(text: rawToolInput)
     }
 }
 
@@ -417,14 +413,14 @@ public struct ProjectSkillTrustIssueEntry: Codable, Sendable, Equatable, Hashabl
 }
 
 public struct ProjectSkillTrustSnapshot: Codable, Sendable, Equatable, Hashable {
-    public let version: Int
+    public let version: Int?
     public let limit: Int
     public let saved: [ProjectSkillApprovalEntry]
     public let candidates: [ProjectSkillCandidateEntry]
     public let issues: [ProjectSkillTrustIssueEntry]
 
     public init(
-        version: Int = 0,
+        version: Int? = nil,
         limit: Int = 0,
         saved: [ProjectSkillApprovalEntry] = [],
         candidates: [ProjectSkillCandidateEntry] = [],
@@ -494,8 +490,20 @@ public struct ProjectSkillTrustEvaluation: Sendable, Equatable {
         )
     }
 
-    public func isSlashSkillAllowed(_ slug: String) -> Bool {
-        guard !slug.isEmpty, !trustUnavailable else { return false }
+    public func isSlashSkillAllowed(_ slug: String, source: String? = nil) -> Bool {
+        guard !slug.isEmpty else { return false }
+        let normalizedSource = source?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let nonProjectSources: Set<String> = ["user", "bundled", "product", "builtin", "system", "global"]
+        if let normalizedSource, nonProjectSources.contains(normalizedSource) {
+            return true
+        }
+        let isExplicitProjectSource: Bool = {
+            guard let normalizedSource, !normalizedSource.isEmpty else { return false }
+            return !nonProjectSources.contains(normalizedSource)
+        }()
+        let isProjectSkill = isExplicitProjectSource || projectCandidateSlugs.contains(slug)
+        guard isProjectSkill else { return true }
+        guard !trustUnavailable else { return false }
         if unapprovedProjectSlugs.contains(slug) { return false }
         if !issues.isEmpty {
             return approvedProjectSlugs.contains(slug)

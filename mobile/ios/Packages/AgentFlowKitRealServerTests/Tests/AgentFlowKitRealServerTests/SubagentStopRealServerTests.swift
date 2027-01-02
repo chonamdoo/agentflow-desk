@@ -289,6 +289,66 @@ final class SubagentStopRealServerTests: XCTestCase {
             let child2ControlId = try XCTUnwrap(child2.effectiveControlId)
             XCTAssertNotEqual(child1ControlId, child2ControlId)
 
+            let stdWorkspace = WorkspaceClient(api: stdApiClient, profiles: stdProfileStore, host: stdProfile)
+            let liveAgentsPage = try await stdWorkspace.fetchSessionAgents(sessionId: sessionId, scope: .active)
+            let child1Agent = try XCTUnwrap(liveAgentsPage.items.first { item in
+                if case .teammate(_, let threadId, _, let itemId) = item.target {
+                    return threadId == "child1" || itemId == child1.id
+                }
+                return false
+            })
+            var liveSessionState = ProjectSessionState(sessionId: sessionId, projectName: "iOS Subagent E2E Project")
+            liveSessionState.observedSubagents = [child1, child2]
+            let enabledProviders = ProviderDirectory([
+                ProviderEntry(id: ProviderId("claude"), displayName: "Claude", subagentStop: true)
+            ], isReceived: true)
+            let disabledProviders = ProviderDirectory([
+                ProviderEntry(id: ProviderId("claude"), displayName: "Claude", subagentStop: false)
+            ], isReceived: true)
+            XCTAssertEqual(
+                OverviewAgentsSheet.resolveStoppableControlItemId(
+                    for: child1Agent,
+                    activeSessionId: sessionId,
+                    sessionState: liveSessionState,
+                    fallbackProvider: "claude",
+                    providers: enabledProviders,
+                    sessionScope: .standard,
+                    estopActive: false,
+                    hostMode: .normal,
+                    connectionAllowsControl: true,
+                    parentTurnActive: true
+                ),
+                child1.id
+            )
+            XCTAssertNil(
+                OverviewAgentsSheet.resolveStoppableControlItemId(
+                    for: child1Agent,
+                    activeSessionId: sessionId,
+                    sessionState: liveSessionState,
+                    fallbackProvider: "claude",
+                    providers: disabledProviders,
+                    sessionScope: .standard,
+                    estopActive: false,
+                    hostMode: .normal,
+                    connectionAllowsControl: true,
+                    parentTurnActive: true
+                )
+            )
+            XCTAssertNil(
+                OverviewAgentsSheet.resolveStoppableControlItemId(
+                    for: child1Agent,
+                    activeSessionId: sessionId,
+                    sessionState: liveSessionState,
+                    fallbackProvider: "claude",
+                    providers: enabledProviders,
+                    sessionScope: .readonly,
+                    estopActive: false,
+                    hostMode: .normal,
+                    connectionAllowsControl: false,
+                    parentTurnActive: true
+                )
+            )
+
             let roDetail = try await roRepo.fetchSessionDetail(sessionId: sessionId)
             XCTAssertEqual(roDetail.observedSubagents.count, 2)
             for child in roDetail.observedSubagents {

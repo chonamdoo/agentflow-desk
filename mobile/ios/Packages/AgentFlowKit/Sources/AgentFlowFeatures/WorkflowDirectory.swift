@@ -595,17 +595,19 @@ private struct WorkflowRunReplaySheet: View {
             .padding(.top, AgentFlowSpace.u2)
         }
         .accessibilityIdentifier("workflow-run-replay-sheet")
-        .task(id: "\(run.id)|\(retryNonce)") {
+        .task(id: "\(connection.state.activeProfile?.id ?? "")|\(connection.state.pairedGeneration)|\(run.id)|\(retryNonce)") {
+            let requestScope = DirectoryScope(connection.state)
             isLoading = true
             loadError = nil
             do {
                 guard let client = connection.state.workspace else { throw DomainError.noActiveProfile }
                 let loaded = try await client.workflowRunReplay(runId: run.id)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, DirectoryScope(connection.state) == requestScope else { return }
                 detail = loaded
                 isLoading = false
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, DirectoryScope(connection.state) == requestScope else { return }
+                if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
                 loadError = UserFacingCopy.errorMessageKo(error)
                 isLoading = false
             }
@@ -690,17 +692,19 @@ private struct WorkflowTrialReadOnlySheet: View {
             .padding(.top, AgentFlowSpace.u2)
         }
         .accessibilityIdentifier("workflow-trial-readonly-sheet")
-        .task(id: "\(botId)|\(trialId)|\(retryNonce)") {
+        .task(id: "\(connection.state.activeProfile?.id ?? "")|\(connection.state.pairedGeneration)|\(botId)|\(trialId)|\(retryNonce)") {
+            let requestScope = DirectoryScope(connection.state)
             isLoading = true
             loadError = nil
             do {
                 guard let client = connection.state.workspace else { throw DomainError.noActiveProfile }
                 let loaded = try await client.workflowTrialDetail(botId: botId, trialId: trialId)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, DirectoryScope(connection.state) == requestScope else { return }
                 detail = loaded
                 isLoading = false
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, DirectoryScope(connection.state) == requestScope else { return }
+                if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
                 loadError = UserFacingCopy.errorMessageKo(error)
                 isLoading = false
             }

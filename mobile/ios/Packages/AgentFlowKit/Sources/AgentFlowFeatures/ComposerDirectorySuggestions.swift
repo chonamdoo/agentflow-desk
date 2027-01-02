@@ -279,7 +279,7 @@ struct ComposerDirectorySuggestions: View {
                 source: raw.source,
                 isApprovedProjectSkill: raw.isApprovedProjectSkill
             )
-            if entry.kind == .skill, let trust = projectSkillTrust, !trust.isSlashSkillAllowed(name) {
+            if entry.kind == .skill, let trust = projectSkillTrust, !trust.isSlashSkillAllowed(name, source: entry.source) {
                 continue
             }
             guard query.matches(entry), seen.insert(entry).inserted else { continue }
