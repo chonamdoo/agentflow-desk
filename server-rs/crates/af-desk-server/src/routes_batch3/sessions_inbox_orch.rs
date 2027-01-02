@@ -10,6 +10,7 @@ use std::sync::Arc;
 use af_desk_db::material_refs::MATERIAL_REF_KEY;
 use af_desk_db::pm_swarm::{HomeTargetBinding, NewHomeTargetBinding, RoleTurnGuard};
 use af_desk_db::write::new_uuid;
+use af_desk_db::write_sessions::{InitialTurnConflict, TeamCommandSource};
 use af_desk_db::write_sessions::{
     TurnOrigin, new_session_provider_id, normalize_session_provider_id, patched_session_provider_id,
 };
@@ -52,7 +53,9 @@ use crate::project_materials::MaterialSendTarget;
 use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::session_cli_process::StopState;
-use crate::session_runner::{SpawnTurnParams, cancel_active_turn};
+use crate::session_runner::{
+    SpawnTurnParams, cancel_active_turn, check_queued_team_command, team_command_text,
+};
 use crate::worktree_identity::{WorktreeIdentity, WorktreeProbe};
 use crate::worktree_retirement::{
     SessionCleanupIntent, SessionWorktreeCleanup, WorktreeRemovalOutcome, WorktreeRetirement,
@@ -1430,64 +1433,11 @@ async fn dispatch_session_turn_action_locked(
     .map(|(val, _)| val)
 }
 
-fn team_command_text(
-    provider: &str,
-    body: &Value,
-    action: &str,
-) -> Result<Option<String>, DbError> {
-    use crate::providers::drivers::TurnPromptPayload;
-    let Ok(provider) = crate::providers::SupportedProvider::from_id(provider) else {
-        return Ok(None);
-    };
-    let text = af_desk_db::write_sessions::extract_message_text(body);
-    if matches!(
-        TurnPromptPayload::classify(provider, &text),
-        TurnPromptPayload::Framed
-    ) {
-        return Ok(None);
-    }
-    if action == "steer" {
-        return Err(DbError::InvalidInput {
-            code: "team_command_steer_unsupported",
-            message: "Send a team command as a new message".to_string(),
-        });
-    }
-    reject_unsupported_team_command_extras(body)?;
-    Ok(Some(text))
-}
-
 fn team_project<'a>(session: &'a SessionRecord, data_dir: &Path) -> Option<&'a String> {
     session.project_id.as_ref().filter(|_| {
         session.role == "pm"
             && crate::capability::pm_work_tasks_enabled_for_data_dir(Some(data_dir))
     })
-}
-
-fn reject_unsupported_team_command_extras(body: &Value) -> Result<(), DbError> {
-    for fields in [body, &body["input"]] {
-        let supplied = |key: &str| {
-            let value = &fields[key];
-            !value.is_null() && !value.as_array().is_some_and(Vec::is_empty)
-        };
-        if supplied("attachments") {
-            return Err(DbError::InvalidInput {
-                code: "team_command_attachments_unsupported",
-                message: "Attachments are not supported with team commands".to_string(),
-            });
-        }
-        if supplied("quoteRefs")
-            || supplied("excludeMemoryIds")
-            || !fields[MATERIAL_REF_KEY].is_null()
-        {
-            return Err(DbError::InvalidInput {
-                code: "team_command_extra_context_unsupported",
-                message:
-                    "Team commands do not support quotes, memory exclusions or project material"
-                        .to_string(),
-            });
-        }
-    }
-    Ok(())
 }
 
 struct PmTeamCommand {
@@ -1507,7 +1457,7 @@ impl PmTeamCommand {
         body: &Value,
         auto_approve: bool,
         role_guard: Option<&RoleTurnGuard>,
-        sender: Option<&af_desk_db::held_queue::VerifiedSenderDevice>,
+        source: TeamCommandSource<'_>,
     ) -> Result<Value, DbError> {
         let Self {
             project_id,
@@ -1579,7 +1529,7 @@ impl PmTeamCommand {
             tasks: &tasks,
         };
         let (_, val) =
-            db.create_pm_team_command_task(&plan_input, auto_approve, role_guard, body, sender)?;
+            db.create_pm_team_command_task(&plan_input, auto_approve, role_guard, body, source)?;
 
         Ok(val)
     }
@@ -1982,8 +1932,8 @@ async fn dispatch_session_turn_action_locked_inner(
                 )?,
             };
             if matches!(act.as_str(), "messages" | "steer")
-                && let Some(text) = team_command_text(req_provider, &body, &act)?
                 && send_now_mid_for_db.is_none()
+                && let Some(text) = team_command_text(req_provider, &body, &act)?
                 && side_chat_delivery_for_db.is_none()
                 && let Some(project_id) = team_project(&current, &data_dir_for_db)
                 && (origin == TurnOrigin::Owner || grants.1.as_ref().is_some_and(|g| g.provenance() == WakeProvenance::User))
@@ -2057,7 +2007,7 @@ async fn dispatch_session_turn_action_locked_inner(
                 || actor_for_db == crate::http_primitives::SCOPE_MOBILE_STANDARD
                 || turn_grant.as_ref().is_some_and(WakeGrant::may_start_sessions);
             let val = command.record(
-                db, &sid_c, &body, auto_approve, role_guard.as_ref(), sender_device_for_db.as_ref(),
+                db, &sid_c, &body, auto_approve, role_guard.as_ref(), TeamCommandSource::Message(sender_device_for_db.as_ref()),
             )?;
             return Ok(Ok((val, None, Vec::new(), None)));
         }
@@ -4649,6 +4599,11 @@ pub async fn handle(
         let mut created_applied_quotes: Option<Value> = None;
         let mut created_planned_memory_ids: Vec<String> = Vec::new();
         let mut created_command = None;
+        let turn_force = force.clone();
+        let turn_owner = conflicts::owner(ctx.actor)
+            .ok()
+            .map(|()| ctx.actor.to_owned());
+
         if let Some(text) = initial_command
             && let Some(project_id) = team_project(&session, ctx.data_dir)
         {
@@ -4669,10 +4624,26 @@ pub async fn handle(
             let key = session.id.clone();
             let approve = crate::http_primitives::is_owner_approval_actor(ctx.actor)
                 || ctx.actor == crate::http_primitives::SCOPE_MOBILE_STANDARD;
+            let data_dir = ctx.data_dir.to_path_buf();
             let recorded = run_db(ctx.db, move |db| {
+                let source = TeamCommandSource::Initial(InitialTurnConflict {
+                    force: turn_force.as_ref(),
+                    owner: turn_owner.as_deref(),
+                });
                 let result =
-                    command.record(db, &key, &body, approve, initial_guard.as_ref(), None)?;
-                Ok((db.get_session(&key)?, result))
+                    command.record(db, &key, &body, approve, initial_guard.as_ref(), source)?;
+                let mut refreshed = crate::completion_checks::show_approved_commands_on_db(
+                    db,
+                    checks_enabled,
+                    &data_dir,
+                    db.get_session(&key)?,
+                );
+                crate::policy_shadow::populate_session_effective_autonomy_on_db(
+                    db,
+                    &data_dir,
+                    &mut refreshed,
+                );
+                Ok((refreshed, result))
             })
             .await;
             let (refreshed, result) = match recorded {
@@ -4715,10 +4686,6 @@ pub async fn handle(
             let project_id_for_art = session.project_id.clone();
             let data_dir_for_db = ctx.data_dir.to_path_buf();
             let recall_actor = ctx.actor.to_string();
-            let turn_force = force.clone();
-            let turn_owner = conflicts::owner(ctx.actor)
-                .ok()
-                .map(|()| ctx.actor.to_owned());
             let turn_res = run_db(ctx.db, move |db| {
                 let last_key = crate::policy_shadow::last_turn_provenance_key(&sid_c);
                 let last_val = create_provenance.encode();
@@ -8221,17 +8188,19 @@ async fn handle_queue(
     let b1 = ctx.as_batch1();
     let is_write = matches!(*method, Method::POST | Method::PATCH | Method::DELETE);
     let sid_role_check = sid.clone();
-    if let Err(err) = run_db(ctx.db, move |db| {
-        db.get_session(&sid_role_check)?.validate_wire_role()?;
+    let queue_session = match run_db(ctx.db, move |db| {
+        let session = db.get_session(&sid_role_check)?;
+        session.validate_wire_role()?;
         if is_write {
             super::prior_work_attempt::reject_if_prior_attempt_on_db(db, &sid_role_check)?;
         }
-        Ok(())
+        Ok(session)
     })
     .await
     {
-        return Some(db_error_response(err, &b1));
-    }
+        Ok(session) => session,
+        Err(err) => return Some(db_error_response(err, &b1)),
+    };
     if qrest.is_empty() && *method == Method::POST {
         let body = match ctx.parse_json() {
             Ok(v) => v,
@@ -8244,6 +8213,11 @@ async fn handle_queue(
             .get("sender")
             .and_then(Value::as_str)
             .map(ToString::to_string);
+        if let Err(err) =
+            check_queued_team_command(&queue_session, &queue_session.provider, &body, "queue")
+        {
+            return Some(db_error_response(err, &b1));
+        }
         let body_meta = body.clone();
         let mut raw_input = queued_input(body);
         if let Err(err) = lift_queue_metadata(&body_meta, &mut raw_input, true) {
@@ -8286,6 +8260,8 @@ async fn handle_queue(
         let _guard = lock.lock().await;
         let res = run_db(ctx.db, move |db| {
             let mut input_checked = input;
+            let session = db.get_session(&sid)?;
+            check_queued_team_command(&session, &session.provider, &input_checked, "queue")?;
             if let Err(recall_err) =
                 crate::conversation_recall::validate_and_prepare_session_message_quotes_on_db(
                     db,
@@ -8646,6 +8622,11 @@ async fn handle_queue(
             if let Err(err) = af_desk_db::write_sessions::reject_reserved_client_message_id(&body) {
                 return Some(db_error_response(err, &b1));
             }
+            if let Err(err) =
+                check_queued_team_command(&queue_session, &queue_session.provider, &body, "queue")
+            {
+                return Some(db_error_response(err, &b1));
+            }
             let body_meta = body.clone();
             let mut raw_input = queued_input(body);
             if let Err(err) = lift_queue_metadata(&body_meta, &mut raw_input, false) {
@@ -8677,6 +8658,13 @@ async fn handle_queue(
             let edited_id = mid_owned.clone();
             let res = run_db(ctx.db, move |db| {
                 let mut input_checked = input;
+                let session = db.get_session(&sid)?;
+                if team_command_text(&session.provider, &input_checked, "queue")?.is_some() {
+                    let saved = db.peek_queued_message(&sid, &mid_owned)?;
+                    let mut merged = input_checked.clone();
+                    af_desk_db::write_sessions::retain_queued_files(&mut merged, &saved.input);
+                    check_queued_team_command(&session, &session.provider, &merged, "queue")?;
+                }
                 if let Err(recall_err) =
                     crate::conversation_recall::validate_and_prepare_session_message_quotes_on_db(
                         db,

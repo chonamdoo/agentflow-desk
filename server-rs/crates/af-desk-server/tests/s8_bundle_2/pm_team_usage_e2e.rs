@@ -1441,6 +1441,26 @@ async fn pm_team_command_runs_verbatim_in_isolated_turn_dir_and_cleans_up_safely
     );
     assert_ne!(next["geminiDir"], captured[0]["geminiDir"]);
     room.release("followup");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let updated = room
+            .get(&format!("/api/sessions/{pm_id}/work-tasks/{task_id}"))
+            .await;
+        if updated["request"]["type"] == "result"
+            && updated["request"]["id"] != detail["request"]["id"]
+        {
+            assert_eq!(
+                updated["request"]["content"]["content"], "no roster",
+                "{updated}"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "missing revised result request: {updated}"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
 
     let no_roster_room = Room::idle("agy", &[no_members_turn], env).await;
     let cwd = no_roster_room.root.join("work");
@@ -1790,7 +1810,62 @@ async fn pm_team_command_checks_context_replays_and_interrupted_turns() {
     for path in [
         "/api/sessions".to_owned(),
         format!("/api/sessions/{ordinary_sid}/messages"),
+        format!("/api/sessions/{ordinary_sid}/queue"),
     ] {
+        let queue = format!("/api/sessions/{pm_id}/queue");
+        let queued = room
+            .ask(Method::POST, &queue, json!({"input":{"text":"pending"}}))
+            .await;
+        let pending = queued["message"]["id"].as_str().unwrap();
+        let legacy = room.with_db(|db| {
+            db.enqueue_session_message_with_sender(
+                &pm_id,
+                &json!({"text":"/swarm legacy"}),
+                None,
+                &[],
+                None,
+                None,
+            )
+            .expect("preexisting command")
+            .0
+            .id
+        });
+        for (method, path, input) in [
+            (
+                Method::POST,
+                queue.clone(),
+                json!({"input":{"text":"/swarm queue"}}),
+            ),
+            (
+                Method::PATCH,
+                format!("{queue}/{pending}"),
+                json!({"text":"/swarm edit"}),
+            ),
+            (Method::POST, format!("{queue}/{legacy}/deliver"), json!({})),
+            (
+                Method::POST,
+                format!("{queue}/{legacy}/send-now"),
+                json!({}),
+            ),
+        ] {
+            let (status, reply) = http_req(room.port, method, &path, Some(input))
+                .await
+                .unwrap();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {reply}");
+            assert_eq!(
+                reply["error"]["code"], "team_command_queue_unsupported",
+                "{path}: {reply}"
+            );
+        }
+        let waiting = room.get(&queue).await;
+        assert_eq!(
+            waiting["messages"][0]["input"]["text"], "pending",
+            "{waiting}"
+        );
+        for mid in [pending, legacy.as_str()] {
+            room.ask(Method::DELETE, &format!("{queue}/{mid}"), json!({}))
+                .await;
+        }
         let (status, response) = http_req(room.port, Method::POST, &path, Some(json!({
             "provider":"agy", "cwd":project_dir, "input":{"text":"/swarm extras", "attachments":[{
                 "name":"a.txt","mimeType":"text/plain","dataBase64":"YQ=="
@@ -2233,7 +2308,7 @@ async fn pm_team_command_checks_context_replays_and_interrupted_turns() {
                 true,
                 None,
                 &json!({"text": "/swarm codex check"}),
-                None,
+                af_desk_db::write_sessions::TeamCommandSource::Message(None),
             )
             .expect("create cross provider team task");
         let started = db
@@ -2254,6 +2329,33 @@ async fn pm_team_command_checks_context_replays_and_interrupted_turns() {
         "a failed usage save must preserve the recovered team directory"
     );
     room.stop().await;
+
+    let mut send_turn = agy_team(&recorded["agy_team"]);
+    send_turn.push(agy_answer(&recorded["agy_team"]["result"]));
+    let mut queued = Room::idle("agy", &[send_turn], env).await;
+    let session = queued
+        .ask(
+            Method::POST,
+            "/api/sessions",
+            json!({"provider":"agy","cwd":queued.root.join("work")}),
+        )
+        .await;
+    queued.sid = session["sessionId"].as_str().unwrap().to_owned();
+    let command = "/swarm queued verbatim";
+    let mid = queued.queue(command).await;
+    queued
+        .ask(
+            Method::POST,
+            &format!("/api/sessions/{}/queue/{mid}/send-now", queued.sid),
+            json!({}),
+        )
+        .await;
+    queued.reached("release").await;
+    assert_eq!(captured_prompts(&queued.root)[0]["prompt"], command);
+    queued.release("release");
+    queued.turns = 1;
+    assert_eq!(queued.turn_end().await, "completed");
+    queued.stop().await;
 
     let mut sym_valid_turn = agy_team(&recorded["agy_team"]);
     sym_valid_turn.push(json!(["reply_text", "should never run"]));

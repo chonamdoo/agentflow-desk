@@ -1,6 +1,81 @@
 use super::*;
 use std::sync::atomic::AtomicBool;
 
+pub fn team_command_text(
+    provider: &str,
+    body: &Value,
+    action: &str,
+) -> Result<Option<String>, DbError> {
+    use crate::providers::drivers::TurnPromptPayload;
+    let Ok(provider) = crate::providers::SupportedProvider::from_id(provider) else {
+        return Ok(None);
+    };
+    let text = body
+        .as_str()
+        .or_else(|| body["input"].as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| af_desk_db::write_sessions::extract_message_text(body));
+    if matches!(
+        TurnPromptPayload::classify(provider, &text),
+        TurnPromptPayload::Framed
+    ) {
+        return Ok(None);
+    }
+    if action == "steer" {
+        return Err(DbError::InvalidInput {
+            code: "team_command_steer_unsupported",
+            message: "Send a team command as a new message".to_string(),
+        });
+    }
+    reject_unsupported_team_command_extras(body)?;
+    Ok(Some(text))
+}
+
+fn reject_unsupported_team_command_extras(body: &Value) -> Result<(), DbError> {
+    for fields in [body, &body["input"]] {
+        let supplied = |key: &str| {
+            let value = &fields[key];
+            !value.is_null() && !value.as_array().is_some_and(Vec::is_empty)
+        };
+        if supplied("attachments") {
+            return Err(DbError::InvalidInput {
+                code: "team_command_attachments_unsupported",
+                message: "Attachments are not supported with team commands".to_string(),
+            });
+        }
+        if supplied("quoteRefs")
+            || supplied("excludeMemoryIds")
+            || !fields[af_desk_db::material_refs::MATERIAL_REF_KEY].is_null()
+        {
+            return Err(DbError::InvalidInput {
+                code: "team_command_extra_context_unsupported",
+                message:
+                    "Team commands do not support quotes, memory exclusions or project material"
+                        .to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+pub fn check_queued_team_command(
+    session: &SessionRecord,
+    provider: &str,
+    input: &Value,
+    action: &str,
+) -> Result<(), DbError> {
+    if team_command_text(provider, input, action)?.is_some()
+        && session.role == "pm"
+        && session.project_id.is_some()
+    {
+        return Err(DbError::InvalidInput {
+            code: "team_command_queue_unsupported",
+            message: "Send PM team commands directly as new messages".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 struct TurnSaves {
     turn_db_ok: AtomicBool,
     owner: std::sync::OnceLock<String>,
@@ -239,11 +314,40 @@ pub(super) async fn resolve_team_turn_dir(
     Ok(Some(dir))
 }
 
+fn has_team_history(db: &DeskDb, sid: &str, provider: &str) -> Result<bool, DbError> {
+    db.with_conn(|conn| {
+        if conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM items WHERE session_id = ?1 AND kind = 'subagent')",
+            [sid],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(true);
+        }
+        let Ok(provider) = crate::providers::SupportedProvider::from_id(provider) else {
+            return Ok(false);
+        };
+        let mut stmt = conn.prepare(
+            "SELECT json_extract(i.data, '$.input.text') FROM items i JOIN turns t
+             ON t.session_id = i.session_id AND t.id = i.turn_id
+             WHERE i.session_id = ?1 AND i.kind = 'user_message' AND t.status = 'completed'
+             ORDER BY i.position DESC",
+        )?;
+        let mut rows = stmt.query([sid])?;
+        while let Some(row) = rows.next()? {
+            if let Some(text) = row.get::<_, Option<String>>(0)?
+                && provider.descriptor().team.is_command(&text)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+}
+
 pub(super) async fn maybe_open_team_command_result_request(
     db: &Arc<DeskDb>,
     realtime: &Arc<Batch4State>,
     session_id: &str,
-    turn_id: &str,
     framed: bool,
     leader_text: &str,
 ) {
@@ -253,7 +357,6 @@ pub(super) async fn maybe_open_team_command_result_request(
     }
     let sid = session_id.to_string();
     let text = trimmed.to_string();
-    let tid = turn_id.to_owned();
     let opened = run_db(db, move |d| {
         let Some(task) = d.pm_work_task_for_session(&sid)? else {
             return Ok(false);
@@ -261,10 +364,7 @@ pub(super) async fn maybe_open_team_command_result_request(
         if !task.is_team_command() || task.is_accepted() || task.open_request().is_some() {
             return Ok(false);
         }
-        if framed && !d.with_conn(|conn| Ok(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM items WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'subagent')",
-            [&sid, &tid], |row| row.get::<_,bool>(0),
-        )?))? {
+        if framed && !has_team_history(d, &sid, &task.slice.pinned_provider)? {
             return Ok(false);
         }
         let redacted = af_redact::redact_sensitive_text(&text);

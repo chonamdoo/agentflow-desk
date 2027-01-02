@@ -481,6 +481,16 @@ pub(super) async fn change(
     let tid_db = turn_id.to_owned();
     let (messages, can_drain) = match run_db(ctx.db, move |db| {
         super::prior_work_attempt::reject_if_prior_attempt_on_db(db, &sid_db)?;
+        if let Some(replacement) = &text {
+            let session = db.get_session(&sid_db)?;
+            let selected = db.turn_subscription_model(&sid_db, &tid_db)?;
+            let provider = selected
+                .as_ref()
+                .map_or(session.provider.as_str(), |s| s.provider.as_str());
+            let mut input = db.queued_owner_input(&sid_db, &tid_db)?;
+            input["text"] = json!(replacement);
+            crate::session_runner::check_queued_team_command(&session, provider, &input, "queue")?;
+        }
         let (messages, removed_barrier) =
             db.change_queued_owner_turn_checked(&sid_db, &tid_db, text.as_deref(), is_owner)?;
         if text.is_none() {
@@ -610,6 +620,17 @@ pub(super) async fn deliver(
     let inspected = run_db(ctx.db, move |db| {
         let session = db.get_session(&sid_db)?;
         let message = db.delivery_candidate(&sid_db, &mid_db)?;
+        let action = if target_db.is_some() {
+            "steer"
+        } else {
+            "queue"
+        };
+        crate::session_runner::check_queued_team_command(
+            &session,
+            &session.provider,
+            &message.input,
+            action,
+        )?;
         let denied = |code: &'static str| DbError::Conflict {
             code,
             message: code.to_string(),

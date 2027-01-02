@@ -5791,6 +5791,9 @@ where
                 } else {
                     PendingIdentityRejection::MissingUnverified
                 };
+                if let Some((_, handoff)) = &mut state.verbatim_command {
+                    *handoff = None;
+                }
                 resolved_plan = plan.clone();
                 resolved_plan.resume_session_id = None;
                 resolved_plan.fallback_prompt = None;
@@ -5835,7 +5838,7 @@ where
         state.data_dir.as_deref(),
     )
     .await?;
-    if !opened.is_loaded_history()
+    if !opened.is_resumed()
         && let Some(context) = handoff
     {
         prompt_blocks.push(json!({"type": "text", "text": escape_bare_slash_tokens(&context)}));
@@ -7159,7 +7162,9 @@ where
         Some(crate::providers::drivers::TurnPromptPayload::VerbatimTeamCommand(raw)) => {
             state.verbatim_command = Some((
                 raw.to_owned(),
-                input.and_then(|i| i.command_handoff.map(str::to_owned)),
+                input
+                    .filter(|_| !history_blocked)
+                    .and_then(|i| i.command_handoff.map(str::to_owned)),
             ));
             state.asked_for = AskedFor::Team;
         }
@@ -12538,41 +12543,56 @@ done
                 .is_chat_history_blocked("chat-setup-mismatch")
         );
 
-        std::fs::write(&calls, "").expect("reset calls");
-        let mut cmd2 = Command::new(&script);
-        cmd2.args(AGY_ACP_ARGS);
-        let retry = run_agy_acp_turn(
-            cmd2,
-            AcpTurnRequest {
-                plan: &turn_plan,
-                cwd: &dir,
-                heartbeat_interval: Duration::from_secs(5),
-                usage_sink: None,
-                file_sink: None,
-                evidence_sink: None,
-                launch_gate: None,
-                cancel_rx: None,
-                tool_approval: None,
-                live_progress: None,
-                sandbox_host: None,
-                clear_inherited_env: false,
-                auth_records: &records,
-                chat_id: Some("chat-setup-mismatch".to_string()),
-                cli_process_tracker: None,
-                expected_session_identity: Some(expected),
-                disabled_providers: &[],
-            },
-            |_| {},
-        )
-        .await
-        .expect("retry opens fresh session without history");
-        assert_eq!(retry.parsed.text, "ok");
-        let retry_calls: Vec<String> = std::fs::read_to_string(&calls)
-            .expect("read calls")
-            .lines()
-            .map(ToString::to_string)
-            .collect();
-        assert_eq!(retry_calls, ["new"]);
+        for verbatim in [false, true] {
+            std::fs::write(&calls, "").expect("reset calls");
+            let mut cmd2 = Command::new(&script);
+            cmd2.args(AGY_ACP_ARGS);
+            let retry = run_acp_turn_with_activity(
+                cmd2,
+                AcpTurnRequest {
+                    plan: &turn_plan,
+                    cwd: &dir,
+                    heartbeat_interval: Duration::from_secs(5),
+                    usage_sink: None,
+                    file_sink: None,
+                    evidence_sink: None,
+                    launch_gate: None,
+                    cancel_rx: None,
+                    tool_approval: None,
+                    live_progress: None,
+                    sandbox_host: None,
+                    clear_inherited_env: false,
+                    auth_records: &records,
+                    chat_id: Some("chat-setup-mismatch".to_string()),
+                    cli_process_tracker: None,
+                    expected_session_identity: Some(expected.clone()),
+                    disabled_providers: &[],
+                },
+                None,
+                verbatim.then_some(crate::providers::drivers::SessionTurnInput {
+                    prompt: crate::providers::drivers::TurnPromptPayload::VerbatimTeamCommand(
+                        "/swarm retry",
+                    ),
+                    command_handoff: turn_plan.fallback_prompt.as_deref(),
+                    team_turn_dir: None,
+                }),
+                None,
+                |_| {},
+            )
+            .await
+            .expect("retry opens fresh session without history");
+            if verbatim {
+                assert_eq!(retry.reply, TurnReply::NoTeammates);
+            } else {
+                assert_eq!(retry.parsed.text, "ok");
+            }
+            let retry_calls: Vec<String> = std::fs::read_to_string(&calls)
+                .expect("read calls")
+                .lines()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(retry_calls, ["new"]);
+        }
         std::fs::remove_dir_all(dir).expect("cleanup temp dir");
     }
 

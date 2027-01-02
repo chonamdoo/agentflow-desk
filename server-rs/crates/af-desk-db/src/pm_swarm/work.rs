@@ -3,6 +3,7 @@ pub use af_desk_db_sessions::pm_swarm::work::*;
 pub mod attempts;
 use super::{PmSwarmPlan, PmSwarmSlice};
 use crate::migrate::DeskDb;
+use crate::write_sessions::TeamCommandSource;
 use af_desk_db_core::DbError;
 use af_desk_db_sessions::SessionsDb;
 use std::collections::HashSet;
@@ -21,7 +22,7 @@ impl DeskDb {
         auto_approve: bool,
         role_guard: Option<&super::RoleTurnGuard>,
         request_body: &serde_json::Value,
-        sender_device: Option<&crate::held_queue::VerifiedSenderDevice>,
+        source: TeamCommandSource<'_>,
     ) -> Result<(Option<PmWorkTask>, serde_json::Value), DbError> {
         let verbatim_prompt = crate::write_sessions::extract_message_text(request_body);
         let client_message_id = crate::write_sessions::extract_client_message_id(request_body)?;
@@ -69,6 +70,13 @@ impl DeskDb {
                 crate::session_cli_processes::ensure_no_unverified_cli_process_on_conn(tx, sid)?;
                 super::guard_role_turn_on_conn(tx, sid, "pm", role_guard)?;
                 let session = af_desk_db_sessions::session_read::get_session_on_conn(tx, sid)?;
+                let sender_device = match &source {
+                    TeamCommandSource::Initial(initial) => {
+                        initial.check(tx, sid)?;
+                        None
+                    }
+                    TeamCommandSource::Message(sender) => *sender,
+                };
                 let thread_id = session.root_thread_id.as_deref().unwrap_or(sid);
                 let turn_id = crate::write::new_uuid();
                 let item_id = crate::write::new_uuid();
@@ -135,6 +143,10 @@ impl DeskDb {
                     tx, Some(sid), "session.updated",
                     &serde_json::json!({"session":crate::models::serialize_session_record_value(&updated)?}),
                 )?;
+                let seq = match &source {
+                    TeamCommandSource::Initial(initial) => initial.finish(tx, &updated, request_body, seq)?,
+                    TeamCommandSource::Message(_) => seq,
+                };
                 Ok(serde_json::json!({
                     "seq":seq,
                     "sessionId": sid,

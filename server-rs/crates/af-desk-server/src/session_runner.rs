@@ -116,6 +116,7 @@ mod team_turn;
 pub use team_turn::clear_idle_team_turn_dirs;
 pub(crate) use team_turn::turn_db_failed;
 use team_turn::{TeamTurnDirGuard, maybe_open_team_command_result_request, resolve_team_turn_dir};
+pub use team_turn::{check_queued_team_command, team_command_text};
 
 use known_secrets::KnownSecrets;
 use live_tool_calls::{LiveToolCalls, queued_tool_calls, record_redactor, redact_text};
@@ -2534,6 +2535,7 @@ pub struct QueuedTurnPolicyCheck<'a> {
 }
 
 pub fn check_queued_turn_policy(check: QueuedTurnPolicyCheck<'_>) -> Result<(), DbError> {
+    check_queued_team_command(check.session, check.provider, check.input, "queue")?;
     let settings = read_settings_json(check.data_dir);
     let raw = resolve_raw_session_autonomy_on_db(check.db, &settings, check.session);
     let autonomy = crate::policy_shadow::build_session_autonomy_input(
@@ -17495,7 +17497,6 @@ pub fn spawn_session_turn_holding_workspace(
                                 &db,
                                 &realtime,
                                 &session.id,
-                                &turn_id,
                                 framed,
                                 &text,
                             )
