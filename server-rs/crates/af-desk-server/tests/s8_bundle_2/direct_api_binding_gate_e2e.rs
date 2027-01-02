@@ -777,7 +777,7 @@ fn runtime_host(runtime: DirectApiRuntime) -> &'static str {
 fn runtime_model(runtime: DirectApiRuntime) -> &'static str {
     match runtime {
         DirectApiRuntime::AnthropicMessages => "claude-e2e-model",
-        DirectApiRuntime::OpenaiResponses => "gpt-4.1-e2e",
+        DirectApiRuntime::OpenaiResponses => "gpt-5-mini",
         DirectApiRuntime::GoogleGenerateContent => "gemini-e2e-model",
     }
 }
@@ -788,6 +788,7 @@ fn e2e_rates() -> DirectApiTokenRates {
         input_micro_usd_per_m: 1_000_000,
         cache_read_micro_usd_per_m: 100_000,
         cache_write_micro_usd_per_m: 1_200_000,
+        cache_write_micro_usd_per_m_by_ttl: None,
         output_micro_usd_per_m: 2_000_000,
         reasoning_micro_usd_per_m: 3_000_000,
     }
@@ -1242,7 +1243,27 @@ async fn setup_direct_bot(
     account_id: &str,
     binding_id: &str,
 ) -> (String, String, i64) {
-    let model = runtime_model(runtime);
+    setup_direct_bot_with_model(
+        srv,
+        runtime,
+        cap_micro_usd,
+        bot_id,
+        account_id,
+        binding_id,
+        runtime_model(runtime),
+    )
+    .await
+}
+
+async fn setup_direct_bot_with_model(
+    srv: &TestServer,
+    runtime: DirectApiRuntime,
+    cap_micro_usd: i64,
+    bot_id: &str,
+    account_id: &str,
+    binding_id: &str,
+    model: &str,
+) -> (String, String, i64) {
     let kind = runtime_id(runtime);
     let host = runtime_host(runtime);
     let (status, created_acc) = srv
@@ -1371,24 +1392,41 @@ async fn wait_for_assistant_terminal(
 
 #[tokio::test]
 async fn direct_api_full_journey_all_three_runtimes() {
-    for runtime in [
-        DirectApiRuntime::AnthropicMessages,
-        DirectApiRuntime::OpenaiResponses,
-        DirectApiRuntime::GoogleGenerateContent,
+    for (runtime, retention) in [
+        (DirectApiRuntime::AnthropicMessages, false),
+        (DirectApiRuntime::OpenaiResponses, false),
+        (DirectApiRuntime::OpenaiResponses, true),
+        (DirectApiRuntime::GoogleGenerateContent, false),
     ] {
         let kind = runtime_id(runtime);
-        let model = runtime_model(runtime);
+        let model = if retention {
+            "gpt-5.6-luna"
+        } else {
+            runtime_model(runtime)
+        };
         let bot_id = format!("bot-e2e-{kind}");
         let account_id = format!("acc-e2e-{kind}");
         let binding_id = format!("bind-e2e-{kind}");
-        let fake = FakeProviderServer::start(vec![
-            FakeStep::Json(tool_call_payload(runtime, "call-1", "bot_status")),
-            FakeStep::Json(final_text_payload(runtime, "tool-round-trip-ok")),
-        ])
-        .await;
+        let mut tool = tool_call_payload(runtime, "call-1", "bot_status");
+        let mut answer = final_text_payload(runtime, "tool-round-trip-ok");
+        if retention {
+            for payload in [&mut tool, &mut answer] {
+                payload["usage"]["input_tokens_details"] = json!({
+                    "cached_tokens": 20, "cache_write_tokens": 50,
+                    "cache_write_tokens_details": {"ttl_30m_tokens": 30, "ttl_12h_tokens": 20}
+                });
+            }
+        }
+        let fake =
+            FakeProviderServer::start(vec![FakeStep::Json(tool), FakeStep::Json(answer)]).await;
         let root_dir = temp_dir(&format!("journey-{kind}"));
         let srv = TestServer::start_at_root(root_dir, kind).await;
         configure_loopback_runtime(&srv, runtime, model, fake.addr, true);
+        if retention {
+            srv.state
+                .direct_api
+                .set_test_pricing(Arc::new(StaticDirectApiPricingCatalog::default_verified()));
+        }
 
         let (status, snapshot) = srv.send("GET", "/api/snapshot", None).await;
         assert_eq!(status, StatusCode::OK, "{snapshot}");
@@ -1414,8 +1452,16 @@ async fn direct_api_full_journey_all_three_runtimes() {
         assert!(snapshot["executionMatrix"].get("agy").is_some());
 
         let mobile = srv.pair("mobile:standard").await;
-        let (_, _, _) =
-            setup_direct_bot(&srv, runtime, 1_000_000, &bot_id, &account_id, &binding_id).await;
+        let (_, _, _) = setup_direct_bot_with_model(
+            &srv,
+            runtime,
+            1_000_000,
+            &bot_id,
+            &account_id,
+            &binding_id,
+            model,
+        )
+        .await;
 
         let (status, mobile_budget) = srv
             .send_with(
@@ -1516,6 +1562,11 @@ async fn direct_api_full_journey_all_three_runtimes() {
         assert_eq!(call1.status, DirectApiCallStatus::Settled);
         let settled_total = call0.actual_micro_usd.unwrap() + call1.actual_micro_usd.unwrap();
         assert!(settled_total > 0);
+        if retention {
+            assert_eq!(call0.actual_micro_usd, Some(48));
+            assert_eq!(call1.actual_micro_usd, Some(64));
+            assert_eq!(call0.cache_write_tokens, Some(50));
+        }
 
         let (status, replay) = srv
             .send(
@@ -2877,7 +2928,7 @@ async fn direct_api_binding_policy_snapshot_and_execution_agree_on_pricing() {
 
     let other_only: StaticDirectApiPricingCatalog = [(
         DirectApiRuntime::OpenaiResponses,
-        "gpt-other-only".to_string(),
+        "gpt-5.4-mini".to_string(),
         e2e_rates(),
     )]
     .into_iter()

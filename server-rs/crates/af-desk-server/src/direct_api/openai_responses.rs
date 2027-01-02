@@ -1,4 +1,5 @@
 use af_desk_db::DirectApiTokenUsage;
+use af_desk_db::direct_api_ledger::CacheWriteByTtl;
 use serde_json::{Value, json};
 
 use super::required_non_negative_i64;
@@ -177,36 +178,35 @@ fn optional_non_negative_i64(
 
 fn parse_input_tokens_details(
     usage_obj: &serde_json::Map<String, Value>,
-) -> Result<(i64, i64), DirectApiError> {
+) -> Result<(i64, i64, Option<CacheWriteByTtl>), DirectApiError> {
+    let no_writes = CacheWriteByTtl {
+        ttl_30m: 0,
+        ttl_12h: 0,
+    };
     let Some(details) = nested_usage_object(usage_obj, "input_tokens_details")? else {
-        return Ok((0, 0));
+        return Ok((0, 0, None));
     };
     let cached =
         optional_non_negative_i64(details, "input_tokens_details", "cached_tokens")?.unwrap_or(0);
-    let total_cw =
-        optional_non_negative_i64(details, "input_tokens_details", "cache_write_tokens")?
-            .unwrap_or(0);
-    let details_cw =
-        if let Some(ttl_details) = nested_usage_object(details, "cache_write_tokens_details")? {
-            let ttl_30m = optional_non_negative_i64(
-                ttl_details,
-                "input_tokens_details.cache_write_tokens_details",
-                "ttl_30m_tokens",
-            )?
-            .unwrap_or(0);
-            let ttl_12h = optional_non_negative_i64(
-                ttl_details,
-                "input_tokens_details.cache_write_tokens_details",
-                "ttl_12h_tokens",
-            )?
-            .unwrap_or(0);
-            ttl_30m.checked_add(ttl_12h).ok_or_else(|| {
-                DirectApiError::invalid_response("cache_write_tokens_details sum overflowed")
-            })?
-        } else {
-            0
-        };
-    Ok((cached, total_cw.max(details_cw)))
+    let total = optional_non_negative_i64(details, "input_tokens_details", "cache_write_tokens")?;
+    let Some(ttl) = nested_usage_object(details, "cache_write_tokens_details")? else {
+        let writes = total.unwrap_or(0);
+        return Ok((cached, writes, (total == Some(0)).then_some(no_writes)));
+    };
+    let label = "input_tokens_details.cache_write_tokens_details";
+    let short = optional_non_negative_i64(ttl, label, "ttl_30m_tokens")?;
+    let long = optional_non_negative_i64(ttl, label, "ttl_12h_tokens")?;
+    let sum = short
+        .unwrap_or(0)
+        .checked_add(long.unwrap_or(0))
+        .ok_or_else(|| {
+            DirectApiError::invalid_response("cache_write_tokens_details sum overflowed")
+        })?;
+    let breakdown = short
+        .zip(long)
+        .filter(|_| ttl.len() == 2 && total.is_none_or(|n| n == sum))
+        .map(|(ttl_30m, ttl_12h)| CacheWriteByTtl { ttl_30m, ttl_12h });
+    Ok((cached, total.unwrap_or(0).max(sum), breakdown))
 }
 
 pub(crate) fn parse_response(
@@ -245,7 +245,7 @@ pub(crate) fn parse_response(
             DirectApiError::invalid_response("Missing usage object in OpenAI response")
         })?;
     let raw_input = required_non_negative_i64(usage_obj, "input_tokens")?;
-    let (cached, cache_write) = parse_input_tokens_details(usage_obj)?;
+    let (cached, cache_write, cache_write_tokens_by_ttl) = parse_input_tokens_details(usage_obj)?;
     let cached_and_written = cached.checked_add(cache_write).ok_or_else(|| {
         DirectApiError::invalid_response("cached_tokens plus cache_write_tokens overflowed")
     })?;
@@ -271,6 +271,7 @@ pub(crate) fn parse_response(
         input_tokens: raw_input - cached_and_written,
         cache_read_tokens: cached,
         cache_write_tokens: cache_write,
+        cache_write_tokens_by_ttl,
         output_tokens: raw_output - reasoning,
         reasoning_tokens: reasoning,
     };

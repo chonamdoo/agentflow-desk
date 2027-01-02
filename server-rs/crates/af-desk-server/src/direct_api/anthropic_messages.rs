@@ -186,6 +186,7 @@ pub(crate) fn parse_response(
         input_tokens: required_non_negative_i64(usage_obj, "input_tokens")?,
         cache_read_tokens: optional_non_negative_i64(usage_obj, "cache_read_input_tokens")?,
         cache_write_tokens: optional_non_negative_i64(usage_obj, "cache_creation_input_tokens")?,
+        cache_write_tokens_by_ttl: None,
         output_tokens: required_non_negative_i64(usage_obj, "output_tokens")?,
         reasoning_tokens: 0,
     };
