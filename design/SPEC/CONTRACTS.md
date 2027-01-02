@@ -7194,3 +7194,52 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | # | 무엇을 | 왜 | 닿는 패키지 |
 |---|---|---|---|
 | 1 | `POST /api/sessions/:id/context-handoff`, `session_context_handoffs`, 누적 `contextHandoff` 체인, `notice` 구분선(`code: "context_handoff"`) 계약을 추가했다. | 같은 대화 내 다중 전환(`A → B → C → D`)의 컨텍스트 인계와 누적 출처를 서버·DB에 영속 보존하고 기존 4앱 파서를 깨뜨리지 않기 위함이다(`#5272`). | `af-desk-db`, `af-desk-db-sessions`, `af-desk-server` |
+
+### 2027-01-02 · 목록에서 빠진 모델 수와 사유 (#5083)
+
+모든 `SupportedProvider`는 `DiscoveryBatch`로 유효 모델과 누락 사유를 함께 전달한다. 서버가 `finalize_discovery_batch`에서 중복과 상한을 확인한다. 사용할 수 있는 모델은 원래 순서대로 남긴다.
+
+- `POST /api/providers/:id/refresh-models`는 최상위에 아래 선택 필드를 담는다. 상태와 오류는 `status`, `error`에 담는다.
+- `GET /api/snapshot`의 `runner.providers[].capabilities`와 `GET /api/providers/models`의 `providers[].capabilities`는 같은 선택 필드를 쓴다. 상태와 오류는 `discoveryStatus`, `discoveryError`에 담는다. 두 모바일 권한에도 같은 규칙을 적용한다.
+- WebSocket의 `providers.updated`는 재조회 신호다. 클라이언트는 HTTP 응답에서 수와 사유를 읽는다.
+
+| 상태 | `discoveryFailureKind` | `omittedModelCount` | `omittedModelReasons` |
+|---|---|---|---|
+| 조회 전 `pending` 또는 집계 정보가 없는 구버전 `live` | 생략 | 생략 | 생략 |
+| 누락 없는 `live` | 생략 | 0 | 생략 |
+| 일부 누락 `live` | 생략 | 양수 | 포함 |
+| 모두 누락 `failed` | `all_omitted` | 양수 | 포함 |
+| 로그인 필요 `failed` | `auth_required` | 생략 | 생략 |
+| 조회 실패 또는 빈 목록 `failed` | `unavailable` | 생략 | 생략 |
+
+`omittedModelReasons`는 `{ reason, count, samples?: string[] }` 배열이다. 같은 사유는 합치고 0건인 사유는 생략한다. 양수인 `count`의 합은 `omittedModelCount`와 같다. 배열 순서는 다음 표를 따른다.
+
+| `reason` | 집계 대상 |
+|---|---|
+| `invalid_entry` | 객체가 아니거나 목록 형식에 맞지 않는 항목 |
+| `empty_id` | ID 누락 또는 빈 ID |
+| `invalid_id` | ID 규칙 위반, 이메일, 경로, 비밀 값 등 |
+| `duplicate_id` | 이미 받은 ID와 같은 항목. 페이지 사이의 중복도 포함한다. |
+| `unsupported_model` | 숨김 항목, 임시 ID, 제공자가 예약한 기본값 |
+| `policy_blocked` | 목록 또는 페이지당 입력 1,024건 초과분, 유효 모델 64건 초과분, 10쪽 뒤에도 다음 커서가 있는 경우의 표식 1건 |
+
+`samples`는 사유당 최대 3개다. 후보 검사에는 집계 단위마다 16건 상한을 둔다. 유효 목록에 남은 중복 ID와 예약어 `default`만 허용한다. 첫 글자는 영문자나 숫자여야 한다. 전체는 ASCII 영문자, 숫자, `.`, `_`, `-`로만 이뤄진 64자 이하다. 끝의 점, 연속된 점, 민감어, 비밀 검사에 걸린 값은 제외한다. 경로 구분자와 `@`는 허용하지 않는다. 적합한 후보가 없으면 필드를 생략한다.
+
+서버는 비정상 종료 시 상한 내 stdout과 stderr 전체, RPC 오류 메시지, 구버전 캐시 원문에서 인증 실패를 먼저 판정한다. 응답과 캐시의 오류 문자열은 다음 다섯 문구만 허용한다. 원문을 붙이거나 일부만 잘라서 반환하지 않는다.
+
+| 내부 판정 | `discoveryFailureKind` | `error` 또는 `discoveryError` |
+|---|---|---|
+| 인증 실패 | `auth_required` | `Authentication required` |
+| 시간 초과 | `unavailable` | `Provider CLI timed out` |
+| CLI 없음 | `unavailable` | `Provider CLI unavailable` |
+| 유효 모델 0개와 누락 1개 이상 | `all_omitted` | `All discovered models were filtered` |
+| 기타 실패 | `unavailable` | `Model discovery failed` |
+
+- 발견 전용 `read_discovery_json_line_matching`은 초기화부터 한 줄 1 MiB, 총 4,096줄로 제한한다. 공용 `read_json_line_matching`과 세션·기록·사용량 초기화에는 이 상한을 적용하지 않는다.
+- 발견용 stderr는 64 KiB, 목록 CLI의 stdout은 2 MiB까지 보관하고 EOF까지 계속 읽는다. stdout을 잘랐거나 읽기에 실패하면 목록을 거절한다. RPC 진단용 stdout은 앞 2 MiB까지 보관한다. RPC 인증 오류는 오류 사유, stderr, JSON 해석에 실패한 줄에서만 찾는다. 구독 상태 조회가 비정상 종료해도 완전한 응답의 `loggedIn`이 `false`이면 `auth_required`로 판정한다. 종료와 시간 초과 모두 자식 프로세스 그룹을 회수한다.
+- `agy` ACP는 앞 64개만 설정을 조회하고 현재 모델에는 설정 요청을 보내지 않는다. `agy`와 `grok`은 CLI 재시도가 실패하거나 빈 목록을 반환하면 앞선 ACP의 누락 집계 또는 인증 실패를 유지한다. 소켓 준비 실패도 같은 규칙을 따른다. 앞선 ACP에서 인증에 실패했고 재시도 결과에 유효 모델이 없으면 모두 누락된 경우에도 `auth_required`를 우선한다.
+- 디스크 캐시는 `version: 2`를 유지한다. `failureKind`가 응답의 `discoveryFailureKind`에 대응한다. 적재할 때 사유를 병합하고 합계를 다시 구하며 표본과 오류 문구를 다시 검사한다. `all_omitted`의 누락 합계가 0이면 `unavailable`로 고친다. 인증 실패와 조회 실패에는 누락 필드를 모두 제거한다. 집계가 없는 구버전 정상 목록은 누락 수를 생략한다.
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | 모델 발견 응답과 캐시에 누락 집계와 실패 구분을 추가했다. | 일부 누락, 전부 누락, 인증 실패와 조회 실패를 구분하고 원시 오류 노출을 막는다. | `af-desk-providers`, `af-desk-server` |

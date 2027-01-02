@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::LazyLock;
@@ -22,15 +22,19 @@ use crate::cli_turn_types::{
 #[cfg(any(test, feature = "test-support"))]
 use crate::cli_turn_types::{CliUsageSnapshot, ParsedCliOutput, UsageSnapshotSink};
 use crate::model_discovery::{
-    ChildDiscoveryEnv, apply_child_discovery_env, resolve_discovery_binary,
+    ChildDiscoveryEnv, DiscoveryBatch, DiscoveryFailure, MAX_DISCOVERY_ITEMS, MAX_DISCOVERY_LINES,
+    MAX_DISCOVERY_VALID_MODELS, OmittedModelCollector, OmittedModelReason,
+    apply_child_discovery_env, resolve_discovery_binary, run_discovery_cli, run_discovery_rpc,
+    validate_discovered_model_id,
 };
 use crate::providers::agy_model_discovery::{
     AGY_ACP_MODEL_DISCOVERY_ENABLED, AGY_MODEL_DISCOVERY_ACP_ARGS, AGY_MODELS_SUBCOMMAND_ARGS,
     AgyModelDiscoveryOptions, AgyThoughtLevelSpec, JSONRPC_METHOD_NOT_FOUND,
     MAX_ACP_DISCOVERY_LINES, MODEL_CONFIG_ID, agy_discovery_env_removals,
     build_acp_discovered_model_value, build_acp_initialize_request, build_acp_session_new_request,
-    build_acp_set_model_request, extract_acp_base_models, extract_acp_config_current_value,
-    extract_acp_thought_levels, sanitize_discovery_error, verify_acp_discovery_protocol_version,
+    build_acp_set_model_request, extract_acp_base_models_with_omissions,
+    extract_acp_config_current_value, extract_acp_thought_levels, sanitize_discovery_error,
+    verify_acp_discovery_protocol_version,
 };
 use crate::providers::agy_usage_probe::{
     AGY_USAGE_PROBE_ALLOW_ISOLATED_ACCOUNTS, AGY_USAGE_PROBE_CACHE_TTL, AgyProbeCommand,
@@ -1015,7 +1019,10 @@ pub async fn probe_agy_setup_for_account(
 }
 
 impl ModelDiscoverer for AgyAdapter {
-    async fn discover(&self, ctx: &DiscoveryContext<'_>) -> Result<Vec<Value>, String> {
+    async fn discover(
+        &self,
+        ctx: &DiscoveryContext<'_>,
+    ) -> Result<DiscoveryBatch, DiscoveryFailure> {
         discover_agy_models(ctx.bin_path, ctx.child_env, ctx.extra_env).await
     }
 }
@@ -1725,22 +1732,69 @@ pub fn parse_agy_captured_output(
 
 /// Parses `agy models` stdout tab-separated lines into picker model JSON objects.
 pub fn parse_agy_models_output(stdout: &str) -> Result<Vec<Value>, String> {
+    let batch =
+        parse_agy_models_output_with_omissions(stdout).map_err(|err| err.message().to_owned())?;
+    if batch.models.is_empty() {
+        return Err("agy models returned zero usable models".to_string());
+    }
+    Ok(batch.models)
+}
+
+fn is_agy_banner_line(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    lower.ends_with("...")
+        || lower.starts_with("fetching ")
+        || lower.starts_with("available ")
+        || lower == "models:"
+        || lower.ends_with(':')
+        || trimmed.chars().all(|c| c == '-' || c == '=')
+}
+
+pub fn parse_agy_models_output_with_omissions(
+    stdout: &str,
+) -> Result<DiscoveryBatch, DiscoveryFailure> {
+    let bounded_lines: Vec<&str> = stdout
+        .lines()
+        .take(MAX_DISCOVERY_LINES)
+        .map(|raw| raw.trim_end_matches(['\r', '\n']))
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let has_tab_line = bounded_lines.iter().any(|line| line.contains('\t'));
+    if !has_tab_line {
+        let joined = bounded_lines.join("\n");
+        return Err(DiscoveryFailure::classify(if joined.is_empty() {
+            "agy models returned zero usable models"
+        } else {
+            &joined
+        }));
+    }
     let mut out = Vec::new();
-    for raw_line in stdout.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Some((raw_id, raw_label)) = trimmed.split_once('\t') else {
+    let mut seen = HashSet::new();
+    let mut omitted = OmittedModelCollector::default();
+    let mut processed = 0usize;
+    for line in bounded_lines {
+        let Some((raw_id, raw_label)) = line.split_once('\t') else {
+            let trimmed = line.trim();
+            if !is_agy_banner_line(trimmed) && !trimmed.chars().any(char::is_whitespace) {
+                omitted.record(OmittedModelReason::InvalidEntry, None);
+            }
             continue;
         };
-        let id = raw_id.trim();
-        if !af_protocol::policy::is_valid_model_id(id) {
+        if processed >= MAX_DISCOVERY_ITEMS {
+            omitted.record(OmittedModelReason::PolicyBlocked, None);
             continue;
         }
+        processed += 1;
+        let Some(id) = validate_discovered_model_id(Some(raw_id), &mut seen, &mut omitted) else {
+            continue;
+        };
         let label = {
             let candidate = raw_label.trim();
-            if candidate.is_empty() { id } else { candidate }
+            if candidate.is_empty() {
+                id.as_str()
+            } else {
+                candidate
+            }
         };
         let is_default = out.is_empty();
         out.push(json!({
@@ -1753,17 +1807,17 @@ pub fn parse_agy_models_output(stdout: &str) -> Result<Vec<Value>, String> {
             "reasoningEffort": false,
         }));
     }
-    if out.is_empty() {
-        return Err("agy models returned zero usable models".to_string());
-    }
-    Ok(out)
+    Ok(DiscoveryBatch {
+        models: out,
+        omitted,
+    })
 }
 
 async fn discover_agy_models(
     bin_path: &Path,
     child_env: &ChildDiscoveryEnv,
     extra_env: Option<&BTreeMap<String, String>>,
-) -> Result<Vec<Value>, String> {
+) -> Result<DiscoveryBatch, DiscoveryFailure> {
     let options = AgyModelDiscoveryOptions::production();
     discover_agy_models_with_options(bin_path, child_env, extra_env, &options).await
 }
@@ -1786,7 +1840,13 @@ pub async fn discover_agy_models_for_isolated_path(
         #[cfg(any(test, feature = "test-support"))]
         clear_env: false,
     };
-    discover_agy_models_with_options(bin_path, &child_env, extra_env, options).await
+    let batch = discover_agy_models_with_options(bin_path, &child_env, extra_env, options)
+        .await
+        .map_err(|err| err.message().to_owned())?;
+    if batch.models.is_empty() {
+        return Err("agy models returned zero usable models".to_string());
+    }
+    Ok(batch.models)
 }
 
 pub async fn discover_agy_models_with_options(
@@ -1794,7 +1854,7 @@ pub async fn discover_agy_models_with_options(
     child_env: &ChildDiscoveryEnv,
     extra_env: Option<&BTreeMap<String, String>>,
     options: &AgyModelDiscoveryOptions,
-) -> Result<Vec<Value>, String> {
+) -> Result<DiscoveryBatch, DiscoveryFailure> {
     let deadline = Instant::now() + options.timeout;
     if options.is_acp_active() {
         let acp_budget = (options.timeout * 2) / 3;
@@ -1803,17 +1863,15 @@ pub async fn discover_agy_models_with_options(
         } else {
             acp_budget
         };
-        if let Ok(models) =
+        let acp =
             discover_agy_models_via_promptless_acp(bin_path, child_env, extra_env, acp_timeout)
-                .await
-        {
-            return Ok(models);
+                .await;
+        if acp.as_ref().is_ok_and(|batch| !batch.models.is_empty()) {
+            return acp;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err("Timed out discovering agy models".to_string());
-        }
-        return discover_agy_models_cli(bin_path, child_env, extra_env, remaining).await;
+        let cli = discover_agy_models_cli(bin_path, child_env, extra_env, remaining).await;
+        return crate::model_discovery::resolve_discovery_fallback(acp, cli);
     }
     discover_agy_models_cli(bin_path, child_env, extra_env, options.timeout).await
 }
@@ -1905,62 +1963,14 @@ async fn discover_agy_models_cli(
     child_env: &ChildDiscoveryEnv,
     extra_env: Option<&BTreeMap<String, String>>,
     timeout: Duration,
-) -> Result<Vec<Value>, String> {
+) -> Result<DiscoveryBatch, DiscoveryFailure> {
     let mut cmd = crate::git_env::command_tokio_without_git_env(bin_path);
-    cmd.args(AGY_MODELS_SUBCOMMAND_ARGS)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    {
-        cmd.process_group(0);
-    }
+    cmd.args(AGY_MODELS_SUBCOMMAND_ARGS);
     apply_agy_discovery_env(&mut cmd, child_env, extra_env);
-    crate::agy_account::bind_isolated_home(&mut cmd)?;
+    crate::agy_account::bind_isolated_home(&mut cmd).map_err(DiscoveryFailure::classify)?;
 
-    let mut child = cmd.spawn().map_err(|err| {
-        sanitize_discovery_error(&format!("Failed to spawn {}: {err}", bin_path.display()))
-    })?;
-    let child_pgid = child.id();
-    let reap_grace = pgid_reap_grace_duration();
-    let mut pgid_guard = ProcessGroupGuard::new(child_pgid, reap_grace);
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let outcome = tokio::time::timeout(timeout, async {
-        let out_fut = read_capped_stream(stdout_pipe, MAX_PROBE_OUTPUT_BYTES);
-        let err_fut = read_capped_stream(stderr_pipe, MAX_PROBE_OUTPUT_BYTES);
-        let (status_res, out_text, err_text) = tokio::join!(child.wait(), out_fut, err_fut);
-        let status = status_res.map_err(|err| {
-            sanitize_discovery_error(&format!("Failed waiting for agy models: {err}"))
-        })?;
-        Ok::<_, String>((status, out_text, err_text))
-    })
-    .await;
-    match outcome {
-        Ok(inner) => {
-            reap_child_process_group(child_pgid, reap_grace).await;
-            pgid_guard.disarm();
-            let (status, stdout, stderr) = inner?;
-            if !status.success() {
-                let detail = sanitize_discovery_error(&stderr);
-                return Err(if detail.is_empty() {
-                    format!("agy models exited with status {:?}", status.code())
-                } else {
-                    detail
-                });
-            }
-            parse_agy_models_output(&stdout)
-        }
-        Err(_) => {
-            let wait_limit = reap_grace + Duration::from_secs(1);
-            tokio::join!(reap_child_process_group(child_pgid, reap_grace), async {
-                let _ = tokio::time::timeout(wait_limit, child.wait()).await;
-            });
-            pgid_guard.disarm();
-            Err("Timed out discovering agy models".to_string())
-        }
-    }
+    let output = run_discovery_cli(&mut cmd, timeout).await?;
+    parse_agy_models_output_with_omissions(&output)
 }
 
 async fn write_acp_json_line(stdin: &mut ChildStdin, payload: &Value) -> Result<(), String> {
@@ -2094,9 +2104,13 @@ async fn acp_discovery_roundtrip<R: AsyncRead + Unpin>(
         }
         if msg.get("id").and_then(Value::as_u64) == Some(request_id) {
             if let Some(err) = msg.get("error") {
-                return Err(AcpRoundtripError::RpcError(sanitize_discovery_error(
-                    &format!("agy ACP discovery RPC error: {err}"),
-                )));
+                let err_msg = err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("agy ACP discovery RPC failed");
+                return Err(AcpRoundtripError::RpcError(err_msg.to_string()));
             }
             let result = msg.get("result").cloned().unwrap_or(Value::Null);
             return Ok((result, update_setups));
@@ -2107,61 +2121,40 @@ async fn acp_discovery_roundtrip<R: AsyncRead + Unpin>(
     ))
 }
 
-async fn discover_agy_models_via_promptless_acp(
+pub async fn discover_agy_models_via_promptless_acp(
     bin_path: &Path,
     child_env: &ChildDiscoveryEnv,
     extra_env: Option<&BTreeMap<String, String>>,
     timeout: Duration,
-) -> Result<Vec<Value>, String> {
+) -> Result<DiscoveryBatch, DiscoveryFailure> {
     let scratch_dir = ScratchDiscoveryDir::create();
     let mut cmd = crate::git_env::command_tokio_without_git_env(bin_path);
     cmd.args(AGY_MODEL_DISCOVERY_ACP_ARGS)
-        .current_dir(scratch_dir.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    {
-        cmd.process_group(0);
-    }
+        .current_dir(scratch_dir.path());
     apply_agy_discovery_env(&mut cmd, child_env, extra_env);
-    if let Some(profile) = crate::agy_account::bind_isolated_home(&mut cmd)? {
+    if let Some(profile) =
+        crate::agy_account::bind_isolated_home(&mut cmd).map_err(DiscoveryFailure::classify)?
+    {
         cmd.args(
-            crate::agy_account::isolated_acp_args(&profile)
-                .ok_or("격리 계정의 실행 경로를 확인할 수 없습니다")?,
+            crate::agy_account::isolated_acp_args(&profile).ok_or_else(|| {
+                DiscoveryFailure::classify("격리 계정의 실행 경로를 확인할 수 없습니다")
+            })?,
         );
     }
 
-    let mut child = cmd.spawn().map_err(|err| {
-        sanitize_discovery_error(&format!("Failed to spawn {}: {err}", bin_path.display()))
-    })?;
-    let child_pgid = child.id();
-    let reap_grace = pgid_reap_grace_duration();
-    let mut pgid_guard = ProcessGroupGuard::new(child_pgid, reap_grace);
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "Missing stdin pipe for agy ACP discovery".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Missing stdout pipe for agy ACP discovery".to_string())?;
-    let mut reader = BufReader::new(stdout);
-    let mut partial = Vec::new();
-
     let cwd_str = scratch_dir.path().display().to_string();
-    let result = tokio::time::timeout(timeout, async {
+    run_discovery_rpc(&mut cmd, timeout, async |mut stdin, reader| {
+        let mut partial = Vec::new();
         let init_req = build_acp_initialize_request(1);
         let (init_resp, _) =
-            acp_discovery_roundtrip(&mut stdin, &mut reader, &mut partial, 1, &init_req, None)
+            acp_discovery_roundtrip(&mut stdin, reader, &mut partial, 1, &init_req, None)
                 .await
                 .map_err(AcpRoundtripError::into_message)?;
         verify_acp_discovery_protocol_version(&init_resp)?;
 
         let new_req = build_acp_session_new_request(2, &cwd_str);
         let (opened, raw_open_updates) =
-            acp_discovery_roundtrip(&mut stdin, &mut reader, &mut partial, 2, &new_req, None)
+            acp_discovery_roundtrip(&mut stdin, reader, &mut partial, 2, &new_req, None)
                 .await
                 .map_err(AcpRoundtripError::into_message)?;
         let session_id = opened
@@ -2178,20 +2171,26 @@ async fn discover_agy_models_via_promptless_acp(
             })
             .collect();
 
-        let base_models = {
-            let direct = extract_acp_base_models(&opened);
-            if !direct.is_empty() {
-                direct
+        let (base_models, omitted) = {
+            let (direct, direct_omitted) = extract_acp_base_models_with_omissions(&opened);
+            if !direct.is_empty() || direct_omitted.total_omitted() > 0 {
+                (direct, direct_omitted)
             } else {
                 open_updates
                     .iter()
                     .rev()
-                    .map(extract_acp_base_models)
-                    .find(|models| !models.is_empty())
+                    .map(extract_acp_base_models_with_omissions)
+                    .find(|(models, om)| !models.is_empty() || om.total_omitted() > 0)
                     .unwrap_or_default()
             }
         };
         if base_models.is_empty() {
+            if omitted.total_omitted() > 0 {
+                return Ok(DiscoveryBatch {
+                    models: Vec::new(),
+                    omitted,
+                });
+            }
             return Err("agy ACP configOptions returned zero base models".to_string());
         }
         let current_model =
@@ -2220,8 +2219,13 @@ async fn discover_agy_models_via_promptless_acp(
             .unwrap_or(0);
 
         let mut next_id = 3u64;
-        let mut models = Vec::with_capacity(base_models.len());
+        let mut omitted = omitted;
+        let mut models = Vec::with_capacity(base_models.len().min(MAX_DISCOVERY_VALID_MODELS));
         for (idx, base) in base_models.iter().enumerate() {
+            if idx >= MAX_DISCOVERY_VALID_MODELS {
+                omitted.record(OmittedModelReason::PolicyBlocked, None);
+                continue;
+            }
             let thought_levels = if current_model.as_deref() == Some(base.id.as_str()) {
                 initial_thoughts.clone()
             } else {
@@ -2230,7 +2234,7 @@ async fn discover_agy_models_via_promptless_acp(
                 let set_req = build_acp_set_model_request(req_id, &session_id, &base.id);
                 match acp_discovery_roundtrip(
                     &mut stdin,
-                    &mut reader,
+                    reader,
                     &mut partial,
                     req_id,
                     &set_req,
@@ -2273,32 +2277,9 @@ async fn discover_agy_models_via_promptless_acp(
                 idx == default_idx,
             ));
         }
-        Ok(models)
+        Ok(DiscoveryBatch { models, omitted })
     })
-    .await;
-
-    drop(stdin);
-    let exited_cleanly = if result.is_ok() {
-        tokio::time::timeout(Duration::from_millis(250), child.wait())
-            .await
-            .is_ok()
-    } else {
-        false
-    };
-    if exited_cleanly {
-        reap_child_process_group(child_pgid, reap_grace).await;
-    } else {
-        let wait_limit = reap_grace + Duration::from_secs(1);
-        tokio::join!(reap_child_process_group(child_pgid, reap_grace), async {
-            let _ = tokio::time::timeout(wait_limit, child.wait()).await;
-        });
-    }
-    pgid_guard.disarm();
-
-    match result {
-        Ok(inner) => inner,
-        Err(_) => Err("Timed out during agy ACP model discovery".to_string()),
-    }
+    .await
 }
 
 #[cfg(test)]
@@ -2463,7 +2444,8 @@ done\n",
             &opts,
         )
         .await
-        .expect("acp discovery with polluted parent env");
+        .expect("acp discovery with polluted parent env")
+        .models;
         assert_eq!(models.len(), 1);
         assert_eq!(models[0]["id"], "gemini-4-neon");
         assert_eq!(models[0]["reasoningEffort"], true);
@@ -2563,11 +2545,13 @@ done\n"
             Duration::from_secs(5),
         )
         .await
-        .expect_err("rpc error must return Err");
+        .expect_err("rpc error must return Err")
+        .message();
         assert!(
             !err.contains(fake_secret),
             "ACP JSON-RPC error leaked secret: {err}"
         );
+        assert_eq!(err, "Authentication required");
         assert!(err.chars().count() <= MAX_ACP_ERROR_CHARS);
 
         let _ = fs::remove_dir_all(&root);

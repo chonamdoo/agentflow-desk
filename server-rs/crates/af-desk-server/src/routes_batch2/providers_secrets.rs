@@ -2713,8 +2713,9 @@ pub async fn handle(
                             "id": id,
                             "models": [],
                             "status": "failed",
-                            "error": "Serialization error",
+                            "error": crate::model_discovery::DiscoveryFailure::Unavailable.message(),
                             "fetchedAt": Value::Null,
+                            "discoveryFailureKind": "unavailable",
                         })
                     })
                 } else {
@@ -2722,8 +2723,9 @@ pub async fn handle(
                         "id": id,
                         "models": [],
                         "status": "failed",
-                        "error": "Model discovery cache unavailable",
+                        "error": crate::model_discovery::DiscoveryFailure::Unavailable.message(),
                         "fetchedAt": Value::Null,
+                        "discoveryFailureKind": "unavailable",
                     })
                 };
                 return Some(json_response_opts(

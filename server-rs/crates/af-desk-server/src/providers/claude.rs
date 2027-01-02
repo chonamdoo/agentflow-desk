@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 pub use crate::cli_output::extract_claude_or_agy_tool_events;
@@ -16,8 +16,10 @@ use crate::cli_turn_types::{
     ToolProfile, TurnPermissionPolicy, UsageReport,
 };
 use crate::model_discovery::{
-    ChildDiscoveryEnv, DISCOVERY_TIMEOUT, apply_child_discovery_env, non_empty_str,
-    read_json_line_matching, read_stderr_string, terminate_child,
+    ChildDiscoveryEnv, DISCOVERY_TIMEOUT, DiscoveryBatch, DiscoveryFailure, MAX_DISCOVERY_ITEMS,
+    OmittedModelCollector, OmittedModelReason, apply_child_discovery_env, non_empty_str,
+    read_discovery_json_line_matching, run_discovery_cli_with_auth_check, run_discovery_rpc,
+    validate_discovered_model_id,
 };
 use crate::provider_update::compare_cli_versions;
 use crate::providers::drivers::{
@@ -2788,7 +2790,10 @@ impl SetupProbe for ClaudeAdapter {
 }
 
 impl ModelDiscoverer for ClaudeAdapter {
-    async fn discover(&self, ctx: &DiscoveryContext<'_>) -> Result<Vec<Value>, String> {
+    async fn discover(
+        &self,
+        ctx: &DiscoveryContext<'_>,
+    ) -> Result<DiscoveryBatch, DiscoveryFailure> {
         discover_claude_models(ctx.bin_path, ctx.child_env).await
     }
 }
@@ -3442,6 +3447,16 @@ pub fn ingest_claude_value(val: &Value, snapshot: &mut CliUsageSnapshot, saw_res
 
 /// Parses Claude `control_response` initialize payload into picker model JSON objects.
 pub fn parse_claude_control_models(payload: &Value) -> Result<Vec<Value>, String> {
+    let batch = parse_claude_control_models_with_omissions(payload)?;
+    if batch.models.is_empty() {
+        return Err("Claude initialize returned zero usable models".to_string());
+    }
+    Ok(batch.models)
+}
+
+pub fn parse_claude_control_models_with_omissions(
+    payload: &Value,
+) -> Result<DiscoveryBatch, String> {
     let response_outer = payload
         .get("response")
         .ok_or_else(|| "Missing response object in claude control_response".to_string())?;
@@ -3458,13 +3473,27 @@ pub fn parse_claude_control_models(payload: &Value) -> Result<Vec<Value>, String
         .ok_or_else(|| "Missing models array in claude control_response".to_string())?;
 
     let mut out = Vec::new();
-    for (idx, raw) in models_arr.iter().enumerate() {
-        let Some(id) =
-            non_empty_str(raw.get("value")).filter(|s| af_protocol::policy::is_valid_model_id(s))
-        else {
+    let mut seen = HashSet::new();
+    let mut omitted = OmittedModelCollector::default();
+    if models_arr.len() > MAX_DISCOVERY_ITEMS {
+        omitted.record_many(
+            OmittedModelReason::PolicyBlocked,
+            models_arr.len() - MAX_DISCOVERY_ITEMS,
+        );
+    }
+    for (idx, raw) in models_arr.iter().take(MAX_DISCOVERY_ITEMS).enumerate() {
+        if !raw.is_object() {
+            omitted.record(OmittedModelReason::InvalidEntry, None);
+            continue;
+        }
+        let Some(id) = validate_discovered_model_id(
+            raw.get("value").and_then(Value::as_str),
+            &mut seen,
+            &mut omitted,
+        ) else {
             continue;
         };
-        let label = non_empty_str(raw.get("displayName")).unwrap_or(id);
+        let label = non_empty_str(raw.get("displayName")).unwrap_or(&id);
         let efforts: Vec<String> = raw
             .get("supportedEffortLevels")
             .and_then(Value::as_array)
@@ -3491,7 +3520,7 @@ pub fn parse_claude_control_models(payload: &Value) -> Result<Vec<Value>, String
         };
 
         let mut obj = Map::new();
-        obj.insert("id".to_string(), Value::String(id.to_string()));
+        obj.insert("id".to_string(), Value::String(id.clone()));
         if let Some(resolved) = non_empty_str(raw.get("resolvedModel"))
             && af_protocol::policy::is_valid_model_id(resolved)
             && resolved != id
@@ -3518,16 +3547,16 @@ pub fn parse_claude_control_models(payload: &Value) -> Result<Vec<Value>, String
         out.push(Value::Object(obj));
     }
 
-    if out.is_empty() {
-        return Err("Claude initialize returned zero usable models".to_string());
-    }
-    Ok(out)
+    Ok(DiscoveryBatch {
+        models: out,
+        omitted,
+    })
 }
 
 async fn discover_claude_models(
     bin_path: &Path,
     child_env: &ChildDiscoveryEnv,
-) -> Result<Vec<Value>, String> {
+) -> Result<DiscoveryBatch, DiscoveryFailure> {
     if child_env.subscription_only {
         let mut status = Command::new(bin_path);
         status
@@ -3535,11 +3564,12 @@ async fn discover_claude_models(
             .stdin(Stdio::null())
             .kill_on_drop(true);
         apply_child_discovery_env(&mut status, child_env);
-        let output = tokio::time::timeout(DISCOVERY_TIMEOUT, status.output())
-            .await
-            .map_err(|_| "Subscription status timed out".to_string())?
-            .map_err(|error| error.to_string())?;
-        let stdout_text = String::from_utf8_lossy(&output.stdout);
+        let stdout_text =
+            run_discovery_cli_with_auth_check(&mut status, DISCOVERY_TIMEOUT, |text| {
+                super::claude_auth::parse_claude_auth_status(text)
+                    .is_some_and(|status| !status.logged_in)
+            })
+            .await?;
         let parsed = super::claude_auth::parse_claude_auth_status(&stdout_text);
         let valid_subscription = parsed.as_ref().is_some_and(|status| {
             status.logged_in
@@ -3549,8 +3579,8 @@ async fn discover_claude_models(
                     Some("pro" | "max" | "team" | "enterprise")
                 )
         });
-        if !output.status.success() || !valid_subscription {
-            return Err("No active Claude subscription login".to_string());
+        if !valid_subscription {
+            return Err(DiscoveryFailure::AuthRequired);
         }
     }
     let mut cmd = Command::new(bin_path);
@@ -3567,60 +3597,28 @@ async fn discover_claude_models(
         "--tools",
         "",
         "--strict-mcp-config",
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
+    ]);
     apply_child_discovery_env(&mut cmd, child_env);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| format!("Failed to spawn {}: {err}", bin_path.display()))?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "Failed to open stdin for claude discovery".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Failed to open stdout for claude discovery".to_string())?;
-    let stderr_task = tokio::spawn(read_stderr_string(child.stderr.take()));
-
-    let outcome = tokio::time::timeout(DISCOVERY_TIMEOUT, async {
+    run_discovery_rpc(&mut cmd, DISCOVERY_TIMEOUT, async |mut stdin, lines| {
         let init_req =
             r#"{"type":"control_request","request_id":"req_1","request":{"subtype":"initialize"}}"#;
         stdin
             .write_all(format!("{init_req}\n").as_bytes())
             .await
-            .map_err(|err| format!("Failed writing claude initialize request: {err}"))?;
+            .map_err(|_| "Failed writing claude initialize request".to_string())?;
         stdin
             .flush()
             .await
-            .map_err(|err| format!("Failed flushing claude initialize request: {err}"))?;
+            .map_err(|_| "Failed flushing claude initialize request".to_string())?;
 
-        let mut lines = BufReader::new(stdout).lines();
-        let response = read_json_line_matching(&mut lines, |val| {
+        let response = read_discovery_json_line_matching(lines, |val| {
             val.get("type").and_then(Value::as_str) == Some("control_response")
         })
         .await?;
-        parse_claude_control_models(&response)
+        parse_claude_control_models_with_omissions(&response)
     })
-    .await;
-
-    drop(stdin);
-    terminate_child(&mut child).await;
-    let stderr = stderr_task.await.unwrap_or_default();
-
-    match outcome {
-        Ok(Ok(models)) => Ok(models),
-        Ok(Err(err)) => Err(if stderr.is_empty() {
-            err
-        } else {
-            format!("{err}: {stderr}")
-        }),
-        Err(_) => Err("Timed out discovering claude models".to_string()),
-    }
+    .await
 }
 
 #[cfg(test)]

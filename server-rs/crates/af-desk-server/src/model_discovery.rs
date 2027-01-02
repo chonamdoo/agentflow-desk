@@ -16,6 +16,24 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, BufReader};
 use tokio::process::{ChildStdout, Command};
 
+mod outcomes;
+mod process;
+
+pub use outcomes::{
+    DiscoveryBatch, DiscoveryFailure, DiscoveryFailureKind, OmittedModelCollector,
+    OmittedModelReason, OmittedModelReasonSummary,
+};
+pub(crate) use outcomes::{
+    MAX_DISCOVERY_ITEMS, MAX_DISCOVERY_LINES, MAX_DISCOVERY_VALID_MODELS, is_placeholder_model_key,
+    resolve_discovery_fallback, validate_discovered_model_id,
+};
+use outcomes::{finalize_discovery_batch, normalize_persisted_entry};
+
+pub(crate) use process::{
+    DiscoveryReader, read_discovery_json_line_matching, run_discovery_cli,
+    run_discovery_cli_with_auth_check, run_discovery_rpc,
+};
+
 pub use crate::account_selection::select_active_account_for_provider;
 use crate::agy_account::{resolve_agy_account_env, resolve_user_home_dir};
 use crate::providers::drivers::{
@@ -66,6 +84,12 @@ pub struct CachedProviderModels {
     pub fetched_at: Option<String>,
     #[serde(default)]
     pub models: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted_model_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted_model_reasons: Vec<OmittedModelReasonSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<DiscoveryFailureKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +153,16 @@ pub struct RefreshProviderModelsResult {
     pub status: String,
     pub error: Option<String>,
     pub fetched_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted_model_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted_model_reasons: Vec<OmittedModelReasonSummary>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "discoveryFailureKind"
+    )]
+    pub failure_kind: Option<DiscoveryFailureKind>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -583,7 +617,7 @@ impl ModelDiscoveryCache {
         let active_home = child_env.extra.values().next().cloned();
         let fingerprint = compute_fingerprint(&binary, active_home)
             .ok_or_else(|| format!("Failed to stat provider binary {}", binary.display()))?;
-        let models = crate::providers::synthetic::discover_models_for_test(
+        let batch = crate::providers::synthetic::discover_models_for_test(
             provider,
             &DiscoveryContext {
                 bin_path: &binary,
@@ -591,15 +625,10 @@ impl ModelDiscoveryCache {
                 extra_env: None,
             },
         )
-        .await?;
-        let entry = CachedProviderModels {
-            provider: provider.id().to_string(),
-            fingerprint,
-            status: "live".to_string(),
-            error: None,
-            fetched_at: Some(now_iso()),
-            models,
-        };
+        .await
+        .map_err(|err| err.message().to_owned())?;
+        let entry =
+            finalize_discovery_batch(provider.id().to_string(), fingerprint, now_iso(), batch);
         let mut entries = self
             .account_models
             .lock()
@@ -946,8 +975,11 @@ impl ModelDiscoveryCache {
                 id: provider_id.trim().to_ascii_lowercase(),
                 models: Vec::new(),
                 status: "failed".to_string(),
-                error: Some("Unsupported provider".to_string()),
+                error: Some(DiscoveryFailure::Unavailable.message().to_owned()),
                 fetched_at: Some(now_iso()),
+                omitted_model_count: None,
+                omitted_model_reasons: Vec::new(),
+                failure_kind: Some(DiscoveryFailureKind::Unavailable),
             };
         };
         let norm = provider.id();
@@ -960,8 +992,11 @@ impl ModelDiscoveryCache {
                 id: norm.to_string(),
                 models: Vec::new(),
                 status: "failed".to_string(),
-                error: Some(format!("Provider CLI '{norm}' is not installed")),
+                error: Some(DiscoveryFailure::CliMissing.message().to_owned()),
                 fetched_at: Some(fetched_at),
+                omitted_model_count: None,
+                omitted_model_reasons: Vec::new(),
+                failure_kind: Some(DiscoveryFailureKind::Unavailable),
             };
         };
         let agy_env = self.resolve_agy_env_for(provider, data_dir, &home_dir, accounts);
@@ -972,11 +1007,11 @@ impl ModelDiscoveryCache {
                 id: norm.to_string(),
                 models: Vec::new(),
                 status: "failed".to_string(),
-                error: Some(format!(
-                    "Failed to stat provider binary {}",
-                    bin_path.display()
-                )),
+                error: Some(DiscoveryFailure::CliMissing.message().to_owned()),
                 fetched_at: Some(fetched_at),
+                omitted_model_count: None,
+                omitted_model_reasons: Vec::new(),
+                failure_kind: Some(DiscoveryFailureKind::Unavailable),
             };
         };
         let extra_env = agy_env.map(|(_, env)| env);
@@ -996,6 +1031,9 @@ impl ModelDiscoveryCache {
             status: entry.status.clone(),
             error: entry.error.clone(),
             fetched_at: entry.fetched_at.clone(),
+            omitted_model_count: entry.omitted_model_count,
+            omitted_model_reasons: entry.omitted_model_reasons.clone(),
+            failure_kind: entry.failure_kind,
         };
         self.upsert_persist_and_notify(data_dir, entry, "refresh")
             .await;
@@ -1606,32 +1644,58 @@ impl ModelDiscoveryCache {
             let active_agy_home = agy_env.map(|(home, _)| home);
             let current_fp = compute_fingerprint(&bin_path, active_agy_home);
             let cached = self.get_cached(id);
-            let (models, status, error, fetched_at) = match (cached, current_fp) {
-                (Some(entry), Some(fp)) if entry.fingerprint == fp => {
-                    if entry.status == "live" {
-                        let models = with_model_traits(provider, entry.models);
-                        (models, "live", None, entry.fetched_at)
-                    } else {
-                        (Vec::new(), "failed", entry.error, entry.fetched_at)
-                    }
-                }
-                _ => (Vec::new(), "pending", None, None),
-            };
+            let entry = cached.filter(|entry| current_fp.as_ref() == Some(&entry.fingerprint));
             let read_only = crate::providers::read_only_supported(Some(data_dir), provider);
+            let mut capabilities = runner_provider_capabilities_json(
+                desc,
+                read_only,
+                entry.as_ref().map_or("pending", |e| &e.status),
+                entry.as_ref().and_then(|e| e.error.clone()),
+                entry.as_ref().and_then(|e| e.fetched_at.clone()),
+            );
+            let models = if let Some(entry) = entry {
+                attach_discovery_omissions(
+                    &mut capabilities,
+                    entry.omitted_model_count,
+                    &entry.omitted_model_reasons,
+                    entry.failure_kind,
+                );
+                with_model_traits(provider, entry.models)
+            } else {
+                Vec::new()
+            };
             out.push(json!({
                 "id": id,
                 "displayName": desc.display_name,
-                "capabilities": runner_provider_capabilities_json(
-                    desc,
-                    read_only,
-                    status,
-                    error,
-                    fetched_at,
-                ),
+                "capabilities": capabilities,
                 "models": models,
             }));
         }
         out
+    }
+}
+
+pub(crate) fn attach_discovery_omissions(
+    capabilities: &mut Value,
+    omitted_count: Option<usize>,
+    omitted_reasons: &[OmittedModelReasonSummary],
+    failure_kind: Option<DiscoveryFailureKind>,
+) {
+    let Some(obj) = capabilities.as_object_mut() else {
+        return;
+    };
+    if let Some(count) = omitted_count {
+        obj.insert("omittedModelCount".to_string(), json!(count));
+    }
+    if !omitted_reasons.is_empty()
+        && let Ok(encoded) = serde_json::to_value(omitted_reasons)
+    {
+        obj.insert("omittedModelReasons".to_string(), encoded);
+    }
+    if let Some(kind) = failure_kind
+        && let Ok(encoded) = serde_json::to_value(kind)
+    {
+        obj.insert("discoveryFailureKind".to_string(), encoded);
     }
 }
 
@@ -1763,7 +1827,11 @@ fn load_persisted_cache(data_dir: &Path) -> HashMap<String, CachedProviderModels
     if parsed.version != CACHE_SCHEMA_VERSION {
         return HashMap::new();
     }
-    parsed.providers
+    parsed
+        .providers
+        .into_iter()
+        .map(|(k, v)| (k, normalize_persisted_entry(v)))
+        .collect()
 }
 
 /// Isolated environment and binary discovery settings passed to `ModelDiscoverer`.
@@ -1805,7 +1873,7 @@ fn build_child_discovery_env(home_dir: &Path, env_path: Option<&str>) -> ChildDi
 }
 
 #[cfg(any(test, feature = "test-support"))]
-fn isolated_child_discovery_env(home_dir: &Path, bin_dir: &Path) -> ChildDiscoveryEnv {
+pub fn isolated_child_discovery_env(home_dir: &Path, bin_dir: &Path) -> ChildDiscoveryEnv {
     let user = home_dir
         .file_name()
         .and_then(|s| s.to_str())
@@ -1859,7 +1927,7 @@ pub(crate) fn subscription_child_env(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) fn isolated_subscription_child_env(
+pub fn isolated_subscription_child_env(
     data: &Path,
     home: &Path,
     bin_dir: &Path,
@@ -1974,21 +2042,17 @@ async fn run_discovery_and_build_entry(
         .await;
     let provider_id = provider.id().to_string();
     match res {
-        Ok(models) => CachedProviderModels {
-            provider: provider_id,
-            fingerprint,
-            status: "live".to_string(),
-            error: None,
-            fetched_at: Some(fetched_at),
-            models: strip_derived_model_traits(ensure_model_labels(models)),
-        },
-        Err(err) => CachedProviderModels {
+        Ok(batch) => finalize_discovery_batch(provider_id, fingerprint, fetched_at, batch),
+        Err(failure) => CachedProviderModels {
             provider: provider_id,
             fingerprint,
             status: "failed".to_string(),
-            error: Some(err),
+            error: Some(failure.message().to_owned()),
             fetched_at: Some(fetched_at),
             models: Vec::new(),
+            omitted_model_count: None,
+            omitted_model_reasons: Vec::new(),
+            failure_kind: Some(failure.kind()),
         },
     }
 }
@@ -2191,6 +2255,9 @@ mod tests {
             error: None,
             fetched_at: fetched_at.map(ToString::to_string),
             models: vec![json!({ "id": "gemini-4-neon-high" })],
+            omitted_model_count: None,
+            omitted_model_reasons: Vec::new(),
+            failure_kind: None,
         };
 
         assert!(!is_entry_stale(
@@ -2538,13 +2605,7 @@ mod tests {
         let refreshed = reloaded.refresh_provider(&data_dir, "agy", &[]).await;
         assert_eq!(refreshed.status, "failed");
         assert!(refreshed.models.is_empty());
-        assert!(
-            refreshed
-                .error
-                .as_deref()
-                .unwrap_or("")
-                .contains("auth error")
-        );
+        assert_eq!(refreshed.error.as_deref(), Some("Authentication required"));
 
         let snap_after_fail = reloaded.snapshot_providers(&data_dir, &[]);
         let agy_failed = snap_after_fail
@@ -2809,6 +2870,9 @@ mod tests {
                         json!({ "id": "opus", "resolvedId": "claude-opus-4-6" }),
                         json!({ "id": "claude-sonnet-4-6" }),
                     ],
+                    omitted_model_count: None,
+                    omitted_model_reasons: Vec::new(),
+                    failure_kind: None,
                 },
             )]),
         };
@@ -2931,6 +2995,9 @@ mod tests {
             error: None,
             fetched_at: Some(chrono::Utc::now().to_rfc3339()),
             models: vec![json!({ "id": model, "resolvedId": model })],
+            omitted_model_count: None,
+            omitted_model_reasons: Vec::new(),
+            failure_kind: None,
         };
         let cache_file = super::PersistedModelCacheFile {
             version: 2,
@@ -2973,6 +3040,9 @@ mod tests {
                     error: Some("auth required".to_string()),
                     fetched_at: Some(chrono::Utc::now().to_rfc3339()),
                     models: Vec::new(),
+                    omitted_model_count: None,
+                    omitted_model_reasons: Vec::new(),
+                    failure_kind: None,
                 },
             )]),
         };
@@ -3034,6 +3104,9 @@ mod tests {
                     error: None,
                     fetched_at: Some(chrono::Utc::now().to_rfc3339()),
                     models: vec![json!({ "id": "gpt-5.4", "resolvedId": "gpt-5.4" })],
+                    omitted_model_count: None,
+                    omitted_model_reasons: Vec::new(),
+                    failure_kind: None,
                 },
             )]),
         };
@@ -3459,6 +3532,9 @@ mod tests {
                 "serviceTiers": [{ "id": "fast", "label": "Fast" }],
                 "isDefault": true
             })],
+            omitted_model_count: None,
+            omitted_model_reasons: Vec::new(),
+            failure_kind: None,
         };
         cache
             .account_models
@@ -3526,6 +3602,9 @@ mod tests {
                     "serviceTiers": [{ "id": "fast", "label": "Fast" }],
                     "isDefault": true
                 })],
+                omitted_model_count: None,
+                omitted_model_reasons: Vec::new(),
+                failure_kind: None,
             },
         );
         let iso_account = json!({
@@ -3570,6 +3649,9 @@ mod tests {
                     "label": "Wrong Profile",
                     "isDefault": true
                 })],
+                omitted_model_count: None,
+                omitted_model_reasons: Vec::new(),
+                failure_kind: None,
             },
         );
         let mismatched = cache
@@ -3620,6 +3702,9 @@ mod tests {
                     "label": "GPT-5.4",
                     "isDefault": true
                 })],
+                omitted_model_count: None,
+                omitted_model_reasons: Vec::new(),
+                failure_kind: None,
             },
         );
         let first = cache
@@ -3706,6 +3791,9 @@ mod tests {
                     "label": "GPT-5.4",
                     "isDefault": true
                 })],
+                omitted_model_count: None,
+                omitted_model_reasons: Vec::new(),
+                failure_kind: None,
             },
         );
         let hit = cache
@@ -3739,6 +3827,9 @@ mod tests {
                     "label": "Stale",
                     "isDefault": true
                 })],
+                omitted_model_count: None,
+                omitted_model_reasons: Vec::new(),
+                failure_kind: None,
             },
         );
         let mismatched = cache
@@ -3820,6 +3911,9 @@ mod tests {
                 error: None,
                 fetched_at: Some(super::now_iso()),
                 models: vec![],
+                omitted_model_count: None,
+                omitted_model_reasons: Vec::new(),
+                failure_kind: None,
             },
         );
         let (d_after_rev, hit_after_rev) = cache.cli_fingerprint_digest_with_hit(&data_dir, &[]);
@@ -3894,6 +3988,9 @@ mod tests {
                 error: None,
                 fetched_at: Some(super::now_iso()),
                 models: vec![json!({ "id": "gpt-5.4", "resolvedId": "gpt-5.4" })],
+                omitted_model_count: None,
+                omitted_model_reasons: Vec::new(),
+                failure_kind: None,
             },
         );
 
@@ -3911,13 +4008,7 @@ mod tests {
         );
         let refreshed = cache.refresh_provider(&data_dir, "codex", &[]).await;
         assert_eq!(refreshed.status, "failed");
-        assert!(
-            refreshed
-                .error
-                .as_deref()
-                .unwrap_or("")
-                .contains("is not installed")
-        );
+        assert_eq!(refreshed.error.as_deref(), Some("Provider CLI unavailable"));
         cache.refresh_stale_providers(&data_dir, &[]).await;
         cache.trigger_background_refresh_if_needed(&data_dir, &[]);
         tokio::time::sleep(Duration::from_millis(80)).await;
