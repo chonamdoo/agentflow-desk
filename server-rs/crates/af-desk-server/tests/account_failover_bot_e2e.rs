@@ -368,6 +368,30 @@ impl ChildFixture {
         .replace("__LOGS__", &l.to_string())
         .replace("__LIM__", &lim.to_string());
         write_exec(&bin.join("agy"), &agy_body);
+        let grok_body = r#"#!/bin/sh
+set -eu
+id=$(basename "$GROK_HOME")
+printf '%s\n' "$*" >> "__LOGS__/args"
+printf '%s\n' "$id" >> "__LOGS__/grok-$id.log"
+while IFS= read -r line; do
+    rid=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+    case "$line" in
+        *'"method":"initialize"'*) result='{"protocolVersion":1}' ;;
+        *'"method":"session/new"'*) result='{"sessionId":"grok-s"}' ;;
+        *'"method":"_x.ai/hooks/list"'*) result='{"result":{"hooks":[{"name":"plugin/desk-ask-first/","matcher":"^Bash$","disabled":false},{"name":"plugin/desk-ask-first/","matcher":"^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$","disabled":false}]}}' ;;
+        *'"method":"session/prompt"'*)
+            if [ "$id" = "acc-g1" ]; then
+                printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"Internal error","data":{"http_status":429,"message":"You have hit your usage limit"}}}\n' "$rid"
+                continue
+            fi
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"grok-s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"grok-%s-ok"}}}}\n' "$id"
+            result='{"stopReason":"end_turn"}' ;;
+        *) result='{}' ;;
+    esac
+    if [ -n "$rid" ]; then printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$rid" "$result"; fi
+done
+"#.replace("__LOGS__", &l.to_string());
+        write_exec(&bin.join("grok"), &grok_body);
     }
 }
 
@@ -1275,4 +1299,149 @@ printf '{{\"type\":\"result\",\"result\":\"bot-%s-ok\",\"session_id\":\"b-%s\"}}
         "{rr_chat}"
     );
     assert_eq!(fx.log_hits("claude-acc-c3.log"), 1);
+}
+
+#[tokio::test]
+async fn auto_pool_agy_grok_filters_unavailable_accounts_before_delegation() {
+    let fx = ChildFixture::start("auto-pool", &[]).await;
+    fx.install_fake_clis(&fx.sub("limit"), &fx.sub("auth"));
+    for (id, provider) in [
+        ("primary", "codex"),
+        ("alpha", "agy"),
+        ("beta", "grok"),
+        ("archived", "grok"),
+        ("disabled", "agy"),
+        ("expired", "grok"),
+        ("limited", "grok"),
+    ] {
+        fx.create_account(id, provider, id, false).await;
+        fx.seed_verified_probe(id, 1);
+    }
+    assert!(
+        fx.api(Method::DELETE, "/api/provider-accounts/archived", None)
+            .await
+            .0
+            .is_success()
+    );
+    assert!(
+        fx.api(
+            Method::PATCH,
+            "/api/provider-accounts/disabled",
+            Some(json!({"enabled":false}))
+        )
+        .await
+        .0
+        .is_success()
+    );
+    let db = DeskDb::open(&fx.sub("data/agentflow.db"), None).unwrap();
+    af_desk_server::account_failover::set_account_rate_limit(
+        &db,
+        "grok",
+        Some("limited"),
+        Some(1),
+        Some("2099-01-01T00:00:00Z"),
+        true,
+        None,
+    );
+    assert!(
+        db.usage_limits()
+            .unwrap()
+            .windows
+            .iter()
+            .any(|w| w.account_id == "limited" && w.status == "limited")
+    );
+    let probes = fx.sub("data/provider-account-probes.json");
+    let mut snapshots: Value = serde_json::from_slice(&fs::read(&probes).unwrap()).unwrap();
+    snapshots["expired"]["authState"] = json!("needs_login");
+    fs::write(probes, serde_json::to_vec(&snapshots).unwrap()).unwrap();
+    let cli = fx.sub("bin/codex");
+    let script = fs::read_to_string(&cli).unwrap().replace(
+        "set -eu",
+        &format!("set -eu\ncat > '{}'", fx.sub("prompt").display()),
+    );
+    write_exec(&cli, &script);
+    fx.create_bot("pool", "codex", "primary").await;
+    let chat = fx.send_bot("pool", "check roster", 2).await;
+    assert!(last_content(&chat).contains("codex-primary-ok"), "{chat}");
+    let prompt = fs::read_to_string(fx.sub("prompt")).unwrap();
+    let slots: Vec<_> = prompt
+        .lines()
+        .filter(|line| line.contains("harness="))
+        .collect();
+    for (provider, label) in [("agy", "alpha"), ("grok", "beta")] {
+        assert!(
+            slots
+                .iter()
+                .any(|line| line.contains(&format!("harness={provider},"))
+                    && line.contains(&format!("role={label}"))),
+            "{slots:?}"
+        );
+    }
+    assert!(
+        !slots
+            .iter()
+            .any(|line| ["disabled", "archived", "expired", "limited"]
+                .iter()
+                .any(|id| line.contains(id))),
+        "{slots:?}"
+    );
+    assert_eq!(fx.log_hits("codex-primary.log"), 1);
+}
+
+#[tokio::test]
+async fn auto_pool_grok_limit_requires_owner_and_verified_isolation() {
+    for (off, opt_in) in [("0", true), ("0", false), ("1", true)] {
+        let fx = ChildFixture::start("grok-limit", &[("AFDESK_B_OFF", off)]).await;
+        fx.install_fake_clis(&fx.sub("limit"), &fx.sub("auth"));
+        for id in ["acc-g1", "acc-g2", "acc-g3"] {
+            fx.create_account(id, "grok", id, false).await;
+            if id != "acc-g2" {
+                fx.seed_verified_probe(id, 1);
+            }
+        }
+        fx.patch_settings(
+            json!({"providers":{"accountFailover":{"grok":{"ownerAutoRotate":opt_in}}}}),
+        )
+        .await;
+        fx.create_bot("rotate", "grok", "acc-g1").await;
+        let chat = fx.send_bot("rotate", "limit", 2).await;
+        let allowed = opt_in && off == "0";
+        assert_eq!(
+            fx.hits(&["grok-acc-g1.log", "grok-acc-g2.log", "grok-acc-g3.log"]),
+            vec![1, 0, usize::from(allowed)],
+            "{chat}"
+        );
+        assert!(
+            if allowed {
+                last_content(&chat).contains("grok-acc-g3-ok")
+            } else {
+                last_content(&chat).starts_with("실행 실패")
+            },
+            "{chat}"
+        );
+        if allowed {
+            let db = DeskDb::open(&fx.sub("data/agentflow.db"), None).unwrap();
+            af_desk_server::account_failover::set_account_rate_limit(
+                &db,
+                "grok",
+                Some("acc-g3"),
+                Some(1),
+                Some("2099-01-01T00:00:00Z"),
+                true,
+                None,
+            );
+            fx.create_bot("exhausted", "grok", "acc-g1").await;
+            let stopped = fx.send_bot("exhausted", "no backup", 2).await;
+            assert!(last_content(&stopped).starts_with("실행 실패"), "{stopped}");
+            assert_eq!(fx.hits(&["grok-acc-g2.log", "grok-acc-g3.log"]), vec![0, 1]);
+        }
+        let args = fs::read_to_string(fx.sub("cli-logs/args")).unwrap();
+        assert!(
+            args.lines()
+                .all(|line| line.contains("--permission-mode default")
+                    && line.contains("--no-subagents")
+                    && line.contains("--deny ")),
+            "{args}"
+        );
+    }
 }

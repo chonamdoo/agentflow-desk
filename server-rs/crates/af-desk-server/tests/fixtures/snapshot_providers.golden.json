@@ -130,7 +130,7 @@
       "capabilities": {
         "reasoningEffort": true,
         "routingTools": true,
-        "autoFallback": false,
+        "autoFallback": true,
         "afCodingDelegation": false,
         "readOnly": false,
         "liveTodoStream": true,
@@ -182,7 +182,7 @@
       "capabilities": {
         "reasoningEffort": true,
         "routingTools": false,
-        "autoFallback": false,
+        "autoFallback": true,
         "afCodingDelegation": false,
         "readOnly": true,
         "liveTodoStream": true,

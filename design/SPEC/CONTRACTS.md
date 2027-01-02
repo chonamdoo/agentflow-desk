@@ -2183,6 +2183,7 @@ gates:
       - `ownerAutoRotate: bool` — 기본값 `false`. `AFDESK_B_OFF=1` Class B 토글이 켜지면 즉시 비활성화한다(`ClassBDisabled`). 구형 `autoSwitchOnLimit: true`는 계속 실효 `false`로 무시하며 `ownerAutoRotate`로 승격하지 않는다.
       - `proactiveSwitchRemainingPct: u8 | null` — `null`이면 0% 하드 한도 도달 시에만 전환한다. 정수 `1..=50`(UI 프리셋 `10`/`15`/`20`)이면 해당 계정의 `limitingRemainingPercent`가 임계치 이하일 때 같은 제공자의 더 건강한 비한도 형제 계정으로 선제 전환할 수 있다.
       - `backupAccountIds: Vec<String>` — `ownerAutoRotate == true`일 때 선택적 명시 우선순위 목록으로 보존한다(삭제·비활성·`billing_inactive`·고아 ID는 오류 없이 무시). 목록이 비어 있으면 같은 제공자의 활성·검증 완료·격리·비`billing_inactive`·비한도 계정 전체를 **불변 계정 ID 기반 라운드 로빈 커서(permanent-ID round-robin cursor)**로 자동 순환한다(`A → B → C → A`, 중간 계정 삭제 시 커서 손상 0건). `ownerAutoRotate == false`일 때는 `backupAccountIds`를 비워 구형 설정만으로 활성화되지 않게 유지한다.
+      - 봇 자동 모드(`#5004`)는 설명자의 `auto_fallback`이 켜진 제공자(`codex`, `claude`, `agy`, `grok`)를 하위 작업 후보로 받는다. 비활성·보관·인증 실패·한도 소진 계정은 제외한다. `per_account_usage_source`가 있는 계정은 현재 인증 세대의 유효한 실측 잔량 0%도 소진으로 본다. 미측정은 0%로 간주하지 않는다. 후보 등록은 실행 권한을 부여하지 않는다. 한도 재시도는 소유자가 해당 제공자의 순환을 켰고 신원과 격리를 검증할 수 있을 때만 허용한다. `agy`의 계정 간 순환과 제공자 간 자동 전환은 계속 차단한다.
     - **보존되는 Class A 안전 불변식:**
       1. **소유자 전용 시작 (`initiator == Owner`):** 비소유자·외부 미승인·`mobile:standard` 시작 턴은 자동 순환 `0`건.
       2. **수정 없는 공식 CLI 격리 프로필 한정:** `officialLogin && identityVerification && isolatedMultiProfile`이 모두 확인된 격리 프로필만 대상이며 OAuth 스크래핑·프록시·헤더 스푸핑을 금지한다(`ADR-0028` T1/T2/T3/T5/T6 유지).
