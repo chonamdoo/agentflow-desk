@@ -9,6 +9,7 @@ use super::live_progress::{NormalizedItemStatus, map_claude_task_notification_st
 use super::team_results::TeamResultLedger;
 use crate::cli_turn_types::{TeamResults, UsagePrecision};
 use crate::providers::drivers::json_object_has_error_signal;
+use crate::turn_control_wire::{DeliveryOutcome, DeliveryRequest};
 
 const FOLLOW_UP_TURN_GRACE: Duration = Duration::from_secs(3);
 pub(crate) const IDLE_TEAM_ANSWER_FLUSH_DELAY: Duration = Duration::from_secs(20);
@@ -42,6 +43,12 @@ enum LeaderReply {
     FollowUp,
 }
 
+#[derive(Clone, Copy)]
+enum DeliveryWait {
+    CurrentReply,
+    FollowUp(Option<Instant>),
+}
+
 #[derive(Default)]
 pub(super) struct ClaudeTeamStdinHold {
     live_teams: HashMap<String, TeamMemberState>,
@@ -50,6 +57,9 @@ pub(super) struct ClaudeTeamStdinHold {
     turn_open: bool,
     owed_follow_ups: HashSet<Option<String>>,
     release_at: Option<Instant>,
+    delivery_wait: Option<DeliveryWait>,
+    replays: HashMap<String, DeliveryRequest>,
+    failed: bool,
     leader_tools: HashSet<String>,
     next_reply: LeaderReply,
     members_by_run: HashMap<String, String>,
@@ -58,8 +68,37 @@ pub(super) struct ClaudeTeamStdinHold {
 
 impl ClaudeTeamStdinHold {
     pub(super) fn observe(&mut self, record: &Value, now: Instant) {
+        if self.failed {
+            return;
+        }
+        if record["type"] == "user"
+            && record["parent_tool_use_id"].is_null()
+            && let Some(id) = record["uuid"].as_str()
+            && let Some(request) = self.replays.remove(id)
+        {
+            self.delivery_wait = Some(if self.next_reply == LeaderReply::First {
+                DeliveryWait::CurrentReply
+            } else {
+                DeliveryWait::FollowUp(None)
+            });
+            request.settle(DeliveryOutcome::Delivered);
+        }
         match (record["type"].as_str(), record["subtype"].as_str()) {
             _ if is_claude_terminal_record(record) => {
+                if json_object_has_error_signal(record) {
+                    self.failed = true;
+                    self.clear_deliveries();
+                    return;
+                }
+                if !is_claude_leftover_team_notice(record) {
+                    self.delivery_wait = match self.delivery_wait {
+                        Some(DeliveryWait::CurrentReply) => Some(DeliveryWait::FollowUp(None)),
+                        Some(DeliveryWait::FollowUp(_)) if !record["origin"]["runId"].is_null() => {
+                            Some(DeliveryWait::FollowUp(None))
+                        }
+                        _ => None,
+                    };
+                }
                 self.turn_open = false;
                 self.reply_ended(record);
                 if let Some(run_id) = record["origin"]["runId"].as_str() {
@@ -85,26 +124,50 @@ impl ClaudeTeamStdinHold {
             }
             _ => return,
         }
-        let waits_for_follow_up = !self.owed_follow_ups.is_empty()
-            && self.live_teams.is_empty()
-            && !self.leader_is_busy();
+        let idle = self.live_teams.is_empty() && !self.leader_is_busy();
+        if let Some(DeliveryWait::FollowUp(deadline)) = &mut self.delivery_wait {
+            *deadline = idle.then(|| deadline.unwrap_or(now + FOLLOW_UP_TURN_GRACE));
+        }
+        let waits_for_follow_up = !self.owed_follow_ups.is_empty() && idle;
         self.release_at = waits_for_follow_up.then(|| {
             self.release_at
                 .unwrap_or_else(|| now + FOLLOW_UP_TURN_GRACE)
         });
     }
 
+    pub(super) fn await_replay(&mut self, request: DeliveryRequest) {
+        self.replays.insert(request.id.clone(), request);
+    }
+
+    pub(super) fn clear_deliveries(&mut self) {
+        self.replays.clear();
+        self.delivery_wait = None;
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        self.failed
+    }
+
     pub(super) fn release_at(&self) -> Option<Instant> {
+        if self.failed || self.leader_is_busy() || !self.live_teams.is_empty() {
+            return None;
+        }
+        let delivery = match self.delivery_wait {
+            Some(DeliveryWait::CurrentReply) => return None,
+            Some(DeliveryWait::FollowUp(at)) => at,
+            None => None,
+        };
         self.release_at
+            .max(delivery)
+            .max(self.replays.values().map(|r| r.deadline).max())
     }
 
     pub(super) fn is_released(&self, now: Instant) -> bool {
-        if !self.team_seen {
-            return true;
-        }
-        self.live_teams.is_empty()
-            && !self.leader_is_busy()
-            && self.release_at.is_none_or(|at| now >= at)
+        self.failed
+            || (self.live_teams.is_empty()
+                && !self.leader_is_busy()
+                && !matches!(self.delivery_wait, Some(DeliveryWait::CurrentReply))
+                && self.release_at().is_none_or(|at| now >= at))
     }
 
     pub(super) fn team_results(&self) -> TeamResults {
@@ -121,10 +184,6 @@ impl ClaudeTeamStdinHold {
 
     fn reply_ended(&mut self, record: &Value) {
         if is_claude_leftover_team_notice(record) {
-            return;
-        }
-        if json_object_has_error_signal(record) {
-            self.leader_tools.clear();
             return;
         }
         if let Some(member) = record["origin"]["runId"]

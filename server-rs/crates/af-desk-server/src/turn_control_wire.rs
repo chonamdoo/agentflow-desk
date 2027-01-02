@@ -162,3 +162,65 @@ pub fn parse_claude_control_response(val: &Value) -> Option<(&str, StopTaskWireO
     };
     Some((request_id, outcome))
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryOutcome {
+    NotSent,
+    Rejected,
+    Unsure,
+    Delivered,
+}
+
+pub struct DeliveryRequest {
+    pub id: String,
+    pub text: String,
+    pub deadline: tokio::time::Instant,
+    reply: Option<oneshot::Sender<DeliveryOutcome>>,
+    fallback: DeliveryOutcome,
+}
+
+impl DeliveryRequest {
+    pub fn new(id: String, text: String) -> (Self, oneshot::Receiver<DeliveryOutcome>) {
+        let (reply, rx) = oneshot::channel();
+        (
+            Self {
+                id,
+                text,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                reply: Some(reply),
+                fallback: DeliveryOutcome::NotSent,
+            },
+            rx,
+        )
+    }
+
+    pub fn begin_write(&mut self) -> bool {
+        if tokio::time::Instant::now() >= self.deadline {
+            return false;
+        }
+        self.fallback = DeliveryOutcome::Unsure;
+        true
+    }
+
+    pub fn settle(mut self, outcome: DeliveryOutcome) {
+        self.fallback = outcome;
+    }
+}
+
+impl Drop for DeliveryRequest {
+    fn drop(&mut self) {
+        if let Some(tx) = self.reply.take() {
+            let _ = tx.send(self.fallback);
+        }
+    }
+}
+
+pub type DeliverySender = mpsc::Sender<DeliveryRequest>;
+pub type DeliveryReceiver = mpsc::Receiver<DeliveryRequest>;
+
+pub async fn receive_delivery(rx: &mut Option<DeliveryReceiver>) -> Option<DeliveryRequest> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}

@@ -13,8 +13,8 @@ use http::{Method, StatusCode};
 use serde_json::{Value, json};
 
 use super::c51_todo_subagent_lifecycle::{
-    http_req, migrations_dir, shutdown_subagent_server, spawn_subagent_server_with_env,
-    unique_temp_dir, write_executable,
+    http_req, http_req_with_token, migrations_dir, shutdown_subagent_server,
+    spawn_subagent_server_with_env, unique_temp_dir, write_executable,
 };
 
 const SCRIPTED_CLI: &str = r#"#!/usr/bin/env python3
@@ -73,6 +73,32 @@ def play(steps):
             until = time.monotonic() + 40
             while not (here / args[0]).exists() and time.monotonic() < until:
                 time.sleep(0.05)
+        elif kind == "delivery":
+            incoming = json.loads(sys.stdin.readline())
+            with (notes / "delivered").open("a") as out:
+                out.write(json.dumps(incoming) + "\n")
+            if args[0] == "silent":
+                continue
+            if args[0] in ("late", "late-reject"):
+                time.sleep(5.6)
+            if provider == "claude":
+                assert "--replay-user-messages" in sys.argv and "--input-format" in sys.argv
+                send(dict(incoming, isReplay=True))
+            elif args[0] in ("reject", "late-reject"):
+                send({"jsonrpc":"2.0","id":incoming["id"],"error":{"code":-32602,"message":"rejected"}})
+            else:
+                reply(incoming["id"], {"stopReason":"end_turn","usage":args[1]})
+        elif kind == "stdin":
+            assert json.loads(sys.stdin.readline())["type"] == "user"
+        elif kind == "working":
+            import select
+            assert not select.select([sys.stdin], [], [], 4.2)[0]
+        elif kind == "eof":
+            import select
+            start = time.monotonic()
+            ready = select.select([sys.stdin], [], [], 7)[0]
+            assert ready and sys.stdin.readline() == ""
+            (notes / "elapsed").write_text(str(time.monotonic() - start))
         elif kind == "exit":
             sys.exit(args[0])
 
@@ -410,7 +436,10 @@ impl Room {
     }
 
     async fn idle(provider: &str, turns: &[Vec<Value>], env: &[(&str, &str)]) -> Self {
-        let root = unique_temp_dir(&format!("usage-{provider}"));
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let instance = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = unique_temp_dir(&format!("usage-{provider}-{instance}"));
         for dir in ["lock", "data", "work", "bin", "home", "tmp"] {
             fs::create_dir_all(root.join(dir)).expect("server dir");
         }
@@ -1102,4 +1131,1082 @@ async fn a_stopped_team_keeps_its_share_and_the_switch_leaves_only_the_leader() 
         assert_eq!(room.usage().await, sum, "{provider}");
         room.stop().await;
     }
+}
+
+impl Room {
+    async fn delivery_room(provider: &str, mode: &str, steps: Vec<Value>) -> Self {
+        let mut room = Self::idle(provider, &[steps], &[]).await;
+        let ask = json!({"provider":provider,"autonomy":mode,"text":"Delegate work","cwd":room.root.join("work")});
+        let created = room.ask(Method::POST, "/api/sessions", ask).await;
+        room.sid = created["sessionId"].as_str().unwrap().to_owned();
+        room.turns = 1;
+        room.reached("ready").await;
+        room
+    }
+
+    async fn queue(&self, text: &str) -> String {
+        let created = self
+            .ask(
+                Method::POST,
+                &format!("/api/sessions/{}/queue", self.sid),
+                json!({"input":{"text":text}}),
+            )
+            .await;
+        created["message"]["id"].as_str().unwrap().to_owned()
+    }
+
+    async fn waiting_turn(&self, text: &str) -> String {
+        self.post("messages", json!({"text":text,"whenBusy":"queue"}))
+            .await;
+        let queue = self.get(&format!("/api/sessions/{}/queue", self.sid)).await;
+        queue["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["input"]["text"] == text)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn path(&self, mid: &str) -> String {
+        format!("/api/sessions/{}/queue/{mid}/deliver", self.sid)
+    }
+
+    async fn deliver(&self, mid: &str, status: StatusCode) -> Value {
+        let (actual, body) = http_req(self.port, Method::POST, &self.path(mid), Some(json!({})))
+            .await
+            .unwrap();
+        assert_eq!(actual, status, "{body}");
+        body
+    }
+
+    fn delivery_state(&self) -> Value {
+        let conn = self.read_only();
+        let sql="SELECT json_object('turns',(SELECT count(*) FROM turns WHERE session_id=?1),
+                'summary',(SELECT delivery_state FROM turns WHERE session_id=?1 ORDER BY started_at LIMIT 1),
+                'unsure',(SELECT count(*) FROM mid_turn_deliveries WHERE session_id=?1),
+                'saved',(SELECT count(*) FROM items WHERE session_id=?1 AND kind='user_message'
+                 AND json_extract(data,'$.deliveryId') IS NOT NULL AND json_extract(data,'$.deliveryState')='delivered'),
+                'raw',(SELECT count(*) FROM queued_messages WHERE session_id=?1),
+                'sent',(SELECT count(*) FROM events WHERE session_id=?1 AND type='message.dequeued' AND json_extract(payload,'$.reason')='sent'),
+                'dropped',(SELECT count(*) FROM events WHERE session_id=?1 AND type='message.dequeued' AND json_extract(payload,'$.reason')='dropped'))";
+        let raw: String = conn.query_row(sql, [&self.sid], |r| r.get(0)).unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    fn read_only(&self) -> af_desk_db::rusqlite::Connection {
+        use af_desk_db::rusqlite::{Connection, OpenFlags};
+        Connection::open_with_flags(
+            self.root.join("data/agentflow.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap()
+    }
+
+    async fn phone(&self, scope: &str, project: Option<&str>) -> Value {
+        let mut request = json!({"allowLoopback":true,"scope":scope});
+        if let Some(id) = project {
+            request["projectIds"] = json!([id]);
+        }
+        let pair = self
+            .ask(Method::POST, "/api/network/mobile-pair", request)
+            .await;
+        self.ask(
+            Method::POST,
+            "/api/auth/pair/exchange",
+            json!({"code":pair["code"],"env":pair["environmentId"],
+            "deviceId":format!("phone-{scope}-{project:?}"),"deviceName":"Phone","platform":"ios"}),
+        )
+        .await
+    }
+}
+
+fn conflict_code(body: &Value) -> &str {
+    body["error"]["code"]
+        .as_str()
+        .or_else(|| body["code"].as_str())
+        .unwrap_or_else(|| panic!("{body}"))
+}
+
+fn waiting_cli() -> Vec<Value> {
+    vec![json!(["gate", "ready"]), json!(["gate", "finish"])]
+}
+
+#[tokio::test]
+async fn delivery_claude_error_closes_stdin_and_preserves_the_limit() {
+    for (follow_up, replay, expected) in [
+        (false, "ack", StatusCode::OK),
+        (true, "silent", StatusCode::ACCEPTED),
+    ] {
+        let mut steps = vec![
+            json!(["stdin"]),
+            json!(["send",{"type":"system","subtype":"init"}]),
+        ];
+        if follow_up {
+            steps.extend([
+            json!(["send",{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"member","run_id":"run","task_type":"local_agent"}]}]),
+            json!(["send",{"type":"result","subtype":"success","is_error":false,"result":"waiting"}]),
+            json!(["send",{"type":"system","subtype":"init"}]),
+        ]);
+        }
+        steps.extend([
+            json!(["gate", "ready"]),
+            json!(["delivery", replay]),
+            json!(["send",{"type":"result","subtype":"success","is_error":true,
+            "api_error_status":429,"api_error_type":"rate_limit_error",
+            "api_error":"usage_limit_reached","result":"You've hit your weekly limit"}]),
+            json!(["eof"]),
+        ]);
+        let room = Room::delivery_room("claude", "supervised", steps).await;
+        let mid = room.queue("keep working").await;
+        room.release("ready");
+        let status = tokio::time::timeout(Duration::from_secs(6), async {
+            let reply = room.deliver(&mid, expected).await;
+            assert_eq!(
+                reply["deliveryState"],
+                if follow_up { "unsure" } else { "delivered" }
+            );
+            room.turn_end().await
+        })
+        .await
+        .expect("error must end the turn within six seconds");
+        let elapsed = note(&room.root, "elapsed")
+            .expect("stdin closed after error")
+            .parse::<f64>()
+            .unwrap();
+        assert!(elapsed < 2.5, "{elapsed}");
+        assert_eq!(status, "failed");
+        let snapshot = room
+            .get(&format!("/api/sessions/{}/snapshot", room.sid))
+            .await;
+        assert_eq!(snapshot["turns"][0]["error"]["code"], "usage_limit_reached");
+        room.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn delivery_claude_expires_after_a_team_origin_reply_without_a_second_leader_reply() {
+    let room=Room::delivery_room("claude","supervised",vec![
+        json!(["stdin"]),
+        json!(["send",{"type":"system","subtype":"init"}]),
+        json!(["send",{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"member","run_id":"run","task_type":"local_agent"}]}]),
+        json!(["send",{"type":"result","subtype":"success","is_error":false,"result":"waiting"}]),
+        json!(["gate","ready"]),json!(["delivery","ack"]),json!(["working"]),
+        json!(["send",{"type":"system","subtype":"background_tasks_changed","tasks":[]}]),
+        json!(["send",{"type":"system","subtype":"init"}]),
+        json!(["working"]),
+        json!(["send",{"type":"result","subtype":"success","is_error":false,"result":"team done","origin":{"kind":"task-notification","runId":"run"}}]),
+        json!(["eof"]),
+    ]).await;
+    let mid = room.waiting_turn("keep working").await;
+    room.release("ready");
+    let body = room.deliver(&mid, StatusCode::OK).await;
+    assert_eq!(body["deliveryState"], "delivered");
+    assert_eq!(
+        conflict_code(&room.deliver(&mid, StatusCode::CONFLICT).await),
+        "already_sent"
+    );
+    assert_eq!(room.turn_end().await, "completed");
+    let elapsed = note(&room.root, "elapsed")
+        .expect("stdin closed after delivery deadline")
+        .parse::<f64>()
+        .unwrap();
+    assert!((2.6..6.9).contains(&elapsed), "{elapsed}");
+    assert_eq!(
+        room.delivery_state(),
+        json!({"turns":1,"summary":"delivered","unsure":0,"saved":1,"raw":0,"sent":1,"dropped":0})
+    );
+    room.stop().await;
+}
+
+#[tokio::test]
+async fn delivery_agy_keeps_primary_result_when_the_unanswered_prompt_times_out() {
+    let room = Room::delivery_room(
+        "agy",
+        "supervised",
+        vec![
+            json!(["gate", "ready"]),
+            json!(["delivery", "silent"]),
+            json!(["gate", "finish"]),
+            agy_answer(&json!({"inputTokens":81,"outputTokens":19})),
+        ],
+    )
+    .await;
+    let mid = room.queue("uncertain").await;
+    room.release("ready");
+    let path = room.path(&mid);
+    let port = room.port;
+    let request = tokio::spawn(async move {
+        http_req(port, Method::POST, &path, Some(json!({})))
+            .await
+            .unwrap()
+    });
+    room.reached("finish").await;
+    assert_eq!(room.delivery_state()["raw"], 1);
+    for (method, action) in [
+        (Method::POST, "/deliver"),
+        (Method::POST, "/send-now"),
+        (Method::DELETE, ""),
+    ] {
+        let (status, body) = http_req(
+            port,
+            method,
+            &format!("/api/sessions/{}/queue/{mid}{action}", room.sid),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(conflict_code(&body), "delivery_unsure");
+    }
+    assert_eq!(request.await.unwrap().0, StatusCode::ACCEPTED);
+    room.release("finish");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(8), room.turn_end())
+            .await
+            .expect("primary completion"),
+        "completed"
+    );
+    assert_eq!(room.usage().await.0, 100);
+    assert_eq!(
+        room.delivery_state(),
+        json!({"turns":1,"summary":"unsure","unsure":1,"saved":0,"raw":1,"sent":0,"dropped":0})
+    );
+    assert_eq!(
+        conflict_code(&room.deliver(&mid, StatusCode::CONFLICT).await),
+        "delivery_unsure"
+    );
+    room.stop().await;
+}
+
+#[tokio::test]
+async fn delivery_agy_adds_late_usage_to_subsequent_updates_and_final_totals() {
+    let room = Room::delivery_room(
+        "agy",
+        "supervised",
+        vec![
+            json!([
+                "send",
+                agy_update(&json!({"inputTokens":180000,"outputTokens":20000}))
+            ]),
+            json!(["gate", "ready"]),
+            json!(["delivery","late",{"inputTokens":44000,"outputTokens":16000}]),
+            json!([
+                "send",
+                agy_update(&json!({"inputTokens":200000,"outputTokens":40000}))
+            ]),
+            json!(["gate", "second"]),
+            json!(["delivery","ack",{"inputTokens":10000,"outputTokens":10000}]),
+            json!([
+                "send",
+                agy_update(&json!({"inputTokens":190000,"outputTokens":28000}))
+            ]),
+            json!(["gate", "finish"]),
+            agy_answer(&json!({"inputTokens":210000,"outputTokens":50000})),
+        ],
+    )
+    .await;
+    let first = room.queue("one").await;
+    room.release("ready");
+    assert_eq!(
+        room.deliver(&first, StatusCode::ACCEPTED).await["deliveryState"],
+        "unsure"
+    );
+    room.reached("second").await;
+    assert_eq!(room.usage_when(|(n, _)| n >= 300_000).await.0, 300_000);
+    assert_eq!(room.delivery_state()["saved"], 1);
+    let second = room.waiting_turn("two").await;
+    room.release("second");
+    room.deliver(&second, StatusCode::OK).await;
+    room.reached("finish").await;
+    assert_eq!(room.usage_when(|(n, _)| n > 300_000).await.0, 320_000);
+    room.release("finish");
+    assert_eq!(room.turn_end().await, "completed");
+    assert_eq!(room.usage().await.0, 340_000);
+    assert_eq!(
+        room.delivery_state(),
+        json!({"turns":1,"summary":"delivered","unsure":0,"saved":2,"raw":0,"sent":2,"dropped":0})
+    );
+    room.stop().await;
+}
+
+#[tokio::test]
+async fn delivery_unsure_survives_stop_restart_and_a_new_turn_without_replay() {
+    let mut room = Room::delivery_room(
+        "claude",
+        "supervised",
+        vec![
+            json!(["stdin"]),
+            json!(["send",{"type":"system","subtype":"init"}]),
+            json!(["gate", "ready"]),
+            json!(["delivery", "silent"]),
+            json!(["gate", "never"]),
+        ],
+    )
+    .await;
+    let mid = room.waiting_turn("only once").await;
+    let key = format!(
+        "queued_turn_prov:{}:{}",
+        room.sid,
+        mid.strip_prefix("turn-").unwrap()
+    );
+    let rights = |room: &Room| {
+        room.read_only()
+            .query_row("SELECT value FROM desk_flags WHERE key=?1", [&key], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap()
+    };
+    let original = rights(&room);
+    room.release("ready");
+    room.deliver(&mid, StatusCode::ACCEPTED).await;
+    room.post("stop", json!({})).await;
+    assert_eq!(
+        room.get(&format!("/api/sessions/{}/snapshot", room.sid))
+            .await["session"]["status"],
+        "stopped"
+    );
+    room.killed_and_started_again().await;
+    assert_eq!(
+        conflict_code(&room.deliver(&mid, StatusCode::CONFLICT).await),
+        "delivery_unsure"
+    );
+    let state = room.delivery_state();
+    assert_eq!(state["turns"], 2);
+    assert_eq!(state["unsure"], 1);
+    assert_eq!(rights(&room), original);
+    let (status, body) = http_req(
+        room.port,
+        Method::DELETE,
+        &format!("/api/sessions/{}", room.sid),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(conflict_code(&body), "session_has_queued_messages");
+    let next = json!([[["stdin"],["send",{"type":"result","subtype":"success","result":"next","is_error":false}]]]);
+    fs::write(room.root.join("bin/turns.json"), next.to_string()).unwrap();
+    let id = room.queue("manual next").await;
+    room.turns += 2;
+    room.deliver(&id, StatusCode::OK).await;
+    assert_eq!(room.turn_end().await, "completed");
+    assert_eq!(room.delivery_state()["turns"], 3);
+    assert_eq!(note(&room.root, "delivered").unwrap().lines().count(), 1);
+    assert_eq!(
+        room.get(&format!("/api/sessions/{}/queue", room.sid)).await["messages"][0]["id"],
+        mid
+    );
+    room.post("archive", json!({"force":true})).await;
+    let (status, body) = http_req(
+        room.port,
+        Method::DELETE,
+        &format!("/api/sessions/{}/queue/{mid}", room.sid),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(conflict_code(&body), "session_archived");
+    assert_eq!(room.delivery_state()["unsure"], 1);
+    room.stop().await;
+}
+
+#[tokio::test]
+async fn delivery_checks_the_caller_the_original_phone_and_held_or_attached_input() {
+    let mut room = Room::idle("claude", &[waiting_cli()], &[]).await;
+    let project = room
+        .ask(
+            Method::POST,
+            "/api/projects",
+            json!({"name":"here","path":room.root.join("work")}),
+        )
+        .await;
+    let created=room.ask(Method::POST,"/api/sessions",json!({"provider":"claude","autonomy":"supervised","text":"start","cwd":room.root.join("work"),"projectId":project["project"]["id"]})).await;
+    room.sid = created["sessionId"].as_str().unwrap().to_owned();
+    room.reached("ready").await;
+    fs::create_dir(room.root.join("other")).unwrap();
+    let mid = room.queue("owner").await;
+    let path = room.path(&mid);
+    let other = room
+        .ask(
+            Method::POST,
+            "/api/projects",
+            json!({"name":"another","path":room.root.join("other")}),
+        )
+        .await;
+    let reader = room.phone("mobile:readonly", None).await;
+    let stranger = room
+        .phone(
+            "mobile:standard",
+            Some(other["project"]["id"].as_str().unwrap()),
+        )
+        .await;
+    let phone = room.phone("mobile:standard", None).await;
+    let token = phone["sessionToken"].as_str().unwrap();
+    for (actor, expected) in [
+        ("invalid", StatusCode::UNAUTHORIZED),
+        (
+            reader["sessionToken"].as_str().unwrap(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            stranger["sessionToken"].as_str().unwrap(),
+            StatusCode::NOT_FOUND,
+        ),
+        (token, StatusCode::CONFLICT),
+    ] {
+        let (status, body) =
+            http_req_with_token(room.port, actor, Method::POST, &path, Some(json!({})))
+                .await
+                .unwrap();
+        assert_eq!(status, expected, "{body}");
+        if expected == StatusCode::CONFLICT {
+            assert_eq!(conflict_code(&body), "steer_not_allowed");
+        }
+    }
+    let queue = format!("/api/sessions/{}/queue", room.sid);
+    let (status, body) = http_req_with_token(
+        room.port,
+        token,
+        Method::POST,
+        &queue,
+        Some(json!({"input":{"text":"from phone"}})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let from_phone = body["message"]["id"].as_str().unwrap();
+    assert_eq!(
+        conflict_code(&room.deliver(from_phone, StatusCode::CONFLICT).await),
+        "steer_not_allowed"
+    );
+    room.ask(
+        Method::DELETE,
+        &format!(
+            "/api/network/devices/{}",
+            phone["sessionId"].as_str().unwrap()
+        ),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        conflict_code(&room.deliver(from_phone, StatusCode::CONFLICT).await),
+        "message_held"
+    );
+    let file=room.ask(Method::POST,&queue,json!({"input":{"text":"with file","attachments":[{"name":"a.png","mimeType":"image/png","dataBase64":"iVBORw0KGgoAAAAB"}]}})).await;
+    assert_eq!(
+        conflict_code(
+            &room
+                .deliver(
+                    file["message"]["id"].as_str().unwrap(),
+                    StatusCode::CONFLICT
+                )
+                .await
+        ),
+        "deliver_attachments_unsupported"
+    );
+    assert_eq!(room.delivery_state()["raw"], 3);
+    assert_eq!(room.delivery_state()["summary"], Value::Null);
+    room.stop().await;
+}
+
+#[tokio::test]
+async fn delivery_unsupported_modes_keep_the_queue_and_plain_turns_keep_their_counts() {
+    for (provider, mode) in [
+        ("claude", "auto"),
+        ("claude", "full"),
+        ("codex", "supervised"),
+    ] {
+        let room = Room::delivery_room(provider, mode, waiting_cli()).await;
+        let mid = room.queue("stay").await;
+        assert_eq!(
+            conflict_code(&room.deliver(&mid, StatusCode::CONFLICT).await),
+            "steer_unsupported"
+        );
+        assert_eq!(room.delivery_state()["raw"], 1);
+        assert_eq!(room.delivery_state()["summary"], Value::Null);
+        room.stop().await;
+    }
+    let room = Room::delivery_room(
+        "agy",
+        "supervised",
+        vec![
+            json!(["gate", "ready"]),
+            agy_answer(&json!({"inputTokens":51,"outputTokens":9})),
+        ],
+    )
+    .await;
+    room.release("ready");
+    assert_eq!(room.turn_end().await, "completed");
+    assert_eq!(room.usage().await.0, 60);
+    assert_eq!(
+        room.delivery_state(),
+        json!({"turns":1,"summary":null,"unsure":0,"saved":0,"raw":0,"sent":0,"dropped":0})
+    );
+    room.stop().await;
+}
+
+#[tokio::test]
+async fn delivery_rejected_restores_the_queued_turn_and_original_rights() {
+    let mut room = Room::delivery_room(
+        "agy",
+        "supervised",
+        vec![
+            json!(["gate", "ready"]),
+            json!(["delivery", "reject"]),
+            json!(["delivery", "late-reject"]),
+            json!(["gate", "finish"]),
+            agy_answer(&json!({"inputTokens":51})),
+        ],
+    )
+    .await;
+    let mid = room.waiting_turn("retry normally").await;
+    let key = format!(
+        "queued_turn_prov:{}:{}",
+        room.sid,
+        mid.strip_prefix("turn-").unwrap()
+    );
+    let read_rights = || {
+        room.read_only()
+            .query_row("SELECT value FROM desk_flags WHERE key=?1", [&key], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap()
+    };
+    let rights = read_rights();
+    room.release("ready");
+    room.deliver(&mid, StatusCode::CONFLICT).await;
+    assert_eq!(read_rights(), rights);
+    room.deliver(&mid, StatusCode::ACCEPTED).await;
+    room.reached("finish").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while room.delivery_state()["unsure"] != 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("late rejection restores queue");
+    assert_eq!(read_rights(), rights);
+    assert_eq!(
+        room.get(&format!("/api/sessions/{}/queue", room.sid)).await["messages"][0]["id"],
+        mid
+    );
+    assert_eq!(room.delivery_state()["summary"], Value::Null);
+    assert_eq!(room.delivery_state()["dropped"], 0);
+    fs::write(
+        room.root.join("bin/turns.json"),
+        json!([[agy_answer(&json!({"inputTokens":10}))]]).to_string(),
+    )
+    .unwrap();
+    room.turns += 1;
+    room.release("finish");
+    assert_eq!(room.turn_end().await, "completed");
+    assert_eq!(room.delivery_state()["turns"], 2);
+    room.stop().await;
+}
+
+#[tokio::test]
+async fn delivery_unsure_bot_and_disconnected_phone_keep_their_restrictions() {
+    use af_desk_server::policy_shadow::{TurnProvenance, park_queued_turn_provenance_db};
+    let mut room = Room::idle("claude", &[waiting_cli()], &[]).await;
+    let db = DeskDb::open(
+        &room.root.join("data/agentflow.db"),
+        Some(&migrations_dir()),
+    )
+    .unwrap();
+    let project = room
+        .ask(
+            Method::POST,
+            "/api/projects",
+            json!({"name":"here","path":room.root.join("work")}),
+        )
+        .await;
+    let created = room.ask(Method::POST,"/api/sessions",json!({"role":"worker","provider":"claude","autonomy":"supervised","text":"start","cwd":room.root.join("work"),"projectId":project["project"]["id"]})).await;
+    room.sid = created["sessionId"].as_str().unwrap().to_owned();
+    room.reached("ready").await;
+    let sid = &room.sid;
+    assert_eq!(db.get_session(sid).unwrap().role, "worker");
+    let target: String = room
+        .read_only()
+        .query_row(
+            "SELECT id FROM turns WHERE session_id=?1 AND status='running'",
+            [sid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let phone = room.phone("mobile:standard", None).await;
+    let token = phone["sessionToken"].as_str().unwrap();
+    let device = phone["sessionId"].as_str().unwrap();
+    let mid = room.waiting_turn("bot request").await;
+    let tid = mid.strip_prefix("turn-").unwrap();
+    park_queued_turn_provenance_db(&db, sid, tid, TurnProvenance::for_actor("bot:helper")).unwrap();
+    let reserve = |mid: &str| {
+        let message = db.delivery_candidate(sid, mid).unwrap();
+        db.reserve_delivery(sid, &target, &message, true, &[device.to_owned()].into())
+            .unwrap()
+            .unwrap()
+    };
+    reserve(&mid);
+    for (method, suffix) in [(Method::DELETE, ""), (Method::POST, "/send-now")] {
+        let path = format!("/api/sessions/{sid}/queue/{mid}{suffix}");
+        let (status, body) = http_req_with_token(room.port, token, method, &path, Some(json!({})))
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(conflict_code(&body), "owner_required");
+    }
+    assert_eq!(
+        db.queued_turn_position(sid, tid).unwrap(),
+        af_desk_db::held_queue::QueuedTurnPosition::Runnable
+    );
+    let (status, body) = http_req_with_token(
+        room.port,
+        token,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({"text":"phone request","whenBusy":"queue"})),
+    )
+    .await
+    .unwrap();
+    assert!(status.is_success(), "{body}");
+    let phone_tid = body["turnId"].as_str().unwrap();
+    let from_phone = reserve(&format!("turn-{phone_tid}"));
+    let second = room
+        .phone(
+            "mobile:standard",
+            Some(project["project"]["id"].as_str().unwrap()),
+        )
+        .await;
+    let (status, body) = http_req_with_token(
+        room.port,
+        token,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({"text":"other phone request","whenBusy":"queue"})),
+    )
+    .await
+    .unwrap();
+    assert!(status.is_success(), "{body}");
+    let removed_tid = body["turnId"].as_str().unwrap();
+    reserve(&format!("turn-{removed_tid}"));
+    let path = format!("/api/sessions/{sid}/queue/turn-{removed_tid}");
+    room.ask(
+        Method::DELETE,
+        &format!("/api/network/devices/{device}"),
+        json!({}),
+    )
+    .await;
+    let other_token = second["sessionToken"].as_str().unwrap();
+    let queue = format!("/api/sessions/{sid}/queue");
+    let (status, behind) = http_req_with_token(
+        room.port,
+        other_token,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({"text":"behind revoked phone","whenBusy":"interrupt"})),
+    )
+    .await
+    .unwrap();
+    assert!(status.is_success(), "{behind}");
+    assert_eq!(behind["status"], "queued", "{behind}");
+    let behind = format!("turn-{}", behind["turnId"].as_str().unwrap());
+    let (status, raw) = http_req_with_token(
+        room.port,
+        other_token,
+        Method::POST,
+        &queue,
+        Some(json!({"input":{"text":"another behind"}})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{raw}");
+    for id in [behind.as_str(), raw["message"]["id"].as_str().unwrap()] {
+        for action in ["send-now", "deliver"] {
+            let (status, body) = http_req_with_token(
+                room.port,
+                other_token,
+                Method::POST,
+                &format!("{queue}/{id}/{action}"),
+                Some(json!({})),
+            )
+            .await
+            .unwrap();
+            assert_eq!(status, StatusCode::FORBIDDEN, "{action} {body}");
+            assert_eq!(conflict_code(&body), "owner_required");
+        }
+    }
+    let messages = room.get(&queue).await;
+    let held = messages["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == format!("turn-{removed_tid}"))
+        .unwrap();
+    assert_eq!(held["state"], "held");
+    assert_eq!(held["heldReason"], "phone_access_changed");
+    assert_eq!(held["deviceName"], "Phone");
+    let (status, body) = http_req_with_token(
+        room.port,
+        second["sessionToken"].as_str().unwrap(),
+        Method::DELETE,
+        &path,
+        Some(json!({})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(conflict_code(&body), "owner_required");
+    assert_eq!(
+        db.queued_turn_position(sid, removed_tid).unwrap(),
+        af_desk_db::held_queue::QueuedTurnPosition::Held
+    );
+    assert!(matches!(
+        db.change_queued_owner_turn_checked(sid, removed_tid, None, false),
+        Err(af_desk_db::DbError::Forbidden {
+            code: "owner_required",
+            ..
+        })
+    ));
+    let (status, body) = http_req(
+        room.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/archive"),
+        Some(json!({"force":true})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(conflict_code(&body), "held_messages_pending");
+    room.ask(Method::DELETE, &path, json!({})).await;
+    assert!(!db.is_session_turn_queued(sid, removed_tid).unwrap());
+    db.finish_delivery(sid, &from_phone.id, false).unwrap();
+    assert_eq!(
+        db.queued_turn_position(sid, phone_tid).unwrap(),
+        af_desk_db::held_queue::QueuedTurnPosition::Held
+    );
+    let inbox = af_desk_db::held_queue::held_inbox_id(sid);
+    assert!(
+        room.read_only()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM inbox_items WHERE id=?1 AND status='open')",
+                [inbox],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+    );
+    room.ask(
+        Method::DELETE,
+        &format!("{queue}/turn-{phone_tid}"),
+        json!({}),
+    )
+    .await;
+    let message = db.delivery_candidate(sid, &behind).unwrap();
+    let second_device = second["sessionId"].as_str().unwrap();
+    db.reserve_delivery(
+        sid,
+        &target,
+        &message,
+        true,
+        &[second_device.to_owned()].into(),
+    )
+    .unwrap()
+    .unwrap();
+    room.post("archive", json!({"force":true})).await;
+    let archived_path = format!("{queue}/{behind}");
+    let (status, body) = http_req(room.port, Method::DELETE, &archived_path, None)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(conflict_code(&body), "session_archived");
+    room.ask(
+        Method::DELETE,
+        &format!("/api/network/devices/{second_device}"),
+        json!({}),
+    )
+    .await;
+    let third = room.phone("mobile:standard", None).await;
+    let (status, body) = http_req_with_token(
+        room.port,
+        third["sessionToken"].as_str().unwrap(),
+        Method::DELETE,
+        &archived_path,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(conflict_code(&body), "owner_required");
+    room.ask(Method::DELETE, &archived_path, json!({})).await;
+    assert!(db.get_session(sid).unwrap().archived_at.is_some());
+    assert!(
+        !db.is_session_turn_queued(sid, behind.strip_prefix("turn-").unwrap())
+            .unwrap()
+    );
+    assert!(
+        db.list_queued_messages(sid)
+            .unwrap()
+            .iter()
+            .any(|m| m.id == mid)
+    );
+    db.close().unwrap();
+    room.stop().await;
+}
+
+#[tokio::test]
+async fn delivery_agy_without_usage_has_no_token_snapshot_or_ledger_entry() {
+    use af_desk_server::providers::drivers::{
+        ProviderCli, TestProviderExecEnv, TurnHandles, run_turn,
+    };
+    use af_desk_server::providers::{
+        AccountRuntimeEnv, IsolationScope, ResolvedPermission, SupportedProvider, TurnInstructions,
+        TurnRequest,
+    };
+    use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};
+    let room = Room::delivery_room(
+        "agy",
+        "supervised",
+        vec![
+            json!(["gate", "ready"]),
+            json!(["answer",{"stopReason":"end_turn"}]),
+        ],
+    )
+    .await;
+    room.release("ready");
+    assert_eq!(room.turn_end().await, "completed");
+    let count: i64 = room
+        .read_only()
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM usage_ledger WHERE session_id=?1) +
+        (SELECT COUNT(*) FROM events WHERE session_id=?1 AND type='usage.updated')",
+            [&room.sid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+    let home = room.root.join("home");
+    let bin = room.root.join("bin");
+    let mut cli = ProviderCli {
+        binary: bin.join("scripted-cli"),
+        path: std::env::var("PATH").unwrap(),
+        cwd: room.root.join("work"),
+        sandbox_host: Default::default(),
+        clear_inherited_env: true,
+        project_ci_env: false,
+        strip_ci_env: true,
+        test_exec_env: Some(TestProviderExecEnv {
+            bin_dir: bin.clone(),
+            home_dir: home.clone(),
+            child_env: [
+                ("HOME".to_string(), home.display().to_string()),
+                (
+                    "TMPDIR".to_string(),
+                    room.root.join("tmp").display().to_string(),
+                ),
+            ]
+            .into(),
+            stripped_env_prefixes: vec![],
+        }),
+    };
+    cli.sandbox_host.data_dir = Some(room.root.join("data"));
+    let transport = SupportedProvider::Agy.launch(&TurnRequest {
+        prompt: "hello",
+        model: None,
+        effort: None,
+        service_tier: None,
+        resume_token: None,
+        instructions: &TurnInstructions::empty(),
+        handoff_context: None,
+        permission: ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::Supervised,
+            false,
+        ),
+        isolation: IsolationScope::Session,
+        account_env: &AccountRuntimeEnv::default(),
+        routing: None,
+        readonly_mcp: None,
+        session_work_items_mcp: None,
+        lsp_bridge_mcp: None,
+        inline_report_mcp: None,
+        fallback_todo_mcp: None,
+        secret_request_mcp: None,
+        skill_mcp: None,
+        external_mcp: None,
+        attachments: &[],
+        extra_readable_dirs: &[],
+        cwd: Some(&cli.cwd),
+    });
+    let run = || {
+        run_turn(
+            &cli,
+            &transport,
+            TurnHandles {
+                provider_label: "agy",
+                disabled_providers: &[],
+                heartbeat_interval: Duration::from_secs(2),
+                usage_sink: None,
+                file_sink: None,
+                activity_sink: None,
+                launch_gate: None,
+                cancel_rx: None,
+            },
+            |_| {},
+        )
+    };
+    let reply = run().await.unwrap();
+    assert!(
+        reply.usage.is_none(),
+        "no token report expected: {:?}",
+        reply.usage
+    );
+    let mut cost = agy_update(&Value::Null);
+    cost["params"]["update"]["cost"] = json!({"amount":0.25,"currency":"USD"});
+    fs::write(
+        bin.join("turns.json"),
+        json!([[["send",cost],["answer",{"stopReason":"end_turn"}]]]).to_string(),
+    )
+    .unwrap();
+    let usage = run().await.unwrap().usage.expect("reported cost");
+    assert_eq!(usage.reported_cost_usd, Some(0.25));
+    assert!(!usage.usage_observed);
+    room.stop().await;
+}
+
+#[tokio::test]
+async fn delivery_unsure_pauses_both_queues_until_the_person_removes_it() {
+    use af_desk_db::write_sessions::PeekQueuedMessageOutcome;
+    let mut room = Room::idle(
+        "agy",
+        &[
+            vec![
+                json!(["gate", "ready"]),
+                json!(["delivery", "silent"]),
+                json!(["gate", "finish"]),
+                agy_answer(&json!({"inputTokens":10})),
+            ],
+            vec![agy_answer(&json!({"inputTokens":20}))],
+        ],
+        &[],
+    )
+    .await;
+    let db = DeskDb::open(
+        &room.root.join("data/agentflow.db"),
+        Some(&migrations_dir()),
+    )
+    .unwrap();
+    let created = room
+        .ask(
+            Method::POST,
+            "/api/sessions",
+            json!({"provider":"agy","text":"first","cwd":room.root.join("work")}),
+        )
+        .await;
+    room.sid = created["sessionId"].as_str().unwrap().to_owned();
+    room.reached("ready").await;
+    let request = json!({"text":"unconfirmed","whenBusy":"queue","clientMessageId":"confirm-once"});
+    let path = format!("/api/sessions/{}/messages", room.sid);
+    let original = room.ask(Method::POST, &path, request.clone()).await;
+    let first = format!("turn-{}", original["turnId"].as_str().unwrap());
+    room.queue("later message").await;
+    room.waiting_turn("later turn").await;
+    room.release("ready");
+    room.deliver(&first, StatusCode::ACCEPTED).await;
+    let retry = room.ask(Method::POST, &path, request).await;
+    assert_eq!(retry["duplicate"], true, "{retry}");
+    assert_eq!(retry["turnId"], original["turnId"]);
+    room.release("finish");
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while !room
+            .read_only()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id=?1 AND status='completed')",
+                [&room.sid],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("primary completed");
+    assert!(matches!(
+        db.peek_next_queued_message_for_drain(&room.sid).unwrap(),
+        PeekQueuedMessageOutcome::Blocked
+    ));
+    assert!(
+        db.next_queued_session_turn_with_attachments(&room.sid)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(db.list_queued_messages(&room.sid).unwrap().len(), 3);
+    assert_eq!(db.get_session(&room.sid).unwrap().status, "idle");
+    room.ask(
+        Method::DELETE,
+        &format!("/api/sessions/{}/queue/{first}", room.sid),
+        json!({}),
+    )
+    .await;
+    room.turns = 4;
+    assert_eq!(room.turn_end().await, "completed");
+    assert_eq!(note(&room.root, "played").as_deref(), Some("xxx"));
+    assert!(db.list_queued_messages(&room.sid).unwrap().is_empty());
+    db.close().unwrap();
+    room.stop().await;
+}
+
+#[tokio::test]
+async fn delivery_restart_and_removal_follow_the_runnable_queue() {
+    let mut room = Room::delivery_room(
+        "claude",
+        "supervised",
+        vec![
+            json!(["stdin"]),
+            json!(["send",{"type":"system","subtype":"init"}]),
+            json!(["gate", "ready"]),
+            json!(["delivery", "silent"]),
+            json!(["gate", "finish"]),
+        ],
+    )
+    .await;
+    let later = room.waiting_turn("queued before reservation").await;
+    let unsure = room.waiting_turn("unconfirmed").await;
+    room.release("ready");
+    room.deliver(&unsure, StatusCode::ACCEPTED).await;
+    room.killed_and_started_again().await;
+    let snap = room
+        .get(&format!("/api/sessions/{}/snapshot", room.sid))
+        .await;
+    assert_eq!(snap["session"]["status"], "idle", "{snap}");
+    assert_eq!(
+        room.get(&format!("/api/sessions/{}/queue", room.sid)).await["messages"][1]["state"],
+        "unsure"
+    );
+    room.server.kill().await.unwrap();
+    room.with_db(|db| {
+        let sid = &room.sid;
+        assert!(
+            db.next_queued_session_turn_with_attachments(sid)
+                .unwrap()
+                .is_none()
+        );
+        for (mid, expected) in [(&unsure, "queued"), (&later, "idle")] {
+            db.change_queued_owner_turn_checked(
+                sid,
+                mid.strip_prefix("turn-").unwrap(),
+                None,
+                true,
+            )
+            .unwrap();
+            assert_eq!(db.get_session(sid).unwrap().status, expected);
+        }
+    });
+    room.release("finish");
+    room.start_again().await;
+    assert_eq!(room.delivery_state()["unsure"], 0);
+    assert_eq!(note(&room.root, "played").as_deref(), Some("x"));
+    room.stop().await;
 }

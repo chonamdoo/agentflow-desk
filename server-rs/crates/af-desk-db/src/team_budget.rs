@@ -184,9 +184,9 @@ fn person_waits_on_conn(conn: &Connection, session_id: &str) -> Result<bool, DbE
     Ok(conn.query_row(
         &format!(
             "SELECT EXISTS(SELECT 1 FROM turns t WHERE t.session_id = ?1 \
-               AND t.status = 'queued' AND t.held_state IS NULL AND {OWNER_TURN_SQL}) \
+               AND t.status = 'queued' AND t.held_state IS NULL AND t.delivery_state IS NULL AND {OWNER_TURN_SQL}) \
              OR EXISTS(SELECT 1 FROM queued_messages m WHERE m.session_id = ?1 \
-               AND m.held_state IS NULL AND COALESCE(\
+               AND m.held_state IS NULL AND m.delivery_state IS NULL AND COALESCE(\
                    (SELECT value FROM desk_flags \
                     WHERE key = 'queued_turn_prov:' || m.session_id || ':' || m.id), \
                    (SELECT value FROM desk_flags \

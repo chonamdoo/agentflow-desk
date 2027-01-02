@@ -1814,6 +1814,7 @@ pub struct Capabilities {
     pub usage_tokens: UsageTokenOverlap,
     pub live_todo_stream: StructuredProgressSupport,
     pub live_subagent_stream: StructuredProgressSupport,
+    pub deliver_now: bool,
     pub live_tool_approval: bool,
     pub auto_edit_tool_approval: bool,
     pub interactive_question: bool,

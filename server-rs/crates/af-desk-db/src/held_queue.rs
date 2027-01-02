@@ -140,6 +140,9 @@ pub(crate) fn has_runnable_queued_turn_on_conn(
     conn: &Connection,
     session_id: &str,
 ) -> Result<bool, DbError> {
+    if crate::write_sessions::mid_turn::has_unsure(conn, session_id)? {
+        return Ok(false);
+    }
     let first: Option<(String, i64)> = conn
         .query_row(
             "SELECT started_at, rowid FROM turns
@@ -1401,7 +1404,7 @@ impl DeskDb {
                     {
                         return Ok((PreStartTurnOutcome::BlockedByHeld, false));
                     }
-                    if session.status == "stopped" && !allow_archived_leftover {
+                    if !allow_archived_leftover && (session.status == "stopped" || crate::write_sessions::mid_turn::has_unsure(tx,session_id)?) {
                         return Ok((PreStartTurnOutcome::BlockedByHeld, false));
                     }
                     if has_earlier_held_item_for_turn_on_conn(tx, session_id, &started_at, rowid)? {
@@ -1552,7 +1555,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id FROM turns
-                 WHERE session_id = ?1 AND status = 'queued' AND held_state IS NULL
+                 WHERE session_id = ?1 AND status = 'queued' AND held_state IS NULL AND delivery_state IS NULL
                    AND COALESCE(kind, '') <> ?2
                  ORDER BY started_at ASC, rowid ASC",
             )?;
@@ -1596,8 +1599,8 @@ impl DeskDb {
                     let is_held: bool = tx.query_row(
                         "SELECT EXISTS (
                             SELECT 1 FROM turns
-                            WHERE session_id = ?1 AND id = ?2 AND status = 'queued' AND held_state = ?3
-                        )",
+                            WHERE session_id = ?1 AND id = ?2 AND status = 'queued' AND (held_state = ?3 OR delivery_state='unsure')
+                        ) OR EXISTS (SELECT 1 FROM queued_messages WHERE session_id=?1 AND id=?2 AND delivery_state='unsure')",
                         params![session_id, turn_id, HELD_STATE_HELD],
                         |r| r.get(0),
                     )?;

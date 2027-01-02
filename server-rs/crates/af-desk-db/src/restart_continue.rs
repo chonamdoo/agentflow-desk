@@ -544,9 +544,10 @@ fn is_line_waiting_on_conn(
         "SELECT EXISTS( \
              SELECT 1 FROM queued_messages \
              WHERE session_id = ?1 AND held_state IS NULL AND (?5 IS NULL OR created_at <= ?5) \
+               AND delivery_state IS NULL \
          ) OR EXISTS( \
              SELECT 1 FROM turns \
-             WHERE session_id = ?1 AND status = 'queued' AND held_state IS NULL \
+             WHERE session_id = ?1 AND status = 'queued' AND held_state IS NULL AND delivery_state IS NULL \
                AND COALESCE(kind, '') NOT IN (?2, ?3) AND (?5 IS NULL OR started_at <= ?5) \
                AND (?4 = 0 OR EXISTS( \
                    SELECT 1 FROM items \

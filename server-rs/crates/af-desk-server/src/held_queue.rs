@@ -57,7 +57,9 @@ pub fn shape_queued_message_json(msg: &QueuedMessageRecord, is_owner: bool) -> V
                 );
             }
         } else {
-            obj.remove("state");
+            if msg.state.as_deref() != Some("unsure") {
+                obj.remove("state");
+            }
             obj.remove("heldReason");
             obj.remove("held_reason");
         }
