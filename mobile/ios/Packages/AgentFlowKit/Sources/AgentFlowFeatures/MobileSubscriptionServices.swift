@@ -22,10 +22,7 @@ struct MobileSubscriptionServices: View {
                 Button {
                     onReport?()
                 } label: {
-                    HStack(spacing: AgentFlowSpace.u3) {
-                        Image(systemName: "chart.bar")
-                            .font(.system(size: AgentFlowComponentSize.iconMd))
-                            .frame(width: AgentFlowComponentSize.iconLg)
+                    HStack(spacing: AgentFlowSpace.u2) {
                         Text("사용량")
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -247,11 +244,7 @@ private struct SubscriptionRail: View {
         Button {
             onReport?()
         } label: {
-            HStack(spacing: AgentFlowSpace.u3) {
-                Image(systemName: "chart.bar")
-                    .font(.system(size: AgentFlowComponentSize.iconMd))
-                    .foregroundStyle(palette.fg3)
-                    .frame(width: AgentFlowComponentSize.iconLg)
+            HStack(spacing: AgentFlowSpace.u2) {
                 Text("사용량")
                     .font(AgentFlowFont.ui)
                     .foregroundStyle(palette.fg3)

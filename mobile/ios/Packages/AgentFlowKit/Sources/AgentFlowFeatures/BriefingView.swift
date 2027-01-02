@@ -6,6 +6,7 @@ public struct BriefingView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.isHostReachableOnline) private var isHostReachableOnline
     private let board: BoardStore
     private let orchestrator: OrchestratorStore
     private let bots: BotsStore?
@@ -145,6 +146,16 @@ public struct BriefingView: View {
         sheetCoordinator?.dismissSheet(id: id)
     }
 
+    static func canOpenProjectChooser(
+        isConnected: Bool,
+        hasProjectsStore: Bool,
+        hasSelectableProjects: Bool,
+        hasSelectedProject: Bool,
+        isHostReachableOnline: Bool
+    ) -> Bool {
+        isConnected && hasProjectsStore && (isHostReachableOnline || hasSelectableProjects || hasSelectedProject)
+    }
+
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let boardState = board.state
@@ -152,9 +163,7 @@ public struct BriefingView: View {
         let isConnected = connection.state.activeProfile != nil
         let isUnreachable = isConnected
             && !connection.state.requiresRepair
-            && connection.state.health == nil
-            && !connection.state.isCheckingHealth
-            && connection.state.errorMessage != nil
+            && (!isHostReachableOnline || connection.state.isHealthOffline)
         let topPill = HomeConnectionPillState.resolve(
             isConnected: isConnected,
             pendingConfirmations: boardState.titleCount,
@@ -212,7 +221,13 @@ public struct BriefingView: View {
                     quickAccessPresented = true
                 },
                 onTapPill: { handlePillAction(topPill.action) },
-                onChooseProject: isConnected && projects != nil ? {
+                onChooseProject: Self.canOpenProjectChooser(
+                    isConnected: isConnected,
+                    hasProjectsStore: projects != nil,
+                    hasSelectableProjects: !(projects?.state.projects.isEmpty ?? true),
+                    hasSelectedProject: state.selectedProjectId != nil,
+                    isHostReachableOnline: isHostReachableOnline
+                ) ? {
                     composerFocused = false
                     focusComposerAfterTargetDismiss = false
                     if openHomeSheet("home-choose-target") { choosingTarget = true }
@@ -227,7 +242,7 @@ public struct BriefingView: View {
                 HomeProjectRequestCardView(
                     state: state.projectRequestState,
                     onConfirmCandidate: { candidate in
-                        guard connection.state.canEditWorkspace, !estopActive else { return }
+                        guard connection.state.canEditWorkspaceOnline(isHostReachableOnline: isHostReachableOnline), !estopActive else { return }
                         orchestrator.send(.confirmProjectCandidate(candidate))
                     },
                     onDismiss: { orchestrator.send(.dismissProjectRequestCard) },
@@ -286,6 +301,7 @@ public struct BriefingView: View {
                             target(project)
                             focusComposerAfterTargetDismiss = project == nil
                         }
+                        .environment(\.isHostReachableOnline, isHostReachableOnline)
                     }
                 }
 
@@ -872,7 +888,13 @@ public struct BriefingView: View {
             applyStarterDraft(prompt)
         case .openProjectPicker:
             composerFocused = false
-            if connection.state.activeProfile != nil, projects != nil {
+            if Self.canOpenProjectChooser(
+                isConnected: connection.state.activeProfile != nil,
+                hasProjectsStore: projects != nil,
+                hasSelectableProjects: !(projects?.state.projects.isEmpty ?? true),
+                hasSelectedProject: orchestrator.state.selectedProjectId != nil,
+                isHostReachableOnline: isHostReachableOnline
+            ) {
                 focusComposerAfterTargetDismiss = false
                 if openHomeSheet("home-choose-target") { choosingTarget = true }
             } else if connection.state.activeProfile == nil {
@@ -899,7 +921,13 @@ public struct BriefingView: View {
             composerFocused = false
             onOpenBots()
         case .chooseProject:
-            guard projects != nil, connection.state.activeProfile != nil, !orchestrator.state.isSending else { return }
+            guard Self.canOpenProjectChooser(
+                isConnected: connection.state.activeProfile != nil,
+                hasProjectsStore: projects != nil,
+                hasSelectableProjects: !(projects?.state.projects.isEmpty ?? true),
+                hasSelectedProject: orchestrator.state.selectedProjectId != nil,
+                isHostReachableOnline: isHostReachableOnline
+            ), !orchestrator.state.isSending else { return }
             composerFocused = false
             focusComposerAfterTargetDismiss = false
             if openHomeSheet("home-choose-target") { choosingTarget = true }

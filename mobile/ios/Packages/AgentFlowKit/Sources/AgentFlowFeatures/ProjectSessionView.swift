@@ -4062,66 +4062,48 @@ public struct ProjectSessionView: View {
         if writable || canOpenSideChat || canTellPm {
             Section("이어서 하기") {
                 if writable {
-                    Button {
+                    Button("이 답변으로 이어 묻기") {
                         insertSelectedQuote(phraseOrFull)
-                    } label: {
-                        Label("이 답변으로 이어 묻기", systemImage: "text.quote")
                     }
                     .disabled(phraseOrFull.isEmpty)
                 }
                 if canOpenSideChat {
-                    Button {
+                    Button("사이드 채팅에서 질문") {
                         openSideChat(turnId: message.turnId, quote: phraseOrFull)
-                    } label: {
-                        Label("사이드 채팅에서 질문", systemImage: "arrow.branch")
                     }
                 } else if session?.isSideChat != true,
                           projectsStore?.state.serverCapabilities.supportsSideChat == true,
                           let reason = Self.sideChatReadOnlyBlockReason(session: session, providers: providers) {
-                    Button {} label: {
-                        Label("사이드 채팅에서 질문 · \(reason)", systemImage: "arrow.branch")
-                    }
-                    .disabled(true)
+                    Button("사이드 채팅에서 질문 · \(reason)") {}
+                        .disabled(true)
                 }
                 if let resolvedProjectId = sessionProjectId, canTellPm {
-                    Button {
+                    Button("PM에 전달") {
                         forwardAnswerToPm(projectId: resolvedProjectId, answer: trimmedAnswer)
-                    } label: {
-                        Label("PM에 전달", systemImage: "paperplane")
                     }
                     .disabled(trimmedAnswer.isEmpty)
                 }
             }
         }
         Section("복사하기") {
-            Button {
+            Button("선택 영역 복사") {
                 if let activeSelection, !activeSelection.isEmpty {
                     copyAndToast(activeSelection)
                 }
-            } label: {
-                Label("선택 영역 복사", systemImage: "selection.pin.in.out")
             }
             .disabled(activeSelection?.isEmpty != false)
-            Button {
+            Button("답변 복사") {
                 copyAndToast(message.content)
-            } label: {
-                Label("답변 복사", systemImage: "doc.on.doc")
             }
             .disabled(trimmedAnswer.isEmpty)
-            Button {
+            Button("대화 전체 · Markdown") {
                 copyAndToast(sessionTranscriptMarkdown())
-            } label: {
-                Label("대화 전체 · Markdown", systemImage: "doc.text")
             }
-            Button {
+            Button("답변 JSON 복사") {
                 copyAndToast(sessionMessageJSON(message))
-            } label: {
-                Label("답변 JSON 복사", systemImage: "curlybraces")
             }
-            Button {
+            Button("세션 ID 복사") {
                 copyAndToast(sessionId)
-            } label: {
-                Label("세션 ID 복사", systemImage: "number")
             }
         }
     }

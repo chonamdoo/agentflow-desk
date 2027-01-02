@@ -82,6 +82,11 @@ public final class AppRouter {
     public var botsPath: [AppRoute] = [] {
         didSet { if selectedTab == .bots && oldValue != botsPath { presentationID = UUID() } }
     }
+
+    package func startWithoutProject() {
+        homePath = []
+        selectedTab = .home
+    }
     public var pendingScheduleRoutineId: String?
     public let sheetCoordinator = NaraSheetCoordinator()
     private var hostStartupRestoreStates: [String: HostStartupRestoreState] = [:]

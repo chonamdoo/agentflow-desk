@@ -1748,11 +1748,18 @@ public struct BotLiveRunView: View {
         }
         .onChange(of: requiresRepair) { _, revoked in
             guard revoked else { return }
+            pauseConfirmPresented = false
+            deleteAlertPresented = false
             composerQuotesByBotId.removeAll()
             clearLastSubmission()
             pendingSentBotQuotesByBotId.removeAll()
             activeBotSelectionByMessageId.removeAll()
             keyboardBotMenuMessageId = nil
+        }
+        .onChange(of: Self.shouldDismissPendingBotAlerts(scope: sessionScope, estopActive: estopActive, requiresRepair: requiresRepair)) { _, shouldDismiss in
+            guard shouldDismiss else { return }
+            pauseConfirmPresented = false
+            deleteAlertPresented = false
         }
         .onChange(of: draft) { _, updated in
             guard syncedDraftBotId == botId else { return }
@@ -2525,42 +2532,32 @@ public struct BotLiveRunView: View {
         let phraseOrFull = (activeSelection?.isEmpty == false) ? (activeSelection ?? trimmedAnswer) : trimmedAnswer
         if canCompose {
             Section("이어서 하기") {
-                Button {
+                Button("이 답변으로 이어 묻기") {
                     insertBotSelectedQuote(phraseOrFull)
-                } label: {
-                    Label("이 답변으로 이어 묻기", systemImage: "text.quote")
                 }
                 .disabled(phraseOrFull.isEmpty)
             }
         }
         Section("복사하기") {
-            Button {
+            Button("선택 영역 복사") {
                 if let activeSelection, !activeSelection.isEmpty {
                     copyBotText(activeSelection)
                 }
-            } label: {
-                Label("선택 영역 복사", systemImage: "selection.pin.in.out")
             }
             .disabled(activeSelection?.isEmpty != false)
-            Button {
+            Button("답변 복사") {
                 copyBotText(message.content)
-            } label: {
-                Label("답변 복사", systemImage: "doc.on.doc")
             }
             .disabled(trimmedAnswer.isEmpty)
         }
         Section("봇") {
             if botSummary != nil {
-                Button {
+                Button("봇 설정 열기") {
                     showsBotSettings = true
-                } label: {
-                    Label("봇 설정 열기", systemImage: "gearshape")
                 }
             }
-            Button {
+            Button("봇 ID 복사") {
                 copyBotText(botId)
-            } label: {
-                Label("봇 ID 복사", systemImage: "number")
             }
         }
     }
@@ -2616,6 +2613,12 @@ public struct BotLiveRunView: View {
                                 reason: "보기 전용으로 연결된 기기에서는 이 봇을 멈추거나 삭제할 수 없어요.",
                                 tone: .neutral
                             )
+                        } else if requiresRepair {
+                            NaraNote(
+                                message: NaraCopy.connectionExpired,
+                                reason: "연결 인증을 다시 확인한 뒤 이 봇을 제어할 수 있어요.",
+                                tone: .failed
+                            )
                         }
                         Text("이 봇의 새 요청만 제어합니다. 이미 시작한 실행과 다른 봇·일정은 그대로 유지됩니다.")
                             .font(AgentFlowFont.xxxs)
@@ -2650,6 +2653,14 @@ public struct BotLiveRunView: View {
             .alert(UserFacingCopy.pauseThisBotLabel, isPresented: $pauseConfirmPresented) {
                 Button("취소", role: .cancel) {}
                 Button(UserFacingCopy.pauseThisBotConfirmAction) {
+                    guard Self.canMutateBotControl(
+                        scope: sessionScope,
+                        estopActive: estopActive,
+                        requiresRepair: requiresRepair
+                    ) else {
+                        pauseConfirmPresented = false
+                        return
+                    }
                     onToggleBotState?(false)
                 }
                 .accessibilityIdentifier("bot-pause-confirm-button")
@@ -2657,7 +2668,12 @@ public struct BotLiveRunView: View {
                 Text(UserFacingCopy.pauseThisBotScopeNotice(botName: botName))
             }
             .alert(UserFacingCopy.deleteBotConfirmTitle, isPresented: $deleteAlertPresented) {
-                Button("삭제") {
+                Button("삭제", role: .destructive) {
+                    guard MobileBotActionGate.canDeleteBot(scope: sessionScope, estopActive: estopActive)
+                        && !requiresRepair else {
+                        deleteAlertPresented = false
+                        return
+                    }
                     onDeleteBot?()
                 }
                 Button("취소", role: .cancel) {}
@@ -2667,11 +2683,33 @@ public struct BotLiveRunView: View {
         }
     }
 
+    package nonisolated static func canMutateBotControl(
+        scope: MobileScope?,
+        estopActive: Bool,
+        requiresRepair: Bool
+    ) -> Bool {
+        MobileBotActionGate.canToggleBotState(scope: scope, estopActive: estopActive) && !requiresRepair
+    }
+
+    package nonisolated static func shouldDismissPendingBotAlerts(
+        scope: MobileScope?,
+        estopActive: Bool,
+        requiresRepair: Bool
+    ) -> Bool {
+        !canMutateBotControl(scope: scope, estopActive: estopActive, requiresRepair: requiresRepair)
+    }
+
     @ViewBuilder
     private func botStateControlSection(_ botSummary: BotSummary, palette: AgentFlowPalette) -> some View {
         let isPaused = botSummary.state == .paused
-        let canToggle = MobileBotActionGate.canToggleBotState(scope: sessionScope, estopActive: estopActive)
-        let canDelete = MobileBotActionGate.canDeleteBot(scope: sessionScope, estopActive: estopActive) && onDeleteBot != nil
+        let canToggle = Self.canMutateBotControl(
+            scope: sessionScope,
+            estopActive: estopActive,
+            requiresRepair: requiresRepair
+        )
+        let canDelete = MobileBotActionGate.canDeleteBot(scope: sessionScope, estopActive: estopActive)
+            && !requiresRepair
+            && onDeleteBot != nil
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             if let botToggleError {
                 RefusalNoticeBanner(title: "봇 상태를 바꾸지 못했습니다", detail: botToggleError)

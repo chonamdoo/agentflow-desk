@@ -217,6 +217,7 @@ struct SettingsPrivacyView: View {
                 Text("이 앱과 서버에는 외부 통계 수집·발송 기능이 없습니다. 토큰과 비용은 사용량 화면에서 로컬 기록만 확인합니다.")
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
                 Button("사용량 보기") {
                     router.isUsagePresented = true
                 }
@@ -230,6 +231,7 @@ struct SettingsPrivacyView: View {
                 Text("대화 본문과 계정 정보, 비밀 값은 제외합니다. 복사하기 전에는 외부로 나가지 않습니다.")
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: AgentFlowSpace.u2) {
                     Button(previewOpen ? "닫기" : "미리보기") {
                         copyFeedback = nil
@@ -272,6 +274,7 @@ struct SettingsPrivacyView: View {
                     Text(copyFeedback)
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.done)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -288,18 +291,36 @@ struct SettingsPrivacyView: View {
                 if permissionsExpanded {
                     ForEach(rows) { row in
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                            HStack {
-                                Text(row.label)
-                                    .font(AgentFlowFont.ui.weight(.medium))
-                                    .foregroundStyle(palette.fg)
-                                Spacer()
-                                Text(row.state.labelKo)
-                                    .font(AgentFlowFont.xxs)
-                                    .foregroundStyle(statusColor(row.state, palette: palette))
+                            ViewThatFits(in: .horizontal) {
+                                HStack(spacing: AgentFlowSpace.u2) {
+                                    Text(row.label)
+                                        .font(AgentFlowFont.ui.weight(.medium))
+                                        .foregroundStyle(palette.fg)
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                    Spacer(minLength: AgentFlowSpace.u2)
+                                    Text(row.state.labelKo)
+                                        .font(AgentFlowFont.xxs)
+                                        .foregroundStyle(statusColor(row.state, palette: palette))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                                    Text(row.label)
+                                        .font(AgentFlowFont.ui.weight(.medium))
+                                        .foregroundStyle(palette.fg)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Text(row.state.labelKo)
+                                        .font(AgentFlowFont.xxs)
+                                        .foregroundStyle(statusColor(row.state, palette: palette))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             }
                             Text(row.detail)
                                 .font(AgentFlowFont.xxs)
                                 .foregroundStyle(palette.fg3)
+                                .fixedSize(horizontal: false, vertical: true)
                             if row.canOpenAppSettings {
                                 Button("설정 열기") {
                                     #if os(iOS) && canImport(UIKit)
@@ -328,6 +349,7 @@ struct SettingsPrivacyView: View {
                 Text("검색은 연결된 서버의 대화 기록에서만 수행합니다. 현재 서버는 기기별 색인 끄기 설정을 제공하지 않습니다.")
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .task(id: PrivacySettingsModel.shouldRefreshPermissions(permissionsExpanded: permissionsExpanded, previewOpen: previewOpen)) {

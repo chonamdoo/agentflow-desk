@@ -987,6 +987,211 @@ final class ProjectsBotsRoomsRealServerTests: XCTestCase {
             )
             XCTAssertFalse(AccountManagementPolicy.canAddAccount(localCliSlice, multiAccountLoginAvailable: true))
 
+            let liveSessionDetail = try await repo.fetchSessionDetail(sessionId: sessionId1)
+            XCTAssertEqual(liveSessionDetail.session.id, sessionId1)
+            XCTAssertTrue(liveSessionDetail.activityCards.isEmpty)
+
+            let rawActivityCard = SessionActivityCard(
+                id: "b3-raw-1",
+                kind: .command,
+                title: "echo api_key=docs-example-value",
+                detail: #"password="correct horse battery""#
+            )
+            XCTAssertFalse(rawActivityCard.hasRedaction)
+            XCTAssertEqual(rawActivityCard.title, "echo api_key=docs-example-value")
+            XCTAssertEqual(rawActivityCard.detail, #"password="correct horse battery""#)
+
+            let redactedActivityCard = SessionActivityCard(
+                id: "b3-redacted-1",
+                kind: .fileChange,
+                title: "Sources/App.swift",
+                detail: "token=[REDACTED sha256:0123456789ab]"
+            )
+            XCTAssertTrue(redactedActivityCard.hasRedaction)
+            XCTAssertEqual(redactedActivityCard.detail, "token=[REDACTED sha256:0123456789ab]")
+
+            let privacyRows = PrivacySettingsModel.buildPermissionRows(
+                notifications: .granted,
+                microphone: .denied,
+                camera: .prompt,
+                canOpenAppSettings: true
+            )
+            XCTAssertEqual(privacyRows.count, 7)
+            XCTAssertTrue(privacyRows.first(where: { $0.id == "notifications" })?.canOpenAppSettings == true)
+            XCTAssertFalse(privacyRows.first(where: { $0.id == "host_accessibility" })?.canOpenAppSettings == true)
+            let privacyPreview = PrivacySettingsModel.buildRedactedDiagnosticsPreview(
+                connected: true,
+                scopeRawValue: phone.profile.scope.rawValue,
+                permissions: privacyRows
+            )
+            XCTAssertTrue(privacyPreview.contains("\"redacted\" : true"))
+            XCTAssertTrue(privacyPreview.contains("\"autoSent\" : false"))
+            XCTAssertTrue(PrivacySettingsModel.shouldRefreshPermissions(permissionsExpanded: true, previewOpen: false))
+            XCTAssertFalse(PrivacySettingsModel.shouldRefreshPermissions(permissionsExpanded: false, previewOpen: false))
+
+            XCTAssertEqual(
+                FirstProjectEmptyGuideCopy.subtitle(requiresRepair: false, isOffline: false, isReadonly: false),
+                "프로젝트마다 대화와 작업이 따로 모여요."
+            )
+            XCTAssertEqual(
+                FirstProjectEmptyGuideCopy.subtitle(requiresRepair: true, isOffline: false, isReadonly: false),
+                "연결을 다시 확인하면 첫 프로젝트를 추가할 수 있어요."
+            )
+            XCTAssertEqual(
+                FirstProjectEmptyGuideCopy.subtitle(requiresRepair: false, isOffline: true, isReadonly: false),
+                "컴퓨터가 연결되면 첫 프로젝트를 추가할 수 있어요."
+            )
+            XCTAssertEqual(
+                FirstProjectEmptyGuideCopy.subtitle(requiresRepair: false, isOffline: false, isReadonly: true),
+                "보기만 권한에서는 프로젝트를 추가할 수 없어요."
+            )
+            XCTAssertTrue(FirstProjectEmptyGuideCopy.canShowActions(canEditWorkspace: true, isLoading: false))
+            XCTAssertFalse(FirstProjectEmptyGuideCopy.canShowActions(canEditWorkspace: false, isLoading: false))
+            XCTAssertFalse(FirstProjectEmptyGuideCopy.canShowActions(canEditWorkspace: true, isLoading: true))
+            XCTAssertFalse(FirstProjectEmptyGuideCopy.canShowActions(canEditWorkspace: true, isLoading: false, isOffline: true))
+            XCTAssertFalse(FirstProjectEmptyGuideCopy.canShowActions(canEditWorkspace: true, isLoading: false, isOffline: false, hasProjectsStore: false))
+            let healthyConn = ConnectionState(
+                profiles: [phone.profile],
+                activeProfileId: phone.profile.id,
+                health: ServerHealth(ok: true, name: "Live", version: "1.0.0", uptimeSec: 1)
+            )
+            XCTAssertFalse(healthyConn.isHealthOffline)
+            XCTAssertTrue(healthyConn.canEditWorkspace)
+            XCTAssertTrue(healthyConn.canEditWorkspaceOnline(isHostReachableOnline: true))
+            XCTAssertFalse(healthyConn.canEditWorkspaceOnline(isHostReachableOnline: false))
+            XCTAssertFalse(
+                ProjectChooser.canAddProject(
+                    connectionState: healthyConn,
+                    isHostReachableOnline: false,
+                    isLoading: false
+                )
+            )
+            XCTAssertTrue(
+                ProjectChooser.canAddProject(
+                    connectionState: healthyConn,
+                    isHostReachableOnline: true,
+                    isLoading: false
+                )
+            )
+            XCTAssertFalse(
+                AddProjectForm.canSubmitProjectAdd(
+                    connectionState: healthyConn,
+                    isHostReachableOnline: false
+                )
+            )
+            XCTAssertTrue(
+                AddProjectForm.canSubmitProjectAdd(
+                    connectionState: healthyConn,
+                    isHostReachableOnline: true
+                )
+            )
+            XCTAssertFalse(
+                BriefingView.canOpenProjectChooser(
+                    isConnected: true,
+                    hasProjectsStore: true,
+                    hasSelectableProjects: false,
+                    hasSelectedProject: false,
+                    isHostReachableOnline: false
+                )
+            )
+            XCTAssertTrue(
+                BriefingView.canOpenProjectChooser(
+                    isConnected: true,
+                    hasProjectsStore: true,
+                    hasSelectableProjects: true,
+                    hasSelectedProject: false,
+                    isHostReachableOnline: false
+                )
+            )
+            XCTAssertFalse(FirstProjectEmptyGuideCopy.isOffline(connectionState: healthyConn, isHostReachableOnline: true))
+            XCTAssertTrue(FirstProjectEmptyGuideCopy.isOffline(connectionState: healthyConn, isHostReachableOnline: false))
+
+            let navRouter = AppRouter()
+            navRouter.homePath = [
+                .projectSession(
+                    projectId: projectId,
+                    sessionId: sessionId1,
+                    projectName: "Nara 3564",
+                    initialTitle: "승인 대기 대화"
+                )
+            ]
+            navRouter.selectedTab = .projects
+            navRouter.startWithoutProject()
+            XCTAssertEqual(navRouter.selectedTab, .home)
+            XCTAssertTrue(navRouter.homePath.isEmpty)
+
+            XCTAssertTrue(BotLiveRunView.canMutateBotControl(scope: .standard, estopActive: false, requiresRepair: false))
+            XCTAssertFalse(BotLiveRunView.canMutateBotControl(scope: .readonly, estopActive: false, requiresRepair: false))
+            XCTAssertFalse(BotLiveRunView.canMutateBotControl(scope: .standard, estopActive: true, requiresRepair: false))
+            XCTAssertFalse(BotLiveRunView.canMutateBotControl(scope: .standard, estopActive: false, requiresRepair: true))
+            XCTAssertFalse(BotLiveRunView.shouldDismissPendingBotAlerts(scope: .standard, estopActive: false, requiresRepair: false))
+            XCTAssertTrue(BotLiveRunView.shouldDismissPendingBotAlerts(scope: .standard, estopActive: false, requiresRepair: true))
+            XCTAssertTrue(BotLiveRunView.shouldDismissPendingBotAlerts(scope: .readonly, estopActive: false, requiresRepair: false))
+            XCTAssertTrue(BotLiveRunView.shouldDismissPendingBotAlerts(scope: .standard, estopActive: true, requiresRepair: false))
+
+            let permBotId = try await desk.makeBot("b3-perm-bot")
+            let roPermPhone = try await desk.pair(.readonly)
+            let roPermRepo = roPermPhone.repository()
+            let spoofRoPhone = try await desk.pair(.readonly, shownAs: .standard)
+            let spoofRoRepo = spoofRoPhone.repository()
+            let revokedPermRepo = revokedPhone.repository()
+
+            do {
+                _ = try await roPermRepo.toggleBotState(botId: permBotId, active: false)
+                XCTFail("Expected readonly local refusal for toggleBotState")
+            } catch DomainError.serverRefused(let code, _) {
+                XCTAssertEqual(code, "mobile_readonly")
+            }
+            do {
+                _ = try await spoofRoRepo.toggleBotState(botId: permBotId, active: false)
+                XCTFail("Expected real server 403 for spoofed readonly toggleBotState")
+            } catch DomainError.actionForbiddenOnMobile {
+            } catch DomainError.serverRefused(let code, _) {
+                XCTAssertTrue(["403", "forbidden", "mobile_readonly", "readonly_forbidden"].contains(code.lowercased()), "unexpected code: \(code)")
+            }
+            do {
+                try await spoofRoRepo.deleteBot(botId: permBotId)
+                XCTFail("Expected real server 403 for spoofed readonly deleteBot")
+            } catch DomainError.actionForbiddenOnMobile {
+            } catch DomainError.serverRefused(let code, _) {
+                XCTAssertTrue(["403", "forbidden", "mobile_readonly", "readonly_forbidden"].contains(code.lowercased()), "unexpected code: \(code)")
+            }
+            do {
+                _ = try await revokedPermRepo.toggleBotState(botId: permBotId, active: false)
+                XCTFail("Expected real server 401 for revoked token toggleBotState")
+            } catch DomainError.unauthorized {
+            }
+            do {
+                try await revokedPermRepo.deleteBot(botId: permBotId)
+                XCTFail("Expected real server 401 for revoked token deleteBot")
+            } catch DomainError.unauthorized {
+            }
+            let pausedBot = try await repo.toggleBotState(botId: permBotId, active: false)
+            XCTAssertEqual(pausedBot.state, .paused)
+            let resumedBot = try await repo.toggleBotState(botId: permBotId, active: true)
+            XCTAssertNotEqual(resumedBot.state, .paused)
+            try await repo.deleteBot(botId: permBotId)
+
+            let permProjectDir = desk.homeDir.appendingPathComponent("proj-b3-perm", isDirectory: true)
+            try FileManager.default.createDirectory(at: permProjectDir, withIntermediateDirectories: true)
+            let rawSpoofRoToken = await spoofRoPhone.profiles.bearerToken(for: spoofRoPhone.profile.id)
+            let spoofRoToken = try XCTUnwrap(rawSpoofRoToken)
+            func postProjectStatus(token: String, name: String, path: String) async throws -> Int {
+                var req = URLRequest(url: try XCTUnwrap(URL(string: desk.baseURL.absoluteString + "/api/projects")))
+                req.httpMethod = "POST"
+                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = try JSONSerialization.data(withJSONObject: ["name": name, "path": path])
+                let (_, resp) = try await URLSession.shared.data(for: req)
+                return (resp as? HTTPURLResponse)?.statusCode ?? 0
+            }
+            let roProjStatus = try await postProjectStatus(token: spoofRoToken, name: "RO Blocked", path: permProjectDir.path)
+            XCTAssertEqual(roProjStatus, 403)
+            let revokedProjStatus = try await postProjectStatus(token: revokedToken, name: "Revoked Blocked", path: permProjectDir.path)
+            XCTAssertEqual(revokedProjStatus, 401)
+            let stdProjStatus = try await postProjectStatus(token: standardToken, name: "Std Added", path: permProjectDir.path)
+            XCTAssertTrue((200..<300).contains(stdProjStatus), "Expected 2xx project create, got \(stdProjStatus)")
+
             _ = try await repo.engageEstop(reason: "ios-3564-test")
             let estop = try await repo.fetchEstopState()
             XCTAssertTrue(estop.active)
@@ -1031,6 +1236,25 @@ final class ProjectsBotsRoomsRealServerTests: XCTestCase {
                         isOnline: true,
                         connectionState: offlineState
                     )
+                )
+                XCTAssertNil(offlineState.health)
+                XCTAssertTrue(offlineState.isHealthOffline)
+                XCTAssertFalse(offlineState.canEditWorkspace)
+                XCTAssertTrue(FirstProjectEmptyGuideCopy.isOffline(connectionState: offlineState))
+                XCTAssertFalse(
+                    FirstProjectEmptyGuideCopy.canShowActions(
+                        canEditWorkspace: offlineState.canEditWorkspace,
+                        isLoading: false,
+                        isOffline: FirstProjectEmptyGuideCopy.isOffline(connectionState: offlineState)
+                    )
+                )
+                XCTAssertEqual(
+                    FirstProjectEmptyGuideCopy.subtitle(
+                        requiresRepair: offlineState.requiresRepair,
+                        isOffline: FirstProjectEmptyGuideCopy.isOffline(connectionState: offlineState),
+                        isReadonly: false
+                    ),
+                    "컴퓨터가 연결되면 첫 프로젝트를 추가할 수 있어요."
                 )
             }
             try await offlineProfiles.deleteProfile(id: stoppedProfile.id)

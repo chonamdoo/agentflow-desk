@@ -176,8 +176,8 @@ final class IosCloseoutParityTests: XCTestCase {
                 "toolKind": "command",
                 "toolName": "Bash",
                 "title": "Run auth check",
-                "command": "curl -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9abc'",
-                "output": { "text": "{\\"api_key\\":\\"supersecretvalue123\\"}" },
+                "command": "echo api_key=docs-example-value",
+                "output": { "text": "{\\"label\\":\\"normal-output\\"}" },
                 "status": "failed",
                 "exitCode": 1
               }
@@ -221,35 +221,63 @@ final class IosCloseoutParityTests: XCTestCase {
 
         let cmd = resolved.activityCards[0]
         XCTAssertEqual(cmd.kind, .command)
-        XCTAssertTrue(cmd.hasRedaction)
-        XCTAssertFalse(cmd.title.contains("eyJhbGciOiJIUzI1NiJ9abc"))
-        XCTAssertTrue(cmd.detail?.contains("[REDACTED]") == true)
-        XCTAssertFalse(cmd.detail?.contains("supersecretvalue123") == true)
+        XCTAssertFalse(cmd.hasRedaction)
+        XCTAssertEqual(cmd.title, "echo api_key=docs-example-value")
+        XCTAssertEqual(cmd.detail, #"{"label":"normal-output"}"#)
 
         let edit = resolved.activityCards[1]
         XCTAssertEqual(edit.kind, .fileChange)
         XCTAssertEqual(edit.title, "Sources/App.swift")
         XCTAssertTrue(edit.hasRedaction)
+        XCTAssertTrue(edit.detail?.contains("[REDACTED sha256:0123456789ab]") == true)
 
         let mcp = resolved.activityCards[2]
         XCTAssertEqual(mcp.kind, .toolCall)
         XCTAssertEqual(mcp.title, "afdesk_side_chat.deliver_to_parent")
         XCTAssertTrue(mcp.detail?.contains("줄 섬") == true)
-    }
 
-    func testSecretRedactionMaskMasksSpacedAndTruncatedSecrets() {
-        let spaced = SecretRedactionMask.mask(#"password="correct horse battery""#)
-        XCTAssertTrue(spaced.containsRedaction)
-        XCTAssertEqual(spaced.text, #"password="[REDACTED]""#)
-
-        let truncated = SecretRedactionMask.mask(#"api_key="supersecret_trunc"#)
-        XCTAssertTrue(truncated.containsRedaction)
-        XCTAssertEqual(truncated.text, #"api_key="[REDACTED]"#)
+        let unredactedSamples = [
+            #"password="correct horse battery""#,
+            #"api_key="docs_example_trunc"#,
+            "Authorization: Bearer example_docs_token_12345",
+            "sk-example_docs_token_123456"
+        ]
+        for sample in unredactedSamples {
+            let card = SessionActivityCard(
+                id: "sample-\(sample.count)",
+                kind: .command,
+                title: sample,
+                detail: sample
+            )
+            XCTAssertFalse(card.hasRedaction)
+            XCTAssertEqual(card.title, sample)
+            XCTAssertEqual(card.detail, sample)
+        }
 
         let serverMarker = #"api_key=[REDACTED sha256:0123456789ab]"#
-        let preserved = SecretRedactionMask.mask(serverMarker)
-        XCTAssertTrue(preserved.containsRedaction)
-        XCTAssertEqual(preserved.text, serverMarker)
+        let markerCard = SessionActivityCard(
+            id: "marker-1",
+            kind: .fileChange,
+            title: "Sources/Config.swift",
+            detail: serverMarker
+        )
+        XCTAssertTrue(markerCard.hasRedaction)
+        XCTAssertEqual(markerCard.detail, serverMarker)
+        XCTAssertTrue(SecretRedactionMask.containsMarker("[REDACTED]"))
+        XCTAssertTrue(SecretRedactionMask.containsMarker("<redacted>"))
+        XCTAssertTrue(SecretRedactionMask.containsMarker(serverMarker))
+        XCTAssertFalse(SecretRedactionMask.containsMarker("echo api_key=docs-example-value"))
+
+        let serverFlagCard = SessionActivityCard(
+            id: "flag-1",
+            kind: .command,
+            title: "echo normal",
+            detail: "ok",
+            hasRedaction: true
+        )
+        XCTAssertTrue(serverFlagCard.hasRedaction)
+        XCTAssertEqual(serverFlagCard.title, "echo normal")
+        XCTAssertEqual(serverFlagCard.detail, "ok")
     }
 
     func testRedactionPreventsHexSuffixAndFreeformScopeTargetBypass() throws {

@@ -788,11 +788,6 @@ struct NaraPinnedConversationsSection: View {
                                 onOpen(entry.session, entry.project)
                             } label: {
                                 HStack(spacing: AgentFlowSpace.u2) {
-                                    Image(systemName: "pin.fill")
-                                        .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
-                                        .frame(width: AgentFlowComponentSize.iconLg)
-                                        .foregroundStyle(palette.fg2)
-                                        .accessibilityLabel("고정됨")
                                     VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                                         Text(ProjectSessionProjection.displayTitle(for: entry.session))
                                             .font(AgentFlowFont.ui.weight(.medium))
@@ -992,8 +987,16 @@ extension ConnectionState {
         return Container.shared.liveRepository().workspace(for: activeProfile)
     }
 
+    package var isHealthOffline: Bool {
+        health?.ok == false || (health == nil && !isCheckingHealth && errorMessage != nil)
+    }
+
     var canEditWorkspace: Bool {
-        activeProfile?.scope == .standard && !requiresRepair && health?.ok != false
+        activeProfile?.scope == .standard && !requiresRepair && !isHealthOffline
+    }
+
+    package func canEditWorkspaceOnline(isHostReachableOnline: Bool) -> Bool {
+        canEditWorkspace && isHostReachableOnline
     }
 }
 
@@ -1079,6 +1082,7 @@ struct WorkspaceSearchField: View {
 struct ProjectChooser: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.isHostReachableOnline) private var isHostReachableOnline
     let store: ProjectsStore
     let connection: ConnectionStore
     let selected: String?
@@ -1111,10 +1115,23 @@ struct ProjectChooser: View {
         _adding = State(initialValue: initialAdding)
     }
 
+    static func canAddProject(
+        connectionState: ConnectionState,
+        isHostReachableOnline: Bool,
+        isLoading: Bool
+    ) -> Bool {
+        connectionState.canEditWorkspaceOnline(isHostReachableOnline: isHostReachableOnline) && !isLoading
+    }
+
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: scheme)
         let matches = ProjectDirectory.matches(store.state.projects, query: query)
         let searching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let canAddProject = Self.canAddProject(
+            connectionState: connection.state,
+            isHostReachableOnline: isHostReachableOnline,
+            isLoading: store.state.isLoading
+        )
         NaraSheet(
             title: adding ? "프로젝트 추가" : (home ? "받는 곳" : "프로젝트 선택"),
             onClose: {
@@ -1125,8 +1142,15 @@ struct ProjectChooser: View {
                     dismiss()
                 }
             },
-            footerTitle: (!adding && connection.state.canEditWorkspace && !store.state.isLoading) ? "프로젝트 추가" : nil,
-            onFooterAction: (!adding && connection.state.canEditWorkspace && !store.state.isLoading) ? { adding = true } : nil
+            footerTitle: (!adding && canAddProject) ? "프로젝트 추가" : nil,
+            onFooterAction: (!adding && canAddProject) ? {
+                guard Self.canAddProject(
+                    connectionState: connection.state,
+                    isHostReachableOnline: isHostReachableOnline,
+                    isLoading: store.state.isLoading
+                ) else { return }
+                adding = true
+            } : nil
         ) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                 if adding {
@@ -1137,6 +1161,7 @@ struct ProjectChooser: View {
                         onOpen: { id in openProject(id) },
                         onBusyChange: { addingBusy = $0 }
                     )
+                    .environment(\.isHostReachableOnline, isHostReachableOnline)
                 } else {
                     WorkspaceSearchField(text: $query, prompt: "프로젝트 검색") {
                         if matches.count == 1 { select(matches.first) }
@@ -1264,6 +1289,7 @@ struct AddProjectForm: View {
     }
 
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.isHostReachableOnline) private var isHostReachableOnline
     let store: ProjectsStore
     let connection: ConnectionStore
     let onRefresh: () -> Void
@@ -1305,6 +1331,28 @@ struct AddProjectForm: View {
     @State private var existingProject: ProjectSummary?
     @FocusState private var focusedField: AddProjectFocus?
 
+    static func canSubmitProjectAdd(
+        connectionState: ConnectionState,
+        isHostReachableOnline: Bool,
+        busy: Bool = false,
+        hasCreated: Bool = false
+    ) -> Bool {
+        !busy && !hasCreated && connectionState.canEditWorkspaceOnline(isHostReachableOnline: isHostReachableOnline)
+    }
+
+    private var canEditOnline: Bool {
+        connection.state.canEditWorkspaceOnline(isHostReachableOnline: isHostReachableOnline)
+    }
+
+    private var canSubmit: Bool {
+        Self.canSubmitProjectAdd(
+            connectionState: connection.state,
+            isHostReachableOnline: isHostReachableOnline,
+            busy: busy,
+            hasCreated: created != nil
+        )
+    }
+
     private var busy: Bool { activeAction != nil }
     private var isInputLocked: Bool { busy || created != nil }
     private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -1333,7 +1381,7 @@ struct AddProjectForm: View {
             if connection.state.requiresRepair {
                 NaraNote(message: NaraCopy.connectionExpired, tone: .failed)
                     .accessibilityIdentifier("add-project-expired-note")
-            } else if !connection.state.canEditWorkspace {
+            } else if !canEditOnline {
                 InlineNotice(
                     tone: .needs,
                     icon: "exclamationmark.triangle",
@@ -1401,7 +1449,7 @@ struct AddProjectForm: View {
                         .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(AchromaticPrimaryButtonStyle())
-                    .disabled(busy || !connection.state.canEditWorkspace || trimmedName.isEmpty)
+                    .disabled(!canSubmit || trimmedName.isEmpty)
                     .accessibilityIdentifier("empty-project-create-button")
                 } else if let created {
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
@@ -1485,7 +1533,7 @@ struct AddProjectForm: View {
                     .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(SurfaceSecondaryButtonStyle())
-                .disabled(busy || created != nil || !connection.state.canEditWorkspace || !trimmedPath.hasPrefix("/"))
+                .disabled(!canSubmit || !trimmedPath.hasPrefix("/"))
                 .accessibilityIdentifier("local-project-add-button")
                 if let localFailure {
                     RefusalNoticeBanner(title: "등록을 확인하지 못했습니다", detail: localFailure)
@@ -1535,7 +1583,7 @@ struct AddProjectForm: View {
     }
 
     private func createEmptyProject() {
-        guard !busy, created == nil, let workspace = connection.state.workspace, connection.state.canEditWorkspace else { return }
+        guard canSubmit, let workspace = connection.state.workspace else { return }
         let submittedName = trimmedName
         guard !submittedName.isEmpty else { return }
         let submittedParent = trimmedParentDir
@@ -1574,7 +1622,7 @@ struct AddProjectForm: View {
     }
 
     private func register() {
-        guard !busy, created == nil, let workspace = connection.state.workspace, connection.state.canEditWorkspace else { return }
+        guard canSubmit, let workspace = connection.state.workspace else { return }
         let value = trimmedPath
         let request = WorkspaceRequest(connection.state)
         focusedField = nil
