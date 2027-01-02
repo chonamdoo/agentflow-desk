@@ -739,10 +739,18 @@ async fn handle_nested_thread_or_item(
         let tid = thread_id.to_string();
         let data_dir = ctx.data_dir.to_path_buf();
         let subagent_control = ctx.subagent_control.clone();
+        let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
         let res = run_db(ctx.db, move |db| {
             let session = db.get_session(&sid)?;
             session.validate_wire_role()?;
             let mut page = db.list_thread_items(&sid, &tid, limit, offset)?;
+            if !is_owner {
+                for rec in &mut page.items {
+                    af_desk_db::context_handoff::redact_context_handoff_item_for_non_owner(
+                        &mut rec.item,
+                    );
+                }
+            }
             let attached_control = if let Some(ctrl) = subagent_control.as_ref() {
                 let aliases = Registry::aliases(db)?;
                 let threads = db.list_threads(&sid)?;

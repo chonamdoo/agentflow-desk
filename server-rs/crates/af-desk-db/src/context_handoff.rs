@@ -10,8 +10,8 @@ use crate::read::get_session_on_conn;
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
 use crate::write_sessions::{
     TurnEffortPatch, ensure_session_mutable, forget_session_login_on_conn,
-    normalize_session_provider_id, pm_delegation_isolation_flag_key,
-    sync_item_search_by_id_on_conn,
+    is_session_archived_state, normalize_session_provider_id, pm_delegation_isolation_flag_key,
+    upsert_item_search_text_on_conn,
 };
 
 pub const CONTEXT_HANDOFF_NOTICE_CODE: &str = "context_handoff";
@@ -51,7 +51,6 @@ pub struct ContextHandoffCommitInput<'a> {
     pub note: Option<&'a str>,
     pub clear_service_tier: bool,
     pub allow_mobile_switch_check: Option<&'a std::path::Path>,
-    pub pre_commit_check: Option<Box<dyn FnOnce() -> Result<(), DbError> + 'a>>,
 }
 
 pub struct ContextHandoffCommitResult {
@@ -317,6 +316,67 @@ fn resolve_root_thread_id_on_tx(
     Ok(found.unwrap_or_else(|| current.id.clone()))
 }
 
+fn check_session_context_handoff_state_on_conn(
+    conn: &Connection,
+    current: &SessionRecord,
+) -> Result<(), DbError> {
+    current.validate_wire_role()?;
+    if is_session_archived_state(current.archived_at.as_deref(), &current.status) {
+        return Err(DbError::Conflict {
+            code: "session_archived",
+            message: "The session is archived".to_string(),
+        });
+    }
+    if let Some(pid) = current
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let project_archived: Option<Option<String>> = conn
+            .query_row(
+                "SELECT archived_at FROM projects WHERE id = ?1 LIMIT 1",
+                [pid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if project_archived.flatten().is_some() {
+            return Err(DbError::Conflict {
+                code: "project_archived",
+                message: "The project is archived".to_string(),
+            });
+        }
+    }
+    let has_active_turn: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status IN ('queued', 'starting', 'running', 'waiting'))",
+        [&current.id],
+        |r| r.get(0),
+    )?;
+    if matches!(
+        current.status.as_str(),
+        "queued" | "starting" | "running" | "waiting"
+    ) || has_active_turn
+    {
+        return Err(DbError::Conflict {
+            code: "turn_running",
+            message: "Wait for the running or waiting turn to finish first".to_string(),
+        });
+    }
+    if crate::models::is_read_only_chat(current.forked_from.as_ref()) {
+        return Err(DbError::Conflict {
+            code: "session_read_only",
+            message: "Review and side chats are read-only".to_string(),
+        });
+    }
+    if current.is_af_bound() {
+        return Err(DbError::Conflict {
+            code: "af_session_unsupported",
+            message: "Session is managed by af run and cannot switch context directly".to_string(),
+        });
+    }
+    Ok(())
+}
+
 impl DeskDb {
     pub fn read_account_display_fields(
         &self,
@@ -490,7 +550,7 @@ impl DeskDb {
     ) -> Result<(), DbError> {
         self.with_read_conn(|conn| {
             let current = get_session_on_conn(conn, session_id)?;
-            current.validate_wire_role()?;
+            check_session_context_handoff_state_on_conn(conn, &current)?;
             let current_provider = normalize_session_provider_id(&current.provider)
                 .unwrap_or_else(|| current.provider.clone());
             let target_provider_norm =
@@ -524,12 +584,6 @@ impl DeskDb {
     pub fn commit_session_context_handoff(
         &self,
         input: ContextHandoffCommitInput<'_>,
-        check_target: impl FnOnce(
-            &SessionRecord,
-            &str,
-            Option<&str>,
-            Option<&str>,
-        ) -> Result<(), DbError>,
     ) -> Result<ContextHandoffCommitResult, DbError> {
         let sid = input.session_id.to_string();
         let now = now_iso();
@@ -537,56 +591,7 @@ impl DeskDb {
             with_write_tx(conn, |tx| {
                 let _ = ensure_session_mutable(tx, &sid)?;
                 let current = get_session_on_conn(tx, &sid)?;
-                current.validate_wire_role()?;
-                if let Some(pid) = current
-                    .project_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let project_archived: Option<Option<String>> = tx
-                        .query_row(
-                            "SELECT archived_at FROM projects WHERE id = ?1 LIMIT 1",
-                            [pid],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    if project_archived.flatten().is_some() {
-                        return Err(DbError::Conflict {
-                            code: "project_archived",
-                            message: "The project is archived".to_string(),
-                        });
-                    }
-                }
-                let has_active_turn: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status IN ('queued', 'starting', 'running', 'waiting'))",
-                    [&sid],
-                    |r| r.get(0),
-                )?;
-                if matches!(
-                    current.status.as_str(),
-                    "queued" | "starting" | "running" | "waiting"
-                ) || has_active_turn
-                {
-                    return Err(DbError::Conflict {
-                        code: "turn_running",
-                        message: "Wait for the running or waiting turn to finish first"
-                            .to_string(),
-                    });
-                }
-                if crate::models::is_read_only_chat(current.forked_from.as_ref()) {
-                    return Err(DbError::Conflict {
-                        code: "session_read_only",
-                        message: "Review and side chats are read-only".to_string(),
-                    });
-                }
-                if current.is_af_bound() {
-                    return Err(DbError::Conflict {
-                        code: "af_session_unsupported",
-                        message: "Session is managed by af run and cannot switch context directly"
-                            .to_string(),
-                    });
-                }
+                check_session_context_handoff_state_on_conn(tx, &current)?;
                 let current_provider = normalize_session_provider_id(&current.provider)
                     .unwrap_or_else(|| current.provider.clone());
                 let target_provider = normalize_session_provider_id(input.target_provider)
@@ -636,15 +641,6 @@ impl DeskDb {
                 if let Some(ref aid) = target_account_id {
                     check_target_account_ready_on_conn(tx, aid, &target_provider)?;
                 }
-                if let Some(pre) = input.pre_commit_check {
-                    pre()?;
-                }
-                check_target(
-                    &current,
-                    &target_provider,
-                    target_model.as_deref(),
-                    target_account_id.as_deref(),
-                )?;
 
                 let current_hop = ContextHandoffHop {
                     provider: current_provider.clone(),
@@ -804,7 +800,13 @@ impl DeskDb {
                      VALUES (?1, ?2, ?3, ?4, ?5, 'notice', 'completed', ?6, ?7, ?7)",
                     params![sid, item_id, root_thread_id, turn_id, next_pos, item_raw, now],
                 )?;
-                sync_item_search_by_id_on_conn(tx, &sid, &item_id)?;
+                let mut search_item = item_json.clone();
+                redact_context_handoff_item_for_non_owner(&mut search_item);
+                let search_text = search_item
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                upsert_item_search_text_on_conn(tx, &sid, &item_id, search_text)?;
 
                 let sources_raw = serde_json::to_string(&sources)?;
                 let target_raw = serde_json::to_string(&target_hop)?;

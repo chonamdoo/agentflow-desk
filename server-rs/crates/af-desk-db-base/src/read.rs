@@ -208,13 +208,45 @@ pub fn extract_item_search_text(kind: &str, item: &Value) -> String {
             }
         }
         "notice" => {
-            push_clean_search_part(
-                &mut seen,
-                &mut parts,
-                item.get("message")
-                    .and_then(Value::as_str)
-                    .or_else(|| item.get("text").and_then(Value::as_str)),
-            );
+            if item.get("code").and_then(Value::as_str) == Some("context_handoff")
+                && let Some(data) = item.get("data")
+                && let (Some(sources), Some(target)) = (
+                    data.get("sources").and_then(Value::as_array),
+                    data.get("target"),
+                )
+            {
+                let badge = |hop: &Value| {
+                    let mut parts = Vec::new();
+                    if let Some(p) = hop
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        parts.push(p);
+                    }
+                    if let Some(m) = hop
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        parts.push(m);
+                    }
+                    format!("[{}]", parts.join(" · "))
+                };
+                let joined = sources.iter().map(badge).collect::<Vec<_>>().join(", ");
+                let sanitized = format!("⇄ 컨텍스트 인계 {joined} → {}", badge(target));
+                push_clean_search_part(&mut seen, &mut parts, Some(sanitized.as_str()));
+            } else {
+                push_clean_search_part(
+                    &mut seen,
+                    &mut parts,
+                    item.get("message")
+                        .and_then(Value::as_str)
+                        .or_else(|| item.get("text").and_then(Value::as_str)),
+                );
+            }
         }
         "hook_run" => {
             if let Some(ev) = item

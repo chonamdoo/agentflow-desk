@@ -4864,7 +4864,22 @@ impl TranscriptWindow<'_> {
                 }
             }
         }
-        {
+        let include_zero_turn_handoff = if turn_ids.is_empty() {
+            true
+        } else {
+            let oldest_root_turn: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT id FROM turns WHERE session_id = ?1 AND thread_id = ?2 ORDER BY started_at ASC, rowid ASC LIMIT 1",
+                    params![self.session_id, self.root],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            oldest_root_turn
+                .as_deref()
+                .is_some_and(|id| selected_turns.contains(id))
+        };
+        if include_zero_turn_handoff {
             let mut stmt = self.conn.prepare(
                 "SELECT session_id, thread_id, turn_id, position, data, created_at, updated_at, rowid
                  FROM items

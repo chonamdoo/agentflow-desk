@@ -5192,7 +5192,13 @@ fn safe_account_display_name_for_handoff(db: &DeskDb, account_id: Option<&str>) 
                 c.is_control()
                     || matches!(
                         c,
-                        '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{061c}'
+                        '\u{202a}'..='\u{202e}'
+                            | '\u{2066}'..='\u{2069}'
+                            | '\u{200b}'..='\u{200f}'
+                            | '\u{061c}'
+                            | '\u{2028}'
+                            | '\u{2029}'
+                            | '\u{feff}'
                     )
             })
             && !trimmed.contains('@')
@@ -5424,10 +5430,49 @@ async fn run_context_handoff(
             Some(m) => m,
             None => same_provider.then(|| source.model.clone()).flatten(),
         };
-        let resolved_account_id = match explicit_account {
+        let mut resolved_account_id = match explicit_account {
             Some(a) => a,
             None => same_provider.then(|| source.account_id.clone()).flatten(),
         };
+        let all_accounts = if multi_account_available {
+            db.list_provider_accounts().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut pending_account_selection_required = false;
+        if multi_account_available && resolved_account_id.is_none() {
+            let active_provider_accounts: Vec<&Value> = all_accounts
+                .iter()
+                .filter(|acc| {
+                    acc.get("enabled").and_then(Value::as_bool) == Some(true)
+                        && acc.get("archivedAt").is_none_or(Value::is_null)
+                        && acc.get("providerKind").and_then(Value::as_str).is_some_and(|k| {
+                            af_desk_db::normalize_provider_id(&k.trim().to_ascii_lowercase())
+                                == target_provider_id
+                        })
+                })
+                .collect();
+            let valid_default = source
+                .project_id
+                .as_deref()
+                .and_then(|pid| db.get_project(pid).ok())
+                .and_then(|proj| proj.default_accounts.get(&target_provider_id).cloned())
+                .filter(|default_id| {
+                    active_provider_accounts
+                        .iter()
+                        .any(|acc| acc.get("id").and_then(Value::as_str) == Some(default_id.as_str()))
+                });
+            if let Some(default_id) = valid_default {
+                resolved_account_id = Some(default_id);
+            } else if active_provider_accounts.len() >= 2 {
+                pending_account_selection_required = true;
+            } else if let Some(first) = active_provider_accounts.first() {
+                resolved_account_id = first
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+            }
+        }
         let provider_changed = !same_provider;
         let account_changed = resolved_account_id != source.account_id;
 
@@ -5479,10 +5524,14 @@ async fn run_context_handoff(
         let effort_patch = match (raw_effort, model_discovery_arc.as_deref()) {
             (Some(Value::Null), _) => af_desk_db::write_sessions::TurnEffortPatch::Clear,
             (Some(_), Some(md)) => validate_and_normalize_session_create_effort(md, &effort_probe)?,
-            (Some(_), None) => af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+            (Some(ref raw), None) => crate::session_runner::parse_turn_effort_patch(
+                Some(raw),
+                crate::session_runner::EffortValidationPolicy::CanonicalFallback,
+            )?,
             (None, _) if same_provider && resolved_model == source.model => {
                 af_desk_db::write_sessions::TurnEffortPatch::Unchanged
             }
+            (None, _) if !same_provider => af_desk_db::write_sessions::TurnEffortPatch::Clear,
             (None, Some(md)) => match source.effort.as_deref() {
                 Some(_) => match validate_and_normalize_session_create_effort(md, &effort_probe) {
                     Ok(patch) => patch,
@@ -5510,6 +5559,12 @@ async fn run_context_handoff(
             false
         };
 
+        let target_is_sub_cli = resolved_account_id.as_deref().is_some_and(|aid| {
+            all_accounts.iter().any(|acc| {
+                acc.get("id").and_then(Value::as_str) == Some(aid)
+                    && acc.get("authMode").and_then(Value::as_str) == Some("subscription_cli")
+            })
+        });
         let target_probe = resolved_account_id
             .as_deref()
             .and_then(|aid| probes.get(aid));
@@ -5518,42 +5573,6 @@ async fn run_context_handoff(
         let target_isolation_unsupported = target_probe
             .and_then(|p| p.isolation_status.as_deref())
             .is_some_and(|s| s == "unsupported");
-
-        let pre_commit_check = (multi_account_available && resolved_account_id.is_some()).then(
-            || -> Box<dyn FnOnce() -> Result<(), DbError>> {
-                let ver_state = target_verification_state.clone();
-                let iso_bad = target_isolation_unsupported;
-                Box::new(move || {
-                    if iso_bad {
-                        return Err(DbError::Conflict {
-                            code: "account_multi_login_unsupported",
-                            message:
-                                "Multi-account login isolation is unsupported for this account"
-                                    .to_string(),
-                        });
-                    }
-                    match ver_state.as_deref() {
-                        Some("verified") => Ok(()),
-                        Some("needs_login") => Err(DbError::Conflict {
-                            code: "account_login_required",
-                            message: "Target account requires official CLI login before switching"
-                                .to_string(),
-                        }),
-                        Some("unsupported") => Err(DbError::Conflict {
-                            code: "account_multi_login_unsupported",
-                            message:
-                                "Multi-account login isolation is unsupported for this account"
-                                    .to_string(),
-                        }),
-                        _ => Err(DbError::Conflict {
-                            code: "account_identity_unverified",
-                            message: "Target account identity must be verified before switching"
-                                .to_string(),
-                        }),
-                    }
-                })
-            },
-        );
 
         let current_label = safe_account_display_name_for_handoff(db, source.account_id.as_deref());
         let target_label =
@@ -5566,8 +5585,47 @@ async fn run_context_handoff(
                 resolved_model.as_deref(),
                 resolved_account_id.as_deref(),
             )?;
-            if let Some(pre) = pre_commit_check {
-                pre()?;
+            if pending_account_selection_required {
+                return Err(DbError::Conflict {
+                    code: "account_selection_required",
+                    message: format!(
+                        "Multiple active accounts exist for '{target_provider_id}'; specify accountId or set a project default account"
+                    ),
+                });
+            }
+            if multi_account_available && target_is_sub_cli {
+                if target_isolation_unsupported {
+                    return Err(DbError::Conflict {
+                        code: "account_multi_login_unsupported",
+                        message: "Multi-account login isolation is unsupported for this account"
+                            .to_string(),
+                    });
+                }
+                match target_verification_state.as_deref() {
+                    Some("verified") => {}
+                    Some("needs_login") => {
+                        return Err(DbError::Conflict {
+                            code: "account_login_required",
+                            message: "Target account requires official CLI login before switching"
+                                .to_string(),
+                        });
+                    }
+                    Some("unsupported") => {
+                        return Err(DbError::Conflict {
+                            code: "account_multi_login_unsupported",
+                            message:
+                                "Multi-account login isolation is unsupported for this account"
+                                    .to_string(),
+                        });
+                    }
+                    _ => {
+                        return Err(DbError::Conflict {
+                            code: "account_identity_unverified",
+                            message: "Target account identity must be verified before switching"
+                                .to_string(),
+                        });
+                    }
+                }
             }
             let raw_autonomy = crate::session_runner::resolve_raw_session_autonomy_on_db(
                 db,
@@ -5644,9 +5702,7 @@ async fn run_context_handoff(
                     note: note.as_deref(),
                     clear_service_tier,
                     allow_mobile_switch_check: is_mobile_actor.then_some(data_dir_commit.as_path()),
-                    pre_commit_check: None,
                 },
-                |_, _, _, _| Ok(()),
             )
         });
         let committed = match commit_res {
