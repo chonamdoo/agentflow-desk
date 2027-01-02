@@ -5399,13 +5399,18 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - 작업 세션 행은 `purpose: "work_task"`와 `parentSessionId`를 갖는다. 클라이언트는 왼쪽 대화 목록에 넣지 않는다.
 - **이벤트.** 내용이 바뀌면 `/ws`로 `{"type":"work_tasks","action":"updated","projectId","sessionId","revision","at"}`를 보낸다. 작업 내용은 싣지 않는다. 클라이언트는 `revision`이 다르면 다시 읽는다. 저장하지 않는 알림이라 다시 연결하면 한 번 읽는다.
 
-- **팀과 팀원(`#4835`, 설계, 구현 전).** 아래 선택 필드를 더한다. 없는 서버에서는 화면이 지금과 같다.
-  - `tasks[].children`과 `pm.children`: `{"running","waiting","blocked","done","failed","cancelled","unconfirmed"}`의 수다. `waiting`은 차례와 승인, `blocked`는 한도다. 작업 수와 완료 수에 더하지 않는다. `pm.children`은 지금 도는 턴과 바로 앞에 끝난 턴의 팀원을 센다.
-  - `tasks[].team`과 `pm.team`: `{"state":"running"|"stopping"|"stopped"|"finished","stopReason":null|"user"|"estop"|"budget"|"timeout"|"server_restarted"|"denied","usedTokens":n,"limitTokens":1000000,"usageComplete":true}`. 토큰은 같은 팀 키의 환산값 합계다(§54.10). `usageComplete: false`면 정확하지 않은 값이다. 팀이 없으면 `null`이다.
-  - `tasks[].unobserved`와 `pm.unobserved`: 서버가 볼 수 없는 칸의 이름이다(`todo`, `children`, `changedFiles`). 개발 작업은 시작 신호를 본 칸만 넣는다. 화면은 `확인할 수 없음`으로 보인다.
-  - 작업 하나를 읽는 응답은 `childItems`를 더한다: `[{"id","parentId","title","role","model","status","waiting","unconfirmed","summary","totalTokens","startedAt","endedAt"}]`.
-  - 목록 응답, PM 요약, 알림은 부모 세션의 `subagent`를 읽은 같은 집계 하나를 쓴다. 작업이 0개여도 나온다. 지금은 작업이 없으면 건너뛴다(`server-rs/crates/af-desk-server/src/orchestration/pm_work.rs:1065`, `server-rs/crates/af-desk-db-sessions/src/pm_swarm/work.rs:2057`).
-  - 위 값이 바뀌면 `revision`도 바뀐다. 토큰은 1만 단위로 바뀔 때만 반영한다. 지금은 답 수와 작업만 넣는다(`server-rs/crates/af-desk-server/src/orchestration/pm_work_view.rs:618`).
+- **팀과 팀원(`#4991`, 서버 구현됨).** 아래 선택 필드를 더한다. 없는 서버에서는 화면이 지금과 같다. 화면은 아직 이 필드를 쓰지 않는다.
+  - `tasks[].children`과 `pm.children`: `{"running","waiting","blocked","done","failed","cancelled","unconfirmed"}`의 수다. `waiting`은 차례와 승인, `blocked`는 한도다. 작업 수와 완료 수에 더하지 않는다. `pm.children`은 지금 도는 턴과 바로 앞에 끝난 턴의 팀원을 센다. `tasks[].children`은 그 작업 세션의 모든 턴을 센다.
+    - 같은 팀원은 `childThreadId`로 한 번만 세고 마지막 카드를 쓴다. 끝난 턴에 열린 채 남은 카드는 `unconfirmed`다. 센 턴 안에서 이미 본 끝(`done`, `failed`, `cancelled`)은 나중의 `unconfirmed`로 바꾸지 않는다.
+    - §33.3의 감독 역할(`coordinator`, `monitor`, `narrator`)은 수에 넣지 않고 `childItems`에만 보인다.
+    - 볼 수 있는데 팀원이 없으면 모든 칸이 `0`이다. 볼 수 없거나 세션이 없으면 `null`이다. 둘은 `unobserved`에 `children`이 있는지로 가른다.
+  - `tasks[].team`과 `pm.team`: `{"state":"running"|"stopping"|"stopped"|"finished","stopReason":null|"user"|"estop"|"budget"|"timeout"|"server_restarted"|"denied","usedTokens":n,"limitTokens":1000000,"usageComplete":true}`. `usageComplete: false`면 정확하지 않은 값이다. 팀이 없으면 `null`이다.
+    - **한계(`#4990` 전까지).** `usage_ledger.team_key`가 아직 없다. 그래서 `usedTokens`는 센 턴 가운데 팀원이 있던 턴의 환산값 합계다. 같은 팀 키의 합계(§54.10)는 `#4990`에서 바꾼다. `limitTokens`는 보여 주는 값이며 아직 멈추지 않는다. `stopReason: "budget"`은 아직 나오지 않는다. 표에 없는 까닭으로 멈추면 `stopReason`은 `null`이다.
+    - 멈춘 턴의 CLI가 아직 살아 있는지 확인하지 못했으면 `stopping`이다(§30.9).
+  - `tasks[].unobserved`와 `pm.unobserved`: 서버가 볼 수 없는 칸의 이름이다(`todo`, `children`, `changedFiles`). 개발 작업은 시작 신호를 본 칸만 넣는다. 지금 서버는 `children`과 `changedFiles`만 넣는다. 화면은 `확인할 수 없음`으로 보인다.
+  - 작업 하나를 읽는 응답은 `childItems`를 더한다: `[{"id","parentId","title","role","model","status","waiting","unconfirmed","summary","totalTokens","startedAt","endedAt"}]`. `id`는 `childThreadId`이고, `parentId`는 부모가 다른 팀원일 때만 그 `id`다. 팀이 없으면 `[]`이다. 수와 같은 집계에서 나온다.
+  - 목록 응답, `GET /api/sessions/:id`의 `workTasks`, PM 요약, 알림은 `subagent` 카드를 읽는 집계 하나(`DeskDb::read_session_team`)를 쓴다. 작업이 0개여도 나온다. PM 요약에는 팀이 있을 때만 `team=<상태> teammates="<수>"`를 적는다. 알림은 `revision`만 싣는다.
+  - 위 값이 바뀌면 `revision`도 바뀐다. 토큰은 1만 단위로 바뀔 때만 반영한다.
 
 ### 54.9 부류와 모델 밖
 
@@ -6899,3 +6904,10 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | # | 무엇을 | 왜 | 닿는 패키지 |
 |---|---|---|---|
 | 1 | §26.7의 Grok 권한·계획 모드 문장을 개정했다. 일반 읽기 전용(`ReadOnlyExplorer`/`ReadOnly`)과 계획 모드는 `--deny Bash|Edit|MCPTool`·`--no-subagents`·`judge_permission` 쓰기 거절을 유지한 채 `--disable-web-search`를 내리고 `fetch`/`web`을 허용한다(Grok CLI 기본값은 `features.web_fetch = false`). `NoTools`·`UnattendedReject`는 웹 포함 전체 차단(`--deny *`, `--disable-web-search`), 비-읽기 전용 승인 거절(`WriteWorker`)은 기존 셸·편집·MCP·웹 가져오기 차단을 유지한다. | 소유자 패리티 결정(`#5019`, `#5015`)에 따라 `ReadOnly` 대화에서 4제공자의 웹 검색 동작을 맞추고 Grok의 쓰기·셸·외부 MCP·하위 에이전트 차단 경계는 유지하기 위함이다. | `af-desk-server`(`af-desk-providers`, `af-desk-sessions`) |
+
+### 2027-01-02 · 보드와 PM 요약의 팀원 수와 팀 상태 (#4991)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §54.8의 `children`, `team`, `unobserved`, `childItems`를 구현됨으로 바꾸고 세는 범위, 중복 제거, `0`과 `null`의 뜻을 적었다. 선택 필드라 모르는 앱의 동작은 바뀌지 않는다. | 작업이 없는 PM 대화에서는 팀이 보이지 않았고, 화면마다 따로 세면 수가 달라진다. | `af-desk-db-sessions`, `af-desk-db`, `af-desk-server` |
+| 2 | 팀 키와 상한이 생기기 전(`#4990`)의 `usedTokens`, `limitTokens`, `budget`의 한계를 적었다. | 아직 집행하지 않는 상한을 집행하는 것처럼 읽히면 안 된다. | 문서만 |

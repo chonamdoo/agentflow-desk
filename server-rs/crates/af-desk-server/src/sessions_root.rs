@@ -127,6 +127,7 @@ pub use af_desk_providers::session_genui_blocks;
 pub mod session_pr_feedback;
 pub mod session_runner;
 pub mod session_state;
+pub mod session_team;
 pub mod session_todos;
 pub mod session_todos_fallback;
 pub use af_desk_providers::setup_status;

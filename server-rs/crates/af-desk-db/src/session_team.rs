@@ -1,0 +1,74 @@
+use rusqlite::params;
+
+use crate::migrate::DeskDb;
+use af_desk_db_core::DbError;
+use af_desk_db_sessions::SessionsDb;
+pub use af_desk_db_sessions::session_team::*;
+use af_desk_db_usage::TokenCells;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeamUsagePrecision {
+    Exact,
+    Partial,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TeamUsage {
+    pub used_tokens: i64,
+    pub precision: TeamUsagePrecision,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamReading {
+    pub team: SessionTeam,
+    pub usage: TeamUsage,
+}
+
+impl DeskDb {
+    pub fn read_session_team(
+        &self,
+        session_id: &str,
+        scope: TeamScope,
+    ) -> Result<TeamReading, DbError> {
+        let team = SessionsDb(&self.handle).session_team(session_id, scope)?;
+        let usage = self.turns_usage(session_id, &team.turn_ids)?;
+        Ok(TeamReading { team, usage })
+    }
+
+    pub fn list_pm_team_parents(&self) -> Result<Vec<String>, DbError> {
+        SessionsDb(&self.handle).list_pm_team_parents()
+    }
+
+    fn turns_usage(&self, session_id: &str, turn_ids: &[String]) -> Result<TeamUsage, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, \
+                 provisional FROM usage_ledger \
+                 WHERE session_id = ?1 AND turn_id IN (SELECT value FROM json_each(?2))",
+            )?;
+            let mut rows = stmt.query(params![session_id, serde_json::to_string(turn_ids)?])?;
+            let mut cells = TokenCells::default();
+            let mut exact_turns = 0;
+            while let Some(row) = rows.next()? {
+                cells = cells.plus(TokenCells {
+                    input_tokens: row.get(0)?,
+                    output_tokens: row.get(1)?,
+                    cache_read_tokens: row.get(2)?,
+                    cache_write_tokens: row.get(3)?,
+                    ..TokenCells::default()
+                });
+                if row.get::<_, i64>(4)? == 0 {
+                    exact_turns += 1;
+                }
+            }
+            Ok(TeamUsage {
+                used_tokens: cells.weighted(),
+                precision: if exact_turns == turn_ids.len() {
+                    TeamUsagePrecision::Exact
+                } else {
+                    TeamUsagePrecision::Partial
+                },
+            })
+        })
+    }
+}
