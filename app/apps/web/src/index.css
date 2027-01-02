@@ -3570,6 +3570,13 @@
     margin-block: auto;
   }
 
+  .composer-banner {
+    overflow: hidden;
+    border-radius: var(--r-composer) var(--r-composer) 0 0;
+    background: var(--s2);
+    color: var(--fg);
+  }
+
   .new-session-content .composer-banner {
     max-block-size: min(36dvh, calc(var(--sz-control-lg) * 4));
     overflow-y: auto;
@@ -3638,13 +3645,6 @@
     :is(.new-session-intro, .draft-policy) button {
       min-block-size: var(--sz-control-lg);
     }
-  }
-
-  .composer-banner {
-    overflow: hidden;
-    border-radius: var(--r-composer) var(--r-composer) 0 0;
-    background: var(--s2);
-    color: var(--fg);
   }
 
   @media (forced-colors: active) {
