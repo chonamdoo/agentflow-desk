@@ -1095,7 +1095,8 @@ impl PermissionMapping for GrokAdapter {
         };
         GrokPermissionPlan {
             denied_tools,
-            disable_web_search: no_tools,
+            disable_web_search: no_tools
+                || (read_only && !permission.allows_read_only_web_search()),
             no_subagents: !denied_tools.is_empty(),
         }
     }

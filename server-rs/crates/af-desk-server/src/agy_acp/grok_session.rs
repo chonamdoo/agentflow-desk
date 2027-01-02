@@ -2505,34 +2505,65 @@ mod tests {
         let dirs = LoginDirs::for_data_dir(&data);
         let login_dir = dirs.closed().first().expect("login dir").clone();
         let secret = login_dir.join("auth.json").display().to_string();
-        for (policy, kind, path, expected) in [
+        for (profile, policy, kind, path, expected) in [
             (
+                ToolProfile::WriteWorker,
                 TurnPermissionPolicy::FullBypass,
                 "read",
                 secret.as_str(),
                 "no",
             ),
             (
+                ToolProfile::ReadOnlyExplorer,
                 TurnPermissionPolicy::ReadOnly,
-                "read",
+                "fetch",
                 secret.as_str(),
                 "no",
             ),
             (
+                ToolProfile::WriteWorker,
                 TurnPermissionPolicy::FullBypass,
                 "fetch",
                 "notes.txt",
                 "once",
             ),
-            (TurnPermissionPolicy::ReadOnly, "fetch", "notes.txt", "once"),
-            (TurnPermissionPolicy::ReadOnly, "web", "notes.txt", "once"),
             (
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::ReadOnly,
+                "fetch",
+                "notes.txt",
+                "once",
+            ),
+            (
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::ReadOnly,
+                "web",
+                "notes.txt",
+                "once",
+            ),
+            (
+                ToolProfile::NoTools,
+                TurnPermissionPolicy::ReadOnly,
+                "fetch",
+                "notes.txt",
+                "no",
+            ),
+            (
+                ToolProfile::NoTools,
+                TurnPermissionPolicy::ReadOnly,
+                "web",
+                "notes.txt",
+                "no",
+            ),
+            (
+                ToolProfile::NoTools,
                 TurnPermissionPolicy::UnattendedReject,
                 "fetch",
                 "notes.txt",
                 "no",
             ),
             (
+                ToolProfile::NoTools,
                 TurnPermissionPolicy::UnattendedReject,
                 "web",
                 "notes.txt",
@@ -2541,6 +2572,7 @@ mod tests {
         ] {
             let (_, _, mut turn) = start(policy, None, Path::new("/w"));
             turn.asks_user = false;
+            turn.state.tool_profile = profile;
             turn.state.capture_updates = true;
             turn.state.session_id = Some("lead".to_string());
             turn.state.login_dirs = Some(dirs.clone());
@@ -2558,7 +2590,10 @@ mod tests {
                 ],
             });
             let outcome = turn.judge_permission(&json!(1), &params).expect("decided");
-            assert_eq!(outcome["optionId"], expected, "{policy:?} {kind}");
+            assert_eq!(
+                outcome["optionId"], expected,
+                "{profile:?} {policy:?} {kind}"
+            );
         }
     }
 
