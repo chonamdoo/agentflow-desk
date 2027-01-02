@@ -130,6 +130,7 @@ struct PmWorkTasksListView: View {
         let tone = PmWorkTasksCopy.statusTone(task.status)
         let verification = model.taskResultVerification(for: task)
         let evidence = task.resolveEvidence(verification: verification)
+        let scopedSkillEvidence = model.taskSkillEvidence(for: task)
         let meta = metaParts(task)
         let sanitizedTitle = PmWorkTaskTextSanitizer.sanitize(task.title)
         let limitStopped = task.team?.isLimitStopped == true
@@ -167,6 +168,16 @@ struct PmWorkTasksListView: View {
                                 .lineLimit(2)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
+                    }
+                    if scopedSkillEvidence != nil {
+                        PmWorkTaskSkillEvidenceSection(
+                            evidence: scopedSkillEvidence,
+                            isChecks: task.completion == .checks,
+                            connectionStale: model.connectionStale || model.detailRefreshPendingAfterReconnect,
+                            readError: model.loadError != nil,
+                            compact: true,
+                            identifier: "pm-work-task-skill-row-\(task.id)"
+                        )
                     }
                 }
                 .frame(maxWidth: .infinity, minHeight: isCompactTouch ? 44 : 0, alignment: .leading)
@@ -991,9 +1002,181 @@ struct PmWorkTaskRequestCard: View {
     }
 }
 
+struct PmWorkTaskSkillEvidenceSection: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let evidence: PmWorkTaskSkillEvidence?
+    let isChecks: Bool
+    let connectionStale: Bool
+    let readError: Bool
+    let compact: Bool
+    let identifier: String
+
+    private func toneColor(_ tone: StatusTone, palette: AgentFlowPalette) -> Color {
+        switch tone {
+        case .needs: return palette.amb
+        case .done: return palette.done
+        case .failed: return palette.failed
+        default: return palette.fg3
+        }
+    }
+
+    private var summary: (label: String, tone: StatusTone, note: String, counts: String?) {
+        if let evidence {
+            let label: String
+            let tone: StatusTone
+            let note: String
+            switch evidence.status {
+            case .delivered:
+                label = "전달 확인"
+                tone = .done
+                note = "작업자에게 본문을 보냈어요."
+            case .listed:
+                label = "목록만 제공"
+                tone = .needs
+                note = "스킬 목록을 보냈어요."
+            case .failed:
+                label = "전달 실패"
+                tone = .failed
+                note = "요청이 거절되었거나 전달 중 오류가 발생했어요."
+            case .unobservable:
+                label = "미확인"
+                tone = .idle
+                note = evidence.revokedWithPendingReads
+                    ? "전달을 확인하기 전에 연결이 끝났어요."
+                    : PmWorkTaskSkillEvidence.unobservableNoteKo(evidence.reason)
+            }
+            var parts: [String] = []
+            if evidence.counts.listAllowedCount > 0 { parts.append("목록 \(evidence.counts.listAllowedCount)") }
+            if evidence.counts.bodyDeliveredAllowedCount > 0 { parts.append("본문 \(evidence.counts.bodyDeliveredAllowedCount)") }
+            if evidence.counts.refDeliveredAllowedCount > 0 { parts.append("참고 \(evidence.counts.refDeliveredAllowedCount)") }
+            if evidence.counts.failureCount > 0 { parts.append("거절·미일치 \(evidence.counts.failureCount)") }
+            if evidence.counts.pendingReadCount > 0 { parts.append("대기 \(evidence.counts.pendingReadCount)") }
+            if evidence.eventsTruncated { parts.append("기록 일부 생략") }
+            return (label, tone, note, parts.isEmpty ? nil : parts.joined(separator: " · "))
+        }
+        let note: String
+        if readError {
+            note = "최신 기록을 불러오지 못했어요."
+        } else if connectionStale {
+            note = "최신 기록을 확인하고 있어요."
+        } else if isChecks {
+            note = "코드 작업은 실행 기록에서 확인하세요."
+        } else {
+            note = "이 시도의 전달 기록이 없어요."
+        }
+        return ("미확인", .idle, note, nil)
+    }
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let resolved = summary
+
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+            HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u1_5) {
+                Text("스킬 근거")
+                    .font(AgentFlowFont.xxxs)
+                    .foregroundStyle(palette.fg3)
+                Text(resolved.label)
+                    .font(AgentFlowFont.xxxs.weight(.semibold))
+                    .foregroundStyle(toneColor(resolved.tone, palette: palette))
+                if evidence?.isSelectiveUnsupported == true {
+                    Text("선택형 미지원")
+                        .font(AgentFlowFont.xxxs.weight(.medium))
+                        .foregroundStyle(palette.fg2)
+                        .accessibilityIdentifier("pm-skill-selective-unsupported")
+                }
+                Spacer(minLength: 0)
+                Text("읽음 미확인")
+                    .font(AgentFlowFont.xxxs)
+                    .foregroundStyle(palette.fg3)
+                    .accessibilityIdentifier("pm-skill-read-unconfirmed")
+            }
+            if !compact {
+                Text(resolved.note)
+                    .font(AgentFlowFont.xxxs)
+                    .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let countsText = resolved.counts {
+                Text(countsText)
+                    .font(AgentFlowFont.xxxs.monospacedDigit())
+                    .foregroundStyle(palette.fg2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !compact, let evidence, !evidence.skills.isEmpty {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                    ForEach(evidence.skills) { skill in
+                        let bodyDelivered = skill.bodyStatus == .delivered
+                        let refDelivered = skill.referenceStatus == .delivered
+                        let sentInline = skill.deliveryChannel == .inlineBody && skill.bodyDeliveredToWorker
+                        let meta: String = {
+                            var items: [String] = [skill.missing ? "누락" : skill.status.labelKo]
+                            if let channel = skill.deliveryChannel {
+                                items.append(channel.labelKo)
+                            }
+                            if sentInline { items.append("본문 직접 전달") }
+                            if bodyDelivered || sentInline {
+                                if let source = skill.source, !source.isEmpty {
+                                    items.append(PmWorkTaskSkillEvidence.sourceLabelKo(source))
+                                }
+                                if let version = skill.version, !version.isEmpty {
+                                    items.append(version)
+                                }
+                            }
+                            if bodyDelivered {
+                                if let approvalVersion = skill.approvalVersion {
+                                    items.append("승인 v\(approvalVersion)")
+                                }
+                                if let bytes = skill.bodyBytes {
+                                    items.append("\(bytes.formatted()) B")
+                                }
+                            }
+                            if refDelivered, let refBytes = skill.referenceBytes {
+                                items.append("참고 \(refBytes.formatted()) B")
+                            }
+                            if skill.truncated { items.append("일부 생략") }
+                            if (skill.missing || skill.status == .failed), let reason = skill.reason, !reason.isEmpty {
+                                items.append("사유 \(reason)")
+                            }
+                            return items.joined(separator: " · ")
+                        }()
+                        HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u1_5) {
+                            Text(skill.skillId)
+                                .font(AgentFlowFont.xxxs.weight(.semibold))
+                                .foregroundStyle(palette.fg)
+                            Text(meta)
+                                .font(AgentFlowFont.xxxs.monospacedDigit())
+                                .foregroundStyle(palette.fg2)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(.horizontal, AgentFlowSpace.u2)
+                        .padding(.vertical, AgentFlowSpace.u1)
+                        .background(
+                            RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
+                                .fill(palette.s2)
+                        )
+                    }
+                }
+            }
+        }
+        .padding(compact ? 0 : AgentFlowSpace.u2_5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            compact
+                ? nil
+                : RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                    .fill(palette.s1)
+        )
+        .accessibilityIdentifier(identifier)
+    }
+}
+
 struct PmWorkTaskPastAttemptsSection: View {
     @Environment(\.colorScheme) private var colorScheme
     let taskId: String
+    let completion: PmWorkTaskCompletion?
+    let connectionStale: Bool
     let attempts: [PmWorkTaskAttempt]
     let onOpenAttempt: (String) -> Void
 
@@ -1004,18 +1187,38 @@ struct PmWorkTaskPastAttemptsSection: View {
                 .font(AgentFlowFont.xxs.weight(.semibold))
                 .foregroundStyle(palette.fg2)
             ForEach(Array(attempts.enumerated()), id: \.offset) { _, attempt in
-                HStack(spacing: AgentFlowSpace.u2) {
-                    Text("\(attempt.attempt)번째 · \(attempt.status.labelKo)")
-                        .font(AgentFlowFont.xxs.monospacedDigit())
-                        .foregroundStyle(palette.fg3)
-                    Spacer(minLength: 0)
-                    if let sid = attempt.sessionId, !sid.isEmpty {
-                        Button("대화 보기") {
-                            onOpenAttempt(sid)
+                let scopedEvidence = PmWorkTaskSkillEvidence.scoped(
+                    attempt.skillEvidence,
+                    expectedAttempt: attempt.attempt,
+                    expectedSessionId: attempt.sessionId,
+                    completion: completion,
+                    scopeMatches: true,
+                    connectionStale: connectionStale
+                )
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        Text("\(attempt.attempt)번째 · \(attempt.status.labelKo)")
+                            .font(AgentFlowFont.xxs.monospacedDigit())
+                            .foregroundStyle(palette.fg3)
+                        Spacer(minLength: 0)
+                        if let sid = attempt.sessionId, !sid.isEmpty {
+                            Button("대화 보기") {
+                                onOpenAttempt(sid)
+                            }
+                            .font(AgentFlowFont.xxs.weight(.medium))
+                            .foregroundStyle(palette.fg)
+                            .buttonStyle(.plain)
                         }
-                        .font(AgentFlowFont.xxs.weight(.medium))
-                        .foregroundStyle(palette.fg)
-                        .buttonStyle(.plain)
+                    }
+                    if completion != .checks {
+                        PmWorkTaskSkillEvidenceSection(
+                            evidence: scopedEvidence,
+                            isChecks: false,
+                            connectionStale: connectionStale,
+                            readError: false,
+                            compact: true,
+                            identifier: "pm-work-task-attempt-skill-\(taskId)-\(attempt.attempt)"
+                        )
                     }
                 }
             }
@@ -1034,7 +1237,8 @@ struct PmWorkTaskDetailSheet: View {
     let task: PmWorkTask
     let detail: PmWorkTaskDetail?
     let isLoading: Bool
-    let errorMessage: String?
+    let detailError: String?
+    var actionError: String? = nil
     let canMutate: Bool
     let isBusy: Bool
     var connectionStale: Bool = false
@@ -1052,7 +1256,7 @@ struct PmWorkTaskDetailSheet: View {
             if !task.requiresDetailResultVerification {
                 return .present
             }
-            if errorMessage != nil {
+            if detailError != nil {
                 return .failed
             }
             if connectionStale || detail == nil {
@@ -1132,14 +1336,39 @@ struct PmWorkTaskDetailSheet: View {
                         taskChildItemsSection(detail.childItems, palette: palette)
                     }
 
-                    if let errorMessage {
+                    let scopedSkillEvidence = PmWorkTaskSkillEvidence.scoped(
+                        detail?.task.skillEvidence ?? task.skillEvidence,
+                        expectedAttempt: task.attempt ?? 1,
+                        expectedSessionId: task.sessionId,
+                        completion: task.completion,
+                        scopeMatches: detail == nil || detail?.task.scopeKey == task.scopeKey,
+                        connectionStale: connectionStale || detailError != nil
+                    )
+                    PmWorkTaskSkillEvidenceSection(
+                        evidence: scopedSkillEvidence,
+                        isChecks: task.completion == .checks,
+                        connectionStale: connectionStale || (isLoading && detail == nil),
+                        readError: detailError != nil,
+                        compact: false,
+                        identifier: "pm-work-task-skill-evidence-\(task.id)"
+                    )
+
+                    if let detailError {
                         NaraNote(
-                            message: errorMessage,
+                            message: detailError,
                             tone: .failed,
                             actionTitle: onRetry != nil ? NaraCopy.retryAction : nil,
                             actionIdentifier: "pm-work-tasks-detail-retry",
                             onAction: onRetry
                         )
+                    }
+
+                    if let actionError {
+                        NaraNote(
+                            message: actionError,
+                            tone: .failed
+                        )
+                        .accessibilityIdentifier("pm-work-tasks-detail-action-error")
                     }
 
                     if isLoading && detail == nil {
@@ -1185,6 +1414,8 @@ struct PmWorkTaskDetailSheet: View {
                     if let detail, detail.hasAttemptsField, !detail.attempts.isEmpty {
                         PmWorkTaskPastAttemptsSection(
                             taskId: task.id,
+                            completion: task.completion,
+                            connectionStale: connectionStale,
                             attempts: detail.attempts,
                             onOpenAttempt: { sid in
                                 onOpenSession(sid, "\(sanitizedTaskTitle) · 지난 시도")

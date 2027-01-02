@@ -566,10 +566,149 @@ final class SwarmPlanRealServerTests: XCTestCase {
                 profileStore: ownerPhone.profiles,
                 boundHost: ownerPhone.profile
             )
+
+            let workPlanId = "plan-work-\(UUID().uuidString.lowercased())"
+            let workSessDoneId = "wsess-done-\(UUID().uuidString.lowercased())"
+            let workSessNoResId = "wsess-nr-\(UUID().uuidString.lowercased())"
+            let workTaskDoneId = "slice-done-\(workPlanId)"
+            let workTaskNoResId = "slice-nr-\(workPlanId)"
+            let workPlanBody: [String: Any] = [
+                "baseOid": baseOid,
+                "slices": [
+                    [
+                        "ref": "doc-done",
+                        "task": "결재 문서 확인",
+                        "ownedPaths": [],
+                        "acceptanceCommand": "",
+                        "provider": "claude",
+                        "model": "sonnet",
+                    ],
+                    [
+                        "ref": "doc-nr",
+                        "task": "결과 미제출 작업",
+                        "ownedPaths": [],
+                        "acceptanceCommand": "",
+                        "provider": "claude",
+                        "model": "sonnet",
+                    ],
+                ],
+            ]
+            let workPlanRaw = try JSONSerialization.data(
+                withJSONObject: workPlanBody,
+                options: [.sortedKeys, .withoutEscapingSlashes]
+            )
+            let workPlanSha = SHA256.hash(data: workPlanRaw).map { String(format: "%02x", $0) }.joined()
+            let workPlanJSON = String(decoding: workPlanRaw, as: UTF8.self).replacingOccurrences(of: "'", with: "''")
+            let subagentCardJSON = #"{"id":"sub-pm-1","kind":"subagent","childThreadId":"child-pm-1","status":"in_progress","title":"조사 담당","model":"claude-sonnet-4-6"}"#
+                .replacingOccurrences(of: "'", with: "''")
+            let telemetryPayload: [String: Any] = [
+                "scope": "session",
+                "sessionId": workSessDoneId,
+                "projectId": projectId,
+                "turnId": "turn-wdone-1",
+                "skillObservation": [
+                    "schema": 1,
+                    "latestAttemptSeq": 1,
+                    "attempts": [[
+                        "attemptSeq": 1,
+                        "attemptOutcome": "completed",
+                        "provider": "claude",
+                        "skillTransport": "host",
+                        "promptDispatched": true,
+                        "catalogAttached": true,
+                        "catalogStatus": "delivered",
+                        "catalog": [
+                            "status": "delivered",
+                            "bodyDeliveredAllowedCount": 1,
+                            "skills": [[
+                                "skillId": "alpha-skill",
+                                "status": "delivered",
+                                "bodyStatus": "delivered",
+                                "source": "local_project",
+                                "version": "1.0.0",
+                                "approvalVersion": 1,
+                                "bodyBytes": 42,
+                            ]],
+                        ],
+                        "skills": [[
+                            "slug": "alpha-skill",
+                            "status": "delivered",
+                            "deliveryChannel": "mcp",
+                        ]],
+                    ]],
+                ],
+            ]
+            let telemetryJSON = String(
+                decoding: try JSONSerialization.data(withJSONObject: telemetryPayload),
+                as: UTF8.self
+            ).replacingOccurrences(of: "'", with: "''")
+            let limitErrJSON = #"{"code":"turn_timeout","message":"timeout limit reached"}"#
+                .replacingOccurrences(of: "'", with: "''")
+            try desk.sql(
+                "INSERT INTO threads (session_id, id, created_at) VALUES ('\(pmSessionId)', 'thread-pm', '\(now)'); " +
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at, error, kind) " +
+                "VALUES ('\(pmSessionId)', 'turn-pm-budget', 'thread-pm', 'failed', '\(now)', '\(now)', '\(limitErrJSON)', 'user'); " +
+                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) " +
+                "VALUES ('\(pmSessionId)', 'sub-pm-1', 'thread-pm', 'turn-pm-budget', 1, 'subagent', 'in_progress', '\(subagentCardJSON)', '\(now)', '\(now)'); " +
+                "INSERT INTO sessions (id, project_id, role, started_by, purpose, title, work_key, scope, provider, autonomy, status, cwd, parent_session_id, created_at, updated_at) " +
+                "VALUES ('\(workSessDoneId)', '\(projectId)', 'worker', 'owner', 'work_task', '결재 문서 확인', 'wk-done-\(workPlanId)', 'project', 'claude', 'supervised', 'idle', '\(repoDir.path)', '\(pmSessionId)', '\(now)', '\(now)'); " +
+                "INSERT INTO threads (session_id, id, created_at) VALUES ('\(workSessDoneId)', 'thread-wdone', '\(now)'); " +
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at, kind) " +
+                "VALUES ('\(workSessDoneId)', 'turn-wdone-1', 'thread-wdone', 'completed', '\(now)', '\(now)', 'user'); " +
+                "INSERT INTO events (session_id, type, payload, ts) " +
+                "VALUES ('\(workSessDoneId)', 'provider.model_telemetry', '\(telemetryJSON)', '\(now)'); " +
+                "INSERT INTO sessions (id, project_id, role, started_by, purpose, title, work_key, scope, provider, autonomy, status, cwd, parent_session_id, created_at, updated_at) " +
+                "VALUES ('\(workSessNoResId)', '\(projectId)', 'worker', 'owner', 'work_task', '결과 미제출 작업', 'wk-nr-\(workPlanId)', 'project', 'claude', 'supervised', 'idle', '\(repoDir.path)', '\(pmSessionId)', '\(now)', '\(now)'); " +
+                "INSERT INTO threads (session_id, id, created_at) VALUES ('\(workSessNoResId)', 'thread-wnr', '\(now)'); " +
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at, kind) " +
+                "VALUES ('\(workSessNoResId)', 'turn-wnr-1', 'thread-wnr', 'completed', '\(now)', '\(now)', 'user'); " +
+                "INSERT INTO pm_swarm_notes (note_id, project_id, kind, body_json, plan_id, plan_sha, approved_at, consumed_at, created_at, updated_at) " +
+                "VALUES ('note-\(workPlanId)', '\(projectId)', 'plan', '\(workPlanJSON)', '\(workPlanId)', '\(workPlanSha)', '\(now)', '\(now)', '\(now)', '\(now)'); " +
+                "INSERT INTO pm_swarm_slices (slice_id, project_id, mode, state, provenance, declared_owned_paths_json, plan_id, plan_sha, authorized_estop_epoch, start_attempted, request_id, pinned_provider, pinned_model, model_observation_status, executor, completion_kind, title, parent_session_id, session_id, accepted_at, started_at, created_at, updated_at) " +
+                "VALUES ('\(workTaskDoneId)', '\(projectId)', 'plan', 'submitted', 'user', '[]', '\(workPlanId)', '\(workPlanSha)', 0, 1, '\(workPlanId):attempt-0:doc-done', 'claude', 'sonnet', 'none', 'desk_session', 'human_approval', '결재 문서 확인', '\(pmSessionId)', '\(workSessDoneId)', '\(now)', '\(now)', '\(now)', '\(now)'); " +
+                "INSERT INTO pm_swarm_slices (slice_id, project_id, mode, state, provenance, declared_owned_paths_json, plan_id, plan_sha, authorized_estop_epoch, start_attempted, request_id, pinned_provider, pinned_model, model_observation_status, executor, completion_kind, title, parent_session_id, session_id, started_at, created_at, updated_at) " +
+                "VALUES ('\(workTaskNoResId)', '\(projectId)', 'plan', 'submitted', 'user', '[]', '\(workPlanId)', '\(workPlanSha)', 0, 1, '\(workPlanId):attempt-0:doc-nr', 'claude', 'sonnet', 'none', 'desk_session', 'human_approval', '결과 미제출 작업', '\(pmSessionId)', '\(workSessNoResId)', '\(now)', '\(now)', '\(now)');"
+            )
+
             let initialWorkTasks = try await ownerPmClient.fetchWorkTasks(sessionId: pmSessionId)
             XCTAssertEqual(initialWorkTasks.schema, PmWorkTasksContract.schema)
             XCTAssertEqual(initialWorkTasks.sessionId, pmSessionId)
             XCTAssertEqual(initialWorkTasks.projectId, projectId)
+            XCTAssertEqual(initialWorkTasks.pm?.team?.state, .stopped)
+            XCTAssertEqual(initialWorkTasks.pm?.team?.stopReason, .timeout)
+            XCTAssertTrue(initialWorkTasks.pm?.team?.isLimitStopped == true)
+            XCTAssertEqual(initialWorkTasks.pm?.children?.unconfirmed, 1)
+
+            let doneWorkTask = try XCTUnwrap(initialWorkTasks.tasks.first { $0.id == workTaskDoneId })
+            XCTAssertEqual(doneWorkTask.status, .done)
+            XCTAssertEqual(doneWorkTask.completion, .humanApproval)
+            let doneWorkDetail = try await ownerPmClient.fetchWorkTaskDetail(sessionId: pmSessionId, taskId: workTaskDoneId)
+            XCTAssertTrue(doneWorkDetail.isResultMissing(for: doneWorkTask))
+            XCTAssertEqual(doneWorkDetail.task.skillEvidence?.status, .delivered)
+            XCTAssertEqual(doneWorkDetail.task.skillEvidence?.skills.first?.skillId, "alpha-skill")
+
+            let pmViewModel = PmWorkTasksViewModel()
+            await pmViewModel.load(
+                hostId: ownerPhone.profile.id,
+                authContextKey: ownerPhone.profile.id,
+                expectedProjectId: projectId,
+                pmSessionId: pmSessionId,
+                currentSessionId: pmSessionId,
+                isWorkTaskSession: false,
+                repository: ownerPmClient,
+                allowLoad: true
+            )
+            for _ in 0..<40 where pmViewModel.taskResultVerification(for: doneWorkTask) == .pending {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            XCTAssertEqual(pmViewModel.taskResultVerification(for: doneWorkTask), .missing)
+            XCTAssertFalse(pmViewModel.resultsSummary.allComplete)
+            XCTAssertEqual(pmViewModel.taskSkillEvidence(for: doneWorkTask)?.status, .delivered)
+
+            let noResWorkTask = try XCTUnwrap(initialWorkTasks.tasks.first { $0.id == workTaskNoResId })
+            XCTAssertEqual(noResWorkTask.status, .needsReview)
+            XCTAssertEqual(noResWorkTask.reason, "no_result")
+            XCTAssertTrue(noResWorkTask.canResume)
 
             let resumableBefore = try await desk.call("GET", "/api/sessions/resumable")
             let resumableList = (resumableBefore["sessions"] as? [[String: Any]]) ?? []
@@ -580,6 +719,10 @@ final class SwarmPlanRealServerTests: XCTestCase {
                 profiles: ownerPhone.profiles,
                 host: ownerPhone.profile
             )
+            let defaultLimits = try await ownerWorkspace.fetchPermissionLimitsSettings()
+            XCTAssertEqual(defaultLimits.ownerCap, "full")
+            XCTAssertEqual(defaultLimits.unattendedCap, "full")
+
             _ = try await desk.call("PATCH", "/api/settings", [
                 "autonomy": [
                     "ownerCap": "full",
@@ -592,16 +735,86 @@ final class SwarmPlanRealServerTests: XCTestCase {
             XCTAssertEqual(fetchedLimits.unattendedCap, "supervised")
             XCTAssertEqual(fetchedLimits.defaultAutonomy, "supervised")
 
+            let botId = try await desk.makeBot("b4-withdrawn-bot")
+            let dummyCommit = String(repeating: "b", count: 40)
+            let grillingSha = "c430f457b15fd1ae711eaebc7a11aed3d0ae4e961562b6ef7b1d3def7f0bc6ef"
+            try desk.sql(
+                "INSERT INTO bot_skills (bot_id, skill_id, git_commit, tree_sha256, pinned_by, pinned_at) " +
+                "VALUES ('\(botId)', 'grilling', '\(dummyCommit)', '\(grillingSha)', 'owner', 1798800000); " +
+                "INSERT INTO bot_skill_catalog (bot_id, skill_id, git_commit, tree_sha256, name, description, triggers_json, allowed_tools_json, version, manifest_json, instructions_bytes, origin, pinned_by, pinned_at) " +
+                "VALUES ('\(botId)', 'grilling', '\(dummyCommit)', '\(grillingSha)', 'grilling', 'withdrawn test', '[]', '[]', '1.0.0', '{}', 16, 'owner', 'owner', 1798800000);"
+            )
+            let botSkills = try await ownerWorkspace.composerEntries(for: .bot(botId), slash: true, provider: nil)
+            let withdrawnEntry = try XCTUnwrap(botSkills.first { $0.name == "grilling" })
+            XCTAssertNotNil(withdrawnEntry.withdrawn)
+            XCTAssertFalse(withdrawnEntry.withdrawn?.reason.isEmpty ?? true)
+            XCTAssertFalse(withdrawnEntry.withdrawn?.replacement?.isEmpty ?? true)
+
+            let ownerRepo = ownerPhone.repository()
+            let sessionStore = ProjectSessionStore(
+                initialState: ProjectSessionState(),
+                reducer: ProjectSessionReducer()
+            ) { effect, send in
+                if case .fetchSession(let sid, let generation) = effect {
+                    Task {
+                        if let detail = try? await ownerRepo.fetchSessionDetail(sessionId: sid) {
+                            await MainActor.run {
+                                send(.loaded(detail, generation: generation))
+                            }
+                        }
+                    }
+                }
+            }
+            sessionStore.send(.open(sessionId: pmSessionId, projectName: "Swarm Real Server Project", cachedSession: nil))
+            try await desk.wait("PM 세션 초기 로드") {
+                sessionStore.state.session?.id == pmSessionId
+            }
+            XCTAssertFalse(sessionStore.state.messages.contains(where: { $0.isNotice }))
+
+            actor SessionNoticeCollector {
+                var events: [DeskSessionEvent] = []
+                func append(_ event: DeskSessionEvent) { events.append(event) }
+                func clear() { events.removeAll() }
+                func hasChanged(_ sid: String) -> Bool {
+                    events.contains {
+                        if case .changed(let id) = $0 { return id == sid }
+                        return false
+                    }
+                }
+            }
+            let wsCollector = SessionNoticeCollector()
+            let sessionRealtime = LiveDeskRoomRealtimeClient(profileStore: ownerPhone.profiles)
+            let wsTask = Task { @MainActor in
+                for await ev in sessionRealtime.streamSessionEvents(sessionId: pmSessionId) {
+                    await wsCollector.append(ev)
+                    ProjectSessionView.handleRealtimeEvent(ev, store: sessionStore)
+                }
+            }
+            defer { wsTask.cancel() }
+            try await Task.sleep(for: .milliseconds(500))
+            await wsCollector.clear()
+
             let noticeItemJson = #"{"id":"notice-real-1","kind":"notice","status":"completed","level":"warning","code":"team_result_missing","message":"팀 결과가 빠졌을 수 있어요."}"#
                 .replacingOccurrences(of: "'", with: "''")
+            let noticeWsEventJson = #"{"type":"item.started","sessionId":"\#(pmSessionId)","threadId":"thread-pm","turnId":"turn-pm-budget","item":{"id":"notice-real-1","kind":"notice","status":"in_progress","level":"warning","code":"team_result_missing","message":"팀 결과가 빠졌을 수 있어요."}}"#
+                .replacingOccurrences(of: "'", with: "''")
             try desk.sql(
-                "INSERT INTO threads (session_id, id, created_at) VALUES ('\(pmSessionId)', 'thread-pm', '\(now)'); " +
-                "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind) VALUES ('\(pmSessionId)', 'turn-notice-1', 'thread-pm', 'completed', '\(now)', 'user'); " +
                 "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) " +
-                "VALUES ('\(pmSessionId)', 'notice-real-1', 'thread-pm', 'turn-notice-1', 1, 'notice', 'completed', '\(noticeItemJson)', '\(now)', '\(now)');"
+                "VALUES ('\(pmSessionId)', 'notice-real-1', 'thread-pm', 'turn-pm-budget', 2, 'notice', 'completed', '\(noticeItemJson)', '\(now)', '\(now)'); " +
+                "INSERT INTO events (session_id, type, payload, ts) " +
+                "VALUES ('\(pmSessionId)', 'agent.item.started', '\(noticeWsEventJson)', '\(now)');"
             )
-            let pmSessionDetail = try await ownerPhone.repository().fetchSessionDetail(sessionId: pmSessionId)
-            let noticeMsg = try XCTUnwrap(pmSessionDetail.messages.first(where: { $0.isNotice }))
+            var receivedNoticeInStore = false
+            for _ in 0..<40 {
+                if await wsCollector.hasChanged(pmSessionId),
+                   sessionStore.state.messages.contains(where: { $0.isNotice }) {
+                    receivedNoticeInStore = true
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            XCTAssertTrue(receivedNoticeInStore, "실서버 WS notice 수신 후 ProjectSessionStore 갱신 실패")
+            let noticeMsg = try XCTUnwrap(sessionStore.state.messages.first(where: { $0.isNotice }))
             XCTAssertEqual(noticeMsg.noticeLevel, "warning")
             XCTAssertEqual(noticeMsg.content, "팀 결과가 빠졌을 수 있어요.")
 
@@ -689,6 +902,9 @@ final class SwarmPlanRealServerTests: XCTestCase {
             await assertUnauthorized("revoked approve 401") {
                 _ = try await revokedSwarm.approveBatch(projectId: projectId, batchId: approveBatchId, planSha: approveSha, compositionsShown: true)
             }
+
+            let resumedTask = try await ownerPmClient.resumeWorkTask(sessionId: pmSessionId, taskId: workTaskNoResId)
+            XCTAssertEqual(resumedTask.id, workTaskNoResId)
 
             let turnCountBefore = Int(try desk.sql("SELECT COUNT(*) FROM turns WHERE session_id = '\(pmSessionId)';")) ?? -1
             let resumedOutcome = try await ownerPmClient.continuePmTeam(sessionId: pmSessionId)

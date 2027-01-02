@@ -292,6 +292,125 @@ final class PmWorkTasksTests: XCTestCase {
             PmWorkTaskTextSanitizer.sanitize(#"파일 "/Users/alice/May Payroll Report.pdf" 확인"#),
             #"파일 "[경로 숨김]" 확인"#
         )
+        XCTAssertEqual(
+            PmWorkTaskTextSanitizer.sanitize("/Users/alice/고객 확인 자료/급여.xlsx 확인"),
+            "[경로 숨김] 확인"
+        )
+        XCTAssertEqual(
+            PmWorkTaskTextSanitizer.sanitize(#""/Users/alice/인사 평가 최종본""#),
+            #""[경로 숨김]""#
+        )
+        XCTAssertEqual(
+            PmWorkTaskTextSanitizer.sanitize("/Users/alice/기획 결과.pdf를 확인해 주세요"),
+            "[경로 숨김]를 확인해 주세요"
+        )
+        XCTAssertEqual(
+            PmWorkTaskTextSanitizer.sanitize("/Users/alice/Plan.pdf 작업 성공/실패 확인"),
+            "[경로 숨김] 작업 성공/실패 확인"
+        )
+        XCTAssertEqual(
+            PmWorkTaskTextSanitizer.sanitize("See /Users/alice/report.pdf and a/b test"),
+            "See [경로 숨김] and a/b test"
+        )
+        XCTAssertEqual(
+            PmWorkTaskTextSanitizer.sanitize("file:///Users/alice/Plan.pdf to dev/null"),
+            "[경로 숨김] to dev/null"
+        )
+
+        let startUnknownTask = PmWorkTask(
+            id: "slice-su",
+            ref: "su",
+            batchId: "b1",
+            title: "시작 미확인",
+            status: .needsReview,
+            reason: "start_unknown",
+            completion: .checks,
+            canResume: false
+        )
+        let mcpUnsupportedTask = PmWorkTask(
+            id: "slice-mcp",
+            ref: "mcp",
+            batchId: "b1",
+            title: "제출 불가",
+            status: .needsReview,
+            reason: "provider_mcp_unsupported",
+            completion: .humanApproval,
+            canResume: false
+        )
+        let sliceSu = SwarmPlanSlice(ref: "su", sliceId: "slice-su", task: "t", ownedPaths: [], acceptanceCommand: "", provider: "claude", model: "sonnet", effort: nil, composition: nil, state: "submitted", status: "unknown", retryable: false)
+        XCTAssertTrue(SwarmPlanWorkTaskBridge.isEffectiveUnknownSlice(slice: sliceSu, matchedTask: startUnknownTask))
+        XCTAssertEqual(startUnknownTask.resultBucket(), .missing)
+        XCTAssertEqual(startUnknownTask.resolveEvidence().outcomeLabelKo, "관측 불가")
+        XCTAssertEqual(mcpUnsupportedTask.resultBucket(), .missing)
+
+        let emptyObjBatch = SwarmPlanBatch(
+            batchId: "b-empty-obj",
+            planSha: "sha-e",
+            state: "proposed",
+            baseOid: "abc",
+            slices: [
+                SwarmPlanSlice(ref: "s1", sliceId: "id1", task: " {} ", ownedPaths: [], acceptanceCommand: "", provider: "claude", model: "sonnet", effort: nil, composition: nil, state: "scoped", status: "proposed", retryable: false)
+            ]
+        )
+        XCTAssertFalse(emptyObjBatch.hasApprovablePlan)
+        let unstartableBatch = SwarmPlanBatch(
+            batchId: "b-unstart",
+            planSha: "sha-u",
+            state: "proposed",
+            baseOid: "abc",
+            slices: [
+                SwarmPlanSlice(
+                    ref: "s1",
+                    sliceId: "id1",
+                    task: "유효한 작업",
+                    ownedPaths: [],
+                    acceptanceCommand: "",
+                    provider: "claude",
+                    model: "sonnet",
+                    effort: nil,
+                    composition: nil,
+                    state: "scoped",
+                    status: "proposed",
+                    retryable: false,
+                    startable: false,
+                    blocked: SwarmPlanSliceBlocked(code: "worker_permission", message: "권한이 부족해요.")
+                )
+            ]
+        )
+        XCTAssertTrue(unstartableBatch.hasUnstartableSlice)
+        XCTAssertTrue(SwarmPlanSection.isActionDisabled(canMutate: true, inFlightBatchId: nil, isPlanLoading: true))
+        XCTAssertTrue(SwarmPlanSection.isActionDisabled(canMutate: true, inFlightBatchId: nil, hasPlanLoadError: true))
+
+        let skillEvidenceJSON = Data(
+            #"{"schema":1,"status":"delivered","attempt":2,"provider":"claude","skillTransport":"host","promptDispatched":true,"catalogAttached":true,"workerReadConfirmed":false,"workerReadStatus":"unobservable","counts":{"bodyDeliveredAllowedCount":1},"skills":[{"skillId":"alpha-skill","status":"delivered","bodyStatus":"delivered","source":"local_project","version":"1.0.0","approvalVersion":1,"bodyBytes":42,"deliveryChannel":"mcp"}]}"#.utf8
+        )
+        let decodedEvidence = try JSONDecoder().decode(PmWorkTaskSkillEvidence.self, from: skillEvidenceJSON)
+        XCTAssertEqual(decodedEvidence.status, .delivered)
+        XCTAssertEqual(decodedEvidence.skills.first?.skillId, "alpha-skill")
+        XCTAssertEqual(PmWorkTaskSkillEvidence.sourceLabelKo("local_project"), "프로젝트")
+        XCTAssertNil(
+            PmWorkTaskSkillEvidence.scoped(
+                decodedEvidence,
+                expectedAttempt: 1,
+                expectedSessionId: "s-work",
+                completion: .humanApproval,
+                scopeMatches: true,
+                connectionStale: false
+            )
+        )
+        XCTAssertNotNil(
+            PmWorkTaskSkillEvidence.scoped(
+                decodedEvidence,
+                expectedAttempt: 2,
+                expectedSessionId: "s-work",
+                completion: .humanApproval,
+                scopeMatches: true,
+                connectionStale: false
+            )
+        )
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(PmWorkTaskSkillEvidence.self, from: Data(#"{"schema":99,"status":"delivered"}"#.utf8))
+        )
         XCTAssertEqual(SwarmPlanWorkTaskBridge.effectiveKnownFailedRetryRefs(batch: bridgeBatch, sharedTasks: shared), ["fail"])
         XCTAssertEqual(SwarmPlanWorkTaskBridge.effectiveUnknownCount(batch: bridgeBatch, sharedTasks: shared), 1)
         XCTAssertEqual(
@@ -546,6 +665,82 @@ final class PmWorkTasksTests: XCTestCase {
         XCTAssertFalse(vm.isLoading)
         XCTAssertNotNil(vm.loadError)
         XCTAssertTrue(vm.canRetryLoad)
+        XCTAssertEqual(vm.taskResultVerification(for: doneMissingTask), .failed)
+        XCTAssertFalse(vm.resultsSummary.allComplete)
+
+        let presentTask = PmWorkTask(
+            id: "task-present",
+            ref: "p",
+            batchId: "b-2",
+            title: "승인 완료",
+            status: .done,
+            completion: .humanApproval,
+            attempt: 1,
+            sessionId: "s-present"
+        )
+        let presentDetail = PmWorkTaskDetail(
+            task: presentTask,
+            result: PmWorkTaskResult(type: .result, title: "완료", content: .approval(summary: "요약", format: "markdown", content: "본문"))
+        )
+        let presentList = PmWorkTasksView(sessionId: "s-pm", projectId: "p-1", revision: "r-present", tasks: [presentTask])
+        let presentRepo = StubPmWorkTasksRepo(views: [presentList], detailsByTaskId: ["task-present": .success(presentDetail)])
+        await vm.load(
+            hostId: "h1",
+            authContextKey: "auth1",
+            expectedProjectId: "p-1",
+            pmSessionId: "s-pm",
+            currentSessionId: "s-pm",
+            isWorkTaskSession: false,
+            repository: presentRepo,
+            allowLoad: true,
+            forceReloadDetail: true
+        )
+        await vm.loadDetail(taskId: "task-present", repository: presentRepo)
+        XCTAssertTrue(vm.resultsSummary.allComplete)
+        presentRepo.listError = DomainError.serverRefused(code: "service_unavailable", message: "503")
+        await vm.load(
+            hostId: "h1",
+            authContextKey: "auth1",
+            expectedProjectId: "p-1",
+            pmSessionId: "s-pm",
+            currentSessionId: "s-pm",
+            isWorkTaskSession: false,
+            repository: presentRepo,
+            allowLoad: true
+        )
+        XCTAssertFalse(vm.resultsSummary.allComplete)
+
+        let notFoundRepo = StubPmWorkTasksRepo(views: [])
+        notFoundRepo.listError = DomainError.serverRefused(code: "work_tasks_not_found", message: "none")
+        await vm.load(
+            hostId: "h1",
+            authContextKey: "auth1",
+            expectedProjectId: "p-1",
+            pmSessionId: "s-pm-empty",
+            currentSessionId: "s-pm-empty",
+            isWorkTaskSession: false,
+            repository: notFoundRepo,
+            allowLoad: true
+        )
+        XCTAssertTrue(vm.hasResolvedInitialLoad)
+        XCTAssertNil(vm.loadError)
+
+        let disabledRepo = StubPmWorkTasksRepo(views: [])
+        disabledRepo.listError = DomainError.serverRefused(code: "capability_unavailable", message: "off")
+        await vm.load(
+            hostId: "h1",
+            authContextKey: "auth1",
+            expectedProjectId: "p-1",
+            pmSessionId: "s-pm-off",
+            currentSessionId: "s-pm-off",
+            isWorkTaskSession: false,
+            repository: disabledRepo,
+            allowLoad: true
+        )
+        XCTAssertTrue(vm.isFeatureDisabled)
+        XCTAssertTrue(vm.hasResolvedInitialLoad)
+        XCTAssertNil(vm.loadError)
+
         repo.listError = nil
         await vm.load(
             hostId: "h1",

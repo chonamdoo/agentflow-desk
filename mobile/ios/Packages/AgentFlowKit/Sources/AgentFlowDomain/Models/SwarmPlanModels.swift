@@ -257,6 +257,29 @@ public struct SwarmPlanBatch: Equatable, Sendable, Identifiable {
     public var isTerminalOrProposed: Bool {
         state == "proposed" || state == "rejected" || state == "completed"
     }
+
+    public var hasApprovablePlan: Bool {
+        !slices.isEmpty && slices.contains { slice in
+            let trimmed = slice.task.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return false }
+            let compact = trimmed.filter { !$0.isWhitespace }
+            return compact != "{}"
+        }
+    }
+
+    public var hasUnstartableSlice: Bool {
+        slices.contains { $0.startable == false }
+    }
+
+    public var unstartableReasonKo: String? {
+        for slice in slices where slice.startable == false {
+            if let message = slice.blocked?.message.trimmingCharacters(in: .whitespacesAndNewlines), !message.isEmpty {
+                return PmWorkTaskTextSanitizer.sanitize(message)
+            }
+            return "시작할 수 없는 조각이 있어 승인할 수 없어요."
+        }
+        return nil
+    }
 }
 
 public enum SwarmPlanWorkTaskBridge {
@@ -304,6 +327,10 @@ public enum SwarmPlanWorkTaskBridge {
     ) -> Bool {
         if let matchedTask {
             if case .unknown = matchedTask.status {
+                return true
+            }
+            if matchedTask.status == .needsReview
+                && matchedTask.reason?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "start_unknown" {
                 return true
             }
             return false

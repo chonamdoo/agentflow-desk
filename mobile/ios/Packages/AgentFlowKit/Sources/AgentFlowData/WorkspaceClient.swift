@@ -785,10 +785,10 @@ extension WorkspaceClient {
                 guard pinned.botId == id else { throw Self.mismatch }
                 return pinned.skills.map { pin in
                     let name = pin.name.flatMap { $0.isEmpty ? nil : $0 } ?? pin.skillId
-                    let withdrawnInfo: ComposerDirectoryWithdrawnInfo? = pin.withdrawn.flatMap { info in
+                    let withdrawnInfo: ComposerDirectoryWithdrawnInfo? = pin.withdrawn.map { info in
                         let reason = info.reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                        let replacement = info.replacement?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !reason.isEmpty || replacement?.isEmpty == false else { return nil }
+                        let rawReplacement = info.replacement?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let replacement = (rawReplacement?.isEmpty == false) ? rawReplacement : nil
                         return ComposerDirectoryWithdrawnInfo(
                             reason: reason.isEmpty ? "철회된 스킬이에요." : reason,
                             replacement: replacement
@@ -909,10 +909,15 @@ extension WorkspaceClient {
                 path: "/api/settings",
                 bearerToken: context.token
             )
+            guard let autonomy = dto.autonomy else {
+                return PermissionLimitsSettings()
+            }
+            let cleanOwner = autonomy.ownerCap?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanUnattended = autonomy.unattendedCap?.trimmingCharacters(in: .whitespacesAndNewlines)
             return PermissionLimitsSettings(
-                ownerCap: dto.autonomy?.ownerCap,
-                unattendedCap: dto.autonomy?.unattendedCap,
-                defaultAutonomy: dto.autonomy?.default
+                ownerCap: (cleanOwner?.isEmpty == false) ? cleanOwner : "full",
+                unattendedCap: (cleanUnattended?.isEmpty == false) ? cleanUnattended : "full",
+                defaultAutonomy: autonomy.default
             )
         }
     }

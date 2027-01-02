@@ -150,6 +150,14 @@ public final class SwarmPlanViewModel {
             actionError = SwarmPlanErrorCopy.messageKo(code: "forbidden")
             return false
         }
+        guard batch.hasApprovablePlan else {
+            actionError = "계획 내용이 비어 있어 승인할 수 없어요."
+            return false
+        }
+        if batch.hasUnstartableSlice {
+            actionError = batch.unstartableReasonKo ?? "시작할 수 없는 조각이 있어 승인할 수 없어요."
+            return false
+        }
         guard inFlightBatchId == nil, let repository else { return false }
         let compositionsShown = hasShownCompositions(for: batch)
         return await performMutation(
@@ -326,6 +334,9 @@ public final class SwarmPlanViewModel {
         successNotice: (Result) -> String,
         action: () async throws -> Result
     ) async -> Bool {
+        guard !isLoading, loadError == nil else {
+            return false
+        }
         let resolvedAuth = authContextKey ?? "offline"
         inFlightBatchId = batchId
         actionError = nil

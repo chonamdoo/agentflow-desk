@@ -152,9 +152,11 @@ public final class PmWorkTasksViewModel {
     public private(set) var isContinuingPmTeam = false
     public private(set) var pmTeamContinueError: String?
     public private(set) var resultVerificationByScopeKey: [String: PmWorkTaskResultVerification] = [:]
+    public private(set) var skillEvidenceByScopeKey: [String: PmWorkTaskSkillEvidence] = [:]
     public private(set) var connectionStale = false
     public private(set) var detailRefreshPendingAfterReconnect = false
     public private(set) var isFeatureDisabled = false
+    public private(set) var hasResolvedInitialLoad = false
     public private(set) var isMismatchedOwner = false
     public private(set) var isScopeDenied = false
     public private(set) var isPastAttempt = false
@@ -189,6 +191,9 @@ public final class PmWorkTasksViewModel {
         guard task.requiresDetailResultVerification else {
             return .present
         }
+        if loadError != nil || isScopeDenied {
+            return .failed
+        }
         if connectionStale || detailRefreshPendingAfterReconnect {
             return .pending
         }
@@ -199,6 +204,23 @@ public final class PmWorkTasksViewModel {
             return PmWorkTaskResultVerification.resolve(task: task, detail: detail)
         }
         return .pending
+    }
+
+    public func taskSkillEvidence(for task: PmWorkTask) -> PmWorkTaskSkillEvidence? {
+        guard !connectionStale, !detailRefreshPendingAfterReconnect, loadError == nil, !isScopeDenied else {
+            return nil
+        }
+        let raw = skillEvidenceByScopeKey[task.scopeKey]
+            ?? (selectedDetail?.task.scopeKey == task.scopeKey ? selectedDetail?.task.skillEvidence : nil)
+            ?? task.skillEvidence
+        return PmWorkTaskSkillEvidence.scoped(
+            raw,
+            expectedAttempt: task.attempt ?? 1,
+            expectedSessionId: task.sessionId,
+            completion: task.completion,
+            scopeMatches: true,
+            connectionStale: false
+        )
     }
 
     public func isTaskResultMissing(_ task: PmWorkTask) -> Bool {
@@ -372,9 +394,11 @@ public final class PmWorkTasksViewModel {
         isContinuingPmTeam = false
         pmTeamContinueError = nil
         resultVerificationByScopeKey = [:]
+        skillEvidenceByScopeKey = [:]
         connectionStale = false
         detailRefreshPendingAfterReconnect = false
         isFeatureDisabled = false
+        hasResolvedInitialLoad = false
         isMismatchedOwner = false
         isScopeDenied = false
         isPastAttempt = false
@@ -412,6 +436,7 @@ public final class PmWorkTasksViewModel {
         resultVerifyTask?.cancel()
         resultVerifyTask = nil
         resultVerificationByScopeKey = [:]
+        skillEvidenceByScopeKey = [:]
         connectionStale = true
         if activeIsWorkTaskSession || selectedDetail != nil || inspectedTaskId != nil {
             detailRefreshPendingAfterReconnect = true
@@ -576,13 +601,16 @@ public final class PmWorkTasksViewModel {
                 loadErrorCode = nil
                 loadFailureKind = .scopeChanged
                 resultVerificationByScopeKey = [:]
+                skillEvidenceByScopeKey = [:]
                 connectionStale = false
                 detailRefreshPendingAfterReconnect = false
+                hasResolvedInitialLoad = true
                 isMismatchedOwner = true
                 return
             }
             isMismatchedOwner = false
             isScopeDenied = false
+            hasResolvedInitialLoad = true
             loadFailureKind = nil
             if loadError != nil && isWorkTaskSession {
                 needsDetailConfirmation = true
@@ -591,10 +619,14 @@ public final class PmWorkTasksViewModel {
             loadErrorCode = nil
             connectionStale = false
             let activeScopeKeys = Set(fetched.tasks.map(\.scopeKey))
+            let previousOpenDetailId = inspectedTaskId ?? selectedDetail?.task.id
             if forceReloadDetail {
                 resultVerificationByScopeKey = [:]
+                skillEvidenceByScopeKey = [:]
+                selectedDetail = nil
             } else {
                 resultVerificationByScopeKey = resultVerificationByScopeKey.filter { activeScopeKeys.contains($0.key) }
+                skillEvidenceByScopeKey = skillEvidenceByScopeKey.filter { activeScopeKeys.contains($0.key) }
             }
             if let existingDetail = selectedDetail,
                !fetched.tasks.contains(where: { $0.id == existingDetail.task.id && $0.scopeKey == existingDetail.task.scopeKey }) {
@@ -626,7 +658,7 @@ public final class PmWorkTasksViewModel {
                     detailRefreshPendingAfterReconnect = false
                 }
             } else if forceReloadDetail,
-                      let openTaskId = inspectedTaskId ?? selectedDetail?.task.id,
+                      let openTaskId = previousOpenDetailId,
                       fetched.tasks.contains(where: { $0.id == openTaskId }) {
                 await loadDetailInternal(
                     taskId: openTaskId,
@@ -673,6 +705,11 @@ public final class PmWorkTasksViewModel {
                             if detail.task.scopeKey == task.scopeKey {
                                 self.resultVerificationByScopeKey[task.scopeKey] =
                                     PmWorkTaskResultVerification.resolve(task: task, detail: detail)
+                                if let evidence = detail.task.skillEvidence {
+                                    self.skillEvidenceByScopeKey[task.scopeKey] = evidence
+                                } else {
+                                    self.skillEvidenceByScopeKey.removeValue(forKey: task.scopeKey)
+                                }
                             }
                         } catch is CancellationError {
                             return
@@ -711,8 +748,10 @@ public final class PmWorkTasksViewModel {
             case "capability_unavailable":
                 view = nil
                 selectedDetail = nil
-                loadError = PmWorkTasksCopy.errorMessageKo(DomainError.serverRefused(code: code, message: message))
-                loadFailureKind = .failed
+                loadError = nil
+                loadErrorCode = nil
+                loadFailureKind = nil
+                hasResolvedInitialLoad = true
                 self.isFeatureDisabled = true
             case "work_tasks_not_found":
                 view = nil
@@ -720,16 +759,19 @@ public final class PmWorkTasksViewModel {
                 loadError = nil
                 loadErrorCode = nil
                 loadFailureKind = nil
+                hasResolvedInitialLoad = true
             case "session_not_found":
                 view = nil
                 selectedDetail = nil
                 loadError = nil
                 loadFailureKind = .scopeChanged
+                hasResolvedInitialLoad = true
                 isScopeDenied = true
             case "project_forbidden", "forbidden", "owner_required":
                 view = nil
                 selectedDetail = nil
                 loadFailureKind = .scopeChanged
+                hasResolvedInitialLoad = true
                 isScopeDenied = true
                 loadError = PmWorkTasksCopy.errorMessageKo(DomainError.serverRefused(code: code, message: message))
             default:
@@ -821,6 +863,11 @@ public final class PmWorkTasksViewModel {
             if detail.task.requiresDetailResultVerification {
                 resultVerificationByScopeKey[detail.task.scopeKey] =
                     PmWorkTaskResultVerification.resolve(task: detail.task, detail: detail)
+            }
+            if let evidence = detail.task.skillEvidence {
+                skillEvidenceByScopeKey[detail.task.scopeKey] = evidence
+            } else {
+                skillEvidenceByScopeKey.removeValue(forKey: detail.task.scopeKey)
             }
             if activeTaskDetail != nil {
                 needsDetailConfirmation = false

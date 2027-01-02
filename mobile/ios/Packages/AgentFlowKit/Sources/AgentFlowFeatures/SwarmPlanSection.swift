@@ -78,13 +78,24 @@ public struct SwarmPlanSection: View {
     }
 
     private var workTasksLoadFailed: Bool {
-        guard isWorkTasksExpected, let workTasksModel else { return false }
+        guard isWorkTasksExpected,
+              let workTasksModel,
+              !workTasksModel.isFeatureDisabled,
+              !workTasksModel.isMismatchedOwner else {
+            return false
+        }
         return workTasksModel.loadError != nil || workTasksModel.isScopeDenied
     }
 
     private var workTasksPending: Bool {
-        guard isWorkTasksExpected, let workTasksModel, !workTasksLoadFailed else { return false }
-        return workTasksModel.isLoading || workTasksModel.view == nil
+        guard isWorkTasksExpected,
+              let workTasksModel,
+              !workTasksLoadFailed,
+              !workTasksModel.isFeatureDisabled,
+              !workTasksModel.isMismatchedOwner else {
+            return false
+        }
+        return workTasksModel.isLoading || (!workTasksModel.hasResolvedInitialLoad && workTasksModel.view == nil)
     }
 
     private var workTasksBusy: Bool {
@@ -127,7 +138,7 @@ public struct SwarmPlanSection: View {
                         onRefreshWorkTasks?()
                     }
                     .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
-                    .disabled(viewModel.isLoading || workTasksPending)
+                    .disabled(viewModel.isLoading || (workTasksModel?.isLoading == true))
                     .accessibilityIdentifier("swarm-plan-refresh")
                 }
             }
@@ -261,12 +272,14 @@ public struct SwarmPlanSection: View {
         }
     }
 
-    static func isActionDisabled(
+    nonisolated static func isActionDisabled(
         canMutate: Bool,
         inFlightBatchId: String?,
-        workTasksLocked: Bool = false
+        workTasksLocked: Bool = false,
+        isPlanLoading: Bool = false,
+        hasPlanLoadError: Bool = false
     ) -> Bool {
-        !canMutate || inFlightBatchId != nil || workTasksLocked
+        !canMutate || inFlightBatchId != nil || workTasksLocked || isPlanLoading || hasPlanLoadError
     }
 
     @ViewBuilder
@@ -275,7 +288,9 @@ public struct SwarmPlanSection: View {
         let isDisabled = Self.isActionDisabled(
             canMutate: effectiveCanMutate,
             inFlightBatchId: viewModel.inFlightBatchId,
-            workTasksLocked: workTasksLocked
+            workTasksLocked: workTasksLocked,
+            isPlanLoading: viewModel.isLoading,
+            hasPlanLoadError: viewModel.loadError != nil
         )
         let isExpanded = batch.isProposed
             || batch.state == "partial_failure"
@@ -442,16 +457,22 @@ public struct SwarmPlanSection: View {
 
     @ViewBuilder
     private func actionButtonsForProposed(batch: SwarmPlanBatch, isBusy: Bool, isDisabled: Bool) -> some View {
-        let hasApprovablePlan = !batch.slices.isEmpty
-            && batch.slices.contains { !$0.task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let hasApprovablePlan = batch.hasApprovablePlan
+        let hasUnstartable = batch.hasUnstartableSlice
         VStack(spacing: AgentFlowSpace.u2) {
             if !hasApprovablePlan {
                 NaraNote(message: "계획 내용이 비어 있어 승인할 수 없어요.", tone: .neutral)
                     .accessibilityIdentifier("swarm-plan-empty-notice-\(batch.batchId)")
+            } else if hasUnstartable {
+                NaraNote(
+                    message: batch.unstartableReasonKo ?? "시작할 수 없는 조각이 있어 승인할 수 없어요.",
+                    tone: .warning
+                )
+                .accessibilityIdentifier("swarm-plan-unstartable-notice-\(batch.batchId)")
             }
             HStack(spacing: AgentFlowSpace.u2) {
                 Button(isBusy ? "처리 중..." : "승인") {
-                    guard hasApprovablePlan, !isDisabled else { return }
+                    guard hasApprovablePlan, !hasUnstartable, !isDisabled else { return }
                     Task {
                         await viewModel.approve(
                             batch: batch,
@@ -464,7 +485,7 @@ public struct SwarmPlanSection: View {
                     }
                 }
                 .buttonStyle(AchromaticPrimaryButtonStyle())
-                .disabled(isDisabled || !hasApprovablePlan)
+                .disabled(isDisabled || !hasApprovablePlan || hasUnstartable)
                 .accessibilityIdentifier("swarm-plan-approve-\(batch.batchId)")
 
                 Button("수정") {
@@ -485,12 +506,12 @@ public struct SwarmPlanSection: View {
     }
 
     private func requestRejectConfirmation(for batch: SwarmPlanBatch) {
-        guard viewModel.inFlightBatchId == nil else { return }
+        guard viewModel.inFlightBatchId == nil, !viewModel.isLoading, viewModel.loadError == nil else { return }
         pendingRejectBatch = batch
     }
 
     private func openEditSheet(for batch: SwarmPlanBatch) {
-        guard viewModel.inFlightBatchId == nil else { return }
+        guard viewModel.inFlightBatchId == nil, !viewModel.isLoading, viewModel.loadError == nil else { return }
         if let sheetCoordinator {
             guard sheetCoordinator.presentSheet(id: Self.editSheetId) else { return }
             activeEditSheetId = Self.editSheetId

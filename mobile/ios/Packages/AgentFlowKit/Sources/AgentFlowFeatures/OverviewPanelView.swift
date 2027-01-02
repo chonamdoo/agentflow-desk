@@ -457,7 +457,7 @@ struct OverviewRightPanelView: View {
         let parentTurnActive = sessionMatchesActive && (
             stores.projectSession.state.isTurnInFlight
                 || stores.projectSession.state.isSending
-                || matchedSession?.isActiveTurn == true
+                || (stores.projectSession.state.session == nil && matchedSession?.isActiveTurn == true)
         )
         let activeSubagentCount = subagents.count { $0.isActivelyRunning(parentTurnActive: parentTurnActive) }
         let failedSubagentCount = subagents.count { $0.status == .failed }
@@ -888,7 +888,7 @@ struct OverviewRightPanelView: View {
             let parentTurnActive = sessionMatchesActive && (
                 stores.projectSession.state.isTurnInFlight
                     || stores.projectSession.state.isSending
-                    || matchedSession?.isActiveTurn == true
+                    || (stores.projectSession.state.session == nil && matchedSession?.isActiveTurn == true)
             )
             OverviewAgentsSheet(
                 subagents: observed,

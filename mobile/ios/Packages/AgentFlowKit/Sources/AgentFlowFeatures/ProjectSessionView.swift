@@ -1180,7 +1180,8 @@ public struct ProjectSessionView: View {
                 task: task,
                 detail: detail,
                 isLoading: pmWorkTasksModel.isLoadingDetail,
-                errorMessage: pmWorkTasksModel.detailError ?? pmWorkTasksModel.actionError,
+                detailError: pmWorkTasksModel.detailError,
+                actionError: pmWorkTasksModel.actionError,
                 canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: disconnectedNow),
                 isBusy: pmWorkTasksModel.busyTaskId == task.id,
                 connectionStale: disconnectedNow || pmWorkTasksModel.connectionStale || pmWorkTasksModel.detailRefreshPendingAfterReconnect,
@@ -1371,6 +1372,8 @@ public struct ProjectSessionView: View {
                    !detail.attempts.isEmpty {
                     PmWorkTaskPastAttemptsSection(
                         taskId: detail.task.id,
+                        completion: detail.task.completion,
+                        connectionStale: disconnected || pmWorkTasksModel.connectionStale || pmWorkTasksModel.detailRefreshPendingAfterReconnect,
                         attempts: detail.attempts,
                         onOpenAttempt: { attemptSessionId in
                             guard let parentPmId = workTaskParentSessionId else { return }
@@ -3592,7 +3595,7 @@ public struct ProjectSessionView: View {
             isConnected: hostId != nil && !workItemsIsExpired
         ) && session?.isArchived != true
         let subagents = state.observedSubagents
-        let parentTurnActive = state.isTurnInFlight || state.isSending || session?.isActiveTurn == true
+        let parentTurnActive = state.isTurnInFlight || state.isSending || (state.session == nil && cachedSession?.isActiveTurn == true)
         let activeSubagentCount = subagents.count { $0.isActivelyRunning(parentTurnActive: parentTurnActive) }
         let failedSubagentCount = subagents.count { $0.status == .failed }
         let agentsTrailing: String = {
@@ -3797,7 +3800,7 @@ public struct ProjectSessionView: View {
             case .agents:
                 OverviewAgentsSheet(
                     subagents: state.observedSubagents,
-                    parentTurnActive: state.isTurnInFlight || state.isSending || session?.isActiveTurn == true,
+                    parentTurnActive: state.isTurnInFlight || state.isSending || (state.session == nil && cachedSession?.isActiveTurn == true),
                     onClose: { activeThreadOverviewSheet = nil }
                 )
             case .artifacts:

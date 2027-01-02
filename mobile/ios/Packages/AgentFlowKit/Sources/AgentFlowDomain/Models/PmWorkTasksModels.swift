@@ -1040,6 +1040,409 @@ public struct PmWorkTaskResult: Codable, Sendable, Equatable, Hashable {
     }
 }
 
+public enum PmWorkTaskSkillDeliveryStatus: String, Codable, Sendable, Equatable, Hashable {
+    case listed
+    case delivered
+    case failed
+    case unobservable
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self))?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        self = Self(rawValue: raw) ?? .unobservable
+    }
+
+    public var labelKo: String {
+        switch self {
+        case .listed: return "목록만 제공"
+        case .delivered: return "전달 확인"
+        case .failed: return "전달 실패"
+        case .unobservable: return "미확인"
+        }
+    }
+
+    public var tone: StatusTone {
+        switch self {
+        case .listed: return .needs
+        case .delivered: return .done
+        case .failed: return .failed
+        case .unobservable: return .idle
+        }
+    }
+}
+
+public enum PmWorkTaskSkillTransport: String, Codable, Sendable, Equatable, Hashable {
+    case host
+    case stdio
+    case stdioConfig = "stdio_config"
+    case sandboxedStdio = "sandboxed_stdio"
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self))?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        self = Self(rawValue: raw) ?? .unknown
+    }
+}
+
+public enum PmWorkTaskSkillDeliveryChannel: String, Codable, Sendable, Equatable, Hashable {
+    case stagedPath = "staged_path"
+    case inlineBody = "inline_body"
+    case mcp
+
+    public init?(wire: String?) {
+        let raw = wire?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        self.init(rawValue: raw)
+    }
+
+    public var labelKo: String {
+        switch self {
+        case .stagedPath: return "경로"
+        case .inlineBody: return "본문"
+        case .mcp: return "MCP"
+        }
+    }
+}
+
+public struct PmWorkTaskSkillEvidenceCounts: Codable, Sendable, Equatable, Hashable {
+    public let listAllowedCount: Int
+    public let listDeniedCount: Int
+    public let bodyReadAllowedCount: Int
+    public let bodyReadDeniedCount: Int
+    public let bodyDeliveredAllowedCount: Int
+    public let bodyDeliveredDeniedCount: Int
+    public let refReadAllowedCount: Int
+    public let refReadDeniedCount: Int
+    public let refDeliveredAllowedCount: Int
+    public let refDeliveredDeniedCount: Int
+    public let otherReadDeniedCount: Int
+    public let otherDeliveredDeniedCount: Int
+    public let unmatchedDeliveryCount: Int
+    public let pendingReadCount: Int
+
+    public init(
+        listAllowedCount: Int = 0,
+        listDeniedCount: Int = 0,
+        bodyReadAllowedCount: Int = 0,
+        bodyReadDeniedCount: Int = 0,
+        bodyDeliveredAllowedCount: Int = 0,
+        bodyDeliveredDeniedCount: Int = 0,
+        refReadAllowedCount: Int = 0,
+        refReadDeniedCount: Int = 0,
+        refDeliveredAllowedCount: Int = 0,
+        refDeliveredDeniedCount: Int = 0,
+        otherReadDeniedCount: Int = 0,
+        otherDeliveredDeniedCount: Int = 0,
+        unmatchedDeliveryCount: Int = 0,
+        pendingReadCount: Int = 0
+    ) {
+        self.listAllowedCount = listAllowedCount
+        self.listDeniedCount = listDeniedCount
+        self.bodyReadAllowedCount = bodyReadAllowedCount
+        self.bodyReadDeniedCount = bodyReadDeniedCount
+        self.bodyDeliveredAllowedCount = bodyDeliveredAllowedCount
+        self.bodyDeliveredDeniedCount = bodyDeliveredDeniedCount
+        self.refReadAllowedCount = refReadAllowedCount
+        self.refReadDeniedCount = refReadDeniedCount
+        self.refDeliveredAllowedCount = refDeliveredAllowedCount
+        self.refDeliveredDeniedCount = refDeliveredDeniedCount
+        self.otherReadDeniedCount = otherReadDeniedCount
+        self.otherDeliveredDeniedCount = otherDeliveredDeniedCount
+        self.unmatchedDeliveryCount = unmatchedDeliveryCount
+        self.pendingReadCount = pendingReadCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.listAllowedCount = try c.decodeIfPresent(Int.self, forKey: .listAllowedCount) ?? 0
+        self.listDeniedCount = try c.decodeIfPresent(Int.self, forKey: .listDeniedCount) ?? 0
+        self.bodyReadAllowedCount = try c.decodeIfPresent(Int.self, forKey: .bodyReadAllowedCount) ?? 0
+        self.bodyReadDeniedCount = try c.decodeIfPresent(Int.self, forKey: .bodyReadDeniedCount) ?? 0
+        self.bodyDeliveredAllowedCount = try c.decodeIfPresent(Int.self, forKey: .bodyDeliveredAllowedCount) ?? 0
+        self.bodyDeliveredDeniedCount = try c.decodeIfPresent(Int.self, forKey: .bodyDeliveredDeniedCount) ?? 0
+        self.refReadAllowedCount = try c.decodeIfPresent(Int.self, forKey: .refReadAllowedCount) ?? 0
+        self.refReadDeniedCount = try c.decodeIfPresent(Int.self, forKey: .refReadDeniedCount) ?? 0
+        self.refDeliveredAllowedCount = try c.decodeIfPresent(Int.self, forKey: .refDeliveredAllowedCount) ?? 0
+        self.refDeliveredDeniedCount = try c.decodeIfPresent(Int.self, forKey: .refDeliveredDeniedCount) ?? 0
+        self.otherReadDeniedCount = try c.decodeIfPresent(Int.self, forKey: .otherReadDeniedCount) ?? 0
+        self.otherDeliveredDeniedCount = try c.decodeIfPresent(Int.self, forKey: .otherDeliveredDeniedCount) ?? 0
+        self.unmatchedDeliveryCount = try c.decodeIfPresent(Int.self, forKey: .unmatchedDeliveryCount) ?? 0
+        self.pendingReadCount = try c.decodeIfPresent(Int.self, forKey: .pendingReadCount) ?? 0
+    }
+
+    public var failureCount: Int {
+        listDeniedCount
+            + bodyReadDeniedCount
+            + bodyDeliveredDeniedCount
+            + refReadDeniedCount
+            + refDeliveredDeniedCount
+            + otherReadDeniedCount
+            + otherDeliveredDeniedCount
+            + unmatchedDeliveryCount
+    }
+}
+
+public struct PmWorkTaskSkillEvidenceEntry: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public var id: String { "\(skillId)|\(deliveryChannel?.rawValue ?? "")|\(source ?? "")|\(version ?? "")" }
+    public let skillId: String
+    public let status: PmWorkTaskSkillDeliveryStatus
+    public let bodyStatus: PmWorkTaskSkillDeliveryStatus
+    public let referenceStatus: PmWorkTaskSkillDeliveryStatus?
+    public let source: String?
+    public let version: String?
+    public let approvalVersion: Int?
+    public let bodyBytes: Int?
+    public let bodySha256: String?
+    public let referenceBytes: Int?
+    public let reason: String?
+    public let deliveryChannel: PmWorkTaskSkillDeliveryChannel?
+    public let hostRead: Bool
+    public let bodyDeliveredToWorker: Bool
+    public let workerReadConfirmed: Bool
+    public let workerReadStatus: String
+    public let missing: Bool
+    public let truncated: Bool
+    public let unobservable: Bool
+
+    public init(
+        skillId: String,
+        status: PmWorkTaskSkillDeliveryStatus,
+        bodyStatus: PmWorkTaskSkillDeliveryStatus = .unobservable,
+        referenceStatus: PmWorkTaskSkillDeliveryStatus? = nil,
+        source: String? = nil,
+        version: String? = nil,
+        approvalVersion: Int? = nil,
+        bodyBytes: Int? = nil,
+        bodySha256: String? = nil,
+        referenceBytes: Int? = nil,
+        reason: String? = nil,
+        deliveryChannel: PmWorkTaskSkillDeliveryChannel? = nil,
+        hostRead: Bool = false,
+        bodyDeliveredToWorker: Bool = false,
+        workerReadConfirmed: Bool = false,
+        workerReadStatus: String = "unobservable",
+        missing: Bool = false,
+        truncated: Bool = false,
+        unobservable: Bool = false
+    ) {
+        self.skillId = skillId
+        self.status = status
+        self.bodyStatus = bodyStatus
+        self.referenceStatus = referenceStatus
+        self.source = source
+        self.version = version
+        self.approvalVersion = approvalVersion
+        self.bodyBytes = bodyBytes
+        self.bodySha256 = bodySha256
+        self.referenceBytes = referenceBytes
+        self.reason = reason
+        self.deliveryChannel = deliveryChannel
+        self.hostRead = hostRead
+        self.bodyDeliveredToWorker = bodyDeliveredToWorker
+        self.workerReadConfirmed = workerReadConfirmed
+        self.workerReadStatus = workerReadStatus
+        self.missing = missing
+        self.truncated = truncated
+        self.unobservable = unobservable
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.skillId = try c.decode(String.self, forKey: .skillId)
+        self.status = try c.decodeIfPresent(PmWorkTaskSkillDeliveryStatus.self, forKey: .status) ?? .unobservable
+        self.bodyStatus = try c.decodeIfPresent(PmWorkTaskSkillDeliveryStatus.self, forKey: .bodyStatus) ?? .unobservable
+        self.referenceStatus = try c.decodeIfPresent(PmWorkTaskSkillDeliveryStatus.self, forKey: .referenceStatus)
+        self.source = try c.decodeIfPresent(String.self, forKey: .source)
+        self.version = try c.decodeIfPresent(String.self, forKey: .version)
+        self.approvalVersion = try c.decodeIfPresent(Int.self, forKey: .approvalVersion)
+        self.bodyBytes = try c.decodeIfPresent(Int.self, forKey: .bodyBytes)
+        self.bodySha256 = try c.decodeIfPresent(String.self, forKey: .bodySha256)
+        self.referenceBytes = try c.decodeIfPresent(Int.self, forKey: .referenceBytes)
+        self.reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        let rawChannel = try c.decodeIfPresent(String.self, forKey: .deliveryChannel)
+        self.deliveryChannel = PmWorkTaskSkillDeliveryChannel(wire: rawChannel)
+        self.hostRead = try c.decodeIfPresent(Bool.self, forKey: .hostRead) ?? false
+        self.bodyDeliveredToWorker = try c.decodeIfPresent(Bool.self, forKey: .bodyDeliveredToWorker) ?? false
+        self.workerReadConfirmed = try c.decodeIfPresent(Bool.self, forKey: .workerReadConfirmed) ?? false
+        self.workerReadStatus = try c.decodeIfPresent(String.self, forKey: .workerReadStatus) ?? "unobservable"
+        self.missing = try c.decodeIfPresent(Bool.self, forKey: .missing) ?? false
+        self.truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+        self.unobservable = try c.decodeIfPresent(Bool.self, forKey: .unobservable) ?? false
+    }
+}
+
+public struct PmWorkTaskSkillEvidence: Codable, Sendable, Equatable, Hashable {
+    public static let supportedSchema = 1
+    public let schema: Int
+    public let status: PmWorkTaskSkillDeliveryStatus
+    public let reason: String?
+    public let attempt: Int
+    public let turnId: String?
+    public let provider: String
+    public let skillTransport: PmWorkTaskSkillTransport
+    public let resumed: Bool
+    public let compacted: Bool
+    public let promptDispatched: Bool
+    public let inlineBodiesSent: Bool
+    public let promptTruncated: Bool
+    public let catalogAttached: Bool
+    public let catalogUnobservable: Bool
+    public let eventsTruncated: Bool
+    public let revoked: Bool
+    public let revokedWithPendingReads: Bool
+    public let snapshotSha256: String?
+    public let projectApprovalVersion: Int?
+    public let workerReadConfirmed: Bool
+    public let workerReadStatus: String
+    public let counts: PmWorkTaskSkillEvidenceCounts
+    public let skills: [PmWorkTaskSkillEvidenceEntry]
+
+    public init(
+        schema: Int = 1,
+        status: PmWorkTaskSkillDeliveryStatus = .unobservable,
+        reason: String? = nil,
+        attempt: Int = 1,
+        turnId: String? = nil,
+        provider: String = "unknown",
+        skillTransport: PmWorkTaskSkillTransport = .unknown,
+        resumed: Bool = false,
+        compacted: Bool = false,
+        promptDispatched: Bool = false,
+        inlineBodiesSent: Bool = false,
+        promptTruncated: Bool = false,
+        catalogAttached: Bool = false,
+        catalogUnobservable: Bool = false,
+        eventsTruncated: Bool = false,
+        revoked: Bool = false,
+        revokedWithPendingReads: Bool = false,
+        snapshotSha256: String? = nil,
+        projectApprovalVersion: Int? = nil,
+        workerReadConfirmed: Bool = false,
+        workerReadStatus: String = "unobservable",
+        counts: PmWorkTaskSkillEvidenceCounts = PmWorkTaskSkillEvidenceCounts(),
+        skills: [PmWorkTaskSkillEvidenceEntry] = []
+    ) {
+        self.schema = schema
+        self.status = status
+        self.reason = reason
+        self.attempt = attempt
+        self.turnId = turnId
+        self.provider = provider
+        self.skillTransport = skillTransport
+        self.resumed = resumed
+        self.compacted = compacted
+        self.promptDispatched = promptDispatched
+        self.inlineBodiesSent = inlineBodiesSent
+        self.promptTruncated = promptTruncated
+        self.catalogAttached = catalogAttached
+        self.catalogUnobservable = catalogUnobservable
+        self.eventsTruncated = eventsTruncated
+        self.revoked = revoked
+        self.revokedWithPendingReads = revokedWithPendingReads
+        self.snapshotSha256 = snapshotSha256
+        self.projectApprovalVersion = projectApprovalVersion
+        self.workerReadConfirmed = workerReadConfirmed
+        self.workerReadStatus = workerReadStatus
+        self.counts = counts
+        self.skills = skills
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedSchema = try c.decode(Int.self, forKey: .schema)
+        guard decodedSchema == Self.supportedSchema else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .schema,
+                in: c,
+                debugDescription: "Unsupported skillEvidence schema: \(decodedSchema)"
+            )
+        }
+        self.schema = decodedSchema
+        self.status = try c.decodeIfPresent(PmWorkTaskSkillDeliveryStatus.self, forKey: .status) ?? .unobservable
+        self.reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        self.attempt = try c.decodeIfPresent(Int.self, forKey: .attempt) ?? 1
+        self.turnId = try c.decodeIfPresent(String.self, forKey: .turnId)
+        self.provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? "unknown"
+        self.skillTransport = try c.decodeIfPresent(PmWorkTaskSkillTransport.self, forKey: .skillTransport) ?? .unknown
+        self.resumed = try c.decodeIfPresent(Bool.self, forKey: .resumed) ?? false
+        self.compacted = try c.decodeIfPresent(Bool.self, forKey: .compacted) ?? false
+        self.promptDispatched = try c.decodeIfPresent(Bool.self, forKey: .promptDispatched) ?? false
+        self.inlineBodiesSent = try c.decodeIfPresent(Bool.self, forKey: .inlineBodiesSent) ?? false
+        self.promptTruncated = try c.decodeIfPresent(Bool.self, forKey: .promptTruncated) ?? false
+        self.catalogAttached = try c.decodeIfPresent(Bool.self, forKey: .catalogAttached) ?? false
+        self.catalogUnobservable = try c.decodeIfPresent(Bool.self, forKey: .catalogUnobservable) ?? false
+        self.eventsTruncated = try c.decodeIfPresent(Bool.self, forKey: .eventsTruncated) ?? false
+        self.revoked = try c.decodeIfPresent(Bool.self, forKey: .revoked) ?? false
+        self.revokedWithPendingReads = try c.decodeIfPresent(Bool.self, forKey: .revokedWithPendingReads) ?? false
+        self.snapshotSha256 = try c.decodeIfPresent(String.self, forKey: .snapshotSha256)
+        self.projectApprovalVersion = try c.decodeIfPresent(Int.self, forKey: .projectApprovalVersion)
+        self.workerReadConfirmed = try c.decodeIfPresent(Bool.self, forKey: .workerReadConfirmed) ?? false
+        self.workerReadStatus = try c.decodeIfPresent(String.self, forKey: .workerReadStatus) ?? "unobservable"
+        self.counts = try c.decodeIfPresent(PmWorkTaskSkillEvidenceCounts.self, forKey: .counts) ?? PmWorkTaskSkillEvidenceCounts()
+        self.skills = try c.decodeIfPresent([PmWorkTaskSkillEvidenceEntry].self, forKey: .skills) ?? []
+    }
+
+    public var isSelectiveUnsupported: Bool {
+        reason == "skill_transport_unsupported" || reason == "skill_mcp_v2_unsupported"
+    }
+
+    public static func scoped(
+        _ evidence: PmWorkTaskSkillEvidence?,
+        expectedAttempt: Int,
+        expectedSessionId: String?,
+        completion: PmWorkTaskCompletion?,
+        scopeMatches: Bool,
+        connectionStale: Bool
+    ) -> PmWorkTaskSkillEvidence? {
+        guard let evidence,
+              scopeMatches,
+              !connectionStale,
+              completion != .checks,
+              let sid = expectedSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !sid.isEmpty,
+              evidence.attempt == expectedAttempt else {
+            return nil
+        }
+        return evidence
+    }
+
+    public static func sourceLabelKo(_ source: String) -> String {
+        switch source {
+        case "embedded_reviewed": return "내장"
+        case "local_project": return "프로젝트"
+        case "local_user": return "사용자"
+        case "local_shared_project": return "프로젝트 공유"
+        case "local_data_dir": return "앱 저장소"
+        case "local_cross_provider_project": return "프로젝트 공용"
+        case "project_approved": return "프로젝트 승인"
+        default: return source
+        }
+    }
+
+    public static func unobservableNoteKo(_ reason: String?) -> String {
+        switch reason {
+        case "skill_mcp_unattended_restricted", "skill_mcp_unattended_rejected":
+            return "이 작업은 자동 실행 중에 스킬 목록을 열 수 없어요."
+        case "skill_transport_unsupported", "skill_mcp_v2_unsupported":
+            return "이 실행 환경은 선택형 스킬을 지원하지 않아요."
+        case "skill_mcp_disabled", "auto_skills_disabled":
+            return "선택형 스킬 조회가 꺼져 있어요."
+        case "skill_mcp_no_tools":
+            return "도구를 쓰지 않는 작업이라 스킬 목록을 열지 않았어요."
+        case "skill_mcp_permission_missing":
+            return "권한을 확인하지 못해 스킬 목록을 열지 않았어요."
+        case "skill_mcp_v2_prepare_failed", "catalog_unavailable":
+            return "스킬 목록을 준비하지 못했어요."
+        case "catalog_not_attached":
+            return "이 시도에는 스킬 목록을 연결하지 않았어요."
+        case "turn_cancelled":
+            return "전달을 확인하기 전에 작업이 멈췄어요."
+        default:
+            return "스킬 전달 여부를 확인할 수 없어요."
+        }
+    }
+}
+
 public struct PmWorkTaskAttempt: Codable, Sendable, Equatable, Hashable {
     public let attempt: Int
     public let sessionId: String?
@@ -1047,6 +1450,7 @@ public struct PmWorkTaskAttempt: Codable, Sendable, Equatable, Hashable {
     public let reason: String?
     public let startedAt: String?
     public let endedAt: String?
+    public let skillEvidence: PmWorkTaskSkillEvidence?
 
     public init(
         attempt: Int,
@@ -1054,7 +1458,8 @@ public struct PmWorkTaskAttempt: Codable, Sendable, Equatable, Hashable {
         status: PmWorkTaskStatus,
         reason: String? = nil,
         startedAt: String? = nil,
-        endedAt: String? = nil
+        endedAt: String? = nil,
+        skillEvidence: PmWorkTaskSkillEvidence? = nil
     ) {
         self.attempt = attempt
         self.sessionId = sessionId
@@ -1062,6 +1467,22 @@ public struct PmWorkTaskAttempt: Codable, Sendable, Equatable, Hashable {
         self.reason = reason
         self.startedAt = startedAt
         self.endedAt = endedAt
+        self.skillEvidence = skillEvidence
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case attempt, sessionId, status, reason, startedAt, endedAt, skillEvidence
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.attempt = try container.decode(Int.self, forKey: .attempt)
+        self.sessionId = try container.decodeIfPresent(String.self, forKey: .sessionId)
+        self.status = try container.decode(PmWorkTaskStatus.self, forKey: .status)
+        self.reason = try container.decodeIfPresent(String.self, forKey: .reason)
+        self.startedAt = try container.decodeIfPresent(String.self, forKey: .startedAt)
+        self.endedAt = try container.decodeIfPresent(String.self, forKey: .endedAt)
+        self.skillEvidence = try? container.decodeIfPresent(PmWorkTaskSkillEvidence.self, forKey: .skillEvidence)
     }
 }
 
@@ -1095,6 +1516,7 @@ public struct PmWorkTask: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let team: PmWorkTaskTeamSummary?
     public let unobserved: [String]
     public let unblock: PmWorkTaskUnblockTarget?
+    public let skillEvidence: PmWorkTaskSkillEvidence?
 
     public init(
         id: String,
@@ -1125,7 +1547,8 @@ public struct PmWorkTask: Identifiable, Codable, Sendable, Equatable, Hashable {
         children: PmWorkTaskChildrenCounts? = nil,
         team: PmWorkTaskTeamSummary? = nil,
         unobserved: [String] = [],
-        unblock: PmWorkTaskUnblockTarget? = nil
+        unblock: PmWorkTaskUnblockTarget? = nil,
+        skillEvidence: PmWorkTaskSkillEvidence? = nil
     ) {
         self.id = id
         self.ref = ref
@@ -1156,13 +1579,14 @@ public struct PmWorkTask: Identifiable, Codable, Sendable, Equatable, Hashable {
         self.team = team
         self.unobserved = unobserved
         self.unblock = unblock
+        self.skillEvidence = skillEvidence
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, ref, batchId, kind, title, status, reason, activity, completion, waitingFor, todo
         case provider, model, effort, attempt, sessionId, runId, changedFiles
         case startedAt, endedAt, elapsedMs, canPause, canResume, parentArchived, request
-        case children, team, unobserved, unblock
+        case children, team, unobserved, unblock, skillEvidence
     }
 
     public init(from decoder: Decoder) throws {
@@ -1196,6 +1620,7 @@ public struct PmWorkTask: Identifiable, Codable, Sendable, Equatable, Hashable {
         self.team = try container.decodeIfPresent(PmWorkTaskTeamSummary.self, forKey: .team)
         self.unobserved = try container.decodeIfPresent([String].self, forKey: .unobserved) ?? []
         self.unblock = try container.decodeIfPresent(PmWorkTaskUnblockTarget.self, forKey: .unblock)
+        self.skillEvidence = try? container.decodeIfPresent(PmWorkTaskSkillEvidence.self, forKey: .skillEvidence)
     }
 
     public var isChildrenUnobserved: Bool {
@@ -1298,6 +1723,10 @@ public enum PmWorkTaskTextSanitizer {
         "후", "전", "및", "또는", "와", "과", "을", "를", "이", "가", "은", "는",
         "에서", "으로", "로", "의", "확인", "열기", "진행", "완료", "실패", "오류"
     ]
+    private static let koreanParticleSuffixes: [String] = [
+        "에서", "으로", "까지", "부터", "처럼", "에게", "보다",
+        "을", "를", "이", "가", "은", "는", "의", "에", "로", "와", "과", "도", "만"
+    ]
 
     public static func sanitize(_ raw: String) -> String {
         guard !raw.isEmpty else { return raw }
@@ -1344,14 +1773,35 @@ public enum PmWorkTaskTextSanitizer {
             || ch == ">"
     }
 
+    private static func fileExtensionEndOffset(in token: String) -> Int? {
+        let chars = Array(token)
+        guard let dot = chars.lastIndex(of: "."), dot > 0 else { return nil }
+        let extStart = dot + 1
+        guard extStart < chars.count else { return nil }
+        let firstExt = chars[extStart]
+        guard firstExt.isASCII && firstExt.isLetter else { return nil }
+        var extEnd = extStart
+        while extEnd < chars.count && extEnd - extStart < 8 {
+            let ch = chars[extEnd]
+            if ch.isASCII && (ch.isLetter || ch.isNumber) {
+                extEnd += 1
+            } else {
+                break
+            }
+        }
+        guard extEnd > extStart else { return nil }
+        if extEnd == chars.count {
+            return chars.count
+        }
+        let remainder = String(chars[extEnd...])
+        if koreanParticleSuffixes.contains(remainder) {
+            return extEnd
+        }
+        return nil
+    }
+
     private static func matchesFileExtension(_ token: String) -> Bool {
-        guard let dot = token.lastIndex(of: "."), dot > token.startIndex else { return false }
-        let extStart = token.index(after: dot)
-        guard extStart < token.endIndex else { return false }
-        let ext = token[extStart...]
-        guard ext.count >= 1 && ext.count <= 8 else { return false }
-        guard let first = ext.first, first.isASCII && first.isLetter else { return false }
-        return ext.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) }
+        fileExtensionEndOffset(in: token) != nil
     }
 
     private static func matchesAsciiFilenameToken(_ token: String) -> Bool {
@@ -1428,57 +1878,93 @@ public enum PmWorkTaskTextSanitizer {
         return chars[afterStart..<afterEnd].allSatisfy(\.isNumber)
     }
 
-    private static func scanLocalPathBody(_ chars: [Character], bodyStart: Int, sep: Character) -> Int {
+    private static func segmentAfterSepLooksLikePath(_ chars: [Character], sepIdx: Int, sep: Character) -> Bool {
+        let afterStart = sepIdx + 1
+        guard afterStart < chars.count else { return false }
+        let afterEnd = scanPathTokenEnd(chars, pos: afterStart, sep: sep)
+        guard afterEnd > afterStart else { return false }
+        if afterEnd < chars.count && chars[afterEnd] == sep {
+            return true
+        }
+        let afterToken = String(chars[afterStart..<afterEnd])
+        return matchesFileExtension(afterToken)
+    }
+
+    private static func scanLocalPathBody(
+        _ chars: [Character],
+        bodyStart: Int,
+        sep: Character,
+        closingQuote: Character? = nil
+    ) -> Int {
+        if let quote = closingQuote {
+            var q = bodyStart
+            var limit = min(chars.count, bodyStart + 240)
+            while q < limit {
+                if chars[q] == "\r" || chars[q] == "\n" {
+                    limit = q
+                    break
+                }
+                if chars[q] == quote {
+                    let quotedSlice = Array(chars[bodyStart..<q])
+                    if !quotedSlice.isEmpty && !quotedContainsProseAfterExtension(quotedSlice, sep: sep) {
+                        return q
+                    }
+                    break
+                }
+                q += 1
+            }
+        }
         var segStart = bodyStart
         var lastCommitted = -1
         while segStart < chars.count {
             let firstEnd = scanPathTokenEnd(chars, pos: segStart, sep: sep)
             if firstEnd <= segStart { break }
-            lastCommitted = firstEnd
             let firstToken = String(chars[segStart..<firstEnd])
             if firstEnd < chars.count && chars[firstEnd] == sep {
+                lastCommitted = firstEnd
                 segStart = firstEnd + 1
                 continue
             }
-            let firstHasExtension = matchesFileExtension(firstToken)
-            var cursor = firstEnd
+            let firstExtOffset = fileExtensionEndOffset(in: firstToken)
+            let firstHasExtension = firstExtOffset != nil
+            lastCommitted = firstExtOffset.map { segStart + $0 } ?? firstEnd
+
             var foundDirSep = -1
-            var extEnd = -1
-            var asciiTailEnd = -1
-            var asciiChainOpen = !firstHasExtension && matchesAsciiFilenameToken(firstToken)
-            var words = 0
-            while words < 4 && cursor < chars.count && (chars[cursor] == " " || chars[cursor] == "\t") {
-                var nextStart = cursor
-                while nextStart < chars.count && (chars[nextStart] == " " || chars[nextStart] == "\t") {
-                    nextStart += 1
-                }
-                let nextEnd = scanPathTokenEnd(chars, pos: nextStart, sep: sep)
-                if nextEnd <= nextStart { break }
-                let token = String(chars[nextStart..<nextEnd])
-                if nextEnd < chars.count && chars[nextEnd] == sep {
-                    if isNumericRatioAcrossSep(chars, token: token, sepIdx: nextEnd, sep: sep) { break }
-                    foundDirSep = nextEnd
-                    break
-                }
-                if pathKoreanBreakTokens.contains(token) {
-                    break
-                }
-                if !firstHasExtension {
-                    if matchesFileExtension(token) {
-                        extEnd = nextEnd
+            if firstExtOffset == nil || firstExtOffset == firstToken.count {
+                var dirCursor = firstEnd
+                var dirWords = 0
+                while dirWords < 4 && dirCursor < chars.count && (chars[dirCursor] == " " || chars[dirCursor] == "\t") {
+                    var nextStart = dirCursor
+                    while nextStart < chars.count && (chars[nextStart] == " " || chars[nextStart] == "\t") {
+                        nextStart += 1
+                    }
+                    let nextEnd = scanPathTokenEnd(chars, pos: nextStart, sep: sep)
+                    if nextEnd <= nextStart { break }
+                    let token = String(chars[nextStart..<nextEnd])
+                    if firstHasExtension {
+                        if pathKoreanBreakTokens.contains(token)
+                            || pathTrailingStopwords.contains(token.lowercased())
+                            || !matchesAsciiFilenameToken(token) {
+                            break
+                        }
+                    }
+                    if nextEnd < chars.count && chars[nextEnd] == sep {
+                        if isNumericRatioAcrossSep(chars, token: token, sepIdx: nextEnd, sep: sep) {
+                            break
+                        }
+                        if firstHasExtension {
+                            if segmentAfterSepLooksLikePath(chars, sepIdx: nextEnd, sep: sep) {
+                                foundDirSep = nextEnd
+                            }
+                        } else if segmentAfterSepLooksLikePath(chars, sepIdx: nextEnd, sep: sep)
+                            || !pathKoreanBreakTokens.contains(token) {
+                            foundDirSep = nextEnd
+                        }
                         break
                     }
-                    if asciiChainOpen
-                        && matchesAsciiFilenameToken(token)
-                        && !pathTrailingStopwords.contains(token.lowercased())
-                        && !token.allSatisfy(\.isNumber) {
-                        asciiTailEnd = nextEnd
-                    } else {
-                        asciiChainOpen = false
-                    }
+                    dirCursor = nextEnd
+                    dirWords += 1
                 }
-                cursor = nextEnd
-                words += 1
             }
             if foundDirSep >= 0 {
                 lastCommitted = foundDirSep
@@ -1488,11 +1974,64 @@ public enum PmWorkTaskTextSanitizer {
             if firstHasExtension {
                 return lastCommitted
             }
+
+            var cursor = firstEnd
+            var extEnd = -1
+            var asciiTailEnd = -1
+            var asciiChainOpen = matchesAsciiFilenameToken(firstToken)
+            var words = 0
+            while words < 4 && cursor < chars.count && (chars[cursor] == " " || chars[cursor] == "\t") {
+                var nextStart = cursor
+                while nextStart < chars.count && (chars[nextStart] == " " || chars[nextStart] == "\t") {
+                    nextStart += 1
+                }
+                let nextEnd = scanPathTokenEnd(chars, pos: nextStart, sep: sep)
+                if nextEnd <= nextStart { break }
+                let token = String(chars[nextStart..<nextEnd])
+                if pathKoreanBreakTokens.contains(token) {
+                    break
+                }
+                if let extOffset = fileExtensionEndOffset(in: token) {
+                    extEnd = nextStart + extOffset
+                    break
+                }
+                if asciiChainOpen
+                    && matchesAsciiFilenameToken(token)
+                    && !pathTrailingStopwords.contains(token.lowercased())
+                    && !token.allSatisfy(\.isNumber) {
+                    asciiTailEnd = nextEnd
+                } else {
+                    asciiChainOpen = false
+                }
+                cursor = nextEnd
+                words += 1
+            }
             if extEnd > lastCommitted { return extEnd }
             if asciiTailEnd > lastCommitted { return asciiTailEnd }
             return lastCommitted
         }
         return lastCommitted
+    }
+
+    private static func quotedContainsProseAfterExtension(_ chars: [Character], sep: Character) -> Bool {
+        var idx = 0
+        while idx < chars.count {
+            let tokenEnd = scanPathTokenEnd(chars, pos: idx, sep: sep)
+            if tokenEnd <= idx {
+                idx += 1
+                continue
+            }
+            let token = String(chars[idx..<tokenEnd])
+            if fileExtensionEndOffset(in: token) != nil && tokenEnd < chars.count && chars[tokenEnd] == " " {
+                var tail = tokenEnd
+                while tail < chars.count && chars[tail] == " " { tail += 1 }
+                if tail < chars.count && !chars[tail...].contains(sep) {
+                    return true
+                }
+            }
+            idx = tokenEnd + 1
+        }
+        return false
     }
 
     private static func matchesFileUrlPrefix(_ chars: [Character], at i: Int) -> Bool {
@@ -1507,6 +2046,11 @@ public enum PmWorkTaskTextSanitizer {
     }
 
     private static func matchLocalPathEnd(_ chars: [Character], at i: Int) -> Int {
+        let openingQuote: Character? = {
+            guard i > 0 else { return nil }
+            let prev = chars[i - 1]
+            return (prev == "\"" || prev == "'" || prev == "`") ? prev : nil
+        }()
         if matchesFileUrlPrefix(chars, at: i) {
             var bodyStart = i + 7
             if bodyStart < chars.count && chars[bodyStart] == "/" {
@@ -1518,20 +2062,20 @@ public enum PmWorkTaskTextSanitizer {
                 && chars[bodyStart + 2] == "/" {
                 bodyStart += 3
             }
-            return scanLocalPathBody(chars, bodyStart: bodyStart, sep: "/")
+            return scanLocalPathBody(chars, bodyStart: bodyStart, sep: "/", closingQuote: openingQuote)
         }
         if i + 2 < chars.count
             && chars[i].isASCII && chars[i].isLetter
             && chars[i + 1] == ":"
             && (chars[i + 2] == "\\" || chars[i + 2] == "/")
             && (i == 0 || !isWinBoundaryChar(chars[i - 1])) {
-            return scanLocalPathBody(chars, bodyStart: i + 3, sep: chars[i + 2])
+            return scanLocalPathBody(chars, bodyStart: i + 3, sep: chars[i + 2], closingQuote: openingQuote)
         }
         if i + 1 < chars.count
             && chars[i] == "~"
             && chars[i + 1] == "/"
             && (i == 0 || !isUnixBoundaryChar(chars[i - 1])) {
-            return scanLocalPathBody(chars, bodyStart: i + 2, sep: "/")
+            return scanLocalPathBody(chars, bodyStart: i + 2, sep: "/", closingQuote: openingQuote)
         }
         if chars[i] == "/" && (i == 0 || !isUnixBoundaryChar(chars[i - 1])) {
             var slashAfterRoot = i + 1
@@ -1541,7 +2085,7 @@ public enum PmWorkTaskTextSanitizer {
             if slashAfterRoot < chars.count && slashAfterRoot > i + 1 {
                 let rootName = String(chars[(i + 1)..<slashAfterRoot])
                 if unixPathRoots.contains(rootName) {
-                    return scanLocalPathBody(chars, bodyStart: slashAfterRoot + 1, sep: "/")
+                    return scanLocalPathBody(chars, bodyStart: slashAfterRoot + 1, sep: "/", closingQuote: openingQuote)
                 }
             }
         }
@@ -1685,7 +2229,9 @@ public extension PmWorkTask {
         if status == .failed {
             return .failed
         }
-        if status == .needsReview && normalizedReason == "no_result" {
+        if normalizedReason == "no_result"
+            || normalizedReason == "provider_mcp_unsupported"
+            || normalizedReason == "start_unknown" {
             return .missing
         }
         if status == .done {
@@ -1718,6 +2264,8 @@ public extension PmWorkTask {
         let bucket = resultBucket(verification: verification)
 
         let outcomeLabel: String = {
+            if normalizedReason == "start_unknown" { return "관측 불가" }
+            if normalizedReason == "provider_mcp_unsupported" { return "제출 불가" }
             if isChecks {
                 if status == .done {
                     return (runId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? "검사 완료" : "결과 없음"
@@ -1733,7 +2281,6 @@ public extension PmWorkTask {
                 if status == .done {
                     return isChoice ? "선택 완료" : "승인 완료"
                 }
-                if normalizedReason == "provider_mcp_unsupported" { return "제출 불가" }
                 if normalizedReason == "no_result" { return "결과 없음" }
                 return statusLabelKo
             }
@@ -1750,6 +2297,9 @@ public extension PmWorkTask {
             }
             if normalizedReason == "provider_mcp_unsupported" {
                 return "결과 제출 불가 · 지원 실행기 필요"
+            }
+            if normalizedReason == "start_unknown" {
+                return "시작 여부 미확인 · 중복 실행 주의"
             }
             if normalizedReason == "no_result" {
                 return canResume ? "결과 없음 · 이어 하기로 재개" : "결과 없음 · 직접 확인 필요"
