@@ -762,13 +762,27 @@ internal fun UnifiedChatComposer(
                             },
                             onPickPhoto = onPickPhoto,
                         )
+                        val hasModelPicker = showModelPicker && onLoadModels != null && onSelectModel != null
+                        val centerArrangement = when {
+                            leadingActionSlot != null && hasModelPicker -> Arrangement.SpaceBetween
+                            leadingActionSlot != null -> Arrangement.spacedBy(AgentFlowSpacing.s1u, Alignment.Start)
+                            else -> Arrangement.spacedBy(AgentFlowSpacing.s1u, Alignment.End)
+                        }
                         Row(
                             modifier = Modifier.weight(1f),
-                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u, Alignment.End),
+                            horizontalArrangement = centerArrangement,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            leadingActionSlot?.invoke(this)
-                            if (showModelPicker && onLoadModels != null && onSelectModel != null) {
+                            if (leadingActionSlot != null) {
+                                Row(
+                                    modifier = Modifier.weight(1f, fill = false),
+                                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u, Alignment.Start),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    leadingActionSlot.invoke(this)
+                                }
+                            }
+                            if (hasModelPicker) {
                                 ChatModelPicker(
                                     threadId = modelTargetId,
                                     selected = selectedModel,

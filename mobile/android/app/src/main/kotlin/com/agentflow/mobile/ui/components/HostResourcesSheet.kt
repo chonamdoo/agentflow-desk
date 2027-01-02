@@ -50,10 +50,16 @@ data class SessionOverviewBindings(
     val sessionStatusLabel: String? = null,
     val data: SessionOverviewData = SessionOverviewData(),
     val workItems: List<SessionWorkItem> = emptyList(),
+    val runningAgentsCount: Int = 0,
+    val totalAgentsCount: Int = 0,
+    val failedAgentsCount: Int = 0,
+    val backgroundWorkSummary: String? = null,
     val liveSurfaceDeviceName: String? = null,
     val onSwitchHost: (() -> Unit)? = null,
     val onOpenServerUrl: ((String) -> Unit)? = null,
     val onOpenFlowDetail: (() -> Unit)? = null,
+    val onOpenSchedules: (() -> Unit)? = null,
+    val onOpenAgents: (() -> Unit)? = null,
     val onOpenArtifacts: (() -> Unit)? = null,
     val onOpenWorkItems: (() -> Unit)? = null,
     val onOpenDiff: (() -> Unit)? = null,
@@ -79,7 +85,7 @@ fun HostResourcesSheet(
 ) {
     if (!state.sheetOpen) return
     NaraSheet(
-        title = "한눈에 보기",
+        title = if (overview != null) "스레드" else "한눈에 보기",
         sheetId = "host-resources-sheet",
         onDismiss = onDismiss,
         modifier = modifier,
@@ -174,6 +180,12 @@ fun HostResourcesSheetBody(
 private fun SessionOverviewSection(overview: SessionOverviewBindings) {
     val tokens = AgentFlowTokens.colors
     val data = overview.data
+    val schedulesSummary = SessionOverviewFormatter.formatSchedulesSummary(data.schedules)
+    val agentsTrailing = when {
+        overview.totalAgentsCount > 0 -> "${overview.runningAgentsCount}/${overview.totalAgentsCount}"
+        else -> "없음"
+    }
+    val agentsSubtitle = if (overview.failedAgentsCount > 0) "실패 ${overview.failedAgentsCount}건" else null
     val workItemsCount = SessionOverviewFormatter.formatWorkItemsCount(overview.workItems)
     val diffText = SessionOverviewFormatter.formatDiffSummary(data.diff)
     val artifactsCount = SessionOverviewFormatter.formatArtifactsCount(data.artifacts)
@@ -220,6 +232,41 @@ private fun SessionOverviewSection(overview: SessionOverviewBindings) {
         }
     }
 
+    if (overview.onOpenSchedules != null || data.schedules.totalCount > 0) {
+        NaraRow(
+            title = "스레드 자동화",
+            trailing = schedulesSummary,
+            leading = {
+                Icon(
+                    imageVector = DsIcons.Schedule,
+                    contentDescription = null,
+                    tint = tokens.fg3,
+                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                )
+            },
+            onClick = overview.onOpenSchedules,
+            modifier = Modifier.testTag("overview-schedules-row"),
+        )
+    }
+
+    if (overview.totalAgentsCount > 0 || overview.onOpenAgents != null) {
+        NaraRow(
+            title = "실행 중인 에이전트",
+            subtitle = agentsSubtitle,
+            trailing = agentsTrailing,
+            leading = {
+                Icon(
+                    imageVector = DsIcons.Agents,
+                    contentDescription = null,
+                    tint = tokens.fg3,
+                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                )
+            },
+            onClick = if (overview.totalAgentsCount > 0) overview.onOpenAgents else null,
+            modifier = Modifier.testTag("overview-agents-row"),
+        )
+    }
+
     if (artifactsCount != null) {
         NaraRow(
             title = "결과",
@@ -256,7 +303,7 @@ private fun SessionOverviewSection(overview: SessionOverviewBindings) {
 
     if (diffText != null) {
         NaraRow(
-            title = "Diff",
+            title = "변경 파일",
             trailing = diffText,
             leading = {
                 Icon(
@@ -302,6 +349,39 @@ private fun SessionOverviewSection(overview: SessionOverviewBindings) {
             },
             onClick = overview.onOpenLiveSurface,
             modifier = Modifier.testTag("overview-live-surface-row"),
+        )
+    }
+
+    val backgroundWork = overview.backgroundWorkSummary?.takeIf { it.isNotBlank() }
+    if (backgroundWork != null) {
+        NaraRow(
+            title = "백그라운드 작업",
+            trailing = backgroundWork,
+            leading = {
+                Icon(
+                    imageVector = DsIcons.Operations,
+                    contentDescription = null,
+                    tint = tokens.fg3,
+                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                )
+            },
+            modifier = Modifier.testTag("overview-background-work-row"),
+        )
+    }
+
+    if (overview.onSwitchHost != null) {
+        NaraRow(
+            title = "다른 기기에서 이어보기",
+            leading = {
+                Icon(
+                    imageVector = DsIcons.Device,
+                    contentDescription = null,
+                    tint = tokens.fg3,
+                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                )
+            },
+            onClick = overview.onSwitchHost,
+            modifier = Modifier.testTag("overview-continue-host-row"),
         )
     }
 }

@@ -205,12 +205,69 @@ data class SessionDiffSummary(
 }
 
 @Immutable
+data class SessionScheduleDraft(
+    val id: String,
+    val revision: String,
+    val state: String = "ready",
+    val title: String,
+    val promptMd: String = "",
+    val cadenceSummary: String = "",
+    val timezone: String = "",
+    val nextRunsMs: List<Long> = emptyList(),
+    val autonomy: String = "",
+) {
+    val isReady: Boolean
+        get() = state == "ready" && nextRunsMs.isNotEmpty()
+}
+
+@Immutable
+data class SessionScheduleItem(
+    val id: String,
+    val revision: String,
+    val state: String = "active",
+    val pauseReason: String? = null,
+    val title: String,
+    val promptMd: String = "",
+    val cadenceSummary: String = "",
+    val timezone: String = "",
+    val autonomy: String = "",
+    val nextRunsMs: List<Long> = emptyList(),
+    val allowedActions: Set<String> = emptySet(),
+) {
+    val isActive: Boolean
+        get() = state == "active"
+
+    val isPaused: Boolean
+        get() = state == "paused"
+}
+
+@Immutable
+data class SessionSchedulesSnapshot(
+    val revision: String = "",
+    val automationsEnabled: Boolean = true,
+    val canManage: Boolean = false,
+    val accessReason: String? = null,
+    val drafts: List<SessionScheduleDraft> = emptyList(),
+    val schedules: List<SessionScheduleItem> = emptyList(),
+) {
+    val activeCount: Int
+        get() = schedules.count { it.isActive }
+
+    val openDraftCount: Int
+        get() = drafts.count { it.state == "ready" || it.state == "needs_input" }
+
+    val totalCount: Int
+        get() = drafts.size + schedules.size
+}
+
+@Immutable
 data class SessionOverviewData(
     val sessionId: String = "",
     val flow: SessionFlowSnapshot = SessionFlowSnapshot(),
     val artifacts: List<SessionArtifactSummary> = emptyList(),
     val github: SessionGithubLinks = SessionGithubLinks(),
     val diff: SessionDiffSummary? = null,
+    val schedules: SessionSchedulesSnapshot = SessionSchedulesSnapshot(),
     val artifactsRefreshFailed: Boolean = false,
 )
 
@@ -291,7 +348,20 @@ object SessionOverviewFormatter {
     }
 
     fun formatDiffRowLabel(diff: SessionDiffSummary?): String? =
-        formatDiffSummary(diff)?.let { "Diff $it" }
+        formatDiffSummary(diff)?.let { "변경 파일 $it" }
+
+    fun formatSchedulesSummary(snapshot: SessionSchedulesSnapshot): String {
+        val active = snapshot.activeCount
+        val drafts = snapshot.openDraftCount
+        val paused = snapshot.schedules.count { it.isPaused }
+        return when {
+            active > 0 && drafts > 0 -> "${active}개 활성 · 초안 $drafts"
+            active > 0 -> "${active}개 활성"
+            drafts > 0 -> "초안 $drafts"
+            paused > 0 -> "${paused}개 일시정지"
+            else -> "없음"
+        }
+    }
 
     fun formatArtifactsCount(artifacts: List<SessionArtifactSummary>): String? {
         if (artifacts.isEmpty()) return null

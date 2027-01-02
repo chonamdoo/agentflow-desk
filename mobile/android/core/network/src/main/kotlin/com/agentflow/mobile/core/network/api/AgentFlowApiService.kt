@@ -3,6 +3,9 @@ package com.agentflow.mobile.core.network.api
 import com.agentflow.mobile.core.network.dto.AfActRequestDto
 import com.agentflow.mobile.core.network.dto.ArtifactResponseDto
 import com.agentflow.mobile.core.network.dto.SessionFlowResponseDto
+import com.agentflow.mobile.core.network.dto.SessionScheduleActionRequestDto
+import com.agentflow.mobile.core.network.dto.SessionScheduleConfirmDraftRequestDto
+import com.agentflow.mobile.core.network.dto.SessionSchedulesResponseDto
 import com.agentflow.mobile.core.network.dto.AfOperationRequestDto
 import com.agentflow.mobile.core.network.dto.AfOperationResponseDto
 import com.agentflow.mobile.core.network.dto.AuthStatusDto
@@ -336,6 +339,52 @@ interface AgentFlowApiService {
         @Tag host: HostBinding,
         @Path("id") sessionId: String,
     ): Response<SessionFlowResponseDto>
+
+    @GET("/api/sessions/{id}/schedules")
+    suspend fun getSessionSchedules(
+        @Tag host: HostBinding,
+        @Path("id") sessionId: String,
+    ): Response<SessionSchedulesResponseDto>
+
+    @POST("/api/sessions/{id}/schedule-drafts/{draftId}/confirm")
+    suspend fun confirmSessionScheduleDraft(
+        @Tag host: HostBinding,
+        @Path("id") sessionId: String,
+        @Path("draftId") draftId: String,
+        @Body request: SessionScheduleConfirmDraftRequestDto,
+    ): Response<JsonObject>
+
+    @retrofit2.http.HTTP(method = "DELETE", path = "/api/sessions/{id}/schedule-drafts/{draftId}", hasBody = true)
+    suspend fun cancelSessionScheduleDraft(
+        @Tag host: HostBinding,
+        @Path("id") sessionId: String,
+        @Path("draftId") draftId: String,
+        @Body request: SessionScheduleActionRequestDto,
+    ): Response<JsonObject>
+
+    @POST("/api/sessions/{id}/schedules/{scheduleId}/pause")
+    suspend fun pauseSessionSchedule(
+        @Tag host: HostBinding,
+        @Path("id") sessionId: String,
+        @Path("scheduleId") scheduleId: String,
+        @Body request: SessionScheduleActionRequestDto,
+    ): Response<JsonObject>
+
+    @POST("/api/sessions/{id}/schedules/{scheduleId}/resume")
+    suspend fun resumeSessionSchedule(
+        @Tag host: HostBinding,
+        @Path("id") sessionId: String,
+        @Path("scheduleId") scheduleId: String,
+        @Body request: SessionScheduleActionRequestDto,
+    ): Response<JsonObject>
+
+    @POST("/api/sessions/{id}/schedules/{scheduleId}/run")
+    suspend fun runSessionScheduleNow(
+        @Tag host: HostBinding,
+        @Path("id") sessionId: String,
+        @Path("scheduleId") scheduleId: String,
+        @Body request: SessionScheduleActionRequestDto,
+    ): Response<JsonObject>
 
     @Headers("Cache-Control: no-store")
     @GET("/api/artifacts")

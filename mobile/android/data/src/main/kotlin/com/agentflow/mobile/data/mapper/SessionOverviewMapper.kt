@@ -13,10 +13,14 @@ import com.agentflow.mobile.core.model.SessionGithubLinks
 import com.agentflow.mobile.core.model.SessionGithubPrSummary
 import com.agentflow.mobile.core.model.SessionHtmlArtifacts
 import com.agentflow.mobile.core.model.SessionOverviewFormatter
+import com.agentflow.mobile.core.model.SessionScheduleDraft
+import com.agentflow.mobile.core.model.SessionScheduleItem
+import com.agentflow.mobile.core.model.SessionSchedulesSnapshot
 import com.agentflow.mobile.core.network.dto.ArtifactResponseDto
 import com.agentflow.mobile.core.network.dto.DiffResultDto
 import com.agentflow.mobile.core.network.dto.SessionFlowResponseDto
 import com.agentflow.mobile.core.network.dto.SessionGithubResponseDto
+import com.agentflow.mobile.core.network.dto.SessionSchedulesResponseDto
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -282,6 +286,82 @@ object SessionOverviewMapper {
             deletions = files.sumOf { it.deletions.coerceAtLeast(0) },
             fileCount = files.size,
         )
+    }
+
+    fun mapSchedules(dto: SessionSchedulesResponseDto?): SessionSchedulesSnapshot {
+        if (dto == null) return SessionSchedulesSnapshot()
+        val drafts = dto.drafts.mapNotNull { draft ->
+            val id = draft.id.trim()
+            if (id.isEmpty()) return@mapNotNull null
+            val (cadence, timezone) = describeSchedule(draft.schedule)
+            SessionScheduleDraft(
+                id = id,
+                revision = draft.revision.trim(),
+                state = draft.state.trim().ifEmpty { "ready" },
+                title = draft.title.trim().ifEmpty { draft.promptMd.trim().lineSequence().firstOrNull().orEmpty().ifEmpty { "예약 초안" } },
+                promptMd = draft.promptMd.trim(),
+                cadenceSummary = cadence,
+                timezone = timezone,
+                nextRunsMs = draft.nextRunsMs,
+                autonomy = draft.autonomy?.trim().orEmpty(),
+            )
+        }
+        val schedules = dto.schedules.mapNotNull { item ->
+            val id = item.id.trim()
+            if (id.isEmpty()) return@mapNotNull null
+            val (cadence, timezone) = describeSchedule(item.schedule)
+            SessionScheduleItem(
+                id = id,
+                revision = item.revision.trim(),
+                state = item.state.trim().ifEmpty { "active" },
+                pauseReason = item.pauseReason?.trim()?.takeIf { it.isNotEmpty() },
+                title = item.title.trim().ifEmpty { item.promptMd.trim().lineSequence().firstOrNull().orEmpty().ifEmpty { "예약 작업" } },
+                promptMd = item.promptMd.trim(),
+                cadenceSummary = cadence,
+                timezone = timezone,
+                autonomy = item.autonomy.trim(),
+                nextRunsMs = item.nextRunsMs,
+                allowedActions = item.allowedActions.mapNotNull { it.trim().takeIf(String::isNotEmpty) }.toSet(),
+            )
+        }
+        return SessionSchedulesSnapshot(
+            revision = dto.revision.trim(),
+            automationsEnabled = dto.automationsEnabled,
+            canManage = dto.access.canManage,
+            accessReason = dto.access.reason?.trim()?.takeIf { it.isNotEmpty() },
+            drafts = drafts,
+            schedules = schedules,
+        )
+    }
+
+    private fun describeSchedule(element: JsonElement?): Pair<String, String> {
+        val obj = element as? JsonObject ?: return "" to ""
+        val kind = (obj["kind"] as? JsonPrimitive)?.content?.trim().orEmpty()
+        val tz = (obj["timezone"] as? JsonPrimitive)?.content?.trim().orEmpty()
+        val time = (obj["time"] as? JsonPrimitive)?.content?.trim().orEmpty()
+        val minutes = (obj["everyMinutes"] as? JsonPrimitive)?.content?.toIntOrNull()
+        val hours = (obj["everyHours"] as? JsonPrimitive)?.content?.toIntOrNull()
+        val expr = (obj["expr"] as? JsonPrimitive)?.content?.trim()
+            ?: (obj["cron"] as? JsonPrimitive)?.content?.trim().orEmpty()
+        val label = when (kind.lowercase()) {
+            "hourly" -> "매시간"
+            "daily" -> if (time.isNotEmpty()) "매일 $time" else "매일"
+            "weekly" -> if (time.isNotEmpty()) "매주 $time" else "매주"
+            "weekdays" -> if (time.isNotEmpty()) "평일 $time" else "평일"
+            "interval" -> when {
+                hours != null && hours > 0 -> "${hours}시간마다"
+                minutes != null && minutes > 0 -> "${minutes}분마다"
+                else -> "반복 실행"
+            }
+            "once" -> "1회 실행"
+            "cron" -> expr.ifEmpty { "예약 주기" }
+            else -> when {
+                expr.isNotEmpty() -> expr
+                time.isNotEmpty() -> time
+                else -> ""
+            }
+        }
+        return label to tz
     }
 
     fun decodeFlow(rawJson: String): SessionFlowSnapshot {

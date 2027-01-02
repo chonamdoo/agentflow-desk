@@ -12,6 +12,9 @@ import com.agentflow.mobile.core.model.SessionHtmlArtifacts
 import com.agentflow.mobile.core.model.SessionHtmlPreviewError
 import com.agentflow.mobile.core.model.SessionOverviewData
 import com.agentflow.mobile.core.model.SessionOverviewFormatter
+import com.agentflow.mobile.core.model.SessionScheduleDraft
+import com.agentflow.mobile.core.model.SessionScheduleItem
+import com.agentflow.mobile.core.model.SessionSchedulesSnapshot
 import com.agentflow.mobile.domain.repository.SessionOverviewRepository
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -51,6 +54,10 @@ data class SessionOverviewUiState(
     val artifactsSheetOpen: Boolean = false,
     val githubSheetOpen: Boolean = false,
     val todoSheetOpen: Boolean = false,
+    val schedulesSheetOpen: Boolean = false,
+    val agentsSheetOpen: Boolean = false,
+    val scheduleBusyId: String? = null,
+    val scheduleError: String? = null,
     val artifactPreview: SessionArtifactPreview? = null,
     val artifactPreviewLoading: Boolean = false,
     val artifactPreviewError: String? = null,
@@ -331,6 +338,13 @@ class SessionOverviewViewModel @Inject constructor(
                 }
             }
             is DeskRealtimeEvent.ArtifactCreated -> {
+                val currentSessionId = activeSessionId ?: return
+                if (!canShowAndFetchHtml) return
+                if (event.sessionId == null || event.sessionId == currentSessionId) {
+                    refresh()
+                }
+            }
+            is DeskRealtimeEvent.SessionSchedulesUpdated -> {
                 val currentSessionId = activeSessionId ?: return
                 if (!canShowAndFetchHtml) return
                 if (event.sessionId == null || event.sessionId == currentSessionId) {
@@ -679,6 +693,8 @@ class SessionOverviewViewModel @Inject constructor(
                 artifactsSheetOpen = false,
                 githubSheetOpen = false,
                 todoSheetOpen = false,
+                schedulesSheetOpen = false,
+                agentsSheetOpen = false,
             )
         }
     }
@@ -695,6 +711,8 @@ class SessionOverviewViewModel @Inject constructor(
                 artifactsSheetOpen = false,
                 githubSheetOpen = false,
                 todoSheetOpen = false,
+                schedulesSheetOpen = false,
+                agentsSheetOpen = false,
             )
         }
     }
@@ -711,6 +729,8 @@ class SessionOverviewViewModel @Inject constructor(
                 artifactsSheetOpen = true,
                 githubSheetOpen = false,
                 todoSheetOpen = false,
+                schedulesSheetOpen = false,
+                agentsSheetOpen = false,
             )
         }
     }
@@ -736,6 +756,8 @@ class SessionOverviewViewModel @Inject constructor(
                 artifactsSheetOpen = false,
                 githubSheetOpen = true,
                 todoSheetOpen = false,
+                schedulesSheetOpen = false,
+                agentsSheetOpen = false,
             )
         }
     }
@@ -752,11 +774,111 @@ class SessionOverviewViewModel @Inject constructor(
                 artifactsSheetOpen = false,
                 githubSheetOpen = false,
                 todoSheetOpen = true,
+                schedulesSheetOpen = false,
+                agentsSheetOpen = false,
             )
         }
     }
 
     fun closeTodoSheet() {
         mutableState.update { it.copy(todoSheetOpen = false) }
+    }
+
+    fun openSchedulesSheet() {
+        mutableState.update {
+            it.copy(
+                hostSwitcherOpen = false,
+                flowSheetOpen = false,
+                artifactsSheetOpen = false,
+                githubSheetOpen = false,
+                todoSheetOpen = false,
+                schedulesSheetOpen = true,
+                agentsSheetOpen = false,
+                scheduleError = null,
+            )
+        }
+    }
+
+    fun closeSchedulesSheet() {
+        mutableState.update { it.copy(schedulesSheetOpen = false, scheduleError = null) }
+    }
+
+    fun openAgentsSheet() {
+        mutableState.update {
+            it.copy(
+                hostSwitcherOpen = false,
+                flowSheetOpen = false,
+                artifactsSheetOpen = false,
+                githubSheetOpen = false,
+                todoSheetOpen = false,
+                schedulesSheetOpen = false,
+                agentsSheetOpen = true,
+            )
+        }
+    }
+
+    fun closeAgentsSheet() {
+        mutableState.update { it.copy(agentsSheetOpen = false) }
+    }
+
+    fun confirmScheduleDraft(draft: SessionScheduleDraft) {
+        mutateSchedule(draft.id) { host, sid -> repository.confirmScheduleDraft(host, sid, draft) }
+    }
+
+    fun cancelScheduleDraft(draft: SessionScheduleDraft) {
+        mutateSchedule(draft.id) { host, sid -> repository.cancelScheduleDraft(host, sid, draft) }
+    }
+
+    fun pauseSchedule(schedule: SessionScheduleItem) {
+        mutateSchedule(schedule.id) { host, sid -> repository.pauseSchedule(host, sid, schedule) }
+    }
+
+    fun resumeSchedule(schedule: SessionScheduleItem) {
+        mutateSchedule(schedule.id) { host, sid -> repository.resumeSchedule(host, sid, schedule) }
+    }
+
+    fun runScheduleNow(schedule: SessionScheduleItem) {
+        mutateSchedule(schedule.id) { host, sid -> repository.runScheduleNow(host, sid, schedule) }
+    }
+
+    private fun mutateSchedule(
+        itemId: String,
+        action: suspend (HostProfile, String) -> Result<SessionSchedulesSnapshot>,
+    ) {
+        val host = activeHost ?: return
+        val sessionId = activeSessionId ?: return
+        if (mutableState.value.isOffline || mutableState.value.isRevoked || mutableState.value.scheduleBusyId != null) return
+        val expectedHostKey = hostScopeKey(host, activeAccountKey)
+        mutableState.update { it.copy(scheduleBusyId = itemId, scheduleError = null) }
+        viewModelScope.launch {
+            val result = action(host, sessionId)
+            if (result.exceptionOrNull() is UnauthorizedSessionException) {
+                purgeSensitiveArtifacts(
+                    hostKey = expectedHostKey,
+                    sessionId = sessionId,
+                    offline = hostOffline || wsDisconnected,
+                    revoked = true,
+                )
+                return@launch
+            }
+            mutableState.update { prev ->
+                if (prev.sessionId != sessionId || prev.hostKey != expectedHostKey) return@update prev
+                result.fold(
+                    onSuccess = { nextSchedules ->
+                        prev.copy(
+                            data = prev.data.copy(schedules = nextSchedules),
+                            scheduleBusyId = null,
+                            scheduleError = null,
+                        )
+                    },
+                    onFailure = { err ->
+                        prev.copy(
+                            scheduleBusyId = null,
+                            scheduleError = err.message ?: "자동화 상태를 변경하지 못했어요.",
+                        )
+                    },
+                )
+            }
+        }
     }
 }

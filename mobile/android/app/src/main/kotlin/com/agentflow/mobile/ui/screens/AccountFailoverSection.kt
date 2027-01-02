@@ -82,7 +82,7 @@ fun AccountFailoverSectionPanel(
                 if (management != null) {
                     "프로젝트 기본값은 ${displayHost}의 설정에서 관리합니다. 모바일에는 CLI 자격 증명을 전송하지 않습니다."
                 } else {
-                    "${displayHost}의 설정 → 모델 · 계정에서 공식 로그인, 별칭 변경, 로그아웃 및 프로젝트 기본값을 관리합니다. 모바일에는 CLI 자격 증명을 전송하지 않습니다."
+                    "${displayHost}의 설정 → 프로바이더와 계정에서 공식 로그인, 별칭 변경, 로그아웃 및 프로젝트 기본값을 관리합니다. 모바일에는 CLI 자격 증명을 전송하지 않습니다."
                 },
             )
         }.joinToString("\n")

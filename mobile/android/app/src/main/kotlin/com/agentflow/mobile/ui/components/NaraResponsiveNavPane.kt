@@ -192,6 +192,7 @@ internal fun NaraResponsiveNavPane(
                             pinned = true,
                             selected = activeSessionId == entry.session.sessionId,
                             pinEnabled = pinEnabled && onToggleSessionPin != null,
+                            showPinButton = false,
                             onOpen = {
                                 onOpenSession(entry.session.sessionId, entry.openProjectName)
                                 onCloseDrawer()
@@ -235,7 +236,7 @@ internal fun NaraResponsiveNavPane(
                             pinned = session.isPinned,
                             selected = activeSessionId == session.sessionId,
                             pinEnabled = pinEnabled && eligible,
-                            showPinButton = eligible,
+                            showPinButton = false,
                             onOpen = {
                                 onOpenSession(session.sessionId, projectLabel)
                                 onCloseDrawer()

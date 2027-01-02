@@ -132,12 +132,14 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotCharacterState
+import com.agentflow.mobile.core.model.BotIdentity
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.DecisionEvidenceSanitizer
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.ui.components.AttachmentUploadProgressCard
+import com.agentflow.mobile.ui.components.BotAvatar
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
 import com.agentflow.mobile.ui.components.ComposerPickerChip
 import com.agentflow.mobile.ui.components.ConversationDisconnectedNote
@@ -265,7 +267,7 @@ fun RoomThreadScreen(
     val composerFocusRequester = remember(room?.roomId) { FocusRequester() }
 
     val botsById = remember(installedBots) { installedBots.associateBy { it.botId } }
-    val memberBots = remember(room?.members, room?.memberDetails, installedBots) {
+    val memberBots = remember(room?.members, room?.memberDetails, room?.isRunning, room?.turnOwner, installedBots) {
         val memberIds = room?.members.orEmpty().ifEmpty {
             room?.memberDetails.orEmpty().map { it.botId }
         }
@@ -280,8 +282,8 @@ fun RoomThreadScreen(
                 botId = id,
                 displayName = installed?.displayName ?: detail?.displayName ?: id,
                 handle = installed?.slug?.takeIf { it.isNotBlank() } ?: id,
-                avatarSeed = installed?.identitySeed ?: detail?.avatarSeed ?: id,
-                characterState = installed?.characterState ?: BotCharacterState.IDLE,
+                avatarSeed = BotIdentity.resolveSeed(installed?.identitySeed ?: detail?.avatarSeed, id),
+                characterState = roomMemberState(id, installed, room),
                 providerModelBadge = detail?.providerModelBadge
                     ?: formatProviderModelBadge(installed?.provider, installed?.model),
                 isActiveMember = active,
@@ -442,7 +444,8 @@ fun RoomThreadScreen(
             turnJumpBookmarkStore.clearScope(roomTurnJumpScopeKey)
         }
     }
-    val canShowRoomTurnJumpRail = room != null &&
+    val canShowRoomTurnJumpRail = com.agentflow.mobile.core.designsystem.components.nara.TurnJumpRailDefaults.SHOW_ON_MOBILE &&
+        room != null &&
         room.roomId.isNotBlank() &&
         room.roomId == state.roomId &&
         !state.isAccessForbidden &&
@@ -831,6 +834,21 @@ internal data class RoomParticipantInfo(
     val isActiveMember: Boolean = true,
 )
 
+private fun roomMemberState(
+    id: String,
+    installed: BotSummary?,
+    room: RoomSummary?,
+): BotCharacterState {
+    val detail = room?.memberDetails?.firstOrNull { it.botId == id }
+    val states = listOfNotNull(detail?.state, installed?.stateRaw).map { it.trim().lowercase() }
+    return when {
+        installed?.characterState == BotCharacterState.PAUSED || installed?.isPaused == true ||
+            states.any { it == "paused" || it == "archived" || it == "disabled" } -> BotCharacterState.PAUSED
+        room?.isRunning == true && room.turnOwner == id -> BotCharacterState.WORKING
+        else -> installed?.characterState ?: BotCharacterState.IDLE
+    }
+}
+
 internal fun buildRoomProgressWorkingCard(
     progress: RoomProgressState,
     nowMs: Long,
@@ -961,7 +979,8 @@ private fun RoomHeaderSection(
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
             ) {
                 participants.forEach { member ->
-                    val isSpeaking = room.isRunning && room.turnOwner == member.botId
+                    val isSpeaking = room.isRunning && room.turnOwner == member.botId &&
+                        member.characterState == BotCharacterState.WORKING
                     val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
                     Row(
                         modifier = Modifier
@@ -975,9 +994,9 @@ private fun RoomHeaderSection(
                         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        NaraBotFace(
+                        BotAvatar(
                             seed = member.avatarSeed,
-                            state = if (isSpeaking) BotCharacterState.WORKING else member.characterState,
+                            state = member.characterState,
                             size = AgentFlowComponentSize.avatarSm,
                             ground = tokens.s2,
                         )
@@ -2172,7 +2191,12 @@ private fun RoomEditorSheetBody(
                         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        NaraBotFace(seed = bot.identitySeed, state = bot.characterState, size = AgentFlowComponentSize.avatarMd)
+                        BotAvatar(
+                            seed = bot.identitySeed,
+                            state = roomMemberState(bot.botId, bot, null),
+                            size = AgentFlowComponentSize.avatarMd,
+                            ground = if (isSelected) tokens.s2 else tokens.lift,
+                        )
                         Column(
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),

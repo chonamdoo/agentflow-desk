@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 object TurnJumpRailDefaults {
+    const val SHOW_ON_MOBILE = false
     const val MIN_VISIBLE_TURNS = 2
     const val DEFAULT_MAX_BOOKMARKS_PER_SCOPE = 64
     const val DEFAULT_MAX_TOTAL_BOOKMARKS = 512

@@ -561,7 +561,7 @@ fun SettingsScreen(
         item {
             SettingsRow(
                 title = "CLI 업데이트 · 도구별 버전 보기",
-                subtitle = "설정 → 모델 · 계정 → CLI 업데이트에서 도구별 버전을 확인합니다",
+                subtitle = "설정 → 프로바이더와 계정 → CLI 업데이트에서 도구별 버전을 확인합니다",
                 onClick = {
                     modelsTab = "cli-updates"
                     page = SettingsPage.MODELS

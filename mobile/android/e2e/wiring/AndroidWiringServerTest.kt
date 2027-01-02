@@ -24,6 +24,7 @@ import androidx.compose.ui.test.performScrollToNode
 import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.SoftwareAndroidKeyStore
 import com.agentflow.mobile.core.designsystem.components.WorkingCopy
+import com.agentflow.mobile.core.designsystem.components.nara.TurnJumpRailDefaults
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
@@ -42,14 +43,18 @@ import com.agentflow.mobile.core.model.PersonalActionSummaryModel
 import com.agentflow.mobile.core.model.PersonalContactField
 import com.agentflow.mobile.core.model.PersonalWebHandoffState
 import com.agentflow.mobile.core.model.ProjectSessionDetail
+import com.agentflow.mobile.core.model.SessionOverviewFormatter
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.di.NetworkModule
+import com.agentflow.mobile.core.network.dto.SessionScheduleActionRequestDto
+import com.agentflow.mobile.core.network.dto.SessionScheduleConfirmDraftRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
 import com.agentflow.mobile.core.network.storage.EncryptedHostProfileStore
 import com.agentflow.mobile.core.network.storage.KeystoreTokenCipher
 import com.agentflow.mobile.core.network.vpn.AndroidVpnTransportMonitor
+import com.agentflow.mobile.data.mapper.SessionOverviewMapper
 import com.agentflow.mobile.data.repository.DeskRealtimeRepositoryImpl
 import com.agentflow.mobile.data.repository.HostConnectionRepositoryImpl
 import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
@@ -563,6 +568,74 @@ class AndroidWiringServerTest : WiringServerCase() {
             compose.onAllNodesWithText("원격에서 바꾼 제목")[0].assertIsDisplayed()
             compose.onAllNodesWithText("claude-remote-model")[0].assertIsDisplayed()
             assertEquals("보낼 초안", conversation.state.value.inputText)
+            assertFalse(TurnJumpRailDefaults.SHOW_ON_MOBILE)
+            compose.onAllNodesWithTag("nara-turn-jump-rail").assertCountEquals(0)
+            compose.onAllNodesWithTag("project-session-pin-toggle").assertCountEquals(0)
+
+            val overviewApi = NetworkModule.provideApiService(
+                NetworkModule.provideRetrofit(NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry)), json),
+            )
+            val binding = requireNotNull(registry.snapshot()).binding
+            val emptySchedulesResp = runBlocking { overviewApi.getSessionSchedules(binding, sessionId) }
+            assertTrue(emptySchedulesResp.isSuccessful)
+            val initialSchedules = SessionOverviewMapper.mapSchedules(emptySchedulesResp.body())
+            assertTrue(initialSchedules.drafts.isEmpty() && initialSchedules.schedules.isEmpty())
+            assertEquals("없음", SessionOverviewFormatter.formatSchedulesSummary(initialSchedules))
+
+            call(
+                "POST",
+                "/api/sessions/$sessionId/schedule-drafts",
+                """{"requestId":"and-e2e-draft-1","title":"검색 점검","promptMd":"검색 상태를 점검해 줘","scheduleText":"매일 오전 9시","timezone":"Asia/Seoul"}""",
+            )
+            val draftSchedulesResp = runBlocking { overviewApi.getSessionSchedules(binding, sessionId) }
+            assertTrue(draftSchedulesResp.isSuccessful)
+            val afterDraft = SessionOverviewMapper.mapSchedules(draftSchedulesResp.body())
+            assertEquals(1, afterDraft.drafts.size)
+            val createdDraft = afterDraft.drafts.single()
+            assertEquals("검색 점검", createdDraft.title)
+            assertTrue(createdDraft.isReady)
+            assertEquals("초안 1", SessionOverviewFormatter.formatSchedulesSummary(afterDraft))
+
+            val confirmResp = runBlocking {
+                overviewApi.confirmSessionScheduleDraft(
+                    host = binding,
+                    sessionId = sessionId,
+                    draftId = createdDraft.id,
+                    request = SessionScheduleConfirmDraftRequestDto(
+                        requestId = "and-e2e-confirm-1",
+                        expectedRevision = createdDraft.revision,
+                        confirmedNextRunsMs = createdDraft.nextRunsMs,
+                        confirmedAutonomy = createdDraft.autonomy.ifBlank { "auto" },
+                    ),
+                )
+            }
+            assertTrue(confirmResp.isSuccessful)
+            val confirmedSchedulesResp = runBlocking { overviewApi.getSessionSchedules(binding, sessionId) }
+            assertTrue(confirmedSchedulesResp.isSuccessful)
+            val afterConfirm = SessionOverviewMapper.mapSchedules(confirmedSchedulesResp.body())
+            assertTrue(afterConfirm.drafts.isEmpty())
+            assertEquals(1, afterConfirm.schedules.size)
+            val activeSchedule = afterConfirm.schedules.single()
+            assertTrue(activeSchedule.isActive)
+            assertEquals("1개 활성", SessionOverviewFormatter.formatSchedulesSummary(afterConfirm))
+
+            val pauseResp = runBlocking {
+                overviewApi.pauseSessionSchedule(
+                    host = binding,
+                    sessionId = sessionId,
+                    scheduleId = activeSchedule.id,
+                    request = SessionScheduleActionRequestDto(
+                        requestId = "and-e2e-pause-1",
+                        expectedRevision = activeSchedule.revision,
+                    ),
+                )
+            }
+            assertTrue(pauseResp.isSuccessful)
+            val pausedSchedulesResp = runBlocking { overviewApi.getSessionSchedules(binding, sessionId) }
+            assertTrue(pausedSchedulesResp.isSuccessful)
+            val afterPause = SessionOverviewMapper.mapSchedules(pausedSchedulesResp.body())
+            assertTrue(afterPause.schedules.single().isPaused)
+            assertEquals("1개 일시정지", SessionOverviewFormatter.formatSchedulesSummary(afterPause))
 
             call("POST", "/api/sessions/$sessionId/archive", "{}")
             await { conversation.state.value.session?.isArchived == true }

@@ -86,6 +86,7 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraLiveActivityMo
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLiveActivityScrollDock
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraInlineReportGroup
+import com.agentflow.mobile.core.designsystem.components.nara.NaraModelHandoffDivider
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionAnsweredCard
 import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionClosedNotice
@@ -103,6 +104,7 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.components.nara.LocalTurnJumpBookmarkStore
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTurnJumpRail
+import com.agentflow.mobile.core.designsystem.components.nara.TurnJumpRailDefaults
 import com.agentflow.mobile.core.designsystem.components.nara.extractSessionTurnJumpItems
 import com.agentflow.mobile.core.designsystem.components.nara.isValidTurnJumpScopeKey
 import com.agentflow.mobile.core.designsystem.components.nara.partitionInlineReportBlocks
@@ -333,6 +335,8 @@ fun ProjectSessionScreen(
     onOpenLiveSurface: (() -> Unit)? = null,
     onTogglePin: (() -> Unit)? = null,
     isSessionPinned: Boolean? = null,
+    onCancelModelHandoff: (() -> Unit)? = null,
+    onRetryModelHandoff: (() -> Unit)? = null,
     liveSurfaceOverlaySlot: (@Composable () -> Unit)? = null,
     liveSurfaceToolSlot: (@Composable (() -> Unit) -> Unit)? = null,
     secretRequests: SecretRequestsUiState = SecretRequestsUiState(),
@@ -635,7 +639,7 @@ fun ProjectSessionScreen(
         ) {
             listOf(
                 NaraHeadAction(
-                    contentDescription = "한눈에 보기",
+                    contentDescription = "스레드",
                     icon = DsIcons.TabBoard,
                     enabled = !effectiveOffline && !hostResourcesState.offline,
                     onClick = onOpenHostResourcesSheet,
@@ -772,7 +776,8 @@ fun ProjectSessionScreen(
                 )
             }
         }
-        val canShowTurnJumpRail = !turnJumpScopeRevoked &&
+        val canShowTurnJumpRail = TurnJumpRailDefaults.SHOW_ON_MOBILE &&
+            !turnJumpScopeRevoked &&
             sessionSynced &&
             state.sessionId.isNotBlank() &&
             !authExpired
@@ -1087,6 +1092,14 @@ fun ProjectSessionScreen(
                         }
                     }
                     state.messages[index].toolCalls.forEach { SessionToolCallCard(it) }
+                    state.modelHandoffState?.takeIf { it.afterMessageId == state.messages[index].messageId }
+                        ?.let { handoff ->
+                            NaraModelHandoffDivider(
+                                state = handoff,
+                                onCancelChange = onCancelModelHandoff,
+                                onRetry = onRetryModelHandoff,
+                            )
+                        }
                     state.failoverNotice?.takeIf { it.afterMessageId == state.messages[index].messageId }
                         ?.let { FailoverTimelineLine(it.event) }
                 }
@@ -1111,13 +1124,23 @@ fun ProjectSessionScreen(
                 reportedTodoItem(state.reportedTodo, onOpenList = { todoSheetOpen = true })
             }
             val activeTurnTiming = state.turnTiming.takeIf { isTurnActive }
+            val trailingHandoff = state.modelHandoffState?.takeIf { handoff ->
+                handoff.afterMessageId == null || state.messages.none { it.messageId == handoff.afterMessageId }
+            }
             val trailingFailover = state.failoverNotice?.takeIf { notice ->
                 state.messages.none { it.messageId == notice.afterMessageId }
             }
             val hasLiveNotes = state.limitState != null || activeTurnTiming != null ||
-                state.worktreeConflicts.isNotEmpty() || trailingFailover != null
+                state.worktreeConflicts.isNotEmpty() || trailingFailover != null || trailingHandoff != null
             if (hasLiveNotes && !state.isDeleted) {
                 item(key = "session-live-notes") {
+                    trailingHandoff?.let { handoff ->
+                        NaraModelHandoffDivider(
+                            state = handoff,
+                            onCancelChange = onCancelModelHandoff,
+                            onRetry = onRetryModelHandoff,
+                        )
+                    }
                     trailingFailover?.let { FailoverTimelineLine(it.event) }
                     SessionLiveNotes(
                         limit = state.limitState,
@@ -1911,7 +1934,7 @@ fun ProjectSessionScreen(
                     if (onOpenHostResourcesSheet != null) {
                         val hostResourcesEnabled = !effectiveOffline && !hostResourcesState.offline
                         NaraRow(
-                            title = "한눈에 보기",
+                            title = "스레드",
                             leading = {
                                 Icon(
                                     imageVector = DsIcons.Device,
@@ -1944,14 +1967,6 @@ fun ProjectSessionScreen(
                                 },
                                 modifier = Modifier.testTag("project-session-recall-search-button"),
                             )
-                            if (onTogglePin != null && session?.isArchived != true && session?.isSideChat != true && session?.role?.equals("orchestrator", ignoreCase = true) != true) {
-                                val effectivePinned = isSessionPinned ?: (session?.isPinned == true)
-                                SecondaryActionButton(
-                                    label = if (effectivePinned) "고정 해제" else "고정하기",
-                                    onClick = onTogglePin,
-                                    modifier = Modifier.testTag("project-session-pin-toggle"),
-                                )
-                            }
                             if (!state.isDeleted) compactAction?.invoke()
                         }
                         if (!state.isDeleted) compactActionNotices?.invoke()

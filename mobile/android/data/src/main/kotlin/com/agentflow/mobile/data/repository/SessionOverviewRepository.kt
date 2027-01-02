@@ -11,9 +11,14 @@ import com.agentflow.mobile.core.model.SessionHtmlArtifacts
 import com.agentflow.mobile.core.model.SessionHtmlPreviewError
 import com.agentflow.mobile.core.model.SessionOverviewData
 import com.agentflow.mobile.core.model.SessionOverviewFormatter
+import com.agentflow.mobile.core.model.SessionScheduleDraft
+import com.agentflow.mobile.core.model.SessionScheduleItem
+import com.agentflow.mobile.core.model.SessionSchedulesSnapshot
 import com.agentflow.mobile.core.model.runSuspendCatching
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.DiffRequestDto
+import com.agentflow.mobile.core.network.dto.SessionScheduleActionRequestDto
+import com.agentflow.mobile.core.network.dto.SessionScheduleConfirmDraftRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostEndpoint
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.data.mapper.SessionOverviewMapper
@@ -25,6 +30,7 @@ import com.agentflow.mobile.domain.repository.Workspace
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.util.Locale
+import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CoroutineDispatcher
@@ -168,17 +174,33 @@ class SessionOverviewRepositoryImpl internal constructor(
                     }
                 }.getOrNull()
             }
+            val schedulesDeferred = async {
+                runSuspendCatching {
+                    val response = api.getSessionSchedules(binding, id)
+                    try {
+                        when {
+                            response.isSuccessful -> SessionOverviewMapper.mapSchedules(response.body())
+                            response.code() == 403 || response.code() == 404 || response.code() == 405 || response.code() == 501 ->
+                                SessionSchedulesSnapshot()
+                            else -> null
+                        }
+                    } finally {
+                        response.errorBody()?.close()
+                    }
+                }.getOrNull()
+            }
             val flowResult = flowDeferred.await()
             val artifactsOutcome = artifactsDeferred.await()
             val githubResult = githubDeferred.await()
             val diffResult = diffDeferred.await()
+            val schedulesResult = schedulesDeferred.await()
             ensureEndpointUnchanged(endpoint, host)
             val artifactsFailure = artifactsOutcome.exceptionOrNull()
             if (artifactsFailure is UnauthorizedSessionException) {
                 throw artifactsFailure
             }
             val artifactsResult = artifactsOutcome.getOrNull()
-            if (flowResult == null && artifactsResult == null && githubResult == null && diffResult == null) {
+            if (flowResult == null && artifactsResult == null && githubResult == null && diffResult == null && schedulesResult == null) {
                 throw IOException("요약 정보를 불러오지 못했어요.")
             }
             SessionOverviewData(
@@ -187,6 +209,7 @@ class SessionOverviewRepositoryImpl internal constructor(
                 artifacts = artifactsResult ?: base?.artifacts.orEmpty(),
                 github = githubResult ?: base?.github ?: SessionGithubLinks(),
                 diff = diffResult ?: base?.diff,
+                schedules = schedulesResult ?: base?.schedules ?: SessionSchedulesSnapshot(),
                 artifactsRefreshFailed = artifactsResult == null,
             )
         }
@@ -404,6 +427,130 @@ class SessionOverviewRepositoryImpl internal constructor(
                 parsed
             } finally {
                 response.errorBody()?.close()
+            }
+        }
+    }
+
+    override suspend fun confirmScheduleDraft(
+        host: HostProfile,
+        sessionId: String,
+        draft: SessionScheduleDraft,
+    ): Result<SessionSchedulesSnapshot> = mutateSchedule(host, sessionId) { binding, cleanId, reqId ->
+        api.confirmSessionScheduleDraft(
+            host = binding,
+            sessionId = cleanId,
+            draftId = draft.id,
+            request = SessionScheduleConfirmDraftRequestDto(
+                requestId = reqId,
+                expectedRevision = draft.revision,
+                confirmedNextRunsMs = draft.nextRunsMs,
+                confirmedAutonomy = draft.autonomy.ifBlank { "auto" },
+            ),
+        )
+    }
+
+    override suspend fun cancelScheduleDraft(
+        host: HostProfile,
+        sessionId: String,
+        draft: SessionScheduleDraft,
+    ): Result<SessionSchedulesSnapshot> = mutateSchedule(host, sessionId) { binding, cleanId, reqId ->
+        api.cancelSessionScheduleDraft(
+            host = binding,
+            sessionId = cleanId,
+            draftId = draft.id,
+            request = SessionScheduleActionRequestDto(
+                requestId = reqId,
+                expectedRevision = draft.revision,
+            ),
+        )
+    }
+
+    override suspend fun pauseSchedule(
+        host: HostProfile,
+        sessionId: String,
+        schedule: SessionScheduleItem,
+    ): Result<SessionSchedulesSnapshot> = mutateSchedule(host, sessionId) { binding, cleanId, reqId ->
+        api.pauseSessionSchedule(
+            host = binding,
+            sessionId = cleanId,
+            scheduleId = schedule.id,
+            request = SessionScheduleActionRequestDto(
+                requestId = reqId,
+                expectedRevision = schedule.revision,
+            ),
+        )
+    }
+
+    override suspend fun resumeSchedule(
+        host: HostProfile,
+        sessionId: String,
+        schedule: SessionScheduleItem,
+    ): Result<SessionSchedulesSnapshot> = mutateSchedule(host, sessionId) { binding, cleanId, reqId ->
+        api.resumeSessionSchedule(
+            host = binding,
+            sessionId = cleanId,
+            scheduleId = schedule.id,
+            request = SessionScheduleActionRequestDto(
+                requestId = reqId,
+                expectedRevision = schedule.revision,
+            ),
+        )
+    }
+
+    override suspend fun runScheduleNow(
+        host: HostProfile,
+        sessionId: String,
+        schedule: SessionScheduleItem,
+    ): Result<SessionSchedulesSnapshot> = mutateSchedule(host, sessionId) { binding, cleanId, reqId ->
+        api.runSessionScheduleNow(
+            host = binding,
+            sessionId = cleanId,
+            scheduleId = schedule.id,
+            request = SessionScheduleActionRequestDto(
+                requestId = reqId,
+                expectedRevision = schedule.revision,
+            ),
+        )
+    }
+
+    private suspend fun mutateSchedule(
+        host: HostProfile,
+        sessionId: String,
+        call: suspend (com.agentflow.mobile.core.network.interceptor.HostBinding, String, String) -> retrofit2.Response<kotlinx.serialization.json.JsonObject>,
+    ): Result<SessionSchedulesSnapshot> = runSuspendCatching {
+        val cleanId = sessionId.trim()
+        if (cleanId.isEmpty()) throw IOException("세션 정보가 비어 있어요.")
+        val endpoint = requireMatchingEndpoint(host)
+        val reqId = "and-sched-${UUID.randomUUID()}"
+        withContext(ioDispatcher) {
+            val response = call(endpoint.binding, cleanId, reqId)
+            try {
+                if (response.code() == 401) {
+                    if (registry.snapshot() === endpoint &&
+                        host.sameHostIdentity(hostRepository.activeProfile.value)
+                    ) {
+                        sessionExpiry.expire(host)
+                    }
+                    throw UnauthorizedSessionException()
+                }
+                ensureEndpointUnchanged(endpoint, host)
+                if (!response.isSuccessful) {
+                    val serverMsg = parseApiError(response.errorBody()?.string())?.message
+                    throw IOException(serverMsg?.takeIf { it.isNotBlank() } ?: "자동화 요청을 처리하지 못했어요 (HTTP ${response.code()}).")
+                }
+            } finally {
+                response.errorBody()?.close()
+            }
+            val reloaded = api.getSessionSchedules(endpoint.binding, cleanId)
+            try {
+                if (reloaded.code() == 401) throw UnauthorizedSessionException()
+                ensureEndpointUnchanged(endpoint, host)
+                if (!reloaded.isSuccessful) {
+                    throw IOException("자동화 상태를 다시 불러오지 못했어요.")
+                }
+                SessionOverviewMapper.mapSchedules(reloaded.body())
+            } finally {
+                reloaded.errorBody()?.close()
             }
         }
     }
