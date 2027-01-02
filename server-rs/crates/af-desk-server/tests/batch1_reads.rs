@@ -2216,11 +2216,10 @@ async fn slash_commands_filter_by_provider_scan_user_dirs_and_reject_symlinks() 
                 desc.skills.reads_user_skill_dir(".gemini/config/skills"),
                 "url={url}"
             );
-            assert_eq!(
-                find(arr, "p-agents-skill").is_some(),
-                desc.skills.project_dir == Some(".agents/skills"),
-                "url={url}"
-            );
+            for slug in ["p-agents-skill", "p-claude-skill"] {
+                let entry = find(arr, slug).unwrap_or_else(|| panic!("missing {slug} in {url}"));
+                assert!(entry.get("provider").is_none(), "url={url}");
+            }
             if desc.skills.reads_user_skill_dir(".claude/skills") {
                 assert_eq!(
                     find(arr, "override-skill").expect("override")["description"],

@@ -5,6 +5,8 @@ import com.agentflow.mobile.core.model.ComposerDirectoryTarget
 import com.agentflow.mobile.core.model.MobileScope
 import java.io.File
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -130,6 +132,21 @@ class SlashCommandsParityServerTest : WiringServerCase() {
         assertFalse(homeAgy.any { it.name == "codex-user-skill" })
         assertFalse(homeAgy.any { it.name == "home-cmd" })
 
+        val before = runBlocking {
+            owner.usage.composerDirectoryItems(owner.host, ComposerDirectoryTarget.Project(projectId), skills = true, provider = "claude").getOrThrow()
+        }
+        val repoSkills = setOf("claude-repo-skill", "repo-agent-skill", "shared-repo-skill")
+        assertTrue(before.any { it.name == "ops:project-check" })
+        assertFalse(before.any { it.name in repoSkills })
+        val trust = call("GET", "/api/agent-config/skills?projectId=$projectId").getValue("projectTrust").jsonObject
+        val approvals = trust.getValue("candidates").jsonArray.map { it.jsonObject.getValue("approval").jsonObject }
+            .filter { it.text("slug") in repoSkills }
+        assertEquals(repoSkills.size, approvals.size)
+        call(
+            "PATCH",
+            "/api/settings",
+            """{"projects":{"$projectId":{"approvedSkills":${JsonArray(approvals)},"approvedSkillsVersion":${trust.getValue("version")}}}}""",
+        )
         val projectClaude = runBlocking {
             owner.usage.composerDirectoryItems(owner.host, ComposerDirectoryTarget.Project(projectId), skills = true, provider = "claude").getOrThrow()
         }
@@ -137,14 +154,14 @@ class SlashCommandsParityServerTest : WiringServerCase() {
         assertTrue(projectClaude.any { it.name == "claude-repo-skill" && it.isSkill })
         assertTrue(projectClaude.any { it.name == "shared-repo-skill" && it.isSkill })
         assertTrue(projectClaude.any { it.name == "shared-desk-skill" && it.isSkill })
-        assertFalse(projectClaude.any { it.name == "repo-agent-skill" })
+        assertTrue(projectClaude.any { it.name == "repo-agent-skill" && it.isSkill })
         assertFalse(projectClaude.any { it.name == "codex-user-skill" })
 
         val projectCodex = runBlocking {
             owner.usage.composerDirectoryItems(owner.host, ComposerDirectoryTarget.Project(projectId), skills = true, provider = "codex").getOrThrow()
         }
         assertFalse(projectCodex.any { it.name == "ops:project-check" })
-        assertFalse(projectCodex.any { it.name == "claude-repo-skill" })
+        assertTrue(projectCodex.any { it.name == "claude-repo-skill" && it.isSkill })
         assertTrue(projectCodex.any { it.name == "repo-agent-skill" && it.isSkill })
         assertTrue(projectCodex.any { it.name == "shared-repo-skill" && it.isSkill })
         assertTrue(projectCodex.any { it.name == "codex-user-skill" && it.isSkill })
@@ -153,7 +170,7 @@ class SlashCommandsParityServerTest : WiringServerCase() {
             owner.usage.composerDirectoryItems(owner.host, ComposerDirectoryTarget.Project(projectId), skills = true, provider = "agy").getOrThrow()
         }
         assertFalse(projectAgy.any { it.name == "ops:project-check" })
-        assertFalse(projectAgy.any { it.name == "claude-repo-skill" })
+        assertTrue(projectAgy.any { it.name == "claude-repo-skill" && it.isSkill })
         assertTrue(projectAgy.any { it.name == "repo-agent-skill" && it.isSkill })
         assertTrue(projectAgy.any { it.name == "shared-repo-skill" && it.isSkill })
         assertTrue(projectAgy.any { it.name == "agy-user-skill" && it.isSkill })

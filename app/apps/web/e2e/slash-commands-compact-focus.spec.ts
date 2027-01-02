@@ -42,6 +42,12 @@ test("S-01 & C3 real server: provider-scoped /commands, prefix filtering, /compa
     "content-type": "application/json",
   };
 
+  const evidence = process.env.AF_SLASH_EVIDENCE_DIR;
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  page.on("console", (entry) => {
+    if (entry.type() === "error") errors.push(entry.text());
+  });
   const sandbox = mkdtempSync(join(tmpdir(), "af-web-slash-e2e-"));
   const repo = makeTempRepo(sandbox);
   const claudeCmdDir = join(repo, ".claude", "commands", "ops");
@@ -99,7 +105,7 @@ test("S-01 & C3 real server: provider-scoped /commands, prefix filtering, /compa
     expect(
       claudeAliasCmds.some((c) => c.name === "ops:project-check" && c.kind === "command"),
     ).toBe(true);
-    expect(claudeAliasCmds.some((c) => c.name === "lint-check" && c.kind === "skill")).toBe(true);
+    expect(claudeAliasCmds.some((c) => c.name === "lint-check" && c.kind === "skill")).toBe(false);
     expect(claudeAliasCmds.some((c) => c.name === "compact")).toBe(false);
 
     const codexApiRes = await page.request.get(
@@ -108,7 +114,7 @@ test("S-01 & C3 real server: provider-scoped /commands, prefix filtering, /compa
     );
     expect(codexApiRes.status()).toBe(200);
     const codexApiCmds = (await codexApiRes.json()) as Array<{ name: string; kind: string }>;
-    expect(codexApiCmds.some((c) => c.name === "lint-shared" && c.kind === "skill")).toBe(true);
+    expect(codexApiCmds.some((c) => c.name === "lint-shared" && c.kind === "skill")).toBe(false);
     expect(codexApiCmds.some((c) => c.name === "ops:project-check")).toBe(false);
 
     const agyApiRes = await page.request.get(
@@ -117,7 +123,7 @@ test("S-01 & C3 real server: provider-scoped /commands, prefix filtering, /compa
     );
     expect(agyApiRes.status()).toBe(200);
     const agyApiCmds = (await agyApiRes.json()) as Array<{ name: string; kind: string }>;
-    expect(agyApiCmds.some((c) => c.name === "lint-shared" && c.kind === "skill")).toBe(true);
+    expect(agyApiCmds.some((c) => c.name === "lint-shared" && c.kind === "skill")).toBe(false);
     expect(agyApiCmds.some((c) => c.name === "ops:project-check")).toBe(false);
 
     const badProviderRes = await page.request.get(
@@ -131,6 +137,59 @@ test("S-01 & C3 real server: provider-scoped /commands, prefix filtering, /compa
     });
     expect(globalAgyRes.status()).toBe(200);
 
+    await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+    await page.goto(`${baseUrl}/projects/${projectId}/new`);
+    const box = page.locator('[data-composer-editor][role="combobox"]');
+    const menu = page.getByRole("listbox");
+    await expect(box).toBeVisible();
+    const list = page.waitForResponse(
+      (res) => new URL(res.url()).pathname === `/api/projects/${projectId}/commands`,
+    );
+    await box.fill("/");
+    expect((await list).status()).toBe(200);
+    await expect(menu).toBeVisible();
+    const skillNames = ["lint-check", "alpha-only", "lint-shared"];
+    const skillOption = (name: string) =>
+      menu.getByRole("option", { name: "/skill:" + name + ", skill" });
+    for (const name of skillNames) await expect(skillOption(name)).toHaveCount(0);
+    if (evidence) {
+      mkdirSync(evidence, { recursive: true });
+      await page.screenshot({ path: join(evidence, "before-approve.png") });
+    }
+    const config = await page.request.get(
+      baseUrl + "/api/agent-config/skills?projectId=" + projectId,
+      { headers },
+    );
+    expect(config.status()).toBe(200);
+    const { projectTrust } = await config.json();
+    const approvedSkills = projectTrust.candidates
+      .map((c: { approval: { slug: string } }) => c.approval)
+      .filter((item: { slug: string }) => skillNames.includes(item.slug));
+    expect(approvedSkills).toHaveLength(skillNames.length);
+    const saved = await page.request.patch(baseUrl + "/api/settings", {
+      headers,
+      data: {
+        projects: { [projectId]: { approvedSkills, approvedSkillsVersion: projectTrust.version } },
+      },
+    });
+    expect(saved.status(), await saved.text()).toBe(200);
+    await page.reload();
+    await expect(box).toBeVisible();
+    await box.fill("/");
+    for (const name of skillNames) await expect(skillOption(name)).toBeVisible();
+    if (evidence) {
+      await page.screenshot({ path: join(evidence, "after-approve.png") });
+      expect(errors).toEqual([]);
+      const head = env("AF_SLASH_EVIDENCE_SHA");
+      writeFileSync(
+        join(evidence, "evidence.json"),
+        JSON.stringify(
+          { head, evidence_sha: head, before: [], after: skillNames, errors },
+          null,
+          2,
+        ),
+      );
+    }
     const sessionRes = await page.request.post(`${baseUrl}/api/sessions`, {
       headers,
       data: {
@@ -154,22 +213,17 @@ test("S-01 & C3 real server: provider-scoped /commands, prefix filtering, /compa
       }
     });
 
-    await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
     await page.goto(`${baseUrl}/sessions/${encodeURIComponent(sessionId)}`);
-
-    const box = page.locator('[data-composer-editor][role="combobox"]');
     await expect(box).toBeVisible();
-
     const sessionCmdReqPromise = page.waitForRequest(
       (req) => new URL(req.url()).pathname === `/api/sessions/${sessionId}/commands`,
     );
     await box.fill("/");
     await sessionCmdReqPromise;
-    const menu = page.getByRole("listbox");
+
     await expect(menu).toBeVisible();
     await expect(menu.getByRole("option", { name: "/ops:project-check, command" })).toBeVisible();
-    await expect(menu.getByRole("option", { name: "/skill:lint-check, skill" })).toBeVisible();
-    await expect(menu.getByRole("option", { name: "/skill:alpha-only, skill" })).toBeVisible();
+    for (const name of skillNames) await expect(skillOption(name)).toBeVisible();
     expect(
       requestedCommandUrls.some((u) => u === `/api/sessions/${sessionId}/commands?provider=claude`),
     ).toBe(true);
@@ -226,8 +280,8 @@ test("S-01 & C3 real server: provider-scoped /commands, prefix filtering, /compa
       (c) => c.name,
     );
     expect(overrideNames).toContain("lint-shared");
-    expect(overrideNames).not.toContain("lint-check");
-    expect(overrideNames).not.toContain("alpha-only");
+    expect(overrideNames).toContain("lint-check");
+    expect(overrideNames).toContain("alpha-only");
     expect(overrideNames).not.toContain("ops:project-check");
 
     const badOverrideRes = await page.request.get(

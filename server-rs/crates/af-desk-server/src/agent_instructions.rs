@@ -1698,11 +1698,20 @@ fn verify_local_pin_file_unchanged(local: &VerifiedLocalPin) -> Result<(), &'sta
     Ok(())
 }
 
+type ApprovedProjectPins = BTreeMap<
+    String,
+    (
+        project_skill_trust::ProjectSkillApprovalBinding,
+        project_skill_trust::ApprovedProjectSkillPin,
+    ),
+>;
+
 fn format_mixed_staged_and_local_section(
     resolution: &AutoSkillResolution,
     loaded_receipt: &[LoadedSkillReceiptEntry],
     skills_root: &Path,
     local_pins: &BTreeMap<String, VerifiedLocalPin>,
+    approved_pins: &ApprovedProjectPins,
     byte_budget: usize,
 ) -> (
     String,
@@ -1747,13 +1756,19 @@ fn format_mixed_staged_and_local_section(
             "\n- {} ({})",
             receipt_entry.pinned_ref, receipt_entry.source
         );
-        if skill.version == LOCAL_SKILL_VERSION {
-            let Some(local) = local_pins.get(&skill.id) else {
-                failures.push((skill.id.clone(), "local_source_unverified"));
-                any_truncated = true;
-                continue;
+        let approved = approved_pins.get(&skill.id);
+        if skill.version == LOCAL_SKILL_VERSION || approved.is_some() {
+            let verified = if let Some((binding, pin)) = approved {
+                project_skill_trust::verify_and_read_project_skill_file(binding, pin, "SKILL.md")
+                    .map(|_| ())
+                    .map_err(project_skill_trust::project_verify_error_reason)
+            } else {
+                local_pins
+                    .get(&skill.id)
+                    .ok_or("local_source_unverified")
+                    .and_then(verify_local_pin_file_unchanged)
             };
-            if let Err(reason) = verify_local_pin_file_unchanged(local) {
+            if let Err(reason) = verified {
                 failures.push((skill.id.clone(), reason));
                 any_truncated = true;
                 continue;
@@ -3410,16 +3425,8 @@ fn inspect_local_skill_candidates(
     describe_other_local_slots(&slots, None)
 }
 
-fn approved_source_allowed_for_provider(provider: Option<SupportedProvider>, source: &str) -> bool {
-    if source == SHARED_PROJECT_SKILLS_DIR {
-        return true;
-    }
-    provider.is_some_and(|p| p.descriptor().skills.project_dir == Some(source))
-}
-
 fn approved_project_pin_metadata(
     project_context: Option<&ProjectSkillCatalogContext>,
-    provider: Option<SupportedProvider>,
     pin: &str,
 ) -> Option<String> {
     let ctx = project_context?;
@@ -3432,10 +3439,7 @@ fn approved_project_pin_metadata(
     snapshot
         .pins
         .into_iter()
-        .find(|item| {
-            item.approval.slug == pin
-                && approved_source_allowed_for_provider(provider, &item.approval.source)
-        })
+        .find(|item| item.approval.slug == pin)
         .map(|item| {
             format!(
                 "{}:{}@{}",
@@ -3485,7 +3489,6 @@ fn has_repo_skill_slot(workspace_dir: Option<&Path>, pin: &str) -> bool {
 
 fn resolve_approved_project_pinned_skill(
     project_context: Option<&ProjectSkillCatalogContext>,
-    provider: Option<SupportedProvider>,
     pin: &str,
 ) -> ApprovedProjectPinLookup {
     let Some(ctx) = project_context else {
@@ -3506,10 +3509,11 @@ fn resolve_approved_project_pinned_skill(
             );
         }
     };
-    let Some(approved_pin) = snapshot.pins.into_iter().find(|item| {
-        item.approval.slug == pin
-            && approved_source_allowed_for_provider(provider, &item.approval.source)
-    }) else {
+    let Some(approved_pin) = snapshot
+        .pins
+        .into_iter()
+        .find(|item| item.approval.slug == pin)
+    else {
         return ApprovedProjectPinLookup::NotApproved;
     };
     let bytes = match project_skill_trust::verify_and_read_project_skill_file(
@@ -3912,13 +3916,7 @@ fn resolve_skills_injection_for_provider_inner(
     let mut candidate_receipts: Vec<LoadedSkillReceiptEntry> = Vec::new();
     let mut pin_diagnostics: Vec<SkillPinDiagnostic> = Vec::new();
     let mut local_pin_sources: BTreeMap<String, VerifiedLocalPin> = BTreeMap::new();
-    let mut approved_project_pins: BTreeMap<
-        String,
-        (
-            project_skill_trust::ProjectSkillApprovalBinding,
-            project_skill_trust::ApprovedProjectSkillPin,
-        ),
-    > = BTreeMap::new();
+    let mut approved_project_pins: ApprovedProjectPins = BTreeMap::new();
 
     for raw_pin in &policy.pinned_skill_ids {
         let pin = raw_pin.trim();
@@ -4015,8 +4013,7 @@ fn resolve_skills_injection_for_provider_inner(
             ) {
                 Ok(local) => {
                     let mut shadowed_sources = local.shadowed_sources.clone();
-                    if let Some(approved_meta) =
-                        approved_project_pin_metadata(project_context, provider, pin)
+                    if let Some(approved_meta) = approved_project_pin_metadata(project_context, pin)
                     {
                         shadowed_sources.push(approved_meta);
                     }
@@ -4068,135 +4065,130 @@ fn resolve_skills_injection_for_provider_inner(
                     });
                     continue;
                 }
-                Err(_) => {
-                    match resolve_approved_project_pinned_skill(project_context, provider, pin) {
-                        ApprovedProjectPinLookup::Found(matched) => {
-                            let ApprovedProjectPinMatch {
-                                skill,
-                                binding,
-                                pin: approved_pin,
-                            } = *matched;
-                            let data_dir_slots = local_skill_candidate_slots(
-                                data_dir,
-                                workspace_dir,
-                                home_dir,
-                                provider,
-                                pin,
-                                LocalSlotFilter::DataDirOnly,
-                            );
-                            let shadowed_sources =
-                                describe_other_local_slots(&data_dir_slots, None);
-                            let (status, reason) = if shadowed_sources.is_empty() {
-                                ("selected", "project_approved_owner_pin")
-                            } else {
-                                (
-                                    "collision_resolved",
-                                    "project_approved_precedence_over_data_dir",
-                                )
-                            };
-                            pin_diagnostics.push(SkillPinDiagnostic {
-                                slug: pin.to_string(),
-                                status: status.to_string(),
-                                selected_source: Some(format!(
-                                    "{}:{}@{}",
-                                    project_skill_trust::PROJECT_APPROVED_CATALOG_SOURCE,
-                                    approved_pin.approval.slug,
-                                    approved_pin.version
-                                )),
-                                selected_path: None,
-                                shadowed_sources,
-                                delivery_channel: None,
-                                reason: reason.to_string(),
-                            });
-                            approved_project_pins.insert(skill.id.clone(), (binding, approved_pin));
-                            skill
-                        }
-                        ApprovedProjectPinLookup::VerifyFailed(reason) => {
-                            pin_diagnostics.push(SkillPinDiagnostic {
-                                slug: pin.to_string(),
-                                status: "failed".to_string(),
-                                selected_source: None,
-                                selected_path: None,
-                                shadowed_sources: Vec::new(),
-                                delivery_channel: None,
-                                reason: reason.to_string(),
-                            });
-                            continue;
-                        }
-                        lookup @ (ApprovedProjectPinLookup::NotApproved
-                        | ApprovedProjectPinLookup::SnapshotFailed(_)) => {
-                            match resolve_local_pinned_skill_detailed(
-                                data_dir,
-                                workspace_dir,
-                                home_dir,
-                                provider,
-                                pin,
-                                LocalSlotFilter::DataDirOnly,
-                            ) {
-                                Ok(local) => {
-                                    let status = if local.shadowed_sources.is_empty() {
-                                        "selected"
-                                    } else {
-                                        "collision_resolved"
-                                    };
-                                    let reason = if local.shadowed_sources.is_empty() {
-                                        "local_only"
-                                    } else {
-                                        "local_precedence_selected"
-                                    };
-                                    let canon_display = local.canonical_path.display().to_string();
-                                    pin_diagnostics.push(SkillPinDiagnostic {
-                                        slug: pin.to_string(),
-                                        status: status.to_string(),
-                                        selected_source: Some(format!(
-                                            "{}:{canon_display}",
-                                            local.source_kind.as_str()
-                                        )),
-                                        selected_path: Some(canon_display),
-                                        shadowed_sources: local.shadowed_sources.clone(),
-                                        delivery_channel: None,
-                                        reason: reason.to_string(),
-                                    });
-                                    let skill = local.skill.clone();
-                                    local_pin_sources.insert(pin.to_string(), local);
-                                    skill
-                                }
-                                Err(failure) => {
-                                    let (reason, selected_path) =
-                                        if has_repo_skill_slot(workspace_dir, pin) {
-                                            let repo_reason = match lookup {
-                                                _ if project_context.is_none() => {
-                                                    "project_unavailable".to_string()
-                                                }
-                                                ApprovedProjectPinLookup::SnapshotFailed(
-                                                    err_reason,
-                                                ) => err_reason.to_string(),
-                                                _ => "project_skill_unapproved".to_string(),
-                                            };
-                                            (repo_reason, None)
-                                        } else {
-                                            (
-                                                failure.reason,
-                                                failure
-                                                    .failed_path
-                                                    .map(|p| p.display().to_string()),
-                                            )
+                Err(_) => match resolve_approved_project_pinned_skill(project_context, pin) {
+                    ApprovedProjectPinLookup::Found(matched) => {
+                        let ApprovedProjectPinMatch {
+                            skill,
+                            binding,
+                            pin: approved_pin,
+                        } = *matched;
+                        let data_dir_slots = local_skill_candidate_slots(
+                            data_dir,
+                            workspace_dir,
+                            home_dir,
+                            provider,
+                            pin,
+                            LocalSlotFilter::DataDirOnly,
+                        );
+                        let shadowed_sources = describe_other_local_slots(&data_dir_slots, None);
+                        let (status, reason) = if shadowed_sources.is_empty() {
+                            ("selected", "project_approved_owner_pin")
+                        } else {
+                            (
+                                "collision_resolved",
+                                "project_approved_precedence_over_data_dir",
+                            )
+                        };
+                        pin_diagnostics.push(SkillPinDiagnostic {
+                            slug: pin.to_string(),
+                            status: status.to_string(),
+                            selected_source: Some(format!(
+                                "{}:{}@{}",
+                                project_skill_trust::PROJECT_APPROVED_CATALOG_SOURCE,
+                                approved_pin.approval.slug,
+                                approved_pin.version
+                            )),
+                            selected_path: None,
+                            shadowed_sources,
+                            delivery_channel: None,
+                            reason: reason.to_string(),
+                        });
+                        approved_project_pins.insert(skill.id.clone(), (binding, approved_pin));
+                        skill
+                    }
+                    ApprovedProjectPinLookup::VerifyFailed(reason) => {
+                        pin_diagnostics.push(SkillPinDiagnostic {
+                            slug: pin.to_string(),
+                            status: "failed".to_string(),
+                            selected_source: None,
+                            selected_path: None,
+                            shadowed_sources: Vec::new(),
+                            delivery_channel: None,
+                            reason: reason.to_string(),
+                        });
+                        continue;
+                    }
+                    lookup @ (ApprovedProjectPinLookup::NotApproved
+                    | ApprovedProjectPinLookup::SnapshotFailed(_)) => {
+                        match resolve_local_pinned_skill_detailed(
+                            data_dir,
+                            workspace_dir,
+                            home_dir,
+                            provider,
+                            pin,
+                            LocalSlotFilter::DataDirOnly,
+                        ) {
+                            Ok(local) => {
+                                let status = if local.shadowed_sources.is_empty() {
+                                    "selected"
+                                } else {
+                                    "collision_resolved"
+                                };
+                                let reason = if local.shadowed_sources.is_empty() {
+                                    "local_only"
+                                } else {
+                                    "local_precedence_selected"
+                                };
+                                let canon_display = local.canonical_path.display().to_string();
+                                pin_diagnostics.push(SkillPinDiagnostic {
+                                    slug: pin.to_string(),
+                                    status: status.to_string(),
+                                    selected_source: Some(format!(
+                                        "{}:{canon_display}",
+                                        local.source_kind.as_str()
+                                    )),
+                                    selected_path: Some(canon_display),
+                                    shadowed_sources: local.shadowed_sources.clone(),
+                                    delivery_channel: None,
+                                    reason: reason.to_string(),
+                                });
+                                let skill = local.skill.clone();
+                                local_pin_sources.insert(pin.to_string(), local);
+                                skill
+                            }
+                            Err(failure) => {
+                                let (reason, selected_path) =
+                                    if has_repo_skill_slot(workspace_dir, pin) {
+                                        let repo_reason = match lookup {
+                                            _ if project_context.is_none() => {
+                                                "project_unavailable".to_string()
+                                            }
+                                            ApprovedProjectPinLookup::SnapshotFailed(
+                                                err_reason,
+                                            ) => err_reason.to_string(),
+                                            _ => "project_skill_unapproved".to_string(),
                                         };
-                                    pin_diagnostics.push(SkillPinDiagnostic {
-                                        slug: pin.to_string(),
-                                        status: "failed".to_string(),
-                                        selected_source: None,
-                                        selected_path,
-                                        shadowed_sources: failure.other_candidates,
-                                        delivery_channel: None,
-                                        reason,
-                                    });
-                                    continue;
-                                }
+                                        (repo_reason, None)
+                                    } else {
+                                        (
+                                            failure.reason,
+                                            failure.failed_path.map(|p| p.display().to_string()),
+                                        )
+                                    };
+                                pin_diagnostics.push(SkillPinDiagnostic {
+                                    slug: pin.to_string(),
+                                    status: "failed".to_string(),
+                                    selected_source: None,
+                                    selected_path,
+                                    shadowed_sources: failure.other_candidates,
+                                    delivery_channel: None,
+                                    reason,
+                                });
+                                continue;
                             }
                         }
                     }
-                }
+                },
             }
         } else {
             match resolve_local_pinned_skill_detailed(
@@ -4416,6 +4408,7 @@ fn resolve_skills_injection_for_provider_inner(
                         &candidate_receipts,
                         skills_root,
                         &local_pin_sources,
+                        &approved_project_pins,
                         budget,
                     )
                 }

@@ -667,28 +667,12 @@ pub(super) fn read_slash_commands_for_context(
             {
                 continue;
             }
-            let source = pin.approval.source.as_str();
             let description = one_line_truncated(&pin.description, MAX_SLASH_DESCRIPTION_CHARS);
-            if source == crate::providers::feature_flags::SHARED_PROJECT_SKILLS_DIR {
-                approved_project_skills.push(SlashCommandEntry {
-                    name: pin.approval.slug,
-                    description,
-                    kind: "skill",
-                    provider: None,
-                    argument_hint: None,
-                });
-                continue;
-            }
-            if !provider_filter
-                .allows_dir(|provider| provider.descriptor().skills.project_dir == Some(source))
-            {
-                continue;
-            }
             approved_project_skills.push(SlashCommandEntry {
                 name: pin.approval.slug,
                 description,
                 kind: "skill",
-                provider: crate::providers::feature_flags::sole_reader_of_project_skill_dir(source),
+                provider: None,
                 argument_hint: None,
             });
         }

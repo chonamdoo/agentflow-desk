@@ -767,6 +767,21 @@ fn build_seatbelt_profile_with_leader_and_socket(
         }
         out.push_str(")\n");
     }
+    if let Some(workspace) = &config.workspace_root {
+        let root = normalize_lexical_absolute(workspace, "workspace_root")?;
+        let root = canonicalize_with_dangling_tail(&root, "workspace_root")?;
+        for ancestor in root.ancestors().filter(|path| path.parent().is_some()) {
+            let skills = ancestor.join(".agents/skills");
+            let raw = skills
+                .to_str()
+                .ok_or_else(|| AgyPmSandboxError::InvalidPath {
+                    field: "workspace_root",
+                    detail: "workspace skill path is not UTF-8".to_string(),
+                })?;
+            let escaped = escape_seatbelt_string(raw, "workspace_root")?;
+            out.push_str(&format!("(deny file-read* (subpath \"{escaped}\"))\n"));
+        }
+    }
     let leader_raw = canon_leader_tmp
         .to_str()
         .ok_or_else(|| AgyPmSandboxError::InvalidPath {
@@ -2189,6 +2204,10 @@ mod tests {
         let strict = build_seatbelt_profile(&strict_cfg).expect("build strict profile");
         let canon_neighbor = fs::canonicalize(&neighbor).expect("canon neighbor");
 
+        assert!(strict.contains(&format!(
+            "(deny file-read* (subpath \"{}/.agents/skills\"))",
+            fs::canonicalize(&repo).unwrap().display()
+        )));
         assert!(strict.starts_with("(version 1)\n(deny default)\n"));
         assert!(strict.contains("(allow process-exec)\n"));
         assert!(strict.contains("(deny process-exec (literal \"/usr/bin/security\"))\n"));

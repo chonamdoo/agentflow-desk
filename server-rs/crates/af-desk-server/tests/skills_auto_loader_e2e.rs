@@ -5536,6 +5536,10 @@ async fn unapproved_repo_skills_blocked_across_all_providers_and_approved_allowe
         "---\nname: repo-shared-approved\ndescription: Approved shared skill\n---\nREPO_SHARED_APPROVED_5028\n",
     );
     env.write_workspace(
+        ".agents/skills/repo-agents-approved/SKILL.md",
+        "---\nname: repo-agents-approved\ndescription: Approved provider skill\n---\nREPO_AGENTS_APPROVED_5028\n",
+    );
+    env.write_workspace(
         ".claude/skills/repo-claude-approved/SKILL.md",
         "---\nname: repo-claude-approved\ndescription: Approved provider skill\n---\nREPO_CLAUDE_APPROVED_5028\n",
     );
@@ -5583,7 +5587,11 @@ async fn unapproved_repo_skills_blocked_across_all_providers_and_approved_allowe
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{skills_resp}");
-    let approve_slugs = ["repo-shared-approved", "repo-claude-approved"];
+    let approve_slugs = [
+        "repo-shared-approved",
+        "repo-claude-approved",
+        "repo-agents-approved",
+    ];
     let approvals: Vec<Value> = skills_resp["projectTrust"]["candidates"]
         .as_array()
         .expect("candidates")
@@ -5595,7 +5603,7 @@ async fn unapproved_repo_skills_blocked_across_all_providers_and_approved_allowe
         })
         .map(|c| c["approval"].clone())
         .collect();
-    assert_eq!(approvals.len(), 2, "{skills_resp}");
+    assert_eq!(approvals.len(), 3, "{skills_resp}");
     let (st, patch_resp) = http_req(
         port,
         Method::PATCH,
@@ -5660,7 +5668,7 @@ async fn unapproved_repo_skills_blocked_across_all_providers_and_approved_allowe
 
     for provider in SupportedProvider::ALL {
         let id = provider.id();
-        let desc = provider.descriptor();
+
         let (session, _) = db
             .create_session(
                 &json!({
@@ -5689,11 +5697,9 @@ async fn unapproved_repo_skills_blocked_across_all_providers_and_approved_allowe
                 has_name(arr, "repo-shared-approved"),
                 "url={url} missing repo-shared-approved"
             );
-            assert_eq!(
-                has_name(arr, "repo-claude-approved"),
-                desc.skills.project_dir == Some(".claude/skills"),
-                "url={url} mismatch for repo-claude-approved"
-            );
+            for slug in approve_slugs {
+                assert!(has_name(arr, slug), "url={url} missing {slug}");
+            }
         }
 
         let opts = SkillMcpSessionOptions {
@@ -5740,9 +5746,8 @@ async fn unapproved_repo_skills_blocked_across_all_providers_and_approved_allowe
         for (slug, marker) in [
             ("repo-shared-approved", "REPO_SHARED_APPROVED_5028"),
             ("repo-claude-approved", "REPO_CLAUDE_APPROVED_5028"),
+            ("repo-agents-approved", "REPO_AGENTS_APPROVED_5028"),
         ] {
-            let expected_allowed =
-                slug == "repo-shared-approved" || desc.skills.project_dir == Some(".claude/skills");
             let slash_prompt = format!("/skill:{slug} apply repo convention");
             let turn = prepare_session_turn_context_with_skill_mcp_options(
                 &db,
@@ -5760,32 +5765,25 @@ async fn unapproved_repo_skills_blocked_across_all_providers_and_approved_allowe
             );
             assert_eq!(
                 text.matches(marker).count(),
-                usize::from(expected_allowed),
-                "{id} /skill:{slug} parity mismatch (expected_allowed={expected_allowed}): {text}"
+                1,
+                "{id} /skill:{slug} parity mismatch: {text}"
             );
-            if expected_allowed {
-                let receipt = turn
-                    .loaded_receipt
-                    .iter()
-                    .find(|entry| entry.slug == slug)
-                    .expect("approved project receipt");
-                assert!(
-                    receipt.version.starts_with("v1-"),
-                    "{id} /skill:{slug} must preserve approval version, got {:?}",
-                    receipt.version
-                );
-                assert!(
-                    !turn.exposed_project_approvals.is_empty(),
-                    "{id} /skill:{slug} must record exposed_project_approvals"
-                );
-            } else {
-                assert!(
-                    text.contains("project_skill_unapproved"),
-                    "{id} /skill:{slug} must reject non-matching provider dir: {text}"
-                );
-            }
-        }
 
+            let receipt = turn
+                .loaded_receipt
+                .iter()
+                .find(|entry| entry.slug == slug)
+                .expect("approved project receipt");
+            assert!(
+                receipt.version.starts_with("v1-"),
+                "{id} /skill:{slug} must preserve approval version, got {:?}",
+                receipt.version
+            );
+            assert!(
+                !turn.exposed_project_approvals.is_empty(),
+                "{id} /skill:{slug} must record exposed_project_approvals"
+            );
+        }
         let (mixed_session, _) = db
             .create_session(
                 &json!({
@@ -5957,7 +5955,10 @@ async fn unapproved_repo_skills_blocked_across_all_providers_and_approved_allowe
                     ..AutoSkillsPolicy::default()
                 },
                 class_b_off: false,
-                delivery_mode: &af_desk_server::agent_instructions::SkillDeliveryMode::InlineBody,
+                delivery_mode:
+                    &af_desk_server::agent_instructions::SkillDeliveryMode::StagedIndex {
+                        skills_root: env.data_dir.join("skills"),
+                    },
                 project_context: Some(
                     &af_desk_server::agent_instructions::ProjectSkillCatalogContext {
                         data_dir: env.data_dir.clone(),
