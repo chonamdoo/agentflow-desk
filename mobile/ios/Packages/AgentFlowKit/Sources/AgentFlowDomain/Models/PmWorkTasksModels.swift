@@ -1415,7 +1415,9 @@ public struct PmWorkTaskSkillEvidence: Codable, Sendable, Equatable, Hashable {
 
     public var isContradictory: Bool {
         guard status == .delivered || status == .listed else { return false }
-        let hasFailedOrMissingSkill = skills.contains { $0.missing || $0.status == .failed || $0.bodyStatus == .failed }
+        let hasFailedOrMissingSkill = skills.contains {
+            $0.missing || $0.status == .failed || $0.bodyStatus == .failed || $0.referenceStatus == .failed
+        }
         return hasFailedOrMissingSkill || counts.failureCount > 0
     }
 
@@ -1912,16 +1914,49 @@ public enum PmWorkTaskTextSanitizer {
         return chars[afterStart..<afterEnd].allSatisfy(\.isNumber)
     }
 
-    private static func segmentAfterSepLooksLikePath(_ chars: [Character], sepIdx: Int, sep: Character) -> Bool {
-        let afterStart = sepIdx + 1
-        guard afterStart < chars.count else { return false }
-        let afterEnd = scanPathTokenEnd(chars, pos: afterStart, sep: sep)
-        guard afterEnd > afterStart else { return false }
-        if afterEnd < chars.count && chars[afterEnd] == sep {
-            return true
+    private static func segmentAfterSepLooksLikePath(
+        _ chars: [Character],
+        sepIdx: Int,
+        sep: Character,
+        requireExtension: Bool = false,
+        depth: Int = 0
+    ) -> Bool {
+        guard depth < 4 else { return false }
+        var cursor = sepIdx + 1
+        var words = 0
+        while words < 4 && cursor < chars.count {
+            let tokEnd = scanPathTokenEnd(chars, pos: cursor, sep: sep)
+            guard tokEnd > cursor else { return false }
+            let token = String(chars[cursor..<tokEnd])
+            if words > 0 && pathKoreanBreakTokens.contains(token) {
+                return false
+            }
+            if fileExtensionEndOffset(in: token) != nil {
+                return true
+            }
+            if tokEnd < chars.count && chars[tokEnd] == sep {
+                if !requireExtension {
+                    return true
+                }
+                return segmentAfterSepLooksLikePath(
+                    chars,
+                    sepIdx: tokEnd,
+                    sep: sep,
+                    requireExtension: true,
+                    depth: depth + 1
+                )
+            }
+            guard tokEnd < chars.count && (chars[tokEnd] == " " || chars[tokEnd] == "\t") else {
+                return false
+            }
+            var nextStart = tokEnd
+            while nextStart < chars.count && (chars[nextStart] == " " || chars[nextStart] == "\t") {
+                nextStart += 1
+            }
+            cursor = nextStart
+            words += 1
         }
-        let afterToken = String(chars[afterStart..<afterEnd])
-        return fileExtensionEndOffset(in: afterToken) != nil
+        return false
     }
 
     private static func scanLocalPathBody(
@@ -1986,7 +2021,7 @@ public enum PmWorkTaskTextSanitizer {
                             break
                         }
                         if firstHasExtension {
-                            if segmentAfterSepLooksLikePath(chars, sepIdx: nextEnd, sep: sep) {
+                            if segmentAfterSepLooksLikePath(chars, sepIdx: nextEnd, sep: sep, requireExtension: true) {
                                 foundDirSep = nextEnd
                             }
                         } else if segmentAfterSepLooksLikePath(chars, sepIdx: nextEnd, sep: sep)

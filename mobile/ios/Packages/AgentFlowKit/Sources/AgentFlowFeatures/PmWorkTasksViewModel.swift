@@ -660,9 +660,11 @@ public final class PmWorkTasksViewModel {
                     answerCount: count
                 )
             }
+            var alreadyLoadedDetailTaskId: String? = nil
             if isWorkTaskSession {
                 if let matched = fetched.tasks.first(where: { $0.sessionId == currentSessionId }) {
                     isUnlinkedWorkSession = false
+                    alreadyLoadedDetailTaskId = matched.id
                     await loadDetailInternal(
                         taskId: matched.id,
                         hostId: hostId,
@@ -679,6 +681,7 @@ public final class PmWorkTasksViewModel {
             } else if forceReloadDetail,
                       let openTaskId = previousOpenDetailId,
                       fetched.tasks.contains(where: { $0.id == openTaskId }) {
+                alreadyLoadedDetailTaskId = openTaskId
                 await loadDetailInternal(
                     taskId: openTaskId,
                     hostId: hostId,
@@ -691,6 +694,9 @@ public final class PmWorkTasksViewModel {
                 detailRefreshPendingAfterReconnect = false
             }
             let pendingVerifyTasks = fetched.tasks.filter { task in
+                if task.id == alreadyLoadedDetailTaskId {
+                    return false
+                }
                 if task.requiresDetailResultVerification {
                     let existing = resultVerificationByScopeKey[task.scopeKey]
                     return existing != .present && existing != .missing
@@ -736,6 +742,10 @@ public final class PmWorkTasksViewModel {
                                 } else {
                                     self.skillEvidenceByScopeKey.removeValue(forKey: task.scopeKey)
                                 }
+                                if self.selectedDetail?.task.id == task.id {
+                                    self.selectedDetail = detail
+                                    self.detailError = nil
+                                }
                             }
                         } catch is CancellationError {
                             return
@@ -756,6 +766,10 @@ public final class PmWorkTasksViewModel {
                             }
                             self.skillEvidenceByScopeKey.removeValue(forKey: task.scopeKey)
                             self.skillEvidenceFailedScopeKeys.insert(task.scopeKey)
+                            if self.selectedDetail?.task.id == task.id {
+                                self.selectedDetail = nil
+                                self.detailError = error.localizedDescription
+                            }
                         }
                     }
                 }

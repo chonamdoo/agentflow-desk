@@ -1020,8 +1020,13 @@ struct PmWorkTaskSkillEvidenceSection: View {
         }
     }
 
+    private var validEvidence: PmWorkTaskSkillEvidence? {
+        guard let evidence, !evidence.isContradictory else { return nil }
+        return evidence
+    }
+
     private var summary: (label: String, tone: StatusTone, note: String, counts: String?) {
-        if let evidence, !evidence.isContradictory {
+        if let evidence = validEvidence {
             let label: String
             let tone: StatusTone
             let note: String
@@ -1079,7 +1084,7 @@ struct PmWorkTaskSkillEvidenceSection: View {
                 Text(resolved.label)
                     .font(AgentFlowFont.xxxs.weight(.semibold))
                     .foregroundStyle(toneColor(resolved.tone, palette: palette))
-                if evidence?.isSelectiveUnsupported == true {
+                if validEvidence?.isSelectiveUnsupported == true {
                     Text("선택형 미지원")
                         .font(AgentFlowFont.xxxs.weight(.medium))
                         .foregroundStyle(palette.fg2)
@@ -1103,7 +1108,7 @@ struct PmWorkTaskSkillEvidenceSection: View {
                     .foregroundStyle(palette.fg2)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if !compact, let evidence, !evidence.skills.isEmpty {
+            if !compact, let evidence = validEvidence, !evidence.skills.isEmpty {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                     ForEach(evidence.skills) { skill in
                         let bodyDelivered = skill.bodyStatus == .delivered

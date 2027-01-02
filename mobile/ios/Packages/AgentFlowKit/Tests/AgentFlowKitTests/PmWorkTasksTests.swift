@@ -321,6 +321,10 @@ final class PmWorkTasksTests: XCTestCase {
             "[경로 숨김] 확인"
         )
         XCTAssertEqual(
+            PmWorkTaskTextSanitizer.sanitize("/Users/alice/Acme.Co 고객/최종 급여.xlsx 확인"),
+            "[경로 숨김] 확인"
+        )
+        XCTAssertEqual(
             PmWorkTaskTextSanitizer.sanitize(#""/Users/alice/Report.pdf 최종 급여.xlsx""#),
             #""[경로 숨김]""#
         )
@@ -332,6 +336,25 @@ final class PmWorkTasksTests: XCTestCase {
             PmWorkTaskTextSanitizer.sanitize("/Users/alice/Plan.pdf 결과 성공/실패 확인"),
             "[경로 숨김] 결과 성공/실패 확인"
         )
+        XCTAssertEqual(
+            PmWorkTaskTextSanitizer.sanitize("/Users/alice/Plan.pdf 처리 상태 성공/실패/대기 확인"),
+            "[경로 숨김] 처리 상태 성공/실패/대기 확인"
+        )
+        let refFailedEvidence = PmWorkTaskSkillEvidence(
+            schema: 1,
+            status: .delivered,
+            attempt: 1,
+            provider: "claude",
+            skills: [
+                PmWorkTaskSkillEvidenceEntry(
+                    skillId: "alpha",
+                    status: .delivered,
+                    bodyStatus: .delivered,
+                    referenceStatus: .failed
+                )
+            ]
+        )
+        XCTAssertTrue(refFailedEvidence.isContradictory)
 
         let startUnknownTask = PmWorkTask(
             id: "slice-su",
