@@ -1,6 +1,6 @@
 use af_desk_db::budget_periods::BudgetPeriods;
 use af_desk_db::migrate::DbError;
-use chrono::{DateTime, Datelike, FixedOffset, Timelike, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, Offset, Timelike, Utc};
 
 pub const INVALID_TIMEZONE_MESSAGE: &str =
     "알 수 없는 시간대입니다. 목록에서 지역을 선택해 주세요.";
@@ -110,45 +110,25 @@ pub enum CronTimezone {
 
 impl CronTimezone {
     pub fn resolve(tz_name: Option<&str>) -> Self {
-        let trimmed = tz_name.map(str::trim).filter(|s| !s.is_empty());
-        if let Some(name) = trimmed {
-            if let Ok(tz) = name.parse::<chrono_tz::Tz>() {
-                return Self::Iana(tz);
-            }
-            return Self::Fixed(resolve_timezone_offset(Some(name), 0));
-        }
-        if let Ok(env_tz) = std::env::var("TZ")
-            && let Ok(tz) = env_tz.trim().parse::<chrono_tz::Tz>()
-        {
-            return Self::Iana(tz);
-        }
-        Self::Local
+        Self::resolve_name(tz_name).unwrap_or(Self::Fixed(Utc.fix()))
     }
 
     pub fn resolve_local(tz_name: Option<&str>) -> Option<Self> {
-        let trimmed = tz_name.map(str::trim).filter(|s| !s.is_empty());
-        if let Some(name) = trimmed {
-            let canonical = match name {
-                "Asia/Calcutta" => "Asia/Kolkata",
-                "Asia/Saigon" => "Asia/Ho_Chi_Minh",
-                "Asia/Katmandu" => "Asia/Kathmandu",
-                "Europe/Kiev" => "Europe/Kyiv",
-                other => other,
-            };
-            if let Ok(tz) = canonical.parse::<chrono_tz::Tz>() {
+        Self::resolve_name(tz_name.map(|name| match name.trim() {
+            "Asia/Calcutta" => "Asia/Kolkata",
+            "Asia/Saigon" => "Asia/Ho_Chi_Minh",
+            "Asia/Katmandu" => "Asia/Kathmandu",
+            "Europe/Kiev" => "Europe/Kyiv",
+            other => other,
+        }))
+    }
+
+    fn resolve_name(tz_name: Option<&str>) -> Option<Self> {
+        if let Some(name) = tz_name.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(tz) = name.parse::<chrono_tz::Tz>() {
                 return Some(Self::Iana(tz));
             }
-            if let Some(mins) = parse_utc_offset_minutes(canonical)
-                && let Some(off) = FixedOffset::east_opt(mins * 60)
-            {
-                return Some(Self::Fixed(off));
-            }
-            if let Some(mins) = named_timezone_offset_minutes(canonical)
-                && let Some(off) = FixedOffset::east_opt(mins * 60)
-            {
-                return Some(Self::Fixed(off));
-            }
-            return None;
+            return explicit_fixed_offset(name).map(Self::Fixed);
         }
         if let Ok(env_tz) = std::env::var("TZ")
             && let Ok(tz) = env_tz.trim().parse::<chrono_tz::Tz>()
@@ -195,7 +175,6 @@ impl CronTimezone {
     }
 
     pub fn offset_seconds(self, dt_utc: DateTime<Utc>) -> i32 {
-        use chrono::Offset;
         match self {
             Self::Iana(tz) => dt_utc.with_timezone(&tz).offset().fix().local_minus_utc(),
             Self::Local => dt_utc
@@ -251,23 +230,17 @@ impl CronTimezone {
     }
 }
 
+fn explicit_fixed_offset(name: &str) -> Option<FixedOffset> {
+    let minutes = named_timezone_offset_minutes(name).or_else(|| parse_utc_offset_minutes(name))?;
+    FixedOffset::east_opt(minutes * 60)
+}
+
 /// Resolves a timezone string (IANA preset or `UTC±HH:MM`) to a `FixedOffset`, falling back to `fallback_offset_minutes`.
 pub fn resolve_timezone_offset(tz_name: Option<&str>, fallback_offset_minutes: i32) -> FixedOffset {
     let fallback_mins = fallback_offset_minutes.clamp(-720, 840);
-    if let Some(raw) = tz_name.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(mins) = named_timezone_offset_minutes(raw)
-            && let Some(off) = FixedOffset::east_opt(mins * 60)
-        {
-            return off;
-        }
-        if let Some(mins) = parse_utc_offset_minutes(raw)
-            && let Some(off) = FixedOffset::east_opt(mins * 60)
-        {
-            return off;
-        }
-    }
-    FixedOffset::east_opt(fallback_mins * 60)
-        .unwrap_or_else(|| FixedOffset::east_opt(0).expect("UTC offset"))
+    tz_name
+        .and_then(|name| explicit_fixed_offset(name.trim()))
+        .unwrap_or_else(|| FixedOffset::east_opt(fallback_mins * 60).expect("clamped offset"))
 }
 
 pub fn named_timezone_offset_minutes(name: &str) -> Option<i32> {
