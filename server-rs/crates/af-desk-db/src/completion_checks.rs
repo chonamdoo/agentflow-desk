@@ -2015,6 +2015,10 @@ impl DeskDb {
         session_id: &str,
     ) -> Result<Option<String>, DbError> {
         self.with_conn(|conn| {
+            let scheduled = crate::session_schedules::running_schedule_autonomies_on_conn(conn)?;
+            if let Some((_, approved)) = scheduled.into_iter().find(|(sid, _)| sid == session_id) {
+                return Ok(Some(approved));
+            }
             if !table_ready(conn)? {
                 return Ok(None);
             }

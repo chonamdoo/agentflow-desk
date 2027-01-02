@@ -1393,6 +1393,10 @@ impl SessionAutonomyCache {
     }
 }
 
+pub const fn narrower_autonomy(a: AutonomyLevel, b: AutonomyLevel) -> AutonomyLevel {
+    if b.rank() < a.rank() { b } else { a }
+}
+
 pub fn build_session_autonomy_input(
     db: &DeskDb,
     settings: &Value,
@@ -1450,11 +1454,7 @@ fn build_session_autonomy_input_with(
         Ok(None) => requested,
         Ok(Some(origin)) => {
             let cap = crate::completion_checks::parse_autonomy_level_fail_closed(&origin);
-            if cap.rank() < requested.rank() {
-                cap
-            } else {
-                requested
-            }
+            narrower_autonomy(requested, cap)
         }
         Err(_) => AutonomyLevel::ReadOnly,
     };

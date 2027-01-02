@@ -50,6 +50,8 @@ mod room_n02_policy_order_e2e;
 mod routine_boundaries_n03_e2e;
 #[path = "s8_bundle_1/session_delete_e2e.rs"]
 mod session_delete_e2e;
+#[path = "s8_bundle_1/session_schedules_e2e.rs"]
+mod session_schedules_e2e;
 #[path = "s8_bundle_1/setup_status_auth_invalidation_e2e.rs"]
 mod setup_status_auth_invalidation_e2e;
 #[path = "s8_bundle_1/turn_error_retryable_e2e.rs"]

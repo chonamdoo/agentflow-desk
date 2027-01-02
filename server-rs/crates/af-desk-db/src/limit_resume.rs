@@ -325,6 +325,19 @@ fn row_to_notification(row: &Row<'_>) -> rusqlite::Result<LimitNotificationReser
     })
 }
 
+pub const RESERVATION_PENDING: &str = "limit_reservation_pending";
+
+pub fn has_pending_reservation(conn: &Connection, session_id: &str) -> Result<bool, DbError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_limit_resumes \
+                       WHERE session_id = ?1 AND resume_at IS NOT NULL) \
+             OR EXISTS(SELECT 1 FROM session_limit_notifications \
+                       WHERE session_id = ?1 AND notify_at IS NOT NULL)",
+        [session_id],
+        |r| r.get(0),
+    )?)
+}
+
 fn reservation_on_conn(
     conn: &Connection,
     session_id: &str,
