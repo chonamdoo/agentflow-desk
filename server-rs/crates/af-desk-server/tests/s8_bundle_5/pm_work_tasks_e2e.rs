@@ -7891,9 +7891,10 @@ async fn post_approval_agy_without_read_only_opt_in_leaves_approval_unconsumed()
         Some(json!({ "providers": { "agyReadOnlySandbox": true } })),
     )
     .await;
-    assert!(
+    let supported = cfg!(target_os = "macos");
+    assert_eq!(
         read_only_supported(Some(&fx.root.join("data")), agy),
-        "agy read_only opt-in must start on"
+        supported
     );
 
     let desk = fx.project("alpha").await;
@@ -7932,8 +7933,20 @@ async fn post_approval_agy_without_read_only_opt_in_leaves_approval_unconsumed()
         "{plan}"
     );
     let before_sessions = session_count(&db);
-    let (status, approved) = fx.approve(&desk, &plan).await;
-    assert_eq!(status, StatusCode::OK, "{approved}");
+    if supported {
+        let (status, approved) = fx.approve(&desk, &plan).await;
+        assert_eq!(status, StatusCode::OK, "{approved}");
+    } else {
+        fx.refuses_unstartable(&desk, &plan).await;
+        db.decide_pm_batch(
+            &desk.project_id,
+            plan["data"]["plan_id"].as_str().expect("plan id"),
+            plan["data"]["plan_sha"].as_str().expect("plan sha"),
+            true,
+            |_, _| Ok(()),
+        )
+        .expect("load a plan approved on a supported host");
+    }
     assert!(fx.af_calls("start").is_empty());
 
     fx.ok(
