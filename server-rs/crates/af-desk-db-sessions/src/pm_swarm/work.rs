@@ -1468,7 +1468,9 @@ pub fn parse_work_run_failed_inbox_id(id: &str) -> Option<(&str, &str)> {
 enum WorkRunOutcome {
     Running,
     NeedsYou,
-    Blocked,
+    Blocked {
+        provider_block_error_seq: Option<u64>,
+    },
     Unknown,
     Failed,
     Refused,
@@ -1480,7 +1482,6 @@ struct BoardRunFacts {
     outcome: WorkRunOutcome,
     run_id: Option<String>,
     attempt_n: u64,
-    provider_block_error_seq: Option<u64>,
     ended_at: Option<String>,
     paused: bool,
 }
@@ -1624,7 +1625,6 @@ fn board_run_facts_for_slice(
             },
             run_id: slice.af_run_id.clone(),
             attempt_n: 0,
-            provider_block_error_seq: None,
             ended_at: None,
             paused: false,
         };
@@ -1756,7 +1756,9 @@ fn board_run_facts_for_slice(
     } else if run.is_some_and(run_is_failed) || card.is_some_and(card_is_failed) {
         WorkRunOutcome::Failed
     } else if is_blocked {
-        WorkRunOutcome::Blocked
+        WorkRunOutcome::Blocked {
+            provider_block_error_seq,
+        }
     } else if waits_for_person {
         WorkRunOutcome::NeedsYou
     } else if run.is_none() && refused {
@@ -1771,7 +1773,6 @@ fn board_run_facts_for_slice(
         outcome,
         run_id,
         attempt_n,
-        provider_block_error_seq,
         ended_at,
         paused,
     }
@@ -1852,7 +1853,9 @@ fn compute_pm_work_failure(
                     at,
                 });
             }
-            WorkRunOutcome::Blocked => {
+            WorkRunOutcome::Blocked {
+                provider_block_error_seq,
+            } => {
                 if !task.plan_approved || task.open_request().is_some() || facts.paused {
                     return None;
                 }
@@ -1875,7 +1878,7 @@ fn compute_pm_work_failure(
                         facts.attempt_n,
                         facts.run_id.as_deref(),
                         reason,
-                        facts.provider_block_error_seq,
+                        provider_block_error_seq,
                     ),
                     run_id: facts.run_id,
                     at,

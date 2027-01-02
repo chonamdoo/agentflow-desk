@@ -9256,10 +9256,10 @@ async fn provider_unavailable_and_review_auth_block_show_immediately_without_att
         .await;
     let shown = task(&auth_view, "app");
     let activity = shown["activity"].as_str().unwrap_or("");
-    assert!(activity.contains("격리된 HOME"), "{shown}");
+    assert!(activity.contains("호스트 로그인 파일 미사용"), "{shown}");
     assert!(activity.contains("인증 해결 후"), "{shown}");
     assert!(
-        activity.contains("af policy override provider_retry.max <n> --worktree <경로>"),
+        activity.contains("af policy override provider_retry.max <n> --worktree <경로> --run <id>"),
         "{shown}"
     );
     assert!(
@@ -9267,7 +9267,7 @@ async fn provider_unavailable_and_review_auth_block_show_immediately_without_att
         "{shown}"
     );
     assert!(
-        activity.contains("현재 값 제외, 오류 수 이상·override_max 이하"),
+        activity.contains("현재 제외·오류 수 이상·override_max 이하"),
         "{shown}"
     );
     assert!(!activity.contains("다시 붙여 주세요"), "{shown}");
@@ -9277,6 +9277,66 @@ async fn provider_unavailable_and_review_auth_block_show_immediately_without_att
     assert_eq!(shown["unblock"], Value::Null, "{shown}");
     assert_eq!(shown["canPause"], false, "{shown}");
     assert_eq!(shown["canResume"], false, "{shown}");
+
+    let access_denied_evidence =
+        "Error: EACCES: permission denied, open '/var/lib/agent/session.lock'";
+    fs::write(
+        review_dir.join("43.unavailable.json"),
+        json!({
+            "reviewer": "codex",
+            "cause": "access_denied",
+            "exit_code": 1,
+            "signal": null,
+            "evidence": access_denied_evidence
+        })
+        .to_string(),
+    )
+    .expect("access denied unavailable json");
+    fx.board(
+        &desk,
+        &task_id,
+        &run_id,
+        json!({
+            "card_state": "IDLE",
+            "waiting_on": "none",
+            "waiting": { "kind": "provider_backoff", "since": 35 },
+            "provider_block": {
+                "category": "unknown",
+                "exhausted": true,
+                "retry_at": Value::Null,
+                "error_seq": 43
+            }
+        }),
+    );
+    let access_denied_view = fx
+        .until(
+            &desk,
+            "non-auth review block keeps evidence and command within 200 chars",
+            |view| {
+                let shown = task(view, "app");
+                let text = shown["activity"].as_str().unwrap_or("");
+                shown["status"] == "needs_review"
+                    && shown["reason"] == "run_blocked"
+                    && text.contains("access_denied")
+            },
+        )
+        .await;
+    let access_shown = task(&access_denied_view, "app");
+    let access_text = access_shown["activity"].as_str().unwrap_or("");
+    assert!(access_text.chars().count() <= 200, "{access_text}");
+    assert!(access_text.contains("EACCES"), "{access_text}");
+    assert!(access_text.contains("permission denied"), "{access_text}");
+    assert!(access_text.contains("원인 해결 후"), "{access_text}");
+    assert!(!access_text.contains("인증 해결 후"), "{access_text}");
+    assert!(
+        access_text
+            .contains("af policy override provider_retry.max <n> --worktree <경로> --run <id>"),
+        "{access_text}"
+    );
+    assert!(
+        access_text.contains("af continue --worktree <경로>"),
+        "{access_text}"
+    );
 
     let outside = fx.root.join("outside-unavailable.json");
     fs::write(
@@ -9317,7 +9377,7 @@ async fn provider_unavailable_and_review_auth_block_show_immediately_without_att
                 let text = shown["activity"].as_str().unwrap_or("");
                 shown["status"] == "needs_review"
                     && shown["reason"] == "run_blocked"
-                    && text.contains("제공자 또는 리뷰어 인증이 필요해요")
+                    && text.contains("제공자·리뷰어 인증이 필요해요")
             },
         )
         .await;
@@ -9376,7 +9436,8 @@ async fn provider_unavailable_and_review_auth_block_show_immediately_without_att
     assert!(oversized_text.contains("원인 해결 후"), "{oversized_view}");
     assert!(!oversized_text.contains("인증 해결 후"), "{oversized_view}");
     assert!(
-        oversized_text.contains("af policy override provider_retry.max <n> --worktree <경로>"),
+        oversized_text
+            .contains("af policy override provider_retry.max <n> --worktree <경로> --run <id>"),
         "{oversized_view}"
     );
     assert!(
