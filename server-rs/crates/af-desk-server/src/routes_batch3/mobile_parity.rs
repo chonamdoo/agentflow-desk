@@ -22,7 +22,6 @@ use tokio::process::Command;
 use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
-use crate::approved_recall::RecallProjectScope;
 use crate::batch1_context::db_error_response;
 use crate::batch2_state::Batch2State;
 use crate::event_hub::Batch4State;
@@ -963,7 +962,7 @@ async fn phones_allowed_for_bot(
         let Some(phone) = b2.verified_mobile_session_by_id(&id) else {
             continue;
         };
-        let scope = RecallProjectScope::from_allowed(Some(phone.allowed_project_ids));
+        let scope = phone.project_scope();
         if scope.is_restricted() {
             limited.push((id, scope));
         } else {
@@ -1078,9 +1077,15 @@ fn parse_json_or_empty(ctx: &Batch3Context<'_>) -> Result<Value, Box<Response<Fu
 }
 
 fn verified_mobile_session_id(ctx: &Batch3Context<'_>) -> Option<String> {
-    ctx.bearer_token
-        .and_then(|token| ctx.b2.verify_cds_token(token))
-        .map(|session| session.session_id)
+    crate::auth::verified_mobile_device_for_ingress(
+        ctx.ingress_mode,
+        ctx.actor,
+        ctx.bearer_token,
+        |token| ctx.b2.verify_cds_token(token),
+    )
+    .ok()
+    .flatten()
+    .map(|device| device.session_id)
 }
 
 fn lookup_device_p256_key(

@@ -34,5 +34,4 @@ grok skill_transport #4797
 grok skills.project_dir #5054
 grok skills.subagent_dir #5054
 grok skills.user_dir #5054
-grok subagent_stop #5016
 grok todo_scoped_mcp #4797

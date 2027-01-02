@@ -108,6 +108,18 @@ impl DeskDb {
             .complete_workflow_handoff_and_advance_with_delegate_af(run_id, handoff_id, output)
     }
 
+    pub fn take_workflow_send(
+        &self,
+        rid: &str,
+        hid: &str,
+    ) -> Result<Option<WorkflowSend>, DbError> {
+        self.bots().take_workflow_send(rid, hid)
+    }
+
+    pub fn finish_workflow_send(&self, rid: &str, lease: &str) -> Result<Value, DbError> {
+        self.bots().finish_workflow_send(rid, lease)
+    }
+
     pub fn approve_workflow_af_delegation(
         &self,
         input: &WorkflowAfDelegationInput,

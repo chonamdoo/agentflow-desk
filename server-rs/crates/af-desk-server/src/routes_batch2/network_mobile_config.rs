@@ -354,6 +354,27 @@ pub async fn handle(
     }
 
     if path == "/auth/status" && *method == Method::GET {
+        if let IngressMode::EncryptedRemote { session } = ctx.ingress_mode {
+            let identity = session.caller_identity();
+            let mut payload = json!({
+                "authenticated": true,
+                "signedIn": true,
+                "remote": true,
+                "mode": "encrypted-remote",
+                "scope": identity.permission_scope,
+            });
+            if let Some(device_id) = identity.device_id
+                && let Some(obj) = payload.as_object_mut()
+            {
+                obj.insert("deviceId".to_string(), json!(device_id));
+            }
+            return Some(json_response_opts(
+                StatusCode::OK,
+                &payload,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         let request_host = ctx.tailscale_ingress_host.or(ctx.csp_host);
         let current_mobile_device_id = if ctx.attach_session.is_none()
             && (ctx.tailscale_ingress_host.is_none() || ctx.tailscale_authenticated)
@@ -4580,7 +4601,7 @@ async fn revoke_all_devices_and_hold_with_state(
                     }
                 }
             }
-            for id in state_cl.live_mobile_device_ids() {
+            for id in state_cl.live_cds_mobile_device_ids() {
                 if !id.trim().is_empty() {
                     id_set.insert(id);
                 }
@@ -4592,7 +4613,10 @@ async fn revoke_all_devices_and_hold_with_state(
                 }
             }
             let known_ids: Vec<String> = id_set.into_iter().collect();
-            held_changed = match db_cl.disconnect_all_mobile_devices_and_hold(&known_ids) {
+            let preserve_ids = state_cl.live_encrypted_remote_mobile_device_ids();
+            held_changed = match db_cl
+                .disconnect_all_mobile_devices_except_and_hold(&known_ids, &preserve_ids)
+            {
                 Ok(changed) => changed,
                 Err(err) => {
                     state_cl.record_expired_mobile_device_ids(pending_ids);

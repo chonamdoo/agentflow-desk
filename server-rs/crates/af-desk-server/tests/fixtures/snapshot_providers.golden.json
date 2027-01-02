@@ -196,7 +196,7 @@
         "latestVersionCheck": true,
         "optInAutoUpdate": false,
         "interactiveQuestion": true,
-        "subagentStop": false,
+        "subagentStop": true,
         "historyHide": false,
         "hooks": true,
         "skillSwitches": false,

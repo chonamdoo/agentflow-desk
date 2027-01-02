@@ -620,7 +620,7 @@ impl ProviderAdapter for GrokAdapter {
             fork_handoff: true,
             images: true,
             plan_mode: true,
-            subagent_stop: false,
+            subagent_stop: true,
             history_hide: false,
             hooks: true,
             skill_switches: false,
@@ -1199,6 +1199,7 @@ impl TurnLauncher for GrokAdapter {
             },
             plan: Box::new(AcpTurnPlan {
                 dialect: AcpDialect::Grok {
+                    subagent_control: !plan.no_subagents,
                     system_prompt: request.instructions.as_deref().map(str::to_string),
                     asks_user: plan.denied_tools.is_empty()
                         && !request.permission.rejects_interactive_prompts()
@@ -2077,6 +2078,7 @@ mod tests {
         let AcpDialect::Grok {
             system_prompt,
             asks_user,
+            ..
         } = &plan.dialect
         else {
             panic!("Grok must use its own ACP dialect");

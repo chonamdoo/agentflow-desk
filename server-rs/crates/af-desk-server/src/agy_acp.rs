@@ -235,10 +235,21 @@ pub enum AcpDialect {
     Grok {
         system_prompt: Option<String>,
         asks_user: bool,
+        subagent_control: bool,
     },
 }
 
 impl AcpDialect {
+    pub const fn has_subagent_control(&self) -> bool {
+        matches!(
+            self,
+            Self::Grok {
+                subagent_control: true,
+                ..
+            }
+        )
+    }
+
     pub const fn asks_user(&self) -> bool {
         match self {
             Self::Antigravity { asks_user } | Self::Grok { asks_user, .. } => *asks_user,
@@ -6137,6 +6148,7 @@ pub(crate) async fn run_acp_turn_with_activity<F>(
     command: Command,
     request: AcpTurnRequest<'_, '_>,
     activity_sink: Option<crate::providers::drivers::ActivityLabelSink>,
+    subagent_control: Option<crate::turn_control_wire::SubagentControlReceiver>,
     on_progress: F,
 ) -> Result<ProviderCliOutput, CliTurnError>
 where
@@ -6163,12 +6175,13 @@ where
         AcpDialect::Grok {
             system_prompt,
             asks_user,
+            ..
         } => {
             let rules = grok_session::SessionRules {
                 system_prompt: system_prompt.as_deref(),
                 asks_user: *asks_user,
             };
-            grok_session::run_turn(command, request, rules, on_progress).await
+            grok_session::run_turn(command, request, rules, subagent_control, on_progress).await
         }
     }
 }

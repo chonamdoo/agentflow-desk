@@ -709,14 +709,29 @@ pub async fn handle_workflow_handoff_complete(
             .pointer("/goal/taskSummary")
             .and_then(Value::as_str)
             .map(ToString::to_string);
-        Ok(Some((bot_id, kind, generation, repo_id, task_summary)))
+        Ok(Some((
+            bot_id,
+            kind,
+            generation,
+            repo_id,
+            task_summary,
+            handoff.pointer("/goal/send").is_some(),
+        )))
     })
     .await;
     let handoff_meta = match handoff_meta {
         Ok(meta) => meta,
         Err(e) => return db_error_response(e, &ctx.as_batch1()),
     };
-    if let Some((bot_id_opt, Some(kind), handoff_gen_opt, repo_opt, task_opt)) = handoff_meta {
+    let sending = handoff_meta.as_ref().is_some_and(|m| m.5);
+    if sending && !crate::http_primitives::is_owner_approval_actor(ctx.actor) {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Owner approval required for sending",
+        );
+    }
+    if let Some((bot_id_opt, Some(kind), handoff_gen_opt, repo_opt, task_opt, _)) = handoff_meta {
         if matches!(kind.as_str(), "ai" | "review") && has_forged_model_fields {
             return ctx.err(
                 StatusCode::FORBIDDEN,
@@ -832,10 +847,29 @@ pub async fn handle_workflow_handoff_complete(
     }
     let shadow_rid = rid.clone();
     let shadow_hid = hid.clone();
-    let r = run_db(ctx.db, move |db| {
-        db.complete_workflow_handoff_and_advance_with_delegate_af(&rid, &hid, &out)
+    let finish_rid = rid.clone();
+    let completed = run_db(ctx.db, move |db| {
+        let trace = db.complete_workflow_handoff_and_advance_with_delegate_af(&rid, &hid, &out)?;
+        let send = if sending && approved {
+            db.take_workflow_send(&rid, &hid)?
+        } else {
+            None
+        };
+        Ok((trace, send))
     })
     .await;
+    let r = match completed {
+        Ok((_, Some(send))) => {
+            let lease = send.lease_id.clone();
+            crate::personal_connections::actions::execute_workflow_send(ctx, send).await;
+            run_db(ctx.db, move |db| {
+                db.finish_workflow_send(&finish_rid, &lease)
+            })
+            .await
+        }
+        Ok((trace, None)) => Ok(trace),
+        Err(e) => Err(e),
+    };
     if r.is_ok() {
         let shadow_db = std::sync::Arc::clone(ctx.db);
         let shadow_data_dir = ctx.data_dir.to_path_buf();
