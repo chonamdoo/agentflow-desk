@@ -309,16 +309,63 @@ async fn home_commands_skill_pinning_and_side_chat_work_end_to_end() {
         "expected .claude/commands entry: {proj_cmd_json}"
     );
     assert!(
-        proj_cmds
+        !proj_cmds
             .iter()
             .any(|c| c["name"] == "repo-local-skill" && c["kind"] == "skill"),
-        "expected .agents/skills entry: {proj_cmd_json}"
+        "unapproved .agents/skills entry must stay hidden before approval: {proj_cmd_json}"
     );
     assert!(
         proj_cmds
             .iter()
             .any(|c| c["name"] == "g54-demo-skill" && c["kind"] == "skill"),
         "expected data_dir skill in project commands: {proj_cmd_json}"
+    );
+
+    let (cfg_st, cfg_json) = harness
+        .request(
+            Method::GET,
+            &format!("/api/agent-config/skills?projectId={project_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(cfg_st, StatusCode::OK, "{cfg_json}");
+    let approval = cfg_json["projectTrust"]["candidates"]
+        .as_array()
+        .expect("candidates")
+        .iter()
+        .find(|c| c["approval"]["slug"] == "repo-local-skill")
+        .expect("repo-local-skill candidate")["approval"]
+        .clone();
+    let (patch_st, patch_json) = harness
+        .request(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({
+                "projects": {
+                    (&project_id): {
+                        "approvedSkills": [approval],
+                        "approvedSkillsVersion": 0
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(patch_st, StatusCode::OK, "{patch_json}");
+
+    let (proj_cmd_st, proj_cmd_json) = harness
+        .request(
+            Method::GET,
+            &format!("/api/projects/{project_id}/commands"),
+            None,
+        )
+        .await;
+    assert_eq!(proj_cmd_st, StatusCode::OK);
+    let proj_cmds = proj_cmd_json.as_array().expect("project commands");
+    assert!(
+        proj_cmds
+            .iter()
+            .any(|c| c["name"] == "repo-local-skill" && c["kind"] == "skill"),
+        "expected approved .agents/skills entry: {proj_cmd_json}"
     );
 
     let (proj_files_st, proj_files_json) = harness

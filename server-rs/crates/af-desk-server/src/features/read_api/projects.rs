@@ -395,14 +395,20 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 Ok(p) => p,
                 Err(err) => return Some(db_error_response(err, ctx)),
             };
-            let project_path = PathBuf::from(&project.path);
+            let project_path = crate::session_runner::real_project_folder(&project.path)
+                .unwrap_or_else(|| PathBuf::from(&project.path));
+            let approved_project = project.archived_at.is_none().then_some(project.id);
             let home_dir = (!is_restricted).then(|| resolve_command_home_dir(ctx));
             let data_dir = ctx.data_dir.to_path_buf();
             let cmds = tokio::task::spawn_blocking(move || {
+                let approved_ref = approved_project
+                    .as_deref()
+                    .map(|pid| (pid, project_path.as_path()));
                 read_slash_commands_for_context(
                     Some(&project_path),
                     home_dir.as_deref(),
                     Some(&data_dir),
+                    approved_ref,
                     provider_filter,
                     false,
                 )
@@ -442,7 +448,7 @@ pub async fn handle_global_commands(ctx: &Batch1Context<'_>) -> Response<Full<By
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-    let project_path = if let Some(pid) = project_id {
+    let project_info = if let Some(pid) = project_id {
         match run_db(ctx.db, move |db| {
             let aliases = Registry::aliases(db)?;
             if scope.is_restricted() && !scope.allows(Some(&pid), &aliases) {
@@ -455,7 +461,12 @@ pub async fn handle_global_commands(ctx: &Batch1Context<'_>) -> Response<Full<By
         })
         .await
         {
-            Ok(project) => Some(PathBuf::from(project.path)),
+            Ok(project) => Some((
+                project.id,
+                crate::session_runner::real_project_folder(&project.path)
+                    .unwrap_or_else(|| PathBuf::from(&project.path)),
+                project.archived_at.is_none(),
+            )),
             Err(err) => return db_error_response(err, ctx),
         }
     } else {
@@ -464,10 +475,16 @@ pub async fn handle_global_commands(ctx: &Batch1Context<'_>) -> Response<Full<By
     let home_dir = (!is_restricted).then(|| resolve_command_home_dir(ctx));
     let data_dir = ctx.data_dir.to_path_buf();
     let cmds = tokio::task::spawn_blocking(move || {
+        let project_path = project_info.as_ref().map(|(_, p, _)| p.as_path());
+        let approved_ref = project_info
+            .as_ref()
+            .filter(|(_, _, active)| *active)
+            .map(|(pid, p, _)| (pid.as_str(), p.as_path()));
         read_slash_commands_for_context(
-            project_path.as_deref(),
+            project_path,
             home_dir.as_deref(),
             Some(&data_dir),
+            approved_ref,
             provider_filter,
             true,
         )
@@ -610,11 +627,13 @@ pub(super) fn read_slash_commands_for_context(
     root: Option<&Path>,
     home_dir: Option<&Path>,
     data_dir: Option<&Path>,
+    approved_project: Option<(&str, &Path)>,
     provider_filter: CommandProviderFilter,
     include_bundled: bool,
 ) -> Vec<SlashCommandEntry> {
     let mut out = Vec::new();
     let mut blocked_commands = std::collections::HashSet::new();
+    let mut approved_project_skills = Vec::new();
     if let Some(root) = root {
         for (dir, _) in crate::providers::feature_flags::project_command_dirs() {
             if !provider_filter
@@ -633,20 +652,45 @@ pub(super) fn read_slash_commands_for_context(
                 );
             }
         }
-        for (dir, _) in crate::providers::feature_flags::project_skill_dirs() {
-            if !provider_filter
-                .allows_dir(|provider| provider.descriptor().skills.project_dir == Some(dir))
+    }
+    if let (Some(dir), Some((project_id, project_root))) = (data_dir, approved_project)
+        && let Ok(snapshot) =
+            crate::agent_instructions::project_skill_trust::allowed_catalog_snapshot(
+                dir,
+                project_id,
+                project_root,
+            )
+    {
+        for pin in snapshot.pins {
+            if pin.approval.slug == MANDATORY_CODING_PRINCIPLES_SKILL_ID
+                || !af_desk_routes::slash_skill::is_safe_skill_slug(&pin.approval.slug)
             {
                 continue;
             }
-            let skills_dir = root.join(dir);
-            if !has_symlinked_provider_root(root, dir) && !is_missing_or_symlink_dir(&skills_dir) {
-                scan_skills_dir(
-                    &skills_dir,
-                    crate::providers::feature_flags::sole_reader_of_project_skill_dir(dir),
-                    &mut out,
-                );
+            let source = pin.approval.source.as_str();
+            let description = one_line_truncated(&pin.description, MAX_SLASH_DESCRIPTION_CHARS);
+            if source == crate::providers::feature_flags::SHARED_PROJECT_SKILLS_DIR {
+                approved_project_skills.push(SlashCommandEntry {
+                    name: pin.approval.slug,
+                    description,
+                    kind: "skill",
+                    provider: None,
+                    argument_hint: None,
+                });
+                continue;
             }
+            if !provider_filter
+                .allows_dir(|provider| provider.descriptor().skills.project_dir == Some(source))
+            {
+                continue;
+            }
+            approved_project_skills.push(SlashCommandEntry {
+                name: pin.approval.slug,
+                description,
+                kind: "skill",
+                provider: crate::providers::feature_flags::sole_reader_of_project_skill_dir(source),
+                argument_hint: None,
+            });
         }
     }
     if let Some(home) = home_dir {
@@ -691,14 +735,11 @@ pub(super) fn read_slash_commands_for_context(
             CommandProviderFilter::SharedOnly => {}
         }
     }
-    if let Some(root) = root {
-        let af_dir = root.join(".agent-flow");
-        if !is_missing_or_symlink_dir(&af_dir) {
-            let af_skills = af_dir.join("skills");
-            if !is_missing_or_symlink_dir(&af_skills) {
-                scan_skills_dir(&af_skills, None, &mut out);
-            }
+    for entry in approved_project_skills {
+        if out.len() >= MAX_SLASH_COMMANDS {
+            break;
         }
+        out.push(entry);
     }
     if let Some(dir) = data_dir {
         scan_data_dir_skills(dir, &mut out);
@@ -1081,13 +1122,14 @@ mod tests {
             Some(&repo),
             None,
             None,
+            None,
             super::CommandProviderFilter::All,
             false,
         )
         .into_iter()
         .map(|entry| entry.name)
         .collect();
-        assert_eq!(names, ["from-agents"]);
+        assert!(names.is_empty());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

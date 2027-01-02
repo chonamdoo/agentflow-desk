@@ -202,6 +202,24 @@ pub enum PatchValidationError {
     Excluded(ProjectSkillExclusionKind),
 }
 
+pub fn real_project_folder(registered: &str) -> Option<PathBuf> {
+    let registered = PathBuf::from(registered.trim());
+    let has_parent_dir = registered
+        .components()
+        .any(|part| part == std::path::Component::ParentDir);
+    let no_symlinks = registered.is_absolute()
+        && !has_parent_dir
+        && PinnedDirHandle::open_trusted_root(&registered).is_ok();
+    let folder = if !registered.is_absolute() || has_parent_dir || no_symlinks {
+        registered
+    } else {
+        std::fs::canonicalize(&registered).unwrap_or(registered)
+    };
+    af_protocol::policy::resolve_path_for_policy_strict(&folder)
+        .is_some()
+        .then_some(folder)
+}
+
 fn scope_for_root(pid: &str, path_str: &str, ino: u64) -> String {
     format!("{:x}", Sha256::digest(format!("{pid}\0{path_str}\0{ino}")))
 }
@@ -1150,7 +1168,8 @@ fn invalid_utf8_reason_at(index: usize) -> &'static str {
 }
 
 fn project_exposures_file_name(session_id: &str) -> String {
-    let mut path = crate::agent_instructions::session_skill_receipts_path(Path::new(""), session_id);
+    let mut path =
+        crate::agent_instructions::session_skill_receipts_path(Path::new(""), session_id);
     path.set_extension("project-exposures.jsonl");
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -1178,16 +1197,16 @@ fn read_project_skill_exposure_lines(
             other => other.to_string(),
         })?;
     let file_name = project_exposures_file_name(session_id);
-    let (file, meta) = dir
-        .open_child_regular_file_no_follow(&file_name)
-        .map_err(|err| match err {
-            af_skill_bundle::SkillBundleError::Io(io)
-                if io.kind() == std::io::ErrorKind::NotFound =>
-            {
-                "not_found".to_owned()
-            }
-            other => other.to_string(),
-        })?;
+    let (file, meta) =
+        dir.open_child_regular_file_no_follow(&file_name)
+            .map_err(|err| match err {
+                af_skill_bundle::SkillBundleError::Io(io)
+                    if io.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    "not_found".to_owned()
+                }
+                other => other.to_string(),
+            })?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err("non_regular_file".to_owned());
     }
@@ -1297,10 +1316,7 @@ pub fn persist_project_skill_exposures(
         }
         let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
     }
-    let additional_bytes: u64 = pending_lines
-        .iter()
-        .map(|line| line.len() as u64 + 1)
-        .sum();
+    let additional_bytes: u64 = pending_lines.iter().map(|line| line.len() as u64 + 1).sum();
     if meta.len().saturating_add(additional_bytes) > MAX_PROJECT_EXPOSURE_LOG_READ_BYTES {
         return Err("exposure_log_too_large".to_owned());
     }
@@ -1363,8 +1379,11 @@ pub fn resume_token_needs_project_skill_reseed(
         {
             return true;
         }
+        let Some(resolved_root) = real_project_folder(&project.path) else {
+            return true;
+        };
         let Ok((_project_dir, identity, scope)) =
-            open_and_check_project_root(&record.project_id, Path::new(&project.path))
+            open_and_check_project_root(&record.project_id, &resolved_root)
         else {
             return true;
         };
@@ -1481,16 +1500,17 @@ pub fn capture_approval_pins(
         if format!("sha256:{skill_md_sha256}") != approval.sha256 {
             return Err(PatchValidationError::Mismatch);
         }
-        let files = scan_skill_companions(&child, skill_md_bytes.len() as u64).map_err(|kind| {
-            match kind {
-                ProjectSkillExclusionKind::Security("invalid_utf8") => {
-                    PatchValidationError::Excluded(ProjectSkillExclusionKind::Security(
-                        invalid_utf8_reason_at(index),
-                    ))
-                }
-                other => PatchValidationError::Excluded(other),
-            }
-        })?;
+        let files =
+            scan_skill_companions(&child, skill_md_bytes.len() as u64).map_err(
+                |kind| match kind {
+                    ProjectSkillExclusionKind::Security("invalid_utf8") => {
+                        PatchValidationError::Excluded(ProjectSkillExclusionKind::Security(
+                            invalid_utf8_reason_at(index),
+                        ))
+                    }
+                    other => PatchValidationError::Excluded(other),
+                },
+            )?;
         let tree_sha256 =
             compute_tree_sha256(&skill_md_sha256, skill_md_bytes.len() as u64, &files);
         let version = format!("v{next_version}-{}", &tree_sha256[..12]);
