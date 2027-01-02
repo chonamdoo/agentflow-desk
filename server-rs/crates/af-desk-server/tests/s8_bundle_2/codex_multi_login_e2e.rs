@@ -200,6 +200,13 @@ case "${{1:-}}" in
   login)
     if [ "${{2:-}}" = "status" ]; then
       printf '%s\n' "$HOME_DIR" >> "{status_log}"
+      case "$HOME_DIR" in
+        */.codex-isolation-canary-*)
+          if [ -f "{status_log}.locked" ]; then
+            echo "macOS keychain is locked (errSecInteractionNotAllowed)" >&2
+            exit 1
+          fi ;;
+      esac
       if [ -f "$HOME_DIR/mode_keychain_locked" ]; then
         echo "macOS keychain is locked (errSecInteractionNotAllowed)" >&2
         exit 1
@@ -1211,6 +1218,33 @@ async fn codex_transient_errors_keychain_lock_and_reauth_recovery() {
     .await;
     assert_eq!(initial["status"]["verificationState"], "verified");
 
+    let canary_lock = status_log.with_extension("log.locked");
+    fs::write(&canary_lock, "1").unwrap();
+    seed_profile_login(&dir_rec, "user-rec", "rec@example.com", "", "", "pro", 20);
+    let (_, canary) = api(
+        srv.port,
+        Method::POST,
+        "/api/provider-accounts/acc-codex-rec/probe?refresh=manual",
+        None,
+    )
+    .await;
+    assert_eq!(
+        canary["status"]["failureClass"], "os_keychain_locked",
+        "{canary}"
+    );
+    assert_eq!(canary["status"]["identitySubject"], "user-rec", "{canary}");
+    assert!(canary["status"]["identityOrg"].is_null(), "{canary}");
+    fs::remove_file(canary_lock).unwrap();
+    seed_profile_login(
+        &dir_rec,
+        "user-rec",
+        "rec@example.com",
+        "org-rec",
+        "Rec",
+        "pro",
+        20,
+    );
+
     fs::write(dir_rec.join("mode_keychain_locked"), "1").unwrap();
     let (_, locked) = api(
         srv.port,
@@ -1931,13 +1965,21 @@ async fn codex_failed_probe_marks_quota_stale_and_invalidates_usage_cache_for_re
 
     let (limits2_status, limits2) = api(srv.port, Method::GET, "/api/usage/limits", None).await;
     assert_eq!(limits2_status, StatusCode::OK);
-    let w2 = limits2["windows"]
+    assert!(
+        limits2["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|w| w["accountId"] != "codex-stale-e2e")
+    );
+    let signed_out = limits2["summary"]["entries"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|w| w["accountId"] == "codex-stale-e2e" && w["windowId"] == "5h")
-        .expect("5h window after failed probe");
-    assert_eq!(w2["status"], "stale");
+        .find(|e| e["accountId"] == "codex-stale-e2e")
+        .unwrap();
+    assert!(signed_out["remainingPercent"].is_null());
+    assert_eq!(signed_out["unavailableReason"], "auth_failed");
 
     fs::write(profile_dir.join("authenticated"), "1\n").expect("restore auth");
     fs::write(

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
@@ -390,6 +390,25 @@ test("displays paired used/remaining limits, zero/exhausted/unknown/expired stat
        INSERT INTO rate_limit_windows (account_id, provider, auth_generation, window_id, status, used_percent, used_percent_at, resets_at, window_minutes, observed_at, session_id, observation_source)
        VALUES ('acct-4750', 'claude', 1, 'expired_win', 'ok', 62.0, '${pastIso}', '${pastIso}', 300, '${pastIso}', NULL, 'official_cli');
        COMMIT;`,
+    );
+
+    writeFileSync(
+      join(server.home, "provider-account-probes.json"),
+      JSON.stringify({
+        "acct-4750": {
+          authState: "ready",
+          lastCheckedAt: nowIso,
+          verificationState: "verified",
+          isolationStatus: "isolated_verified",
+          identitySource: "official_cli",
+          identitySubject: "subject-4750",
+          boundSubject: "subject-4750",
+          identityOrg: "org-4750",
+          boundOrg: "org-4750",
+          authGeneration: 1,
+        },
+      }),
+      { mode: 0o600 },
     );
 
     const kstContext = await browser.newContext({

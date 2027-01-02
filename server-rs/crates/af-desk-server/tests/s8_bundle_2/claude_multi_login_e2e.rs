@@ -974,6 +974,44 @@ async fn claude_blocks_shared_os_store_billing_collision_and_identity_org_mismat
     assert_eq!(st_p_ok, StatusCode::OK);
     assert_eq!(body_ok["ok"], true);
 
+    let state_path = cfg_dir.join("state.json");
+    let signed_in = fs::read(&state_path).unwrap();
+    fs::write(
+        &state_path,
+        json!({
+            "loggedIn": false,
+            "authMethod": "none",
+            "email": "real-owner@example.test",
+            "configDirectory": cfg_dir.display().to_string()
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (_, signed_out) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts/acc-guarded/probe?refresh=manual",
+        None,
+    )
+    .await;
+    assert_eq!(
+        signed_out["status"]["verificationState"], "needs_login",
+        "{signed_out}"
+    );
+    assert_eq!(
+        signed_out["status"]["failureClass"], "cli_auth_expired",
+        "{signed_out}"
+    );
+    fs::write(state_path, signed_in).unwrap();
+    let (_, recovered) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts/acc-guarded/probe?refresh=manual",
+        None,
+    )
+    .await;
+    assert_eq!(recovered["ok"], true, "{recovered}");
+
     fs::write(cfg_dir.join("status_mode"), "api_key_fallback").expect("api_key fallback");
     let (st_m2, _) = http_req(
         port,

@@ -41,7 +41,7 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, experiments/desk-gpui)
 | `setup: SetupSpec` | 온보딩 라벨·부제목, 설치 안내, 로그인 명령(`login_command`, `login_args`), `LoginVerification::{CliStatusCommand, DeferredToSession, NotRequired}`, 레거시 계정 별칭(`legacy_account_aliases`). 로그인이 없는 프로바이더는 `NotRequired`로 적고 `login_command`와 `login_args`를 비운다. 둘이 어긋나면 컴파일이 실패한다. 이 프로바이더는 설치만 되면 준비된 상태이고, 스냅샷의 `loginCommand`는 `null`이며, 로그인 명령 요청은 `400`이다 |
 | `instructions: InstructionPolicy` | `InstructionChannel::{SystemPromptEveryTurn, FirstTurnPrompt, FirstTurnPromptWithResumeFallback}`, `handoff_on_resume` |
 | `models: ModelPolicy` | `ModelRefreshPolicy::{BackgroundStale, ManualOnly}`, `reasoning_effort`, `visual_decision: VisualDecisionSupport::{EveryModel, ListedModels, Unsupported}` |
-| `quota_refresh: QuotaRefreshPolicy` | `NotTracked` / `AutomaticProbe` / `ManualOnly` |
+| `quota_refresh: QuotaRefreshPolicy` | `NotTracked` / `AutomaticProbe` / `ManualOnly` / `LastTurnObserved` |
 | `limit_scope: LimitScope` | 한도 창의 범위. `Account`이거나, 모델 하나에만 걸리는 창의 ID와 모델 낱말을 적은 `AccountAndModel` |
 | `min_usage_interval_secs` | 같은 계정의 사용량을 다시 조회하기까지의 최소 시간(초) |
 | `cli_sync: Option<CliSyncSpec>` | 수동 CLI 동기화 대상(`user_dir`, `file_name`, `project_legacy_file`) 또는 `None` |
@@ -210,12 +210,15 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 | `mcp_sse` | `Unsupported`. 서버가 SSE를 바꿔 주는 `ServerRelay`는 열린 값이다. 공개 응답 `capabilities.mcpSse`는 `Native`일 때만 `true`라 이 목록과 다를 수 있다(`#5011`) |
 | `cli_memory` | `Unknown`. 휴대폰에서 받은 글을 그 프로바이더에 보내지 않는다 |
 | `visual_decision` | `EveryModel`이 아니다. 일부 모델만 되는 `ListedModels`도 닫힌 칸이다 |
-| `quota_refresh` | `NotTracked`. 눌러야 보이는 `ManualOnly`는 열린 값이다. agy의 사용량 조회는 약관 경계 때문에 수동과 `300`초 캐시 하한을 지켜야 한다(`ADR-0028` T5). Claude는 조회하지 않고 대화에서 마지막으로 받은 값과 받은 시각을 보인다(`#5009`). 그때 이 뜻의 새 값을 더해 `NotTracked`에서 옮긴다 |
+| `quota_refresh` | `NotTracked`만 닫힌 값이다. `LastTurnObserved`는 마지막 턴에서 받은 한도와 시각을 보인다. `ManualOnly`는 사용자가 요청할 때만 조회한다. agy는 300초, Grok은 60초 간격을 지킨다(`ADR-0028` T5, `#5009`) |
+| `per_account_usage_source` | 등록 계정에 귀속을 확인할 수 없으면 닫는다. agy는 호스트 사용량에 등록 계정을 식별할 값이 없어 닫아 둔다(`#5009`) |
 | `reports_compaction` | `false`. agy는 CLI 알림이 없어 추정을 "추정"이라고 표시한다(`#5008`). 그때 참·거짓을 "CLI가 알림", "추정이라고 표시함", "없음" 세 값으로 바꾸고 "없음"만 닫힌 값으로 본다. 추정만으로 `true`를 쓰지 않는다. `response_style_delivery`가 `true`를 믿고 응답 방식을 다시 보내지 않기 때문이다 |
 | `cli_sync`, `skills.user_dir`, `skills.project_dir`, `skills.subagent_dir` | `None` |
 | `config_root` | `None`. 앱에서 설정 파일을 보거나 고치지 못한다 |
 | `skill_transport` | `Host` |
 | `session_work_tools_mcp`, `todo_scoped_mcp` | 세션별 작업 도구, 할 일 도구를 MCP로 붙이지 못한다 |
+
+**한도 조회와 제거 조건(`#5009`).** 계정 행, 조직, 인증 세대 확인과 무효화는 Class A다. Claude의 `LastTurnObserved`는 대화에서 받은 창을 사용한다. 새 작업 추천의 실시간 조회 대상으로 쓰지 않는다. Grok의 수동 조회 어댑터는 Class B다. `AFDESK_B_OFF=1`이면 `usage`를 실행하지 않는다. 공식 읽기 전용 명령이 인증을 갱신하지 않고 계정과 조직을 한도와 함께 반환하면 전후 `whoami` 대조와 보완 해석기를 제거한다. 그때까지 모델 목록도 수동으로만 갱신한다.
 
 아래 값은 기능이 아니라 성질이라 목록에 넣지 않는다.
 

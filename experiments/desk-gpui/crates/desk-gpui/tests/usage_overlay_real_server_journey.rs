@@ -232,6 +232,23 @@ pub fn run() {
         p = profile_dir.display(),
     );
     seed_sqlite(&db_path, &sql);
+    let probes = ["acc-cl-1", "acc-cl-2", "acc-cx-1"].map(|id| {
+        let org = format!("org-{id}");
+        (
+            id,
+            serde_json::json!({
+                "authState": "ready", "lastCheckedAt": now_rfc, "verificationState": "verified",
+                "isolationStatus": "isolated_verified", "identitySource": "official_cli",
+                "identitySubject": id, "boundSubject": id, "identityOrg": org, "boundOrg": org,
+                "authGeneration": 1
+            }),
+        )
+    });
+    std::fs::write(
+        server.root.join("data/provider-account-probes.json"),
+        serde_json::to_vec(&std::collections::BTreeMap::from(probes)).expect("serialize probes"),
+    )
+    .expect("seed account probes");
 
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()

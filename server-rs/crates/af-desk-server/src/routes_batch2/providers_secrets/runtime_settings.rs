@@ -670,6 +670,9 @@ async fn handle_put(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
 
     for (acc_id, pkind, new_gen) in &changed_accounts {
         remove_probe_entry(ctx.data_dir, acc_id);
+        if let Some(cache) = ctx.model_discovery {
+            cache.remove_account(ctx.data_dir, acc_id);
+        }
         if let Ok(resolved_provider) = SupportedProvider::from_id(pkind) {
             resolved_provider.clear_account_state(ctx.data_dir, acc_id);
             resolved_provider.reset_bound_identity_for_rebind(ctx.data_dir, acc_id, *new_gen);

@@ -1432,11 +1432,8 @@ fn golden_server_snapshot_providers_deserializes_into_registry() {
     assert_eq!(grok.id, "grok");
     assert_eq!(grok.display_name, "Grok Build");
     assert!(!grok.login_deferred_to_session);
-    assert!(!grok.manual_refresh_only);
-    assert_eq!(
-        grok.model_refresh,
-        desk_protocol::ModelRefreshDto::Background
-    );
+    assert!(grok.manual_refresh_only);
+    assert_eq!(grok.model_refresh, desk_protocol::ModelRefreshDto::Manual);
     assert!(!grok.capabilities.auto_fallback);
     assert!(!grok.capabilities.routing_tools);
     assert!(grok.capabilities.read_only);

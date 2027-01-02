@@ -1,3 +1,4 @@
+use af_desk_server::model_discovery::{DiscoveryBatch, DiscoveryFailure};
 use af_desk_server::providers::SupportedProvider;
 use af_desk_server::providers::capability_gaps::{capability_gap_problems, closed_capabilities};
 use http::{Method, StatusCode};
@@ -96,8 +97,8 @@ impl af_desk_server::providers::ModelDiscoverer for FakeUnwiredAdapter {
     async fn discover(
         &self,
         _ctx: &af_desk_server::providers::DiscoveryContext<'_>,
-    ) -> Result<Vec<Value>, String> {
-        Ok(Vec::new())
+    ) -> Result<DiscoveryBatch, DiscoveryFailure> {
+        Ok(DiscoveryBatch::from_models(Vec::new()))
     }
 }
 
@@ -193,6 +194,7 @@ impl af_desk_server::providers::ProviderAdapter for FakeUnwiredAdapter {
             login_store: None,
             login_dir_rule: af_desk_server::providers::login_dirs::LoginDirRule::NoFileTools,
             account_env: af_desk_server::providers::AccountEnvSpec {
+                catalog_env_prefixes: &[],
                 profile_dir: af_desk_server::providers::ProfileDirEnv::Custom(""),
                 isolated_extra_env: &[],
                 subscription_env_removals: &[],
@@ -339,7 +341,7 @@ async fn fake_unwired_open_capabilities_fail_wiring_check_while_real_providers_p
         async fn discover(
             &self,
             ctx: &af_desk_server::providers::DiscoveryContext<'_>,
-        ) -> Result<Vec<Value>, String> {
+        ) -> Result<DiscoveryBatch, DiscoveryFailure> {
             FakeUnwiredAdapter.discover(ctx).await
         }
     }

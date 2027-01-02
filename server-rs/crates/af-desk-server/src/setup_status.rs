@@ -235,6 +235,7 @@ struct SetupCacheInner {
     test_env: Option<SetupProbeEnv>,
     stale_providers: Vec<(SupportedProvider, u64)>,
     invalidation_seq: u64,
+    invalidated_at: std::collections::HashMap<SupportedProvider, DateTime<Utc>>,
 }
 
 impl Default for SetupCacheInner {
@@ -246,6 +247,7 @@ impl Default for SetupCacheInner {
             test_env: None,
             stale_providers: Vec::new(),
             invalidation_seq: 0,
+            invalidated_at: Default::default(),
         }
     }
 }
@@ -277,6 +279,7 @@ impl SetupStatusCache {
         guard.cached = None;
         guard.host_agy_usage = None;
         guard.stale_providers.clear();
+        guard.invalidated_at.clear();
     }
 
     pub fn probe_env(&self, data_dir: &Path) -> SetupProbeEnv {
@@ -301,6 +304,7 @@ impl SetupStatusCache {
         if provider.tracks_host_usage_in_setup_cache() {
             guard.host_agy_usage = None;
         }
+        guard.invalidated_at.insert(provider, Utc::now());
         guard.invalidation_seq += 1;
         let seq = guard.invalidation_seq;
         match guard
@@ -416,8 +420,75 @@ impl SetupStatusCache {
             .cloned()
     }
 
+    pub fn host_observation_current(&self, provider: SupportedProvider, observed_at: &str) -> bool {
+        let Ok(guard) = self.inner.lock() else {
+            return false;
+        };
+        guard
+            .invalidated_at
+            .get(&provider)
+            .is_none_or(|at| DateTime::parse_from_rfc3339(observed_at).is_ok_and(|obs| obs > *at))
+    }
+
+    pub async fn confirm_manual_host_login(
+        &self,
+        provider: SupportedProvider,
+        env: &SetupProbeEnv,
+        data_dir: &Path,
+        started_at: DateTime<Utc>,
+    ) -> bool {
+        let _refresh = self.refresh_lock.lock().await;
+        let disabled = af_desk_db::read_disabled_providers(data_dir);
+        if af_desk_db::is_provider_disabled(provider.id(), &disabled) {
+            return false;
+        }
+        let previous = self
+            .inner
+            .lock()
+            .ok()
+            .and_then(|guard| guard.cached.clone());
+        let refreshed = if let Some((at, status)) = previous
+            && self.cached_host_provider_ready(provider) == Some(false)
+        {
+            Some((
+                at,
+                refresh_provider_checks(
+                    env,
+                    status.setup_completed,
+                    &status,
+                    &[provider],
+                    &disabled,
+                )
+                .await,
+            ))
+        } else {
+            None
+        };
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        if guard
+            .invalidated_at
+            .get(&provider)
+            .is_some_and(|at| *at > started_at)
+        {
+            return false;
+        }
+        if let Some(cached) = refreshed {
+            guard.cached = Some(cached);
+        }
+        guard.stale_providers.retain(|(p, _)| *p != provider);
+        drop(guard);
+        self.cached_host_provider_ready(provider) != Some(false)
+    }
+
     pub fn cached_host_provider_ready(&self, provider: SupportedProvider) -> Option<bool> {
-        let guard = self.inner.lock().ok()?;
+        let Ok(guard) = self.inner.lock() else {
+            return Some(false);
+        };
+        if guard.stale_providers.iter().any(|(p, _)| *p == provider) {
+            return Some(false);
+        }
         let (_, status) = guard.cached.as_ref()?;
         let check = status
             .checks

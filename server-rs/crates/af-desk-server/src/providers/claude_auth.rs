@@ -427,6 +427,10 @@ fn sha256_prefixed(prefix: &str, value: &str) -> String {
     hex
 }
 
+pub fn is_email_subject(subject: &str, email: Option<&str>) -> bool {
+    email.is_some_and(|email| sha256_prefixed("email", email) == subject)
+}
+
 fn compute_identity_hashes(
     status: &ClaudeAuthStatus,
 ) -> (Option<String>, Option<String>, Option<String>) {

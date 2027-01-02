@@ -741,8 +741,13 @@ pub async fn handle(
                 let probe_env = ctx.state.setup_status_cache.probe_env(ctx.data_dir);
                 let disabled = read_disabled_providers(ctx.data_dir);
                 let candidates = build_probe_all_candidates(&list, &disabled, |provider| {
-                    ctx.model_discovery
-                        .is_some_and(|cache| cache.has_verified_host_quota_provider(provider))
+                    ctx.state
+                        .setup_status_cache
+                        .cached_host_provider_ready(provider)
+                        != Some(false)
+                        && ctx
+                            .model_discovery
+                            .is_some_and(|cache| cache.has_verified_host_quota_provider(provider))
                 });
                 let list_ref = &list;
                 let mut pending = stream::FuturesUnordered::new();
@@ -755,7 +760,6 @@ pub async fn handle(
                             .state
                             .provider_update
                             .begin_verification_probe_epoch(provider);
-                        let outcome = probe_account_quota(provider, &id, account, ctx, false).await;
                         if let Some(acc) = account {
                             let acc_gen = acc
                                 .get("authGeneration")
@@ -777,7 +781,6 @@ pub async fn handle(
                                     profile_dir: profile_dir_str,
                                     auth_generation: acc_gen,
                                 };
-                                let quota_ok = matches!(outcome, Ok(Some(true)));
                                 let snap_cell: std::sync::Arc<
                                     std::sync::Mutex<Option<(AccountProbeSnapshot, bool)>>,
                                 > = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -799,23 +802,20 @@ pub async fn handle(
                                                         acc,
                                                         ctx.data_dir,
                                                         env_ref,
-                                                        quota_ok.then_some("ok"),
+                                                        None,
                                                         false,
                                                     )
                                                     .await
                                                 {
                                                     (probe_res.snapshot, probe_res.should_persist)
                                                 } else {
-                                                    let mut snap = probe_subscription_cli_account(
+                                                    let snap = probe_subscription_cli_account(
                                                         provider,
                                                         acc,
                                                         ctx.data_dir,
                                                         env_ref,
                                                     )
                                                     .await;
-                                                    if quota_ok && snap.quota_status.is_none() {
-                                                        snap.quota_status = Some("ok".to_string());
-                                                    }
                                                     (snap, true)
                                                 };
                                             snap.auth_generation = Some(acc_gen);
@@ -865,6 +865,17 @@ pub async fn handle(
                                 }
                             }
                         }
+                        let outcome = probe_account_quota(provider, &id, account, ctx, false).await;
+                        if let Some(acc) = account
+                            && matches!(outcome, Ok(Some(true)))
+                        {
+                            let _ = crate::account_selection::update_probe_quota_status_if_ready(
+                                ctx.data_dir,
+                                &id,
+                                acc["authGeneration"].as_i64().unwrap_or(1),
+                                "ok",
+                            );
+                        }
                         batch_quota_probe_result(&id, outcome)
                     });
                     if pending.len() == 4
@@ -897,7 +908,9 @@ pub async fn handle(
                         .and_then(|raw| SupportedProvider::from_id(raw).ok());
                     if let Some(provider) = resolved {
                         match provider.descriptor().quota_refresh {
-                            QuotaRefreshPolicy::ManualOnly => continue,
+                            QuotaRefreshPolicy::ManualOnly if !provider.manual_account_quota() => {
+                                continue;
+                            }
                             QuotaRefreshPolicy::AutomaticProbe
                                 if eligible_quota_subscription_for(acc, provider) =>
                             {
@@ -1352,6 +1365,13 @@ pub async fn handle(
                             if invalidate_probe {
                                 remove_probe_entry(ctx.data_dir, &patch_id);
                             }
+                            if (profile_dir_updated
+                                || acc["enabled"] == false
+                                || !acc["archivedAt"].is_null())
+                                && let Some(cache) = ctx.model_discovery
+                            {
+                                cache.remove_account(ctx.data_dir, &patch_id);
+                            }
                             if profile_dir_updated {
                                 let pkind = acc
                                     .get("providerKind")
@@ -1574,8 +1594,13 @@ pub async fn handle(
                                 ctx.skip_csp,
                             )
                         }
-                        Ok(Some(secret_key)) => {
-                            if remove_secret_entry(ctx, &secret_key).is_err() {
+                        Ok(secret_key) => {
+                            if let Some(cache) = ctx.model_discovery {
+                                cache.remove_account(ctx.data_dir, &delete_id);
+                            }
+                            if let Some(key) = secret_key
+                                && remove_secret_entry(ctx, &key).is_err()
+                            {
                                 return Some(json_error_opts(
                                     StatusCode::INTERNAL_SERVER_ERROR,
                                     "write_failed",
@@ -1584,23 +1609,6 @@ pub async fn handle(
                                     ctx.skip_csp,
                                 ));
                             }
-                            ctx.state
-                                .auth_checks
-                                .invalidate_account(&delete_id, next_gen);
-                            ctx.state.usage_cache.invalidate_account(&delete_id);
-                            remove_probe_entry_for_provider(
-                                ctx.data_dir,
-                                &delete_id,
-                                delete_provider,
-                            );
-                            json_response_opts(
-                                StatusCode::OK,
-                                &json!({ "ok": true }),
-                                ctx.csp_host,
-                                ctx.skip_csp,
-                            )
-                        }
-                        Ok(None) => {
                             ctx.state
                                 .auth_checks
                                 .invalidate_account(&delete_id, next_gen);
@@ -1638,14 +1646,19 @@ pub async fn handle(
                     let stored_account =
                         run_db(ctx.db, move |db| db.get_provider_account(&lookup_id)).await;
                     if matches!(stored_account, Err(DbError::NotFound { .. }))
-                        && let Some(legacy_provider) = SupportedProvider::ALL
-                            .into_iter()
-                            .find(|p| p.descriptor().setup.matches_legacy_account_alias(&id))
+                        && let Some(legacy_provider) =
+                            SupportedProvider::ALL.into_iter().find(|p| {
+                                p.descriptor().setup.matches_legacy_account_alias(&id)
+                                    || (p.manual_account_quota()
+                                        && id.strip_prefix("default:") == Some(p.id()))
+                            })
                     {
                         let desc = legacy_provider.descriptor();
-                        if !manual_refresh {
+                        if !manual_refresh && !legacy_provider.manual_account_quota() {
                             return Some(manual_refresh_required_response(ctx, desc.display_name));
                         }
+                        let op_lock = ctx.state.account_op_lock(&id);
+                        let _op_guard = op_lock.lock().await;
                         let legacy_account =
                             build_default_legacy_probe_account(&id, legacy_provider);
                         let probe_env = ctx.state.setup_status_cache.probe_env(ctx.data_dir);
@@ -1655,7 +1668,8 @@ pub async fn handle(
                             .state
                             .provider_update
                             .begin_verification_probe_epoch(legacy_provider);
-                        let snapshot = probe_subscription_cli_account(
+                        let started_at = chrono::Utc::now();
+                        let mut snapshot = probe_subscription_cli_account(
                             legacy_provider,
                             &legacy_account,
                             ctx.data_dir,
@@ -1667,7 +1681,54 @@ pub async fn handle(
                             .provider_update
                             .is_verification_epoch_current(legacy_provider, probe_epoch)
                         {
+                            if legacy_provider.manual_account_quota() {
+                                snapshot.auth_generation = Some(0);
+                                let previous = read_probes_map(ctx.data_dir).remove(&id);
+                                if snapshot.probe_ok() {
+                                    snapshot.bound_subject = snapshot.identity_subject.clone();
+                                    snapshot.bound_org = snapshot.identity_org.clone();
+                                } else if let Some(old) = &previous {
+                                    snapshot.bound_subject = old.bound_subject.clone();
+                                    snapshot.bound_org = old.bound_org.clone();
+                                }
+                                let changed = snapshot.probe_ok()
+                                    && previous.as_ref().is_none_or(|old| {
+                                        old.bound_subject != snapshot.bound_subject
+                                            || old.bound_org != snapshot.bound_org
+                                    });
+                                if changed {
+                                    ctx.state.usage_cache.invalidate_account(&id);
+                                }
+                                if (changed || !snapshot.probe_ok())
+                                    && let Err(err) = discard_quota(ctx, &id, 0).await
+                                {
+                                    return Some(db_error_response(err, &b1));
+                                }
+                            }
                             persist_probe_entry(ctx.data_dir, &id, &snapshot);
+                            if legacy_provider.manual_account_quota()
+                                && snapshot.probe_ok()
+                                && has_explicit_manual_refresh(ctx.raw_query, &body)
+                                && ctx
+                                    .state
+                                    .setup_status_cache
+                                    .confirm_manual_host_login(
+                                        legacy_provider,
+                                        &probe_env,
+                                        ctx.data_dir,
+                                        started_at,
+                                    )
+                                    .await
+                                && let Err(err) = refresh_account_quota(
+                                    legacy_provider,
+                                    &legacy_account,
+                                    ctx,
+                                    true,
+                                )
+                                .await
+                            {
+                                return Some(db_error_response(err, &b1));
+                            }
                         }
                         let ok = snapshot.probe_ok();
                         if ok && snapshot.auth_state == "ready" {
@@ -1775,6 +1836,7 @@ pub async fn handle(
                             if let Some(provider) = resolved
                                 && provider.descriptor().quota_refresh
                                     == QuotaRefreshPolicy::ManualOnly
+                                && !provider.manual_account_quota()
                                 && !manual_refresh
                             {
                                 return Some(manual_refresh_required_response(
@@ -1865,6 +1927,20 @@ pub async fn handle(
                                                     .await
                                                 };
                                                 let ok = snap.probe_ok();
+                                                if ok
+                                                    && has_explicit_manual_refresh(
+                                                        ctx.raw_query,
+                                                        &body,
+                                                    )
+                                                    && provider
+                                                        .account_capabilities()
+                                                        .per_account_usage_source
+                                                {
+                                                    defer_quota_refresh_run.store(
+                                                        true,
+                                                        std::sync::atomic::Ordering::Release,
+                                                    );
+                                                }
                                                 (snap, ok, true)
                                             }
                                             Some((
@@ -1894,7 +1970,7 @@ pub async fn handle(
                                                     .await;
                                                     let ok = snap.probe_ok();
                                                     (snap, ok, true)
-                                                } else if let Some(mut route_out) =
+                                                } else if let Some(route_out) =
                                                     try_probe_provider_subscription_account(
                                                         provider,
                                                         &acc_for_probe,
@@ -1905,80 +1981,38 @@ pub async fn handle(
                                                     )
                                                     .await
                                                 {
-                                                    let will_bump_gen = route_out
-                                                        .snapshot
-                                                        .effective_verification_state()
-                                                        == "verified"
-                                                        && route_out
-                                                            .snapshot
-                                                            .auth_generation
-                                                            .is_some_and(|g| g > acc_gen);
-                                                    let quota_fresh = if will_bump_gen {
-                                                        defer_quota_refresh_run.store(
-                                                            true,
-                                                            std::sync::atomic::Ordering::Release,
-                                                        );
-                                                        None
-                                                    } else if route_out
-                                                        .snapshot
-                                                        .effective_verification_state()
-                                                        == "verified"
-                                                    {
-                                                        let fresh = refresh_account_quota(
-                                                            provider,
-                                                            &acc_for_probe,
-                                                            ctx,
-                                                            manual_refresh,
-                                                        )
-                                                        .await
-                                                        .ok()
-                                                        .flatten();
-                                                        if fresh == Some(true)
-                                                            && route_out.snapshot.auth_state
-                                                                == "ready"
-                                                        {
-                                                            route_out.snapshot.quota_status =
-                                                                Some("ok".to_string());
-                                                        }
-                                                        fresh
-                                                    } else {
-                                                        None
-                                                    };
-                                                    let ok = route_out.snapshot.probe_ok()
-                                                        && quota_fresh != Some(false);
+                                                    let ok = route_out.snapshot.probe_ok();
+                                                    defer_quota_refresh_run.store(
+                                                        ok,
+                                                        std::sync::atomic::Ordering::Release,
+                                                    );
                                                     (
                                                         route_out.snapshot,
                                                         ok,
                                                         route_out.should_persist,
                                                     )
                                                 } else {
-                                                    let quota_fresh = refresh_account_quota(
-                                                        provider,
-                                                        &acc_for_probe,
-                                                        ctx,
-                                                        manual_refresh,
-                                                    )
-                                                    .await
-                                                    .ok()
-                                                    .flatten();
-                                                    let mut snap = probe_subscription_cli_account(
+                                                    let snap = probe_subscription_cli_account(
                                                         provider,
                                                         &acc_for_probe,
                                                         ctx.data_dir,
                                                         &probe_env,
                                                     )
                                                     .await;
-                                                    if quota_fresh == Some(true)
-                                                        && snap.auth_state == "ready"
-                                                    {
-                                                        snap.quota_status = Some("ok".to_string());
-                                                    }
-                                                    let ok = snap.probe_ok()
-                                                        && quota_fresh != Some(false);
+                                                    let ok = snap.probe_ok();
+                                                    defer_quota_refresh_run.store(
+                                                        ok,
+                                                        std::sync::atomic::Ordering::Release,
+                                                    );
                                                     (snap, ok, true)
                                                 }
                                             }
-                                            Some((_, QuotaRefreshPolicy::NotTracked)) | None => {
+                                            Some((
+                                                _,
+                                                QuotaRefreshPolicy::NotTracked
+                                                | QuotaRefreshPolicy::LastTurnObserved,
+                                            ))
+                                            | None => {
                                                 let (snap, ok) = probe_non_quota_account(
                                                     &acc_for_probe,
                                                     ctx.data_dir,
@@ -2028,7 +2062,7 @@ pub async fn handle(
                             let mut effective_acc_gen = acc_gen;
                             let mut acc = acc;
                             let mut committed_verified = false;
-                            let final_ok = match captured {
+                            let mut final_ok = match captured {
                                 Some((_, ok, false)) => ok,
                                 other if !epoch_current => other.is_some_and(|(_, ok, _)| ok),
                                 other => {
@@ -2180,7 +2214,15 @@ pub async fn handle(
                                         .await
                                         .ok()
                                         .flatten();
-                                if deferred_fresh == Some(true) && is_ready {
+                                let current_id = acc_id.clone();
+                                final_ok &=
+                                    run_db(ctx.db, move |db| db.get_provider_account(&current_id))
+                                        .await
+                                        .is_ok_and(|latest| {
+                                            latest["authGeneration"].as_i64()
+                                                == Some(effective_acc_gen)
+                                        });
+                                if final_ok && deferred_fresh == Some(true) && is_ready {
                                     let op_lock = ctx.state.account_op_lock(&acc_id);
                                     let _op_guard = op_lock.lock().await;
                                     let _ = crate::account_selection::update_probe_quota_status_if_ready(
@@ -2327,6 +2369,9 @@ pub async fn handle(
                                 );
                                 ctx.state.auth_checks.invalidate_account(&acc_id, db_gen);
                                 ctx.state.usage_cache.invalidate_account(&acc_id);
+                                if let Some(cache) = ctx.model_discovery {
+                                    cache.remove_account(ctx.data_dir, &acc_id);
+                                }
                                 clear_probe_bound_identity(ctx.data_dir, &acc_id, db_gen);
                             }
                             let Some(payload) = build_login_command_payload(
@@ -3893,7 +3938,28 @@ async fn build_account_status_context(
     .await
     .unwrap_or_default();
     let mut windows_by_account: HashMap<String, Vec<RateLimitWindowRecord>> = HashMap::new();
+    let disabled = read_disabled_providers(ctx.data_dir);
+    let now = chrono::Utc::now();
     for win in windows {
+        let Some(scope) = crate::quota_summary::window_meta_lookup(&window_meta, &win) else {
+            continue;
+        };
+        if !crate::quota_summary::window_is_current(&win, scope, now)
+            || is_provider_disabled(&win.provider, &disabled)
+            || (!account_generations.contains_key(&win.account_id)
+                && SupportedProvider::from_id(&win.provider).is_ok_and(|provider| {
+                    ctx.state
+                        .setup_status_cache
+                        .cached_host_provider_ready(provider)
+                        == Some(false)
+                        || !ctx
+                            .state
+                            .setup_status_cache
+                            .host_observation_current(provider, &win.observed_at)
+                }))
+        {
+            continue;
+        }
         windows_by_account
             .entry(win.account_id.clone())
             .or_default()
@@ -3907,26 +3973,30 @@ async fn build_account_status_context(
             provider,
             account_id,
             *auth_gen,
+            probes_map.get(account_id).and_then(|p| p.bound_org.clone()),
         ) {
             usage_snapshots.insert(account_id.clone(), snap);
         }
     }
-    for (account_id, ws) in &windows_by_account {
-        if usage_snapshots.contains_key(account_id) {
-            continue;
-        }
-        if let Some(first) = ws.first()
-            && !account_generations.contains_key(account_id)
-            && af_protocol::providers::is_host_login_account_id(account_id)
-            && let Some(snap) = crate::quota_summary::peek_usage_snapshot(
-                &ctx.state.usage_cache,
-                ctx.data_dir,
-                &first.provider,
-                account_id,
-                0,
-            )
-        {
-            usage_snapshots.insert(account_id.clone(), snap);
+    for provider in SupportedProvider::ALL {
+        for account_id in [
+            format!("default:{}", provider.id()),
+            format!("host:{}", provider.id()),
+        ] {
+            if !account_generations.contains_key(&account_id)
+                && let Some(snap) = crate::quota_summary::peek_usage_snapshot(
+                    &ctx.state.usage_cache,
+                    ctx.data_dir,
+                    provider.id(),
+                    &account_id,
+                    0,
+                    probes_map
+                        .get(&account_id)
+                        .and_then(|p| p.bound_org.clone()),
+                )
+            {
+                usage_snapshots.insert(account_id, snap);
+            }
         }
     }
     let direct_ready = match direct_ready {
@@ -4554,6 +4624,7 @@ fn build_account_quota_snapshot_detailed(
         };
         let snapshot = json!({
             "windows": [],
+            "observedAt": Value::Null,
             "worstRemainingPercent": Value::Null,
             "worstRemainingMetric": crate::providers::contract::normalize_usage_metric(None),
             "status": empty.status,
@@ -4580,6 +4651,7 @@ fn build_account_quota_snapshot_detailed(
     };
     let snapshot = json!({
         "windows": enriched,
+        "observedAt": summary.observed_at,
         "worstRemainingPercent": summary.limiting.limiting_remaining_percent,
         "worstRemainingMetric": crate::providers::contract::normalize_usage_metric(
             summary.limiting.limiting_remaining_percent
@@ -4660,7 +4732,26 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
     let auth_generation = stored
         .and_then(|s| s.auth_generation)
         .map_or(db_auth_gen, |sg| db_auth_gen.max(sg));
-    let account_windows = status_ctx.windows_by_account.get(&account_id);
+    let isolated_dir = account["profileIsolation"] == "isolated_dir";
+    let account_caps = crate::providers::account_capabilities_for_provider_id(provider_kind);
+    let quota_verified = enabled
+        && !archived
+        && auth_mode == "subscription_cli"
+        && ((db_auth_gen == 0
+            && af_protocol::providers::account_source_is_host(account["source"].as_str())
+            && SupportedProvider::from_id(provider_kind)
+                .is_ok_and(SupportedProvider::tracks_host_usage_in_setup_cache))
+            || (account_caps.per_account_usage_source
+                && crate::quota_summary::quota_identity_matches(
+                    stored,
+                    db_auth_gen,
+                    isolated_dir,
+                    chrono::Utc::now(),
+                )));
+    let account_windows = status_ctx
+        .windows_by_account
+        .get(&account_id)
+        .filter(|_| quota_verified);
     let (quota_snapshot, quota_summary) = build_account_quota_snapshot_detailed(
         account_windows,
         Some(&status_ctx.window_meta),
@@ -4669,9 +4760,6 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
         chrono::Utc::now(),
     );
     let is_subscription_cli = auth_mode == "subscription_cli";
-    let isolated_dir =
-        account.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir");
-    let account_caps = crate::providers::account_capabilities_for_provider_id(provider_kind);
     let raw_verification_state = stored
         .map(AccountProbeSnapshot::effective_verification_state)
         .unwrap_or_else(|| {
@@ -4747,7 +4835,10 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
             provider_kind,
             crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS,
         );
-    let peeked_usage = status_ctx.usage_snapshots.get(&account_id);
+    let peeked_usage = status_ctx
+        .usage_snapshots
+        .get(&account_id)
+        .filter(|_| quota_verified);
     let (usage_source, usage_validity, usage_unavailable_reason, usage_limiting) =
         if auth_mode != "subscription_cli" {
             (
@@ -4767,6 +4858,16 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
                 af_protocol::LimitingWindowSummary {
                     auth_generation: Some(db_auth_gen),
                     ..af_protocol::LimitingWindowSummary::default()
+                },
+            )
+        } else if !quota_verified {
+            (
+                "unavailable".to_owned(),
+                "unavailable",
+                Some("identity_unverified"),
+                af_protocol::LimitingWindowSummary {
+                    auth_generation: Some(db_auth_gen),
+                    ..Default::default()
                 },
             )
         } else if account_windows.is_some_and(|w| !w.is_empty())
@@ -4839,6 +4940,7 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
             "quotaSnapshot": quota_snapshot,
             "usage": {
                 "dataSource": usage_source,
+                "observedAt": quota_summary.observed_at,
                 "fetchedAt": usage_fetched_at,
                 "nextFetchAllowedAt": usage_next_allowed,
                 "resetsAt": usage_resets_at,
@@ -4957,8 +5059,9 @@ fn is_host_quota_subscription_for(account: &Value, provider: SupportedProvider) 
 }
 
 fn eligible_quota_subscription_for(account: &Value, provider: SupportedProvider) -> bool {
-    let matches_provider = provider.descriptor().quota_refresh
+    let matches_provider = (provider.descriptor().quota_refresh
         == QuotaRefreshPolicy::AutomaticProbe
+        || provider.manual_account_quota())
         && account["providerKind"]
             .as_str()
             .is_some_and(|raw| SupportedProvider::from_id(raw) == Ok(provider));
@@ -5354,6 +5457,34 @@ async fn persist_checked_probe_outcome_parts(
     let prev_bound_org = prev_owns
         .then(|| prev.as_ref().and_then(|p| p.bound_org.clone()))
         .flatten();
+    let identity_changed = matches!(
+        &outcome,
+        crate::account_auth_runtime::AuthCommitOutcome::RejectedOrgMismatch { .. }
+            | crate::account_auth_runtime::AuthCommitOutcome::RejectedAccountMismatch { .. }
+            | crate::account_auth_runtime::AuthCommitOutcome::RejectedDuplicateIdentity { .. }
+    ) || local_snapshot
+        .as_ref()
+        .is_some_and(|s| s.failure_class.as_deref() == Some("account_org_mismatch"));
+    let manual_probe_failed = local_snapshot.as_ref().is_some_and(|s| !s.probe_ok())
+        && SupportedProvider::from_id(provider_kind)
+            .is_ok_and(SupportedProvider::manual_account_quota);
+    if identity_changed {
+        state.usage_cache.invalidate_account(account_id);
+    }
+    if identity_changed || manual_probe_failed {
+        let key = account_id.to_owned();
+        if run_db(db, move |db| db.discard_account_quota(&key, acc_gen))
+            .await
+            .is_err()
+        {
+            let mut snap = AccountProbeSnapshot::error("한도 초기화 실패".to_owned());
+            snap.bound_subject = prev_bound_sub;
+            snap.bound_org = prev_bound_org;
+            snap.failure_class = Some("account_org_mismatch".to_owned());
+            write_authoritative_probe_entry(data_dir, account_id, acc_gen, &mut snap);
+            return ProbePersistOutcome::NotVerified;
+        }
+    }
     match outcome {
         crate::account_auth_runtime::AuthCommitOutcome::Committed(res) => {
             let Some(mut snap) = local_snapshot else {
@@ -5388,6 +5519,20 @@ async fn persist_checked_probe_outcome_parts(
                     .or_else(|| snap.identity_subject.clone())
                     .or_else(|| snap.account_email.clone());
                 snap.bound_org = prev_bound_org.clone().or_else(|| snap.identity_org.clone());
+                if (prev_bound_sub.is_some() && prev_bound_org != snap.bound_org)
+                    || prev
+                        .as_ref()
+                        .is_some_and(|s| s.failure_class.as_deref() == Some("account_org_mismatch"))
+                {
+                    state.usage_cache.invalidate_account(account_id);
+                    let key = account_id.to_owned();
+                    if run_db(db, move |db| db.discard_account_quota(&key, acc_gen))
+                        .await
+                        .is_err()
+                    {
+                        return ProbePersistOutcome::NotVerified;
+                    }
+                }
                 match commit_probe_snapshot_checking_duplicate(
                     data_dir,
                     &all_accounts,
@@ -5479,6 +5624,38 @@ async fn refresh_account_quota(
     probe_account_quota(provider, id, Some(account), ctx, manual_refresh).await
 }
 
+async fn discard_quota(ctx: &Batch2Context<'_>, id: &str, generation: i64) -> Result<(), DbError> {
+    let key = id.to_owned();
+    run_db(ctx.db, move |db| db.discard_account_quota(&key, generation)).await
+}
+
+async fn read_manual_quota(
+    provider: SupportedProvider,
+    ctx: &Batch2Context<'_>,
+    account: &Value,
+    snapshot: &AccountProbeSnapshot,
+) -> crate::providers::ManualQuotaResult {
+    use crate::providers::DiscardQuota;
+
+    let profile = ensure_isolated_profile_dir(ctx.data_dir, account).map_err(|_| DiscardQuota)?;
+    let probe_env = ctx.state.setup_status_cache.probe_env(ctx.data_dir);
+    let probe = crate::providers::AccountIdentityProbeContext {
+        account,
+        account_id: account["id"].as_str().ok_or(DiscardQuota)?,
+        data_dir: ctx.data_dir,
+        auth_generation: snapshot.auth_generation.ok_or(DiscardQuota)?,
+        profile_dir: profile.as_deref(),
+        probe_env: &probe_env,
+    };
+    provider
+        .probe_manual_quota(
+            &probe,
+            snapshot.bound_subject.as_deref().ok_or(DiscardQuota)?,
+            snapshot.bound_org.as_deref(),
+        )
+        .await
+}
+
 pub async fn probe_account_quota(
     provider: SupportedProvider,
     id: &str,
@@ -5486,7 +5663,8 @@ pub async fn probe_account_quota(
     ctx: &Batch2Context<'_>,
     manual_refresh: bool,
 ) -> Result<Option<bool>, DbError> {
-    if provider.descriptor().quota_refresh != QuotaRefreshPolicy::AutomaticProbe
+    let manual = manual_refresh && provider.manual_account_quota();
+    if (!manual && provider.descriptor().quota_refresh != QuotaRefreshPolicy::AutomaticProbe)
         || is_provider_disabled(provider.id(), &read_disabled_providers(ctx.data_dir))
     {
         return Ok(None);
@@ -5495,6 +5673,7 @@ pub async fn probe_account_quota(
         return Ok(None);
     };
     let auth_generation = match account {
+        Some(a) if af_protocol::providers::account_source_is_host(a["source"].as_str()) => 0,
         Some(a) => a
             .get("authGeneration")
             .and_then(Value::as_i64)
@@ -5507,7 +5686,19 @@ pub async fn probe_account_quota(
         account_id: id.to_string(),
         auth_generation,
     };
+    let identity = read_probes_map(ctx.data_dir).remove(id);
+    if account.is_some()
+        && !crate::quota_summary::quota_identity_matches(
+            identity.as_ref(),
+            auth_generation,
+            account.is_some_and(|a| a["profileIsolation"] == "isolated_dir"),
+            chrono::Utc::now(),
+        )
+    {
+        return Ok(Some(false));
+    }
     let usage_key = crate::account_auth_runtime::UsageCacheKey {
+        org_id: identity.as_ref().and_then(|p| p.bound_org.clone()),
         host_id: ctx.data_dir.display().to_string(),
         provider: provider.id().to_string(),
         account_id: id.to_string(),
@@ -5548,9 +5739,40 @@ pub async fn probe_account_quota(
                     };
                 }
             };
-            let observed = cache
-                .probe_account_quota(provider, ctx.data_dir, account)
-                .await;
+            let observed = if manual {
+                match (account, identity.as_ref()) {
+                    (Some(acc), Some(snap)) => {
+                        match read_manual_quota(provider, ctx, acc, snap).await {
+                            Ok(value) => value,
+                            Err(crate::providers::DiscardQuota) => {
+                                let key = account_id.clone();
+                                if let Err(err) = run_db(ctx.db, move |db| {
+                                    db.discard_account_quota(&key, auth_generation)
+                                })
+                                .await
+                                {
+                                    if let Ok(mut guard) = applied_cell_run.lock() {
+                                        *guard = Some(Err(err));
+                                    }
+                                    return crate::account_auth_runtime::UsageFetchOutcome {
+                                        data_source: "unavailable".to_owned(),
+                                        resets_at: None,
+                                        unavailable_reason: Some("fetch_failed".to_owned()),
+                                        retry_after_secs: None,
+                                        succeeded: false,
+                                    };
+                                }
+                                None
+                            }
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                cache
+                    .probe_account_quota(provider, ctx.data_dir, account)
+                    .await
+            };
             let fresh = observed.is_some();
             let first_reset = observed.as_ref().and_then(|v| {
                 crate::quota_summary::earliest_reset_iso(
@@ -6736,6 +6958,7 @@ async fn handle_provider_login_session(
                 if rebind == Some(true) && account_opt.is_some() {
                     let bump_db = std::sync::Arc::clone(ctx.db);
                     let bump_state = std::sync::Arc::clone(ctx.state);
+                    let bump_models = ctx.model_discovery.map(std::sync::Arc::clone);
                     let bump_data_dir = ctx.data_dir.to_path_buf();
                     let bump_id = acc_id.clone();
                     let bump_active_gen = std::sync::Arc::clone(&active_gen);
@@ -6753,6 +6976,9 @@ async fn handle_provider_login_session(
                             })?;
                             bump_state.auth_checks.invalidate_account(&bump_id, bumped);
                             bump_state.usage_cache.invalidate_account(&bump_id);
+                            if let Some(cache) = bump_models {
+                                cache.remove_account(&bump_data_dir, &bump_id);
+                            }
                             provider.reset_bound_identity_for_rebind(
                                 &bump_data_dir,
                                 &bump_id,
@@ -7081,6 +7307,9 @@ async fn handle_provider_account_logout(
     };
     ctx.state.auth_checks.invalidate_account(&id, next_gen);
     ctx.state.usage_cache.invalidate_account(&id);
+    if let Some(cache) = ctx.model_discovery {
+        cache.remove_account(ctx.data_dir, &id);
+    }
     logged_out_snapshot.auth_generation = Some(next_gen);
     persist_probe_entry(ctx.data_dir, &id, &logged_out_snapshot);
     json_response_opts(
@@ -10335,6 +10564,16 @@ exit 1
             account_generations: std::collections::HashMap::new(),
         };
 
+        let verified = |id: &str| super::AccountProbeSnapshot {
+            auth_generation: Some(2),
+            auth_state: "ready".into(),
+            verification_state: Some("verified".into()),
+            identity_source: Some("cli_status".into()),
+            isolation_status: Some("isolated_verified".into()),
+            identity_subject: Some(id.into()),
+            bound_subject: Some(id.into()),
+            ..Default::default()
+        };
         let claude_acc = serde_json::json!({
             "id": "acc-claude-1",
             "providerKind": "claude",
@@ -10353,18 +10592,21 @@ exit 1
             super::wrap_provider_account_with_status(claude_acc.clone(), &claude_empty_ctx);
         assert_eq!(
             claude_empty["accountCapabilities"]["perAccountUsageSource"],
-            false
+            true
         );
         assert_eq!(claude_empty["status"]["usage"]["dataSource"], "unavailable");
         assert_eq!(
             claude_empty["status"]["usage"]["unavailableReason"],
-            "not_supported"
+            "identity_unverified"
         );
 
         let mut claude_hdr_ctx = empty_ctx();
         claude_hdr_ctx
             .account_generations
             .insert("acc-claude-1".to_string(), ("claude".to_string(), 2));
+        claude_hdr_ctx
+            .probes_map
+            .insert("acc-claude-1".into(), verified("subject-a"));
         claude_hdr_ctx.windows_by_account.insert(
             "acc-claude-1".to_string(),
             vec![af_desk_db::RateLimitWindowRecord {
@@ -10398,13 +10640,18 @@ exit 1
         let claude_hdr = super::wrap_provider_account_with_status(claude_acc, &claude_hdr_ctx);
         assert_eq!(
             claude_hdr["accountCapabilities"]["perAccountUsageSource"],
-            false
+            true
         );
         assert_eq!(
             claude_hdr["status"]["usage"]["dataSource"],
             "rate_limit_header"
         );
         assert_eq!(claude_hdr["status"]["usage"]["validity"], "fresh");
+        assert_eq!(claude_hdr["status"]["usage"]["observedAt"], observed);
+        assert_eq!(
+            claude_hdr["status"]["quotaSnapshot"]["observedAt"],
+            observed
+        );
         assert_eq!(
             claude_hdr["status"]["usage"]["limitingRemainingPercent"],
             75.0
@@ -10424,6 +10671,9 @@ exit 1
         codex_ctx
             .account_generations
             .insert("acc-codex-1".to_string(), ("codex".to_string(), 2));
+        codex_ctx
+            .probes_map
+            .insert("acc-codex-1".into(), verified("subject-b"));
         codex_ctx.windows_by_account.insert(
             "acc-codex-1".to_string(),
             vec![af_desk_db::RateLimitWindowRecord {

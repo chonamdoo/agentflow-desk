@@ -398,6 +398,35 @@ exit 1
     assert_eq!(st_patch, StatusCode::OK);
     assert_eq!(patched_ollama["status"]["errorMessage"], Value::Null);
 
+    let hit = root.join("quota.hit");
+    let who = root.join("who");
+    let set_identity = |id: &str| {
+        fs::write(&who, json!({"status":"authenticated","isAuthenticated":true,"userInfo":{"userId":id,"email":"same@example.test","orgId":"org-one"}}).to_string()).unwrap()
+    };
+    set_identity("first");
+    write_executable(
+        &bin_dir.join("grok"),
+        &format!(
+            r#"#!/bin/sh
+case "$1" in
+  whoami) /bin/cat '{}' ;;
+  usage) [ "$2" = --json ] || exit 1
+         echo usage >> '{}'
+         echo '{{"usedPercent":12.25,"resetsAt":"2099-01-04T23:21:00Z","partialFailure":null}}' ;;
+  models|acp|agent) echo unexpected >> '{}'; exit 1 ;;
+  *) exit 1 ;;
+esac
+"#,
+            who.display(),
+            hit.display(),
+            hit.display()
+        ),
+    );
+    let (created, _) = http_req(port, Method::POST, "/api/provider-accounts", Some(json!({
+        "id": "acc-grok", "providerKind": "grok", "label": "Grok", "authMode": "subscription_cli",
+        "profileIsolation": "host_default", "enabled": true
+    }))).await;
+    assert_eq!(created, StatusCode::CREATED);
     let (st_all, probe_all) =
         http_req(port, Method::POST, "/api/provider-accounts/probe-all", None).await;
     assert_eq!(st_all, StatusCode::OK);
@@ -438,6 +467,122 @@ exit 1
     assert_eq!(agy_ok["status"]["identitySource"], "none");
     assert_eq!(agy_ok["status"]["quotaSnapshot"]["status"], "manual_only");
     assert!(!agy_marker.exists());
+
+    let grok = all_accts.iter().find(|a| a["id"] == "acc-grok").unwrap();
+    assert_eq!(grok["status"]["verificationState"], "verified", "{grok}");
+    for id in ["acc-grok", "default:grok"] {
+        let (status, login) = http_req(
+            port,
+            Method::POST,
+            &format!("/api/provider-accounts/{id}/probe"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{login}");
+        assert_eq!(login["status"]["verificationState"], "verified", "{login}");
+    }
+    let route = "/api/provider-accounts/default:grok/probe?refresh=manual";
+    let (_, cold) = http_req(port, Method::GET, "/api/usage/limits", None).await;
+    assert!(
+        cold["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|w| w["provider"] != "grok")
+    );
+    assert!(!hit.exists());
+    for _ in 0..2 {
+        let (code, manual) = http_req(port, Method::POST, route, Some(json!({}))).await;
+        assert_eq!(code, StatusCode::OK, "{manual}");
+        assert_eq!(
+            manual["status"]["usage"]["limitingRemainingPercent"], 87.75,
+            "{manual}"
+        );
+        let (_, limits) = http_req(port, Method::GET, "/api/usage/limits", None).await;
+        let row = limits["summary"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["accountId"] == "default:grok")
+            .unwrap();
+        assert_eq!(row["limitingRemainingPercent"], 87.75);
+        assert_eq!(row["observedAt"], manual["status"]["usage"]["observedAt"]);
+        assert!(row["observedAt"].is_string());
+    }
+    assert_eq!(fs::read_to_string(&hit).unwrap(), "usage\n");
+    server.shutdown();
+    let (port, mut server) = spawn_isolated_server(&root, &data_dir, &bin_dir, &fake_home);
+    let (_, restored) = http_req(port, Method::GET, "/api/usage/limits", None).await;
+    assert!(
+        restored["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["accountId"] == "default:grok")
+    );
+    for (id, error) in [
+        ("first", r#"echo '{"error":{"status":402}}'"#),
+        ("third", "echo 'HTTP 402 Payment Required' >&2"),
+        ("fourth", r#"echo '{"status":402}'"#),
+        ("message", r#"echo '{"error":"402 Payment Required"}'"#),
+        (
+            "nested",
+            r#"echo '{"error":{"message":"HTTP 402 Payment Required"}}'"#,
+        ),
+        ("plain", "echo 'HTTP 402'"),
+    ] {
+        set_identity(id);
+        let failed_hit = root.join(format!("{id}.hit"));
+        write_executable(
+            &bin_dir.join("grok"),
+            &format!(
+                r#"#!/bin/sh
+case "$1" in
+  whoami) /bin/cat '{}' ;;
+  usage) echo usage >> '{}'; {error}; exit 1 ;;
+  *) exit 1 ;;
+esac
+"#,
+                who.display(),
+                failed_hit.display()
+            ),
+        );
+        let mut routes = vec![route];
+        if id == "first" {
+            routes.push("/api/provider-accounts/acc-grok/probe?refresh=manual");
+        }
+        for route in routes {
+            let mut next = Vec::new();
+            for _ in 0..2 {
+                let (code, changed) = http_req(port, Method::POST, route, Some(json!({}))).await;
+                assert_eq!(code, StatusCode::OK, "{changed}");
+                let usage = &changed["status"]["usage"];
+                assert!(usage["limitingRemainingPercent"].is_null(), "{changed}");
+                assert!(usage["resetsAt"].is_null());
+                assert_eq!(changed["status"]["quotaSnapshot"]["windows"], json!([]));
+                next.push(usage["nextFetchAllowedAt"].clone());
+                if next.len() == 1 {
+                    fs::write(&who, "{}").unwrap();
+                    let (_, failed) = http_req(port, Method::POST, route, None).await;
+                    assert_eq!(failed["ok"], false, "{failed}");
+                    set_identity(id);
+                }
+            }
+            assert_eq!(fs::read_to_string(&failed_hit).unwrap(), "usage\n");
+            assert!(next[0].is_string());
+            assert_eq!(next[0], next[1]);
+            fs::remove_file(&failed_hit).unwrap();
+        }
+        let (_, limits) = http_req(port, Method::GET, "/api/usage/limits", None).await;
+        assert!(
+            limits["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|w| w["provider"] != "grok"),
+            "{limits}"
+        );
+    }
 
     server.shutdown();
     let (port_2, mut server_2) = spawn_isolated_server(&root, &data_dir, &bin_dir, &fake_home);
@@ -549,7 +694,7 @@ exit 1
     assert!(claude_caps.supports_multi_account());
     assert!(claude_caps.supports_individual_logout());
     assert!(claude_caps.supports_concurrent_multi_account());
-    assert!(!claude_caps.per_account_usage_source);
+    assert!(claude_caps.per_account_usage_source);
     assert!(claude_caps.latest_version_check);
     assert!(!claude_caps.opt_in_auto_update);
     assert!(codex_caps.supports_multi_account());

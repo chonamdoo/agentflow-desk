@@ -4898,6 +4898,18 @@ async fn scoped_phone_project_filters_answer_foreign_like_missing() {
         let fx = &fx;
         let templates = &templates;
         async move {
+            let (read, limits, _) = fx.get(token, "/api/usage/limits").await;
+            assert_eq!(read, StatusCode::OK, "{scope}");
+            assert!(limits["windows"].is_array());
+            let (denied, _, raw) = fx
+                .send_json(
+                    token,
+                    "POST",
+                    "/api/provider-accounts/default:grok/probe?refresh=manual",
+                    Some(&json!({})),
+                )
+                .await;
+            assert_eq!(denied, StatusCode::FORBIDDEN, "{scope} {raw}");
             for (template, marker) in templates {
                 let missing_path = fill(template, "missing-2616", "missing");
                 let (missing_status, _, missing) = fx.get(token, &missing_path).await;

@@ -78,6 +78,15 @@ async fn spawn_server_subprocess_with_env(
     fake_provider_bin: &Path,
     envs: &[(&str, &Path)],
 ) -> ChildServer {
+    spawn_server_with_environment(root, fake_provider_bin, envs, false).await
+}
+
+async fn spawn_server_with_environment(
+    root: &Path,
+    fake_provider_bin: &Path,
+    envs: &[(&str, &Path)],
+    clear_env: bool,
+) -> ChildServer {
     use std::io::{BufRead, BufReader};
 
     let lock_home = root.join("lock");
@@ -91,6 +100,9 @@ async fn spawn_server_subprocess_with_env(
 
     let bin = env!("CARGO_BIN_EXE_af-desk-server");
     let mut cmd = af_desk_server::git_env::command_std_without_git_env(bin);
+    if clear_env {
+        cmd.env_clear();
+    }
     cmd.env("AFDESK_TEST_PROVIDER_BIN", fake_provider_bin)
         .env("AFDESK_MIGRATIONS_DIR", migrations_dir());
     if envs.iter().any(|(k, _)| *k == "AFDESK_ISOLATED_BIN_DIR") {
@@ -6052,18 +6064,422 @@ async fn bot_restart_prefix_scoped_process_check_ignores_other_and_resumed_rows(
     let _ = fs::remove_dir_all(&root);
 }
 
-#[tokio::test]
-async fn grok_reasoning_effort_discovery_selection_and_rejection_e2e() {
-    let root = unique_temp_dir("grok-effort-e2e");
-    let workspace = root.join("workspace");
-    fs::create_dir_all(&workspace).expect("workspace");
-    let capture_dir = root.join("captures");
-    fs::create_dir_all(&capture_dir).expect("capture dir");
-    let discovery_log = root.join("discovery-calls.log");
+async fn start_manual_catalog(root: &Path, key: Option<&str>) -> ChildServer {
+    let bin = root.join("bin");
+    let missing = root.join("missing");
+    let grok = bin.join("grok");
+    let agy = bin.join("agy");
+    let home = root.join("home");
+    let mut env = vec![
+        ("HOME", home.as_path()),
+        ("PATH", &bin),
+        ("AFDESK_ISOLATED_BIN_DIR", &bin),
+        ("AFDESK_TEST_DISCOVERY_BIN_GROK", &grok),
+        ("AFDESK_TEST_DISCOVERY_BIN_CLAUDE", &missing),
+        ("AFDESK_TEST_DISCOVERY_BIN_CODEX", &missing),
+        ("AFDESK_TEST_DISCOVERY_BIN_AGY", &agy),
+        ("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", Path::new("0")),
+    ];
+    if let Some(name) = key {
+        env.push((name, Path::new("catalog-sentinel-5009")));
+    }
+    spawn_server_with_environment(root, &grok, &env, true).await
+}
 
-    let fake_grok = root.join("fake-grok");
+async fn refresh_manual_catalog(root: &Path, isolated: bool) -> ChildServer {
+    for dir in ["bin", "home", "captures"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let turn = root.join("turn");
+    write_grok_turn(&turn, &root.join("captures"), &root.join("turn.log"));
+    if isolated {
+        fs::write(root.join("isolated"), "").unwrap();
+    }
     write_executable(
-        &fake_grok,
+        &root.join("bin/grok"),
+        &format!(
+            r#"#!/bin/sh
+case "$1" in
+  login) echo "signed in"; exit ;;
+  logout) : > "{dir}/logged-out"; exit ;;
+  whoami)
+    if [ -f "{dir}/logged-out" ]; then echo '{{"status":"unauthenticated","isAuthenticated":false}}'; exit; fi
+    echo '{{"status":"authenticated","isAuthenticated":true,"userInfo":{{"userId":"user-a","orgId":"org-a","email":"a@example.test"}}}}'; exit ;;
+  models|--no-memory)
+    if [ "$2" = --permission-mode ]; then exec "{dir}/turn" "$@"; fi
+    echo "$1" >> "{dir}/discovery"
+    if [ -f "{dir}/auth-required" ]; then echo "authentication required" >&2; exit 1; fi
+    [ "$1" = models ] || exit 1
+    if [ -f "{dir}/isolated" ]; then
+      case "$GROK_HOME" in */acc-a) model=grok-isolated-only ;; *) exit 1 ;; esac
+    elif [ -n "$XAI_API_KEY" ]; then model=grok-key-only
+    else model=grok-subscription
+    fi
+    printf 'Available models:\n  * %s (default)\n' "$model"
+    exit ;;
+esac
+exec "{dir}/turn" "$@"
+"#,
+            dir = root.display()
+        ),
+    );
+    let server = start_manual_catalog(root, Some("XAI_API_KEY")).await;
+    let port = server.port;
+    if isolated {
+        let (st, body) = http_req(
+            port,
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "id":"acc-a","label":"A","providerKind":"grok","authMode":"subscription_cli",
+                "profileIsolation":"isolated_dir","profileDir":"profiles/acc-a","enabled":true
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::CREATED, "{body}");
+        let (st, body) = http_req(
+            port,
+            Method::POST,
+            "/api/provider-accounts/acc-a/probe",
+            Some(json!({})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::OK, "{body}");
+    }
+    let (st, body) = http_req(port, Method::POST, "/api/bots", Some(json!({
+        "botId":"picker","slug":"picker","displayName":"Picker","agentHarness":"grok","writeMode":"workspace_write"
+    }))).await.unwrap();
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    let (st, body) = http_req(
+        port,
+        Method::POST,
+        "/api/providers/grok/refresh-models",
+        Some(json!({})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st, StatusCode::OK, "{body}");
+    if isolated {
+        assert_eq!(body["status"], "failed", "{body}");
+    } else {
+        assert_eq!(body["models"][0]["id"], "grok-key-only", "{body}");
+        let raw = fs::read_to_string(root.join("data/provider-models-cache.json")).unwrap();
+        assert!(!raw.contains("catalog-sentinel-5009"));
+        let file: Value = serde_json::from_str(&raw).unwrap();
+        assert_ne!(
+            file["providers"]["grok"]["fingerprint"]["envScopeHash"],
+            file["accounts"]["host:grok"]["fingerprint"]["envScopeHash"]
+        );
+    }
+    server
+}
+
+async fn run_manual_selection(root: &Path, port: u16, account: &str, model: &str) {
+    let calls = fs::read(root.join("discovery")).unwrap();
+    let (st, body) = http_req(port, Method::GET, "/api/bots/picker/chat-models", None)
+        .await
+        .unwrap();
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let models = body["models"].as_array().unwrap();
+    let selected = models
+        .iter()
+        .find(|m| m["accountId"] == account && m["model"] == model)
+        .unwrap_or_else(|| panic!("{body}"));
+    assert!(
+        !models
+            .iter()
+            .any(|m| m["model"] == "grok-key-only"
+                || (m["model"] == model && m["accountId"] != account)),
+        "{body}"
+    );
+    let path = "/api/bots/picker/messages";
+    let (st, posted) = http_req(
+        port,
+        Method::POST,
+        path,
+        Some(json!({
+            "content":"selected", "modelSelection":{"provider":selected["provider"],"accountId":account,"model":model}
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st, StatusCode::CREATED, "{posted}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, history) = http_req(port, Method::GET, path, None).await.unwrap();
+        let reply = history["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["messageId"] == posted["assistantMessage"]["messageId"])
+            .unwrap();
+        if reply["phase"] == "done" {
+            assert_eq!(reply["content"], "effort-ok", "{reply}");
+            break;
+        }
+        assert!(
+            reply["phase"] != "failed" && tokio::time::Instant::now() < deadline,
+            "{reply}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(fs::read(root.join("discovery")).unwrap(), calls);
+}
+
+fn read_catalog(root: &Path) -> Value {
+    serde_json::from_slice(&fs::read(root.join("data/provider-models-cache.json")).unwrap())
+        .unwrap()
+}
+
+fn write_catalog(root: &Path, cache: &Value) {
+    fs::write(
+        root.join("data/provider-models-cache.json"),
+        serde_json::to_vec(cache).unwrap(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn manual_catalog_restart_restores_subscription_without_rediscovery() {
+    let root = unique_temp_dir("manual-restart");
+    drop(refresh_manual_catalog(&root, false).await);
+    let calls = fs::read(root.join("discovery")).unwrap();
+    let server = start_manual_catalog(&root, Some("XAI_API_KEY")).await;
+    run_manual_selection(&root, server.port, "host:grok", "grok-subscription").await;
+    assert_eq!(fs::read(root.join("discovery")).unwrap(), calls);
+    drop(server);
+    let mut file = read_catalog(&root);
+    file.as_object_mut().unwrap().remove("accounts");
+    for legacy in [false, true] {
+        if legacy {
+            file["providers"]["grok"]["fingerprint"]
+                .as_object_mut()
+                .unwrap()
+                .remove("envScopeHash");
+        }
+        write_catalog(&root, &file);
+        let server = start_manual_catalog(&root, Some("XAI_API_KEY")).await;
+        let (status, body) = http_req(
+            server.port,
+            Method::GET,
+            "/api/bots/picker/chat-models",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["models"], json!([]), "legacy={legacy}: {body}");
+        assert_eq!(fs::read(root.join("discovery")).unwrap(), calls);
+    }
+    write_executable(
+        &root.join("bin/agy"),
+        &format!(
+            r#"#!/bin/sh
+case "$PWD" in */af-agy-disc-cwd-*) echo acp >> "{dir}/discovery"; exit 1 ;; esac
+if [ "$1" = models ]; then
+  echo models >> "{dir}/discovery"
+  printf 'agy-model\tAgy Model\n'
+  exit
+fi
+exec "{dir}/turn" "$@"
+"#,
+            dir = root.display()
+        ),
+    );
+    let server = start_manual_catalog(&root, None).await;
+    for provider in ["grok", "agy"] {
+        let (status, body) = http_req(
+            server.port,
+            Method::POST,
+            &format!("/api/providers/{provider}/refresh-models"),
+            Some(json!({})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "live", "{body}");
+    }
+    drop(server);
+    let calls = fs::read(root.join("discovery")).unwrap();
+    let mut file = read_catalog(&root);
+    file.as_object_mut().unwrap().remove("accounts");
+    for (legacy, key) in [
+        (false, Some("OPENAI_API_KEY")),
+        (true, Some("OPENAI_API_KEY")),
+        (true, None),
+    ] {
+        if legacy {
+            for entry in file["providers"].as_object_mut().unwrap().values_mut() {
+                entry["fingerprint"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("envScopeHash");
+            }
+        }
+        write_catalog(&root, &file);
+        let server = start_manual_catalog(&root, key).await;
+        run_manual_selection(&root, server.port, "host:grok", "grok-subscription").await;
+        run_manual_selection(&root, server.port, "host:agy", "agy-model").await;
+        assert_eq!(fs::read(root.join("discovery")).unwrap(), calls);
+    }
+    write_catalog(&root, &file);
+    let server = start_manual_catalog(&root, Some("GEMINI_API_KEY")).await;
+    let (status, body) = http_req(
+        server.port,
+        Method::GET,
+        "/api/bots/picker/chat-models",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let models = body["models"].as_array().unwrap();
+    assert!(
+        models.iter().any(|m| m["accountId"] == "host:grok"),
+        "{body}"
+    );
+    assert!(
+        !models.iter().any(|m| m["accountId"] == "host:agy"),
+        "{body}"
+    );
+    assert_eq!(fs::read(root.join("discovery")).unwrap(), calls);
+    drop(server);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn manual_catalog_enrolls_isolated_model_when_host_fails() {
+    let root = unique_temp_dir("manual-isolated");
+    let server = refresh_manual_catalog(&root, true).await;
+    run_manual_selection(&root, server.port, "acc-a", "grok-isolated-only").await;
+    let original = read_catalog(&root);
+    assert_eq!(original["accounts"]["acc-a"]["status"], "live");
+    let (status, body) = http_req(
+        server.port,
+        Method::POST,
+        "/api/provider-accounts/acc-a/logout",
+        Some(json!({})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(read_catalog(&root)["accounts"].get("acc-a").is_none());
+    drop(server);
+    let server = start_manual_catalog(&root, Some("XAI_API_KEY")).await;
+    assert!(read_catalog(&root)["accounts"].get("acc-a").is_none());
+    fs::remove_file(root.join("logged-out")).unwrap();
+    let (status, body) = http_req(
+        server.port,
+        Method::POST,
+        "/api/provider-accounts/acc-a/probe",
+        Some(json!({})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let refresh = "/api/providers/grok/refresh-models";
+    for mode in ["live", "failed", "live"] {
+        let marker = root.join("auth-required");
+        if mode == "failed" {
+            fs::write(&marker, "").unwrap();
+        } else if marker.exists() {
+            fs::remove_file(&marker).unwrap();
+        }
+        let (status, body) = http_req(server.port, Method::POST, refresh, Some(json!({})))
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let entry = &read_catalog(&root)["accounts"]["acc-a"];
+        assert_eq!(entry["status"], mode, "{entry}");
+        if mode == "failed" {
+            assert_eq!(entry["failureKind"], "auth_required", "{entry}");
+            assert_eq!(entry["models"], json!([]));
+        }
+    }
+    let login = "/api/provider-accounts/acc-a/login-command";
+    let (status, started) = http_req(
+        server.port,
+        Method::POST,
+        login,
+        Some(json!({
+            "action":"start", "requestId":"catalog-rebind", "rebind":true
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK, "{started}");
+    assert!(
+        read_catalog(&root)["accounts"].get("acc-a").is_none(),
+        "rebind left stale models"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (status, result) = http_req(
+            server.port,
+            Method::POST,
+            login,
+            Some(json!({
+                "action":"status", "attemptId":started["attemptId"]
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK, "{result}");
+        if result["state"] == "succeeded" {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{result}");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let settings = "/api/providers/runtime-settings";
+    let (status, runtime) = http_req(server.port, Method::GET, settings, None)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::OK, "{runtime}");
+    for dir in ["profiles/moved/acc-a", "profiles/acc-a"] {
+        let (status, body) = http_req(server.port, Method::POST, refresh, Some(json!({})))
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(read_catalog(&root)["accounts"]["acc-a"]["status"], "live");
+        let (status, body) = http_req(server.port, Method::PUT, settings, Some(json!({
+            "providerId":"grok", "hostKind":runtime["host"]["hostKind"], "hostId":runtime["host"]["hostId"],
+            "accountDirs":{"acc-a":dir}
+        }))).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            read_catalog(&root)["accounts"].get("acc-a").is_none(),
+            "profile change left stale models"
+        );
+    }
+    let (status, body) = http_req(server.port, Method::POST, refresh, Some(json!({})))
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(read_catalog(&root)["accounts"]["acc-a"]["status"], "live");
+    let (status, body) = http_req(
+        server.port,
+        Method::DELETE,
+        "/api/provider-accounts/acc-a",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(read_catalog(&root)["accounts"].get("acc-a").is_none());
+    drop(server);
+    write_catalog(&root, &original);
+    let server = start_manual_catalog(&root, Some("XAI_API_KEY")).await;
+    assert!(read_catalog(&root)["accounts"].get("acc-a").is_none());
+    drop(server);
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn write_grok_turn(fake_grok: &Path, capture_dir: &Path, discovery_log: &Path) {
+    write_executable(
+        fake_grok,
         &format!(
             r#"#!/usr/bin/python3
 import json, os, sys
@@ -6166,6 +6582,10 @@ for line in sys.stdin:
             ]}}}},
         }}) + "\n")
         sys.stdout.flush()
+    elif method == "session/set_model":
+        model = msg["params"]["modelId"]
+        record["model"] = model
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"models": {{"currentModelId": model}}}}}}), flush=True)
     elif method == "session/set_config_option":
         params = msg.get("params", {{}})
         record["set_config_calls"].append(params)
@@ -6229,7 +6649,19 @@ for line in sys.stdin:
             capture_dir = capture_dir.display().to_string(),
         ),
     );
+}
 
+#[tokio::test]
+async fn grok_reasoning_effort_discovery_selection_and_rejection_e2e() {
+    let root = unique_temp_dir("grok-effort-e2e");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace).expect("workspace");
+    let capture_dir = root.join("captures");
+    fs::create_dir_all(&capture_dir).expect("capture dir");
+    let discovery_log = root.join("discovery-calls.log");
+
+    let fake_grok = root.join("fake-grok");
+    write_grok_turn(&fake_grok, &capture_dir, &discovery_log);
     let bin_dir = root.join("bin");
     fs::create_dir_all(&bin_dir).expect("bin dir");
     std::os::unix::fs::symlink(&fake_grok, bin_dir.join("grok")).expect("symlink grok");
