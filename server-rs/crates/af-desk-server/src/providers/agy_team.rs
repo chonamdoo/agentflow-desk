@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use af_desk_db::TokenCells;
+use af_desk_db::session_team::TeammateKind;
 use af_desk_db::write_usage::RecoveredUsage;
 use chrono::{DateTime, FixedOffset, Timelike};
 use serde_json::Value;
@@ -417,7 +418,7 @@ impl AgyTeam {
             && !self.mates.values().any(|mate| {
                 let may_have_come =
                     mate.attendance == Attendance::ThisTurn || mate.reading == Reading::Lost;
-                may_have_come && is_counted(&mate.role)
+                may_have_come && TeammateKind::of_role(Some(&mate.role)) == TeammateKind::Member
             })
     }
 
@@ -591,10 +592,6 @@ fn rostered(root: &Path, lead: &str) -> Result<Vec<Rostered>, RecordError> {
             })
         })
         .collect())
-}
-
-fn is_counted(role: &str) -> bool {
-    !matches!(role, "monitor" | "narrator")
 }
 
 impl Mate {

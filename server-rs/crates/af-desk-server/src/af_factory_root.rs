@@ -123,6 +123,7 @@ pub use af_desk_sessions::session_genui_blocks;
 pub use af_desk_sessions::session_pr_feedback;
 pub use af_desk_sessions::session_runner;
 pub use af_desk_sessions::session_state;
+pub use af_desk_sessions::session_team;
 pub use af_desk_sessions::session_todos;
 pub use af_desk_sessions::session_todos_fallback;
 pub use af_desk_sessions::setup_status;

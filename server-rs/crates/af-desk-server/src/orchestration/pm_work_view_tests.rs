@@ -104,6 +104,7 @@ fn snapshot(tasks: Vec<PmWorkTask>) -> WorkSnapshot {
         runs: HashMap::new(),
         blocks: HashMap::new(),
         answers: PmAnswerSummary::default(),
+        teams: WorkTeams::default(),
         estop: false,
         estop_epoch: 0,
         host_hold: false,

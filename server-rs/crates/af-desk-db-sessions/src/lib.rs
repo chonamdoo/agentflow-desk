@@ -31,6 +31,7 @@ pub mod session_lifecycle;
 pub mod session_purge;
 pub mod session_read;
 pub mod session_schedules;
+pub mod session_team;
 pub mod session_todos;
 pub mod session_tool_approvals;
 pub mod subagent_stop;

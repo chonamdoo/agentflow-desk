@@ -4,6 +4,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+use af_desk_db::session_team::TeamScope;
 use af_desk_db::{
     DbError, DeskDb, PmWorkTask, SessionRecord, SliceState, WorkCompletion, WorkMessage,
     WorkRequest, WorkRequestPhase, WorkSendOutcome,
@@ -16,7 +17,7 @@ use tokio::task::JoinSet;
 use super::pm_mcp::PmToolError;
 use super::pm_runtime::{DeskPmBackend, read_run_facts};
 use super::pm_work_block::{WorkBlock, attach_block, start_block};
-use super::pm_work_view::{RunEvidence, RunFacts, RunStatus, WorkSnapshot};
+use super::pm_work_view::{RunEvidence, RunFacts, RunStatus, WorkSnapshot, WorkTeams};
 use super::role_wake::{InboxDeliveryFuture, SessionInboxHost};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::features::af_cli::cli::{
@@ -28,6 +29,7 @@ use crate::session_extensions::AfAttachNotifier;
 use crate::session_state::{
     SessionRuntimeState, WorkDigestFuture, WorkTasksHost, WorkTasksViewFuture,
 };
+use crate::session_team::observe_team;
 pub(super) use af_desk_db::pm_swarm::work::chosen_work_result_content as chosen_content;
 use af_desk_db::pm_swarm::work::{
     MAX_EARLIER_RESULT_CHARS, accepted_work_result_content, has_untruncated_work_result,
@@ -395,10 +397,18 @@ impl WorkTasks {
             let tasks = db.list_pm_work_tasks(&parent)?;
             let mut notes = HashMap::new();
             let mut session_providers = HashMap::new();
+            let mut teams = WorkTeams {
+                pm: observe_team(db, &parent, &session.provider, TeamScope::RecentTurns)?,
+                by_session: HashMap::new(),
+            };
             for task in &tasks {
                 if let Some(session_id) = task.session_id.as_ref() {
                     notes.insert(session_id.clone(), db.pm_work_session_notes(session_id)?);
                     if let Some(provider) = db.pm_work_session_provider(&task.slice.slice_id)? {
+                        teams.by_session.insert(
+                            session_id.clone(),
+                            observe_team(db, session_id, &provider, TeamScope::AllTurns)?,
+                        );
                         session_providers.insert(task.slice.slice_id.clone(), provider);
                     }
                 }
@@ -415,6 +425,7 @@ impl WorkTasks {
                 runs: HashMap::new(),
                 blocks: HashMap::new(),
                 answers: db.pm_answer_summary(&parent)?,
+                teams,
                 estop,
                 estop_epoch,
                 host_hold,
@@ -582,9 +593,15 @@ impl WorkSupervisor {
         if !host_hold {
             let _ = run_db(&self.db, DeskDb::note_interrupted_pm_work_turns).await;
         }
-        let parents = run_db(&self.db, DeskDb::list_pm_work_parents)
-            .await
-            .unwrap_or_default();
+        let parents = run_db(&self.db, |db| {
+            let mut parents = db.list_pm_work_parents()?;
+            parents.extend(db.list_pm_team_parents()?);
+            parents.sort();
+            parents.dedup();
+            Ok(parents)
+        })
+        .await
+        .unwrap_or_default();
         let mut busy = false;
         for parent in parents {
             if self.is_stopping() {
@@ -627,7 +644,8 @@ impl WorkSupervisor {
         let busy = snapshot
             .tasks
             .iter()
-            .any(|task| snapshot.is_unfinished(task));
+            .any(|task| snapshot.is_unfinished(task))
+            || snapshot.teams.pm.is_live();
         let shown = if moved {
             sync_db_events_and_notify(&self.db, &self.realtime).await;
             self.work_tasks
@@ -1239,7 +1257,7 @@ pub async fn work_digest(
         .await
         .ok()
         .flatten()?;
-    if snapshot.tasks.is_empty() {
+    if snapshot.tasks.is_empty() && snapshot.teams.pm.state().is_none() {
         return None;
     }
     work_tasks
