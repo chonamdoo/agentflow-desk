@@ -707,6 +707,31 @@ class AndroidWiringServerTest : WiringServerCase() {
         compose.onAllNodesWithTag("bot-search-bar").assertCountEquals(0)
         compose.onNodeWithTag("bot-search-open-btn").assertIsFocused()
         compose.onNodeWithText("진행 보고 40").assertIsDisplayed()
+
+        compose.onNodeWithTag("bot-search-open-btn").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("bot-search-input").assertIsFocused()
+        compose.onNodeWithTag("bot-search-input").performTextReplacement("점검")
+        compose.waitForIdle()
+        compose.onNodeWithTag("bot-search-next").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("1 / 2").assertIsDisplayed()
+        compose.onNodeWithTag("bot-search-close").performClick()
+        compose.waitForIdle()
+        compose.onAllNodesWithTag("bot-search-bar").assertCountEquals(0)
+        compose.onNodeWithTag("bot-search-open-btn").assertIsFocused()
+        compose.onNodeWithText("이번 주 점검 결과 알려 줘").assertIsDisplayed()
+        compose.onAllNodesWithText("진행 보고 40").assertCountEquals(0)
+
+        compose.onNodeWithTag("bot-search-open-btn").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("bot-search-input").assertIsFocused()
+        compose.onNodeWithTag("bot-search-close").performClick()
+        compose.waitForIdle()
+        compose.onAllNodesWithTag("bot-search-bar").assertCountEquals(0)
+        compose.onNodeWithTag("bot-search-open-btn").assertIsFocused()
+        compose.onNodeWithText("이번 주 점검 결과 알려 줘").assertIsDisplayed()
+        compose.onAllNodesWithText("진행 보고 40").assertCountEquals(0)
         compose.runOnIdle { botHeaderMessages = botChatMessages }
         compose.waitForIdle()
 
@@ -782,11 +807,33 @@ class AndroidWiringServerTest : WiringServerCase() {
         compose.onNodeWithTag("bot-settings-sheet").assertIsDisplayed()
         captureBatch3Pair("batch3-bot-settings-sheet")
         compose.onNodeWithTag("bot-settings-toggle-pause").performScrollTo().assertIsDisplayed().assertIsEnabled().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("이 봇 멈추기").assertIsDisplayed()
+        compose.onNodeWithText("정리 봇에만 적용합니다. 다른 봇과 예약 설정은 그대로 유지됩니다.").assertIsDisplayed()
+        captureBatch3Pair("batch3-bot-pause-confirm")
+        compose.onNodeWithText("취소").performClick()
+        compose.waitForIdle()
+        compose.onAllNodesWithText("이 봇 멈추기").assertCountEquals(0)
+        assertFalse(requireNotNull(activeBotForHeader).isPaused)
+        assertFalse(runBlocking { owner.snapshots.fetchSnapshot().getOrThrow().bots.first { it.botId == "bot-b" }.isPaused })
+
+        compose.onNodeWithTag("bot-header-more-btn").performClick()
+        compose.onNodeWithTag("bot-menu-settings").performClick()
+        compose.onNodeWithTag("bot-settings-sheet").assertIsDisplayed()
+        compose.onNodeWithTag("bot-settings-toggle-pause").performScrollTo().assertIsDisplayed().assertIsEnabled().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("이 봇 멈추기").assertIsDisplayed()
+        compose.onNodeWithText("멈추기").performClick()
         await { activeBotForHeader?.isPaused == true }
         assertTrue(runBlocking { owner.snapshots.fetchSnapshot().getOrThrow().bots.first { it.botId == "bot-b" }.isPaused })
+
+        compose.onNodeWithTag("bot-header-more-btn").performClick()
+        compose.onNodeWithTag("bot-menu-settings").performClick()
+        compose.onNodeWithTag("bot-settings-sheet").assertIsDisplayed()
         compose.onNodeWithText("봇 재개").assertIsDisplayed()
         compose.onNodeWithTag("bot-settings-toggle-pause").performScrollTo().performClick()
         await { activeBotForHeader?.isPaused == false }
+        compose.onAllNodesWithText("이 봇 멈추기").assertCountEquals(0)
         assertFalse(runBlocking { owner.snapshots.fetchSnapshot().getOrThrow().bots.first { it.botId == "bot-b" }.isPaused })
         val settingsAppCtx = RuntimeEnvironment.getApplication()
         compose.onNodeWithTag("bot-settings-delete").performScrollTo().assertIsDisplayed().assertIsEnabled().performClick()
@@ -796,6 +843,19 @@ class AndroidWiringServerTest : WiringServerCase() {
 
         compose.onNodeWithTag("bot-header-more-btn").performClick()
         compose.onNodeWithTag("bot-menu-toggle-pause").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("이 봇 멈추기").assertIsDisplayed()
+        compose.onNodeWithText("취소").performClick()
+        compose.waitForIdle()
+        compose.onAllNodesWithText("이 봇 멈추기").assertCountEquals(0)
+        assertFalse(requireNotNull(activeBotForHeader).isPaused)
+        assertFalse(runBlocking { owner.snapshots.fetchSnapshot().getOrThrow().bots.first { it.botId == "bot-b" }.isPaused })
+
+        compose.onNodeWithTag("bot-header-more-btn").performClick()
+        compose.onNodeWithTag("bot-menu-toggle-pause").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("이 봇 멈추기").assertIsDisplayed()
+        compose.onNodeWithText("멈추기").performClick()
         await { activeBotForHeader?.isPaused == true }
         assertTrue(runBlocking { owner.snapshots.fetchSnapshot().getOrThrow().bots.first { it.botId == "bot-b" }.isPaused })
 
@@ -803,6 +863,7 @@ class AndroidWiringServerTest : WiringServerCase() {
         compose.onNodeWithText("봇 재개").assertIsDisplayed()
         compose.onNodeWithTag("bot-menu-toggle-pause").performClick()
         await { activeBotForHeader?.isPaused == false }
+        compose.onAllNodesWithText("이 봇 멈추기").assertCountEquals(0)
         assertFalse(runBlocking { owner.snapshots.fetchSnapshot().getOrThrow().bots.first { it.botId == "bot-b" }.isPaused })
 
         val appCtx = RuntimeEnvironment.getApplication()

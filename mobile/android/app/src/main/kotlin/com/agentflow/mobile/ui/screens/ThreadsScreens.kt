@@ -47,6 +47,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.snapshots.SnapshotStateMap
@@ -731,6 +732,7 @@ fun BotThreadScreen(
         mutableStateOf<Pair<Int, Int>?>(null)
     }
     var currentListScroll by remember(bot?.botId, live.conversationId) { mutableStateOf(0 to 0) }
+    var restoreScrollKey by remember(bot?.botId, live.conversationId) { mutableStateOf<String?>(null) }
     var restoreScrollTarget by remember(bot?.botId, live.conversationId) { mutableStateOf<Pair<Int, Int>?>(null) }
     var restoreScrollSignal by remember(bot?.botId, live.conversationId) { mutableStateOf(0) }
     var moreMenuOpen by remember(bot?.botId) { mutableStateOf(false) }
@@ -742,12 +744,24 @@ fun BotThreadScreen(
         hostMode = hostMode,
     )
     val toggleEnabled = canTogglePause && !live.isTogglingBotState && !live.isDeletingBot
+    var showPauseConfirm by remember(bot?.botId, bot?.displayName, bot?.policyEpoch, bot?.isPaused, toggleEnabled) {
+        mutableStateOf(false)
+    }
     val toggleLabel = when {
         live.isTogglingBotState -> "상태 바꾸는 중…"
         bot?.isPaused == true -> "봇 재개"
         else -> "봇 일시 정지"
     }
     val deleteEnabled = canDeleteBot && !live.isDeletingBot && !live.isTogglingBotState
+    fun requestToggleBotPaused() {
+        val current = bot ?: return
+        if (!toggleEnabled) return
+        if (current.isPaused) {
+            onToggleBotPaused(false)
+        } else {
+            showPauseConfirm = true
+        }
+    }
     val toggleBlockedReason: String? = when {
         grantedScope.isNullOrBlank() -> "연결 권한을 확인하는 중이에요."
         !MobileScope.isMobileOwner(effectiveControlScope) -> "보기만 권한에서는 바꿀 수 없어요."
@@ -763,33 +777,8 @@ fun BotThreadScreen(
         hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING -> "지금 상태에서는 바꿀 수 없어요."
         else -> null
     }
-    fun openSearch() {
-        moreMenuOpen = false
-        pendingRestoreSearchFocus = false
-        savedScrollBeforeSearch = currentListScroll
-        didJumpInSearch = false
-        activeMatchIndex = -1
-        search = ""
-    }
-    fun updateSearch(next: String) {
-        search = next
-        activeMatchIndex = -1
-    }
-    fun closeSearch() {
-        val saved = savedScrollBeforeSearch
-        val jumped = didJumpInSearch
-        search = null
-        activeMatchIndex = -1
-        didJumpInSearch = false
-        savedScrollBeforeSearch = null
-        pendingRestoreSearchFocus = true
-        if (!jumped && saved != null) {
-            restoreScrollTarget = saved
-            restoreScrollSignal += 1
-        }
-    }
-    BackHandler(enabled = search != null) { closeSearch() }
     val query = search?.trim()
+    val isSearchFiltering = !query.isNullOrEmpty()
     val shown = remember(timelineRows, query) {
         if (query.isNullOrEmpty()) timelineRows else timelineRows.filter { row ->
             when (row) {
@@ -805,6 +794,40 @@ fun BotThreadScreen(
     val hasSearchMatches = !query.isNullOrEmpty() && searchableRows.isNotEmpty()
     val validActiveMatchIndex = activeMatchIndex.takeIf { hasSearchMatches && it in searchableRows.indices } ?: -1
     val activeSearchMatchId = if (validActiveMatchIndex >= 0) searchableRows[validActiveMatchIndex].id else null
+    fun openSearch() {
+        moreMenuOpen = false
+        pendingRestoreSearchFocus = false
+        restoreScrollKey = null
+        restoreScrollTarget = null
+        savedScrollBeforeSearch = currentListScroll
+        didJumpInSearch = false
+        activeMatchIndex = -1
+        search = ""
+    }
+    fun updateSearch(next: String) {
+        search = next
+        activeMatchIndex = -1
+    }
+    fun closeSearch() {
+        val saved = savedScrollBeforeSearch
+        val jumped = didJumpInSearch
+        val jumpedKey = if (jumped) activeSearchMatchId else null
+        search = null
+        activeMatchIndex = -1
+        didJumpInSearch = false
+        savedScrollBeforeSearch = null
+        pendingRestoreSearchFocus = true
+        if (jumpedKey != null) {
+            restoreScrollKey = jumpedKey
+            restoreScrollTarget = null
+            restoreScrollSignal += 1
+        } else if (!jumped && saved != null) {
+            restoreScrollKey = null
+            restoreScrollTarget = saved
+            restoreScrollSignal += 1
+        }
+    }
+    BackHandler(enabled = search != null) { closeSearch() }
     fun stepSearch(delta: Int) {
         if (!hasSearchMatches) return
         val size = searchableRows.size
@@ -899,7 +922,7 @@ fun BotThreadScreen(
                                         enabled = toggleEnabled,
                                         onClick = {
                                             moreMenuOpen = false
-                                            onToggleBotPaused(!bot.isPaused)
+                                            requestToggleBotPaused()
                                         },
                                         modifier = Modifier
                                             .heightIn(min = NaraTouchMetrics.touchTarget)
@@ -1182,12 +1205,12 @@ fun BotThreadScreen(
             onToast = showMessageToast,
             activeSearchMatchId = activeSearchMatchId,
             searchJumpSignal = searchJumpSignal,
+            isSearchFiltering = isSearchFiltering,
+            restoreScrollKey = restoreScrollKey,
             restoreScrollTarget = restoreScrollTarget,
             restoreScrollSignal = restoreScrollSignal,
             onScrollPositionChanged = { idx, off ->
-                if (search == null) {
-                    currentListScroll = idx to off
-                }
+                currentListScroll = idx to off
             },
             modifier = Modifier.fillMaxSize(),
         )
@@ -1334,7 +1357,12 @@ fun BotThreadScreen(
                 )
                 SecondaryActionButton(
                     label = toggleLabel,
-                    onClick = { onToggleBotPaused(!bot.isPaused) },
+                    onClick = {
+                        if (!bot.isPaused) {
+                            showBotSettingsSheet = false
+                        }
+                        requestToggleBotPaused()
+                    },
                     enabled = toggleEnabled,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1378,6 +1406,24 @@ fun BotThreadScreen(
                 }
             }
         }
+    }
+
+    if (showPauseConfirm && bot != null && !bot.isPaused && toggleEnabled) {
+        val name = bot.displayName.trim().ifEmpty { "이 봇" }
+        val spec = NaraAlertSpec(
+            title = "이 봇 멈추기",
+            body = "${name}에만 적용합니다. 다른 봇과 예약 설정은 그대로 유지됩니다.",
+            confirmLabel = "멈추기",
+            cancelLabel = "취소",
+            onConfirm = {
+                if (showPauseConfirm) {
+                    showPauseConfirm = false
+                    onToggleBotPaused(true)
+                }
+            },
+            onDismiss = { showPauseConfirm = false },
+        )
+        NaraAlert(spec = spec, onConfirm = spec.onConfirm, onDismiss = spec.onDismiss)
     }
 
     if (showDeleteConfirm && bot != null && canDeleteBot) {
@@ -1492,6 +1538,8 @@ private fun BotThreadMessageList(
     onToast: ((ok: Boolean, message: String) -> Unit)? = null,
     activeSearchMatchId: String? = null,
     searchJumpSignal: Int = 0,
+    isSearchFiltering: Boolean = false,
+    restoreScrollKey: String? = null,
     restoreScrollTarget: Pair<Int, Int>? = null,
     restoreScrollSignal: Int = 0,
     onScrollPositionChanged: ((Int, Int) -> Unit)? = null,
@@ -1600,11 +1648,12 @@ private fun BotThreadMessageList(
         modifier = modifier.then(if (bot == null) Modifier.navigationBarsPadding() else Modifier),
         bottomPadding = if (bot == null) AgentFlowSpacing.s8u else AgentFlowSpacing.s6u,
         overlayContent = { listState, resolveKeyIndex, onBeforeJump ->
-            LaunchedEffect(listState, onScrollPositionChanged) {
-                val callback = onScrollPositionChanged ?: return@LaunchedEffect
+            val currentOnScrollPositionChanged by rememberUpdatedState(onScrollPositionChanged)
+            LaunchedEffect(listState, isSearchFiltering) {
+                if (isSearchFiltering) return@LaunchedEffect
                 snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
                     .distinctUntilChanged()
-                    .collect { (idx, off) -> callback(idx, off) }
+                    .collect { (idx, off) -> currentOnScrollPositionChanged?.invoke(idx, off) }
             }
             LaunchedEffect(activeSearchMatchId, searchJumpSignal) {
                 val key = activeSearchMatchId ?: return@LaunchedEffect
@@ -1614,16 +1663,26 @@ private fun BotThreadMessageList(
                 listState.scrollToItem(index)
             }
             LaunchedEffect(restoreScrollSignal) {
-                val target = restoreScrollTarget ?: return@LaunchedEffect
-                if (restoreScrollSignal <= 0) return@LaunchedEffect
+                val targetKey = restoreScrollKey
+                val targetPos = restoreScrollTarget
+                if (restoreScrollSignal <= 0 || (targetKey == null && targetPos == null)) return@LaunchedEffect
                 onBeforeJump()
                 snapshotFlow { listState.layoutInfo.totalItemsCount }
                     .first { count -> count >= timelineRows.size && count > 0 }
                 withFrameNanos { }
-                val maxIndex = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
-                val safeIndex = target.first.coerceAtMost(maxIndex)
-                val safeOffset = if (safeIndex == target.first) target.second else 0
-                listState.scrollToItem(safeIndex, safeOffset)
+                val targetIndex = targetKey?.let(resolveKeyIndex)
+                if (targetIndex != null) {
+                    listState.scrollToItem(targetIndex)
+                } else if (targetPos != null) {
+                    val maxIndex = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                    val safeIndex = targetPos.first.coerceAtMost(maxIndex)
+                    val safeOffset = if (safeIndex == targetPos.first) targetPos.second else 0
+                    listState.scrollToItem(safeIndex, safeOffset)
+                }
+                currentOnScrollPositionChanged?.invoke(
+                    listState.firstVisibleItemIndex,
+                    listState.firstVisibleItemScrollOffset,
+                )
             }
             if (canShowBotTurnJumpRail) {
                 NaraTurnJumpRail(
