@@ -233,6 +233,7 @@ impl Drop for RunLock {
         if let Some(ref dir) = self.owner_dir {
             let _ = unlinkat(dir, "ledger.lock.owner", AtFlags::empty());
         }
+        let _ = self._file.unlock();
     }
 }
 
@@ -251,6 +252,7 @@ impl Drop for CommitGateLock {
         if self.record_owner {
             let _ = unlinkat(&self.dir, COMMIT_GATE_OWNER, AtFlags::empty());
         }
+        let _ = self._file.unlock();
     }
 }
 

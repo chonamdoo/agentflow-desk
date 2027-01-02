@@ -5204,9 +5204,14 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn an_unreaped_exited_child_is_no_longer_running() {
-        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "read _ || true"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
         let pid = child.id();
         let start = start_time_of(pid).expect("child info");
+        drop(child.stdin.take());
         let deadline = Instant::now() + Duration::from_secs(10);
         while still_running(pid, start) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
@@ -5250,8 +5255,10 @@ mod tests {
     #[test]
     fn supervision_batch_caps_each_stream_and_preserves_eof() {
         use std::io::Write as _;
-        let (stdout, mut stdout_writer) = std::io::pipe().expect("stdout pipe");
-        let (stderr, mut stderr_writer) = std::io::pipe().expect("stderr pipe");
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+        let (stdout, mut stdout_writer) = UnixStream::pair().expect("stdout socketpair");
+        let (stderr, mut stderr_writer) = UnixStream::pair().expect("stderr socketpair");
         set_nonblocking(stdout.as_raw_fd()).expect("nonblocking stdout");
         set_nonblocking(stderr.as_raw_fd()).expect("nonblocking stderr");
         stdout_writer.write_all(b"stdout-a-stdout-b").unwrap();
@@ -5263,6 +5270,8 @@ mod tests {
         assert_eq!(err.kept, b"stderr-a");
         assert!(!out.writer_closed());
         assert!(!err.writer_closed());
+        stdout_writer.shutdown(Shutdown::Both).unwrap();
+        stderr_writer.shutdown(Shutdown::Both).unwrap();
         drop(stdout_writer);
         drop(stderr_writer);
         assert!(out.writer_closed() && out.fd.is_some());
@@ -5273,8 +5282,9 @@ mod tests {
         assert!(out.truncated && out.fd.is_none());
         assert!(err.truncated && err.fd.is_none());
 
-        let (reader, mut writer) = std::io::pipe().expect("pipe");
+        let (reader, mut writer) = UnixStream::pair().expect("socketpair");
         writer.write_all(b"short").expect("write");
+        writer.shutdown(Shutdown::Both).unwrap();
         drop(writer);
         let mut quiet = Stream::new(Some(OwnedFd::from(reader)));
         quiet.drain_bounded(7, 8);

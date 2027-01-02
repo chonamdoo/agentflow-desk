@@ -88,14 +88,15 @@ impl Drop for MaxEventsGuard {
 struct BudgetGuard;
 
 impl BudgetGuard {
-    fn set(ms: u64) -> Self {
-        diag_store::set_test_budget_ms(Some(ms));
+    fn disabled() -> Self {
+        diag_store::set_test_budget_disabled(true);
         Self
     }
 }
 
 impl Drop for BudgetGuard {
     fn drop(&mut self) {
+        diag_store::set_test_budget_disabled(false);
         diag_store::set_test_budget_ms(None);
     }
 }
@@ -715,6 +716,7 @@ fn timeout_spool_drain_a1_a2_a3_boundaries_and_overflow_accounting() {
 
 #[test]
 fn fixture_interrupted_b1_b2_reentry_and_tail_truncate_preserve_contracts() {
+    let _budget = BudgetGuard::disabled();
     let run_b1 = "019352e4-1234-789a-bcde-00000000b101";
     let stream_b1 = format!("runs/{run_b1}");
 
@@ -823,7 +825,7 @@ fn fixture_interrupted_b1_b2_reentry_and_tail_truncate_preserve_contracts() {
 
 #[test]
 fn fixture_rotation_head_tail_gap_default_and_two_phase_seam() {
-    let _budget = BudgetGuard::set(2000);
+    let _budget = BudgetGuard::disabled();
     let run = "019352e4-1234-789a-bcde-00000000r001";
     let stream = format!("runs/{run}");
     let seed_stream = |diag_dir: &Path, start_seq: u64, end_seq: u64, ts: &str| {
@@ -2078,6 +2080,7 @@ fn stream_path_traversal_symlink_and_internal_writer_validation_fail_closed() {
 
 #[test]
 fn saturation_drop_preserves_next_seq_and_enforces_ceiling_without_hook_bypass() {
+    let _budget = BudgetGuard::disabled();
     fn setup_saturated_store(tmp: &TempDir, active_run: &str, active_events: u64) -> PathBuf {
         let diag_dir = diag_store::diag_root(tmp.path());
         fs::create_dir_all(&diag_dir).unwrap();

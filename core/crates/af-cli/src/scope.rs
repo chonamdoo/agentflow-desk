@@ -1866,6 +1866,12 @@ pub struct PauseRequestLock {
     _lock: File,
 }
 
+impl Drop for PauseRequestLock {
+    fn drop(&mut self) {
+        let _ = self._lock.unlock();
+    }
+}
+
 impl PauseRequestLock {
     pub fn acquire(common: &Path, run: &str, deadline: Instant) -> io::Result<Self> {
         Self::acquire_inner(common, run, deadline, true)

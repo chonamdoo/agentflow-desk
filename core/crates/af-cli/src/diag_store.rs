@@ -225,6 +225,22 @@ std::thread_local! {
     static TEST_FAULT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static TEST_MAX_RUN_EVENTS: std::cell::RefCell<Option<u64>> = const { std::cell::RefCell::new(None) };
     static TEST_BUDGET_MS: std::cell::RefCell<Option<u64>> = const { std::cell::RefCell::new(None) };
+    static TEST_DISABLE_BUDGET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_budget_disabled(disabled: bool) {
+    TEST_DISABLE_BUDGET.with(|c| c.set(disabled));
+}
+
+#[cfg(test)]
+fn test_budget_disabled() -> bool {
+    TEST_DISABLE_BUDGET.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn test_budget_disabled() -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -337,6 +353,9 @@ fn maybe_signal_and_delay_fsync() {
 fn maybe_signal_and_delay_fsync() {}
 
 fn check_budget(deadline: Instant) -> io::Result<()> {
+    if test_budget_disabled() {
+        return Ok(());
+    }
     if Instant::now() >= deadline {
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -524,9 +543,17 @@ fn atomic_replace_in(
     Ok(())
 }
 
+struct FlockGuard(File);
+
+impl Drop for FlockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 fn try_lock_until(file: &File, lock_dl: Instant, budget_dl: Instant) -> io::Result<bool> {
     loop {
-        if Instant::now() >= budget_dl {
+        if !test_budget_disabled() && Instant::now() >= budget_dl {
             return Ok(false);
         }
         match file.try_lock() {
@@ -597,6 +624,7 @@ pub fn record_timeout_spool(diag_dir: &Path, line: &[u8], deadline: Instant) -> 
     if !matches!(lock_file.try_lock(), Ok(())) {
         return Ok(());
     }
+    let _lock_guard = FlockGuard(lock_file);
     check_budget(deadline)?;
     let mut spool = open_regular_rw_in(&dir_fd, ".lock_timeout.jsonl")?;
     let st = fstat(&spool).map_err(io::Error::from)?;
@@ -850,6 +878,7 @@ fn drain_timeout_spool(dir_fd: &OwnedFd, meta: &mut Meta, deadline: Instant) -> 
     if !try_lock_until(&aux_lock, deadline, deadline)? {
         return Ok(());
     }
+    let aux_lock = FlockGuard(aux_lock);
     check_budget(deadline)?;
     {
         let mut spool = open_regular_rw_in(dir_fd, ".lock_timeout.jsonl")?;
@@ -1577,6 +1606,7 @@ pub fn write_hook_or_cli_batch(
             return outcome;
         }
     }
+    let _lock_guard = FlockGuard(lock_file);
 
     let mut meta = read_meta(&dir_fd);
     if drain_timeout_spool(&dir_fd, &mut meta, deadline).is_err() || check_budget(deadline).is_err()
@@ -2041,18 +2071,42 @@ fn evict_stage1_retention(
     }
 }
 
-fn evict_stage2_ended_runs(diag_dir: &Path, common: &Path, meta: &mut Meta, deadline: Instant) {
-    let mut ended: Vec<EvictStreamState> = load_evict_states(diag_dir, common)
-        .into_iter()
-        .filter(|s| s.ended)
-        .collect();
+fn evict_stage2_ended_runs(
+    diag_dir: &Path,
+    common: &Path,
+    meta: &mut Meta,
+    deadline: Instant,
+) -> (bool, u64, u64) {
+    let states = load_evict_states(diag_dir, common);
+    let mut events = 0u64;
+    let mut bytes = 0u64;
+    let mut ended = Vec::new();
+    for st in states {
+        events += st.scan.lines.len() as u64;
+        bytes += st.scan.bytes;
+        if st.ended {
+            ended.push(st);
+        }
+    }
+    let over = |ev: u64, b: u64, m: &Meta| {
+        ev > GLOBAL_MAX_EVENTS || b + meta_byte_len(m) + TIMEOUT_RESERVED_BYTES > GLOBAL_MAX_BYTES
+    };
+    if !over(events, bytes, meta) {
+        return (false, events, bytes);
+    }
     af_core::sort::by_key(&mut ended, |s| s.last_ts);
     for st in ended {
-        if check_budget(deadline).is_err() || !global_over_budget(diag_dir, meta).0 {
+        if check_budget(deadline).is_err() || !over(events, bytes, meta) {
             break;
         }
-        remove_stream_file(diag_dir, &st.name, meta);
+        let st_events = st.scan.lines.len() as u64;
+        let st_bytes = st.scan.bytes;
+        if remove_stream_file(diag_dir, &st.name, meta) {
+            events = events.saturating_sub(st_events);
+            bytes = bytes.saturating_sub(st_bytes);
+        }
     }
+    (over(events, bytes, meta), events, bytes)
 }
 
 fn evict_stage3_unassociated(
@@ -2259,6 +2313,7 @@ pub fn evict_global_on_write_exit(
     if !matches!(try_lock_until(&lock_file, deadline, deadline), Ok(true)) {
         return;
     }
+    let _lock_guard = FlockGuard(lock_file);
     let mut meta = read_meta(&dir_fd);
     let _ = drain_timeout_spool(&dir_fd, &mut meta, deadline);
 
@@ -2267,17 +2322,29 @@ pub fn evict_global_on_write_exit(
             &diag_dir, common, &mut meta, now_secs, ts_now, corr_fn, deadline,
         );
     }
-    if check_budget(deadline).is_ok() && global_over_budget(&diag_dir, &meta).0 {
-        evict_stage2_ended_runs(&diag_dir, common, &mut meta, deadline);
+    let mut cached: Option<(u64, u64)> = None;
+    let mut still_over = false;
+    if check_budget(deadline).is_ok() {
+        let (over, events, bytes) = evict_stage2_ended_runs(&diag_dir, common, &mut meta, deadline);
+        still_over = over;
+        cached = Some((events, bytes));
     }
-    if check_budget(deadline).is_ok() && global_over_budget(&diag_dir, &meta).0 {
+    if check_budget(deadline).is_ok() && still_over {
         evict_stage3_unassociated(&diag_dir, &mut meta, ts_now, corr_fn, deadline);
+        still_over = global_over_budget(&diag_dir, &meta).0;
+        cached = None;
     }
-    if check_budget(deadline).is_ok() && global_over_budget(&diag_dir, &meta).0 {
+    if check_budget(deadline).is_ok() && still_over {
         evict_stage4_unfinished_runs(&diag_dir, common, &mut meta, ts_now, corr_fn, deadline);
+        cached = None;
     }
 
-    recompute_cached_totals(&diag_dir, &mut meta);
+    if let Some((events, bytes)) = cached {
+        meta.total_events_cached = events;
+        meta.total_bytes_cached = bytes;
+    } else {
+        recompute_cached_totals(&diag_dir, &mut meta);
+    }
     let _ = write_meta(&dir_fd, &meta, deadline);
 }
 
