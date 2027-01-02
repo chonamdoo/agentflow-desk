@@ -9,7 +9,7 @@ use crate::ui_components::{
     render_wrap_row, render_wrap_row_between, render_wrap_row_between_fit, render_wrap_row_tight,
 };
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -17,7 +17,8 @@ use std::sync::{Arc, Mutex};
 use desk_protocol::{
     AgentConfigDiffResponse, AgentConfigFileContent, AgentConfigFileDescriptor,
     AgentConfigSyncCliResponse, AgentHookItem, AgentMcpServerItem, AgentSkillItem, DeskClient,
-    LoadedSessionAgentConfig, ProviderRegistry, ResponseStyleSettings, WriteAgentConfigFileRequest,
+    LoadedSessionAgentConfig, ProjectSkillApproval, ProjectSkillTrustCatalog, ProviderRegistry,
+    ResponseStyleSettings, WriteAgentConfigFileRequest,
 };
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -804,6 +805,7 @@ pub struct AgentConfigPane {
     on_open_response_style_settings: Option<BackToSettingsCallback>,
     on_sync_cli: Option<SyncCliCallback>,
     on_mcp_changed: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_project_trust_saved: Option<Arc<dyn Fn(String) + Send + Sync>>,
     response_style: ResponseStyleSettings,
     registry: ProviderRegistry,
     projects: Vec<AgentConfigProjectRef>,
@@ -836,6 +838,11 @@ pub struct AgentConfigPane {
     loaded_session_config: Option<LoadedSessionAgentConfig>,
     hooks: Vec<AgentHookItem>,
     skills: Vec<AgentSkillItem>,
+    project_trust: Option<ProjectSkillTrustCatalog>,
+    project_trust_project_id: Option<String>,
+    project_trust_draft: Vec<ProjectSkillApproval>,
+    project_trust_saving: bool,
+    project_trust_conflict: Option<String>,
     pub(crate) loading: bool,
     pub(crate) busy: bool,
     pub(crate) pending_cli_sync_confirm: bool,
@@ -883,6 +890,7 @@ impl AgentConfigPane {
             on_open_response_style_settings: None,
             on_sync_cli: None,
             on_mcp_changed: None,
+            on_project_trust_saved: None,
             response_style: ResponseStyleSettings::default(),
             registry: ProviderRegistry::default(),
             projects: Vec::new(),
@@ -915,6 +923,11 @@ impl AgentConfigPane {
             loaded_session_config: None,
             hooks: Vec::new(),
             skills: Vec::new(),
+            project_trust: None,
+            project_trust_project_id: None,
+            project_trust_draft: Vec::new(),
+            project_trust_saving: false,
+            project_trust_conflict: None,
             loading: false,
             busy: false,
             pending_cli_sync_confirm: false,
@@ -964,6 +977,7 @@ impl AgentConfigPane {
         self.mcp_servers_loaded = false;
         self.hooks.clear();
         self.skills.clear();
+        self.clear_project_skill_trust_state();
         self.loaded_session_id.clear();
         self.loaded_session_config = None;
         self.pending_cli_sync_confirm = false;
@@ -1075,6 +1089,7 @@ impl AgentConfigPane {
             }
             self.close_mcp_form();
             self.selected_project_id = None;
+            self.clear_project_skill_trust_state();
             needs_reload = true;
         }
         let current_sid = self.loaded_session_id.text().trim().to_string();
@@ -1181,6 +1196,7 @@ impl AgentConfigPane {
                 match result {
                     Ok((files_resp, mcp_resp, hooks_resp, skills_resp, loaded_session)) => {
                         let servers = mcp_resp.normalized_servers();
+                        let project_trust = skills_resp.project_trust.clone();
                         view.set_snapshot_data(
                             AgentConfigSnapshotData {
                                 files: files_resp.files,
@@ -1192,6 +1208,9 @@ impl AgentConfigPane {
                             },
                             cx,
                         );
+                        if loaded_pid == view.selected_project_id {
+                            view.apply_project_skill_trust(loaded_pid.clone(), project_trust);
+                        }
                         view.mcp_servers_project_id = loaded_pid;
                         view.mcp_servers_loaded = true;
                         view.auto_memory_dir = files_resp.auto_memory_dir;
@@ -1204,6 +1223,9 @@ impl AgentConfigPane {
                         }
                     }
                     Err(err) => {
+                        if loaded_pid == view.selected_project_id {
+                            view.clear_project_skill_trust_state();
+                        }
                         view.error_message = Some(err);
                     }
                 }
@@ -4046,9 +4068,349 @@ impl AgentConfigPane {
         root
     }
 
-    fn render_skills_tab(&self, palette: &'static ThemePalette) -> gpui::Div {
+    pub fn set_on_project_trust_saved(&mut self, handler: Arc<dyn Fn(String) + Send + Sync>) {
+        self.on_project_trust_saved = Some(handler);
+    }
+
+    fn clear_project_skill_trust_state(&mut self) {
+        self.project_trust = None;
+        self.project_trust_project_id = None;
+        self.project_trust_draft.clear();
+        self.project_trust_saving = false;
+        self.project_trust_conflict = None;
+    }
+
+    pub fn apply_project_skill_trust(
+        &mut self,
+        project_id: Option<String>,
+        trust: Option<ProjectSkillTrustCatalog>,
+    ) {
+        if project_id.is_none() {
+            self.clear_project_skill_trust_state();
+            return;
+        }
+        self.project_trust_project_id = project_id;
+        self.project_trust_draft = trust
+            .as_ref()
+            .map(initial_project_skill_draft)
+            .unwrap_or_default();
+        self.project_trust = trust;
+        self.project_trust_saving = false;
+    }
+
+    pub fn toggle_project_skill_approval(&mut self, approval: ProjectSkillApproval) {
+        if self.project_trust_saving {
+            return;
+        }
+        let Some(trust) = self.project_trust.as_ref() else {
+            return;
+        };
+        if project_trust_blocks_save(trust) {
+            return;
+        }
+        let target_key = project_skill_approval_key(&approval);
+        let target_slot = project_skill_slot_key(&approval);
+        if let Some(pos) = self
+            .project_trust_draft
+            .iter()
+            .position(|existing| project_skill_approval_key(existing) == target_key)
+        {
+            self.project_trust_draft.remove(pos);
+        } else {
+            self.project_trust_draft
+                .retain(|existing| project_skill_slot_key(existing) != target_slot);
+            if trust.limit > 0 && self.project_trust_draft.len() >= trust.limit {
+                return;
+            }
+            self.project_trust_draft.push(approval);
+        }
+        self.project_trust_conflict = None;
+    }
+
+    pub fn cancel_project_skill_approvals(&mut self) {
+        self.project_trust_draft = self
+            .project_trust
+            .as_ref()
+            .map(initial_project_skill_draft)
+            .unwrap_or_default();
+        self.project_trust_conflict = None;
+    }
+
+    pub fn save_project_skill_approvals(&mut self, cx: &mut Context<Self>) {
+        let Some(project_id) = self.selected_project_id.clone() else {
+            return;
+        };
+        if self.project_trust_project_id.as_deref() != Some(project_id.as_str()) {
+            return;
+        }
+        let Some(trust) = self.project_trust.as_ref() else {
+            return;
+        };
+        if project_trust_blocks_save(trust) {
+            self.project_trust_conflict = Some(
+                "프로젝트 스킬 승인 상태를 확인할 수 없거나 한도를 초과해 저장할 수 없어요. 문제를 해결한 뒤 새로고침해 주세요."
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let Some(version) = trust.version else {
+            self.project_trust_conflict = Some(
+                "최신 프로젝트 스킬 승인 버전을 확인하지 못했어요. 새로고침해 주세요.".to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        let client = match self.current_client() {
+            Ok(c) => c,
+            Err(err) => {
+                self.error_message = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        let draft = self.project_trust_draft.clone();
+        self.project_trust_saving = true;
+        self.project_trust_conflict = None;
+        self.error_message = None;
+        let req_gen = self.request_generation;
+        let saved_pid = project_id.clone();
+        cx.notify();
+
+        let Some(runtime) = self.runtime.clone() else {
+            self.project_trust_saving = false;
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let outcome = runtime
+                .spawn(async move {
+                    client
+                        .patch_project_approved_skills(&project_id, &draft, version)
+                        .await
+                })
+                .await
+                .map_err(|err| desk_protocol::DeskError::Transport(err.to_string()))
+                .and_then(|res| res);
+            let _ = this.update(cx, |view, cx| {
+                if view.request_generation != req_gen
+                    || view.selected_project_id.as_deref() != Some(saved_pid.as_str())
+                {
+                    return;
+                }
+                view.project_trust_saving = false;
+                match outcome {
+                    Ok(_) => {
+                        view.status_banner =
+                            Some("프로젝트 스킬 승인을 저장했어요.".to_string());
+                        if let Some(cb) = view.on_project_trust_saved.as_ref() {
+                            cb(saved_pid.clone());
+                        }
+                        view.reload_all(cx);
+                    }
+                    Err(err) if err.is_project_skill_approval_conflict() => {
+                        view.project_trust_conflict = Some(
+                            "다른 곳에서 프로젝트 스킬 승인이 바뀌었어요. 최신 목록을 다시 불러왔으니 확인 후 저장해 주세요.".to_string(),
+                        );
+                        view.reload_all(cx);
+                    }
+                    Err(err) => {
+                        view.error_message = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_skills_tab(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let skills = visible_skills(&self.skills);
         let mut root = render_fixed_section_column();
+        if let Some(pid) = self.selected_project_id.as_deref()
+            && self.project_trust_project_id.as_deref() == Some(pid)
+            && let Some(trust) = self.project_trust.as_ref()
+        {
+            let blocked_save = project_trust_blocks_save(trust);
+            let dirty = project_trust_is_dirty(trust, &self.project_trust_draft);
+            let mut approval_card = card_surface(palette)
+                .w_full()
+                .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                .p(px(space::S3_5U))
+                .flex()
+                .flex_col()
+                .gap(px(space::S2U))
+                .child(
+                    render_wrap_row_between()
+                        .child(
+                            div()
+                                .text_size(px(type_scale::UI))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(format!(
+                                    "프로젝트 스킬 승인 ({}/{})",
+                                    self.project_trust_draft.len(),
+                                    trust.limit
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::S1_5U))
+                                .child(render_action_chip(
+                                    "project-skills-cancel",
+                                    "취소",
+                                    dirty && !self.project_trust_saving,
+                                    palette,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.cancel_project_skill_approvals();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(render_action_chip(
+                                    "project-skills-save",
+                                    if self.project_trust_saving {
+                                        "저장 중…"
+                                    } else {
+                                        "승인 저장"
+                                    },
+                                    dirty && !self.project_trust_saving && !blocked_save,
+                                    palette,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.save_project_skill_approvals(cx);
+                                    }),
+                                )),
+                        ),
+                );
+            if let Some(conflict) = self.project_trust_conflict.as_deref() {
+                approval_card = approval_card.child(
+                    div()
+                        .id("project-skills-conflict-alert")
+                        .w_full()
+                        .p(px(space::S2U))
+                        .rounded(px(radius::SM))
+                        .bg(palette.tint_bg(palette.needs))
+                        .border_1()
+                        .border_color(palette.tint_border(palette.needs))
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.needs))
+                        .child(conflict.to_string()),
+                );
+            }
+            if !trust.issues.is_empty() {
+                let issue_summary: Vec<String> = trust
+                    .issues
+                    .iter()
+                    .map(format_project_trust_issue_ko)
+                    .collect();
+                approval_card = approval_card.child(
+                    div()
+                        .id("project-skills-issues-alert")
+                        .w_full()
+                        .p(px(space::S2U))
+                        .rounded(px(radius::SM))
+                        .bg(palette.tint_bg(palette.needs))
+                        .border_1()
+                        .border_color(palette.tint_border(palette.needs))
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.needs))
+                        .child(issue_summary.join(" · ")),
+                );
+            }
+            if trust.candidates.is_empty() {
+                approval_card = approval_card.child(
+                    div()
+                        .id("project-skills-empty")
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child("이 프로젝트에서 승인할 로컬 스킬이 없습니다."),
+                );
+            } else {
+                for (ix, candidate) in trust.candidates.iter().enumerate() {
+                    let candidate_key = project_skill_approval_key(&candidate.approval);
+                    let is_approved = self
+                        .project_trust_draft
+                        .iter()
+                        .any(|item| project_skill_approval_key(item) == candidate_key);
+                    let needs_reapproval = project_skill_needs_reapproval(trust, candidate);
+                    let can_toggle = !blocked_save
+                        && !self.project_trust_saving
+                        && (is_approved
+                            || trust.limit == 0
+                            || self.project_trust_draft.len() < trust.limit);
+                    let approval_for_click = candidate.approval.clone();
+                    let mut row = div()
+                        .id(("project-skill-candidate", ix))
+                        .w_full()
+                        .p(px(space::S2U))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s2))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S2U));
+                    if can_toggle {
+                        row = row
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_project_skill_approval(approval_for_click.clone());
+                                cx.notify();
+                            }));
+                    } else {
+                        row = row.opacity(opacity::DISABLED);
+                    }
+                    let (pill_glyph, pill_label, pill_tone) = if is_approved {
+                        ("✓", "승인됨", StatusTone::Done)
+                    } else if needs_reapproval {
+                        ("▲", "내용 변경 · 재승인 필요", StatusTone::Needs)
+                    } else {
+                        ("○", "미승인", StatusTone::Idle)
+                    };
+                    approval_card = approval_card.child(
+                        row.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(space::S0_5U))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(space::S1_5U))
+                                        .child(
+                                            div()
+                                                .text_size(px(type_scale::UI))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(palette.fg))
+                                                .child(candidate.approval.slug.clone()),
+                                        )
+                                        .child(wrapping_neutral_chip(
+                                            palette,
+                                            candidate.approval.source.clone(),
+                                        )),
+                                )
+                                .when(!candidate.description.trim().is_empty(), |col| {
+                                    col.child(
+                                        div()
+                                            .text_size(px(type_scale::XS2))
+                                            .text_color(rgb(palette.fg3))
+                                            .child(candidate.description.clone()),
+                                    )
+                                }),
+                        )
+                        .child(status_pill(palette, pill_glyph, pill_label, pill_tone)),
+                    );
+                }
+            }
+            root = root.child(approval_card);
+        }
         root = root.child(
             div()
                 .text_size(px(type_scale::BODY))
@@ -4250,6 +4612,7 @@ impl AgentConfigPane {
                             cx.listener(|this, _, _, cx| {
                                 this.close_file();
                                 this.close_mcp_form();
+                                this.clear_project_skill_trust_state();
                                 if this.projects.is_empty() {
                                     this.selected_project_id = None;
                                 } else {
@@ -4484,7 +4847,7 @@ impl AgentConfigPane {
             AgentConfigTab::Mcp => self.render_mcp_tab(palette, window, cx),
             AgentConfigTab::Loaded => self.render_loaded_tab(palette, window, cx),
             AgentConfigTab::Hooks => self.render_hooks_tab(palette),
-            AgentConfigTab::Skills => self.render_skills_tab(palette),
+            AgentConfigTab::Skills => self.render_skills_tab(palette, cx),
         };
         body_col = body_col.child(tab_body);
         self.probe_children("body-root", body_col)
@@ -4689,6 +5052,103 @@ impl Render for AgentConfigPane {
             .overflow_hidden()
             .bg(rgb(palette.bg))
             .child(scroll)
+    }
+}
+
+fn project_skill_approval_key(approval: &ProjectSkillApproval) -> (&str, &str, &str, &str) {
+    (
+        approval.source.as_str(),
+        approval.slug.as_str(),
+        approval.sha256.as_str(),
+        approval.scope.as_str(),
+    )
+}
+
+fn project_skill_slot_key(approval: &ProjectSkillApproval) -> (&str, &str) {
+    (approval.source.as_str(), approval.slug.as_str())
+}
+
+pub(crate) fn project_trust_blocks_save(trust: &ProjectSkillTrustCatalog) -> bool {
+    crate::thread_pane::slash_commands::project_trust_has_fail_closed_issue(trust)
+}
+
+pub(crate) fn project_skill_needs_reapproval(
+    trust: &ProjectSkillTrustCatalog,
+    candidate: &desk_protocol::ProjectSkillCandidate,
+) -> bool {
+    let exact_key = project_skill_approval_key(&candidate.approval);
+    let slot_key = project_skill_slot_key(&candidate.approval);
+    let exact_saved = candidate.approved
+        && trust
+            .saved
+            .iter()
+            .any(|saved| project_skill_approval_key(saved) == exact_key);
+    if exact_saved {
+        return false;
+    }
+    trust
+        .saved
+        .iter()
+        .any(|saved| project_skill_slot_key(saved) == slot_key)
+}
+
+pub(crate) fn initial_project_skill_draft(
+    trust: &ProjectSkillTrustCatalog,
+) -> Vec<ProjectSkillApproval> {
+    if project_trust_blocks_save(trust) {
+        return Vec::new();
+    }
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for candidate in &trust.candidates {
+        let key = project_skill_approval_key(&candidate.approval);
+        let exact_saved = candidate.approved
+            && trust
+                .saved
+                .iter()
+                .any(|saved| project_skill_approval_key(saved) == key);
+        if exact_saved && seen.insert(key) {
+            out.push(candidate.approval.clone());
+        }
+    }
+    out
+}
+
+pub(crate) fn project_trust_is_dirty(
+    trust: &ProjectSkillTrustCatalog,
+    draft: &[ProjectSkillApproval],
+) -> bool {
+    let baseline = initial_project_skill_draft(trust);
+    let baseline_keys: BTreeSet<_> = baseline.iter().map(project_skill_approval_key).collect();
+    let draft_keys: BTreeSet<_> = draft.iter().map(project_skill_approval_key).collect();
+    baseline_keys != draft_keys
+}
+
+fn format_project_trust_issue_ko(issue: &desk_protocol::ProjectSkillCatalogIssue) -> String {
+    match issue.code.as_str() {
+        "directory_limit" => match (issue.source.as_deref(), issue.limit) {
+            (Some(src), Some(limit)) => {
+                format!("{src} 폴더 스킬 수가 한도({limit}개)를 넘어 승인이 차단됐어요.")
+            }
+            (Some(src), None) => format!("{src} 폴더 스킬 수가 한도를 넘어 승인이 차단됐어요."),
+            _ => "프로젝트 스킬 수가 한도를 넘어 승인이 차단됐어요.".to_string(),
+        },
+        "collision" => match issue.source.as_deref() {
+            Some(src) => format!("{src} 폴더에 이름이 겹치는 스킬이 있어 제외됐어요."),
+            None => "이름이 겹치는 프로젝트 스킬이 있어 제외됐어요.".to_string(),
+        },
+        "reserved" => match issue.source.as_deref() {
+            Some(src) => format!("{src} 폴더에 예약 이름과 겹치는 스킬이 있어 제외됐어요."),
+            None => "예약 이름과 겹치는 프로젝트 스킬이 있어 제외됐어요.".to_string(),
+        },
+        "unavailable" => match issue.source.as_deref() {
+            Some(src) => format!("{src} 폴더의 프로젝트 스킬 승인 상태를 확인하지 못했어요."),
+            None => "프로젝트 스킬 승인 상태를 확인하지 못했어요.".to_string(),
+        },
+        other => match issue.source.as_deref() {
+            Some(src) => format!("{other} ({src})"),
+            None => other.to_string(),
+        },
     }
 }
 
@@ -5683,6 +6143,7 @@ mod tests {
             AgentSkillItem {
                 name: "coding-and-review-principles".to_string(),
                 provider: "agentflow".to_string(),
+                scope: "user".to_string(),
                 enabled: Some(true),
                 visibility: Some("켜짐".to_string()),
                 path: Some("skills/coding-and-review-principles/SKILL.md".to_string()),
@@ -5690,6 +6151,7 @@ mod tests {
             AgentSkillItem {
                 name: "write-for-work".to_string(),
                 provider: "agentflow".to_string(),
+                scope: "user".to_string(),
                 enabled: Some(true),
                 visibility: Some("켜짐".to_string()),
                 path: Some("skills/write-for-work/SKILL.md".to_string()),
@@ -5717,5 +6179,80 @@ mod tests {
         );
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].title, "write-for-work");
+
+        let scope = "b".repeat(64);
+        let unchanged = ProjectSkillApproval {
+            slug: "stable-skill".to_string(),
+            source: ".agent-flow/skills".to_string(),
+            sha256: format!("sha256:{}", "1".repeat(64)),
+            scope: scope.clone(),
+        };
+        let old_changed = ProjectSkillApproval {
+            slug: "changed-skill".to_string(),
+            source: ".agent-flow/skills".to_string(),
+            sha256: format!("sha256:{}", "2".repeat(64)),
+            scope: scope.clone(),
+        };
+        let new_changed = ProjectSkillApproval {
+            slug: "changed-skill".to_string(),
+            source: ".agent-flow/skills".to_string(),
+            sha256: format!("sha256:{}", "3".repeat(64)),
+            scope: scope.clone(),
+        };
+        let fresh_other = ProjectSkillApproval {
+            slug: "other-skill".to_string(),
+            source: ".agent-flow/skills".to_string(),
+            sha256: format!("sha256:{}", "4".repeat(64)),
+            scope,
+        };
+        let trust = ProjectSkillTrustCatalog {
+            candidates: vec![
+                desk_protocol::ProjectSkillCandidate {
+                    approval: unchanged.clone(),
+                    description: "unchanged".to_string(),
+                    approved: true,
+                },
+                desk_protocol::ProjectSkillCandidate {
+                    approval: new_changed.clone(),
+                    description: "modified on disk".to_string(),
+                    approved: false,
+                },
+                desk_protocol::ProjectSkillCandidate {
+                    approval: fresh_other.clone(),
+                    description: "new".to_string(),
+                    approved: false,
+                },
+            ],
+            saved: vec![unchanged.clone(), old_changed],
+            limit: 24,
+            version: Some(3),
+            issues: Vec::new(),
+        };
+        assert!(project_skill_needs_reapproval(&trust, &trust.candidates[1]));
+        assert!(!project_skill_needs_reapproval(
+            &trust,
+            &trust.candidates[0]
+        ));
+        let initial = initial_project_skill_draft(&trust);
+        assert_eq!(initial, vec![unchanged.clone()]);
+        assert!(!project_trust_is_dirty(&trust, &initial));
+        let mut with_other = initial.clone();
+        with_other.push(fresh_other.clone());
+        assert!(project_trust_is_dirty(&trust, &with_other));
+        assert!(!with_other.contains(&new_changed));
+        let mut reapproved = initial;
+        reapproved.push(new_changed);
+        assert!(project_trust_is_dirty(&trust, &reapproved));
+
+        let mut dir_limit_trust = trust;
+        dir_limit_trust
+            .issues
+            .push(desk_protocol::ProjectSkillCatalogIssue {
+                code: "directory_limit".to_string(),
+                source: Some(".agent-flow/skills".to_string()),
+                limit: Some(128),
+            });
+        assert!(project_trust_blocks_save(&dir_limit_trust));
+        assert!(initial_project_skill_draft(&dir_limit_trust).is_empty());
     }
 }

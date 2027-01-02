@@ -169,6 +169,200 @@ pub struct WorkTaskWaitTarget {
     pub title: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkTaskChildCounts {
+    #[serde(default)]
+    pub running: u64,
+    #[serde(default)]
+    pub waiting: u64,
+    #[serde(default)]
+    pub blocked: u64,
+    #[serde(default)]
+    pub done: u64,
+    #[serde(default)]
+    pub failed: u64,
+    #[serde(default)]
+    pub cancelled: u64,
+    #[serde(default)]
+    pub unconfirmed: u64,
+}
+
+impl WorkTaskChildCounts {
+    pub fn total(&self) -> u64 {
+        self.running
+            + self.waiting
+            + self.blocked
+            + self.done
+            + self.failed
+            + self.cancelled
+            + self.unconfirmed
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkTaskTeamSummary {
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub used_tokens: u64,
+    #[serde(default)]
+    pub limit_tokens: u64,
+    #[serde(default)]
+    pub usage_complete: bool,
+    #[serde(default)]
+    pub stop_reason: Option<String>,
+}
+
+impl WorkTaskTeamSummary {
+    pub fn is_budget_limit_reached(&self) -> bool {
+        matches!(
+            self.stop_reason.as_deref(),
+            Some("budget" | "budget_limit" | "token_limit" | "limit" | "usage_limit")
+        ) || (self.limit_tokens > 0
+            && self.used_tokens >= self.limit_tokens
+            && matches!(self.state.as_str(), "stopped" | "paused" | "stopping"))
+    }
+
+    pub fn is_timeout_stopped(&self) -> bool {
+        matches!(self.stop_reason.as_deref(), Some("timeout"))
+            && matches!(self.state.as_str(), "stopped" | "paused" | "stopping")
+    }
+
+    pub fn needs_single_continue(&self) -> bool {
+        self.is_budget_limit_reached() || self.is_timeout_stopped()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkTaskChildItem {
+    pub id: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub waiting: Option<String>,
+    #[serde(default)]
+    pub unconfirmed: bool,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub total_tokens: Option<u64>,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub ended_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkTaskSkillEvidenceItem {
+    pub skill_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub body_status: Option<String>,
+    #[serde(default)]
+    pub reference_status: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub approval_version: Option<u64>,
+    #[serde(default)]
+    pub body_bytes: Option<u64>,
+    #[serde(default)]
+    pub body_sha256: Option<String>,
+    #[serde(default)]
+    pub reference_bytes: Option<u64>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub delivery_channel: Option<String>,
+    #[serde(default)]
+    pub host_read: bool,
+    #[serde(default)]
+    pub body_delivered_to_worker: bool,
+    #[serde(default)]
+    pub worker_read_confirmed: bool,
+    #[serde(default)]
+    pub worker_read_status: Option<String>,
+    #[serde(default)]
+    pub missing: bool,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub unobservable: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkTaskSkillEvidence {
+    #[serde(default)]
+    pub schema: u64,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub attempt: u32,
+    #[serde(default)]
+    pub turn_id: Option<String>,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub skill_transport: String,
+    #[serde(default)]
+    pub resumed: bool,
+    #[serde(default)]
+    pub compacted: bool,
+    #[serde(default)]
+    pub prompt_dispatched: bool,
+    #[serde(default)]
+    pub inline_bodies_sent: bool,
+    #[serde(default)]
+    pub prompt_truncated: bool,
+    #[serde(default)]
+    pub catalog_attached: bool,
+    #[serde(default)]
+    pub catalog_unobservable: bool,
+    #[serde(default)]
+    pub events_truncated: bool,
+    #[serde(default)]
+    pub revoked: bool,
+    #[serde(default)]
+    pub revoked_with_pending_reads: bool,
+    #[serde(default)]
+    pub snapshot_sha256: Option<String>,
+    #[serde(default)]
+    pub project_approval_version: Option<u64>,
+    #[serde(default)]
+    pub worker_read_confirmed: bool,
+    #[serde(default)]
+    pub worker_read_status: Option<String>,
+    #[serde(default)]
+    pub skills: Vec<WorkTaskSkillEvidenceItem>,
+}
+
+impl WorkTaskSkillEvidence {
+    pub fn is_selective_unsupported(&self) -> bool {
+        matches!(
+            self.reason.as_deref(),
+            Some("skill_transport_unsupported" | "skill_mcp_v2_unsupported")
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkTaskAttempt {
@@ -182,6 +376,8 @@ pub struct WorkTaskAttempt {
     pub started_at: Option<String>,
     #[serde(default)]
     pub ended_at: Option<String>,
+    #[serde(default)]
+    pub skill_evidence: Option<WorkTaskSkillEvidence>,
 }
 
 impl WorkTaskAttempt {
@@ -234,6 +430,14 @@ pub struct WorkTaskItem {
     pub unblock: Option<String>,
     #[serde(default)]
     pub request: Option<WorkTaskRequestSummary>,
+    #[serde(default)]
+    pub children: Option<WorkTaskChildCounts>,
+    #[serde(default)]
+    pub team: Option<WorkTaskTeamSummary>,
+    #[serde(default)]
+    pub unobserved: Vec<String>,
+    #[serde(default)]
+    pub skill_evidence: Option<WorkTaskSkillEvidence>,
 }
 
 impl WorkTaskItem {
@@ -248,6 +452,12 @@ pub struct WorkTaskPmSummary {
     pub answer_count: u64,
     #[serde(default)]
     pub latest_answer_at: Option<String>,
+    #[serde(default)]
+    pub children: Option<WorkTaskChildCounts>,
+    #[serde(default)]
+    pub team: Option<WorkTaskTeamSummary>,
+    #[serde(default)]
+    pub unobserved: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,6 +481,8 @@ pub struct WorkTaskDetailResponse {
     pub result: Option<WorkTaskResult>,
     #[serde(default)]
     pub attempts: Vec<WorkTaskAttempt>,
+    #[serde(default)]
+    pub child_items: Vec<WorkTaskChildItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -469,10 +681,21 @@ mod tests {
         assert_eq!(list.project_id, "project-1");
         assert_eq!(list.revision, "0123456789abcdef");
         assert_eq!(list.pm.answer_count, 0);
+        let pm_team = list.pm.team.as_ref().expect("pm team summary");
+        assert_eq!(pm_team.state, "running");
+        assert_eq!(pm_team.limit_tokens, 1_000_000);
+        assert!(!pm_team.usage_complete);
+        let pm_children = list.pm.children.as_ref().expect("pm child counts");
+        assert_eq!(pm_children.done, 1);
+        assert_eq!(pm_children.running, 1);
         assert_eq!(list.tasks.len(), 6);
         assert_eq!(
             list.tasks[0].effective_status(),
             WorkTaskStatus::NeedsReview
+        );
+        assert_eq!(
+            list.tasks[2].children.as_ref().map(|c| c.unconfirmed),
+            Some(1)
         );
         assert_eq!(list.tasks[5].effective_status(), WorkTaskStatus::Waiting);
         assert_eq!(list.tasks[5].waiting_for.len(), 2);
@@ -522,6 +745,16 @@ mod tests {
                 "approvalOpen" | "choiceOpen" | "questionOpen" => {
                     let req = detail.request.expect("open request");
                     assert!(req.send_content().is_none(), "{name}");
+                    if name == "questionOpen" {
+                        assert_eq!(detail.child_items.len(), 8);
+                        assert!(detail.child_items.iter().any(|c| c.unconfirmed));
+                        assert!(
+                            detail
+                                .child_items
+                                .iter()
+                                .any(|c| c.waiting.as_deref() == Some("usage_limit"))
+                        );
+                    }
                 }
                 _ => {}
             }

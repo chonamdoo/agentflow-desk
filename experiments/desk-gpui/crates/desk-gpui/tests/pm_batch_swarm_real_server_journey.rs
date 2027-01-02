@@ -8244,6 +8244,13 @@ pub fn run() {
                 )
                 .await;
 
+                let base_url_batch4 = base_url_flow.clone();
+                let token_batch4 = token_flow.clone();
+                let proj_a_batch4 = proj_a_flow.clone();
+                let pm_session_id_batch4 = pm_session_id_flow.clone();
+                let repo_a_batch4 = repo_a_flow.clone();
+                let runtime_batch4 = Arc::clone(&runtime_flow);
+
                 run_swarm_third_task_question_journey(
                     cx,
                     SwarmQuestionJourneyContext {
@@ -8273,6 +8280,171 @@ pub fn run() {
                     },
                 )
                 .await;
+
+                let verify_client = desk_protocol::DeskClient::new(
+                    desk_protocol::DeskConfig::new(&base_url_batch4, &token_batch4)
+                        .expect("batch4 verify client config"),
+                )
+                .expect("batch4 verify client");
+                let skill_dir = repo_a_batch4.join(".agent-flow/skills/batch4-verify");
+                std::fs::create_dir_all(&skill_dir).expect("create project skill dir");
+                let skill_file = skill_dir.join("SKILL.md");
+                std::fs::write(
+                    &skill_file,
+                    "---\nname: batch4-verify\ndescription: batch4 real-server skill\n---\nInitial body\n",
+                )
+                .expect("write initial SKILL.md");
+                let skills_resp = runtime_batch4
+                    .block_on(verify_client.get_agent_config_skills(Some(&proj_a_batch4)))
+                    .expect("GET /api/agent-config/skills with projectId");
+                let trust_before = skills_resp
+                    .project_trust
+                    .as_ref()
+                    .expect("owner GET /api/agent-config/skills?projectId=... must expose projectTrust");
+                let cand_before = trust_before
+                    .candidates
+                    .iter()
+                    .find(|c| c.approval.slug == "batch4-verify")
+                    .expect("project skill candidate discovered")
+                    .clone();
+                assert!(!cand_before.approved);
+                let v0 = trust_before.version.expect("projectTrust version");
+                let raw_proj_cmds = runtime_batch4
+                    .block_on(verify_client.list_project_slash_commands(&proj_a_batch4, None))
+                    .expect("list project slash commands");
+                let global_cmds = runtime_batch4
+                    .block_on(verify_client.list_global_slash_commands(None))
+                    .expect("list global slash commands");
+                let filtered_unapproved =
+                    crate::thread_pane::slash_commands::filter_slash_commands_by_project_trust(
+                        raw_proj_cmds.clone(),
+                        Some(&skills_resp),
+                        Some(&global_cmds),
+                    );
+                assert!(
+                    filtered_unapproved.iter().all(|c| c.name != "batch4-verify"),
+                    "unapproved project skill must not leak into slash autocomplete"
+                );
+                runtime_batch4
+                    .block_on(verify_client.patch_project_approved_skills(
+                        &proj_a_batch4,
+                        std::slice::from_ref(&cand_before.approval),
+                        v0,
+                    ))
+                    .expect("save project skill approval");
+                let skills_after = runtime_batch4
+                    .block_on(verify_client.get_agent_config_skills(Some(&proj_a_batch4)))
+                    .expect("reload project skills after approval");
+                let trust_after = skills_after
+                    .project_trust
+                    .as_ref()
+                    .expect("projectTrust after approval");
+                let v1 = trust_after.version.expect("updated version");
+                assert!(v1 > v0);
+                assert!(
+                    trust_after
+                        .candidates
+                        .iter()
+                        .any(|c| c.approval.slug == "batch4-verify" && c.approved)
+                );
+                let filtered_approved =
+                    crate::thread_pane::slash_commands::filter_slash_commands_by_project_trust(
+                        raw_proj_cmds.clone(),
+                        Some(&skills_after),
+                        Some(&global_cmds),
+                    );
+                assert!(
+                    filtered_approved.iter().any(|c| c.name == "batch4-verify"),
+                    "approved project skill must be available in slash autocomplete"
+                );
+                let stale_err = runtime_batch4
+                    .block_on(verify_client.patch_project_approved_skills(
+                        &proj_a_batch4,
+                        std::slice::from_ref(&cand_before.approval),
+                        v0,
+                    ))
+                    .expect_err("stale version must fail with 409 version conflict");
+                assert_eq!(
+                    stale_err.api_error_code().as_deref(),
+                    Some(desk_protocol::PROJECT_SKILL_APPROVAL_VERSION_CONFLICT_CODE)
+                );
+                std::fs::write(
+                    &skill_file,
+                    "---\nname: batch4-verify\ndescription: batch4 real-server skill\n---\nModified body\n",
+                )
+                .expect("mutate SKILL.md for needs_reapproval");
+                let skills_modified = runtime_batch4
+                    .block_on(verify_client.get_agent_config_skills(Some(&proj_a_batch4)))
+                    .expect("reload project skills after mutation");
+                let trust_modified = skills_modified
+                    .project_trust
+                    .as_ref()
+                    .expect("projectTrust after mutation");
+                let cand_modified = trust_modified
+                    .candidates
+                    .iter()
+                    .find(|c| c.approval.slug == "batch4-verify")
+                    .expect("modified candidate");
+                assert_ne!(cand_modified.approval.sha256, cand_before.approval.sha256);
+                assert!(!cand_modified.approved);
+                let filtered_modified =
+                    crate::thread_pane::slash_commands::filter_slash_commands_by_project_trust(
+                        raw_proj_cmds,
+                        Some(&skills_modified),
+                        Some(&global_cmds),
+                    );
+                assert!(
+                    filtered_modified.iter().all(|c| c.name != "batch4-verify"),
+                    "mutated project skill requiring reapproval must fail closed in slash autocomplete"
+                );
+                let _ = runtime_batch4.block_on(verify_client.patch_project_approved_skills(
+                    &proj_a_batch4,
+                    &[],
+                    v1,
+                ));
+                let _ = std::fs::remove_dir_all(repo_a_batch4.join(".agent-flow/skills"));
+
+                let pinned_start = runtime_batch4
+                    .block_on(verify_client.start_session(&desk_protocol::StartSessionRequest {
+                        project_id: Some(proj_a_batch4.clone()),
+                        provider: Some("claude".to_string()),
+                        model: None,
+                        effort: None,
+                        service_tier: None,
+                        account_id: None,
+                        autonomy: None,
+                        purpose: None,
+                        title: Some("batch4 pinned skills & resume".to_string()),
+                        text: Some("hello batch4".to_string()),
+                        attachments: Vec::new(),
+                        create_worktree: Some(false),
+                        work_key: None,
+                        issue: None,
+                        pinned_skills: vec!["write-for-work".to_string()],
+                    }))
+                    .expect("start_session with pinnedSkills");
+                let started_sid = match pinned_start {
+                    desk_protocol::StartSessionOutcome::Started { session_id, .. }
+                    | desk_protocol::StartSessionOutcome::Queued { session_id, .. }
+                    | desk_protocol::StartSessionOutcome::Joined { session_id } => session_id,
+                    other => panic!("unexpected start_session outcome: {other:?}"),
+                };
+                let _ = runtime_batch4.block_on(verify_client.stop_session(&started_sid));
+                let resume_resp = runtime_batch4
+                    .block_on(verify_client.resume_session_recovery(&started_sid))
+                    .expect("POST /api/sessions/:id/resume-recovery on real server");
+                assert!(
+                    resume_resp.ok || resume_resp.turn_id.is_some(),
+                    "resume-recovery must acknowledge or create turn: {resume_resp:?}"
+                );
+                let _ = runtime_batch4.block_on(verify_client.stop_session(&started_sid));
+
+                let work_tasks_list = runtime_batch4
+                    .block_on(verify_client.get_pm_work_tasks(&pm_session_id_batch4))
+                    .expect("GET /api/sessions/:id/work-tasks");
+                assert_eq!(work_tasks_list.schema, desk_protocol::WORK_TASKS_SCHEMA);
+                assert!(desk_protocol::is_empty_plan_body("{}"));
+                assert!(!desk_protocol::is_empty_plan_body("1. 단계별 계획"));
 
                 backend_flow.shutdown();
                 if let Ok(mut guard) = server_guard_exit.lock() {

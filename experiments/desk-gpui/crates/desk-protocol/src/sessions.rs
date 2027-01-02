@@ -96,6 +96,7 @@ pub struct StartSessionRequest {
     pub create_worktree: Option<bool>,
     pub work_key: Option<String>,
     pub issue: Option<StartSessionIssueRef>,
+    pub pinned_skills: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +154,14 @@ struct StartSessionWorkspace {
     mode: Option<&'static str>,
 }
 
+pub const MAX_PINNED_SKILLS: usize = 24;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StartSessionMeta {
+    pinned_skills: Vec<String>,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StartSessionWire<'a> {
@@ -180,6 +189,8 @@ struct StartSessionWire<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     input: Option<StartSessionInput<'a>>,
     workspace: StartSessionWorkspace,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_meta: Option<StartSessionMeta>,
 }
 
 impl StartSessionRequest {
@@ -250,6 +261,23 @@ impl StartSessionRequest {
         let mode = self
             .create_worktree
             .map(|wt| if wt { "worktree" } else { "repo_root" });
+        let mut deduped_skills = Vec::new();
+        for skill in &self.pinned_skills {
+            if deduped_skills.len() >= MAX_PINNED_SKILLS {
+                break;
+            }
+            let trimmed = skill.trim();
+            if !trimmed.is_empty()
+                && !deduped_skills
+                    .iter()
+                    .any(|existing: &String| existing == trimmed)
+            {
+                deduped_skills.push(trimmed.to_string());
+            }
+        }
+        let start_meta = (!deduped_skills.is_empty()).then_some(StartSessionMeta {
+            pinned_skills: deduped_skills,
+        });
 
         StartSessionWire {
             project_id,
@@ -265,6 +293,7 @@ impl StartSessionRequest {
             issue: self.issue.as_ref(),
             input,
             workspace: StartSessionWorkspace { mode },
+            start_meta,
         }
     }
 }

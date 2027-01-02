@@ -7,8 +7,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use desk_protocol::{
-    Capabilities, CapabilityId, CreateBotWorkflowRequest, HostMode, PatchBotWorkflowRequest,
-    WorkflowDefinitionRecord, WorkflowStepKind, WorkflowTriggerSpec, is_capability_available,
+    BotSkillItem, BotSkillWithdrawn, Capabilities, CapabilityId, CreateBotWorkflowRequest,
+    HostMode, PatchBotWorkflowRequest, WorkflowDefinitionRecord, WorkflowStepKind,
+    WorkflowTriggerSpec, is_capability_available,
 };
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
@@ -21,8 +22,8 @@ use serde_json::Value;
 use super::workflow_edit::{NEW_BRANCH_GONE, check_branch_goals, keep_branch_goals, untouched};
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::theme::{
-    ThemeMode, ThemePalette, border, danger_pill_colors, primary_action_style, radius, space,
-    type_scale,
+    ThemeMode, ThemePalette, border, danger_pill_colors, opacity, primary_action_style, radius,
+    space, type_scale,
 };
 
 actions!(desk_workflow_modal, [WorkflowModalPaste]);
@@ -90,6 +91,7 @@ pub struct WorkflowModalState {
     pub trigger_choice: WorkflowTriggerChoice,
     pub enabled: bool,
     pub skill_ids: Vec<String>,
+    pub available_skills: Vec<BotSkillItem>,
     pub steps: Vec<Value>,
     pub selected_step_idx: usize,
     pub host_mode: HostMode,
@@ -118,6 +120,7 @@ impl Default for WorkflowModalState {
             trigger_choice: WorkflowTriggerChoice::Manual,
             enabled: true,
             skill_ids: Vec::new(),
+            available_skills: Vec::new(),
             steps,
             selected_step_idx: 0,
             host_mode: HostMode::Normal,
@@ -319,8 +322,29 @@ impl WorkflowModalState {
         self.sync_step_note_from_selected();
     }
 
-    pub fn toggle_skill(&mut self, skill_id: &str) {
+    pub fn set_available_skills(&mut self, skills: Vec<BotSkillItem>) {
+        self.available_skills = skills;
+    }
+
+    pub fn is_skill_withdrawn(&self, skill_id: &str) -> Option<&BotSkillWithdrawn> {
+        self.available_skills
+            .iter()
+            .find(|s| s.skill_id == skill_id)
+            .and_then(|s| s.withdrawn.as_ref())
+    }
+
+    pub fn can_toggle_skill(&self, skill_id: &str) -> bool {
         if !self.triggers_skills_available() {
+            return false;
+        }
+        if self.skill_ids.iter().any(|s| s == skill_id) {
+            return true;
+        }
+        self.is_skill_withdrawn(skill_id).is_none()
+    }
+
+    pub fn toggle_skill(&mut self, skill_id: &str) {
+        if !self.can_toggle_skill(skill_id) {
             return;
         }
         if let Some(pos) = self.skill_ids.iter().position(|s| s == skill_id) {
@@ -364,6 +388,20 @@ impl WorkflowModalState {
         }
         if self.steps.is_empty() {
             return Err("최소 1개 이상의 단계가 필요합니다.".to_string());
+        }
+        if self.triggers_skills_available() {
+            let saved_skills: &[String] = self
+                .saved
+                .as_ref()
+                .map(|s| s.skill_ids.as_slice())
+                .unwrap_or(&[]);
+            for skill_id in &self.skill_ids {
+                if self.is_skill_withdrawn(skill_id).is_some()
+                    && !saved_skills.iter().any(|s| s == skill_id)
+                {
+                    return Err("철회된 스킬은 워크플로우에 새로 연결할 수 없습니다.".to_string());
+                }
+            }
         }
         if let Some(saved) = &self.saved {
             return Ok(WorkflowSavePayload::Patch {
@@ -1023,47 +1061,104 @@ impl Render for WorkflowModal {
             );
         }
 
-        let mut skills_row = div()
+        let mut skills_col = div()
             .id("wf-skills-section")
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(space::S1U));
+        let mut skills_row = div()
             .w_full()
             .flex_shrink_0()
             .flex()
             .flex_wrap()
             .gap(px(space::S1_5U));
-        for (idx, skill_id) in WORKFLOW_SKILL_CANDIDATES.iter().copied().enumerate() {
-            let selected = self.state.skill_ids.iter().any(|s| s == skill_id);
-            skills_row = skills_row.child(
-                div()
-                    .id(("wf-skill-chip", idx))
-                    .px(px(space::S2U))
-                    .py(px(space::S0_5U))
-                    .rounded(px(radius::legacy::R6))
-                    .bg(if selected {
-                        rgb(palette.s3)
-                    } else {
-                        rgb(palette.sunk)
-                    })
-                    .border_1()
-                    .border_color(if selected {
-                        palette.active_border()
-                    } else {
-                        rgba(palette.line)
-                    })
-                    .font_family(crate::theme::MONO_FONT_FAMILY)
-                    .text_size(px(type_scale::legacy::T12))
-                    .text_color(if selected {
-                        rgb(palette.fg)
-                    } else {
-                        rgb(palette.fg3)
-                    })
+        let mut candidate_ids: Vec<String> = if self.state.available_skills.is_empty() {
+            WORKFLOW_SKILL_CANDIDATES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        } else {
+            self.state
+                .available_skills
+                .iter()
+                .map(|s| s.skill_id.clone())
+                .collect()
+        };
+        for existing_id in &self.state.skill_ids {
+            if !candidate_ids.iter().any(|id| id == existing_id) {
+                candidate_ids.push(existing_id.clone());
+            }
+        }
+        let mut withdrawn_notices: Vec<String> = Vec::new();
+        for (idx, skill_id) in candidate_ids.into_iter().enumerate() {
+            let selected = self.state.skill_ids.iter().any(|s| s == &skill_id);
+            let withdrawn = self.state.is_skill_withdrawn(&skill_id);
+            let blocked_new = withdrawn.is_some() && !selected;
+            if let Some(w) = withdrawn {
+                withdrawn_notices.push(format!(
+                    "{skill_id}: {}",
+                    crate::bot_genui_skills_view::format_withdrawn_skill_notice(w)
+                ));
+            }
+            let chip_label = if withdrawn.is_some() {
+                format!("{skill_id} · 철회됨")
+            } else {
+                skill_id.clone()
+            };
+            let mut chip = div()
+                .id(("wf-skill-chip", idx))
+                .px(px(space::S2U))
+                .py(px(space::S0_5U))
+                .rounded(px(radius::legacy::R6))
+                .bg(if selected {
+                    rgb(palette.s3)
+                } else {
+                    rgb(palette.sunk)
+                })
+                .border_1()
+                .border_color(if withdrawn.is_some() {
+                    danger_border
+                } else if selected {
+                    palette.active_border()
+                } else {
+                    rgba(palette.line)
+                })
+                .font_family(crate::theme::MONO_FONT_FAMILY)
+                .text_size(px(type_scale::legacy::T12))
+                .text_color(if withdrawn.is_some() {
+                    danger_fg
+                } else if selected {
+                    rgb(palette.fg)
+                } else {
+                    rgb(palette.fg3)
+                })
+                .child(chip_label);
+            if blocked_new {
+                chip = chip.opacity(opacity::DISABLED);
+            } else {
+                let skill_for_click = skill_id.clone();
+                chip = chip
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.toggle_skill(skill_id);
+                        this.state.toggle_skill(&skill_for_click);
                         cx.notify();
-                    }))
-                    .child(skill_id),
+                    }));
+            }
+            skills_row = skills_row.child(chip);
+        }
+        skills_col = skills_col.child(skills_row);
+        for (ix, notice) in withdrawn_notices.into_iter().enumerate() {
+            skills_col = skills_col.child(
+                div()
+                    .id(("wf-skill-withdrawn-notice", ix))
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.failed))
+                    .child(notice),
             );
         }
+        let skills_row = skills_col;
 
         let step_count = self.state.steps.len();
         let mut steps_list = div().flex().flex_col().gap(px(space::S1_5U));
@@ -1811,5 +1906,55 @@ mod tests {
         }
         state.toggle_skill("skill-new");
         assert!(state.skill_ids.contains(&"skill-new".to_string()));
+
+        state.set_available_skills(vec![
+            BotSkillItem {
+                bot_id: "bot-1".to_string(),
+                skill_id: "skill-audit".to_string(),
+                name: "Audit".to_string(),
+                description: String::new(),
+                version: Some("1.0.0".to_string()),
+                origin: "reviewed".to_string(),
+                tree_sha256: String::new(),
+                instructions_bytes: 0,
+                pinned_at: 0,
+                triggers: Vec::new(),
+                allowed_tools: Vec::new(),
+                withdrawn: Some(BotSkillWithdrawn {
+                    reason: "deprecated".to_string(),
+                    replacement: Some("skill-audit-v2".to_string()),
+                }),
+            },
+            BotSkillItem {
+                bot_id: "bot-1".to_string(),
+                skill_id: "skill-revoked-unlinked".to_string(),
+                name: "Revoked".to_string(),
+                description: String::new(),
+                version: Some("1.0.0".to_string()),
+                origin: "reviewed".to_string(),
+                tree_sha256: String::new(),
+                instructions_bytes: 0,
+                pinned_at: 0,
+                triggers: Vec::new(),
+                allowed_tools: Vec::new(),
+                withdrawn: Some(BotSkillWithdrawn {
+                    reason: "security".to_string(),
+                    replacement: None,
+                }),
+            },
+        ]);
+        assert!(!state.can_toggle_skill("skill-revoked-unlinked"));
+        state.toggle_skill("skill-revoked-unlinked");
+        assert!(
+            !state
+                .skill_ids
+                .contains(&"skill-revoked-unlinked".to_string())
+        );
+        assert!(state.can_toggle_skill("skill-audit"));
+        state.toggle_skill("skill-audit");
+        assert!(!state.skill_ids.contains(&"skill-audit".to_string()));
+        assert!(!state.can_toggle_skill("skill-audit"));
+        state.toggle_skill("skill-audit");
+        assert!(!state.skill_ids.contains(&"skill-audit".to_string()));
     }
 }

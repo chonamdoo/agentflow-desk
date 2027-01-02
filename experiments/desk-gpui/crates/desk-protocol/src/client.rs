@@ -1749,11 +1749,9 @@ impl DeskClient {
         if !status.is_success() {
             return Err(crate::file_viewer::map_error_status(self, status, resp).await);
         }
-        let body = crate::file_viewer::read_capped_bytes(
-            resp,
-            crate::file_viewer::MAX_TEXT_PREVIEW_BYTES,
-        )
-        .await?;
+        let body =
+            crate::file_viewer::read_capped_bytes(resp, crate::file_viewer::MAX_TEXT_PREVIEW_BYTES)
+                .await?;
         let parsed: SessionArtifactRecord = serde_json::from_slice(&body).map_err(|err| {
             crate::file_viewer::FileViewerClientError::Protocol {
                 message: err.to_string(),
@@ -4446,6 +4444,7 @@ mod tests {
                 create_worktree: Some(false),
                 work_key: None,
                 issue: None,
+                pinned_skills: Vec::new(),
             })
             .await
             .unwrap();

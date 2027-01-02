@@ -5554,12 +5554,21 @@ impl DeskApp {
                 }
             }));
             let thread_decide_tx = backend.ui_tx.clone();
+            let backend_for_thread_cancel = backend.clone();
+            let thread_cancel_tx = backend.ui_tx.clone();
             pane.set_on_decide_approval(Arc::new(move |item, approve| {
                 if !item.is_af_managed() && !item.redirects_deny_to_factory_spec_feedback(approve) {
                     let _ = thread_decide_tx
                         .try_send(BackendMsg::OptimisticRemoveInboxItem(item.id.clone()));
                 }
                 backend_for_thread_decide.decide_inbox(item, approve);
+            }));
+            pane.set_on_cancel_approval(Arc::new(move |item| {
+                if !item.is_af_managed() {
+                    let _ = thread_cancel_tx
+                        .try_send(BackendMsg::OptimisticRemoveInboxItem(item.id.clone()));
+                }
+                backend_for_thread_cancel.cancel_inbox_approval(item);
             }));
             let backend_for_thread_refresh_models = backend.clone();
             pane.on_refresh_models = Some(Arc::new(move |pid| {
@@ -5897,6 +5906,17 @@ impl DeskApp {
                 let inbox_recheck_tx = backend.ui_tx.clone();
                 Arc::new(move || {
                     let _ = inbox_recheck_tx.try_send(BackendMsg::RecheckInbox);
+                })
+            })
+            .with_cancel_handler({
+                let inbox_cancel_tx = backend.ui_tx.clone();
+                let backend_for_inbox_cancel = backend.clone();
+                Arc::new(move |item| {
+                    if !item.is_af_managed() {
+                        let _ = inbox_cancel_tx
+                            .try_send(BackendMsg::OptimisticRemoveInboxItem(item.id.clone()));
+                    }
+                    backend_for_inbox_cancel.cancel_inbox_approval(item);
                 })
             })
             .with_shared_tool_approval_in_flight(inbox_in_flight_tool_approvals)
@@ -6481,6 +6501,7 @@ impl DeskApp {
         let agent_cfg_style_tx = backend.ui_tx.clone();
         let agent_cfg_sync_backend = backend.clone();
         let agent_cfg_mcp_backend = backend.clone();
+        let agent_cfg_trust_tx = backend.ui_tx.clone();
         let agent_config_pane = cx.new(|cx| {
             let mut pane = AgentConfigPane::new(cx);
             pane.set_on_back_to_settings(Arc::new(move |_, _| {
@@ -6494,6 +6515,9 @@ impl DeskApp {
             }));
             pane.set_on_mcp_changed(Arc::new(move || {
                 agent_cfg_mcp_backend.invalidate_mcp_preview_cache();
+            }));
+            pane.set_on_project_trust_saved(Arc::new(move |_| {
+                let _ = agent_cfg_trust_tx.try_send(BackendMsg::RefreshSlashCommands);
             }));
             pane.set_backend_context(agent_cfg_client_slot, agent_cfg_runtime, cx);
             pane
@@ -11992,15 +12016,31 @@ impl DeskApp {
                     p,
                 )
             });
-            let key = format!("session:{sid}:{}", provider.as_deref().unwrap_or("default"));
+            let session_project_id = self
+                .sessions_meta
+                .get(&sid)
+                .and_then(|meta| meta.project_id.clone())
+                .filter(|pid| !pid.trim().is_empty())
+                .or_else(|| self.active_project_id.clone());
+            let key = format!(
+                "session:{sid}:{}:{}",
+                session_project_id.as_deref().unwrap_or("none"),
+                provider.as_deref().unwrap_or("default")
+            );
             if self.slash_commands_scope_key.as_deref() == Some(key.as_str()) {
                 return;
             }
             self.slash_commands_request_seq = self.slash_commands_request_seq.wrapping_add(1);
             let request_seq = self.slash_commands_request_seq;
             self.slash_commands_scope_key = Some(key.clone());
-            self.backend
-                .load_session_slash_commands(connection, request_seq, key, sid, provider);
+            self.backend.load_session_slash_commands(
+                connection,
+                request_seq,
+                key,
+                sid,
+                session_project_id,
+                provider,
+            );
         } else if let Some(pid) = self
             .draft_project_slot
             .lock()
@@ -14491,6 +14531,17 @@ impl DeskApp {
                         };
                         self.action_notice = Some((msg.to_string(), false));
                         if !target_sid.is_empty() {
+                            if let Some(parent_sid) =
+                                self.pm_work_tasks_state.parent_session_id.clone()
+                                && (parent_sid == target_sid
+                                    || self.pm_work_tasks_state.is_task_session(&target_sid))
+                            {
+                                let pid = self.pm_work_tasks_state.project_id.clone();
+                                let (c, p, seq) =
+                                    self.pm_work_tasks_state.begin_list_load(parent_sid, pid);
+                                self.backend
+                                    .load_pm_work_tasks(c, p, seq, self.display_lang);
+                            }
                             let _ = self
                                 .backend
                                 .ui_tx
@@ -14920,6 +14971,10 @@ impl DeskApp {
                         pane.set_slash_commands(commands, cx);
                     });
                 }
+            }
+            BackendMsg::RefreshSlashCommands => {
+                self.slash_commands_scope_key = None;
+                self.refresh_thread_slash_commands(cx);
             }
             BackendMsg::SideChatStarted {
                 parent_session_id,
@@ -16867,6 +16922,7 @@ impl DeskApp {
                             new_settled_turn_item,
                             should_refresh_history,
                             outcome_respond_settled,
+                            latest_plan_for_inbox,
                         ) = self.thread_pane.update(cx, |pane, cx| {
                             let same_pane_session =
                                 pane.session_id.as_deref() == Some(session_id.as_str());
@@ -16919,6 +16975,15 @@ impl DeskApp {
                                 &payload.items,
                                 &user_questions,
                             );
+                            let latest_plan_for_inbox = payload
+                                .items
+                                .iter()
+                                .rev()
+                                .find(|item| {
+                                    item.badge == "계획"
+                                        && !desk_protocol::is_empty_plan_body(&item.body)
+                                })
+                                .map(|item| item.body.clone());
                             pane.set_items(session_id.clone(), payload.items);
                             pane.sync_turn_rail(cx);
                             pane.set_has_pending_user_question(has_pending_user_question);
@@ -16944,7 +17009,11 @@ impl DeskApp {
                                 new_settled_turn_item,
                                 should_refresh_history,
                                 outcome_respond_settled,
+                                latest_plan_for_inbox,
                             )
+                        });
+                        self.inbox_pane.update(cx, |pane, _| {
+                            pane.set_session_plan_body(session_id.clone(), latest_plan_for_inbox);
                         });
                         if should_refresh_history {
                             self.backend
@@ -20774,11 +20843,13 @@ impl DeskApp {
             BackendMsg::OpenWorkflowModal { bot_id, workflow } => {
                 let host_mode = self.surface_state.host_mode.mode;
                 let estop_active = self.bots_pane.read(cx).estop_active();
+                let bot_skills = self.bots_pane.read(cx).pinned_skills_for_bot(&bot_id);
                 let caps = self.capabilities.clone();
                 self.show_workflow_modal = true;
                 self.pending_workflow_focus = true;
                 self.workflow_modal.update(cx, |modal, cx| {
                     modal.state.set_capabilities(caps);
+                    modal.state.set_available_skills(bot_skills);
                     modal
                         .state
                         .reset_for_bot(bot_id, workflow.as_ref(), host_mode, estop_active);
@@ -29974,6 +30045,18 @@ impl DeskApp {
         let app_filter = cx.entity();
         let app_open = cx.entity();
         let app_retry = cx.entity();
+        let app_continue = cx.entity();
+        let parent_sid_for_guard = self
+            .pm_work_tasks_state
+            .parent_session_id
+            .as_deref()
+            .unwrap_or_default();
+        let can_continue_team = !parent_sid_for_guard.is_empty()
+            && self.pm_work_tasks_state.can_mutate(
+                self.capabilities.as_ref(),
+                self.pm_work_task_action_guard(parent_sid_for_guard),
+                Some(parent_sid_for_guard),
+            );
         pm_work_tasks::render_pm_work_task_list_panel(
             &self.pm_work_tasks_state,
             self.active_session_id.as_deref(),
@@ -30015,6 +30098,21 @@ impl DeskApp {
                     self.pm_work_tasks_state.project_id.clone(),
                     cx,
                 )),
+                on_continue_team: Some(Arc::new(move |sid, _, cx| {
+                    app_continue.update(cx, |this, cx| {
+                        let guard = this.pm_work_task_action_guard(&sid);
+                        if !this.pm_work_tasks_state.can_mutate(
+                            this.capabilities.as_ref(),
+                            guard,
+                            Some(&sid),
+                        ) {
+                            return;
+                        }
+                        this.backend.resume_session_recovery(sid);
+                        cx.notify();
+                    });
+                })),
+                can_continue_team,
             },
         )
     }
@@ -30066,6 +30164,7 @@ impl DeskApp {
         }
         let has_content = self.pm_work_tasks_state.loading
             || self.pm_work_tasks_state.error.is_some()
+            || self.pm_work_tasks_state.has_pm_team_summary()
             || self
                 .pm_work_tasks_state
                 .list
@@ -31143,11 +31242,55 @@ impl DeskApp {
                             == Some(current_project.id.as_str());
                     if swarm_matches_project {
                         let swarm_guard = self.swarm_action_guard();
+                        let pm_scope_active = self.pm_work_tasks_state.parent_session_id.is_some()
+                            && self.pm_work_tasks_state.project_id.as_deref()
+                                == Some(current_project.id.as_str());
+                        let pm_guard_sid = self
+                            .active_session_id
+                            .as_deref()
+                            .or(self.pm_work_tasks_state.parent_session_id.as_deref())
+                            .unwrap_or_default();
+                        let pm_has_error = pm_scope_active
+                            && (self.pm_work_tasks_state.error_blocks_writes
+                                || self.pm_work_tasks_state.error.is_some());
+                        let pm_busy =
+                            pm_scope_active && self.pm_work_tasks_state.busy_task_id.is_some();
+                        let pm_can_mutate = if pm_scope_active {
+                            self.pm_work_tasks_state.can_mutate(
+                                self.capabilities.as_ref(),
+                                self.pm_work_task_action_guard(pm_guard_sid),
+                                self.active_session_id.as_deref(),
+                            )
+                        } else {
+                            !self.pm_work_tasks_state.device_read_only
+                                && self.surface_state.can_mutate()
+                        };
                         let swarm_can_mutate =
-                            self.swarm_batches_state.can_mutate(swarm_guard).is_ok();
-                        let swarm_presentations = self
+                            self.swarm_batches_state.can_mutate(swarm_guard).is_ok()
+                                && pm_can_mutate
+                                && !pm_has_error
+                                && !pm_busy;
+                        let mut swarm_presentations = self
                             .swarm_batches_state
                             .present_visible_batches(&self.swarm_inbox_snapshot, swarm_guard);
+                        swarm_batches::reconcile_presentations_with_work_tasks(
+                            &mut swarm_presentations,
+                            swarm_batches::WorkTasksReconcileInput {
+                                tasks: pm_scope_active
+                                    .then(|| {
+                                        self.pm_work_tasks_state
+                                            .list
+                                            .as_ref()
+                                            .map(|l| l.tasks.as_slice())
+                                    })
+                                    .flatten(),
+                                can_mutate: swarm_can_mutate,
+                                has_error: pm_has_error
+                                    || self.swarm_batches_state.load_error().is_some(),
+                                busy: pm_busy,
+                                lang: self.display_lang,
+                            },
+                        );
                         let rendered_batch_id = self
                             .swarm_batches_state
                             .selected_batch_id()
@@ -31260,6 +31403,72 @@ impl DeskApp {
                                 }),
                                 on_retry_selected: Arc::new(move |batch_id, refs, _, cx| {
                                     app_swarm_retry.update(cx, |this, cx| {
+                                        if this.pm_work_tasks_state.device_read_only
+                                            || this.pm_work_tasks_state.error_blocks_writes
+                                            || this.pm_work_tasks_state.error.is_some()
+                                            || this.pm_work_tasks_state.busy_task_id.is_some()
+                                        {
+                                            return;
+                                        }
+                                        if let Some(work_list) =
+                                            this.pm_work_tasks_state.list.as_ref()
+                                        {
+                                            let mut matched_tasks = Vec::new();
+                                            for r in &refs {
+                                                if let Some(task) = work_list.tasks.iter().find(
+                                                    |t| {
+                                                        t.batch_id == batch_id
+                                                            && t.slice_ref == *r
+                                                    },
+                                                ) {
+                                                    let status = task.effective_status();
+                                                    if !task.can_resume
+                                                        || matches!(
+                                                            status,
+                                                            desk_protocol::WorkTaskStatus::Done
+                                                                | desk_protocol::WorkTaskStatus::Running
+                                                        )
+                                                    {
+                                                        return;
+                                                    }
+                                                    matched_tasks.push(task.clone());
+                                                }
+                                            }
+                                            if refs.len() == 1
+                                                && let Some(matched_task) =
+                                                    matched_tasks.into_iter().next()
+                                            {
+                                                let task_sid = matched_task
+                                                    .session_id
+                                                    .as_deref()
+                                                    .or(this.active_session_id.as_deref())
+                                                    .unwrap_or_default();
+                                                let guard =
+                                                    this.pm_work_task_action_guard(task_sid);
+                                                if !this.pm_work_tasks_state.can_mutate(
+                                                    this.capabilities.as_ref(),
+                                                    guard,
+                                                    this.active_session_id.as_deref(),
+                                                ) {
+                                                    return;
+                                                }
+                                                if let Some((c, p, tid, mseq)) = this
+                                                    .pm_work_tasks_state
+                                                    .begin_mutation(&matched_task.id)
+                                                {
+                                                    this.backend.mutate_pm_work_task(
+                                                        c,
+                                                        p,
+                                                        tid,
+                                                        mseq,
+                                                        pm_work_tasks::PmWorkTaskMutationAction::Resume,
+                                                        this.display_lang,
+                                                    );
+                                                    cx.notify();
+                                                }
+                                                return;
+                                            }
+                                        }
                                         let guard = this.swarm_action_guard();
                                         if let Ok(req) = this.swarm_batches_state.begin_retry(
                                             &batch_id,
@@ -31347,6 +31556,7 @@ impl DeskApp {
                         let app_back = cx.entity();
                         let app_menu = cx.entity();
                         let app_mutate = cx.entity();
+                        let app_continue = cx.entity();
                         Some(pm_work_tasks::render_pm_work_task_back_bar(
                             pm_work_tasks::PmWorkTaskBackBarProps {
                                 task: task_item,
@@ -31403,6 +31613,20 @@ impl DeskApp {
                                         }
                                     });
                                 }),
+                                on_continue_team: Some(Arc::new(move |target_sid, _, cx| {
+                                    app_continue.update(cx, |this, cx| {
+                                        let guard = this.pm_work_task_action_guard(&target_sid);
+                                        if !this.pm_work_tasks_state.can_mutate(
+                                            this.capabilities.as_ref(),
+                                            guard,
+                                            Some(&target_sid),
+                                        ) {
+                                            return;
+                                        }
+                                        this.backend.resume_session_recovery(target_sid);
+                                        cx.notify();
+                                    });
+                                })),
                             },
                         ))
                     } else {
@@ -31502,7 +31726,7 @@ impl DeskApp {
                         && self.pm_work_tasks_state.parent_session_id.is_some()
                     {
                         let count = self.pm_work_tasks_state.filter_counts().0;
-                        if count > 0 {
+                        if count > 0 || self.pm_work_tasks_state.has_pm_team_summary() {
                             let app_sheet = cx.entity();
                             Some(pm_work_tasks::render_pm_work_task_mobile_pill(
                                 count,

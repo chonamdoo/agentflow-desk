@@ -117,11 +117,16 @@ pub struct ToolApprovals {
     latest_request: u64,
     verified: bool,
     read_only: bool,
+    session_plan_body: Option<String>,
 }
 
 impl ToolApprovals {
     pub fn set_shared_deciding(&mut self, shared: Arc<Mutex<HashSet<String>>>) {
         self.shared_deciding = shared;
+    }
+
+    pub fn set_session_plan_body(&mut self, plan: Option<String>) {
+        self.session_plan_body = plan.filter(|text| !desk_protocol::is_empty_plan_body(text));
     }
 
     pub fn sync(
@@ -296,7 +301,13 @@ impl ToolApprovals {
             .pending
             .iter()
             .find(|record| item_id_of(&record.approval_id) == item_id)?;
-        if approve && self.is_body_truncated(record) {
+        if approve
+            && (self.is_body_truncated(record)
+                || is_tool_approval_empty_plan_with_fallback(
+                    record,
+                    self.session_plan_body.as_deref(),
+                ))
+        {
             return None;
         }
         let record = record.clone();
@@ -410,11 +421,30 @@ impl ToolApprovals {
                 let expanded = self.expanded.contains(&record.approval_id);
                 let (item, preview_state) = view_of(record, read_only, expanded);
                 let has_hidden_bidi = has_hidden_bidi_chars(record, read_only);
+                let is_plan = is_plan_tool_approval_record(record);
+                let plan_body = if is_plan {
+                    desk_protocol::extract_plan_body_from_tool_input(&record.tool_input)
+                        .filter(|text| !desk_protocol::is_empty_plan_body(text))
+                        .or_else(|| self.session_plan_body.clone())
+                        .or_else(|| {
+                            desk_protocol::extract_plan_body_from_tool_input(&record.tool_input)
+                        })
+                } else {
+                    None
+                };
+                let is_empty_plan = is_tool_approval_empty_plan_with_fallback(
+                    record,
+                    self.session_plan_body.as_deref(),
+                );
+                let has_hidden_bidi = has_hidden_bidi
+                    || plan_body
+                        .as_deref()
+                        .is_some_and(desk_protocol::contains_visible_bidi_or_invisible);
                 let unblocked = blocked.is_none() && stop_reason.is_none();
                 ToolApprovalCard {
                     item,
                     expires_at: Some(record.expires_at.clone()),
-                    can_approve: unblocked && !preview_state.is_truncated(),
+                    can_approve: unblocked && !preview_state.is_truncated() && !is_empty_plan,
                     can_reject: blocked.is_none(),
                     notice: blocked
                         .or(stop_reason)
@@ -423,6 +453,9 @@ impl ToolApprovals {
                     preview_state,
                     show_truncated_notice: unblocked && preview_state.is_truncated(),
                     has_hidden_bidi,
+                    is_plan,
+                    is_empty_plan,
+                    plan_body,
                 }
             })
             .collect()
@@ -504,23 +537,68 @@ pub struct ToolApprovalCard {
     pub preview_state: BodyPreviewState,
     pub show_truncated_notice: bool,
     pub has_hidden_bidi: bool,
+    pub is_plan: bool,
+    pub is_empty_plan: bool,
+    pub plan_body: Option<String>,
 }
 
 impl ToolApprovalCard {
     pub fn from_inbox(item: InboxItemView, notice: Option<&'static str>) -> Self {
+        let is_plan = crate::thread_pane::is_plan_approval_item(&item);
+        let plan_body = is_plan.then(|| desk_protocol::extract_plan_body_from_text(&item.body));
+        let is_empty_plan = is_plan
+            && plan_body
+                .as_deref()
+                .is_none_or(desk_protocol::is_empty_plan_body);
         let has_hidden_bidi = desk_protocol::contains_visible_bidi_or_invisible(&item.title)
-            || desk_protocol::contains_visible_bidi_or_invisible(&item.body);
+            || desk_protocol::contains_visible_bidi_or_invisible(&item.body)
+            || plan_body
+                .as_deref()
+                .is_some_and(desk_protocol::contains_visible_bidi_or_invisible);
         Self {
             item,
             expires_at: None,
-            can_approve: notice.is_none(),
+            can_approve: notice.is_none() && !is_empty_plan,
             can_reject: notice.is_none(),
             notice,
             preview_state: BodyPreviewState::Full,
             show_truncated_notice: false,
             has_hidden_bidi,
+            is_plan,
+            is_empty_plan,
+            plan_body,
         }
     }
+}
+
+pub(crate) fn is_plan_tool_approval_record(record: &SessionToolApprovalRecord) -> bool {
+    let lower = record.tool_name.trim().to_ascii_lowercase();
+    lower == "exitplanmode"
+        || lower == "exit_plan_mode"
+        || lower.contains("exitplanmode")
+        || lower.contains("plan approval")
+        || lower.contains("계획 승인")
+        || lower.contains("계획 준비")
+}
+
+pub(crate) fn is_tool_approval_empty_plan_with_fallback(
+    record: &SessionToolApprovalRecord,
+    fallback_plan: Option<&str>,
+) -> bool {
+    if !is_plan_tool_approval_record(record) {
+        return false;
+    }
+    if let Some(body) = desk_protocol::extract_plan_body_from_tool_input(&record.tool_input)
+        && !desk_protocol::is_empty_plan_body(&body)
+    {
+        return false;
+    }
+    fallback_plan.is_none_or(desk_protocol::is_empty_plan_body)
+}
+
+#[cfg(test)]
+pub(crate) fn is_tool_approval_empty_plan(record: &SessionToolApprovalRecord) -> bool {
+    is_tool_approval_empty_plan_with_fallback(record, None)
 }
 
 pub(crate) fn time_left_ko(expires_at: &str, now_ms: i64) -> Option<String> {
@@ -532,12 +610,13 @@ pub(crate) fn time_left_ko(expires_at: &str, now_ms: i64) -> Option<String> {
     }
 }
 
-pub(crate) fn can_begin_inbox_tool_approval(
+pub(crate) fn can_begin_inbox_tool_approval_with_plans(
     records: &[SessionToolApprovalRecord],
     expanded_ids: &HashSet<String>,
     approval_id: &str,
     read_only: bool,
     approve: bool,
+    session_plans: &HashMap<String, String>,
 ) -> bool {
     let Some(record) = records
         .iter()
@@ -548,9 +627,32 @@ pub(crate) fn can_begin_inbox_tool_approval(
     if !approve {
         return true;
     }
+    let fallback_plan = session_plans.get(&record.session_id).map(String::as_str);
+    if is_tool_approval_empty_plan_with_fallback(record, fallback_plan) {
+        return false;
+    }
     !body_of(record, read_only, expanded_ids.contains(approval_id))
         .1
         .is_truncated()
+}
+
+#[cfg(test)]
+pub(crate) fn can_begin_inbox_tool_approval(
+    records: &[SessionToolApprovalRecord],
+    expanded_ids: &HashSet<String>,
+    approval_id: &str,
+    read_only: bool,
+    approve: bool,
+) -> bool {
+    let empty = HashMap::new();
+    can_begin_inbox_tool_approval_with_plans(
+        records,
+        expanded_ids,
+        approval_id,
+        read_only,
+        approve,
+        &empty,
+    )
 }
 
 pub fn is_tool_approval_item(item_id: &str) -> bool {

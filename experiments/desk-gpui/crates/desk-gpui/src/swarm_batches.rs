@@ -1010,7 +1010,13 @@ impl SwarmBatchesState {
             return Err("오래된 계획이에요. 최신 계획을 새로고침한 뒤 다시 시도해 주세요.");
         }
         if action == SwarmBatchDecisionAction::Approve
-            && (batch.slices.is_empty() || batch.slices.iter().any(|s| !s.has_non_empty_task()))
+            && (batch.slices.is_empty()
+                || batch.slices.iter().any(|s| {
+                    !s.has_non_empty_task()
+                        || s.task
+                            .as_deref()
+                            .is_some_and(desk_protocol::is_empty_plan_body)
+                }))
         {
             return Err("작업 설명이 비어 있는 조각이 있어 승인할 수 없어요.");
         }
@@ -1759,6 +1765,80 @@ fn resolve_visible_batches_decisions(
     }
 
     per_batch
+}
+
+pub struct WorkTasksReconcileInput<'a> {
+    pub tasks: Option<&'a [desk_protocol::WorkTaskItem]>,
+    pub can_mutate: bool,
+    pub has_error: bool,
+    pub busy: bool,
+    pub lang: crate::ui_components::nara::NaraDisplayLang,
+}
+
+pub fn reconcile_presentations_with_work_tasks(
+    batches: &mut [SwarmBatchPresentation],
+    input: WorkTasksReconcileInput<'_>,
+) {
+    let lock_all = input.has_error || !input.can_mutate || input.busy;
+    for batch in batches {
+        for slice in &mut batch.slices {
+            if let Some(task) = input.tasks.and_then(|tasks| {
+                tasks
+                    .iter()
+                    .find(|t| t.batch_id == batch.batch_id && t.slice_ref == slice.slice_ref)
+            }) {
+                let (label, tone) = crate::pm_work_tasks::status_meta(
+                    &task.status,
+                    task.reason.as_deref(),
+                    input.lang,
+                );
+                let glyph = match tone {
+                    StatusTone::Done | StatusTone::Merged => "✓",
+                    StatusTone::Failed => "✕",
+                    StatusTone::Running => "●",
+                    StatusTone::Needs => "▲",
+                    _ => "◌",
+                };
+                slice.badge = SwarmBadgePresentation { glyph, label, tone };
+                let known_status = matches!(
+                    task.status.as_str(),
+                    "not_started"
+                        | "waiting"
+                        | "running"
+                        | "needs_review"
+                        | "paused"
+                        | "failed"
+                        | "done"
+                );
+                slice.unknown_submission =
+                    !known_status || task.reason.as_deref() == Some("start_unknown");
+                let status = task.effective_status();
+                let locked_by_status = matches!(
+                    status,
+                    desk_protocol::WorkTaskStatus::Done | desk_protocol::WorkTaskStatus::Running
+                ) || (slice.unknown_submission && !task.can_resume);
+                slice.retryable = !lock_all && !locked_by_status && task.can_resume;
+            } else if lock_all {
+                slice.retryable = false;
+            }
+            if !slice.retryable {
+                slice.selected_for_retry = false;
+            }
+        }
+        batch.bulk_retry_refs = batch
+            .slices
+            .iter()
+            .filter(|s| s.retryable)
+            .map(|s| s.slice_ref.clone())
+            .collect();
+        batch.selected_retry_refs = batch
+            .slices
+            .iter()
+            .filter(|s| s.retryable && s.selected_for_retry)
+            .map(|s| s.slice_ref.clone())
+            .collect();
+        batch.unknown_count = batch.slices.iter().filter(|s| s.unknown_submission).count();
+    }
 }
 
 fn slice_badge(status: SwarmBatchSliceStatus, waiting_for_answer: bool) -> SwarmBadgePresentation {
@@ -3970,5 +4050,73 @@ mod tests {
         assert_eq!(refresh.1, g3);
         assert!(!state.has_in_flight());
         assert!(state.action_notice().is_some_and(|n| !n.is_error));
+
+        let mut presentations = state.present_visible_batches(&[], normal_guard());
+        assert_eq!(presentations.len(), 1);
+        assert!(presentations[0].slices[0].retryable);
+        let mk_task = |status: &str, reason: Option<&str>, can_resume: bool| {
+            serde_json::from_value::<desk_protocol::WorkTaskItem>(json!({
+                "id": "task-s1",
+                "ref": "s1",
+                "batchId": "plan-shared",
+                "title": "Slice 1",
+                "status": status,
+                "reason": reason,
+                "completion": "human_approval",
+                "provider": "claude",
+                "attempt": 1,
+                "canPause": false,
+                "canResume": can_resume
+            }))
+            .expect("work task")
+        };
+        for (status, reason, can_resume, can_mutate, has_error, expect_retry) in [
+            ("done", None, false, true, false, false),
+            ("running", None, false, true, false, false),
+            (
+                "unknown_state",
+                Some("start_unknown"),
+                false,
+                true,
+                false,
+                false,
+            ),
+            ("failed", Some("turn_failed"), true, false, false, false),
+            ("failed", Some("turn_failed"), true, true, true, false),
+            ("failed", Some("turn_failed"), true, true, false, true),
+        ] {
+            let mut copy = presentations.clone();
+            let tasks = vec![mk_task(status, reason, can_resume)];
+            reconcile_presentations_with_work_tasks(
+                &mut copy,
+                WorkTasksReconcileInput {
+                    tasks: Some(&tasks),
+                    can_mutate,
+                    has_error,
+                    busy: false,
+                    lang: NaraDisplayLang::Ko,
+                },
+            );
+            assert_eq!(
+                copy[0].slices[0].retryable, expect_retry,
+                "status={status} can_mutate={can_mutate} has_error={has_error}"
+            );
+            assert_eq!(
+                copy[0].bulk_retry_refs.contains(&"s1".to_string()),
+                expect_retry
+            );
+        }
+        reconcile_presentations_with_work_tasks(
+            &mut presentations,
+            WorkTasksReconcileInput {
+                tasks: None,
+                can_mutate: true,
+                has_error: true,
+                busy: false,
+                lang: NaraDisplayLang::Ko,
+            },
+        );
+        assert!(!presentations[0].slices[0].retryable);
+        assert!(presentations[0].bulk_retry_refs.is_empty());
     }
 }

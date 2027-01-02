@@ -470,6 +470,7 @@ pub enum BackendMsg {
         scope_key: String,
         result: Result<Vec<SlashCommand>, String>,
     },
+    RefreshSlashCommands,
     SideChatStarted {
         parent_session_id: String,
         created_child_session_id: Option<String>,
@@ -3536,6 +3537,34 @@ fn build_from_discovered(
 }
 
 pub(crate) fn build_new_session_start_request(submit: NewSessionSubmit) -> StartSessionRequest {
+    let parsed = crate::thread_pane::slash_commands::parse_composer_slash_skills(&submit.text);
+    let mut pinned_skills: Vec<String> = Vec::new();
+    for skill in submit
+        .pinned_skills
+        .into_iter()
+        .chain(parsed.skills.into_iter())
+    {
+        if pinned_skills.len() >= desk_protocol::MAX_PINNED_SKILLS {
+            break;
+        }
+        let trimmed = skill.trim();
+        if !trimmed.is_empty() && !pinned_skills.iter().any(|existing| existing == trimmed) {
+            pinned_skills.push(trimmed.to_string());
+        }
+    }
+    let prompt_text = if !pinned_skills.is_empty() {
+        let stripped = crate::thread_pane::slash_commands::strip_admitted_slash_skills(
+            &submit.text,
+            &pinned_skills,
+        );
+        if stripped.trim().is_empty() {
+            submit.text
+        } else {
+            stripped
+        }
+    } else {
+        submit.text
+    };
     StartSessionRequest {
         project_id: submit.project_id,
         provider: submit.provider,
@@ -3546,11 +3575,12 @@ pub(crate) fn build_new_session_start_request(submit: NewSessionSubmit) -> Start
         autonomy: submit.autonomy,
         purpose: None,
         title: None,
-        text: Some(submit.text),
+        text: Some(prompt_text),
         attachments: submit.attachments,
         create_worktree: None,
         work_key: submit.work_key,
         issue: submit.issue,
+        pinned_skills,
     }
 }
 
@@ -5888,6 +5918,7 @@ impl BackendController {
         request_seq: u64,
         scope_key: String,
         session_id: String,
+        project_id: Option<String>,
         provider: Option<String>,
     ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
@@ -5901,10 +5932,27 @@ impl BackendController {
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let result = client
-                .list_session_slash_commands(&session_id, provider.as_deref())
-                .await
-                .map_err(|err| err.to_string());
+            let result = if let Some(pid) = project_id.as_deref() {
+                let (cmds_res, skills_res, global_res) = tokio::join!(
+                    client.list_session_slash_commands(&session_id, provider.as_deref()),
+                    client.get_agent_config_skills(Some(pid)),
+                    client.list_global_slash_commands(provider.as_deref()),
+                );
+                cmds_res
+                    .map(|cmds| {
+                        crate::thread_pane::slash_commands::filter_slash_commands_by_project_trust(
+                            cmds,
+                            skills_res.ok().as_ref(),
+                            global_res.ok().as_deref(),
+                        )
+                    })
+                    .map_err(|err| err.to_string())
+            } else {
+                client
+                    .list_session_slash_commands(&session_id, provider.as_deref())
+                    .await
+                    .map_err(|err| err.to_string())
+            };
             let _ = tx
                 .send(BackendMsg::SlashCommandsLoaded {
                     connection,
@@ -5935,9 +5983,19 @@ impl BackendController {
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let result = client
-                .list_project_slash_commands(&project_id, provider.as_deref())
-                .await
+            let (cmds_res, skills_res, global_res) = tokio::join!(
+                client.list_project_slash_commands(&project_id, provider.as_deref()),
+                client.get_agent_config_skills(Some(&project_id)),
+                client.list_global_slash_commands(provider.as_deref()),
+            );
+            let result = cmds_res
+                .map(|cmds| {
+                    crate::thread_pane::slash_commands::filter_slash_commands_by_project_trust(
+                        cmds,
+                        skills_res.ok().as_ref(),
+                        global_res.ok().as_deref(),
+                    )
+                })
                 .map_err(|err| err.to_string());
             let _ = tx
                 .send(BackendMsg::SlashCommandsLoaded {
@@ -5989,6 +6047,21 @@ impl BackendController {
             let _ = self.ui_tx.try_send(BackendMsg::InboxActionResult {
                 item_id,
                 result: Err("자동 검증으로 관리되는 항목은 읽기 전용입니다.".to_string()),
+            });
+            return;
+        }
+        if approve
+            && crate::thread_pane::is_plan_approval_item(&item)
+            && desk_protocol::is_empty_plan_body(&desk_protocol::extract_plan_body_from_text(
+                &item.body,
+            ))
+        {
+            let _ = self.ui_tx.try_send(BackendMsg::InboxActionResult {
+                item_id,
+                result: Err(
+                    "빈 계획은 승인할 수 없어요. 계획 내용이 채워진 뒤 다시 확인해 주세요."
+                        .to_string(),
+                ),
             });
             return;
         }
@@ -6078,6 +6151,53 @@ impl BackendController {
             } else {
                 client
                     .resolve_inbox_item(&item.id, serde_json::json!({ "approved": approve }))
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            };
+            refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+            let _ = tx
+                .send(BackendMsg::InboxActionResult {
+                    item_id,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn cancel_inbox_approval(&self, item: InboxItemView) {
+        let item_id = item.id.clone();
+        if item.is_af_managed() {
+            let _ = self.ui_tx.try_send(BackendMsg::InboxActionResult {
+                item_id,
+                result: Err("자동 검증으로 관리되는 항목은 읽기 전용입니다.".to_string()),
+            });
+            return;
+        }
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::InboxActionResult {
+                item_id,
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let res = if let (Some(sid), Some(req_id)) = (&item.session_id, &item.request_id) {
+                client
+                    .respond_session_request(sid, req_id, RuntimeResponse::Cancel)
+                    .await
+                    .map_err(|e| e.to_string())
+            } else {
+                client
+                    .resolve_inbox_item(
+                        &item.id,
+                        serde_json::json!({
+                            "approved": false,
+                            "decision": "cancel",
+                        }),
+                    )
                     .await
                     .map(|_| ())
                     .map_err(|e| e.to_string())
@@ -24304,6 +24424,35 @@ Idle: 2
         assert_eq!(linked_req.work_key.as_deref(), Some("issue:42"));
         assert_eq!(linked_req.issue, linked_submit.issue);
 
+        let mut conflict_retry_submit = linked_submit.clone();
+        conflict_retry_submit.text =
+            "/skill:alpha-check /skill:beta-guide\n    fn check() {\n        let a  =  1;\n    }"
+                .to_string();
+        conflict_retry_submit.pinned_skills =
+            vec!["alpha-check".to_string(), "beta-guide".to_string()];
+        let first_attempt = build_new_session_start_request(conflict_retry_submit.clone());
+        assert_eq!(
+            first_attempt.pinned_skills,
+            vec!["alpha-check".to_string(), "beta-guide".to_string()]
+        );
+        assert_eq!(
+            first_attempt.text.as_deref(),
+            Some("    fn check() {\n        let a  =  1;\n    }")
+        );
+        let mut retry_without_work_key = conflict_retry_submit;
+        retry_without_work_key.work_key = None;
+        retry_without_work_key.text = first_attempt.text.clone().unwrap_or_default();
+        let retried_req = build_new_session_start_request(retry_without_work_key);
+        assert_eq!(retried_req.work_key, None);
+        assert_eq!(
+            retried_req.pinned_skills,
+            vec!["alpha-check".to_string(), "beta-guide".to_string()]
+        );
+        assert_eq!(
+            retried_req.text.as_deref(),
+            Some("    fn check() {\n        let a  =  1;\n    }")
+        );
+
         let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
         let requests: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
         let req_log = Arc::clone(&requests);
@@ -26780,6 +26929,7 @@ Idle: 2
             work_key: None,
             issue: None,
             autonomy: None,
+            pinned_skills: Vec::new(),
         });
 
         let msg = rx.try_recv().expect("session error message");

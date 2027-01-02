@@ -689,6 +689,7 @@ fn inbox_item_and_start_session_contracts_serialize_and_parse_resiliently() {
         create_worktree: Some(true),
         work_key: None,
         issue: None,
+        pinned_skills: Vec::new(),
     };
     assert_eq!(
         serde_json::to_value(&req).unwrap(),
@@ -700,6 +701,56 @@ fn inbox_item_and_start_session_contracts_serialize_and_parse_resiliently() {
             "input": { "text": "Run cargo test", "attachments": [] },
             "workspace": { "mode": "worktree" }
         })
+    );
+
+    let pinned_req = StartSessionRequest {
+        project_id: Some("proj-1".to_string()),
+        pinned_skills: vec![
+            "alpha-check".to_string(),
+            "beta-guide".to_string(),
+            "alpha-check".to_string(),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        serde_json::to_value(&pinned_req).unwrap(),
+        json!({
+            "projectId": "proj-1",
+            "workspace": {},
+            "startMeta": { "pinnedSkills": ["alpha-check", "beta-guide"] }
+        })
+    );
+    let capped_req = StartSessionRequest {
+        project_id: Some("proj-1".to_string()),
+        pinned_skills: (1..=30).map(|i| format!("skill-{i:02}")).collect(),
+        ..Default::default()
+    };
+    let capped_val = serde_json::to_value(&capped_req).unwrap();
+    let capped_arr = capped_val["startMeta"]["pinnedSkills"]
+        .as_array()
+        .expect("pinnedSkills array");
+    assert_eq!(capped_arr.len(), desk_protocol::MAX_PINNED_SKILLS);
+    assert_eq!(capped_arr[0], "skill-01");
+    assert_eq!(capped_arr[23], "skill-24");
+
+    assert!(desk_protocol::is_empty_plan_body(""));
+    assert!(desk_protocol::is_empty_plan_body("  {} "));
+    assert!(desk_protocol::is_empty_plan_body("```json\n{}\n```"));
+    assert!(desk_protocol::is_empty_plan_body("\u{200B}\u{202E}"));
+    assert!(desk_protocol::is_empty_plan_body("{\"plan\": \"   \"}"));
+    assert!(!desk_protocol::is_empty_plan_body(
+        "1. Step one\u{202E}hidden"
+    ));
+    assert!(!desk_protocol::is_empty_plan_body(
+        "{\"plan\": \"1. Step one\"}"
+    ));
+    assert_eq!(
+        desk_protocol::extract_plan_body_from_tool_input(&json!({ "plan": "1. Do X\u{202E}" })),
+        Some("1. Do X\u{202E}".to_string())
+    );
+    assert_eq!(
+        desk_protocol::extract_plan_body_from_text("{\"plan\": \"1. Real plan\"}"),
+        "1. Real plan"
     );
 
     let linked_req = StartSessionRequest {

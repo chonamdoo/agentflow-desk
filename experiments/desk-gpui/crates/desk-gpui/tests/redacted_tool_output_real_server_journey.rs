@@ -395,6 +395,7 @@ pub fn run() {
             create_worktree: None,
             work_key: None,
             issue: None,
+            pinned_skills: Vec::new(),
         };
         let started = client.start_session(&req).await.expect("start_session");
         let sid = match started {

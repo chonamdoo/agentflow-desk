@@ -2,7 +2,10 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
-use desk_protocol::{SlashCommand, SlashCommandKind};
+use desk_protocol::{
+    AgentConfigSkillsResponse, MAX_PINNED_SKILLS, ProjectSkillTrustCatalog, SlashCommand,
+    SlashCommandKind,
+};
 use gpui::{
     AnyElement, App, Bounds, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Pixels, StatefulInteractiveElement, Styled, Window, anchored, deferred, div, px,
@@ -114,21 +117,277 @@ pub fn is_compact_draft(text: &str) -> bool {
     token.eq_ignore_ascii_case("compact")
 }
 
-/// Extracts a `/` command query when the caret is inside a leading `/command` token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedComposerSlashSkills {
+    pub skills: Vec<String>,
+    pub stripped_text: String,
+    pub has_multiple_slash_skills: bool,
+    pub has_overflow_slash_skills: bool,
+}
+
+fn valid_composer_skill_slug(raw: &str) -> Option<&str> {
+    let rest = raw.strip_prefix('/')?;
+    if rest.len() <= 6 || !rest[..6].eq_ignore_ascii_case("skill:") {
+        return None;
+    }
+    let slug = &rest[6..];
+    if slug.is_empty()
+        || slug.len() > 64
+        || !slug
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+    {
+        return None;
+    }
+    Some(slug)
+}
+
+fn scan_whitespace_tokens(text: &str) -> Vec<(usize, usize)> {
+    let mut tokens = Vec::new();
+    let mut start: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(s) = start.take() {
+                tokens.push((s, idx));
+            }
+        } else if start.is_none() {
+            start = Some(idx);
+        }
+    }
+    if let Some(s) = start {
+        tokens.push((s, text.len()));
+    }
+    tokens
+}
+
+fn remove_token_spans_preserving_whitespace(text: &str, spans: &[Range<usize>]) -> String {
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for span in spans {
+        if span.start < cursor || span.end > text.len() {
+            continue;
+        }
+        out.push_str(&text[cursor..span.start]);
+        let mut next_cursor = span.end;
+        let out_at_line_start = out.is_empty() || out.ends_with('\n');
+        let line_prefix_only_hspace = {
+            let line_start = out.rfind('\n').map_or(0, |idx| idx + 1);
+            out[line_start..].bytes().all(|b| b == b' ' || b == b'\t')
+        };
+        let rest = &text[next_cursor..];
+        let rest_starts_hspace = rest.starts_with(' ') || rest.starts_with('\t');
+        let rest_starts_newline = rest.starts_with('\n') || rest.starts_with("\r\n");
+        let rest_is_empty = rest.is_empty();
+        if out_at_line_start {
+            if rest_starts_hspace {
+                next_cursor += 1;
+            } else if rest.starts_with("\r\n") {
+                next_cursor += 2;
+            } else if rest.starts_with('\n') {
+                next_cursor += 1;
+            }
+        } else if line_prefix_only_hspace && (rest_starts_newline || rest_is_empty) {
+            let line_start = out.rfind('\n').map_or(0, |idx| idx + 1);
+            out.truncate(line_start);
+            if rest.starts_with("\r\n") {
+                next_cursor += 2;
+            } else if rest.starts_with('\n') {
+                next_cursor += 1;
+            }
+        } else if (out.ends_with(' ') || out.ends_with('\t')) && rest_starts_hspace {
+            next_cursor += 1;
+        } else if (out.ends_with(' ') || out.ends_with('\t'))
+            && (rest_starts_newline || rest_is_empty)
+        {
+            out.pop();
+        } else if rest_starts_hspace && line_prefix_only_hspace {
+            next_cursor += 1;
+        }
+        cursor = next_cursor;
+    }
+    if cursor < text.len() {
+        out.push_str(&text[cursor..]);
+    }
+    out
+}
+
+pub fn strip_admitted_slash_skills(text: &str, admitted_skills: &[String]) -> String {
+    if admitted_skills.is_empty() {
+        return text.to_string();
+    }
+    let admitted: HashSet<&str> = admitted_skills
+        .iter()
+        .take(MAX_PINNED_SKILLS)
+        .map(String::as_str)
+        .collect();
+    let spans: Vec<Range<usize>> = scan_whitespace_tokens(text)
+        .into_iter()
+        .filter_map(|(start, end)| {
+            let slug = valid_composer_skill_slug(&text[start..end])?;
+            admitted.contains(slug).then_some(start..end)
+        })
+        .collect();
+    remove_token_spans_preserving_whitespace(text, &spans)
+}
+
+pub fn parse_composer_slash_skills(text: &str) -> ParsedComposerSlashSkills {
+    let mut skills: Vec<String> = Vec::new();
+    let mut admitted: HashSet<String> = HashSet::new();
+    let mut remove_spans: Vec<Range<usize>> = Vec::new();
+    let mut token_count = 0usize;
+    let mut has_overflow_slash_skills = false;
+    for (start, end) in scan_whitespace_tokens(text) {
+        let Some(slug) = valid_composer_skill_slug(&text[start..end]) else {
+            continue;
+        };
+        token_count += 1;
+        if admitted.contains(slug) {
+            remove_spans.push(start..end);
+        } else if skills.len() < MAX_PINNED_SKILLS {
+            admitted.insert(slug.to_string());
+            skills.push(slug.to_string());
+            remove_spans.push(start..end);
+        } else {
+            has_overflow_slash_skills = true;
+        }
+    }
+    let stripped_text = remove_token_spans_preserving_whitespace(text, &remove_spans);
+    ParsedComposerSlashSkills {
+        skills,
+        stripped_text,
+        has_multiple_slash_skills: token_count >= 2,
+        has_overflow_slash_skills,
+    }
+}
+
+pub fn project_trust_has_fail_closed_issue(trust: &ProjectSkillTrustCatalog) -> bool {
+    trust.version.is_none()
+        || trust
+            .issues
+            .iter()
+            .any(|issue| matches!(issue.code.as_str(), "directory_limit" | "unavailable"))
+}
+
+pub fn filter_slash_commands_by_project_trust(
+    project_commands: Vec<SlashCommand>,
+    skills_resp: Option<&AgentConfigSkillsResponse>,
+    global_commands: Option<&[SlashCommand]>,
+) -> Vec<SlashCommand> {
+    let global_skill_names: Option<HashSet<String>> = global_commands.map(|cmds| {
+        cmds.iter()
+            .filter(|cmd| cmd.kind == SlashCommandKind::Skill)
+            .map(|cmd| cmd.name.trim().to_ascii_lowercase())
+            .collect()
+    });
+    let Some(resp) = skills_resp else {
+        return project_commands
+            .into_iter()
+            .filter(|cmd| {
+                cmd.kind != SlashCommandKind::Skill
+                    || global_skill_names.as_ref().is_some_and(|allowed| {
+                        allowed.contains(&cmd.name.trim().to_ascii_lowercase())
+                    })
+            })
+            .collect();
+    };
+    let mut non_project_skill_names: HashSet<String> = global_skill_names.unwrap_or_default();
+    let mut known_project_skill_names: HashSet<String> = HashSet::new();
+    for sk in resp.all_skills() {
+        let key = sk.name.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        if sk.scope.trim().eq_ignore_ascii_case("project") {
+            known_project_skill_names.insert(key);
+        } else {
+            non_project_skill_names.insert(key);
+        }
+    }
+    let Some(trust) = resp.project_trust.as_ref() else {
+        return project_commands
+            .into_iter()
+            .filter(|cmd| {
+                if cmd.kind != SlashCommandKind::Skill {
+                    return true;
+                }
+                let key = cmd.name.trim().to_ascii_lowercase();
+                non_project_skill_names.contains(&key) && !known_project_skill_names.contains(&key)
+            })
+            .collect();
+    };
+    for candidate in &trust.candidates {
+        known_project_skill_names.insert(candidate.approval.slug.trim().to_ascii_lowercase());
+    }
+    for saved in &trust.saved {
+        known_project_skill_names.insert(saved.slug.trim().to_ascii_lowercase());
+    }
+    let fail_closed = project_trust_has_fail_closed_issue(trust);
+    let approved_project_slugs: HashSet<String> = if fail_closed {
+        HashSet::new()
+    } else {
+        trust
+            .candidates
+            .iter()
+            .filter(|candidate| {
+                candidate.approved && trust.saved.iter().any(|saved| saved == &candidate.approval)
+            })
+            .map(|candidate| candidate.approval.slug.trim().to_ascii_lowercase())
+            .collect()
+    };
+    project_commands
+        .into_iter()
+        .filter(|cmd| {
+            if cmd.kind != SlashCommandKind::Skill {
+                return true;
+            }
+            let key = cmd.name.trim().to_ascii_lowercase();
+            if approved_project_slugs.contains(&key) {
+                return true;
+            }
+            non_project_skill_names.contains(&key) && !known_project_skill_names.contains(&key)
+        })
+        .collect()
+}
+
 pub fn extract_slash_command_query(
     text: &str,
     cursor_byte: usize,
 ) -> Option<(Range<usize>, String)> {
     let cursor = floor_char_boundary(text, cursor_byte);
     let before = &text[..cursor];
-    let after_slash = before.strip_prefix('/')?;
+    if let Some(after_slash) = before.strip_prefix('/') {
+        if after_slash
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | ':' | '.' | '-'))
+        {
+            return Some((0..cursor, after_slash.to_string()));
+        }
+    }
+    let last_ws = before
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_whitespace())
+        .map(|(idx, ch)| idx + ch.len_utf8())?;
+    let prefix = before[..last_ws].trim();
+    if prefix.is_empty()
+        || !prefix
+            .split_whitespace()
+            .all(|tok| tok.len() > 7 && tok[..7].eq_ignore_ascii_case("/skill:"))
+    {
+        return None;
+    }
+    let active = &before[last_ws..];
+    let after_slash = active.strip_prefix('/')?;
     if !after_slash
         .chars()
         .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | ':' | '.' | '-'))
     {
         return None;
     }
-    Some((0..cursor, after_slash.to_string()))
+    Some((last_ws..cursor, after_slash.to_string()))
 }
 
 /// Replaces the `/` trigger range with the chosen command or skill token plus a trailing space.
@@ -615,5 +874,184 @@ mod tests {
         let (applied, cursor) = apply_slash_command("/skill:re", 0..9, &skill_only[0].insert);
         assert_eq!(applied, "/skill:react-best-practices ");
         assert_eq!(cursor, applied.len());
+
+        let multi = "/skill:alpha-check /skill:be";
+        assert_eq!(
+            extract_slash_command_query(multi, multi.len()),
+            Some((19..multi.len(), "skill:be".to_string()))
+        );
+        let parsed_multi = parse_composer_slash_skills(
+            "/skill:alpha-check /skill:beta-guide /skill:alpha-check 요약해 줘",
+        );
+        assert!(parsed_multi.has_multiple_slash_skills);
+        assert!(!parsed_multi.has_overflow_slash_skills);
+        assert_eq!(
+            parsed_multi.skills,
+            vec!["alpha-check".to_string(), "beta-guide".to_string()]
+        );
+        assert_eq!(parsed_multi.stripped_text, "요약해 줘");
+
+        let indented_prompt =
+            "/skill:alpha-check /skill:beta-guide\n    fn main() {\n        let x  =  1;\n    }";
+        let parsed_indented = parse_composer_slash_skills(indented_prompt);
+        assert_eq!(
+            parsed_indented.stripped_text,
+            "    fn main() {\n        let x  =  1;\n    }"
+        );
+        let inline_spaced = "check   this /skill:alpha-check and   that";
+        assert_eq!(
+            parse_composer_slash_skills(inline_spaced).stripped_text,
+            "check   this and   that"
+        );
+        let mut overflow_parts: Vec<String> =
+            (1..=25).map(|i| format!("/skill:skill-{i:02}")).collect();
+        overflow_parts.push("keep  spacing".to_string());
+        let overflow_parsed = parse_composer_slash_skills(&overflow_parts.join(" "));
+        assert_eq!(overflow_parsed.skills.len(), 24);
+        assert!(overflow_parsed.has_overflow_slash_skills);
+        assert_eq!(
+            overflow_parsed.stripped_text,
+            "/skill:skill-25 keep  spacing"
+        );
+        assert_eq!(
+            strip_admitted_slash_skills(indented_prompt, &parsed_indented.skills),
+            "    fn main() {\n        let x  =  1;\n    }"
+        );
+
+        let proj_cmds = vec![
+            SlashCommand {
+                name: "approved-local".to_string(),
+                description: "ok".to_string(),
+                kind: SlashCommandKind::Skill,
+                provider: None,
+                argument_hint: None,
+            },
+            SlashCommand {
+                name: "unapproved-local".to_string(),
+                description: "blocked".to_string(),
+                kind: SlashCommandKind::Skill,
+                provider: None,
+                argument_hint: None,
+            },
+            SlashCommand {
+                name: "changed-local".to_string(),
+                description: "reapproval".to_string(),
+                kind: SlashCommandKind::Skill,
+                provider: None,
+                argument_hint: None,
+            },
+            SlashCommand {
+                name: "user-global".to_string(),
+                description: "global".to_string(),
+                kind: SlashCommandKind::Skill,
+                provider: None,
+                argument_hint: None,
+            },
+        ];
+        let global_cmds = vec![SlashCommand {
+            name: "user-global".to_string(),
+            description: "global".to_string(),
+            kind: SlashCommandKind::Skill,
+            provider: None,
+            argument_hint: None,
+        }];
+        let failed_load =
+            filter_slash_commands_by_project_trust(proj_cmds.clone(), None, Some(&global_cmds));
+        assert_eq!(
+            failed_load
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["user-global"]
+        );
+        let dir_limit_resp = AgentConfigSkillsResponse {
+            items: Vec::new(),
+            skills: Vec::new(),
+            project_trust: Some(ProjectSkillTrustCatalog {
+                candidates: Vec::new(),
+                saved: Vec::new(),
+                limit: 24,
+                version: Some(1),
+                issues: vec![desk_protocol::ProjectSkillCatalogIssue {
+                    code: "directory_limit".to_string(),
+                    source: Some(".agent-flow/skills".to_string()),
+                    limit: Some(128),
+                }],
+            }),
+        };
+        let dir_limit_filtered = filter_slash_commands_by_project_trust(
+            proj_cmds.clone(),
+            Some(&dir_limit_resp),
+            Some(&global_cmds),
+        );
+        assert_eq!(
+            dir_limit_filtered
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["user-global"]
+        );
+        let approved_entry = desk_protocol::ProjectSkillApproval {
+            slug: "approved-local".to_string(),
+            source: ".agent-flow/skills".to_string(),
+            sha256: format!("sha256:{}", "a".repeat(64)),
+            scope: "b".repeat(64),
+        };
+        let changed_old = desk_protocol::ProjectSkillApproval {
+            slug: "changed-local".to_string(),
+            source: ".agent-flow/skills".to_string(),
+            sha256: format!("sha256:{}", "c".repeat(64)),
+            scope: "b".repeat(64),
+        };
+        let changed_new = desk_protocol::ProjectSkillApproval {
+            slug: "changed-local".to_string(),
+            source: ".agent-flow/skills".to_string(),
+            sha256: format!("sha256:{}", "d".repeat(64)),
+            scope: "b".repeat(64),
+        };
+        let valid_resp = AgentConfigSkillsResponse {
+            items: Vec::new(),
+            skills: Vec::new(),
+            project_trust: Some(ProjectSkillTrustCatalog {
+                candidates: vec![
+                    desk_protocol::ProjectSkillCandidate {
+                        approval: approved_entry.clone(),
+                        description: "ok".to_string(),
+                        approved: true,
+                    },
+                    desk_protocol::ProjectSkillCandidate {
+                        approval: changed_new,
+                        description: "changed".to_string(),
+                        approved: false,
+                    },
+                    desk_protocol::ProjectSkillCandidate {
+                        approval: desk_protocol::ProjectSkillApproval {
+                            slug: "unapproved-local".to_string(),
+                            source: ".agent-flow/skills".to_string(),
+                            sha256: format!("sha256:{}", "e".repeat(64)),
+                            scope: "b".repeat(64),
+                        },
+                        description: "no".to_string(),
+                        approved: false,
+                    },
+                ],
+                saved: vec![approved_entry, changed_old],
+                limit: 24,
+                version: Some(2),
+                issues: Vec::new(),
+            }),
+        };
+        let valid_filtered = filter_slash_commands_by_project_trust(
+            proj_cmds,
+            Some(&valid_resp),
+            Some(&global_cmds),
+        );
+        assert_eq!(
+            valid_filtered
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["approved-local", "user-global"]
+        );
     }
 }

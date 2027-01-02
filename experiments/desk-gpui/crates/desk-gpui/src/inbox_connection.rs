@@ -264,8 +264,34 @@ impl InboxPane {
         if self.actions_blocked() || self.is_item_busy(&item.id) {
             return false;
         }
+        if approve && self.is_empty_plan_for(item) {
+            return false;
+        }
         self.busy_item_id = Some(item.id.clone());
-        (self.on_decide)(item.clone(), approve);
+        let mut outbound = item.clone();
+        if approve
+            && crate::thread_pane::is_plan_approval_item(item)
+            && desk_protocol::is_empty_plan_body(&desk_protocol::extract_plan_body_from_text(
+                &item.body,
+            ))
+            && let Some(resolved) = self.effective_plan_body_for(item)
+        {
+            outbound.body = resolved;
+        }
+        (self.on_decide)(outbound, approve);
+        true
+    }
+
+    pub fn cancel(&mut self, item: &InboxItemView) -> bool {
+        if self.actions_blocked() || self.is_item_busy(&item.id) {
+            return false;
+        }
+        self.busy_item_id = Some(item.id.clone());
+        if let Some(cb) = &self.on_cancel {
+            cb(item.clone());
+        } else {
+            (self.on_decide)(item.clone(), false);
+        }
         true
     }
 

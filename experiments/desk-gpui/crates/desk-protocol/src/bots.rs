@@ -927,6 +927,15 @@ pub struct BotUsageSummary {
 /// Pinned skill summary returned by `GET /api/bots/:id/skills` (`Bot G-4`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BotSkillWithdrawn {
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BotSkillItem {
     #[serde(default)]
     pub bot_id: String,
@@ -949,6 +958,8 @@ pub struct BotSkillItem {
     pub triggers: Vec<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub allowed_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn: Option<BotSkillWithdrawn>,
 }
 
 /// Request payload for `POST /api/bots/:id/skills/import` (`Bot G-4`).
@@ -4475,6 +4486,28 @@ mod tests {
         assert_eq!(skill.skill_id, "tone-helper");
         assert_eq!(skill.origin, "zip");
         assert_eq!(skill.triggers, vec!["release".to_string()]);
+        assert!(skill.withdrawn.is_none());
+
+        let withdrawn_json = serde_json::json!({
+            "botId": "bot-1",
+            "skillId": "grilling",
+            "name": "Grilling",
+            "description": "Old review skill",
+            "version": "1.0.0",
+            "origin": "reviewed_release",
+            "treeSha256": "def456",
+            "instructionsBytes": 120,
+            "pinnedAt": 1700000001,
+            "withdrawn": {
+                "reason": "replaced by integrated review policy",
+                "replacement": "code-review-v2"
+            }
+        });
+        let withdrawn_skill: BotSkillItem =
+            serde_json::from_value(withdrawn_json).expect("decode withdrawn skill");
+        let withdrawn = withdrawn_skill.withdrawn.expect("withdrawn metadata");
+        assert_eq!(withdrawn.reason, "replaced by integrated review policy");
+        assert_eq!(withdrawn.replacement.as_deref(), Some("code-review-v2"));
 
         let import_req = ImportBotSkillZipRequest {
             zip_base64: "UEsFBg==".to_string(),

@@ -780,4 +780,46 @@ fn inbox_approval_card_is_blocked_when_offline_notice_is_set() {
     let offline = ToolApprovalCard::from_inbox(view, Some(OFFLINE));
     assert!(!offline.can_approve && !offline.can_reject);
     assert_eq!(offline.notice, Some(OFFLINE));
+
+    let mut valid_plan = record("plan-ok", "pending");
+    valid_plan.tool_name = "ExitPlanMode".to_string();
+    valid_plan.tool_input = json!({ "plan": "1. Fix bug\u{202E}hidden\n2. Run tests" });
+    valid_plan.execution_cwd = Some("/repo".to_string());
+    let plan_approvals = opened(vec![valid_plan.clone()]);
+    let plan_card = only_card(&plan_approvals);
+    assert!(plan_card.is_plan);
+    assert!(!plan_card.is_empty_plan);
+    assert!(plan_card.can_approve);
+    assert!(plan_card.has_hidden_bidi);
+    assert!(plan_card.item.body.contains("<U+202E>"));
+    assert!(plan_card.item.body.contains("1. Fix bug"));
+
+    let mut empty_plan_with_cwd = record("plan-empty", "pending");
+    empty_plan_with_cwd.tool_name = "ExitPlanMode".to_string();
+    empty_plan_with_cwd.tool_input = json!({});
+    empty_plan_with_cwd.execution_cwd = Some("/repo".to_string());
+    let mut empty_approvals = opened(vec![empty_plan_with_cwd.clone()]);
+    let empty_card = only_card(&empty_approvals);
+    assert!(empty_card.is_plan);
+    assert!(empty_card.is_empty_plan);
+    assert!(!empty_card.can_approve);
+    assert!(empty_approvals.begin(&item("plan-empty"), true).is_none());
+    assert!(!can_begin_inbox_tool_approval(
+        &[empty_plan_with_cwd],
+        &HashSet::new(),
+        "plan-empty",
+        false,
+        true
+    ));
+
+    let mut bidi_only_plan = record("plan-bidi-only", "pending");
+    bidi_only_plan.tool_name = "ExitPlanMode".to_string();
+    bidi_only_plan.tool_input = json!({ "plan": "\u{202E}" });
+    let bidi_only_approvals = opened(vec![bidi_only_plan]);
+    let bidi_only_card = only_card(&bidi_only_approvals);
+    assert!(bidi_only_card.is_plan);
+    assert!(bidi_only_card.is_empty_plan);
+    assert!(!bidi_only_card.can_approve);
+    assert!(bidi_only_card.has_hidden_bidi);
+    assert!(bidi_only_card.item.body.contains("<U+202E>"));
 }
