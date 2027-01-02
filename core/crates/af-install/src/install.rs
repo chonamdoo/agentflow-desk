@@ -2956,12 +2956,12 @@ mod tests {
         out
     }
 
-    /// A crash before each durable mutation, first install and upgrade:
-    /// the next install (by a different origin) resumes and converges.
     const ORIGIN_A: &[u8] = b"#!/bin/sh\n# origin-A\n";
     const ORIGIN_B: &[u8] = b"#!/bin/sh\n# origin-B\n";
     const ORIGIN_C: &[u8] = b"#!/bin/sh\n# origin-C\n";
 
+    /// A crash before each durable mutation, first install and upgrade:
+    /// the next install (by a different origin) resumes and converges.
     #[test]
     fn every_crash_point_resumes_on_the_next_install() {
         let reference = repo("reference");

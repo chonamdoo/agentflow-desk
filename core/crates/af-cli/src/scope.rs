@@ -1787,13 +1787,21 @@ impl ObservedPauseRequest {
 const SCOPE_LOCK_WAIT: Duration = Duration::from_millis(100);
 const PAUSE_REQUEST_LOCK: &str = "pause.request.lock";
 
+struct ScopeLockGuard(File);
+
+impl Drop for ScopeLockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 fn lock_scope_file(
     run_fd: &OwnedFd,
     run_path: &Path,
     name: &str,
     deadline: Instant,
     recover_stalled: bool,
-) -> io::Result<File> {
+) -> io::Result<ScopeLockGuard> {
     let fd = openat(
         run_fd,
         name,
@@ -1828,11 +1836,12 @@ fn lock_scope_file(
             )?;
         }
     }
+    let guard = ScopeLockGuard(file);
     let current = statat(run_fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
     if locked.st_dev != current.st_dev || locked.st_ino != current.st_ino {
         return Err(io::Error::other(format!("{name} was replaced")));
     }
-    Ok(file)
+    Ok(guard)
 }
 
 fn scope_run_path(common: &Path, run: &str) -> PathBuf {
@@ -1863,13 +1872,7 @@ pub(crate) fn without_abort_intent<T>(
 
 pub struct PauseRequestLock {
     run_fd: OwnedFd,
-    _lock: File,
-}
-
-impl Drop for PauseRequestLock {
-    fn drop(&mut self) {
-        let _ = self._lock.unlock();
-    }
+    _lock: ScopeLockGuard,
 }
 
 impl PauseRequestLock {

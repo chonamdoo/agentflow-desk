@@ -225,22 +225,6 @@ std::thread_local! {
     static TEST_FAULT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static TEST_MAX_RUN_EVENTS: std::cell::RefCell<Option<u64>> = const { std::cell::RefCell::new(None) };
     static TEST_BUDGET_MS: std::cell::RefCell<Option<u64>> = const { std::cell::RefCell::new(None) };
-    static TEST_DISABLE_BUDGET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-#[cfg(test)]
-pub(crate) fn set_test_budget_disabled(disabled: bool) {
-    TEST_DISABLE_BUDGET.with(|c| c.set(disabled));
-}
-
-#[cfg(test)]
-fn test_budget_disabled() -> bool {
-    TEST_DISABLE_BUDGET.with(std::cell::Cell::get)
-}
-
-#[cfg(not(test))]
-fn test_budget_disabled() -> bool {
-    false
 }
 
 #[cfg(test)]
@@ -353,9 +337,6 @@ fn maybe_signal_and_delay_fsync() {
 fn maybe_signal_and_delay_fsync() {}
 
 fn check_budget(deadline: Instant) -> io::Result<()> {
-    if test_budget_disabled() {
-        return Ok(());
-    }
     if Instant::now() >= deadline {
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -553,7 +534,7 @@ impl Drop for FlockGuard {
 
 fn try_lock_until(file: &File, lock_dl: Instant, budget_dl: Instant) -> io::Result<bool> {
     loop {
-        if !test_budget_disabled() && Instant::now() >= budget_dl {
+        if Instant::now() >= budget_dl {
             return Ok(false);
         }
         match file.try_lock() {
@@ -1966,6 +1947,12 @@ fn load_evict_states(diag_dir: &Path, common: &Path) -> Vec<EvictStreamState> {
         .collect()
 }
 
+enum UnassocUpdate {
+    Unchanged,
+    Rewritten,
+    Removed,
+}
+
 fn evict_expired_unassociated(
     diag_dir: &Path,
     st: &EvictStreamState,
@@ -1974,7 +1961,7 @@ fn evict_expired_unassociated(
     ts_now: &str,
     corr_fn: &dyn Fn() -> String,
     deadline: Instant,
-) {
+) -> UnassocUpdate {
     let mut kept = Vec::new();
     let mut dropped_min: Option<u64> = None;
     let mut dropped_max: Option<u64> = None;
@@ -2009,7 +1996,7 @@ fn evict_expired_unassociated(
         }
     }
     if !dropped_any {
-        return;
+        return UnassocUpdate::Unchanged;
     }
     if let (Ok((sfd, sname)), Some(a), Some(b)) = (
         stream_dir_and_name(diag_dir, UNASSOCIATED_STREAM),
@@ -2034,50 +2021,74 @@ fn evict_expired_unassociated(
             out.extend_from_slice(&l);
             out.push(b'\n');
         }
-        let _ = atomic_replace_in(&sfd, &sname, &out, deadline);
-        if let Some(entry) = meta.streams.get_mut(UNASSOCIATED_STREAM) {
-            entry.evicted_min_seq = a;
-            entry.evicted_max_seq = b;
-            entry.evicted_count = lost;
-            entry.prior_gap_unknown |= prior_gap_unknown;
+        if atomic_replace_in(&sfd, &sname, &out, deadline).is_ok() {
+            if let Some(entry) = meta.streams.get_mut(UNASSOCIATED_STREAM) {
+                entry.evicted_min_seq = a;
+                entry.evicted_max_seq = b;
+                entry.evicted_count = lost;
+                entry.prior_gap_unknown |= prior_gap_unknown;
+            }
+            UnassocUpdate::Rewritten
+        } else {
+            UnassocUpdate::Unchanged
         }
+    } else if remove_stream_file(diag_dir, UNASSOCIATED_STREAM, meta) {
+        UnassocUpdate::Removed
     } else {
-        remove_stream_file(diag_dir, UNASSOCIATED_STREAM, meta);
+        UnassocUpdate::Unchanged
     }
 }
 
 fn evict_stage1_retention(
     diag_dir: &Path,
-    common: &Path,
+    states: Vec<EvictStreamState>,
     meta: &mut Meta,
     now_secs: i64,
     ts_now: &str,
     corr_fn: &dyn Fn() -> String,
     deadline: Instant,
-) {
-    for st in load_evict_states(diag_dir, common) {
-        if check_budget(deadline).is_err() {
-            break;
+) -> Vec<EvictStreamState> {
+    let mut kept = Vec::with_capacity(states.len());
+    let mut stopped = false;
+    for mut st in states {
+        if stopped || check_budget(deadline).is_err() {
+            stopped = true;
+            kept.push(st);
+            continue;
         }
         if st.name == UNASSOCIATED_STREAM {
-            evict_expired_unassociated(diag_dir, &st, meta, now_secs, ts_now, corr_fn, deadline);
-        } else if now_secs - st.last_ts > RETENTION_WINDOW_SECS {
-            if st.ended {
-                remove_stream_file(diag_dir, &st.name, meta);
-            } else {
-                delete_unfinished_stream(diag_dir, &st.name, &st.scan, meta);
+            match evict_expired_unassociated(
+                diag_dir, &st, meta, now_secs, ts_now, corr_fn, deadline,
+            ) {
+                UnassocUpdate::Unchanged => kept.push(st),
+                UnassocUpdate::Rewritten => {
+                    st.scan = scan_stream_file(&diag_dir.join("unassociated.jsonl"));
+                    kept.push(st);
+                }
+                UnassocUpdate::Removed => {}
             }
+        } else if now_secs - st.last_ts > RETENTION_WINDOW_SECS {
+            let removed = if st.ended {
+                remove_stream_file(diag_dir, &st.name, meta)
+            } else {
+                delete_unfinished_stream(diag_dir, &st.name, &st.scan, meta)
+            };
+            if !removed {
+                kept.push(st);
+            }
+        } else {
+            kept.push(st);
         }
     }
+    kept
 }
 
 fn evict_stage2_ended_runs(
     diag_dir: &Path,
-    common: &Path,
+    states: Vec<EvictStreamState>,
     meta: &mut Meta,
     deadline: Instant,
 ) -> (bool, u64, u64) {
-    let states = load_evict_states(diag_dir, common);
     let mut events = 0u64;
     let mut bytes = 0u64;
     let mut ended = Vec::new();
@@ -2317,15 +2328,15 @@ pub fn evict_global_on_write_exit(
     let mut meta = read_meta(&dir_fd);
     let _ = drain_timeout_spool(&dir_fd, &mut meta, deadline);
 
-    if check_budget(deadline).is_ok() {
-        evict_stage1_retention(
-            &diag_dir, common, &mut meta, now_secs, ts_now, corr_fn, deadline,
-        );
-    }
     let mut cached: Option<(u64, u64)> = None;
     let mut still_over = false;
     if check_budget(deadline).is_ok() {
-        let (over, events, bytes) = evict_stage2_ended_runs(&diag_dir, common, &mut meta, deadline);
+        let states = load_evict_states(&diag_dir, common);
+        let remaining = evict_stage1_retention(
+            &diag_dir, states, &mut meta, now_secs, ts_now, corr_fn, deadline,
+        );
+        let (over, events, bytes) =
+            evict_stage2_ended_runs(&diag_dir, remaining, &mut meta, deadline);
         still_over = over;
         cached = Some((events, bytes));
     }
@@ -2342,7 +2353,7 @@ pub fn evict_global_on_write_exit(
     if let Some((events, bytes)) = cached {
         meta.total_events_cached = events;
         meta.total_bytes_cached = bytes;
-    } else {
+    } else if check_budget(deadline).is_ok() {
         recompute_cached_totals(&diag_dir, &mut meta);
     }
     let _ = write_meta(&dir_fd, &meta, deadline);
