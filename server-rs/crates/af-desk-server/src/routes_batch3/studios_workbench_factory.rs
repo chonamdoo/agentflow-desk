@@ -11980,6 +11980,228 @@ mod workbench_conflict_commit_tests {
             "{body_stale}"
         );
 
+        run_git(&["checkout", "--", "README.md"]);
+        fs::remove_file(repo.join("migrations/001_init.sql")).expect("rm migration");
+        fs::write(repo.join("README.md"), "simple text edit\n").expect("simple readme edit");
+        let resp_doc = try_handle_batch3(&Method::POST, &route, &ctx)
+            .await
+            .expect("doc diff response");
+        assert_eq!(resp_doc.status(), StatusCode::OK);
+        let body_doc: Value = serde_json::from_slice(
+            &resp_doc
+                .into_body()
+                .collect()
+                .await
+                .expect("collect")
+                .to_bytes(),
+        )
+        .expect("json");
+        assert_eq!(body_doc["riskBriefing"]["riskTier"], "low", "{body_doc}");
+        assert_eq!(
+            body_doc["riskBriefing"]["hardestToUndoPaths"],
+            json!([]),
+            "{body_doc}"
+        );
+
+        run_git(&["checkout", "--", "README.md"]);
+        for (rel, content) in [
+            ("design/SPEC/CONTRACTS.md", "contract v1\n"),
+            ("app/packages/contracts/user.ts", "export type U = 1;\n"),
+            ("tools/check-adr-ci.sh", "#!/bin/sh\necho ok\n"),
+            ("server-rs/crates/af-adr-lint/src/lib.rs", "pub fn f() {}\n"),
+            ("server-rs/Cargo.toml", "[package]\nname = \"x\"\n"),
+            ("docs/before.md", "hello\n"),
+            ("notes/old file 한글.txt", "bye\n"),
+            ("migrations/001_init.sql", "CREATE TABLE t (id INT);\n"),
+        ] {
+            let path = repo.join(rel);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(&path, content).expect("write fixture");
+        }
+        let assets_dir = repo.join("assets");
+        fs::create_dir_all(&assets_dir).expect("mkdir assets");
+        fs::write(
+            assets_dir.join("logo.png"),
+            [0x89u8, 0x50, 0x4e, 0x47, 0x00, 0x01],
+        )
+        .expect("write binary fixture");
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "user fixtures"]);
+
+        for (rel, content) in [
+            ("design/SPEC/CONTRACTS.md", "contract v2\n"),
+            ("app/packages/contracts/user.ts", "export type U = 2;\n"),
+            ("tools/check-adr-ci.sh", "#!/bin/sh\necho v2\n"),
+            (
+                "server-rs/crates/af-adr-lint/src/lib.rs",
+                "pub fn f() { let _ = 1; }\n",
+            ),
+            (
+                "server-rs/Cargo.toml",
+                "[package]\nname = \"x\"\nversion = \"0.2.0\"\n",
+            ),
+        ] {
+            fs::write(repo.join(rel), content).expect("modify fixture");
+        }
+        let resp_user_repo = try_handle_batch3(&Method::POST, &route, &ctx)
+            .await
+            .expect("user repo diff response");
+        assert_eq!(resp_user_repo.status(), StatusCode::OK);
+        let body_user_repo: Value = serde_json::from_slice(
+            &resp_user_repo
+                .into_body()
+                .collect()
+                .await
+                .expect("collect")
+                .to_bytes(),
+        )
+        .expect("json");
+        assert_eq!(
+            body_user_repo["riskBriefing"]["riskTier"], "standard",
+            "{body_user_repo}"
+        );
+        assert_eq!(
+            body_user_repo["riskBriefing"]["hardestToUndoPaths"],
+            json!([]),
+            "{body_user_repo}"
+        );
+
+        run_git(&["checkout", "--", "."]);
+        run_git(&["mv", "docs/before.md", "docs/after.md"]);
+        let resp_rename = try_handle_batch3(&Method::POST, &route, &ctx)
+            .await
+            .expect("rename diff response");
+        assert_eq!(resp_rename.status(), StatusCode::OK);
+        let body_rename: Value = serde_json::from_slice(
+            &resp_rename
+                .into_body()
+                .collect()
+                .await
+                .expect("collect")
+                .to_bytes(),
+        )
+        .expect("json");
+        assert_eq!(
+            body_rename["riskBriefing"]["hardestToUndoPaths"],
+            json!([]),
+            "{body_rename}"
+        );
+        assert_eq!(
+            body_rename["riskBriefing"]["riskTier"], "low",
+            "{body_rename}"
+        );
+
+        run_git(&["reset", "--hard", "HEAD"]);
+        fs::remove_file(repo.join("notes/old file 한글.txt")).expect("rm unicode file");
+        let resp_del_only = try_handle_batch3(&Method::POST, &route, &ctx)
+            .await
+            .expect("single delete diff response");
+        assert_eq!(resp_del_only.status(), StatusCode::OK);
+        let body_del_only: Value = serde_json::from_slice(
+            &resp_del_only
+                .into_body()
+                .collect()
+                .await
+                .expect("collect")
+                .to_bytes(),
+        )
+        .expect("json");
+        assert_eq!(
+            body_del_only["riskBriefing"]["riskTier"], "human_required",
+            "{body_del_only}"
+        );
+        assert_eq!(
+            body_del_only["riskBriefing"]["hardestToUndoPaths"],
+            json!([{ "path": "notes/old file 한글.txt", "reason": "deleted_path" }]),
+            "{body_del_only}"
+        );
+
+        fs::remove_file(repo.join("assets/logo.png")).expect("rm binary file");
+        fs::remove_file(repo.join("migrations/001_init.sql")).expect("rm migration file");
+        fs::write(repo.join("README.md"), "mixed edit and delete\n").expect("mixed edit");
+        let resp_del = try_handle_batch3(&Method::POST, &route, &ctx)
+            .await
+            .expect("delete diff response");
+        assert_eq!(resp_del.status(), StatusCode::OK);
+        let body_del: Value = serde_json::from_slice(
+            &resp_del
+                .into_body()
+                .collect()
+                .await
+                .expect("collect")
+                .to_bytes(),
+        )
+        .expect("json");
+        assert_eq!(
+            body_del["riskBriefing"]["riskTier"], "human_required",
+            "{body_del}"
+        );
+        let del_paths: Vec<(String, String)> = body_del["riskBriefing"]["hardestToUndoPaths"]
+            .as_array()
+            .expect("hardestToUndoPaths")
+            .iter()
+            .map(|entry| {
+                (
+                    entry["path"].as_str().expect("path").to_string(),
+                    entry["reason"].as_str().expect("reason").to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            del_paths,
+            vec![
+                (
+                    "migrations/001_init.sql".to_string(),
+                    "migration_path".to_string()
+                ),
+                ("assets/logo.png".to_string(), "deleted_path".to_string()),
+                (
+                    "notes/old file 한글.txt".to_string(),
+                    "deleted_path".to_string()
+                ),
+            ],
+            "{body_del}"
+        );
+
+        run_git(&["reset", "--hard", "HEAD"]);
+        for rel in [
+            "server-rs/crates/af-desk-server/Cargo.toml",
+            "server-rs/crates/af-review-gate/Cargo.toml",
+        ] {
+            let path = repo.join(rel);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir marker");
+            fs::write(&path, "[package]\nname = \"marker\"\n").expect("write marker");
+        }
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "self repo markers"]);
+        fs::write(repo.join("design/SPEC/CONTRACTS.md"), "contract v3\n").expect("edit contract");
+        let resp_self_repo = try_handle_batch3(&Method::POST, &route, &ctx)
+            .await
+            .expect("self repo diff response");
+        assert_eq!(resp_self_repo.status(), StatusCode::OK);
+        let body_self_repo: Value = serde_json::from_slice(
+            &resp_self_repo
+                .into_body()
+                .collect()
+                .await
+                .expect("collect")
+                .to_bytes(),
+        )
+        .expect("json");
+        assert_eq!(
+            body_self_repo["riskBriefing"]["riskTier"], "human_required",
+            "{body_self_repo}"
+        );
+        assert_eq!(
+            body_self_repo["riskBriefing"]["hardestToUndoPaths"][0]["path"],
+            "design/SPEC/CONTRACTS.md",
+            "{body_self_repo}"
+        );
+        assert_eq!(
+            body_self_repo["riskBriefing"]["hardestToUndoPaths"][0]["reason"], "policy_path",
+            "{body_self_repo}"
+        );
+
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -12593,7 +12815,13 @@ mod workbench_conflict_commit_tests {
                 .env("GIT_COMMITTER_EMAIL", "t@example.com")
                 .output()
                 .expect("git");
-            assert!(out.status.success(), "git {:?} in {:?} failed: {:?}", args, cwd, out);
+            assert!(
+                out.status.success(),
+                "git {:?} in {:?} failed: {:?}",
+                args,
+                cwd,
+                out
+            );
         };
         run_git(&mono, &["init", "-b", "main"]);
         fs::write(api_dir.join("src/lib.rs"), "pub fn real_api() {}\n").expect("write api lib");
@@ -12611,10 +12839,19 @@ mod workbench_conflict_commit_tests {
 
         run_git(
             &mono,
-            &["worktree", "add", "-b", "wt-branch", wt_dir.to_str().expect("wt str")],
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "wt-branch",
+                wt_dir.to_str().expect("wt str"),
+            ],
         );
-        fs::write(wt_dir.join("packages/api/src/lib.rs"), "pub fn wt_api() {}\n")
-            .expect("write wt api");
+        fs::write(
+            wt_dir.join("packages/api/src/lib.rs"),
+            "pub fn wt_api() {}\n",
+        )
+        .expect("write wt api");
         fs::write(wt_dir.join("wt_new.txt"), "wt new\n").expect("write wt new");
 
         fs::write(api_dir.join("src/lib.rs"), "pub fn real_api_v2() {}\n").expect("edit api lib");
@@ -12629,8 +12866,11 @@ mod workbench_conflict_commit_tests {
             "pub fn nested_api_v2() {}\n",
         )
         .expect("edit nested lib");
-        fs::write(api_v2_dir.join("src/lib.rs"), "pub fn sibling_v2_mod() {}\n")
-            .expect("edit sibling v2");
+        fs::write(
+            api_v2_dir.join("src/lib.rs"),
+            "pub fn sibling_v2_mod() {}\n",
+        )
+        .expect("edit sibling v2");
         fs::write(mono.join("README.md"), "root readme edited\n").expect("edit readme");
         #[cfg(unix)]
         {
@@ -12761,7 +13001,12 @@ mod workbench_conflict_commit_tests {
                 .unwrap_or_else(|| panic!("missing {path} in {resp}"))
         };
 
-        let sub_status = call(Method::GET, &format!("/api/sessions/{}/git/status", s_sub.id), b"").await;
+        let sub_status = call(
+            Method::GET,
+            &format!("/api/sessions/{}/git/status", s_sub.id),
+            b"",
+        )
+        .await;
         let sub_diff = call(
             Method::POST,
             &format!("/api/sessions/{}/diff", s_sub.id),
@@ -12774,8 +13019,14 @@ mod workbench_conflict_commit_tests {
             assert_eq!(tracked["projectPath"], "src/lib.rs", "{tracked}");
 
             let untracked = find_entry(resp, "packages/api/src/untracked_sub.rs");
-            assert_eq!(untracked["sessionPath"], "src/untracked_sub.rs", "{untracked}");
-            assert_eq!(untracked["projectPath"], "src/untracked_sub.rs", "{untracked}");
+            assert_eq!(
+                untracked["sessionPath"], "src/untracked_sub.rs",
+                "{untracked}"
+            );
+            assert_eq!(
+                untracked["projectPath"], "src/untracked_sub.rs",
+                "{untracked}"
+            );
 
             let nested = find_entry(resp, "packages/api/packages/api/src/lib.rs");
             assert_eq!(nested["sessionPath"], "packages/api/src/lib.rs", "{nested}");
@@ -12848,7 +13099,12 @@ mod workbench_conflict_commit_tests {
             "pub fn real_api_v2() {}\n"
         );
 
-        let wt_status = call(Method::GET, &format!("/api/sessions/{}/git/status", s_wt.id), b"").await;
+        let wt_status = call(
+            Method::GET,
+            &format!("/api/sessions/{}/git/status", s_wt.id),
+            b"",
+        )
+        .await;
         let wt_diff = call(
             Method::POST,
             &format!("/api/sessions/{}/diff", s_wt.id),
@@ -12857,7 +13113,10 @@ mod workbench_conflict_commit_tests {
         .await;
         for resp in [&wt_status, &wt_diff] {
             let wt_tracked = find_entry(resp, "packages/api/src/lib.rs");
-            assert_eq!(wt_tracked["sessionPath"], "packages/api/src/lib.rs", "{wt_tracked}");
+            assert_eq!(
+                wt_tracked["sessionPath"], "packages/api/src/lib.rs",
+                "{wt_tracked}"
+            );
             assert!(wt_tracked.get("projectPath").is_none(), "{wt_tracked}");
 
             let wt_new = find_entry(resp, "wt_new.txt");

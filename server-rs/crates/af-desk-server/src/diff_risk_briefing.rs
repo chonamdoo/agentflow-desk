@@ -42,6 +42,26 @@ const EXTRA_HARD_TO_UNDO_GLOBS: [&str; 6] = [
     "**/policy.*",
 ];
 
+const REPO_SPECIFIC_GLOBS: [&str; 17] = [
+    "tools/lint-diff.sh",
+    "tools/check-adr-ci.sh",
+    ".agent-flow/**",
+    "server-rs/crates/af-adr-lint/**",
+    "server-rs/crates/af-arch-lint/**",
+    "server-rs/crates/af-diff-text/**",
+    "server-rs/crates/af-review-gate/**",
+    "tools/check-skills-ci.sh",
+    "tools/test-skills-ci-smoke.sh",
+    "app/apps/server/drizzle/**",
+    "server-rs/crates/af-desk-db/migrations/**",
+    "server-rs/crates/af-desk-db/src/migrate.rs",
+    "design/SPEC/CONTRACTS.md",
+    "design/model/**",
+    "app/packages/contracts/**",
+    "skills/skills.lock.json",
+    "server-rs/Cargo.toml",
+];
+
 const SECRET_ENV_SUBSTRINGS: [&str; 12] = [
     "PASSWORD",
     "PASSWD",
@@ -197,20 +217,30 @@ pub fn latest_non_check_turn_id(
 }
 
 pub fn build_risk_briefing(input: &RiskBriefingInput<'_>) -> RiskBriefing {
-    let policy = briefing_policy();
+    let policy = briefing_policy(input.repo_root);
     let (manifest, has_external_path) =
         manifest_from_diff_files(input.files, input.repo_root, input.diff_incomplete, &policy);
     let outcome = classify_tier(&manifest, &policy);
 
-    let (hardest_to_undo_paths, hardest_to_undo_total_count, hardest_to_undo_truncated) =
-        extract_hardest_to_undo_paths(&outcome.reasons);
+    let (
+        hardest_to_undo_paths,
+        hardest_to_undo_total_count,
+        hardest_to_undo_truncated,
+        has_deleted_path,
+    ) = extract_hardest_to_undo_paths(&outcome.reasons, &manifest.items);
+
+    let risk_tier = if has_deleted_path {
+        RiskTier::HumanRequired
+    } else {
+        outcome.tier
+    };
 
     let (verified_scope, unverified_scope, verified_truncated, unverified_truncated) =
         build_check_scopes(input);
 
     RiskBriefing {
         schema: RISK_BRIEFING_SCHEMA,
-        risk_tier: outcome.tier,
+        risk_tier,
         hardest_to_undo_paths,
         hardest_to_undo_total_count,
         hardest_to_undo_truncated,
@@ -222,8 +252,27 @@ pub fn build_risk_briefing(input: &RiskBriefingInput<'_>) -> RiskBriefing {
     }
 }
 
-fn briefing_policy() -> GatePolicy {
+fn is_agentflow_desk_repo(repo_root: Option<&Path>) -> bool {
+    let Some(root) = repo_root else {
+        return false;
+    };
+    let has_regular_file =
+        |rel: &str| std::fs::symlink_metadata(root.join(rel)).is_ok_and(|meta| meta.is_file());
+    has_regular_file("server-rs/crates/af-desk-server/Cargo.toml")
+        && has_regular_file("server-rs/crates/af-review-gate/Cargo.toml")
+}
+
+fn briefing_policy(repo_root: Option<&Path>) -> GatePolicy {
     let mut policy = GatePolicy::default();
+    if !is_agentflow_desk_repo(repo_root) {
+        policy
+            .policy_paths
+            .retain(|glob| !REPO_SPECIFIC_GLOBS.contains(&glob.as_str()));
+        policy
+            .tier
+            .human_required_globs
+            .retain(|glob| !REPO_SPECIFIC_GLOBS.contains(&glob.as_str()));
+    }
     for glob in EXTRA_HARD_TO_UNDO_GLOBS {
         if !policy.tier.human_required_globs.iter().any(|g| g == glob) {
             policy.tier.human_required_globs.push(glob.to_string());
@@ -672,7 +721,8 @@ fn reason_priority(reason: &str) -> u8 {
         "ci_or_config_path" => 3,
         "policy_path" => 4,
         "legal_notice_path" => 5,
-        _ => 6,
+        "deleted_path" => 6,
+        _ => 7,
     }
 }
 
@@ -769,8 +819,12 @@ fn record_hard_to_undo(
     }
 }
 
-fn extract_hardest_to_undo_paths(reasons: &[TierReason]) -> (Vec<HardToUndoPath>, usize, bool) {
+fn extract_hardest_to_undo_paths(
+    reasons: &[TierReason],
+    items: &[ManifestItem],
+) -> (Vec<HardToUndoPath>, usize, bool, bool) {
     let mut by_path: BTreeMap<String, HardToUndoPath> = BTreeMap::new();
+    let mut has_deleted_path = false;
     for reason in reasons {
         match reason {
             TierReason::SecretPathTouched { path } => {
@@ -797,6 +851,12 @@ fn extract_hardest_to_undo_paths(reasons: &[TierReason]) -> (Vec<HardToUndoPath>
             | TierReason::ReviewerEscalated { .. } => {}
         }
     }
+    for item in items {
+        if item.status == FileStatus::Deleted && !redact_display_text(&item.path).is_empty() {
+            has_deleted_path = true;
+            record_hard_to_undo(&mut by_path, &item.path, "deleted_path", None);
+        }
+    }
 
     let mut entries: Vec<HardToUndoPath> = by_path.into_values().collect();
     entries.sort_by(|a, b| {
@@ -807,7 +867,7 @@ fn extract_hardest_to_undo_paths(reasons: &[TierReason]) -> (Vec<HardToUndoPath>
     let total = entries.len();
     let truncated = total > MAX_HARDEST_TO_UNDO_PATHS;
     entries.truncate(MAX_HARDEST_TO_UNDO_PATHS);
-    (entries, total, truncated)
+    (entries, total, truncated, has_deleted_path)
 }
 
 fn scope_status_rank(status: &str) -> u8 {
