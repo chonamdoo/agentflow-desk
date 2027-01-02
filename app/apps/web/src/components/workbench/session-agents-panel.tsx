@@ -1,3 +1,4 @@
+import type { Snapshot } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { AlertCircle, ChevronRight, RefreshCw } from "lucide-react";
@@ -7,7 +8,7 @@ import { Badge, Button, type DsStatusTone } from "@/components/ui/design-system"
 import { useClient } from "@/lib/api";
 import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
-import { useCachedProviders, useSession } from "@/lib/queries";
+import { snapshotKey, useCachedProviders, useSession } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
@@ -298,9 +299,21 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
     }
   }, []);
 
+  const isAgentsCapableNow = useCallback(
+    () =>
+      isCapabilityAvailable(
+        queryClient.getQueryData<Snapshot>(snapshotKey)?.capabilities,
+        "sessions.agents",
+      ),
+    [queryClient],
+  );
+
   const firstPageQuery = useQuery({
     queryKey: sessionAgentsKey(sessionId, scope),
     queryFn: async ({ signal }) => {
+      if (!isAgentsCapableNow()) {
+        return null;
+      }
       const startGen = captureSessionAgentsGeneration(sessionId);
       const result = await fetchSessionAgents(
         sessionId,
@@ -340,6 +353,7 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
   const handleLoadMore = useCallback(async () => {
     if (
       !enabledRef.current ||
+      !isAgentsCapableNow() ||
       useConnectionStore.getState().hostOriginExpired ||
       !nextCursor ||
       loadingMore ||
@@ -355,6 +369,7 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
     const isStillActive = () =>
       mountedRef.current &&
       enabledRef.current &&
+      isAgentsCapableNow() &&
       !useConnectionStore.getState().hostOriginExpired &&
       activeScopeKeyRef.current === expectedScopeKey &&
       loadMoreAbortRef.current === controller &&
@@ -436,7 +451,17 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
         setLoadingMore(false);
       }
     }
-  }, [data, firstPageQuery, loadingMore, locale, nextCursor, queryClient, scope, sessionId]);
+  }, [
+    data,
+    firstPageQuery,
+    isAgentsCapableNow,
+    loadingMore,
+    locale,
+    nextCursor,
+    queryClient,
+    scope,
+    sessionId,
+  ]);
 
   const handleOpenTarget = useCallback(
     (item: SessionAgentItem) => {
@@ -536,7 +561,13 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
           size="xs"
           data-testid="session-agents-refresh"
           onClick={() => {
-            if (!enabledRef.current || useConnectionStore.getState().hostOriginExpired) return;
+            if (
+              !enabledRef.current ||
+              !isAgentsCapableNow() ||
+              useConnectionStore.getState().hostOriginExpired
+            ) {
+              return;
+            }
             loadMoreAbortRef.current?.abort();
             loadMoreAbortRef.current = null;
             setExtraPages(null);
@@ -669,7 +700,13 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
             size="xs"
             disabled={!enabled || firstPageQuery.isFetching}
             onClick={() => {
-              if (!enabledRef.current || useConnectionStore.getState().hostOriginExpired) return;
+              if (
+                !enabledRef.current ||
+                !isAgentsCapableNow() ||
+                useConnectionStore.getState().hostOriginExpired
+              ) {
+                return;
+              }
               void firstPageQuery.refetch();
             }}
           >
