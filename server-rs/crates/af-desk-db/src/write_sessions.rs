@@ -857,6 +857,7 @@ pub fn is_resume_poisoning_failure_code(error_code: Option<&str>) -> bool {
                 | "cli_startup_timeout"
                 | "session_not_found"
                 | "context_full"
+                | "inline_media_budget_exceeded"
         )
     )
 }
@@ -881,6 +882,7 @@ pub fn is_retryable_failure_code(error_code: &str) -> bool {
             | "completion_spoofing_forbidden"
             | "permission_escalation_denied"
             | "provider_contract_unsupported"
+            | "inline_media_budget_exceeded"
     )
 }
 

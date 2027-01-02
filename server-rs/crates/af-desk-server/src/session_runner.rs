@@ -1040,9 +1040,26 @@ fn format_item_attachments_note(item: &Value, include_paths: bool) -> Option<Str
     Some(format!("[Attachments: {}]", entries.join(", ")))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandoffAttachmentMode {
+    IncludePaths,
+    OmitPaths,
+    OmitAll,
+}
+
+impl HandoffAttachmentMode {
+    fn from_include_paths(include_paths: bool) -> Self {
+        if include_paths {
+            Self::IncludePaths
+        } else {
+            Self::OmitPaths
+        }
+    }
+}
+
 fn conversation_message(
     item: &Value,
-    include_attachment_paths: bool,
+    attachment_mode: HandoffAttachmentMode,
 ) -> Option<(&'static str, String)> {
     if matches!(
         item.get("status").and_then(Value::as_str),
@@ -1058,7 +1075,11 @@ fn conversation_message(
                 .and_then(Value::as_str)
                 .map(|s| s.trim_matches(|ch: char| ch.is_whitespace() || ch == '\0'))
                 .filter(|s| !s.is_empty());
-            let attachments = format_item_attachments_note(item, include_attachment_paths);
+            let attachments = match attachment_mode {
+                HandoffAttachmentMode::IncludePaths => format_item_attachments_note(item, true),
+                HandoffAttachmentMode::OmitPaths => format_item_attachments_note(item, false),
+                HandoffAttachmentMode::OmitAll => None,
+            };
             match (text, attachments) {
                 (Some(t), Some(att)) => Some(("User", format!("{t}\n{att}"))),
                 (Some(t), None) => Some(("User", t.to_string())),
@@ -1234,7 +1255,7 @@ fn prior_conversation_messages<'a>(
     items: &'a [Value],
     turns: &'a [Value],
     exclude_turn_id: &'a str,
-    include_attachment_paths: bool,
+    attachment_mode: HandoffAttachmentMode,
 ) -> Vec<(i64, &'a str, &'static str, String)> {
     let mut excluded_turn_ids: HashSet<&'a str> = HashSet::new();
     let mut failed_turn_errors: HashMap<&'a str, &'a str> = HashMap::new();
@@ -1288,8 +1309,7 @@ fn prior_conversation_messages<'a>(
             {
                 return None;
             }
-            let (speaker, mut text) =
-                conversation_message(&record["item"], include_attachment_paths)?;
+            let (speaker, mut text) = conversation_message(&record["item"], attachment_mode)?;
             if speaker == "User"
                 && let Some(err_code) = failed_turn_errors.get(turn_id)
             {
@@ -1315,8 +1335,12 @@ pub(crate) fn build_conversation_handoff_context_with_paths(
     exclude_turn_id: &str,
     include_attachment_paths: bool,
 ) -> Option<String> {
-    let mut prior_messages =
-        prior_conversation_messages(items, turns, exclude_turn_id, include_attachment_paths);
+    let mut prior_messages = prior_conversation_messages(
+        items,
+        turns,
+        exclude_turn_id,
+        HandoffAttachmentMode::from_include_paths(include_attachment_paths),
+    );
     prior_messages.sort_unstable_by_key(|message| message.0);
 
     format_conversation_handoff(
@@ -1367,7 +1391,12 @@ pub(crate) fn build_resumed_unseen_activity_delta(
     exclude_turn_id: &str,
     anchor: Option<&af_desk_db::write_sessions::SessionResumeAnchor>,
 ) -> ResumedUnseenActivity {
-    let mut prior_messages = prior_conversation_messages(items, turns, exclude_turn_id, true);
+    let mut prior_messages = prior_conversation_messages(
+        items,
+        turns,
+        exclude_turn_id,
+        HandoffAttachmentMode::IncludePaths,
+    );
     prior_messages.sort_unstable_by_key(|message| message.0);
     if prior_messages.is_empty() {
         return ResumedUnseenActivity {
@@ -1566,8 +1595,10 @@ fn build_structured_reseed_parts(
     turns: &[Value],
     exclude_turn_id: &str,
     session_id: &str,
+    attachment_mode: HandoffAttachmentMode,
 ) -> Option<StructuredReseedParts> {
-    let mut prior_messages = prior_conversation_messages(items, turns, exclude_turn_id, true);
+    let mut prior_messages =
+        prior_conversation_messages(items, turns, exclude_turn_id, attachment_mode);
     prior_messages.sort_unstable_by_key(|message| message.0);
 
     let mut excluded_turn_ids: HashSet<&str> = HashSet::new();
@@ -1684,7 +1715,13 @@ pub(crate) fn build_structured_reseed_handoff_context(
     turns: &[Value],
     exclude_turn_id: &str,
 ) -> Option<String> {
-    let parts = build_structured_reseed_parts(items, turns, exclude_turn_id, "local")?;
+    let parts = build_structured_reseed_parts(
+        items,
+        turns,
+        exclude_turn_id,
+        "local",
+        HandoffAttachmentMode::IncludePaths,
+    )?;
     let summary_block = (!parts.rendered_summary.trim().is_empty()).then(|| {
         crate::prompt_compaction::render_handoff_summary_block(&[], &parts.rendered_summary)
     });
@@ -1766,6 +1803,7 @@ fn format_conversation_block_with_header<'a, T: Eq + Hash>(
 pub enum SessionReseedReason {
     ContextThresholdExceeded,
     PriorTurnPoisoned,
+    InlineMediaBudgetRecovery,
     AccountChanged,
     OneShotQuoteIsolation,
     IdleCacheExpired,
@@ -1807,13 +1845,17 @@ pub fn evaluate_session_resume_policy(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
+    let prior_inline_media_budget = prior_turn_outcome.is_some_and(|(status, code)| {
+        status == "failed" && code.map(str::trim) == Some("inline_media_budget_exceeded")
+    });
     let prior_poisoned = prior_turn_outcome
         .is_some_and(|(status, code)| status == "failed" && is_resume_poisoning_failure_code(code));
 
     let Some(token) = clean_resume else {
         return SessionResumeDecision {
             effective_resume_token: None,
-            reseed_reason: None,
+            reseed_reason: prior_inline_media_budget
+                .then_some(SessionReseedReason::InlineMediaBudgetRecovery),
             use_structured_handoff: prior_poisoned,
         };
     };
@@ -1821,7 +1863,11 @@ pub fn evaluate_session_resume_policy(
     if prior_poisoned {
         return SessionResumeDecision {
             effective_resume_token: None,
-            reseed_reason: Some(SessionReseedReason::PriorTurnPoisoned),
+            reseed_reason: Some(if prior_inline_media_budget {
+                SessionReseedReason::InlineMediaBudgetRecovery
+            } else {
+                SessionReseedReason::PriorTurnPoisoned
+            }),
             use_structured_handoff: true,
         };
     }
@@ -7274,6 +7320,27 @@ async fn resolve_handoff_context_for_session_with_gen(
     turn_id: &str,
     structured_reseed: bool,
 ) -> Result<(Option<String>, i64, Option<u64>), DbError> {
+    resolve_handoff_context_for_session_with_mode(
+        db,
+        state,
+        data_dir,
+        session,
+        turn_id,
+        structured_reseed,
+        HandoffAttachmentMode::IncludePaths,
+    )
+    .await
+}
+
+async fn resolve_handoff_context_for_session_with_mode(
+    db: &Arc<DeskDb>,
+    state: &Arc<SessionRuntimeState>,
+    data_dir: &Path,
+    session: &SessionRecord,
+    turn_id: &str,
+    structured_reseed: bool,
+    attachment_mode: HandoffAttachmentMode,
+) -> Result<(Option<String>, i64, Option<u64>), DbError> {
     let Ok(official) = SupportedProvider::from_id(&session.provider) else {
         return Ok((None, 0, None));
     };
@@ -7287,7 +7354,7 @@ async fn resolve_handoff_context_for_session_with_gen(
             &session.id,
             turn_id,
             structured_reseed,
-            true,
+            attachment_mode,
         )
         .await?;
     if session.resume_token.is_none()
@@ -7486,11 +7553,19 @@ async fn load_fork_handoff_context(
             load_turns_and_items_up_to_on_db(d, &child_id, None, false, None, None, None)?;
         let (parent_turns, parent_items) = parent_data.unwrap_or_default();
         let (child_turns, child_items) = child_data.unwrap_or_default();
-        let mut parent_messages =
-            prior_conversation_messages(&parent_items, &parent_turns, "", false);
+        let mut parent_messages = prior_conversation_messages(
+            &parent_items,
+            &parent_turns,
+            "",
+            HandoffAttachmentMode::OmitPaths,
+        );
         parent_messages.sort_unstable_by_key(|message| message.0);
-        let mut child_messages =
-            prior_conversation_messages(&child_items, &child_turns, &exclude_id, false);
+        let mut child_messages = prior_conversation_messages(
+            &child_items,
+            &child_turns,
+            &exclude_id,
+            HandoffAttachmentMode::OmitPaths,
+        );
         child_messages.sort_unstable_by_key(|message| message.0);
         let combined = parent_messages
             .iter()
@@ -7540,7 +7615,7 @@ async fn load_session_handoff_context_with_floor_and_runtime(
             session_id,
             turn_id,
             structured_reseed,
-            include_attachment_paths,
+            HandoffAttachmentMode::from_include_paths(include_attachment_paths),
         )
         .await?;
     Ok((
@@ -7558,7 +7633,7 @@ async fn load_session_handoff_parts_with_floor_and_runtime(
     session_id: &str,
     turn_id: &str,
     structured_reseed: bool,
-    include_attachment_paths: bool,
+    attachment_mode: HandoffAttachmentMode,
 ) -> Result<HandoffParts, DbError> {
     let session_id_owned = session_id.to_string();
     let exclude_turn_id = turn_id.to_string();
@@ -7585,14 +7660,16 @@ async fn load_session_handoff_parts_with_floor_and_runtime(
                     &turns,
                     &exclude_turn_id,
                     &session_id_owned,
+                    attachment_mode,
                 );
                 Ok((parts, None, covered_floor, compact_focus, focus_gen))
             } else {
+                let include_paths = matches!(attachment_mode, HandoffAttachmentMode::IncludePaths);
                 let context = build_conversation_handoff_context_with_paths(
                     &all_items,
                     &turns,
                     &exclude_turn_id,
-                    include_attachment_paths,
+                    include_paths,
                 );
                 Ok((None, context, covered_floor, None, None))
             }
@@ -13220,6 +13297,13 @@ pub fn spawn_session_turn_holding_workspace(
                 return;
             }
         };
+        let handoff_attachment_mode = if resume_decision.reseed_reason
+            == Some(SessionReseedReason::InlineMediaBudgetRecovery)
+        {
+            HandoffAttachmentMode::OmitAll
+        } else {
+            HandoffAttachmentMode::IncludePaths
+        };
         let has_one_shot_quotes = initial_quote_block.is_some();
         if has_one_shot_quotes {
             if resume_decision.reseed_reason == Some(SessionReseedReason::IdleCacheExpired) {
@@ -13389,13 +13473,14 @@ pub fn spawn_session_turn_holding_workspace(
             work_items_block.as_deref(),
         );
         let (mut handoff_context, handoff_floor_position, mut observed_compact_focus_gen) =
-            match resolve_handoff_context_for_session_with_gen(
+            match resolve_handoff_context_for_session_with_mode(
                 &db,
                 &state,
                 &data_dir,
                 &session,
                 &turn_id,
                 resume_decision.use_structured_handoff,
+                handoff_attachment_mode,
             )
             .await
             {
@@ -13449,6 +13534,42 @@ pub fn spawn_session_turn_holding_workspace(
                     return;
                 }
             };
+        if handoff_attachment_mode == HandoffAttachmentMode::OmitAll {
+            let note = "[Note: Previous images were omitted because inline media budget was exceeded. Continuing with text history only; original files and records remain preserved.]";
+            handoff_context = Some(match handoff_context {
+                Some(ctx) if !ctx.trim().is_empty() => format!("{note}\n\n{ctx}"),
+                _ => note.to_string(),
+            });
+            let sid_notice = session.id.clone();
+            let tid_notice = turn_id.clone();
+            let thid_notice = thread_id.clone();
+            let recorded = run_db(&db, move |d| {
+                let reg = d.record_turn_notice(&af_desk_db::turn_results::TurnNoticeInput {
+                    session_id: &sid_notice,
+                    turn_id: &tid_notice,
+                    thread_id: Some(&thid_notice),
+                    level: "warning",
+                    code: "inline_media_omitted",
+                    message: "이전 그림 용량이 한도를 넘어, 이번 응답은 이전 그림을 빼고 글 기록만 넘겨 새 대화로 이어갑니다. 원래 그림 파일과 대화 기록은 그대로 남아 있습니다.",
+                    data: Some(json!({
+                        "reason": "inline_media_budget_exceeded",
+                        "imagesOmitted": true,
+                    })),
+                })?;
+                Ok(reg.inserted)
+            })
+            .await;
+            match recorded {
+                Ok(true) => sync_db_events_and_notify(&db, &realtime).await,
+                Ok(false) => {}
+                Err(err) => {
+                    eprintln!(
+                        "inline media recovery notice failed for {session_id_log}:{turn_id}: {err}",
+                        session_id_log = session.id
+                    );
+                }
+            }
+        }
         let mut anchor_seen_turn_ids = vec![turn_id.clone()];
         let mut anchor_floor_position = handoff_floor_position;
         if session.resume_token.is_some()

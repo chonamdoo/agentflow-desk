@@ -6497,3 +6497,474 @@ for line in sys.stdin:
     drop(srv);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn agy_inline_media_budget_recovery_and_waiting_child_command_progress() {
+    let root = unique_temp_dir("agy-media-budget");
+    let lock_dir = root.join("lock");
+    let data_dir = root.join("data");
+    let repo_dir = root.join("repo");
+    let capture_dir = root.join("capture");
+    let agy_profile = data_dir.join("profiles/agy-media-1");
+    fs::create_dir_all(&lock_dir).expect("lock");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&repo_dir).expect("repo");
+    fs::create_dir_all(&capture_dir).expect("capture");
+    fs::create_dir_all(&agy_profile).expect("agy profile");
+    fs::write(agy_profile.join("settings.json"), "{}").expect("marker");
+
+    let png_bytes: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08, 0xD7, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+        0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let png_b64 = encode_base64(&png_bytes);
+    let release_file = root.join("release-turn-3");
+    let fake_cli = root.join("fake-agy");
+    write_executable(
+        &fake_cli,
+        &format!(
+            r#"#!/usr/bin/python3
+import json, os, sys, time
+
+capture_dir = {capture_dir:?}
+release_file = {release_file:?}
+state_file = os.path.join(capture_dir, "state.json")
+
+def load_state():
+    if os.path.exists(state_file):
+        with open(state_file, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {{"prompts": 0, "sessions": []}}
+
+def save_state(state):
+    with open(state_file, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+session_id = None
+methods = []
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    methods.append({{"method": method, "params": params}})
+    if method == "initialize":
+        emit({{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {{
+                "protocolVersion": 1,
+                "agentCapabilities": {{
+                    "loadSession": True,
+                    "promptCapabilities": {{"image": True}}
+                }}
+            }}
+        }})
+    elif method == "session/new":
+        state = load_state()
+        idx = len(state["sessions"]) + 1
+        session_id = f"agy-media-s{{idx}}"
+        state["sessions"].append(session_id)
+        save_state(state)
+        emit({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": session_id}}}})
+    elif method in ("session/load", "session/resume"):
+        session_id = params.get("sessionId") or "agy-media-reused"
+        emit({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": session_id}}}})
+    elif method == "session/prompt":
+        state = load_state()
+        state["prompts"] += 1
+        turn_no = state["prompts"]
+        save_state(state)
+        with open(os.path.join(capture_dir, f"turn-{{turn_no}}.json"), "w", encoding="utf-8") as f:
+            json.dump({{
+                "turn_no": turn_no,
+                "session_id": session_id,
+                "methods": [m["method"] for m in methods],
+                "prompt": params.get("prompt"),
+            }}, f, ensure_ascii=False)
+        if turn_no == 1:
+            emit({{
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {{
+                    "sessionId": session_id,
+                    "update": {{
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {{"type": "text", "text": "첫번째 답변"}}
+                    }}
+                }}
+            }})
+            emit({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}})
+        elif turn_no == 2:
+            emit({{
+                "jsonrpc": "2.0",
+                "id": mid,
+                "error": {{
+                    "code": -32000,
+                    "message": "RESOURCE_EXHAUSTED: Request Inline Media Budget Exceeded"
+                }}
+            }})
+        else:
+            emit({{
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {{
+                    "sessionId": session_id,
+                    "update": {{
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {{"type": "text", "text": "글 기록으로 이어진 답변"}}
+                    }}
+                }}
+            }})
+            emit({{
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {{
+                    "sessionId": session_id,
+                    "update": {{
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "cmd-wait-1",
+                        "kind": "execute",
+                        "status": "in_progress",
+                        "title": "Run long command",
+                        "rawInput": {{"command": "sleep 120 --token sk-ant-secret1234567890abcdef"}}
+                    }}
+                }}
+            }})
+            deadline = time.monotonic() + 5.0
+            while not os.path.exists(release_file) and time.monotonic() < deadline:
+                time.sleep(0.03)
+            emit({{
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {{
+                    "sessionId": session_id,
+                    "update": {{
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "cmd-wait-1",
+                        "status": "completed",
+                        "exitCode": 0
+                    }}
+                }}
+            }})
+            emit({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}})
+    elif method == "session/close":
+        emit({{"jsonrpc": "2.0", "id": mid, "result": {{}}}})
+        break
+"#,
+        ),
+    );
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "agy-media-inst".to_string(),
+        attach_port: None,
+        headless_host: true,
+        enable_ssh_attach: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_cli));
+    let port = srv.port();
+
+    let (st, _) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts",
+        Some(json!({
+            "id": "agy-media-1",
+            "providerKind": "agy",
+            "label": "AGY Media",
+            "enabled": true,
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/agy-media-1"
+        })),
+    )
+    .await
+    .expect("create agy account");
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "agy",
+            "accountId": "agy-media-1",
+            "autonomy": "full",
+            "cwd": repo_dir.display().to_string()
+        })),
+    )
+    .await
+    .expect("create agy session");
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+
+    let (st, msg1) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({
+            "input": {
+                "text": "첫번째 글 기록",
+                "attachments": [{
+                    "type": "image",
+                    "name": "diagram.png",
+                    "mediaType": "image/png",
+                    "source": { "type": "base64", "data": png_b64 },
+                }],
+            },
+            "clientMessageId": "agy-media-m1",
+        })),
+    )
+    .await
+    .expect("send turn 1");
+    assert!(st.is_success(), "{st} {msg1}");
+    let snap1 = wait_for_session_idle(port, &sid, 1).await;
+    assert_eq!(snap1["session"]["resumeToken"], "agy-media-s1");
+    let att_dir =
+        af_desk_server::chat_attachments::session_attachments_dir_if_exists(&data_dir, &sid)
+            .expect("session attachment dir exists");
+    let saved_files: Vec<(PathBuf, Vec<u8>)> = fs::read_dir(&att_dir)
+        .expect("read att dir")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file())
+        .map(|p| {
+            let bytes = fs::read(&p).expect("read saved image");
+            (p, bytes)
+        })
+        .collect();
+    assert!(!saved_files.is_empty(), "expected saved image file on disk");
+
+    let (st, msg2) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({
+            "input": {
+                "text": "그림 더 보내기",
+                "attachments": [{
+                    "type": "image",
+                    "name": "diagram2.png",
+                    "mediaType": "image/png",
+                    "source": { "type": "base64", "data": png_b64 },
+                }],
+            },
+            "clientMessageId": "agy-media-m2",
+        })),
+    )
+    .await
+    .expect("send turn 2");
+    assert!(st.is_success(), "{st} {msg2}");
+    let snap2 = wait_for_session_idle(port, &sid, 2).await;
+    assert!(
+        snap2["session"]["resumeToken"].is_null(),
+        "resumeToken must be cleared after inline_media_budget_exceeded: {}",
+        snap2["session"]
+    );
+    let err_item = snap2["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|entry| entry["item"]["kind"] == "error")
+        .expect("error item for turn 2");
+    assert_eq!(
+        err_item["item"]["error"]["code"], "inline_media_budget_exceeded",
+        "{err_item}"
+    );
+    assert_eq!(
+        err_item["item"]["error"]["retryable"],
+        json!(false),
+        "{err_item}"
+    );
+    let err_msg = err_item["item"]["error"]["message"]
+        .as_str()
+        .expect("error message");
+    assert!(
+        err_msg.contains("그림")
+            && err_msg.contains("한도")
+            && err_msg.contains("자동으로 다시 보내지 않았습니다"),
+        "expected Korean inline media budget guidance, got: {err_msg}"
+    );
+    let state_after_t2: Value =
+        serde_json::from_str(&fs::read_to_string(capture_dir.join("state.json")).expect("state"))
+            .expect("state json");
+    assert_eq!(
+        state_after_t2["prompts"], 2,
+        "must not auto-resend on inline_media_budget_exceeded: {state_after_t2}"
+    );
+    for (path, expected_bytes) in &saved_files {
+        assert_eq!(
+            &fs::read(path).expect("original image still exists"),
+            expected_bytes,
+            "original image must be preserved: {}",
+            path.display()
+        );
+    }
+
+    let mut req = format!("ws://127.0.0.1:{port}/ws")
+        .into_client_request()
+        .expect("ws req");
+    req.headers_mut().insert(
+        "authorization",
+        format!("Bearer {TEST_TOKEN}").parse().expect("header"),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(req)
+        .await
+        .expect("connect ws");
+    let hello = ws.next().await.expect("hello").expect("hello ok");
+    let hello_json: Value = serde_json::from_str(hello.to_text().expect("txt")).expect("json");
+    let seq0 = hello_json["seq"].as_u64().unwrap_or(0);
+    ws.send(Message::Text(
+        json!({ "type": "subscribe", "fromSeq": seq0 })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("subscribe");
+
+    let (st, msg3) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({
+            "input": { "text": "다음 글로 이어서" },
+            "clientMessageId": "agy-media-m3",
+        })),
+    )
+    .await
+    .expect("send turn 3");
+    assert!(st.is_success(), "{st} {msg3}");
+
+    let mut saw_waiting_label: Option<String> = None;
+    let ws_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < ws_deadline && saw_waiting_label.is_none() {
+        let Ok(Some(Ok(Message::Text(text)))) =
+            tokio::time::timeout(Duration::from_millis(200), ws.next()).await
+        else {
+            continue;
+        };
+        let Ok(frame) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        for ev in frame["events"].as_array().into_iter().flatten() {
+            if ev["type"] == "agent.turn.progress"
+                && ev["payload"]["sessionId"] == sid
+                && let Some(label) = ev["payload"]["label"].as_str()
+                && label.contains("대기")
+                && label.contains("sleep 120")
+            {
+                saw_waiting_label = Some(label.to_string());
+                break;
+            }
+        }
+    }
+    fs::write(&release_file, "ok").expect("release turn 3");
+
+    let snap3 = wait_for_session_idle(port, &sid, 3).await;
+    let waiting_label = saw_waiting_label.expect("expected waiting child command progress event");
+    assert!(
+        waiting_label.contains("답변 후 남은 명령 완료 대기 중"),
+        "expected post-answer waiting label, got: {waiting_label}"
+    );
+    assert!(
+        !waiting_label.contains("sk-ant-secret1234567890abcdef"),
+        "waiting label must redact secrets: {waiting_label}"
+    );
+
+    let turn3_rec: Value =
+        serde_json::from_str(&fs::read_to_string(capture_dir.join("turn-3.json")).expect("t3"))
+            .expect("t3 json");
+    let turn3_methods: Vec<&str> = turn3_rec["methods"]
+        .as_array()
+        .expect("methods")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        turn3_methods.contains(&"session/new")
+            && !turn3_methods.contains(&"session/load")
+            && !turn3_methods.contains(&"session/resume"),
+        "turn 3 must start a fresh agy session: {turn3_methods:?}"
+    );
+    let turn3_blocks = turn3_rec["prompt"]
+        .as_array()
+        .expect("turn 3 prompt blocks");
+    assert!(
+        turn3_blocks.iter().all(|b| b["type"] != "image"),
+        "turn 3 must not send image blocks: {turn3_blocks:?}"
+    );
+    let turn3_text = turn3_blocks
+        .iter()
+        .filter_map(|b| b["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        turn3_text.contains("첫번째 글 기록")
+            && turn3_text.contains("첫번째 답변")
+            && turn3_text.contains("Previous images were omitted"),
+        "turn 3 must carry text history and omission note: {turn3_text}"
+    );
+    assert!(
+        !turn3_text.contains("[Attachments:"),
+        "turn 3 text-only handoff must omit prior attachment lines: {turn3_text}"
+    );
+
+    let items3 = snap3["items"].as_array().expect("items3");
+    let notice = items3
+        .iter()
+        .find(|entry| {
+            entry["item"]["kind"] == "notice" && entry["item"]["code"] == "inline_media_omitted"
+        })
+        .expect("expected inline_media_omitted notice item");
+    assert!(
+        notice["item"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("이전 그림") && m.contains("글 기록")),
+        "unexpected notice: {notice}"
+    );
+    assert!(
+        items3
+            .iter()
+            .any(|entry| entry["item"]["kind"] == "user_message"
+                && entry["item"]["input"]["attachments"][0]["name"] == "diagram.png"),
+        "DB attachment record for turn 1 must remain intact"
+    );
+    assert!(
+        items3
+            .iter()
+            .any(|entry| entry["item"]["kind"] == "assistant_message"
+                && entry["item"]["text"] == "글 기록으로 이어진 답변"),
+        "turn 3 must complete cleanly without killing the waiting child process"
+    );
+    for (path, expected_bytes) in &saved_files {
+        assert_eq!(
+            &fs::read(path).expect("original image still exists after turn 3"),
+            expected_bytes
+        );
+    }
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

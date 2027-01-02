@@ -11,6 +11,7 @@ use af_protocol::pm_delegation::{
 };
 use af_redact::{
     is_sensitive_json_key, redact_sensitive_text_untruncated, redacted_marker, scan_secret_spans,
+    strip_untrusted_control_and_bidi_chars,
 };
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
@@ -88,6 +89,7 @@ pub(crate) const MAX_ACP_ERROR_CHARS: usize = 2000;
 const MAX_SEEN_TOOL_CALLS: usize = 256;
 const MAX_TOOL_CALL_ID_CHARS: usize = 256;
 const MAX_WAITING_APPROVALS: usize = 32;
+const MAX_WAITING_COMMAND_CHARS: usize = 120;
 const ACP_STOP_REASONS: [&str; 5] = [
     "end_turn",
     "max_tokens",
@@ -538,6 +540,10 @@ fn text_indicates_context_full(lower: &str) -> bool {
     .any(|phrase| lower.contains(phrase))
 }
 
+fn text_indicates_inline_media_budget_exceeded(lower: &str) -> bool {
+    lower.contains("request inline media budget exceeded")
+}
+
 fn text_indicates_quota(lower: &str) -> bool {
     text_indicates_rate_limit(lower)
         || [
@@ -593,6 +599,7 @@ pub fn extract_iso_reset_timestamp(text: &str) -> Option<String> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgyAcpErrorCategory {
+    InlineMediaBudgetExceeded,
     QuotaExceeded,
     AuthExpired,
     ModelRestricted,
@@ -606,6 +613,9 @@ pub fn classify_acp_error_category(raw: &str) -> AgyAcpErrorCategory {
     let redacted = redact_sensitive_text_untruncated(raw.trim());
     let reason = truncate_utf8_chars(&redacted, MAX_ACP_ERROR_CHARS);
     let lower = reason.to_ascii_lowercase();
+    if text_indicates_inline_media_budget_exceeded(&lower) {
+        return AgyAcpErrorCategory::InlineMediaBudgetExceeded;
+    }
     if text_indicates_quota(&lower) {
         return AgyAcpErrorCategory::QuotaExceeded;
     }
@@ -640,6 +650,12 @@ pub fn classify_acp_error_text(raw: &str, disabled_providers: &[String]) -> CliT
         reason
     };
     match classify_acp_error_category(&reason) {
+        AgyAcpErrorCategory::InlineMediaBudgetExceeded => CliTurnError::new(
+            "inline_media_budget_exceeded",
+            format!(
+                "Antigravity 대화에 포함된 그림 용량 합계가 한도를 넘어 이어갈 수 없습니다: {reason}\n원래 그림 파일과 대화 기록은 지워지지 않았으며 자동으로 다시 보내지 않았습니다. 다음 메시지를 보내면 이전 그림은 빼고 글 기록만 넘겨 새 Antigravity 대화로 이어갑니다."
+            ),
+        ),
         AgyAcpErrorCategory::QuotaExceeded => {
             let mut error = CliTurnError::new(
                 "usage_limit_reached",
@@ -2262,6 +2278,9 @@ struct TurnState<F> {
     post_tool_text_has_content: bool,
     diagnostics: Vec<String>,
     tool_events: Vec<Value>,
+    active_tool_calls: Vec<(String, String)>,
+    last_activity_label: Option<String>,
+    activity_sink: Option<crate::providers::drivers::ActivityLabelSink>,
     file_sink: Option<FileEvidenceSink>,
     evidence_sink: Option<TurnExecutionEvidenceSink>,
     todo_reader: Option<AcpTodoReader>,
@@ -2340,6 +2359,9 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             post_tool_text_has_content: false,
             diagnostics: Vec::new(),
             tool_events: Vec::new(),
+            active_tool_calls: Vec::new(),
+            last_activity_label: None,
+            activity_sink: None,
             file_sink: None,
             evidence_sink: None,
             todo_reader: None,
@@ -2392,7 +2414,73 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         }
     }
 
+    fn waiting_command_label(&self) -> Option<String> {
+        let first = self.active_tool_calls.first()?;
+        let count = self.active_tool_calls.len();
+        let after_answer = self.text_has_content || self.post_tool_text_has_content;
+        let label = match (after_answer, count) {
+            (true, 1) => format!("답변 후 남은 명령 완료 대기 중: {}", first.1),
+            (true, n) => format!("답변 후 남은 명령 {n}건 완료 대기 중: {}", first.1),
+            (false, 1) => format!("명령 완료 대기 중: {}", first.1),
+            (false, n) => format!("명령 {n}건 완료 대기 중: {}", first.1),
+        };
+        Some(label)
+    }
+
+    fn sync_activity_sink(&mut self) -> bool {
+        let next = self.waiting_command_label();
+        let changed = self.last_activity_label != next;
+        if changed {
+            self.last_activity_label = next.clone();
+            if let Some(sink) = &self.activity_sink
+                && let Ok(mut guard) = sink.lock()
+            {
+                *guard = next;
+            }
+        }
+        changed
+    }
+
+    fn track_active_tool_call(&mut self, bounded_id: &str, update: &Value) -> bool {
+        let status = update
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .map(str::to_ascii_lowercase);
+        let is_terminal = matches!(
+            status.as_deref(),
+            Some("completed" | "failed" | "cancelled" | "canceled" | "error")
+        ) || finished_exit_code(status.as_deref(), update).is_some();
+        if is_terminal {
+            let before = self.active_tool_calls.len();
+            self.active_tool_calls.retain(|(id, _)| id != bounded_id);
+            return self.active_tool_calls.len() != before;
+        }
+        let summary = summarize_waiting_command(update);
+        if let Some((_, existing)) = self
+            .active_tool_calls
+            .iter_mut()
+            .find(|(id, _)| id == bounded_id)
+        {
+            if let Some(next_summary) = summary
+                && *existing != next_summary
+            {
+                *existing = next_summary;
+                return true;
+            }
+            return false;
+        }
+        if self.active_tool_calls.len() >= MAX_SEEN_TOOL_CALLS {
+            return false;
+        }
+        let fallback = summary.unwrap_or_else(|| "도구 실행".to_string());
+        self.active_tool_calls
+            .push((bounded_id.to_string(), fallback));
+        true
+    }
+
     fn emit_heartbeat(&mut self) {
+        self.sync_activity_sink();
         (self.on_progress)(CliProgressSignal {
             heartbeat: true,
             has_output: self.saw_output,
@@ -2401,9 +2489,11 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
 
     fn emit_output_progress(&mut self) {
         self.saw_output = true;
-        let due = self
-            .last_output_progress
-            .is_none_or(|at| at.elapsed() >= self.output_throttle);
+        let label_changed = self.sync_activity_sink();
+        let due = label_changed
+            || self
+                .last_output_progress
+                .is_none_or(|at| at.elapsed() >= self.output_throttle);
         if due {
             (self.on_progress)(CliProgressSignal {
                 heartbeat: false,
@@ -3321,11 +3411,15 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             return;
         };
         let bounded_id = truncate_utf8_chars(raw_id, MAX_TOOL_CALL_ID_CHARS);
+        let active_changed = self.track_active_tool_call(bounded_id, update);
         if self.seen_tool_calls.contains(bounded_id) {
+            let mut entry_changed = false;
             if let Some(&idx) = self.tool_event_index_by_id.get(bounded_id)
                 && let Some(entry) = self.tool_events.get_mut(idx)
-                && apply_tool_call_update_fields(entry, update)
             {
+                entry_changed = apply_tool_call_update_fields(entry, update);
+            }
+            if entry_changed || active_changed {
                 self.emit_output_progress();
             }
             return;
@@ -3546,6 +3640,63 @@ fn extract_tool_call_exit_code(update: &Value) -> Option<i64> {
         .or_else(|| update.pointer("/_meta/exitCode"))
         .or_else(|| update.pointer("/_meta/exit_code"))
         .and_then(Value::as_i64)
+}
+
+fn summarize_waiting_command(update: &Value) -> Option<String> {
+    let raw_input = update.get("rawInput");
+    let command_from_input = raw_input.and_then(|input| {
+        if let Some(words) = input.get("command").and_then(Value::as_array) {
+            let joined = words
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ");
+            return (!joined.trim().is_empty()).then_some(joined);
+        }
+        [
+            "command",
+            "cmd",
+            "script",
+            "CommandLine",
+            "command_line",
+            "commandLine",
+        ]
+        .into_iter()
+        .find_map(|key| {
+            input
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        })
+    });
+    let candidate = command_from_input
+        .or_else(|| {
+            let summary = summarize_tool_input(raw_input);
+            (!summary.trim().is_empty()).then_some(summary)
+        })
+        .or_else(|| {
+            update
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        })
+        .or_else(|| {
+            update
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        })?;
+    let redacted = redact_sensitive_text_untruncated(&candidate);
+    let cleaned = strip_untrusted_control_and_bidi_chars(&redacted, false);
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!collapsed.is_empty())
+        .then(|| truncate_utf8_chars(&collapsed, MAX_WAITING_COMMAND_CHARS).to_string())
 }
 
 pub(crate) fn finished_exit_code(status: Option<&str>, update: &Value) -> Option<i64> {
@@ -5346,6 +5497,7 @@ async fn run_agy_acp_turn_with_identity_guard(
         None,
         support,
         identity_guard,
+        None,
         |_| {},
     )
     .await
@@ -5588,16 +5740,33 @@ pub async fn probe_sandboxed_agy_acp_session_new_with_support(
     }
 }
 
-pub(crate) async fn run_acp_turn<F>(
+pub(crate) async fn run_acp_turn_with_activity<F>(
     command: Command,
     request: AcpTurnRequest<'_, '_>,
+    activity_sink: Option<crate::providers::drivers::ActivityLabelSink>,
     on_progress: F,
 ) -> Result<ProviderCliOutput, CliTurnError>
 where
     F: FnMut(CliProgressSignal),
 {
     match &request.plan.dialect {
-        AcpDialect::Antigravity => run_agy_acp_turn(command, request, on_progress).await,
+        AcpDialect::Antigravity => {
+            let support = crate::providers::agy_sandbox_profile::agy_pm_sandbox_support_for_desk(
+                request
+                    .sandbox_host
+                    .and_then(|host| host.data_dir.as_deref()),
+            );
+            run_agy_acp_turn_inner(
+                command,
+                request,
+                None,
+                support,
+                None,
+                activity_sink,
+                on_progress,
+            )
+            .await
+        }
         AcpDialect::Grok {
             system_prompt,
             asks_user,
@@ -5611,6 +5780,7 @@ where
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn run_agy_acp_turn<F>(
     command: Command,
     request: AcpTurnRequest<'_, '_>,
@@ -5788,6 +5958,7 @@ fn filter_sandbox_secret_request_mcp(
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 async fn run_agy_acp_turn_with_sandbox<F>(
     command: Command,
     request: AcpTurnRequest<'_, '_>,
@@ -5803,6 +5974,7 @@ where
         request,
         explicit_sandbox_config,
         sandbox_support,
+        None,
         None,
         on_progress,
     )
@@ -5927,6 +6099,7 @@ async fn run_agy_acp_turn_inner<F>(
     explicit_sandbox_config: Option<&crate::providers::agy_sandbox_profile::AgyPmSandboxConfig>,
     sandbox_support: crate::providers::agy_sandbox_profile::AgyPmSandboxSupport,
     identity_guard: Option<&AgyAcpIdentityGuard>,
+    activity_sink: Option<crate::providers::drivers::ActivityLabelSink>,
     on_progress: F,
 ) -> Result<ProviderCliOutput, CliTurnError>
 where
@@ -6383,6 +6556,7 @@ where
     state.has_attachments = !request.plan.attachments.is_empty()
         && !matches!(request.plan.routing, Some(RoutingToolset::Boxing));
     state.has_web_url = request.plan.web_url;
+    state.activity_sink = activity_sink;
     state.file_sink = request.file_sink;
     state.evidence_sink = request.evidence_sink;
     if SupportedProvider::Agy
