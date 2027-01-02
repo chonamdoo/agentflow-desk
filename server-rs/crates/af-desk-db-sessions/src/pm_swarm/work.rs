@@ -1468,7 +1468,9 @@ pub fn parse_work_run_failed_inbox_id(id: &str) -> Option<(&str, &str)> {
 enum WorkRunOutcome {
     Running,
     NeedsYou,
-    Blocked,
+    Blocked {
+        provider_block_error_seq: Option<u64>,
+    },
     Unknown,
     Failed,
     Refused,
@@ -1712,10 +1714,24 @@ fn board_run_facts_for_slice(
     let ended_at = run
         .and_then(|r| r.get("completed_at").and_then(Value::as_str))
         .map(ToString::to_string);
+    let provider_block_exhausted = run.is_some_and(|r| {
+        r.get("provider_block")
+            .and_then(|b| b.get("exhausted"))
+            .and_then(Value::as_bool)
+            == Some(true)
+    });
     let is_blocked = run
         .and_then(|r| r.get("card_state").and_then(Value::as_str))
         .or_else(|| card.and_then(|c| c.get("card_state").and_then(Value::as_str)))
-        .is_some_and(|s| s.eq_ignore_ascii_case("blocked"));
+        .is_some_and(|s| s.eq_ignore_ascii_case("blocked"))
+        || provider_block_exhausted;
+    let provider_block_error_seq = provider_block_exhausted
+        .then(|| {
+            run.and_then(|r| r.get("provider_block"))
+                .and_then(|b| b.get("error_seq"))
+                .and_then(Value::as_u64)
+        })
+        .flatten();
     let waits_for_person = run.is_some_and(|r| {
         r.get("waiting")
             .and_then(|w| w.get("kind"))
@@ -1740,7 +1756,9 @@ fn board_run_facts_for_slice(
     } else if run.is_some_and(run_is_failed) || card.is_some_and(card_is_failed) {
         WorkRunOutcome::Failed
     } else if is_blocked {
-        WorkRunOutcome::Blocked
+        WorkRunOutcome::Blocked {
+            provider_block_error_seq,
+        }
     } else if waits_for_person {
         WorkRunOutcome::NeedsYou
     } else if run.is_none() && refused {
@@ -1766,10 +1784,15 @@ fn failure_token_for_run(
     board_attempt_n: u64,
     run_id: Option<&str>,
     reason: &str,
+    error_seq: Option<u64>,
 ) -> String {
-    match run_id {
+    let base = match run_id {
         Some(id) => format!("run:{id}:{attempt}:{board_attempt_n}:{reason}"),
         None => format!("req:{}:{attempt}:{reason}", slice.request_id),
+    };
+    match error_seq {
+        Some(seq) => format!("{base}:err:{seq}"),
+        None => base,
     }
 }
 
@@ -1813,6 +1836,7 @@ fn compute_pm_work_failure(
                         facts.attempt_n,
                         facts.run_id.as_deref(),
                         reason,
+                        None,
                     ),
                     run_id: facts.run_id,
                     at,
@@ -1829,7 +1853,9 @@ fn compute_pm_work_failure(
                     at,
                 });
             }
-            WorkRunOutcome::Blocked => {
+            WorkRunOutcome::Blocked {
+                provider_block_error_seq,
+            } => {
                 if !task.plan_approved || task.open_request().is_some() || facts.paused {
                     return None;
                 }
@@ -1852,6 +1878,7 @@ fn compute_pm_work_failure(
                         facts.attempt_n,
                         facts.run_id.as_deref(),
                         reason,
+                        provider_block_error_seq,
                     ),
                     run_id: facts.run_id,
                     at,

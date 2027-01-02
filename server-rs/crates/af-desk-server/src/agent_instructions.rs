@@ -6023,7 +6023,7 @@ pub fn discover_agent_config_files(
             scope: "project",
             kind: "instructions",
             name: AGENTFLOW_INSTRUCTIONS_FILENAME,
-            description: "프로젝트 공통 지침 (Claude · Codex · Antigravity 자동 적용)",
+            description: "프로젝트 공통 지침 (Claude · Codex · Antigravity · Grok Build 자동 적용)",
             full_path: &primary_path,
             project_id: clean_pid,
             is_default: false,
@@ -6054,9 +6054,9 @@ pub fn discover_agent_config_files(
         let primary_path = global_instructions_path(data_dir);
         let global_exists = is_regular_non_symlink_file(&primary_path);
         let description = if global_exists {
-            "전역 공통 지침 (Claude · Codex · Antigravity 자동 적용)"
+            "전역 공통 지침 (Claude · Codex · Antigravity · Grok Build 자동 적용)"
         } else {
-            "비어 있음 · 추가 지침을 입력하면 응답 말투와 함께 Claude · Codex · Antigravity에 자동 적용됩니다"
+            "비어 있음 · 추가 지침을 입력하면 응답 말투와 함께 Claude · Codex · Antigravity · Grok Build에 자동 적용됩니다"
         };
         files.push(build_config_file_entry(ConfigFileEntrySpec {
             root: "agentflow",
@@ -7377,9 +7377,12 @@ pub fn discover_loaded_session_config_with_context(
         let preset_label = response_style_preset_label(&style_settings.preset);
         let style_name = format!("응답 말투 ({preset_label})");
         let style_description = if style_settings.preset == "custom" {
-            "사용자 정의 응답 말투 (Claude · Codex · Antigravity 자동 주입)".to_string()
+            "사용자 정의 응답 말투 (Claude · Codex · Antigravity · Grok Build 자동 주입)"
+                .to_string()
         } else {
-            format!("기본 응답 말투 · {preset_label} (Claude · Codex · Antigravity 자동 주입)")
+            format!(
+                "기본 응답 말투 · {preset_label} (Claude · Codex · Antigravity · Grok Build 자동 주입)"
+            )
         };
         let settings_path = data_dir.join("settings.json");
         memory.push(json!({
@@ -9873,6 +9876,66 @@ mod tests {
             read_pinned_config_file(&linked_claude, "inner_hardlink.md", MAX_CONFIG_FILE_BYTES),
             Err(err) if err.status == http::StatusCode::FORBIDDEN
         ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grok_cli_sync_writes_0600_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("af-grok-sync-{}", Uuid::new_v4()));
+        let home = root.join("home");
+        let grok_dir = home.join(".grok");
+        fs::create_dir_all(&grok_dir).expect("mkdir .grok");
+
+        let ok = sync_managed_instructions_to_installed_clis(
+            "# Shared Grok Rules\n",
+            &home,
+            Some(&["grok".to_string()]),
+        );
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].root, "grok");
+        assert_eq!(ok[0].path, "AGENTS.md");
+        assert_eq!(ok[0].status, "synced", "{ok:?}");
+        let synced_path = grok_dir.join("AGENTS.md");
+        let body = fs::read_to_string(&synced_path).expect("read AGENTS.md");
+        assert!(body.contains("Shared Grok Rules"));
+        let mode = fs::symlink_metadata(&synced_path)
+            .expect("stat AGENTS.md")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let outside = root.join("outside.md");
+        fs::write(&outside, "SECRET\n").expect("write outside");
+        fs::remove_file(&synced_path).expect("remove AGENTS.md");
+        std::os::unix::fs::symlink(&outside, &synced_path).expect("symlink AGENTS.md");
+        let file_symlink = sync_managed_instructions_to_installed_clis(
+            "# Blocked\n",
+            &home,
+            Some(&["grok".to_string()]),
+        );
+        assert_eq!(file_symlink[0].status, "error", "{file_symlink:?}");
+        assert_eq!(
+            fs::read_to_string(&outside).expect("read outside"),
+            "SECRET\n"
+        );
+
+        let sym_home = root.join("sym-home");
+        let real_dir = root.join("real-grok");
+        fs::create_dir_all(&sym_home).expect("mkdir sym-home");
+        fs::create_dir_all(&real_dir).expect("mkdir real-grok");
+        std::os::unix::fs::symlink(&real_dir, sym_home.join(".grok")).expect("symlink .grok");
+        let dir_symlink = sync_managed_instructions_to_installed_clis(
+            "# Blocked Dir\n",
+            &sym_home,
+            Some(&["grok".to_string()]),
+        );
+        assert_eq!(dir_symlink[0].status, "error", "{dir_symlink:?}");
+        assert!(!real_dir.join("AGENTS.md").exists());
 
         let _ = fs::remove_dir_all(&root);
     }

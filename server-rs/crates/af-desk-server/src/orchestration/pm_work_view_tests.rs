@@ -314,10 +314,10 @@ fn only_work_that_can_still_continue_holds_a_delete() {
     for status in [
         RunStatus::Running,
         RunStatus::NeedsYou,
-        RunStatus::Blocked,
+        RunStatus::Blocked(None),
         RunStatus::Unknown,
     ] {
-        assert_eq!(checked(status), Some(DeleteHold::Run), "{status:?}");
+        assert_eq!(checked(status.clone()), Some(DeleteHold::Run), "{status:?}");
     }
     for status in [
         RunStatus::Done,
@@ -325,7 +325,7 @@ fn only_work_that_can_still_continue_holds_a_delete() {
         RunStatus::Refused,
         RunStatus::Cancelled,
     ] {
-        assert_eq!(checked(status), None, "{status:?}");
+        assert_eq!(checked(status.clone()), None, "{status:?}");
     }
     let mut paused_check = snapshot(vec![paused(task("checks", WorkCompletion::Checks))]);
     paused_check
@@ -371,7 +371,11 @@ fn runs_follow_the_board_and_unknown_counts_stay_null() {
     let states = [
         (RunStatus::Running, "running", None),
         (RunStatus::NeedsYou, "needs_review", Some("run_needs_you")),
-        (RunStatus::Blocked, "needs_review", Some("run_blocked")),
+        (
+            RunStatus::Blocked(None),
+            "needs_review",
+            Some("run_blocked"),
+        ),
         (RunStatus::Unknown, "needs_review", Some("start_unknown")),
         (RunStatus::Failed, "failed", Some("run_failed")),
         (RunStatus::Refused, "failed", Some("start_failed")),
@@ -380,7 +384,9 @@ fn runs_follow_the_board_and_unknown_counts_stay_null() {
     ];
     for (status, name, reason) in states {
         let mut snapshot = snapshot(vec![task("app", WorkCompletion::Checks)]);
-        snapshot.runs.insert("slice-app".to_string(), run(status));
+        snapshot
+            .runs
+            .insert("slice-app".to_string(), run(status.clone()));
         let view = first(&snapshot);
         assert_eq!(view["status"], name);
         assert_eq!(view["reason"].as_str(), reason);
@@ -396,11 +402,29 @@ fn runs_follow_the_board_and_unknown_counts_stay_null() {
             snapshot.is_unfinished(&snapshot.tasks[0]),
             matches!(
                 status,
-                RunStatus::Running | RunStatus::NeedsYou | RunStatus::Blocked | RunStatus::Unknown
+                RunStatus::Running
+                    | RunStatus::NeedsYou
+                    | RunStatus::Blocked(_)
+                    | RunStatus::Unknown
             ),
             "{status:?}"
         );
     }
+    let blocked_with_detail = WorkBlock {
+        reason: "custom_blocked",
+        text: "리뷰어 인증이 필요해요.".to_string(),
+        unblock: None,
+    };
+    let mut blocked_detail_snap = snapshot(vec![task("app", WorkCompletion::Checks)]);
+    blocked_detail_snap.runs.insert(
+        "slice-app".to_string(),
+        run(RunStatus::Blocked(Some(blocked_with_detail))),
+    );
+    let detail_view = first(&blocked_detail_snap);
+    assert_eq!(detail_view["status"], "needs_review");
+    assert_eq!(detail_view["canPause"], false);
+    assert_eq!(detail_view["canResume"], false);
+    assert_eq!(detail_view["activity"], "리뷰어 인증이 필요해요.");
     let mut unattached = snapshot(vec![task("app", WorkCompletion::Checks)]);
     unattached
         .runs
@@ -441,7 +465,7 @@ fn runs_follow_the_board_and_unknown_counts_stay_null() {
     let mut blocked_snap = snapshot(vec![blocked_paused]);
     blocked_snap
         .runs
-        .insert("slice-app".to_string(), run(RunStatus::Blocked));
+        .insert("slice-app".to_string(), run(RunStatus::Blocked(None)));
     let view = first(&blocked_snap);
     assert_eq!(view["status"], "paused");
     assert_eq!(view["reason"], "user");

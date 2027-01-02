@@ -262,10 +262,15 @@ impl WorkTasks {
                 }
                 by_provider.get(&key).cloned().flatten()
             } else {
-                snapshot
-                    .run_id(task)
-                    .and_then(|run_id| blocked_runs.iter().find(|blocked| blocked.run == run_id))
-                    .map(|blocked| attach_block(blocked, &slice.pinned_provider))
+                match snapshot.run(task).map(|run| &run.status) {
+                    Some(RunStatus::Blocked(block)) => block.clone(),
+                    _ => snapshot
+                        .run_id(task)
+                        .and_then(|run_id| {
+                            blocked_runs.iter().find(|blocked| blocked.run == run_id)
+                        })
+                        .map(|blocked| attach_block(blocked, &slice.pinned_provider)),
+                }
             };
             if let Some(block) = block {
                 blocks.insert(slice.slice_id.clone(), block);
