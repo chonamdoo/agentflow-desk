@@ -723,6 +723,11 @@ struct PreferenceControls: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("settings-voice-processing-location")
+            Text(VoiceProcessingLocationNotice.deviceStatusNote(for: locale))
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("settings-voice-device-status")
         case .privacy:
             SettingsPrivacyView(connection: connection, router: router)
         case .shortcuts:

@@ -84,6 +84,7 @@ public struct ConnectionState: Sendable, Equatable {
     public var biometricRegistrationError: String?
     public var errorMessage: String?
     public var requiresRepair: Bool
+    public var healthProbeGeneration: UInt64
     public var isSigningOut: Bool
     public var profileAction: HostProfileAction?
     public var profileActionError: String?
@@ -116,6 +117,7 @@ public struct ConnectionState: Sendable, Equatable {
         biometricRegistrationError: String? = nil,
         errorMessage: String? = nil,
         requiresRepair: Bool = false,
+        healthProbeGeneration: UInt64 = 0,
         isSigningOut: Bool = false,
         profileAction: HostProfileAction? = nil,
         profileActionError: String? = nil
@@ -142,6 +144,7 @@ public struct ConnectionState: Sendable, Equatable {
         self.biometricRegistrationError = biometricRegistrationError
         self.errorMessage = errorMessage
         self.requiresRepair = requiresRepair
+        self.healthProbeGeneration = healthProbeGeneration
         self.isSigningOut = isSigningOut
         self.profileAction = profileAction
         self.profileActionError = profileActionError
@@ -214,8 +217,8 @@ public enum ConnectionIntent: Sendable, Equatable {
     case deleteProfile(String)
     case profileDeleted(String, activeId: String?)
     case checkHealth
-    case healthChecked(ServerHealth)
-    case healthFailed(String)
+    case healthChecked(ServerHealth, generation: UInt64 = 0)
+    case healthFailed(String, generation: UInt64 = 0)
     case profileActionFailed(String)
     case vpnUpdated(VpnInterfaceStatus)
     case loadDevices
@@ -237,7 +240,7 @@ public enum ConnectionEffect: Sendable, Equatable {
     case pairURI(String, attemptId: UInt64)
     case activateProfile(String)
     case removeProfile(String)
-    case probeHealth(RemoteHostProfile)
+    case probeHealth(RemoteHostProfile, generation: UInt64)
     case fetchDevices
     case fetchHostEnvironment(URL, attemptId: UInt64)
     case registerPendingPush
@@ -264,7 +267,8 @@ public struct ConnectionReducer: MviReducer {
             next.vpnStatus = vpn
             if let active = next.activeProfile {
                 next.isCheckingHealth = true
-                return ReduceResult(state: next, effects: [.probeHealth(active), .fetchDevices, .registerPendingPush])
+                next.healthProbeGeneration &+= 1
+                return ReduceResult(state: next, effects: [.probeHealth(active, generation: next.healthProbeGeneration), .fetchDevices, .registerPendingPush])
             }
             return ReduceResult(state: next)
 
@@ -547,9 +551,13 @@ public struct ConnectionReducer: MviReducer {
             }
             next.isCheckingHealth = true
             next.errorMessage = nil
-            return ReduceResult(state: next, effects: [.probeHealth(active)])
+            next.healthProbeGeneration &+= 1
+            return ReduceResult(state: next, effects: [.probeHealth(active, generation: next.healthProbeGeneration)])
 
-        case .healthChecked(let health):
+        case .healthChecked(let health, let generation):
+            guard generation == next.healthProbeGeneration else {
+                return ReduceResult(state: next)
+            }
             next.isCheckingHealth = false
             next.health = health
             if !next.requiresRepair {
@@ -557,7 +565,10 @@ public struct ConnectionReducer: MviReducer {
             }
             return ReduceResult(state: next)
 
-        case .healthFailed(let message):
+        case .healthFailed(let message, let generation):
+            guard generation == next.healthProbeGeneration else {
+                return ReduceResult(state: next)
+            }
             next.isCheckingHealth = false
             next.health = nil
             next.errorMessage = message
@@ -623,6 +634,7 @@ public struct ConnectionReducer: MviReducer {
 
         case .sessionUnauthorized:
             next.requiresRepair = true
+            next.healthProbeGeneration &+= 1
             next.isCheckingHealth = false
             next.isSigningOut = false
             next.health = nil
@@ -681,9 +693,10 @@ public struct ConnectionReducer: MviReducer {
         next.disconnectError = nil
         next.serverPush = nil
         next.pushRegistration = .notRegistered
+        next.healthProbeGeneration &+= 1
         guard let active = next.activeProfile else { return ReduceResult(state: next) }
         next.isCheckingHealth = true
-        return ReduceResult(state: next, effects: [.probeHealth(active), .fetchDevices, .registerPendingPush])
+        return ReduceResult(state: next, effects: [.probeHealth(active, generation: next.healthProbeGeneration), .fetchDevices, .registerPendingPush])
     }
 
     private static let stagesBeforeExchange: [PairingStage] = [.hostCheck, .qrSummary, .scope, .permissions]

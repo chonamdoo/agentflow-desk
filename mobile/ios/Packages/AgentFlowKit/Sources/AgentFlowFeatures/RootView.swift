@@ -243,6 +243,7 @@ public struct RootView: View {
     @State private var sidebarChoosingFor: SidebarProjectAction?
     @State private var sidebarPinErrorMessage: String?
     @State private var hostCliUpdateAvailable = false
+    @State private var hostCliUpdateGeneration: UInt64 = 0
     @State private var overviewModel = OverviewPanelModel()
     @State private var overviewHostSwitcherPresented = false
     @State private var pendingOpenPairingFromHostSwitcher = false
@@ -370,9 +371,9 @@ public struct RootView: View {
 
     private var isHostUnreachable: Bool {
         let state = stores.connection.state
-        return state.activeProfile != nil
-            && !state.requiresRepair
-            && state.health == nil
+        guard state.activeProfile != nil, !state.requiresRepair else { return false }
+        if state.health?.ok == false { return true }
+        return state.health == nil
             && !state.isCheckingHealth
             && state.errorMessage != nil
     }
@@ -381,6 +382,7 @@ public struct RootView: View {
         stores.networkReachability.isOnline
             && !stores.connection.state.requiresRepair
             && !isHostUnreachable
+            && stores.hostLink.phase == .connected
     }
 
     @MainActor
@@ -392,11 +394,13 @@ public struct RootView: View {
     }
 
     private var hostCliUpdateTaskId: String {
-        "\(stores.connection.state.activeProfile?.id ?? "")|\(stores.networkReachability.isOnline)|\(stores.connection.state.requiresRepair)|\(isHostUnreachable)|\(stores.appUpdates.state.alertsEnabled)|\(scenePhase == .active)"
+        "\(stores.connection.state.activeProfile?.id ?? "")|\(stores.connection.state.pairedGeneration)|\(stores.networkReachability.isOnline)|\(stores.connection.state.requiresRepair)|\(isHostUnreachable)|\(stores.hostLink.phase)|\(stores.appUpdates.state.alertsEnabled)|\(scenePhase == .active)"
     }
 
     @MainActor
     private func refreshHostCliUpdateAvailability() async {
+        hostCliUpdateGeneration &+= 1
+        let generation = hostCliUpdateGeneration
         hostCliUpdateAvailable = false
         guard stores.appUpdates.state.alertsEnabled,
               isHostReachableOnline,
@@ -404,12 +408,17 @@ public struct RootView: View {
               let workspace = stores.connection.state.workspace else {
             return
         }
+        let requestedPairedGeneration = stores.connection.state.pairedGeneration
         let hasUpdate = await workspace.hasConfirmedCliUpdateForNotice()
         guard !Task.isCancelled,
+              generation == hostCliUpdateGeneration,
               stores.appUpdates.state.alertsEnabled,
               isHostReachableOnline,
-              stores.connection.state.activeProfile?.id == requestedHostId else {
-            hostCliUpdateAvailable = false
+              stores.connection.state.activeProfile?.id == requestedHostId,
+              stores.connection.state.pairedGeneration == requestedPairedGeneration else {
+            if generation == hostCliUpdateGeneration {
+                hostCliUpdateAvailable = false
+            }
             return
         }
         hostCliUpdateAvailable = hasUpdate
@@ -2307,6 +2316,7 @@ public struct RootView: View {
             AppUpdateView(
                 store: stores.appUpdates,
                 isOnline: stores.networkReachability.isOnline,
+                isHostOnline: isHostReachableOnline,
                 connection: stores.connection,
                 onDismissAfterDefer: router.dismissal(for: route)
             )

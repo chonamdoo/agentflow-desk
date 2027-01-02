@@ -3,14 +3,83 @@ import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
 
+public struct ProviderCliUpdateSummaryGate: Equatable, Sendable {
+    public private(set) var generation: UInt64 = 0
+    public private(set) var result: MobileCliUpdateSummaryResult?
+    public private(set) var loadedHostId: String?
+    public private(set) var isLoading = false
+
+    public init() {}
+
+    public static func isEffectiveOnline(
+        isOnline: Bool,
+        connectionState: ConnectionState,
+        hostLinkPhase: HostLinkState.Phase = .connected
+    ) -> Bool {
+        guard isOnline,
+              connectionState.activeProfile != nil,
+              !connectionState.requiresRepair,
+              hostLinkPhase == .connected else {
+            return false
+        }
+        if let health = connectionState.health {
+            return health.ok
+        }
+        if !connectionState.isCheckingHealth && connectionState.errorMessage != nil {
+            return false
+        }
+        return true
+    }
+
+    public mutating func beginLoad(hostId: String) -> UInt64 {
+        generation &+= 1
+        if loadedHostId != hostId {
+            result = nil
+        }
+        isLoading = true
+        return generation
+    }
+
+    public mutating func invalidate() {
+        generation &+= 1
+        result = nil
+        loadedHostId = nil
+        isLoading = false
+    }
+
+    @discardableResult
+    public mutating func finish(
+        generation token: UInt64,
+        hostId: String,
+        pairedGeneration: UInt64,
+        outcome: MobileCliUpdateSummaryResult,
+        currentHostId: String?,
+        currentPairedGeneration: UInt64,
+        isOnline: Bool
+    ) -> Bool {
+        guard token == generation,
+              isOnline,
+              currentHostId == hostId,
+              currentPairedGeneration == pairedGeneration else {
+            return false
+        }
+        if case .unauthorized = outcome {
+            invalidate()
+            return true
+        }
+        result = outcome
+        loadedHostId = hostId
+        isLoading = false
+        return true
+    }
+}
+
 public struct ProviderCliUpdateReadOnlySection: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.providerDirectory) private var providers
     let connection: ConnectionStore
     let isOnline: Bool
-    @State private var result: MobileCliUpdateSummaryResult?
-    @State private var isLoading = false
-    @State private var loadedHostId: String?
+    @State private var summaryGate = ProviderCliUpdateSummaryGate()
     @State private var refreshNonce = 0
 
     public init(connection: ConnectionStore, isOnline: Bool = true) {
@@ -18,29 +87,38 @@ public struct ProviderCliUpdateReadOnlySection: View {
         self.isOnline = isOnline
     }
 
+    private var effectiveOnline: Bool {
+        ProviderCliUpdateSummaryGate.isEffectiveOnline(
+            isOnline: isOnline,
+            connectionState: connection.state
+        )
+    }
+
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let online = effectiveOnline
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             HStack(spacing: AgentFlowSpace.u2) {
                 SectionHeading(text: "제공자 CLI 업데이트 (읽기 전용)")
                 Spacer(minLength: 0)
                 if connection.state.activeProfile != nil {
                     Button {
+                        guard effectiveOnline else { return }
                         refreshNonce &+= 1
                     } label: {
-                        if isLoading {
+                        if summaryGate.isLoading {
                             ProgressView()
                                 .controlSize(.small)
                                 .frame(width: AgentFlowComponentSize.controlMd, height: AgentFlowComponentSize.controlMd)
                         } else {
                             Image(systemName: "arrow.clockwise")
                                 .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
-                                .foregroundStyle(isOnline ? palette.fg2 : palette.fg4)
+                                .foregroundStyle(online ? palette.fg2 : palette.fg4)
                                 .frame(width: AgentFlowComponentSize.controlMd, height: AgentFlowComponentSize.controlMd)
                         }
                     }
                     .buttonStyle(.plain)
-                    .disabled(!isOnline || isLoading)
+                    .disabled(!online || summaryGate.isLoading)
                     .accessibilityLabel("CLI 버전 새로고침")
                     .accessibilityIdentifier("ios-cli-update-refresh")
                 }
@@ -59,20 +137,20 @@ public struct ProviderCliUpdateReadOnlySection: View {
                     tone: .neutral
                 )
                 .accessibilityIdentifier("ios-cli-update-check-on-host")
-            } else if !isOnline {
+            } else if !online {
                 NaraNote(
                     message: "연결이 끊겨 버전 상태를 확인할 수 없어요",
                     reason: "연결이 복구되면 다시 확인할 수 있습니다. 확인 실패나 단절 상태를 최신으로 표시하지 않습니다.",
                     tone: .offline
                 )
                 .accessibilityIdentifier("ios-cli-update-offline")
-            } else if isLoading && result == nil {
+            } else if summaryGate.isLoading && summaryGate.result == nil {
                 ProgressView("CLI 업데이트 요약 읽는 중")
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(AgentFlowSpace.u3)
                     .agentFlowCard()
             } else {
-                switch result {
+                switch summaryGate.result {
                 case .available(let items):
                     if items.isEmpty {
                         EmptyStateCard(title: "컴퓨터에서 확인", detail: ProviderCliUpdateCopy.emptySummaryKo)
@@ -88,6 +166,13 @@ public struct ProviderCliUpdateReadOnlySection: View {
                         tone: .failed
                     )
                     .accessibilityIdentifier("ios-cli-update-check-on-host")
+                case .unauthorized:
+                    NaraNote(
+                        message: "연결이 끊겨 버전 상태를 확인할 수 없어요",
+                        reason: "세션 인증이 만료되었거나 해제되었습니다. 기기를 다시 연결해 주세요.",
+                        tone: .offline
+                    )
+                    .accessibilityIdentifier("ios-cli-update-offline")
                 case .unsupportedCheckOnHost, nil:
                     NaraNote(
                         message: "컴퓨터에서 확인",
@@ -98,20 +183,36 @@ public struct ProviderCliUpdateReadOnlySection: View {
                 }
             }
         }
-        .task(id: SummaryRequest(hostId: connection.state.activeProfile?.id, providers: providers, isOnline: isOnline, refreshNonce: refreshNonce)) {
+        .task(
+            id: SummaryRequest(
+                hostId: connection.state.activeProfile?.id,
+                pairedGeneration: connection.state.pairedGeneration,
+                providers: providers,
+                isOnline: online,
+                refreshNonce: refreshNonce
+            )
+        ) {
             await loadSummary()
         }
-        .onChange(of: connection.state.activeProfile?.id) { _, nextId in
-            if nextId != loadedHostId {
-                result = nil
-                isLoading = nextId != nil && isOnline
+        .onChange(of: online) { _, nextOnline in
+            if !nextOnline {
+                summaryGate.invalidate()
             }
+        }
+        .onChange(of: connection.state.activeProfile?.id) { _, nextId in
+            if nextId != summaryGate.loadedHostId {
+                summaryGate.invalidate()
+            }
+        }
+        .onChange(of: connection.state.pairedGeneration) { _, _ in
+            summaryGate.invalidate()
         }
         .foregroundStyle(palette.fg)
     }
 
     private struct SummaryRequest: Equatable {
         let hostId: String?
+        let pairedGeneration: UInt64
         let providers: ProviderDirectory
         let isOnline: Bool
         let refreshNonce: Int
@@ -119,26 +220,30 @@ public struct ProviderCliUpdateReadOnlySection: View {
 
     @MainActor
     private func loadSummary() async {
-        guard isOnline,
+        guard effectiveOnline,
               let activeId = connection.state.activeProfile?.id,
               let client = connection.state.workspace else {
-            if !isOnline {
-                isLoading = false
-            } else {
-                result = nil
-                loadedHostId = nil
-                isLoading = false
-            }
+            summaryGate.invalidate()
             return
         }
-        isLoading = true
+        let pairedGeneration = connection.state.pairedGeneration
+        let token = summaryGate.beginLoad(hostId: activeId)
         let fetched = await client.cachedCliUpdateSummary(providers: providers)
-        guard !Task.isCancelled, connection.state.activeProfile?.id == activeId else {
+        guard !Task.isCancelled else {
             return
         }
-        result = fetched
-        loadedHostId = activeId
-        isLoading = false
+        let accepted = summaryGate.finish(
+            generation: token,
+            hostId: activeId,
+            pairedGeneration: pairedGeneration,
+            outcome: fetched,
+            currentHostId: connection.state.activeProfile?.id,
+            currentPairedGeneration: connection.state.pairedGeneration,
+            isOnline: effectiveOnline
+        )
+        if accepted, case .unauthorized = fetched {
+            connection.send(.sessionUnauthorized)
+        }
     }
 }
 

@@ -1451,6 +1451,7 @@ struct ComposerModelSheet: View {
         omittedModels: ComposerOmittedModelsInfo? = nil,
         error: String?,
         accountDirectory: ComposerAccountDirectory = .unloaded,
+        initialTab: ComposerModelRailTab? = nil,
         onClose: @escaping () -> Void
     ) {
         self.target = target
@@ -1467,6 +1468,60 @@ struct ComposerModelSheet: View {
         self.accountDirectory = accountDirectory
         self.onClose = onClose
         self._draftSelection = State(initialValue: selection.wrappedValue)
+        self._pickedTab = State(initialValue: initialTab)
+    }
+
+    static func isAllModelsDropped(models: [ComposerModel]?, omittedModels: ComposerOmittedModelsInfo?) -> Bool {
+        models?.isEmpty == true && (omittedModels?.count ?? 0) > 0
+    }
+
+    static func resolvedTab(
+        pickedTab: ComposerModelRailTab?,
+        homeTab: ComposerModelRailTab?,
+        groups: [ComposerAccountModelGroup],
+        allModelsDropped: Bool
+    ) -> ComposerModelRailTab? {
+        if allModelsDropped {
+            return nil
+        }
+        guard let pickedTab else { return homeTab }
+        switch pickedTab {
+        case .favorites:
+            return .favorites
+        case .provider(let provider):
+            return groups.contains(where: { $0.provider == provider }) ? pickedTab : homeTab
+        case .account(let provider, let accountId):
+            return groups.contains(where: { $0.provider == provider && $0.accountId == accountId }) ? pickedTab : homeTab
+        }
+    }
+
+    static func resolvedDroppedNotice(
+        models: [ComposerModel]?,
+        omittedModels: ComposerOmittedModelsInfo?,
+        tab: ComposerModelRailTab?,
+        groups: [ComposerAccountModelGroup],
+        searchText: String,
+        providers: ProviderDirectory
+    ) -> String? {
+        guard let omittedModels, omittedModels.count > 0 else { return nil }
+        let allDropped = isAllModelsDropped(models: models, omittedModels: omittedModels)
+        if allDropped {
+            return omittedModels.noticeTextKo(allModelsDropped: true)
+        }
+        if !searchText.isEmpty {
+            return omittedModels.noticeTextKo(forProvider: nil, providers: providers)
+        }
+        let visibleProviders = Set(groups.map { providers.key(for: $0.provider) })
+        switch tab {
+        case .provider(let provider), .account(let provider, _):
+            return omittedModels.noticeTextKo(
+                forProvider: provider,
+                visibleProviders: visibleProviders,
+                providers: providers
+            )
+        case .favorites, nil:
+            return omittedModels.noticeTextKo(forProvider: nil, providers: providers)
+        }
     }
 
     private var searchText: String {
@@ -1573,17 +1628,13 @@ struct ComposerModelSheet: View {
             isCurrentHostDefaultMulti: (activeState.isHostDefault && activeState.badgeKind != .none)
                 || (!activeDirectory.hasLoaded && isCurrentExplicitHostDefault)
         )
-        let tab: ComposerModelRailTab? = {
-            guard let pickedTab else { return homeTab }
-            switch pickedTab {
-            case .favorites:
-                return .favorites
-            case .provider(let provider):
-                return groups.contains(where: { $0.provider == provider }) ? pickedTab : homeTab
-            case .account(let provider, let accountId):
-                return groups.contains(where: { $0.provider == provider && $0.accountId == accountId }) ? pickedTab : homeTab
-            }
-        }()
+        let allModelsDropped = Self.isAllModelsDropped(models: models, omittedModels: omittedModels)
+        let tab = Self.resolvedTab(
+            pickedTab: pickedTab,
+            homeTab: homeTab,
+            groups: groups,
+            allModelsDropped: allModelsDropped
+        )
         let hasMultiAccount = groups.contains { $0.isMultiAccount || $0.showAccountIdentity } || activeDirectory.hasAnyMultiAccount
         let canApply = isDirty && isValidDraft(activeDirectory)
         let activeTitle = ComposerModelFormatters.chipTitle(
@@ -1886,6 +1937,15 @@ struct ComposerModelSheet: View {
             favorites: ComposerModelFavorites.keys(in: storedFavorites),
             directory: directory
         )
+        let allModelsDropped = Self.isAllModelsDropped(models: models, omittedModels: omittedModels)
+        let droppedNotice = Self.resolvedDroppedNotice(
+            models: models,
+            omittedModels: omittedModels,
+            tab: tab,
+            groups: groups,
+            searchText: searchText,
+            providers: providers
+        )
         let showAccountBadgeOnRow = tab == .favorites || !searchText.isEmpty
         VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
             if let error {
@@ -1896,6 +1956,15 @@ struct ComposerModelSheet: View {
                     ProgressView()
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, AgentFlowSpace.u5)
+                }
+            } else if allModelsDropped {
+                if !searchText.isEmpty {
+                    Text(emptyMessage(tab: tab))
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(AgentFlowSpace.u3)
+                        .accessibilityIdentifier("composer-model-empty")
                 }
             } else if shown.isEmpty {
                 if tab == nil {
@@ -1911,14 +1980,18 @@ struct ComposerModelSheet: View {
                         .accessibilityIdentifier("composer-model-empty")
                 }
             }
-            if let omittedNotice = omittedModels?.noticeTextKo {
-                Text(verbatim: omittedNotice)
+            if let droppedNotice {
+                Text(verbatim: droppedNotice)
                     .font(AgentFlowFont.xxs)
-                    .foregroundStyle(palette.fg3)
+                    .foregroundStyle(palette.fg2)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, AgentFlowSpace.u2)
-                    .padding(.vertical, AgentFlowSpace.u1)
-                    .accessibilityIdentifier("composer-model-omitted-notice")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(AgentFlowSpace.u2_5)
+                    .background(
+                        RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                            .fill(palette.s2)
+                    )
+                    .accessibilityIdentifier("model-picker-dropped-models-notice")
             }
             ForEach(Array(shown.enumerated()), id: \.element.id) { index, group in
                 let dedupedModels = group.models.filter { model in
@@ -2209,13 +2282,6 @@ struct ComposerModelSheet: View {
                         .accessibilityElement(children: .contain)
                         .accessibilityIdentifier("composer-option-speed-list")
                     }
-                } else if hasPickedModel {
-                    NaraUnavailableFeatureRow(
-                        title: "속도",
-                        reason: "이 모델은 응답 속도 선택을 지원하지 않아요.",
-                        systemImage: "bolt"
-                    )
-                    .accessibilityIdentifier("composer-option-speed-unavailable")
                 }
                 Button {
                     showsPermissionDetail.toggle()

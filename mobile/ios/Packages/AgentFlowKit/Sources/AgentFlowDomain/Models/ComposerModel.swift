@@ -491,50 +491,85 @@ public protocol SessionCompactionPolicyRepository: Sendable {
 }
 
 public struct ComposerOmittedModelsInfo: Hashable, Sendable {
-    public let count: Int
-    public let reasons: [String]
+    public static let unreadableReasonKo = "응답 형식을 읽지 못했어요"
 
-    public init(count: Int, reasons: [String] = []) {
-        self.count = max(0, count)
-        var unique: [String] = []
-        for raw in reasons {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty, !unique.contains(trimmed) {
-                unique.append(trimmed)
+    public let count: Int
+    public let byProvider: [String: Int]
+    public let unattributedCount: Int
+    public let reason: String
+
+    public init(
+        count: Int,
+        byProvider: [String: Int] = [:],
+        unattributedCount: Int = 0,
+        reason: String = Self.unreadableReasonKo
+    ) {
+        var normalizedByProvider: [String: Int] = [:]
+        for (provider, value) in byProvider where value > 0 {
+            let key = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !key.isEmpty {
+                normalizedByProvider[key, default: 0] += value
             }
         }
-        self.reasons = unique
+        let attributedSum = normalizedByProvider.values.reduce(0, +)
+        let clampedUnattributed = max(0, unattributedCount)
+        let derivedTotal = attributedSum + clampedUnattributed
+        self.byProvider = normalizedByProvider
+        self.unattributedCount = derivedTotal > 0 ? clampedUnattributed : max(0, count)
+        self.count = max(max(0, count), derivedTotal)
+        let cleanReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.reason = cleanReason.isEmpty ? Self.unreadableReasonKo : cleanReason
     }
 
-    public var noticeTextKo: String? {
+    public func count(
+        forProvider provider: String,
+        providers: ProviderDirectory = ProviderDirectory()
+    ) -> Int {
+        let targetKey = providers.key(for: provider)
+        guard !targetKey.isEmpty else { return 0 }
+        return byProvider.reduce(0) { partial, entry in
+            providers.key(for: entry.key) == targetKey ? partial + entry.value : partial
+        }
+    }
+
+    public func unrepresentedProviderCount(
+        visibleProviders: Set<String>,
+        providers: ProviderDirectory = ProviderDirectory()
+    ) -> Int {
+        byProvider.reduce(0) { partial, entry in
+            let normalized = providers.key(for: entry.key)
+            return (!normalized.isEmpty && !visibleProviders.contains(normalized)) ? partial + entry.value : partial
+        }
+    }
+
+    public func noticeTextKo(
+        forProvider provider: String? = nil,
+        visibleProviders: Set<String> = [],
+        providers: ProviderDirectory = ProviderDirectory(),
+        allModelsDropped: Bool = false
+    ) -> String? {
         guard count > 0 else { return nil }
-        let labels = reasons.map(Self.reasonLabelKo).filter { !$0.isEmpty }
-        if labels.isEmpty {
-            return "모델 \(count)개를 목록에서 제외했어요 · 사유를 받지 못했어요"
+        if allModelsDropped {
+            return "표시할 수 있는 모델이 없어요 · 모델 \(count)개를 목록에서 제외했어요 · \(reason)"
         }
-        return "모델 \(count)개를 목록에서 제외했어요 · \(labels.joined(separator: ", "))"
-    }
-
-    public static func reasonLabelKo(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        switch trimmed.lowercased() {
-        case "invalid_id", "invalid_model_id", "placeholder", "malformed":
-            return "형식 오류"
-        case "unsupported", "not_supported":
-            return "지원하지 않는 모델"
-        case "deprecated", "retired":
-            return "종료된 모델"
-        case "requires_login", "needs_login", "unauthorized":
-            return "로그인 필요"
-        case "billing_inactive":
-            return "결제 중단"
-        case "quota_exhausted", "limit_reached":
-            return "한도 도달"
-        case "disabled", "hidden":
-            return "비활성화됨"
-        default:
-            return trimmed
+        if let provider {
+            let attributed = count(forProvider: provider, providers: providers)
+            let hiddenOthers = visibleProviders.isEmpty
+                ? 0
+                : unrepresentedProviderCount(visibleProviders: visibleProviders, providers: providers)
+            var lines: [String] = []
+            if attributed > 0 {
+                lines.append("모델 \(attributed)개를 목록에서 제외했어요 · \(reason)")
+            }
+            if unattributedCount > 0 {
+                lines.append("제공자를 알 수 없는 모델 \(unattributedCount)개를 목록에서 제외했어요 · \(reason)")
+            }
+            if hiddenOthers > 0 {
+                lines.append("다른 제공자 모델 \(hiddenOthers)개를 목록에서 제외했어요 · \(reason)")
+            }
+            return lines.isEmpty ? nil : lines.joined(separator: "\n")
         }
+        return "모델 \(count)개를 목록에서 제외했어요 · \(reason)"
     }
 }
 

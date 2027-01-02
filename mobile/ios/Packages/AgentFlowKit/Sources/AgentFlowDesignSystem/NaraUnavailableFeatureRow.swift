@@ -18,6 +18,7 @@ public struct NaraUnavailableFeatureRow: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
         HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
             if let systemImage {
                 Image(systemName: systemImage)
@@ -30,7 +31,7 @@ public struct NaraUnavailableFeatureRow: View {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                 Text(verbatim: title)
                     .font(AgentFlowFont.ui.weight(.medium))
-                    .foregroundStyle(palette.fg3)
+                    .foregroundStyle(palette.fg2)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Text(verbatim: reason)
@@ -43,8 +44,11 @@ public struct NaraUnavailableFeatureRow: View {
         .padding(.horizontal, AgentFlowSpace.u3)
         .padding(.vertical, AgentFlowSpace.u2)
         .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd, alignment: .leading)
-        .opacity(AgentFlowOpacity.disabled)
+        .background(shape.fill(palette.s2))
+        .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+        .allowsHitTesting(false)
         .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isStaticText)
         .accessibilityLabel("\(title), 사용할 수 없음, \(reason)")
     }
 }

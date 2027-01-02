@@ -51,17 +51,20 @@ public struct AppUpdateView: View {
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     let store: AppUpdateStore
     let isOnline: Bool
+    let isHostOnline: Bool?
     let connection: ConnectionStore?
     let onDismissAfterDefer: (() -> Void)?
 
     public init(
         store: AppUpdateStore,
         isOnline: Bool = true,
+        isHostOnline: Bool? = nil,
         connection: ConnectionStore? = nil,
         onDismissAfterDefer: (() -> Void)? = nil
     ) {
         self.store = store
         self.isOnline = isOnline
+        self.isHostOnline = isHostOnline
         self.connection = connection
         self.onDismissAfterDefer = onDismissAfterDefer
     }
@@ -100,7 +103,7 @@ public struct AppUpdateView: View {
                 )
 
                 if let connection {
-                    ProviderCliUpdateReadOnlySection(connection: connection, isOnline: isOnline)
+                    ProviderCliUpdateReadOnlySection(connection: connection, isOnline: isHostOnline ?? isOnline)
                         .accessibilityIdentifier("app-update-host-cli-readonly-card")
                 } else {
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {

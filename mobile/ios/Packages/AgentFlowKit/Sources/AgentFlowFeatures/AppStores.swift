@@ -2691,13 +2691,13 @@ public final class AppStores {
                     } catch {
                         dispatch(.profileActionFailed("컴퓨터를 삭제하지 못했습니다: \(Self.errorMessage(error))"))
                     }
-                case .probeHealth(let profile):
+                case .probeHealth(let profile, let generation):
                     do {
-                        dispatchForHost(.healthChecked(try await connectionRepo.checkHealth(profile: profile)))
+                        dispatchForHost(.healthChecked(try await connectionRepo.checkHealth(profile: profile), generation: generation))
                     } catch DomainError.unauthorized {
                         dispatchForHost(.sessionUnauthorized)
                     } catch {
-                        dispatchForHost(.healthFailed(Self.errorMessage(error)))
+                        dispatchForHost(.healthFailed(Self.errorMessage(error), generation: generation))
                     }
                 case .fetchDevices:
                     do {
