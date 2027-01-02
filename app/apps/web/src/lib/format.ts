@@ -176,7 +176,7 @@ export function subagentStatsTitle(stats: SubagentStats | undefined, lang: UiLan
 export function subagentState(
   item: ItemOf<"subagent">,
 ): ItemOf<"subagent">["status"] | "unconfirmed" {
-  return item.unconfirmed && item.status === "cancelled" ? "unconfirmed" : item.status;
+  return item.unconfirmed ? "unconfirmed" : item.status;
 }
 
 export type Tone = "running" | "waiting" | "done" | "failed" | "idle";

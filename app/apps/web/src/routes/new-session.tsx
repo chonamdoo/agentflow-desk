@@ -1,5 +1,5 @@
 import type { AutonomyLevel, NewTaskHeadroomSelection, UserInputInit } from "@codeden/contracts";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { ChevronDown, ClipboardList, FolderX, MessageSquareText, PanelRight } from "lucide-react";
 import { useCallback, useId, useMemo, useRef, useState } from "react";
@@ -29,6 +29,11 @@ import {
   type PolicyDetails,
 } from "@/components/project/draft-policy-notice";
 import { NewSessionHeader } from "@/components/project/new-session-header";
+import {
+  evaluateProjectSkillTrust,
+  isSlashSkillAllowedForProject,
+  NewSessionSkillPicker,
+} from "@/components/project/project-skills-approval";
 import {
   ProviderHeadroom,
   type ProviderHeadroomHandle,
@@ -264,7 +269,8 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   // Settings → Providers → Agent sessions: provider, model and effort.
   const agent = useSnapshotData((s) => s.settings.providers.agent, null);
   const draft = useNewSessionStore((s) => getNewSessionDraft(s, projectId));
-  const { setChoice, setMaterialRef, setWorkKey } = useNewSessionStore.getState();
+  const { setChoice, setMaterialRef, setPinnedSkills, setWorkKey, togglePinnedSkill } =
+    useNewSessionStore.getState();
   const accounts = useProviderAccountsList().data?.accounts;
   const billingStopped = Boolean(
     accounts?.some((item) => item.account.id === draft.choice.accountId && isBillingInactive(item)),
@@ -303,6 +309,20 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const excludesReady = !memoryGate.ok || wantedExcludes.length === 0 || memoryState === "ready";
   const client = useClient();
   const queryClient = useQueryClient();
+  const projectSkillsQuery = useQuery({
+    queryKey: ["agent-config-skills", projectId, "project-trust"],
+    queryFn: () => client.agentConfig.listSkills(projectId),
+    retry: false,
+    staleTime: 30_000,
+  });
+  const projectSkillTrust = useMemo(
+    () =>
+      evaluateProjectSkillTrust(
+        projectSkillsQuery.data,
+        projectSkillsQuery.isError || projectSkillsQuery.isPending,
+      ),
+    [projectSkillsQuery.data, projectSkillsQuery.isError, projectSkillsQuery.isPending],
+  );
   const check: RecallSendCheck = {
     refs: quoteRefs,
     quoteGate,
@@ -714,6 +734,15 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
                 }}
                 testIdPrefix="new-session-materials"
               />
+              <NewSessionSkillPicker
+                key={`skills-${project.id}`}
+                projectId={project.id}
+                provider={resolved.provider?.id ?? null}
+                selectedSkills={draft.pinnedSkills ?? []}
+                disabled={blockKind !== null || start.sending || Boolean(start.conflict)}
+                onToggleSkill={(skillId) => togglePinnedSkill(projectId, skillId)}
+                onPruneBlockedSkills={(nextSkills) => setPinnedSkills(projectId, nextSkills)}
+              />
             </div>
             <div
               className="w-full min-w-0"
@@ -757,6 +786,13 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
           placeholder={t("newSession.placeholder")}
           newConversation
           focusOnMount={!drawerNav}
+          selectedSkills={draft.pinnedSkills}
+          onRemoveSkill={(skillId) => togglePinnedSkill(projectId, skillId)}
+          canPromoteSkill={(skillId) => isSlashSkillAllowedForProject(skillId, projectSkillTrust)}
+          onPromoteInlineSkills={(nextSkillIds, nextText) => {
+            setPinnedSkills(projectId, nextSkillIds);
+            useComposerStore.getState().setText(draftKey, nextText);
+          }}
           effortCycle={{
             enabled: canCycleEffort({
               focused: true,

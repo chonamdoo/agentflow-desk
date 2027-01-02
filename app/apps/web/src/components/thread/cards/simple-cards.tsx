@@ -51,14 +51,15 @@ import { useConnectionStore } from "@/stores/connection";
 import { useSetupFixStore } from "@/stores/setup-fix";
 import { useUiStore } from "@/stores/ui";
 import { Markdown } from "../markdown";
+import { isEmptyPlanBody } from "./plan-approval-card";
 import { UsageLimitCard } from "./usage-limit-card";
 
-/** A proposed plan, clipped when long, with copy and expand. */
 export function PlanCard({ item }: { item: ItemOf<"plan"> }) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
-  const long = item.text.length > 700;
-  const invisibleCount = countInvisibleControlChars([item.text]);
+  const empty = isEmptyPlanBody(item.text);
+  const long = !empty && item.text.length > 700;
+  const invisibleCount = empty ? 0 : countInvisibleControlChars([item.text]);
   return (
     <div
       data-testid={`plan-card-${item.id}`}
@@ -69,14 +70,16 @@ export function PlanCard({ item }: { item: ItemOf<"plan"> }) {
         <span className="text-2xs font-semibold tracking-wider text-muted-foreground uppercase">
           Plan
         </span>
-        <Button
-          variant="ghost"
-          size="xs"
-          className="ml-auto text-muted-foreground"
-          onClick={() => void copyWithFeedback(item.text, "Plan copied")}
-        >
-          {t("setup.copy")}
-        </Button>
+        {!empty ? (
+          <Button
+            variant="ghost"
+            size="xs"
+            className="ml-auto text-muted-foreground"
+            onClick={() => void copyWithFeedback(item.text, "Plan copied")}
+          >
+            {t("setup.copy")}
+          </Button>
+        ) : null}
       </div>
       {invisibleCount > 0 ? (
         <div className="px-4 pt-3">
@@ -87,9 +90,18 @@ export function PlanCard({ item }: { item: ItemOf<"plan"> }) {
         </div>
       ) : null}
       <div className={cn("relative px-4 py-3", long && !expanded && "max-h-64 overflow-hidden")}>
-        <Markdown streaming={item.status === "in_progress"} visualizeInvisibleChars>
-          {item.text}
-        </Markdown>
+        {empty ? (
+          <p
+            data-testid="plan-card-empty-notice"
+            className="text-2xs text-[var(--fg3,var(--muted-foreground))]"
+          >
+            계획 본문이 비어 있어요. 내용을 보완한 뒤 다시 확인하세요.
+          </p>
+        ) : (
+          <Markdown streaming={item.status === "in_progress"} visualizeInvisibleChars>
+            {item.text}
+          </Markdown>
+        )}
         {long && !expanded && (
           <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-card to-transparent" />
         )}

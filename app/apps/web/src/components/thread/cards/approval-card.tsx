@@ -89,6 +89,7 @@ export function ApprovalCard({
   sessionId,
   compact = false,
   plan,
+  showPlanBody = false,
   scopeRevision,
   confirmedFileVersion,
   approvalId,
@@ -104,6 +105,7 @@ export function ApprovalCard({
   sessionId: string;
   compact?: boolean;
   plan?: string;
+  showPlanBody?: boolean;
   scopeRevision?: string | number | null;
   confirmedFileVersion?: string | number | null;
   approvalId?: string;
@@ -122,6 +124,7 @@ export function ApprovalCard({
         sessionId={sessionId}
         compact={compact}
         plan={plan}
+        showPlanBody={showPlanBody}
         disconnected={disconnected}
       />
     );

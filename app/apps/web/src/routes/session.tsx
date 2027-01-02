@@ -16,8 +16,11 @@ import {
   WorkTaskSessionBar,
   WorkTaskSessionDock,
 } from "@/components/orchestration/pm-work-task-session";
-import { PmWorkTasksMobileTrigger } from "@/components/orchestration/pm-work-tasks-panel";
 import { RoleChat, roleDraftKey, useRoleSession } from "@/components/orchestration/role-chat";
+import {
+  PmSessionAboveComposer,
+  usePmHasProposedSwarm,
+} from "@/components/orchestration/swarm-approval";
 import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project-materials-panel";
 import { ThreadView } from "@/components/thread/thread-view";
 import { forkOriginText, isHandoff, isReview, isSideChat } from "@/lib/fork-origin";
@@ -193,6 +196,7 @@ export function SessionPage({
     if (childThreadId && childItemId) openChildThread(sessionId, childThreadId, childItemId);
   }, [sessionId, childThreadId, childItemId, openChildThread, setActiveSession]);
   const orchestrator = useRoleSession("orchestrator", null);
+  const hasProposedSwarm = usePmHasProposedSwarm(session);
   const empty = forkedFrom ? (
     <ForkedEmpty origin={forkedFrom} />
   ) : (
@@ -214,6 +218,7 @@ export function SessionPage({
       key={sessionId}
       sessionId={sessionId}
       focusItemId={focusItemId}
+      suppressFollowups={hasProposedSwarm}
       belowHeader={
         workTaskState.isWorkTask && session ? (
           <WorkTaskSessionBar session={session} state={workTaskState} />
@@ -223,7 +228,7 @@ export function SessionPage({
         workTaskState.isWorkTask && session ? (
           <WorkTaskSessionDock session={session} state={workTaskState} />
         ) : session?.role === "pm" ? (
-          <PmWorkTasksMobileTrigger sessionId={sessionId} />
+          <PmSessionAboveComposer session={session} />
         ) : undefined
       }
       composerReadOnlyNotice={workTaskState.isWorkTask ? workTaskAccess?.readOnlyNotice : undefined}

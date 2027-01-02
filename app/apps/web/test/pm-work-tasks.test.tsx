@@ -3,8 +3,12 @@ import { resolve } from "node:path";
 import { ServerToClientMessage, type Session } from "@codeden/contracts";
 import { describe, expect, it } from "vitest";
 import {
+  isTeamLimitStopped,
   isWorkTaskSession,
+  summarizeTeamChildrenParts,
   summarizeWorkTasks,
+  teamMemberStatusMeta,
+  teamStateMeta,
   WorkTaskDetailResponseSchema,
   type WorkTaskItem,
   WorkTaskListResponseSchema,
@@ -30,10 +34,37 @@ describe("PM work tasks contracts", () => {
   it("parses canonical fixture list, details, ws event, and nullable/omitted kind", () => {
     const list = WorkTaskListResponseSchema.parse(FIXTURE.list);
     expect(list.tasks.length).toBeGreaterThan(0);
+    expect(list.pm.team?.state).toBe("running");
+    expect(list.pm.children?.running).toBe(1);
+    expect(list.pm.children?.done).toBe(1);
     for (const detail of Object.values(FIXTURE.details)) {
       const parsed = WorkTaskDetailResponseSchema.parse(detail);
       expect(parsed.task.id.length).toBeGreaterThan(0);
     }
+    const questionDetail = WorkTaskDetailResponseSchema.parse(FIXTURE.details.questionOpen);
+    expect(questionDetail.childItems?.length).toBe(8);
+    expect(questionDetail.task.team?.limitTokens).toBe(1_000_000);
+    const unconfirmedMember = questionDetail.childItems?.find((m) => m.unconfirmed);
+    expect(unconfirmedMember).toBeDefined();
+    expect(
+      teamMemberStatusMeta(
+        unconfirmedMember ?? { status: "cancelled", waiting: null, unconfirmed: true },
+      ),
+    ).toEqual({
+      labelKo: "확인할 수 없음",
+      tone: "needs",
+    });
+    expect(summarizeTeamChildrenParts(null, ["children"])).toEqual(["확인할 수 없음"]);
+    expect(teamStateMeta("future_unknown")).toEqual({ labelKo: "확인할 수 없음", tone: "needs" });
+    expect(
+      isTeamLimitStopped({
+        state: "stopped",
+        stopReason: "budget",
+        usedTokens: 1_000_000,
+        limitTokens: 1_000_000,
+        usageComplete: true,
+      }),
+    ).toBe(true);
     const nullableKindList = structuredClone(FIXTURE.list);
     (nullableKindList.tasks[0] as Record<string, unknown>).kind = null;
     delete (nullableKindList.tasks[1] as Record<string, unknown>).kind;

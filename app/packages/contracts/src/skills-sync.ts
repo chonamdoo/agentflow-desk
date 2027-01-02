@@ -204,6 +204,21 @@ export const SkillsSyncRunResponseSchema = z.object({
 
 export type SkillsSyncRunResponse = z.infer<typeof SkillsSyncRunResponseSchema>;
 
+export const BotPinnedSkillWithdrawnSchema = z.object({
+  reason: nonEmptyTrimmedString,
+  replacement: optionalTrimmedString,
+});
+
+export type BotPinnedSkillWithdrawn = z.infer<typeof BotPinnedSkillWithdrawnSchema>;
+
+const optionalBotPinnedSkillWithdrawn = z
+  .unknown()
+  .optional()
+  .transform((value): BotPinnedSkillWithdrawn | null => {
+    const parsed = BotPinnedSkillWithdrawnSchema.safeParse(value);
+    return parsed.success ? parsed.data : null;
+  });
+
 export const BotPinnedSkillWireSchema = z
   .object({
     botId: optionalTrimmedString,
@@ -220,6 +235,7 @@ export const BotPinnedSkillWireSchema = z
     triggers: optionalStringList,
     allowedTools: optionalStringList,
     instructionsBytes: optionalFiniteNumber,
+    withdrawn: optionalBotPinnedSkillWithdrawn,
   })
   .superRefine((item, ctx) => {
     if (!item.skillId && !item.name) {
@@ -245,6 +261,7 @@ export interface BotPinnedSkill {
   readonly triggers: readonly string[];
   readonly allowedTools: readonly string[];
   readonly instructionsBytes: number;
+  readonly withdrawn?: BotPinnedSkillWithdrawn | null;
 }
 
 export function normalizeBotPinnedSkillWire(
@@ -272,6 +289,7 @@ export function normalizeBotPinnedSkillWire(
     triggers: item.triggers,
     allowedTools: item.allowedTools,
     instructionsBytes: item.instructionsBytes ?? 0,
+    ...(item.withdrawn ? { withdrawn: item.withdrawn } : {}),
   };
 }
 

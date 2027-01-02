@@ -2,6 +2,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Lock } from "lucide-react";
 import { EmptyState } from "@/components/common/bits";
 import { listQueryFailed, QueryErrorAlert } from "@/components/common/query-error-alert";
+import { ProjectSkillsApproval } from "@/components/project/project-skills-approval";
 import { UnauthorizedScreen } from "@/components/shell/unauthorized";
 import { Chip } from "@/components/ui/design-system";
 import { useI18n } from "@/lib/i18n";
@@ -94,6 +95,7 @@ export function SkillsView({ projectId }: { projectId: string | null }) {
           onRetry={handleRetry}
         />
       )}
+      {projectId ? <ProjectSkillsApproval key={projectId} projectId={projectId} /> : null}
       <ConfigFilesPanel
         key={query.editorScope}
         {...query}

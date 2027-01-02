@@ -14,6 +14,10 @@ export interface Suggestion {
   icon: "bot" | "file" | "dir" | "command" | "skill";
   insert: string;
   disabledReason?: string;
+  withdrawn?: {
+    readonly reason: string;
+    readonly replacement: string | null;
+  } | null;
 }
 
 const isSlashSuggestion = (item: Suggestion): boolean =>
@@ -157,7 +161,7 @@ export function SuggestionMenu({
               const detailText = s.disabledReason ?? s.description;
 
               if (isSlashEntry) {
-                const disabled = Boolean(s.disabledReason);
+                const disabled = Boolean(s.disabledReason || s.withdrawn);
                 return (
                   <div
                     key={`${s.icon}:${s.id}`}
@@ -168,7 +172,13 @@ export function SuggestionMenu({
                     aria-selected={i === active}
                     aria-disabled={disabled || undefined}
                     aria-label={accessibleLabel}
-                    aria-describedby={detailText ? `${optionId}-description` : undefined}
+                    aria-describedby={
+                      s.withdrawn
+                        ? `${optionId}-withdrawn`
+                        : detailText
+                          ? `${optionId}-description`
+                          : undefined
+                    }
                     data-index={i}
                     onMouseEnter={() => onHover(i)}
                     onMouseDown={(e) => {
@@ -183,7 +193,14 @@ export function SuggestionMenu({
                   >
                     <div className="flex min-w-0 items-center gap-[var(--s2_5u)]">
                       {disabled ? (
-                        <Lock className="size-3.5 shrink-0 text-[var(--needs,var(--status-waiting))]" />
+                        <Lock
+                          className={cn(
+                            "size-3.5 shrink-0",
+                            s.withdrawn
+                              ? "text-[var(--failed)]"
+                              : "text-[var(--needs,var(--status-waiting))]",
+                          )}
+                        />
                       ) : (
                         <Icon
                           className={cn(
@@ -195,13 +212,30 @@ export function SuggestionMenu({
                         />
                       )}
                       <span className="truncate font-mono text-[var(--fg)]">{s.label}</span>
+                      {s.withdrawn ? (
+                        <span
+                          data-testid={`slash-skill-withdrawn-badge-${s.id}`}
+                          className="shrink-0 rounded-sm border border-[var(--failed)]/40 bg-[var(--failed)]/10 px-1.5 py-0.5 font-mono text-3xs font-semibold text-[var(--failed)]"
+                        >
+                          철회됨
+                        </span>
+                      ) : null}
                       {s.argumentHint && (
                         <span className="shrink-0 truncate font-mono text-2xs text-[var(--fg4,var(--muted-foreground))]">
                           {s.argumentHint}
                         </span>
                       )}
                     </div>
-                    {detailText && (
+                    {s.withdrawn ? (
+                      <span
+                        id={`${optionId}-withdrawn`}
+                        data-testid={`slash-skill-withdrawn-notice-${s.id}`}
+                        className="line-clamp-2 pl-[var(--s6u)] text-xs font-normal leading-[1.45] text-[var(--failed)]"
+                      >
+                        철회됨 · 사유: {s.withdrawn.reason}
+                        {s.withdrawn.replacement ? ` · 대체 스킬: ${s.withdrawn.replacement}` : ""}
+                      </span>
+                    ) : detailText ? (
                       <span
                         id={`${optionId}-description`}
                         title={detailText}
@@ -214,7 +248,7 @@ export function SuggestionMenu({
                       >
                         {detailText}
                       </span>
-                    )}
+                    ) : null}
                   </div>
                 );
               }
