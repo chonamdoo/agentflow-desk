@@ -739,15 +739,19 @@ fn requires_plan_body(data: &Value, inbox_title: &str) -> bool {
         .and_then(normalized_id);
     let [name, kind] = [["toolName", "tool_name"], ["toolKind", "tool_kind"]]
         .map(|keys| approval_fields(data, keys).find_map(Value::as_str));
-    action.is_some_and(|s| s.eq_ignore_ascii_case("plan"))
+    if action.is_some_and(|s| s.eq_ignore_ascii_case("plan"))
         || name.is_some_and(is_plan_tool)
         || kind.is_some_and(is_plan_tool)
-        || plan_title(inbox_title)
-        || data
-            .get("title")
-            .and_then(Value::as_str)
-            .is_some_and(plan_title)
-        || (action.is_none() && name.is_none() && kind.is_none())
+    {
+        return true;
+    }
+    matches!(action, None | Some("tool" | "other"))
+        && (plan_title(inbox_title)
+            || data
+                .get("title")
+                .and_then(Value::as_str)
+                .is_some_and(plan_title)
+            || (action.is_none() && name.is_none() && kind.is_none()))
 }
 
 fn normalized_id(id: &str) -> Option<&str> {

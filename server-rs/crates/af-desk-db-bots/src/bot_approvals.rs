@@ -1078,7 +1078,8 @@ impl BotsDb<'_> {
                     }
                 }
 
-                if row.kind == "approval" && target_status == "resolved" {
+                let is_work_request = row.id.starts_with(self.deps.work_request_prefix);
+                if row.kind == "approval" && target_status == "resolved" && !is_work_request {
                     af_desk_db_core::validation::validate_inbox_approval(tx, Some(sid), row.item_id.as_deref(), Some(req_id), &row.title)?;
                 }
 
@@ -1095,7 +1096,7 @@ impl BotsDb<'_> {
                         message: format!("Session request {req_id} could not be settled"),
                     });
                 }
-                if row.id.starts_with(self.deps.work_request_prefix) {
+                if is_work_request {
                     (self.deps.apply_work_answer)(tx, sid, req_id, &canonical_response)?;
                 }
 

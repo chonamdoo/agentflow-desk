@@ -2879,11 +2879,23 @@ async fn check_plan_responses(h: &Harness) {
         "approval_request",
         json!({
             "id":"live","kind":"approval_request","status":"in_progress","requestId":"live",
-            "action":"command","title":"Run command","toolCallItemId":"live-call","command":"pwd","options":["allow_once","deny"]
+            "action":"command","toolName":"Shell","title":"Plan: run migration","toolCallItemId":"live-call","command":"pwd","options":["allow_once","deny"]
         }),
     );
-    seed_inbox("inb-live", Some("live"), "live", "Run command");
+    seed_inbox("inb-live", Some("live"), "live", "Plan: run migration");
     for (name, id, link, data) in [
+        (
+            "generic",
+            "generic",
+            Some("generic"),
+            json!({"action":"tool","toolName":"Shell","title":"Plan: run migration"}),
+        ),
+        (
+            "plan-tool",
+            "plan-tool",
+            Some("plan-tool"),
+            json!({"action":"command","toolName":"ExitPlanMode"}),
+        ),
         (
             "tab",
             "r",
@@ -3127,4 +3139,84 @@ async fn check_plan_responses(h: &Harness) {
             "allow_once"
         );
     }
+
+    let (parent, _) = db
+        .create_session(
+            &json!({"projectId":project_id,"role":"pm","provider":"claude"}),
+            af_desk_db::UsageInitiatorKind::Owner,
+        )
+        .unwrap();
+    db.create_pm_work_plan(&af_desk_db::PmWorkPlanInput {
+        parent_session_id: &parent.id,
+        project_id: &project_id,
+        plan_id: "rollout",
+        plan_sha: "sha",
+        body_json: "{}",
+        tasks: &[af_desk_db::NewPmWorkTask {
+            slice: af_desk_db::NewPmSwarmSlice {
+                slice_id: "phase-one".into(),
+                project_id: project_id.clone(),
+                mode: af_desk_db::SliceMode::Plan,
+                provenance: af_desk_db::SliceProvenance::User,
+                declared_owned_paths_json: "[]".into(),
+                plan_id: Some("rollout".into()),
+                plan_sha: Some("sha".into()),
+                authorized_estop_epoch: 0,
+                request_id: af_desk_db::plan_slice_request_id("rollout", "phase-one", 0),
+                pinned_provider: "claude".into(),
+                pinned_model: "default".into(),
+                pinned_effort: None,
+            },
+            completion: af_desk_db::WorkCompletion::HumanApproval,
+            kind: None,
+            title: None,
+            depends_on: vec![],
+        }],
+    })
+    .unwrap();
+    db.decide_pm_batch(&project_id, "rollout", "sha", true, |_, _| Ok(()))
+        .unwrap();
+    let work_sid = db
+        .start_pm_work_session("phase-one", &[], "배포안 검토")
+        .unwrap()
+        .session_id
+        .unwrap();
+    let request = db
+        .open_pm_work_request(
+            &work_sid,
+            &af_desk_db::NewWorkRequest {
+                request_type: af_desk_db::WorkRequestType::Result,
+                title: "계획 승인: 1단계 배포안".into(),
+                body: "1. 검증 실행".into(),
+                content: json!({"content":"1. 검증 실행"}),
+                options: vec![],
+            },
+        )
+        .unwrap();
+    let (st, body) = req_json(
+        p,
+        "POST",
+        &format!("/api/inbox/{}/resolve", request.id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "work_request_needs_answer");
+    let (st, body) = req_json(
+        p,
+        "POST",
+        &format!("/api/sessions/{work_sid}/respond"),
+        Some(
+            json!({"requestId":request.id,"response":{"kind":"approval","decision":"allow_once"}}),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "HumanApproval: {body}");
+    assert_eq!(read_inbox(&request.id).0, "resolved");
+    assert!(
+        db.get_pm_work_task("phase-one")
+            .unwrap()
+            .unwrap()
+            .is_accepted()
+    );
 }
