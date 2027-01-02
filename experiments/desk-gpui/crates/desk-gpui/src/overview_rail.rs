@@ -469,9 +469,11 @@ pub(super) struct OverviewSessionData {
     pub(super) agents_error: Option<String>,
     pub(super) agents_notice: Option<String>,
     pub(super) agents_hard_stopped: bool,
+    pub(super) agents_hide_row: bool,
     pub(super) agents_page_seq: u64,
     pub(super) agents_ws_gen: u64,
     pub(super) agents_ws_revision: Option<String>,
+    pub(super) agents_needs_resync: bool,
     pub(super) selected_agent_preview: Option<desk_protocol::SessionAgentItem>,
     pub(super) diff_additions: u64,
     pub(super) diff_deletions: u64,
@@ -501,9 +503,11 @@ impl OverviewSessionData {
         self.agents_error = None;
         self.agents_notice = None;
         self.agents_hard_stopped = false;
+        self.agents_hide_row = false;
         self.agents_page_seq = self.agents_page_seq.wrapping_add(1);
         self.agents_ws_gen = self.agents_ws_gen.wrapping_add(1);
         self.agents_ws_revision = None;
+        self.agents_needs_resync = false;
         self.selected_agent_preview = None;
         self.diff_additions = 0;
         self.diff_deletions = 0;
@@ -591,6 +595,9 @@ impl OverviewSessionData {
     }
 
     pub(super) fn invalidate_agents_requests(&mut self) {
+        if self.agents_loading || self.agents_loading_more {
+            self.agents_needs_resync = true;
+        }
         self.agents_page_seq = self.agents_page_seq.wrapping_add(1);
         self.agents_loading = false;
         self.agents_loading_more = false;
@@ -604,9 +611,20 @@ impl OverviewSessionData {
         self.agents_error = None;
         self.agents_notice = None;
         self.agents_hard_stopped = false;
+        self.agents_hide_row = false;
         self.agents_ws_gen = self.agents_ws_gen.wrapping_add(1);
         self.agents_ws_revision = None;
+        self.agents_needs_resync = false;
         self.selected_agent_preview = None;
+    }
+
+    pub(super) fn has_unapplied_agents_revision(&self) -> bool {
+        self.agents_needs_resync
+            || self.agents_ws_revision.as_deref().is_some_and(|ws_rev| {
+                self.agents
+                    .as_ref()
+                    .is_none_or(|resp| resp.revision != ws_rev)
+            })
     }
 
     pub(super) fn record_agents_ws_revision(&mut self, session_id: &str, revision: &str) -> bool {
@@ -624,6 +642,7 @@ impl OverviewSessionData {
         }
         self.agents_ws_gen = self.agents_ws_gen.wrapping_add(1);
         self.agents_ws_revision = Some(revision.to_string());
+        self.agents_needs_resync = true;
         true
     }
 
@@ -636,47 +655,34 @@ impl OverviewSessionData {
             && self.agents_ws_revision.as_deref() != Some(received_revision)
     }
 
-    pub(super) fn accept_agents(
-        &mut self,
-        session_id: &str,
-        request_seq: u64,
-        page_seq: u64,
-        agents: Option<Result<desk_protocol::SessionAgentsResponse, desk_protocol::DeskError>>,
-    ) -> bool {
-        if self.session_id.as_deref() != Some(session_id)
-            || self.request_seq != request_seq
-            || self.agents_page_seq != page_seq
-            || self.agents_hard_stopped
-        {
-            return false;
-        }
-        self.agents_loading = false;
-        self.agents_loading_more = false;
-        match agents {
-            Some(Ok(resp)) => {
-                self.agents = Some(resp);
-                self.agents_loaded = true;
-                self.agents_error = None;
-                true
-            }
-            Some(Err(err)) if err.is_capability_unavailable() || err.is_unauthorized() => {
-                self.agents_hard_stopped = true;
-                self.invalidate_agents_requests();
-                self.agents = None;
-                self.agents_loaded = false;
-                if err.is_capability_unavailable() {
-                    self.agents_expanded = false;
-                    self.agents_error = None;
-                } else {
-                    self.agents_error = Some(err.to_string());
-                }
-                true
-            }
-            Some(Err(err)) => {
-                self.agents_error = Some(err.refusal_message().unwrap_or_else(|| err.to_string()));
-                true
-            }
-            None => false,
+    fn sync_selected_agent_preview(&mut self) {
+        let Some(prev_key) = self
+            .selected_agent_preview
+            .as_ref()
+            .map(|item| item.key.clone())
+        else {
+            return;
+        };
+        self.selected_agent_preview = self
+            .agents
+            .as_ref()
+            .and_then(|resp| resp.items.iter().find(|it| it.key == prev_key).cloned());
+    }
+
+    pub(super) fn apply_agents_hard_stop(&mut self, is_capability_unavailable: bool, msg: String) {
+        self.agents_hard_stopped = true;
+        self.invalidate_agents_requests();
+        self.agents = None;
+        self.agents_loaded = false;
+        self.agents_needs_resync = false;
+        self.selected_agent_preview = None;
+        if is_capability_unavailable {
+            self.agents_hide_row = true;
+            self.agents_expanded = false;
+            self.agents_error = None;
+        } else {
+            self.agents_hide_row = false;
+            self.agents_error = Some(msg);
         }
     }
 
@@ -703,6 +709,7 @@ impl OverviewSessionData {
         self.agents_loading_more = false;
         self.agents_error = None;
         self.agents_loaded = true;
+        self.agents_needs_resync = false;
         if append
             && let Some(existing) = self.agents.as_mut()
             && existing.scope == resp.scope
@@ -721,6 +728,7 @@ impl OverviewSessionData {
         } else {
             self.agents = Some(resp);
         }
+        self.sync_selected_agent_preview();
         AgentsPageAcceptOutcome::Accepted
     }
 
@@ -973,16 +981,36 @@ pub fn render_session_agents_panel_body(
                         .px(px(space::S2U))
                         .py(px(space::S1U))
                         .rounded(px(radius::SM))
+                        .border(px(crate::theme::border::HAIRLINE))
                         .bg(
                             if active_scope == desk_protocol::SessionAgentsScope::Active {
-                                rgba(palette.sel)
+                                palette.tint_bg(palette.running)
                             } else {
-                                rgb(palette.s2)
+                                rgb(palette.s2).into()
+                            },
+                        )
+                        .border_color(
+                            if active_scope == desk_protocol::SessionAgentsScope::Active {
+                                palette.tint_border(palette.running)
+                            } else {
+                                rgba(palette.line).into()
                             },
                         )
                         .text_size(px(type_scale::XS3))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(palette.fg))
+                        .font_weight(
+                            if active_scope == desk_protocol::SessionAgentsScope::Active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            },
+                        )
+                        .text_color(rgb(
+                            if active_scope == desk_protocol::SessionAgentsScope::Active {
+                                palette.running
+                            } else {
+                                palette.fg3
+                            },
+                        ))
                         .when_some(on_scope_active, |el, cb| {
                             el.on_click(move |_, win, cx| {
                                 cb(desk_protocol::SessionAgentsScope::Active, win, cx);
@@ -1000,14 +1028,30 @@ pub fn render_session_agents_panel_body(
                         .px(px(space::S2U))
                         .py(px(space::S1U))
                         .rounded(px(radius::SM))
+                        .border(px(crate::theme::border::HAIRLINE))
                         .bg(if active_scope == desk_protocol::SessionAgentsScope::Past {
-                            rgba(palette.sel)
+                            palette.tint_bg(palette.running)
                         } else {
-                            rgb(palette.s2)
+                            rgb(palette.s2).into()
+                        })
+                        .border_color(if active_scope == desk_protocol::SessionAgentsScope::Past {
+                            palette.tint_border(palette.running)
+                        } else {
+                            rgba(palette.line).into()
                         })
                         .text_size(px(type_scale::XS3))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(palette.fg))
+                        .font_weight(if active_scope == desk_protocol::SessionAgentsScope::Past {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(rgb(
+                            if active_scope == desk_protocol::SessionAgentsScope::Past {
+                                palette.running
+                            } else {
+                                palette.fg3
+                            },
+                        ))
                         .when_some(on_scope_past, |el, cb| {
                             el.on_click(move |_, win, cx| {
                                 cb(desk_protocol::SessionAgentsScope::Past, win, cx);
@@ -3538,6 +3582,19 @@ impl DeskApp {
         self.overview_override = Some((self.center_mode, next));
         if !next {
             self.overview_session_data.invalidate_agents_requests();
+        } else if let Some(sid) = self.active_session_id.clone()
+            && desk_protocol::is_session_agents_available(self.capabilities.as_ref())
+            && !self.overview_session_data.agents_hard_stopped
+            && (self.overview_session_data.agents.is_none()
+                || self.overview_session_data.has_unapplied_agents_revision())
+        {
+            self.load_overview_session_agents(
+                sid,
+                self.overview_session_data.agents_scope,
+                None,
+                false,
+                cx,
+            );
         }
         cx.notify();
     }
@@ -3853,19 +3910,17 @@ impl DeskApp {
         let html_epoch = self.thread_pane.read(cx).session_html.epoch();
         let schedules_supported =
             desk_protocol::is_session_schedules_available(self.capabilities.as_ref());
-        let agents_supported =
-            desk_protocol::is_session_agents_available(self.capabilities.as_ref())
-                && !self.overview_session_data.agents_hard_stopped;
-        let agents_scope = self.overview_session_data.agents_scope;
-        let agents_page_seq = if agents_supported {
-            self.overview_session_data.agents_loading = true;
-            self.overview_session_data.agents_page_seq =
-                self.overview_session_data.agents_page_seq.wrapping_add(1);
-            self.overview_session_data.agents_page_seq
-        } else {
-            self.overview_session_data.agents_page_seq
-        };
-        let agents_start_ws_gen = self.overview_session_data.agents_ws_gen;
+        if desk_protocol::is_session_agents_available(self.capabilities.as_ref())
+            && !self.overview_session_data.agents_hard_stopped
+        {
+            self.load_overview_session_agents(
+                sid.to_string(),
+                self.overview_session_data.agents_scope,
+                None,
+                false,
+                cx,
+            );
+        }
         let session_id = sid.to_string();
         let req_sid = session_id.clone();
         let read = self.backend.runtime.spawn(async move {
@@ -3883,23 +3938,11 @@ impl DeskApp {
                     None
                 }
             };
-            let agents_fut = async {
-                if agents_supported {
-                    Some(
-                        client
-                            .list_session_agents(&req_sid, agents_scope, Some(50), None)
-                            .await,
-                    )
-                } else {
-                    None
-                }
-            };
-            let (flow, artifacts, github, schedules, agents) = tokio::join!(
+            let (flow, artifacts, github, schedules) = tokio::join!(
                 client.get_session_flow(&req_sid),
                 client.list_session_artifacts(&req_sid),
                 client.get_session_github(&req_sid),
                 schedules_fut,
-                agents_fut,
             );
             let artifacts_status_res = artifacts.as_ref().map(|_| ()).map_err(|err| match err {
                 desk_protocol::DeskError::HttpStatus { status, .. } => Some(*status),
@@ -3915,13 +3958,11 @@ impl DeskApp {
                 artifacts.ok(),
                 github.ok(),
                 schedules,
-                agents,
                 artifacts_for_html,
             )
         });
         cx.spawn(async move |this, cx| {
-            let Ok((flow, artifacts, github, schedules, agents, artifacts_for_html)) = read.await
-            else {
+            let Ok((flow, artifacts, github, schedules, artifacts_for_html)) = read.await else {
                 return;
             };
             let _ = this.update(cx, |app, cx| {
@@ -3937,36 +3978,6 @@ impl DeskApp {
                     .accept_schedules(&session_id, request_seq, schedules)
                 {
                     changed = true;
-                }
-                if app.backend.connection_generation() == conn_gen
-                    && desk_protocol::is_session_agents_available(app.capabilities.as_ref())
-                {
-                    let received_rev = agents
-                        .as_ref()
-                        .and_then(|res| res.as_ref().ok())
-                        .map(|r| r.revision.clone());
-                    if app.overview_session_data.accept_agents(
-                        &session_id,
-                        request_seq,
-                        agents_page_seq,
-                        agents,
-                    ) {
-                        changed = true;
-                        if let Some(rev) = received_rev
-                            && app
-                                .overview_session_data
-                                .should_resync_agents_after_fetch(agents_start_ws_gen, &rev)
-                            && !app.overview_session_data.agents_hard_stopped
-                        {
-                            app.load_overview_session_agents(
-                                session_id.clone(),
-                                app.overview_session_data.agents_scope,
-                                None,
-                                false,
-                                cx,
-                            );
-                        }
-                    }
                 }
                 if app.backend.connection_generation() == conn_gen
                     && app.active_session_id.as_deref() == Some(session_id.as_str())
@@ -4057,8 +4068,25 @@ impl DeskApp {
                 return;
             };
             let _ = this.update(cx, |app, cx| {
-                if app.backend.connection_generation() != conn_gen
-                    || !desk_protocol::is_session_agents_available(app.capabilities.as_ref())
+                if app.backend.connection_generation() != conn_gen {
+                    return;
+                }
+                if let Err(ref err) = result
+                    && (err.is_capability_unavailable() || err.is_unauthorized())
+                {
+                    let auth_msg = app
+                        .display_lang
+                        .text(
+                            "인증이 만료되어 에이전트 목록을 조회할 수 없어요.",
+                            "Authentication expired; cannot load agents.",
+                        )
+                        .to_string();
+                    app.overview_session_data
+                        .apply_agents_hard_stop(err.is_capability_unavailable(), auth_msg);
+                    cx.notify();
+                    return;
+                }
+                if !desk_protocol::is_session_agents_available(app.capabilities.as_ref())
                     || app.overview_session_data.agents_hard_stopped
                     || app.overview_session_data.session_id.as_deref() != Some(sid.as_str())
                     || app.overview_session_data.agents_page_seq != page_seq
@@ -4111,25 +4139,6 @@ impl DeskApp {
                                 }
                             }
                             AgentsPageAcceptOutcome::Ignored => return,
-                        }
-                    }
-                    Err(err) if err.is_capability_unavailable() || err.is_unauthorized() => {
-                        app.overview_session_data.agents_hard_stopped = true;
-                        app.overview_session_data.invalidate_agents_requests();
-                        app.overview_session_data.agents = None;
-                        app.overview_session_data.agents_loaded = false;
-                        if err.is_capability_unavailable() {
-                            app.overview_session_data.agents_expanded = false;
-                            app.overview_session_data.agents_error = None;
-                        } else {
-                            app.overview_session_data.agents_error = Some(
-                                app.display_lang
-                                    .text(
-                                        "인증이 만료되어 에이전트 목록을 조회할 수 없어요.",
-                                        "Authentication expired; cannot load agents.",
-                                    )
-                                    .to_string(),
-                            );
                         }
                     }
                     Err(err) if err.is_agents_cursor_stale() && cursor.is_some() => {
@@ -4272,17 +4281,46 @@ impl DeskApp {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                 {
-                    if self.active_session_id.as_deref() != Some(sid) {
+                    let same_session = self.active_session_id.as_deref() == Some(sid);
+                    if !same_session {
                         self.select_session(sid.to_string(), cx);
                     }
-                    self.overview_session_data.selected_agent_preview = Some(item.clone());
-                    let has_live_child = self.thread_pane.read(cx).has_subagent_child(thread_id);
-                    if has_live_child {
-                        self.thread_pane.update(cx, |pane, cx| {
-                            pane.open_subagent_child(thread_id);
-                            pane.subtasks_sheet_open = true;
-                            cx.notify();
-                        });
+                    let target_item_id = target
+                        .item_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let target_turn_id = target
+                        .turn_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    self.thread_pane.update(cx, |pane, cx| {
+                        let _ = pane.request_jump_to_item(
+                            sid.to_string(),
+                            thread_id.to_string(),
+                            target_item_id.unwrap_or_default().to_string(),
+                        );
+                        cx.notify();
+                    });
+                    if same_session {
+                        self.overview_session_data.selected_agent_preview = Some(item.clone());
+                        let has_live_child = self.thread_pane.read(cx).has_subagent_target(
+                            target_item_id,
+                            target_turn_id,
+                            thread_id,
+                        );
+                        if has_live_child {
+                            self.thread_pane.update(cx, |pane, cx| {
+                                pane.open_subagent_target(
+                                    target_item_id,
+                                    target_turn_id,
+                                    thread_id,
+                                );
+                                pane.subtasks_sheet_open = true;
+                                cx.notify();
+                            });
+                        }
                     }
                     cx.notify();
                 }
@@ -5519,7 +5557,7 @@ impl DeskApp {
         }
         if in_conversation
             && desk_protocol::is_session_agents_available(self.capabilities.as_ref())
-            && !self.overview_session_data.agents_hard_stopped
+            && !self.overview_session_data.agents_hide_row
             && let Some(sid_for_agents) = active_sid
         {
             has_summary_rows = true;
@@ -5573,9 +5611,7 @@ impl DeskApp {
                 )
                 .tab_index(0)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if !desk_protocol::is_session_agents_available(this.capabilities.as_ref())
-                        || this.overview_session_data.agents_hard_stopped
-                    {
+                    if !desk_protocol::is_session_agents_available(this.capabilities.as_ref()) {
                         this.overview_session_data
                             .invalidate_agents_for_unavailable();
                         cx.notify();
@@ -5587,8 +5623,11 @@ impl DeskApp {
                         this.overview_session_data.invalidate_agents_requests();
                         this.overview_session_data.selected_agent_preview = None;
                         cx.notify();
+                    } else if this.overview_session_data.agents_hard_stopped {
+                        cx.notify();
                     } else if this.overview_session_data.agents.is_none()
                         || this.overview_session_data.agents_error.is_some()
+                        || this.overview_session_data.has_unapplied_agents_revision()
                     {
                         this.load_overview_session_agents(
                             sid_toggle_agents.clone(),
@@ -5632,81 +5671,99 @@ impl DeskApp {
                         palette,
                     },
                     SessionAgentsPanelActions {
-                        on_select_scope: Some(Arc::new(move |next_scope, _, cx| {
-                            let sid = sid_scope.clone();
-                            app_scope.update(cx, |this, cx| {
-                                if !desk_protocol::is_session_agents_available(
-                                    this.capabilities.as_ref(),
-                                ) {
-                                    this.overview_session_data
-                                        .invalidate_agents_for_unavailable();
-                                    cx.notify();
-                                    return;
-                                }
-                                this.load_overview_session_agents(sid, next_scope, None, false, cx);
-                            });
-                        })),
-                        on_refresh: Some(Arc::new(move |_, cx| {
-                            let sid = sid_refresh.clone();
-                            app_refresh.update(cx, |this, cx| {
-                                if !desk_protocol::is_session_agents_available(
-                                    this.capabilities.as_ref(),
-                                ) {
-                                    this.overview_session_data
-                                        .invalidate_agents_for_unavailable();
-                                    cx.notify();
-                                    return;
-                                }
-                                this.overview_session_data.agents_notice = None;
-                                this.load_overview_session_agents(
-                                    sid,
-                                    this.overview_session_data.agents_scope,
-                                    None,
-                                    false,
-                                    cx,
-                                );
-                            });
-                        })),
-                        on_retry: Some(Arc::new(move |_, cx| {
-                            let sid = sid_retry.clone();
-                            app_retry.update(cx, |this, cx| {
-                                if !desk_protocol::is_session_agents_available(
-                                    this.capabilities.as_ref(),
-                                ) {
-                                    this.overview_session_data
-                                        .invalidate_agents_for_unavailable();
-                                    cx.notify();
-                                    return;
-                                }
-                                this.load_overview_session_agents(
-                                    sid,
-                                    this.overview_session_data.agents_scope,
-                                    None,
-                                    false,
-                                    cx,
-                                );
-                            });
-                        })),
-                        on_load_more: Some(Arc::new(move |next_cur, _, cx| {
-                            let sid = sid_more.clone();
-                            app_more.update(cx, |this, cx| {
-                                if !desk_protocol::is_session_agents_available(
-                                    this.capabilities.as_ref(),
-                                ) {
-                                    this.overview_session_data
-                                        .invalidate_agents_for_unavailable();
-                                    cx.notify();
-                                    return;
-                                }
-                                this.load_overview_session_agents(
-                                    sid,
-                                    active_scope,
-                                    Some(next_cur),
-                                    true,
-                                    cx,
-                                );
-                            });
-                        })),
+                        on_select_scope: if !self.overview_session_data.agents_hard_stopped {
+                            Some(Arc::new(move |next_scope, _, cx| {
+                                let sid = sid_scope.clone();
+                                app_scope.update(cx, |this, cx| {
+                                    if !desk_protocol::is_session_agents_available(
+                                        this.capabilities.as_ref(),
+                                    ) {
+                                        this.overview_session_data
+                                            .invalidate_agents_for_unavailable();
+                                        cx.notify();
+                                        return;
+                                    }
+                                    this.load_overview_session_agents(
+                                        sid, next_scope, None, false, cx,
+                                    );
+                                });
+                            }))
+                        } else {
+                            None
+                        },
+                        on_refresh: if !self.overview_session_data.agents_hard_stopped {
+                            Some(Arc::new(move |_, cx| {
+                                let sid = sid_refresh.clone();
+                                app_refresh.update(cx, |this, cx| {
+                                    if !desk_protocol::is_session_agents_available(
+                                        this.capabilities.as_ref(),
+                                    ) {
+                                        this.overview_session_data
+                                            .invalidate_agents_for_unavailable();
+                                        cx.notify();
+                                        return;
+                                    }
+                                    this.overview_session_data.agents_notice = None;
+                                    this.load_overview_session_agents(
+                                        sid,
+                                        this.overview_session_data.agents_scope,
+                                        None,
+                                        false,
+                                        cx,
+                                    );
+                                });
+                            }))
+                        } else {
+                            None
+                        },
+                        on_retry: if !self.overview_session_data.agents_hard_stopped {
+                            Some(Arc::new(move |_, cx| {
+                                let sid = sid_retry.clone();
+                                app_retry.update(cx, |this, cx| {
+                                    if !desk_protocol::is_session_agents_available(
+                                        this.capabilities.as_ref(),
+                                    ) {
+                                        this.overview_session_data
+                                            .invalidate_agents_for_unavailable();
+                                        cx.notify();
+                                        return;
+                                    }
+                                    this.load_overview_session_agents(
+                                        sid,
+                                        this.overview_session_data.agents_scope,
+                                        None,
+                                        false,
+                                        cx,
+                                    );
+                                });
+                            }))
+                        } else {
+                            None
+                        },
+                        on_load_more: if !self.overview_session_data.agents_hard_stopped {
+                            Some(Arc::new(move |next_cur, _, cx| {
+                                let sid = sid_more.clone();
+                                app_more.update(cx, |this, cx| {
+                                    if !desk_protocol::is_session_agents_available(
+                                        this.capabilities.as_ref(),
+                                    ) {
+                                        this.overview_session_data
+                                            .invalidate_agents_for_unavailable();
+                                        cx.notify();
+                                        return;
+                                    }
+                                    this.load_overview_session_agents(
+                                        sid,
+                                        active_scope,
+                                        Some(next_cur),
+                                        true,
+                                        cx,
+                                    );
+                                });
+                            }))
+                        } else {
+                            None
+                        },
                         on_open_item: Some(Arc::new(move |item, _, cx| {
                             app_open.update(cx, |this, cx| {
                                 this.navigate_session_agent_item(&item, cx);

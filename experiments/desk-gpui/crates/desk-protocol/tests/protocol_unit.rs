@@ -1132,6 +1132,111 @@ fn inbox_item_and_start_session_contracts_serialize_and_parse_resiliently() {
         }),
         Ok(())
     );
+    assert!(!desk_protocol::can_revert_session_to_host_default(
+        true,
+        1,
+        Some("acct-1")
+    ));
+    assert!(desk_protocol::can_revert_session_to_host_default(
+        true,
+        0,
+        Some("acct-1")
+    ));
+    assert!(desk_protocol::can_revert_session_to_host_default(
+        false,
+        2,
+        Some("acct-1")
+    ));
+    assert!(!desk_protocol::can_revert_session_to_host_default(
+        true, 0, None
+    ));
+    assert!(!desk_protocol::can_revert_session_to_host_default(
+        true,
+        0,
+        Some("host:claude")
+    ));
+
+    let multi_turn_subagent_snap: desk_protocol::SessionSnapshot = serde_json::from_value(json!({
+        "schemaVersion": 2,
+        "seq": 10,
+        "session": {
+            "id": "sess-sub-multi",
+            "role": "agent",
+            "provider": "claude",
+            "purpose": "multi-turn subagent target",
+            "status": "idle",
+            "cwd": "/tmp",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:10Z"
+        },
+        "threads": [
+            { "id": "thr-root", "sessionId": "sess-sub-multi", "title": "Root" },
+            { "id": "thr-mate", "sessionId": "sess-sub-multi", "parentThreadId": "thr-root", "title": "Mate" }
+        ],
+        "turns": [
+            { "id": "turn-1", "sessionId": "sess-sub-multi", "threadId": "thr-root", "status": "completed" },
+            { "id": "turn-2", "sessionId": "sess-sub-multi", "threadId": "thr-root", "status": "completed" }
+        ],
+        "items": [
+            {
+                "sessionId": "sess-sub-multi",
+                "threadId": "thr-root",
+                "turnId": "turn-1",
+                "position": 1,
+                "item": {
+                    "id": "item-sub-1",
+                    "kind": "subagent",
+                    "status": "completed",
+                    "childThreadId": "thr-mate",
+                    "description": "1차 검토",
+                    "summary": "turn-1 summary"
+                },
+                "createdAt": "2026-01-01T00:00:01Z",
+                "updatedAt": "2026-01-01T00:00:02Z"
+            },
+            {
+                "sessionId": "sess-sub-multi",
+                "threadId": "thr-root",
+                "turnId": "turn-2",
+                "position": 2,
+                "item": {
+                    "id": "item-sub-2",
+                    "kind": "subagent",
+                    "status": "completed",
+                    "childThreadId": "thr-mate",
+                    "description": "2차 검토",
+                    "summary": "turn-2 summary"
+                },
+                "createdAt": "2026-01-01T00:00:03Z",
+                "updatedAt": "2026-01-01T00:00:04Z"
+            }
+        ]
+    }))
+    .unwrap();
+    let mut sub_coord = desk_protocol::SubagentControlCoordinator::from_snapshot(
+        &multi_turn_subagent_snap,
+        desk_protocol::LiveStreamSupport::Supported,
+        desk_protocol::SubagentAutonomyLevel::Full,
+    );
+    let crumb_item1 = sub_coord
+        .open_child_target(Some("item-sub-1"), Some("turn-1"), "thr-mate")
+        .expect("open earlier turn by item_id");
+    assert_eq!(crumb_item1.child_title, "1차 검토");
+    assert_eq!(
+        sub_coord
+            .active_return_breadcrumb()
+            .as_ref()
+            .map(|b| b.child_title.as_str()),
+        Some("1차 검토")
+    );
+    let crumb_turn1 = sub_coord
+        .open_child_target(None, Some("turn-1"), "thr-mate")
+        .expect("open earlier turn by turn_id");
+    assert_eq!(crumb_turn1.child_title, "1차 검토");
+    let crumb_latest = sub_coord
+        .open_child_target(None, None, "thr-mate")
+        .expect("fallback to latest child_thread_id");
+    assert_eq!(crumb_latest.child_title, "2차 검토");
 
     let linked_req = StartSessionRequest {
         project_id: Some("proj-1".to_string()),

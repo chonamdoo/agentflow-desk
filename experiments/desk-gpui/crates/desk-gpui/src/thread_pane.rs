@@ -1696,11 +1696,15 @@ impl ThreadModelPickerController {
         true
     }
 
-    fn select_option(&mut self, session_id: Option<String>, next: ModelSelection) {
+    fn select_option(
+        &mut self,
+        session_id: Option<String>,
+        next: ModelSelection,
+    ) -> Option<ModelSelection> {
         self.preview_account = None;
         let Some(normalized) = normalize_selection(&self.picker_providers, &next, true) else {
             self.model_picker_open = false;
-            return;
+            return None;
         };
         self.choices
             .insert(self.scope.clone(), Some(normalized.clone()));
@@ -1708,8 +1712,9 @@ impl ThreadModelPickerController {
         self.model_picker_tab_provider = Some(normalized.provider.clone());
         self.model_picker_open = false;
         if let Some(cb) = &self.on_change_model {
-            cb(session_id, normalized);
+            cb(session_id, normalized.clone());
         }
+        Some(normalized)
     }
 }
 
@@ -1732,6 +1737,14 @@ pub(crate) struct ModelPickerAccountSelected {
 }
 
 impl gpui::EventEmitter<ModelPickerAccountSelected> for ThreadPane {}
+
+pub(crate) struct SessionModelOrHandoffRequested {
+    pub session_id: String,
+    pub selection: ModelSelection,
+    pub explicit_account: Option<Option<String>>,
+}
+
+impl gpui::EventEmitter<SessionModelOrHandoffRequested> for ThreadPane {}
 
 fn is_workflow_lookup(text: &str) -> bool {
     text.split_whitespace().next() == Some("/btw")
@@ -2607,18 +2620,12 @@ impl FollowupSuggestionState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContextHandoffHopRecord {
-    pub provider_id: String,
-    pub account_badge: Option<String>,
-    pub model_label: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextHandoffFailureRecord {
     pub target_label: String,
     pub error_detail: Option<String>,
     pub is_handoff: bool,
     pub retry_selection: ModelSelection,
+    pub retry_account: Option<Option<String>>,
 }
 
 #[derive(Debug, Default)]
@@ -2848,7 +2855,7 @@ pub struct ThreadPane {
     pub(crate) af_bound_session: Option<String>,
     inbox_notice: Option<&'static str>,
     failover_notices: SessionFailoverNotices,
-    context_handoff_chains: HashMap<String, Vec<ContextHandoffHopRecord>>,
+    context_handoff_chains: HashMap<String, Vec<desk_protocol::ContextHandoffHop>>,
     context_handoff_failures: HashMap<String, ContextHandoffFailureRecord>,
     context_handoff_in_flight: HashSet<String>,
     context_handoff_allowed: bool,
@@ -5944,7 +5951,7 @@ impl ThreadPane {
     pub fn sync_server_context_handoff(
         &mut self,
         session_id: &str,
-        hops: Vec<ContextHandoffHopRecord>,
+        hops: Vec<desk_protocol::ContextHandoffHop>,
         cx: &mut Context<Self>,
     ) {
         if hops.len() < 2 {
@@ -5960,35 +5967,6 @@ impl ThreadPane {
         }
     }
 
-    pub fn record_context_handoff_hop(
-        &mut self,
-        session_id: &str,
-        from: ContextHandoffHopRecord,
-        to: ContextHandoffHopRecord,
-        cx: &mut Context<Self>,
-    ) {
-        self.context_handoff_failures.remove(session_id);
-        let chain = self
-            .context_handoff_chains
-            .entry(session_id.to_string())
-            .or_default();
-        if chain.is_empty() {
-            chain.push(from);
-        } else if chain.last() != Some(&from) {
-            chain.push(from);
-        }
-        if chain.last() != Some(&to) {
-            chain.push(to);
-        }
-        if chain.len() > 6 {
-            let excess = chain.len() - 6;
-            chain.drain(..excess);
-        }
-        if self.session_id.as_deref() == Some(session_id) {
-            cx.notify();
-        }
-    }
-
     pub fn record_context_handoff_failure(
         &mut self,
         session_id: &str,
@@ -5996,6 +5974,7 @@ impl ThreadPane {
         error_detail: Option<String>,
         is_handoff: bool,
         retry_selection: ModelSelection,
+        retry_account: Option<Option<String>>,
         cx: &mut Context<Self>,
     ) {
         self.context_handoff_failures.insert(
@@ -6005,6 +5984,7 @@ impl ThreadPane {
                 error_detail,
                 is_handoff,
                 retry_selection,
+                retry_account,
             },
         );
         if self.session_id.as_deref() == Some(session_id) {
@@ -6014,6 +5994,10 @@ impl ThreadPane {
 
     pub fn clear_context_handoff_failure(&mut self, session_id: &str) {
         self.context_handoff_failures.remove(session_id);
+    }
+
+    pub fn clear_all_context_handoff_in_flight(&mut self) {
+        self.context_handoff_in_flight.clear();
     }
 
     pub fn set_context_handoff_in_flight(
@@ -7245,10 +7229,29 @@ impl ThreadPane {
         }
     }
 
-    pub fn has_subagent_child(&self, child_thread_id: &str) -> bool {
-        self.subagents
-            .as_ref()
-            .is_some_and(|coord| coord.projection().child(child_thread_id).is_some())
+    pub fn has_subagent_target(
+        &self,
+        item_id: Option<&str>,
+        turn_id: Option<&str>,
+        child_thread_id: &str,
+    ) -> bool {
+        self.subagents.as_ref().is_some_and(|coord| {
+            coord
+                .projection()
+                .child_for_target(item_id, turn_id, child_thread_id)
+                .is_some()
+        })
+    }
+
+    pub fn open_subagent_target(
+        &mut self,
+        item_id: Option<&str>,
+        turn_id: Option<&str>,
+        child_thread_id: &str,
+    ) {
+        if let Some(coord) = self.subagents.as_mut() {
+            coord.open_child_target(item_id, turn_id, child_thread_id);
+        }
     }
 
     pub fn open_subagent_child(&mut self, child_thread_id: &str) {
@@ -7680,8 +7683,24 @@ impl ThreadPane {
     }
 
     pub fn select_model_option(&mut self, next: ModelSelection, cx: &mut Context<Self>) {
-        if let Some((preview_provider, preview_account_id)) =
-            self.model_picker.preview_account.take()
+        let preview = self.model_picker.preview_account.take();
+        if self.session_id.is_some() {
+            let explicit_account = preview
+                .filter(|(preview_provider, _)| {
+                    self.model_picker_account_interactive()
+                        && preview_provider.eq_ignore_ascii_case(&next.provider)
+                })
+                .map(|(_, preview_account_id)| {
+                    if desk_protocol::is_host_default_account_sentinel(&preview_account_id) {
+                        None
+                    } else {
+                        Some(preview_account_id)
+                    }
+                });
+            self.apply_model_selection_with_account(next, true, explicit_account, cx);
+            return;
+        }
+        if let Some((preview_provider, preview_account_id)) = preview
             && self.model_picker_account_interactive()
             && preview_provider.eq_ignore_ascii_case(&next.provider)
         {
@@ -7691,7 +7710,7 @@ impl ThreadPane {
                 switch_provider: false,
             });
         }
-        self.apply_model_selection(next, true, cx);
+        self.apply_model_selection_with_account(next, true, None, cx);
     }
 
     fn invalidate_effort_target(&mut self, model: &str) {
@@ -7719,6 +7738,16 @@ impl ThreadPane {
         invalidate_effort: bool,
         cx: &mut Context<Self>,
     ) {
+        self.apply_model_selection_with_account(next, invalidate_effort, None, cx);
+    }
+
+    fn apply_model_selection_with_account(
+        &mut self,
+        next: ModelSelection,
+        invalidate_effort: bool,
+        explicit_account: Option<Option<String>>,
+        cx: &mut Context<Self>,
+    ) {
         if invalidate_effort {
             let next_model = next.model.clone().unwrap_or_default();
             self.invalidate_effort_target(&next_model);
@@ -7727,8 +7756,18 @@ impl ThreadPane {
         {
             *slot = Some((target.clone(), *req_id));
         }
-        self.model_picker
+        let normalized = self
+            .model_picker
             .select_option(self.session_id.clone(), next);
+        if let Some(session_id) = self.session_id.clone()
+            && let Some(selection) = normalized
+        {
+            cx.emit(SessionModelOrHandoffRequested {
+                session_id,
+                selection,
+                explicit_account,
+            });
+        }
         if let Ok(mut slot) = self.pending_effort_dispatch.lock() {
             *slot = None;
         }
@@ -17032,6 +17071,7 @@ impl Render for ThreadPane {
                 let sid_cancel = sid.clone();
                 let sid_retry = sid.clone();
                 let retry_sel = failure.retry_selection.clone();
+                let retry_account = failure.retry_account.clone();
                 let in_flight = self.is_context_handoff_in_flight();
                 let actions = div()
                     .flex()
@@ -17071,10 +17111,11 @@ impl Render for ThreadPane {
                                             return;
                                         }
                                         this.clear_context_handoff_failure(&sid_retry);
-                                        if let Some(cb) = this.model_picker.on_change_model.clone()
-                                        {
-                                            cb(Some(sid_retry.clone()), retry_sel.clone());
-                                        }
+                                        cx.emit(SessionModelOrHandoffRequested {
+                                            session_id: sid_retry.clone(),
+                                            selection: retry_sel.clone(),
+                                            explicit_account: retry_account.clone(),
+                                        });
                                         cx.notify();
                                     }))
                             })
@@ -17112,16 +17153,7 @@ impl Render for ThreadPane {
             {
                 let mut hops: Vec<crate::ui_components::nara::NaraContextHandoffHop> = chain
                     .iter()
-                    .map(|hop| crate::ui_components::nara::NaraContextHandoffHop {
-                        provider_id: hop.provider_id.clone(),
-                        account_badge: hop.account_badge.clone(),
-                        model_label: hop.model_label.clone(),
-                        logo: Some(crate::icons::provider_mark_with_ring(
-                            &hop.provider_id,
-                            component_size::ICON_SM,
-                            palette,
-                        )),
-                    })
+                    .map(|hop| build_notice_handoff_hop(hop, palette))
                     .collect();
                 let target = hops.pop();
                 root = root.child(

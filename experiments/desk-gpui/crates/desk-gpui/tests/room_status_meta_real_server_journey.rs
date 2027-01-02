@@ -686,6 +686,7 @@ pub fn run() {
         let mut overview_data = crate::overview_rail::OverviewSessionData::default();
         let _ = overview_data.reset_for_session(Some(team_sid.clone()));
         assert!(overview_data.record_agents_ws_revision(&team_sid, &past_agents.revision));
+        assert!(overview_data.has_unapplied_agents_revision());
         let page_seq = overview_data.agents_page_seq;
         let accept_outcome = overview_data.accept_agents_page(
             &team_sid,
@@ -698,11 +699,49 @@ pub fn run() {
             accept_outcome,
             crate::overview_rail::AgentsPageAcceptOutcome::Accepted
         );
+        assert!(!overview_data.has_unapplied_agents_revision());
         assert_eq!(
             overview_data.agents.as_ref().map(|r| r.revision.as_str()),
             Some(past_agents.revision.as_str())
         );
         assert!(!overview_data.record_agents_ws_revision(&team_sid, &past_agents.revision));
+        let mut stale_preview = past_agents.items[0].clone();
+        stale_preview.detail = Some("old-detail".to_string());
+        overview_data.selected_agent_preview = Some(stale_preview);
+        assert!(overview_data.record_agents_ws_revision(&team_sid, "rev-after-collapse"));
+        overview_data.agents_loading = true;
+        overview_data.invalidate_agents_requests();
+        assert!(overview_data.has_unapplied_agents_revision());
+        let synced_page_seq = overview_data.agents_page_seq;
+        let mut refreshed_agents = past_agents.clone();
+        refreshed_agents.revision = "rev-after-collapse".to_string();
+        refreshed_agents.items[0].detail = Some("updated-detail".to_string());
+        assert_eq!(
+            overview_data.accept_agents_page(
+                &team_sid,
+                synced_page_seq,
+                false,
+                None,
+                refreshed_agents,
+            ),
+            crate::overview_rail::AgentsPageAcceptOutcome::Accepted
+        );
+        assert!(!overview_data.has_unapplied_agents_revision());
+        assert_eq!(
+            overview_data
+                .selected_agent_preview
+                .as_ref()
+                .and_then(|p| p.detail.as_deref()),
+            Some("updated-detail")
+        );
+        overview_data.apply_agents_hard_stop(false, "auth-expired".to_string());
+        assert!(overview_data.agents_hard_stopped);
+        assert!(!overview_data.agents_hide_row);
+        assert_eq!(overview_data.agents_error.as_deref(), Some("auth-expired"));
+        overview_data.apply_agents_hard_stop(true, String::new());
+        assert!(overview_data.agents_hard_stopped);
+        assert!(overview_data.agents_hide_row);
+        assert!(overview_data.agents_error.is_none());
         overview_data.invalidate_agents_for_unavailable();
         assert!(overview_data.agents.is_none());
         assert_ne!(overview_data.agents_page_seq, page_seq);
@@ -840,6 +879,20 @@ pub fn run() {
             hop_to_acct.session.account_id.as_deref(),
             Some(reg_acct_id.as_str())
         );
+        let stale_handoff_msg = crate::backend::BackendMsg::SessionContextHandedOff {
+            connection: 1,
+            session_id: handoff_sid.clone(),
+            patch_gen: 1,
+            session: Box::new(hop_to_acct.session.clone()),
+            context_handoff: hop_to_acct.context_handoff.clone(),
+        };
+        assert!(stale_handoff_msg.is_from_previous_quota_connection(2));
+        assert!(!stale_handoff_msg.is_from_previous_quota_connection(1));
+        assert!(!desk_protocol::can_revert_session_to_host_default(
+            true,
+            1,
+            hop_to_acct.session.account_id.as_deref(),
+        ));
         let _ = client
             .update_provider_account(
                 &reg_acct_id,
@@ -850,6 +903,11 @@ pub fn run() {
             )
             .await
             .expect("disable registered account");
+        assert!(desk_protocol::can_revert_session_to_host_default(
+            true,
+            0,
+            hop_to_acct.session.account_id.as_deref(),
+        ));
         let revert_req = SessionContextHandoffRequest {
             provider: Some("claude".to_string()),
             model: Some("claude-opus-4-6".to_string()),

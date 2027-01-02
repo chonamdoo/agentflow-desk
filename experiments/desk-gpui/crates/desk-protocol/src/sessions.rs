@@ -114,6 +114,15 @@ pub fn normalize_handoff_account_id(raw: Option<&str>) -> Option<String> {
     Some(trimmed.to_string())
 }
 
+pub fn can_revert_session_to_host_default(
+    multi_account_available: bool,
+    active_provider_accounts_count: usize,
+    current_account_id: Option<&str>,
+) -> bool {
+    normalize_handoff_account_id(current_account_id).is_some()
+        && (!multi_account_available || active_provider_accounts_count == 0)
+}
+
 pub fn is_session_status_blocking_handoff(status: crate::types::SessionStatus) -> bool {
     matches!(
         status,

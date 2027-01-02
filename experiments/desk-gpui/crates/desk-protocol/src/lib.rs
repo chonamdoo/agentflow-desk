@@ -513,9 +513,10 @@ pub use sessions::{
     SessionContextHandoff, SessionContextHandoffNoticeData, SessionContextHandoffRequest,
     SessionContextHandoffResponse, StartSessionIssueRef, StartSessionOutcome, StartSessionRequest,
     UnarchiveSessionResponse, UpdateSessionRequest, WorkSummary, WorktreeCleanupOutcome,
-    WorktreeCleanupStatus, check_context_handoff_guard, format_context_handoff_error_ko,
-    is_host_default_account_sentinel, is_session_handoff_available,
-    is_session_status_blocking_handoff, normalize_handoff_account_id, parse_context_handoff_notice,
+    WorktreeCleanupStatus, can_revert_session_to_host_default, check_context_handoff_guard,
+    format_context_handoff_error_ko, is_host_default_account_sentinel,
+    is_session_handoff_available, is_session_status_blocking_handoff, normalize_handoff_account_id,
+    parse_context_handoff_notice,
 };
 pub use sessions_promote::{PromoteSessionRequest, PromoteSessionResponse, PromoteSessionTarget};
 pub use settings_ext::{

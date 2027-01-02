@@ -616,14 +616,6 @@ pub enum BackendMsg {
         result: Result<(), SessionScheduleMutationError>,
     },
     SessionAgentsRealtime(desk_protocol::SessionAgentsRealtimeEvent),
-    SessionContextHandoffStarted {
-        session_id: String,
-        patch_gen: u64,
-    },
-    SessionContextHandoffBlocked {
-        session_id: String,
-        reason: desk_protocol::ContextHandoffBlockReason,
-    },
     SessionContextHandedOff {
         connection: u64,
         session_id: String,
@@ -2151,6 +2143,10 @@ impl BackendMsg {
                 ..
             }
             | Self::SessionModelPatchFailed {
+                connection: generation,
+                ..
+            }
+            | Self::SessionContextHandedOff {
                 connection: generation,
                 ..
             }
