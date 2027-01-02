@@ -42,8 +42,9 @@ use crate::rules::{
     DS_SHARED_PARTS_MANIFEST, DS_SHARED_PARTS_RULE, DS_SHARED_PARTS_RULE_SOURCE, DsDiffContext,
     PROVIDER_NAMES_LIST, PROVIDER_NAMES_RULE, PROVIDER_NAMES_RULE_SOURCE, RuleContext,
     StagedOverlay, check_doc_refs_list_diff, check_doc_refs_repo_with_tracked,
-    check_ds_shared_parts_list_diff, check_ds_shared_parts_repo_with_tracked, check_file_diff,
-    check_g1_pending_list, check_gallery_pending_list, check_provider_names_list_diff,
+    check_ds_shared_parts_list_diff, check_ds_shared_parts_manifest_shrink_only,
+    check_ds_shared_parts_repo_with_tracked, check_file_diff, check_g1_pending_list,
+    check_gallery_pending_list, check_provider_names_list_diff,
     check_provider_names_repo_with_tracked, check_server_test_time_lists_diff,
     check_server_test_time_repo, check_unrun_tests_list_diff, check_unrun_tests_repo,
     ds_guard_is_disabled, tracked_files,
@@ -174,6 +175,12 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
                         check_provider_names_list_diff(&file_diffs, &mut local);
                         if ds_guard_enabled {
                             check_ds_shared_parts_list_diff(&file_diffs, &mut local);
+                            check_ds_shared_parts_manifest_shrink_only(
+                                &config.repo_root,
+                                &file_diffs,
+                                source,
+                                &mut local,
+                            )?;
                         }
                         check_server_test_time_lists_diff(&file_diffs, &mut local);
                         check_g1_pending_list(&file_diffs, &mut local);
