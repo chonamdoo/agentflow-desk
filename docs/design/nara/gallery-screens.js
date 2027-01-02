@@ -403,6 +403,13 @@
     });
   };
 
+  const closeGalleryDialog = (dialog, opener) => {
+    if (!dialog?.open) return;
+    dialog.close();
+    const target = opener || document.querySelector('.compose > [data-part="input"] textarea[aria-label="메시지"]');
+    target?.focus({ preventScroll: true });
+  };
+
   const initDraft = () => {
     const EXISTING_DRAFT = "월말 정산 배치가 두 번 연속 지연됐어요. 재시도 정책을 정리해 주세요.";
     const STARTER_TITLE = "글 다듬기";
@@ -413,7 +420,6 @@
     let dialogEl = null;
     let draftSeeded = false;
     let draftResolved = false;
-    let closingForUnmount = false;
     let collapsedTried = false;
 
     const removeAttachments = () => {
@@ -450,7 +456,7 @@
         }
       }
       draftResolved = true;
-      if (dialogEl && dialogEl.open) dialogEl.close();
+      closeGalleryDialog(dialogEl);
     };
 
     const openDialog = (liveTextarea) => {
@@ -466,11 +472,6 @@
         dialogEl.addEventListener("cancel", (event) => {
           event.preventDefault();
           closeDialogWith("cancel");
-        });
-        dialogEl.addEventListener("close", () => {
-          if (closingForUnmount) return;
-          const ta = document.querySelector('.compose > [data-part="input"] textarea[aria-label="메시지"]');
-          if (ta) ta.focus({ preventScroll: true });
         });
         dialogEl.addEventListener("click", (event) => {
           if (event.target === dialogEl) {
@@ -541,11 +542,7 @@
       },
       onUnmount: () => {
         removeAttachments();
-        if (dialogEl && dialogEl.open) {
-          closingForUnmount = true;
-          dialogEl.close();
-          closingForUnmount = false;
-        }
+        if (dialogEl?.open) dialogEl.close();
         collapsedTried = false;
       },
     });
@@ -601,7 +598,6 @@
     let bannerSlot = null;
     let dialogEl = null;
     let collapsedTried = false;
-    let closingForUnmount = false;
     let detailsAutoOpened = false;
     let openHandlerBound = false;
     const renamedNodes = [];
@@ -712,32 +708,27 @@
       dialogEl.tabIndex = -1;
       dialogEl.dataset.testid = "first-run-af-dialog";
       dialogEl.setAttribute("aria-label", "작업 도구 설정이 필요해요");
-      dialogEl.addEventListener("close", () => {
-        if (closingForUnmount) return;
-        const opener = document.querySelector("[data-open-details]");
-        if (opener) {
-          opener.focus({ preventScroll: true });
-          return;
-        }
-        const textarea = document.querySelector('.compose > [data-part="input"] textarea[aria-label="메시지"]');
-        if (textarea) textarea.focus({ preventScroll: true });
+      const close = () => closeGalleryDialog(dialogEl, document.querySelector("[data-open-details]"));
+      dialogEl.addEventListener("cancel", event => {
+        event.preventDefault();
+        close();
       });
       dialogEl.addEventListener("click", (event) => {
         if (event.target === dialogEl) {
-          dialogEl.close();
+          close();
           return;
         }
         const target = event.target.closest("[data-close-details],[data-dismiss],[data-copy],[data-recheck]");
         if (!target) return;
         if (target.hasAttribute("data-close-details")) {
-          dialogEl.close();
+          close();
           return;
         }
         const dismissId = target.getAttribute("data-dismiss");
         if (dismissId) {
           state.items = state.items.filter(it => it.id !== dismissId);
           renderBanner();
-          if (!state.items.length) dialogEl.close();
+          if (!state.items.length) close();
           else renderDialogContent("[data-dismiss],[data-copy],[data-recheck]");
           return;
         }
@@ -750,7 +741,7 @@
         if (recheckId) {
           state.items = state.items.filter(it => it.id !== recheckId);
           renderBanner();
-          if (!state.items.length) dialogEl.close();
+          if (!state.items.length) close();
           else renderDialogContent("[data-dismiss],[data-copy],[data-recheck]");
         }
       });
@@ -810,11 +801,7 @@
           bannerSlot.remove();
           bannerSlot = null;
         }
-        if (dialogEl && dialogEl.open) {
-          closingForUnmount = true;
-          dialogEl.close();
-          closingForUnmount = false;
-        }
+        if (dialogEl?.open) dialogEl.close();
         clearChatClasses();
         restoreRenamedNodes(renamedNodes);
         collapsedTried = false;

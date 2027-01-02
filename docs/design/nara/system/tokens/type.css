@@ -1,0 +1,10 @@
+:root,
+.f,
+.pg {
+  --t1: var(--t-2xs);
+  --t2: var(--t-ui);
+  --t3: var(--t-body);
+  --t4: var(--t-title);
+  --t5: var(--t-h2);
+  --t6: var(--t-display);
+}
