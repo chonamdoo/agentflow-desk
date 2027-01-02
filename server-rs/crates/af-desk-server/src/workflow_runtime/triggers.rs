@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::http_primitives::run_db;
-use crate::schedule::{ParsedCron, resolve_timezone_offset};
+use crate::schedule::ParsedCron;
 
 #[derive(Debug, Clone)]
 pub struct WorkflowTriggerEvent {
@@ -23,15 +23,82 @@ pub struct WorkflowTriggerEvent {
     pub occurred_at_ms: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkflowEventCursor {
+    Uninitialized {
+        subscribed_at_ts: String,
+        earliest_live_seq: Option<i64>,
+    },
+    Synced(i64),
+    NeedsReplay(i64),
+}
+
+impl Default for WorkflowEventCursor {
+    fn default() -> Self {
+        Self::Synced(0)
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct WorkflowTriggerCursors {
-    pub last_event_seq: i64,
+    pub event_cursor: WorkflowEventCursor,
     pub last_schedule_eval_ms: HashMap<String, i64>,
 }
 
 impl WorkflowTriggerCursors {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn from_boot_capture(initial_seq: Option<i64>, subscribed_at_ts: String) -> Self {
+        let event_cursor = match initial_seq {
+            Some(seq) => WorkflowEventCursor::NeedsReplay(seq),
+            None => WorkflowEventCursor::Uninitialized {
+                subscribed_at_ts,
+                earliest_live_seq: None,
+            },
+        };
+        Self {
+            event_cursor,
+            last_schedule_eval_ms: HashMap::new(),
+        }
+    }
+
+    pub fn last_event_seq(&self) -> Option<i64> {
+        match self.event_cursor {
+            WorkflowEventCursor::Uninitialized { .. } => None,
+            WorkflowEventCursor::Synced(seq) | WorkflowEventCursor::NeedsReplay(seq) => Some(seq),
+        }
+    }
+
+    pub fn needs_event_replay(&self) -> bool {
+        matches!(self.event_cursor, WorkflowEventCursor::NeedsReplay(_))
+    }
+
+    pub fn mark_needs_replay(&mut self) {
+        if let WorkflowEventCursor::Synced(seq) = self.event_cursor {
+            self.event_cursor = WorkflowEventCursor::NeedsReplay(seq);
+        }
+    }
+
+    pub fn record_uninitialized_live_seq(&mut self, seq: i64) {
+        if seq <= 0 {
+            return;
+        }
+        if let WorkflowEventCursor::Uninitialized {
+            earliest_live_seq, ..
+        } = &mut self.event_cursor
+        {
+            *earliest_live_seq = Some(earliest_live_seq.map_or(seq, |existing| existing.min(seq)));
+        }
+    }
+
+    pub fn advance_event_seq_if_synced(&mut self, seq: i64) {
+        if let WorkflowEventCursor::Synced(current) = &mut self.event_cursor
+            && seq > *current
+        {
+            *current = seq;
+        }
     }
 }
 
@@ -78,13 +145,47 @@ fn registration_watermark_ms(def: &EnabledWorkflowDef) -> i64 {
     def.created_at_ms.max(def.updated_at_ms)
 }
 
-fn claim_and_start_triggered_run(
+fn is_retryable_claim_db_error(err: &DbError) -> bool {
+    matches!(err, DbError::Sqlite(_) | DbError::Io(_) | DbError::Poisoned)
+}
+
+fn start_claimed_triggered_run(
+    db: &DeskDb,
+    def: &EnabledWorkflowDef,
+    trigger_kind: WorkflowTriggerKind,
+    dedup_key: &str,
+    proposed_run_id: String,
+    initial_state: Value,
+    now_ms: i64,
+) -> Result<String, DbError> {
+    let start_body = json!({
+        "workflowRunId": proposed_run_id,
+        "initialState": initial_state,
+        "taint": if trigger_kind == WorkflowTriggerKind::Manual { 0 } else { 1 },
+        "authorityCeiling": if trigger_kind == WorkflowTriggerKind::Manual { 3 } else { 1 },
+    });
+    match db.start_bot_workflow_run_with_delegate_af(&def.bot_id, &def.workflow_id, &start_body) {
+        Ok(_) => Ok(proposed_run_id),
+        Err(err) => {
+            let _ = db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE workflow_trigger_firings SET status = 'failed', updated_at = ?4 \
+                     WHERE workflow_id = ?1 AND workflow_version = ?2 AND dedup_key = ?3",
+                    af_desk_db::rusqlite::params![def.workflow_id, def.version, dedup_key, now_ms],
+                )?;
+                Ok(())
+            });
+            Err(err)
+        }
+    }
+}
+
+fn claim_triggered_run(
     db: &DeskDb,
     def: &EnabledWorkflowDef,
     trigger_kind: WorkflowTriggerKind,
     dedup_key: &str,
     origin_workflow_run_id: Option<&str>,
-    initial_state: Value,
     now_ms: i64,
 ) -> Result<Option<String>, DbError> {
     let proposed_run_id = format!("wfr_trg_{}", new_uuid());
@@ -98,33 +199,34 @@ fn claim_and_start_triggered_run(
         claimed_workflow_run_id: Some(proposed_run_id.clone()),
         now_ms,
     })?;
-    match claim_outcome {
-        WorkflowTriggerClaimOutcome::Claimed(_) => {}
+    Ok(match claim_outcome {
+        WorkflowTriggerClaimOutcome::Claimed(_) => Some(proposed_run_id),
         WorkflowTriggerClaimOutcome::Duplicate(_)
-        | WorkflowTriggerClaimOutcome::SelfTriggerRejected { .. } => {
-            return Ok(None);
-        }
-    }
-    let start_body = json!({
-        "workflowRunId": proposed_run_id,
-        "initialState": initial_state,
-        "taint": if trigger_kind == WorkflowTriggerKind::Manual { 0 } else { 1 },
-        "authorityCeiling": if trigger_kind == WorkflowTriggerKind::Manual { 3 } else { 1 },
-    });
-    match db.start_bot_workflow_run_with_delegate_af(&def.bot_id, &def.workflow_id, &start_body) {
-        Ok(_) => Ok(Some(proposed_run_id)),
-        Err(err) => {
-            let _ = db.with_conn(|conn| {
-                conn.execute(
-                    "UPDATE workflow_trigger_firings SET status = 'failed', updated_at = ?4 \
-                     WHERE workflow_id = ?1 AND workflow_version = ?2 AND dedup_key = ?3",
-                    af_desk_db::rusqlite::params![def.workflow_id, def.version, dedup_key, now_ms],
-                )?;
-                Ok(())
-            });
-            Err(err)
-        }
-    }
+        | WorkflowTriggerClaimOutcome::SelfTriggerRejected { .. } => None,
+    })
+}
+
+fn claim_and_start_triggered_run(
+    db: &DeskDb,
+    def: &EnabledWorkflowDef,
+    trigger_kind: WorkflowTriggerKind,
+    dedup_key: &str,
+    initial_state: Value,
+    now_ms: i64,
+) -> Result<Option<String>, DbError> {
+    let Some(run_id) = claim_triggered_run(db, def, trigger_kind, dedup_key, None, now_ms)? else {
+        return Ok(None);
+    };
+    start_claimed_triggered_run(
+        db,
+        def,
+        trigger_kind,
+        dedup_key,
+        run_id,
+        initial_state,
+        now_ms,
+    )
+    .map(Some)
 }
 
 pub fn is_workflow_or_webhook_origin_event(event_type: &str, payload: &Value) -> bool {
@@ -173,9 +275,10 @@ pub async fn dispatch_workflow_event_trigger(
         &event.payload,
     );
     let db_run = Arc::clone(db);
-    let started = run_db(&db_run, move |d| {
+    let (started, first_claim_err) = run_db(&db_run, move |d| {
         let defs = list_enabled_workflow_definitions(d)?;
         let mut started_runs = Vec::new();
+        let mut first_claim_err: Option<DbError> = None;
         for def in defs {
             if def.trigger.get("type").and_then(Value::as_str) != Some("event") {
                 continue;
@@ -213,23 +316,44 @@ pub async fn dispatch_workflow_event_trigger(
                     "payload": safe_payload.clone(),
                 }
             });
-            if let Ok(Some(run_id)) = claim_and_start_triggered_run(
+            let claimed = claim_triggered_run(
                 d,
                 &def,
                 WorkflowTriggerKind::Event,
                 &dedup_key,
                 event.origin_workflow_run_id.as_deref(),
+                event.occurred_at_ms,
+            );
+            let run_id = match claimed {
+                Ok(Some(run_id)) => run_id,
+                Ok(None) => continue,
+                Err(err) => {
+                    if is_retryable_claim_db_error(&err) && first_claim_err.is_none() {
+                        first_claim_err = Some(err);
+                    }
+                    continue;
+                }
+            };
+            if let Ok(run_id) = start_claimed_triggered_run(
+                d,
+                &def,
+                WorkflowTriggerKind::Event,
+                &dedup_key,
+                run_id,
                 initial_state,
                 event.occurred_at_ms,
             ) {
                 started_runs.push(run_id);
             }
         }
-        Ok(started_runs)
+        Ok((started_runs, first_claim_err))
     })
     .await?;
     if !started.is_empty() {
         sync_db_events_and_notify(db, realtime).await;
+    }
+    if let Some(err) = first_claim_err {
+        return Err(err);
     }
     Ok(started)
 }
@@ -300,7 +424,6 @@ pub async fn dispatch_workflow_watch_triggers(
                 &def,
                 WorkflowTriggerKind::Watch,
                 &dedup_key,
-                None,
                 initial_state,
                 now_ms,
             ) {
@@ -322,7 +445,18 @@ pub async fn evaluate_workflow_schedule_triggers(
     cursors: &mut WorkflowTriggerCursors,
     now_ms: i64,
 ) -> Result<Vec<String>, DbError> {
+    evaluate_workflow_schedule_triggers_with_default_tz(db, realtime, cursors, now_ms, None).await
+}
+
+pub async fn evaluate_workflow_schedule_triggers_with_default_tz(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    cursors: &mut WorkflowTriggerCursors,
+    now_ms: i64,
+    default_tz: Option<&str>,
+) -> Result<Vec<String>, DbError> {
     let prev_map = cursors.last_schedule_eval_ms.clone();
+    let default_tz_owned = default_tz.map(ToString::to_string);
     let db_run = Arc::clone(db);
     let (next_map, started) = run_db(&db_run, move |d| {
         let defs = list_enabled_workflow_definitions(d)?;
@@ -338,8 +472,13 @@ pub async fn evaluate_workflow_schedule_triggers(
             let Ok(parsed) = ParsedCron::parse(cron_expr) else {
                 continue;
             };
-            let offset =
-                resolve_timezone_offset(def.trigger.get("timezone").and_then(Value::as_str), 0);
+            let tz_name = def.trigger.get("timezone").and_then(Value::as_str);
+            let effective_tz = tz_name
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty() && crate::timezone::CronTimezone::resolve_local(Some(s)).is_some()
+                })
+                .or(default_tz_owned.as_deref());
             let watermark = registration_watermark_ms(&def);
             let key = format!("{}:{}", def.workflow_id, def.version);
             let since = updated_map
@@ -354,7 +493,10 @@ pub async fn evaluate_workflow_schedule_triggers(
             let scan_start_ms = since
                 .saturating_add(1)
                 .max(now_ms.saturating_sub(WORKFLOW_SCHEDULE_MAX_LATENESS_MS));
-            if let Some(slot_ms) = parsed.latest_in_range(scan_start_ms, now_ms, offset) {
+            if let Some(slot_ms) = parsed
+                .latest_due_in_range_tz_local(scan_start_ms.saturating_sub(1), now_ms, effective_tz)
+                .0
+            {
                 let dedup_key = sha256_lower_hex(
                     format!("schedule:{}:{}:{slot_ms}", def.workflow_id, def.version).as_bytes(),
                 );
@@ -371,7 +513,6 @@ pub async fn evaluate_workflow_schedule_triggers(
                     &def,
                     WorkflowTriggerKind::Schedule,
                     &dedup_key,
-                    None,
                     initial_state,
                     now_ms,
                 ) {
@@ -390,111 +531,185 @@ pub async fn evaluate_workflow_schedule_triggers(
     Ok(started)
 }
 
+const WORKFLOW_EVENT_REPLAY_BATCH_SIZE: i64 = 200;
+
+fn load_event_seq_floor_since(db: &DeskDb, subscribed_at_ts: &str) -> Result<i64, DbError> {
+    db.with_conn(|conn| {
+        let floor_seq: i64 = conn.query_row(
+            "SELECT COALESCE(MIN(seq) - 1, (SELECT COALESCE(MAX(seq), 0) FROM events)) \
+             FROM events \
+             WHERE ts >= ?1",
+            [subscribed_at_ts],
+            |row| row.get(0),
+        )?;
+        Ok(floor_seq)
+    })
+}
+
+pub(crate) async fn ensure_workflow_event_cursor_initialized(
+    db: &Arc<DeskDb>,
+    cursors: &mut WorkflowTriggerCursors,
+) -> Result<i64, DbError> {
+    let (subscribed_at_ts, earliest_live_seq) = match &cursors.event_cursor {
+        WorkflowEventCursor::Synced(seq) | WorkflowEventCursor::NeedsReplay(seq) => {
+            return Ok(*seq);
+        }
+        WorkflowEventCursor::Uninitialized {
+            subscribed_at_ts,
+            earliest_live_seq,
+        } => (subscribed_at_ts.clone(), *earliest_live_seq),
+    };
+    let db_floor = Arc::clone(db);
+    let floor_seq = run_db(&db_floor, move |d| {
+        load_event_seq_floor_since(d, &subscribed_at_ts)
+    })
+    .await?;
+    let init_seq = earliest_live_seq.map_or(floor_seq, |seq| floor_seq.min(seq - 1));
+    cursors.event_cursor = WorkflowEventCursor::NeedsReplay(init_seq);
+    Ok(init_seq)
+}
+
 pub async fn replay_workflow_events_from_cursor(
     db: &Arc<DeskDb>,
     realtime: &Arc<Batch4State>,
     cursors: &mut WorkflowTriggerCursors,
     now_ms: i64,
 ) -> Result<Vec<String>, DbError> {
-    let since_seq = cursors.last_event_seq;
-    let db_load = Arc::clone(db);
-    let (max_scanned_seq, events) = run_db(&db_load, move |d| {
-        d.with_conn(|conn| {
-            let (mut records, timestamps) = {
-                let mut stmt = conn.prepare(
-                    "SELECT seq, session_id, type, payload, ts \
-                     FROM events \
-                     WHERE seq > ?1 \
-                     ORDER BY seq ASC LIMIT 200",
-                )?;
-                let rows = stmt.query_map([since_seq], |r| {
-                    let seq: i64 = r.get(0)?;
-                    let session_id: Option<String> = r.get(1)?;
-                    let event_type: String = r.get(2)?;
-                    let raw_payload: String = r.get(3)?;
-                    let ts: i64 = match r.get_ref(4)? {
-                        af_desk_db::rusqlite::types::ValueRef::Integer(n) => n,
-                        af_desk_db::rusqlite::types::ValueRef::Text(bytes) => {
-                            let s = std::str::from_utf8(bytes).unwrap_or("");
-                            s.parse::<i64>()
-                                .ok()
-                                .or_else(|| {
-                                    chrono::DateTime::parse_from_rfc3339(s)
-                                        .ok()
-                                        .map(|dt| dt.timestamp_millis())
-                                })
-                                .unwrap_or(0)
-                        }
-                        _ => 0,
-                    };
-                    let payload: Value =
-                        serde_json::from_str(&raw_payload).unwrap_or_else(|_| json!({}));
-                    Ok((
-                        af_desk_db::models::EventRecord {
-                            seq,
-                            session_id,
-                            event_type,
-                            payload,
-                            ts: String::new(),
-                        },
-                        ts,
-                    ))
-                })?;
-                let mut recs = Vec::new();
-                let mut ts_list = Vec::new();
-                for row in rows {
-                    let (rec, ts) = row?;
-                    recs.push(rec);
-                    ts_list.push(ts);
-                }
-                (recs, ts_list)
-            };
-            let max_seq = records.last().map(|ev| ev.seq).unwrap_or(since_seq);
-            let keep =
-                af_desk_db::write_realtime::hydrate_event_payloads_on_conn(conn, &mut records)?;
-            let hydrated = records
-                .into_iter()
-                .zip(timestamps)
-                .zip(keep)
-                .filter_map(|((ev, ts), retained)| {
-                    retained.then_some((ev.seq, ev.event_type, ev.payload, ts))
-                })
-                .collect::<Vec<_>>();
-            Ok((max_seq, hydrated))
-        })
-    })
-    .await?;
-    let mut started = Vec::new();
-    for (seq, event_type, payload, ts) in events {
-        if seq > cursors.last_event_seq {
-            cursors.last_event_seq = seq;
+    let mut current_seq = ensure_workflow_event_cursor_initialized(db, cursors).await?;
+    let db_head = Arc::clone(db);
+    let target_seq = match run_db(&db_head, |d| d.head_seq()).await {
+        Ok(seq) => seq,
+        Err(err) => {
+            cursors.event_cursor = WorkflowEventCursor::NeedsReplay(current_seq);
+            return Err(err);
         }
-        let scope = payload
-            .get("projectId")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let origin_run = payload
-            .get("workflowRunId")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let mut runs = dispatch_workflow_event_trigger(
-            db,
-            realtime,
-            WorkflowTriggerEvent {
-                event_id: format!("db:{seq}"),
-                event_type,
-                scope_project_id: scope,
-                origin_workflow_run_id: origin_run,
-                payload,
-                occurred_at_ms: if ts > 0 { ts } else { now_ms },
-            },
-        )
-        .await?;
-        started.append(&mut runs);
+    };
+    let mut started = Vec::new();
+    while current_seq < target_seq {
+        let since_seq = current_seq;
+        let db_load = Arc::clone(db);
+        let load_res = run_db(&db_load, move |d| {
+            d.with_conn(|conn| {
+                let (mut records, timestamps) = {
+                    let mut stmt = conn.prepare(
+                        "SELECT seq, session_id, type, payload, ts \
+                         FROM events \
+                         WHERE seq > ?1 AND seq <= ?2 \
+                         ORDER BY seq ASC LIMIT ?3",
+                    )?;
+                    let rows = stmt.query_map(
+                        af_desk_db::rusqlite::params![
+                            since_seq,
+                            target_seq,
+                            WORKFLOW_EVENT_REPLAY_BATCH_SIZE
+                        ],
+                        |r| {
+                            let seq: i64 = r.get(0)?;
+                            let session_id: Option<String> = r.get(1)?;
+                            let event_type: String = r.get(2)?;
+                            let raw_payload: String = r.get(3)?;
+                            let ts: i64 = match r.get_ref(4)? {
+                                af_desk_db::rusqlite::types::ValueRef::Integer(n) => n,
+                                af_desk_db::rusqlite::types::ValueRef::Text(bytes) => {
+                                    let s = std::str::from_utf8(bytes).unwrap_or("");
+                                    s.parse::<i64>()
+                                        .ok()
+                                        .or_else(|| {
+                                            chrono::DateTime::parse_from_rfc3339(s)
+                                                .ok()
+                                                .map(|dt| dt.timestamp_millis())
+                                        })
+                                        .unwrap_or(0)
+                                }
+                                _ => 0,
+                            };
+                            let payload: Value =
+                                serde_json::from_str(&raw_payload).unwrap_or_else(|_| json!({}));
+                            Ok((
+                                af_desk_db::models::EventRecord {
+                                    seq,
+                                    session_id,
+                                    event_type,
+                                    payload,
+                                    ts: String::new(),
+                                },
+                                ts,
+                            ))
+                        },
+                    )?;
+                    let mut recs = Vec::new();
+                    let mut ts_list = Vec::new();
+                    for row in rows {
+                        let (rec, ts) = row?;
+                        recs.push(rec);
+                        ts_list.push(ts);
+                    }
+                    (recs, ts_list)
+                };
+                let max_seq = records.last().map(|ev| ev.seq).unwrap_or(since_seq);
+                let keep =
+                    af_desk_db::write_realtime::hydrate_event_payloads_on_conn(conn, &mut records)?;
+                let hydrated = records
+                    .into_iter()
+                    .zip(timestamps)
+                    .zip(keep)
+                    .filter_map(|((ev, ts), retained)| {
+                        retained.then_some((ev.seq, ev.event_type, ev.payload, ts))
+                    })
+                    .collect::<Vec<_>>();
+                Ok((max_seq, hydrated))
+            })
+        })
+        .await;
+        let (max_scanned_seq, events) = match load_res {
+            Ok(batch) => batch,
+            Err(err) => {
+                cursors.event_cursor = WorkflowEventCursor::NeedsReplay(current_seq);
+                return Err(err);
+            }
+        };
+        if max_scanned_seq <= since_seq {
+            break;
+        }
+        for (seq, event_type, payload, ts) in events {
+            let scope = payload
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let origin_run = payload
+                .get("workflowRunId")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let mut runs = match dispatch_workflow_event_trigger(
+                db,
+                realtime,
+                WorkflowTriggerEvent {
+                    event_id: format!("db:{seq}"),
+                    event_type,
+                    scope_project_id: scope,
+                    origin_workflow_run_id: origin_run,
+                    payload,
+                    occurred_at_ms: if ts > 0 { ts } else { now_ms },
+                },
+            )
+            .await
+            {
+                Ok(runs) => runs,
+                Err(err) => {
+                    cursors.event_cursor = WorkflowEventCursor::NeedsReplay(current_seq);
+                    return Err(err);
+                }
+            };
+            if seq > current_seq {
+                current_seq = seq;
+            }
+            started.append(&mut runs);
+        }
+        if max_scanned_seq > current_seq {
+            current_seq = max_scanned_seq;
+        }
     }
-    if max_scanned_seq > cursors.last_event_seq {
-        cursors.last_event_seq = max_scanned_seq;
-    }
+    cursors.event_cursor = WorkflowEventCursor::Synced(current_seq);
     Ok(started)
 }
 

@@ -1219,9 +1219,21 @@ where
         let params = json!({ "sessionId": session_id, "modeId": AGENT_MODE_ID });
         request(conn, turn, "session/set_mode", params).await?;
     }
-    for (config_id, wanted) in [
-        (MODEL_CONFIG_ID, plan.model.as_deref()),
-        (EFFORT_CONFIG_ID, plan.effort.as_deref()),
+    enum ConfigTarget {
+        Model,
+        Effort,
+    }
+    enum ConfigApplyResult {
+        Applied,
+        Rejected,
+    }
+    for (target, config_id, wanted) in [
+        (ConfigTarget::Model, MODEL_CONFIG_ID, plan.model.as_deref()),
+        (
+            ConfigTarget::Effort,
+            EFFORT_CONFIG_ID,
+            plan.effort.as_deref(),
+        ),
     ] {
         let Some(wanted) = wanted else {
             continue;
@@ -1229,36 +1241,45 @@ where
         if config_option_current_value(&setup, config_id).as_deref() == Some(wanted) {
             continue;
         }
-        let is_model = config_id == MODEL_CONFIG_ID;
-        let offers_options = setup.get("configOptions").is_some_and(Value::is_array);
-        if !is_model && offers_options && find_config_option(&setup, config_id).is_none() {
-            turn.state
-                .record_diagnostic(format!("{LABEL} 모델이 추론 강도 설정을 지원하지 않습니다"));
-            continue;
+        let reject = |kind: &ConfigTarget| match kind {
+            ConfigTarget::Model => Stop::Told(CliTurnError::new(
+                "unsupported_model",
+                format!("{LABEL}이 선택한 모델({wanted})을 적용하지 못했습니다"),
+            )),
+            ConfigTarget::Effort => Stop::Told(CliTurnError::new(
+                "unsupported_effort",
+                format!("{LABEL}이 선택한 추론 강도({wanted})를 적용하지 못했습니다"),
+            )),
+        };
+        if matches!(target, ConfigTarget::Effort) && find_config_option(&setup, config_id).is_none()
+        {
+            return Err(reject(&target));
         }
         let params = json!({ "sessionId": session_id, "configId": config_id, "value": wanted });
-        let applied = match request(conn, turn, "session/set_config_option", params).await {
+        let outcome = match request(conn, turn, "session/set_config_option", params).await {
             Ok(updated) => {
                 if updated.get("configOptions").is_some() {
                     setup = updated;
                 }
-                config_option_current_value(&setup, config_id).is_none_or(|now| now == wanted)
+                let confirmed = match target {
+                    ConfigTarget::Model => config_option_current_value(&setup, config_id)
+                        .is_none_or(|now| now == wanted),
+                    ConfigTarget::Effort => {
+                        config_option_current_value(&setup, config_id).as_deref() == Some(wanted)
+                    }
+                };
+                if confirmed {
+                    ConfigApplyResult::Applied
+                } else {
+                    ConfigApplyResult::Rejected
+                }
             }
-            Err(AcpFailure::Rpc { .. }) => false,
+            Err(AcpFailure::Rpc { .. }) => ConfigApplyResult::Rejected,
             Err(failure) => return Err(failure.into()),
         };
-        if applied {
-            continue;
+        if matches!(outcome, ConfigApplyResult::Rejected) {
+            return Err(reject(&target));
         }
-        if is_model {
-            return Err(Stop::Told(CliTurnError::new(
-                "unsupported_model",
-                format!("{LABEL}이 선택한 모델({wanted})을 적용하지 못했습니다"),
-            )));
-        }
-        turn.state.record_diagnostic(format!(
-            "{LABEL}이 추론 강도({wanted})를 적용하지 못해 모델 기본값으로 실행합니다"
-        ));
     }
     turn.state.usage.model = config_option_current_value(&setup, MODEL_CONFIG_ID)
         .or_else(|| effective_model(plan, &setup));
@@ -3079,5 +3100,224 @@ mod tests {
             "{}",
             output.parsed.text
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reasoning_effort_applies_valid_value_and_rejects_unsupported_value() {
+        let (mut grok, mut conn, mut turn) =
+            start(TurnPermissionPolicy::FullBypass, None, Path::new("/w"));
+        let mut ok_plan = plan(ToolProfile::WriteWorker);
+        ok_plan.effort = Some("low".to_string());
+        let agent = async {
+            grok.reply("initialize", json!({ "protocolVersion": 1 }))
+                .await;
+            let snew = grok.receive().await;
+            assert_eq!(snew["method"], "session/new");
+            let setup = json!({
+                "sessionId": "lead",
+                "configOptions": [
+                    {
+                        "id": "reasoning_effort",
+                        "currentValue": "high",
+                        "options": [
+                            { "value": "low" },
+                            { "value": "high" }
+                        ]
+                    }
+                ]
+            });
+            grok.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": setup }))
+                .await;
+            let set_eff = grok.receive().await;
+            assert_eq!(set_eff["method"], "session/set_config_option");
+            assert_eq!(set_eff["params"]["configId"], "reasoning_effort");
+            assert_eq!(set_eff["params"]["value"], "low");
+            grok.send(json!({
+                "jsonrpc": "2.0",
+                "id": set_eff["id"],
+                "result": {
+                    "configOptions": [
+                        {
+                            "id": "reasoning_effort",
+                            "currentValue": "low",
+                            "options": [{ "value": "low" }, { "value": "high" }]
+                        }
+                    ]
+                }
+            }))
+            .await;
+            let prompt = grok.receive().await;
+            assert_eq!(prompt["method"], "session/prompt");
+            grok.send(json!({ "jsonrpc": "2.0", "id": prompt["id"], "result": { "stopReason": "end_turn" } }))
+                .await;
+        };
+        let (_, res) = tokio::join!(agent, drive(&mut conn, &mut turn, &ok_plan, &OPENING));
+        assert!(res.is_ok());
+
+        let (mut grok_bad, mut conn_bad, mut turn_bad) =
+            start(TurnPermissionPolicy::FullBypass, None, Path::new("/w"));
+        let mut bad_plan = plan(ToolProfile::WriteWorker);
+        bad_plan.effort = Some("bogus".to_string());
+        let agent_bad = async {
+            grok_bad
+                .reply("initialize", json!({ "protocolVersion": 1 }))
+                .await;
+            let snew = grok_bad.receive().await;
+            let setup = json!({
+                "sessionId": "lead",
+                "configOptions": [
+                    {
+                        "id": "reasoning_effort",
+                        "currentValue": "high",
+                        "options": [{ "value": "low" }, { "value": "high" }]
+                    }
+                ]
+            });
+            grok_bad
+                .send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": setup }))
+                .await;
+            let set_eff = grok_bad.receive().await;
+            assert_eq!(set_eff["method"], "session/set_config_option");
+            assert_eq!(set_eff["params"]["configId"], "reasoning_effort");
+            assert_eq!(set_eff["params"]["value"], "bogus");
+            grok_bad
+                .send(json!({
+                    "jsonrpc": "2.0",
+                    "id": set_eff["id"],
+                    "error": { "code": -32602, "message": "Invalid params" }
+                }))
+                .await;
+        };
+        let (_, res_bad) = tokio::join!(
+            agent_bad,
+            drive(&mut conn_bad, &mut turn_bad, &bad_plan, &OPENING)
+        );
+        match res_bad.err().expect("invalid effort must be rejected") {
+            Stop::Told(error) => assert_eq!(error.code, "unsupported_effort"),
+            Stop::Agent(other) => panic!("{other:?}"),
+        }
+
+        let (mut grok_missing, mut conn_missing, mut turn_missing) =
+            start(TurnPermissionPolicy::FullBypass, None, Path::new("/w"));
+        let mut missing_plan = plan(ToolProfile::WriteWorker);
+        missing_plan.effort = Some("low".to_string());
+        let agent_missing = async {
+            grok_missing
+                .reply("initialize", json!({ "protocolVersion": 1 }))
+                .await;
+            let snew = grok_missing.receive().await;
+            let setup = json!({ "sessionId": "lead", "configOptions": [] });
+            grok_missing
+                .send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": setup }))
+                .await;
+        };
+        let (_, res_missing) = tokio::join!(
+            agent_missing,
+            drive(
+                &mut conn_missing,
+                &mut turn_missing,
+                &missing_plan,
+                &OPENING
+            )
+        );
+        match res_missing
+            .err()
+            .expect("missing reasoning_effort option must be rejected")
+        {
+            Stop::Told(error) => assert_eq!(error.code, "unsupported_effort"),
+            Stop::Agent(other) => panic!("{other:?}"),
+        }
+
+        let (mut grok_unconfirmed, mut conn_unconfirmed, mut turn_unconfirmed) =
+            start(TurnPermissionPolicy::FullBypass, None, Path::new("/w"));
+        let mut unconfirmed_plan = plan(ToolProfile::WriteWorker);
+        unconfirmed_plan.effort = Some("low".to_string());
+        let agent_unconfirmed = async {
+            grok_unconfirmed
+                .reply("initialize", json!({ "protocolVersion": 1 }))
+                .await;
+            let snew = grok_unconfirmed.receive().await;
+            let setup = json!({
+                "sessionId": "lead",
+                "configOptions": [
+                    { "id": "reasoning_effort", "currentValue": "high", "options": [{ "value": "low" }, { "value": "high" }] }
+                ]
+            });
+            grok_unconfirmed
+                .send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": setup }))
+                .await;
+            let set_eff = grok_unconfirmed.receive().await;
+            grok_unconfirmed
+                .send(json!({
+                    "jsonrpc": "2.0",
+                    "id": set_eff["id"],
+                    "result": {
+                        "configOptions": [
+                            { "id": "reasoning_effort", "currentValue": "high", "options": [{ "value": "low" }, { "value": "high" }] }
+                        ]
+                    }
+                }))
+                .await;
+        };
+        let (_, res_unconfirmed) = tokio::join!(
+            agent_unconfirmed,
+            drive(
+                &mut conn_unconfirmed,
+                &mut turn_unconfirmed,
+                &unconfirmed_plan,
+                &OPENING
+            )
+        );
+        match res_unconfirmed
+            .err()
+            .expect("unconfirmed reasoning_effort value must be rejected")
+        {
+            Stop::Told(error) => assert_eq!(error.code, "unsupported_effort"),
+            Stop::Agent(other) => panic!("{other:?}"),
+        }
+
+        let (mut grok_omitted, mut conn_omitted, mut turn_omitted) =
+            start(TurnPermissionPolicy::FullBypass, None, Path::new("/w"));
+        let mut omitted_plan = plan(ToolProfile::WriteWorker);
+        omitted_plan.effort = Some("low".to_string());
+        let agent_omitted = async {
+            grok_omitted
+                .reply("initialize", json!({ "protocolVersion": 1 }))
+                .await;
+            let snew = grok_omitted.receive().await;
+            let setup = json!({
+                "sessionId": "lead",
+                "configOptions": [
+                    { "id": "reasoning_effort", "currentValue": "high", "options": [{ "value": "low" }, { "value": "high" }] }
+                ]
+            });
+            grok_omitted
+                .send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": setup }))
+                .await;
+            let set_eff = grok_omitted.receive().await;
+            grok_omitted
+                .send(json!({
+                    "jsonrpc": "2.0",
+                    "id": set_eff["id"],
+                    "result": { "configOptions": [] }
+                }))
+                .await;
+        };
+        let (_, res_omitted) = tokio::join!(
+            agent_omitted,
+            drive(
+                &mut conn_omitted,
+                &mut turn_omitted,
+                &omitted_plan,
+                &OPENING
+            )
+        );
+        match res_omitted
+            .err()
+            .expect("missing currentValue after set_config_option must be rejected")
+        {
+            Stop::Told(error) => assert_eq!(error.code, "unsupported_effort"),
+            Stop::Agent(other) => panic!("{other:?}"),
+        }
     }
 }

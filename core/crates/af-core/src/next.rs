@@ -85,6 +85,7 @@ struct Slot {
     /// count of the current recovery generation.
     errors: u32,
     last_seq: Seq,
+    person_seq: Option<Seq>,
     last_attempt: Option<u64>,
     category: Option<ProviderCategory>,
     retry_after_s: Option<u64>,
@@ -453,6 +454,7 @@ impl State {
             return;
         }
         slot.errors = 0;
+        slot.person_seq = None;
         slot.category = None;
         slot.retry_after_s = None;
         slot.recovery = Recovery::Backoff;
@@ -633,7 +635,13 @@ impl State {
                     slot.last_attempt = attempt;
                     slot.category = Some(error.category);
                     slot.retry_after_s = error.retry_after_s;
-                    slot.recovery = slot.recovery.after(Recovery::of(error));
+                    let next_recovery = Recovery::of(error);
+                    if matches!(next_recovery, Recovery::Person(_))
+                        && !matches!(slot.recovery, Recovery::Person(_))
+                    {
+                        slot.person_seq = Some(record.seq);
+                    }
+                    slot.recovery = slot.recovery.after(next_recovery);
                     slot.error_calls.insert(error.call_id.clone());
                 }
             }
@@ -676,6 +684,7 @@ impl State {
                     if over.key == "provider_retry.max" {
                         for slot in self.slots.values_mut() {
                             slot.recovery = Recovery::Backoff;
+                            slot.person_seq = None;
                         }
                     }
                     self.overrides.insert(over.key.clone(), value);
@@ -694,6 +703,33 @@ impl State {
     }
 
     // --- the Decision ---------------------------------------------------------------------
+
+    fn blocking_provider_slot(&self, exp: &crate::graph::Expanded) -> Option<&Slot> {
+        let fans_out = exp.graph.nodes.iter().any(|n| n.kind == Kind::FanOut);
+        let active = self.active_id();
+        self.slots
+            .iter()
+            .filter(|((invocation, kind, task), s)| {
+                *invocation == active
+                    && s.errors > 0
+                    && !(fans_out
+                        && *kind == ProviderKind::Worker
+                        && task
+                            .as_ref()
+                            .is_some_and(|t| self.instances.contains_key(t)))
+            })
+            .map(|(_, s)| s)
+            .max_by_key(|s| s.last_seq)
+    }
+
+    pub fn provider_block_error_seq(&self) -> Option<Seq> {
+        let exp = self.graph()?;
+        let slot = self.blocking_provider_slot(&exp)?;
+        match slot.recovery {
+            Recovery::Person(_) => slot.person_seq.or(Some(slot.last_seq)),
+            Recovery::Backoff => Some(slot.last_seq),
+        }
+    }
 
     /// The Decision for the folded prefix.
     pub fn decide(&self) -> Decision {
@@ -750,26 +786,7 @@ impl State {
         {
             return Next::just(Decision::Blocked(Blocked::UnknownUnresolved));
         }
-        let active = self.active_id();
-        if let Some(slot) = self
-            .slots
-            .iter()
-            // A fan_out branch's worker error is the branch's own: its
-            // generation is closed by `task.failed` / `task.unknown`
-            // (proposal parallel-fanout §10.5), and no run-level retry could
-            // clear this slot — it only clears on a new attempt's success.
-            .filter(|((invocation, kind, task), s)| {
-                *invocation == active
-                    && s.errors > 0
-                    && !(fans_out
-                        && *kind == ProviderKind::Worker
-                        && task
-                            .as_ref()
-                            .is_some_and(|t| self.instances.contains_key(t)))
-            })
-            .map(|(_, s)| s)
-            .max_by_key(|s| s.last_seq)
-        {
+        if let Some(slot) = self.blocking_provider_slot(&exp) {
             // A provider retry is another admitted launch, not a bypass
             // around the immutable allowance. Keep its block replayable.
             if let Some(inv) = self.active()

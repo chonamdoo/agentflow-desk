@@ -27,15 +27,15 @@ use crate::providers::drivers::{
 use crate::providers::login_dirs::{LoginDenyRun, LoginDirGuard, LoginDirRule, WriteBoundary};
 use crate::providers::{
     AccountEnvSpec, AccountIdentityProbeContext, AccountIdentityProbeOutcome, AccountLogoutContext,
-    AccountLogoutError, AccountLogoutResult, ApiKeyEnv, BotRouting, Capabilities, CliUpdateSpec,
-    ConfigRootSpec, DiscoveryContext, ExternalMcpAttachment, InstallHint, InstructionChannel,
-    InstructionPolicy, IsolationScope, LoginVerification, ModelDiscoverer, ModelOrchestrationQuery,
-    ModelPolicy, ModelRefreshPolicy, OrchestrationTransport, PermissionMapping, ProcessSpec,
-    ProfileDirEnv, ProviderAdapter, ProviderDescriptor, ProviderError, QuotaProbe,
-    QuotaRefreshPolicy, ReadOnlySupport, ResolvedPermission, RouteAccountLogoutOutcome,
-    RouteAccountLogoutRequest, SetupProbe, SetupSpec, SkillSpec, StartupTimeout,
-    StructuredProgressSupport, SubscriptionGuard, SupportedProvider, TurnLauncher, TurnOutput,
-    TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
+    AccountLogoutError, AccountLogoutResult, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec,
+    CliUpdateSpec, ConfigRootSpec, DiscoveryContext, ExternalMcpAttachment, InstallHint,
+    InstructionChannel, InstructionPolicy, IsolationScope, LoginVerification, ModelDiscoverer,
+    ModelOrchestrationQuery, ModelPolicy, ModelRefreshPolicy, OrchestrationTransport,
+    PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor,
+    ProviderError, QuotaProbe, QuotaRefreshPolicy, ReadOnlySupport, ResolvedPermission,
+    RouteAccountLogoutOutcome, RouteAccountLogoutRequest, SetupProbe, SetupSpec, SkillSpec,
+    StartupTimeout, StructuredProgressSupport, SubscriptionGuard, SupportedProvider, TurnLauncher,
+    TurnOutput, TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
 };
 use crate::setup_status::{
     CommandRun, SetupCheck, SetupProbeEnv, base_provider_check, elapsed_ms, find_executable,
@@ -63,6 +63,49 @@ const GROK_API_KEY_ENV_REMOVALS: &[&str] =
 const GROK_LEADER_SOCKET_FILE: &str = "leader.sock";
 const GROK_MAX_UNIX_SOCKET_LEN: usize = 100;
 const GROK_ACCOUNT_CMD_TIMEOUT: Duration = Duration::from_secs(10);
+const GROK_ACP_DISCOVERY_MAX_LINES: usize = 2048;
+const GROK_ACP_DISCOVERY_MAX_MODELS: usize = 64;
+const GROK_ACP_MODEL_ID_MAX_CHARS: usize = 128;
+const GROK_ACP_MODEL_LABEL_MAX_CHARS: usize = 160;
+const GROK_ACP_MODEL_DESC_MAX_CHARS: usize = 512;
+const GROK_ACP_EFFORTS_PER_MODEL_MAX: usize = 16;
+const GROK_ACP_EFFORT_TOKEN_MAX_CHARS: usize = 32;
+const GROK_ACP_PROTOCOL_VERSION: u64 = 1;
+const GROK_ACP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
+
+pub const GROK_ACP_MODEL_DISCOVERY_ENABLED: bool = true;
+
+fn grok_acp_discovery_active_for_flags(afdesk_b_off: Option<&str>, af_b_off: Option<&str>) -> bool {
+    GROK_ACP_MODEL_DISCOVERY_ENABLED
+        && !crate::mcp_schema_compat::is_class_b_disabled_values(afdesk_b_off, af_b_off)
+}
+
+fn grok_acp_discovery_active() -> bool {
+    let afdesk_b_off = std::env::var(crate::mcp_schema_compat::CLASS_B_OFF_ENV).ok();
+    let af_b_off = std::env::var(crate::mcp_schema_compat::LEGACY_CLASS_B_OFF_ENV).ok();
+    grok_acp_discovery_active_for_flags(afdesk_b_off.as_deref(), af_b_off.as_deref())
+}
+
+struct GrokTempDirGuard(PathBuf);
+
+impl Drop for GrokTempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+pub const UNSHIP_TRIGGER: &str = "remove when `grok models` natively emits structured per-model reasoningEfforts and defaultEffort";
+
+pub const GROK_INSTALL_METHODS: &[super::CliInstallMethodSpec] = &[super::CliInstallMethodSpec {
+    method: super::CliInstallMethod::Native,
+    version_source: super::OfficialVersionSource::CliCheckJson {
+        argv: &["update", "--check", "--json"],
+    },
+    channel: "stable",
+    self_update_supported: true,
+    update_argv: &["update"],
+    min_compatible_version: Some("0.1.0"),
+    max_compatible_major: None,
+}];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrokWhoamiStatus {
@@ -467,7 +510,7 @@ impl ProviderAdapter for GrokAdapter {
             individual_logout: true,
             concurrent_multi_account: true,
             per_account_usage_source: false,
-            latest_version_check: false,
+            latest_version_check: true,
             opt_in_auto_update: false,
         };
     const TODO_TRACKING_CAPABILITY: af_protocol::session_todos::TodoTrackingCapability =
@@ -521,7 +564,11 @@ impl ProviderAdapter for GrokAdapter {
         quota_refresh: QuotaRefreshPolicy::NotTracked,
         limit_scope: REGISTRATION.limit_scope,
         min_usage_interval_secs: crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS,
-        cli_sync: None,
+        cli_sync: Some(CliSyncSpec {
+            user_dir: ".grok",
+            file_name: "AGENTS.md",
+            project_legacy_file: None,
+        }),
         config_root: Some(ConfigRootSpec {
             dir: ".grok",
             blocked_files: &[
@@ -628,12 +675,12 @@ impl ProviderAdapter for GrokAdapter {
         unrecorded_worker: false,
         cli_update: CliUpdateSpec {
             managed_local_cli: REGISTRATION.managed_local_cli,
-            latest_version_check: false,
+            latest_version_check: true,
             opt_in_auto_update: false,
-            update_argv: &[],
+            update_argv: &["update"],
             disable_auto_update_env: None,
             latest_version_source: None,
-            install_methods: &[],
+            install_methods: GROK_INSTALL_METHODS,
         },
     };
 
@@ -1289,9 +1336,322 @@ pub fn parse_grok_models_output(stdout: &str) -> Vec<Value> {
             "displayName": id,
             "isDefault": is_default,
             "efforts": [],
+            "defaultEffort": Value::Null,
         }));
     }
     out
+}
+
+fn is_safe_grok_model_id(id: &str) -> bool {
+    id.chars().count() <= GROK_ACP_MODEL_ID_MAX_CHARS
+        && af_protocol::policy::is_valid_model_id(id)
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+}
+
+fn sanitize_grok_model_text(raw: &str, max_chars: usize) -> String {
+    let cleaned = af_redact::strip_untrusted_control_and_bidi_chars(raw, false);
+    af_desk_db::validation::truncate_utf8_chars(cleaned.trim(), max_chars).to_string()
+}
+
+pub fn parse_grok_acp_models_response(session_new_result: &Value) -> Vec<Value> {
+    let Some(available) = session_new_result
+        .pointer("/models/availableModels")
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let current_model_id = session_new_result
+        .pointer("/models/currentModelId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut seen_models = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for entry in available {
+        if out.len() >= GROK_ACP_DISCOVERY_MAX_MODELS {
+            break;
+        }
+        let Some(id) = entry
+            .get("modelId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if id.eq_ignore_ascii_case("default")
+            || !is_safe_grok_model_id(id)
+            || !seen_models.insert(id.to_string())
+        {
+            continue;
+        }
+        let label = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|s| sanitize_grok_model_text(s, GROK_ACP_MODEL_LABEL_MAX_CHARS))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| id.to_string());
+        let description = entry
+            .get("description")
+            .and_then(Value::as_str)
+            .map(|s| sanitize_grok_model_text(s, GROK_ACP_MODEL_DESC_MAX_CHARS))
+            .filter(|s| !s.is_empty());
+        let meta = entry.get("_meta");
+        let supports_effort = meta
+            .and_then(|m| m.get("supportsReasoningEffort"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut efforts: Vec<String> = Vec::new();
+        let mut seen_efforts = std::collections::HashSet::new();
+        let mut flagged_default: Option<String> = None;
+        if let Some(items) = meta
+            .and_then(|m| m.get("reasoningEfforts"))
+            .and_then(Value::as_array)
+            && (supports_effort
+                || meta
+                    .and_then(|m| m.get("supportsReasoningEffort"))
+                    .is_none())
+        {
+            for item in items {
+                if efforts.len() >= GROK_ACP_EFFORTS_PER_MODEL_MAX {
+                    break;
+                }
+                let Some(token) = item
+                    .get("value")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| {
+                        !s.is_empty()
+                            && s.chars().count() <= GROK_ACP_EFFORT_TOKEN_MAX_CHARS
+                            && is_safe_effort_token(s)
+                    })
+                else {
+                    continue;
+                };
+                if seen_efforts.insert(token.to_string()) {
+                    efforts.push(token.to_string());
+                }
+                if flagged_default.is_none()
+                    && item.get("default").and_then(Value::as_bool) == Some(true)
+                {
+                    flagged_default = Some(token.to_string());
+                }
+            }
+        }
+        let meta_default = meta
+            .and_then(|m| m.get("reasoningEffort"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && s.chars().count() <= GROK_ACP_EFFORT_TOKEN_MAX_CHARS
+                    && is_safe_effort_token(s)
+            })
+            .map(str::to_string);
+        let default_effort = flagged_default
+            .or(meta_default)
+            .filter(|cand| efforts.iter().any(|e| e == cand));
+        let mut obj = serde_json::Map::new();
+        obj.insert("id".to_string(), Value::String(id.to_string()));
+        obj.insert("resolvedId".to_string(), Value::String(id.to_string()));
+        obj.insert("label".to_string(), Value::String(label.clone()));
+        obj.insert("displayName".to_string(), Value::String(label));
+        if let Some(desc) = description {
+            obj.insert("description".to_string(), Value::String(desc));
+        }
+        obj.insert(
+            "isDefault".to_string(),
+            Value::Bool(current_model_id.is_some_and(|cur| cur == id)),
+        );
+        obj.insert(
+            "efforts".to_string(),
+            Value::Array(efforts.into_iter().map(Value::String).collect()),
+        );
+        obj.insert(
+            "defaultEffort".to_string(),
+            default_effort.map(Value::String).unwrap_or(Value::Null),
+        );
+        obj.insert("serviceTiers".to_string(), Value::Array(Vec::new()));
+        out.push(Value::Object(obj));
+    }
+    out
+}
+
+async fn read_grok_acp_bounded_line(
+    reader: &mut tokio::io::BufReader<tokio::process::ChildStdout>,
+    partial: &mut Vec<u8>,
+) -> Result<Option<Vec<u8>>, String> {
+    use tokio::io::AsyncBufReadExt;
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|_| "grok ACP discovery read failed".to_string())?;
+        if available.is_empty() {
+            if partial.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(std::mem::take(partial)));
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let take = newline.map_or(available.len(), |idx| idx + 1);
+        if partial.len().saturating_add(take) > crate::agy_acp::MAX_ACP_LINE_BYTES + 1 {
+            reader.consume(take);
+            partial.clear();
+            return Err("grok ACP discovery line exceeded limit".to_string());
+        }
+        partial.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if newline.is_some() {
+            return Ok(Some(std::mem::take(partial)));
+        }
+    }
+}
+
+async fn read_grok_acp_response_by_id(
+    reader: &mut tokio::io::BufReader<tokio::process::ChildStdout>,
+    partial: &mut Vec<u8>,
+    wanted_id: u64,
+) -> Result<Value, String> {
+    for _ in 0..GROK_ACP_DISCOVERY_MAX_LINES {
+        let Some(bytes) = read_grok_acp_bounded_line(reader, partial).await? else {
+            return Err("grok ACP discovery closed stdout early".to_string());
+        };
+        let Ok(line) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        if msg.get("id").and_then(Value::as_u64) != Some(wanted_id) {
+            continue;
+        }
+        if msg.get("error").is_some() {
+            return Err("grok ACP discovery RPC failed".to_string());
+        }
+        return msg
+            .get("result")
+            .cloned()
+            .ok_or_else(|| "grok ACP discovery missing result".to_string());
+    }
+    Err("grok ACP discovery exceeded line limit".to_string())
+}
+
+async fn discover_grok_acp_models(
+    ctx: &DiscoveryContext<'_>,
+    timeout: Duration,
+) -> Result<Vec<Value>, String> {
+    use tokio::io::AsyncWriteExt;
+    let scratch_dir = std::env::temp_dir().join(format!("af-grok-disc-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&scratch_dir)
+        .map_err(|_| "failed to create grok ACP discovery scratch dir".to_string())?;
+    let _scratch_guard = GrokTempDirGuard(scratch_dir.clone());
+    let mut cmd = crate::git_env::command_tokio_without_git_env(ctx.bin_path);
+    cmd.args([
+        "--no-memory",
+        "--sandbox",
+        SANDBOX_PROFILE,
+        AGENT_COMMAND,
+        "--no-leader",
+        "stdio",
+    ]);
+    cmd.current_dir(&scratch_dir);
+    for key in OTHER_TOOLS_MCP_ENVS {
+        cmd.env(key, "false");
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    apply_child_discovery_env(&mut cmd, ctx.child_env);
+    if let Some(extra) = ctx.extra_env {
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|_| "failed to spawn grok ACP discovery".to_string())?;
+    let child_pgid = child.id();
+    let reap_grace = crate::cli_turn_types::pgid_reap_grace_duration();
+    let mut pgid_guard = crate::process_group::ProcessGroupGuard::new(child_pgid, reap_grace);
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "grok ACP discovery missing stdin".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "grok ACP discovery missing stdout".to_string())?;
+    let mut reader = tokio::io::BufReader::new(stdout);
+    let mut partial = Vec::new();
+    let cwd = scratch_dir.display().to_string();
+    let probe = async {
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": GROK_ACP_PROTOCOL_VERSION,
+                "clientInfo": { "name": "agentflow-desk", "version": "0.1.0" }
+            }
+        });
+        let mut init_line = serde_json::to_string(&init_req).map_err(|e| e.to_string())?;
+        init_line.push('\n');
+        stdin
+            .write_all(init_line.as_bytes())
+            .await
+            .map_err(|_| "grok ACP discovery init write failed".to_string())?;
+        stdin
+            .flush()
+            .await
+            .map_err(|_| "grok ACP discovery init flush failed".to_string())?;
+        let init_res = read_grok_acp_response_by_id(&mut reader, &mut partial, 1).await?;
+        if init_res.get("protocolVersion").and_then(Value::as_u64)
+            != Some(GROK_ACP_PROTOCOL_VERSION)
+        {
+            return Err("grok ACP discovery protocolVersion mismatch".to_string());
+        }
+        let session_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": { "cwd": cwd, "mcpServers": [] }
+        });
+        let mut session_line = serde_json::to_string(&session_req).map_err(|e| e.to_string())?;
+        session_line.push('\n');
+        stdin
+            .write_all(session_line.as_bytes())
+            .await
+            .map_err(|_| "grok ACP discovery session/new write failed".to_string())?;
+        stdin
+            .flush()
+            .await
+            .map_err(|_| "grok ACP discovery session/new flush failed".to_string())?;
+        let session_res = read_grok_acp_response_by_id(&mut reader, &mut partial, 2).await?;
+        let models = parse_grok_acp_models_response(&session_res);
+        if models.is_empty() {
+            return Err("grok ACP discovery returned no usable models".to_string());
+        }
+        Ok(models)
+    };
+    let outcome = tokio::time::timeout(timeout, probe)
+        .await
+        .map_err(|_| "Grok ACP model discovery timed out".to_string())
+        .and_then(|res| res);
+    drop(stdin);
+    let _ = child.kill().await;
+    crate::process_group::reap_child_process_group(child_pgid, reap_grace).await;
+    pgid_guard.disarm();
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    outcome
 }
 
 pub fn parse_grok_usage_output(stdout: &str) -> Option<Vec<CliRateLimitWindow>> {
@@ -1358,7 +1718,13 @@ impl SetupProbe for GrokAdapter {
         check.installed = true;
         check.executable_path = Some(bin.display().to_string());
         let login = fix_cmd("login", desc.setup.login_command, None);
-        let run = run_cli_command(&bin, &["whoami"], env).await;
+        let (ver_run, run) = tokio::join!(
+            run_cli_command(&bin, &["--version"], env),
+            run_cli_command(&bin, &["whoami"], env),
+        );
+        if !ver_run.timed_out && ver_run.code == Some(0) {
+            check.version = crate::setup_status::parse_version(&ver_run.stdout);
+        }
         if run.timed_out {
             check.state = "warning".to_string();
             check.logged_in = None;
@@ -1388,6 +1754,21 @@ impl SetupProbe for GrokAdapter {
 
 impl ModelDiscoverer for GrokAdapter {
     async fn discover(&self, ctx: &DiscoveryContext<'_>) -> Result<Vec<Value>, String> {
+        let deadline = tokio::time::Instant::now() + DISCOVERY_TIMEOUT;
+        if grok_acp_discovery_active() {
+            let remaining = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .min(GROK_ACP_DISCOVERY_TIMEOUT);
+            if !remaining.is_zero()
+                && let Ok(models) = discover_grok_acp_models(ctx, remaining).await
+            {
+                return Ok(models);
+            }
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("Grok model discovery timed out".to_string());
+        }
         let mut cmd = crate::git_env::command_tokio_without_git_env(ctx.bin_path);
         cmd.arg("models");
         let grok_home = ctx
@@ -1405,13 +1786,25 @@ impl ModelDiscoverer for GrokAdapter {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
         apply_child_discovery_env(&mut cmd, ctx.child_env);
         if let Some(extra) = ctx.extra_env {
             for (k, v) in extra {
                 cmd.env(k, v);
             }
         }
-        let output = tokio::time::timeout(DISCOVERY_TIMEOUT, cmd.output())
+        let child = cmd.spawn().map_err(|err| {
+            format!(
+                "Failed to run grok models: {}",
+                af_redact::redact_sensitive_text(&err.to_string())
+            )
+        })?;
+        let reap_grace = crate::cli_turn_types::pgid_reap_grace_duration();
+        let mut pgid_guard = crate::process_group::ProcessGroupGuard::new(child.id(), reap_grace);
+        let output = tokio::time::timeout(remaining, child.wait_with_output())
             .await
             .map_err(|_| "Grok model discovery timed out".to_string())?
             .map_err(|err| {
@@ -1420,6 +1813,7 @@ impl ModelDiscoverer for GrokAdapter {
                     af_redact::redact_sensitive_text(&err.to_string())
                 )
             })?;
+        pgid_guard.disarm();
         if !output.status.success() {
             let stderr =
                 af_redact::redact_sensitive_text(String::from_utf8_lossy(&output.stderr).trim());
@@ -1822,7 +2216,7 @@ mod tests {
         let bin = dir.join("grok");
         fs::write(
             &bin,
-            "#!/bin/sh\ncase \"$1\" in\n  whoami) echo 'Logged in as fake@example.com' ;;\n  models) printf 'Available models:\\n* grok-4.7 (default)\\n- grok-4.6\\n' ;;\n  usage) printf 'Plan: Pro\\nWeekly limit: 25%%\\nNext reset: 2027-01-01T00:00:00Z\\n' ;;\n  *) exit 1 ;;\nesac\n",
+            "#!/bin/sh\ncase \"$1\" in\n  --version) echo 'grok 2.0.31 (demo, public 1.0.122) [unified]' ;;\n  whoami) echo 'Logged in as fake@example.com' ;;\n  models) printf 'Available models:\\n* grok-4.7 (default)\\n- grok-4.6\\n' ;;\n  usage) printf 'Plan: Pro\\nWeekly limit: 25%%\\nNext reset: 2027-01-01T00:00:00Z\\n' ;;\n  *) exit 1 ;;\nesac\n",
         )
         .expect("write fake grok");
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
@@ -1836,6 +2230,7 @@ mod tests {
         assert_eq!(check.state, "ok");
         assert_eq!(check.logged_in, Some(true));
         assert_eq!(check.message, "로그인됨");
+        assert_eq!(check.version.as_deref(), Some("2.0.31"));
 
         let child_env = crate::model_discovery::ChildDiscoveryEnv {
             path: dir.display().to_string(),
@@ -1870,6 +2265,7 @@ mod tests {
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
         let warn_check = GrokAdapter.probe(&env).await;
         assert_eq!(warn_check.state, "warning");
+        assert_eq!(warn_check.version, None);
         let detail = warn_check.detail.expect("detail");
         assert!(detail.contains("`grok whoami` 종료 코드: 2"));
         assert!(!detail.contains("sk-secret1234567890"));
@@ -2026,7 +2422,7 @@ mod tests {
         assert!(caps.individual_logout);
         assert!(caps.concurrent_multi_account);
         assert!(!caps.per_account_usage_source);
-        assert!(!caps.latest_version_check);
+        assert!(caps.latest_version_check);
         assert!(!caps.opt_in_auto_update);
         assert_eq!(
             crate::providers::validate_account_descriptor_invariants(desc, caps),
@@ -2678,5 +3074,183 @@ esac
             };
             assert!(!asks_user, "{policy:?}");
         }
+    }
+
+    #[test]
+    fn parse_grok_acp_models_handles_null_descriptions_and_unknown_defaults() {
+        let payload = json!({
+            "models": {
+                "currentModelId": "grok-4.7",
+                "availableModels": [
+                    {
+                        "modelId": "default",
+                        "name": "Auto",
+                        "description": null,
+                        "_meta": {}
+                    },
+                    {
+                        "modelId": "grok-4.7",
+                        "name": "Grok 4.7",
+                        "description": null,
+                        "_meta": {
+                            "supportsReasoningEffort": true,
+                            "reasoningEfforts": [
+                                { "id": "low", "value": "low", "label": "Low", "description": null, "default": false },
+                                { "id": "medium", "value": "medium", "label": "Medium", "description": null, "default": false },
+                                { "id": "high", "value": "high", "label": "High", "description": null, "default": true },
+                                { "id": "xhigh", "value": "xhigh", "label": "Extra High", "description": null, "default": false },
+                                { "id": "bad;cmd", "value": "bad;cmd", "label": "Bad", "description": null, "default": false }
+                            ],
+                            "reasoningEffort": "high"
+                        }
+                    },
+                    {
+                        "modelId": "grok-unknown-default",
+                        "name": "Grok Unknown Default",
+                        "description": "Explicit description",
+                        "_meta": {
+                            "supportsReasoningEffort": true,
+                            "reasoningEfforts": [
+                                { "id": "low", "value": "low", "label": "Low", "description": null, "default": false },
+                                { "id": "high", "value": "high", "label": "High", "description": null, "default": false }
+                            ],
+                            "reasoningEffort": "not-listed"
+                        }
+                    },
+                    {
+                        "modelId": "grok-4.7",
+                        "name": "Duplicate",
+                        "_meta": {}
+                    },
+                    {
+                        "modelId": "bad model id",
+                        "name": "Invalid",
+                        "_meta": {}
+                    }
+                ]
+            }
+        });
+        let models = parse_grok_acp_models_response(&payload);
+        assert_eq!(models.len(), 2);
+
+        assert_eq!(models[0]["id"], "grok-4.7");
+        assert_eq!(models[0]["label"], "Grok 4.7");
+        assert_eq!(models[0]["isDefault"], true);
+        assert_eq!(
+            models[0]["efforts"],
+            json!(["low", "medium", "high", "xhigh"])
+        );
+        assert_eq!(models[0]["defaultEffort"], "high");
+        assert!(models[0].get("description").is_none());
+
+        assert_eq!(models[1]["id"], "grok-unknown-default");
+        assert_eq!(models[1]["description"], "Explicit description");
+        assert_eq!(models[1]["efforts"], json!(["low", "high"]));
+        assert_eq!(models[1]["defaultEffort"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn grok_discover_uses_acp_when_available_and_falls_back_to_models() {
+        let dir = std::env::temp_dir().join(format!("af-grok-acp-disc-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let bin = dir.join("grok");
+        let prompt_log = dir.join("prompt-called.log");
+        let script = format!(
+            concat!(
+                "#!/bin/sh\n",
+                "if [ \"$4\" = agent ] && [ \"$6\" = stdio ]; then\n",
+                "  while IFS= read -r line; do\n",
+                "    case \"$line\" in\n",
+                "      *'\"method\":\"initialize\"'*) printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":1}}}}' ;;\n",
+                "      *'\"method\":\"session/new\"'*) printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"models\":{{\"currentModelId\":\"grok-4.7\",\"availableModels\":[{{\"modelId\":\"grok-4.7\",\"name\":\"Grok 4.7\",\"description\":null,\"_meta\":{{\"supportsReasoningEffort\":true,\"reasoningEfforts\":[{{\"id\":\"low\",\"value\":\"low\",\"description\":null,\"default\":false}},{{\"id\":\"high\",\"value\":\"high\",\"description\":null,\"default\":true}}],\"reasoningEffort\":\"high\"}}}}]}}}}}}' ;;\n",
+                "      *'\"method\":\"session/prompt\"'*) echo called > '{}' ;;\n",
+                "    esac\n",
+                "  done\n",
+                "  exit 0\n",
+                "fi\n",
+                "exit 1\n"
+            ),
+            prompt_log.display()
+        );
+        fs::write(&bin, script).expect("write acp fake grok");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let child_env = crate::model_discovery::ChildDiscoveryEnv {
+            path: dir.display().to_string(),
+            home: dir.clone(),
+            user: None,
+            extra: std::collections::BTreeMap::new(),
+            remove: Vec::new(),
+            subscription_only: false,
+            clear_env: false,
+        };
+        let models = GrokAdapter
+            .discover(&DiscoveryContext {
+                bin_path: &bin,
+                child_env: &child_env,
+                extra_env: None,
+            })
+            .await
+            .expect("acp models");
+        assert!(!prompt_log.exists());
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["id"], "grok-4.7");
+        assert_eq!(models[0]["efforts"], json!(["low", "high"]));
+        assert_eq!(models[0]["defaultEffort"], "high");
+
+        let fallback_script = "#!/bin/sh\nif [ \"$1\" = models ]; then\n  printf 'Available models:\\n* grok-4.7 (default)\\n- grok-4.6\\n'\n  exit 0\nfi\nexit 1\n";
+        fs::write(&bin, fallback_script).expect("write fallback fake grok");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let fallback_models = GrokAdapter
+            .discover(&DiscoveryContext {
+                bin_path: &bin,
+                child_env: &child_env,
+                extra_env: None,
+            })
+            .await
+            .expect("fallback models");
+        assert_eq!(fallback_models.len(), 2);
+        assert_eq!(fallback_models[0]["efforts"], json!([]));
+        assert_eq!(fallback_models[0]["defaultEffort"], Value::Null);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grok_acp_discovery_respects_both_class_b_flags_and_sanitizes_caps() {
+        assert!(grok_acp_discovery_active_for_flags(None, None));
+        assert!(!grok_acp_discovery_active_for_flags(Some("1"), None));
+        assert!(!grok_acp_discovery_active_for_flags(None, Some("1")));
+        assert!(grok_acp_discovery_active_for_flags(Some("0"), Some("0")));
+
+        let too_many_efforts: Vec<Value> = (0..25)
+            .map(|i| json!({ "id": format!("e{i}"), "value": format!("e{i}"), "default": i == 0 }))
+            .collect();
+        let mut available: Vec<Value> = vec![json!({
+            "modelId": "grok-bidi",
+            "name": "Grok\u{202e} Name\u{0007}",
+            "description": format!("desc\u{202e}{}", "x".repeat(600)),
+            "_meta": {
+                "supportsReasoningEffort": true,
+                "reasoningEfforts": too_many_efforts
+            }
+        })];
+        for i in 0..70 {
+            available.push(json!({
+                "modelId": format!("grok-cap-{i}"),
+                "name": format!("Cap {i}"),
+                "_meta": {}
+            }));
+        }
+        let parsed = parse_grok_acp_models_response(&json!({
+            "models": { "currentModelId": "grok-bidi", "availableModels": available }
+        }));
+        assert_eq!(parsed.len(), GROK_ACP_DISCOVERY_MAX_MODELS);
+        assert_eq!(parsed[0]["label"], "Grok Name");
+        let desc = parsed[0]["description"].as_str().expect("description");
+        assert!(!desc.contains('\u{202e}'));
+        assert!(desc.chars().count() <= GROK_ACP_MODEL_DESC_MAX_CHARS);
+        assert_eq!(
+            parsed[0]["efforts"].as_array().expect("efforts").len(),
+            GROK_ACP_EFFORTS_PER_MODEL_MAX
+        );
     }
 }

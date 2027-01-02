@@ -568,7 +568,7 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin server_release
 모두 막는 장치도 걸러 낸다. `MutNeverReturn`, `MutNeverConfirm`, `MutRefuseEveryRollback`은 각각 자동 복귀, 확정, 사람의 `rollback`에 도달하지 못해 검출된다.
 
 - **검증 결과 (`server_release_output.txt`)**: 조작 3번 3,577,970상태·9,104,080전이, 재부팅 2번 803,569상태·2,050,206전이. 반례 0, 순환 0, 도달 가능성 23/23, 변이 검출 36/36.
-- **모델이 말하지 않는 것**: `fsync`와 `rename`의 내구성, systemd의 조건 검사, 구조 지문 계산, 처음 쓸 때 생기는 표, 값 형식만 바뀐 데이터, 묶음 검사와 `buildNumber`의 정확성, `unknown_migration`, 복원 뒤의 지문 재비교, 120초라는 값. 백업 뒤 새 판이 쓴 데이터는 복원하면 사라지며 모델은 이를 허용한다. `#2576`의 시험이 나머지를 검증한다.
+- **모델이 말하지 않는 것**: `fsync`와 `rename`의 내구성, systemd의 조건 검사, 구조 지문 계산, 처음 쓸 때 생기는 표, 값 형식만 바뀐 데이터, 묶음 검사와 `buildNumber`의 정확성, `unknown_migration`, 복원 뒤의 지문 재비교, 120초라는 값. 백업 뒤 새 판이 쓴 데이터는 복원하면 사라지며 모델은 이를 허용한다. 시험하는 것과 `[미확인]`은 `CONTRACTS.md` §23.1.9에 있다.
 - **구현 동기화 상태**: `sync_commit`은 구현 전 기준점이다. `#2576` 병합 뒤 일치를 확인한 SHA와 새 심볼로 갱신한다.
 
 ## PM 작업 세션 모델 (`pm_work_tasks_model`, #2631)

@@ -577,6 +577,7 @@ pub async fn fetch_official_release_metadata(
     target: &InstalledCliTarget,
     probe_env: &SetupProbeEnv,
     test_override: Option<&TestRegistryOverride>,
+    allow_cli_check_for_test: bool,
     clock: &dyn LookupClock,
 ) -> RemoteReleaseMetadata {
     let checked_at = clock.now_rfc3339();
@@ -585,7 +586,11 @@ pub async fn fetch_official_release_metadata(
         .or_else(env_test_registry_override)
         .filter(|ov| is_loopback_http_url(&ov.base_url));
 
-    if effective_override.is_none() && !should_allow_live_network(probe_env) {
+    let cli_check_allowed = matches!(
+        target.version_source,
+        OfficialVersionSource::CliCheckJson { .. }
+    ) && allow_cli_check_for_test;
+    if effective_override.is_none() && !cli_check_allowed && !should_allow_live_network(probe_env) {
         return RemoteReleaseMetadata::unavailable(checked_at, "live_network_disabled");
     }
 
@@ -685,7 +690,155 @@ pub async fn fetch_official_release_metadata(
                 Err(err_meta) => err_meta,
             }
         }
+        OfficialVersionSource::CliCheckJson { argv } => {
+            if let Some(ov) = effective_override.as_ref()
+                && ov.enable_unmapped_provider_endpoint
+            {
+                let url = format!("{}/provider/{provider_id}/latest", ov.base_url);
+                return fetch_and_validate_generic_provider(&url, target, true, checked_at).await;
+            }
+            fetch_cli_check_json(
+                target,
+                argv,
+                probe_env,
+                probe_env.command_timeout.min(HTTP_LOOKUP_TIMEOUT),
+                checked_at,
+            )
+            .await
+        }
     }
+}
+
+async fn fetch_cli_check_json(
+    target: &InstalledCliTarget,
+    argv: &[&str],
+    probe_env: &SetupProbeEnv,
+    timeout: Duration,
+    checked_at: String,
+) -> RemoteReleaseMetadata {
+    let mut cmd = crate::git_env::command_tokio_without_git_env(&target.resolved_path);
+    if crate::providers::drivers::isolated_bin_dir_from_env().is_some() {
+        crate::providers::drivers::apply_isolated_env_clear(&mut cmd);
+    }
+    strip_publish_credential_env(&mut cmd);
+    crate::providers::drivers::strip_parent_session_env(&mut cmd);
+    cmd.args(argv)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .env("PATH", probe_env.effective_search_path())
+        .env("HOME", &probe_env.home)
+        .envs(crate::setup_status::VERSION_MANAGER_OFFLINE_ENV);
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(_) => return RemoteReleaseMetadata::unavailable(checked_at, "cli_check_spawn_failed"),
+    };
+    let child_pgid = child.id();
+    let reap_grace = crate::cli_turn_types::pgid_reap_grace_duration();
+    let mut pgid_guard = crate::process_group::ProcessGroupGuard::new(child_pgid, reap_grace);
+    let mut stdout = match child.stdout.take() {
+        Some(out) => out,
+        None => {
+            let _ = child.kill().await;
+            crate::process_group::reap_child_process_group(child_pgid, reap_grace).await;
+            pgid_guard.disarm();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            return RemoteReleaseMetadata::unavailable(checked_at, "cli_check_failed");
+        }
+    };
+    let read_result = tokio::time::timeout(timeout, async {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stdout.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len().saturating_add(n) > MAX_REGISTRY_RESPONSE_BYTES {
+                        return Err("cli_check_output_too_large");
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(_) => return Err("cli_check_read_failed"),
+            }
+        }
+        let status = child.wait().await.map_err(|_| "cli_check_failed")?;
+        if !status.success() {
+            return Err("cli_check_failed");
+        }
+        Ok(buf)
+    })
+    .await;
+    let body = match read_result {
+        Ok(Ok(bytes)) => {
+            pgid_guard.disarm();
+            bytes
+        }
+        Ok(Err(code)) => {
+            let _ = child.kill().await;
+            crate::process_group::reap_child_process_group(child_pgid, reap_grace).await;
+            pgid_guard.disarm();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            return RemoteReleaseMetadata::unavailable(checked_at, code);
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            crate::process_group::reap_child_process_group(child_pgid, reap_grace).await;
+            pgid_guard.disarm();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            return RemoteReleaseMetadata::unavailable(checked_at, "cli_check_timeout");
+        }
+    };
+    let payload: Value = match serde_json::from_slice(&body) {
+        Ok(val) => val,
+        Err(_) => return RemoteReleaseMetadata::unavailable(checked_at, "invalid_registry_json"),
+    };
+    match validate_cli_check_payload(&payload, target, &checked_at) {
+        Ok(meta) => meta,
+        Err(err_meta) => err_meta,
+    }
+}
+
+fn validate_cli_check_payload(
+    payload: &Value,
+    target: &InstalledCliTarget,
+    checked_at: &str,
+) -> Result<RemoteReleaseMetadata, RemoteReleaseMetadata> {
+    let obj = payload.as_object().ok_or_else(|| {
+        RemoteReleaseMetadata::unavailable(checked_at.to_string(), "invalid_registry_json")
+    })?;
+    let raw_ver = obj
+        .get("latestVersion")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            RemoteReleaseMetadata::unavailable(checked_at.to_string(), "missing_latest_version")
+        })?;
+    let parsed = parse_strict_cli_version(raw_ver).ok_or_else(|| {
+        RemoteReleaseMetadata::unavailable(checked_at.to_string(), "invalid_semver")
+    })?;
+    check_release_compatibility_and_stability(&parsed, payload, target, checked_at)?;
+    let published_raw = obj
+        .get("publishedAt")
+        .or_else(|| obj.get("published_at"))
+        .and_then(Value::as_str);
+    let latest_published_at = match published_raw {
+        Some(raw) => Some(parse_rfc3339_utc(raw).ok_or_else(|| {
+            RemoteReleaseMetadata::unavailable(checked_at.to_string(), "invalid_published_at")
+        })?),
+        None => None,
+    };
+    Ok(RemoteReleaseMetadata {
+        latest_version: Some(parsed.canonical()),
+        latest_published_at,
+        is_stable: true,
+        compatible: true,
+        checked_at: checked_at.to_string(),
+        error: None,
+    })
 }
 
 fn parse_rfc3339_utc(raw: &str) -> Option<String> {
@@ -1372,5 +1525,118 @@ mod tests {
             .as_deref(),
             Some("incompatible_release")
         );
+    }
+
+    #[tokio::test]
+    async fn cli_check_json_handles_valid_failure_malformed_and_timeout_closed() {
+        let dir = std::env::temp_dir().join(format!("af-cli-check-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let bin = dir.join("fake-cli");
+        let write_script = |body: &str| {
+            std::fs::write(&bin, body).expect("write script");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod");
+            }
+        };
+        let mut target = sample_target(OfficialVersionSource::CliCheckJson {
+            argv: &["update", "--check", "--json"],
+        });
+        target.resolved_path = bin.clone();
+        target.canonical_path_str = bin.display().to_string();
+        let probe_env =
+            SetupProbeEnv::for_isolated_path(dir.clone(), dir.clone(), Duration::from_secs(5));
+        target.max_compatible_major = None;
+
+        write_script(
+            "#!/bin/sh\nprintf '{\"currentVersion\":\"2.0.30\",\"latestVersion\":\"2.0.31\",\"updateAvailable\":true}\\n'\n",
+        );
+        let ok = fetch_cli_check_json(
+            &target,
+            &["update", "--check", "--json"],
+            &probe_env,
+            Duration::from_secs(5),
+            "2027-01-02T00:00:00Z".to_string(),
+        )
+        .await;
+        assert!(ok.error.is_none(), "{ok:?}");
+        assert_eq!(ok.latest_version.as_deref(), Some("2.0.31"));
+        let snap =
+            resolve_snapshot_from_remote("grok", &target, Some("2.0.30".to_string()), Some(ok));
+        assert_eq!(
+            snap.check_status,
+            ProviderCliUpdateCheckStatus::UpdateAvailable
+        );
+        assert_eq!(snap.new_version_available, Some(true));
+
+        write_script("#!/bin/sh\necho 'not json'\n");
+        let bad_json = fetch_cli_check_json(
+            &target,
+            &["update", "--check", "--json"],
+            &probe_env,
+            Duration::from_secs(5),
+            "2027-01-02T00:00:00Z".to_string(),
+        )
+        .await;
+        assert_eq!(bad_json.error.as_deref(), Some("invalid_registry_json"));
+        let snap_bad = resolve_snapshot_from_remote(
+            "grok",
+            &target,
+            Some("2.0.30".to_string()),
+            Some(bad_json),
+        );
+        assert_eq!(
+            snap_bad.check_status,
+            ProviderCliUpdateCheckStatus::Unavailable
+        );
+        assert_eq!(snap_bad.new_version_available, None);
+
+        write_script("#!/bin/sh\necho 'secret=sk-1234567890' >&2\nexit 1\n");
+        let failed = fetch_cli_check_json(
+            &target,
+            &["update", "--check", "--json"],
+            &probe_env,
+            Duration::from_secs(5),
+            "2027-01-02T00:00:00Z".to_string(),
+        )
+        .await;
+        assert_eq!(failed.error.as_deref(), Some("cli_check_failed"));
+
+        write_script("#!/bin/sh\nprintf '{\"currentVersion\":\"2.0.30\"}\\n'\n");
+        let missing = fetch_cli_check_json(
+            &target,
+            &["update", "--check", "--json"],
+            &probe_env,
+            Duration::from_secs(5),
+            "2027-01-02T00:00:00Z".to_string(),
+        )
+        .await;
+        assert_eq!(missing.error.as_deref(), Some("missing_latest_version"));
+
+        write_script("#!/bin/sh\n/bin/sleep 5\n");
+        let timed_out = fetch_cli_check_json(
+            &target,
+            &["update", "--check", "--json"],
+            &probe_env,
+            Duration::from_millis(120),
+            "2027-01-02T00:00:00Z".to_string(),
+        )
+        .await;
+        assert_eq!(timed_out.error.as_deref(), Some("cli_check_timeout"));
+        let snap_timeout = resolve_snapshot_from_remote(
+            "grok",
+            &target,
+            Some("2.0.30".to_string()),
+            Some(timed_out),
+        );
+        assert_eq!(
+            snap_timeout.check_status,
+            ProviderCliUpdateCheckStatus::Unavailable
+        );
+        assert_eq!(snap_timeout.new_version_available, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
