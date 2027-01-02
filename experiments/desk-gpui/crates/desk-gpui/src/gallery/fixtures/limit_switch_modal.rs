@@ -32,6 +32,9 @@ fn sample_provider(
         supports_effort: true,
         discovery_status: Some("live".to_string()),
         discovery_error: None,
+        discovery_failure_kind: None,
+        omitted_model_count: 0,
+        omitted_model_reasons: Vec::new(),
         models: vec![
             PickerModelOption {
                 id: model_id.to_string(),

@@ -988,6 +988,9 @@ mod tests {
             supports_effort: true,
             discovery_status: Some(status.into()),
             discovery_error: None,
+            discovery_failure_kind: None,
+            omitted_model_count: 0,
+            omitted_model_reasons: Vec::new(),
             models: vec![model("first", false), model("default", true)],
             dropped_models: Default::default(),
         }

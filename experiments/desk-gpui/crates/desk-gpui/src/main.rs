@@ -162,10 +162,10 @@ use desk_protocol::{
 use gpui::{
     Animation, AnimationExt, App, Application, Bounds, ClipboardItem, ContentMask, Context,
     Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
-    FontWeight, HighlightStyle, Hsla, KeyBinding, KeyDownEvent, MouseButton, ParentElement, Pixels,
-    Point, ScrollHandle, SharedString, Styled, StyledText, Task, TextRun, TitlebarOptions,
-    UTF16Selection, UnderlineStyle, Window, WindowBounds, WindowOptions, actions, div, point,
-    prelude::*, px, rgb, rgba, size,
+    FontWeight, Hsla, KeyBinding, KeyDownEvent, MouseButton, ParentElement, Pixels, Point,
+    ScrollHandle, SharedString, Styled, Task, TextRun, TitlebarOptions, UTF16Selection,
+    UnderlineStyle, Window, WindowBounds, WindowOptions, actions, div, point, prelude::*, px, rgb,
+    rgba, size,
 };
 
 use crate::add_account_modal::{AddAccountModal, AddAccountPaste};
@@ -183,7 +183,7 @@ use crate::backend::{
 use crate::banners::{
     REMOTE_LOCAL_ONLY_BADGE, collect_unavailable_capabilities, render_abort_request_banner,
     render_connection_status_line_for_lang, render_host_mode_banner,
-    render_remote_attach_card_with_local_switch, render_remote_local_only_badge,
+    render_remote_attach_card_with_actions, render_remote_local_only_badge,
     render_surface_capability_banner, render_vm_runtime_notice,
 };
 use crate::bench::BenchTracker;
@@ -1820,46 +1820,46 @@ pub(crate) fn render_delete_confirm_modal<T: 'static>(
     cx: &mut Context<T>,
 ) -> impl IntoElement {
     let copy = build_delete_confirm_copy(confirm);
-    let highlight_style = HighlightStyle {
-        color: Some(rgb(palette.fg).into()),
-        font_weight: Some(FontWeight::SEMIBOLD),
-        ..Default::default()
-    };
-    let body = div()
-        .flex()
-        .flex_col()
-        .gap(px(space::S2U))
-        .child(
-            div()
-                .text_size(px(type_scale::legacy::T13_5))
-                .line_height(px(type_scale::legacy::LH_21))
-                .text_color(rgb(palette.fg2))
-                .child(
-                    StyledText::new(copy.body)
-                        .with_highlights([(copy.highlight_range, highlight_style)]),
-                ),
-        )
-        .when_some(copy.secondary_body, |d, extra| {
-            d.child(
-                div()
-                    .text_size(px(type_scale::legacy::T13_5))
-                    .line_height(px(type_scale::legacy::LH_20))
-                    .text_color(rgb(palette.fg2))
-                    .child(extra),
-            )
-        });
-    ui_components::decision::Decision {
-        title: copy.title,
-        submit: copy.confirm_label,
-        enabled: true,
-        kind: match confirm {
-            PendingDeleteConfirm::PauseBot { .. } | PendingDeleteConfirm::ReleaseStop => {
-                ui_components::decision::DecisionKind::Confirm
-            }
-            _ => ui_components::decision::DecisionKind::Destructive,
-        },
+    let destructive = !matches!(
+        confirm,
+        PendingDeleteConfirm::PauseBot { .. } | PendingDeleteConfirm::ReleaseStop
+    );
+    let mut body_lines = vec![copy.body];
+    if let Some(extra) = copy.secondary_body {
+        body_lines.push(extra);
     }
-    .render(body, focus, palette, finish, window, cx)
+    let entity_confirm = cx.entity();
+    let entity_cancel = cx.entity();
+    let _ = window;
+    let dialog = ui_components::nara::render_confirm_danger_dialog(
+        ui_components::nara::ConfirmDangerDialogSpec {
+            dialog_id: "delete-confirm".to_string(),
+            title: copy.title.to_string(),
+            body_lines,
+            confirm_label: copy.confirm_label.to_string(),
+            cancel_label: "취소".to_string(),
+            destructive,
+            confirm_enabled: true,
+            on_confirm: Some(std::rc::Rc::new(move |win, cx| {
+                entity_confirm.update(cx, |this, cx| finish(this, true, win, cx));
+            })),
+            on_cancel: Some(std::rc::Rc::new(move |win, cx| {
+                entity_cancel.update(cx, |this, cx| finish(this, false, win, cx));
+            })),
+        },
+        palette,
+    )
+    .track_focus(&focus.root)
+    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+        cx.stop_propagation();
+    })
+    .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, win, cx| {
+        if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+            cx.stop_propagation();
+            finish(this, false, win, cx);
+        }
+    }));
+    crate::ui_components::render_modal_scrim(palette, dialog)
 }
 
 pub(crate) fn build_delete_confirm_copy(confirm: &PendingDeleteConfirm) -> DeleteConfirmDialogCopy {
@@ -3561,6 +3561,7 @@ pub struct DeskApp {
     status_bar_last_today_usage_fetch: Option<Instant>,
     hydration: SecondaryHydrationTracker,
     failover_toast: Option<FailoverToastState>,
+    approval_warning_toast: Option<(String, String, String)>,
     pending_tool_approvals_seq: u64,
     queue_load_seq: u64,
     shared_in_flight_tool_approvals: Arc<Mutex<HashSet<String>>>,
@@ -4146,6 +4147,11 @@ impl DeskApp {
 
     pub fn switch_to_cloud_profile(&mut self, profile: CloudHostProfile, cx: &mut Context<Self>) {
         self.show_target_switcher_menu = false;
+        self.remote_attach_attempt_gen
+            .fetch_add(1, Ordering::AcqRel);
+        self.remote_access
+            .login
+            .update(cx, |modal, _| modal.reset_accepted_terms());
         self.stop_remote_login(cx);
         let dest = profile.destination.trim().to_string();
         if dest.is_empty() {
@@ -5139,6 +5145,7 @@ impl DeskApp {
         let backend_for_side_chat = backend.clone();
         let backend_for_compact = backend.clone();
         let backend_for_export = backend.clone();
+        let earlier_turns_tx = backend.ui_tx.clone();
         let backend_for_subagent_stop = backend.clone();
         let dictation_owner = cx.weak_entity();
         let bot_dictation_owner = dictation_owner.clone();
@@ -5476,6 +5483,10 @@ impl DeskApp {
             }));
             pane.set_on_export_thread(Arc::new(move |sid, format| {
                 backend_for_export.export_session(sid, format);
+            }));
+            pane.set_on_load_earlier_turns(Arc::new(move |session_id, turns| {
+                let _ = earlier_turns_tx
+                    .try_send(BackendMsg::LoadEarlierTurns { session_id, turns });
             }));
             let subagent_connection = model_connection.clone();
             let subagent_auth = backend_for_subagent_stop.clone();
@@ -5982,6 +5993,12 @@ impl DeskApp {
         let backend_for_wf_inspect = backend.clone();
         let backend_for_wf_cancel = backend.clone();
         let backend_for_wf_handoff = backend.clone();
+        let backend_for_wf_trial_tools = backend.clone();
+        let backend_for_wf_trial_create = backend.clone();
+        let backend_for_wf_trial_confirm = backend.clone();
+        let backend_for_wf_trial_cancel = backend.clone();
+        let backend_for_wf_trial_adopt = backend.clone();
+        let backend_for_wf_trial_delete = backend.clone();
         let backend_for_upsert_bind = backend.clone();
         let backend_for_delete_bind = backend.clone();
         let backend_for_approve_send = backend.clone();
@@ -6114,6 +6131,44 @@ impl DeskApp {
                                 .complete_workflow_handoff(bot_id, run_id, handoff_id, approved);
                         },
                     ),
+                    on_load_workflow_trial_tools: Arc::new(move |bot_id| {
+                        backend_for_wf_trial_tools.load_workflow_trial_tools(bot_id);
+                    }),
+                    on_create_workflow_trial: Arc::new(move |bot_id, workflow_id, req| {
+                        backend_for_wf_trial_create.create_workflow_trial(bot_id, workflow_id, req);
+                    }),
+                    on_confirm_workflow_trial: Arc::new(
+                        move |bot_id, workflow_id, trial_id, req| {
+                            backend_for_wf_trial_confirm.confirm_workflow_trial(
+                                bot_id,
+                                workflow_id,
+                                trial_id,
+                                req,
+                            );
+                        },
+                    ),
+                    on_cancel_workflow_trial: Arc::new(move |bot_id, workflow_id, trial_id| {
+                        backend_for_wf_trial_cancel.cancel_workflow_trial(
+                            bot_id,
+                            workflow_id,
+                            trial_id,
+                        );
+                    }),
+                    on_adopt_workflow_trial: Arc::new(move |bot_id, workflow_id, trial_id, req| {
+                        backend_for_wf_trial_adopt.adopt_workflow_trial(
+                            bot_id,
+                            workflow_id,
+                            trial_id,
+                            req,
+                        );
+                    }),
+                    on_delete_workflow_trial: Arc::new(move |bot_id, workflow_id, trial_id| {
+                        backend_for_wf_trial_delete.delete_workflow_trial(
+                            bot_id,
+                            workflow_id,
+                            trial_id,
+                        );
+                    }),
                     on_upsert_binding: Arc::new(
                         move |bot_id, connector_id, mode, owner_only_chat| {
                             backend_for_upsert_bind.upsert_bot_binding(
@@ -7680,6 +7735,7 @@ impl DeskApp {
             status_bar_last_today_usage_fetch: None,
             hydration: SecondaryHydrationTracker::default(),
             failover_toast: None,
+            approval_warning_toast: None,
             pending_tool_approvals_seq: 0,
             queue_load_seq: 0,
             shared_in_flight_tool_approvals,
@@ -10290,6 +10346,9 @@ impl DeskApp {
                         .is_some_and(|d| d.capabilities.reasoning_effort),
                     discovery_status: None,
                     discovery_error: None,
+                    discovery_failure_kind: None,
+                    omitted_model_count: 0,
+                    omitted_model_reasons: Vec::new(),
                     models: Vec::new(),
                     dropped_models: Default::default(),
                 });
@@ -11414,6 +11473,20 @@ impl DeskApp {
         self.thread_in_flight = Some((sid.clone(), t_gen));
         self.backend.request_thread(sid, t_gen);
         t_gen
+    }
+
+    fn request_thread_tracked_with_turns(&mut self, sid: String, turns: usize) -> Option<u64> {
+        let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let prev = self.thread_in_flight.replace((sid.clone(), t_gen));
+        if self
+            .backend
+            .request_thread_with_turns(sid, t_gen, Some(turns))
+        {
+            Some(t_gen)
+        } else {
+            self.thread_in_flight = prev;
+            None
+        }
     }
 
     fn request_thread_tracked_checked(&mut self, sid: String) -> Option<u64> {
@@ -13462,8 +13535,10 @@ impl DeskApp {
                 .update(cx, |pane, cx| pane.set_capabilities(None, cx));
             self.live_surface_panel
                 .update(cx, |pane, cx| pane.set_capabilities(None, cx));
-            self.bots_pane
-                .update(cx, |pane, cx| pane.set_parity_context(None, None, cx));
+            self.bots_pane.update(cx, |pane, cx| {
+                pane.set_parity_context(None, None, cx);
+                pane.set_workflow_trials_available(false, cx);
+            });
             self.diff_pane
                 .update(cx, |pane, cx| pane.set_capabilities(None, cx));
             self.task_pane.update(cx, |pane, cx| {
@@ -13492,6 +13567,7 @@ impl DeskApp {
             self.show_add_account_modal = false;
             self.pending_add_account_focus = false;
             self.failover_toast = None;
+            self.approval_warning_toast = None;
             self.thread_pane.update(cx, |pane, _| {
                 pane.clear_all_failover_notices();
                 pane.reset_limit_resume_for_connection(generation);
@@ -14516,8 +14592,25 @@ impl DeskApp {
                     self.retry_from_server_error(cx);
                 }
             }
+            BackendMsg::EditRemoteAttachDestination => {
+                self.remote_attach_attempt_gen
+                    .fetch_add(1, Ordering::AcqRel);
+                self.remote_attach_progress = None;
+                self.open_host_onboarding(cx);
+            }
             BackendMsg::SwitchToLocalTarget => {
                 self.switch_to_local_target(cx);
+            }
+            BackendMsg::LoadEarlierTurns { session_id, turns } => {
+                if self.active_session_id.as_deref() == Some(session_id.as_str())
+                    && self
+                        .request_thread_tracked_with_turns(session_id.clone(), turns)
+                        .is_none()
+                {
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.mark_earlier_turns_failed(&session_id, cx);
+                    });
+                }
             }
             BackendMsg::QaRequestsLoaded {
                 project_id,
@@ -15008,6 +15101,59 @@ impl DeskApp {
                     }
                 } else {
                     self.hydration.bots_dirty = true;
+                }
+                cx.notify();
+            }
+            BackendMsg::WorkflowTrialChanged(payload) => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.apply_workflow_trial_updated(&payload, cx);
+                });
+                cx.notify();
+            }
+            BackendMsg::WorkflowTrialToolsLoaded { bot_id, result } => {
+                self.bots_pane.update(cx, |pane, cx| match result {
+                    Ok(tools) => {
+                        pane.set_error(None, cx);
+                        pane.apply_workflow_trial_tools(bot_id, tools, cx);
+                    }
+                    Err(err) => pane.set_error(Some(err), cx),
+                });
+                cx.notify();
+            }
+            BackendMsg::WorkflowTrialLoaded {
+                workflow_id,
+                result,
+                ..
+            } => {
+                self.bots_pane.update(cx, |pane, cx| match result {
+                    Ok(trial) => {
+                        pane.set_error(None, cx);
+                        pane.apply_workflow_trial_loaded(workflow_id, *trial, cx);
+                    }
+                    Err(err) => pane.set_error(Some(err), cx),
+                });
+                cx.notify();
+            }
+            BackendMsg::WorkflowTrialActionDone {
+                bot_id,
+                workflow_id,
+                action,
+                result,
+            } => {
+                self.bots_pane.update(cx, |pane, cx| match result {
+                    Ok(trial) => {
+                        pane.set_error(None, cx);
+                        pane.apply_workflow_trial_action_done(
+                            workflow_id,
+                            action,
+                            trial.map(|t| *t),
+                            cx,
+                        );
+                    }
+                    Err(err) => pane.set_error(Some(err), cx),
+                });
+                if action == "adopt" {
+                    self.backend.refresh_bot_scope(bot_id);
                 }
                 cx.notify();
             }
@@ -16878,7 +17024,37 @@ impl DeskApp {
                 let load = card.update(cx, |card, _| card.reload_for(&session_id));
                 self.load_secret_requests(load);
             }
-            BackendMsg::SessionToolApprovalChanged { session_id } => {
+            BackendMsg::SessionToolApprovalChanged {
+                session_id,
+                approval_id,
+                event_type,
+                security_warning,
+            } => {
+                if let Some(raw_warn) = security_warning.as_deref() {
+                    let warn = if raw_warn.trim().is_empty() {
+                        "Security warning reported by provider"
+                    } else {
+                        raw_warn.trim()
+                    };
+                    let req_id = approval_id.clone().unwrap_or_else(|| session_id.clone());
+                    self.approval_warning_toast = Some((
+                        session_id.clone(),
+                        req_id,
+                        format!("보안 확인 필요: {warn}"),
+                    ));
+                } else if event_type
+                    .as_deref()
+                    .is_some_and(|ev| ev.contains("decided") || ev.contains("expired"))
+                    && self
+                        .approval_warning_toast
+                        .as_ref()
+                        .is_some_and(|(sid, aid, _)| {
+                            sid == &session_id
+                                && approval_id.as_deref().is_none_or(|id| id == aid.as_str())
+                        })
+                {
+                    self.approval_warning_toast = None;
+                }
                 self.reload_pending_tool_approvals();
                 let load = self
                     .thread_pane
@@ -17360,6 +17536,7 @@ impl DeskApp {
                     }
                     Err(err) => {
                         self.thread_pane.update(cx, |pane, cx| {
+                            pane.mark_earlier_turns_failed(&session_id, cx);
                             pane.apply_question_outcome_check_failed(
                                 &session_id,
                                 Some(generation),
@@ -23611,7 +23788,6 @@ impl DeskApp {
                     }
                     Err(err) => {
                         let err_for_settings = err.clone();
-                        self.setup_state.auto_entry_evaluated = true;
                         self.setup_state.status_error = Some(err);
                         self.settings_pane.update(cx, |pane, cx| {
                             pane.apply_setup_status_error(err_for_settings, cx);
@@ -24365,6 +24541,7 @@ impl DeskApp {
             }
             BackendMsg::OpenSettingsFromToast => {
                 self.failover_toast = None;
+                self.approval_warning_toast = None;
                 self.navigate_to_settings(Some(SettingsTab::Models), cx);
             }
             BackendMsg::OpenLimitSettings => {
@@ -24451,6 +24628,7 @@ impl DeskApp {
             }
             BackendMsg::DismissFailoverToast => {
                 self.failover_toast = None;
+                self.approval_warning_toast = None;
                 cx.notify();
             }
             BackendMsg::SettingsDocumentLoaded {
@@ -24839,16 +25017,43 @@ impl DeskApp {
                 self.settings_pane.update(cx, |p, cx| {
                     match res {
                         Ok(info) => {
-                            let dropped = info.dropped_models_summary();
-                            let msg = if let Some(dropped_line) =
-                                crate::model_picker::format_dropped_models_notice(
-                                    &dropped,
-                                    p.display_lang,
-                                ) {
-                                format!(
-                                    "{} 모델 목록 새로고침 완료 ({}) · {dropped_line}",
-                                    info.id, info.status
-                                )
+                            let summary = crate::model_picker::resolve_refresh_discovery_summary(
+                                &info,
+                                p.display_lang,
+                            );
+                            let detail = match summary {
+                                crate::model_picker::ProviderDiscoverySummary::AuthRequired {
+                                    title,
+                                    detail,
+                                }
+                                | crate::model_picker::ProviderDiscoverySummary::AllOmitted {
+                                    title,
+                                    detail,
+                                    ..
+                                }
+                                | crate::model_picker::ProviderDiscoverySummary::Unavailable {
+                                    title,
+                                    detail,
+                                    ..
+                                } => Some(format!("{title} · {detail}")),
+                                crate::model_picker::ProviderDiscoverySummary::PartialOmitted {
+                                    title,
+                                    detail,
+                                    ..
+                                } => Some(match detail {
+                                    Some(d) => format!("{title} · {d}"),
+                                    None => title,
+                                }),
+                                crate::model_picker::ProviderDiscoverySummary::None => {
+                                    let dropped = info.dropped_models_summary();
+                                    crate::model_picker::format_dropped_models_notice(
+                                        &dropped,
+                                        p.display_lang,
+                                    )
+                                }
+                            };
+                            let msg = if let Some(line) = detail {
+                                format!("{} 모델 목록 새로고침 ({}) · {line}", info.id, info.status)
                             } else {
                                 format!("{} 모델 목록 새로고침 완료 ({})", info.id, info.status)
                             };
@@ -25231,6 +25436,12 @@ impl DeskApp {
             });
             self.task_pane.update(cx, |p, cx| {
                 p.set_capabilities(snap_caps.clone(), cx);
+            });
+            self.bots_pane.update(cx, |p, cx| {
+                p.set_workflow_trials_available(
+                    desk_protocol::is_bots_workflow_trials_available(snap_caps.as_ref()),
+                    cx,
+                );
             });
             let limit_split_avail =
                 desk_protocol::is_limit_resume_split_available(snap_caps.as_ref())
@@ -26125,6 +26336,12 @@ impl DeskApp {
         });
         self.task_pane.update(cx, |p, cx| {
             p.set_capabilities(caps_for_panes.clone(), cx);
+        });
+        self.bots_pane.update(cx, |p, cx| {
+            p.set_workflow_trials_available(
+                desk_protocol::is_bots_workflow_trials_available(caps_for_panes.as_ref()),
+                cx,
+            );
         });
         let cc_available = desk_protocol::is_capability_available(
             caps_for_panes.as_ref(),
@@ -27427,9 +27644,10 @@ impl DeskApp {
         let progress = self.remote_attach_progress.as_ref()?;
         let ui_tx = self.backend.ui_tx.clone();
         let switch_tx = self.backend.ui_tx.clone();
+        let edit_tx = self.backend.ui_tx.clone();
         Some(render_modal_scrim(
             palette,
-            render_remote_attach_card_with_local_switch(
+            render_remote_attach_card_with_actions(
                 progress,
                 palette,
                 move || {
@@ -27437,6 +27655,9 @@ impl DeskApp {
                 },
                 Some(Box::new(move || {
                     let _ = switch_tx.try_send(BackendMsg::SwitchToLocalTarget);
+                })),
+                Some(Box::new(move || {
+                    let _ = edit_tx.try_send(BackendMsg::EditRemoteAttachDestination);
                 })),
             ),
         ))
@@ -32715,6 +32936,10 @@ impl DeskApp {
                                         cx.notify();
                                     });
                                 })),
+                                on_unblock: Some(Arc::new(Self::unblock_action(
+                                    self.active_project_id.clone(),
+                                    cx,
+                                ))),
                             },
                         ))
                     } else {
@@ -39618,6 +39843,42 @@ impl Render for DeskApp {
                 },
             ));
         }
+        if let Some((_sid, req_id, summary)) = self.approval_warning_toast.clone() {
+            let app_open = cx.entity().clone();
+            let app_dismiss = cx.entity().clone();
+            root = root.child(
+                div()
+                    .absolute()
+                    .top(px(crate::theme::nara_layout::HEADER_HEIGHT_PX + space::S2U))
+                    .right(px(space::S4U))
+                    .child(crate::ui_components::nara::render_attention_toast_slot(
+                        crate::ui_components::nara::AttentionToastSpec {
+                            target_id: format!("approval-warn-{req_id}"),
+                            summary,
+                            short_hint: Some("확인 화면에서 세부 내용을 검토하세요.".to_string()),
+                            tone: crate::ui_components::nara::AttentionToastTone::Needs,
+                            open_label: self.display_lang.text("확인 열기", "Open").to_string(),
+                            dismiss_label: self.display_lang.text("닫기", "Dismiss").to_string(),
+                            on_open: Some(std::rc::Rc::new(move |_, cx| {
+                                app_open.update(cx, |this, cx| {
+                                    this.approval_warning_toast = None;
+                                    let _ =
+                                        this.backend.ui_tx.try_send(BackendMsg::NavigateConfirm);
+                                    cx.notify();
+                                });
+                            })),
+                            on_dismiss: Some(std::rc::Rc::new(move |_, cx| {
+                                app_dismiss.update(cx, |this, cx| {
+                                    this.approval_warning_toast = None;
+                                    cx.notify();
+                                });
+                            })),
+                            on_hover: None,
+                        },
+                        palette,
+                    )),
+            );
+        }
         if let Some(toast) = &self.failover_toast
             && !toast.is_expired(now_epoch_ms())
         {
@@ -43445,6 +43706,9 @@ mod tests {
                 supports_effort: true,
                 discovery_status: None,
                 discovery_error: None,
+                discovery_failure_kind: None,
+                omitted_model_count: 0,
+                omitted_model_reasons: Vec::new(),
                 models: vec![PickerModelOption {
                     service_tiers: Vec::new(),
                     id: "opus".to_string(),
@@ -43463,6 +43727,9 @@ mod tests {
                 supports_effort: false,
                 discovery_status: None,
                 discovery_error: None,
+                discovery_failure_kind: None,
+                omitted_model_count: 0,
+                omitted_model_reasons: Vec::new(),
                 models: vec![PickerModelOption {
                     service_tiers: Vec::new(),
                     id: "gemini-3".to_string(),
@@ -44730,6 +44997,9 @@ mod tests {
             supports_effort: true,
             discovery_status: Some("live".to_string()),
             discovery_error: None,
+            discovery_failure_kind: None,
+            omitted_model_count: 0,
+            omitted_model_reasons: Vec::new(),
             models: vec![PickerModelOption {
                 service_tiers: Vec::new(),
                 id: "opus".to_string(),
@@ -44915,6 +45185,9 @@ mod tests {
             supports_effort: false,
             discovery_status: Some("live".to_string()),
             discovery_error: None,
+            discovery_failure_kind: None,
+            omitted_model_count: 0,
+            omitted_model_reasons: Vec::new(),
             models: vec![PickerModelOption {
                 service_tiers: Vec::new(),
                 id: "acme-v1".to_string(),
@@ -48415,6 +48688,9 @@ mod tests {
             supports_effort: false,
             discovery_status: Some("live".to_string()),
             discovery_error: None,
+            discovery_failure_kind: None,
+            omitted_model_count: 0,
+            omitted_model_reasons: Vec::new(),
             models: vec![crate::model_picker::PickerModelOption {
                 id: "m1".to_string(),
                 label: "Acme M1".to_string(),

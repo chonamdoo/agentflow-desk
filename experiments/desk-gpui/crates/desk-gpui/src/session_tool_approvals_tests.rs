@@ -897,4 +897,22 @@ fn inbox_approval_card_is_blocked_when_offline_notice_is_set() {
     );
     assert!(ToolApprovalDecisionKind::RevisePlan.wire_reason().is_some());
     assert!(ToolApprovalDecisionKind::StopPlan.wire_reason().is_some());
+
+    let empty_err = DeskError::HttpStatus {
+        status: 400,
+        message: "{\"error\":\"empty_plan_approval\"}".to_string(),
+    };
+    assert_eq!(
+        ToolApprovalFailure::from(&empty_err),
+        ToolApprovalFailure::EmptyPlanApproval
+    );
+
+    let mut warned = record("warn-sec", "pending");
+    warned.security_warning = Some("untrusted redirect target".to_string());
+    let warned_approvals = opened(vec![warned]);
+    let warned_card = only_card(&warned_approvals);
+    assert_eq!(
+        warned_card.security_warning.as_deref(),
+        Some("untrusted redirect target")
+    );
 }

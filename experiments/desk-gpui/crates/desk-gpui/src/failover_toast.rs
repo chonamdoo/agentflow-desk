@@ -1,13 +1,7 @@
-use crate::theme::dim;
-use crate::ui_components::render_fill_row;
 use desk_protocol::ProviderFailoverEvent;
-use gpui::{
-    FontWeight, Hsla, InteractiveElement, ParentElement, Stateful, Styled, div, prelude::*, px,
-    rgb, rgba,
-};
+use gpui::Stateful;
 
-use crate::icons::{IconName, icon_svg};
-use crate::theme::{StatusTone, ThemePalette, radius, space, type_scale};
+use crate::theme::{StatusTone, ThemePalette};
 use crate::ui_components::HoverPausableTimer;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,82 +120,27 @@ pub fn render_failover_toast(
     on_dismiss: impl Fn() + 'static,
     on_hover: impl Fn(bool, &mut gpui::App) + 'static,
 ) -> Stateful<gpui::Div> {
-    let tone_hex = palette.tone_hex(toast.tone);
-    div()
-        .id("provider-failover-toast")
-        .relative()
-        .w(px(dim::legacy::D360))
-        .rounded(px(radius::LG))
-        .bg(rgb(palette.s3))
-        .border_1()
-        .border_color(rgba(palette.line2))
-        .shadow(palette.lift_3())
-        .p(px(space::S3_5U))
-        .on_hover(move |hovered, _, cx| on_hover(*hovered, cx))
-        .flex()
-        .flex_col()
-        .gap(px(space::S2U))
-        .child(
-            div()
-                .flex()
-                .items_start()
-                .justify_between()
-                .gap(px(space::S2_5U))
-                .child(
-                    render_fill_row()
-                        .child(icon_svg(IconName::Alert, 15.0, Hsla::from(rgb(tone_hex))))
-                        .child(
-                            div()
-                                .text_size(px(type_scale::UI))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette.fg))
-                                .child(toast.title.clone()),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("failover-toast-dismiss")
-                        .px(px(space::S1_5U))
-                        .py(px(space::S0_5U))
-                        .rounded(px(radius::SM))
-                        .hover(|s| s.bg(rgb(palette.s2)))
-                        .text_size(px(type_scale::XS2))
-                        .text_color(rgb(palette.fg3))
-                        .cursor_pointer()
-                        .on_click(move |_, _, _| on_dismiss())
-                        .child("✕"),
-                ),
-        )
-        .child(
-            div()
-                .text_size(px(type_scale::legacy::T11_5))
-                .text_color(rgb(palette.fg2))
-                .child(toast.detail.clone()),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(space::S2U))
-                .child(
-                    div()
-                        .id("failover-toast-settings")
-                        .px(px(space::S2_5U))
-                        .py(px(space::S1U))
-                        .rounded(px(radius::MD))
-                        .bg(rgb(palette.s2))
-                        .hover(|s| s.bg(rgb(palette.s1)))
-                        .border_1()
-                        .border_color(rgba(palette.line2))
-                        .text_size(px(type_scale::XS2))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(palette.fg))
-                        .cursor_pointer()
-                        .on_click(move |_, _, _| on_open_settings())
-                        .child("계정 · 전환 설정"),
-                ),
-        )
+    let tone = match toast.tone {
+        StatusTone::Running => crate::ui_components::nara::AttentionToastTone::Running,
+        StatusTone::Failed => crate::ui_components::nara::AttentionToastTone::Failed,
+        _ => crate::ui_components::nara::AttentionToastTone::Needs,
+    };
+    crate::ui_components::nara::render_attention_toast_slot(
+        crate::ui_components::nara::AttentionToastSpec {
+            target_id: format!("failover-{}", toast.event.target_id),
+            summary: toast.title.clone(),
+            short_hint: Some(toast.detail.clone()),
+            tone,
+            open_label: "계정 · 전환 설정".to_string(),
+            dismiss_label: "✕".to_string(),
+            on_open: Some(std::rc::Rc::new(move |_, _| on_open_settings())),
+            on_dismiss: Some(std::rc::Rc::new(move |_, _| on_dismiss())),
+            on_hover: Some(std::rc::Rc::new(move |hovered, _, cx| {
+                on_hover(hovered, cx)
+            })),
+        },
+        palette,
+    )
 }
 
 #[cfg(test)]

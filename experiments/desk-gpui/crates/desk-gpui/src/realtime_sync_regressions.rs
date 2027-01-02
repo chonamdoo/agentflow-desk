@@ -58,6 +58,9 @@ fn sample_picker_providers() -> Vec<PickerProvider> {
             supports_effort: true,
             discovery_status: Some("live".to_string()),
             discovery_error: None,
+            discovery_failure_kind: None,
+            omitted_model_count: 0,
+            omitted_model_reasons: Vec::new(),
             models: vec![PickerModelOption {
                 service_tiers: Vec::new(),
                 id: "claude-opus-4-6".to_string(),
@@ -76,6 +79,9 @@ fn sample_picker_providers() -> Vec<PickerProvider> {
             supports_effort: true,
             discovery_status: Some("live".to_string()),
             discovery_error: None,
+            discovery_failure_kind: None,
+            omitted_model_count: 0,
+            omitted_model_reasons: Vec::new(),
             models: vec![PickerModelOption {
                 service_tiers: Vec::new(),
                 id: "gpt-5.4".to_string(),
@@ -94,6 +100,9 @@ fn sample_picker_providers() -> Vec<PickerProvider> {
             supports_effort: false,
             discovery_status: Some("live".to_string()),
             discovery_error: None,
+            discovery_failure_kind: None,
+            omitted_model_count: 0,
+            omitted_model_reasons: Vec::new(),
             models: vec![PickerModelOption {
                 service_tiers: Vec::new(),
                 id: "gemini-4-neon-high".to_string(),

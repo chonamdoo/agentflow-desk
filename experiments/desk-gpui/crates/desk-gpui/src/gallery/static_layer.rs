@@ -27,7 +27,8 @@ pub fn check() -> i32 {
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect();
-    let violations = violations(&scanned_files, &registered, &pending, &sibling_crates);
+    let mut violations = violations(&scanned_files, &registered, &pending, &sibling_crates);
+    violations.extend(check_protected_design_guards(manifest_dir));
     for violation in &violations {
         eprintln!("FAIL {violation}");
     }
@@ -163,6 +164,135 @@ fn render_files(src_root: &Path, key_prefix: &str) -> std::io::Result<BTreeSet<S
 fn has_render_code(source: &str) -> bool {
     let flat = source.split_whitespace().collect::<Vec<_>>().join(" ");
     RENDER_MARKERS.iter().any(|marker| flat.contains(marker))
+}
+
+fn production_code_slice(source: &str) -> &str {
+    source
+        .split("\n#[cfg(test)]\nmod tests {")
+        .next()
+        .unwrap_or(source)
+}
+
+pub fn check_protected_design_guards(manifest_dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let Some(crates_dir) = manifest_dir.parent() else {
+        return found;
+    };
+
+    let closed_slots_path = crates_dir.join("desk-ui-kit/src/nara/closed_slots.rs");
+    if let Ok(text) = fs::read_to_string(&closed_slots_path) {
+        let code_body = production_code_slice(&text);
+        for forbidden in ["AnyElement", "IntoElement", ".border_1()"] {
+            if code_body.contains(forbidden) {
+                found.push(format!(
+                    "design-guard desk-ui-kit/src/nara/closed_slots.rs must not contain {forbidden}"
+                ));
+            }
+        }
+    } else {
+        found.push("design-guard missing desk-ui-kit/src/nara/closed_slots.rs".to_string());
+    }
+
+    let raw_warning_forbidden = [
+        "desk-gpui/src/inbox_pane.rs",
+        "desk-gpui/src/session_question_card.rs",
+        "desk-ui-kit/src/nara/question_dock.rs",
+    ];
+    for rel in raw_warning_forbidden {
+        if let Ok(text) = fs::read_to_string(crates_dir.join(rel)) {
+            let code_body = production_code_slice(&text);
+            if code_body.contains("amber_rimmed_card")
+                && !code_body.contains("render_approval_warning")
+            {
+                found.push(format!(
+                    "design-guard {rel} bypasses render_approval_warning with raw warning card"
+                ));
+            }
+        }
+    }
+
+    let hairline_protected = [
+        ("desk-gpui/src/inbox_pane.rs", "render_approval_warning"),
+        (
+            "desk-gpui/src/session_question_card.rs",
+            "render_approval_warning",
+        ),
+        ("desk-gpui/src/pm_work_tasks.rs", "render_pm_task_row"),
+        (
+            "desk-gpui/src/overview_rail.rs",
+            "render_thread_schedule_row",
+        ),
+        (
+            "desk-gpui/src/failover_toast.rs",
+            "render_attention_toast_slot",
+        ),
+        (
+            "desk-ui-kit/src/nara/question_dock.rs",
+            "render_approval_warning",
+        ),
+        ("desk-gpui/src/provider_cli_update_view.rs", ""),
+        ("desk-gpui/src/bot_workflows_view.rs", ""),
+    ];
+    for (rel, required_slot) in hairline_protected {
+        let path = crates_dir.join(rel);
+        let Ok(text) = fs::read_to_string(&path) else {
+            found.push(format!("design-guard missing {rel}"));
+            continue;
+        };
+        let code_body = production_code_slice(&text);
+        if code_body.contains(".border_1()") {
+            found.push(format!(
+                "design-guard {rel} uses numeric .border_1() instead of border::HAIRLINE"
+            ));
+        }
+        if !required_slot.is_empty() && !code_body.contains(required_slot) {
+            found.push(format!(
+                "design-guard {rel} must render through closed slot {required_slot}"
+            ));
+        }
+    }
+
+    if let Ok(main_text) = fs::read_to_string(crates_dir.join("desk-gpui/src/main.rs"))
+        && !production_code_slice(&main_text).contains("render_confirm_danger_dialog")
+    {
+        found.push(
+            "design-guard desk-gpui/src/main.rs must render danger confirm dialog via render_confirm_danger_dialog"
+                .to_string(),
+        );
+    }
+
+    if let Ok(rail_text) = fs::read_to_string(crates_dir.join("desk-gpui/src/overview_rail.rs")) {
+        let code_body = production_code_slice(&rail_text);
+        if code_body.contains("실행 중인 에이전트") {
+            found.push(
+                "design-guard desk-gpui/src/overview_rail.rs must use 작업 중인 에이전트"
+                    .to_string(),
+            );
+        }
+        if code_body.contains("대화 고정") {
+            found.push(
+                "design-guard desk-gpui/src/overview_rail.rs must not render 대화 고정".to_string(),
+            );
+        }
+        if code_body.contains(".py(px(space::S1_5U))") {
+            found.push(
+                "design-guard desk-gpui/src/overview_rail.rs must keep list padding >= S2U"
+                    .to_string(),
+            );
+        }
+    }
+
+    if let Ok(wf_text) = fs::read_to_string(crates_dir.join("desk-protocol/src/workflows.rs")) {
+        let code_body = production_code_slice(&wf_text);
+        if code_body.contains("\"jq\"") {
+            found.push(
+                "design-guard desk-protocol/src/workflows.rs must use links.check default instead of jq"
+                    .to_string(),
+            );
+        }
+    }
+
+    found
 }
 
 #[cfg(test)]
@@ -316,5 +446,11 @@ mod tests {
             v.starts_with("static-unregistered desk-pane-chat/src/gallery/widget.rs")
         }));
         assert!(!found.iter().any(|v| v.contains("desk-protocol")));
+        let real_guards =
+            super::check_protected_design_guards(std::path::Path::new(env!("CARGO_MANIFEST_DIR")));
+        assert!(
+            real_guards.is_empty(),
+            "protected design guards failed: {real_guards:?}"
+        );
     }
 }

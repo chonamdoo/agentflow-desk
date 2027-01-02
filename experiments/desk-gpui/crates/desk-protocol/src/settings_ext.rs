@@ -1516,6 +1516,16 @@ pub struct RefreshProviderModelsResponse {
     pub error: Option<String>,
     #[serde(default)]
     pub fetched_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_failure_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted_model_count: Option<usize>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::types::deserialize_optional_omitted_model_reasons"
+    )]
+    pub omitted_model_reasons: Vec<crate::OmittedModelReasonSummary>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

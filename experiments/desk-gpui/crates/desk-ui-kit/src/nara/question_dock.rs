@@ -1512,23 +1512,21 @@ pub fn render_question_dock_with_outcome(
                         )),
                 )
                 .when(has_hidden_bidi, |col| {
-                    col.child(
-                        div()
-                            .id(ElementId::Name(format!("qdock-bidi-warning-{slug}").into()))
-                            .w_full()
-                            .min_w(px(nara_layout::ZERO_PX))
-                            .flex_shrink_0()
-                            .px(px(space::S2_5U))
-                            .py(px(space::S1_5U))
-                            .rounded(px(radius::SM))
-                            .bg(palette.tint_bg(palette.needs))
-                            .border_1()
-                            .border_color(palette.tint_border(palette.needs))
-                            .text_size(px(type_scale::XS2))
-                            .line_height(px(type_scale::LH_XS2))
-                            .text_color(rgb(palette.needs))
-                            .child(desk_protocol::HIDDEN_BIDI_NOTICE_KO),
-                    )
+                    col.children(super::render_approval_warning(
+                        super::ApprovalWarningSpec {
+                            request_id: format!("qdock-{slug}"),
+                            reasons: vec![super::ApprovalWarningReason::new(
+                                super::ApprovalWarningKind::HiddenChars,
+                                desk_protocol::HIDDEN_BIDI_NOTICE_KO,
+                            )],
+                            raw_expanded: false,
+                            lang: super::NaraDisplayLang::Ko,
+                            review_action_label: None,
+                            on_toggle_raw: None,
+                            on_review: None,
+                        },
+                        palette,
+                    ))
                 });
             if !q.options.is_empty() {
                 body_col = body_col.child(options_col);

@@ -1547,9 +1547,8 @@ pub fn render_working_room_observed(
         .gap(px(space::S2_5U))
         .px(px(space::S4U))
         .py(px(space::S3U))
-        .rounded_t(px(radius::XL - border::HAIRLINE))
         .bg(rgb(palette.s1))
-        .border_b_1()
+        .border_b(px(border::HAIRLINE))
         .border_color(rgba(palette.line))
         .when_some(probe.clone(), |el, probe| {
             el.on_children_prepainted(move |children, _, _| {

@@ -105,10 +105,26 @@ pub struct ProviderToggleRow {
     pub id: String,
     pub display_name: String,
     pub model_count: usize,
+    pub is_installed: bool,
     pub is_disabled: bool,
     pub can_toggle: bool,
     pub needs_login: bool,
     pub reauth_account_id: Option<String>,
+}
+
+pub fn provider_toggle_availability_label(
+    item: &ProviderToggleRow,
+    lang: crate::ui_components::nara::NaraDisplayLang,
+) -> &'static str {
+    if item.is_disabled {
+        lang.text("꺼짐", "Off")
+    } else if !item.is_installed {
+        lang.text("미설치", "Not installed")
+    } else if item.needs_login {
+        lang.text("재로그인 필요", "Sign-in needed")
+    } else {
+        lang.text("사용 가능", "Available")
+    }
 }
 
 pub fn is_provider_in_disabled_list(
@@ -1592,12 +1608,12 @@ impl ProviderAccountsViewState {
     pub fn provider_toggle_rows(&self) -> Vec<ProviderToggleRow> {
         let mut rows: Vec<ProviderToggleRow> = Vec::new();
         for desc in self.registry.descriptors() {
-            let model_count = self
+            let installed_entry = self
                 .installed_providers
                 .iter()
-                .find(|p| self.registry.normalize_or_raw(&p.id) == desc.id)
-                .map(|p| p.models.len())
-                .unwrap_or(0);
+                .find(|p| self.registry.normalize_or_raw(&p.id) == desc.id);
+            let is_installed = installed_entry.is_some();
+            let model_count = installed_entry.map(|p| p.models.len()).unwrap_or(0);
             let display_name = if desc.display_name.trim().is_empty() {
                 display_provider_name(&self.registry, &desc.id)
             } else {
@@ -1608,6 +1624,7 @@ impl ProviderAccountsViewState {
                 id: desc.id.clone(),
                 display_name,
                 model_count,
+                is_installed,
                 is_disabled: self.is_provider_disabled(&desc.id),
                 can_toggle: true,
                 needs_login,
@@ -1627,6 +1644,7 @@ impl ProviderAccountsViewState {
                     id: norm.clone(),
                     display_name,
                     model_count: p.models.len(),
+                    is_installed: true,
                     is_disabled: self.is_provider_disabled(&norm),
                     can_toggle: self.registry.resolve(&norm).is_some(),
                     needs_login,
@@ -1641,6 +1659,7 @@ impl ProviderAccountsViewState {
                     id: norm.clone(),
                     display_name: display_provider_name(&self.registry, &norm),
                     model_count: 0,
+                    is_installed: false,
                     is_disabled: true,
                     can_toggle: self.registry.resolve(&norm).is_some(),
                     needs_login: false,
@@ -3769,13 +3788,7 @@ fn render_provider_accounts_settings_observed_internal(
         .collect();
 
     for (idx, item) in provider_rows_visible.into_iter().enumerate() {
-        let availability = if item.is_disabled {
-            lang.text("꺼짐", "Off")
-        } else if item.needs_login {
-            lang.text("재로그인 필요", "Sign-in needed")
-        } else {
-            lang.text("사용 가능", "Available")
-        };
+        let availability = provider_toggle_availability_label(&item, lang);
         let cli_status = visible_provider_cli_update(state, &item.id);
         let base_hint = if item.model_count > 0 {
             lang_format!(
@@ -5288,13 +5301,31 @@ mod tests {
         assert_eq!(rows.len(), 4);
         assert_eq!(rows[0].id, "claude");
         assert!(rows[0].is_disabled);
+        assert!(rows[0].is_installed);
         assert_eq!(rows[0].model_count, 1);
         assert_eq!(rows[1].id, "codex");
         assert!(!rows[1].is_disabled);
+        assert!(rows[1].is_installed);
+        assert_eq!(
+            provider_toggle_availability_label(
+                &rows[1],
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            ),
+            "사용 가능"
+        );
         assert_eq!(rows[2].id, "agy");
         assert!(!rows[2].is_disabled);
+        assert!(!rows[2].is_installed);
+        assert_eq!(
+            provider_toggle_availability_label(
+                &rows[2],
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            ),
+            "미설치"
+        );
         assert_eq!(rows[3].id, "gemini");
         assert!(rows[3].is_disabled);
+        assert!(!rows[3].is_installed);
         assert!(!rows[3].can_toggle);
 
         let active = state.active_account_ids_by_provider();

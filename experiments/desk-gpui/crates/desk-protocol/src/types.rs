@@ -94,12 +94,35 @@ pub fn resolve_capability_state(
 pub const PROJECTS_MODES_CAPABILITY_ID: &str = "projects.modes";
 pub const SESSIONS_LIMIT_RESUME_POLICY_CAPABILITY_ID: &str = "sessions.limit_resume_policy";
 pub const SESSIONS_LIMIT_RESET_NOTIFY_CAPABILITY_ID: &str = "sessions.limit_reset_notify";
+pub const BOTS_WORKFLOW_TRIALS_CAPABILITY_ID: &str = "bots.workflow_trials";
 
 pub fn is_capability_available(caps: Option<&Capabilities>, id: CapabilityId) -> bool {
     matches!(
         resolve_capability_state(caps, id),
         Some(CapabilityState::Available)
     )
+}
+
+pub fn is_remote_encrypted_available(caps: Option<&Capabilities>) -> bool {
+    let Some(caps) = caps else {
+        return false;
+    };
+    caps.schema == CAPABILITIES_SCHEMA
+        && matches!(
+            caps.items.get(crate::REMOTE_ENCRYPTED_CAPABILITY_ID),
+            Some(CapabilityState::Available)
+        )
+}
+
+pub fn is_bots_workflow_trials_available(caps: Option<&Capabilities>) -> bool {
+    let Some(caps) = caps else {
+        return false;
+    };
+    caps.schema == CAPABILITIES_SCHEMA
+        && matches!(
+            caps.items.get(BOTS_WORKFLOW_TRIALS_CAPABILITY_ID),
+            Some(CapabilityState::Available)
+        )
 }
 
 pub fn is_projects_modes_available(caps: Option<&Capabilities>) -> bool {
@@ -1299,6 +1322,28 @@ pub struct DroppedModelEntry {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OmittedModelReasonSummary {
+    pub reason: String,
+    pub count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub samples: Vec<String>,
+}
+
+pub(crate) fn deserialize_optional_omitted_model_reasons<'de, D>(
+    deserializer: D,
+) -> Result<Vec<OmittedModelReasonSummary>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<Value> = Option::deserialize(deserializer)?;
+    Ok(raw
+        .and_then(|value| serde_json::from_value::<Vec<OmittedModelReasonSummary>>(value).ok())
+        .map(|items| items.into_iter().filter(|item| item.count > 0).collect())
+        .unwrap_or_default())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DroppedModelsSummary {
     pub count: usize,
     #[serde(default)]
@@ -1372,6 +1417,45 @@ impl ProviderInfo {
         self.dropped_models
             .as_ref()
             .map(DroppedModelsSummary::normalized)
+            .unwrap_or_default()
+    }
+
+    pub fn discovery_status(&self) -> Option<&str> {
+        self.capabilities
+            .get("discoveryStatus")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn discovery_error(&self) -> Option<&str> {
+        self.capabilities
+            .get("discoveryError")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn discovery_failure_kind(&self) -> Option<&str> {
+        self.capabilities
+            .get("discoveryFailureKind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn omitted_model_count(&self) -> Option<usize> {
+        self.capabilities
+            .get("omittedModelCount")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+    }
+
+    pub fn omitted_model_reasons(&self) -> Vec<OmittedModelReasonSummary> {
+        self.capabilities
+            .get("omittedModelReasons")
+            .and_then(|v| serde_json::from_value::<Vec<OmittedModelReasonSummary>>(v.clone()).ok())
+            .map(|items| items.into_iter().filter(|item| item.count > 0).collect())
             .unwrap_or_default()
     }
 

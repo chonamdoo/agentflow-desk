@@ -3,9 +3,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px, rgb, rgba,
+    AnyElement, App, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    rgb, rgba,
 };
 
 use crate::icons::{IconName, icon_svg};
@@ -574,7 +574,7 @@ pub fn nara_sheet(sheet: NaraSheet, palette: &ThemePalette) -> Div {
         .p(px(space::S4U))
         .rounded(px(radius::LG))
         .bg(rgb(palette.s2))
-        .border_1()
+        .border(px(border::HAIRLINE))
         .border_color(rgba(palette.line2))
         .shadow(palette.lift_2())
         .flex()
@@ -1336,11 +1336,9 @@ pub fn format_connection_line_label_for_lang(
                 NaraDisplayLang::En => format!("Reconnecting to {host}"),
             }
         }
-        NaraConnectionLineState::Disconnected { .. } => {
-            super::UiCopyKey::ShellStatusDisconnected
-                .text(lang)
-                .to_string()
-        }
+        NaraConnectionLineState::Disconnected { .. } => super::UiCopyKey::ShellStatusDisconnected
+            .text(lang)
+            .to_string(),
     }
 }
 

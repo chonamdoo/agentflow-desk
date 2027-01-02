@@ -407,7 +407,12 @@ pub enum BackendMsg {
     },
     RetryPinnedAbort(String),
     RetryRemoteAttach,
+    EditRemoteAttachDestination,
     SwitchToLocalTarget,
+    LoadEarlierTurns {
+        session_id: String,
+        turns: usize,
+    },
     QaNodesLoaded(Result<QaNodesResponse, String>),
     QaRequestsLoaded {
         project_id: Option<String>,
@@ -771,6 +776,9 @@ pub enum BackendMsg {
     },
     SessionToolApprovalChanged {
         session_id: String,
+        approval_id: Option<String>,
+        event_type: Option<String>,
+        security_warning: Option<String>,
     },
     SecretRequestsLoaded {
         load: SecretRequestLoad,
@@ -1432,6 +1440,22 @@ pub enum BackendMsg {
     WorkflowChanged {
         bot_id: Option<String>,
         run_id: Option<String>,
+    },
+    WorkflowTrialChanged(desk_protocol::WorkflowTrialUpdatedPayload),
+    WorkflowTrialToolsLoaded {
+        bot_id: String,
+        result: Result<desk_protocol::WorkflowTrialToolCatalog, String>,
+    },
+    WorkflowTrialLoaded {
+        bot_id: String,
+        workflow_id: String,
+        result: Result<Box<desk_protocol::WorkflowTrialRecord>, String>,
+    },
+    WorkflowTrialActionDone {
+        bot_id: String,
+        workflow_id: String,
+        action: &'static str,
+        result: Result<Option<Box<desk_protocol::WorkflowTrialRecord>>, String>,
     },
     BotMessagesLoaded {
         bot_id: String,
@@ -5077,13 +5101,18 @@ impl BackendController {
         let _ = self.request_thread_checked(session_id, generation);
     }
 
-    pub fn request_thread_checked(&self, session_id: String, generation: u64) -> bool {
+    pub fn request_thread_with_turns(
+        &self,
+        session_id: String,
+        generation: u64,
+        turns: Option<usize>,
+    ) -> bool {
         let (Some(client), tx) = self.scoped_client() else {
             return false;
         };
         self.runtime.spawn(async move {
             let res = client
-                .get_session_snapshot(&session_id, None)
+                .get_session_snapshot(&session_id, turns.and_then(|n| u32::try_from(n).ok()))
                 .await
                 .map_err(|e| e.to_string())
                 .and_then(|snap| {
@@ -5217,6 +5246,10 @@ impl BackendController {
                 .await;
         });
         true
+    }
+
+    pub fn request_thread_checked(&self, session_id: String, generation: u64) -> bool {
+        self.request_thread_with_turns(session_id, generation, None)
     }
 
     pub fn advance_work_items_req_seq(&self) -> u64 {
@@ -13842,6 +13875,169 @@ impl BackendController {
         });
     }
 
+    pub fn load_workflow_trial_tools(&self, bot_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .get_workflow_trial_tools(&bot_id, "manual")
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::WorkflowTrialToolsLoaded { bot_id, result })
+                .await;
+        });
+    }
+
+    pub fn create_workflow_trial(
+        &self,
+        bot_id: String,
+        workflow_id: String,
+        request: desk_protocol::CreateWorkflowTrialRequest,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .create_workflow_trial(&bot_id, &request)
+                .await
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::WorkflowTrialLoaded {
+                    bot_id,
+                    workflow_id,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn refresh_workflow_trial(&self, bot_id: String, workflow_id: String, trial_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .get_workflow_trial(&bot_id, &trial_id)
+                .await
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::WorkflowTrialLoaded {
+                    bot_id,
+                    workflow_id,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn confirm_workflow_trial(
+        &self,
+        bot_id: String,
+        workflow_id: String,
+        trial_id: String,
+        request: desk_protocol::ConfirmWorkflowTrialRequest,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .confirm_workflow_trial(&bot_id, &trial_id, &request)
+                .await
+                .map(|r| Some(Box::new(r)))
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::WorkflowTrialActionDone {
+                    bot_id,
+                    workflow_id,
+                    action: "confirm",
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn cancel_workflow_trial(&self, bot_id: String, workflow_id: String, trial_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .cancel_workflow_trial(&bot_id, &trial_id)
+                .await
+                .map(|r| Some(Box::new(r)))
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::WorkflowTrialActionDone {
+                    bot_id,
+                    workflow_id,
+                    action: "cancel",
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn adopt_workflow_trial(
+        &self,
+        bot_id: String,
+        workflow_id: String,
+        trial_id: String,
+        request: desk_protocol::AdoptWorkflowTrialRequest,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .adopt_workflow_trial(&bot_id, &trial_id, &request)
+                .await
+                .map(|_| None)
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::WorkflowTrialActionDone {
+                    bot_id,
+                    workflow_id,
+                    action: "adopt",
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn delete_workflow_trial(&self, bot_id: String, workflow_id: String, trial_id: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .delete_workflow_trial(&bot_id, &trial_id)
+                .await
+                .map(|_| None)
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::WorkflowTrialActionDone {
+                    bot_id,
+                    workflow_id,
+                    action: "delete",
+                    result,
+                })
+                .await;
+        });
+    }
+
     pub fn inspect_workflow_run(&self, run_id: String) {
         self.fetch_workflow_run_steps(run_id, true);
     }
@@ -17677,9 +17873,19 @@ pub fn map_realtime_notice_to_backend_msg(
             connection,
             msg: Box::new(BackendMsg::SessionOverviewChanged { session_id }),
         }),
-        RealtimeNotice::SessionToolApprovalUpdated { session_id, .. } => Some(BackendMsg::Scoped {
+        RealtimeNotice::SessionToolApprovalUpdated {
+            session_id,
+            approval_id,
+            event_type,
+            security_warning,
+        } => Some(BackendMsg::Scoped {
             connection,
-            msg: Box::new(BackendMsg::SessionToolApprovalChanged { session_id }),
+            msg: Box::new(BackendMsg::SessionToolApprovalChanged {
+                session_id,
+                approval_id,
+                event_type: (!event_type.trim().is_empty()).then_some(event_type),
+                security_warning,
+            }),
         }),
         RealtimeNotice::SessionSecretRequestUpdated { session_id, .. } => {
             Some(BackendMsg::Scoped {
@@ -17873,6 +18079,9 @@ pub fn map_realtime_notice_to_backend_msg(
         RealtimeNotice::ConnectorsUpdated { .. } => Some(BackendMsg::ConnectorsChanged),
         RealtimeNotice::WorkflowUpdated { bot_id, run_id, .. } => {
             Some(BackendMsg::WorkflowChanged { bot_id, run_id })
+        }
+        RealtimeNotice::WorkflowTrialUpdated(payload) => {
+            Some(BackendMsg::WorkflowTrialChanged(payload))
         }
         RealtimeNotice::RoomMessage {
             room_id,
@@ -19113,7 +19322,11 @@ fn item_to_view(
         }
         Item::Error(e) => Some(ThreadItemView {
             id,
-            badge: "오류".to_string(),
+            badge: if e.error.code.as_deref() == Some("inline_media_budget_exceeded") {
+                "오류 · 다시 시도 불가".to_string()
+            } else {
+                "오류".to_string()
+            },
             role_kind: ThreadRoleKind::Error,
             body: e.error.message.trim().to_string(),
             meta: e.error.code.clone(),
@@ -19143,6 +19356,8 @@ fn item_to_view(
             }
             let badge = if n.code.as_deref() == Some("context_handoff") {
                 "⇄ 컨텍스트 인계"
+            } else if n.code.as_deref() == Some("inline_media_omitted") {
+                "미디어 안내"
             } else {
                 match n.level.trim().to_ascii_lowercase().as_str() {
                     "warn" | "warning" => "주의",
@@ -19150,12 +19365,18 @@ fn item_to_view(
                     _ => "알림",
                 }
             };
+            let meta = n
+                .code
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
             Some(ThreadItemView {
                 id,
                 badge: badge.to_string(),
                 role_kind: ThreadRoleKind::Other,
                 body: trimmed.to_string(),
-                meta: None,
+                meta,
                 error_summary: None,
                 file_evidence: None,
                 genui_blocks: None,
@@ -23244,6 +23465,7 @@ Idle: 2
                 session_id: "s-1".to_string(),
                 approval_id: None,
                 event_type: "session.tool_approval.created".to_string(),
+                security_warning: None,
             },
             RealtimeNotice::SessionSecretRequestUpdated {
                 session_id: "s-1".to_string(),
@@ -23264,6 +23486,9 @@ Idle: 2
         assert!(
             BackendMsg::SessionToolApprovalChanged {
                 session_id: "s-1".to_string(),
+                approval_id: None,
+                event_type: None,
+                security_warning: None,
             }
             .is_connection_scoped()
         );
@@ -24640,6 +24865,9 @@ Idle: 2
             supports_effort: true,
             discovery_status: None,
             discovery_error: None,
+            discovery_failure_kind: None,
+            omitted_model_count: 0,
+            omitted_model_reasons: Vec::new(),
             models: vec![PickerModelOption {
                 service_tiers: Vec::new(),
                 id: "opus".to_string(),

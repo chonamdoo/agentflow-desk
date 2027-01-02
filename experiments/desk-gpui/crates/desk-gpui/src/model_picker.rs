@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use desk_protocol::{
-    CustomModelEntry, DroppedModelsSummary, FavoriteModelEntry, ModelPickerSettings, ProviderInfo,
-    ProviderRegistry, ServiceTierOption,
+    CustomModelEntry, DroppedModelsSummary, FavoriteModelEntry, ModelPickerSettings,
+    OmittedModelReasonSummary, ProviderInfo, ProviderRegistry, RefreshProviderModelsResponse,
+    ServiceTierOption,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -45,8 +46,266 @@ pub struct PickerProvider {
     pub supports_effort: bool,
     pub discovery_status: Option<String>,
     pub discovery_error: Option<String>,
+    pub discovery_failure_kind: Option<String>,
+    pub omitted_model_count: usize,
+    pub omitted_model_reasons: Vec<OmittedModelReasonSummary>,
     pub models: Vec<PickerModelOption>,
     pub dropped_models: DroppedModelsSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderDiscoverySummary {
+    None,
+    AuthRequired {
+        title: String,
+        detail: String,
+    },
+    AllOmitted {
+        title: String,
+        detail: String,
+        omitted_count: usize,
+    },
+    Unavailable {
+        failure_kind: String,
+        title: String,
+        detail: String,
+    },
+    PartialOmitted {
+        title: String,
+        detail: Option<String>,
+        omitted_count: usize,
+    },
+}
+
+pub fn localize_discovery_error(error: Option<&str>, lang: NaraDisplayLang) -> Option<String> {
+    let trimmed = error.map(str::trim).filter(|s| !s.is_empty())?;
+    let mapped = match lang {
+        NaraDisplayLang::Ko => match trimmed {
+            "Authentication required" => "로그인이 필요해요",
+            "Provider CLI timed out" => "모델 목록 조회 시간이 초과됐어요",
+            "Provider CLI unavailable" => "프로바이더 CLI를 찾을 수 없어요",
+            "All discovered models were filtered" => "불러온 모델이 모두 목록에서 제외됐어요",
+            "Model discovery failed" => "모델 목록을 불러오지 못했어요",
+            other => other,
+        },
+        NaraDisplayLang::En => trimmed,
+    };
+    Some(mapped.to_string())
+}
+
+pub fn localize_omitted_reason(reason: &str, lang: NaraDisplayLang) -> &'static str {
+    match lang {
+        NaraDisplayLang::Ko => match reason {
+            "invalid_entry" => "형식 오류 항목",
+            "empty_id" => "모델 ID 비어 있음",
+            "invalid_id" => "허용되지 않은 모델 ID",
+            "duplicate_id" => "중복 모델 ID",
+            "unsupported_model" => "지원하지 않는 모델",
+            "policy_blocked" => "목록 상한·정책으로 제외",
+            _ => "기타 사유",
+        },
+        NaraDisplayLang::En => match reason {
+            "invalid_entry" => "Malformed entries",
+            "empty_id" => "Empty model ID",
+            "invalid_id" => "Invalid model ID",
+            "duplicate_id" => "Duplicate model ID",
+            "unsupported_model" => "Unsupported model",
+            "policy_blocked" => "Filtered by limit or policy",
+            _ => "Other reason",
+        },
+    }
+}
+
+pub fn format_omitted_reasons_detail(
+    reasons: &[OmittedModelReasonSummary],
+    lang: NaraDisplayLang,
+) -> Option<String> {
+    let parts: Vec<String> = reasons
+        .iter()
+        .filter(|item| item.count > 0)
+        .map(|item| {
+            let label = localize_omitted_reason(&item.reason, lang);
+            let samples: Vec<&str> = item
+                .samples
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let suffix = if samples.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", samples.join(", "))
+            };
+            match lang {
+                NaraDisplayLang::Ko => format!("{label} {}건{suffix}", item.count),
+                NaraDisplayLang::En => {
+                    if samples.is_empty() {
+                        format!("{label} ({})", item.count)
+                    } else {
+                        format!("{label} ({}: {})", item.count, samples.join(", "))
+                    }
+                }
+            }
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+pub fn resolve_discovery_summary_from_fields(
+    discovery_status: Option<&str>,
+    discovery_error: Option<&str>,
+    discovery_failure_kind: Option<&str>,
+    omitted_model_count: usize,
+    omitted_model_reasons: &[OmittedModelReasonSummary],
+    lang: NaraDisplayLang,
+) -> ProviderDiscoverySummary {
+    let status = discovery_status.map(str::trim).unwrap_or("");
+    let failure_kind = discovery_failure_kind
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_error = discovery_error.map(str::trim).filter(|s| !s.is_empty());
+    let reasons_text = format_omitted_reasons_detail(omitted_model_reasons, lang);
+
+    if status == "failed" {
+        if failure_kind == Some("auth_required") || raw_error == Some("Authentication required") {
+            return ProviderDiscoverySummary::AuthRequired {
+                title: lang.text("로그인 필요", "Sign-in required").to_string(),
+                detail: lang
+                    .text(
+                        "이 프로바이더의 모델 목록을 불러오려면 먼저 로그인해 주세요.",
+                        "Sign in to this provider to load available models.",
+                    )
+                    .to_string(),
+            };
+        }
+        if failure_kind == Some("all_omitted")
+            || raw_error == Some("All discovered models were filtered")
+        {
+            let title = if omitted_model_count > 0 {
+                match lang {
+                    NaraDisplayLang::Ko => {
+                        format!("불러온 모델 {omitted_model_count}개가 모두 제외됐어요")
+                    }
+                    NaraDisplayLang::En => {
+                        let plural = if omitted_model_count == 1 { "" } else { "s" };
+                        format!("All {omitted_model_count} discovered model{plural} were filtered")
+                    }
+                }
+            } else {
+                lang.text(
+                    "불러온 모델이 모두 제외됐어요",
+                    "All discovered models were filtered",
+                )
+                .to_string()
+            };
+            let detail = reasons_text.unwrap_or_else(|| {
+                lang.text(
+                    "표시할 수 있는 유효한 모델이 없어요.",
+                    "No usable models remained after filtering.",
+                )
+                .to_string()
+            });
+            return ProviderDiscoverySummary::AllOmitted {
+                title,
+                detail,
+                omitted_count: omitted_model_count,
+            };
+        }
+        let localized = localize_discovery_error(raw_error, lang);
+        let title = match raw_error {
+            Some("Provider CLI unavailable") => lang
+                .text(
+                    "프로바이더 CLI를 찾을 수 없어요",
+                    "Provider CLI unavailable",
+                )
+                .to_string(),
+            Some("Provider CLI timed out") => lang
+                .text("모델 조회 시간 초과", "Model discovery timed out")
+                .to_string(),
+            _ => lang
+                .text("모델 목록을 불러오지 못했어요", "Model discovery failed")
+                .to_string(),
+        };
+        let detail = match raw_error {
+            Some("Provider CLI unavailable") => lang
+                .text(
+                    "설치된 프로바이더 CLI를 찾지 못했어요. 초기 설정을 확인해 주세요.",
+                    "Could not find the provider CLI. Check setup.",
+                )
+                .to_string(),
+            Some("Provider CLI timed out") => lang
+                .text(
+                    "프로바이더 CLI 응답이 시간 안에 오지 않았어요. 다시 불러오기를 시도해 주세요.",
+                    "The provider CLI did not respond in time. Try refreshing again.",
+                )
+                .to_string(),
+            Some("Model discovery failed") => lang
+                .text(
+                    "잠시 뒤 모델 목록을 다시 불러와 주세요.",
+                    "Try refreshing the model list again.",
+                )
+                .to_string(),
+            _ => match localized {
+                Some(ref text) if text != &title => text.clone(),
+                _ => lang
+                    .text(
+                        "잠시 뒤 모델 목록을 다시 불러와 주세요.",
+                        "Try refreshing the model list again.",
+                    )
+                    .to_string(),
+            },
+        };
+        return ProviderDiscoverySummary::Unavailable {
+            failure_kind: failure_kind.unwrap_or("unavailable").to_string(),
+            title,
+            detail,
+        };
+    }
+
+    if omitted_model_count > 0 {
+        let title = match lang {
+            NaraDisplayLang::Ko => format!("모델 {omitted_model_count}개를 목록에서 제외했어요"),
+            NaraDisplayLang::En => {
+                let plural = if omitted_model_count == 1 { "" } else { "s" };
+                format!("{omitted_model_count} model{plural} omitted from this list")
+            }
+        };
+        return ProviderDiscoverySummary::PartialOmitted {
+            title,
+            detail: reasons_text,
+            omitted_count: omitted_model_count,
+        };
+    }
+
+    ProviderDiscoverySummary::None
+}
+
+pub fn resolve_provider_discovery_summary(
+    provider: &PickerProvider,
+    lang: NaraDisplayLang,
+) -> ProviderDiscoverySummary {
+    resolve_discovery_summary_from_fields(
+        provider.discovery_status.as_deref(),
+        provider.discovery_error.as_deref(),
+        provider.discovery_failure_kind.as_deref(),
+        provider.omitted_model_count,
+        &provider.omitted_model_reasons,
+        lang,
+    )
+}
+
+pub fn resolve_refresh_discovery_summary(
+    info: &RefreshProviderModelsResponse,
+    lang: NaraDisplayLang,
+) -> ProviderDiscoverySummary {
+    resolve_discovery_summary_from_fields(
+        Some(info.status.as_str()),
+        info.error.as_deref(),
+        info.discovery_failure_kind.as_deref(),
+        info.omitted_model_count.unwrap_or(0),
+        &info.omitted_model_reasons,
+        lang,
+    )
 }
 
 pub fn format_dropped_models_notice(
@@ -392,20 +651,11 @@ pub fn parse_picker_providers(providers: &[ProviderInfo]) -> Vec<PickerProvider>
                 .get("reasoningEffort")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let discovery_status = provider
-                .capabilities
-                .get("discoveryStatus")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-            let discovery_error = provider
-                .capabilities
-                .get("discoveryError")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
+            let discovery_status = provider.discovery_status().map(ToOwned::to_owned);
+            let discovery_error = provider.discovery_error().map(ToOwned::to_owned);
+            let discovery_failure_kind = provider.discovery_failure_kind().map(ToOwned::to_owned);
+            let omitted_model_count = provider.omitted_model_count().unwrap_or(0);
+            let omitted_model_reasons = provider.omitted_model_reasons();
             let mut dropped_models = provider.dropped_models_summary();
             let mut client_dropped = 0usize;
             let mut models = Vec::with_capacity(provider.models.len());
@@ -510,6 +760,9 @@ pub fn parse_picker_providers(providers: &[ProviderInfo]) -> Vec<PickerProvider>
                 supports_effort,
                 discovery_status,
                 discovery_error,
+                discovery_failure_kind,
+                omitted_model_count,
+                omitted_model_reasons,
                 models,
                 dropped_models,
             }
@@ -643,6 +896,9 @@ pub fn parse_picker_providers_with_registry(
                 supports_effort: desc.capabilities.reasoning_effort,
                 discovery_status: None,
                 discovery_error: None,
+                discovery_failure_kind: None,
+                omitted_model_count: 0,
+                omitted_model_reasons: Vec::new(),
                 models: Vec::new(),
                 dropped_models: DroppedModelsSummary::default(),
             });
@@ -2826,52 +3082,81 @@ pub fn render_model_picker_popover_full(
                 extras.read_only_unsupported_providers,
             );
         let disabled_by_unknown = is_blocked_by_unknown_account(&provider.id);
-        let dropped_models_notice = format_dropped_models_notice_with_scope(
-            &provider.dropped_models,
-            provider.models.is_empty(),
-            lang,
-        );
+        let discovery_summary = resolve_provider_discovery_summary(provider, lang);
+        let dropped_models_notice = match &discovery_summary {
+            ProviderDiscoverySummary::PartialOmitted { title, detail, .. } => Some(match detail {
+                Some(d) => format!("{title} · {d}"),
+                None => title.clone(),
+            }),
+            ProviderDiscoverySummary::AllOmitted { title, detail, .. } => {
+                Some(format!("{title} · {detail}"))
+            }
+            _ => format_dropped_models_notice_with_scope(
+                &provider.dropped_models,
+                provider.models.is_empty(),
+                lang,
+            ),
+        };
         if provider.models.is_empty() {
             let dropped_only_empty = !is_pending
                 && !needs_auth
                 && provider.discovery_status.as_deref() != Some("failed")
                 && dropped_models_notice.is_some();
-            let empty_notice = if is_pending {
-                lang.text("모델 목록을 불러오는 중...", "Loading models...")
-                    .to_string()
+            let (empty_notice, empty_detail) = if is_pending {
+                (
+                    lang.text("모델 목록을 불러오는 중...", "Loading models...")
+                        .to_string(),
+                    None,
+                )
             } else if provider.discovery_status.as_deref() == Some("failed") {
-                provider.discovery_error.clone().unwrap_or_else(|| {
-                    lang.text(
-                        "모델 목록을 불러오지 못했습니다. 연결 상태나 모델 새로고침을 확인해 주세요.",
-                        "Could not load models. Check provider connection or refresh.",
-                    )
-                    .to_string()
-                })
-            } else if needs_auth {
-                match lang {
-                    NaraDisplayLang::Ko => {
-                        format!(
-                            "{}: 인증 또는 계정 연결이 필요합니다.",
-                            provider.display_name
-                        )
+                match &discovery_summary {
+                    ProviderDiscoverySummary::AuthRequired { title, detail }
+                    | ProviderDiscoverySummary::AllOmitted { title, detail, .. }
+                    | ProviderDiscoverySummary::Unavailable { title, detail, .. } => {
+                        (title.clone(), Some(detail.clone()))
                     }
-                    NaraDisplayLang::En => {
-                        format!(
-                            "{}: sign-in or account connection required.",
-                            provider.display_name
-                        )
-                    }
+                    _ => (
+                        provider.discovery_error.clone().unwrap_or_else(|| {
+                            lang.text(
+                                "모델 목록을 불러오지 못했습니다. 연결 상태나 모델 새로고침을 확인해 주세요.",
+                                "Could not load models. Check provider connection or refresh.",
+                            )
+                            .to_string()
+                        }),
+                        None,
+                    ),
                 }
+            } else if needs_auth {
+                (
+                    match lang {
+                        NaraDisplayLang::Ko => {
+                            format!(
+                                "{}: 인증 또는 계정 연결이 필요합니다.",
+                                provider.display_name
+                            )
+                        }
+                        NaraDisplayLang::En => {
+                            format!(
+                                "{}: sign-in or account connection required.",
+                                provider.display_name
+                            )
+                        }
+                    },
+                    None,
+                )
             } else if let Some(dropped_line) = dropped_models_notice.clone() {
-                dropped_line
+                (dropped_line, None)
             } else {
-                provider.discovery_error.clone().unwrap_or_else(|| {
-                    lang.text(
-                        "사용 가능한 모델이 없습니다. 프로바이더 연결 후 새로고침해 주세요.",
-                        "No models available. Connect the provider and refresh.",
-                    )
-                    .to_string()
-                })
+                (
+                    provider.discovery_error.clone().unwrap_or_else(|| {
+                        lang.text(
+                            "사용 가능한 모델이 없습니다. 프로바이더 연결 후 새로고침해 주세요.",
+                            "No models available. Connect the provider and refresh.",
+                        )
+                        .to_string()
+                    }),
+                    None,
+                )
             };
             let mut notice_box = div()
                 .w_full()
@@ -2892,15 +3177,31 @@ pub fn render_model_picker_popover_full(
                         .w_full()
                         .min_w_0()
                         .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if is_pending {
                             rgb(palette.fg3)
                         } else {
-                            rgb(palette.fg2)
+                            rgb(palette.fg)
                         })
                         .child(empty_notice),
-                );
+                )
+                .when_some(empty_detail, |el, detail| {
+                    el.child(
+                        div()
+                            .id((id_prefix, 304usize))
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(type_scale::XS3))
+                            .text_color(rgb(palette.fg2))
+                            .child(detail),
+                    )
+                });
             if !is_pending
                 && !dropped_only_empty
+                && !matches!(
+                    discovery_summary,
+                    ProviderDiscoverySummary::AllOmitted { .. }
+                )
                 && let Some(dropped_line) = dropped_models_notice
             {
                 notice_box = notice_box.child(
@@ -3878,6 +4179,52 @@ mod tests {
             Some("binary not found")
         );
         assert!(parsed[1].models.is_empty());
+
+        let omitted_parsed = parse_picker_providers(&[
+            ProviderInfo {
+                id: "claude".to_string(),
+                display_name: "Claude".to_string(),
+                capabilities: json!({
+                    "discoveryStatus": "failed",
+                    "discoveryFailureKind": "all_omitted",
+                    "discoveryError": "All discovered models were filtered",
+                    "omittedModelCount": 2,
+                    "omittedModelReasons": [
+                        { "reason": "unsupported_model", "count": 2, "samples": ["legacy-1"] }
+                    ]
+                }),
+                models: Vec::new(),
+                dropped_models: None,
+            },
+            ProviderInfo {
+                id: "codex".to_string(),
+                display_name: "Codex".to_string(),
+                capabilities: json!({
+                    "discoveryStatus": "failed",
+                    "discoveryFailureKind": "auth_required",
+                    "discoveryError": "Authentication required"
+                }),
+                models: Vec::new(),
+                dropped_models: None,
+            },
+        ]);
+        assert_eq!(
+            omitted_parsed[0].discovery_failure_kind.as_deref(),
+            Some("all_omitted")
+        );
+        assert_eq!(omitted_parsed[0].omitted_model_count, 2);
+        assert!(matches!(
+            resolve_provider_discovery_summary(&omitted_parsed[0], NaraDisplayLang::Ko),
+            ProviderDiscoverySummary::AllOmitted {
+                omitted_count: 2,
+                ref detail,
+                ..
+            } if detail.contains("legacy-1")
+        ));
+        assert!(matches!(
+            resolve_provider_discovery_summary(&omitted_parsed[1], NaraDisplayLang::Ko),
+            ProviderDiscoverySummary::AuthRequired { .. }
+        ));
     }
 
     #[test]
@@ -4158,6 +4505,9 @@ mod tests {
             supports_effort: true,
             discovery_status: Some("failed".to_string()),
             discovery_error: Some("not logged in".to_string()),
+            discovery_failure_kind: None,
+            omitted_model_count: 0,
+            omitted_model_reasons: Vec::new(),
             models: Vec::new(),
             dropped_models: DroppedModelsSummary::default(),
         }];

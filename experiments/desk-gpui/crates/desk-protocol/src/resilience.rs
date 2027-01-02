@@ -42,7 +42,12 @@ impl RequestFingerprints {
         let system_json = serde_json::to_string(system)?;
         let tools_json = serde_json::to_string(tools)?;
         let messages_json = serde_json::to_string(messages)?;
-        Ok(Self::from_parts(model, &system_json, &tools_json, &messages_json))
+        Ok(Self::from_parts(
+            model,
+            &system_json,
+            &tools_json,
+            &messages_json,
+        ))
     }
 
     /// Compares two fingerprint sets and returns which sections changed.
@@ -258,7 +263,9 @@ pub fn parse_retry_after_at(header_value: &str, now_unix_secs: u64) -> Option<Du
     }
 
     let target_unix_secs = parse_imf_fixdate(trimmed)?;
-    Some(Duration::from_secs(target_unix_secs.saturating_sub(now_unix_secs)))
+    Some(Duration::from_secs(
+        target_unix_secs.saturating_sub(now_unix_secs),
+    ))
 }
 
 fn parse_imf_fixdate(raw: &str) -> Option<u64> {
@@ -348,7 +355,10 @@ pub fn jittered_backoff_for_attempt(
         return exp;
     }
 
-    let mut state = seed ^ (u64::from(attempt).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let mut state = seed
+        ^ (u64::from(attempt)
+            .wrapping_add(1)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let mixed = u128::from(splitmix64(&mut state));
     let jitter_nanos = mixed % (span_nanos + 1);
     let total_nanos = half_nanos + jitter_nanos;
@@ -462,17 +472,17 @@ mod tests {
         let obs4 = monitor.observe(fp4.clone(), CacheUsage::default(), Duration::from_secs(305));
         assert_eq!(obs4.classification, CacheClassification::TtlExpired);
 
-        let fp5 = RequestFingerprints::from_parts("claude-3-7", "sys-v2", "tools-v2", "msg-1+2+3+4");
+        let fp5 =
+            RequestFingerprints::from_parts("claude-3-7", "sys-v2", "tools-v2", "msg-1+2+3+4");
         let obs5 = monitor.observe(fp5.clone(), CacheUsage::default(), Duration::from_secs(8));
-        assert_eq!(obs5.classification, CacheClassification::UnexpectedCacheBreak);
+        assert_eq!(
+            obs5.classification,
+            CacheClassification::UnexpectedCacheBreak
+        );
 
         let fp6 = RequestFingerprints::from_parts("claude-3-7", "sys-v2", "tools-v2", "compacted");
-        let obs6 = monitor.observe_with_rewrite(
-            fp6,
-            CacheUsage::default(),
-            Duration::from_secs(5),
-            true,
-        );
+        let obs6 =
+            monitor.observe_with_rewrite(fp6, CacheUsage::default(), Duration::from_secs(5), true);
         assert_eq!(
             obs6.classification,
             CacheClassification::ExpectedInvalidation {
@@ -489,7 +499,10 @@ mod tests {
 
     #[test]
     fn parse_retry_after_handles_seconds_floats_and_imf_fixdate() {
-        assert_eq!(parse_retry_after_at("5", 1000), Some(Duration::from_secs(5)));
+        assert_eq!(
+            parse_retry_after_at("5", 1000),
+            Some(Duration::from_secs(5))
+        );
         assert_eq!(parse_retry_after_at(" 0 ", 1000), Some(Duration::ZERO));
         assert_eq!(
             parse_retry_after_at("1.5", 1000),

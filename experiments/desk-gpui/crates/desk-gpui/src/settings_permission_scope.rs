@@ -2691,6 +2691,9 @@ mod tests {
             supports_effort: false,
             discovery_status: None,
             discovery_error: None,
+            discovery_failure_kind: None,
+            omitted_model_count: 0,
+            omitted_model_reasons: Vec::new(),
             models: Vec::new(),
             dropped_models: Default::default(),
         }]

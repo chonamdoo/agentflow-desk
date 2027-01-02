@@ -133,9 +133,8 @@ impl WorkflowStepKind {
             Self::Code => json!({
                 "kind": "code",
                 "stepName": step_name,
-                "command": "jq",
-                "args": ["."],
-                "scratchSubdir": "scratch",
+                "command": "links.check",
+                "sourceStateKey": "input",
                 "outputKey": format!("code_{ordinal}"),
             }),
             Self::Ai => json!({
@@ -282,14 +281,17 @@ pub struct WorkflowDryRunResponse {
     pub would_require_approval: Vec<WorkflowPlannedStep>,
 }
 
-/// Workflow execution record returned by `GET /api/bots/workflows` and run endpoints.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowRunRecord {
     pub workflow_run_id: String,
     pub workflow_id: String,
     #[serde(default)]
+    pub run_number: Option<u64>,
+    #[serde(default)]
     pub definition_version: u32,
+    #[serde(default)]
+    pub definition_sha256: Option<String>,
     #[serde(default)]
     pub bot_id: String,
     #[serde(default, deserialize_with = "null_as_default")]
@@ -306,13 +308,50 @@ pub struct WorkflowRunRecord {
     pub updated_at: i64,
 }
 
-/// Individual step execution trace entry from `GET /api/bots/workflows/:runId/steps`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowRunSnapshotNode {
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default)]
+    pub step_index: usize,
+    #[serde(default)]
+    pub step_name: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub output_key: Option<String>,
+    #[serde(default)]
+    pub branch_count: usize,
+    #[serde(default)]
+    pub display_state: String,
+    #[serde(default)]
+    pub then_next_index: Option<usize>,
+    #[serde(default)]
+    pub else_next_index: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowRunSnapshot {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub definition_sha256: String,
+    #[serde(default)]
+    pub behavior_sha256: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub nodes: Vec<WorkflowRunSnapshotNode>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowStepExecutionRecord {
     #[serde(default, deserialize_with = "null_as_default")]
     pub workflow_run_id: String,
     pub step_index: usize,
+    #[serde(default)]
+    pub node_id: Option<String>,
     #[serde(default)]
     pub attempt: u32,
     #[serde(default, deserialize_with = "null_as_default")]
@@ -321,6 +360,10 @@ pub struct WorkflowStepExecutionRecord {
     pub kind: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub status: String,
+    #[serde(default)]
+    pub display_state: Option<String>,
+    #[serde(default)]
+    pub reason_code: Option<String>,
     #[serde(default)]
     pub output_key: Option<String>,
     #[serde(default)]
@@ -360,15 +403,357 @@ pub struct WorkflowHandoffRecord {
     pub result: Option<Value>,
 }
 
-/// Response returned by `GET /api/bots/workflows/:runId/steps`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowRunStepsResponse {
     pub workflow_run: WorkflowRunRecord,
+    #[serde(default)]
+    pub snapshot: Option<WorkflowRunSnapshot>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub steps: Vec<WorkflowStepExecutionRecord>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub handoffs: Vec<WorkflowHandoffRecord>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowTrialToolEntry {
+    pub tool_id: String,
+    #[serde(default)]
+    pub action_class: Option<String>,
+    #[serde(default)]
+    pub decision: String,
+    #[serde(default)]
+    pub trial_mode: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowTrialToolCatalog {
+    #[serde(default)]
+    pub schema: u32,
+    #[serde(default)]
+    pub catalog_version: u32,
+    #[serde(default)]
+    pub bot_id: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub trigger_profile: String,
+    #[serde(default)]
+    pub policy_epoch: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub tools: Vec<WorkflowTrialToolEntry>,
+    #[serde(default)]
+    pub tools_sha256: String,
+    #[serde(default)]
+    pub requires_holdout: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowTrialReceiptEvidence {
+    #[serde(default)]
+    pub real: u32,
+    #[serde(default)]
+    pub overlay: u32,
+    #[serde(default)]
+    pub assumed: u32,
+    #[serde(default)]
+    pub simulated: u32,
+    #[serde(default)]
+    pub not_reached: u32,
+    #[serde(default)]
+    pub taint: u32,
+    #[serde(default)]
+    pub authority_ceiling: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowTrialReceipt {
+    #[serde(default)]
+    pub receipt_id: String,
+    #[serde(default)]
+    pub trial_id: String,
+    #[serde(default)]
+    pub bot_id: String,
+    #[serde(default)]
+    pub workflow_id: Option<String>,
+    #[serde(default)]
+    pub verdict: String,
+    #[serde(default)]
+    pub behavior_sha256: String,
+    #[serde(default)]
+    pub locked_spec_sha256: String,
+    #[serde(default)]
+    pub tools_sha256: String,
+    #[serde(default)]
+    pub policy_epoch: u64,
+    #[serde(default)]
+    pub generation: u64,
+    #[serde(default)]
+    pub trigger_profile: Option<String>,
+    #[serde(default)]
+    pub evidence: Option<WorkflowTrialReceiptEvidence>,
+    #[serde(default)]
+    pub input_coverage: Option<String>,
+    #[serde(default)]
+    pub model_calls: Option<u32>,
+    #[serde(default)]
+    pub receipt_sha256: String,
+    #[serde(default)]
+    pub issued_at: i64,
+    #[serde(default)]
+    pub adoption_expires_at: i64,
+    #[serde(default)]
+    pub badge_expires_at: i64,
+    #[serde(default)]
+    pub consumed: bool,
+    #[serde(default)]
+    pub adoption_expired: bool,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub is_run_done_truth: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowTrialStep {
+    #[serde(default)]
+    pub attempt: u32,
+    #[serde(default)]
+    pub input_role: String,
+    #[serde(default)]
+    pub index: usize,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub evidence: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub input_sha256: String,
+    #[serde(default)]
+    pub output: Option<Value>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub started_at: i64,
+    #[serde(default)]
+    pub ended_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowTrialEffect {
+    #[serde(default)]
+    pub attempt: u32,
+    #[serde(default)]
+    pub input_role: String,
+    #[serde(default)]
+    pub step_index: usize,
+    #[serde(default)]
+    pub effect_index: usize,
+    #[serde(default)]
+    pub generation: u64,
+    #[serde(default)]
+    pub effect_kind: String,
+    #[serde(default)]
+    pub disposition: String,
+    #[serde(default)]
+    pub target_label: String,
+    #[serde(default)]
+    pub payload_sha256: String,
+    #[serde(default)]
+    pub payload_bytes: usize,
+    #[serde(default)]
+    pub dispatchable: bool,
+    #[serde(default)]
+    pub captured_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowTrialUsage {
+    #[serde(default)]
+    pub model_calls: u32,
+    #[serde(default)]
+    pub tokens: Option<u64>,
+    #[serde(default)]
+    pub elapsed_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowTrialRecord {
+    pub trial_id: String,
+    pub bot_id: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub request_id: String,
+    #[serde(default)]
+    pub source_workflow_id: Option<String>,
+    #[serde(default)]
+    pub source_expected_version: Option<u32>,
+    #[serde(default)]
+    pub source_expected_sha256: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub reason_code: Option<String>,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub generation: u64,
+    #[serde(default)]
+    pub attempt: u32,
+    #[serde(default)]
+    pub trigger_profile: String,
+    #[serde(default)]
+    pub policy_epoch: u64,
+    #[serde(default)]
+    pub tools_sha256: String,
+    #[serde(default)]
+    pub locked_spec_sha256: Option<String>,
+    #[serde(default)]
+    pub usage: WorkflowTrialUsage,
+    #[serde(default)]
+    pub deadline_at: Option<i64>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub steps: Vec<WorkflowTrialStep>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub effects: Vec<WorkflowTrialEffect>,
+    #[serde(default)]
+    pub verified_trial_receipt: Option<WorkflowTrialReceipt>,
+    #[serde(default)]
+    pub next_action: String,
+    #[serde(default)]
+    pub is_run_done_truth: bool,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowTrialUpdatedPayload {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub bot_id: String,
+    pub trial_id: String,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub attempt: Option<u32>,
+    #[serde(default)]
+    pub step_index: Option<usize>,
+    #[serde(default)]
+    pub step_state: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkflowTrialSource {
+    Workflow {
+        #[serde(rename = "workflowId")]
+        workflow_id: String,
+        #[serde(rename = "expectedSha256", skip_serializing_if = "Option::is_none")]
+        expected_sha256: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        definition: Option<Value>,
+    },
+    Definition {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        trigger: Option<WorkflowTriggerSpec>,
+        #[serde(rename = "skillIds", default, skip_serializing_if = "Vec::is_empty")]
+        skill_ids: Vec<String>,
+        steps: Vec<Value>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateWorkflowTrialRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger_profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_immediately: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initial_state: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stubs: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locked_spec: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locked_spec_sha256: Option<String>,
+    pub source: WorkflowTrialSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmWorkflowTrialRequest {
+    pub expected_revision: u64,
+    pub locked_spec_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initial_state: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stubs: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdoptWorkflowTrialRequest {
+    pub expected_revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowTrialAdoptResponse {
+    pub workflow: Value,
+    pub receipt: WorkflowTrialReceipt,
+    pub trial_id: String,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowTrialDeleteResponse {
+    #[serde(default)]
+    pub deleted: bool,
+    pub trial_id: String,
+    pub bot_id: String,
+}
+
+#[derive(Deserialize)]
+struct WorkflowTrialDetailEnvelope {
+    trial: WorkflowTrialRecord,
 }
 
 #[derive(Deserialize)]
@@ -565,6 +950,102 @@ impl DeskClient {
             DeskError::Protocol("workflowRun missing from handoff response".to_string())
         })
     }
+
+    pub async fn get_workflow_trial_tools(
+        &self,
+        bot_id: &str,
+        trigger_profile: &str,
+    ) -> Result<WorkflowTrialToolCatalog, DeskError> {
+        let mut url = self.bot_scoped_url(bot_id, Some("workflow-trials/tools"))?;
+        let profile = trigger_profile.trim();
+        url.query_pairs_mut().append_pair(
+            "triggerProfile",
+            if profile.is_empty() {
+                "manual"
+            } else {
+                profile
+            },
+        );
+        self.bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await
+    }
+
+    pub async fn create_workflow_trial(
+        &self,
+        bot_id: &str,
+        req: &CreateWorkflowTrialRequest,
+    ) -> Result<WorkflowTrialRecord, DeskError> {
+        let url = self.bot_scoped_url(bot_id, Some("workflow-trials"))?;
+        let envelope: WorkflowTrialDetailEnvelope =
+            self.bots_send_json(Method::POST, url, Some(req)).await?;
+        Ok(envelope.trial)
+    }
+
+    pub async fn get_workflow_trial(
+        &self,
+        bot_id: &str,
+        trial_id: &str,
+    ) -> Result<WorkflowTrialRecord, DeskError> {
+        let encoded_trial = encode_workflow_segment(trial_id, "trial_id")?;
+        let tail = format!("workflow-trials/{encoded_trial}");
+        let url = self.bot_scoped_url(bot_id, Some(&tail))?;
+        let envelope: WorkflowTrialDetailEnvelope = self
+            .bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await?;
+        Ok(envelope.trial)
+    }
+
+    pub async fn confirm_workflow_trial(
+        &self,
+        bot_id: &str,
+        trial_id: &str,
+        req: &ConfirmWorkflowTrialRequest,
+    ) -> Result<WorkflowTrialRecord, DeskError> {
+        let encoded_trial = encode_workflow_segment(trial_id, "trial_id")?;
+        let tail = format!("workflow-trials/{encoded_trial}/confirm");
+        let url = self.bot_scoped_url(bot_id, Some(&tail))?;
+        let envelope: WorkflowTrialDetailEnvelope =
+            self.bots_send_json(Method::POST, url, Some(req)).await?;
+        Ok(envelope.trial)
+    }
+
+    pub async fn cancel_workflow_trial(
+        &self,
+        bot_id: &str,
+        trial_id: &str,
+    ) -> Result<WorkflowTrialRecord, DeskError> {
+        let encoded_trial = encode_workflow_segment(trial_id, "trial_id")?;
+        let tail = format!("workflow-trials/{encoded_trial}/cancel");
+        let url = self.bot_scoped_url(bot_id, Some(&tail))?;
+        let envelope: WorkflowTrialDetailEnvelope = self
+            .bots_send_json(Method::POST, url, Option::<&()>::None)
+            .await?;
+        Ok(envelope.trial)
+    }
+
+    pub async fn adopt_workflow_trial(
+        &self,
+        bot_id: &str,
+        trial_id: &str,
+        req: &AdoptWorkflowTrialRequest,
+    ) -> Result<WorkflowTrialAdoptResponse, DeskError> {
+        let encoded_trial = encode_workflow_segment(trial_id, "trial_id")?;
+        let tail = format!("workflow-trials/{encoded_trial}/adopt");
+        let url = self.bot_scoped_url(bot_id, Some(&tail))?;
+        self.bots_send_json(Method::POST, url, Some(req)).await
+    }
+
+    pub async fn delete_workflow_trial(
+        &self,
+        bot_id: &str,
+        trial_id: &str,
+    ) -> Result<WorkflowTrialDeleteResponse, DeskError> {
+        let encoded_trial = encode_workflow_segment(trial_id, "trial_id")?;
+        let tail = format!("workflow-trials/{encoded_trial}");
+        let url = self.bot_scoped_url(bot_id, Some(&tail))?;
+        self.bots_send_json(Method::DELETE, url, Option::<&()>::None)
+            .await
+    }
 }
 
 fn encode_workflow_segment(segment: &str, label: &str) -> Result<String, DeskError> {
@@ -657,6 +1138,54 @@ mod tests {
         assert_eq!(value["steps"][1]["kind"], "ask_owner");
         assert_eq!(value["steps"][2]["kind"], "delegate_af");
         assert_eq!(value["steps"][2]["approvalLabel"], "run.done 완료 검증");
+
+        let code_step = WorkflowStepKind::Code.default_step_json(0);
+        assert_eq!(code_step["command"], "links.check");
+        assert_eq!(code_step["sourceStateKey"], "input");
+        assert_eq!(code_step["outputKey"], "code_1");
+        assert!(code_step.get("args").is_none());
+        assert!(code_step.get("scratchSubdir").is_none());
+
+        let replay: WorkflowRunStepsResponse = serde_json::from_value(json!({
+            "workflowRun": {
+                "workflowRunId": "run-1",
+                "workflowId": "wf-1",
+                "runNumber": 7,
+                "definitionVersion": 3,
+                "status": "WAITING_HANDOFF"
+            },
+            "snapshot": {
+                "version": 3,
+                "definitionSha256": "a".repeat(64),
+                "behaviorSha256": "b".repeat(64),
+                "nodes": [
+                    {
+                        "nodeId": "n0",
+                        "stepIndex": 0,
+                        "stepName": "code_1",
+                        "kind": "code",
+                        "branchCount": 0,
+                        "displayState": "succeeded"
+                    },
+                    {
+                        "nodeId": "n1",
+                        "stepIndex": 1,
+                        "stepName": "owner_2",
+                        "kind": "ask_owner",
+                        "branchCount": 0,
+                        "displayState": "awaiting_approval"
+                    }
+                ]
+            },
+            "steps": [],
+            "handoffs": []
+        }))
+        .expect("replay steps");
+        assert_eq!(replay.workflow_run.run_number, Some(7));
+        assert_eq!(replay.workflow_run.definition_version, 3);
+        let snap = replay.snapshot.expect("snapshot");
+        assert_eq!(snap.nodes.len(), 2);
+        assert_eq!(snap.nodes[1].display_state, "awaiting_approval");
     }
 
     #[test]

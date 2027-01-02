@@ -169,7 +169,7 @@ pub fn render_bot_slash_skill_popup(
                     .py(px(space::S0_5U))
                     .rounded(px(radius::SM))
                     .bg(bg)
-                    .border_1()
+                    .border(px(crate::theme::border::HAIRLINE))
                     .border_color(border)
                     .text_size(px(type_scale::XS3))
                     .font_weight(FontWeight::SEMIBOLD)

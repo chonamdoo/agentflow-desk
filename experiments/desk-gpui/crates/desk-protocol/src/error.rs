@@ -106,7 +106,7 @@ impl DeskError {
             .ok()
             .and_then(|body| {
                 body.get("error")
-                    .and_then(|e| e.get("code"))
+                    .and_then(|e| e.get("code").or_else(|| e.as_str().map(|_| e)))
                     .or_else(|| body.get("code"))
                     .and_then(serde_json::Value::as_str)
                     .map(ToString::to_string)
@@ -174,6 +174,14 @@ impl DeskError {
 
     pub fn is_forbidden(&self) -> bool {
         matches!(self, Self::HttpStatus { status: 403, .. })
+    }
+
+    pub fn is_empty_plan_approval(&self) -> bool {
+        matches!(self, Self::HttpStatus { status: 400, .. })
+            && self
+                .api_error_code()
+                .as_deref()
+                .is_some_and(|c| c == "empty_plan_approval")
     }
 
     pub fn is_invalid_question_answer(&self) -> bool {

@@ -19,6 +19,7 @@ use crate::ui_components::nara::{
 
 const PARTS_SOURCES: &[&str] = &[
     "desk-ui-kit/src/nara/mod.rs",
+    "desk-ui-kit/src/nara/closed_slots.rs",
     "desk-ui-kit/src/nara/shell_parts.rs",
     "desk-ui-kit/src/nara/chat_parts.rs",
     "desk-ui-kit/src/nara/work_parts.rs",
