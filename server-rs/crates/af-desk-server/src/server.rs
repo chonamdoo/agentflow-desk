@@ -563,6 +563,7 @@ impl ServerState {
                 );
                 if config.legacy_upstream.is_none() {
                     opened.start_personal_drafts();
+                    opened.recover_pm_coordination_on_restart()?;
                     if crate::capability::pm_work_tasks_enabled_for_data_dir(Some(dir)) {
                         opened.recover_pm_work_tasks_on_restart()?;
                     } else {

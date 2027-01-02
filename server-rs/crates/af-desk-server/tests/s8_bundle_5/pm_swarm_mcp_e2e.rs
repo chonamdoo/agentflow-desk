@@ -269,9 +269,18 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": provider
 
 const FAKE_AF_SCRIPT: &str = r#"#!/bin/sh
 set -eu
-root="$(cd "$(dirname "$0")" && pwd)"
+root="${0%/*}"
 cmd="${1:-}"
 case "$cmd" in
+  scope)
+    [ "$2" = exec ] || exit 2
+    while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
+    shift
+    case "$1" in
+      "$root/bin/claude"|"$root/bin/codex"|"$root/bin/agy"|"$root/bin/synthetic-cli") exec "$@" ;;
+      *) exit 2 ;;
+    esac
+    ;;
   host)
     if [ "${AGENT_FLOW_STATE_ROOT:-}" = "$root/pm-start" ] && [ ! -f "$root/logs/host-go" ]; then
       : > "$root/logs/host-ready"
@@ -1649,6 +1658,126 @@ async fn estop_set_mid_turn_refuses_start_session_with_zero_af_starts() {
     assert!(fx.af_start_lines().is_empty(), "{:?}", fx.af_start_lines());
     let slices = db.list_pm_swarm_slices(&seeded.project_id).expect("slices");
     assert!(slices.iter().all(|s| s.af_run_id.is_none()), "{slices:?}");
+}
+
+#[cfg(feature = "synthetic-provider")]
+#[tokio::test]
+async fn synthetic_pm_runs_directly_without_delegation_tools() {
+    let fx = Fx::start("direct", &[]).await;
+    let provider = af_desk_server::providers::SupportedProvider::Synthetic;
+    write_exec(
+        &fx.sub("bin").join("synthetic-cli"),
+        &RECORDING_PROVIDER.replace("__PY__", python3_path()),
+    );
+    let seeded = fx.seed_provider(provider.id()).await;
+    let (st, out) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{}/messages", seeded.pm_session),
+            Some(json!({"text": "inspect this project"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    let detail = fx.wait_idle(&seeded.pm_session, 2).await;
+    assert_eq!(detail["turns"][1]["status"], "completed", "{detail}");
+    let records = fx.records();
+    assert_eq!(records.len(), 1);
+    assert!(
+        records[0]["argv"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("--no-tools"))
+    );
+    assert_eq!(records[0]["servers"], json!([]));
+    assert!(fx.af_start_lines().is_empty());
+    let claim = fx
+        .db()
+        .get_pm_coordination_claim(&seeded.project_id, out["turnId"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(claim.status.is_terminal());
+    assert_eq!((claim.active_children, claim.dispatched_count), (0, 0));
+}
+
+#[tokio::test]
+async fn cancelled_native_coordination_never_replays_as_a_host_start() {
+    use af_protocol::pm_delegation::{
+        PmCancelScope, PmDelegationReason, PmExecutionMode, PmObservability,
+    };
+    let fx = Fx::start("coord", &[]).await;
+    let seeded = fx.seed().await;
+    let db = fx.db();
+    fx.set_scenario("queued");
+    let path = format!("/api/sessions/{}/messages", seeded.pm_session);
+    let (st, first) = fx
+        .api(Method::POST, &path, Some(json!({"text":"first"})))
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    fx.wait_signal_file(
+        TurnTarget::turn_id(
+            &seeded.pm_session,
+            first["turnId"].as_str().unwrap(),
+            "first",
+        ),
+        "queued",
+        "first turn running",
+        &fx.sub("logs").join("ready"),
+    )
+    .await;
+    let (st, queued) = fx
+        .api(Method::POST, &path, Some(json!({"text":"start a worker"})))
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let id = queued["turnId"].as_str().unwrap();
+    db.claim_pm_coordination(af_desk_db::ClaimPmCoordinationInput {
+        project_id: seeded.project_id.clone(),
+        user_turn_id: id.to_owned(),
+        pm_session_id: seeded.pm_session.clone(),
+        execution_generation: 1,
+        execution_mode: PmExecutionMode::NativeExclusive,
+        reason: PmDelegationReason::NativeVerified,
+        observability: PmObservability::Observable,
+        cancel_scope: PmCancelScope::TurnOnly,
+        binding_digest: "a".repeat(64),
+        authorized_estop_epoch: db.get_estop_epoch().unwrap(),
+        max_children: 1,
+        host_harness_disabled: false,
+    })
+    .unwrap();
+    let cancelled = db
+        .request_pm_coordination_cancel(&seeded.project_id, id, &seeded.pm_session, 1)
+        .unwrap();
+    assert_eq!(cancelled.status, af_desk_db::PmCoordinationStatus::Aborted);
+    fs::write(fx.sub("logs").join("go"), "1").unwrap();
+    let detail = fx.wait_idle(&seeded.pm_session, 3).await;
+    assert!(fx.af_start_lines().is_empty(), "{:?}", fx.af_start_lines());
+    assert_eq!(
+        turn_failure_code(
+            &detail,
+            TurnTarget::turn_id(&seeded.pm_session, id, "start a worker")
+        )
+        .as_deref(),
+        Some("coordinator_already_claimed")
+    );
+    assert_eq!(fx.records().len(), 1);
+    let record = fx.pm_turn(&seeded, "queued", "start a fresh worker").await;
+    assert_ok_envelope(
+        pm_entry(&record, "start_queued"),
+        "afdesk.pm-start-session/1",
+    );
+    assert_eq!(fx.af_start_lines().len(), 1);
+    assert_eq!(
+        db.get_pm_coordination_claim(&seeded.project_id, id)
+            .unwrap()
+            .unwrap(),
+        cancelled
+    );
+    assert!(
+        db.list_pm_coordination_claims_for_session(&seeded.pm_session)
+            .unwrap()
+            .iter()
+            .all(|c| c.status.is_terminal() && c.active_children == 0 && c.dispatched_count == 0)
+    );
 }
 
 #[tokio::test]

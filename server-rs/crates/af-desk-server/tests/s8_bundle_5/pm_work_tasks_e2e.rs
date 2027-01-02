@@ -2352,6 +2352,13 @@ async fn one_team_count_reaches_the_list_the_summary_and_the_notice_even_without
         "steps": [
             { "emit": recorded[..both_started] },
             { "hold": "started" },
+            { "server": "afdesk_pm", "tool": "start_session", "arguments": {
+                "requestId": "native-conflict", "provider": "claude", "model": "claude-sonnet-4-5",
+                "ownedPaths": ["src/a.rs"], "prompt": "implement the change"
+            }},
+            { "server": "afdesk_pm", "tool": "plan_slices", "arguments": {
+                "slices": [slice("duplicate", "claude", json!({"completion":"human_approval"}))]
+            }},
             { "emit": recorded[both_started..red_done] },
             { "emit": [late_red] },
             { "hold": "red" },
@@ -2371,6 +2378,21 @@ async fn one_team_count_reaches_the_list_the_summary_and_the_notice_even_without
     assert_eq!(working["pm"]["team"]["limitTokens"], 1_000_000, "{working}");
     fx.release("started");
     fx.held("red").await;
+    let observed = fx.turn_matching("둘로 나눠 세어 줘", false).await;
+    for index in [0, 1] {
+        assert_eq!(
+            observed["results"][index]["result"]["structuredContent"]["error"]["code"],
+            "team_still_working",
+            "{observed}"
+        );
+    }
+    assert!(fx.af_calls("start").is_empty());
+    assert!(
+        fx.db()
+            .list_pm_swarm_slices(&desk.project_id)
+            .unwrap()
+            .is_empty()
+    );
     fx.until(&desk, "a finished teammate stays finished", |view| {
         view["pm"]["children"] == counts(1, 1)
     })
@@ -4430,7 +4452,12 @@ async fn running_check(label: &str) -> (Fx, Desk, Value) {
     fx.turn_on().await;
     let desk = fx.project("alpha").await;
     fx.run_plan(&desk, a_run_and_a_draft()).await;
-    let started = fx.until_status(&desk, &[("app", "running", None)]).await;
+    let started = fx
+        .until(&desk, "app running with runId", |view| {
+            let app = task(view, "app");
+            app["status"] == "running" && app["runId"] == "run-1"
+        })
+        .await;
     let app = task(&started, "app");
     fx.board(
         &desk,
@@ -5534,6 +5561,21 @@ async fn a_person_resumes_a_team_that_is_still_stopping() {
     );
     assert_eq!(first.iter().map(|row| row.1).sum::<i64>(), 1_050_000);
     assert!(next[0].2.is_some() && next[0].2 != first[0].2, "{next:?}");
+    let claims = fx
+        .db()
+        .list_pm_coordination_claims_for_session(&desk.pm)
+        .unwrap();
+    assert_eq!(claims.len(), 2, "{claims:?}");
+    assert_eq!(
+        claims
+            .iter()
+            .filter(|claim| resumed["turnId"] == claim.user_turn_id)
+            .count(),
+        1
+    );
+    assert!(claims.iter().all(|claim| claim.status.is_terminal()
+        && claim.active_children == 0
+        && claim.dispatched_count == 0));
     fx.release("lead");
 }
 
@@ -6130,9 +6172,83 @@ async fn after_a_restart_only_the_task_that_was_running_goes_on() {
     let stopped = task(&fx.tasks(&desk).await, "stopped");
     fx.ok(Method::POST, &desk.action(&stopped, "pause"), None)
         .await;
+    use af_desk_db::{PmCoordinationSettleOutcome, PmCoordinationStatus};
+    use af_protocol::pm_delegation::{
+        PmCancelScope, PmDelegationReason, PmExecutionMode, PmObservability,
+    };
+
+    let epoch = fx.db().get_estop_epoch().unwrap();
+    let pending = af_desk_db::ClaimPmCoordinationInput {
+        project_id: desk.project_id.clone(),
+        user_turn_id: "prior-turn".into(),
+        pm_session_id: desk.pm.clone(),
+        execution_generation: 1,
+        execution_mode: PmExecutionMode::NativeExclusive,
+        reason: PmDelegationReason::NativeVerified,
+        observability: PmObservability::Observable,
+        cancel_scope: PmCancelScope::TurnOnly,
+        binding_digest: "b".repeat(64),
+        authorized_estop_epoch: epoch,
+        max_children: 1,
+        host_harness_disabled: false,
+    };
+    fx.db().claim_pm_coordination(pending.clone()).unwrap();
+    fx.db()
+        .mark_pm_coordination_dispatched(af_desk_db::DispatchPmCoordinationInput {
+            project_id: desk.project_id.clone(),
+            user_turn_id: pending.user_turn_id.clone(),
+            pm_session_id: desk.pm.clone(),
+            execution_generation: 1,
+            binding_digest: pending.binding_digest.clone(),
+            expected_estop_epoch: epoch,
+            request_id: "prior-request".into(),
+            requested_children: 1,
+            host_harness_disabled: false,
+        })
+        .unwrap();
+    let requested = fx
+        .db()
+        .request_pm_coordination_cancel(&desk.project_id, &pending.user_turn_id, &desk.pm, 1)
+        .unwrap();
+    assert_eq!(
+        (requested.status, requested.active_children),
+        (PmCoordinationStatus::CancelRequested, 1)
+    );
     let before = fx.turns().len();
     fx.rule("automatic notice from the server", json!([]));
     fx.restart().await;
+    let recovered = fx
+        .db()
+        .get_pm_coordination_claim(&desk.project_id, &pending.user_turn_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            recovered.status,
+            recovered.dispatched_count,
+            recovered.active_children
+        ),
+        (PmCoordinationStatus::Unknown, 1, 1)
+    );
+    let late = fx
+        .db()
+        .settle_pm_coordination(af_desk_db::SettlePmCoordinationInput {
+            project_id: desk.project_id.clone(),
+            user_turn_id: pending.user_turn_id,
+            pm_session_id: desk.pm.clone(),
+            execution_generation: 1,
+            binding_digest: pending.binding_digest,
+            outcome: PmCoordinationSettleOutcome::Completed,
+            remaining_children: 0,
+            detail: None,
+        });
+    assert!(matches!(
+        late,
+        Err(af_desk_db::DbError::Conflict {
+            code: "coordination_already_settled",
+            ..
+        })
+    ));
     fx.until_status(
         &desk,
         &[

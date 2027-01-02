@@ -1,6 +1,5 @@
 pub use af_desk_db_sessions::pm_swarm::coordination::*;
 
-#[cfg(any(test, feature = "test-support"))]
 mod ops {
     use crate::migrate::DeskDb;
     use af_desk_db_core::DbError;

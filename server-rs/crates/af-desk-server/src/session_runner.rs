@@ -1840,6 +1840,144 @@ fn is_pm_or_orchestrator_role(role: &str) -> bool {
     )
 }
 
+fn reserve_pm_turn(
+    db: &DeskDb,
+    session: &SessionRecord,
+    turn_id: &str,
+    wake: Option<&crate::turn_wake::TurnWake>,
+    autonomy: af_protocol::policy::AutonomyInput,
+    epoch: i64,
+    model: Option<&str>,
+) -> Result<(), DbError> {
+    use crate::turn_wake::{RoleTarget, WakeProvenance};
+    use af_policy::pm_delegation_policy::{
+        PmCallerTier, PmCancelScopePolicy, PmDelegationPolicyInput, PmDelegationReasonPolicy,
+        PmExecutionModePolicy, PmOrchestrationCapability, PmSessionRole, PmTurnOrigin,
+        evaluate_pm_delegation_policy,
+    };
+    use af_protocol::pm_delegation::{
+        PmCancelScope, PmDelegationReason, PmExecutionMode, PmObservability,
+    };
+    use af_protocol::policy::{AutonomyLevel, ElevationGrant};
+
+    let project_id = session.project_id.as_deref().ok_or(DbError::Conflict {
+        code: "project_required",
+        message: "PM coordination requires a project".into(),
+    })?;
+    let (role, parent, generation, origin, key) = if session.role.trim().eq_ignore_ascii_case("pm")
+    {
+        let origin = match wake.map(|w| w.grant.provenance()) {
+            Some(WakeProvenance::User) => PmTurnOrigin::User,
+            Some(WakeProvenance::Relay) => PmTurnOrigin::SharedTurn,
+            Some(_) => PmTurnOrigin::Ledger,
+            None => PmTurnOrigin::Unknown,
+        };
+        (
+            PmSessionRole::ProjectPm,
+            session.id.clone(),
+            1,
+            origin,
+            wake.map_or(turn_id, |w| w.user_turn_id.as_str()),
+        )
+    } else {
+        let task = db
+            .pm_work_task_for_session(&session.id)?
+            .filter(|task| {
+                task.plan_approved
+                    && task.slice.project_id == project_id
+                    && task.slice.authorized_estop_epoch == epoch
+            })
+            .ok_or(DbError::Conflict {
+                code: "work_task_changed",
+                message: "Work task is no longer assigned".into(),
+            })?;
+        (
+            PmSessionRole::Worker,
+            task.parent_session_id,
+            i64::from(task.attempt).max(1),
+            PmTurnOrigin::Worker,
+            turn_id,
+        )
+    };
+    let binding_valid = wake.is_none_or(|w| {
+        w.grant.target() == &RoleTarget::Pm(project_id.to_owned()) && w.grant.estop_epoch() == epoch
+    });
+    let decision = evaluate_pm_delegation_policy(&PmDelegationPolicyInput {
+        role,
+        origin,
+        caller_tier: match autonomy.grant {
+            ElevationGrant::Owner => PmCallerTier::LocalOwner,
+            ElevationGrant::MobileStandard => PmCallerTier::MobileStandard,
+            ElevationGrant::BotOrSessionToken => PmCallerTier::BotOrRoleSession,
+            _ => PmCallerTier::Unknown,
+        },
+        caller_project_allowed: binding_valid,
+        turn_cancelled: false,
+        policy_allowed: binding_valid,
+        budget_available: !db.is_turn_team_spent(&session.id, turn_id)?,
+        explicit_direct_only: true,
+        capability_enabled: false,
+        binding_valid,
+        human_approved: false,
+        host_harness_enabled: false,
+        host_cancel_scope: PmCancelScopePolicy::None,
+        capability: PmOrchestrationCapability::UNKNOWN_FAIL_CLOSED,
+        requested_child_autonomy: AutonomyLevel::ReadOnly,
+        parent_autonomy: autonomy.requested,
+        owner_cap: autonomy.owner_cap,
+        grant: autonomy.grant,
+    });
+    let blocked = || DbError::Conflict {
+        code: "coordinator_already_claimed",
+        message: "PM turn cannot start another coordinator".into(),
+    };
+    if !binding_valid
+        || !decision.satisfies_mutual_exclusion()
+        || decision.native_spawn_enabled
+        || decision.desk_spawn_enabled
+    {
+        return Err(blocked());
+    }
+    let execution_mode = match decision.execution_mode {
+        PmExecutionModePolicy::DirectOnly => PmExecutionMode::DirectOnly,
+        PmExecutionModePolicy::Denied => PmExecutionMode::Denied,
+        _ => return Err(blocked()),
+    };
+    let binding = json!([
+        session.id,
+        turn_id,
+        session.provider,
+        model,
+        session.account_id,
+        wake.and_then(|w| w.grant.binding_id())
+    ]);
+    let outcome = db.claim_pm_coordination(af_desk_db::ClaimPmCoordinationInput {
+        project_id: project_id.to_owned(),
+        user_turn_id: key.to_owned(),
+        pm_session_id: parent,
+        execution_generation: generation,
+        execution_mode,
+        reason: match decision.reason {
+            PmDelegationReasonPolicy::BudgetUnavailable => PmDelegationReason::BudgetUnavailable,
+            PmDelegationReasonPolicy::ExplicitDirectOnly => PmDelegationReason::ExplicitDirectOnly,
+            _ => PmDelegationReason::PolicyDenied,
+        },
+        observability: PmObservability::Unknown,
+        cancel_scope: PmCancelScope::None,
+        binding_digest: af_redact::sha256_hex(binding.to_string().as_bytes()),
+        authorized_estop_epoch: epoch,
+        max_children: decision.max_children,
+        host_harness_disabled: true,
+    })?;
+    if matches!(
+        outcome,
+        af_desk_db::PmCoordinationClaimOutcome::AlreadyClaimed(_)
+    ) {
+        return Err(blocked());
+    }
+    Ok(())
+}
+
 fn requires_pm_delegation_isolation_reseed(role: &str, provider: &str) -> bool {
     is_pm_or_orchestrator_role(role)
         && SupportedProvider::from_id(provider)
@@ -13175,6 +13313,50 @@ pub fn spawn_session_turn_holding_workspace(
         let effective_session_model =
             crate::policy_shadow::resolved_model_for_cli(&enforced_policy.resolved_model);
         let effective_autonomy = enforced_autonomy.as_str().to_string();
+        let approved_work =
+            crate::work_items::is_open_approved_pm_work_session(&db, &data_dir, &session.id).await;
+        if session.role.trim().eq_ignore_ascii_case("pm")
+            || session.purpose == af_desk_db::WORK_SESSION_PURPOSE
+        {
+            let record = session.clone();
+            let id = turn_id.clone();
+            let wake = turn_wake.clone();
+            let model = effective_session_model.clone();
+            if let Err(err) = run_db(&db, move |d| {
+                reserve_pm_turn(
+                    d,
+                    &record,
+                    &id,
+                    wake.as_ref(),
+                    session_autonomy_input,
+                    authorized_estop_epoch,
+                    model.as_deref(),
+                )
+            })
+            .await
+            {
+                let session_lock = state.session_lock(&session.id);
+                let _session_guard = session_lock.lock().await;
+                if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                    let code = match err {
+                        DbError::Conflict { code, .. } => code,
+                        _ => "pm_coordination_unavailable",
+                    };
+                    fail_turn_and_notify(
+                        &db,
+                        &realtime,
+                        &turn,
+                        code,
+                        "PM coordination unavailable",
+                        None,
+                        None,
+                    )
+                    .await;
+                    *drain = true;
+                }
+                return;
+            }
+        }
         let mut permission = ResolvedPermission::from_session_policy_with_input(
             &session,
             &session_autonomy_input,
@@ -13182,9 +13364,7 @@ pub fn spawn_session_turn_holding_workspace(
             enforced_ask,
         )
         .with_request_web_url(crate::chat_attachments::prompt_contains_http_url(&prompt))
-        .with_unattended_skill_catalog(
-            crate::work_items::is_open_approved_pm_work_session(&db, &data_dir, &session.id).await,
-        );
+        .with_unattended_skill_catalog(approved_work);
         if let Err(err) = crate::providers::ensure_provider_supports_permission(
             Some(&data_dir),
             provider,

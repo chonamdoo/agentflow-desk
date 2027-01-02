@@ -114,6 +114,21 @@ impl PmToolError {
     }
 }
 
+pub(super) fn require_host_dispatch(db: &DeskDb, session_id: &str) -> Result<(), DbError> {
+    use af_desk_db::session_team::{TeamScope, TeamState};
+    let reading = db.read_session_team(session_id, TeamScope::RecentTurns)?;
+    if matches!(
+        reading.team.state,
+        Some(TeamState::Running | TeamState::Stopping(_))
+    ) {
+        return Err(DbError::Conflict {
+            code: "team_still_working",
+            message: "The provider is already coordinating this turn".into(),
+        });
+    }
+    Ok(())
+}
+
 fn db_failure(err: DbError) -> PmToolError {
     match &err {
         DbError::Conflict { code, message }
@@ -1234,6 +1249,12 @@ impl PmShared {
     async fn run_tool(&self, name: &str, args: &Map<String, Value>) -> Result<Value, PmToolError> {
         if let Some(port) = &self.home {
             return home::call(self, port.as_ref(), name, args).await;
+        }
+        if matches!(name, PM_TOOL_START_SESSION | PM_TOOL_PLAN_SLICES) {
+            let session = self.turn.session_id.clone();
+            self.db(move |db| require_host_dispatch(db, &session))
+                .await?;
+            self.ensure_open()?;
         }
         match name {
             PM_TOOL_GET_PROJECT_STATUS => self.get_project_status(args).await,

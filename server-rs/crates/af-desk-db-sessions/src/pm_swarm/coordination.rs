@@ -19,7 +19,6 @@ str_enum!("snake_case" PmCoordinationStatus {
     Denied => "denied",
 });
 
-#[cfg(any(test, feature = "test-support"))]
 impl PmCoordinationStatus {
     pub const fn is_terminal(self) -> bool {
         matches!(
@@ -35,7 +34,6 @@ str_enum!("snake_case" PmCoordinationSettleOutcome {
     Unknown => "unknown",
 });
 
-#[cfg(any(test, feature = "test-support"))]
 impl PmCoordinationSettleOutcome {
     pub const fn into_status(self) -> PmCoordinationStatus {
         match self {
@@ -135,7 +133,6 @@ pub struct SettlePmCoordinationInput {
     pub detail: Option<String>,
 }
 
-#[cfg(any(test, feature = "test-support"))]
 mod ops {
     use af_desk_db_core::{DbError, estop_epoch_on_conn, is_estop_on_conn, now_iso};
     use af_protocol::pm_delegation::{

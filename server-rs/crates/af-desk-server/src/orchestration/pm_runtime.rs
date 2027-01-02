@@ -3271,7 +3271,11 @@ impl DeskPmBackend {
             .map(ToString::to_string);
         let pm_project_id = slice.project_id.clone();
         ensure_pm_turn_open(turn_closed)?;
+        let pm_turn_session = turn_closed.and(self.session_id.clone());
         let (effective_autonomy, shadow_project_paused) = run_db(&self.db, move |db| {
+            if let Some(session) = pm_turn_session {
+                super::pm_mcp::require_host_dispatch(db, &session)?;
+            }
             let project_paused = crate::policy_shadow::is_project_scope_paused(db, &pm_project_id);
             let outcome = match crate::policy_shadow::enforce_af_start_policy(
                 crate::policy_shadow::AfStartPolicyParams {
