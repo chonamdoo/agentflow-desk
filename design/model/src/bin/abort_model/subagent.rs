@@ -1,6 +1,8 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Adapter {
     ClaudeAgent,
+    AcpProbed,
+    AcpUnprobed,
     CodexSpawn,
     Agy,
     Other,
@@ -136,9 +138,9 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
         replayed: None,
     };
     let supported_adapter = match case.adapter {
-        Adapter::ClaudeAgent => true,
+        Adapter::ClaudeAgent | Adapter::AcpProbed => true,
         Adapter::CodexSpawn => fault == Fault::EnableCodex,
-        Adapter::Agy | Adapter::Other => fault == Fault::EnableUnsupported,
+        Adapter::AcpUnprobed | Adapter::Agy | Adapter::Other => fault == Fault::EnableUnsupported,
     };
     let mut active = true;
     let mut isolated = case.isolated;
@@ -323,7 +325,7 @@ fn failure(case: Case, result: &ResultState) -> Option<&'static str> {
     let can_stop = case.same_parent
         && case.isolated
         && case.writable
-        && case.adapter == Adapter::ClaudeAgent
+        && matches!(case.adapter, Adapter::ClaudeAgent | Adapter::AcpProbed)
         && case.change == Change::Stable;
     let running = matches!(
         case.reply,
@@ -391,7 +393,7 @@ fn failure(case: Case, result: &ResultState) -> Option<&'static str> {
 fn cases(mut check: impl FnMut(Case)) {
     use Adapter::*;
     use Change::*;
-    for adapter in [ClaudeAgent, CodexSpawn, Agy, Other] {
+    for adapter in [ClaudeAgent, AcpProbed, AcpUnprobed, CodexSpawn, Agy, Other] {
         for flags in 0..8 {
             for change in [
                 Stable,

@@ -198,7 +198,7 @@ estop_epoch 0으로 초기화                          상태       65  전이  
 live=0 복원 교체 크래시에서 라이브 DB까지 변경               상태      361  전이       614  반례: M4
 #5237 이행 변이 검출: 27 / 27
 
-개별 자식 멈춤 #1747  경로 25344  반례 0
+개별 자식 멈춤 #1747  경로 38016  반례 0
   StreamOnly -> unauthorized
   ParentBlind -> unauthorized
   StaleIdentity -> unauthorized
