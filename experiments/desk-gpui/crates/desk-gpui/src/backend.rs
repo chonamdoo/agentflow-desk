@@ -338,7 +338,6 @@ pub enum MetaRequestTarget {
 
 #[derive(Debug, Clone)]
 pub enum SessionScheduleMutationOutcome {
-    DraftCreated,
     Completed,
     RunAttempted(Option<desk_protocol::SessionScheduleRun>),
 }
@@ -606,6 +605,12 @@ pub enum BackendMsg {
     SwarmBatchRealtime(desk_protocol::SwarmBatchRealtimeEvent),
     WorkTasksRealtime(desk_protocol::WorkTasksRealtimeEvent),
     SessionSchedulesRealtime(desk_protocol::SessionSchedulesRealtimeEvent),
+    SessionScheduleDraftCreateFinished {
+        connection: u64,
+        session_id: String,
+        submit_gen: u64,
+        result: Result<(), SessionScheduleMutationError>,
+    },
     SessionScheduleMutationFinished {
         connection: u64,
         session_id: String,
@@ -1757,6 +1762,7 @@ pub enum BackendMsg {
         connection: u64,
         from_patch: bool,
         lang_seq: Option<u64>,
+        install_origin_recovery_seq: Option<u64>,
         factory_request: u64,
         self_improvement_request: u64,
         result: Result<Box<SettingsDocument>, String>,
@@ -2214,6 +2220,10 @@ impl BackendMsg {
                 ..
             }
             | Self::InstallOriginRecoveryConfirmed {
+                connection: generation,
+                ..
+            }
+            | Self::SessionScheduleDraftCreateFinished {
                 connection: generation,
                 ..
             }
@@ -8914,9 +8924,28 @@ impl BackendController {
 
     pub fn refresh_settings_document(&self) {
         let connection = self.connection_generation();
+        self.refresh_settings_document_scoped(connection, None);
+    }
+
+    pub fn refresh_settings_document_for_recovery(&self, connection: u64, recovery_seq: u64) {
+        self.refresh_settings_document_scoped(connection, Some(recovery_seq));
+    }
+
+    fn refresh_settings_document_scoped(&self, connection: u64, recovery_seq: Option<u64>) {
         let Some((client, factory_request, self_improvement_request, mut turn)) =
             self.ordered_settings_document_client(connection)
         else {
+            if let Some(seq) = recovery_seq {
+                let _ = self.ui_tx.try_send(BackendMsg::SettingsDocumentLoaded {
+                    connection,
+                    from_patch: false,
+                    lang_seq: None,
+                    install_origin_recovery_seq: Some(seq),
+                    factory_request: 0,
+                    self_improvement_request: 0,
+                    result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+                });
+            }
             return;
         };
         let tx = self.ui_tx.clone();
@@ -8932,6 +8961,7 @@ impl BackendController {
                     connection,
                     from_patch: false,
                     lang_seq: None,
+                    install_origin_recovery_seq: recovery_seq,
                     factory_request,
                     self_improvement_request,
                     result: res,
@@ -8955,6 +8985,7 @@ impl BackendController {
                 connection,
                 from_patch: true,
                 lang_seq,
+                install_origin_recovery_seq: None,
                 factory_request: 0,
                 self_improvement_request: 0,
                 result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
@@ -8986,6 +9017,7 @@ impl BackendController {
                     connection,
                     from_patch: true,
                     lang_seq,
+                    install_origin_recovery_seq: None,
                     factory_request: 0,
                     self_improvement_request: 0,
                     result: res,
@@ -9134,14 +9166,16 @@ impl BackendController {
         &self,
         connection: u64,
         session_id: String,
+        submit_gen: u64,
         req: desk_protocol::CreateSessionScheduleDraftRequest,
     ) {
         let Some(client) = self.client_for_view(connection) else {
             let _ = self
                 .ui_tx
-                .try_send(BackendMsg::SessionScheduleMutationFinished {
+                .try_send(BackendMsg::SessionScheduleDraftCreateFinished {
                     connection,
                     session_id,
+                    submit_gen,
                     result: Err(schedule_disconnected_error()),
                 });
             return;
@@ -9151,12 +9185,13 @@ impl BackendController {
             let result = client
                 .create_session_schedule_draft(&session_id, &req)
                 .await
-                .map(|_| SessionScheduleMutationOutcome::DraftCreated)
+                .map(|_| ())
                 .map_err(map_session_schedule_mutation_error);
             let _ = tx
-                .send(BackendMsg::SessionScheduleMutationFinished {
+                .send(BackendMsg::SessionScheduleDraftCreateFinished {
                     connection,
                     session_id,
+                    submit_gen,
                     result,
                 })
                 .await;

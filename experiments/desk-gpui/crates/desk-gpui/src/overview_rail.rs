@@ -66,7 +66,7 @@ impl ScheduleDraftTextInput {
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
-            focus_handle: cx.focus_handle(),
+            focus_handle: cx.focus_handle().tab_stop(true),
             id,
             composer: ComposerBuffer::new(),
             palette,
@@ -437,6 +437,13 @@ impl Render for ScheduleDraftTextInput {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct PendingScheduleDraftSubmit {
+    pub(super) submit_gen: u64,
+    pub(super) schedule_text: String,
+    pub(super) prompt_md: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct OverviewSessionData {
     pub(super) session_id: Option<String>,
@@ -451,7 +458,8 @@ pub(super) struct OverviewSessionData {
     pub(super) schedule_error: Option<String>,
     pub(super) schedule_action_seq: u64,
     pub(super) schedule_draft_form_open: bool,
-    pub(super) schedule_draft_submitting: bool,
+    pub(super) schedule_draft_submit_seq: u64,
+    pub(super) pending_schedule_draft_submit: Option<PendingScheduleDraftSubmit>,
     pub(super) diff_additions: u64,
     pub(super) diff_deletions: u64,
     pub(super) diff_stats_measured: bool,
@@ -470,11 +478,15 @@ impl OverviewSessionData {
         self.schedules_expanded = false;
         self.schedule_error = None;
         self.schedule_draft_form_open = false;
-        self.schedule_draft_submitting = false;
+        self.pending_schedule_draft_submit = None;
         self.diff_additions = 0;
         self.diff_deletions = 0;
         self.diff_stats_measured = false;
         self.request_seq
+    }
+
+    pub(super) fn is_schedule_draft_submitting(&self) -> bool {
+        self.pending_schedule_draft_submit.is_some()
     }
 
     pub(super) fn begin_refresh_for_session(&mut self, session_id: &str) -> u64 {
@@ -3547,9 +3559,11 @@ impl DeskApp {
                                 .text()
                                 .trim()
                                 .to_string();
+                            let draft_submitting =
+                                self.overview_session_data.is_schedule_draft_submitting();
                             let can_submit_draft = !when_text.is_empty()
                                 && !prompt_text.is_empty()
-                                && !self.overview_session_data.schedule_draft_submitting;
+                                && !draft_submitting;
                             let sid_create = sid_for_sched.to_string();
                             let submit_btn = div()
                                 .id("overview-schedule-draft-create-submit")
@@ -3564,6 +3578,12 @@ impl DeskApp {
                                 .when(can_submit_draft, |btn| {
                                     btn.cursor_pointer().on_click(cx.listener(
                                         move |this, _, _, cx| {
+                                            if this
+                                                .overview_session_data
+                                                .is_schedule_draft_submitting()
+                                            {
+                                                return;
+                                            }
                                             let schedule_text = this
                                                 .schedule_draft_when_input
                                                 .read(cx)
@@ -3583,12 +3603,26 @@ impl DeskApp {
                                             let req_id = this
                                                 .overview_session_data
                                                 .next_schedule_request_id("draft");
-                                            this.overview_session_data.schedule_draft_submitting =
-                                                true;
+                                            this.overview_session_data.schedule_draft_submit_seq =
+                                                this.overview_session_data
+                                                    .schedule_draft_submit_seq
+                                                    .wrapping_add(1)
+                                                    .max(1);
+                                            let submit_gen = this
+                                                .overview_session_data
+                                                .schedule_draft_submit_seq;
+                                            this.overview_session_data
+                                                .pending_schedule_draft_submit =
+                                                Some(PendingScheduleDraftSubmit {
+                                                    submit_gen,
+                                                    schedule_text: schedule_text.clone(),
+                                                    prompt_md: prompt_md.clone(),
+                                                });
                                             this.overview_session_data.schedule_error = None;
                                             this.backend.create_session_schedule_draft(
                                                 conn,
                                                 sid_create.clone(),
+                                                submit_gen,
                                                 desk_protocol::CreateSessionScheduleDraftRequest {
                                                     request_id: req_id,
                                                     title: None,
@@ -3601,7 +3635,7 @@ impl DeskApp {
                                         },
                                     ))
                                 })
-                                .child(if self.overview_session_data.schedule_draft_submitting {
+                                .child(if draft_submitting {
                                     lang.text("초안 생성 중…", "Creating draft…")
                                 } else {
                                     lang.text("초안 만들기", "Create draft")
@@ -3614,7 +3648,7 @@ impl DeskApp {
                                 .text_color(rgb(palette.fg3))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.overview_session_data.schedule_draft_form_open = false;
-                                    this.overview_session_data.schedule_draft_submitting = false;
+                                    this.overview_session_data.pending_schedule_draft_submit = None;
                                     this.schedule_draft_when_input
                                         .update(cx, |input, cx| input.clear(cx));
                                     this.schedule_draft_prompt_input

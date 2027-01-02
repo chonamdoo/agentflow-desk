@@ -739,6 +739,9 @@ pub enum NaraContextHandoffState {
     Failed {
         target_label: String,
     },
+    ModelSwitchFailed {
+        target_label: String,
+    },
 }
 
 pub fn nara_context_handoff(
@@ -749,65 +752,10 @@ pub fn nara_context_handoff(
 ) -> Div {
     match state {
         NaraContextHandoffState::Failed { target_label } => {
-            let headline = match lang {
-                NaraDisplayLang::Ko => format!("{target_label}에 대화를 전달하지 못했어요."),
-                NaraDisplayLang::En => format!("Could not hand off this chat to {target_label}."),
-            };
-            let detail = lang.text(
-                "이전 대화와 작성 중인 글은 그대로 남아 있어요.",
-                "Your previous conversation and draft remain intact.",
-            );
-            let mut alert = div()
-                .w_full()
-                .min_w(px(nara_layout::ZERO_PX))
-                .px(px(space::S3U))
-                .py(px(space::S2_5U))
-                .rounded(px(radius::MD))
-                .bg(rgba(palette.hov))
-                .flex()
-                .flex_col()
-                .gap(px(space::S1_5U))
-                .child(
-                    div()
-                        .w_full()
-                        .min_w(px(nara_layout::ZERO_PX))
-                        .flex()
-                        .items_center()
-                        .gap(px(space::S1_5U))
-                        .child(icon_svg(
-                            IconName::Alert,
-                            component_size::ICON_SM,
-                            Hsla::from(rgb(palette.needs)),
-                        ))
-                        .child(
-                            div()
-                                .min_w(px(nara_layout::ZERO_PX))
-                                .flex_1()
-                                .text_size(px(type_scale::UI))
-                                .line_height(px(type_scale::LH_UI))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette.fg))
-                                .child(headline),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(type_scale::XS2))
-                        .line_height(px(type_scale::LH_XS2))
-                        .text_color(rgb(palette.fg3))
-                        .child(detail),
-                );
-            if let Some(actions) = actions_slot {
-                alert = alert.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(space::S3U))
-                        .child(actions),
-                );
-            }
-            alert
+            render_handoff_failure_alert(true, &target_label, lang, palette, actions_slot)
+        }
+        NaraContextHandoffState::ModelSwitchFailed { target_label } => {
+            render_handoff_failure_alert(false, &target_label, lang, palette, actions_slot)
         }
         NaraContextHandoffState::Chain { sources, target } => {
             let mut chain = div()
@@ -854,6 +802,83 @@ pub fn nara_context_handoff(
             chain
         }
     }
+}
+
+fn render_handoff_failure_alert(
+    is_handoff: bool,
+    target_label: &str,
+    lang: NaraDisplayLang,
+    palette: &ThemePalette,
+    actions_slot: Option<AnyElement>,
+) -> Div {
+    let headline = match (is_handoff, lang) {
+        (true, NaraDisplayLang::Ko) => format!("{target_label}에 대화를 전달하지 못했어요."),
+        (true, NaraDisplayLang::En) => format!("Could not hand off this chat to {target_label}."),
+        (false, NaraDisplayLang::Ko) => format!("{target_label}로 모델을 바꾸지 못했어요."),
+        (false, NaraDisplayLang::En) => format!("Could not switch the model to {target_label}."),
+    };
+    let detail = if is_handoff {
+        lang.text(
+            "이전 대화와 작성 중인 글은 그대로 남아 있어요.",
+            "Your previous conversation and draft remain intact.",
+        )
+    } else {
+        lang.text(
+            "이전 모델과 작성 중인 글은 그대로 남아 있어요.",
+            "Your previous model and draft remain intact.",
+        )
+    };
+    let mut alert = div()
+        .w_full()
+        .min_w(px(nara_layout::ZERO_PX))
+        .px(px(space::S3U))
+        .py(px(space::S2_5U))
+        .rounded(px(radius::MD))
+        .bg(rgba(palette.hov))
+        .flex()
+        .flex_col()
+        .gap(px(space::S1_5U))
+        .child(
+            div()
+                .w_full()
+                .min_w(px(nara_layout::ZERO_PX))
+                .flex()
+                .items_center()
+                .gap(px(space::S1_5U))
+                .child(icon_svg(
+                    IconName::Alert,
+                    component_size::ICON_SM,
+                    Hsla::from(rgb(palette.needs)),
+                ))
+                .child(
+                    div()
+                        .min_w(px(nara_layout::ZERO_PX))
+                        .flex_1()
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(headline),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg3))
+                .child(detail),
+        );
+    if let Some(actions) = actions_slot {
+        alert = alert.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S3U))
+                .child(actions),
+        );
+    }
+    alert
 }
 
 fn render_handoff_hop(

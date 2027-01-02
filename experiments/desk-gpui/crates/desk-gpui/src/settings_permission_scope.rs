@@ -2020,6 +2020,14 @@ impl SettingsPane {
         force: bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.refresh_permission_scope_with_seq(force, cx).is_some()
+    }
+
+    pub fn refresh_permission_scope_with_seq(
+        &mut self,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
         let selected_project = self.selected_project_for_permission_scope().cloned();
         let session_project = self.session_project_for_permission_scope().cloned();
         let autonomy_key = self.permission_scope_autonomy_key();
@@ -2053,9 +2061,9 @@ impl SettingsPane {
                 }
             }
             cx.notify();
-            true
+            Some(seq)
         } else {
-            false
+            None
         }
     }
 

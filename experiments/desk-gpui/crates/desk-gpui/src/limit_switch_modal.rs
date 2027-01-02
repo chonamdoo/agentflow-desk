@@ -456,18 +456,6 @@ impl DeskApp {
         let patch_gen = self.session_model_patch_gen.fetch_add(1, Ordering::Relaxed) + 1;
         pending.insert(session_id.clone(), (patch_gen, state.selection.clone()));
         drop(pending);
-        if let Some(prev_ctx) = self
-            .session_model_context_slot
-            .lock()
-            .expect("session_model_context")
-            .get(session_id)
-            .cloned()
-        {
-            self.pending_session_model_previous
-                .lock()
-                .expect("pending_model_previous")
-                .insert((session_id.clone(), patch_gen), prev_ctx);
-        }
 
         let (provider, account_id) = resolve_session_model_patch(
             &self.provider_registry,
