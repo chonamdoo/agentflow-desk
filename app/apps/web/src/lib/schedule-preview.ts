@@ -32,7 +32,7 @@ export type SchedulePreviewState =
   | { readonly status: "ready"; readonly response: SchedulePreviewResponse }
   | { readonly status: "unsupported" }
   | { readonly status: "readonly" }
-  | { readonly status: "rejected" }
+  | { readonly status: "rejected"; readonly code: string }
   | { readonly status: "error" };
 
 export type SchedulePreviewNotice = {
@@ -81,6 +81,45 @@ export type LocalPreviewDraftInput =
       readonly timezone: string;
       readonly cron: string;
     };
+
+export const COMMON_TIMEZONES = [
+  "Asia/Seoul",
+  "UTC",
+  "America/New_York",
+  "Europe/London",
+  "Asia/Kolkata",
+  "America/Los_Angeles",
+  "Asia/Tokyo",
+] as const;
+
+export function timezoneDisplayLabel(tz: string, lang: "ko" | "en"): string {
+  if (lang === "en") {
+    switch (tz) {
+      case "Asia/Seoul":
+        return "Korea Time (Seoul)";
+      case "America/New_York":
+        return "US Eastern (New York)";
+      case "Europe/London":
+        return "UK (London)";
+      case "Asia/Kolkata":
+        return "India (Kolkata)";
+      default:
+        return tz;
+    }
+  }
+  switch (tz) {
+    case "Asia/Seoul":
+      return "한국 시간(서울)";
+    case "America/New_York":
+      return "미국 동부(뉴욕)";
+    case "Europe/London":
+      return "영국(런던)";
+    case "Asia/Kolkata":
+      return "인도(콜카타)";
+    default:
+      return tz;
+  }
+}
 
 export function isValidLocalIanaTimezone(raw: string): boolean {
   const canonical = canonicalizeTimezoneAlias(raw);
@@ -299,7 +338,9 @@ async function fetchSchedulePreview(
       if (error.status === 0 || error.code === "network" || error.code === "offline") {
         return { status: "offline" };
       }
-      if ([400, 401, 403, 422].includes(error.status)) return { status: "rejected" };
+      if ([400, 401, 403, 422].includes(error.status)) {
+        return { status: "rejected", code: error.code };
+      }
     }
     return { status: "error" };
   }
@@ -376,4 +417,34 @@ export function useSchedulePreview(opts: {
     if (query.isError) return { status: "error" };
   }
   return { status: "loading" };
+}
+
+export function renderLocalPreviewText(
+  state: SchedulePreviewState,
+  timezone: string,
+  lang: "ko" | "en",
+  formatTime: (ms: number, timezone: string, lang: "ko" | "en") => string | null,
+): SchedulePreviewNotice {
+  const ko = lang === "ko";
+  if (state.status !== "ready") {
+    return schedulePreviewStatusNotice(
+      state,
+      lang,
+      ko ? "다음 3회: 서버에서 계산 중..." : "Next 3 runs: calculating on server...",
+    );
+  }
+  if (state.response.nextRunsMs.length === 0) {
+    return {
+      text: ko ? "다음 3회: 예정된 실행 시각 없음" : "Next 3 runs: no upcoming runs",
+      tone: "muted",
+    };
+  }
+  const formatted = state.response.nextRunsMs
+    .map((ms) => formatTime(ms, timezone, lang))
+    .filter(Boolean)
+    .join(" · ");
+  return {
+    text: ko ? `다음 3회: ${formatted}` : `Next 3 runs: ${formatted}`,
+    tone: "muted",
+  };
 }
