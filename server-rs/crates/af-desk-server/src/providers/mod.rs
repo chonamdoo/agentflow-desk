@@ -513,6 +513,21 @@ macro_rules! supported_providers {
                 }
             }
 
+            #[cfg(any(test, feature = "test-support"))]
+            pub async fn capability_wiring_problems(self, data_dir: &Path) -> Vec<String> {
+                match self {
+                    $(
+                        $(#[$meta])*
+                        SupportedProvider::$variant => {
+                            capability_gaps::capability_wiring_problems_for_adapter(
+                                &$adapter, data_dir,
+                            )
+                            .await
+                        }
+                    ),+
+                }
+            }
+
             /// Probes live quota / rate-limit windows for an account when supported by this provider.
             pub async fn probe_quota(
                 self,
@@ -2380,6 +2395,9 @@ impl AccountLogoutGuard {
     }
 }
 
+pub const DEFAULT_LOGOUT_UNSUPPORTED_MESSAGE: &str =
+    "Individual official CLI logout is not supported for this provider account";
+
 pub struct RouteAccountLogoutRequest<'a> {
     pub data_dir: &'a Path,
     pub account_id: &'a str,
@@ -2523,8 +2541,7 @@ pub trait ProviderAdapter:
                     ),
                 },
                 Err(AccountLogoutError::Unsupported) => RouteAccountLogoutOutcome::Unsupported(
-                    "Individual official CLI logout is not supported for this provider account"
-                        .to_string(),
+                    DEFAULT_LOGOUT_UNSUPPORTED_MESSAGE.to_string(),
                 ),
                 Err(AccountLogoutError::Failed(msg)) => RouteAccountLogoutOutcome::Failed {
                     status: http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -4022,6 +4039,16 @@ impl std::fmt::Debug for ProcessSpec {
 pub enum StreamDialect {
     ClaudeStreamJson,
     CodexJsonl,
+}
+
+impl StreamDialect {
+    pub const fn supports_subagent_stop(self) -> bool {
+        matches!(self, Self::ClaudeStreamJson)
+    }
+
+    pub const fn supports_history_hide(self) -> bool {
+        matches!(self, Self::CodexJsonl)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

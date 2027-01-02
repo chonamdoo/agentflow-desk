@@ -29,6 +29,368 @@ fn a_newly_registered_provider_must_name_an_issue_for_each_closed_capability() {
     );
 }
 
+fn fake_turn_off_always_fails(
+    _transport: &mut af_desk_server::providers::TurnTransport,
+) -> Result<(), af_desk_server::providers::ProviderError> {
+    Err(af_desk_server::providers::cli_memory_not_off())
+}
+
+struct FakeUnwiredAdapter;
+
+impl af_desk_server::providers::PermissionMapping for FakeUnwiredAdapter {
+    type Plan = ();
+
+    fn permission_plan(&self, _permission: af_desk_server::providers::ResolvedPermission) {}
+}
+
+impl af_desk_server::providers::TurnLauncher for FakeUnwiredAdapter {
+    fn launch(
+        &self,
+        _request: &af_desk_server::providers::TurnRequest<'_>,
+    ) -> af_desk_server::providers::TurnTransport {
+        af_desk_server::providers::TurnTransport::OneShotCli {
+            spawn: af_desk_server::providers::ProcessSpec {
+                input: Some("constant".to_string()),
+                args: vec!["-p".to_string()],
+                env: std::collections::BTreeMap::new(),
+                env_remove: Vec::new(),
+                login_guard: af_desk_server::providers::login_dirs::LoginDirGuard::Unguarded,
+                settings_at: None,
+                write_boundary: Default::default(),
+            },
+            dialect: af_desk_server::providers::StreamDialect::CodexJsonl,
+            startup_timeout: af_desk_server::providers::StartupTimeout::Standard,
+            interactive_control: None,
+        }
+    }
+}
+
+impl af_desk_server::providers::SetupProbe for FakeUnwiredAdapter {
+    async fn probe(
+        &self,
+        _env: &af_desk_server::setup_status::SetupProbeEnv,
+    ) -> af_desk_server::setup_status::SetupCheck {
+        af_desk_server::setup_status::SetupCheck {
+            id: "fake-unwired".to_string(),
+            label: "Fake Unwired".to_string(),
+            state: "unknown".to_string(),
+            installed: false,
+            version: None,
+            executable_path: None,
+            logged_in: None,
+            auth_method: None,
+            account: None,
+            login_expires_at: None,
+            login_deferred_to_session: false,
+            sdk_required: false,
+            message: String::new(),
+            detail: None,
+            fix: None,
+            duration_ms: 0,
+            broken: Vec::new(),
+        }
+    }
+}
+
+impl af_desk_server::providers::ModelDiscoverer for FakeUnwiredAdapter {
+    async fn discover(
+        &self,
+        _ctx: &af_desk_server::providers::DiscoveryContext<'_>,
+    ) -> Result<Vec<Value>, String> {
+        Ok(Vec::new())
+    }
+}
+
+impl af_desk_server::providers::QuotaProbe for FakeUnwiredAdapter {
+    async fn probe_quota(
+        &self,
+        _data_dir: &std::path::Path,
+        _home: &std::path::Path,
+        _env_path: Option<&str>,
+        _account: Option<&Value>,
+    ) -> Option<Vec<af_desk_server::cli_turn_types::CliRateLimitWindow>> {
+        None
+    }
+}
+
+impl af_desk_server::providers::ProviderAdapter for FakeUnwiredAdapter {
+    const SKILL_TRANSPORT: af_desk_server::providers::SkillTransport =
+        af_desk_server::providers::SkillTransport::Stdio;
+    const SUPPORTS_SESSION_WORK_TOOLS_MCP: bool = true;
+    const ORCHESTRATION_TRANSPORT: af_desk_server::providers::OrchestrationTransport =
+        af_desk_server::providers::OrchestrationTransport::StreamJson;
+    const ACCOUNT_CAPABILITIES: af_protocol::ProviderAccountCapabilities =
+        af_protocol::ProviderAccountCapabilities {
+            official_login: true,
+            identity_verification: true,
+            isolated_multi_profile: true,
+            individual_logout: true,
+            concurrent_multi_account: true,
+            per_account_usage_source: true,
+            latest_version_check: true,
+            opt_in_auto_update: false,
+        };
+    const TODO_TRACKING_CAPABILITY: af_protocol::session_todos::TodoTrackingCapability =
+        af_protocol::session_todos::TodoTrackingCapability {
+            native_availability: af_protocol::session_todos::TodoNativeAvailability::Unavailable,
+            capture_kind: af_protocol::session_todos::TodoCaptureKind::None,
+            can_disable_native: false,
+            scoped_mcp: true,
+        };
+    const DESCRIPTOR: af_desk_server::providers::ProviderDescriptor =
+        af_desk_server::providers::ProviderDescriptor {
+            id: "fake-unwired",
+            aliases: &[],
+            binary_name: "fake-unwired",
+            display_name: "Fake Unwired",
+            setup: af_desk_server::providers::SetupSpec {
+                label: "Fake Unwired",
+                subtitle: "unwired test adapter",
+                install: af_desk_server::providers::InstallHint {
+                    command: "false",
+                    docs_url: None,
+                },
+                login_command: "",
+                login_args: &[],
+                local_login_interaction: None,
+                remote_login_args: &[],
+                remote_login_interaction: None,
+                login_verification: af_desk_server::providers::LoginVerification::NotRequired,
+                legacy_account_aliases: &[],
+                oauth_origins: &[],
+                device_verification_origins: &[],
+                sdk_required: false,
+            },
+            instructions: af_desk_server::providers::InstructionPolicy {
+                channel: af_desk_server::providers::InstructionChannel::FirstTurnPrompt,
+                handoff_on_resume: false,
+                reports_compaction: true,
+                session_self_read_root_files: &[],
+                bot_self_read_root_files: &[],
+            },
+            models: af_desk_server::providers::ModelPolicy {
+                refresh: af_desk_server::providers::ModelRefreshPolicy::ManualOnly,
+                reasoning_effort: true,
+                strict_live_effort_validation: false,
+                visual_decision: af_desk_server::providers::VisualDecisionSupport::EveryModel,
+                boxing_decision: af_desk_server::providers::VisualDecisionSupport::Unsupported,
+            },
+            quota_refresh: af_desk_server::providers::QuotaRefreshPolicy::ManualOnly,
+            limit_scope: af_protocol::providers::LimitScope::Account,
+            min_usage_interval_secs: 0,
+            cli_sync: Some(af_desk_server::providers::CliSyncSpec {
+                user_dir: "bad/dir",
+                file_name: "../AGENTS.md",
+                project_legacy_file: None,
+            }),
+            config_root: Some(af_desk_server::providers::ConfigRootSpec {
+                dir: "bad/config",
+                blocked_files: &[],
+                editable_files: &[],
+                write_root: af_protocol::policy::ConfigWriteRoot::Home,
+            }),
+            team: af_desk_server::providers::team_records::TeamSpec::NONE,
+            login_store: None,
+            login_dir_rule: af_desk_server::providers::login_dirs::LoginDirRule::NoFileTools,
+            account_env: af_desk_server::providers::AccountEnvSpec {
+                profile_dir: af_desk_server::providers::ProfileDirEnv::Custom(""),
+                isolated_extra_env: &[],
+                subscription_env_removals: &[],
+                isolated_only_subscription_removals: &[],
+                subscription_guard: af_desk_server::providers::SubscriptionGuard::Off,
+                api_key: af_desk_server::providers::ApiKeyEnv {
+                    api_key_var: "",
+                    base_url_var: None,
+                    clear_vars_without_endpoint: &[],
+                    always_clear_vars: &[],
+                },
+            },
+            turn: af_desk_server::providers::TurnSpec {
+                startup_timeout: af_desk_server::providers::StartupTimeout::Standard,
+                output: af_desk_server::providers::TurnOutput::Stream(
+                    af_desk_server::providers::StreamDialect::CodexJsonl,
+                ),
+            },
+            capabilities: af_desk_server::providers::Capabilities {
+                room_routing: af_desk_server::providers::BotRouting::DeskMcpTools,
+                bot_routing: af_desk_server::providers::BotRouting::DeskMcpTools,
+                auto_fallback: true,
+                auto_fallback_priority: None,
+                af_coding_delegation: true,
+                text_only_one_shot: true,
+                display_only_text: Some(af_desk_server::providers::display_text::DisplayOnlyText {
+                    effort: "",
+                }),
+                supports_isolated_bot_resume: false,
+                supports_session_continuation: true,
+                read_only: af_desk_server::providers::ReadOnlySupport::Native,
+                usage_mode: af_protocol::providers::UsageMode::PerTurnDelta,
+                usage_tokens: af_protocol::providers::UsageTokenOverlap::NONE,
+                live_todo_stream: af_desk_server::providers::StructuredProgressSupport::Supported,
+                live_subagent_stream:
+                    af_desk_server::providers::StructuredProgressSupport::Supported,
+                live_tool_approval: true,
+                auto_edit_tool_approval: true,
+                interactive_question: true,
+                subagents: true,
+                fork_handoff: true,
+                images: true,
+                plan_mode: true,
+                subagent_stop: true,
+                history_hide: false,
+                hooks: true,
+                skill_switches: true,
+                mcp_sse: af_desk_server::providers::McpSseSupport::Native,
+                forbids_supervised_mutating_mcp: false,
+                config_dir_override: true,
+                cli_memory: af_desk_server::providers::CliMemory::AutoSaves {
+                    turn_off: fake_turn_off_always_fails,
+                    drops_resume: true,
+                },
+            },
+            af_worker: af_desk_server::providers::AfWorkerSpec {
+                exec_args: af_desk_server::providers::WorkerExecArgs::NONE,
+                managed_cost_unobserved: false,
+                model_flag: None,
+                effort_arg: af_desk_server::providers::EffortArgFormat::None,
+                non_interactive_exec_args:
+                    af_desk_server::providers::never_non_interactive_exec_args,
+            },
+            isolation_args: af_desk_server::providers::IsolationArgs {
+                session: &[],
+                bot_extra: &[],
+                af_worker: &[],
+            },
+            skills: af_desk_server::providers::SkillSpec {
+                user_dir: Some("/abs/skills"),
+                extra_user_dirs: &[],
+                project_dir: Some("../skills"),
+                user_command_dirs: &[],
+                project_command_dirs: &[],
+                subagent_dir: Some(".fake/agents"),
+                subagent_format: af_desk_server::providers::SubagentFormat::None,
+                override_store: None,
+            },
+            hooks: af_desk_server::providers::HookSpec::NONE,
+            unrecorded_worker: false,
+            cli_update: af_desk_server::providers::CliUpdateSpec {
+                managed_local_cli: false,
+                latest_version_check: false,
+                opt_in_auto_update: false,
+                update_argv: &[],
+                disable_auto_update_env: None,
+                latest_version_source: None,
+                install_methods: &[],
+            },
+        };
+
+    async fn check_post_update_account_auth(
+        &self,
+        _input: af_desk_server::providers::PostUpdateAuthCheckInput,
+    ) -> af_desk_server::provider_update_auto::AccountAuthCheckState {
+        af_desk_server::provider_update_auto::AccountAuthCheckState::CheckFailed {
+            reason_code: "unwired".to_string(),
+        }
+    }
+
+    fn resolve_model_orchestration(
+        &self,
+        _query: &af_desk_server::providers::ModelOrchestrationQuery<'_>,
+    ) -> af_protocol::pm_delegation::OrchestrationCapability {
+        af_protocol::pm_delegation::OrchestrationCapability::UNKNOWN_FAIL_CLOSED
+    }
+}
+
+#[tokio::test]
+async fn fake_unwired_open_capabilities_fail_wiring_check_while_real_providers_pass() {
+    use af_desk_server::providers::capability_gaps::{
+        UNVERIFIABLE_OPEN_CAPABILITIES, capability_wiring_problems_for_adapter,
+    };
+
+    let probe_root = std::env::temp_dir().join(format!("af-fake-wiring-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&probe_root);
+    std::fs::create_dir_all(&probe_root).expect("probe root");
+
+    let found = capability_wiring_problems_for_adapter(&FakeUnwiredAdapter, &probe_root).await;
+    for capability in [
+        "room_routing",
+        "auto_fallback",
+        "af_coding_delegation",
+        "display_text",
+        "supports_session_continuation",
+        "live_todo_stream",
+        "live_subagent_stream",
+        "subagents",
+        "live_tool_approval",
+        "auto_edit_tool_approval",
+        "interactive_question",
+        "fork_handoff",
+        "images",
+        "plan_mode",
+        "subagent_stop",
+        "hooks",
+        "skill_switches",
+        "mcp_sse",
+        "forbids_supervised_mutating_mcp",
+        "cli_memory",
+        "official_login",
+        "identity_verification",
+        "isolated_multi_profile",
+        "individual_logout",
+        "latest_version_check",
+        "reasoning_effort",
+        "quota_refresh",
+        "cli_sync",
+        "config_root",
+        "skills.user_dir",
+        "skills.project_dir",
+        "skills.subagent_dir",
+        "skill_transport",
+        "session_work_tools_mcp",
+        "todo_scoped_mcp",
+    ] {
+        let prefix = format!("fake-unwired {capability} is open without wiring:");
+        assert!(
+            found.iter().any(|entry| entry.starts_with(&prefix)),
+            "missing wiring failure for {capability}: {found:#?}"
+        );
+    }
+
+    for provider in SupportedProvider::ALL {
+        let problems = provider.capability_wiring_problems(&probe_root).await;
+        if provider == WITH_LOGIN {
+            assert!(
+                problems
+                    .iter()
+                    .any(|entry| entry.contains("af_coding_delegation")),
+                "expected synthetic af_coding_delegation gap: {problems:#?}"
+            );
+            assert!(
+                problems
+                    .iter()
+                    .any(|entry| entry.contains("forbids_supervised_mutating_mcp")),
+                "expected synthetic forbids_supervised_mutating_mcp gap: {problems:#?}"
+            );
+        } else if provider == LOCAL {
+            assert!(
+                problems
+                    .iter()
+                    .any(|entry| entry.contains("forbids_supervised_mutating_mcp")),
+                "expected synthetic-local forbids_supervised_mutating_mcp gap: {problems:#?}"
+            );
+        } else {
+            assert_eq!(problems, Vec::<String>::new(), "{}", provider.id());
+        }
+    }
+
+    assert!(
+        UNVERIFIABLE_OPEN_CAPABILITIES
+            .iter()
+            .any(|(name, reason)| *name == "reports_compaction" && !reason.is_empty())
+    );
+    let _ = std::fs::remove_dir_all(&probe_root);
+}
+
 #[tokio::test]
 async fn a_provider_without_a_login_is_ready_once_installed_and_never_offers_a_login_command() {
     let install = Install::existing_before_the_provider_was_registered(LOCAL, "no-login");

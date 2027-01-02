@@ -149,7 +149,25 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 
 모든 프로바이더에서 모든 기능이 똑같이 동작해야 한다(소유자 지시, `#5019`). 닫힌 칸은 허용된 차이가 아니라 할 일이다.
 
-- 닫힌 칸은 `tools/provider-capability-gaps.txt`에 `<프로바이더> <능력> #<이슈>`로 적는다. 시험 `every_closed_capability_of_every_registered_provider_names_an_issue`(`server-rs/crates/af-desk-server/src/providers/capability_gaps.rs`)가 `SupportedProvider::ALL`을 돌며 실제 값과 맞춰 본다. 목록에 없는 닫힌 칸, 열렸는데 남은 줄, 두 번 적은 줄, 형식이나 번호가 틀린 줄이 있으면 실패한다.
+- **닫힌 칸 검사**: 닫힌 칸은 `tools/provider-capability-gaps.txt`에 `<프로바이더> <능력> #<이슈>`로 적는다. 시험 `every_closed_capability_of_every_registered_provider_names_an_issue`(`server-rs/crates/af-desk-server/src/providers/capability_gaps.rs`)가 `SupportedProvider::ALL`을 돌며 실제 값과 맞춰 본다. 목록에 없는 닫힌 칸, 열렸는데 남은 줄, 두 번 적은 줄, 형식이나 번호가 틀린 줄이 있으면 실패한다.
+- **열린 칸 연결 검사 (`#5079`)**: 같은 시험이 `all_registered_capability_wiring_problems`로 `SupportedProvider::ALL` 각 어댑터의 열린(`true`/지원 선언) 기능에 실제 연결이 있는지도 네트워크·모델 호출 없이 확인한다. 검사는 `ProviderAdapter` 트레이트 메서드(`launch`, `build_login_command_payload`, `format_headless_worker_args`, `probe_account_identity`, `logout_account_for_route`)와 설명자 필드(`cli_memory.turn_off`, `team.records`, `af_worker`, `hooks.sources`, `skills`, `cli_update`, `cli_sync`, `config_root`, `TODO_TRACKING_CAPABILITY`) 및 프로토콜 열거형(`StreamDialect`, `AcpDialect`)만 쓰며 프로바이더 이름 분기를 쓰지 않는다.
+- 가짜 어댑터 `FakeUnwiredAdapter`가 구현 없이 열린 값을 선언하면 실패하는지는 `server-rs/crates/af-desk-server/tests/fourth_provider/missing_features.rs`의 `fake_unwired_open_capabilities_fail_wiring_check_while_real_providers_pass`가 확인한다.
+
+아래 열린 칸(또는 그 런타임 동작)은 네트워크·실제 CLI 실행·모델 호출 없이 기계로 완전히 확인하지 못하므로 `capability_gaps::UNVERIFIABLE_OPEN_CAPABILITIES`에 분리해 사람이 확인한다.
+
+| 열린 칸 | 기계로 완전히 확인하지 못하는 까닭 |
+| --- | --- |
+| `text_only_one_shot` | `NoTools`·`UnattendedReject` 턴 인자만으로는 실제 CLI가 도구를 쓰지 않고 텍스트만 돌려주는지 확인하지 못한다 |
+| `per_account_usage_source` | 계정별 사용량 조회는 외부 CLI 실행이나 원격 응답을 해석하므로 네트워크와 바이너리 없이 기본 `None` 반환과 구분하지 못한다 |
+| `reports_compaction` | 압축 알림 방출 여부는 실제 CLI 스트림·런타임이 만드는 이벤트를 받아야 확인한다 |
+| `quota_refresh` | `min_usage_interval_secs` 설정만 정적으로 확인하며 실제 한도 창 조회는 외부 CLI나 원격 응답이 필요하다 |
+| `visual_decision` | `images`와 `VisualDecisionSupport` 조합만 정적으로 확인하며 실제 화면 판독은 모델 호출이 필요하다 |
+| `live_todo_stream` | 할 일 추적 메타데이터만 정적으로 확인하며 실제 진행 항목 이벤트 방출은 CLI·ACP 런타임 실행이 필요하다 |
+| `live_subagent_stream` | `team.records` 연결만 정적으로 확인하며 실제 하위 작업자 스트림 이벤트 방출은 CLI·ACP 런타임 실행이 필요하다 |
+| `subagents` | `team.records` 연결만 정적으로 확인하며 실제 하위 작업자 생성·종료는 CLI·ACP 런타임 실행이 필요하다 |
+| `interactive_question` | 상호작용 제어 채널 연결만 정적으로 확인하며 질문 이벤트 왕복은 CLI·ACP 런타임 실행이 필요하다 |
+| `auto_fallback` | `auto_fallback_priority` 설정만 정적으로 확인하며 한도 초과 시 실제 전환은 런타임 통합 실행이 필요하다 |
+| `latest_version_check` | 설치 방식과 `version_source` 설정만 정적으로 확인하며 원격 릴리스·레지스트리 응답은 네트워크 없이 확인하지 못한다 |
 - 이 시험은 `-p af-desk-providers --lib`에 들어 있어 `tools/check-adr-ci.sh` Stage 10에서 돈다. 어댑터, 공용 능력 정의, 목록 가운데 하나만 바뀌어도 `tools/dev-check.py changed`가 이 시험을 고른다(`CAPABILITY_GAP_INPUTS`).
 - 새 프로바이더를 등록하면 시험을 고치지 않아도 그 프로바이더까지 검사한다. `ProviderDescriptor`, `Capabilities`, `ModelPolicy`, `InstructionPolicy`, `SkillSpec`, `ProviderAccountCapabilities`, `TodoTrackingCapability`에 필드를 더하면 이 시험이 컴파일되지 않는다. 그때 기능인지 성질인지 정한다.
 - 칸을 여는 PR은 어댑터 값을 바꾸고 목록에서 그 줄을 뺀다.
@@ -195,7 +213,7 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 `OfficialVersionSource::CliCheckJson { argv }`(`#5014`)는 공식 공개 HTTP 릴리스 API 대신 CLI 자체의 `--check --json` 명령이 채널별 `latestVersion`을 반환할 때 사용한다. 시간 초과·비정상 종료·손상 JSON·누락 필드는 항상 `Unavailable`과 `new_version_available: None`으로 닫는다.
 
 - **못 잡는 것.**
-  - 값은 열려 있는데 실제로는 안 되는 칸. 부록 A의 17단계로 실제 CLI에서 확인한다.
+  - 값은 열려 있는데 실제 CLI·원격 프로토콜·모델 호출 없이는 알 수 없는 동작(`UNVERIFIABLE_OPEN_CAPABILITIES`). 부록 A의 17단계로 실제 CLI에서 확인한다.
   - `ProviderAdapter`에서 기본값이 있는 상수(`RUNTIME_SAFE_ARGS` 등). 새 상수를 더해도 이 시험은 컴파일된다. 기능을 뜻하는 상수를 더하면 `closed_capabilities`에도 손으로 더한다.
   - `capability_gaps.rs`에서 `필드: _`로 뺀 필드. 기능을 이렇게 빼도 시험은 통과한다. 리뷰에서 위의 "뺀 값" 표와 대조한다.
   - 열려 있던 칸을 닫으면서 이슈 번호를 적는 일. 번호가 맞는지, 그 이슈가 열려 있는지도 확인하지 않는다. 리뷰에서 본다.

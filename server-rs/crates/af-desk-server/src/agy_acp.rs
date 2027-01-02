@@ -167,6 +167,15 @@ pub enum AcpDialect {
     },
 }
 
+impl AcpDialect {
+    pub const fn allows_interactive_prompts(&self) -> bool {
+        match self {
+            Self::Antigravity => true,
+            Self::Grok { asks_user, .. } => *asks_user,
+        }
+    }
+}
+
 /// One turn executed over ACP: the prompt, optional resume target, and session settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcpTurnPlan {
