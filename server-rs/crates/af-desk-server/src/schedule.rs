@@ -360,7 +360,7 @@ impl ParsedCron {
         out
     }
 
-    pub(crate) fn latest_due_in_range_tz_local(
+    pub fn latest_due_in_range_tz_local(
         &self,
         start_ms_exclusive: i64,
         end_ms_inclusive: i64,

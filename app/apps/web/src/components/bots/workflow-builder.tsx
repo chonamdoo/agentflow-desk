@@ -7,11 +7,29 @@ import {
   type WorkflowPredicateErrorCode,
   WorkflowPredicateSchema,
 } from "@codeden/contracts/bots";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { isCapabilityAvailable } from "@/lib/capabilities";
+import {
+  canonicalizeTimezoneAlias,
+  localTimezone,
+  toIntlTimeZone,
+  zoneObservesDst,
+} from "@/lib/cron";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { onLiveEvent, onWorkflowLifecycleEvent } from "@/lib/realtime";
+import {
+  buildLocalPreviewRequest,
+  COMMON_TIMEZONES,
+  dstTransitionNote,
+  isValidLocalIanaTimezone,
+  renderLocalPreviewText,
+  type SchedulePreviewBuildResult,
+  type SchedulePreviewNotice,
+  scheduleValidationMessage,
+  timezoneDisplayLabel,
+  useSchedulePreview,
+} from "@/lib/schedule-preview";
 import { useConnectionStore } from "@/stores/connection";
 import type { BotPinnedSkillsState } from "../agents/skill-sync-api";
 import {
@@ -44,6 +62,11 @@ import {
   type WorkflowStepWeb,
   type WorkflowTriggerWeb,
 } from "./bot-templates-api";
+import {
+  formatRoutineNextRun,
+  normalizeRoutineTimezone,
+  SchedulePreviewSurface,
+} from "./routine-editor";
 
 export interface WorkflowBuilderProps {
   readonly botId: string;
@@ -770,7 +793,8 @@ function SingleBotWorkflowBuilder({
   skillsState,
   onDefinitionsChanged,
 }: WorkflowBuilderProps) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const defaultTimezone = useMemo(() => normalizeRoutineTimezone(localTimezone()), []);
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const projects = useOptionalSnapshotData((s) => s.projects, EMPTY_PROJECTS);
   const handoffStepsAvailable = isCapabilityAvailable(capabilities, "bots.workflow_handoff_steps");
@@ -789,6 +813,7 @@ function SingleBotWorkflowBuilder({
   const [descDraft, setDescDraft] = useState("");
   const [triggerType, setTriggerType] = useState<WorkflowTriggerWeb["type"]>("manual");
   const [triggerCron, setTriggerCron] = useState("0 9 * * 1-5");
+  const [triggerTimezone, setTriggerTimezone] = useState(defaultTimezone);
   const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
   const [stepsDraft, setStepsDraft] = useState<WorkflowStepDraft[]>(() => [
     createDefaultStepDraft("check", 0),
@@ -1022,6 +1047,7 @@ function SingleBotWorkflowBuilder({
     setDescDraft("");
     setTriggerType("manual");
     setTriggerCron("0 9 * * 1-5");
+    setTriggerTimezone(defaultTimezone);
     setSelectedSkills([]);
     setStepsDraft([createDefaultStepDraft("check", 0), createDefaultStepDraft("ask_owner", 1)]);
     setErrorMsg(null);
@@ -1029,21 +1055,105 @@ function SingleBotWorkflowBuilder({
 
   const openEditor = (def: WorkflowDefinitionRecordWeb) => {
     const legacyMsg = t("bots.workflows.predicate.error.legacyInvalid");
+    const isSchedule = def.trigger.type === "schedule";
+    const storedTz = isSchedule ? (def.trigger.timezone?.trim() ?? "") : "";
     setCreating(false);
     setEditing(def);
     setNameDraft(def.name);
     setDescDraft(def.description);
     setTriggerType(def.trigger.type);
     setTriggerCron(def.trigger.cron ?? "0 9 * * 1-5");
+    setTriggerTimezone(isSchedule ? storedTz : defaultTimezone);
     setSelectedSkills([...def.skillIds]);
     setStepsDraft(def.definition.steps.map((step) => toStoredStepDraft(step, legacyMsg)));
     setErrorMsg(null);
   };
 
+  const isEditingExistingSchedule = editing?.trigger.type === "schedule";
+  const storedScheduleTimezone = isEditingExistingSchedule
+    ? (editing.trigger.timezone?.trim() ?? "")
+    : "";
+  const isScheduleEditorOpen = (creating || editing !== null) && triggerType === "schedule";
+  const isUsingServerTimezone = isScheduleEditorOpen && triggerTimezone === "";
+  const isUsingStoredTimezone =
+    isScheduleEditorOpen &&
+    !isUsingServerTimezone &&
+    isEditingExistingSchedule &&
+    triggerTimezone === storedScheduleTimezone;
+  const isStoredNonIanaTimezone =
+    isUsingStoredTimezone && !isValidLocalIanaTimezone(triggerTimezone);
+  const scheduleIntlTimeZone = triggerTimezone ? toIntlTimeZone(triggerTimezone) : null;
+  const scheduleTzChoices = useMemo(() => {
+    const set = new Set<string>([
+      canonicalizeTimezoneAlias(defaultTimezone),
+      "UTC",
+      ...COMMON_TIMEZONES,
+    ]);
+    if (storedScheduleTimezone) set.add(storedScheduleTimezone);
+    if (triggerTimezone) set.add(triggerTimezone);
+    return [...set];
+  }, [defaultTimezone, storedScheduleTimezone, triggerTimezone]);
+  const schedulePreviewEnabled =
+    triggersSkillsAvailable &&
+    isScheduleEditorOpen &&
+    !isUsingServerTimezone &&
+    !isStoredNonIanaTimezone;
+  const schedulePreviewRequest = useMemo<SchedulePreviewBuildResult>(
+    () =>
+      schedulePreviewEnabled
+        ? buildLocalPreviewRequest(
+            {
+              scheduleMode: "custom",
+              timezone: triggerTimezone,
+              cron: triggerCron,
+            },
+            lang,
+          )
+        : { ok: false, message: "" },
+    [lang, schedulePreviewEnabled, triggerCron, triggerTimezone],
+  );
+  const serverSchedulePreview = useSchedulePreview({
+    enabled: schedulePreviewEnabled,
+    request: schedulePreviewRequest,
+    targetKey: `workflow:${editing?.workflowId ?? "new"}`,
+  });
+  const isStoredTimezoneUnpreviewable =
+    isStoredNonIanaTimezone ||
+    (isUsingStoredTimezone &&
+      serverSchedulePreview.status === "rejected" &&
+      serverSchedulePreview.code === "invalid_timezone");
+  const schedulePreviewNotice: SchedulePreviewNotice = isUsingServerTimezone
+    ? { tone: "muted", text: t("bots.workflows.schedule.serverTzPreviewUnavailable") }
+    : isStoredTimezoneUnpreviewable
+      ? {
+          tone: "muted",
+          text: t("bots.workflows.schedule.nonIanaPreviewUnavailable", { tz: triggerTimezone }),
+        }
+      : renderLocalPreviewText(serverSchedulePreview, triggerTimezone, lang, formatRoutineNextRun);
+
   const buildTrigger = (): WorkflowTriggerWeb => {
     const stored = editing?.trigger.type === triggerType ? editing.trigger : null;
     if (triggerType === "schedule") {
-      return { ...stored, type: "schedule", cron: triggerCron.trim() || "0 9 * * 1-5" };
+      const nextCron = triggerCron.trim() || "0 9 * * 1-5";
+      if (!stored) {
+        return {
+          type: "schedule",
+          cron: nextCron,
+          timezone: triggerTimezone || defaultTimezone,
+        };
+      }
+      const storedCron = stored.cron ?? "0 9 * * 1-5";
+      const storedTz = stored.timezone?.trim() ?? "";
+      const cronChanged = nextCron !== storedCron;
+      const tzChanged = triggerTimezone !== storedTz;
+      if (!cronChanged && !tzChanged) {
+        return stored;
+      }
+      if (triggerTimezone === "") {
+        const { timezone: _omitted, ...rest } = stored;
+        return { ...rest, type: "schedule", cron: nextCron };
+      }
+      return { ...stored, type: "schedule", cron: nextCron, timezone: triggerTimezone };
     }
     if (stored) return stored;
     if (triggerType === "watch") return { type: "watch", watchId: "default-watch" };
@@ -1119,11 +1229,20 @@ function SingleBotWorkflowBuilder({
       setErrorMsg(firstError);
       return;
     }
+    const nextTrigger = triggersSkillsAvailable ? buildTrigger() : null;
+    if (nextTrigger?.type === "schedule" && nextTrigger.timezone) {
+      const storedSchedule = editing?.trigger.type === "schedule" ? editing.trigger : null;
+      const tzTouched = !storedSchedule || nextTrigger.timezone !== storedSchedule.timezone;
+      if (tzTouched && !isValidLocalIanaTimezone(nextTrigger.timezone)) {
+        setErrorMsg(scheduleValidationMessage("timezone", lang));
+        return;
+      }
+    }
     setBusy(true);
     setErrorMsg(null);
     try {
       if (editing) {
-        const trigger = buildTrigger();
+        const trigger = nextTrigger ?? buildTrigger();
         await patchBotWorkflowDefinition(botId, editing.workflowId, {
           ...(nameDraft !== editing.name && { name: nameDraft.trim() }),
           ...(descDraft !== editing.description && { description: descDraft.trim() }),
@@ -1136,7 +1255,7 @@ function SingleBotWorkflowBuilder({
           name: nameDraft.trim(),
           description: descDraft.trim(),
           enabled: false,
-          trigger: buildTrigger(),
+          trigger: nextTrigger ?? buildTrigger(),
           skillIds: selectedSkills,
           steps: builtSteps,
         });
@@ -1398,33 +1517,89 @@ function SingleBotWorkflowBuilder({
             />
           </label>
           {triggersSkillsAvailable ? (
-            <div data-testid="workflow-trigger-section" className="grid grid-cols-2 gap-2">
-              <label className="flex flex-col gap-1">
-                <span className="font-semibold text-muted-foreground">시작 트리거</span>
-                <select
-                  value={triggerType}
-                  onChange={(e) => setTriggerType(e.target.value as WorkflowTriggerWeb["type"])}
-                  className={AF_INPUT_CLASS}
-                >
-                  <option value="manual">직접 실행</option>
-                  <option value="schedule">예약 (Cron)</option>
-                  <option value="watch">감시 변경 시</option>
-                  <option value="event">이벤트 발생 시</option>
-                </select>
-              </label>
-              {triggerType === "schedule" ? (
+            <div data-testid="workflow-trigger-section" className="flex flex-col gap-2">
+              <div className="grid grid-cols-2 gap-2">
                 <label className="flex flex-col gap-1">
-                  <span className="font-semibold text-muted-foreground">Cron</span>
-                  <input
-                    type="text"
-                    value={triggerCron}
-                    onChange={(e) => setTriggerCron(e.target.value)}
-                    className={`${AF_INPUT_CLASS} font-mono`}
-                  />
+                  <span className="font-semibold text-muted-foreground">시작 트리거</span>
+                  <select
+                    value={triggerType}
+                    onChange={(e) => {
+                      const nextType = e.target.value as WorkflowTriggerWeb["type"];
+                      setTriggerType(nextType);
+                      if (nextType === "schedule" && !isEditingExistingSchedule) {
+                        setTriggerTimezone(defaultTimezone);
+                      }
+                    }}
+                    className={AF_INPUT_CLASS}
+                  >
+                    <option value="manual">직접 실행</option>
+                    <option value="schedule">예약 (Cron)</option>
+                    <option value="watch">감시 변경 시</option>
+                    <option value="event">이벤트 발생 시</option>
+                  </select>
                 </label>
-              ) : (
-                <div />
-              )}
+                {triggerType === "schedule" ? (
+                  <label className="flex flex-col gap-1">
+                    <span className="font-semibold text-muted-foreground">Cron</span>
+                    <input
+                      type="text"
+                      value={triggerCron}
+                      onChange={(e) => setTriggerCron(e.target.value)}
+                      className={`${AF_INPUT_CLASS} font-mono`}
+                    />
+                  </label>
+                ) : (
+                  <div />
+                )}
+              </div>
+              {triggerType === "schedule" ? (
+                <>
+                  <label className="flex flex-col gap-1">
+                    <span className="font-semibold text-muted-foreground">
+                      {t("bots.workflows.schedule.timezone")}
+                    </span>
+                    <select
+                      data-testid="workflow-timezone-select"
+                      value={triggerTimezone}
+                      onChange={(e) => setTriggerTimezone(e.target.value)}
+                      className={AF_INPUT_CLASS}
+                    >
+                      {isEditingExistingSchedule && storedScheduleTimezone === "" ? (
+                        <option value="">{t("bots.workflows.schedule.serverTzOption")}</option>
+                      ) : null}
+                      {scheduleTzChoices.map((tz) => (
+                        <option key={tz} value={tz}>
+                          {timezoneDisplayLabel(tz, lang)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  {isUsingServerTimezone ? (
+                    <div
+                      data-testid="workflow-schedule-server-tz-note"
+                      className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-2.5 py-1.5 text-[length:var(--t-2xs)] text-muted-foreground"
+                    >
+                      {t("bots.workflows.schedule.serverTzNote")}
+                    </div>
+                  ) : null}
+                  {!isUsingServerTimezone &&
+                  !isStoredTimezoneUnpreviewable &&
+                  scheduleIntlTimeZone &&
+                  zoneObservesDst(scheduleIntlTimeZone) ? (
+                    <div
+                      data-testid="workflow-schedule-dst-note"
+                      className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-2.5 py-1.5 text-[length:var(--t-2xs)] text-muted-foreground"
+                    >
+                      {dstTransitionNote(lang)}
+                    </div>
+                  ) : null}
+                  <SchedulePreviewSurface
+                    testId="workflow-schedule-preview"
+                    role={schedulePreviewNotice.tone === "error" ? "alert" : "status"}
+                    notice={schedulePreviewNotice}
+                  />
+                </>
+              ) : null}
             </div>
           ) : null}
 

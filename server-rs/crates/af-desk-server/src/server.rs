@@ -2552,6 +2552,13 @@ impl RunningServer {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_test_provider_update_allow_cli_check(&self, allow: bool) {
+        self.state
+            .provider_update
+            .set_allow_cli_check_for_test(allow);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_test_material_ref_guard_disabled(&self, disabled: bool) {
         self.state
             .batch2_state

@@ -99,6 +99,33 @@ test("editing one thing in a workflow leaves the rest of the record alone", asyn
     expect(rest(await read("schedule renamed"))).toEqual(
       rest({ ...before, trigger, definition: { ...before.definition, trigger } }),
     );
+
+    await page.getByTestId("workflow-create-btn").click();
+    await page.getByTestId("workflow-name-input").fill("new seoul schedule");
+    await page
+      .getByTestId("workflow-trigger-section")
+      .getByRole("combobox")
+      .first()
+      .selectOption("schedule");
+    await page.getByTestId("workflow-timezone-select").selectOption("Asia/Seoul");
+    const preview = page.getByTestId("workflow-schedule-preview");
+    await expect(preview).toHaveAttribute("role", "status");
+    await expect(preview).toContainText(/다음 3회:.*09:00.*09:00.*09:00/);
+    await page.getByTestId("workflow-save-btn").click();
+    const newCard = panel
+      .locator('[data-testid^="workflow-card-"]')
+      .filter({ hasText: "new seoul schedule" });
+    await expect(newCard).toBeVisible();
+    const created = await read("new seoul schedule");
+    expect(created.trigger).toEqual({
+      type: "schedule",
+      cron: "0 9 * * 1-5",
+      timezone: "Asia/Seoul",
+    });
+    await newCard.getByRole("button", { name: "편집", exact: true }).click();
+    await expect(page.getByTestId("workflow-timezone-select")).toHaveValue("Asia/Seoul");
+    await expect(preview).toHaveAttribute("role", "status");
+    await expect(preview).toContainText(/다음 3회:.*09:00.*09:00.*09:00/);
   } finally {
     await server.stop();
   }

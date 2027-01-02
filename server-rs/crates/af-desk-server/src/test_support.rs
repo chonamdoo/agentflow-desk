@@ -23,6 +23,10 @@ pub fn set_test_provider_update_lookup_clock(server: &RunningServer, clock: Arc<
     server.set_test_provider_update_lookup_clock(clock);
 }
 
+pub fn set_test_provider_update_allow_cli_check(server: &RunningServer, allow: bool) {
+    server.set_test_provider_update_allow_cli_check(allow);
+}
+
 pub fn set_test_material_ref_guard_disabled(server: &RunningServer, disabled: bool) {
     server.set_test_material_ref_guard_disabled(disabled);
 }

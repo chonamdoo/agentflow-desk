@@ -344,6 +344,7 @@
 - 서버는 `server-rs/crates/af-desk-server/src/features/af_cli/delegation.rs`의 `workflow_step_executable`에서 `delegate_af`를 표지가 `available`일 때만 실행 가능으로, `ai`·`review`를 실행 가능(`true`)으로 판정합니다(`#2362`, PR `#2532`).
 - 승인은 완료가 아닙니다. 검증이 없는 `delegate_af` 성공 단계는 "승인 기록 · 코딩 검증 미확인"으로 표시합니다.
 - 워크플로 트리거·스킬 지정(`bots.workflow_triggers_skills`, ADR-0035 §5.1 (L187)): `testid:workflow-trigger-section`, `testid:workflow-skills-section` 및 카드 트리거 표시는 표지가 `available`일 때 노출됩니다(`workflow-builder.tsx`).
+- 워크플로 예약 시간대(#5226, `bots.workflow_triggers_skills` 내부): `testid:workflow-timezone-select`(시간대 선택, 신규 기본 브라우저 시간대·기존 시간대 미지정 시 서버 시간대 옵션), `testid:workflow-schedule-dst-note`(서머타임 지역 안내), `testid:workflow-schedule-server-tz-note`(시간대 미지정 기존 예약 안내), `testid:workflow-schedule-preview`(다음 실행 시각 3개; 시간대가 지정되면 서버 미리보기, 미지정 기존 예약은 서버 시간대 미노출로 틀린 시각 대신 안내 표시). 모두 `workflow-builder.tsx`에 구현됨.
 - 루틴의 "깨어나면 한 번 실행"(`bots.routine_run_once_on_wake`, ADR-0035 §5.1 (L208)): `testid:routine-missed-policy-select` 내 `run_once_on_wake` 선택지는 표지가 `available`일 때 노출됩니다(신규 기본값 `skip`, 기존 저장값 편집 시 보존; `routine-editor.tsx`).
 - 웹훅으로 봇 깨우기 카드(`channels.webhook_bot_wake`, ADR-0035 §5.2 (L224)): `testid:catalog-webhook-ingress-card`는 표지가 `available`일 때 노출됩니다(`connector-catalog.tsx`).
 - `prFeedback` 설정(`sessions.pr_feedback`, ADR-0035 §5.1 (L201)): `testid:settings-pr-feedback-row`는 표지가 `available`일 때 노출됩니다(`sections-core.tsx`). 서버는 받은편지함 항목과 `session.pr_feedback` 자동화 이벤트를 만들며, 세션에 메시지를 직접 보내지 않습니다.

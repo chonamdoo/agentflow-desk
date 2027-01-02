@@ -192,6 +192,8 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 | `boxing_decision` | `visual_decision`의 게임 연속 동작 도구 방식이다. 닫힘 여부는 `visual_decision`으로 본다(`#5005`) |
 | `handoff_on_resume`, `sdk_required`, 그 밖의 이름·로그인·격리·전송 값 | CLI를 다루는 방법을 적은 값이다 |
 
+`OfficialVersionSource::CliCheckJson { argv }`(`#5014`)는 공식 공개 HTTP 릴리스 API 대신 CLI 자체의 `--check --json` 명령이 채널별 `latestVersion`을 반환할 때 사용한다. 시간 초과·비정상 종료·손상 JSON·누락 필드는 항상 `Unavailable`과 `new_version_available: None`으로 닫는다.
+
 - **못 잡는 것.**
   - 값은 열려 있는데 실제로는 안 되는 칸. 부록 A의 17단계로 실제 CLI에서 확인한다.
   - `ProviderAdapter`에서 기본값이 있는 상수(`RUNTIME_SAFE_ARGS` 등). 새 상수를 더해도 이 시험은 컴파일된다. 기능을 뜻하는 상수를 더하면 `closed_capabilities`에도 손으로 더한다.
