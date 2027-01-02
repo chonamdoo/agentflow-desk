@@ -2343,6 +2343,7 @@ fn interrupt_running_turn_on_tx(
         params![sid, now, stop_reason],
     )?;
     af_desk_db_sessions::pm_swarm::work::revoke_session_work_task_tokens_on_conn(tx, sid)?;
+    af_desk_db_sessions::pm_swarm::work::clear_session_work_request_turn_flags_on_conn(tx, sid)?;
     finalize_aborted_subagents_on_conn(tx, Some(sid), now)?;
     if let Some((turn_id, thread_id)) = &running {
         append_event_on_conn(
@@ -2718,6 +2719,7 @@ pub fn repair_orphaned_running_turns_on_conn(conn: &Connection) -> Result<usize,
         )?
     };
     finalize_aborted_subagents_on_conn(&tx, None, &now)?;
+    af_desk_db_sessions::pm_swarm::work::clear_all_work_request_turn_flags_on_conn(&tx)?;
     crate::restart_continue::reserve_cut_turns_on_tx(&tx, &cut_turns, &now);
     tx.commit()?;
     Ok(turns_changed + sessions_changed)
@@ -5396,6 +5398,9 @@ impl DeskDb {
                     af_desk_db_sessions::pm_swarm::work::revoke_session_work_task_tokens_on_conn(
                         tx, &sid,
                     )?;
+                    af_desk_db_sessions::pm_swarm::work::clear_session_work_request_turn_flags_on_conn(
+                        tx, &sid,
+                    )?;
                     finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
                     crate::completion_checks::record_stop_for_session_on_conn(
                         tx,
@@ -5774,6 +5779,9 @@ impl DeskDb {
                         finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
                     }
                     af_desk_db_sessions::pm_swarm::work::revoke_session_work_task_tokens_on_conn(
+                        tx, &sid,
+                    )?;
+                    af_desk_db_sessions::pm_swarm::work::clear_session_work_request_turn_flags_on_conn(
                         tx, &sid,
                     )?;
                 }
@@ -6308,7 +6316,6 @@ impl DeskDb {
             record_delivered_input(tx, sid, tid, trid, &item)?;
         }
         clear_home_bound_turn_flag_on_tx(tx, sid, trid)?;
-        crate::pm_swarm::work::clear_work_request_turn_flag_on_conn(tx, sid, trid)?;
         let updated_val = serialize_session_record_value(&updated)?;
         append_event_on_conn(
             tx,

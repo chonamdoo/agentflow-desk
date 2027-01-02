@@ -11138,6 +11138,14 @@ for line in sys.stdin:
             { "hold": "claude-early" }
         ]
     }));
+    fx.rule_with(json!({
+        "when": "# claude-stop",
+        "say": "",
+        "steps": [
+            work_tool("submit_result", json!({ "title": "Stopped result", "content": "done" })),
+            { "hold": "claude-stop" }
+        ]
+    }));
     let mut slices = vec![
         slice(
             "claude-ok",
@@ -11156,6 +11164,11 @@ for line in sys.stdin:
         ),
         slice(
             "claude-early",
+            claude.id(),
+            json!({ "completion": "human_approval" }),
+        ),
+        slice(
+            "claude-stop",
             claude.id(),
             json!({ "completion": "human_approval" }),
         ),
@@ -11246,6 +11259,51 @@ for line in sys.stdin:
         early_text.is_empty(),
         "claude-early leaked text: {early_text}"
     );
+
+    fx.held("claude-stop").await;
+    let stop_view = fx
+        .until(&desk, "claude-stop request opened", |view| {
+            task(view, "claude-stop")["request"]["id"].is_string()
+        })
+        .await;
+    let stop_sid = task(&stop_view, "claude-stop")["sessionId"]
+        .as_str()
+        .expect("stop sid")
+        .to_string();
+    let stop_turn_id = fx
+        .ok(
+            Method::GET,
+            &format!("/api/sessions/{stop_sid}/snapshot"),
+            None,
+        )
+        .await["turns"][0]["id"]
+        .as_str()
+        .expect("stop turn id")
+        .to_string();
+    assert!(
+        fx.db()
+            .has_pm_work_request_for_turn(&stop_sid, &stop_turn_id)
+            .expect("stop flag set"),
+        "turn flag must exist while request is open"
+    );
+    fx.ok(
+        Method::POST,
+        &format!("/api/sessions/{stop_sid}/interrupt"),
+        None,
+    )
+    .await;
+    let stop_snap = wait_turn_done(stop_sid.clone(), 1).await;
+    assert_eq!(
+        stop_snap["turns"][0]["status"], "interrupted",
+        "{stop_snap}"
+    );
+    assert!(
+        !fx.db()
+            .has_pm_work_request_for_turn(&stop_sid, &stop_turn_id)
+            .expect("stop flag cleared"),
+        "turn flag must be cleared on interrupt"
+    );
+    fx.release("claude-stop");
 
     let view = fx
         .until(&desk, "empty-reply tasks settled", |view| {

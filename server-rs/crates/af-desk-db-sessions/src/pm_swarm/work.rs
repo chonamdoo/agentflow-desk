@@ -971,7 +971,11 @@ fn open_request_on_conn(
         approved_epoch: None,
     };
     store_request(conn, &task.slice.slice_id, Some(&request))?;
-    if let Some(turn_id) = request.turn_id.as_deref() {
+    if matches!(
+        request.request_type,
+        WorkRequestType::Result | WorkRequestType::Question | WorkRequestType::Send
+    ) && let Some(turn_id) = request.turn_id.as_deref()
+    {
         conn.execute(
             "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, '1', ?2) \
              ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at",
@@ -1024,6 +1028,31 @@ pub fn clear_work_request_turn_flag_on_conn(
     conn.execute(
         "DELETE FROM desk_flags WHERE key = ?1",
         [work_request_turn_flag_key(session_id, turn_id)],
+    )?;
+    Ok(())
+}
+
+pub fn clear_session_work_request_turn_flags_on_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<(), DbError> {
+    conn.execute(
+        "DELETE FROM desk_flags WHERE key >= ?1 AND key < ?2",
+        [
+            format!("{WORK_REQUEST_TURN_FLAG_NAME}:{session_id}:"),
+            format!("{WORK_REQUEST_TURN_FLAG_NAME}:{session_id};"),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn clear_all_work_request_turn_flags_on_conn(conn: &Connection) -> Result<(), DbError> {
+    conn.execute(
+        "DELETE FROM desk_flags WHERE key >= ?1 AND key < ?2",
+        [
+            format!("{WORK_REQUEST_TURN_FLAG_NAME}:"),
+            format!("{WORK_REQUEST_TURN_FLAG_NAME};"),
+        ],
     )?;
     Ok(())
 }

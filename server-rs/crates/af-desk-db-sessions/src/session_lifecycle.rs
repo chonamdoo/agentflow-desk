@@ -997,6 +997,15 @@ impl SessionsDb<'_> {
                 } else {
                     cancel_open_tool_calls_on_conn(tx, Some(session_id), &now)?;
                 }
+                if let Some(ref tid) = turn_id {
+                    crate::pm_swarm::work::clear_work_request_turn_flag_on_conn(
+                        tx, session_id, tid,
+                    )?;
+                } else {
+                    crate::pm_swarm::work::clear_session_work_request_turn_flags_on_conn(
+                        tx, session_id,
+                    )?;
+                }
 
                 let updated = get_session_on_conn(tx, session_id)?;
                 let updated_value = serialize_session_record_value(&updated)?;
