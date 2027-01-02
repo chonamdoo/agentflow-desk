@@ -1,18 +1,36 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { QueryClient } from "@tanstack/react-query";
 import { cleanup, render } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
-import { voteRefLabel, voteRefLabels } from "@/components/ui/decision-card";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { normalizeRoomSummary } from "@/components/bots/bots-api";
+import {
+  isSafeReadonlyWebUrl,
+  validateFileLinePath,
+  voteRefLabel,
+  voteRefLabels,
+} from "@/components/ui/decision-card";
 import {
   DecisionEvidenceItemView,
   DecisionTriangulationSummary,
   DecisionUnverifiedSection,
 } from "@/components/ui/design-system";
 import { GenUiSurface, normalizeServerGenUiBlock } from "@/components/ui/genui";
-import { DecisionEvidenceEnvelopeSchema } from "@/lib/decision-queries";
+import {
+  applyRoomCardRealtimeEvent,
+  CommentPolicyReportSchema,
+  DecisionEvidenceEnvelopeSchema,
+  decisionKeys,
+  parseCommentPolicyBoundary,
+  parseRoomOwnerCardsBoundary,
+  RoomCardRealtimeEventSchema,
+  type RoomCardsCacheEntry,
+  RoomOwnerCardWireSchema,
+} from "@/lib/decision-queries";
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
 });
 
 const cl = (text: string, evidence: readonly Record<string, unknown>[]) => ({ text, evidence });
@@ -219,5 +237,149 @@ describe("conversation_ref evidence chips (dc4-web)", () => {
       expect(li?.textContent, tc.id).toBe(tc.expectedText.replace(" (", "("));
       unmount();
     }
+  });
+});
+
+describe("decision-evidence-vectors and wire contract schemas", () => {
+  it("validates every URL and path vector in design/SPEC/fixtures/decision-evidence-vectors.json", () => {
+    const vectors = JSON.parse(
+      readFileSync(
+        resolve(
+          import.meta.dirname,
+          "../../../../design/SPEC/fixtures/decision-evidence-vectors.json",
+        ),
+        "utf8",
+      ),
+    ) as {
+      urlCases: Array<{ url: string; valid: boolean }>;
+      pathCases: Array<{ path: string; valid: boolean }>;
+    };
+    expect(vectors.urlCases.length).toBeGreaterThan(0);
+    for (const tc of vectors.urlCases) {
+      expect(isSafeReadonlyWebUrl(tc.url) !== null, tc.url).toBe(tc.valid);
+    }
+    for (const blocked of [
+      "http://[fec0::1]/",
+      "http://[2001:db8::1]/",
+      "http://[2606:4700:4700::1111%25lo0]/x",
+    ]) {
+      expect(isSafeReadonlyWebUrl(blocked), blocked).toBeNull();
+    }
+    expect(vectors.pathCases.length).toBeGreaterThanOrEqual(16);
+    for (const tc of vectors.pathCases) {
+      expect(validateFileLinePath(tc.path) !== null, tc.path).toBe(tc.valid);
+    }
+  });
+
+  it("validates Zod boundaries and rejects malformed comment-policy, card, and realtime payloads", () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const validCp = {
+      checked: true as const,
+      violations: [
+        {
+          file: "src/lib.rs",
+          line: 10,
+          kind: "explanatory_comment",
+          rule: "ADR-0001-NO-COMMENTS",
+          message: "comment",
+        },
+      ],
+      totalCount: 1,
+      truncated: false,
+      partialContext: false,
+    };
+    expect(CommentPolicyReportSchema.safeParse(validCp).success).toBe(true);
+    expect(parseCommentPolicyBoundary(validCp).status).toBe("ok");
+    expect(parseCommentPolicyBoundary(undefined).status).toBe("absent");
+    for (const hostile of [
+      { checked: "yes", violations: [], totalCount: 0 },
+      { checked: true, violations: [{ file: "a.rs", line: 0, kind: "x" }], totalCount: 1 },
+      { ...validCp, unexpectedExtraKey: true },
+      "not-an-object",
+    ]) {
+      expect(parseCommentPolicyBoundary(hostile).status).toBe("error");
+    }
+    expect(errSpy).toHaveBeenCalled();
+
+    const validCardFixture = {
+      cardId: "card-z1",
+      kind: "action_proposal",
+      roomId: "room-z1",
+      chainId: "chain-1",
+      reason: "결정 선택",
+      status: "pending",
+      optionsJson: "[]",
+      evidenceJson: "{}",
+      createdAt: 1_700_000_000_000,
+      seqOrder: 1,
+      futureAdditiveField: "forward-compat-ok",
+    };
+    expect(RoomOwnerCardWireSchema.safeParse(validCardFixture).success).toBe(true);
+    expect(
+      DecisionEvidenceEnvelopeSchema.safeParse({
+        unverified: [{ text: "미확인 항목" }],
+        futureEnvelopeField: 123,
+      }).success,
+    ).toBe(true);
+    expect(
+      RoomCardRealtimeEventSchema.safeParse({
+        seq: 4,
+        sessionId: null,
+        type: "room.card_updated",
+        payload: {
+          roomId: "room-z1",
+          cardId: validCardFixture.cardId,
+          card: validCardFixture,
+        },
+        ts: "2026-12-06T00:00:00.000Z",
+      }).success,
+    ).toBe(true);
+    expect(
+      RoomCardRealtimeEventSchema.safeParse({
+        seq: 5,
+        sessionId: null,
+        type: "room.card_invalidated",
+        payload: {
+          roomId: "room-z1",
+          cardId: validCardFixture.cardId,
+        },
+        ts: "2026-12-06T00:00:01.000Z",
+      }).success,
+    ).toBe(true);
+    expect(
+      RoomCardRealtimeEventSchema.safeParse({
+        type: "room.card_updated",
+        seq: 4,
+        roomId: "room-z1",
+        card: validCardFixture,
+      }).success,
+    ).toBe(false);
+
+    const errQueryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const badRealtimeRes = applyRoomCardRealtimeEvent(errQueryClient, {
+      seq: 6,
+      sessionId: null,
+      type: "room.card_updated",
+      payload: { roomId: "room-rt-err", card: "corrupt-card" },
+      ts: "2026-12-06T00:00:02.000Z",
+    });
+    expect(badRealtimeRes.handled).toBe(true);
+    expect(badRealtimeRes.seq).toBeUndefined();
+    expect(
+      errQueryClient.getQueryData<RoomCardsCacheEntry>(decisionKeys.roomCards("room-rt-err"))
+        ?.parseError,
+    ).toBeTruthy();
+
+    expect(parseRoomOwnerCardsBoundary("corrupt-not-array").error).not.toBeNull();
+    expect(parseRoomOwnerCardsBoundary([{ cardId: "", createdAt: "nan" }]).error).not.toBeNull();
+    expect(
+      normalizeRoomSummary({
+        roomId: "room-bad",
+        name: "오류 룸",
+        ownerCards: "corrupt-owner-cards",
+      }).ownerCardsParseError,
+    ).toBeTruthy();
   });
 });
