@@ -37,7 +37,7 @@ import {
 } from "@/lib/client-message-id";
 import { copyWithFeedback } from "@/lib/copy";
 import { useI18n } from "@/lib/i18n";
-import { countInvisibleControlChars, formatVisibleApprovalText } from "@/lib/invisible-chars";
+import { countInvisibleControlChars } from "@/lib/invisible-chars";
 import {
   createOfflineApiError,
   isClientDisconnected,
@@ -58,7 +58,6 @@ export function PlanCard({ item }: { item: ItemOf<"plan"> }) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const long = item.text.length > 700;
-  const visiblePlanText = formatVisibleApprovalText(item.text);
   const invisibleCount = countInvisibleControlChars([item.text]);
   return (
     <div
@@ -88,7 +87,9 @@ export function PlanCard({ item }: { item: ItemOf<"plan"> }) {
         </div>
       ) : null}
       <div className={cn("relative px-4 py-3", long && !expanded && "max-h-64 overflow-hidden")}>
-        <Markdown streaming={item.status === "in_progress"}>{visiblePlanText}</Markdown>
+        <Markdown streaming={item.status === "in_progress"} visualizeInvisibleChars>
+          {item.text}
+        </Markdown>
         {long && !expanded && (
           <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-card to-transparent" />
         )}

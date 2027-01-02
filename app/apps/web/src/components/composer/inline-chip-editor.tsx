@@ -610,12 +610,17 @@ function segmentsSignature(
     .join("|");
 }
 
-function extractBeforeInputText(event: InputEvent): string | null {
-  if (event.inputType === "insertParagraph" || event.inputType === "insertLineBreak") return "\n";
+function extractBeforeInputPayload(event: InputEvent): {
+  readonly raw: string;
+  readonly text: string;
+} | null {
+  if (event.inputType === "insertParagraph" || event.inputType === "insertLineBreak") {
+    return { raw: "\n", text: "\n" };
+  }
   if (event.inputType === "insertText" || event.inputType === "insertReplacementText") {
-    const payload = event.data ?? event.dataTransfer?.getData("text/plain") ?? null;
-    if (payload === null) return null;
-    return payload.replace(/\r\n?/g, "\n");
+    const raw = event.data ?? event.dataTransfer?.getData("text/plain") ?? null;
+    if (raw === null) return null;
+    return { raw, text: raw.replace(/\r\n?/g, "\n") };
   }
   return null;
 }
@@ -897,11 +902,13 @@ export function ComposerInlineEditor({
   const onOpenSuggestionsRef = useRef(onOpenSuggestions);
   onOpenSuggestionsRef.current = onOpenSuggestions;
   const lineBreakBurstRef = useRef(false);
+  const skipNextBreakAfterCrRef = useRef(false);
   const lineBreakBurstTimerRef = useRef<number | null>(null);
   const [dropCaret, setDropCaret] = useState<DropCaretPosition | null>(null);
 
   const clearLineBreakBurst = useCallback(() => {
     lineBreakBurstRef.current = false;
+    skipNextBreakAfterCrRef.current = false;
     if (lineBreakBurstTimerRef.current !== null) {
       window.clearTimeout(lineBreakBurstTimerRef.current);
       lineBreakBurstTimerRef.current = null;
@@ -915,6 +922,7 @@ export function ComposerInlineEditor({
     }
     lineBreakBurstTimerRef.current = window.setTimeout(() => {
       lineBreakBurstRef.current = false;
+      skipNextBreakAfterCrRef.current = false;
       lineBreakBurstTimerRef.current = null;
     }, 0);
   }, []);
@@ -995,12 +1003,20 @@ export function ComposerInlineEditor({
       const isReplacement = inputType === "insertReplacementText";
       const isText = inputType === "insertText";
       if (!isBreak && !isReplacement && !isText) return;
-      const text = extractBeforeInputText(event);
-      if (text === null) return;
+      if (isBreak && skipNextBreakAfterCrRef.current) {
+        event.preventDefault();
+        skipNextBreakAfterCrRef.current = false;
+        markLineBreakBurst();
+        return;
+      }
+      const extracted = extractBeforeInputPayload(event);
+      if (extracted === null) return;
+      const { raw, text } = extracted;
       if (isText && !text.includes("\n") && !lineBreakBurstRef.current) return;
       event.preventDefault();
       const wasInBurst = lineBreakBurstRef.current;
-      if (isBreak) {
+      skipNextBreakAfterCrRef.current = (isText || isReplacement) && raw.endsWith("\r");
+      if (isBreak || skipNextBreakAfterCrRef.current) {
         markLineBreakBurst();
       }
       const domRange = resolveBeforeInputRange(root, event, isReplacement);

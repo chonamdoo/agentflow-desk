@@ -86,7 +86,7 @@ function DigestCard({ item }: { item: InboxItem }) {
         />
         {item.body && (
           <div className="max-h-80 overflow-y-auto rounded-lg border border-border bg-surface px-3 py-2 text-[length:var(--t-ui)] scroll-thin">
-            <Markdown>{formatVisibleApprovalText(item.body)}</Markdown>
+            <Markdown visualizeInvisibleChars>{item.body}</Markdown>
           </div>
         )}
         <div className="flex items-center gap-1.5">
@@ -190,7 +190,7 @@ function SpecCard({ item }: { item: InboxItem }) {
         />
         {item.body && (
           <div className="max-h-80 overflow-y-auto rounded-lg border border-border bg-surface px-3 py-2 text-[length:var(--t-ui)] scroll-thin">
-            <Markdown>{formatVisibleApprovalText(item.body)}</Markdown>
+            <Markdown visualizeInvisibleChars>{item.body}</Markdown>
           </div>
         )}
         {open && item.projectId && item.itemId && (

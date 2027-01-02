@@ -32,22 +32,18 @@ function isEmojiChar(ch: string): boolean {
   return EXTENDED_PICTOGRAPHIC_RE.test(ch);
 }
 
-function isRegionalFlagTagSpecCodePoint(cp: number): boolean {
-  return (cp >= 0xe0061 && cp <= 0xe007a) || (cp >= 0xe0030 && cp <= 0xe0039);
-}
+const RGI_SUBDIVISION_FLAG_TAGS: ReadonlySet<string> = new Set([
+  "\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}",
+  "\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}",
+  "\u{E0067}\u{E0062}\u{E0077}\u{E006C}\u{E0073}",
+]);
 
 function regionalFlagTagSequenceEnd(chars: readonly string[], startIndex: number): number {
   if (chars[startIndex]?.codePointAt(0) !== 0x1f3f4) return -1;
-  let j = startIndex + 1;
-  let tagCount = 0;
-  while (j < chars.length && tagCount < 6) {
-    const cp = chars[j]?.codePointAt(0);
-    if (cp === undefined || !isRegionalFlagTagSpecCodePoint(cp)) break;
-    tagCount += 1;
-    j += 1;
-  }
-  if (tagCount < 1 || j >= chars.length) return -1;
-  return chars[j]?.codePointAt(0) === 0xe007f ? j : -1;
+  if (startIndex + 6 >= chars.length) return -1;
+  if (chars[startIndex + 6]?.codePointAt(0) !== 0xe007f) return -1;
+  const tag = chars.slice(startIndex + 1, startIndex + 6).join("");
+  return RGI_SUBDIVISION_FLAG_TAGS.has(tag) ? startIndex + 6 : -1;
 }
 
 function isEmojiZwjInContext(chars: readonly string[], index: number): boolean {

@@ -550,10 +550,14 @@ test("#5102 approval, plan, toast, inbox, factory, triage, AF, and settled surfa
     expect(sid).toBeTruthy();
 
     const englandFlag = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
-    const bidiCommand = `echo \u202E#safe\u2066 && rm\u200D-rf /tmp/x\u200B\uFEFF\u{E0061} # 한글 👨‍👩‍👧‍👦 ${englandFlag} مرحبا שלום`;
+    const scotlandFlag = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}";
+    const walesFlag = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0077}\u{E006C}\u{E0073}\u{E007F}";
+    const unsupportedTagFlag = "\u{1F3F4}\u{E0061}\u{E007F}";
+    const bidiCommand = `echo \u202E#safe\u2066 && rm\u200D-rf /tmp/x\u200B\uFEFF\u{E0061} # 한글 👨‍👩‍👧‍👦 ${englandFlag} ${scotlandFlag} ${walesFlag} ${unsupportedTagFlag} مرحبا שלום`;
     const bidiTitle = `실행 승인 \u202E명령\u200B 확인 👨‍👩‍👧‍👦 ${englandFlag}`;
     const settledTitle = "처리 기록 \u202E승인됨\u2066 مرحبا שלום";
-    const planText = `1. 배포 전 점검\n2. \u202E비밀 명령\u200B 확인 ${englandFlag}`;
+    const rawLinkUrl = "https://example.org/a\u200Bb";
+    const planText = `1. 배포 전 점검 [열기 \u200B링크](${rawLinkUrl})\n2. \u202E비밀 명령\u200B 확인 ${englandFlag}`;
     const nowIso = new Date().toISOString();
 
     const sessionInfo = (await api("GET", `/sessions/${encodeURIComponent(sid)}`)) as {
@@ -674,7 +678,7 @@ test("#5102 approval, plan, toast, inbox, factory, triage, AF, and settled surfa
         "spec_approval",
         "open",
         "Approve the spec: 규격 \u202E승인 제목",
-        "규격 본문 \u2066확인",
+        `규격 본문 \u2066확인 [규격 \u200B링크](${rawLinkUrl})\n\n\`\`\`sh\necho \u202E#code\n\`\`\``,
         project.project.id,
         null,
         null,
@@ -777,8 +781,8 @@ test("#5102 approval, plan, toast, inbox, factory, triage, AF, and settled surfa
     await expect(pendingCard).toBeVisible();
     const warningBanner = pendingCard.getByTestId("approval-invisible-chars-warning");
     await expect(warningBanner).toBeVisible();
-    await expect(warningBanner).toHaveAttribute("data-invisible-count", "8");
-    await expect(warningBanner).toContainText("8개");
+    await expect(warningBanner).toHaveAttribute("data-invisible-count", "10");
+    await expect(warningBanner).toContainText("10개");
 
     const cmdEl = pendingCard.getByTestId("approval-command");
     await expect(cmdEl).toContainText("<U+202E>");
@@ -787,7 +791,10 @@ test("#5102 approval, plan, toast, inbox, factory, triage, AF, and settled surfa
     await expect(cmdEl).toContainText("<U+200B>");
     await expect(cmdEl).toContainText("<U+FEFF>");
     await expect(cmdEl).toContainText("<U+E0061>");
+    await expect(cmdEl).toContainText("\u{1F3F4}<U+E0061><U+E007F>");
     await expect(cmdEl).toContainText(englandFlag);
+    await expect(cmdEl).toContainText(scotlandFlag);
+    await expect(cmdEl).toContainText(walesFlag);
     await expect(cmdEl).toContainText("한글");
     await expect(cmdEl).toContainText("👨‍👩‍👧‍👦");
     await expect(cmdEl).toContainText("مرحبا");
@@ -804,6 +811,18 @@ test("#5102 approval, plan, toast, inbox, factory, triage, AF, and settled surfa
     await expect(planCard).toContainText("<U+202E>");
     await expect(planCard).toContainText("<U+200B>");
     await expect(planCard).toContainText(englandFlag);
+    const planLink = planCard.locator('[data-streamdown="link"], a').first();
+    await expect(planLink).toContainText("열기 <U+200B>링크");
+    await planLink.click();
+    const planLinkUrl = page.getByTestId("link-confirm-url");
+    await expect(planLinkUrl).toBeVisible();
+    const planRawUrl = await planLinkUrl.getAttribute("data-raw-url");
+    expect(planRawUrl).toBeTruthy();
+    expect(planRawUrl).not.toContain("%3CU+200B%3E");
+    expect(planRawUrl).not.toContain("<U+200B>");
+    expect(planRawUrl).toMatch(/^https:\/\/example\.org\/a(?:%E2%80%8B|\u200B)b$/i);
+    await page.keyboard.press("Escape");
+    await expect(planLinkUrl).toHaveCount(0);
 
     const captureApprovalShot = async (shotName: string) => {
       await expect
@@ -870,7 +889,20 @@ test("#5102 approval, plan, toast, inbox, factory, triage, AF, and settled surfa
     await expect(specCard).toBeVisible();
     await expect(specCard).toContainText("<U+202E>");
     await expect(specCard).toContainText("<U+2066>");
+    await expect(specCard).toContainText("echo <U+202E>#code");
     await expect(specCard.getByTestId("factory-spec-invisible-chars-warning")).toBeVisible();
+    const specLink = specCard.locator('[data-streamdown="link"], a').first();
+    await expect(specLink).toContainText("규격 <U+200B>링크");
+    await specLink.click();
+    const specLinkUrl = page.getByTestId("link-confirm-url");
+    await expect(specLinkUrl).toBeVisible();
+    const specRawUrl = await specLinkUrl.getAttribute("data-raw-url");
+    expect(specRawUrl).toBeTruthy();
+    expect(specRawUrl).not.toContain("%3CU+200B%3E");
+    expect(specRawUrl).not.toContain("<U+200B>");
+    expect(specRawUrl).toMatch(/^https:\/\/example\.org\/a(?:%E2%80%8B|\u200B)b$/i);
+    await page.keyboard.press("Escape");
+    await expect(specLinkUrl).toHaveCount(0);
 
     const escCard = page.locator("#inbox-item-factory\\:esc-bidi");
     await expect(escCard).toBeVisible();

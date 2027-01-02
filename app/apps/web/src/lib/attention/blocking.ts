@@ -1,5 +1,6 @@
 import type { InboxItem } from "@codeden/contracts";
 import { t } from "@/lib/i18n";
+import { formatVisibleApprovalText } from "@/lib/invisible-chars";
 
 /**
  * Inbox kinds that leave an agent blocked until the user acts. Only these chime, keep a sticky
@@ -119,7 +120,7 @@ export function nativeNotificationContent(item: Pick<InboxItem, "kind" | "title"
       body: t("attention.waitingResponse"),
     };
   }
-  const safeTitle = item.title.replace(/\s+/g, " ").trim();
+  const safeTitle = formatVisibleApprovalText(item.title).replace(/\s+/g, " ").trim();
   return {
     title: t("approval.needed"),
     body: safeTitle.length > 0 ? safeTitle : t("attention.toolApproval"),

@@ -513,7 +513,7 @@ export function InboxEntry({
           {item.body &&
             (item.kind === "setup_change" ? (
               <div className="rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-3 py-2 text-[length:var(--t-ui)]">
-                <Markdown>{formatVisibleApprovalText(item.body)}</Markdown>
+                <Markdown visualizeInvisibleChars>{item.body}</Markdown>
               </div>
             ) : item.kind === "message" && !isBudgetAlert(item) && !isFactoryNotice(item) ? (
               <div className="bot-prose" data-slot="bot-prose" data-authority="untrusted-bot-text">

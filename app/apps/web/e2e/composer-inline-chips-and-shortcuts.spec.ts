@@ -144,6 +144,12 @@ test("#5085 multiline insertText, chip line breaks, undo, and insertReplacementT
 
     await page.keyboard.press("ControlOrMeta+a");
     await page.keyboard.press("Backspace");
+    await page.keyboard.type("시작");
+    await page.keyboard.insertText("가\r\n나\r\n\r\n다\r라");
+    await expectComposerValue(editor, "시작가\n나\n\n다\n라");
+
+    await page.keyboard.press("ControlOrMeta+a");
+    await page.keyboard.press("Backspace");
     await page.keyboard.type("old");
     await expectComposerValue(editor, "old");
 

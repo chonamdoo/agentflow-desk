@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
-import { countInvisibleControlChars, formatVisibleApprovalText } from "@/lib/invisible-chars";
+import { countInvisibleControlChars } from "@/lib/invisible-chars";
 import { createOfflineApiError, isClientDisconnected } from "@/lib/offline-guard";
 import { snapshotKey } from "@/lib/queries";
 import { matchesCombo } from "@/lib/shortcuts";
@@ -140,7 +140,7 @@ export function PlanApprovalCard({
               testId="plan-approval-invisible-chars-warning"
             />
             <div className="max-h-48 shrink-0 overflow-y-auto rounded-lg bg-[var(--sunk,var(--surface))] px-3 py-2 scroll-thin">
-              <Markdown>{formatVisibleApprovalText(plan)}</Markdown>
+              <Markdown visualizeInvisibleChars>{plan}</Markdown>
             </div>
           </>
         )}
