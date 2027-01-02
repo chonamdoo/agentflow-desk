@@ -757,6 +757,16 @@ pub struct ThreadRecord {
     pub created_at: String,
 }
 
+fn serialize_turn_kind<S: serde::Serializer>(
+    kind: &Option<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match kind.as_deref() {
+        Some("pm_team_command") => serializer.serialize_str("messages"),
+        _ => kind.serialize(serializer),
+    }
+}
+
 pub const TURN_STOP_REASON_USER_STOP: &str = "user_stop";
 pub const TURN_STOP_REASON_SERVER_RESTART: &str = "server_restart";
 pub const TURN_STOP_REASON_POLICY_STOP: &str = "policy_stop";
@@ -773,6 +783,7 @@ pub struct TurnRecord {
     pub completed_at: Option<String>,
     pub error: Option<Value>,
     pub fork_point: Option<String>,
+    #[serde(serialize_with = "serialize_turn_kind")]
     pub kind: Option<String>,
     #[serde(default)]
     pub stop_reason: Option<String>,

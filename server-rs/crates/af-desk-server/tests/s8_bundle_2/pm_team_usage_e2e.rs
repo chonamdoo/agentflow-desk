@@ -1460,7 +1460,11 @@ async fn pm_team_command_runs_verbatim_in_isolated_turn_dir_and_cleans_up_safely
         1,
         "pm_work_wake must not wake PM on failed team command: {no_pm_snap}"
     );
-    assert_eq!(no_pm_turns[0]["kind"], "pm_team_command", "{no_pm_snap}");
+    assert_eq!(no_pm_turns[0]["kind"], "messages", "{no_pm_snap}");
+    no_roster_room.with_db(|db| {
+        let stored = db.list_turns(no_pm_id).expect("stored PM turns");
+        assert_eq!(stored[0].kind.as_deref(), Some("pm_team_command"));
+    });
     let no_sid = no_view["task"]["sessionId"].as_str().expect("work session");
     let no_turn = no_roster_room.get(&format!("/api/sessions/{no_sid}")).await;
     let tid = no_turn["turns"][0]["id"].as_str().expect("work turn");
