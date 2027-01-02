@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ProjectSkillApproval } from "./agent-config-skills";
 import { AutonomyLevel, ProviderId, QuietHours, ReasoningEffort } from "./common";
 import { ModelRef, ProjectProvidersOverride, ProviderChoice, RouteSlot } from "./routing";
 import { TokenSaverSettings } from "./token-saver";
@@ -574,6 +575,16 @@ const SettingsObject = z.object({
     .object({
       autoLoad: z.boolean().optional(),
     })
+    .optional()
+    .catch(undefined),
+  projects: z
+    .record(
+      z.string(),
+      z.object({
+        approvedSkills: z.array(ProjectSkillApproval).optional(),
+        approvedSkillsVersion: z.number().int().nonnegative().optional(),
+      }),
+    )
     .optional()
     .catch(undefined),
 });

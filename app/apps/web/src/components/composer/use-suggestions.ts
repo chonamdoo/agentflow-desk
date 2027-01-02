@@ -2,6 +2,10 @@ import type { SnapshotProviderDescriptor } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { type SetStateAction, useMemo, useState } from "react";
 import { z } from "zod";
+import {
+  evaluateProjectSkillTrust,
+  isSlashSkillAllowedForProject,
+} from "@/components/project/project-skills-approval";
 import { serverOrigin, useClient } from "@/lib/api";
 import { createFetcher } from "@/lib/api/http";
 import { useI18n } from "@/lib/i18n";
@@ -204,11 +208,34 @@ export function useSuggestions(
       return previousData;
     },
   });
+  const sessionProjectId = useOptionalSnapshotData(
+    (s) =>
+      source.kind === "session"
+        ? (s.sessions.find((item) => item.id === source.sessionId)?.projectId ?? null)
+        : null,
+    null,
+  );
+  const effectiveProjectId =
+    source.kind === "project"
+      ? source.projectId
+      : source.kind === "role"
+        ? source.projectId
+        : sessionProjectId;
+  const projectTrustSupported = Boolean(
+    effectiveProjectId && typeof client.agentConfig?.listSkills === "function",
+  );
   const commands = useQuery({
     queryKey: commandsQueryKey,
     queryFn: ({ signal }) => fetchCommands(signal),
     enabled: !unauthorized && trigger?.kind === "command" && commandsSupported,
     staleTime: COMMANDS_STALE_TIME_MS,
+  });
+  const projectSkills = useQuery({
+    queryKey: ["agent-config-skills", effectiveProjectId, "project-trust"],
+    queryFn: () => client.agentConfig.listSkills(effectiveProjectId),
+    enabled: !unauthorized && trigger?.kind === "command" && projectTrustSupported,
+    staleTime: 30_000,
+    retry: false,
   });
 
   const prefetch = () => {
@@ -227,6 +254,13 @@ export function useSuggestions(
         queryKey: commandsQueryKey,
         queryFn: ({ signal }) => fetchCommands(signal),
         staleTime: COMMANDS_STALE_TIME_MS,
+      });
+    }
+    if (projectTrustSupported && effectiveProjectId) {
+      void queryClient.prefetchQuery({
+        queryKey: ["agent-config-skills", effectiveProjectId, "project-trust"],
+        queryFn: () => client.agentConfig.listSkills(effectiveProjectId),
+        staleTime: 30_000,
       });
     }
   };
@@ -252,7 +286,19 @@ export function useSuggestions(
       if (!allowBots) return files;
       return [...botSuggestions(bots.isError ? [] : (bots.data ?? []), trigger.query), ...files];
     }
-    const validCommands = (commands.data ?? []).filter(isValidSlashCommandEntryShape);
+    const trustEval = projectTrustSupported
+      ? evaluateProjectSkillTrust(projectSkills.data, projectSkills.isError)
+      : null;
+    const validCommands = (commands.data ?? [])
+      .filter(isValidSlashCommandEntryShape)
+      .filter((entry) => {
+        if (entry.kind !== "skill" || !projectTrustSupported) return true;
+        if (projectSkills.isPending || !trustEval) return false;
+        const slug = entry.name.toLowerCase().startsWith("skill:")
+          ? entry.name.slice("skill:".length)
+          : entry.name;
+        return isSlashSkillAllowedForProject(slug, trustEval);
+      });
     const rawCommands: SideChatSlashCommand[] =
       sourceKind === "session" || sourceKind === "role"
         ? withSideChatCommands(validCommands, sideChatDisabledReason, lang)
@@ -287,6 +333,10 @@ export function useSuggestions(
     mentions.data,
     mentions.isPlaceholderData,
     commands.data,
+    projectTrustSupported,
+    projectSkills.data,
+    projectSkills.isError,
+    projectSkills.isPending,
     sourceKind,
     sideChatDisabledReason,
     lang,
@@ -347,7 +397,10 @@ export function useSuggestions(
         (mentionsSupported &&
           mentions.fetchStatus !== "paused" &&
           (mentions.isPending || (mentions.isPlaceholderData && items.length === 0)))
-      : commandsSupported && commands.isPending && commands.fetchStatus !== "paused");
+      : (commandsSupported && commands.isPending && commands.fetchStatus !== "paused") ||
+        (projectTrustSupported &&
+          projectSkills.isPending &&
+          projectSkills.fetchStatus !== "paused"));
   return {
     trigger,
     items,

@@ -1012,3 +1012,339 @@ test("#5102 approval, plan, toast, inbox, factory, triage, AF, and settled surfa
     await server.stop();
   }
 });
+
+test("#5196 empty plan blocks approval and 3-way plan exit actions (approve, revise, cancel) settle in real SQLite while preserving #5102 bidi warning", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const server = await startBidiApprovalStubServer();
+  try {
+    const api = apiFor(page, server);
+    await page.goto(server.launchUrl);
+    await api("POST", "/setup/complete", {});
+    await applyR2Theme(api, page, "light");
+
+    const project = (await api("POST", "/projects", { path: server.repo })) as {
+      project: { id: string };
+    };
+    const started = (await api("POST", "/sessions", {
+      projectId: project.project.id,
+      provider: "codex",
+      input: { text: "Prepare a release plan" },
+    })) as { session?: { id: string }; sessionId?: string };
+    const sid = started.session?.id ?? started.sessionId ?? "";
+    expect(sid).toBeTruthy();
+
+    const sessionInfo = (await api("GET", `/sessions/${encodeURIComponent(sid)}`)) as {
+      session: { rootThreadId: string };
+    };
+    const threadId = sessionInfo.session.rootThreadId;
+    const nowIso = new Date().toISOString();
+
+    writeDb(server, (db) => {
+      const insertTurn = db.prepare(
+        `INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at)
+         VALUES (?, ?, ?, 'completed', ?, ?)`,
+      );
+      insertTurn.run(sid, "turn-plan-empty", threadId, nowIso, nowIso);
+      insertTurn.run(sid, "turn-plan-stop", threadId, nowIso, nowIso);
+      insertTurn.run(sid, "turn-plan-approve", threadId, nowIso, nowIso);
+      insertTurn.run(sid, "turn-plan-toolinput", threadId, nowIso, nowIso);
+
+      const insertItem = db.prepare(
+        `INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      insertItem.run(
+        sid,
+        "plan-empty-1",
+        threadId,
+        "turn-plan-empty",
+        10,
+        "plan",
+        "completed",
+        JSON.stringify({ id: "plan-empty-1", kind: "plan", status: "completed", text: "{}" }),
+        nowIso,
+        nowIso,
+      );
+      insertItem.run(
+        sid,
+        "approval-empty-plan",
+        threadId,
+        "turn-plan-empty",
+        11,
+        "approval_request",
+        "in_progress",
+        JSON.stringify({
+          id: "approval-empty-plan",
+          kind: "approval_request",
+          status: "in_progress",
+          requestId: "req-plan-empty",
+          action: "plan",
+          title: "Plan approval (empty)",
+          options: ["allow_once", "deny"],
+        }),
+        nowIso,
+        nowIso,
+      );
+      insertItem.run(
+        sid,
+        "plan-valid-2",
+        threadId,
+        "turn-plan-stop",
+        12,
+        "plan",
+        "completed",
+        JSON.stringify({
+          id: "plan-valid-2",
+          kind: "plan",
+          status: "completed",
+          text: "1. 파일 \u202E구조 정리\n2. 검증 실행",
+        }),
+        nowIso,
+        nowIso,
+      );
+      insertItem.run(
+        sid,
+        "approval-valid-plan",
+        threadId,
+        "turn-plan-stop",
+        13,
+        "approval_request",
+        "in_progress",
+        JSON.stringify({
+          id: "approval-valid-plan",
+          kind: "approval_request",
+          status: "in_progress",
+          requestId: "req-plan-valid",
+          action: "plan",
+          title: "Plan approval (stop)",
+          options: ["allow_once", "deny"],
+        }),
+        nowIso,
+        nowIso,
+      );
+      insertItem.run(
+        sid,
+        "plan-approve-3",
+        threadId,
+        "turn-plan-approve",
+        14,
+        "plan",
+        "completed",
+        JSON.stringify({
+          id: "plan-approve-3",
+          kind: "plan",
+          status: "completed",
+          text: "1. 배포 준비 완료\n2. 릴리스 체크",
+        }),
+        nowIso,
+        nowIso,
+      );
+      insertItem.run(
+        sid,
+        "approval-approve-plan",
+        threadId,
+        "turn-plan-approve",
+        15,
+        "approval_request",
+        "in_progress",
+        JSON.stringify({
+          id: "approval-approve-plan",
+          kind: "approval_request",
+          status: "in_progress",
+          requestId: "req-plan-approve",
+          action: "plan",
+          title: "Plan approval (approve)",
+          options: ["allow_once", "deny"],
+        }),
+        nowIso,
+        nowIso,
+      );
+      insertItem.run(
+        sid,
+        "approval-toolinput-plan",
+        threadId,
+        "turn-plan-toolinput",
+        16,
+        "approval_request",
+        "in_progress",
+        JSON.stringify({
+          id: "approval-toolinput-plan",
+          kind: "approval_request",
+          status: "in_progress",
+          requestId: "req-plan-toolinput",
+          action: "plan",
+          title: "Plan approval (toolInput only)",
+          toolInput: { plan: "1. 단독 \u202E검토\n2. 배포 실행" },
+          options: ["allow_once", "deny"],
+        }),
+        nowIso,
+        nowIso,
+      );
+
+      const insertInbox = db.prepare(
+        `INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, project_id, session_id, thread_id, item_id, request_id, attempts, created_at, updated_at)
+         VALUES (?, 'approval', 'open', 'high', 'needs_you', ?, '', ?, ?, ?, ?, ?, 1, ?, ?)`,
+      );
+      insertInbox.run(
+        "inbox-plan-empty",
+        "Plan approval (empty)",
+        project.project.id,
+        sid,
+        threadId,
+        "approval-empty-plan",
+        "req-plan-empty",
+        nowIso,
+        nowIso,
+      );
+      insertInbox.run(
+        "inbox-plan-valid",
+        "Plan approval (stop)",
+        project.project.id,
+        sid,
+        threadId,
+        "approval-valid-plan",
+        "req-plan-valid",
+        nowIso,
+        nowIso,
+      );
+      insertInbox.run(
+        "inbox-plan-approve",
+        "Plan approval (approve)",
+        project.project.id,
+        sid,
+        threadId,
+        "approval-approve-plan",
+        "req-plan-approve",
+        nowIso,
+        nowIso,
+      );
+    });
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${server.url}/inbox`);
+    const inboxEmptyPlan = page.locator("#inbox-item-inbox-plan-empty");
+    await expect(inboxEmptyPlan.getByTestId("plan-approval-empty-blocked")).toBeVisible();
+    await expect(inboxEmptyPlan.getByTestId("plan-approval-approve-btn")).toBeDisabled();
+    const inboxValidPlan = page.locator("#inbox-item-inbox-plan-valid");
+    await expect(inboxValidPlan.getByTestId("plan-approval-invisible-chars-warning")).toBeVisible();
+    await expect(inboxValidPlan).toContainText("<U+202E>");
+
+    await inboxValidPlan.click();
+    const inboxDetail = page.getByTestId("approval-review-detail");
+    await expect(inboxDetail).toBeVisible();
+    await expect(inboxDetail.getByTestId("plan-approval-empty-blocked")).toHaveCount(0);
+    await expect(inboxDetail.getByTestId("plan-approval-body")).toContainText("<U+202E>");
+    await expect(inboxDetail.getByTestId("plan-approval-invisible-chars-warning")).toBeVisible();
+    await expect(inboxDetail.getByTestId("plan-approval-approve-btn")).toBeEnabled();
+
+    await page.goto(`${server.url}/sessions/${encodeURIComponent(sid)}`);
+    await expect(page.getByTestId("plan-card-empty-notice")).toBeVisible();
+    await expect(page.getByTestId("plan-card-invisible-chars-warning")).toBeVisible();
+    await expect(page.getByTestId("plan-card-plan-valid-2")).toContainText("<U+202E>");
+
+    const planCards = page.getByTestId("plan-approval");
+    await expect(planCards).toHaveCount(4);
+
+    const toolInputOnlyApproval = planCards.nth(3);
+    await expect(toolInputOnlyApproval.getByTestId("plan-approval-empty-blocked")).toHaveCount(0);
+    await expect(
+      toolInputOnlyApproval.getByTestId("plan-approval-invisible-chars-warning"),
+    ).toBeVisible();
+    await expect(toolInputOnlyApproval.getByTestId("plan-approval-body")).toContainText("<U+202E>");
+    await expect(toolInputOnlyApproval.getByTestId("plan-approval-approve-btn")).toBeEnabled();
+
+    const emptyApproval = planCards.nth(0);
+    await expect(emptyApproval.getByTestId("plan-approval-empty-blocked")).toBeVisible();
+    await expect(emptyApproval.getByTestId("plan-approval-approve-btn")).toBeDisabled();
+    await expect(emptyApproval.getByTestId("plan-approval-revise-btn")).toBeEnabled();
+    await expect(emptyApproval.getByTestId("plan-approval-stop-btn")).toBeEnabled();
+
+    const shotDir = process.env.AF_B4_SCREENSHOT_DIR;
+    if (shotDir) {
+      mkdirSync(shotDir, { recursive: true });
+      for (const [width, height, label] of [
+        [1280, 800, "1280x800"],
+        [320, 640, "320x640"],
+      ] as const) {
+        await page.setViewportSize({ width, height });
+        for (const theme of ["light", "dark"] as const) {
+          await applyR2Theme(api, page, theme);
+          await emptyApproval.scrollIntoViewIfNeeded();
+          await expect(emptyApproval.getByTestId("plan-approval-empty-blocked")).toBeVisible();
+          await expect(emptyApproval.getByTestId("plan-approval-approve-btn")).toBeVisible();
+          await page.waitForTimeout(250);
+          expect(
+            await page.evaluate(
+              () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+            ),
+          ).toBe(true);
+          await page.screenshot({
+            path: join(shotDir, `plan-approval-${label}-${theme}.png`),
+            animations: "disabled",
+          });
+        }
+      }
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await applyR2Theme(api, page, "light");
+    }
+
+    await emptyApproval.getByTestId("plan-approval-revise-btn").click();
+    await emptyApproval
+      .getByTestId("plan-approval-revise-input")
+      .fill("단계별 검증 명령을 채워 주세요");
+    const reviseResponse = page.waitForResponse(
+      (r) =>
+        new URL(r.url()).pathname === `/api/sessions/${encodeURIComponent(sid)}/respond` &&
+        r.request().method() === "POST",
+    );
+    await emptyApproval.getByTestId("plan-approval-revise-submit-btn").click();
+    expect((await reviseResponse).status()).toBe(200);
+
+    const stopApproval = planCards.nth(1);
+    const stopResponse = page.waitForResponse(
+      (r) =>
+        new URL(r.url()).pathname === `/api/sessions/${encodeURIComponent(sid)}/respond` &&
+        r.request().method() === "POST",
+    );
+    await stopApproval.getByTestId("plan-approval-stop-btn").click();
+    expect((await stopResponse).status()).toBe(200);
+
+    const approveApproval = planCards.nth(2);
+    const approveResponse = page.waitForResponse(
+      (r) =>
+        new URL(r.url()).pathname === `/api/sessions/${encodeURIComponent(sid)}/respond` &&
+        r.request().method() === "POST",
+    );
+    await approveApproval.getByTestId("plan-approval-approve-btn").click();
+    expect((await approveResponse).status()).toBe(200);
+
+    writeDb(server, (db) => {
+      const readRow = (id: string) =>
+        db.prepare("SELECT status, resolution FROM inbox_items WHERE id = ?").get(id) as
+          | { status: string; resolution: string }
+          | undefined;
+      const emptyRow = readRow("inbox-plan-empty");
+      expect(emptyRow?.status).toBe("dismissed");
+      expect(JSON.parse(emptyRow?.resolution ?? "{}")).toMatchObject({
+        kind: "approval",
+        decision: "deny",
+        message: "단계별 검증 명령을 채워 주세요",
+      });
+      const stopRow = readRow("inbox-plan-valid");
+      expect(stopRow?.status).toBe("dismissed");
+      expect(JSON.parse(stopRow?.resolution ?? "{}")).toMatchObject({
+        kind: "cancel",
+      });
+      const approveRow = readRow("inbox-plan-approve");
+      expect(approveRow?.status).toBe("resolved");
+      expect(JSON.parse(approveRow?.resolution ?? "{}")).toMatchObject({
+        kind: "approval",
+        decision: "allow_once",
+      });
+    });
+  } finally {
+    await server.stop();
+  }
+});

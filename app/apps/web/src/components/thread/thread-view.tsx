@@ -63,6 +63,7 @@ import {
   shouldPreserveClientMessageIdOnError,
 } from "@/lib/client-message-id";
 import { useCompactSession } from "@/lib/compact-session";
+import { subagentState } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import {
   createOfflineApiError,
@@ -507,7 +508,9 @@ export function ThreadView({
       }
       if (item.kind === "subagent") {
         if (entry.createdAt) startedById[item.id] = entry.createdAt;
-        if (item.status === "in_progress") subagents.push(item);
+        const parentTurn = transcript.turns[entry.turnId];
+        const parentTurnActive = !parentTurn || parentTurn.status === "running";
+        if (parentTurnActive && subagentState(item) === "in_progress") subagents.push(item);
         else recentSubagents.push(item);
         continue;
       }

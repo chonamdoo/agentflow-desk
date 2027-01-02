@@ -1,6 +1,7 @@
 import {
   BOT_BROWSER_INTERACT_CAPABILITY,
   BOT_BROWSER_READ_CAPABILITY,
+  type BotPinnedSkillWithdrawn,
   type BotRealtimeEvent,
   type BotResultChecklistResponse,
   isBotEnvelope,
@@ -861,6 +862,7 @@ interface BotSlashEntry {
   readonly pinned?: boolean;
   readonly version?: string | null;
   readonly origin?: string;
+  readonly withdrawn?: BotPinnedSkillWithdrawn | null;
 }
 
 const BOT_WORKSPACE_COMMANDS: ReadonlyArray<BotSlashEntry> = [
@@ -4690,6 +4692,7 @@ export function BotWorkspace({
           pinned: true,
           version: skill.version,
           origin: skill.origin,
+          withdrawn: skill.withdrawn ?? null,
         });
       }
     } else if (!stateMatchesBot || botPinnedSkillsState.kind === "loading") {
@@ -4737,6 +4740,7 @@ export function BotWorkspace({
         group: isSkill ? "skill" : "command",
         icon: isSkill ? "skill" : "command",
         insert: label,
+        ...(entry.withdrawn ? { withdrawn: entry.withdrawn } : {}),
       };
     };
     const commands = ranked.filter((entry) => entry.kind === "command").map(toSuggestion);
@@ -5337,7 +5341,7 @@ export function BotWorkspace({
       ) {
         event.preventDefault();
         const picked = slashSuggestions[clampedSlashActive];
-        if (picked) {
+        if (picked && !picked.disabledReason && !picked.withdrawn) {
           handlePickSlashSuggestion(picked);
         }
         return;
@@ -9235,6 +9239,7 @@ export function BotWorkspace({
                       .map((sk) => ({
                         skillId: sk.skillId,
                         name: sk.name,
+                        withdrawn: sk.withdrawn ?? null,
                       }))}
                     onDefinitionsChanged={(defs) =>
                       setWorkflowOptionsByBotId((prev) => ({

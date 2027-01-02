@@ -81,9 +81,7 @@ import {
   useHomeProjectRequestController,
   wasHomeProjectErrorShownInline,
 } from "./home-project-request-controller";
-import { PmWorkTasksMobileTrigger } from "./pm-work-tasks-panel";
-import { RoleBadge } from "./role-badge";
-import { SwarmApproval, useHasProposedSwarmBatch } from "./swarm-approval";
+import { PmSessionAboveComposer, usePmHasProposedSwarm } from "./swarm-approval";
 
 export const roleDraftKey = (role: OrchestrationRole, projectId: string | null) =>
   role === "orchestrator" ? "role:orchestrator" : `role:pm:${projectId}`;
@@ -886,10 +884,7 @@ export function RoleChat({
     <Fragment key={`${epoch}:${activeDraftKey}`}>{empty(activeDraftKey, composing)}</Fragment>
   );
   const isHome = role === "orchestrator";
-  const hasProposedSwarm = useHasProposedSwarmBatch(
-    !isHome && projectId ? projectId : undefined,
-    session?.updatedAt,
-  );
+  const hasProposedSwarm = usePmHasProposedSwarm(isHome ? undefined : session);
   const homeTargetBar = isHome
     ? renderHomeTargetSelector(homeController, homeController.isBusy)
     : undefined;
@@ -920,12 +915,7 @@ export function RoleChat({
                 onDismiss={homeController.dismiss}
               />
             ) : (
-              <>
-                {projectId ? (
-                  <SwarmApproval projectId={projectId} updatedAt={session.updatedAt} />
-                ) : null}
-                <PmWorkTasksMobileTrigger sessionId={session.id} />
-              </>
+              <PmSessionAboveComposer session={session} />
             )
           }
           belowHeader={isHome ? homeTargetBar : undefined}

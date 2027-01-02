@@ -342,6 +342,11 @@ export const StartSessionRequest = z.object({
   quoteRefs: QuoteRefs.optional(),
   excludeMemoryIds: ExcludeMemoryIds.optional(),
   headroomSelection: NewTaskHeadroomSelection.optional(),
+  startMeta: z
+    .object({
+      pinnedSkills: z.array(z.string().min(1)).max(24).optional(),
+    })
+    .optional(),
 });
 export type StartSessionRequest = z.infer<typeof StartSessionRequest>;
 export type StartSessionRequestInit = z.input<typeof StartSessionRequest>;

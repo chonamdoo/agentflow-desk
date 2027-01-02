@@ -1,6 +1,6 @@
-import type { ItemOf, Snapshot } from "@codeden/contracts";
+import type { ItemOf, RuntimeResponse, Snapshot } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Check, ClipboardCheck, ClipboardList, PencilLine } from "lucide-react";
+import { AlertTriangle, Check, ClipboardCheck, ClipboardList, PencilLine, X } from "lucide-react";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { InvisibleCharsWarning } from "@/components/common/invisible-chars-warning";
@@ -13,28 +13,86 @@ import { countInvisibleControlChars } from "@/lib/invisible-chars";
 import { createOfflineApiError, isClientDisconnected } from "@/lib/offline-guard";
 import { snapshotKey } from "@/lib/queries";
 import { matchesCombo } from "@/lib/shortcuts";
+import type { TranscriptState } from "@/lib/transcript/reducer";
 import { cn } from "@/lib/utils";
 import { useWriteBlockedReason } from "@/lib/view-only";
 import { Markdown } from "../markdown";
 
-type Answer = { decision: "allow_once" | "deny"; message?: string };
+export function findPlanBeforeApproval(
+  transcript: TranscriptState | undefined,
+  itemId: string | null | undefined,
+): string | undefined {
+  if (!transcript || !itemId) return undefined;
+  const entry = transcript.items[itemId];
+  if (!entry) return undefined;
+  const ids = transcript.threads[entry.threadId]?.itemIds ?? [];
+  for (let i = ids.indexOf(itemId) - 1; i >= 0; i -= 1) {
+    const before = transcript.items[ids[i] ?? ""];
+    if (!before || before.turnId !== entry.turnId) return undefined;
+    if (before.item.kind === "plan") return before.item.text;
+  }
+  return undefined;
+}
 
-/**
- * The approval that ends plan mode (`action: "plan"`). Approving lets the agent implement the
- * plan at the session's permission level; "Keep planning" sends optional feedback and the
- * agent revises the plan. `plan` is the plan text, shown where the plan card isn't (inbox).
- */
+type PlanAnswer =
+  | { readonly kind: "approve" }
+  | { readonly kind: "revise"; readonly message?: string }
+  | { readonly kind: "stop" };
+
+export function isEmptyPlanBody(text: string | null | undefined): boolean {
+  if (typeof text !== "string") return true;
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return true;
+  const unfenced = trimmed
+    .replace(/^```(?:json|markdown|md|text)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  if (unfenced.length === 0) return true;
+  if (unfenced === "{}" || unfenced === "[]" || unfenced === "null") return true;
+  if (unfenced.startsWith("{") && unfenced.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(unfenced) as unknown;
+      if (
+        parsed !== null &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        Object.keys(parsed as Record<string, unknown>).length === 0
+      ) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function resolveToolInputPlanBody(item: ItemOf<"approval_request">): string {
+  const input = item.toolInput;
+  if (typeof input === "string") return input;
+  if (input !== null && typeof input === "object" && !Array.isArray(input)) {
+    const rec = input as Record<string, unknown>;
+    for (const key of ["plan", "content", "markdown", "text"] as const) {
+      if (typeof rec[key] === "string") return rec[key];
+    }
+    if (Object.keys(rec).length === 0) return "{}";
+  }
+  return "";
+}
+
 export function PlanApprovalCard({
   item,
   sessionId,
   compact = false,
   plan,
+  showPlanBody = false,
   disconnected,
 }: {
   item: ItemOf<"approval_request">;
   sessionId: string;
   compact?: boolean;
   plan?: string;
+  showPlanBody?: boolean;
   disconnected?: boolean;
 }) {
   const { lang, t } = useI18n();
@@ -42,23 +100,43 @@ export function PlanApprovalCard({
   const queryClient = useQueryClient();
   const blockedReason = useWriteBlockedReason(disconnected);
   const inFlightRef = useRef(false);
-  /** Feedback being written for "Keep planning"; null while the box is closed. */
   const [feedback, setFeedback] = useState<string | null>(null);
+  const planFromTimeline = typeof plan === "string" && !isEmptyPlanBody(plan) ? plan : undefined;
+  const resolvedPlan =
+    planFromTimeline ??
+    (() => {
+      const fromToolInput = resolveToolInputPlanBody(item);
+      if (!isEmptyPlanBody(fromToolInput)) return fromToolInput;
+      return typeof plan === "string" ? plan : fromToolInput;
+    })();
+  const planEmpty = isEmptyPlanBody(resolvedPlan);
+  const hasPrecedingPlanCard = !compact && !showPlanBody && planFromTimeline !== undefined;
+  const showInlinePlanPreview = !planEmpty && !hasPrecedingPlanCard;
+
   const decide = useMutation({
     networkMode: "always",
     retry: false,
-    mutationFn: ({ decision, message }: Answer) => {
+    mutationFn: (answer: PlanAnswer) => {
       if (isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
-      return client.respond(sessionId, item.requestId, {
-        kind: "approval",
-        decision,
-        ...(message ? { message } : {}),
-      });
+      if (answer.kind === "approve" && planEmpty) {
+        return Promise.reject(new Error("빈 계획은 승인할 수 없어요."));
+      }
+      const response: RuntimeResponse =
+        answer.kind === "stop"
+          ? { kind: "cancel" }
+          : answer.kind === "approve"
+            ? { kind: "approval", decision: "allow_once" }
+            : {
+                kind: "approval",
+                decision: "deny",
+                ...(answer.message ? { message: answer.message } : {}),
+              };
+      return client.respond(sessionId, item.requestId, response);
     },
     onSuccess: (_data, vars) => {
-      const nextStatus = vars.decision === "deny" ? "dismissed" : "resolved";
+      const nextStatus = vars.kind === "approve" ? "resolved" : "dismissed";
       queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
         s
           ? {
@@ -88,18 +166,20 @@ export function PlanApprovalCard({
 
   if (item.status !== "in_progress") {
     const approved = item.decision !== undefined && item.decision !== "deny";
+    const stopped = item.status === "cancelled" || (!approved && item.decision === undefined);
     const Icon = approved ? ClipboardCheck : ClipboardList;
     return (
       <div
         data-part="ask"
         data-state="done"
+        data-testid={`plan-approval-settled-${item.requestId}`}
         className="flex items-center gap-2 rounded-[var(--r-md)] bg-[var(--s2)] px-3 py-2 text-[length:var(--t-body)] text-[var(--fg3)]"
       >
         <Icon
           className={cn("size-4 shrink-0", approved ? "text-status-done" : "text-muted-foreground")}
         />
         <span className="min-w-0 truncate">
-          {approved ? "Plan approved" : item.decision ? "Kept planning" : "Plan review cancelled"}
+          {approved ? "계획 승인됨" : stopped ? "계획 그만둠" : "고쳐 달라고 요청함"}
         </span>
         {item.decidedBy && item.decidedBy !== "user" && (
           <span className="ml-auto shrink-0 text-2xs">by {item.decidedBy}</span>
@@ -110,12 +190,15 @@ export function PlanApprovalCard({
 
   const busy = decide.isPending || decide.isSuccess;
   const actionDisabled = busy || Boolean(blockedReason);
-  const sendDecision = (answer: Answer) => {
+  const approveDisabled = actionDisabled || planEmpty;
+  const sendDecision = (answer: PlanAnswer) => {
     if (inFlightRef.current || busy || blockedReason || isClientDisconnected()) return;
+    if (answer.kind === "approve" && planEmpty) return;
     inFlightRef.current = true;
     decide.mutate(answer);
   };
-  const keepPlanning = () => sendDecision({ decision: "deny", message: feedback?.trim() });
+  const askRevision = () => sendDecision({ kind: "revise", message: feedback?.trim() });
+
   return (
     <AskCardSurface state="waiting" className="animate-rise" data-testid="plan-approval">
       <AskCardHeader>
@@ -130,20 +213,36 @@ export function PlanApprovalCard({
         </p>
         {!compact && (
           <p className="text-[length:var(--t-ui)] leading-relaxed text-[var(--fg3,var(--muted-foreground))]">
-            승인하면 이 대화의 권한으로 변경을 진행해요. 더 다듬으려면 바꿀 점을 적어 주세요.
+            승인하기 전까지는 파일 쓰기·수정 권한이 열리지 않아요. 고쳐 달라고 하거나 그만둘 수
+            있어요.
           </p>
         )}
-        {compact && plan && (
+        {planEmpty ? (
+          <div
+            role="alert"
+            data-testid="plan-approval-empty-blocked"
+            className="flex items-start gap-2 rounded-lg bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-3 py-2 text-2xs text-[var(--failed,var(--status-failed))]"
+          >
+            <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+            <span>
+              계획 내용이 비어 있어 승인할 수 없어요. 계획을 채워 달라고 요청하거나 그만두기를
+              선택하세요.
+            </span>
+          </div>
+        ) : showInlinePlanPreview ? (
           <>
             <InvisibleCharsWarning
-              count={countInvisibleControlChars([plan])}
+              count={countInvisibleControlChars([resolvedPlan])}
               testId="plan-approval-invisible-chars-warning"
             />
-            <div className="max-h-48 shrink-0 overflow-y-auto rounded-lg bg-[var(--sunk,var(--surface))] px-3 py-2 scroll-thin">
-              <Markdown visualizeInvisibleChars>{plan}</Markdown>
+            <div
+              data-testid="plan-approval-body"
+              className="max-h-48 shrink-0 overflow-y-auto rounded-lg bg-[var(--sunk,var(--surface))] px-3 py-2 scroll-thin"
+            >
+              <Markdown visualizeInvisibleChars>{resolvedPlan}</Markdown>
             </div>
           </>
-        )}
+        ) : null}
         {feedback !== null && (
           <Textarea
             autoFocus
@@ -153,11 +252,12 @@ export function PlanApprovalCard({
               if (matchesCombo(e.nativeEvent, "mod+enter")) {
                 e.preventDefault();
                 if (e.repeat) return;
-                if (!actionDisabled) keepPlanning();
+                if (!actionDisabled) askRevision();
               }
             }}
             placeholder="계획에서 바꿀 점을 적어 주세요 (선택)"
             aria-label="계획에 대한 의견"
+            data-testid="plan-approval-revise-input"
             className="min-h-20 text-[length:var(--t-ui)]"
           />
         )}
@@ -174,19 +274,31 @@ export function PlanApprovalCard({
             <>
               <Button
                 size="sm"
-                disabled={actionDisabled}
+                disabled={approveDisabled}
+                data-testid="plan-approval-approve-btn"
                 className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
-                onClick={() => sendDecision({ decision: "allow_once" })}
+                onClick={() => sendDecision({ kind: "approve" })}
               >
-                <Check /> 계획 승인
+                <Check /> 승인
               </Button>
               <Button
                 size="sm"
                 variant="outline"
                 disabled={actionDisabled}
+                data-testid="plan-approval-revise-btn"
                 onClick={() => setFeedback("")}
               >
-                <PencilLine /> 계속 계획하기
+                <PencilLine /> 고쳐 달라고 하기
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={actionDisabled}
+                data-testid="plan-approval-stop-btn"
+                className="text-muted-foreground hover:text-[var(--failed)]"
+                onClick={() => sendDecision({ kind: "stop" })}
+              >
+                <X /> 그만두기
               </Button>
             </>
           ) : (
@@ -194,10 +306,11 @@ export function PlanApprovalCard({
               <Button
                 size="sm"
                 disabled={actionDisabled}
+                data-testid="plan-approval-revise-submit-btn"
                 className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
-                onClick={keepPlanning}
+                onClick={askRevision}
               >
-                <PencilLine /> 계속 계획하기
+                <PencilLine /> 고쳐 달라고 하기
               </Button>
               <Button
                 size="sm"
