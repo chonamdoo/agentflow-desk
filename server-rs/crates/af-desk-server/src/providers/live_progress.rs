@@ -476,7 +476,7 @@ pub enum NormalizedProgressEvent {
         description: Option<Arc<str>>,
         summary: Option<Arc<str>>,
         stats: Option<NormalizedSubagentStats>,
-        claude_stop_task_id: Option<String>,
+        stop_task_id: Option<String>,
         member: Box<SubagentMember>,
     },
     ToolCall(Box<NormalizedToolCall>),
@@ -745,7 +745,7 @@ impl LiveProgressParser {
                 description,
                 summary,
                 stats,
-                claude_stop_task_id: None,
+                stop_task_id: None,
                 member: Box::default(),
             });
             return;
@@ -887,7 +887,7 @@ impl LiveProgressParser {
                     description,
                     summary,
                     stats,
-                    claude_stop_task_id: None,
+                    stop_task_id: None,
                     member: Box::default(),
                 });
             }
@@ -1001,7 +1001,7 @@ impl LiveProgressParser {
                 description,
                 summary,
                 stats,
-                claude_stop_task_id: None,
+                stop_task_id: None,
                 member: Box::default(),
             });
         }
@@ -1048,7 +1048,7 @@ impl LiveProgressParser {
             description: tracked.description.clone(),
             summary: None,
             stats: None,
-            claude_stop_task_id: None,
+            stop_task_id: None,
             member: Box::default(),
         });
     }
@@ -1288,7 +1288,7 @@ impl LiveProgressParser {
                             description: tracked.description.clone(),
                             summary: None,
                             stats: None,
-                            claude_stop_task_id: None,
+                            stop_task_id: None,
                             member,
                         });
                     }
@@ -1355,7 +1355,7 @@ impl LiveProgressParser {
                     description: tracked.description,
                     summary,
                     stats,
-                    claude_stop_task_id: None,
+                    stop_task_id: None,
                     member,
                 });
             }
@@ -1659,7 +1659,7 @@ impl LiveProgressParser {
         });
         match subtype {
             "task_started" => {
-                let claude_stop_task_id = if task_type.map(str::trim) == Some("local_agent") {
+                let stop_task_id = if task_type.map(str::trim) == Some("local_agent") {
                     task_id.clone().filter(|tid| !tid.trim().is_empty())
                 } else {
                     None
@@ -1696,7 +1696,7 @@ impl LiveProgressParser {
                         description: tracked.description.clone(),
                         summary: None,
                         stats: None,
-                        claude_stop_task_id,
+                        stop_task_id,
                         member: member.clone(),
                     });
                 } else if is_claude_subagent_task_type(task_type)
@@ -1727,7 +1727,7 @@ impl LiveProgressParser {
                         description,
                         summary: None,
                         stats: None,
-                        claude_stop_task_id,
+                        stop_task_id,
                         member: member.clone(),
                     });
                 }
@@ -1754,7 +1754,7 @@ impl LiveProgressParser {
                     description: tracked.description.clone(),
                     summary: None,
                     stats,
-                    claude_stop_task_id: None,
+                    stop_task_id: None,
                     member: member.clone(),
                 });
             }
@@ -1803,7 +1803,7 @@ impl LiveProgressParser {
                     description: tracked.description,
                     summary,
                     stats,
-                    claude_stop_task_id: None,
+                    stop_task_id: None,
                     member: member.clone(),
                 });
             }
@@ -1865,7 +1865,7 @@ impl LiveProgressParser {
                 description: first_raw_text(entry, &["label"]),
                 summary: first_raw_text(entry, &["error", "resultPreview"]),
                 stats: (!stats.is_empty()).then_some(stats),
-                claude_stop_task_id: None,
+                stop_task_id: None,
                 member: Box::new(SubagentMember {
                     model: first_display_text(entry, &["model"], MAX_AGENT_TYPE_CHARS),
                     lead: lead.clone(),
@@ -1902,7 +1902,7 @@ impl LiveProgressParser {
                 description: None,
                 summary: None,
                 stats: None,
-                claude_stop_task_id: None,
+                stop_task_id: None,
                 member: Box::new(SubagentMember {
                     lead: member.lead.clone(),
                     ..SubagentMember::default()

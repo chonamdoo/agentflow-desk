@@ -4,7 +4,6 @@ agy concurrent_multi_account #5012
 agy history_hide #5010
 agy identity_verification #5012
 agy individual_logout #5012
-agy interactive_question #5001
 agy isolated_multi_profile #5012
 agy per_account_usage_source #5009
 agy reports_compaction #5008
@@ -23,7 +22,6 @@ codex subagent_stop #4996
 grok af_coding_delegation #5017
 grok auto_fallback #5004
 grok history_hide #5010
-grok interactive_question #5001
 grok reports_compaction #5008
 grok room_routing #5013
 grok session_work_tools_mcp #4797
@@ -32,5 +30,4 @@ grok skill_transport #4797
 grok skills.project_dir #5054
 grok skills.subagent_dir #5054
 grok skills.user_dir #5054
-grok subagent_stop #5016
 grok todo_scoped_mcp #4797

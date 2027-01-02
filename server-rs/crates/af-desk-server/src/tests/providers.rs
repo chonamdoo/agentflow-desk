@@ -342,13 +342,13 @@ fn declared_fields_match_the_rules_the_current_consumers_apply() {
             }
             SupportedProvider::Agy => (
                 UsageMode::DeduplicatedAcpSession,
-                false,
+                true,
                 false,
                 false,
                 true,
                 false,
             ),
-            SupportedProvider::Grok => (UsageMode::PerTurnDelta, false, false, false, true, false),
+            SupportedProvider::Grok => (UsageMode::PerTurnDelta, true, true, false, true, false),
             #[cfg(feature = "synthetic-provider")]
             _ => (UsageMode::PerTurnDelta, false, false, false, false, false),
         };

@@ -225,7 +225,7 @@ impl ProviderCapabilityKey {
                 "team.records 연결만 정적으로 확인하며 실제 하위 작업자 스트림 이벤트 방출은 CLI·ACP 런타임 실행이 필요하다",
             ),
             Self::InteractiveQuestion => CapabilityVerification::Partial(
-                "상호작용 질문 제어 채널 연결만 정적으로 확인하며 질문 이벤트 왕복은 CLI·ACP 런타임 실행이 필요하다",
+                "직접 질문 제어 채널 또는 시도별 MCP 설정을 정적으로 확인하며 질문 이벤트 왕복은 CLI·ACP 런타임 실행이 필요하다",
             ),
             Self::Subagents => CapabilityVerification::Partial(
                 "team.records 연결만 정적으로 확인하며 실제 하위 작업자 생성·종료는 CLI·ACP 런타임 실행이 필요하다",
@@ -287,7 +287,7 @@ pub const PARTIAL_OPEN_CAPABILITIES: &[(&str, &str)] = &[
     ),
     (
         "interactive_question",
-        "상호작용 질문 제어 채널 연결만 정적으로 확인하며 질문 이벤트 왕복은 CLI·ACP 런타임 실행이 필요하다",
+        "직접 질문 제어 채널 또는 시도별 MCP 설정을 정적으로 확인하며 질문 이벤트 왕복은 CLI·ACP 런타임 실행이 필요하다",
     ),
     (
         "subagents",
@@ -431,6 +431,7 @@ fn capability_states_from_parts(
         supports_session_continuation,
         live_todo_stream,
         live_subagent_stream,
+        deliver_now: _,
         live_tool_approval,
         interactive_question,
         subagents,
@@ -670,16 +671,6 @@ fn transport_carries_interactive_question(transport: &TurnTransport) -> bool {
         } => interactive_control.is_some(),
         TurnTransport::AcpSession { plan, .. } => plan.dialect.allows_interactive_questions(),
     }
-}
-
-fn transport_has_control_channel(transport: &TurnTransport) -> bool {
-    matches!(
-        transport,
-        TurnTransport::OneShotCli {
-            interactive_control: Some(_),
-            ..
-        }
-    )
 }
 
 fn transport_args_equal(left: &TurnTransport, right: &TurnTransport) -> bool {
@@ -1012,7 +1003,9 @@ async fn check_capability_wiring<A: ProviderAdapter + Sync>(
             let Some(transport) = probe_launch(adapter, &req, problems, id, key) else {
                 return;
             };
-            if !transport_carries_interactive_question(&transport) {
+            if !transport_carries_interactive_question(&transport)
+                && !A::QUESTION_MCP.is_some_and(|channel| channel.wired(transport))
+            {
                 record_unwired(
                     problems,
                     id,
@@ -1103,10 +1096,7 @@ async fn check_capability_wiring<A: ProviderAdapter + Sync>(
             let Some(transport) = probe_launch(adapter, &req, problems, id, key) else {
                 return;
             };
-            if !caps.subagents
-                || desc.team.records.is_none()
-                || !transport_has_control_channel(&transport)
-            {
+            if !caps.subagents || desc.team.records.is_none() || !transport.has_subagent_control() {
                 record_unwired(
                     problems,
                     id,

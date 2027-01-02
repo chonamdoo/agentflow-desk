@@ -478,6 +478,7 @@ impl ProviderAdapter for CodexAdapter {
             usage_tokens: REGISTRATION.usage_tokens,
             live_todo_stream: crate::providers::StructuredProgressSupport::Supported,
             live_subagent_stream: crate::providers::StructuredProgressSupport::Supported,
+            deliver_now: false,
             live_tool_approval: false,
             auto_edit_tool_approval: false,
             interactive_question: false,

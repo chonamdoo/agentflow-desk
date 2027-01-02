@@ -1405,6 +1405,45 @@ async fn issue_2777_approval_deny_ticket_dispatch_and_kill_switch_scope_guards()
         "deny must not leak approval existence"
     );
 
+    for (token, _, _) in PHONES {
+        let steps = json!([
+            {"kind":"ask_owner","stepName":"approve","outputKey":"approval","question":"send?"},
+            {"kind":"effect_send","stepName":"send","effectKind":"mail.send","targetRef":"private@example.com","connectionId":"private-connection","contentStateKey":"body","approvalStateKey":"approval","outputKey":"sent"}
+        ]);
+        let branch = |key: &str| json!({"steps":[{"kind":"extract","stepName":key,"outputKey":key,"sourceStateKey":"source","pointer":"/name","valueType":"string"}]});
+        let parallel =
+            json!([{"kind":"parallel","stepName":"join","branches":[branch("one"),branch("two")]}]);
+        for (path, body) in [
+            (
+                "workflows",
+                json!({"name":"parallel","trigger":{"type":"manual"},"steps":parallel,"denyLinkSteps":false}),
+            ),
+            (
+                "workflow-trials",
+                json!({"source":{"kind":"definition","steps":parallel}}),
+            ),
+            (
+                "workflows",
+                json!({"name":"send","trigger":{"type":"manual"},"steps":steps}),
+            ),
+            (
+                "workflow-trials",
+                json!({"source":{"kind":"definition","steps":steps}}),
+            ),
+        ] {
+            let (st, _, raw) = send_json(
+                fx.port,
+                token,
+                "POST",
+                &format!("/api/bots/bot-alpha/{path}"),
+                Some(&body),
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{path} {raw}");
+            assert!(!raw.contains("private@example.com"));
+        }
+    }
+
     for token in STANDARD_PHONES {
         for (bot, expected) in [
             ("bot-alpha", StatusCode::FORBIDDEN),

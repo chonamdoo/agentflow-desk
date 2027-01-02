@@ -2460,6 +2460,27 @@ impl DeskClient {
         decode_json_response(response).await
     }
 
+    pub async fn context_handoff_session(
+        &self,
+        session_id: &str,
+        req: &crate::sessions::SessionContextHandoffRequest,
+    ) -> Result<crate::sessions::SessionContextHandoffResponse, DeskError> {
+        let clean_sid = session_id.trim();
+        if clean_sid.is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "session_id must not be empty".to_string(),
+            ));
+        }
+        let url = self.session_url(clean_sid, "context-handoff")?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(req)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
     pub async fn set_session_pinned(
         &self,
         session_id: &str,

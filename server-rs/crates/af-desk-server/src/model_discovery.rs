@@ -1955,8 +1955,10 @@ pub(crate) fn runner_provider_capabilities_json(
     error: Option<String>,
     fetched_at: Option<String>,
 ) -> Value {
+    let mut caps = desc.capabilities;
+    caps.interactive_question &= crate::providers::question_mcp::available(desc.id);
     runner_provider_capabilities_from_caps(
-        &desc.capabilities,
+        &caps,
         desc.models.reasoning_effort,
         read_only,
         status,
@@ -1976,6 +1978,7 @@ pub(crate) fn runner_provider_capabilities_from_caps(
     json!({
         "resume": true,
         "steer": false,
+        "deliverNow": caps.deliver_now,
         "interrupt": true,
         "approvals": caps.live_tool_approval,
         "userQuestions": caps.interactive_question,
@@ -3824,7 +3827,7 @@ mod tests {
         );
         assert_eq!(grok["approvals"], true);
         assert_eq!(grok["vendorHistory"], false);
-        assert_eq!(grok["userQuestions"], false);
+        assert_eq!(grok["userQuestions"], true);
         assert_eq!(grok["subagents"], true);
         assert_eq!(grok["fork"], true);
         assert_eq!(grok["images"], true);
@@ -3839,7 +3842,7 @@ mod tests {
         );
         assert_eq!(agy_locked["approvals"], true);
         assert_eq!(agy_locked["vendorHistory"], false);
-        assert_eq!(agy_locked["userQuestions"], false);
+        assert_eq!(agy_locked["userQuestions"], true);
         assert_eq!(agy_locked["subagents"], false);
         assert_eq!(agy_locked["fork"], true);
         assert_eq!(agy_locked["images"], true);
@@ -3858,6 +3861,15 @@ mod tests {
         assert_eq!(agy_unlocked["planMode"], true);
         assert_eq!(agy_unlocked["oneShot"], true);
         assert_eq!(agy_unlocked["followups"], false);
+        for (caps, supported) in [
+            (&agy_unlocked, true),
+            (&claude, true),
+            (&codex, false),
+            (&grok, false),
+        ] {
+            assert_eq!(caps["deliverNow"], supported);
+            assert_eq!(caps["steer"], false);
+        }
 
         let mut custom_caps = SupportedProvider::Agy.descriptor().capabilities;
         custom_caps.live_tool_approval = false;

@@ -76,8 +76,8 @@ use crate::providers::team_records::{LiveTeamRecords, TeamRecordRef};
 use crate::providers::team_usage::TeamUsageSink;
 use crate::providers::{
     AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ProfileDirEnv, ResolvedPermission,
-    StreamDialect, SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink,
-    TurnInstructions, TurnRequest, TurnTransport, UsageMode,
+    SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink, TurnInstructions,
+    TurnRequest, TurnTransport, UsageMode,
 };
 use crate::runtime_state::ActiveTurnHandle;
 use crate::session_extensions::PendingLimitResume;
@@ -9931,6 +9931,7 @@ struct GatedSessionAttemptCtx<'a> {
     usage_sink: &'a UsageSnapshotSink,
     file_sink: &'a FileEvidenceSink,
     pub activity_sink: &'a crate::providers::drivers::ActivityLabelSink,
+    question_provider: Option<SupportedProvider>,
     tool_approval_ctx: &'a Option<crate::tool_approvals::TurnToolApprovalContext>,
     trace: &'a InvocationTrace,
     material: Option<&'a TurnMaterial>,
@@ -10284,7 +10285,20 @@ async fn run_gated_session_turn_attempt(
             .ok()
             .flatten()
     };
-    let known_secrets = Arc::new(KnownSecrets::for_turn(ctx.state, ctx.data_dir, transport).await);
+    let pending_question = match ctx.question_provider {
+        Some(provider) => crate::providers::question_mcp::prepare(provider, transport).await,
+        None => None,
+    };
+    let known_secrets = Arc::new(
+        KnownSecrets::for_turn(
+            ctx.state,
+            ctx.data_dir,
+            pending_question
+                .as_ref()
+                .map_or(transport, |q| &q.transport),
+        )
+        .await,
+    );
     let (live_subagent_control, subagent_control_rx, _turn_control_cleanup) =
         build_live_subagent_control(
             &ctx.state.subagent_control,
@@ -10365,12 +10379,38 @@ async fn run_gated_session_turn_attempt(
         }
         _ => None,
     };
-    let cli_tracker = crate::session_cli_process::tracker(
+    let mut cli_tracker = crate::session_cli_process::tracker(
         Arc::clone(ctx.db),
         Arc::clone(ctx.realtime),
         ctx.session_id.to_string(),
         ctx.turn_id.to_string(),
     );
+    let _delivery = match transport {
+        TurnTransport::OneShotCli {
+            spawn,
+            dialect: crate::providers::StreamDialect::ClaudeStreamJson,
+            interactive_control: Some(_),
+            ..
+        } if spawn.args.iter().any(|arg| arg == "--replay-user-messages") => true,
+        TurnTransport::AcpSession { plan, .. } => {
+            matches!(plan.dialect, crate::agy_acp::AcpDialect::Antigravity { .. })
+        }
+        _ => false,
+    }
+    .then(|| {
+        let key = (ctx.session_id.to_owned(), ctx.turn_id.to_owned());
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        cli_tracker.bind_deliveries(rx);
+        ctx.state
+            .deliveries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), tx);
+        DeliveryBinding {
+            state: ctx.state,
+            key,
+        }
+    });
     let cancel_answer_sink = cli_tracker.shared_answer_sink();
     let stopped_cli = cli_tracker.clone();
     let (budget_spent, mut budget_rx) = oneshot::channel();
@@ -10396,6 +10436,11 @@ async fn run_gated_session_turn_attempt(
         .clone()
         .map(|approval| approval.for_attempt(record_redactor(known_secrets)));
     let approval_guard = AttemptApprovalGuard(attempt_tool_approval.clone());
+    let (question_transport, question_server) = pending_question
+        .zip(attempt_tool_approval.clone())
+        .map(|(pending, approval)| pending.start(approval))
+        .unzip();
+    let transport = question_transport.as_ref().unwrap_or(transport);
     let mut outcome = {
         let mut cli_fut = std::pin::pin!(run_turn_with_live_progress_and_control(
             cli,
@@ -10443,6 +10488,7 @@ async fn run_gated_session_turn_attempt(
             )),
             result = &mut cli_fut => Ok(result),
         };
+        drop(question_server);
         revoke_skill_mcp();
         match ended {
             Ok(result) => GatedSessionAttemptOutcome::Finished(Box::new(result)),
@@ -10883,17 +10929,24 @@ async fn load_existing_live_subagent_state(
 
 struct LiveSubagentControlConfig {
     coordinator: Arc<crate::subagent_control::SubagentControlCoordinator>,
-    channel: crate::subagent_control::ClaudeControlChannelSender,
-    cli_binary: PathBuf,
-    spawn_binary_fingerprint: String,
-    account_env: AccountRuntimeEnv,
+    channel: crate::subagent_control::SubagentControlSender,
+    support: StopSupport,
     project_id: Option<String>,
     provider: String,
 }
 
+enum StopSupport {
+    VerifiedByConnection,
+    CheckVersion {
+        binary: PathBuf,
+        fingerprint: String,
+        env: AccountRuntimeEnv,
+    },
+}
+
 struct TurnSubagentCleanupGuard {
     coordinator: Arc<crate::subagent_control::SubagentControlCoordinator>,
-    channel: crate::subagent_control::ClaudeControlChannelSender,
+    channel: crate::subagent_control::SubagentControlSender,
     session_id: String,
     turn_id: String,
 }
@@ -10903,6 +10956,21 @@ impl Drop for TurnSubagentCleanupGuard {
         self.channel.mark_disconnected();
         self.coordinator
             .finish_turn(&self.session_id, &self.turn_id);
+    }
+}
+
+struct DeliveryBinding<'a> {
+    state: &'a SessionRuntimeState,
+    key: (String, String),
+}
+
+impl Drop for DeliveryBinding<'_> {
+    fn drop(&mut self) {
+        self.state
+            .deliveries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
     }
 }
 
@@ -10916,29 +10984,27 @@ fn build_live_subagent_control(
     project_id: Option<String>,
 ) -> (
     Option<LiveSubagentControlConfig>,
-    Option<crate::subagent_control::ClaudeControlChannelReceiver>,
+    Option<crate::subagent_control::SubagentControlReceiver>,
     Option<TurnSubagentCleanupGuard>,
 ) {
-    let TurnTransport::OneShotCli {
-        spawn,
-        dialect: StreamDialect::ClaudeStreamJson,
-        interactive_control: Some(_),
-        ..
-    } = transport
-    else {
+    if !crate::providers::feature_flags::supports_subagent_stop(provider_label)
+        || !transport.has_subagent_control()
+    {
         return (None, None, None);
+    }
+    let support = match transport {
+        TurnTransport::OneShotCli { .. } => StopSupport::CheckVersion {
+            binary: cli.binary.clone(),
+            fingerprint: crate::providers::claude::claude_binary_fingerprint(&cli.binary),
+            env: transport.account_runtime_env(),
+        },
+        TurnTransport::AcpSession { .. } => StopSupport::VerifiedByConnection,
     };
-    let (channel_tx, channel_rx) = crate::subagent_control::claude_control_channel();
-    let spawn_binary_fingerprint = crate::providers::claude::claude_binary_fingerprint(&cli.binary);
+    let (channel_tx, channel_rx) = crate::subagent_control::subagent_control_channel();
     let cfg = LiveSubagentControlConfig {
         coordinator: Arc::clone(coordinator),
         channel: channel_tx.clone(),
-        cli_binary: cli.binary.clone(),
-        spawn_binary_fingerprint,
-        account_env: AccountRuntimeEnv {
-            env: spawn.env.clone(),
-            env_remove: spawn.env_remove.clone(),
-        },
+        support,
         project_id,
         provider: provider_label.to_string(),
     };
@@ -11267,7 +11333,7 @@ struct LiveTurnProgressProjector {
     tool_calls: LiveToolCalls,
     subagents: HashMap<String, LiveSubagentState>,
     live_control: Option<LiveSubagentControlConfig>,
-    claude_version_supported: Option<bool>,
+    stop_supported: Option<bool>,
     todo_plan_tx: Option<
         tokio::sync::mpsc::Sender<crate::providers::live_progress::NormalizedTodoPlanChange>,
     >,
@@ -11298,7 +11364,7 @@ impl LiveTurnProgressProjector {
             tool_calls,
             subagents: HashMap::new(),
             live_control,
-            claude_version_supported: None,
+            stop_supported: None,
             todo_plan_tx,
         }
     }
@@ -11448,7 +11514,7 @@ impl LiveTurnProgressProjector {
                 description,
                 summary,
                 stats,
-                claude_stop_task_id,
+                stop_task_id,
                 member,
             } => {
                 let child_thread_id =
@@ -11490,25 +11556,26 @@ impl LiveTurnProgressProjector {
                         .insert(child_thread_id.clone(), initial_state);
                 }
                 let mut newly_registered_control = false;
-                if let Some(stop_task_id) = claude_stop_task_id
+                if let Some(stop_task_id) = stop_task_id
                     && !status.is_terminal()
                     && let Some(ctrl) = self.live_control.as_ref()
                 {
-                    let supported = match self.claude_version_supported {
+                    let supported = match self.stop_supported {
                         Some(v) => v,
                         None => {
-                            let probed = crate::providers::claude::probe_claude_subagent_stop_support_for_fingerprint(
-                                &ctrl.cli_binary,
-                                &ctrl.spawn_binary_fingerprint,
-                                &ctrl.account_env,
-                            )
-                            .await;
+                            let probed = match &ctrl.support {
+                                StopSupport::VerifiedByConnection => ctrl.channel.is_available(),
+                                StopSupport::CheckVersion { binary, fingerprint, env } =>
+                                    crate::providers::claude::probe_claude_subagent_stop_support_for_fingerprint(
+                                        binary, fingerprint, env,
+                                    ).await,
+                            };
                             ctrl.coordinator.record_turn_version_support(
                                 &self.session_id,
                                 &self.turn_id,
                                 probed,
                             );
-                            self.claude_version_supported = Some(probed);
+                            self.stop_supported = Some(probed);
                             probed
                         }
                     };
@@ -14828,20 +14895,29 @@ pub fn spawn_session_turn_holding_workspace(
             TurnExecutionEvidence::for_turn(session.resume_token.is_some()),
         ));
         let cancel_timeout = cancel_timeout_duration();
+        let question_provider = (session_autonomy_input.attended
+            && enforced_ask != af_protocol::policy::ApprovalAskPolicy::Reject
+            && crate::providers::question_mcp::enabled(provider, permission))
+        .then_some(provider);
         let tool_approval_ctx =
-            tool_approval_available.then(|| crate::tool_approvals::TurnToolApprovalContext {
-                broker: Arc::clone(&state.tool_approvals),
-                db: Arc::clone(&db),
-                realtime: Arc::clone(&realtime),
-                session_id: session.id.clone(),
-                turn_id: turn_id.clone(),
-                provider: provider.id().to_string(),
-                public_project_id,
-                cwd: Some(cli.cwd.clone()),
-                execution_cwd: None,
-                shell_sandboxed: matches!(permission.policy(), TurnPermissionPolicy::Supervised),
-                redact_for_record: record_redactor(Arc::default()),
-                attempt: Arc::default(),
+            (tool_approval_available || question_provider.is_some()).then(|| {
+                crate::tool_approvals::TurnToolApprovalContext {
+                    broker: Arc::clone(&state.tool_approvals),
+                    db: Arc::clone(&db),
+                    realtime: Arc::clone(&realtime),
+                    session_id: session.id.clone(),
+                    turn_id: turn_id.clone(),
+                    provider: provider.id().to_string(),
+                    public_project_id,
+                    cwd: Some(cli.cwd.clone()),
+                    execution_cwd: None,
+                    shell_sandboxed: matches!(
+                        permission.policy(),
+                        TurnPermissionPolicy::Supervised
+                    ),
+                    redact_for_record: record_redactor(Arc::default()),
+                    attempt: Arc::default(),
+                }
             });
         let first_output_recorder =
             TurnFirstOutputRecorder::new(stage_timing.mark_execution_started());
@@ -14879,6 +14955,7 @@ pub fn spawn_session_turn_holding_workspace(
             usage_sink: &usage_sink,
             file_sink: &file_sink,
             activity_sink: &activity_sink,
+            question_provider,
             tool_approval_ctx: &tool_approval_ctx,
             trace: &trace,
             material: turn_material.as_ref(),
@@ -27497,7 +27574,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     description: Some(Arc::from("Worker")),
                     summary: None,
                     stats: None,
-                    claude_stop_task_id: None,
+                    stop_task_id: None,
                     member: Default::default(),
                 },
                 &mut report,
@@ -27516,7 +27593,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     description: Some(Arc::from("Worker")),
                     summary: Some(Arc::from("First terminal summary")),
                     stats: None,
-                    claude_stop_task_id: None,
+                    stop_task_id: None,
                     member: Default::default(),
                 },
                 &mut report,
@@ -27535,7 +27612,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     description: Some(Arc::from("Worker")),
                     summary: Some(Arc::from("Different reworded terminal summary")),
                     stats: None,
-                    claude_stop_task_id: None,
+                    stop_task_id: None,
                     member: Default::default(),
                 },
                 &mut report,
@@ -27554,7 +27631,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     description: Some(Arc::from("Worker")),
                     summary: Some(Arc::from("Conflicting second terminal")),
                     stats: None,
-                    claude_stop_task_id: None,
+                    stop_task_id: None,
                     member: Default::default(),
                 },
                 &mut report,

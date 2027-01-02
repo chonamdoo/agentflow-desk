@@ -198,7 +198,7 @@ estop_epoch 0으로 초기화                          상태       65  전이  
 live=0 복원 교체 크래시에서 라이브 DB까지 변경               상태      361  전이       614  반례: M4
 #5237 이행 변이 검출: 27 / 27
 
-개별 자식 멈춤 #1747  경로 25344  반례 0
+개별 자식 멈춤 #1747  경로 38016  반례 0
   StreamOnly -> unauthorized
   ParentBlind -> unauthorized
   StaleIdentity -> unauthorized
@@ -446,6 +446,7 @@ budget stop LateMark: 4 counterexamples
 budget stop SplitClose: 1 counterexamples
 budget stop: 0 counterexamples, 5/5 mutations
 budget stop / resume: 12 schedules
+work pause / resume: 108 schedules, 0 counterexamples, 3/3 mutations
 
 == #4989: 멈춤 기록, 다시 켜기, 다시 확인하기 모델 ==
 멈춤 확인 모델  상태 181  전이 404  반례 0  순환 0
@@ -522,5 +523,8 @@ budget stop / resume: 12 schedules
   변이 [실행 중 제안 비활성 취소 끔(WTS12)] -> 검출 (기대 WTS12)
   변이 [제안 비활성 검사 끔(WTS12)] -> 검출 (기대 WTS12)
   변이 검출: 14 / 14
+U18 bounded_repair 상태 69개, 반례 0건, 변이 검출 21/21
+U18 effect_send 상태 95개, 반례 0건, 변이 검출 11/11
+U18 parallel 상태 1209개, 반례 0건, 변이 검출 33/33
 
 결과: 기대대로

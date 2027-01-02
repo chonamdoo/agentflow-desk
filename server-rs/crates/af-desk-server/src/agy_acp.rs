@@ -63,6 +63,9 @@ use crate::tool_approvals::{
     CliPatience, LiveToolApprovalInput, ToolApprovalOrigin, ToolApprovalVerdict,
     TurnToolApprovalContext, check_tool_hard_deny,
 };
+use crate::turn_control_wire::{
+    DeliveryOutcome, DeliveryReceiver, DeliveryRequest, receive_delivery,
+};
 
 mod grok_ask_hook;
 mod grok_session;
@@ -235,10 +238,21 @@ pub enum AcpDialect {
     Grok {
         system_prompt: Option<String>,
         asks_user: bool,
+        subagent_control: bool,
     },
 }
 
 impl AcpDialect {
+    pub const fn has_subagent_control(&self) -> bool {
+        matches!(
+            self,
+            Self::Grok {
+                subagent_control: true,
+                ..
+            }
+        )
+    }
+
     pub const fn asks_user(&self) -> bool {
         match self {
             Self::Antigravity { asks_user } | Self::Grok { asks_user, .. } => *asks_user,
@@ -311,6 +325,7 @@ pub struct AcpTurnPlan {
     pub lsp_bridge_mcp: Option<Box<crate::lsp_manager::bridge::LspBridgeMcpAttachment>>,
     pub inline_report_mcp: Option<Box<crate::inline_report_mcp::InlineReportMcpAttachment>>,
     pub fallback_todo_mcp: Option<Box<crate::providers::FallbackTodoMcpAttachment>>,
+    pub question_mcp: Option<Box<SessionWorkItemsMcpAttachment>>,
     pub secret_request_mcp: Option<Box<crate::providers::SessionWorkItemsMcpAttachment>>,
     pub skill_mcp: Option<Box<SkillMcpAttachment>>,
     pub external_mcp: Option<Box<ExternalMcpAttachment>>,
@@ -2444,6 +2459,7 @@ struct TurnState<F> {
     lsp_bridge_mcp: Option<crate::lsp_manager::bridge::LspBridgeMcpAttachment>,
     inline_report_mcp: Option<crate::inline_report_mcp::InlineReportMcpAttachment>,
     fallback_todo_mcp: Option<crate::providers::FallbackTodoMcpAttachment>,
+    question_mcp: Option<SessionWorkItemsMcpAttachment>,
     secret_request_mcp: Option<crate::providers::SessionWorkItemsMcpAttachment>,
     tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     last_permission_denied_by_user: bool,
@@ -2496,6 +2512,10 @@ struct TurnState<F> {
     seen_tool_calls: HashSet<String>,
     tool_event_index_by_id: HashMap<String, usize>,
     usage: CliUsageSnapshot,
+    delivered_usage: af_desk_db::TokenCells,
+    delivery_progress: Option<af_desk_db::TokenCells>,
+    delivery_rx: Option<DeliveryReceiver>,
+    primary_prompt: Option<u64>,
     sink: UsageSnapshotSink,
     saw_output: bool,
     last_output_progress: Option<tokio::time::Instant>,
@@ -2530,6 +2550,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
             fallback_todo_mcp: None,
+            question_mcp: None,
             secret_request_mcp: None,
             tool_approval: None,
             last_permission_denied_by_user: false,
@@ -2582,6 +2603,10 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             seen_tool_calls: HashSet::new(),
             tool_event_index_by_id: HashMap::new(),
             usage: CliUsageSnapshot::default(),
+            delivered_usage: Default::default(),
+            delivery_progress: None,
+            delivery_rx: None,
+            primary_prompt: None,
             sink,
             saw_output: false,
             last_output_progress: None,
@@ -2949,6 +2974,19 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         })
     }
 
+    fn active_question_mcp(&self) -> Option<&SessionWorkItemsMcpAttachment> {
+        use crate::providers::question_mcp::{allowed, is_question_server};
+        self.question_mcp.as_ref().filter(|mcp| {
+            allowed(self.tool_profile, self.permission_policy) && is_question_server(mcp)
+        })
+    }
+
+    fn is_question_mcp_permission(&self, params: &Value) -> bool {
+        self.active_question_mcp().is_some_and(|mcp| {
+            self.matches_allowed_mcp_tool(params, &mcp.server_name, &mcp.allowed_tool_names)
+        })
+    }
+
     fn is_desk_mcp_permission(&self, params: &Value) -> bool {
         self.is_routing_permission(params)
             || self.is_role_or_brief_mcp_permission(params)
@@ -2956,6 +2994,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             || self.is_lsp_bridge_mcp_permission(params)
             || self.is_inline_report_mcp_permission(params)
             || self.is_fallback_todo_mcp_permission(params)
+            || self.is_question_mcp_permission(params)
             || self.is_secret_request_mcp_permission(params)
             || self.is_skill_mcp_permission(params)
     }
@@ -3153,6 +3192,10 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             servers.push(fb.acp_server_entry());
             eager.push(Value::String(fb.server_name.clone()));
         }
+        if http_supported && let Some(mcp) = self.active_question_mcp() {
+            servers.push(mcp.acp_server_entry());
+            eager.push(Value::String(mcp.server_name.clone()));
+        }
         if let Some(sr) = &self.secret_request_mcp
             && http_supported
             && self.tool_profile != ToolProfile::NoTools
@@ -3248,33 +3291,6 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     .unwrap_or_else(|err| err.into_inner())
                     .is_side_effect_free()
             })
-    }
-
-    fn observe_acp_usage_tokens_from_update(&self, update: &Value) -> bool {
-        let container = update
-            .get("usage")
-            .or_else(|| update.get("tokens"))
-            .filter(|v| v.is_object())
-            .unwrap_or(update);
-        let candidate = CliUsageSnapshot {
-            input_tokens: json_i64_field(container, "inputTokens")
-                .max(json_i64_field(container, "input_tokens")),
-            output_tokens: json_i64_field(container, "outputTokens")
-                .max(json_i64_field(container, "output_tokens")),
-            cache_read_tokens: json_i64_field(container, "cachedReadTokens")
-                .max(json_i64_field(container, "cache_read_tokens")),
-            cache_write_tokens: json_i64_field(container, "cachedWriteTokens")
-                .max(json_i64_field(container, "cache_write_tokens")),
-            reasoning_tokens: json_i64_field(container, "thoughtTokens")
-                .max(json_i64_field(container, "reasoning_tokens")),
-            ..CliUsageSnapshot::default()
-        };
-        if candidate.has_tokens() {
-            self.record_evidence(|ev| ev.absorb_usage(&candidate));
-            true
-        } else {
-            false
-        }
     }
 
     fn record_pending_permission(&mut self, request_id: &Value) {
@@ -3609,11 +3625,25 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                 }
             }
             Some("usage_update") if !suppress_replay => {
-                if self.observe_acp_usage_tokens_from_update(update) {
+                let cells = Self::usage_cells(
+                    update
+                        .pointer("/_meta/antigravity/turnUsage")
+                        .or_else(|| update.get("usage"))
+                        .or_else(|| update.get("tokens"))
+                        .unwrap_or(update),
+                );
+                if let Some(tokens) = cells
+                    && tokens != Default::default()
+                {
                     self.saw_pre_prompt_side_effect = true;
+                    if !self.capture_updates {
+                        let mut candidate = CliUsageSnapshot::default();
+                        candidate.set_cells(tokens);
+                        self.record_evidence(|ev| ev.absorb_usage(&candidate));
+                    }
                 }
                 if self.capture_updates {
-                    self.absorb_usage_update(update);
+                    self.absorb_usage_update(update, cells);
                 }
             }
             _ => {}
@@ -3814,25 +3844,29 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         self.emit_output_progress();
     }
 
-    fn absorb_usage_update(&mut self, update: &Value) {
-        if let Some(so_far) = update.pointer("/_meta/antigravity/turnUsage") {
-            self.absorb_turn_usage(so_far);
-            self.publish_usage();
-        }
-        let Some(cost) = update.get("cost") else {
-            return;
-        };
-        let currency = cost
-            .get("currency")
-            .and_then(Value::as_str)
-            .unwrap_or("USD");
-        if let Some(amount) = cost.get("amount").and_then(Value::as_f64)
-            && currency.eq_ignore_ascii_case("USD")
-        {
+    fn absorb_usage_update(&mut self, update: &Value, cells: Option<af_desk_db::TokenCells>) {
+        let usd = update.get("cost").and_then(|cost| {
+            let currency = cost
+                .get("currency")
+                .and_then(Value::as_str)
+                .unwrap_or("USD");
+            cost.get("amount")
+                .and_then(Value::as_f64)
+                .filter(|_| currency.eq_ignore_ascii_case("USD"))
+        });
+        if let Some(amount) = usd {
             self.usage.reported_cost_usd = Some(amount);
-            self.usage.acp_session_id = self.session_id.clone();
-            self.usage.acp_is_resumed = self.resumed_session;
-            self.publish_usage();
+        }
+        if let Some(cells) = cells {
+            if let Some(progress) = &mut self.delivery_progress {
+                *progress = progress.max_each(self.delivered_usage.plus(cells));
+                self.usage.usage_observed = true;
+            } else {
+                self.absorb_turn_usage(cells);
+            }
+        }
+        if cells.is_some() || usd.is_some() {
+            self.publish_acp_usage();
         }
     }
 
@@ -3843,36 +3877,42 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
     }
 
     fn absorb_prompt_usage(&mut self, result: &Value) {
-        let Some(usage) = result.get("usage").filter(|usage| usage.is_object()) else {
-            return;
-        };
-        self.absorb_turn_usage(usage);
-        self.usage.report = UsageReport::Final;
-        self.record_evidence(|ev| ev.absorb_usage(&self.usage));
-        self.publish_usage();
+        if let Some(cells) = Self::usage_cells(&result["usage"]) {
+            self.absorb_turn_usage(cells);
+            self.usage.report = UsageReport::Final;
+            self.publish_acp_usage();
+        }
     }
 
-    fn absorb_turn_usage(&mut self, usage: &Value) {
-        let inp_opt = json_i64_field_opt(usage, &["inputTokens", "input_tokens"]);
-        let out_opt = json_i64_field_opt(usage, &["outputTokens", "output_tokens"]);
-        let reas_opt = json_i64_field_opt(usage, &["thoughtTokens", "reasoning_tokens"]);
-        let cr_opt = json_i64_field_opt(usage, &["cachedReadTokens", "cache_read_tokens"]);
-        let cw_opt = json_i64_field_opt(usage, &["cachedWriteTokens", "cache_write_tokens"]);
-        if inp_opt.is_some()
-            || out_opt.is_some()
-            || reas_opt.is_some()
-            || cr_opt.is_some()
-            || cw_opt.is_some()
-        {
+    fn absorb_turn_usage(&mut self, cells: af_desk_db::TokenCells) {
+        self.usage.set_cells(self.usage.cells().max_each(cells));
+        self.usage.usage_observed = true;
+    }
+
+    fn absorb_delivered_usage(&mut self, result: &Value) {
+        if let Some(cells) = Self::usage_cells(&result["usage"]) {
+            self.delivered_usage = self.delivered_usage.plus(cells);
             self.usage.usage_observed = true;
+            self.publish_acp_usage();
         }
-        self.usage.input_tokens = inp_opt.unwrap_or(0);
-        self.usage.output_tokens = out_opt.unwrap_or(0);
-        self.usage.reasoning_tokens = reas_opt.unwrap_or(0);
-        self.usage.cache_read_tokens = cr_opt.unwrap_or(0);
-        self.usage.cache_write_tokens = cw_opt.unwrap_or(0);
-        self.usage.acp_session_id = self.session_id.clone();
-        self.usage.acp_is_resumed = self.resumed_session;
+    }
+
+    fn usage_cells(usage: &Value) -> Option<af_desk_db::TokenCells> {
+        let mut observed = false;
+        let mut tokens = |names: &[&str]| {
+            let value = json_i64_field_opt(usage, names);
+            observed |= value.is_some();
+            value.unwrap_or_default()
+        };
+        let cells = af_desk_db::TokenCells {
+            input_tokens: tokens(&["inputTokens", "input_tokens"]),
+            output_tokens: tokens(&["outputTokens", "output_tokens"]),
+            reasoning_tokens: tokens(&["thoughtTokens", "reasoning_tokens"]),
+            cache_read_tokens: tokens(&["cachedReadTokens", "cache_read_tokens"]),
+            cache_write_tokens: tokens(&["cachedWriteTokens", "cache_write_tokens"]),
+            ..Default::default()
+        };
+        observed.then_some(cells)
     }
 
     fn team_usage_precision(&self) -> UsagePrecision {
@@ -3885,20 +3925,35 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         }
     }
 
+    fn publish_acp_usage(&mut self) {
+        self.usage.acp_session_id = self.session_id.clone();
+        self.usage.acp_is_resumed = self.resumed_session;
+        self.publish_usage();
+    }
+
     fn publish_usage(&self) {
-        if !self.usage.has_usage() {
-            return;
-        }
-        if let Ok(mut guard) = self.sink.lock() {
-            *guard = Some(self.usage.clone());
+        if let Some(snapshot) = self.usage_snapshot() {
+            self.record_evidence(|ev| ev.absorb_usage(&snapshot));
+            if let Ok(mut guard) = self.sink.lock() {
+                *guard = Some(snapshot);
+            }
         }
     }
 
     fn usage_snapshot(&self) -> Option<CliUsageSnapshot> {
-        self.usage.has_usage().then(|| CliUsageSnapshot {
-            precision: self.team_usage_precision(),
-            ..self.usage.clone()
-        })
+        let delivered = self
+            .delivered_usage
+            .max_each(self.delivery_progress.unwrap_or_default());
+        let has_delivered = delivered != af_desk_db::TokenCells::default();
+        if !self.usage.has_usage() && !has_delivered {
+            return None;
+        }
+        let mut snapshot = self.usage.clone();
+        let base_usage = self.usage.cells();
+        snapshot.set_cells(base_usage.plus(delivered));
+        snapshot.usage_observed = self.usage.usage_observed || has_delivered;
+        snapshot.precision = self.team_usage_precision();
+        Some(snapshot)
     }
 
     fn attach_usage(&self, mut error: CliTurnError) -> CliTurnError {
@@ -4288,10 +4343,35 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
         state: &mut TurnState<F>,
         on_match: impl FnOnce(&mut TurnState<F>),
     ) -> Result<Value, AcpFailure> {
+        let mut primary = None;
+        let read = self.read_responses(id, state, &mut primary).await;
+        let Some(message) = primary else {
+            return Err(read.err().unwrap_or(AcpFailure::Exited));
+        };
+        on_match(state);
+        if let Some(error) = message.get("error").filter(|error| !error.is_null()) {
+            return Err(AcpFailure::from_rpc_error(error));
+        }
+        Ok(message.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    async fn read_responses<F: FnMut(CliProgressSignal)>(
+        &mut self,
+        id: u64,
+        state: &mut TurnState<F>,
+        primary_result: &mut Option<Value>,
+    ) -> Result<(), AcpFailure> {
         let inactivity_limit = crate::cli_output::inactivity_timeout_duration();
         let mut last_activity = tokio::time::Instant::now();
         let mut next_team_poll = last_activity + TEAM_POLL_INTERVAL;
+        let mut pending = HashMap::<u64, DeliveryRequest>::new();
         loop {
+            let deadline = pending.values().map(|request| request.deadline).max();
+            if primary_result.is_some()
+                && deadline.is_none_or(|at| at <= tokio::time::Instant::now())
+            {
+                break;
+            }
             let remaining = inactivity_limit.saturating_sub(last_activity.elapsed());
             let waiting_for_user = !state.waiting_approvals.is_empty();
             let watches_team = matches!(state.team, TeamWatch::Watching(_));
@@ -4303,6 +4383,22 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
             }
             let loading_history = state.loading_history;
             let incoming = tokio::select! {
+                _ = tokio::time::sleep_until(deadline.unwrap_or(last_activity)), if primary_result.is_some() => break,
+                Some(mut request) = receive_delivery(&mut state.delivery_rx),
+                    if primary_result.is_none() && state.primary_prompt == Some(id) && state.capture_updates => {
+                    if self.writer.is_none() || waiting_for_user || !request.begin_write() {
+                        continue;
+                    }
+                    let params = json!({"sessionId":state.session_id,
+                        "prompt":[{"type":"text","text": request.text}]});
+                    let sent = tokio::time::timeout_at(request.deadline,self.send_request("session/prompt",params)).await;
+                    if let Ok(Ok(delivery_id)) = sent {
+                        pending.insert(delivery_id, request);
+                    } else {
+                        self.writer = None;
+                    }
+                    continue;
+                }
                 line = read_bounded_line(
                     &mut self.reader,
                     &mut self.partial,
@@ -4334,6 +4430,9 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
                 }
             };
             let Some(line) = incoming else {
+                if primary_result.is_some() {
+                    break;
+                }
                 return Err(AcpFailure::Exited);
             };
             let Ok(message) = serde_json::from_slice::<Value>(&line.bytes) else {
@@ -4374,15 +4473,40 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
                 }
                 continue;
             }
-            if message.get("id").and_then(Value::as_u64) != Some(id) {
+            let Some(reply_id) = message["id"].as_u64() else {
+                continue;
+            };
+            if let Some(request) = pending.remove(&reply_id) {
+                let result = &message["result"];
+                let outcome = if !message["error"].is_null() {
+                    DeliveryOutcome::Rejected
+                } else if let Some(reason) = result["stopReason"]
+                    .as_str()
+                    .filter(|s| ACP_STOP_REASONS.contains(s))
+                {
+                    state.absorb_delivered_usage(result);
+                    match reason {
+                        "refusal" => DeliveryOutcome::Rejected,
+                        "cancelled" => DeliveryOutcome::Unsure,
+                        _ => DeliveryOutcome::Delivered,
+                    }
+                } else {
+                    DeliveryOutcome::Unsure
+                };
+                request.settle(outcome);
                 continue;
             }
-            on_match(state);
-            if let Some(error) = message.get("error").filter(|error| !error.is_null()) {
-                return Err(AcpFailure::from_rpc_error(error));
+            if reply_id != id || primary_result.is_some() {
+                continue;
             }
-            return Ok(message.get("result").cloned().unwrap_or(Value::Null));
+            let failed = !message["error"].is_null();
+            *primary_result = Some(message);
+            if failed || pending.is_empty() {
+                break;
+            }
+            state.delivery_progress = Some(state.delivered_usage);
         }
+        Ok(())
     }
 
     async fn notify(&mut self, method: &str, params: Value) -> Result<(), AcpFailure> {
@@ -4460,7 +4584,9 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
         state: &mut TurnState<F>,
         grace: Duration,
     ) -> CancelSessionReport {
-        let prompt_id = self.next_id.saturating_sub(1);
+        let prompt_id = state
+            .primary_prompt
+            .unwrap_or_else(|| self.next_id.saturating_sub(1));
         self.cancel_prompt(state, Some(prompt_id), grace, |_| {})
             .await
     }
@@ -5684,6 +5810,9 @@ where
         };
     let caps = AgentCapabilities::from_init(&init);
     state.capabilities = caps;
+    if !mcp_capabilities(&init).0 {
+        state.question_mcp = None;
+    }
     let session_fields = state.build_session_mcp_fields(&init)?;
     let opened = open_session(conn, state, effective_plan, cwd, caps, &session_fields).await?;
     state.session_id = Some(opened.session_id.clone());
@@ -5733,6 +5862,7 @@ where
     state.watch_team(&opened.session_id);
     let result = match conn.send_request("session/prompt", prompt_params).await {
         Ok(prompt_id) => {
+            state.primary_prompt = Some(prompt_id);
             state.prompt_dispatched = true;
             state.record_evidence(|ev| ev.prompt_dispatched = true);
             if let Some(routing) = &state.routing {
@@ -5743,6 +5873,7 @@ where
         }
         Err(failure) => Err(failure),
     };
+    state.delivery_rx = None;
     state.capture_updates = false;
     let result = result?;
     state.absorb_prompt_usage(&result);
@@ -6127,6 +6258,7 @@ pub(crate) async fn run_acp_turn_with_activity<F>(
     command: Command,
     request: AcpTurnRequest<'_, '_>,
     activity_sink: Option<crate::providers::drivers::ActivityLabelSink>,
+    subagent_control: Option<crate::turn_control_wire::SubagentControlReceiver>,
     on_progress: F,
 ) -> Result<ProviderCliOutput, CliTurnError>
 where
@@ -6153,12 +6285,13 @@ where
         AcpDialect::Grok {
             system_prompt,
             asks_user,
+            ..
         } => {
             let rules = grok_session::SessionRules {
                 system_prompt: system_prompt.as_deref(),
                 asks_user: *asks_user,
             };
-            grok_session::run_turn(command, request, rules, on_progress).await
+            grok_session::run_turn(command, request, rules, subagent_control, on_progress).await
         }
     }
 }
@@ -6631,6 +6764,7 @@ where
         || request.plan.lsp_bridge_mcp.is_some()
         || request.plan.inline_report_mcp.is_some()
         || request.plan.fallback_todo_mcp.is_some()
+        || request.plan.question_mcp.is_some()
         || request.plan.secret_request_mcp.is_some()
         || request.plan.external_mcp.as_deref().is_some_and(|ext| {
             ext.servers.iter().any(|srv| {
@@ -6944,6 +7078,10 @@ where
         request.heartbeat_interval,
         on_progress,
     );
+    state.delivery_rx = request
+        .cli_process_tracker
+        .as_ref()
+        .and_then(|tracker| tracker.take_deliveries());
     state.permission_policy = request.plan.permission_policy;
     state.asks_user = request.plan.asks_user();
     state.cwd = Some(abs_cwd.clone());
@@ -7028,6 +7166,10 @@ where
     );
     state.fallback_todo_mcp = filter_sandbox_fallback_todo_mcp(
         request.plan.fallback_todo_mcp.as_deref(),
+        sandbox_session.as_ref(),
+    );
+    state.question_mcp = filter_sandbox_work_items_mcp(
+        request.plan.question_mcp.as_deref(),
         sandbox_session.as_ref(),
     );
     state.secret_request_mcp = filter_sandbox_secret_request_mcp(
@@ -7318,6 +7460,7 @@ mod tests {
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
             fallback_todo_mcp: None,
+            question_mcp: None,
             secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
@@ -8059,6 +8202,7 @@ mod tests {
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
             fallback_todo_mcp: None,
+            question_mcp: None,
             secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
@@ -15586,6 +15730,7 @@ for line in sys.stdin:
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
             fallback_todo_mcp: None,
+            question_mcp: None,
             secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,

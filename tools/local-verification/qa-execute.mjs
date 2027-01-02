@@ -108,9 +108,38 @@ const designInputs = [
   'app/apps/web/src/styles/generated-tokens.css',
   'app/apps/web/src/styles/generated-spacing.css'
 ]
-const designFiles = [
-  'docs/design/nara/composer.css',
+const shellFiles = [
   'docs/design/nara/check.mjs',
+  'docs/design/nara/gallery/styles/bots.css',
+  'docs/design/nara/gallery/styles/base.css',
+  'docs/design/nara/gallery/styles/settings.css',
+  'docs/design/nara/system/components/bot-workspace.css',
+  'docs/design/nara/system/components/usage-status.js',
+  'docs/design/nara/system/components/update-status.js',
+  'docs/design/nara/system/components/thread-activity.js',
+  'docs/design/nara/system/components/thread-activity.css',
+  'docs/design/nara/template-slot.html',
+  'docs/design/nara/composer.js',
+  'docs/design/nara/system/index.js',
+  'docs/design/nara/system/brand.js',
+  'docs/design/nara/system/bots.js',
+  'docs/design/nara/system/components/bot-face.js',
+  'docs/design/nara/system/components/sidebar.js',
+  'docs/design/nara/system/components/navigation.js',
+  'docs/design/nara/system/components/navigation-footer.js',
+  'docs/design/nara/system/components/shell.css',
+  'docs/design/nara/system/components/thread-panel.js',
+  'docs/design/nara/system/components/composer.js',
+  'docs/design/nara/gallery/styles/shell.css',
+  'docs/design/nara/gallery/features.js',
+  'docs/design/nara/gallery/phone-shell.js',
+  'docs/design/nara/gallery/thread.js',
+  'design/tokens/shared-parts.json',
+  'docs/design/nara/PARTS.md'
+]
+const designFiles = [
+  ...shellFiles,
+  'docs/design/nara/composer.css',
   'docs/design/nara/components.html',
   'docs/design/nara/ui.css',
   'docs/design/nara/common-parts.css',
@@ -423,7 +452,7 @@ const catalog = [{
 },{
   id:'design-catalog',files:catalogFiles,inputs:designInputs,checks:['focused','pair'],probes:designCatalogProbes
 },{
-  id:'design-preview',files:designFiles,inputs:designInputs,checks:['focused','pair'],probes:designProbes
+  id:'design-preview',files:designFiles,inputs:designInputs,checks:['focused','pair'],probes:context => designProbes(context, shellFiles)
 },{
   id:'execution',files:commandFiles,checks:every,probes:commandProbes
 },{

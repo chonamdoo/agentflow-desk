@@ -651,7 +651,7 @@
   flex: none;
 }
 .pinrow.saved .conversation {
-  padding-inline-end: 0;
+  padding-inline-end: var(--s2u);
 }
 @media (hover: none) {
   .pinrow .icon {

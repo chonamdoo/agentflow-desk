@@ -24,7 +24,12 @@ use af_desk_db_core::{
     append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx,
 };
 
+mod effect_send;
+pub mod parallel;
+pub use effect_send::{WorkflowSend, approved_send_body, paired_send, send_binding};
+
 pub const MAX_WORKFLOW_STEPS: usize = 64;
+pub const PARALLEL_STEP_DEADLINE_MS: i64 = 300_000;
 pub const MAX_WORKFLOW_SKILLS: usize = 24;
 pub const MAX_TABULAR_INPUT_ROWS: usize = 10_000;
 pub const MAX_TABULAR_INPUT_BYTES: usize = 4_194_304;
@@ -385,7 +390,7 @@ pub fn eval_extract_step(
 }
 
 pub fn workflow_has_model(steps: &[Value]) -> bool {
-    steps.iter().any(|step| step["kind"] == "bot_turn")
+    parallel::walk(steps).any(|step| step["kind"] == "bot_turn")
 }
 
 pub(crate) fn policy_pin(c: &Connection, id: &str) -> Result<Value, DbError> {
@@ -430,7 +435,7 @@ pub(crate) fn workflow_policy_pins(
     }
     let mut pins = json!({});
     pins[owner] = policy_pin(c, owner)?;
-    for step in steps.iter().filter(|s| s["kind"] == "bot_turn") {
+    for step in parallel::walk(steps).filter(|s| s["kind"] == "bot_turn") {
         let id = jstr(step, "assigneeBotId");
         if pins.get(id).is_some() {
             continue;
@@ -491,8 +496,9 @@ pub fn check_repair_launch(
     Ok(())
 }
 
-pub fn step_taints_model_output(step_kind: &str, steps: &[Value]) -> bool {
-    match step_kind {
+pub fn step_taints_model_output(step: &Value, steps: &[Value]) -> bool {
+    match jstr(step, "kind") {
+        "parallel" => parallel::children(step).any(|s| s["kind"] == "bot_turn"),
         "bot_turn" | "bounded_repair" => true,
         "ai" | "review" => pinned_steps(steps),
         _ => false,
@@ -501,24 +507,33 @@ pub fn step_taints_model_output(step_kind: &str, steps: &[Value]) -> bool {
 
 pub(crate) fn pinned_steps(steps: &[Value]) -> bool {
     workflow_has_model(steps)
-        || steps
-            .iter()
-            .any(|step| matches!(jstr(step, "kind"), "code" | "bounded_repair"))
+        || steps.iter().any(|step| {
+            matches!(
+                jstr(step, "kind"),
+                "code" | "bounded_repair" | "effect_send" | "parallel"
+            )
+        })
 }
 
 pub(crate) fn server_step(step: &Value) -> bool {
-    matches!(jstr(step, "kind"), "bot_turn" | "code" | "bounded_repair")
+    matches!(
+        jstr(step, "kind"),
+        "bot_turn" | "code" | "bounded_repair" | "parallel"
+    )
 }
 
 fn check_link_authority(obj: &Map<String, Value>, steps: &[Value]) -> Result<(), DbError> {
     if obj.get("denyLinkSteps") == Some(&Value::Bool(true))
-        && steps
-            .iter()
-            .any(|step| matches!(jstr(step, "kind"), "code" | "bounded_repair"))
+        && steps.iter().any(|step| {
+            matches!(
+                jstr(step, "kind"),
+                "code" | "bounded_repair" | "effect_send" | "parallel"
+            )
+        })
     {
         return Err(DbError::Forbidden {
             code: "forbidden",
-            message: "Link operations require owner access".into(),
+            message: "This operation requires owner access".into(),
         });
     }
     Ok(())
@@ -623,7 +638,12 @@ pub fn validate_steps(steps: &[Value]) -> Result<Vec<Value>, DbError> {
                     || steps[idx + 1..ti.max(ei)].iter().any(|s| {
                         matches!(
                             jstr(s, "kind"),
-                            "check" | "delegate_af" | "code" | "bounded_repair"
+                            "check"
+                                | "delegate_af"
+                                | "code"
+                                | "bounded_repair"
+                                | "effect_send"
+                                | "parallel"
                         )
                     })
                 {
@@ -634,6 +654,10 @@ pub fn validate_steps(steps: &[Value]) -> Result<Vec<Value>, DbError> {
             "code" | "bounded_repair" => {
                 validate_link_step(step, o)?;
                 &["outputKey"]
+            }
+            "parallel" => {
+                parallel::validate(step)?;
+                &[]
             }
             "bot_turn" => {
                 let id = req_str(o, "assigneeBotId", 128)?;
@@ -683,6 +707,15 @@ pub fn validate_steps(steps: &[Value]) -> Result<Vec<Value>, DbError> {
             }
             "ai" | "review" => &["goalPrompt", "outputKey"],
             "ask_owner" => &["question", "outputKey"],
+            "effect_send" => {
+                effect_send::validate(steps, idx)?;
+                &[
+                    "contentStateKey",
+                    "connectionId",
+                    "approvalStateKey",
+                    "outputKey",
+                ]
+            }
             "delegate_af" => &["repoId", "taskSummary", "outputKey"],
             k => return Err(bd(&format!("step kind '{k}'"))),
         };
@@ -693,6 +726,7 @@ pub fn validate_steps(steps: &[Value]) -> Result<Vec<Value>, DbError> {
             }
         }
     }
+    parallel::validate_keys(steps)?;
     Ok(steps.to_vec())
 }
 
@@ -2554,7 +2588,8 @@ impl RunState {
         Ok(())
     }
 
-    fn handoff(&self, c: &Connection, step: &Value, now: i64) -> Result<Value, DbError> {
+    fn handoff(&self, c: &Connection, steps: &[Value], now: i64) -> Result<Value, DbError> {
+        let step = &steps[self.cur];
         let (k, sn, ok) = (
             jstr(step, "kind"),
             jstr(step, "stepName"),
@@ -2562,7 +2597,10 @@ impl RunState {
         );
         let capped = handed_input(step, &self.state);
         let mut goal = json!({ "stepIndex": self.cur, "stepName": sn, "kind": k, "outputKey": ok, "handedState": capped });
-        if matches!(k, "code" | "bounded_repair") {
+        if let Some(i) = paired_send(steps, self.cur) {
+            goal["send"] = send_binding(&steps[i], i, &self.state).unwrap_or(Value::Null);
+        }
+        if matches!(k, "code" | "bounded_repair" | "parallel") {
             goal["operation"] = step.clone();
         }
         for key in GOAL_KEYS {
@@ -2580,6 +2618,7 @@ impl RunState {
         let def_dl = match k {
             "ask_owner" => 1_800_000,
             "delegate_af" => 3_600_000,
+            "parallel" => PARALLEL_STEP_DEADLINE_MS,
             _ => 300_000,
         };
         let dl = now
@@ -2632,6 +2671,9 @@ pub fn execute_steps(
         if matches!(jstr(&run, "status"), "SUCCEEDED" | "FAILED" | "CANCELLED") {
             return Ok((run, None, None));
         }
+        if rs.cur == 0 {
+            parallel::check_state(steps, &rs.state)?;
+        }
         if pinned_steps(steps) {
             if rs.seq == 0 {
                 let pins = workflow_policy_pins(c, &rs.bot_id, steps)?;
@@ -2661,11 +2703,17 @@ pub fn execute_steps(
         }
         if matches!(
             kind,
-            "ai" | "bot_turn" | "bounded_repair" | "review" | "ask_owner" | "delegate_af" | "code"
+            "ai" | "bot_turn"
+                | "parallel"
+                | "bounded_repair"
+                | "review"
+                | "ask_owner"
+                | "delegate_af"
+                | "code"
         ) && !(matches!(kind, "delegate_af" | "code" | "bounded_repair")
             && (rs.taint == 1 || rs.ceil <= 1))
         {
-            let pending = rs.handoff(c, step, now)?;
+            let pending = rs.handoff(c, steps, now)?;
             rs.save(c, "WAITING_HANDOFF", rs.comp, rs.cur, now)?;
             return Ok((RunState::load(c, rid)?.0, Some(pending), None));
         }
@@ -2673,6 +2721,16 @@ pub fn execute_steps(
         let (mut next_i, mut skip) = (rs.cur + 1, 0usize);
         let mut predicate_error = None;
         let res: Result<Value, (String, &'static str)> = match kind {
+            "effect_send" if rs.taint == 1 || rs.ceil <= 1 => {
+                Err(("E_POLICY_ASK_CEILING".into(), "NEEDS_YOU"))
+            }
+            "effect_send" => {
+                if effect_send::prepare(c, &rs, step, &step_input_sha, now)? {
+                    rs.save(c, "NEEDS_YOU", rs.comp, rs.cur, now)?;
+                    return Ok((RunState::load(c, rid)?.0, None, None));
+                }
+                Err(("E_SEND_REAPPROVAL_REQUIRED".into(), "NEEDS_YOU"))
+            }
             "delegate_af" => Err(("E_POLICY_ASK_CEILING".into(), "NEEDS_YOU")),
             "check" => match eval_pred(&rs.state, &step["predicate"]) {
                 Ok(ok) => {
@@ -2704,7 +2762,10 @@ pub fn execute_steps(
                             Err(sf("E_WORKFLOW_STEP_OUT_OF_RANGE"))
                         }
                         () if steps[rs.cur + 1..tgt].iter().any(|s| {
-                            matches!(jstr(s, "kind"), "check" | "code" | "bounded_repair")
+                            matches!(
+                                jstr(s, "kind"),
+                                "check" | "code" | "bounded_repair" | "effect_send" | "parallel"
+                            )
                         }) =>
                         {
                             Err(sf("E_WORKFLOW_CANNOT_SKIP_CHECK"))
@@ -3186,6 +3247,11 @@ impl BotsDb<'_> {
             let ep = effective_policy_epoch(tx, bot_ep)?;
             let (def, raw_def, steps) = load_validated_def_on_conn(tx, &bid, wf_id)?;
             check_link_authority(obj,&steps)?;
+            parallel::check_state(&steps,&init)?;
+            let nonmanual_send=def["definition"]["trigger"]["type"]!="manual"
+                && steps.iter().any(|s|s["kind"]=="effect_send");
+            let taint=taint.max(i64::from(nonmanual_send));
+            let ceil=if taint==1 {ceil.min(1)} else {ceil};
             if steps.iter().any(|s| s["kind"] == "connector_read") {
                 return Err(br("Use the authorized workflow read route"));
             }
@@ -3398,6 +3464,9 @@ impl BotsDb<'_> {
                     format!("Handoff {handoff_id} already consumed"),
                 ));
             }
+            if decision.advances() && paired_send(&steps,rs.cur).is_some(){
+                effect_send::reserve(tx,&rs,handoff_id,&goal_json,&capped,now)?;
+            }
             let handoff_input_sha = compute_goal_json_input_sha256(&goal_json);
             rs.state.insert("lastHandoffOutput".into(), capped.clone());
             let step_idx = rs.cur;
@@ -3428,7 +3497,7 @@ impl BotsDb<'_> {
                 let sname = steps.get(rs.cur).map(|s| jstr(s, "stepName")).unwrap_or("");
                 let okey = steps.get(rs.cur).and_then(|s| s["outputKey"].as_str()).map(str::to_string);
                 if let Some(ok) = &okey { rs.state.insert(ok.clone(), capped.clone()); }
-                if step_taints_model_output(&kind, &steps) {
+                if step_taints_model_output(&steps[rs.cur], &steps) {
                     rs.restrict_model_output(&bot);
                 }
                 let out = json!({ "stepName": sname, "outputKey": okey, "result": capped });

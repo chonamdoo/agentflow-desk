@@ -496,6 +496,8 @@ pub(crate) fn deny_login_dirs(args: &mut Vec<String>, run: &LoginDenyRun<'_>) ->
 }
 
 impl ProviderAdapter for GrokAdapter {
+    const QUESTION_MCP: Option<super::question_mcp::Channel> =
+        Some(super::question_mcp::Channel::Acp);
     const TEXT_ONLY_ONE_SHOT_EFFORT: Option<&'static str> = Some("low");
     const RUNTIME_SAFE_ARGS: &'static [super::runtime_settings::AllowedArgRule] = &[
         super::runtime_settings::AllowedArgRule::Bool("--verbose"),
@@ -617,14 +619,15 @@ impl ProviderAdapter for GrokAdapter {
             usage_tokens: REGISTRATION.usage_tokens,
             live_todo_stream: StructuredProgressSupport::Supported,
             live_subagent_stream: StructuredProgressSupport::Supported,
+            deliver_now: false,
             live_tool_approval: true,
             auto_edit_tool_approval: true,
-            interactive_question: false,
+            interactive_question: true,
             subagents: true,
             fork_handoff: true,
             images: true,
             plan_mode: true,
-            subagent_stop: false,
+            subagent_stop: true,
             history_hide: false,
             hooks: true,
             skill_switches: false,
@@ -1197,6 +1200,7 @@ impl TurnLauncher for GrokAdapter {
             },
             plan: Box::new(AcpTurnPlan {
                 dialect: AcpDialect::Grok {
+                    subagent_control: !plan.no_subagents,
                     system_prompt: request.instructions.as_deref().map(str::to_string),
                     asks_user: plan.denied_tools.is_empty()
                         && !request.permission.rejects_interactive_prompts()
@@ -1227,6 +1231,7 @@ impl TurnLauncher for GrokAdapter {
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
                 fallback_todo_mcp: None,
+                question_mcp: None,
                 secret_request_mcp: None,
                 skill_mcp: None,
                 external_mcp: (matches!(
@@ -2194,6 +2199,7 @@ mod tests {
         let AcpDialect::Grok {
             system_prompt,
             asks_user,
+            ..
         } = &plan.dialect
         else {
             panic!("Grok must use its own ACP dialect");

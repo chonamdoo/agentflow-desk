@@ -1420,3 +1420,132 @@
 | 예약별 관리와 실행 결과 | `screen=threadActivity` · `activityCase=active` | 예약을 켜고 현재 대화에서 관리한다. | 선택한 예약만 편집·실행·정지·재개·삭제한다. 다른 작업 중이거나 서버가 꺼져 놓친 회차는 건너뛴다. 다른 작업 중 수동 실행과 무인 승인 요청은 거절한다. 사유를 보여 준다. 보관하면 끄고 복원해도 꺼 둔다. 켜진 예약이 있으면 목록을 보고 함께 삭제할지 확인한다. 목록이 바뀌면 다시 묻는다. 실행 조건은 다시 확인하며 이름만 바꾸면 바로 저장한다. 전체 자동화를 끄면 새 회차를 실행하지 않는다. |
 | 예약 충돌과 연결 상태 | `screen=threadActivity` · `activityCase=conflict` | 확인 응답이 늦거나 다른 기기에서 일정을 바꾼다. | 이전 버전과 현재 버전을 구분한다. 응답이 없으면 다시 만들지 않고 상태를 조회한다. 권한이 없거나 연결이 끊기면 이전 값을 보호한다. 예약을 지원하지 않으면 실행 버튼을 숨긴다. PM 대화는 프로젝트 자동화로 안내한다. 설정의 대화 예약은 조회·이동·일시정지·삭제만 제공한다. |
 | 이 대화의 에이전트와 이력 | `screen=threadActivity` · `activityCase=agents` | 오른쪽 스레드 또는 휴대폰 전체 화면에서 작업을 확인한다. | 진행·대기·이전 작업·실패 건수와 선택한 작업의 상세를 확인한다. 같은 실행은 한 번만 센다. 조회 중·조회 실패·미지원과 0건을 구분한다. 다른 대화의 예약과 작업은 보이지 않는다. |
+
+### 13.56 웹 조작 요소의 식별자 찾기
+
+고정된 글자로 시작하는 템플릿은 각 `${…}` 자리에 `*`를 하나씩 적는다. 예를 들어 `af-action-approve-${index}`는 아래 표에서 `af-action-approve-*`로 찾는다. 검사기는 별표 앞뒤의 글자와 별표 개수가 모두 같은지 확인한다. 특정 항목의 실제 값이나 더 짧은 접두사만 적으면 다른 식별자로 본다.
+
+여러 항목이 있으면 대상 항목의 실제 값으로 별표를 바꿔 찾는다. 조작하기 전에 해당 항목의 이름과 선택한 대상을 대조한다. 조건에 따라 이름이 달라지면 각 조건에서 해당 이름을 확인한다.
+
+#### 항목별 조작
+
+| 확인할 곳 | 웹 식별자 |
+| --- | --- |
+| 도구 설치 | `testid:mcp-cfg-*`, `testid:mcp-provider-toggle-*`, `testid:mcp-secret-*` |
+| 도구 마켓 | `testid:mcp-cat-*`, `testid:mcp-configure-*`, `testid:mcp-connector-open-*`, `testid:mcp-install-open-*`, `testid:mcp-test-*`, `testid:mcp-toggle-*`, `testid:mcp-uninstall-*` |
+| 검증 자료 | `testid:qa-layer-filter-*` |
+| 앱 정보 | `testid:about-dismiss-request-*` |
+| 작업 요청 | `testid:ticket-row-*` |
+| 작업 카드 승인과 제어 | `testid:af-action-approve-*`, `testid:af-action-decide-*-*`, `testid:af-action-spec-*` |
+| 작업 카드 선택 | `testid:af-card-select-run-*`, `testid:af-card-title-*` |
+| 작업 수신함 | `testid:af-inbox-decide-*` |
+| 장애 보고 초안 | `testid:incident-occ-checkbox-*` |
+| 장애 추적 | `testid:incident-track-*-build-sha256`, `testid:incident-track-*-build-version`, `testid:incident-track-*-issue`, `testid:incident-track-*-merge-sha`, `testid:incident-track-*-normal-confirmed`, `testid:incident-track-*-observed-build-ref`, `testid:incident-track-*-pr-merged`, `testid:incident-track-*-pr-url`, `testid:incident-track-*-premise-observed`, `testid:incident-track-*-provenance-verified`, `testid:incident-track-*-sample-id` |
+| 검토 항목 | `testid:af-review-slot-effort-*`, `testid:af-review-slot-model-*` |
+| 실행 내역 | `testid:af-run-tab-*` |
+| 작업 시작 | `testid:af-start-flow-chip-*` |
+| 작업 흐름 편집 | `testid:af-inspector-route-*`, `testid:af-stage-down-*`, `testid:af-stage-remove-*`, `testid:af-stage-up-*`, `testid:af-wf-default-provider-*`, `testid:af-wf-overview-item-*`, `testid:af-workflow-clone-*`, `testid:af-workflow-item-*` |
+| 승인 검토 설정 | `testid:approval-file-toggle-*` |
+| 프로젝트 보관 | `testid:archive-project-confirm-*` |
+| 산출물 | `testid:artifact-strip-*` |
+| 봇 카드 | `testid:af-link-only-*` |
+| 봇 만들기 | `testid:create-bot-write-mode-*`, `testid:nl-chip-*` |
+| 봇 생성 옵션 | `testid:blocked-host-resolve-*` |
+| 봇 대시보드 | `testid:bot-dashboard-decision-confirm-*`, `testid:bot-dashboard-starter-*` |
+| 봇 상태 | `testid:health-filter-*` |
+| 봇 가져오기 안내 | `testid:bring-it-over-btn-*` |
+| 봇 가져오기 | `testid:split-agent-*` |
+| 봇 목록 | `testid:bot-row-menu-btn-*`, `testid:bots-attention-card-*`, `testid:bots-attention-paused-*` |
+| 봇 기억 | `testid:bot-memory-approve-btn-*`, `testid:bot-memory-edit-btn-*`, `testid:bot-memory-edit-form-*`, `testid:bot-memory-forget-btn-*`, `testid:bot-memory-forget-confirm-btn-*` |
+| 봇 언급 | `testid:bot-mention-option-*` |
+| 봇 묶음 | `testid:install-pack-btn-*` |
+| 봇 고정 스킬 | `testid:bot-unpin-skill-*` |
+| 봇 연결 경로 | `testid:route-step-audio-*`, `testid:route-step-binding-*`, `testid:route-step-budget-*`, `testid:route-step-duration-*`, `testid:route-step-key-*`, `testid:route-step-media-kind-*`, `testid:route-step-resolution-*`, `testid:route-step-slot-*` |
+| 봇 템플릿 | `testid:picker-my-bot-*`, `testid:template-category-*`, `testid:template-list-item-*`, `testid:use-template-btn-*` |
+| 봇 동작과 대화방 답장 | `testid:autonomy-mode-btn-*`, `testid:bot-starter-chip-*`, `testid:bot-write-mode-*`, `testid:room-msg-reply-btn-*`, `testid:room-owner-card-commit-*-*`, `testid:room-owner-card-dismiss-*`, `testid:room-reply-option-bot-*` |
+| 입력창의 스킬 제거 | `testid:composer-remove-skill-*` |
+| 연결 안내 | `testid:wizard-kind-*` |
+| 연결 목록 | `testid:channels-tab-*`, `testid:connections-channel-row-*`, `testid:connections-mcp-add-*`, `testid:connections-mcp-row-*`, `testid:connections-tab-*` |
+| 연결 카드 | `testid:connector-configure-btn-*`, `testid:connector-dryrun-btn-*`, `testid:connector-save-btn-*`, `testid:connector-test-channel-*`, `testid:connector-test-toggle-*` |
+| 연결 목록 | `testid:catalog-mcp-preset-btn-*`, `testid:catalog-mcp-test-btn-*` |
+| 결정 지표 | `testid:decision-metrics-range-*`, `testid:decision-metrics-surface-*` |
+| 메일과 소셜 계정 | `testid:unified-connect-btn-*` |
+| 실행 컴퓨터 | `testid:execution-computer-stop-*`, `testid:execution-computer-worker-*` |
+| 외부 봇 | `testid:external-bot-catalog-*`, `testid:external-bot-room-option-*`, `testid:external-bot-row-*` |
+| 기능 설정 | `testid:feature-toggle-*` |
+| 작업 흐름 상세 | `testid:flow-move-down-*`, `testid:flow-move-up-*`, `testid:flow-owner-input-*` |
+| 상태 점검 | `testid:health-window-*d` |
+| 프로젝트 요청 카드 | `testid:home-project-candidate-*` |
+| 호스트 위치 | `testid:host-switcher-backend-*`, `testid:host-switcher-runner-*` |
+| 수신함 항목 | `testid:inbox-open-detail-*` |
+| 장애 목록 | `testid:incident-forward-diag-*`, `testid:incident-item-*` |
+| 한도 복구 후 재개 | `testid:limit-policy-choice-*` |
+| 검토 작업 트리 삭제 | `testid:review-worktree-removal-*` |
+| 화면 미러링 | `testid:live-surface-switch-item-*` |
+| 모바일 기기 점검 | `testid:mobile-inspector-node-*` |
+| 모델 선택 | `testid:model-picker-account-*` |
+| 질문 선택 | `testid:question-dock-option-*` |
+| 보낸 메시지 | `testid:nara-sent-recall-*`, `testid:nara-sent-resend-*` |
+| 실행 중지 | `testid:nara-stop-btn-*` |
+| 대화 시작 항목 | `testid:starter-card-*`, `testid:starter-issue-draft-*`, `testid:starter-issue-view-*` |
+| 장애 재현 | `testid:oncall-repro-item-*` |
+| 담당자 자동 전환 | `testid:owner-auto-rotate-toggle-*` |
+| 기기 연결 | `testid:confirm-code-input-*`, `testid:confirm-owner-toggle-*`, `testid:confirm-pairing-btn-*`, `testid:pairing-confirmation-code-dismiss-*`, `testid:pairing-scope-*`, `testid:revoke-pairing-btn-*` |
+| 개인 작업 | `testid:personal-action-row-*` |
+| 작업 관리 | `testid:pm-starter-issue-draft-*`, `testid:pm-starter-issue-view-*` |
+| 작업별 질문과 승인 메뉴 | `testid:pm-choice-approve-*`, `testid:pm-choice-feedback-*`, `testid:pm-choice-revise-*`, `testid:pm-question-input-*`, `testid:pm-question-submit-*`, `testid:pm-result-approve-*`, `testid:pm-result-feedback-*`, `testid:pm-result-revise-*`, `testid:pm-send-approve-*`, `testid:pm-send-check-*-*`, `testid:pm-send-deny-*`, `testid:pm-send-note-*`, `testid:pm-task-menu-pause-*`, `testid:pm-task-menu-resume-*`, `testid:pm-task-more-*` |
+| 작업 목록 필터와 이어가기 | `testid:pm-work-task-continue-*`, `testid:pm-work-tasks-filter-*` |
+| 프로젝트 | `testid:project-tab-*` |
+| 프로젝트 저장소 | `testid:github-page-*`, `testid:github-state-*`, `testid:issue-assignee-btn-*`, `testid:issue-detail-open-*`, `testid:issue-start-*` |
+| 프로젝트 그룹 | `testid:sidebar-project-delete-*`, `testid:sidebar-project-new-task-*`, `testid:sidebar-project-task-*`, `testid:sidebar-project-task-delete-*`, `testid:sidebar-project-task-pin-*`, `testid:sidebar-project-task-rename-input-*`, `testid:sidebar-project-toggle-*` |
+| 프로젝트 스킬 확인 | `testid:composer-skill-option-*`, `testid:project-skill-toggle-*-*` |
+| 프로젝트 목록 | `testid:projects-list-item-*`, `testid:projects-pinned-unpin-*` |
+| 프로젝트 전환 | `testid:promote-to-project-*` |
+| 계정 목록 | `testid:add-account-provider-*`, `testid:pick-project-default-*`, `testid:provider-account-detail-btn-*`, `testid:provider-account-login-btn-*`, `testid:provider-index-item-*` |
+| 명령줄 도구별 업데이트 | `testid:provider-cli-auto-consent-cancel-*`, `testid:provider-cli-auto-consent-confirm-*`, `testid:provider-cli-auto-toggle-*`, `testid:provider-cli-confirm-install-cancel-*`, `testid:provider-cli-confirm-install-confirm-*`, `testid:provider-cli-later-btn-*`, `testid:provider-cli-post-check-recheck-*-*`, `testid:provider-cli-refresh-btn-*`, `testid:provider-cli-reinstall-btn-*-*`, `testid:provider-cli-reinstall-reload-*`, `testid:provider-cli-update-btn-*` |
+| 연결 진단 | `testid:provider-contract-toggle-*` |
+| 실행 환경 설정 | `testid:runtime-env-inherit-toggle-*` |
+| 로컬 검증 세션 | `testid:qa-local-browser-close-*` |
+| 검증 환경 | `testid:qa-artifact-open-*`, `testid:qa-attempt-select-*-*`, `testid:qa-cancel-btn-*-*`, `testid:qa-rerun-btn-*` |
+| 오른쪽 패널 | `testid:nara-overview-toggle-*` |
+| 반복 작업 편집 | `testid:routine-confirm-delete-*`, `testid:routine-delete-btn-*`, `testid:routine-edit-btn-*`, `testid:routine-test-run-*`, `testid:routine-toggle-*`, `testid:routine-weekday-*` |
+| 예약 목록 | `testid:schedules-bot-routine-*` |
+| 예약 설정 | `testid:settings-schedule-row-*` |
+| 검색 | `testid:search-recent-row-*` |
+| 기본 설정 | `testid:provider-toggle-*` |
+| 알림 분류 | `testid:notifications-cat-*` |
+| 대화별 에이전트 이력 | `testid:session-agent-open-*` |
+| 대화별 예약 확인 | `testid:session-schedule-confirm-*` |
+| 사이드바 | `testid:sidebar-bot-menu-btn-*` |
+| 묶음 승인 | `testid:swarm-slice-retry-*` |
+| 묶음 수정 | `testid:swarm-revise-command-*`, `testid:swarm-revise-paths-*`, `testid:swarm-revise-task-*` |
+| 작업 검증 | `testid:qa-create-platform-*` |
+| 일상 모드와 관점 | `testid:everyday-lens-*`, `testid:everyday-mode-*` |
+| 작업판 | `testid:work-board-bot-*`, `testid:work-board-tab-*` |
+| 작업 목록 | `testid:work-item-block-*`, `testid:work-item-drop-*`, `testid:work-item-evidence-*`, `testid:work-item-reopen-*`, `testid:work-item-start-*`, `testid:work-item-verify-*` |
+| 작업 흐름 구성 | `testid:handoff-approve-*`, `testid:handoff-reject-*`, `testid:workflow-bot-turn-assignee-*`, `testid:workflow-bot-turn-output-*`, `testid:workflow-bot-turn-prompt-*`, `testid:workflow-dry-run-*`, `testid:workflow-run-*`, `testid:workflow-run-inspect-*`, `testid:workflow-skill-toggle-*`, `testid:workflow-trial-start-*` |
+
+#### 고정 이름으로 찾는 조작
+
+| 확인할 곳 | 웹 식별자 |
+| --- | --- |
+| 알림 열기와 닫기 | `testid:attention-toast-dismiss-btn`, `testid:attention-toast-open-btn` |
+| 자동화 시작 세트 | `testid:panel-add-starter-set-btn` |
+| 봇 프로젝트 선택 | `testid:bot-project-select` |
+| 입력창의 스킬 전환 | `testid:composer-promote-slash-skills-btn` |
+| 대화 인계 재시도와 취소 | `testid:context-handoff-cancel`, `testid:context-handoff-retry` |
+| 설치 출처 확인 | `testid:install-origin-cancel-btn`, `testid:install-origin-confirm-btn`, `testid:install-origin-confirm-checkbox`, `testid:install-origin-recheck-btn` |
+| 대화 인계 방식 선택 | `testid:handoff-mode-fork`, `testid:handoff-mode-in-thread`, `testid:handoff-submit-btn` |
+| 새 대화 설정과 도구 | `testid:new-session-settings-toggle`, `testid:new-session-tools-toggle` |
+| 계획 검토와 수정 | `testid:plan-approval-approve-btn`, `testid:plan-approval-revise-btn`, `testid:plan-approval-revise-input`, `testid:plan-approval-revise-submit-btn`, `testid:plan-approval-stop-btn` |
+| 작업 대화 이어가기 | `testid:work-task-session-continue` |
+| 팀 작업 이어가기 | `testid:pm-team-continue-btn` |
+| 프로젝트 스킬 확인 | `testid:new-session-skill-picker-refresh-btn`, `testid:project-skills-cancel-btn`, `testid:project-skills-refresh-btn`, `testid:project-skills-save-btn` |
+| 기억 불러오기 | `testid:recall-memory-retry` |
+| 오른쪽 패널의 에이전트 탭 | `testid:overview-agents-open-tab` |
+| 대화별 에이전트 이력 | `testid:session-agents-load-more`, `testid:session-agents-refresh`, `testid:session-agents-scope-active`, `testid:session-agents-scope-past` |
+| 대화별 예약 초안 | `testid:session-schedule-cadence-input`, `testid:session-schedule-create-draft-btn`, `testid:session-schedule-draft-form`, `testid:session-schedule-new-btn`, `testid:session-schedule-prompt-input`, `testid:session-schedule-title-input` |
+| 상태를 읽지 못한 안내 닫기 | `testid:snapshot-unreadable-dismiss` |
+| 시작 세트 추가 | `testid:add-starter-set-btn` |
+| 음성 입력 대상 확인 | `testid:voice-accept-target` |
+| 작업 흐름 시험 실행 | `testid:workflow-trial-adopt-btn`, `testid:workflow-trial-cancel-btn`, `testid:workflow-trial-close-btn`, `testid:workflow-trial-confirm-btn`, `testid:workflow-trial-delete-btn`, `testid:workflow-trial-load-tools-btn`, `testid:workflow-trial-lookup-btn`, `testid:workflow-trial-lookup-input`, `testid:workflow-trial-rerun-btn`, `testid:workflow-trial-run-immediately` |

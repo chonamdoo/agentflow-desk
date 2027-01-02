@@ -208,6 +208,7 @@ impl ProviderAdapter for SyntheticAdapter {
             usage_tokens: REGISTRATION.usage_tokens,
             live_todo_stream: StructuredProgressSupport::Unsupported,
             live_subagent_stream: StructuredProgressSupport::Unsupported,
+            deliver_now: false,
             live_tool_approval: false,
             auto_edit_tool_approval: false,
             interactive_question: false,

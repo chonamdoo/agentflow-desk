@@ -703,7 +703,7 @@ public struct RootView: View {
             hidesTabsForCompactQuestion: hidesTabsForCompactQuestion,
             rightPanelOpen: rightPanelId != nil
         )
-        let showsPhoneRightPanel = Self.showsPhoneRightPanel(
+        let isPhoneRightPanelVisible = Self.isPhoneRightPanelVisible(
             tier: tier,
             rightPanelOpen: rightPanelId != nil
         )
@@ -744,10 +744,10 @@ public struct RootView: View {
                             }
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .accessibilityHidden(showsPhoneRightPanel)
+                        .accessibilityHidden(isPhoneRightPanelVisible)
 
-                        if showsPhoneRightPanel, let panelId = rightPanelId {
-                            adaptiveRightPanel(panelId: panelId, palette: palette, showCloseButton: false)
+                        if isPhoneRightPanelVisible, let panelId = rightPanelId {
+                            adaptiveRightPanelContent(panelId: panelId, palette: palette, showCloseButton: false)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 .transition(.move(edge: .trailing))
                                 .zIndex(1)
@@ -761,7 +761,7 @@ public struct RootView: View {
                     Rectangle()
                         .fill(palette.line)
                         .frame(width: AgentFlowBorder.hairline)
-                    adaptiveRightPanel(panelId: panelId, palette: palette)
+                    adaptiveRightPanelContent(panelId: panelId, palette: palette)
                         .frame(width: tier.rightPanelWidth(containerWidth: containerSize.width))
                 }
             }
@@ -801,7 +801,7 @@ public struct RootView: View {
                         .accessibilityAction {
                             layoutState.closeRightPanel()
                         }
-                    adaptiveRightPanel(panelId: panelId, palette: palette, showCloseButton: true)
+                    adaptiveRightPanelContent(panelId: panelId, palette: palette, showCloseButton: true)
                         .frame(width: tier.rightPanelWidth(containerWidth: containerSize.width))
                         .transition(.move(edge: .trailing))
                 }
@@ -1615,7 +1615,7 @@ public struct RootView: View {
         }
     }
 
-    private func adaptiveRightPanel(
+    private func adaptiveRightPanelContent(
         panelId: String,
         palette: AgentFlowPalette,
         showCloseButton: Bool = false
@@ -2478,7 +2478,7 @@ public struct RootView: View {
         tier != .phone || (isOnChat && (!hidesTabsForCompactQuestion || rightPanelOpen))
     }
 
-    static func showsPhoneRightPanel(
+    static func isPhoneRightPanelVisible(
         tier: NaraLayoutTier,
         rightPanelOpen: Bool
     ) -> Bool {

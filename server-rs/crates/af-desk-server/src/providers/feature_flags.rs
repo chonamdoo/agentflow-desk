@@ -127,6 +127,7 @@ pub fn capabilities_of(raw: &str) -> Option<&'static Capabilities> {
 
 pub fn asks_interactive_questions(raw: &str) -> bool {
     capabilities_of(raw).is_some_and(|capabilities| capabilities.interactive_question)
+        && super::question_mcp::available(raw)
 }
 
 pub fn supports_subagent_stop(raw: &str) -> bool {
@@ -319,10 +320,9 @@ mod tests {
                 provider.id()
             );
             if capabilities.subagent_stop {
-                assert_eq!(
-                    provider.stream_dialect(),
-                    Some(StreamDialect::ClaudeStreamJson),
-                    "{} needs its own subagent stop reader",
+                assert!(
+                    capabilities.subagents && descriptor.team.records.is_some(),
+                    "{}",
                     provider.id()
                 );
             }

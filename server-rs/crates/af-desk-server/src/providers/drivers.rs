@@ -670,6 +670,7 @@ pub trait CliProcessRecorder: Send + Sync {
 pub struct CliProcessTracker {
     recorder: Arc<dyn CliProcessRecorder>,
     clear_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    deliveries: Option<Arc<std::sync::Mutex<Option<crate::turn_control_wire::DeliveryReceiver>>>>,
     last_answer: AnswerSink,
 }
 
@@ -678,6 +679,7 @@ impl CliProcessTracker {
         Self {
             recorder,
             clear_flag: None,
+            deliveries: None,
             last_answer: AnswerSink::default(),
         }
     }
@@ -686,8 +688,17 @@ impl CliProcessTracker {
         Self {
             recorder: Arc::clone(&self.recorder),
             clear_flag: Some(flag),
+            deliveries: self.deliveries.clone(),
             last_answer: Arc::clone(&self.last_answer),
         }
+    }
+
+    pub fn bind_deliveries(&mut self, rx: crate::turn_control_wire::DeliveryReceiver) {
+        self.deliveries = Some(Arc::new(std::sync::Mutex::new(Some(rx))));
+    }
+
+    pub(crate) fn take_deliveries(&self) -> Option<crate::turn_control_wire::DeliveryReceiver> {
+        self.deliveries.as_ref()?.lock().ok()?.take()
     }
 
     pub fn shared_answer_sink(&self) -> AnswerSink {
@@ -774,7 +785,7 @@ pub(crate) struct OneShotControlOptions<'a> {
     pub(crate) interactive_control: Option<&'a ClaudeControlStdioSpec>,
     pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     pub(crate) live_progress: Option<LiveProgressStreamConfig>,
-    pub subagent_control: Option<crate::turn_control_wire::ClaudeControlChannelReceiver>,
+    pub subagent_control: Option<crate::turn_control_wire::SubagentControlReceiver>,
     pub cli_process_tracker: Option<CliProcessTracker>,
 }
 
@@ -816,7 +827,7 @@ pub struct TurnExecutionControl {
     pub evidence_sink: Option<TurnExecutionEvidenceSink>,
     pub tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     pub live_progress: Option<LiveProgressStreamConfig>,
-    pub subagent_control: Option<crate::turn_control_wire::ClaudeControlChannelReceiver>,
+    pub subagent_control: Option<crate::turn_control_wire::SubagentControlReceiver>,
     pub chat_id: Option<String>,
     pub cli_process_tracker: Option<CliProcessTracker>,
     pub expected_session_identity: Option<crate::agy_account::AgyAccountIdentity>,
@@ -1013,6 +1024,7 @@ where
                     disabled_providers: handles.disabled_providers,
                 },
                 handles.activity_sink,
+                subagent_control,
                 on_progress,
             ))
             .await
@@ -2786,7 +2798,12 @@ impl StreamingUsageTracker {
                 | Value::String(_) => is_claude_terminal_record(&value).then_some(value),
             };
             if let Some(result) = terminal
-                && !is_claude_leftover_team_notice(&result)
+                && !self
+                    .claude_terminal
+                    .as_ref()
+                    .is_some_and(json_object_has_error_signal)
+                && (json_object_has_error_signal(&result)
+                    || !is_claude_leftover_team_notice(&result))
             {
                 if let Some(sink) = &self.answer_sink
                     && let Some(answer) = claude_answer_text(&result)
@@ -3406,8 +3423,8 @@ impl Drop for StdinAliveGuard {
 }
 
 async fn recv_stop_cmd_opt(
-    rx: &mut Option<tokio::sync::mpsc::Receiver<crate::turn_control_wire::ClaudeStopTaskCommand>>,
-) -> Option<crate::turn_control_wire::ClaudeStopTaskCommand> {
+    rx: &mut Option<tokio::sync::mpsc::Receiver<crate::turn_control_wire::StopTaskCommand>>,
+) -> Option<crate::turn_control_wire::StopTaskCommand> {
     match rx.as_mut() {
         Some(receiver) => receiver.recv().await,
         None => std::future::pending().await,
@@ -3505,6 +3522,10 @@ where
     let mut control_line_buf: Vec<u8> = Vec::new();
     let mut pending_approvals: FuturesUnordered<PendingControlApprovalFut> =
         FuturesUnordered::new();
+    let mut deliveries = control
+        .cli_process_tracker
+        .as_ref()
+        .and_then(CliProcessTracker::take_deliveries);
     let mut team_stdin_hold = ClaudeTeamStdinHold::default();
     let reads_team = tracker.ingestor.captures_claude_terminal();
 
@@ -3543,11 +3564,13 @@ where
         || (!cancelled && stderr_reader.is_some())
     {
         let next_stop_deadline = pending_stop_requests.values().map(|(_, d)| *d).min();
+        let now = tokio::time::Instant::now();
         let only_team_holds_stdin = child_stdin.is_some()
             && tracker.claude_terminal.is_some()
             && pending_approvals.is_empty()
             && pending_stop_requests.is_empty();
-        if only_team_holds_stdin && team_stdin_hold.is_released(tokio::time::Instant::now()) {
+        if team_stdin_hold.failed() || (only_team_holds_stdin && team_stdin_hold.is_released(now)) {
+            deliveries = None;
             child_stdin = None;
             stdin_alive_guard.mark_dead();
         }
@@ -3578,6 +3601,8 @@ where
             biased;
             _ = wait_cancel_opt_mut(&mut cancel_rx), if !cancelled && cancel_rx.is_some() => {
                 cancelled = true;
+                team_stdin_hold.clear_deliveries();
+                deliveries = None;
                 cancel_rx = None;
                 child_stdin = None;
                 stdin_alive_guard.mark_dead();
@@ -3683,6 +3708,19 @@ where
                 let now = tokio::time::Instant::now();
                 pending_stop_requests.retain(|_, (tx, deadline)| !tx.is_closed() && *deadline > now);
             }
+            Some(mut request) = crate::turn_control_wire::receive_delivery(&mut deliveries), if deliveries.is_some() => {
+                if child_stdin.is_none() || cancelled || exit_status.is_some() || !pending_approvals.is_empty() {
+                    continue;
+                }
+                let line = serde_json::json!({"type":"user","uuid":request.id,
+                    "message":{"role":"user","content":request.text}}).to_string();
+                if request.begin_write() {
+                    match tokio::time::timeout_at(request.deadline, write_stdin_line_checked(&mut child_stdin,&line)).await {
+                        Ok(true) => { team_stdin_hold.await_replay(request); }
+                        _ => { child_stdin = None; stdin_alive_guard.mark_dead(); }
+                    }
+                }
+            }
             res = read_opt_pipe(&mut stdout_reader, &mut stdout_chunk), if stdout_reader.is_some() => {
                 match res {
                     Ok(0) => {
@@ -3726,6 +3764,7 @@ where
                                                         .request_user_question(
                                                             &req_id,
                                                             &tool_input,
+                                                            None,
                                                             None,
                                                         )
                                                         .await;
@@ -5231,8 +5270,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             run.stdout
         );
         assert!(
-            run.stdout
-                .contains("ANTHROPIC_BASE_URL=https://example.invalid\n"),
+            run.stdout.contains("ANTHROPIC_BASE_URL=__UNSET__\n"),
             "{}",
             run.stdout
         );

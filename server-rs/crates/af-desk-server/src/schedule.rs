@@ -353,6 +353,10 @@ impl ParsedCron {
         let Some(tz) = CronTimezone::resolve_local(tz_name) else {
             return Vec::new();
         };
+        self.expand_local(start_ms, end_ms, tz, limit)
+    }
+
+    fn expand_local(&self, start_ms: i64, end_ms: i64, tz: CronTimezone, limit: usize) -> Vec<i64> {
         let mut out = Vec::new();
         self.for_each_local_cron_instant(start_ms, end_ms, tz, |ts| {
             out.push(ts);
@@ -373,6 +377,15 @@ impl ParsedCron {
         let Some(tz) = CronTimezone::resolve_local(tz_name) else {
             return (None, 0);
         };
+        self.latest_local(start_ms_exclusive, end_ms_inclusive, tz)
+    }
+
+    fn latest_local(
+        &self,
+        start_ms_exclusive: i64,
+        end_ms_inclusive: i64,
+        tz: CronTimezone,
+    ) -> (Option<i64>, usize) {
         let start_ms = start_ms_exclusive.saturating_add(1);
         let Some(start_utc) = DateTime::from_timestamp_millis(start_ms) else {
             return (None, 0);
@@ -1056,6 +1069,35 @@ fn effective_cron_for_preset(mode: &str, meta: &Value) -> Option<String> {
     }
 }
 
+const ROUTINE_EXECUTION_FALLBACK_MINUTES: i32 = 0;
+
+enum RoutineTimezone {
+    Local(CronTimezone),
+    Legacy(FixedOffset),
+}
+
+impl RoutineTimezone {
+    fn resolve(meta: &Value, fallback_minutes: i32) -> Option<Self> {
+        let name = meta.get("timezone").and_then(Value::as_str);
+        if is_local_routine_timezone_rule(meta) {
+            CronTimezone::resolve_local(name).map(Self::Local)
+        } else {
+            Some(Self::Legacy(resolve_timezone_offset(
+                name,
+                fallback_minutes,
+            )))
+        }
+    }
+
+    fn interval_offset_ms(&self) -> i64 {
+        let seconds = match self {
+            Self::Local(tz) => tz.offset_seconds(DateTime::<Utc>::UNIX_EPOCH),
+            Self::Legacy(offset) => offset.local_minus_utc(),
+        };
+        i64::from(seconds) * 1000
+    }
+}
+
 /// Expands scheduled occurrences (UTC epoch milliseconds) for a routine metadata payload within `[start_ms, end_ms]`.
 pub fn expand_routine_occurrences(
     meta: &Value,
@@ -1069,23 +1111,14 @@ pub fn expand_routine_occurrences(
     }
     let capped_limit = limit.min(MAX_OCCURRENCES_PER_ROUTINE);
     let mode = resolve_schedule_mode(meta);
-    let tz_name = meta.get("timezone").and_then(Value::as_str);
-    let is_local = is_local_routine_timezone_rule(meta);
-
     if mode == "off" || mode == "first_chat" {
         return Vec::new();
     }
-
+    let Some(tz) = RoutineTimezone::resolve(meta, fallback_tz_offset_minutes) else {
+        return Vec::new();
+    };
     if mode == "interval" {
-        let offset_ms = if is_local {
-            let Some(tz) = CronTimezone::resolve_local(tz_name) else {
-                return Vec::new();
-            };
-            i64::from(tz.offset_seconds(DateTime::<Utc>::UNIX_EPOCH)) * 1000
-        } else {
-            let offset = resolve_timezone_offset(tz_name, fallback_tz_offset_minutes);
-            i64::from(offset.local_minus_utc()) * 1000
-        };
+        let offset_ms = tz.interval_offset_ms();
         let interval_mins = parse_interval_minutes(meta).unwrap_or(60).max(1);
         let step_ms = i64::from(interval_mins) * 60_000;
         let shifted_start = start_ms.saturating_add(offset_ms);
@@ -1115,11 +1148,11 @@ pub fn expand_routine_occurrences(
     let Ok(parsed) = ParsedCron::parse(&cron_expr) else {
         return Vec::new();
     };
-    if is_local {
-        parsed.expand_in_range_tz_local(start_ms, end_ms, tz_name, capped_limit)
-    } else {
-        let offset = resolve_timezone_offset(tz_name, fallback_tz_offset_minutes);
-        parsed.expand_in_range(start_ms, end_ms, offset, capped_limit)
+    match tz {
+        RoutineTimezone::Local(zone) => parsed.expand_local(start_ms, end_ms, zone, capped_limit),
+        RoutineTimezone::Legacy(offset) => {
+            parsed.expand_in_range(start_ms, end_ms, offset, capped_limit)
+        }
     }
 }
 
@@ -1133,19 +1166,12 @@ pub fn latest_routine_occurrence_in_window(
         return None;
     }
     let mode = resolve_schedule_mode(meta);
-    let tz_name = meta.get("timezone").and_then(Value::as_str);
-    let is_local = is_local_routine_timezone_rule(meta);
     if mode == "off" || mode == "first_chat" {
         return None;
     }
+    let tz = RoutineTimezone::resolve(meta, fallback_tz_offset_minutes)?;
     if mode == "interval" {
-        let offset_ms = if is_local {
-            let tz = CronTimezone::resolve_local(tz_name)?;
-            i64::from(tz.offset_seconds(DateTime::<Utc>::UNIX_EPOCH)) * 1000
-        } else {
-            let offset = resolve_timezone_offset(tz_name, fallback_tz_offset_minutes);
-            i64::from(offset.local_minus_utc()) * 1000
-        };
+        let offset_ms = tz.interval_offset_ms();
         let interval_mins = parse_interval_minutes(meta).unwrap_or(60).max(1);
         let step_ms = i64::from(interval_mins) * 60_000;
         let shifted_end = end_ms.saturating_add(offset_ms);
@@ -1155,13 +1181,13 @@ pub fn latest_routine_occurrence_in_window(
     }
     let cron_expr = effective_cron_for_preset(&mode, meta)?;
     let parsed = ParsedCron::parse(&cron_expr).ok()?;
-    if is_local {
-        parsed
-            .latest_due_in_range_tz_local(start_ms.saturating_sub(1), end_ms, tz_name)
-            .0
-    } else {
-        let offset = resolve_timezone_offset(tz_name, fallback_tz_offset_minutes);
-        parsed.latest_in_range(start_ms, end_ms, offset)
+    match tz {
+        RoutineTimezone::Local(zone) => {
+            parsed
+                .latest_local(start_ms.saturating_sub(1), end_ms, zone)
+                .0
+        }
+        RoutineTimezone::Legacy(offset) => parsed.latest_in_range(start_ms, end_ms, offset),
     }
 }
 
@@ -1453,9 +1479,11 @@ pub(crate) fn build_schedule_calendar(
                         DateTime::from_timestamp_millis(query.now_ms).unwrap_or_else(Utc::now);
                     CronTimezone::resolve_local(None)
                         .map(|tz| tz.display_label(at_utc))
-                        .unwrap_or_else(|| timezone_label_for_offset(query.tz_offset_minutes))
+                        .unwrap_or_else(|| {
+                            timezone_label_for_offset(ROUTINE_EXECUTION_FALLBACK_MINUTES)
+                        })
                 } else {
-                    timezone_label_for_offset(query.tz_offset_minutes)
+                    timezone_label_for_offset(ROUTINE_EXECUTION_FALLBACK_MINUTES)
                 }
             });
 
@@ -1466,7 +1494,7 @@ pub(crate) fn build_schedule_calendar(
                 &meta,
                 query.now_ms.saturating_add(1),
                 query.now_ms.saturating_add(NEXT_RUN_LOOKAHEAD_MS),
-                query.tz_offset_minutes,
+                ROUTINE_EXECUTION_FALLBACK_MINUTES,
                 1,
             )
             .into_iter()
@@ -1535,7 +1563,7 @@ pub(crate) fn build_schedule_calendar(
                 &meta,
                 projection_start,
                 query.end_ms,
-                query.tz_offset_minutes,
+                ROUTINE_EXECUTION_FALLBACK_MINUTES,
                 MAX_OCCURRENCES_PER_ROUTINE,
             );
             let occ_status = if paused { "paused" } else { "upcoming" };
@@ -1573,7 +1601,7 @@ pub(crate) fn build_schedule_calendar(
                 &meta,
                 query.now_ms.saturating_add(1),
                 upcoming_end,
-                query.tz_offset_minutes,
+                ROUTINE_EXECUTION_FALLBACK_MINUTES,
                 per_routine_cap,
             );
             for ts in future_slots {
@@ -2892,8 +2920,10 @@ pub fn collect_due_routine_slots(
         let workflow_id = extract_workflow_id(&meta);
         let critical = extract_routine_critical(&routine, &meta);
         let quiet_hours = normalize_quiet_hours(meta.get("quietHours")).ok().flatten();
-        let default_offset =
-            resolve_timezone_offset(meta.get("timezone").and_then(Value::as_str), 0);
+        let default_offset = resolve_timezone_offset(
+            meta.get("timezone").and_then(Value::as_str),
+            ROUTINE_EXECUTION_FALLBACK_MINUTES,
+        );
         if schedule_mode == "first_chat" {
             if !db.has_pending_first_chat_trigger(bot_id, routine_id)? {
                 continue;
@@ -3044,7 +3074,7 @@ pub fn collect_due_routine_slots(
                 &meta,
                 expand_start,
                 now_ms,
-                0,
+                ROUTINE_EXECUTION_FALLBACK_MINUTES,
                 max_catch_up.clamp(1, MAX_CATCH_UP_SLOTS),
             )
         } else {
@@ -3052,7 +3082,7 @@ pub fn collect_due_routine_slots(
                 &meta,
                 expand_start,
                 now_ms,
-                0,
+                ROUTINE_EXECUTION_FALLBACK_MINUTES,
                 MAX_OCCURRENCES_PER_ROUTINE,
             );
             let last = occ.last().copied();
@@ -3772,15 +3802,17 @@ pub fn evaluate_bot_routine_dry_run_at(
         .filter(|s| !s.is_empty());
     let tz_rule = routine_timezone_rule(&meta);
     let is_local_rule = tz_rule == af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LOCAL;
-    let local_tz = if is_local_rule {
-        CronTimezone::resolve_local(explicit_tz)
+    let fallback_tz_offset_minutes = if is_local_rule {
+        fallback_tz_offset_minutes
     } else {
-        None
+        ROUTINE_EXECUTION_FALLBACK_MINUTES
+    };
+    let local_tz = match RoutineTimezone::resolve(&meta, fallback_tz_offset_minutes) {
+        Some(RoutineTimezone::Local(tz)) => Some(tz),
+        _ => None,
     };
     if is_local_rule {
-        if let Some(tz) = explicit_tz
-            && CronTimezone::resolve_local(Some(tz)).is_none()
-        {
+        if local_tz.is_none() {
             push_unique_code(&mut warnings, "unrecognized_timezone");
         }
     } else if let Some(tz) = explicit_tz
