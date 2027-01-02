@@ -1,6 +1,7 @@
 import { type InboxItem, InboxSettlement } from "@codeden/contracts";
 import { ago } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
+import { formatVisibleApprovalText } from "@/lib/invisible-chars";
 
 export function SettledLine({ item }: { item: InboxItem }) {
   const { lang, t } = useI18n();
@@ -11,7 +12,7 @@ export function SettledLine({ item }: { item: InboxItem }) {
       {t("inbox.resolved", {
         ago: item.resolvedAt ? ago(item.resolvedAt, lang) : "",
       }).trim()}
-      {note && ` · ${note}`}
+      {note && ` · ${formatVisibleApprovalText(note)}`}
     </p>
   );
 }

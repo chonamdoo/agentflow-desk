@@ -3,11 +3,13 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Check, ClipboardCheck, ClipboardList, PencilLine } from "lucide-react";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
+import { InvisibleCharsWarning } from "@/components/common/invisible-chars-warning";
 import { AskCardActions, AskCardHeader, AskCardSurface } from "@/components/nara/nara-ask";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
+import { countInvisibleControlChars } from "@/lib/invisible-chars";
 import { createOfflineApiError, isClientDisconnected } from "@/lib/offline-guard";
 import { snapshotKey } from "@/lib/queries";
 import { matchesCombo } from "@/lib/shortcuts";
@@ -132,9 +134,15 @@ export function PlanApprovalCard({
           </p>
         )}
         {compact && plan && (
-          <div className="max-h-48 shrink-0 overflow-y-auto rounded-lg bg-[var(--sunk,var(--surface))] px-3 py-2 scroll-thin">
-            <Markdown>{plan}</Markdown>
-          </div>
+          <>
+            <InvisibleCharsWarning
+              count={countInvisibleControlChars([plan])}
+              testId="plan-approval-invisible-chars-warning"
+            />
+            <div className="max-h-48 shrink-0 overflow-y-auto rounded-lg bg-[var(--sunk,var(--surface))] px-3 py-2 scroll-thin">
+              <Markdown visualizeInvisibleChars>{plan}</Markdown>
+            </div>
+          </>
         )}
         {feedback !== null && (
           <Textarea

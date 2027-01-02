@@ -191,10 +191,18 @@ test("C52 (#856) session work-items & history: wide/touch, standard/readonly, 2-
       timeout: 15_000,
     });
 
-    await pageB.getByTestId("work-item-title-input").fill("읽기 전용 차단 시험");
-    await pageB.getByTestId("work-item-create-btn").click();
     await expect(pageB.getByTestId("work-items-readonly-banner")).toBeVisible();
+    await expect(pageB.getByTestId("work-item-title-input")).toBeDisabled();
     await expect(pageB.getByTestId("work-item-create-btn")).toBeDisabled();
+
+    const readonlyPost = await apiJson<{ error?: { code?: string } }>(
+      devReadonly.base,
+      "POST",
+      `/sessions/${encodeURIComponent(sid)}/work-items`,
+      devReadonly.token,
+      { title: "읽기 전용 차단 시험" },
+    );
+    expect(readonlyPost.status).toBe(403);
 
     const listAfterReadonlyReject = await apiJson<{
       workItems: Array<{ id: string; title: string; revision: number; status: string }>;
@@ -377,7 +385,7 @@ test("C52 (#856) session work-items & history: wide/touch, standard/readonly, 2-
         await pageB.screenshot({ path: join(evidDir, captureFile), animations: "disabled" });
       }
     };
-    await checkTouchTabVisible("firstTabChanges", /^(변경|Changes)$/i);
+    await checkTouchTabVisible("firstTabChanges", /^(변경 파일|변경|Changed files|Changes)$/i);
     await checkTouchTabVisible(
       "lastTabDetails",
       /^(세부 정보|Details)$/i,
@@ -428,6 +436,7 @@ test("C52 (#856) session work-items & history: wide/touch, standard/readonly, 2-
     const aiUpsert = await mcpCall(53, "desk_session_work_items_upsert", {
       sessionId: sid,
       id: aiItemId,
+      expectedRevision: 0,
       title: `AI도구할일_${"가나다라마바사".repeat(8)}`,
       status: "open",
     });
@@ -514,6 +523,7 @@ test("C52 (#856) session work-items & history: wide/touch, standard/readonly, 2-
 
     await pageA.getByTestId("work-item-title-input").fill("세션 A 임시 초안");
     await pageA.setViewportSize({ width: 650, height: 800 });
+    await pageA.getByRole("button", { name: /^(오른쪽 패널 토글|Toggle right panel)$/i }).click();
     await expect(pageA.getByTestId("right-sheet")).toBeVisible();
     await expect(pageA.getByTestId("work-item-title-input")).toHaveValue("세션 A 임시 초안");
     await pageA.setViewportSize({ width: 1280, height: 800 });
@@ -691,13 +701,17 @@ test("running worker session is counted in status bar, searchable in palette, an
     await page.goto(`${server.url}/sessions/${sid}`);
     await expect(page.getByRole("heading", { name: "워커 역할 점검 작업" })).toBeVisible();
     await expect(page.locator('[data-role="worker"]')).toHaveCount(0);
-    await expect(page.getByTestId("statusbar-working-count")).toContainText("1");
+    await expect(page.getByTestId("statusbar-working-count")).toHaveCount(0);
     await expect(page.getByTestId("app-sidebar").getByText("워커 역할 점검 작업")).toHaveCount(0);
 
     await page.keyboard.press("Control+k");
     const palette = page.getByRole("dialog");
     await palette.getByRole("combobox").fill("워커 역할 점검 작업");
     await expect(palette.getByRole("option", { name: /^워커 역할 점검 작업/ })).toBeVisible();
+    await page.keyboard.press("Escape");
+
+    await page.goto(`${server.url}/bots`);
+    await expect(page.getByTestId("statusbar-working-count")).toContainText("1");
   } finally {
     await server.stop();
   }

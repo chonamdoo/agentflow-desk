@@ -21,12 +21,14 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
+import { InvisibleCharsWarning } from "@/components/common/invisible-chars-warning";
 import { StatusDot } from "@/components/common/status-dot";
 import { NaraRow } from "@/components/nara";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
+import { countInvisibleControlChars, formatVisibleApprovalText } from "@/lib/invisible-chars";
 import { platform } from "@/lib/platform";
 import { snapshotKey } from "@/lib/queries";
 
@@ -137,7 +139,7 @@ export function TriageCard({ item }: { item: InboxItem }) {
       const primary = start.existing[0];
       const existingSessionId = primary?.sessionId ?? null;
       toast.warning("Matching work is already running", {
-        description: primary?.purpose,
+        description: primary?.purpose ? formatVisibleApprovalText(primary.purpose) : undefined,
         action: existingSessionId
           ? {
               label: "Open session",
@@ -179,6 +181,12 @@ export function TriageCard({ item }: { item: InboxItem }) {
   });
   const busy = accept.isPending || decline.isPending;
   const primaryExisting = activeConflict?.[0];
+  const questionText = questionOf(item);
+  const invisibleCount = countInvisibleControlChars([
+    questionText,
+    item.body,
+    ...(activeConflict ?? []).flatMap((work) => [work.purpose, work.workKey]),
+  ]);
 
   return (
     <div
@@ -204,7 +212,7 @@ export function TriageCard({ item }: { item: InboxItem }) {
         <div className="flex items-start gap-2">
           <CircleDot className="mt-0.5 size-4 shrink-0 text-[var(--done,var(--status-done))]" />
           <h3 className="min-w-0 flex-1 text-[length:var(--t-body)] font-semibold tracking-tight">
-            {questionOf(item)}
+            {formatVisibleApprovalText(questionText)}
           </h3>
           {item.issue && (
             <Button
@@ -217,11 +225,12 @@ export function TriageCard({ item }: { item: InboxItem }) {
             </Button>
           )}
         </div>
+        <InvisibleCharsWarning count={invisibleCount} testId="triage-invisible-chars-warning" />
         {item.body && (
           <div className="bot-prose" data-slot="bot-prose" data-authority="untrusted-bot-text">
             <span className="bh">PM's rationale</span>
             <p className="m-0 whitespace-pre-wrap break-words" data-testid="triage-rationale">
-              {item.body}
+              {formatVisibleApprovalText(item.body)}
             </p>
           </div>
         )}
@@ -240,8 +249,8 @@ export function TriageCard({ item }: { item: InboxItem }) {
                   key={work.id}
                   state={work.status === "running" ? "running" : "waiting"}
                   leading={<StatusDot tone={work.status === "running" ? "running" : "waiting"} />}
-                  title={work.purpose}
-                  subtitle={`${work.workKey} · ${work.status}`}
+                  title={formatVisibleApprovalText(work.purpose)}
+                  subtitle={`${formatVisibleApprovalText(work.workKey)} · ${work.status}`}
                   trailing={
                     work.sessionId ? (
                       <Button

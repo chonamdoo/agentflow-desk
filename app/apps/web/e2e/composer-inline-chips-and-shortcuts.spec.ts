@@ -91,3 +91,114 @@ test("composer renders inline [Image #N] chips, renumbers on remove, and cycles 
     await server.stop();
   }
 });
+
+test("#5085 multiline insertText, chip line breaks, undo, and insertReplacementText target ranges stay intact", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  const server = await startE2eServer({
+    env: (base, env) => withClaudeDiscovery(base, env),
+  });
+  try {
+    const authHeaders = { authorization: `Bearer ${server.token}` };
+    const setupRes = await page.request.post(`${server.url}/api/setup/complete`, {
+      headers: authHeaders,
+      data: {},
+    });
+    expect(setupRes.ok()).toBe(true);
+
+    const projectRes = await page.request.post(`${server.url}/api/projects`, {
+      headers: authHeaders,
+      data: { name: "Composer Multiline E2E", path: server.repo, defaultBranch: "main" },
+    });
+    expect(projectRes.ok(), await projectRes.text()).toBe(true);
+    const { project } = (await projectRes.json()) as { project: { id: string } };
+
+    await page.goto(server.launchUrl, { waitUntil: "networkidle" });
+    await page.goto(`${server.url}/projects/${encodeURIComponent(project.id)}/new`, {
+      waitUntil: "networkidle",
+    });
+
+    const editor = page.locator(COMPOSER_EDITOR_SELECTOR).first();
+    await expect(editor).toBeVisible({ timeout: 15_000 });
+    await editor.click();
+
+    await page.keyboard.type("abc");
+    await page.keyboard.insertText("L1\nL2\nL3");
+    await expectComposerValue(editor, "abcL1\nL2\nL3");
+
+    await page.keyboard.press("Backspace");
+    await page.keyboard.insertText("\nL4\nL5");
+    await expectComposerValue(editor, "abcL1\nL2\nL\nL4\nL5");
+
+    await page.keyboard.press("ControlOrMeta+a");
+    await page.keyboard.press("Backspace");
+    await page.keyboard.type("x");
+    await page.keyboard.press("Backspace");
+    await page.keyboard.insertText("첫째줄\n둘째줄\n셋째줄");
+    await expectComposerValue(editor, "첫째줄\n둘째줄\n셋째줄");
+
+    await page.keyboard.press("Shift+Enter");
+    await page.keyboard.type("넷째줄");
+    await expectComposerValue(editor, "첫째줄\n둘째줄\n셋째줄\n넷째줄");
+
+    await page.keyboard.press("ControlOrMeta+a");
+    await page.keyboard.press("Backspace");
+    await page.keyboard.type("시작");
+    await page.keyboard.insertText("가\r\n나\r\n\r\n다\r라");
+    await expectComposerValue(editor, "시작가\n나\n\n다\n라");
+
+    await page.keyboard.press("ControlOrMeta+a");
+    await page.keyboard.press("Backspace");
+    await page.keyboard.type("old");
+    await expectComposerValue(editor, "old");
+
+    await editor.evaluate((el) => {
+      const textNode = Array.from(el.childNodes).find((node) => node.nodeType === 3);
+      if (!textNode) throw new Error("expected text node for replacement range");
+      const targetRange = new StaticRange({
+        startContainer: textNode,
+        startOffset: 0,
+        endContainer: textNode,
+        endOffset: 3,
+      });
+      const event = new InputEvent("beforeinput", {
+        bubbles: true,
+        cancelable: true,
+        inputType: "insertReplacementText",
+        data: "new\nline",
+        targetRanges: [targetRange],
+      });
+      Object.defineProperty(event, "getTargetRanges", {
+        value: () => [targetRange],
+      });
+      el.dispatchEvent(event);
+    });
+    await expectComposerValue(editor, "new\nline");
+
+    await page.keyboard.press("ControlOrMeta+a");
+    await page.keyboard.press("Backspace");
+    await expectComposerValue(editor, "");
+
+    const fileInput = page.locator('fieldset input[type="file"]').first();
+    await fileInput.setInputFiles([
+      { name: "inline.png", mimeType: "image/png", buffer: TINY_PNG },
+    ]);
+    await expect(editor.locator("[data-composer-chip]")).toHaveCount(1);
+    await expectComposerValue(editor, "[Image #1]");
+
+    await editor.focus();
+    await page.keyboard.press("ArrowRight");
+    await page.keyboard.insertText("위\n아래");
+    await expectComposerValue(editor, "[Image #1]위\n아래");
+
+    await page.keyboard.press("Shift+Enter");
+    await expectComposerValue(editor, "[Image #1]위\n아래\n");
+
+    await page.keyboard.press("ControlOrMeta+z");
+    await expectComposerValue(editor, "[Image #1]위\n아래");
+    await expect(editor.locator("[data-composer-chip]")).toHaveCount(1);
+  } finally {
+    await server.stop();
+  }
+});
