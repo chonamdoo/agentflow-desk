@@ -42,7 +42,7 @@ pub(crate) fn provider_mark_with_ring(
     palette: &crate::theme::ThemePalette,
 ) -> gpui::AnyElement {
     use crate::theme::{border, radius};
-    use gpui::{IntoElement, rgba};
+    use gpui::{IntoElement, rgb, rgba};
     let mut wrap = div()
         .size(px(size))
         .flex_shrink_0()
@@ -51,6 +51,7 @@ pub(crate) fn provider_mark_with_ring(
         .flex()
         .items_center()
         .justify_center()
+        .text_color(rgb(palette.fg2))
         .child(provider_mark(id, size));
     if (palette.mkl & 0xff) != 0 {
         wrap = wrap

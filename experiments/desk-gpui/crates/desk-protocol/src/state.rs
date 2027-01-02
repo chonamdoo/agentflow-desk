@@ -434,10 +434,20 @@ fn apply_session_event(snapshot: &mut Snapshot, payload: &Value, created: bool) 
         .get("session")
         .and_then(Value::as_object)
         .is_some_and(|obj| obj.contains_key("limitNotification"));
+    let has_context_handoff_key = payload
+        .get("session")
+        .and_then(Value::as_object)
+        .is_some_and(|obj| obj.contains_key("contextHandoff"));
     let mut next_session = session.clone();
     next_session.host_login_in_use = (next_session.account_id.is_none()
         && next_session.host_login_in_use == Some(true))
     .then_some(true);
+    if !has_context_handoff_key
+        && next_session.context_handoff.is_none()
+        && let Some(existing) = prev.as_ref()
+    {
+        next_session.context_handoff = existing.context_handoff.clone();
+    }
     if next_session.effective_autonomy.is_none()
         && let Some(existing) = prev.as_ref()
     {

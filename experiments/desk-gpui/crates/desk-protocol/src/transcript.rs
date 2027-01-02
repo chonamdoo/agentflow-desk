@@ -284,6 +284,8 @@ pub struct NoticeItemFields {
     #[serde(default)]
     pub code: Option<String>,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
 
 pub const MAX_FOLLOWUP_SUGGESTIONS: usize = 4;
