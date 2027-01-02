@@ -84,6 +84,7 @@ struct SessionToolRecord: Decodable, Sendable {
     let actionHash: String
     let projectId: String?
     let executionCwd: String?
+    let securityWarning: String?
     let createdAt: FlexibleTimestamp
     let expiresAt: FlexibleTimestamp
 
@@ -96,8 +97,17 @@ struct SessionToolRecord: Decodable, Sendable {
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
+        let rawEncodedInput = try String(decoding: encoder.encode(toolInput), as: UTF8.self)
+        let scannedInput = NaraInvisibleCharacterScanner.scan(rawEncodedInput)
         let reliable = inputIntact && toolInput != .null && toolInput.hasReliableToolPreview
-        let input = reliable ? String(decoding: try encoder.encode(toolInput), as: UTF8.self) : "입력 원문을 정확히 표시할 수 없습니다. 데스크톱에서 확인하세요."
+        let input: String
+        if reliable {
+            input = rawEncodedInput
+        } else if inputIntact && toolInput != .null && scannedInput.hasHiddenCharacters {
+            input = scannedInput.annotatedText
+        } else {
+            input = "입력 원문을 정확히 표시할 수 없습니다. 데스크톱에서 확인하세요."
+        }
         func displayable(_ value: String?) -> String? {
             guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, value.isSafeToDisplay else { return nil }
             return value
@@ -114,10 +124,22 @@ struct SessionToolRecord: Decodable, Sendable {
             projectLabel = "확인할 수 없음"
         }
         let target = "프로젝트: \(projectLabel)\n실행 폴더: \(cwd ?? "확인할 수 없음")"
+        let isPlanTool = PlanApprovalValidator.isPlanTool(toolName)
+        let emptyPlanBlocked = !PlanApprovalValidator.canApprovePlan(isPlanApproval: isPlanTool, rawToolInput: rawEncodedInput)
+        let cleanWarning = securityWarning?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedWarning = (cleanWarning?.isEmpty == false) ? cleanWarning : nil
         let binding = SessionToolBinding(
-            host: profile, approvalId: approvalId, turnId: turnId, risk: riskLevel,
+            host: profile,
+            approvalId: approvalId,
+            turnId: turnId,
+            risk: riskLevel,
             mobileApprovable: mobileApprovable && reliable && project != nil && cwd != nil
                 && [approvalId, sessionId, turnId, provider, requestId, toolName, riskLevel].allSatisfy(\.isSafeToDisplay)
+                && !emptyPlanBlocked,
+            securityWarning: resolvedWarning,
+            isPlanApproval: isPlanTool,
+            isEmptyPlanApproval: emptyPlanBlocked,
+            rawHiddenCharacterCount: scannedInput.count
         )
         let riskLabel = UserFacingCopy.toolRiskLevelLabelKo(riskLevel)
         return ApprovalRequest(
@@ -126,7 +148,11 @@ struct SessionToolRecord: Decodable, Sendable {
             actionClass: ["bash", "execute", "shell", "terminal", "run_command"].contains(toolName.lowercased()) ? .shell : .writeLocal,
             title: "\(toolName) (\(riskLabel))", authorityTool: toolName, authorityTarget: target,
             payloadSha256: actionHash, botExplanation: input, reversible: false, tainted: false,
-            policyEpoch: 0, createdAt: created, expiresAt: expires, sessionTool: binding
+            policyEpoch: 0, createdAt: created, expiresAt: expires, sessionTool: binding,
+            securityWarning: resolvedWarning,
+            isPlanApproval: isPlanTool,
+            isEmptyPlanApproval: emptyPlanBlocked,
+            rawHiddenCharacterCount: scannedInput.count
         )
     }
 }

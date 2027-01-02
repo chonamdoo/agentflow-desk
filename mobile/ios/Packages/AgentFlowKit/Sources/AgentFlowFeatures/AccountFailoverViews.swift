@@ -227,6 +227,16 @@ struct AccountFailoverSectionView: View {
         .onChange(of: canManageAccounts ? management.map(ObjectIdentifier.init) : nil) { _, _ in
             pendingRoute = nil
             route = nil
+            closeDetail()
+            if showTroubleshoot {
+                NaraSheetSlotHelper.release(id: "account-troubleshoot", coordinator: sheetCoordinator)
+                showTroubleshoot = false
+            }
+        }
+        .onChange(of: hostName) { _, _ in
+            pendingRoute = nil
+            route = nil
+            closeDetail()
         }
         .onDisappear {
             NaraSheetSlotHelper.release(id: Self.manageSheetId, coordinator: sheetCoordinator)
@@ -387,8 +397,8 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
             Rectangle().fill(palette.line).frame(height: 1)
             if !slice.usesLogin {
                 NaraUnavailableFeatureRow(
-                    title: "자동 전환",
-                    reason: "로그인 계정을 쓰지 않는 로컬 CLI는 구독 한도 자동 전환을 지원하지 않아요.",
+                    title: "구독 계정 관리 · 자동 전환",
+                    reason: "로그인 계정을 쓰지 않는 로컬 CLI는 구독 계정 추가와 한도 자동 전환을 지원하지 않아요.",
                     systemImage: "arrow.triangle.2.circlepath"
                 )
                 .accessibilityIdentifier("connected-account-autorotate-unavailable-\(slice.provider.wire)")
@@ -468,14 +478,8 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
                     .buttonStyle(SurfaceSecondaryButtonStyle())
                     .frame(minHeight: AgentFlowComponentSize.composerButton)
                     .accessibilityIdentifier("connected-account-add-\(slice.provider.wire)")
-            } else if !slice.usesLogin {
-                NaraUnavailableFeatureRow(
-                    title: "계정 추가",
-                    reason: ProviderDirectory.noLoginNotice,
-                    systemImage: "person.badge.plus"
-                )
-                .accessibilityIdentifier("connected-account-add-unavailable-\(slice.provider.wire)")
             } else if canManageAccounts,
+                      slice.usesLogin,
                       slice.hasReportedCapabilities {
                 let addUnavailableReason = (!accounts.isEmpty && !(multiAccountLoginAvailable && slice.capabilities.supportsMultiAccount))
                     ? "단일 로그인만 지원해 추가 계정을 등록할 수 없어요."
@@ -788,32 +792,25 @@ struct AccountFailoverLimitSheetHost: View {
 }
 
 struct FailoverToastBannerView: View {
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.providerDirectory) private var providers
     let event: ProviderFailoverNotification
     let onOpenSettings, onDismiss: () -> Void
     var body: some View {
-        let palette = AgentFlowPalette.resolved(for: colorScheme)
         let providerName = providers.name(for: event.fromProvider)
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-            HStack {
-                Text("\(providerName) 계정 상태 안내").font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
-                Spacer(minLength: 0)
-                if !event.hasDestination { StatusPill(text: "확인 필요", tone: .needs) }
-            }
-            Text(FailoverTimelineLine(event, providers: providers).text)
-                .font(AgentFlowFont.xxs)
-                .foregroundStyle(palette.fg2)
-            HStack(spacing: AgentFlowSpace.u2) {
-                Spacer(minLength: 0)
-                Button(FailoverNoticeCopy.openSettingsLabel, action: onOpenSettings).buttonStyle(SurfaceSecondaryButtonStyle())
-                Button(FailoverNoticeCopy.dismissLabel, action: onDismiss).buttonStyle(SurfaceSecondaryButtonStyle())
-            }
-        }
-        .padding(AgentFlowSpace.u3)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .agentFlowCard()
-        .accessibilityIdentifier("account-limit-notice-banner")
+        let model = NaraAttentionToastModel(
+            targetId: event.targetId,
+            title: "\(providerName) 계정 상태 안내",
+            summary: FailoverTimelineLine(event, providers: providers).text,
+            hasSecurityWarning: !event.hasDestination,
+            openLabel: FailoverNoticeCopy.openSettingsLabel,
+            dismissLabel: FailoverNoticeCopy.dismissLabel,
+            accessibilityIdentifier: "account-limit-notice-banner"
+        )
+        NaraAttentionToastView(
+            model: model,
+            onOpen: onOpenSettings,
+            onDismiss: onDismiss
+        )
     }
 }
 

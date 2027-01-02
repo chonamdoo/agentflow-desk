@@ -484,6 +484,69 @@ final class SessionWorkItemsRealServerTests: XCTestCase {
                     request: ContextHandoffRequest(provider: "claude", model: "model-b")
                 )
             }
+
+            let pagedCreated = try await desk.call("POST", "/api/sessions", [
+                "projectId": projectId,
+                "provider": "claude",
+                "title": "R2 Earlier Turns Pagination"
+            ])
+            let pagedSessionId = try XCTUnwrap(
+                (pagedCreated["session"] as? [String: Any])?["id"] as? String
+                    ?? pagedCreated["sessionId"] as? String
+                    ?? pagedCreated["id"] as? String
+            )
+            let pagedThreadId = "r2-page-thread-\(pagedSessionId)"
+            var pageSql = [
+                "INSERT INTO threads(session_id,id,parent_thread_id,title,created_at) VALUES ('\(pagedSessionId)','\(pagedThreadId)',NULL,'root','2027-01-02T04:00:00Z');",
+                "UPDATE sessions SET root_thread_id='\(pagedThreadId)' WHERE id='\(pagedSessionId)';"
+            ]
+            for turnNum in 1...25 {
+                let sec = String(format: "%02d", turnNum)
+                let ts = "2027-01-02T04:00:\(sec)Z"
+                let turnId = String(format: "r2-turn-%02d", turnNum)
+                let msgId = String(format: "r2-msg-%02d", turnNum)
+                let msgJson = #"{"id":"\#(msgId)","kind":"user_message","text":"턴 \#(turnNum)"}"#
+                pageSql.append(
+                    "INSERT INTO turns(session_id,id,thread_id,status,started_at,completed_at) VALUES ('\(pagedSessionId)','\(turnId)','\(pagedThreadId)','completed','\(ts)','\(ts)');"
+                )
+                pageSql.append(
+                    "INSERT INTO items(session_id,id,thread_id,turn_id,position,kind,status,data,created_at,updated_at) VALUES ('\(pagedSessionId)','\(msgId)','\(pagedThreadId)','\(turnId)',\(turnNum),'user_message','completed','\(msgJson)','\(ts)','\(ts)');"
+                )
+            }
+            try desk.sql("BEGIN IMMEDIATE; " + pageSql.joined(separator: " ") + " COMMIT;")
+
+            let stdRepo = standard.repository()
+            let initialPage = try await stdRepo.fetchSessionDetail(sessionId: pagedSessionId)
+            XCTAssertTrue(initialPage.hasMoreTurns)
+            XCTAssertGreaterThanOrEqual(initialPage.earlierTurns, 5)
+            let oldestTurnId = try XCTUnwrap(initialPage.oldestTurnId)
+            let earlierPage = try await stdRepo.fetchEarlierTurns(sessionId: pagedSessionId, beforeTurnId: oldestTurnId)
+            XCTAssertFalse(earlierPage.messages.isEmpty)
+            XCTAssertFalse(earlierPage.hasMoreTurns)
+
+            let reducer = ProjectSessionReducer()
+            var pagedState = ProjectSessionState(sessionId: pagedSessionId, projectName: "work-items-proj")
+            pagedState = reducer.reduce(state: pagedState, intent: .loaded(initialPage, generation: pagedState.loadGeneration)).state
+            XCTAssertTrue(pagedState.earlierTurnsState.hasMore)
+            let reqEarlier = reducer.reduce(state: pagedState, intent: .loadEarlierTurns)
+            pagedState = reqEarlier.state
+            XCTAssertTrue(pagedState.earlierTurnsState.isLoading)
+            pagedState = reducer.reduce(
+                state: pagedState,
+                intent: .earlierTurnsLoaded(
+                    sessionId: pagedSessionId,
+                    cursor: oldestTurnId,
+                    olderMessages: earlierPage.messages,
+                    hasMoreTurns: earlierPage.hasMoreTurns,
+                    earlierTurns: earlierPage.earlierTurns,
+                    nextOldestTurnId: earlierPage.oldestTurnId
+                )
+            ).state
+            XCTAssertEqual(pagedState.earlierTurnsState, .end)
+            XCTAssertEqual(pagedState.messages.count, 25)
+            let afterRefresh = reducer.reduce(state: pagedState, intent: .loaded(initialPage, generation: pagedState.loadGeneration)).state
+            XCTAssertEqual(afterRefresh.messages.count, 25)
+            XCTAssertEqual(afterRefresh.earlierTurnsState, .end)
         }
     }
 }

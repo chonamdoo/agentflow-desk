@@ -783,38 +783,46 @@ struct NaraPinnedConversationsSection: View {
                             .accessibilityIdentifier("pinned-conversations-header")
                     }
                     if showsItems {
-                        ForEach(entries) { entry in
-                            Button {
-                                onOpen(entry.session, entry.project)
-                            } label: {
-                                HStack(spacing: AgentFlowSpace.u2) {
-                                    VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                                        Text(ProjectSessionProjection.displayTitle(for: entry.session))
-                                            .font(AgentFlowFont.ui.weight(.medium))
-                                            .foregroundStyle(palette.fg)
-                                            .lineLimit(1)
-                                            .truncationMode(.tail)
-                                        if let projectName = entry.project?.name.trimmingCharacters(in: .whitespacesAndNewlines),
-                                           !projectName.isEmpty {
-                                            Text(projectName)
-                                                .font(AgentFlowFont.xxxs)
-                                                .foregroundStyle(palette.fg3)
-                                                .lineLimit(1)
-                                        }
-                                    }
-                                    Spacer(minLength: 0)
+                        ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                            VStack(spacing: 0) {
+                                if index > 0 {
+                                    Rectangle()
+                                        .fill(palette.line)
+                                        .frame(height: AgentFlowBorder.hairline)
                                 }
-                                .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("pinned-conversation-\(entry.session.id)")
-                            .contextMenu {
-                                if let onTogglePin {
-                                    Button("고정 해제") {
-                                        onTogglePin(entry.session)
+                                Button {
+                                    onOpen(entry.session, entry.project)
+                                } label: {
+                                    HStack(spacing: AgentFlowSpace.u2) {
+                                        VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                                            Text(ProjectSessionProjection.displayTitle(for: entry.session))
+                                                .font(AgentFlowFont.ui.weight(.medium))
+                                                .foregroundStyle(palette.fg)
+                                                .lineLimit(1)
+                                                .truncationMode(.tail)
+                                            if let projectName = entry.project?.name.trimmingCharacters(in: .whitespacesAndNewlines),
+                                               !projectName.isEmpty {
+                                                Text(projectName)
+                                                    .font(AgentFlowFont.xxxs)
+                                                    .foregroundStyle(palette.fg3)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                        Spacer(minLength: AgentFlowSpace.u2)
                                     }
-                                    .accessibilityIdentifier("conversation-pin-toggle-\(entry.session.id)")
+                                    .padding(.trailing, AgentFlowSpace.u2)
+                                    .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("pinned-conversation-\(entry.session.id)")
+                                .contextMenu {
+                                    if let onTogglePin {
+                                        Button("고정 해제") {
+                                            onTogglePin(entry.session)
+                                        }
+                                        .accessibilityIdentifier("conversation-pin-toggle-\(entry.session.id)")
+                                    }
                                 }
                             }
                         }
@@ -847,6 +855,7 @@ struct NaraPinnedConversationsSection: View {
                     .foregroundStyle(palette.fg4)
             }
         }
+        .padding(.trailing, AgentFlowSpace.u2)
         .frame(maxWidth: .infinity, minHeight: collapsible ? AgentFlowComponentSize.controlMd : AgentFlowSpace.u6, alignment: .leading)
         .contentShape(Rectangle())
     }

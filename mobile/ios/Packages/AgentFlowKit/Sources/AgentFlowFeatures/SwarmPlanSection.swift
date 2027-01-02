@@ -317,14 +317,9 @@ public struct SwarmPlanSection: View {
         }
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u2) {
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                    Text("병렬 계획")
-                        .font(AgentFlowFont.ui.weight(.semibold))
-                        .foregroundStyle(palette.fg)
-                    Text("조각 \(batch.slices.count)개 · \(String(batch.planSha.prefix(8)))")
-                        .font(AgentFlowFont.xxxs)
-                        .foregroundStyle(palette.fg3)
-                }
+                Text("조각 \(batch.slices.count)개 · \(String(batch.planSha.prefix(8)))")
+                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .foregroundStyle(palette.fg)
                 Spacer(minLength: AgentFlowSpace.u2)
                 StatusPill(text: batch.stateLabelKo, tone: batch.statusTone)
             }

@@ -41,17 +41,43 @@ public struct SessionToolBinding: Codable, Sendable, Equatable, Hashable {
     public let turnId: String
     public let risk: String
     public let mobileApprovable: Bool
+    public let securityWarning: String?
+    public let isPlanApproval: Bool
+    public let isEmptyPlanApproval: Bool
+    public let rawHiddenCharacterCount: Int
 
-    public init(host: RemoteHostProfile, approvalId: String, turnId: String, risk: String, mobileApprovable: Bool) {
+    public init(
+        host: RemoteHostProfile,
+        approvalId: String,
+        turnId: String,
+        risk: String,
+        mobileApprovable: Bool,
+        securityWarning: String? = nil,
+        isPlanApproval: Bool = false,
+        isEmptyPlanApproval: Bool = false,
+        rawHiddenCharacterCount: Int = 0
+    ) {
         self.host = host
         self.approvalId = approvalId
         self.turnId = turnId
         self.risk = risk
         self.mobileApprovable = mobileApprovable
+        let trimmedWarning = securityWarning?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.securityWarning = (trimmedWarning?.isEmpty == false) ? trimmedWarning : nil
+        self.isPlanApproval = isPlanApproval
+        self.isEmptyPlanApproval = isEmptyPlanApproval
+        self.rawHiddenCharacterCount = max(0, rawHiddenCharacterCount)
+    }
+
+    public var allowsSessionAutoApprove: Bool {
+        securityWarning == nil
     }
 
     public var mayApprove: Bool {
-        mobileApprovable && (risk == "low" || risk == "medium")
+        if isPlanApproval && isEmptyPlanApproval {
+            return false
+        }
+        return mobileApprovable && (risk == "low" || risk == "medium")
     }
 }
 
@@ -231,6 +257,10 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
     public let inboxSessionId: String?
     public let inboxRequestId: String?
     public let inboxKind: String?
+    public let securityWarning: String?
+    public let isPlanApproval: Bool
+    public let isEmptyPlanApproval: Bool
+    public let rawHiddenCharacterCount: Int
 
     public init(
         id: String,
@@ -260,7 +290,11 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
         awaitingSend: Bool = false,
         inboxSessionId: String? = nil,
         inboxRequestId: String? = nil,
-        inboxKind: String? = nil
+        inboxKind: String? = nil,
+        securityWarning: String? = nil,
+        isPlanApproval: Bool = false,
+        isEmptyPlanApproval: Bool = false,
+        rawHiddenCharacterCount: Int = 0
     ) {
         self.id = id
         self.cardId = cardId
@@ -290,6 +324,15 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
         self.inboxSessionId = inboxSessionId
         self.inboxRequestId = inboxRequestId
         self.inboxKind = inboxKind
+        let trimmedWarning = (securityWarning ?? sessionTool?.securityWarning)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.securityWarning = (trimmedWarning?.isEmpty == false) ? trimmedWarning : nil
+        self.isPlanApproval = isPlanApproval || sessionTool?.isPlanApproval == true
+        self.isEmptyPlanApproval = isEmptyPlanApproval || sessionTool?.isEmptyPlanApproval == true
+        self.rawHiddenCharacterCount = max(max(0, rawHiddenCharacterCount), sessionTool?.rawHiddenCharacterCount ?? 0)
+    }
+
+    public var isPlanApprovalBlockedByEmptyBody: Bool {
+        isPlanApproval && isEmptyPlanApproval
     }
 
     /// The text iOS shows in the Face ID sheet. With a recorded amount it names the amount.
@@ -320,9 +363,9 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
         if source == .stoppedRun { return [.deny] }
         if source == .sessionTool {
             guard let sessionTool, sessionTool.host.scope == .standard else { return [] }
-            return sessionTool.mayApprove ? [.deny, .approve] : [.deny]
+            return (sessionTool.mayApprove && !isPlanApprovalBlockedByEmptyBody) ? [.deny, .approve] : [.deny]
         }
-        return [.deny, .approve]
+        return isPlanApprovalBlockedByEmptyBody ? [.deny] : [.deny, .approve]
     }
 
     public func isExpired(at now: Date) -> Bool {
@@ -334,8 +377,8 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
             \.id, \.botId, \.botName, \.runId, \.actionId, \.title,
             \.authorityTool, \.authorityTarget, \.botExplanation, \.payloadSha256
         ]
-        let bound = [sessionTool?.approvalId, sessionTool?.turnId].map { ($0 ?? "").utf8 }
-        let otherBound = [other.sessionTool?.approvalId, other.sessionTool?.turnId].map { ($0 ?? "").utf8 }
+        let bound = [sessionTool?.approvalId, sessionTool?.turnId, securityWarning].map { ($0 ?? "").utf8 }
+        let otherBound = [other.sessionTool?.approvalId, other.sessionTool?.turnId, other.securityWarning].map { ($0 ?? "").utf8 }
         return self == other && shown.allSatisfy { self[keyPath: $0].utf8.elementsEqual(other[keyPath: $0].utf8) }
             && zip(bound, otherBound).allSatisfy { $0.elementsEqual($1) }
     }

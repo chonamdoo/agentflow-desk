@@ -1174,7 +1174,8 @@ enum SurfaceMapper {
                     waitingSince: approval.createdAt,
                     expiresAt: approval.source != .decisionInbox && approval.source != .stoppedRun ? approval.expiresAt : nil,
                     requiresBiometric: approval.requiresBiometric,
-                    summary: approval.summary
+                    summary: approval.summary,
+                    securityWarning: approval.securityWarning
                 )
             )
         }

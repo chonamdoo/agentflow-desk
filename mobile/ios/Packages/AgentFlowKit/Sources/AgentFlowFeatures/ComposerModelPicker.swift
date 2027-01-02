@@ -1045,6 +1045,7 @@ enum ComposerModelLoadOutcome: Equatable {
         models: [ComposerModel],
         rawDecodedCount: Int,
         omitted: ComposerOmittedModelsInfo?,
+        discoveryByProvider: [String: ProviderModelDiscoveryStatus] = [:],
         preferences: ModelPreferences?,
         reconciledSelection: ComposerModel?
     )
@@ -1058,6 +1059,7 @@ struct ComposerModelLoadState: Equatable {
     private(set) var models: [ComposerModel]?
     private(set) var rawDecodedCount: Int?
     private(set) var omitted: ComposerOmittedModelsInfo?
+    private(set) var discoveryByProvider: [String: ProviderModelDiscoveryStatus] = [:]
     private(set) var error: String?
 
     mutating func reset() {
@@ -1066,6 +1068,7 @@ struct ComposerModelLoadState: Equatable {
         models = nil
         rawDecodedCount = nil
         omitted = nil
+        discoveryByProvider = [:]
         error = nil
     }
 
@@ -1074,6 +1077,7 @@ struct ComposerModelLoadState: Equatable {
             models = nil
             rawDecodedCount = nil
             omitted = nil
+            discoveryByProvider = [:]
         }
         activeScope = scope
         activeTarget = target
@@ -1086,12 +1090,14 @@ struct ComposerModelLoadState: Equatable {
         target: ComposerModelTarget? = nil,
         models: [ComposerModel],
         rawDecodedCount: Int? = nil,
-        omitted: ComposerOmittedModelsInfo? = nil
+        omitted: ComposerOmittedModelsInfo? = nil,
+        discoveryByProvider: [String: ProviderModelDiscoveryStatus] = [:]
     ) -> Bool {
         guard activeScope == scope, activeTarget == target else { return false }
         self.models = models
         self.rawDecodedCount = rawDecodedCount ?? models.count
         self.omitted = omitted
+        self.discoveryByProvider = discoveryByProvider
         self.error = nil
         return true
     }
@@ -1102,6 +1108,7 @@ struct ComposerModelLoadState: Equatable {
         self.models = []
         self.rawDecodedCount = 0
         self.omitted = nil
+        self.discoveryByProvider = [:]
         self.error = nil
         return true
     }
@@ -1118,13 +1125,14 @@ struct ComposerModelLoadState: Equatable {
         switch outcome {
         case .ignored:
             return false
-        case .success(let models, let rawDecodedCount, let omitted, _, _):
+        case .success(let models, let rawDecodedCount, let omitted, let discoveryByProvider, _, _):
             return applySuccess(
                 scope: scope,
                 target: target,
                 models: models,
                 rawDecodedCount: rawDecodedCount,
-                omitted: omitted
+                omitted: omitted,
+                discoveryByProvider: discoveryByProvider
             )
         case .notFound:
             return applyNotFound(scope: scope, target: target)
@@ -1200,6 +1208,7 @@ struct ComposerModelPicker: View {
                 models: visible,
                 rawDecodedCount: loaded.count,
                 omitted: catalog.omitted,
+                discoveryByProvider: catalog.discoveryByProvider,
                 preferences: fetchedPreferences,
                 reconciledSelection: reconciled
             )
@@ -1287,6 +1296,7 @@ struct ComposerModelPicker: View {
                 models: loadState.models,
                 rawDecodedModelCount: loadState.rawDecodedCount,
                 omittedModels: loadState.omitted,
+                discoveryByProvider: loadState.discoveryByProvider,
                 error: loadState.error,
                 accountDirectory: effectiveDirectory,
                 onClose: { presented = false }
@@ -1319,7 +1329,7 @@ struct ComposerModelPicker: View {
                     isCurrent: { connectionScope == requestScope && target == requestTarget }
                 )
                 guard loadState.apply(outcome, scope: requestScope, target: requestTarget) else { return }
-                if case .success(_, _, _, let fetchedPreferences, let reconciled) = outcome {
+                if case .success(_, _, _, _, let fetchedPreferences, let reconciled) = outcome {
                     if let fetchedPreferences {
                         preferenceCache.store(fetchedPreferences, for: requestScope)
                     }
@@ -1450,6 +1460,7 @@ struct ComposerModelSheet: View {
     let models: [ComposerModel]?
     var rawDecodedModelCount: Int? = nil
     var omittedModels: ComposerOmittedModelsInfo? = nil
+    var discoveryByProvider: [String: ProviderModelDiscoveryStatus] = [:]
     let error: String?
     var accountDirectory: ComposerAccountDirectory = .unloaded
     let onClose: () -> Void
@@ -1466,6 +1477,7 @@ struct ComposerModelSheet: View {
         models: [ComposerModel]?,
         rawDecodedModelCount: Int? = nil,
         omittedModels: ComposerOmittedModelsInfo? = nil,
+        discoveryByProvider: [String: ProviderModelDiscoveryStatus] = [:],
         error: String?,
         accountDirectory: ComposerAccountDirectory = .unloaded,
         initialTab: ComposerModelRailTab? = nil,
@@ -1482,6 +1494,7 @@ struct ComposerModelSheet: View {
         self.models = models
         self.rawDecodedModelCount = rawDecodedModelCount
         self.omittedModels = omittedModels
+        self.discoveryByProvider = discoveryByProvider
         self.error = error
         self.accountDirectory = accountDirectory
         self.onClose = onClose
@@ -1553,6 +1566,52 @@ struct ComposerModelSheet: View {
         case .favorites, nil:
             return omittedModels.noticeTextKo(forProvider: nil, providers: providers)
         }
+    }
+
+    static func resolvedDiscoveryNotice(
+        discoveryByProvider: [String: ProviderModelDiscoveryStatus],
+        providers: ProviderDirectory,
+        tab: ComposerModelRailTab?,
+        searchText: String
+    ) -> (message: String, isWarning: Bool)? {
+        var merged: [String: ProviderModelDiscoveryStatus] = [:]
+        for entry in providers.entries {
+            if let status = entry.discovery, status.hasNotice {
+                merged[providers.key(for: entry.id.wire)] = status
+            }
+        }
+        for (rawProvider, status) in discoveryByProvider where status.hasNotice {
+            merged[providers.key(for: rawProvider)] = status
+        }
+        guard !merged.isEmpty else { return nil }
+        let targetKeys: [String]
+        if searchText.isEmpty {
+            switch tab {
+            case .provider(let provider), .account(let provider, _):
+                let key = providers.key(for: provider)
+                targetKeys = merged[key] != nil ? [key] : []
+            case .favorites, nil:
+                targetKeys = merged.keys.sorted { providers.order(of: $0) < providers.order(of: $1) }
+            }
+        } else {
+            targetKeys = merged.keys.sorted { providers.order(of: $0) < providers.order(of: $1) }
+        }
+        var lines: [String] = []
+        var hasWarning = false
+        for key in targetKeys {
+            guard let status = merged[key],
+                  let line = status.noticeSummaryKo(providerName: targetKeys.count > 1 ? providers.name(for: key) : nil) else {
+                continue
+            }
+            if !lines.contains(line) {
+                lines.append(line)
+            }
+            if status.failureKind != nil {
+                hasWarning = true
+            }
+        }
+        guard !lines.isEmpty else { return nil }
+        return (lines.joined(separator: "\n"), hasWarning)
     }
 
     private var searchText: String {
@@ -2021,17 +2080,23 @@ struct ComposerModelSheet: View {
                 }
             }
             if let droppedNotice {
-                Text(verbatim: droppedNotice)
-                    .font(AgentFlowFont.xxs)
-                    .foregroundStyle(palette.fg2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(AgentFlowSpace.u2_5)
-                    .background(
-                        RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                            .fill(palette.s2)
-                    )
-                    .accessibilityIdentifier("model-picker-dropped-models-notice")
+                NaraNote(
+                    message: droppedNotice,
+                    tone: .neutral
+                )
+                .accessibilityIdentifier("model-picker-dropped-models-notice")
+            }
+            if let discoveryNotice = Self.resolvedDiscoveryNotice(
+                discoveryByProvider: discoveryByProvider,
+                providers: providers,
+                tab: tab,
+                searchText: searchText
+            ) {
+                NaraNote(
+                    message: discoveryNotice.message,
+                    tone: discoveryNotice.isWarning ? .warning : .neutral
+                )
+                .accessibilityIdentifier("model-picker-discovery-notice")
             }
             ForEach(Array(shown.enumerated()), id: \.element.id) { index, group in
                 let dedupedModels = group.models.filter { model in

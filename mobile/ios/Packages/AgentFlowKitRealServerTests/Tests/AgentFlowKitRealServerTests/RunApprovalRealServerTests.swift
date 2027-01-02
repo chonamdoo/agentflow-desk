@@ -132,6 +132,82 @@ final class RunApprovalRealServerTests: XCTestCase {
                 try await desk.call("POST", "/api/af/act", try XCTUnwrap(body))
             }
             XCTAssertEqual(acts(desk), expectedActs)
+
+            let toolProjDir = desk.homeDir.appendingPathComponent("r2-plan-proj", isDirectory: true)
+            try FileManager.default.createDirectory(at: toolProjDir, withIntermediateDirectories: true)
+            let createdToolProj = try await desk.call("POST", "/api/projects", ["name": "r2-plan-proj", "path": toolProjDir.path])
+            let toolProjId = try XCTUnwrap((createdToolProj["project"] as? [String: Any])?["id"] as? String ?? createdToolProj["id"] as? String)
+            let createdToolSession = try await desk.call("POST", "/api/sessions", [
+                "projectId": toolProjId,
+                "cwd": toolProjDir.path,
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "supervised",
+                "title": "R2 Plan & Warning Approval"
+            ])
+            let toolSessionId = try XCTUnwrap((createdToolSession["session"] as? [String: Any])?["id"] as? String ?? createdToolSession["id"] as? String)
+            let emptyHash = String(repeating: "a", count: 64)
+            let validHash = String(repeating: "b", count: 64)
+            let hiddenHash = String(repeating: "c", count: 64)
+            let nowIso = "2027-01-01T00:00:00Z"
+            let expIso = "2028-01-01T00:00:00Z"
+            let hiddenJson = "{\"command\":\"echo a\u{200B}b\"}"
+            try desk.sql(
+                """
+                INSERT INTO session_tool_approvals (
+                    approval_id, session_id, turn_id, provider, request_id,
+                    tool_name, tool_input_json, risk_level, action_hash,
+                    status, created_at, expires_at, security_warning
+                ) VALUES
+                    ('tapp-r2-empty-plan', '\(toolSessionId)', 'turn-r2-1', 'claude', 'req-r2-empty', 'ExitPlanMode', '{}', 'low', '\(emptyHash)', 'pending', '\(nowIso)', '\(expIso)', '보안 경고 테스트'),
+                    ('tapp-r2-valid-plan', '\(toolSessionId)', 'turn-r2-1', 'claude', 'req-r2-valid', 'ExitPlanMode', '{"plan":"ship"}', 'low', '\(validHash)', 'pending', '\(nowIso)', '\(expIso)', NULL),
+                    ('tapp-r2-hidden-warn', '\(toolSessionId)', 'turn-r2-1', 'claude', 'req-r2-hidden', 'Bash', '\(hiddenJson)', 'low', '\(hiddenHash)', 'pending', '\(nowIso)', '\(expIso)', '숨은 문자 경고');
+                """
+            )
+
+            let toolApprovals = try await phone.repository().fetchPendingApprovals()
+            let emptyPlan = try XCTUnwrap(toolApprovals.first { $0.id == ApprovalRequest.sessionToolId("tapp-r2-empty-plan") })
+            XCTAssertTrue(emptyPlan.isPlanApproval)
+            XCTAssertTrue(emptyPlan.isEmptyPlanApproval)
+            XCTAssertTrue(emptyPlan.isPlanApprovalBlockedByEmptyBody)
+            XCTAssertEqual(emptyPlan.sessionTool?.mobileApprovable, false)
+            XCTAssertEqual(emptyPlan.orderedActionButtons, [.deny])
+            XCTAssertEqual(emptyPlan.securityWarning, "보안 경고 테스트")
+            let emptyWarningModel = ApprovalDetailView.unifiedWarningModel(for: emptyPlan)
+            XCTAssertEqual(emptyWarningModel.reasons.map(\.kind), [.securityWarning, .emptyPlanBlocked])
+
+            let hiddenWarn = try XCTUnwrap(toolApprovals.first { $0.id == ApprovalRequest.sessionToolId("tapp-r2-hidden-warn") })
+            XCTAssertEqual(hiddenWarn.rawHiddenCharacterCount, 1)
+            XCTAssertEqual(hiddenWarn.securityWarning, "숨은 문자 경고")
+            let hiddenWarningModel = ApprovalDetailView.unifiedWarningModel(for: hiddenWarn)
+            XCTAssertEqual(hiddenWarningModel.reasons.map(\.kind), [.securityWarning, .hiddenCharacters])
+
+            let validPlan = try XCTUnwrap(toolApprovals.first { $0.id == ApprovalRequest.sessionToolId("tapp-r2-valid-plan") })
+            XCTAssertTrue(validPlan.isPlanApproval)
+            XCTAssertFalse(validPlan.isEmptyPlanApproval)
+            XCTAssertFalse(validPlan.isPlanApprovalBlockedByEmptyBody)
+
+            let phoneCtx = try await phone.profiles.boundRequestContext(for: phone.profile, requireWrite: true)
+            let phoneToken = try XCTUnwrap(phoneCtx.token)
+            var emptyApproveReq = URLRequest(url: desk.baseURL.appendingPathComponent("/api/tool-approvals/tapp-r2-empty-plan/decision"))
+            emptyApproveReq.httpMethod = "POST"
+            emptyApproveReq.setValue("Bearer \(phoneToken)", forHTTPHeaderField: "Authorization")
+            emptyApproveReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            emptyApproveReq.httpBody = try JSONSerialization.data(withJSONObject: ["decision": "approve", "actionHash": emptyHash])
+            let (emptyApproveData, emptyApproveResp) = try await URLSession.shared.data(for: emptyApproveReq)
+            XCTAssertEqual((emptyApproveResp as? HTTPURLResponse)?.statusCode, 400)
+            let emptyApproveObj = try JSONSerialization.jsonObject(with: emptyApproveData) as? [String: Any]
+            XCTAssertEqual((emptyApproveObj?["error"] as? [String: Any])?["code"] as? String, "empty_plan_approval")
+
+            var validApproveReq = URLRequest(url: desk.baseURL.appendingPathComponent("/api/tool-approvals/tapp-r2-valid-plan/decision"))
+            validApproveReq.httpMethod = "POST"
+            validApproveReq.setValue("Bearer \(phoneToken)", forHTTPHeaderField: "Authorization")
+            validApproveReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            validApproveReq.httpBody = try JSONSerialization.data(withJSONObject: ["decision": "approve", "actionHash": validHash])
+            let (validApproveData, validApproveResp) = try await URLSession.shared.data(for: validApproveReq)
+            XCTAssertEqual((validApproveResp as? HTTPURLResponse)?.statusCode, 200)
+            let validApproveObj = try JSONSerialization.jsonObject(with: validApproveData) as? [String: Any]
+            XCTAssertEqual((validApproveObj?["approval"] as? [String: Any])?["status"] as? String, "approved")
         }
     }
 

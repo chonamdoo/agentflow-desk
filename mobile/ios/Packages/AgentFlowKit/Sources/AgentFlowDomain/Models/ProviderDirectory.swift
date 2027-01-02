@@ -8,6 +8,8 @@ public struct ProviderEntry: Hashable, Sendable {
     public let supportsReadOnly: Bool?
     public let liveTodoStream: Bool?
     public let liveSubagentStream: Bool?
+    public let subagentStop: Bool?
+    public let discovery: ProviderModelDiscoveryStatus?
 
     public init(
         id: ProviderId,
@@ -16,7 +18,9 @@ public struct ProviderEntry: Hashable, Sendable {
         usesLogin: Bool = true,
         supportsReadOnly: Bool? = nil,
         liveTodoStream: Bool? = nil,
-        liveSubagentStream: Bool? = nil
+        liveSubagentStream: Bool? = nil,
+        subagentStop: Bool? = nil,
+        discovery: ProviderModelDiscoveryStatus? = nil
     ) {
         self.id = id
         self.displayName = displayName
@@ -25,6 +29,8 @@ public struct ProviderEntry: Hashable, Sendable {
         self.supportsReadOnly = supportsReadOnly
         self.liveTodoStream = liveTodoStream
         self.liveSubagentStream = liveSubagentStream
+        self.subagentStop = subagentStop
+        self.discovery = discovery
     }
 }
 

@@ -1549,6 +1549,10 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
     public let supplements: SessionDetailSupplements?
     public let activityCards: [SessionActivityCard]
     public let workTasks: PmWorkTasksView?
+    public let hasMoreTurns: Bool
+    public let earlierTurns: Int
+    public let oldestTurnId: String?
+    public let pendingToolProgressLabel: String?
 
     public init(
         session: ProjectSessionSummary,
@@ -1566,7 +1570,11 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
         activeTurnId: String? = nil,
         supplements: SessionDetailSupplements? = nil,
         activityCards: [SessionActivityCard] = [],
-        workTasks: PmWorkTasksView? = nil
+        workTasks: PmWorkTasksView? = nil,
+        hasMoreTurns: Bool = false,
+        earlierTurns: Int = 0,
+        oldestTurnId: String? = nil,
+        pendingToolProgressLabel: String? = nil
     ) {
         self.supplements = supplements
         self.session = session
@@ -1584,6 +1592,10 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
         self.activeTurnId = activeTurnId
         self.activityCards = activityCards
         self.workTasks = workTasks
+        self.hasMoreTurns = hasMoreTurns
+        self.earlierTurns = earlierTurns
+        self.oldestTurnId = oldestTurnId
+        self.pendingToolProgressLabel = pendingToolProgressLabel
     }
 
     public func resolvingCardState(session: ProjectSessionSummary, isResolved: Bool) -> ProjectSessionDetail {
@@ -1603,7 +1615,11 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
             activeTurnId: activeTurnId,
             supplements: supplements,
             activityCards: activityCards,
-            workTasks: workTasks
+            workTasks: workTasks,
+            hasMoreTurns: hasMoreTurns,
+            earlierTurns: earlierTurns,
+            oldestTurnId: oldestTurnId,
+            pendingToolProgressLabel: pendingToolProgressLabel
         )
     }
 }

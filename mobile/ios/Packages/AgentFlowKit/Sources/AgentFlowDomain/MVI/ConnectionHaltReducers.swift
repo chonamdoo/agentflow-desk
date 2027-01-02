@@ -41,15 +41,18 @@ public struct ConnectionState: Sendable, Equatable {
             if activeProfileId != oldValue {
                 computerChanges &+= 1
                 connectionGeneration &+= 1
+                pairedGeneration &+= 1
+                instanceId = UUID().uuidString
             }
         }
     }
     private var computerChanges: UInt64 = 0
     public private(set) var connectionGeneration: UInt64 = 0
+    public private(set) var instanceId: String = UUID().uuidString
 
     public var computerKey: String {
-        guard let activeProfile else { return "none-\(computerChanges)" }
-        return "\(activeProfile.id)\n\(activeProfile.environmentId ?? "")"
+        guard let activeProfile else { return "none-\(computerChanges)-\(pairedGeneration)-\(instanceId)" }
+        return "\(activeProfile.id)\n\(activeProfile.environmentId ?? "")\n\(pairedGeneration)\n\(instanceId)"
     }
 
     public var vpnStatus: VpnInterfaceStatus
@@ -73,10 +76,12 @@ public struct ConnectionState: Sendable, Equatable {
     mutating func didPair() {
         pairedGeneration &+= 1
         connectionGeneration &+= 1
+        instanceId = UUID().uuidString
     }
 
     mutating func bumpConnectionGeneration() {
         connectionGeneration &+= 1
+        instanceId = UUID().uuidString
     }
 
     mutating func startNewPairingAttempt() {
@@ -535,6 +540,10 @@ public struct ConnectionReducer: MviReducer {
         case .profileSelected(let id):
             guard next.profileAction == .select(id) else { return ReduceResult(state: next) }
             next.profileAction = nil
+            next.pendingConfirmation = nil
+            next.pairingRetry = nil
+            next.stage = .idle
+            next.isPairing = false
             next.activeProfileId = id
             return Self.startUsingActiveProfile(next)
 

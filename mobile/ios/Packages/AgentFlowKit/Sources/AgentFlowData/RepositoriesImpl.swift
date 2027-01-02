@@ -12,6 +12,17 @@ public actor RemoteProfileStore: ConnectionRepository {
     private let vpnMonitor: TailscaleNetworkMonitor
     private var profiles: [RemoteHostProfile]
     private var activeId: String?
+    private var pairedGeneration: UInt64 = 0
+    private var instanceId: String = UUID().uuidString
+
+    func currentGuardSnapshot() -> (pairedGeneration: UInt64, instanceId: String) {
+        (pairedGeneration: pairedGeneration, instanceId: instanceId)
+    }
+
+    private func rotateRequestGuard() {
+        pairedGeneration &+= 1
+        instanceId = UUID().uuidString
+    }
 
     public init(
         tokenStore: any SecureTokenStore = KeychainTokenStore(),
@@ -94,7 +105,9 @@ public actor RemoteProfileStore: ConnectionRepository {
         let tokenChanged = bearerToken.map { !$0.isEmpty && $0 != oldToken } ?? false
         let routeChanged = oldProfile.map { $0.baseURL != profile.baseURL } ?? false
         let scopeChanged = oldProfile.map { $0.scope != profile.scope } ?? false
-        if activeId == profile.id && (tokenChanged || routeChanged || scopeChanged || profile.scope != .standard) {
+        let envChanged = oldProfile.map { $0.environmentId != profile.environmentId } ?? false
+        if activeId == profile.id && (oldProfile == nil || tokenChanged || routeChanged || scopeChanged || envChanged || profile.scope != .standard) {
+            rotateRequestGuard()
             apiClient.connectionIdStore.clearAll()
         }
         if let oldProfile, let oldToken, (tokenChanged || routeChanged) {
@@ -107,6 +120,7 @@ public actor RemoteProfileStore: ConnectionRepository {
             throw DomainError.noActiveProfile
         }
         if activeId != profile.id || profile.scope != .standard {
+            rotateRequestGuard()
             apiClient.connectionIdStore.clearAll()
         }
         activeId = profile.id
@@ -122,6 +136,7 @@ public actor RemoteProfileStore: ConnectionRepository {
         tokenStore.deleteToken(forKey: "token.\(id)")
         if wasActive {
             activeId = profiles.first?.id
+            rotateRequestGuard()
             apiClient.connectionIdStore.clearAll()
         }
         persist()
@@ -1428,14 +1443,40 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     }
 
     public func fetchComposerModelCatalog(for target: ComposerModelTarget) async throws -> ComposerModelCatalog {
-        let (profile, token) = try await activeContext()
+        let context = try await profileStore.activeRequestContext()
         let path: String
         switch target {
         case .bot(let id): path = "/api/bots/\(try encodedSegment(id, field: "botId"))/chat-models"
         case .session(let id): path = "/api/sessions/\(try encodedSegment(id, field: "sessionId"))/chat-models"
         }
-        let catalog: ComposerCatalogDTO = try await apiClient.get(baseURL: profile.baseURL, path: path, bearerToken: token)
-        return catalog.catalog
+        return try await profileStore.executeIsolated(context: context) { pinned in
+            let catalog: ComposerCatalogDTO = try await apiClient.get(
+                baseURL: pinned.profile.baseURL,
+                path: path,
+                bearerToken: pinned.token
+            )
+            var discoveryByProvider: [String: ProviderModelDiscoveryStatus] = [:]
+            if let modelsList: ProviderModelsListResponseDTO = try? await apiClient.get(
+                baseURL: pinned.profile.baseURL,
+                path: "/api/providers/models",
+                bearerToken: pinned.token
+            ) {
+                for entry in modelsList.providers ?? [] {
+                    guard let rawId = entry.id?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !rawId.isEmpty,
+                          let status = entry.capabilities?.modelDiscoveryStatus,
+                          status.hasNotice else {
+                        continue
+                    }
+                    discoveryByProvider[rawId.lowercased()] = status
+                }
+            }
+            return ComposerModelCatalog(
+                models: catalog.models,
+                omitted: catalog.omitted,
+                discoveryByProvider: discoveryByProvider
+            )
+        }
     }
 
     public func fetchModelPreferences() async throws -> ModelPreferences {
@@ -2073,34 +2114,106 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     }
 
     public func fetchSessionDetail(sessionId: String) async throws -> ProjectSessionDetail {
-        let (profile, token) = try await activeContext()
+        let context = try await profileStore.activeRequestContext()
         let encodedSession = try encodedSegment(sessionId, field: "sessionId")
-        let body = try await apiClient.getData(
-            baseURL: profile.baseURL,
-            path: "/api/sessions/\(encodedSession)",
-            bearerToken: token,
-            accept: "application/json",
-            classifySessionRead: true
-        ).data
-        let dto = try SessionDetailResponseDTO.isolatingGenuiBlocks(in: body) {
-            try apiClient.decode(SessionDetailResponseDTO.self, from: $0)
-        }
-        let detail = DtoMapper.mapSessionDetail(dto, fallbackSessionId: sessionId)
-        guard let afRun = detail.session.afRun, !afRun.isEmpty else {
-            return detail.resolvingCardState(session: detail.session, isResolved: detail.session.linkedCardState != nil)
-        }
-        do {
-            let snapshot: SnapshotResponseDTO = try await apiClient.get(
-                baseURL: profile.baseURL,
-                path: "/api/snapshot",
-                bearerToken: token
+        return try await profileStore.executeIsolated(context: context) { pinned in
+            let body = try await apiClient.getData(
+                baseURL: pinned.profile.baseURL,
+                path: "/api/sessions/\(encodedSession)/snapshot",
+                queryItems: [URLQueryItem(name: "turns", value: "20")],
+                bearerToken: pinned.token,
+                accept: "application/json",
+                classifySessionRead: true
+            ).data
+            let snapshotDto = try SessionDetailResponseDTO.isolatingGenuiBlocks(in: body) {
+                try apiClient.decode(SessionDetailResponseDTO.self, from: $0)
+            }
+            var mergedQueuedMessages = snapshotDto.queuedMessages
+            if mergedQueuedMessages == nil {
+                do {
+                    let queueResponse: QueueMutationResponseDTO = try await apiClient.get(
+                        baseURL: pinned.profile.baseURL,
+                        path: "/api/sessions/\(encodedSession)/queue",
+                        bearerToken: pinned.token
+                    )
+                    mergedQueuedMessages = queueResponse.messages
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch DomainError.unauthorized {
+                    throw DomainError.unauthorized
+                } catch {
+                    mergedQueuedMessages = snapshotDto.queuedMessages
+                }
+            }
+            var mergedWorkTasks = snapshotDto.workTasks
+            let sessionRole = snapshotDto.session?.role?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let hasParentSession = snapshotDto.session?.parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            if mergedWorkTasks == nil,
+               sessionRole == "pm" || hasParentSession {
+                do {
+                    mergedWorkTasks = try await apiClient.get(
+                        baseURL: pinned.profile.baseURL,
+                        path: "/api/sessions/\(encodedSession)/work-tasks",
+                        bearerToken: pinned.token
+                    )
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch DomainError.unauthorized {
+                    throw DomainError.unauthorized
+                } catch {
+                    mergedWorkTasks = nil
+                }
+            }
+            let dto = SessionDetailResponseDTO(
+                session: snapshotDto.session,
+                items: snapshotDto.items,
+                turns: snapshotDto.turns,
+                queuedMessages: mergedQueuedMessages,
+                activeTodoPlan: snapshotDto.activeTodoPlan,
+                turnTiming: snapshotDto.turnTiming,
+                workTasks: mergedWorkTasks,
+                hasMoreTurns: snapshotDto.hasMoreTurns,
+                earlierTurns: snapshotDto.earlierTurns
             )
-            let resolvedCardState = DtoMapper.mapAfRunStates(snapshot.af).byRun[afRun]
-            return detail.resolvingCardState(session: detail.session.withLinkedCardState(resolvedCardState), isResolved: true)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            return detail.resolvingCardState(session: detail.session, isResolved: detail.session.linkedCardState != nil)
+            let detail = DtoMapper.mapSessionDetail(dto, fallbackSessionId: sessionId)
+            guard let afRun = detail.session.afRun, !afRun.isEmpty else {
+                return detail.resolvingCardState(session: detail.session, isResolved: detail.session.linkedCardState != nil)
+            }
+            do {
+                let snapshot: SnapshotResponseDTO = try await apiClient.get(
+                    baseURL: pinned.profile.baseURL,
+                    path: "/api/snapshot",
+                    bearerToken: pinned.token
+                )
+                let resolvedCardState = DtoMapper.mapAfRunStates(snapshot.af).byRun[afRun]
+                return detail.resolvingCardState(session: detail.session.withLinkedCardState(resolvedCardState), isResolved: true)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                return detail.resolvingCardState(session: detail.session, isResolved: detail.session.linkedCardState != nil)
+            }
+        }
+    }
+
+    public func fetchEarlierTurns(sessionId: String, beforeTurnId: String) async throws -> ProjectSessionDetail {
+        let context = try await profileStore.activeRequestContext()
+        let encodedSession = try encodedSegment(sessionId, field: "sessionId")
+        return try await profileStore.executeIsolated(context: context) { pinned in
+            let body = try await apiClient.getData(
+                baseURL: pinned.profile.baseURL,
+                path: "/api/sessions/\(encodedSession)/snapshot",
+                queryItems: [
+                    URLQueryItem(name: "turns", value: "20"),
+                    URLQueryItem(name: "before", value: beforeTurnId)
+                ],
+                bearerToken: pinned.token,
+                accept: "application/json",
+                classifySessionRead: true
+            ).data
+            let dto = try SessionDetailResponseDTO.isolatingGenuiBlocks(in: body) {
+                try apiClient.decode(SessionDetailResponseDTO.self, from: $0)
+            }
+            return DtoMapper.mapSessionDetail(dto, fallbackSessionId: sessionId)
         }
     }
 

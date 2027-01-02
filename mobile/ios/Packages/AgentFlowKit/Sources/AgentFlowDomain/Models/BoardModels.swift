@@ -61,8 +61,8 @@ public struct BoardCard: Identifiable, Sendable, Equatable, Hashable {
     public let retries: Int?
     public let expiresAt: Date?
     public let requiresBiometric: Bool
-    /// Server-verified facts of the approval behind an approval card; nil for `af` runs.
     public let summary: ApprovalSummary?
+    public let securityWarning: String?
 
     public init(
         id: String,
@@ -79,7 +79,8 @@ public struct BoardCard: Identifiable, Sendable, Equatable, Hashable {
         retries: Int? = nil,
         expiresAt: Date? = nil,
         requiresBiometric: Bool = false,
-        summary: ApprovalSummary? = nil
+        summary: ApprovalSummary? = nil,
+        securityWarning: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -96,6 +97,8 @@ public struct BoardCard: Identifiable, Sendable, Equatable, Hashable {
         self.expiresAt = expiresAt
         self.requiresBiometric = requiresBiometric
         self.summary = summary
+        let trimmedWarning = securityWarning?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.securityWarning = (trimmedWarning?.isEmpty == false) ? trimmedWarning : nil
     }
 
     public var botCharacterState: BotCharacterState {

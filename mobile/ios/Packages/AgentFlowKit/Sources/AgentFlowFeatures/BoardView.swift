@@ -70,6 +70,7 @@ public struct BoardView: View {
     private let onOpenDrawer: (() -> Void)?
     @State private var selectedCategory: BoardCategoryFilter = .all
     @State private var showingFilterSheet = false
+    @State private var dismissedToastCardId: String?
 
     public init(
         board: BoardStore,
@@ -152,6 +153,28 @@ public struct BoardView: View {
             .padding(.horizontal, AgentFlowSpace.u2)
             .frame(minHeight: AgentFlowLayout.phoneHeaderHeight)
             .background(palette.bg)
+
+            let urgentWarningCard = filteredAttention.first {
+                $0.securityWarning != nil && $0.id != dismissedToastCardId
+            }
+            if let urgentWarningCard {
+                let hiddenCount = NaraInvisibleCharacterScanner.totalHiddenCount(in: [urgentWarningCard.title, urgentWarningCard.securityWarning])
+                NaraAttentionToastView(
+                    model: NaraAttentionToastModel(
+                        targetId: urgentWarningCard.id,
+                        title: urgentWarningCard.title,
+                        summary: urgentWarningCard.metaLine(now: Date()),
+                        hasSecurityWarning: true,
+                        hiddenCharacterCount: hiddenCount,
+                        accessibilityIdentifier: "board-urgent-attention-toast"
+                    ),
+                    onOpen: { onOpenCard(urgentWarningCard) },
+                    onDismiss: { dismissedToastCardId = urgentWarningCard.id }
+                )
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.vertical, AgentFlowSpace.u1_5)
+                .background(palette.bg)
+            }
 
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u6) {
@@ -341,52 +364,72 @@ public struct BoardView: View {
 
     private func cardRow(_ card: BoardCard, palette: AgentFlowPalette) -> some View {
         let meta = card.metaLine(now: Date())
+        let hiddenCount = NaraInvisibleCharacterScanner.totalHiddenCount(in: [card.title, card.securityWarning])
+        let warningSummary: String? = {
+            if card.securityWarning != nil && hiddenCount > 0 {
+                return "보안 경고 · 숨은 문자 \(hiddenCount)개"
+            }
+            if card.securityWarning != nil {
+                return "보안 경고"
+            }
+            if hiddenCount > 0 {
+                return "숨은 문자 \(hiddenCount)개"
+            }
+            return nil
+        }()
         let subtitleParts: [String] = [
+            warningSummary,
             card.summary?.amount?.display,
             meta.isEmpty ? nil : meta,
             card.waitingKind == .providerBackoff ? card.retryAt.map { "재시도 \(BoardCard.clock($0))" } : nil
         ].compactMap { $0 }
         let subtitle = subtitleParts.joined(separator: " · ")
         let botsById = Dictionary((bots?.state.bots ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        return Button {
-            onOpenCard(card)
-        } label: {
-            HStack(alignment: .center, spacing: AgentFlowSpace.u3) {
-                BotCharacterView(
-                    seed: card.characterSeed,
-                    preset: botsById[card.characterSeed]?.resolvedAvatarPreset,
-                    state: estopActive ? .estopped : card.botCharacterState,
-                    size: AgentFlowComponentSize.iconLg,
-                    groundColor: palette.bg
-                )
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                    Text(card.title)
-                        .font(.system(size: AgentFlowLegacySpace.v15, weight: .medium))
-                        .foregroundStyle(palette.fg)
-                        .multilineTextAlignment(.leading)
-                        .lineLimit(2)
-                    if !subtitle.isEmpty {
-                        Text(subtitle)
-                            .font(AgentFlowFont.xxs)
-                            .foregroundStyle(palette.fg3)
+        return VStack(spacing: 0) {
+            Button {
+                onOpenCard(card)
+            } label: {
+                HStack(alignment: .center, spacing: AgentFlowSpace.u3) {
+                    BotCharacterView(
+                        seed: card.characterSeed,
+                        preset: botsById[card.characterSeed]?.resolvedAvatarPreset,
+                        state: estopActive ? .estopped : card.botCharacterState,
+                        size: AgentFlowComponentSize.iconLg,
+                        groundColor: palette.bg
+                    )
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                        Text(card.title)
+                            .font(AgentFlowFont.ui.weight(.medium))
+                            .foregroundStyle(palette.fg)
+                            .multilineTextAlignment(.leading)
                             .lineLimit(1)
                             .truncationMode(.tail)
+                        if !subtitle.isEmpty {
+                            Text(subtitle)
+                                .font(AgentFlowFont.xxs)
+                                .foregroundStyle(warningSummary != nil ? palette.amb : palette.fg3)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
+                    Spacer(minLength: AgentFlowSpace.u2)
+                    if card.waitingKind == .human {
+                        Text("1")
+                            .font(AgentFlowFont.xxs.weight(.medium))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.radioSelected)
                     }
                 }
-                Spacer(minLength: AgentFlowSpace.u2)
-                if card.waitingKind == .human {
-                    Text("1")
-                        .font(AgentFlowFont.xxs.weight(.medium))
-                        .monospacedDigit()
-                        .foregroundStyle(palette.radioSelected)
-                }
+                .padding(.horizontal, AgentFlowSpace.u2)
+                .padding(.vertical, AgentFlowSpace.u2)
+                .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, AgentFlowSpace.u2)
-            .padding(.vertical, AgentFlowSpace.u2)
-            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .combine)
+            Rectangle()
+                .fill(palette.line)
+                .frame(height: AgentFlowBorder.hairline)
         }
-        .buttonStyle(.plain)
-        .accessibilityElement(children: .combine)
     }
 }

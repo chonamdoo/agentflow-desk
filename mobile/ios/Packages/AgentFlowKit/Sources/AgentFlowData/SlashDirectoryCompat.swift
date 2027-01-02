@@ -21,15 +21,22 @@ package struct ComposerDirectoryEntry: Hashable, Sendable {
     package let name: String
     package let kind: Kind
     package let withdrawn: ComposerDirectoryWithdrawnInfo?
+    package let source: String?
+    package let isApprovedProjectSkill: Bool?
 
     package init(
         name: String,
         kind: Kind,
-        withdrawn: ComposerDirectoryWithdrawnInfo? = nil
+        withdrawn: ComposerDirectoryWithdrawnInfo? = nil,
+        source: String? = nil,
+        isApprovedProjectSkill: Bool? = nil
     ) {
         self.name = name
         self.kind = kind
         self.withdrawn = withdrawn
+        let cleanSource = source?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.source = (cleanSource?.isEmpty == false) ? cleanSource : nil
+        self.isApprovedProjectSkill = isApprovedProjectSkill
     }
 }
 
@@ -37,6 +44,9 @@ struct SlashDirectoryWireEntry: Decodable, Sendable {
     let name: String
     let kind: String
     let provider: String?
+    let source: String?
+    let scope: String?
+    let approved: Bool?
 }
 
 enum SlashDirectoryCompat {
@@ -73,7 +83,13 @@ enum SlashDirectoryCompat {
             guard let kind = ComposerDirectoryEntry.Kind(rawValue: row.kind), kind != .file else { return nil }
             let name = kind == .skill && row.name.hasPrefix("skill:") ? String(row.name.dropFirst("skill:".count)) : row.name
             guard kind == .skill ? isSafeSkillSlug(name) : isSafeCommandName(name) else { return nil }
-            let entry = ComposerDirectoryEntry(name: name, kind: kind)
+            let resolvedSource = row.source ?? row.scope
+            let entry = ComposerDirectoryEntry(
+                name: name,
+                kind: kind,
+                source: resolvedSource,
+                isApprovedProjectSkill: row.approved
+            )
             return seen.insert(entry).inserted ? entry : nil
         }
     }

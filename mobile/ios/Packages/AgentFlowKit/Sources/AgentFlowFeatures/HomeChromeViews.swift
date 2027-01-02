@@ -906,6 +906,7 @@ struct HomeQuickAccessSheet: View {
     var installedVersion: String = InstalledAppIdentity.current().version
     var availableUpdateVersion: String?
     var hasUpdateNotice: Bool?
+    var hasCliUpdateNotice: Bool = false
     var onOpenAppUpdates: (() -> Void)?
     var selectedAccount: String?
     var workspaceAvailable = false
@@ -1241,7 +1242,9 @@ struct HomeQuickAccessSheet: View {
                             }
                         }
                     }
-                    Divider()
+                    Rectangle()
+                        .fill(palette.line)
+                        .frame(height: AgentFlowBorder.hairline)
                         .padding(.vertical, AgentFlowSpace.u2)
                     VStack(alignment: .leading, spacing: 0) {
                         Button {
@@ -1282,12 +1285,6 @@ struct HomeQuickAccessSheet: View {
                                 }
                             }
                         }
-                        MobileSubscriptionServices(
-                            selected: selectedAccount,
-                            compact: true,
-                            singleLine: true,
-                            onReport: { onSelect(.usage) }
-                        )
                         Button { onSelect(.search) } label: {
                             HStack(spacing: AgentFlowSpace.u2) {
                                 Text("검색")
@@ -1329,7 +1326,16 @@ struct HomeQuickAccessSheet: View {
             )
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("home-drawer-scroll")
-            Divider()
+            Rectangle()
+                .fill(palette.line)
+                .frame(height: AgentFlowBorder.hairline)
+            MobileSubscriptionServices(
+                selected: selectedAccount,
+                compact: true,
+                singleLine: true,
+                onReport: { onSelect(.usage) }
+            )
+            .fixedSize(horizontal: false, vertical: true)
             Button { onSelect(.settings) } label: {
                 HStack(spacing: AgentFlowSpace.u2) {
                     Text("설정")
@@ -1337,13 +1343,24 @@ struct HomeQuickAccessSheet: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer(minLength: 0)
-                    if (hasUpdateNotice ?? (availableUpdateVersion != nil)) {
+                    if hasCliUpdateNotice {
+                        HStack(spacing: AgentFlowSpace.u1) {
+                            Text("CLI")
+                                .font(AgentFlowFont.xxxs.weight(.semibold))
+                                .foregroundStyle(palette.fg2)
+                            NaraUpdateNoticeDot(
+                                label: "CLI 업데이트 있음",
+                                identifier: "home-drawer-settings-cli-update"
+                            )
+                        }
+                    } else if (hasUpdateNotice ?? (availableUpdateVersion != nil)) {
                         NaraUpdateNoticeDot(
                             label: "확인된 새 버전 업데이트 있음",
                             identifier: "home-drawer-settings-update-dot"
                         )
                     }
                 }
+                .padding(.trailing, AgentFlowSpace.u2)
                 .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
                 .contentShape(Rectangle())
             }

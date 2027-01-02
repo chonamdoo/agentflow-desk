@@ -73,10 +73,12 @@ struct ProjectWorkspaceTools: View {
     private enum Panel: Identifiable {
         case note(ProjectNotes.Editor, String)
         case inspection
+        case skillApprovals
         var id: String {
             switch self {
             case .note: "project-tools-note"
             case .inspection: "project-tools-inspection"
+            case .skillApprovals: "project-tools-skill-approvals"
             }
         }
     }
@@ -119,6 +121,22 @@ struct ProjectWorkspaceTools: View {
                         .foregroundStyle(palette.fg2)
                 }
                 .accessibilityIdentifier("project-session-inspection")
+                Divider().overlay(palette.line)
+                NaraRow(
+                    title: "프로젝트 스킬 승인",
+                    subtitle: "저장소 안 스킬의 출처 확인과 사용 승인",
+                    action: {
+                        let target = Panel.skillApprovals
+                        if NaraSheetSlotHelper.acquire(id: target.id, coordinator: sheetCoordinator) {
+                            openedPanelId = target.id
+                            panel = target
+                        }
+                    }
+                ) {
+                    Image(systemName: "checkmark.seal")
+                        .foregroundStyle(palette.fg2)
+                }
+                .accessibilityIdentifier("project-skill-approvals-row")
             }
         }
         .agentFlowCard()
@@ -164,6 +182,29 @@ struct ProjectWorkspaceTools: View {
                     notes.save(text, from: opened)
                 }
             }
+        }
+        .sheet(
+            isPresented: Binding(
+                get: {
+                    if case .skillApprovals = panel { return true }
+                    return false
+                },
+                set: { presented in
+                    if !presented, case .skillApprovals = panel { panel = nil }
+                }
+            ),
+            onDismiss: {
+                if let old = openedPanelId {
+                    NaraSheetSlotHelper.release(id: old, coordinator: sheetCoordinator)
+                }
+                openedPanelId = nil
+            }
+        ) {
+            ProjectSkillApprovalSheet(
+                project: project,
+                connection: connection,
+                onClose: { panel = nil }
+            )
         }
         #if os(iOS)
         .fullScreenCover(
@@ -1219,6 +1260,206 @@ struct ProjectSessionInspector: View {
                     isFailure: true
                 )
                 if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+            }
+        }
+    }
+}
+
+private struct ProjectSkillApprovalSheet: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let project: ProjectSummary
+    let connection: ConnectionStore
+    let onClose: () -> Void
+    @State private var snapshot: ProjectSkillTrustSnapshot?
+    @State private var selectedKeys: Set<String> = []
+    @State private var isLoading = true
+    @State private var isSaving = false
+    @State private var loadError: String?
+    @State private var statusMessage: String?
+    @State private var statusTone: NaraNoteTone = .neutral
+    @State private var reloadNonce = 0
+
+    private var canMutate: Bool {
+        connection.state.canEditWorkspace
+            && !connection.state.requiresRepair
+            && connection.state.activeProfile != nil
+            && connection.state.health?.ok != false
+    }
+
+    private var savedKeys: Set<String> {
+        Set((snapshot?.saved ?? []).map(\.identityKey))
+    }
+
+    private var isDirty: Bool {
+        snapshot?.version != nil && selectedKeys != savedKeys
+    }
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        NaraSheet(
+            title: "프로젝트 스킬 승인",
+            onClose: onClose,
+            footerTitle: canMutate ? (isSaving ? "저장 중…" : "승인 저장") : nil,
+            isFooterDisabled: !canMutate || isSaving || isLoading || !isDirty,
+            onFooterAction: {
+                saveApprovals()
+            }
+        ) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                NaraNote(
+                    message: "프로젝트 저장소 스킬은 승인한 항목만 자동 실행·슬래시 선택에 노출돼요",
+                    reason: "출처와 변경 여부를 확인한 뒤 필요한 스킬만 켜 주세요.",
+                    tone: .neutral
+                )
+                if !canMutate {
+                    NaraNote(
+                        message: "보기 전용 연결에서는 스킬 승인 상태를 바꿀 수 없어요",
+                        tone: .neutral
+                    )
+                    .accessibilityIdentifier("project-skills-readonly-note")
+                }
+                if let statusMessage {
+                    NaraNote(message: statusMessage, tone: statusTone)
+                        .accessibilityIdentifier("project-skills-status-note")
+                }
+                if isLoading {
+                    ProgressView("프로젝트 스킬 목록을 확인하는 중")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else if let loadError {
+                    NaraNote(
+                        message: "프로젝트 스킬을 불러오지 못했어요",
+                        reason: loadError,
+                        tone: .failed,
+                        actionTitle: "다시 시도",
+                        onAction: { reloadNonce &+= 1 }
+                    )
+                } else if let snapshot {
+                    ForEach(snapshot.issues) { issue in
+                        NaraNote(
+                            message: "프로젝트 스킬 검토가 필요해요",
+                            reason: issue.messageKo,
+                            tone: .warning
+                        )
+                        .accessibilityIdentifier("project-skills-issue-\(issue.code)")
+                    }
+                    if snapshot.candidates.isEmpty {
+                        EmptyStateCard(
+                            title: "승인이 필요한 프로젝트 스킬이 없어요",
+                            detail: "이 프로젝트 폴더에서 발견된 커스텀 스킬이 없습니다."
+                        )
+                    } else {
+                        VStack(spacing: 0) {
+                            ForEach(Array(snapshot.candidates.enumerated()), id: \.element.id) { index, item in
+                                if index > 0 {
+                                    Rectangle()
+                                        .fill(palette.line)
+                                        .frame(height: AgentFlowBorder.hairline)
+                                }
+                                let key = item.approval.identityKey
+                                let isOn = Binding<Bool>(
+                                    get: { selectedKeys.contains(key) },
+                                    set: { enabled in
+                                        if enabled {
+                                            selectedKeys.insert(key)
+                                        } else {
+                                            selectedKeys.remove(key)
+                                        }
+                                    }
+                                )
+                                HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
+                                    VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                                        Text(verbatim: item.name ?? item.approval.slug)
+                                            .font(AgentFlowFont.ui.weight(.medium))
+                                            .foregroundStyle(palette.fg)
+                                        Text(verbatim: "\(item.approval.sourceLabelKo) · /\(item.approval.slug)")
+                                            .font(AgentFlowFont.xxxs)
+                                            .foregroundStyle(palette.fg3)
+                                        if let description = item.description, !description.isEmpty {
+                                            Text(verbatim: description)
+                                                .font(AgentFlowFont.xxs)
+                                                .foregroundStyle(palette.fg2)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                        }
+                                    }
+                                    Spacer(minLength: 0)
+                                    Toggle(item.approval.slug, isOn: isOn)
+                                        .labelsHidden()
+                                        .disabled(!canMutate || isSaving)
+                                        .accessibilityIdentifier("project-skill-toggle-\(item.approval.slug)")
+                                }
+                                .padding(.vertical, AgentFlowSpace.u2_5)
+                            }
+                        }
+                    }
+                } else {
+                    EmptyStateCard(
+                        title: "프로젝트 스킬 승인은 데스크톱 소유자 전용 설정이에요",
+                        detail: "이 호스트에서 프로젝트 스킬 승인 정보(projectTrust)를 제공하지 않아 모바일에서 변경할 수 없어요."
+                    )
+                }
+            }
+            .padding(.top, AgentFlowSpace.u2)
+        }
+        .accessibilityIdentifier("project-skill-approval-sheet")
+        .task(id: "\(project.id)|\(connection.state.activeProfile?.id ?? "")|\(connection.state.pairedGeneration)|\(reloadNonce)") {
+            await loadSkills()
+        }
+    }
+
+    private func loadSkills() async {
+        isLoading = true
+        loadError = nil
+        do {
+            guard let client = connection.state.workspace else { throw DomainError.noActiveProfile }
+            let fetched = try await client.projectSkillTrust(projectId: project.id)
+            guard !Task.isCancelled else { return }
+            snapshot = fetched
+            selectedKeys = Set((fetched?.saved ?? []).map(\.identityKey))
+            isLoading = false
+        } catch {
+            guard !Task.isCancelled else { return }
+            if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+            loadError = UserFacingCopy.errorMessageKo(error)
+            isLoading = false
+        }
+    }
+
+    private func saveApprovals() {
+        guard canMutate, let snapshot, !isSaving else { return }
+        guard let expectedVersion = snapshot.version else {
+            statusTone = .failed
+            statusMessage = "승인 버전을 확인하지 못해 저장할 수 없어요. 새로고침해 주세요."
+            return
+        }
+        isSaving = true
+        statusMessage = nil
+        let approvalsToSave = snapshot.candidates
+            .filter { selectedKeys.contains($0.approval.identityKey) }
+            .map(\.approval)
+        Task {
+            defer { isSaving = false }
+            do {
+                guard let client = connection.state.workspace else { throw DomainError.noActiveProfile }
+                try await client.saveProjectSkillApprovals(
+                    projectId: project.id,
+                    approvals: approvalsToSave,
+                    expectedVersion: expectedVersion
+                )
+                guard !Task.isCancelled else { return }
+                statusTone = .neutral
+                statusMessage = "프로젝트 스킬 승인을 저장했어요."
+                reloadNonce &+= 1
+            } catch {
+                guard !Task.isCancelled else { return }
+                if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+                statusTone = .failed
+                if case DomainError.serverRefused(let code, _) = error,
+                   code == "http_409" || code.contains("conflict") || code.contains("version") {
+                    statusMessage = "다른 곳에서 승인 목록이 바뀌었어요. 최신 상태를 다시 불러왔어요."
+                    reloadNonce &+= 1
+                } else {
+                    statusMessage = UserFacingCopy.errorMessageKo(error)
+                }
             }
         }
     }

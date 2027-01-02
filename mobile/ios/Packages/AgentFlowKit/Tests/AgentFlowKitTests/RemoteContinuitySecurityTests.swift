@@ -1,4 +1,4 @@
-import AgentFlowData
+@testable import AgentFlowData
 import AgentFlowDomain
 import CryptoKit
 import Foundation
@@ -508,5 +508,39 @@ final class RemoteContinuitySecurityTests: XCTestCase {
                 request: RemoteRequestDescriptor(kind: .messageSend, clientMessageId: "msg-123")
             )
         )
+
+        let disambiguated = RemoteEnvironmentFormatters.disambiguatedName(
+            label: "서울 서버",
+            hostId: "87fd36abcdef",
+            allLabels: ["서울 서버", "서울 서버"]
+        )
+        XCTAssertEqual(disambiguated, "서울 서버 · 87fd36")
+
+        let lockedCaps = PhaseBServerCapabilities.unavailable
+        XCTAssertFalse(lockedCaps.supportsRemoteEncrypted)
+        XCTAssertFalse(lockedCaps.supportsWorkflowTrials)
+
+        let readinessStep4 = RemoteReadinessEvaluator.evaluate(
+            hasHost: true,
+            isOffline: false,
+            offlineReason: nil,
+            hostMode: .normal,
+            requiresRepair: false,
+            setupQueryError: nil,
+            setupCompleted: false
+        )
+        XCTAssertEqual(readinessStep4, .setupIncompleteDesktopOnly)
+        XCTAssertEqual(readinessStep4.stepNumber, 4)
+
+        let profileA = RemoteHostProfile(
+            id: "host-a",
+            label: "Host A",
+            baseURL: URL(string: "http://127.0.0.1:4101")!,
+            scope: .standard
+        )
+        let ctxA = HostRequestContext(profile: profileA, token: "tok-a", pairedGeneration: 1, instanceId: "inst-1")
+        XCTAssertTrue(ctxA.matches(profileA, token: "tok-a", pairedGeneration: 1, instanceId: "inst-1"))
+        XCTAssertFalse(ctxA.matches(profileA, token: "tok-a", pairedGeneration: 2, instanceId: "inst-1"))
+        XCTAssertFalse(ctxA.matches(profileA, token: "tok-a", pairedGeneration: 1, instanceId: "inst-2"))
     }
 }

@@ -354,6 +354,7 @@ private func mapFlowStepState(_ state: SessionFlowStepState) -> NaraFlowStepStat
 struct OverviewRightPanelView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
+    @Environment(\.providerDirectory) private var providers
 
     let title: String
     let model: OverviewPanelModel
@@ -555,7 +556,7 @@ struct OverviewRightPanelView: View {
                                 HStack(spacing: AgentFlowSpace.u1) {
                                     Circle()
                                         .fill(matchedSession?.isActiveTurn == true ? palette.running : (matchedSession?.statusTone == .done ? palette.done : palette.fg3))
-                                        .frame(width: 6, height: 6)
+                                        .frame(width: AgentFlowSpace.u1_5, height: AgentFlowSpace.u1_5)
                                     Text(statusLabel)
                                         .font(AgentFlowFont.xxs)
                                         .foregroundStyle(matchedSession?.isActiveTurn == true ? palette.running : palette.fg3)
@@ -659,7 +660,7 @@ struct OverviewRightPanelView: View {
 
                             if canDisplaySessionAgents {
                                 NaraRow(
-                                    title: "실행 중인 에이전트",
+                                    title: "작업 중인 에이전트",
                                     trailingText: agentsTrailing,
                                     state: hasFailedAgents ? .failed : .normal,
                                     action: { openSheet(.agents) }
@@ -966,6 +967,14 @@ struct OverviewRightPanelView: View {
             )
         case .agents:
             if canDisplaySessionAgents, let activeSession {
+                let canControlAgents = stores.connection.state.canEditWorkspace
+                    && !stores.halt.state.estop.active
+                    && (stores.hostMode.state.status?.mode == nil || stores.hostMode.state.status?.mode == .normal)
+                    && !isAgentsOffline
+                    && matchedSession?.isArchived != true
+                let sessionState = stores.projectSession.state
+                let parentTurnActive = sessionState.sessionId == activeSession.sessionId
+                    && (sessionState.isTurnInFlight || sessionState.isSending)
                 OverviewAgentsSheet(
                     agentsModel: model.agentsViewModel,
                     isAvailableNow: { stores.projects.state.serverCapabilities.supportsSessionAgents },
@@ -974,6 +983,42 @@ struct OverviewRightPanelView: View {
                     hostId: stores.connection.state.activeProfile?.id,
                     authContextKey: authContextKey,
                     workspace: stores.connection.state.workspace,
+                    canMutate: canControlAgents,
+                    resolveStoppableControlItemId: canControlAgents ? { agent in
+                        OverviewAgentsSheet.resolveStoppableControlItemId(
+                            for: agent,
+                            activeSessionId: activeSession.sessionId,
+                            sessionState: sessionState,
+                            fallbackProvider: matchedSession?.provider,
+                            providers: providers,
+                            sessionScope: stores.connection.state.activeProfile?.scope,
+                            estopActive: stores.halt.state.estop.active,
+                            hostMode: stores.hostMode.state.status?.mode,
+                            connectionAllowsControl: stores.connection.state.canEditWorkspace,
+                            parentTurnActive: parentTurnActive
+                        )
+                    } : nil,
+                    onStopSubagentItemId: canControlAgents ? { controlItemId in
+                        stores.projectSession.send(
+                            .stopSubagent(
+                                itemId: controlItemId,
+                                sessionScope: stores.connection.state.activeProfile?.scope,
+                                estopActive: stores.halt.state.estop.active,
+                                hostMode: stores.hostMode.state.status?.mode,
+                                connectionAllowsControl: stores.connection.state.canEditWorkspace
+                            )
+                        )
+                    } : nil,
+                    onSendInstruction: canControlAgents ? { agent, text in
+                        guard let targetId = agent.target?.targetSessionId, !targetId.isEmpty else {
+                            throw DomainError.invalidInput("지시를 전달할 대상 세션을 찾지 못했어요.")
+                        }
+                        _ = try await stores.projectRepo.sendSessionMessage(
+                            sessionId: targetId,
+                            text: text,
+                            model: nil
+                        )
+                    } : nil,
                     onUnauthorized: { stores.connection.send(.sessionUnauthorized) },
                     onCapabilityUnavailable: { closeSheet(.agents) },
                     onSelectTarget: { target in
@@ -1708,8 +1753,15 @@ struct OverviewSchedulesSheet: View {
                     ForEach(snapshot.drafts) { draft in
                         draftCard(draft, palette: palette)
                     }
-                    ForEach(snapshot.schedules) { item in
-                        scheduleCard(item, palette: palette)
+                    VStack(spacing: 0) {
+                        ForEach(Array(snapshot.schedules.enumerated()), id: \.element.id) { index, item in
+                            if index > 0 {
+                                Rectangle()
+                                    .fill(palette.line)
+                                    .frame(height: AgentFlowBorder.hairline)
+                            }
+                            scheduleCard(item, palette: palette)
+                        }
                     }
                 }
             }
@@ -1823,109 +1875,86 @@ struct OverviewSchedulesSheet: View {
                 return trimmed
             }
             .joined(separator: " · ")
-        return VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-            HStack(spacing: AgentFlowSpace.u2) {
-                Text(verbatim: item.title)
-                    .font(AgentFlowFont.ui.weight(.semibold))
-                    .foregroundStyle(palette.fg)
-                Spacer(minLength: 0)
-                Text(item.isActive ? "활성" : "일시정지")
-                    .font(AgentFlowFont.xxs.weight(.medium))
-                    .foregroundStyle(item.isActive ? palette.done : palette.fg3)
+        let globalPauseReasonCodes: Set<String> = ["automations_disabled", "global_paused", "paused", "host_boot_hold"]
+        let lastRunInfo: (text: String, isError: Bool)? = {
+            guard let lastRun = item.lastRun else { return nil }
+            let rawReason = (lastRun.reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let suppressesRepeatedGlobalReason = !snapshot.automationsEnabled && globalPauseReasonCodes.contains(rawReason)
+            let reasonSuffix = suppressesRepeatedGlobalReason
+                ? ""
+                : (SessionScheduleReasonCopy.shortLabelKo(for: lastRun.reason).map { " · \($0)" } ?? "")
+            if lastRun.isSkipped {
+                return ("최근 실행 건너뜀\(reasonSuffix)", false)
             }
-            if !timingLine.isEmpty {
-                Text(verbatim: timingLine)
-                    .font(AgentFlowFont.xxs)
-                    .foregroundStyle(palette.fg3)
+            if lastRun.isRejectedOrHeld {
+                return ("최근 실행 거절됨\(reasonSuffix)", true)
             }
-            if let lastRun = item.lastRun {
-                if lastRun.isSkipped {
-                    let reasonSuffix = SessionScheduleReasonCopy.shortLabelKo(for: lastRun.reason).map { " · \($0)" } ?? ""
-                    Text("최근 실행 건너뜀\(reasonSuffix)")
-                        .font(AgentFlowFont.xxxs)
-                        .foregroundStyle(palette.fg3)
-                } else if lastRun.isRejectedOrHeld {
-                    let reasonSuffix = SessionScheduleReasonCopy.shortLabelKo(for: lastRun.reason).map { " · \($0)" } ?? ""
-                    Text("최근 실행 거절됨\(reasonSuffix)")
-                        .font(AgentFlowFont.xxxs)
-                        .foregroundStyle(palette.failed)
-                } else if lastRun.isFailure {
-                    let reasonSuffix = SessionScheduleReasonCopy.shortLabelKo(for: lastRun.reason).map { " · \($0)" } ?? ""
-                    Text("최근 실행 실패\(reasonSuffix)")
-                        .font(AgentFlowFont.xxxs)
-                        .foregroundStyle(palette.failed)
-                }
+            if lastRun.isFailure {
+                return ("최근 실행 실패\(reasonSuffix)", true)
             }
-            if canMutate, let workspace, item.canRunNow || item.canPause || item.canResume {
-                HStack(spacing: AgentFlowSpace.u3) {
-                    if item.canRunNow {
-                        Button("지금 실행") {
-                            runAction(id: item.id) {
-                                let result = try await workspace.runSessionScheduleNow(
-                                    sessionId: item.sessionId,
-                                    scheduleId: item.id,
-                                    expectedRevision: item.revision
-                                )
-                                if let run = result.run {
-                                    if run.isRejectedOrHeld {
-                                        return (SessionScheduleReasonCopy.rejectedMessageKo(reason: run.reason), .failed)
-                                    }
-                                    if run.isSkipped {
-                                        return (SessionScheduleReasonCopy.skippedMessageKo(reason: run.reason), .neutral)
-                                    }
-                                }
-                                return (
-                                    result.idempotentReplay ? "이미 실행 요청이 접수됐어요." : "지금 실행을 시작했어요.",
-                                    .neutral
-                                )
-                            }
+            return nil
+        }()
+        let rowModel = NaraThreadScheduleRowModel(
+            id: item.id,
+            name: item.title,
+            statusLabel: item.isActive ? "활성" : "일시정지",
+            statusTone: item.isActive ? .done : .idle,
+            timingSummary: timingLine.isEmpty ? nil : timingLine,
+            lastRunResult: lastRunInfo?.text,
+            lastRunIsError: lastRunInfo?.isError ?? false,
+            isEnabled: item.isActive,
+            canEdit: false,
+            canRunNow: canMutate && workspace != nil && item.canRunNow,
+            canToggle: canMutate && workspace != nil && (item.canPause || item.canResume),
+            isBusy: isBusy
+        )
+        return NaraThreadScheduleRowView(
+            model: rowModel,
+            onRunNow: (canMutate && item.canRunNow && workspace != nil) ? {
+                guard let workspace else { return }
+                runAction(id: item.id) {
+                    let result = try await workspace.runSessionScheduleNow(
+                        sessionId: item.sessionId,
+                        scheduleId: item.id,
+                        expectedRevision: item.revision
+                    )
+                    if let run = result.run {
+                        if run.isRejectedOrHeld {
+                            return (SessionScheduleReasonCopy.rejectedMessageKo(reason: run.reason), .failed)
                         }
-                        .buttonStyle(.plain)
-                        .font(AgentFlowFont.xxs.weight(.semibold))
-                        .foregroundStyle(palette.running)
-                        .disabled(isBusy)
-                        .accessibilityIdentifier("overview-schedule-run-\(item.id)")
+                        if run.isSkipped {
+                            return (SessionScheduleReasonCopy.skippedMessageKo(reason: run.reason), .neutral)
+                        }
                     }
-                    Spacer(minLength: 0)
-                    if item.canPause {
-                        Button("일시정지") {
-                            runAction(id: item.id) {
-                                try await workspace.pauseSessionSchedule(
-                                    sessionId: item.sessionId,
-                                    scheduleId: item.id,
-                                    expectedRevision: item.revision
-                                )
-                                return nil
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .font(AgentFlowFont.xxs.weight(.medium))
-                        .foregroundStyle(palette.fg2)
-                        .disabled(isBusy)
-                        .accessibilityIdentifier("overview-schedule-pause-\(item.id)")
-                    } else if item.canResume {
-                        Button("다시 켜기") {
-                            runAction(id: item.id) {
-                                try await workspace.resumeSessionSchedule(
-                                    sessionId: item.sessionId,
-                                    scheduleId: item.id,
-                                    expectedRevision: item.revision
-                                )
-                                return nil
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .font(AgentFlowFont.xxs.weight(.semibold))
-                        .foregroundStyle(palette.running)
-                        .disabled(isBusy)
-                        .accessibilityIdentifier("overview-schedule-resume-\(item.id)")
+                    return (
+                        result.idempotentReplay ? "이미 실행 요청이 접수됐어요." : "지금 실행을 시작했어요.",
+                        .neutral
+                    )
+                }
+            } : nil,
+            onToggle: (canMutate && (item.canPause || item.canResume) && workspace != nil) ? { nextEnabled in
+                guard let workspace else { return }
+                if nextEnabled && item.canResume {
+                    runAction(id: item.id) {
+                        try await workspace.resumeSessionSchedule(
+                            sessionId: item.sessionId,
+                            scheduleId: item.id,
+                            expectedRevision: item.revision
+                        )
+                        return nil
+                    }
+                } else if !nextEnabled && item.canPause {
+                    runAction(id: item.id) {
+                        try await workspace.pauseSessionSchedule(
+                            sessionId: item.sessionId,
+                            scheduleId: item.id,
+                            expectedRevision: item.revision
+                        )
+                        return nil
                     }
                 }
-            }
-        }
-        .padding(AgentFlowSpace.u3)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).fill(palette.s1))
+            } : nil
+        )
     }
 
     private func runAction(id: String, operation: @escaping () async throws -> (String, NaraNoteTone)?) {
@@ -1951,7 +1980,50 @@ struct OverviewSchedulesSheet: View {
 }
 
 struct OverviewAgentsSheet: View {
+    static func resolveStoppableControlItemId(
+        for agent: SessionAgentItem,
+        activeSessionId: String,
+        sessionState: ProjectSessionState,
+        fallbackProvider: String?,
+        providers: ProviderDirectory,
+        sessionScope: MobileScope?,
+        estopActive: Bool,
+        hostMode: HostMode?,
+        connectionAllowsControl: Bool,
+        parentTurnActive: Bool
+    ) -> String? {
+        guard sessionState.sessionId == activeSessionId,
+              case .teammate(let targetSid, let threadId, let turnId, let itemId) = agent.target,
+              targetSid == activeSessionId else {
+            return nil
+        }
+        let providerKey = agent.provider ?? fallbackProvider
+        guard providers.entry(providerKey)?.subagentStop == true else {
+            return nil
+        }
+        guard let matchedId = SessionAgentTargetResolver.resolveTeammateSubagentId(
+            targetItemId: itemId,
+            targetTurnId: turnId,
+            targetThreadId: threadId,
+            in: sessionState.observedSubagents
+        ),
+              let child = sessionState.observedSubagents.first(where: { $0.id == matchedId }),
+              child.effectiveControlId != nil,
+              sessionState.canStopSubagent(
+                child,
+                sessionScope: sessionScope,
+                estopActive: estopActive,
+                hostMode: hostMode,
+                connectionAllowsControl: connectionAllowsControl,
+                parentTurnActive: parentTurnActive
+              ) else {
+            return nil
+        }
+        return child.id
+    }
+
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.providerDirectory) private var providers
     let agentsModel: SessionAgentsViewModel
     let isAvailableNow: @MainActor () -> Bool
     let isOffline: Bool
@@ -1959,15 +2031,24 @@ struct OverviewAgentsSheet: View {
     let hostId: String?
     let authContextKey: String?
     let workspace: WorkspaceClient?
+    var canMutate: Bool = false
+    var resolveStoppableControlItemId: ((SessionAgentItem) -> String?)? = nil
+    var onStopSubagentItemId: ((String) -> Void)? = nil
+    var onSendInstruction: ((SessionAgentItem, String) async throws -> Void)? = nil
     var onUnauthorized: (@MainActor () -> Void)? = nil
     var onCapabilityUnavailable: (@MainActor () -> Void)? = nil
     var onSelectTarget: ((SessionAgentTarget) -> Void)? = nil
     let onClose: () -> Void
+    @State private var selectedAgentKey: String?
+    @State private var instructionDraft = ""
+    @State private var isSendingInstruction = false
+    @State private var instructionFeedback: String?
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let matchingPage = agentsModel.matchingPage
         let items = agentsModel.items
+        let selectedAgent = selectedAgentKey.flatMap { key in items.first { $0.key == key } }
         let titleByKey = Dictionary(items.map { ($0.key, $0.title) }, uniquingKeysWith: { first, _ in first })
         let activeBadge = matchingPage?.scopeCountBadge(for: .active, loadedItemsCount: items.count)
         let pastBadge = matchingPage?.scopeCountBadge(for: .past, loadedItemsCount: items.count)
@@ -1980,7 +2061,38 @@ struct OverviewAgentsSheet: View {
             && !agentsModel.isLoading
             && !agentsModel.isLoadingMore
 
-        NaraSheet(title: "작업 중인 에이전트", onClose: onClose) {
+        NaraSheet(
+            title: selectedAgent == nil ? "작업 중인 에이전트" : "작업 상세",
+            onClose: onClose,
+            showsHeader: false,
+            header: {
+                NaraHead(
+                    title: selectedAgent == nil ? "작업 중인 에이전트" : (selectedAgent?.title ?? "작업 상세"),
+                    leading: selectedAgent == nil ? nil : NaraHeadAction(
+                        id: "overview-agent-detail-back",
+                        systemImage: "chevron.left",
+                        label: NaraCopy.backAction,
+                        action: {
+                            selectedAgentKey = nil
+                            instructionDraft = ""
+                            instructionFeedback = nil
+                        }
+                    ),
+                    actions: [
+                        NaraHeadAction(
+                            id: "nara-sheet-close",
+                            systemImage: "xmark",
+                            label: NaraCopy.closeAction,
+                            action: onClose
+                        )
+                    ]
+                )
+            }
+        ) {
+            if let agent = selectedAgent {
+                liveAgentDetailView(agent, parentTitle: agent.parentKey.flatMap { titleByKey[$0] }, palette: palette)
+                    .padding(.top, AgentFlowSpace.u2)
+            } else {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 HStack(spacing: AgentFlowSpace.u2) {
                     Picker(
@@ -2169,6 +2281,7 @@ struct OverviewAgentsSheet: View {
                 }
             }
             .padding(.top, AgentFlowSpace.u2)
+            }
         }
         .task(id: "\(sessionId)|\(hostId ?? "offline")|\(authContextKey ?? "none")") {
             if agentsModel.matchingPage == nil && !agentsModel.isLoading {
@@ -2231,10 +2344,11 @@ struct OverviewAgentsSheet: View {
             }
         }()
         let action: (() -> Void)? = {
-            guard let target = item.target, target.isNavigable, let onSelectTarget else {
-                return nil
+            {
+                selectedAgentKey = item.key
+                instructionDraft = ""
+                instructionFeedback = nil
             }
-            return { onSelectTarget(target) }
         }()
         VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
             if let parentLabel {
@@ -2288,6 +2402,153 @@ struct OverviewAgentsSheet: View {
         .padding(.leading, parentLabel != nil ? AgentFlowSpace.u4 : 0)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("overview-agent-\(item.key)")
+    }
+
+    @ViewBuilder
+    private func liveAgentDetailView(
+        _ item: SessionAgentItem,
+        parentTitle: String?,
+        palette: AgentFlowPalette
+    ) -> some View {
+        let normalizedStatus = item.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isRunning = normalizedStatus == "running" || normalizedStatus == "waiting"
+        let botState: BotCharacterState = {
+            switch normalizedStatus {
+            case "running", "waiting": return .working
+            case "failed", "blocked": return .blocked
+            case "cancelled", "canceled": return .cancelled
+            default: return .idle
+            }
+        }()
+        let stoppableControlItemId = (canMutate && !isOffline && isRunning)
+            ? resolveStoppableControlItemId?(item)
+            : nil
+        let canOpenFull = item.target?.isNavigable == true && onSelectTarget != nil
+        let canSendDirective = canMutate && !isOffline && onSendInstruction != nil && (item.target?.isNavigable == true)
+        let logShape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            HStack(alignment: .center, spacing: AgentFlowSpace.u2_5) {
+                BotCharacterView(
+                    seed: item.key,
+                    state: botState,
+                    size: AgentFlowComponentSize.avatarMd,
+                    groundColor: palette.sheetBg
+                )
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                    Text(verbatim: item.title)
+                        .font(AgentFlowFont.title)
+                        .foregroundStyle(palette.fg)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: AgentFlowSpace.u1_5) {
+                        Text(verbatim: item.statusLabelKo)
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .foregroundStyle(isRunning ? palette.running : palette.fg3)
+                        if let timeRange = item.formattedTimeRange() {
+                            Text(verbatim: "· \(timeRange)")
+                                .font(AgentFlowFont.xxs.monospacedDigit())
+                                .foregroundStyle(palette.fg3)
+                        }
+                    }
+                }
+                Spacer(minLength: AgentFlowSpace.u2)
+                if let controlItemId = stoppableControlItemId, let onStopSubagentItemId {
+                    Button {
+                        onStopSubagentItemId(controlItemId)
+                    } label: {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                            .foregroundStyle(palette.actionInk)
+                            .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                            .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.failed))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(item.title) 중지")
+                    .accessibilityIdentifier("overview-agent-detail-stop-\(item.key)")
+                }
+            }
+
+            if let parentLabel = item.parentLabelKo(parentTitle: parentTitle) {
+                Text(verbatim: parentLabel)
+                    .font(AgentFlowFont.xxxs)
+                    .foregroundStyle(palette.fg3)
+            }
+
+            if canOpenFull, let target = item.target {
+                Button("전체 열기") {
+                    onSelectTarget?(target)
+                }
+                .buttonStyle(SurfaceSecondaryButtonStyle())
+                .accessibilityIdentifier("overview-agent-detail-open-full-\(item.key)")
+            }
+
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+                Text("라이브 로그")
+                    .font(AgentFlowFont.xxxs.weight(.semibold))
+                    .foregroundStyle(palette.fg3)
+                let logLines = [
+                    item.kindLabelKo,
+                    item.role,
+                    item.model ?? item.provider,
+                    item.reasonLabelKo,
+                    item.detail
+                ].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                Text(verbatim: logLines.isEmpty ? "실시간 기록을 기다리고 있어요." : logLines.joined(separator: "\n"))
+                    .font(AgentFlowFont.monoSmall)
+                    .foregroundStyle(palette.fg)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(AgentFlowSpace.u2_5)
+                    .background(logShape.fill(palette.s1))
+                    .overlay(logShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+            }
+            .accessibilityIdentifier("overview-agent-detail-live-log")
+
+            if let instructionFeedback, !instructionFeedback.isEmpty {
+                NaraNote(message: instructionFeedback, tone: .neutral)
+            }
+
+            if canSendDirective {
+                HStack(spacing: AgentFlowSpace.u2) {
+                    TextField("지시 입력", text: $instructionDraft, axis: .vertical)
+                        .font(AgentFlowFont.ui)
+                        .lineLimit(1...3)
+                        .padding(.horizontal, AgentFlowSpace.u2_5)
+                        .padding(.vertical, AgentFlowSpace.u2)
+                        .background(
+                            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                .fill(palette.s1)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
+                        )
+                        .disabled(isSendingInstruction)
+                        .accessibilityIdentifier("overview-agent-detail-instruction-input")
+                    Button(isSendingInstruction ? "전송 중" : "보내기") {
+                        let draft = instructionDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !draft.isEmpty, !isSendingInstruction else { return }
+                        isSendingInstruction = true
+                        instructionFeedback = nil
+                        Task {
+                            defer { isSendingInstruction = false }
+                            do {
+                                try await onSendInstruction?(item, draft)
+                                instructionDraft = ""
+                                instructionFeedback = "지시를 보냈어요."
+                            } catch {
+                                instructionFeedback = UserFacingCopy.errorMessageKo(error)
+                            }
+                        }
+                    }
+                    .buttonStyle(AchromaticPrimaryButtonStyle(fillsWidth: false))
+                    .disabled(isSendingInstruction || instructionDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier("overview-agent-detail-instruction-send")
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("overview-agent-live-detail-\(item.key)")
     }
 }
 

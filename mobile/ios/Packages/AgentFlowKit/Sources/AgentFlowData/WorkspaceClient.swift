@@ -972,4 +972,71 @@ extension WorkspaceClient {
             return IdleCompactionSettings(enabled: savedEnabled, minUsedPercent: savedMinUsed)
         }
     }
+
+    package func workflowRunReplay(runId: String) async throws -> WorkflowRunReplayDetail {
+        let encodedRun = try segment(runId)
+        return try await execute { context in
+            let dto: WorkflowRunStepsResponseDTO = try await api.get(
+                baseURL: context.profile.baseURL,
+                path: "/api/bots/workflows/\(encodedRun)/steps",
+                queryItems: [URLQueryItem(name: "includeDelegation", value: "1")],
+                bearerToken: context.token
+            )
+            return DtoMapper.mapWorkflowRunReplay(dto)
+        }
+    }
+
+    package func workflowTrialDetail(botId: String, trialId: String) async throws -> WorkflowTrialDetail {
+        let encodedBot = try segment(botId)
+        let encodedTrial = try segment(trialId)
+        return try await execute { context in
+            let dto: WorkflowTrialResponseDTO = try await api.get(
+                baseURL: context.profile.baseURL,
+                path: "/api/bots/\(encodedBot)/workflow-trials/\(encodedTrial)",
+                bearerToken: context.token
+            )
+            return DtoMapper.mapWorkflowTrial(dto.trial)
+        }
+    }
+
+    package func projectSkillTrust(projectId: String) async throws -> ProjectSkillTrustSnapshot? {
+        try await execute { context in
+            let dto: ProjectSkillListResponseDTO = try await api.get(
+                baseURL: context.profile.baseURL,
+                path: "/api/agent-config/skills",
+                queryItems: [URLQueryItem(name: "projectId", value: projectId)],
+                bearerToken: context.token
+            )
+            return DtoMapper.mapProjectSkillTrust(dto)
+        }
+    }
+
+    package func saveProjectSkillApprovals(
+        projectId: String,
+        approvals: [ProjectSkillApprovalEntry],
+        expectedVersion: Int
+    ) async throws {
+        struct ProjectPatch: Encodable {
+            let approvedSkills: [ProjectSkillApprovalEntry]
+            let approvedSkillsVersion: Int
+        }
+        struct SettingsPatch: Encodable {
+            let projects: [String: ProjectPatch]
+        }
+        try await execute(write: true) { context in
+            let _: DeskSettingsDTO = try await api.patch(
+                baseURL: context.profile.baseURL,
+                path: "/api/settings",
+                body: SettingsPatch(
+                    projects: [
+                        projectId: ProjectPatch(
+                            approvedSkills: approvals,
+                            approvedSkillsVersion: expectedVersion
+                        )
+                    ]
+                ),
+                bearerToken: context.token
+            )
+        }
+    }
 }

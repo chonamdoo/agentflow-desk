@@ -69,6 +69,7 @@ public struct ProjectSessionView: View {
     @State private var lastSeenMessageId: String? = nil
     @FocusState private var sideChatFieldFocused: Bool
     @State private var isRealtimeStreamOpen = false
+    @State private var projectSkillTrust: ProjectSkillTrustEvaluation? = nil
 
     public init(
         sessionId: String,
@@ -2075,6 +2076,23 @@ public struct ProjectSessionView: View {
             guard !Task.isCancelled else { return }
             loadedFollowupsSettings = fetched
         }
+        .task(id: "skill-trust|\(hostId ?? "")|\(sessionProjectId ?? "")|\(connectionStore?.state.pairedGeneration ?? 0)|\(disconnected)") {
+            guard let targetProjectId = sessionProjectId,
+                  !targetProjectId.isEmpty,
+                  !disconnected,
+                  let workspace = connectionStore?.state.workspace else {
+                projectSkillTrust = nil
+                return
+            }
+            do {
+                let snapshot = try await workspace.projectSkillTrust(projectId: targetProjectId)
+                guard !Task.isCancelled else { return }
+                projectSkillTrust = snapshot.map { ProjectSkillTrustEvaluation.evaluate(trust: $0, isError: false) }
+            } catch {
+                guard !Task.isCancelled else { return }
+                projectSkillTrust = ProjectSkillTrustEvaluation.evaluate(trust: nil, isError: true)
+            }
+        }
         .onDisappear {
             #if canImport(UIKit)
             lastKeyboardEndFrame = nil
@@ -2674,6 +2692,7 @@ public struct ProjectSessionView: View {
             store.send(.retryFailoverMessage)
         } : nil
         let settledSecrets = SecretRequestPlacement(settled: secretRequests.state.settled, messages: regularMessages)
+        earlierTurnsHeader(state: state, palette: palette, disconnected: disconnected)
         questionCards(after: nil, state: state, isConnected: !disconnected)
         secretRequestCards(settledSecrets.leading)
         CompletionCheckList(entries: completionChecks.leading)
@@ -2719,7 +2738,7 @@ public struct ProjectSessionView: View {
            !regularMessages.contains(where: {
                $0.isNotice
                    && $0.noticeCode?.caseInsensitiveCompare(ContextHandoffContract.noticeCode) == .orderedSame
-                   && $0.contextHandoff?.seqIndex == sessionHandoff.seqIndex
+                   && ($0.contextHandoff?.seqIndex == sessionHandoff.seqIndex || $0.contextHandoff == nil)
            }) {
             NaraModelHandoffView(
                 chain: sessionHandoff.toModelHandoffChain(providers: providers)
@@ -2766,6 +2785,67 @@ public struct ProjectSessionView: View {
             )
             .modifier(SearchHitAnchor(messageId: message.id, focus: focus))
             .id(message.id)
+        }
+    }
+
+    @ViewBuilder
+    private func earlierTurnsHeader(
+        state: ProjectSessionState,
+        palette: AgentFlowPalette,
+        disconnected: Bool
+    ) -> some View {
+        switch state.earlierTurnsState {
+        case .idle(let hasMore, _), .loaded(let hasMore, _):
+            if hasMore {
+                Button {
+                    store.send(.loadEarlierTurns)
+                } label: {
+                    HStack(spacing: AgentFlowSpace.u1_5) {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: AgentFlowComponentSize.iconSm))
+                        Text(state.earlierTurnsState.buttonLabelKo)
+                            .font(AgentFlowFont.xxs.weight(.medium))
+                    }
+                    .foregroundStyle(palette.fg2)
+                    .padding(.horizontal, AgentFlowSpace.u3)
+                    .padding(.vertical, AgentFlowSpace.u1_5)
+                    .background(Capsule(style: .continuous).fill(palette.s2))
+                }
+                .buttonStyle(.plain)
+                .disabled(disconnected)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .accessibilityIdentifier("session-load-earlier-turns-button")
+            }
+        case .loading:
+            HStack(spacing: AgentFlowSpace.u2) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(state.earlierTurnsState.buttonLabelKo)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+            }
+            .padding(.vertical, AgentFlowSpace.u1_5)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .accessibilityIdentifier("session-load-earlier-turns-loading")
+        case .end:
+            Text(state.earlierTurnsState.buttonLabelKo)
+                .font(AgentFlowFont.xxxs)
+                .foregroundStyle(palette.fg3)
+                .padding(.vertical, AgentFlowSpace.u1)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .accessibilityIdentifier("session-load-earlier-turns-end")
+        case .failed(let message):
+            NaraNote(
+                message: "이전 턴을 불러오지 못했어요",
+                reason: message,
+                tone: .failed,
+                actionTitle: "다시 시도",
+                actionIdentifier: "session-load-earlier-turns-retry",
+                onAction: {
+                    store.send(.loadEarlierTurns)
+                }
+            )
+            .accessibilityIdentifier("session-load-earlier-turns-failed")
         }
     }
 
@@ -3875,7 +3955,7 @@ public struct ProjectSessionView: View {
 
                 if canDisplaySessionAgents {
                     NaraRow(
-                        title: "실행 중인 에이전트",
+                        title: "작업 중인 에이전트",
                         trailingText: agentsTrailing,
                         state: hasFailedAgents ? .failed : .normal,
                         action: { activeThreadOverviewSheet = .agents }
@@ -4074,14 +4154,62 @@ public struct ProjectSessionView: View {
                 )
             case .agents:
                 if canDisplaySessionAgents {
+                    let liveState = store.state
+                    let currentSession = liveState.session ?? cachedSession
+                    let connectionAllowsControl = connectionStore.map {
+                        $0.state.activeProfile != nil && !$0.state.requiresRepair && $0.state.canEditWorkspace
+                    } ?? (sessionScope == .standard)
+                    let canControlAgents = connectionAllowsControl
+                        && !estopActive
+                        && (hostMode == nil || hostMode == .normal)
+                        && !isDisconnected(state: liveState)
+                        && currentSession?.isArchived != true
+                    let parentTurnActive = liveState.isTurnInFlight || liveState.isSending
                     OverviewAgentsSheet(
                         agentsModel: threadOverviewModel.agentsViewModel,
                         isAvailableNow: { projectsStore?.state.serverCapabilities.supportsSessionAgents == true },
-                        isOffline: isDisconnected(state: store.state),
+                        isOffline: isDisconnected(state: liveState),
                         sessionId: sessionId,
                         hostId: hostId,
                         authContextKey: currentEffectiveAuthContextKey,
                         workspace: connectionStore?.state.workspace,
+                        canMutate: canControlAgents,
+                        resolveStoppableControlItemId: canControlAgents ? { agent in
+                            OverviewAgentsSheet.resolveStoppableControlItemId(
+                                for: agent,
+                                activeSessionId: sessionId,
+                                sessionState: liveState,
+                                fallbackProvider: currentSession?.provider,
+                                providers: providers,
+                                sessionScope: sessionScope,
+                                estopActive: estopActive,
+                                hostMode: hostMode,
+                                connectionAllowsControl: connectionAllowsControl,
+                                parentTurnActive: parentTurnActive
+                            )
+                        } : nil,
+                        onStopSubagentItemId: canControlAgents ? { controlItemId in
+                            store.send(
+                                .stopSubagent(
+                                    itemId: controlItemId,
+                                    sessionScope: sessionScope,
+                                    estopActive: estopActive,
+                                    hostMode: hostMode,
+                                    connectionAllowsControl: connectionAllowsControl
+                                )
+                            )
+                        } : nil,
+                        onSendInstruction: (canControlAgents && projectRepository != nil) ? { agent, text in
+                            guard let targetId = agent.target?.targetSessionId, !targetId.isEmpty,
+                                  let projectRepository else {
+                                throw DomainError.invalidInput("지시를 전달할 대상 세션을 찾지 못했어요.")
+                            }
+                            _ = try await projectRepository.sendSessionMessage(
+                                sessionId: targetId,
+                                text: text,
+                                model: nil
+                            )
+                        } : nil,
                         onUnauthorized: { connectionStore?.send(.sessionUnauthorized) },
                         onCapabilityUnavailable: { activeThreadOverviewSheet = nil },
                         onSelectTarget: { target in
@@ -4337,6 +4465,12 @@ public struct ProjectSessionView: View {
                     chain: handoff.toModelHandoffChain(providers: providers)
                 )
                 .accessibilityIdentifier("session-notice-\(message.id)")
+            } else if message.noticeCode?.caseInsensitiveCompare("inline_media_omitted") == .orderedSame {
+                NaraNote(
+                    message: message.content,
+                    tone: .warning
+                )
+                .accessibilityIdentifier("session-notice-inline-media-omitted")
             } else {
                 let tone: NaraNoteTone = switch message.noticeLevel {
                 case "error": .failed
@@ -5438,6 +5572,7 @@ public struct ProjectSessionView: View {
                     } : nil,
                     isFocused: $composerFocused,
                     directoryTarget: .session(sessionId),
+                    projectSkillTrust: projectSkillTrust,
                     quickActions: ComposerMaterialAccess.quickActions(for: materialAccess, canCompose: canCompose && !state.accessState.isUnavailable),
                     onQuickAction: { _ in openMaterialPicker?() },
                     onRecallQuote: canOpenRecallSearch ? { openRecallSearch() } : nil,

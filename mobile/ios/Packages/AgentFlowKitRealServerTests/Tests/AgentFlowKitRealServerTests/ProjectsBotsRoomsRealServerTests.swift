@@ -147,12 +147,97 @@ final class ProjectsBotsRoomsRealServerTests: XCTestCase {
 
             let capabilities = try await repo.fetchServerCapabilities()
             XCTAssertTrue(capabilities.supportsSessionSchedules)
+            XCTAssertTrue(capabilities.supportsWorkflowTrials)
             let unsupportedCapabilities = PhaseBServerCapabilities.resolve(schema: 1, items: [:])
             XCTAssertFalse(unsupportedCapabilities.supportsSessionSchedules)
+            XCTAssertFalse(unsupportedCapabilities.supportsWorkflowTrials)
+            XCTAssertFalse(unsupportedCapabilities.supportsRemoteEncrypted)
+            XCTAssertNotNil(unsupportedCapabilities.remoteEncryptedUnavailableReason)
 
             let workspace = WorkspaceClient(api: phone.api, profiles: phone.profiles, host: phone.profile)
             let readonlyPhone = try await desk.pair(.readonly)
             let readonlyWorkspace = WorkspaceClient(api: readonlyPhone.api, profiles: readonlyPhone.profiles, host: readonlyPhone.profile)
+
+            let trialSha = String(repeating: "0", count: 64)
+            let trialNowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let trialId = "wft_ios_r2_real"
+            try desk.sql(
+                """
+                BEGIN IMMEDIATE;
+                INSERT INTO workflow_trials (
+                    trial_id, bot_id, project_id, request_id, request_sha256,
+                    status, revision, generation, trigger_profile, policy_epoch,
+                    tools_json, tools_sha256, draft_definition_json, initial_state_json,
+                    stubs_json, locked_spec_json, locked_spec_sha256, model_calls,
+                    created_at, updated_at
+                ) VALUES (
+                    '\(trialId)', '\(botA)', '\(projectId)', 'req-ios-r2-trial', '\(trialSha)',
+                    'passed', 1, 1, 'manual', 1,
+                    '{}', '\(trialSha)', '{}', '{}',
+                    '{}', '{}', '\(trialSha)', 2,
+                    \(trialNowMs), \(trialNowMs)
+                );
+                INSERT INTO workflow_trial_attempts (
+                    trial_id, attempt, input_role, steps_json, behavior_sha256,
+                    status, started_at, ended_at
+                ) VALUES (
+                    '\(trialId)', 1, 'visible', '[]', '\(trialSha)',
+                    'passed', \(trialNowMs), \(trialNowMs + 50)
+                );
+                INSERT INTO workflow_trial_steps (
+                    trial_id, attempt, input_role, step_index, step_kind, step_name,
+                    evidence_mode, status, input_sha256, output_json, started_at, ended_at
+                ) VALUES (
+                    '\(trialId)', 1, 'visible', 0, 'check', 'check-step',
+                    'real', 'succeeded', '\(trialSha)', '{}', \(trialNowMs), \(trialNowMs + 25)
+                );
+                COMMIT;
+                """
+            )
+            let trialDetail = try await workspace.workflowTrialDetail(botId: botA, trialId: trialId)
+            XCTAssertEqual(trialDetail.trialId, trialId)
+            XCTAssertEqual(trialDetail.status, "passed")
+            XCTAssertEqual(trialDetail.steps.count, 1)
+            XCTAssertEqual(trialDetail.steps.first?.stepIndex, 0)
+            XCTAssertEqual(trialDetail.steps.first?.stepName, "check-step")
+            XCTAssertEqual(trialDetail.steps.first?.status, "succeeded")
+            XCTAssertNil(trialDetail.verifiedTrialReceipt?.botPolicyPins)
+
+            let mobileCtxForTrial = try await phone.profiles.boundRequestContext(for: phone.profile, requireWrite: true)
+            let mobileTrialToken = try XCTUnwrap(mobileCtxForTrial.token)
+            var trialPostReq = URLRequest(url: desk.baseURL.appendingPathComponent("/api/bots/\(botA)/workflow-trials"))
+            trialPostReq.httpMethod = "POST"
+            trialPostReq.setValue("Bearer \(mobileTrialToken)", forHTTPHeaderField: "Authorization")
+            trialPostReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            trialPostReq.httpBody = Data("{}".utf8)
+            let (_, trialPostResp) = try await URLSession.shared.data(for: trialPostReq)
+            XCTAssertEqual((trialPostResp as? HTTPURLResponse)?.statusCode, 403)
+
+            let skillDir = projectDir.appendingPathComponent(".agent-flow/skills/r2-demo", isDirectory: true)
+            try FileManager.default.createDirectory(at: skillDir, withIntermediateDirectories: true)
+            try "---\nname: r2-demo\ndescription: R2 demo skill\n---\nBody\n".write(
+                to: skillDir.appendingPathComponent("SKILL.md"),
+                atomically: true,
+                encoding: .utf8
+            )
+            do {
+                _ = try await workspace.projectSkillTrust(projectId: projectId)
+                XCTFail("Expected mobile GET /api/agent-config/skills to be forbidden on mobile token")
+            } catch {
+                let eval = ProjectSkillTrustEvaluation.evaluate(trust: nil, isError: true)
+                XCTAssertTrue(eval.trustUnavailable)
+                XCTAssertTrue(eval.isSlashSkillAllowed("user-skill", source: "user"))
+                XCTAssertFalse(eval.isSlashSkillAllowed("r2-demo", source: "project"))
+            }
+            var ownerSkillReq = URLRequest(url: try XCTUnwrap(URL(string: "\(desk.baseURL.absoluteString)/api/agent-config/skills?projectId=\(projectId)")))
+            ownerSkillReq.httpMethod = "GET"
+            ownerSkillReq.setValue("Bearer \(desk.token)", forHTTPHeaderField: "Authorization")
+            let (ownerSkillData, ownerSkillResp) = try await URLSession.shared.data(for: ownerSkillReq)
+            XCTAssertEqual((ownerSkillResp as? HTTPURLResponse)?.statusCode, 200)
+            let ownerSkillDto = try JSONDecoder().decode(ProjectSkillListResponseDTO.self, from: ownerSkillData)
+            let ownerTrust = try XCTUnwrap(DtoMapper.mapProjectSkillTrust(ownerSkillDto))
+            XCTAssertNotNil(ownerTrust.version)
+            XCTAssertTrue(ownerTrust.candidates.contains { $0.approval.slug == "r2-demo" })
 
             let gatedPanel = OverviewPanelModel()
             await gatedPanel.refresh(

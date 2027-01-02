@@ -2312,6 +2312,7 @@ public final class AppStores {
         let loadDetail = fetchDetail ?? { try await projectRepo.fetchSessionDetail(sessionId: $0) }
         @MainActor final class FetchTaskBox {
             var activeFetch: Task<Void, Never>?
+            var activeEarlierFetch: Task<Void, Never>?
             var activeStopTasks: [UUID: Task<Void, Never>] = [:]
         }
         let fetchBox = FetchTaskBox()
@@ -2349,6 +2350,37 @@ public final class AppStores {
                         }
                         notifyIfUnauthorized(error)
                         dispatch(.loadFailed(Self.errorMessage(error), generation: generation))
+                    }
+                }
+            case .fetchEarlierTurns(let sessionId, let beforeTurnId):
+                fetchBox.activeEarlierFetch?.cancel()
+                fetchBox.activeEarlierFetch = Task {
+                    guard !Task.isCancelled else { return }
+                    do {
+                        let page = try await projectRepo.fetchEarlierTurns(sessionId: sessionId, beforeTurnId: beforeTurnId)
+                        guard !Task.isCancelled else { return }
+                        dispatch(
+                            .earlierTurnsLoaded(
+                                sessionId: sessionId,
+                                cursor: beforeTurnId,
+                                olderMessages: page.messages,
+                                hasMoreTurns: page.hasMoreTurns,
+                                earlierTurns: page.earlierTurns,
+                                nextOldestTurnId: page.oldestTurnId
+                            )
+                        )
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        notifyIfUnauthorized(error)
+                        dispatch(
+                            .earlierTurnsFailed(
+                                sessionId: sessionId,
+                                cursor: beforeTurnId,
+                                message: Self.errorMessage(error)
+                            )
+                        )
                     }
                 }
             case .compactSession(let sessionId, let focus, let sendToken):
@@ -2603,6 +2635,10 @@ public final class AppStores {
                     }
                 }
             case .cancelPendingStopSubagents:
+                fetchBox.activeFetch?.cancel()
+                fetchBox.activeFetch = nil
+                fetchBox.activeEarlierFetch?.cancel()
+                fetchBox.activeEarlierFetch = nil
                 for task in fetchBox.activeStopTasks.values {
                     task.cancel()
                 }

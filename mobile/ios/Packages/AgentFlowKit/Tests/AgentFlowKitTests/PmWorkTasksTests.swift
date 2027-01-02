@@ -1,4 +1,5 @@
 @testable import AgentFlowData
+@testable import AgentFlowDesignSystem
 @testable import AgentFlowDomain
 @testable import AgentFlowFeatures
 import Foundation
@@ -1450,5 +1451,96 @@ final class PmWorkTasksTests: XCTestCase {
             allowLoad: true
         )
         XCTAssertEqual(previewVm.selectedDetail?.task.id, "slice-b")
+
+        let warningModel = NaraApprovalWarningModel(
+            requestId: "req-p1",
+            reasons: [
+                NaraApprovalWarningReason(kind: .securityWarning, title: "보안 경고", summary: "위험 경로 접근"),
+                NaraApprovalWarningReason(kind: .securityWarning, title: "보안 경고", summary: "위험 경로 접근"),
+                NaraApprovalWarningReason(kind: .hiddenCharacters, title: "숨은 문자", summary: "숨은 문자 포함", hiddenCharacterCount: 2)
+            ],
+            reviewActionLabel: "검토"
+        )
+        XCTAssertEqual(warningModel.reasons.count, 2)
+        XCTAssertEqual(warningModel.totalHiddenCharacterCount, 2)
+
+        var sessionState = ProjectSessionState(
+            sessionId: "sess-turns",
+            projectName: "proj",
+            messages: [
+                ProjectSessionMessage(
+                    id: "msg-10",
+                    turnId: "turn-10",
+                    role: .user,
+                    content: "최신",
+                    createdAt: Date(timeIntervalSince1970: 100)
+                )
+            ]
+        )
+        sessionState.earlierTurnsState = .idle(hasMore: true, earlierCount: 3)
+        sessionState.oldestTurnId = "turn-10"
+        let reducer = ProjectSessionReducer()
+        let firstLoad = reducer.reduce(state: sessionState, intent: .loadEarlierTurns)
+        sessionState = firstLoad.state
+        XCTAssertEqual(firstLoad.effects.count, 1)
+        XCTAssertTrue(sessionState.earlierTurnsState.isLoading)
+        XCTAssertEqual(sessionState.earlierTurnsState.buttonLabelKo, "이전 턴을 불러오는 중...")
+        let duplicateLoad = reducer.reduce(state: sessionState, intent: .loadEarlierTurns)
+        sessionState = duplicateLoad.state
+        XCTAssertTrue(duplicateLoad.effects.isEmpty)
+        let loadedResult = reducer.reduce(
+            state: sessionState,
+            intent: .earlierTurnsLoaded(
+                sessionId: "sess-turns",
+                cursor: "turn-10",
+                olderMessages: [
+                    ProjectSessionMessage(
+                        id: "msg-1",
+                        turnId: "turn-1",
+                        role: .user,
+                        content: "이전",
+                        createdAt: Date(timeIntervalSince1970: 50)
+                    )
+                ],
+                hasMoreTurns: false,
+                earlierTurns: 0,
+                nextOldestTurnId: "turn-1"
+            )
+        )
+        sessionState = loadedResult.state
+        XCTAssertEqual(sessionState.earlierTurnsState, .end)
+        XCTAssertEqual(sessionState.messages.first?.id, "msg-1")
+
+        let refreshDetail = ProjectSessionDetail(
+            session: ProjectSessionSummary(
+                id: "sess-turns",
+                projectId: "p1",
+                title: "t",
+                status: "idle"
+            ),
+            messages: [
+                ProjectSessionMessage(
+                    id: "msg-10",
+                    turnId: "turn-10",
+                    role: .user,
+                    content: "최신",
+                    createdAt: Date(timeIntervalSince1970: 100)
+                ),
+                ProjectSessionMessage(
+                    id: "msg-11",
+                    turnId: "turn-11",
+                    role: .assistant,
+                    content: "응답",
+                    createdAt: Date(timeIntervalSince1970: 110)
+                )
+            ],
+            hasMoreTurns: true,
+            earlierTurns: 3,
+            oldestTurnId: "turn-10"
+        )
+        let refreshed = reducer.reduce(state: sessionState, intent: .loaded(refreshDetail, generation: sessionState.loadGeneration))
+        XCTAssertEqual(refreshed.state.messages.map(\.id), ["msg-1", "msg-10", "msg-11"])
+        XCTAssertEqual(refreshed.state.earlierTurnsState, .end)
+        XCTAssertEqual(refreshed.state.oldestTurnId, "turn-1")
     }
 }

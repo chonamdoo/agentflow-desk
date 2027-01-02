@@ -3437,6 +3437,9 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var activeRetryFailoverPayload: FailoverRetryPayload? = nil
     public var lastSubmittedPayloadBySessionId: [String: FailoverRetryPayload] = [:]
     public var realtimeOverviewRevision: UInt64 = 0
+    public var earlierTurnsState: EarlierTurnsLoadState = .idle(hasMore: false, earlierCount: 0)
+    public var oldestTurnId: String? = nil
+    public var inFlightEarlierTurnsCursor: String? = nil
 
     public init(
         sessionId: String = "",
@@ -3763,10 +3766,14 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case realtimeDisconnected(sessionId: String)
     case clearSubagentControls
     case resetForConnectionChange
+    case loadEarlierTurns
+    case earlierTurnsLoaded(sessionId: String, cursor: String, olderMessages: [ProjectSessionMessage], hasMoreTurns: Bool, earlierTurns: Int, nextOldestTurnId: String?)
+    case earlierTurnsFailed(sessionId: String, cursor: String, message: String)
 }
 
 public enum ProjectSessionEffect: Sendable, Equatable {
     case fetchSession(sessionId: String, generation: Int)
+    case fetchEarlierTurns(sessionId: String, beforeTurnId: String)
     case compactSession(sessionId: String, focus: String?, sendToken: Int)
     case postMessage(
         sessionId: String,
@@ -3876,6 +3883,9 @@ public struct ProjectSessionReducer: MviReducer {
                 next.realtimeOverviewRevision = 0
                 next.session = cachedSession
                 next.messages = []
+                next.earlierTurnsState = .idle(hasMore: false, earlierCount: 0)
+                next.oldestTurnId = nil
+                next.inFlightEarlierTurnsCursor = nil
                 next.reportedTodoLists = []
                 next.supplements = nil
                 next.activeTodoPlan = nil
@@ -3923,6 +3933,9 @@ public struct ProjectSessionReducer: MviReducer {
                 next.turnStartedAt = nil
                 next.activeTurnId = nil
                 next.livenessGuard = ProgressLivenessGuard()
+                next.earlierTurnsState = .idle(hasMore: false, earlierCount: 0)
+                next.oldestTurnId = nil
+                next.inFlightEarlierTurnsCursor = nil
             } else {
                 if !projectName.isEmpty { next.projectName = projectName }
                 if next.session == nil, let cachedSession { next.session = cachedSession }
@@ -4027,7 +4040,34 @@ public struct ProjectSessionReducer: MviReducer {
                       provider != next.selectedModel?.provider {
                 next.selectedModel = ComposerModel.defaultReset(provider: provider)
             }
-            next.messages = detail.messages
+            let incomingIds = Set(detail.messages.map(\.id))
+            let preservedEarlierPrefix: [ProjectSessionMessage] = {
+                guard !next.messages.isEmpty,
+                      !detail.messages.isEmpty,
+                      let overlapIndex = next.messages.firstIndex(where: { incomingIds.contains($0.id) }),
+                      overlapIndex > 0 else {
+                    return []
+                }
+                return Array(next.messages[..<overlapIndex])
+            }()
+            if !preservedEarlierPrefix.isEmpty {
+                next.messages = preservedEarlierPrefix + detail.messages
+            } else {
+                next.messages = detail.messages
+                if next.inFlightEarlierTurnsCursor == nil {
+                    if detail.hasMoreTurns {
+                        next.earlierTurnsState = .idle(hasMore: true, earlierCount: detail.earlierTurns)
+                    } else if !detail.messages.isEmpty {
+                        next.earlierTurnsState = .end
+                    } else {
+                        next.earlierTurnsState = .idle(hasMore: false, earlierCount: 0)
+                    }
+                    next.oldestTurnId = detail.oldestTurnId ?? detail.messages.first(where: { $0.turnId?.isEmpty == false })?.turnId
+                }
+            }
+            if let pendingLabel = detail.pendingToolProgressLabel, !pendingLabel.isEmpty, next.session?.isActiveTurn == true {
+                next.liveProgressLabel = pendingLabel
+            }
             if let entry = next.compactionStatusBySessionId[detail.session.id] {
                 if entry.isDoneSuperseded(by: detail.messages) {
                     next.compactionStatusBySessionId.removeValue(forKey: detail.session.id)
@@ -5395,6 +5435,45 @@ public struct ProjectSessionReducer: MviReducer {
 
         case .resetForConnectionChange:
             return ReduceResult(state: state.afterConnectionChange(), effects: [.clearRealtimeConnectionId, .cancelPendingStopSubagents])
+
+        case .loadEarlierTurns:
+            guard !next.sessionId.isEmpty,
+                  !next.isOffline,
+                  !next.accessState.isUnavailable,
+                  !next.earlierTurnsState.isLoading,
+                  next.earlierTurnsState.hasMore,
+                  let cursor = next.oldestTurnId ?? next.messages.first(where: { $0.turnId?.isEmpty == false })?.turnId,
+                  !cursor.isEmpty,
+                  next.inFlightEarlierTurnsCursor != cursor else {
+                return ReduceResult(state: next)
+            }
+            next.inFlightEarlierTurnsCursor = cursor
+            next.earlierTurnsState = .loading(cursor: cursor)
+            return ReduceResult(state: next, effects: [.fetchEarlierTurns(sessionId: next.sessionId, beforeTurnId: cursor)])
+
+        case .earlierTurnsLoaded(let sid, let cursor, let olderMessages, let hasMoreTurns, let earlierTurns, let nextOldestTurnId):
+            guard sid == next.sessionId, next.inFlightEarlierTurnsCursor == cursor else {
+                return ReduceResult(state: next)
+            }
+            next.inFlightEarlierTurnsCursor = nil
+            let existingIds = Set(next.messages.map(\.id))
+            let prepended = olderMessages.filter { !existingIds.contains($0.id) }
+            if !prepended.isEmpty {
+                next.messages = prepended + next.messages
+            }
+            next.oldestTurnId = nextOldestTurnId ?? prepended.first(where: { $0.turnId?.isEmpty == false })?.turnId ?? next.oldestTurnId
+            next.earlierTurnsState = hasMoreTurns
+                ? .loaded(hasMore: true, earlierCount: earlierTurns)
+                : .end
+            return ReduceResult(state: next)
+
+        case .earlierTurnsFailed(let sid, let cursor, let message):
+            guard sid == next.sessionId, next.inFlightEarlierTurnsCursor == cursor else {
+                return ReduceResult(state: next)
+            }
+            next.inFlightEarlierTurnsCursor = nil
+            next.earlierTurnsState = .failed(message: message)
+            return ReduceResult(state: next)
         }
     }
 

@@ -16,6 +16,8 @@ public enum PhaseBCapabilityContract {
     public static let sessionsHandoff = "sessions.handoff"
     public static let sessionsAgents = "sessions.agents"
     public static let providersMultiAccountLogin = "providers.multi_account_login"
+    public static let remoteEncrypted = "remote.encrypted"
+    public static let botsWorkflowTrials = "bots.workflow_trials"
 }
 
 public enum ServerCapabilityAvailability: Sendable, Equatable, Hashable {
@@ -43,6 +45,8 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
     public let sessionsHandoff: ServerCapabilityAvailability
     public let sessionsAgents: ServerCapabilityAvailability
     public let providersMultiAccountLogin: ServerCapabilityAvailability
+    public let remoteEncrypted: ServerCapabilityAvailability
+    public let botsWorkflowTrials: ServerCapabilityAvailability
     public let liveSurface: LiveSurfaceCapabilities
 
     public init(
@@ -61,6 +65,8 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
         sessionsHandoff: ServerCapabilityAvailability = .unavailable(reason: nil),
         sessionsAgents: ServerCapabilityAvailability = .unavailable(reason: nil),
         providersMultiAccountLogin: ServerCapabilityAvailability = .unavailable(reason: nil),
+        remoteEncrypted: ServerCapabilityAvailability = .unavailable(reason: nil),
+        botsWorkflowTrials: ServerCapabilityAvailability = .unavailable(reason: nil),
         liveSurface: LiveSurfaceCapabilities = LiveSurfaceCapabilities()
     ) {
         self.schema = schema
@@ -78,6 +84,8 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
         self.sessionsHandoff = sessionsHandoff
         self.sessionsAgents = sessionsAgents
         self.providersMultiAccountLogin = providersMultiAccountLogin
+        self.remoteEncrypted = remoteEncrypted
+        self.botsWorkflowTrials = botsWorkflowTrials
         self.liveSurface = liveSurface
     }
 
@@ -157,6 +165,22 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
         schema == PhaseBCapabilityContract.schemaVersion && providersMultiAccountLogin.isAvailable
     }
 
+    public var supportsRemoteEncrypted: Bool {
+        schema == PhaseBCapabilityContract.schemaVersion && remoteEncrypted.isAvailable
+    }
+
+    public var remoteEncryptedUnavailableReason: String? {
+        guard !supportsRemoteEncrypted else { return nil }
+        if case .unavailable(let reason) = remoteEncrypted, let reason, !reason.isEmpty {
+            return reason
+        }
+        return "disabled"
+    }
+
+    public var supportsWorkflowTrials: Bool {
+        schema == PhaseBCapabilityContract.schemaVersion && botsWorkflowTrials.isAvailable
+    }
+
     public static func resolve(
         schema: Int?,
         items: [String: ServerCapabilityAvailability]
@@ -180,6 +204,8 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
             sessionsHandoff: items[PhaseBCapabilityContract.sessionsHandoff] ?? .unavailable(reason: nil),
             sessionsAgents: items[PhaseBCapabilityContract.sessionsAgents] ?? .unavailable(reason: nil),
             providersMultiAccountLogin: items[PhaseBCapabilityContract.providersMultiAccountLogin] ?? .unavailable(reason: nil),
+            remoteEncrypted: items[PhaseBCapabilityContract.remoteEncrypted] ?? .unavailable(reason: "disabled"),
+            botsWorkflowTrials: items[PhaseBCapabilityContract.botsWorkflowTrials] ?? .unavailable(reason: nil),
             liveSurface: LiveSurfaceCapabilities.from(schema: schema, items: items)
         )
     }
