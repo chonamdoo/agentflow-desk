@@ -132,7 +132,7 @@ pub fn required_tool_for_step(step: &Value) -> Option<&'static str> {
             _ => None,
         },
         "check" | "decide_rule" | "tabular_query" | "extract" | "code" => Some("data.compute"),
-        "ai" => Some("model.text"),
+        "ai" | "bounded_repair" => Some("model.text"),
         "bot_turn" => Some("model.bot_turn"),
         "review" => Some("model.review"),
         "ask_owner" => Some("owner.ask"),
@@ -178,7 +178,7 @@ pub fn tool_effect_class(step: &Value, model_trial: bool) -> Option<EffectClass>
         "file" if step.get("mode")?.as_str()? == "write" => Some(EffectClass::FileWrite),
         "delegate_af" => Some(EffectClass::DelegateAf),
         "effect_send" => Some(EffectClass::EffectSend),
-        "bot_turn" => Some(EffectClass::ModelCall),
+        "bot_turn" | "bounded_repair" => Some(EffectClass::ModelCall),
         "ai" if model_trial => Some(EffectClass::ModelCall),
         _ => None,
     }

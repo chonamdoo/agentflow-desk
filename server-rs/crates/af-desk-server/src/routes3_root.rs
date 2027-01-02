@@ -177,6 +177,8 @@ pub use af_desk_bots::vault;
 pub use af_desk_bots::visual_choice;
 pub use af_desk_bots::wake_coalesce;
 pub use af_desk_bots::work_items;
+use af_desk_bots::workflow_link_target;
+use af_desk_bots::workflow_link_transport;
 pub mod workflow_runtime;
 pub mod workflow_trial;
 pub use af_desk_bots::workspace_isolation;

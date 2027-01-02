@@ -151,7 +151,7 @@ fn validate_stored_order(
     for (pos, step) in stored.iter().enumerate() {
         if !matches!(
             step["kind"].as_str(),
-            Some("ask_owner" | "review" | "check")
+            Some("ask_owner" | "review" | "check" | "code" | "bounded_repair")
         ) {
             continue;
         }
@@ -201,8 +201,10 @@ pub fn default_locked_spec(
             allowed.insert(tool.to_string());
         }
         let kind = step.get("kind").and_then(Value::as_str).unwrap_or("");
-        if matches!(kind, "check" | "ask_owner" | "review")
-            && !(from_workflow && conditional_approval(steps, idx))
+        if matches!(
+            kind,
+            "check" | "ask_owner" | "review" | "code" | "bounded_repair"
+        ) && !(from_workflow && conditional_approval(steps, idx))
         {
             protected.push(json!({
                 "stepSha256": compute_canonical_sha256(step),

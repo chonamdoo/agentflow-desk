@@ -1,5 +1,7 @@
 #[path = "abort_model/agy_cancel_permission.rs"]
 mod agy_cancel_permission;
+#[path = "abort_model/bounded_repair.rs"]
+mod bounded_repair;
 #[path = "abort_model/d22_orchestration.rs"]
 mod d22_orchestration;
 #[path = "abort_model/encrypted_remote.rs"]
@@ -4644,6 +4646,7 @@ fn main() -> ExitCode {
     allok &= workflow_cancel_abort::check(tr);
     println!();
     allok &= workflow_trial_stop::check(tr);
+    allok &= bounded_repair::check();
     println!();
     println!(
         "결과: {}",
