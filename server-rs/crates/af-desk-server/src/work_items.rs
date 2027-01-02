@@ -165,6 +165,7 @@ pub enum SessionMcpScope {
     Report,
     WorkItemsAndReport,
     WorkItemsAndSchedule,
+    Schedule,
     WorkTask,
     SideChatDeliver,
     SecretRequest,
@@ -197,21 +198,23 @@ impl SessionMcpScope {
     }
 
     pub(crate) async fn with_schedule_proposals(
-        self,
+        scope: Option<Self>,
         db: &Arc<DeskDb>,
         session: &SessionRecord,
-    ) -> Self {
-        if self != Self::WorkItems {
-            return self;
-        }
+    ) -> Option<Self> {
+        let widened = match scope {
+            None => Self::Schedule,
+            Some(Self::WorkItems) => Self::WorkItemsAndSchedule,
+            Some(_) => return scope,
+        };
         let session = session.clone();
         match run_db(db, move |db| {
             db.with_conn(|conn| af_desk_db::session_schedules::not_allowed(conn, &session))
         })
         .await
         {
-            Ok(None) => Self::WorkItemsAndSchedule,
-            Ok(Some(_)) | Err(_) => self,
+            Ok(None) => Some(widened),
+            Ok(Some(_)) | Err(_) => scope,
         }
     }
 
@@ -221,6 +224,7 @@ impl SessionMcpScope {
             Self::Report,
             Self::WorkItemsAndReport,
             Self::WorkItemsAndSchedule,
+            Self::Schedule,
             Self::WorkTask,
             Self::SideChatDeliver,
             Self::SecretRequest,
@@ -235,10 +239,15 @@ impl SessionMcpScope {
             Self::Report => "session_harness_report",
             Self::WorkItemsAndReport => "session_work_items_and_report",
             Self::WorkItemsAndSchedule => "session_work_items_and_schedule",
+            Self::Schedule => "session_schedule",
             Self::WorkTask => "session_work_task",
             Self::SideChatDeliver => "session_side_chat_deliver",
             Self::SecretRequest => "session_secret_request",
         }
+    }
+
+    pub const fn may_propose_schedule(self) -> bool {
+        matches!(self, Self::WorkItemsAndSchedule | Self::Schedule)
     }
 
     pub fn max_request_body_bytes(self) -> usize {
@@ -246,6 +255,7 @@ impl SessionMcpScope {
             Self::WorkItems
             | Self::WorkItemsAndReport
             | Self::WorkItemsAndSchedule
+            | Self::Schedule
             | Self::WorkTask => crate::body_limit::MCP_BODY_LIMIT_BYTES,
             Self::Report | Self::SideChatDeliver | Self::SecretRequest => {
                 crate::mcp_http::MAX_REQUEST_BODY_BYTES
@@ -262,11 +272,12 @@ impl SessionMcpScope {
                 .into_iter()
                 .chain([crate::mcp_contract::MCP_TOOL_PROPOSE_SCHEDULE])
                 .collect(),
+            Self::Schedule => vec![crate::mcp_contract::MCP_TOOL_PROPOSE_SCHEDULE],
             Self::SideChatDeliver => SIDE_CHAT_DELIVER_MCP_TOOLS.to_vec(),
             Self::SecretRequest => SECRET_REQUEST_MCP_TOOLS.to_vec(),
         };
         if self != Self::WorkItems
-            && self != Self::WorkItemsAndSchedule
+            && !self.may_propose_schedule()
             && self != Self::SideChatDeliver
             && self != Self::SecretRequest
             && !crate::mcp_schema_compat::is_class_b_off()
@@ -300,6 +311,7 @@ fn supports_scoped_session_mcp(provider: SupportedProvider, scope: SessionMcpSco
         | SessionMcpScope::Report
         | SessionMcpScope::WorkItemsAndReport
         | SessionMcpScope::WorkItemsAndSchedule
+        | SessionMcpScope::Schedule
         | SessionMcpScope::SideChatDeliver
         | SessionMcpScope::SecretRequest => {
             provider.skill_transport() != SkillTransport::Host
@@ -354,6 +366,7 @@ pub(crate) async fn maybe_prepare_session_work_items_mcp_for_turn(
         SessionMcpScope::WorkItems
         | SessionMcpScope::WorkItemsAndReport
         | SessionMcpScope::WorkItemsAndSchedule
+        | SessionMcpScope::Schedule
         | SessionMcpScope::WorkTask => (
             SESSION_WORK_ITEMS_MCP_SERVER_NAME,
             SESSION_WORK_ITEMS_TOKEN_ENV_VAR,
@@ -373,7 +386,8 @@ pub(crate) async fn maybe_prepare_session_work_items_mcp_for_turn(
     let (url, turn_server) = match scope {
         SessionMcpScope::WorkItems
         | SessionMcpScope::WorkItemsAndReport
-        | SessionMcpScope::WorkItemsAndSchedule => {
+        | SessionMcpScope::WorkItemsAndSchedule
+        | SessionMcpScope::Schedule => {
             let endpoint = state.local_mcp_endpoint()?;
             let url = endpoint.trim();
             if url.is_empty() {
@@ -427,6 +441,7 @@ pub(crate) async fn maybe_prepare_session_work_items_mcp_for_turn(
                 | SessionMcpScope::Report
                 | SessionMcpScope::WorkItemsAndReport
                 | SessionMcpScope::WorkItemsAndSchedule
+                | SessionMcpScope::Schedule
                 | SessionMcpScope::WorkTask
                 | SessionMcpScope::SideChatDeliver => None,
             };
@@ -3611,6 +3626,7 @@ mod tests {
                 super::SessionMcpScope::Report,
                 super::SessionMcpScope::WorkItemsAndReport,
                 super::SessionMcpScope::WorkItemsAndSchedule,
+                super::SessionMcpScope::Schedule,
                 super::SessionMcpScope::SideChatDeliver,
                 super::SessionMcpScope::SecretRequest,
             ] {

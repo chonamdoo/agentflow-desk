@@ -28,6 +28,7 @@ for arg in "$@"; do
   if [ "$before" = '--mcp-config' ]; then cat "$arg" >> "$dir/mcp"; echo >> "$dir/mcp"; fi
   before="$arg"
 done
+if [ -f changes ]; then echo more >> changes; fi
 printf '%s\n' "$*" | tr '\n' ' ' >> "$dir/turns"; echo >> "$dir/turns"
 while [ -f "$dir/hold" ]; do sleep 0.02; done
 printf '%s\n' '{"type":"result","result":"done","session_id":"schedule-c-1"}'
@@ -125,15 +126,70 @@ impl Desk {
         reply
     }
 
-    async fn chat(&self, text: &str) -> String {
-        let chat = self
+    async fn chat(&self, text: &str, options: Value) -> String {
+        let mut body = json!({ "provider": "claude", "text": text, "cwd": self.root.join("repo") });
+        for (key, value) in options.as_object().expect("options") {
+            body[key] = value.clone();
+        }
+        let chat = self.ok(Method::POST, "/api/sessions", body).await;
+        chat["sessionId"].as_str().expect("sessionId").to_string()
+    }
+
+    fn work_items_token(&self) -> String {
+        fs::read_to_string(self.root.join("mcp"))
+            .expect("mcp configs")
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|config| {
+                let header = &config["mcpServers"]["afdesk_work_items"]["headers"]["Authorization"];
+                Some(header.as_str()?.trim_start_matches("Bearer ").to_string())
+            })
+            .next_back()
+            .expect("work items server")
+    }
+
+    async fn allow(&self, sid: &str, autonomy: &str) {
+        let path = format!("/api/sessions/{sid}");
+        self.ok(Method::PATCH, &path, json!({ "autonomy": autonomy }))
+            .await;
+    }
+
+    async fn project_with_checks(&self, repo: &Path) -> String {
+        fs::create_dir_all(repo.join(".codeden")).expect("create repo");
+        fs::write(repo.join(".codeden/project.json"), r#"{"checks":["true"]}"#)
+            .expect("write checks");
+        for args in [
+            vec!["init", "-q"],
+            vec!["add", "."],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        ] {
+            let status = af_desk_server::git_env::git_std_command()
+                .args(args)
+                .current_dir(repo)
+                .status();
+            assert!(status.expect("git").success());
+        }
+        let project = self
             .ok(
                 Method::POST,
-                "/api/sessions",
-                json!({ "provider": "claude", "text": text, "cwd": self.root.join("repo") }),
+                "/api/projects",
+                json!({ "name": "code", "path": repo }),
             )
             .await;
-        chat["sessionId"].as_str().expect("sessionId").to_string()
+        let project = project["project"]["id"].as_str().expect("project id");
+        let checks = format!("/api/projects/{project}/completion-checks");
+        let shown = self.ok(Method::GET, &checks, Value::Null).await;
+        let approval = json!({ "enabled": true, "approvedHash": shown["current"]["hash"] });
+        self.ok(Method::PUT, &checks, approval).await;
+        project.to_string()
     }
 
     async fn phone(&self, scope: &str) -> String {
@@ -268,6 +324,7 @@ async fn serve(root: &Path) -> RunningServer {
     .await
     .expect("spawn server");
     srv.set_test_provider_bin(Some(root.join("cli")));
+    srv.set_test_completion_checks_enabled(true);
     srv
 }
 
@@ -300,18 +357,10 @@ async fn propose(desk: &Desk, token: &str, method: &str, args: Value) -> Value {
 async fn a_proposed_schedule_runs_only_after_confirmation_and_once_per_slot() {
     let desk = Desk::start().await;
     fs::write(desk.root.join("hold"), "").expect("hold");
-    let sid = desk.chat(ASKED).await;
+    let sid = desk.chat(ASKED, json!({})).await;
     desk.until("the turn did not start", |desk| desk.turns().len() == 1)
         .await;
-    let token = fs::read_to_string(desk.root.join("mcp"))
-        .expect("mcp configs")
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find_map(|config| {
-            let header = &config["mcpServers"]["afdesk_work_items"]["headers"]["Authorization"];
-            Some(header.as_str()?.trim_start_matches("Bearer ").to_string())
-        })
-        .expect("work items server");
+    let token = desk.work_items_token();
 
     let listed = propose(&desk, &token, "tools/list", Value::Null).await;
     assert!(listed.to_string().contains("propose_schedule"), "{listed}");
@@ -326,6 +375,12 @@ async fn a_proposed_schedule_runs_only_after_confirmation_and_once_per_slot() {
     assert_eq!(vague["structuredContent"]["data"]["state"], "needs_input");
     let ready = propose(&desk, &token, "tools/call", asked("매일 오전 9시")).await;
     assert_eq!(ready["structuredContent"]["data"]["state"], "ready");
+    let unquoted = json!({ "promptMd": "열린 일을 정리해 줘", "scheduleQuotes": [] });
+    let unquoted = propose(&desk, &token, "tools/call", unquoted).await;
+    assert_eq!(
+        unquoted["structuredContent"]["error"]["code"],
+        "schedule_source_unverified"
+    );
 
     fs::remove_file(desk.root.join("hold")).expect("release");
     desk.idle(1).await;
@@ -405,7 +460,56 @@ async fn a_proposed_schedule_runs_only_after_confirmation_and_once_per_slot() {
     );
     assert_eq!(desk.turns().len(), 2);
 
-    let other = desk.chat("안녕").await;
+    fs::write(desk.root.join("hold"), "").expect("hold");
+    let other = desk
+        .chat("매일 19시에 정리해 줘", json!({ "sessionMode": "general" }))
+        .await;
+    desk.until("the everyday turn did not start", |desk| {
+        desk.turns().len() == 3
+    })
+    .await;
+    let token = desk.work_items_token();
+    let listed = propose(&desk, &token, "tools/list", Value::Null).await;
+    assert_eq!(listed["tools"].as_array().map(Vec::len), Some(1));
+    assert_eq!(listed["tools"][0]["name"], "propose_schedule");
+    let cut = json!({ "promptMd": "정리해 줘", "scheduleQuotes": ["매일", "9시"] });
+    let cut = propose(&desk, &token, "tools/call", cut).await;
+    assert_eq!(
+        cut["structuredContent"]["error"]["code"],
+        "schedule_source_unverified"
+    );
+    let ready = propose(&desk, &token, "tools/call", asked("매일 19시")).await;
+    assert_eq!(ready["structuredContent"]["data"]["state"], "ready");
+    fs::remove_file(desk.root.join("hold")).expect("release");
+    desk.idle(3).await;
+    for (text, reason, time) in [
+        (
+            "매일 오전 9시와 오후 6시",
+            json!("unsupported_cycle"),
+            Value::Null,
+        ),
+        (
+            "매일 정오와 오후 6시",
+            json!("unsupported_cycle"),
+            Value::Null,
+        ),
+        ("매월 1일, 15일", json!("missing_time"), Value::Null),
+        ("매년 3월 15일", json!("missing_time"), Value::Null),
+        ("매일 9시 오후 회의 정리", Value::Null, json!("09:00")),
+        ("매일 저녁 7시 30분", Value::Null, json!("19:30")),
+    ] {
+        let draft = desk
+            .ok(
+                Method::POST,
+                &format!("/api/sessions/{other}/schedule-drafts"),
+                json!({ "requestId": text, "promptMd": "정리해 줘",
+                        "scheduleText": text, "timezone": "Asia/Seoul" }),
+            )
+            .await["draft"]
+            .clone();
+        assert_eq!(draft["questions"][0]["reason"], reason, "{text}: {draft}");
+        assert_eq!(draft["schedule"]["timeOfDay"], time, "{text}: {draft}");
+    }
     let other_list = format!("/api/sessions/{other}/schedules");
     let shown = desk.ok(Method::GET, &other_list, Value::Null).await;
     assert_eq!(shown["schedules"], json!([]));
@@ -424,14 +528,12 @@ async fn a_proposed_schedule_runs_only_after_confirmation_and_once_per_slot() {
 #[tokio::test]
 async fn schedules_hold_narrow_and_stop_with_their_conversation() {
     let desk = Desk::start().await;
-    let sid = desk.chat("안녕").await;
+    let guarded = desk.root.join("repo/.agent-flow/notes");
+    fs::create_dir_all(&guarded).expect("create guarded dir");
+    let sid = desk
+        .chat("안녕", json!({ "cwd": guarded, "autonomy": "read_only" }))
+        .await;
     desk.idle(1).await;
-    desk.ok(
-        Method::PATCH,
-        &format!("/api/sessions/{sid}"),
-        json!({ "autonomy": "read_only" }),
-    )
-    .await;
     let schedule = desk.scheduled(&sid, "a").await;
     assert_eq!(schedule["autonomy"], "read_only");
     let id = schedule["id"].as_str().expect("schedule id");
@@ -441,18 +543,15 @@ async fn schedules_hold_narrow_and_stop_with_their_conversation() {
     let (decision, _) = desk.next_slot(id, 1_000).await;
     assert_eq!(decision, "started");
     desk.idle(2).await;
-    desk.ok(
-        Method::PATCH,
-        &format!("/api/sessions/{sid}"),
-        json!({ "autonomy": "full" }),
-    )
-    .await;
+    desk.allow(&sid, "full").await;
     fs::write(desk.root.join("hold"), "").expect("hold");
     let revision = &schedule["revision"];
-    let run = desk
-        .ok(Method::POST, &format!("{path}/run"), act("go", revision))
-        .await;
+    let run_path = format!("{path}/run");
+    let go = || desk.ok(Method::POST, &run_path, act("go", revision));
+    let (run, twin) = tokio::join!(go(), go());
     assert_eq!(run["run"]["decision"], "started", "{run}");
+    assert_eq!(run["run"]["id"], twin["run"]["id"], "{twin}");
+    assert_ne!(run["idempotentReplay"], twin["idempotentReplay"]);
     desk.until("the run did not start", |desk| desk.turns().len() == 3)
         .await;
     let permission = |turn: &str| {
@@ -476,6 +575,24 @@ async fn schedules_hold_narrow_and_stop_with_their_conversation() {
     assert_eq!(rejected["run"]["reason"], "turn_running");
     fs::remove_file(desk.root.join("hold")).expect("release");
     desk.idle(3).await;
+
+    for (table, due) in [
+        ("session_limit_resumes", "resume_at"),
+        ("session_limit_notifications", "notify_at"),
+    ] {
+        desk.sql(&format!(
+            "INSERT INTO {table} (session_id, failed_turn_id, {due}, estop_epoch, provider, provenance) \
+             VALUES ('{sid}', 'limited', '2099-01-01T00:00:00.000Z', 0, 'claude', '')"
+        ));
+        let (decision, reason) = desk.next_slot(id, 1_000).await;
+        assert_eq!(
+            (decision.as_str(), reason.as_deref()),
+            ("skipped", Some("limit_resume_waiting"))
+        );
+        let waiting = format!("SELECT COUNT(*) FROM {table} WHERE {due} IS NOT NULL");
+        assert_eq!(desk.read::<i64>(&waiting), 1, "{table}");
+        desk.sql(&format!("DELETE FROM {table}"));
+    }
 
     desk.ok(
         Method::PATCH,
@@ -509,15 +626,17 @@ async fn schedules_hold_narrow_and_stop_with_their_conversation() {
     let renamed = desk.ok(Method::PATCH, &path, rename).await["schedule"].clone();
     assert_eq!(renamed["state"], "active");
     assert_eq!(renamed["schedule"], schedule["schedule"]);
-    let stale = desk
-        .refused(
-            Method::POST,
-            &format!("{path}/pause"),
-            act("stop", revision),
-            "schedule_revision_conflict",
-        )
-        .await;
-    assert_eq!(stale["current"]["title"], "아침 정리");
+    for action in ["pause", "run"] {
+        let stale = desk
+            .refused(
+                Method::POST,
+                &format!("{path}/{action}"),
+                act(action, revision),
+                "schedule_revision_conflict",
+            )
+            .await;
+        assert_eq!(stale["current"]["title"], "아침 정리");
+    }
 
     let viewer = desk.phone("mobile:readonly").await;
     let phone = desk.phone("mobile:standard").await;
@@ -582,11 +701,58 @@ async fn schedules_hold_narrow_and_stop_with_their_conversation() {
     );
     assert_eq!(
         desk.read::<i64>("SELECT COUNT(*) FROM session_schedule_runs"),
-        5
+        7
     );
     assert_eq!(
         desk.read::<i64>("SELECT COUNT(*) FROM automations"),
         automations
     );
+
+    let repo = desk.root.join("code");
+    let project = desk.project_with_checks(&repo).await;
+    for (count, request) in [(4, "left"), (5, "right")] {
+        let options =
+            json!({ "projectId": project, "role": "agent", "cwd": repo, "autonomy": "auto" });
+        let coder = desk.chat("안녕", options).await;
+        desk.idle(count).await;
+        assert_eq!(desk.scheduled(&coder, request).await["autonomy"], "auto");
+        desk.allow(&coder, "full").await;
+    }
+    fs::write(repo.join("changes"), "first\n").expect("write change");
+    fs::write(desk.root.join("hold"), "").expect("hold");
+    desk.sql(&format!(
+        "UPDATE session_schedules SET next_slot_ms = {}",
+        af_desk_db::write::now_millis() + 1_000
+    ));
+    desk.until("the two slots were not taken", |desk| {
+        desk.read::<i64>("SELECT COUNT(*) FROM session_schedule_runs") == 9
+    })
+    .await;
+    assert_eq!(
+        desk.read::<String>(
+            "SELECT group_concat(what) FROM (SELECT decision || ':' || COALESCE(reason, '') AS what \
+             FROM session_schedule_runs ORDER BY rowid DESC LIMIT 2) ORDER BY what"
+        )
+        .split(',')
+        .collect::<std::collections::BTreeSet<_>>(),
+        ["started:", "skipped:workspace_busy"].into()
+    );
+    fs::remove_file(desk.root.join("hold")).expect("release");
+    desk.until("the check did not start", |desk| {
+        desk.read::<i64>("SELECT COUNT(*) FROM completion_check_chains") == 1
+    })
+    .await;
+    assert_eq!(
+        desk.read::<String>("SELECT origin_autonomy FROM completion_check_chains"),
+        "auto"
+    );
+    desk.idle(6).await;
+
+    desk.sql(
+        "INSERT OR REPLACE INTO desk_flags (key, value, updated_at) VALUES ('estop', 'true', 0)",
+    );
+    let any = desk.read::<String>("SELECT id FROM session_schedules LIMIT 1");
+    let (decision, _) = desk.next_slot(&any, 1_000).await;
+    assert_eq!(decision, "started");
     desk.stop().await;
 }

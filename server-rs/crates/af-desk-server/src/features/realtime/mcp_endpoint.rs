@@ -582,7 +582,7 @@ pub fn mcp_tools_list_payload_for_caller(caller: &McpCaller) -> Value {
                 tools.extend(crate::orchestration::pm_work_tools::work_task_tool_descriptors());
             } else if scope == crate::work_items::SessionMcpScope::SideChatDeliver {
                 tools.extend(side_chat_deliver_tool_descriptors());
-            } else if scope == crate::work_items::SessionMcpScope::WorkItemsAndSchedule {
+            } else if scope.may_propose_schedule() {
                 tools.push(crate::session_schedules::propose_tool_descriptor());
             } else if scope == crate::work_items::SessionMcpScope::SecretRequest {
                 tools.push(crate::secret_requests::request_secret_tool_descriptor());
@@ -1936,7 +1936,7 @@ async fn handle_tool_call(
             } else if tool == crate::mcp_contract::MCP_TOOL_PROPOSE_SCHEDULE
                 && let McpCaller::ScopedToken { session_id, .. } = caller
                 && session_tool_scope(caller)
-                    == Some(crate::work_items::SessionMcpScope::WorkItemsAndSchedule)
+                    .is_some_and(crate::work_items::SessionMcpScope::may_propose_schedule)
             {
                 return jsonrpc_ok(
                     id,

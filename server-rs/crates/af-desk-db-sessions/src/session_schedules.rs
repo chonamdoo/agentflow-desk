@@ -233,6 +233,10 @@ fn draft_not_found(id: &str) -> DbError {
     }
 }
 
+fn run_taken() -> DbError {
+    conflict(RUN_TAKEN, "This scheduled time already has a run")
+}
+
 fn new_id(prefix: &str) -> String {
     format!("{prefix}_{}", uuid::Uuid::new_v4().simple())
 }
@@ -897,10 +901,7 @@ pub fn record_run_on_tx(
         ],
     )?;
     match decision {
-        RunDecision::Started { .. } if added == 0 => Err(DbError::Conflict {
-            code: RUN_TAKEN,
-            message: "This scheduled time already has a run".to_string(),
-        }),
+        RunDecision::Started { .. } if added == 0 => Err(run_taken()),
         _ => Ok(()),
     }
 }
@@ -934,6 +935,9 @@ pub fn finish_manual_run_on_tx(
     schedule: &Schedule,
     run_id: &str,
 ) -> Result<(), DbError> {
+    if earlier_receipt(tx, request)?.is_some() {
+        return Err(run_taken());
+    }
     expected_schedule(tx, &schedule.session_id, &schedule.id, &schedule.revision)?;
     save_request(tx, request, run_id)
 }
@@ -1036,6 +1040,21 @@ pub fn running_schedule_autonomies_on_conn(
         )?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<Vec<_>, _>>()?)
+}
+
+pub fn approved_autonomy_of_turn(
+    conn: &Connection,
+    session_id: &str,
+    turn_id: &str,
+) -> Result<Option<String>, DbError> {
+    Ok(conn
+        .query_row(
+            "SELECT autonomy FROM session_schedule_runs \
+             WHERE session_id = ?1 AND ?2 IN (turn_id, resumed_turn_id) LIMIT 1",
+            [session_id, turn_id],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 pub fn follow_resumed_turn_on_conn(

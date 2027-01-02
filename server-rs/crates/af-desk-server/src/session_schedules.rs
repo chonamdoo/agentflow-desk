@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use af_desk_db::limit_resume::{RESERVATION_PENDING, has_pending_reservation};
 use af_desk_db::rusqlite::{Connection, OptionalExtension};
 use af_desk_db::session_schedules::{
     self as store, Authority, Draft, DraftState, DraftTiming, NewDraft, NotAllowed, PauseReason,
@@ -10,12 +11,13 @@ use af_desk_db::session_schedules::{
 use af_desk_db::write::{now_millis, sha256_lower_hex};
 use af_desk_db::write_sessions::LastTurnProvenanceWrite;
 use af_desk_db::{DbError, DeskDb, SessionRecord};
-use af_protocol::policy::{PolicyAutonomyLevel, PolicyDenyReason};
+use af_protocol::policy::{AutonomyLevel, PolicyAutonomyLevel, PolicyDenyReason};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{OwnedMutexGuard, watch};
 use tokio::task::JoinSet;
 
+use crate::completion_checks::parse_autonomy_level_fail_closed;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::http_primitives::run_db;
 use crate::limit_resume::{LimitResumePolicyCheckError, authorize_unattended_turn_on_db};
@@ -25,16 +27,17 @@ use crate::mcp_contract::{
 };
 use crate::policy_shadow::{
     TurnProvenance, elevation_grant_as_str, elevation_grant_for_actor, elevation_grant_from_str,
-    evaluate_session_autonomy_on_db, last_turn_provenance_key, read_automations_globally_paused,
+    evaluate_session_autonomy_on_db, last_turn_provenance_key, narrower_autonomy,
+    read_automations_globally_paused,
 };
 use crate::power_gate::PowerGate;
 use crate::schedule::{
     expand_routine_occurrences, latest_routine_occurrence_in_window, preview_schedule_occurrences,
     read_repeating_schedule,
 };
-use crate::session_runner::{SpawnTurnParams, spawn_session_turn_with_provenance};
+use crate::session_runner::{SpawnTurnParams, spawn_session_turn_holding_workspace};
 use crate::session_state::SessionRuntimeState;
-use crate::workspace_isolation::try_acquire_workspace_write_lease;
+use crate::workspace_isolation::{WorkspaceWriteLease, try_acquire_workspace_write_lease};
 
 pub const LIST_SCHEMA: &str = "desk-session-schedules/1";
 pub const SHOWN_RUNS: usize = 3;
@@ -50,6 +53,7 @@ enum Hold {
     Missed,
     TurnRunning,
     WaitingForUser,
+    LimitResumeWaiting,
     MessagesWaiting,
     WorkspaceBusy,
     AutomationsPaused,
@@ -65,6 +69,7 @@ impl Hold {
             Self::Missed => "missed",
             Self::TurnRunning => "turn_running",
             Self::WaitingForUser => "waiting_for_user",
+            Self::LimitResumeWaiting => "limit_resume_waiting",
             Self::MessagesWaiting => "messages_waiting",
             Self::WorkspaceBusy => "workspace_busy",
             Self::AutomationsPaused => "automations_paused",
@@ -121,6 +126,7 @@ struct AdmittedTurn {
     thread_id: String,
     turn_id: String,
     provenance: TurnProvenance,
+    workspace: Option<WorkspaceWriteLease>,
 }
 
 fn refused(code: &'static str, message: &str) -> DbError {
@@ -224,6 +230,21 @@ pub fn checked_prompt(prompt_md: &str) -> Result<String, DbError> {
 
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn says_whole(message: &str, quote: &str) -> bool {
+    let (Some(first), Some(last)) = (quote.chars().next(), quote.chars().next_back()) else {
+        return false;
+    };
+    message.match_indices(quote).any(|(at, _)| {
+        let before = message[..at].chars().next_back();
+        let after = message[at + quote.len()..].chars().next();
+        let cuts_number = |a: Option<char>, b: char| {
+            b.is_ascii_digit() && a.is_some_and(|a| a.is_ascii_digit() || a == ':')
+        };
+        let cuts_word = first.is_alphabetic() && before.is_some_and(char::is_alphabetic);
+        !cuts_word && !cuts_number(before, first) && !cuts_number(after, last)
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -357,13 +378,12 @@ pub fn propose_from_turn(
         .schedule_quotes
         .iter()
         .map(|quote| one_line(quote))
-        .filter(|quote| !quote.is_empty())
         .collect();
     let is_said = |quote: &String| {
         said.iter()
-            .any(|message| one_line(&message.text).contains(quote.as_str()))
+            .any(|message| says_whole(&one_line(&message.text), quote))
     };
-    if quotes.len() > MAX_QUOTES || !quotes.iter().all(is_said) {
+    if quotes.is_empty() || quotes.len() > MAX_QUOTES || !quotes.iter().all(is_said) {
         return Err(unverified());
     }
     let prompt_md = checked_prompt(&proposal.prompt_md)?;
@@ -578,11 +598,13 @@ pub struct ScheduleRuntime {
 impl ScheduleRuntime {
     pub async fn run_now(
         &self,
+        session_guard: OwnedMutexGuard<()>,
         schedule: Schedule,
         request_id: &str,
         fingerprint: &str,
     ) -> Result<String, DbError> {
         self.launch(
+            session_guard,
             schedule,
             Start::Manual {
                 request_id: request_id.to_string(),
@@ -592,15 +614,19 @@ impl ScheduleRuntime {
         .await
     }
 
-    async fn launch(&self, schedule: Schedule, start: Start) -> Result<String, DbError> {
+    async fn launch(
+        &self,
+        session_guard: OwnedMutexGuard<()>,
+        schedule: Schedule,
+        start: Start,
+    ) -> Result<String, DbError> {
         let session_id = schedule.session_id.clone();
-        let session_guard = self.state.session_lock(&session_id).lock_owned().await;
         let runtime = self.clone();
         let prompt = schedule.prompt_md.clone();
         let (run_id, admitted) =
             run_db(&self.db, move |db| runtime.admit(db, &schedule, &start)).await?;
         if let Some(turn) = admitted {
-            spawn_session_turn_with_provenance(
+            spawn_session_turn_holding_workspace(
                 SpawnTurnParams {
                     db: Arc::clone(&self.db),
                     state: Arc::clone(&self.state),
@@ -615,6 +641,7 @@ impl ScheduleRuntime {
                     turn_wake: None,
                 },
                 turn.provenance,
+                turn.workspace,
             );
         }
         drop(session_guard);
@@ -630,14 +657,18 @@ impl ScheduleRuntime {
         start: &Start,
     ) -> Result<(String, Option<AdmittedTurn>), DbError> {
         let run_id = store::new_run_id();
-        let hold = match self.hold(db, schedule)? {
-            Some(hold) => hold,
-            None => match self.append(db, schedule, start, &run_id) {
+        let hold = match self.check(db, schedule)? {
+            Err(hold) => hold,
+            Ok(workspace) => match self.append(db, schedule, start, &run_id, workspace) {
                 Ok(turn) => return Ok((run_id, Some(turn))),
                 Err(DbError::Conflict {
                     code: "turn_running",
                     ..
                 }) => Hold::TurnRunning,
+                Err(DbError::Conflict {
+                    code: RESERVATION_PENDING,
+                    ..
+                }) => Hold::LimitResumeWaiting,
                 Err(DbError::Conflict { code, .. })
                     if code != REVISION_CONFLICT && code != "request_id_reused" =>
                 {
@@ -668,6 +699,7 @@ impl ScheduleRuntime {
         schedule: &Schedule,
         start: &Start,
         run_id: &str,
+        workspace: Option<WorkspaceWriteLease>,
     ) -> Result<AdmittedTurn, DbError> {
         let provenance = approved_provenance(schedule);
         let key = last_turn_provenance_key(&schedule.session_id);
@@ -702,60 +734,66 @@ impl ScheduleRuntime {
             thread_id: text("threadId"),
             turn_id: text("turnId"),
             provenance,
+            workspace,
         })
     }
 
-    fn hold(&self, db: &DeskDb, schedule: &Schedule) -> Result<Option<Hold>, DbError> {
+    fn check(
+        &self,
+        db: &DeskDb,
+        schedule: &Schedule,
+    ) -> Result<Result<Option<WorkspaceWriteLease>, Hold>, DbError> {
         if let ScheduleState::Paused(reason) = schedule.state
             && reason != PauseReason::User
         {
-            return Ok(Some(Hold::Paused(reason)));
+            return Ok(Err(Hold::Paused(reason)));
         }
         let session = db.get_session(&schedule.session_id)?;
         if let Some(reason) = not_allowed(db, &session)? {
-            return Ok(Some(Hold::NotAllowed(reason)));
+            return Ok(Err(Hold::NotAllowed(reason)));
         }
         let Ok(settings) = af_desk_db::settings::try_read_settings_json(&self.data_dir) else {
-            return Ok(Some(Hold::Unavailable));
+            return Ok(Err(Hold::Unavailable));
         };
         if read_automations_globally_paused(&settings) {
-            return Ok(Some(Hold::AutomationsPaused));
+            return Ok(Err(Hold::AutomationsPaused));
         }
         if let Some(hold) = self.conversation_hold(db, &schedule.session_id)? {
-            return Ok(Some(hold));
+            return Ok(Err(hold));
         }
         let provenance = approved_provenance(schedule);
+        let approved = parse_autonomy_level_fail_closed(&schedule.authority.autonomy);
         match authorize_unattended_turn_on_db(
             db,
             &self.data_dir,
             self.state.current_host_mode(),
             &session,
-            None,
             provenance,
+            approved,
         ) {
             Ok(_) => {}
             Err(LimitResumePolicyCheckError::PolicyDenied(reason)) => {
-                return Ok(Some(Hold::Policy(reason)));
+                return Ok(Err(Hold::Policy(reason)));
             }
             Err(LimitResumePolicyCheckError::Db(err)) => return Err(err),
             Err(
                 LimitResumePolicyCheckError::SettingsUnreadable
                 | LimitResumePolicyCheckError::HeadroomConfirmed,
-            ) => return Ok(Some(Hold::Unavailable)),
+            ) => return Ok(Err(Hold::Unavailable)),
         }
         let (level, _) =
             evaluate_session_autonomy_on_db(db, &settings, &session, None, Some(provenance));
-        let writes = schedule.authority.autonomy != PolicyAutonomyLevel::ReadOnly.as_str()
-            && PolicyAutonomyLevel::from(level) != PolicyAutonomyLevel::ReadOnly;
+        if narrower_autonomy(level, approved) == AutonomyLevel::ReadOnly {
+            return Ok(Ok(None));
+        }
         let folder = session
             .worktree_path
             .as_deref()
             .filter(|path| !path.trim().is_empty())
             .unwrap_or(&session.cwd);
-        if writes && try_acquire_workspace_write_lease(Path::new(folder)).is_none() {
-            return Ok(Some(Hold::WorkspaceBusy));
-        }
-        Ok(None)
+        Ok(try_acquire_workspace_write_lease(Path::new(folder))
+            .map(Some)
+            .ok_or(Hold::WorkspaceBusy))
     }
 
     fn conversation_hold(&self, db: &DeskDb, session_id: &str) -> Result<Option<Hold>, DbError> {
@@ -765,9 +803,10 @@ impl ScheduleRuntime {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .contains_key(session_id);
-        let (is_asking, is_open, has_messages): (bool, bool, bool) = db.with_conn(|conn| {
-            Ok(conn.query_row(
-                "SELECT \
+        let ((is_asking, is_open, has_messages), is_limited): ((bool, bool, bool), bool) = db
+            .with_conn(|conn| {
+                let waiting = conn.query_row(
+                    "SELECT \
                  EXISTS(SELECT 1 FROM session_tool_approvals \
                         WHERE session_id = ?1 AND status = 'pending') \
                  OR EXISTS(SELECT 1 FROM session_secret_requests \
@@ -777,14 +816,17 @@ impl ScheduleRuntime {
                  EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 \
                         AND status IN ('queued', 'starting', 'running', 'waiting')), \
                  EXISTS(SELECT 1 FROM queued_messages WHERE session_id = ?1)",
-                [session_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?)
-        })?;
+                    [session_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                Ok((waiting, has_pending_reservation(conn, session_id)?))
+            })?;
         Ok(if is_asking {
             Some(Hold::WaitingForUser)
         } else if has_live_turn || is_open {
             Some(Hold::TurnRunning)
+        } else if is_limited {
+            Some(Hold::LimitResumeWaiting)
         } else if has_messages {
             Some(Hold::MessagesWaiting)
         } else {
@@ -806,13 +848,25 @@ impl ScheduleRuntime {
                 slot_ms: latest,
                 next_slot_ms: after,
             };
-            return self.launch(schedule, start).await.map(|_| ());
+            let session_guard = self
+                .state
+                .session_lock(&schedule.session_id)
+                .lock_owned()
+                .await;
+            return self
+                .launch(session_guard, schedule, start)
+                .await
+                .map(|_| ());
         }
-        let missed = expand_routine_occurrences(meta, next_slot_ms, latest, 0, MAX_COUNTED_MISSES);
-        let (count, last_missed, next) = match missed.as_slice() {
-            [.., before, _] if is_live => (missed.len() - 1, *before, latest),
-            _ => (missed.len().max(1), latest, after),
+        let (last_missed, next) = if is_live {
+            let before = latest_routine_occurrence_in_window(meta, next_slot_ms, latest - 1, 0);
+            (before.unwrap_or(next_slot_ms), latest)
+        } else {
+            (latest, after)
         };
+        let missed =
+            expand_routine_occurrences(meta, next_slot_ms, last_missed, 0, MAX_COUNTED_MISSES);
+        let count = missed.len().max(1);
         let session_id = schedule.session_id.clone();
         run_db(&self.db, move |db| {
             db.with_write_tx(|tx| {

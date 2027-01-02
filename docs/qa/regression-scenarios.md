@@ -265,8 +265,10 @@ macOS 릴리스 직전과 직후에 순서대로 확인한다.
 | ID | 점검 항목 | 호출자·공유 경로 | 합격 기준 |
 |---|---|---|---|
 | **G5230-1** | 확인 전 실행 0회와 회차당 턴 1개 | `propose_schedule`·`POST .../schedule-drafts` → `confirm` → `session_schedules.rs` 5초 틱 → `append_host_turn_if_idle` | 제안만으로는 예약이 0개다. 같은 확인을 두 번 보내도 예약은 1개다. 재시작한 뒤 같은 회차가 다시 와도 턴은 늘지 않는다. 놓친 회차는 `missed`로 적고 실행하지 않는다. |
-| **G5230-2** | 권한과 겹침 | `running_auto_turn_origin_autonomy` → `policy_shadow.rs`, `limit_resume.rs`, `restart_continue.rs`, `workspace_isolation.rs` | 확인한 뒤 대화 권한을 넓혀도 예약 턴은 확인 때 권한으로 돈다. 다른 턴이 돌면 정기 회차는 `skipped`, 지금 실행은 `rejected`다. `automations.enabled=false`면 `automations_paused`로 쉰다. |
+| **G5230-2** | 권한과 겹침 | `running_auto_turn_origin_autonomy` → `policy_shadow.rs`, `limit_resume.rs`, `restart_continue.rs`, `workspace_isolation.rs` | 확인한 뒤 대화 권한을 넓혀도 예약 턴은 확인 때 권한으로 돈다. 다른 턴이 돌면 정기 회차는 `skipped`, 지금 실행은 `rejected`다. `automations.enabled=false`면 `automations_paused`로 쉰다. 보호 경로 대화도 `read_only`로 확인했으면 돈다. 완료 검사의 `origin_autonomy`도 확인 때 권한이다. 같은 폴더의 두 회차는 하나만 돌고 하나는 `workspace_busy`다. |
 | **G5230-3** | 보관·삭제·복원 | `sessions`·`projects`의 `archived_at` 트리거, `session_delete.rs`, `host_adopt.rs` | 보관하면 멈추고 보관을 풀어도 켜지지 않는다. 켜진 예약이 있는 대화 삭제는 `409`이고, 확인한 `schedulesRevision`이 맞을 때만 함께 지운다. 실행 기록과 `automations`는 남는다. 백업을 되돌리면 `host_restored`로 멈춘다. |
 | **G5230-4** | 대화 사이 분리와 휴대폰 권한 | `session_schedule_routes.rs`, `mobile_project_scope.rs`, `encrypted_remote_ingress.rs` | 다른 대화의 예약 id는 `404`다. `mobile:readonly`는 읽기 `200`, 쓰기 `403`이고 비인증은 `401`이다. |
+| **G5230-5** | 한도 예약 보존과 동시 실행 | `append_host_turn_if_idle`의 `LimitReservation::KeepPending`, `session_schedule_routes.rs` `run_now` | 대기 중인 `session_limit_resumes`·`session_limit_notifications`가 있으면 `limit_resume_waiting`으로 넘기고 행은 남는다. 같은 `지금 실행`을 동시에 두 번 보내면 실행 id가 같고 하나만 재생이다. 옛 `expectedRevision`은 `409`와 `current`다. |
+| **G5230-6** | 시각을 추정하지 않음 | `schedule_text.rs` `stated_clocks` → `read_repeating_schedule`, `session_schedules.rs` `says_whole` | 시각이 둘이면 `unsupported_cycle`, 날짜만 있으면 `missing_time`이다. 빈 원문과 잘린 숫자는 `schedule_source_unverified`다. 일상 대화에는 `propose_schedule`만 붙는다. |
 
 실행: `python3 tools/dev-check.py --parallel --wait 240 server -p af-desk-server --test s8_bundle_1 session_schedules_e2e`

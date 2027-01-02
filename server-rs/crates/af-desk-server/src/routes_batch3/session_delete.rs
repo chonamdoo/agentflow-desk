@@ -2,7 +2,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use af_desk_db::DbError;
-use af_desk_db::session_schedules::DeleteSchedules;
 use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::{Response, StatusCode};
@@ -15,7 +14,7 @@ use crate::event_hub::sync_db_events_and_notify;
 use crate::http_primitives::run_db;
 use crate::orchestration::pm_work_view::{DeleteHold, WorkSnapshot};
 use crate::routes_batch3::Batch3Context;
-use crate::routes_batch3::session_schedule_routes::{DeleteSessionBody, delete_refusal};
+use crate::routes_batch3::session_schedule_routes::{DeleteChoice, delete_refusal};
 use crate::routes_wave0::json_response_opts;
 
 pub fn remove_deleted_session_files(data_dir: &Path, session_id: &str) {
@@ -31,8 +30,8 @@ pub(super) async fn handle_delete_session(
     session_id: String,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
-    let body = match DeleteSessionBody::read(ctx.body) {
-        Ok(body) => body,
+    let schedules = match DeleteChoice::read(ctx.body) {
+        Ok(schedules) => schedules,
         Err(err) => return db_error_response(err, &b1),
     };
     let session_lease = ctx.state.session_lock(&session_id).lock_owned().await;
@@ -74,13 +73,7 @@ pub(super) async fn handle_delete_session(
         let _guard = session_lease;
         let id = sid_task.clone();
         let deleted = run_db(&db_task, move |db| {
-            let schedules = match body.expected_schedules_revision.as_deref() {
-                Some(expected_revision) if body.cascade_schedules => {
-                    DeleteSchedules::Cascade { expected_revision }
-                }
-                _ => DeleteSchedules::RefuseActive,
-            };
-            db.delete_session_with_schedules(&id, schedules, move |work| {
+            db.delete_session_with_schedules(&id, schedules.as_mode(), move |work| {
                 let hold = WorkSnapshot::for_delete(work.tasks, runs, work.estop, work.estop_epoch)
                     .delete_hold(work.own_task.as_deref())?;
                 Some(match hold {
@@ -159,6 +152,6 @@ pub(super) async fn handle_delete_session(
             ctx.csp_host,
             ctx.skip_csp,
         ),
-        Err(err) => delete_refusal(ctx, &session_id, err),
+        Err(err) => delete_refusal(ctx, &session_id, err).await,
     }
 }

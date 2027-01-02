@@ -1162,13 +1162,19 @@ struct InitialTurnConflict<'a> {
 
 type ClaimedQueuedMessage = (Option<QueuedMessageRecord>, Vec<QueuedMessageRecord>);
 
+enum LimitReservation<'a> {
+    Replace,
+    Take(LimitResumeTakeGuard<'a>),
+    KeepPending,
+}
+
 type SessionTurnInnerContext<'a, 'b, 'c, 'd, 'e> = (
     Option<&'a crate::pm_swarm::RoleTurnGuard>,
     Option<&'b PriorFlagNarrow<'c>>,
     Option<SessionTurnPublishHook<'d>>,
     Option<SessionTurnTxHook<'e>>,
     Option<InitialTurnConflict<'a>>,
-    Option<LimitResumeTakeGuard<'a>>,
+    LimitReservation<'a>,
     bool,
     Option<&'a str>,
 );
@@ -4657,7 +4663,16 @@ impl DeskDb {
             action,
             body,
             (models.0, models.1, &TurnServiceTierPatch::Unchanged),
-            (None, None, None, None, None, None, false, None),
+            (
+                None,
+                None,
+                None,
+                None,
+                None,
+                LimitReservation::Replace,
+                false,
+                None,
+            ),
             (
                 (origin, origin == TurnOrigin::Owner, None),
                 (Some(last_turn_prov), None),
@@ -4699,7 +4714,7 @@ impl DeskDb {
                 None,
                 Some(&mut started_only),
                 None,
-                None,
+                LimitReservation::KeepPending,
                 false,
                 None,
             ),
@@ -4748,7 +4763,16 @@ impl DeskDb {
             action,
             body,
             models,
-            (role_guard, None, None, None, None, None, false, None),
+            (
+                role_guard,
+                None,
+                None,
+                None,
+                None,
+                LimitReservation::Replace,
+                false,
+                None,
+            ),
             ((origin, origin == TurnOrigin::Owner, None), (None, None)),
         )
         .map(|(val, _)| val)
@@ -4778,7 +4802,7 @@ impl DeskDb {
                 publish,
                 None,
                 Some(InitialTurnConflict { force, owner }),
-                None,
+                LimitReservation::Replace,
                 false,
                 None,
             ),
@@ -4811,7 +4835,7 @@ impl DeskDb {
                 publish,
                 None,
                 Some(InitialTurnConflict { force, owner }),
-                None,
+                LimitReservation::Replace,
                 false,
                 None,
             ),
@@ -4847,7 +4871,7 @@ impl DeskDb {
                 hooks.publish,
                 hooks.on_tx,
                 Some(InitialTurnConflict { force, owner }),
-                None,
+                LimitReservation::Replace,
                 false,
                 None,
             ),
@@ -4915,7 +4939,7 @@ impl DeskDb {
                 hooks.publish,
                 hooks.on_tx,
                 None,
-                None,
+                LimitReservation::Replace,
                 calls_bot,
                 None,
             ),
@@ -5000,7 +5024,7 @@ impl DeskDb {
                 hooks.publish,
                 hooks.on_tx,
                 None,
-                None,
+                LimitReservation::Replace,
                 false,
                 None,
             ),
@@ -5074,7 +5098,7 @@ impl DeskDb {
                 hooks.publish,
                 hooks.on_tx,
                 None,
-                None,
+                LimitReservation::Replace,
                 calls_bot,
                 Some(message_id),
             ),
@@ -5131,7 +5155,16 @@ impl DeskDb {
                 &TurnEffortPatch::Unchanged,
                 &TurnServiceTierPatch::Unchanged,
             ),
-            (None, None, None, None, None, Some(guard), false, None),
+            (
+                None,
+                None,
+                None,
+                None,
+                None,
+                LimitReservation::Take(guard),
+                false,
+                None,
+            ),
             ((origin, origin == TurnOrigin::Owner, None), (None, None)),
         )
         .map(|(val, _)| val)
@@ -5158,12 +5191,13 @@ impl DeskDb {
             publish,
             on_tx,
             initial_conflict,
-            resumed_turn_id,
+            limit_reservation,
             calls_bot,
             send_now_queued_msg,
         ) = context;
         Self::validate_session_turn_action(action)?;
-        let is_pm_wake = resumed_turn_id.is_none() && role_guard.is_some_and(|g| g.pm_wake);
+        let is_pm_wake = !matches!(limit_reservation, LimitReservation::Take(_))
+            && role_guard.is_some_and(|g| g.pm_wake);
         let sid = session_id.to_string();
         let act = action.to_string();
         let payload = body.clone();
@@ -5749,8 +5783,8 @@ impl DeskDb {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
 
-                match resumed_turn_id {
-                    Some(guard) => {
+                match limit_reservation {
+                    LimitReservation::Take(guard) => {
                         crate::session_schedules::follow_resumed_turn_on_conn(
                             tx,
                             &sid,
@@ -5759,7 +5793,17 @@ impl DeskDb {
                         )?;
                         take_limit_resume_on_conn(tx, &sid, guard)?;
                     }
-                    None => clear_limit_resume_on_conn(tx, &sid)?,
+                    LimitReservation::KeepPending
+                        if crate::limit_resume::has_pending_reservation(tx, &sid)? =>
+                    {
+                        return Err(DbError::Conflict {
+                            code: crate::limit_resume::RESERVATION_PENDING,
+                            message: "A usage-limit reservation is waiting".to_string(),
+                        });
+                    }
+                    LimitReservation::Replace | LimitReservation::KeepPending => {
+                        clear_limit_resume_on_conn(tx, &sid)?;
+                    }
                 }
                 if !should_queue {
                     crate::restart_continue::close_restart_continue_on_conn(

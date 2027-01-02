@@ -1,7 +1,7 @@
 use af_desk_db::session_schedules::{
-    self as store, ACTIVE_SCHEDULES, Authority, DRAFT_CLOSED, Draft, DraftState, DraftTiming,
-    NewDraft, PauseReason, ProposedBy, REVISION_CONFLICT, Receipt, Request, Schedule, ScheduleEdit,
-    ScheduleState,
+    self as store, ACTIVE_SCHEDULES, Authority, DRAFT_CLOSED, DeleteSchedules, Draft, DraftState,
+    DraftTiming, NewDraft, PauseReason, ProposedBy, REVISION_CONFLICT, Receipt, Request, Schedule,
+    ScheduleEdit, ScheduleState,
 };
 use af_desk_db::write::{now_millis, sha256_lower_hex};
 use af_desk_db::{DbError, DeskDb, SessionRecord};
@@ -788,46 +788,60 @@ async fn change<B: DeserializeOwned + Send + 'static>(
     Ok(answer)
 }
 
+enum RunTarget {
+    Replay(String),
+    Run(Schedule),
+}
+
 async fn run_now(ctx: &Batch3Context<'_>, sid: &str, path: &str, id: String) -> Answer {
     let Sent {
         body,
         request_id,
         fingerprint,
     } = parse_body::<ActionBody>(ctx, path)?;
-    let job = new_job(ctx, sid, &request_id, fingerprint.clone());
-    let started = {
-        let (sid, id) = (sid.to_string(), id.clone());
+    let session_guard = ctx.state.session_lock(sid).lock_owned().await;
+    let job = Arc::new(new_job(ctx, sid, &request_id, fingerprint.clone()));
+    let target = {
+        let (job, sid, id) = (Arc::clone(&job), sid.to_string(), id.clone());
         run_job(ctx, move |db| {
             if let Some(receipt) = job.earlier(db)? {
-                return Ok((Some(receipt.result_id), None));
+                return Ok(RunTarget::Replay(receipt.result_id));
             }
             let found = db.with_conn(|conn| store::schedule(conn, &sid, &id))?;
-            if found.revision != body.expected_revision {
-                let err = DbError::Conflict {
-                    code: REVISION_CONFLICT,
-                    message: "다른 곳에서 예약이 바뀌었어요. 다시 확인해 주세요.".to_string(),
-                };
-                return Err(job.with_current_schedule(db, err, &id));
+            if found.revision == body.expected_revision {
+                return Ok(RunTarget::Run(found));
             }
-            Ok((None, Some(found)))
+            let err = DbError::Conflict {
+                code: REVISION_CONFLICT,
+                message: "다른 곳에서 예약이 바뀌었어요. 다시 확인해 주세요.".to_string(),
+            };
+            Err(job.with_current_schedule(db, err, &id))
         })
         .await?
     };
-    let (run_id, is_replay) = match started {
-        (Some(run_id), _) => (run_id, true),
-        (None, Some(schedule)) => {
+    let (run_id, is_replay) = match target {
+        RunTarget::Replay(run_id) => (run_id, true),
+        RunTarget::Run(schedule) => {
             let runtime = ScheduleRuntime {
                 db: Arc::clone(ctx.db),
                 state: Arc::clone(&ctx.state.session),
                 realtime: Arc::clone(ctx.realtime),
                 data_dir: ctx.data_dir.to_path_buf(),
             };
-            (
-                runtime.run_now(schedule, &request_id, &fingerprint).await?,
-                false,
-            )
+            match runtime
+                .run_now(session_guard, schedule, &request_id, &fingerprint)
+                .await
+            {
+                Ok(run_id) => (run_id, false),
+                Err(err) => {
+                    let replayed = run_job(ctx, move |db| match job.earlier(db)? {
+                        Some(receipt) => Ok(receipt.result_id),
+                        None => Err(job.with_current_schedule(db, err, &id)),
+                    });
+                    (replayed.await?, true)
+                }
+            }
         }
-        (None, None) => return Err(invalid("The schedule was not read").into()),
     };
     let sid = sid.to_string();
     let run = run_db(ctx.db, move |db| {
@@ -997,25 +1011,40 @@ pub async fn handle_all_schedules_route(method: &Method, ctx: &Batch3Context<'_>
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub struct DeleteSessionBody {
-    pub cascade_schedules: bool,
-    pub expected_schedules_revision: Option<String>,
+struct DeleteSessionBody {
+    cascade_schedules: bool,
+    expected_schedules_revision: Option<String>,
 }
 
-impl DeleteSessionBody {
+#[derive(Debug)]
+pub enum DeleteChoice {
+    RefuseActive,
+    Cascade { expected_revision: String },
+}
+
+impl DeleteChoice {
     pub fn read(raw: &[u8]) -> Result<Self, DbError> {
         if raw.trim_ascii().is_empty() {
-            return Ok(Self::default());
+            return Ok(Self::RefuseActive);
         }
-        let body: Self = serde_json::from_slice(raw).map_err(|_| invalid("Invalid JSON body"))?;
-        if body.cascade_schedules && body.expected_schedules_revision.is_none() {
-            return Err(invalid("cascadeSchedules needs expectedSchedulesRevision"));
+        let body: DeleteSessionBody =
+            serde_json::from_slice(raw).map_err(|_| invalid("Invalid JSON body"))?;
+        match (body.cascade_schedules, body.expected_schedules_revision) {
+            (false, _) => Ok(Self::RefuseActive),
+            (true, Some(expected_revision)) => Ok(Self::Cascade { expected_revision }),
+            (true, None) => Err(invalid("cascadeSchedules needs expectedSchedulesRevision")),
         }
-        Ok(body)
+    }
+
+    pub fn as_mode(&self) -> DeleteSchedules<'_> {
+        match self {
+            Self::RefuseActive => DeleteSchedules::RefuseActive,
+            Self::Cascade { expected_revision } => DeleteSchedules::Cascade { expected_revision },
+        }
     }
 }
 
-pub fn delete_refusal(ctx: &Batch3Context<'_>, sid: &str, err: DbError) -> Reply {
+pub async fn delete_refusal(ctx: &Batch3Context<'_>, sid: &str, err: DbError) -> Reply {
     let is_about_schedules = matches!(
         &err,
         DbError::Conflict { code, .. } if [ACTIVE_SCHEDULES, REVISION_CONFLICT].contains(code)
@@ -1023,23 +1052,27 @@ pub fn delete_refusal(ctx: &Batch3Context<'_>, sid: &str, err: DbError) -> Reply
     if !is_about_schedules {
         return refusal_reply(ctx, err.into());
     }
-    let read = ctx.db.with_conn(|conn| {
-        let schedules = store::schedules_of(conn, sid)?;
-        let active = schedules
-            .iter()
-            .filter(|item| matches!(item.state, ScheduleState::Active { .. }))
-            .count();
-        let now_ms = now_millis();
-        Ok(json!({
-            "activeScheduleCount": active,
-            "pausedScheduleCount": schedules.len() - active,
-            "schedulesRevision": store::list_revision(&schedules, &[]),
-            "schedules": schedules
+    let sid = sid.to_string();
+    let read = run_db(ctx.db, move |db| {
+        db.with_conn(|conn| {
+            let schedules = store::schedules_of(conn, &sid)?;
+            let active = schedules
                 .iter()
-                .map(|item| schedule_view(conn, item, Access::Read, now_ms))
-                .collect::<Result<Vec<_>, _>>()?,
-        }))
-    });
+                .filter(|item| matches!(item.state, ScheduleState::Active { .. }))
+                .count();
+            let now_ms = now_millis();
+            Ok(json!({
+                "activeScheduleCount": active,
+                "pausedScheduleCount": schedules.len() - active,
+                "schedulesRevision": store::list_revision(&schedules, &[]),
+                "schedules": schedules
+                    .iter()
+                    .map(|item| schedule_view(conn, item, Access::Read, now_ms))
+                    .collect::<Result<Vec<_>, _>>()?,
+            }))
+        })
+    })
+    .await;
     refusal_reply(
         ctx,
         match read {

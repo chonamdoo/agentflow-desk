@@ -1714,9 +1714,11 @@ pub fn parse_natural_language_schedule(
     tz_offset_minutes: i32,
     now_ms: i64,
 ) -> Result<Value, String> {
-    let mut parsed = read_schedule_words(raw_text, tz_offset_minutes, now_ms)?;
+    let text = raw_text.trim();
+    let clock = extract_clock_time(text, &text.to_ascii_lowercase());
+    let mut parsed = read_schedule_words(text, tz_offset_minutes, now_ms, clock)?;
     if parsed["relativeMinutes"].is_null() {
-        revise_from_edge_words(raw_text.trim(), &mut parsed)
+        revise_from_edge_words(text, &mut parsed, clock)
             .map_err(|reason| reason.message().to_string())?;
     }
     Ok(parsed)
@@ -1724,13 +1726,14 @@ pub fn parse_natural_language_schedule(
 
 pub fn read_repeating_schedule(text: &str, timezone: &str) -> Result<Value, ScheduleQuestion> {
     let text = schedule_text::with_numeric_counts(text.trim());
-    let lower = text.to_ascii_lowercase();
+    let clocks = schedule_text::stated_clocks(&text);
+    let clock = clocks.first().copied();
     let mut parsed =
-        read_schedule_words(&text, 0, 0).map_err(|_| ScheduleQuestion::MissingCycle)?;
+        read_schedule_words(&text, 0, 0, clock).map_err(|_| ScheduleQuestion::MissingCycle)?;
     if !parsed["relativeMinutes"].is_null() {
         return Err(ScheduleQuestion::OneTime);
     }
-    revise_from_edge_words(&text, &mut parsed).map_err(|reason| match reason {
+    revise_from_edge_words(&text, &mut parsed, clock).map_err(|reason| match reason {
         Unreadable::OneTime => ScheduleQuestion::OneTime,
         Unreadable::CountPerPeriod => ScheduleQuestion::MissingWeekday,
         _ => ScheduleQuestion::UnsupportedCycle,
@@ -1750,8 +1753,14 @@ pub fn read_repeating_schedule(text: &str, timezone: &str) -> Result<Value, Sche
     if mode == "monthly" && parsed["dayOfMonth"] == 1 && !named.first_day {
         return Err(ScheduleQuestion::MissingDay);
     }
-    if mode != "custom" && extract_clock_time(&text, &lower).is_none() {
-        return Err(ScheduleQuestion::MissingTime);
+    let steps_through_the_day =
+        mode == "custom" && parsed["cron"].as_str().is_some_and(runs_without_a_clock);
+    if !steps_through_the_day {
+        match clocks.len() {
+            0 => return Err(ScheduleQuestion::MissingTime),
+            1 => {}
+            _ => return Err(ScheduleQuestion::UnsupportedCycle),
+        }
     }
     let mut schedule =
         json!({ "scheduleMode": mode, "timezone": timezone, "timezoneRule": "local" });
@@ -1779,6 +1788,11 @@ pub fn read_repeating_schedule(text: &str, timezone: &str) -> Result<Value, Sche
     Ok(schedule)
 }
 
+fn runs_without_a_clock(cron: &str) -> bool {
+    let fields: Vec<&str> = cron.split_whitespace().collect();
+    matches!(fields.as_slice(), [_, _, "*", "*", _])
+}
+
 fn uneven_interval_minutes(cron: &str) -> Option<u32> {
     let fields: Vec<&str> = cron.split_whitespace().collect();
     let step = |field: &str| field.strip_prefix("*/")?.parse::<u32>().ok();
@@ -1791,9 +1805,11 @@ fn uneven_interval_minutes(cron: &str) -> Option<u32> {
     }
 }
 
-fn revise_from_edge_words(text: &str, parsed: &mut Value) -> Result<(), Unreadable> {
-    let lower = text.to_ascii_lowercase();
-    let clock = extract_clock_time(text, &lower);
+fn revise_from_edge_words(
+    text: &str,
+    parsed: &mut Value,
+    clock: Option<(u32, u32)>,
+) -> Result<(), Unreadable> {
     let fell_back = clock.is_none() && parsed["scheduleMode"] == "daily";
     let already_monthly = parsed["scheduleMode"] == "monthly";
     let Some(revision) = schedule_text::revise(text, clock.is_some(), fell_back, already_monthly)?
@@ -1879,6 +1895,7 @@ fn read_schedule_words(
     raw_text: &str,
     tz_offset_minutes: i32,
     now_ms: i64,
+    clock: Option<(u32, u32)>,
 ) -> Result<Value, String> {
     let text = raw_text.trim();
     if text.is_empty() {
@@ -1947,7 +1964,7 @@ fn read_schedule_words(
         }));
     }
 
-    let (hour, minute) = extract_clock_time(text, &lower).unwrap_or((9, 0));
+    let (hour, minute) = clock.unwrap_or((9, 0));
     let time_of_day = format!("{hour:02}:{minute:02}");
 
     let (schedule_mode, days_of_week, day_of_month, cron) =

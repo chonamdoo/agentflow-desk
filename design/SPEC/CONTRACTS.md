@@ -5700,7 +5700,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 61.1 만들기와 켜기
 
 - **초안은 실행하지 않는다.** 초안은 사람이 HTTP로 만들거나 에이전트가 `propose_schedule`로 제안한다. 어느 쪽이든 켜는 길은 사람의 `confirm` 하나다.
-- **시각은 추정하지 않는다.** 주기나 시각이 없으면 초안은 `needs_input`이고 `questions[].reason`이 `missing_cycle`, `missing_time`, `missing_weekday`, `missing_day`, `one_time`, `unsupported_cycle` 중 하나다. "30분 뒤 한 번" 같은 한 번짜리 요청은 `one_time`이다. 반복으로 바꿔 저장하지 않는다. 시간대는 보낸 값, 프로젝트 시간대, 호스트 시간대 순서로 정한다.
+- **시각은 추정하지 않는다.** 주기나 시각이 없으면 초안은 `needs_input`이고 `questions[].reason`이 `missing_cycle`, `missing_time`, `missing_weekday`, `missing_day`, `one_time`, `unsupported_cycle` 중 하나다. "30분 뒤 한 번" 같은 한 번짜리 요청은 `one_time`이다. 반복으로 바꿔 저장하지 않는다. 시각이 둘 이상이면(`매일 오전 9시와 오후 6시`) `unsupported_cycle`이다. 날짜만 있는 월간·연간 주기(`매월 1일, 15일`)는 `missing_time`이다. `오전`·`오후`는 바로 뒤의 시각에만 붙인다. 시간대는 보낸 값, 프로젝트 시간대, 호스트 시간대 순서로 정한다.
 - **확인.** `confirm`은 화면에 보인 `nextRunsMs` 3개와 `autonomy`를 그대로 돌려보낸다. 서버가 다시 계산한 값과 다르면 `409 schedule_draft_changed`와 `current`를 주고 켜지 않는다.
 - **켜진 예약 편집.** 이름만 바꾸면 바로 저장한다. 실행 시각이나 지시 문구를 바꾸면 `confirmedNextRunsMs`와 `confirmedAutonomy`가 있어야 한다. 없거나 다르면 `409 schedule_confirmation_required`와 `preview`를 주고 아무것도 바꾸지 않는다. 다시 확인하면 권한도 그때 값으로 새로 적는다.
 - **허용 대화.** 일반 대화만 된다. PM 대화, 작업에 묶인 대화, 봇·자동화가 연 대화, 읽기 전용 곁가지 대화는 `409 schedule_session_not_allowed`다. 보관한 대화는 `session_archived`, 보관한 프로젝트는 `project_archived`다.
@@ -5708,27 +5708,29 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 61.2 에이전트 도구
 
 - 도구는 `propose_schedule` 하나다. 켜기, 편집, 실행, 삭제 도구는 만들지 않는다.
-- 사람이 보낸 턴이고 허용 대화일 때만 붙인다. 예약, 작업, 봇, 무인 턴에는 붙이지 않는다. 토큰 역할은 `session_work_items_and_schedule`이며 그 턴 동안만 유효하다.
-- 입력은 `promptMd`, `scheduleQuotes`(사용자가 쓴 시각 표현의 원문 1–4개), 선택 `title`이다. 원문이 그 대화에서 사람이 직접 친 말에 없으면 `schedule_source_unverified`로 거절한다. 인용, 로그, 에이전트의 글은 근거가 되지 않는다.
+- 사람이 보낸 턴이고 허용 대화일 때만 붙인다. 예약, 작업, 봇, 무인 턴에는 붙이지 않는다. 일상 대화(`general`, `ideation`, `doc`)에는 이 도구만 붙인다(토큰 역할 `session_schedule`). 나머지 대화의 토큰 역할은 `session_work_items_and_schedule`이다. 둘 다 그 턴 동안만 유효하다.
+- 입력은 `promptMd`, `scheduleQuotes`(사용자가 쓴 시각 표현의 원문 1–4개), 선택 `title`이다. 원문이 비었거나 그 대화에서 사람이 보낸 말에 없으면 `schedule_source_unverified`로 거절하고 앞 초안은 그대로 둔다. 숫자나 낱말을 잘라 낸 원문도 거절한다(`19시`에서 `9시`). 에이전트의 글과 도구 출력은 근거가 되지 않는다. 사람이 메시지에 붙여 넣은 글은 직접 친 글과 구분하지 못한다. 그래도 초안까지만 만들고 확인 전 실행은 0회다.
 - 범위 도구를 붙일 수 없는 프로바이더에서는 앱이 `scheduleText`로 초안을 만든다.
 
 ### 61.3 실행
 
 - **회차당 턴 하나.** 회차 키는 `schedule:<scheduleId>:<slotMs>`다. 다음 시각 옮기기, 실행 기록, 턴 접수를 한 트랜잭션으로 한다. 재시작이나 중복 처리에도 같은 회차의 턴은 최대 1개다.
-- **못 하는 회차는 쌓지 않는다.** 정기 회차는 `skipped`, `지금 실행`은 `rejected`로 까닭과 함께 적는다. 까닭은 `missed`, `turn_running`, `waiting_for_user`, `messages_waiting`, `workspace_busy`, `automations_paused`, `unavailable`, 보관·복원 사유, §30.2의 거부 코드다.
+- **못 하는 회차는 쌓지 않는다.** 정기 회차는 `skipped`, `지금 실행`은 `rejected`로 까닭과 함께 적는다. 까닭은 `missed`, `turn_running`, `waiting_for_user`, `limit_resume_waiting`, `messages_waiting`, `workspace_busy`, `automations_paused`, `unavailable`, 보관·복원 사유, §30.2의 거부 코드다.
+- **한도 예약이 먼저다.** §30.1의 한도 재개나 알림 예약이 대기 중이면 회차를 `limit_resume_waiting`으로 넘기고 그 예약은 지우지 않는다. 턴을 접수하는 트랜잭션 안에서 다시 확인한다.
+- **작업 폴더.** 쓰기 권한이 있는 회차는 쓰기 임대를 얻은 뒤 접수하고 그 임대를 턴에 넘긴다. 같은 폴더의 다른 회차는 `workspace_busy`다.
 - **놓친 회차.** 꺼짐이나 잠자기로 지난 회차는 실행하지 않는다. 한 행에 `missed`와 `missedCount`(최대 500)로 적는다.
-- **권한.** 확인할 때의 권한과 실행할 때의 권한 중 좁은 쪽을 쓴다. 뒤에 대화 권한을 넓혀도 따라가지 않는다. 무인 턴이므로 승인 질문은 §30.5대로 자동으로 거절한다.
+- **권한.** 확인할 때의 권한과 실행할 때의 권한 중 좁은 쪽을 쓴다. 뒤에 대화 권한을 넓혀도 따라가지 않는다. 보호 경로 판정과 완료 검사(§51)의 자동 수정 턴에도 좁은 쪽을 쓴다. 무인 턴이므로 승인 질문은 §30.5대로 자동으로 거절한다.
 - **이어 하기(§30.9).** 예약 턴이 한도나 재시작으로 끊기면 기존 이어 하기가 잇는다. 실행 기록의 `resumedTurnId`가 이은 턴을 가리키고 승인 권한도 그대로 적용한다. 예약은 같은 회차를 다시 시작하지 않는다.
 
 ### 61.4 멈추기
 
-- `settings.automations.enabled=false`면 대화 예약도 모두 쉰다. 다시 켜면 다음 회차부터 한다. 예약 상태는 바꾸지 않는다. 팩토리 `kill-switch`와 별개다.
+- `settings.automations.enabled=false`면 대화 예약도 모두 쉰다. 다시 켜면 다음 회차부터 한다. 예약 상태는 바꾸지 않는다. 팩토리 `kill-switch`와 별개다. 예약 회차의 판정은 `desk_flags.estop`을 읽지 않는다(2027-01-02 소유자 결정). 모든 턴이 함께 쓰는 러너의 확인은 #5237에서 없앤다.
 - 대화나 프로젝트를 보관하면 켜진 예약은 `paused`가 된다(`pauseReason` `session_archived`, `project_archived`). 보관을 풀어도 저절로 켜지지 않는다. 백업을 되돌리면 모든 예약이 `host_restored`로 멈춘다. 셋 다 사람이 `resume`한다.
 - 일시정지는 앞으로의 회차만 막는다. 이미 도는 턴은 멈추지 않는다.
 
 ### 61.5 HTTP
 
-쓰기 본문에는 모두 `requestId`(1–128바이트)가 있다. 같은 요청을 다시 보내면 `idempotentReplay: true`다. 같은 `requestId`에 다른 본문이면 `409 request_id_reused`다. `expectedRevision`이 옛 값이면 `409 schedule_revision_conflict`와 `current`를 주고 쓰지 않는다.
+쓰기 본문에는 모두 `requestId`(1–128바이트)가 있다. 같은 요청을 다시 보내면 `idempotentReplay: true`다. 같은 `requestId`에 다른 본문이면 `409 request_id_reused`다. `expectedRevision`이 옛 값이면 `409 schedule_revision_conflict`와 `current`를 주고 쓰지 않는다. `지금 실행`을 동시에 두 번 보내도 턴은 하나이고 늦은 쪽은 `idempotentReplay: true`다.
 
 | 경로 | 하는 일 |
 |---|---|
