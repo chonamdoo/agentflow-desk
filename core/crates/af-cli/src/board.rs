@@ -239,14 +239,20 @@ struct LeafInfo {
     owner_alive: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScopePresence {
+    Absent,
+    Active,
+    NoActiveScope,
+    Unscoped,
+}
+
 struct RunScopeView {
     frozen: bool,
     leaves: Vec<LeafInfo>,
-    scope_exists: bool,
-    no_active_scope: bool,
+    presence: ScopePresence,
     scope_error: bool,
     membership_complete: bool,
-    unscoped: bool,
     has_members: bool,
     state_root: Option<PathBuf>,
     grade: Option<String>,
@@ -271,11 +277,9 @@ fn inspect_run_scope_ro(
     let mut view = RunScopeView {
         frozen: false,
         leaves: Vec::new(),
-        scope_exists: false,
-        no_active_scope: false,
+        presence: ScopePresence::Absent,
         scope_error: false,
         membership_complete: true,
-        unscoped: false,
         has_members: false,
         state_root: None,
         grade: None,
@@ -291,7 +295,7 @@ fn inspect_run_scope_ro(
                 view.state_root = Some(sr);
             }
             if sj.grade == af_sandbox::cgroup::GRADE_C {
-                view.scope_exists = false;
+                view.presence = ScopePresence::Absent;
                 let Ok(receipts) = scope::list_grade_c_receipts_until(common, run_id, deadline)
                 else {
                     view.scope_error = true;
@@ -386,7 +390,11 @@ fn inspect_run_scope_ro(
                 }
             }
         }
-        view.scope_exists = !view.leaves.is_empty();
+        view.presence = if view.leaves.is_empty() {
+            ScopePresence::Absent
+        } else {
+            ScopePresence::Active
+        };
         view.frozen = view.has_members
             && all_frozen
             && view.membership_complete
@@ -394,16 +402,21 @@ fn inspect_run_scope_ro(
         return view;
     }
     let lookup = scope::lookup_run_scope(common, run_id);
-    view.no_active_scope = lookup.has_no_active_scope();
+    view.presence = match &lookup {
+        scope::RunScopeLookup::Active { .. } => ScopePresence::Active,
+        scope::RunScopeLookup::NoActiveScope { .. } => ScopePresence::NoActiveScope,
+        scope::RunScopeLookup::Unscoped => ScopePresence::Unscoped,
+        scope::RunScopeLookup::ActiveGradeC { .. } | scope::RunScopeLookup::Error(_) => {
+            ScopePresence::Absent
+        }
+    };
     view.scope_error = matches!(lookup, scope::RunScopeLookup::Error(_));
-    view.unscoped = matches!(lookup, scope::RunScopeLookup::Unscoped);
     if view.state_root.is_none() {
         view.state_root = lookup.pinned_state_root().map(Path::to_path_buf);
     }
     let scope::RunScopeLookup::Active { scope: sc, .. } = lookup else {
         return view;
     };
-    view.scope_exists = true;
     match sc.frozen() {
         Ok(frozen) => view.frozen = frozen,
         Err(_) => view.scope_error = true,
@@ -906,7 +919,10 @@ fn run_cleanup_ro(
                     pending.push(format!("leaf:{}", leaf.name));
                 }
             }
-            if scope_view.scope_exists && !any_populated_leaf && !scope_view.is_grade_d {
+            if scope_view.presence == ScopePresence::Active
+                && !any_populated_leaf
+                && !scope_view.is_grade_d
+            {
                 pending.push("rmdir".to_owned());
             }
             if !matches!(crate::claim::exists_checked(leader, run_id), Ok(false)) {
@@ -915,16 +931,17 @@ fn run_cleanup_ro(
             if !matches!(crate::journal::exists_checked(common, run_id), Ok(false)) {
                 pending.push("start_journal".to_owned());
             }
-            let verify_pending = if records.is_none() && scope_view.unscoped {
-                scope::has_residual_cache(common, run_id, scope_view.state_root.as_deref())
-            } else {
-                run_verify_dir_or_cache_exists(
-                    common,
-                    run_id,
-                    scope_view.state_root.as_deref(),
-                    records,
-                )
-            };
+            let verify_pending =
+                if records.is_none() && scope_view.presence == ScopePresence::Unscoped {
+                    scope::has_residual_cache(common, run_id, scope_view.state_root.as_deref())
+                } else {
+                    run_verify_dir_or_cache_exists(
+                        common,
+                        run_id,
+                        scope_view.state_root.as_deref(),
+                        records,
+                    )
+                };
             if verify_pending {
                 pending.push("verify_dir".to_owned());
             }
@@ -954,7 +971,9 @@ fn run_cleanup_ro(
                 }
             }
             if force_all {
-                if scope_view.scope_exists && scope_view.leaves.is_empty() && !scope_view.is_grade_d
+                if scope_view.presence == ScopePresence::Active
+                    && scope_view.leaves.is_empty()
+                    && !scope_view.is_grade_d
                 {
                     pending.push("rmdir".to_owned());
                 }
@@ -1036,19 +1055,20 @@ fn run_cleanup_ro(
             if run_orphaned_dead_receipts_exist(common, run_id, &scope_view.leaves, records) {
                 pending.push("receipt".to_owned());
             }
-            if ((scope_view.scope_exists || scope_view.no_active_scope)
-                && !matches!(
-                    crate::store::RunDir::open(common, run_id)
-                        .and_then(|dir| dir.has_checked(scope::VERIFY_CLEANUP_MARKER)),
-                    Ok(false)
+            if (matches!(
+                scope_view.presence,
+                ScopePresence::Active | ScopePresence::NoActiveScope
+            ) && !matches!(
+                crate::store::RunDir::open(common, run_id)
+                    .and_then(|dir| dir.has_checked(scope::VERIFY_CLEANUP_MARKER)),
+                Ok(false)
+            )) || (scope_view.presence == ScopePresence::NoActiveScope
+                && run_verify_dir_or_cache_exists(
+                    common,
+                    run_id,
+                    scope_view.state_root.as_deref(),
+                    records,
                 ))
-                || (scope_view.no_active_scope
-                    && run_verify_dir_or_cache_exists(
-                        common,
-                        run_id,
-                        scope_view.state_root.as_deref(),
-                        records,
-                    ))
             {
                 pending.push("verify_dir".to_owned());
             }
@@ -2503,11 +2523,9 @@ mod tests {
                 supervisor_alive: true,
                 owner_alive: true,
             }],
-            scope_exists: true,
-            no_active_scope: false,
+            presence: ScopePresence::Active,
             scope_error: false,
             membership_complete: true,
-            unscoped: false,
             has_members: true,
             state_root: None,
             grade: None,
@@ -3259,10 +3277,8 @@ mod tests {
                 owner_alive: true,
                 membership_complete: true,
             }],
-            scope_exists: true,
-            no_active_scope: false,
+            presence: ScopePresence::Active,
             scope_error: false,
-            unscoped: false,
             has_members: true,
             membership_complete: true,
             is_grade_d: false,
@@ -3299,11 +3315,9 @@ mod tests {
         let scope_view = RunScopeView {
             frozen: false,
             leaves: Vec::new(),
-            scope_exists: false,
-            no_active_scope: true,
+            presence: ScopePresence::NoActiveScope,
             scope_error: false,
             membership_complete: true,
-            unscoped: false,
             has_members: false,
             state_root: Some(state.clone()),
             grade: None,
