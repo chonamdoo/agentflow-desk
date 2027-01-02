@@ -24,6 +24,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { ago } from "@/lib/format";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { isAfInboxItem, isBudgetAlert } from "@/lib/inbox";
+import { formatVisibleApprovalText } from "@/lib/invisible-chars";
 import { platform } from "@/lib/platform";
 import { useProject, useTranscript } from "@/lib/queries";
 import {
@@ -53,8 +54,14 @@ function planBefore(transcript: TranscriptState, itemId: string): string | undef
 function MirroredFallback({ item }: { item: InboxItem }) {
   return (
     <div className="rounded-[var(--r-xl)] bg-[var(--card)] px-4 py-3 shadow-[var(--lift-1)]">
-      <h3 className="text-[length:var(--t-body)] font-medium text-[var(--fg)]">{item.title}</h3>
-      {item.body && <p className="mt-1 text-[length:var(--t-ui)] text-[var(--fg3)]">{item.body}</p>}
+      <h3 className="text-[length:var(--t-body)] font-medium text-[var(--fg)]">
+        {formatVisibleApprovalText(item.title)}
+      </h3>
+      {item.body && (
+        <p className="mt-1 whitespace-pre-wrap break-words text-[length:var(--t-ui)] text-[var(--fg3)]">
+          {formatVisibleApprovalText(item.body)}
+        </p>
+      )}
     </div>
   );
 }
@@ -476,7 +483,7 @@ export function InboxEntry({
           )}
         >
           <h3 className="text-[length:var(--t-body)] font-semibold tracking-tight text-foreground">
-            {item.title}
+            {formatVisibleApprovalText(item.title)}
           </h3>
           {verifiedRows.length > 0 && (
             <AuthoritySummary heading={t("inbox.verifiedMetadata")} items={verifiedRows} />
@@ -484,16 +491,18 @@ export function InboxEntry({
           {item.body &&
             (item.kind === "setup_change" ? (
               <div className="rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-3 py-2 text-[length:var(--t-ui)]">
-                <Markdown>{item.body}</Markdown>
+                <Markdown>{formatVisibleApprovalText(item.body)}</Markdown>
               </div>
             ) : item.kind === "message" && !isBudgetAlert(item) && !isFactoryNotice(item) ? (
               <div className="bot-prose" data-slot="bot-prose" data-authority="untrusted-bot-text">
                 <span className="bh">{t("inbox.agentReportUnverified")}</span>
-                <p className="m-0 whitespace-pre-wrap break-words">{item.body}</p>
+                <p className="m-0 whitespace-pre-wrap break-words">
+                  {formatVisibleApprovalText(item.body)}
+                </p>
               </div>
             ) : (
               <p className="whitespace-pre-wrap break-words text-[length:var(--t-ui)] leading-relaxed text-muted-foreground">
-                {item.body}
+                {formatVisibleApprovalText(item.body)}
               </p>
             ))}
           {item.kind === "pr_review" && !resolved && <PrReviewStatus item={item} />}

@@ -5,6 +5,7 @@ import {
 } from "@codeden/contracts";
 import { useState } from "react";
 import { useI18n } from "@/lib/i18n";
+import { formatVisibleApprovalText } from "@/lib/invisible-chars";
 import { useConnectionStore } from "@/stores/connection";
 import { ApprovalSendPreviewCard } from "./approval-send-preview-card";
 import { BotAvatar, type BotCharacterState } from "./bot-character";
@@ -108,7 +109,7 @@ export function formatActionDescriptorSummary(descriptor: DeskActionDescriptor):
   if (descriptor.wallKind) {
     parts.push(`검사: ${descriptor.wallKind}`);
   }
-  return parts.join(" · ");
+  return formatVisibleApprovalText(parts.join(" · "));
 }
 
 export function isStoppedRunCard(card: BotCardItem): boolean {
@@ -260,7 +261,8 @@ export function BotCardView({
               {t("bots.skillScript.title")}
             </h3>
             <p className="mt-[var(--s0_5u)] break-words text-[length:var(--t-2xs)] leading-[var(--lh-2xs)] text-muted-foreground">
-              {card.botName} · {skillScript.skillName}
+              {formatVisibleApprovalText(card.botName)} ·{" "}
+              {formatVisibleApprovalText(skillScript.skillName)}
             </p>
           </div>
           <ToneBadge tone={meta.tone} glyph={meta.glyph}>
@@ -285,7 +287,7 @@ export function BotCardView({
                 className="flex items-start justify-between gap-[var(--s2u)] text-[length:var(--t-ui)] leading-[var(--lh-ui)]"
               >
                 <span className="min-w-0 flex-1 break-all font-mono text-foreground">
-                  {file.relPath}
+                  {formatVisibleApprovalText(file.relPath)}
                 </span>
                 <span className="shrink-0 font-mono text-[length:var(--t-2xs)] text-muted-foreground tabular-nums">
                   {formatScriptFileSize(file.bytes)}
@@ -391,7 +393,7 @@ export function BotCardView({
         />
         <div className="min-w-0 flex-1">
           <div className="truncate text-[length:var(--t-ui)] leading-[var(--lh-2xs)] font-semibold text-foreground">
-            {card.botName}
+            {formatVisibleApprovalText(card.botName)}
           </div>
           <div className="truncate font-mono text-[length:var(--t-2xs)] leading-[var(--lh-2xs)] text-muted-foreground">
             {card.approvalId} · {card.runId}
@@ -425,12 +427,14 @@ export function BotCardView({
         <dl className="kv text-[length:var(--t-2xs)] leading-[var(--lh-2xs)]">
           <dt className="font-semibold text-muted-foreground">작업</dt>
           <dd className="font-mono break-all text-foreground">
-            {card.descriptor.tool}{" "}
-            <span className="text-muted-foreground">({card.descriptor.actionClass})</span>
+            {formatVisibleApprovalText(card.descriptor.tool)}{" "}
+            <span className="text-muted-foreground">
+              ({formatVisibleApprovalText(card.descriptor.actionClass)})
+            </span>
           </dd>
           <dt className="font-semibold text-muted-foreground">대상</dt>
           <dd className="font-mono break-all text-foreground">
-            {card.descriptor.target}
+            {formatVisibleApprovalText(card.descriptor.target)}
             {card.descriptor.recipientCount !== undefined
               ? ` · ${card.descriptor.recipientCount}명`
               : ""}
@@ -438,21 +442,25 @@ export function BotCardView({
           {card.descriptor.amountLabel ? (
             <>
               <dt className="font-semibold text-muted-foreground">금액</dt>
-              <dd className="font-mono break-all text-foreground">{card.descriptor.amountLabel}</dd>
+              <dd className="font-mono break-all text-foreground">
+                {formatVisibleApprovalText(card.descriptor.amountLabel)}
+              </dd>
             </>
           ) : null}
           {card.descriptor.artifactFilename ? (
             <>
               <dt className="font-semibold text-muted-foreground">산출물</dt>
               <dd className="font-mono break-all text-foreground">
-                {card.descriptor.artifactFilename}
+                {formatVisibleApprovalText(card.descriptor.artifactFilename)}
               </dd>
             </>
           ) : null}
           {card.descriptor.wallKind ? (
             <>
               <dt className="font-semibold text-muted-foreground">확인 단계</dt>
-              <dd className="font-mono break-all text-foreground">{card.descriptor.wallKind}</dd>
+              <dd className="font-mono break-all text-foreground">
+                {formatVisibleApprovalText(card.descriptor.wallKind)}
+              </dd>
             </>
           ) : null}
         </dl>
@@ -488,7 +496,7 @@ export function BotCardView({
           <span className="mb-1.5 block font-sans text-[length:var(--t-2xs)] leading-[var(--lh-2xs)] font-bold tracking-[0.1em] text-muted-foreground/80 uppercase">
             봇이 쓴 글 (참고용, 판정 입력 아님)
           </span>
-          {sanitizeBotSummaryDisplay(card.botExplanation)}
+          {formatVisibleApprovalText(sanitizeBotSummaryDisplay(card.botExplanation))}
         </div>
       ) : null}
 
@@ -530,7 +538,7 @@ export function BotCardView({
                     checked={checked}
                     onChange={() => setSelectedOption(opt)}
                   />
-                  <span>{opt}</span>
+                  <span>{formatVisibleApprovalText(opt)}</span>
                 </label>
               );
             });

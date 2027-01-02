@@ -25,6 +25,7 @@ import { Button } from "@/components/ui/button";
 import type { KeyValueItem } from "@/components/ui/card";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
+import { formatVisibleApprovalText } from "@/lib/invisible-chars";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import {
   extractAttachRetryTarget,
@@ -222,7 +223,7 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
       <div className="flex flex-wrap items-center gap-2">
         <Badge tone={tone}>{kindName}</Badge>
         <h3 className="min-w-0 flex-1 text-sm font-semibold text-[var(--fg,var(--foreground))]">
-          {item.title}
+          {formatVisibleApprovalText(item.title)}
         </h3>
         <span
           data-testid="af-readonly-badge"
@@ -245,7 +246,7 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
                 className="chip"
                 style={{ "--tone": "var(--refusal)" } as React.CSSProperties}
               >
-                {file}
+                {formatVisibleApprovalText(file)}
               </span>
             ))}
           </div>
@@ -255,7 +256,9 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
       {item.body && (
         <div className="bot-prose" data-slot="bot-prose" data-authority="untrusted-bot-text">
           <span className="bh">{t("inbox.afBotText")}</span>
-          <p className="m-0 whitespace-pre-wrap break-words">{item.body}</p>
+          <p className="m-0 whitespace-pre-wrap break-words">
+            {formatVisibleApprovalText(item.body)}
+          </p>
         </div>
       )}
 

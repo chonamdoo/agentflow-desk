@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
+import { formatVisibleApprovalText } from "@/lib/invisible-chars";
 import { createOfflineApiError, isClientDisconnected } from "@/lib/offline-guard";
 import { snapshotKey } from "@/lib/queries";
 import { matchesCombo } from "@/lib/shortcuts";
@@ -133,7 +134,7 @@ export function PlanApprovalCard({
         )}
         {compact && plan && (
           <div className="max-h-48 shrink-0 overflow-y-auto rounded-lg bg-[var(--sunk,var(--surface))] px-3 py-2 scroll-thin">
-            <Markdown>{plan}</Markdown>
+            <Markdown>{formatVisibleApprovalText(plan)}</Markdown>
           </div>
         )}
         {feedback !== null && (

@@ -37,6 +37,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
 import { type MessageKey, useI18n } from "@/lib/i18n";
+import { countInvisibleControlChars, formatVisibleApprovalText } from "@/lib/invisible-chars";
 import { snapshotKey } from "@/lib/queries";
 import { isUnknownTool } from "@/lib/tool-approvals";
 import { cn } from "@/lib/utils";
@@ -331,7 +332,7 @@ function ActionApprovalCard({
                 : "text-[var(--fg3,var(--muted-foreground))]",
           )}
         />
-        <span className="min-w-0 truncate">{item.title}</span>
+        <span className="min-w-0 truncate">{formatVisibleApprovalText(item.title)}</span>
         <span className="ml-auto shrink-0 text-2xs">
           {item.decision === "allow_once"
             ? t("approval.approvedOnce")
@@ -354,6 +355,29 @@ function ActionApprovalCard({
   const blockedReason = writeBlockedReason ?? effectiveBlockedReason;
   const approveDisabled = busy || Boolean(blockedReason);
   const denyDisabled = busy || Boolean(writeBlockedReason);
+  const visibleTitle = formatVisibleApprovalText(item.title);
+  const visibleOriginalRequest = evidence.originalRequest
+    ? formatVisibleApprovalText(evidence.originalRequest)
+    : null;
+  const visibleReason = item.reason ? formatVisibleApprovalText(item.reason) : null;
+  const visibleCommand = item.command ? formatVisibleApprovalText(item.command) : null;
+  const visibleUrl = item.url ? formatVisibleApprovalText(item.url) : null;
+  const visibleCwd = item.cwd ? formatVisibleApprovalText(item.cwd) : null;
+  const visibleToolName = formatVisibleApprovalText(item.toolName ?? item.title);
+  const invisibleCharCount = countInvisibleControlChars([
+    item.title,
+    evidence.originalRequest,
+    item.reason,
+    item.command,
+    item.url,
+    item.cwd,
+    item.toolName,
+    toolArgs.kind === "present" ? toolArgs.formattedJson : null,
+    ...evidence.files.flatMap((file) => [
+      file.path,
+      ...file.changes.flatMap((c) => [c.before, c.after, c.diff]),
+    ]),
+  ]);
 
   return (
     <AskCardSurface
@@ -381,15 +405,29 @@ function ActionApprovalCard({
 
       <div className="flex min-w-0 flex-col gap-[var(--s3u)] px-[var(--s3_5u)] py-[var(--s3_5u)] wrap-break-word">
         <p className="text-[length:var(--t-body)] font-medium text-[var(--fg,var(--foreground))]">
-          {item.title}
+          {visibleTitle}
         </p>
 
-        {evidence.originalRequest || evidence.executor || evidence.projectName ? (
+        {invisibleCharCount > 0 ? (
+          <div
+            role="alert"
+            data-testid="approval-invisible-chars-warning"
+            className="flex items-start gap-[var(--s2u)] rounded-lg bg-[color-mix(in_oklch,var(--failed)_12%,transparent)] px-[var(--s3u)] py-[var(--s2u)] text-2xs text-[var(--fg,var(--foreground))]"
+          >
+            <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-[var(--failed)]" />
+            <span>
+              숨은 방향·제어 문자 {invisibleCharCount}개를 &lt;U+XXXX&gt;로 표시했어요. 실행되는
+              원문과 보이는 순서를 꼭 확인하세요.
+            </span>
+          </div>
+        ) : null}
+
+        {visibleOriginalRequest || evidence.executor || evidence.projectName ? (
           <dl
             data-testid="approval-provenance-meta"
             className="grid min-w-0 grid-cols-1 gap-[var(--s1_5u)] rounded-lg bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] text-2xs text-[var(--fg2,var(--foreground))]"
           >
-            {evidence.originalRequest ? (
+            {visibleOriginalRequest ? (
               <div className="flex flex-wrap gap-[var(--s1_5u)]">
                 <dt className="font-semibold text-[var(--fg3,var(--muted-foreground))]">
                   원래 요청
@@ -398,7 +436,7 @@ function ActionApprovalCard({
                   data-testid="approval-original-request"
                   className="scroll-thin max-h-24 min-w-0 overflow-auto whitespace-pre-wrap break-words"
                 >
-                  {evidence.originalRequest}
+                  {visibleOriginalRequest}
                 </dd>
               </div>
             ) : null}
@@ -427,9 +465,9 @@ function ActionApprovalCard({
           </dl>
         ) : null}
 
-        {item.reason && !compact ? (
+        {visibleReason && !compact ? (
           <p className="text-[length:var(--t-ui)] leading-relaxed text-[var(--fg3,var(--muted-foreground))]">
-            {item.reason}
+            {visibleReason}
           </p>
         ) : null}
 
@@ -443,23 +481,26 @@ function ActionApprovalCard({
           </div>
         ) : null}
 
-        {item.command ? (
-          <pre className="shrink-0 overflow-x-auto rounded-lg bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] font-mono text-2xs text-[var(--fg,var(--foreground))]/90 scroll-thin">
+        {visibleCommand ? (
+          <pre
+            data-testid="approval-command"
+            className="shrink-0 overflow-x-auto rounded-lg bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] font-mono text-2xs text-[var(--fg,var(--foreground))]/90 scroll-thin"
+          >
             <span className="text-[var(--fg4,var(--muted-foreground))] select-none">$ </span>
-            {item.command}
+            {visibleCommand}
           </pre>
         ) : null}
 
         {evidence.files.length > 0 ? <ApprovalFileEvidenceList files={evidence.files} /> : null}
 
-        {item.url ? (
+        {item.url && visibleUrl ? (
           <a
             href={item.url}
             target="_blank"
             rel="noopener noreferrer"
             className="block truncate font-mono text-2xs text-[var(--human)] underline-offset-2 hover:underline"
           >
-            {item.url}
+            {visibleUrl}
           </a>
         ) : null}
 
@@ -473,13 +514,13 @@ function ActionApprovalCard({
           t={t}
         />
 
-        {item.cwd ? (
+        {visibleCwd ? (
           <div
             data-testid="approval-cwd"
             className="min-w-0 max-w-full break-all font-mono text-3xs text-muted-foreground/80"
           >
             <span className="font-sans font-semibold">{t("approval.cwdLabel")}: </span>
-            {item.cwd}
+            {visibleCwd}
           </div>
         ) : null}
 
@@ -597,18 +638,29 @@ function ActionApprovalCard({
             </DialogDescription>
           </DialogHeader>
           <div className="min-w-0 max-w-full space-y-[var(--s2u)] overflow-hidden">
+            {invisibleCharCount > 0 ? (
+              <div
+                role="alert"
+                className="flex items-start gap-[var(--s2u)] rounded-lg bg-[color-mix(in_oklch,var(--failed)_12%,transparent)] px-[var(--s3u)] py-[var(--s2u)] text-2xs text-[var(--fg,var(--foreground))]"
+              >
+                <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-[var(--failed)]" />
+                <span>
+                  숨은 방향·제어 문자 {invisibleCharCount}개를 &lt;U+XXXX&gt;로 표시했어요.
+                </span>
+              </div>
+            ) : null}
             <div className="min-w-0 break-all text-2xs">
               <span className="font-semibold text-[var(--fg3,var(--muted-foreground))]">
                 {t("approval.toolLabel")}:{" "}
               </span>
               <code data-testid="approval-confirm-tool-name" className="font-mono">
-                {item.toolName ?? item.title}
+                {visibleToolName}
               </code>
             </div>
-            {toolArgs.kind === "not_applicable" && item.command ? (
+            {toolArgs.kind === "not_applicable" && visibleCommand ? (
               <pre className="max-h-40 min-w-0 max-w-full overflow-auto whitespace-pre-wrap break-all rounded-lg bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] font-mono text-2xs text-[var(--fg,var(--foreground))]/90 scroll-thin">
                 <span className="text-[var(--fg4,var(--muted-foreground))] select-none">$ </span>
-                {item.command}
+                {visibleCommand}
               </pre>
             ) : null}
             {evidence.files.length > 0 ? (
@@ -628,10 +680,10 @@ function ActionApprovalCard({
               onOpenDetail={onOpenDetail}
               t={t}
             />
-            {item.cwd ? (
+            {visibleCwd ? (
               <div className="min-w-0 max-w-full break-all font-mono text-3xs text-muted-foreground/80">
                 <span className="font-sans font-semibold">{t("approval.cwdLabel")}: </span>
-                {item.cwd}
+                {visibleCwd}
               </div>
             ) : null}
           </div>
@@ -860,24 +912,24 @@ function ToolApprovalArguments({
           {args.summary.map((entry) => (
             <div key={entry.key} className="flex min-w-0 flex-wrap gap-x-[var(--s1_5u)]">
               <dt className="shrink-0 font-mono font-semibold text-[var(--fg3,var(--muted-foreground))]">
-                {entry.key}:
+                {formatVisibleApprovalText(entry.key)}:
               </dt>
               <dd className="min-w-0 break-all font-mono text-[var(--fg,var(--foreground))]/90">
-                {entry.value}
+                {formatVisibleApprovalText(entry.value)}
               </dd>
             </div>
           ))}
         </dl>
       ) : args.collapsible ? (
         <pre className="min-w-0 max-w-full overflow-x-auto whitespace-pre-wrap break-all rounded-lg bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] font-mono text-2xs text-[var(--fg,var(--foreground))]/90 scroll-thin">
-          {args.previewText}…
+          {formatVisibleApprovalText(args.previewText)}…
         </pre>
       ) : null}
       {args.collapsible && !expanded && args.hidden !== "" ? (
         <p data-testid="approval-args-hidden-notice" className="text-2xs text-[var(--needs)]">
           {args.hidden === null
             ? t("approval.argsCut")
-            : t("approval.argsHidden", { names: args.hidden })}
+            : t("approval.argsHidden", { names: formatVisibleApprovalText(args.hidden) })}
         </p>
       ) : null}
       {args.collapsible ? (
@@ -886,12 +938,12 @@ function ToolApprovalArguments({
             {t("approval.argsShowAll")}
           </summary>
           <pre className="mt-[var(--s1u)] max-h-40 min-w-0 max-w-full overflow-auto whitespace-pre-wrap break-all rounded-lg bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] font-mono text-2xs text-[var(--fg,var(--foreground))]/90 scroll-thin">
-            {args.formattedJson}
+            {formatVisibleApprovalText(args.formattedJson)}
           </pre>
         </details>
       ) : (
         <pre className="max-h-40 min-w-0 max-w-full overflow-auto whitespace-pre-wrap break-all rounded-lg bg-[var(--sunk,var(--surface))] px-[var(--s3u)] py-[var(--s2u)] font-mono text-2xs text-[var(--fg,var(--foreground))]/90 scroll-thin">
-          {args.formattedJson}
+          {formatVisibleApprovalText(args.formattedJson)}
         </pre>
       )}
     </div>

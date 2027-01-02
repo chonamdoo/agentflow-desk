@@ -13,6 +13,7 @@ import {
   readToolFileChanges,
   type ToolFileChanges,
 } from "@/lib/approval-tool-changes";
+import { formatVisibleApprovalText } from "@/lib/invisible-chars";
 import { isUnknownTool } from "@/lib/tool-approvals";
 
 export type ApprovalLifecyclePhase =
@@ -408,12 +409,15 @@ function FileChangeView({
       ) : null}
       {notice ? <p data-testid="approval-cell-notice">{notice}</p> : null}
       {change.before ? (
-        <ChangeExcerpt label={removed ? "지워질 글" : "변경 전 원문"} text={change.before} />
+        <ChangeExcerpt
+          label={removed ? "지워질 글" : "변경 전 원문"}
+          text={formatVisibleApprovalText(change.before)}
+        />
       ) : null}
       {change.after ? (
         <ChangeExcerpt
           label={change.outcome === "blank" ? "변경 후 원문 (공백만 남음)" : "변경 후 원문"}
-          text={change.after}
+          text={formatVisibleApprovalText(change.after)}
         />
       ) : null}
       {change.outcome === "empty" ? (
@@ -429,11 +433,17 @@ function FileChangeView({
       {change.given?.map((argument) => (
         <ChangeExcerpt
           key={argument.name}
-          label={argument.text === "" ? `${argument.name} (비어 있음)` : argument.name}
-          text={argument.text}
+          label={
+            argument.text === ""
+              ? `${formatVisibleApprovalText(argument.name)} (비어 있음)`
+              : formatVisibleApprovalText(argument.name)
+          }
+          text={formatVisibleApprovalText(argument.text)}
         />
       ))}
-      {change.diff ? <ChangeExcerpt label="확인된 변경 diff" text={change.diff} /> : null}
+      {change.diff ? (
+        <ChangeExcerpt label="확인된 변경 diff" text={formatVisibleApprovalText(change.diff)} />
+      ) : null}
     </div>
   );
 }
@@ -478,7 +488,9 @@ export function ApprovalFileEvidenceList({
               className="flex w-full items-center gap-[var(--s2u)] px-[var(--s3u)] py-[var(--s2u)] text-left text-xs text-[var(--fg,var(--foreground))] hover:bg-[var(--s2,var(--accent))]/50 focus-visible:outline-2 focus-visible:outline-offset-[calc(-1*var(--border-thick))] focus-visible:outline-[var(--ring)]"
             >
               <FileText className="size-3.5 shrink-0 text-[var(--fg3,var(--muted-foreground))]" />
-              <span className="min-w-0 flex-1 break-all font-mono text-2xs">{file.path}</span>
+              <span className="min-w-0 flex-1 break-all font-mono text-2xs">
+                {formatVisibleApprovalText(file.path)}
+              </span>
               <span
                 data-testid={`approval-file-chevron-${file.path}`}
                 className="mr-[var(--s3u)] shrink-0 text-[var(--fg3,var(--muted-foreground))]"

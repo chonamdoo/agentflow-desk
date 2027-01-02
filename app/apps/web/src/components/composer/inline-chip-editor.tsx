@@ -224,11 +224,7 @@ function readSegmentsFromDom(root: HTMLElement): ComposerSegment[] {
   return segments;
 }
 
-function domPointToBoundary(
-  root: HTMLElement,
-  targetNode: Node,
-  targetOffset: number,
-): number {
+function domPointToBoundary(root: HTMLElement, targetNode: Node, targetOffset: number): number {
   let cursor = 0;
   let lastWasNewline = false;
   let found: number | null = null;
@@ -293,10 +289,7 @@ function domPointToBoundary(
   return found ?? cursor;
 }
 
-function boundaryToDomPoint(
-  root: HTMLElement,
-  boundary: number,
-): { node: Node; offset: number } {
+function boundaryToDomPoint(root: HTMLElement, boundary: number): { node: Node; offset: number } {
   let cursor = 0;
   let lastWasNewline = false;
   let resolved: { node: Node; offset: number } | null = null;
@@ -377,7 +370,10 @@ function readSelectionFromDom(
     const end = docLength(segments);
     return { anchor: end, focus: end };
   }
-  const anchor = clampBoundary(segments, domPointToBoundary(root, sel.anchorNode, sel.anchorOffset));
+  const anchor = clampBoundary(
+    segments,
+    domPointToBoundary(root, sel.anchorNode, sel.anchorOffset),
+  );
   const focus = clampBoundary(segments, domPointToBoundary(root, sel.focusNode, sel.focusOffset));
   return { anchor, focus };
 }
@@ -433,7 +429,12 @@ function resolveDropCaretFromPoint(
   const chipElements = Array.from(root.querySelectorAll<HTMLElement>("[data-composer-chip]"));
   for (const chipEl of chipElements) {
     const r = chipEl.getBoundingClientRect();
-    if (clientY >= r.top - 4 && clientY <= r.bottom + 4 && clientX >= r.left && clientX <= r.right) {
+    if (
+      clientY >= r.top - 4 &&
+      clientY <= r.bottom + 4 &&
+      clientX >= r.left &&
+      clientX <= r.right
+    ) {
       const rawBoundary = domPointToBoundary(root, chipEl, 0);
       const midX = r.left + r.width / 2;
       boundary = clientX < midX ? rawBoundary : rawBoundary + 1;
@@ -511,8 +512,8 @@ function resolveDropCaretFromPoint(
                 height: r.height || lineHeight,
               });
             }
-          } catch {
-            continue;
+          } catch (err) {
+            console.debug("[inline-chip-editor] caret measurement skipped", err);
           }
         }
         cursor += text.length;
@@ -605,16 +606,17 @@ function segmentsSignature(
 ): string {
   const ranks = imageRankMap(attachments);
   return segments
-    .map((seg) =>
-      seg.kind === "text" ? `T:${seg.text}` : `C:${seg.id}#${ranks.get(seg.id) ?? 0}`,
-    )
+    .map((seg) => (seg.kind === "text" ? `T:${seg.text}` : `C:${seg.id}#${ranks.get(seg.id) ?? 0}`))
     .join("|");
 }
 
 function lineBreakInput(event: InputEvent): string | null {
   if (event.inputType === "insertParagraph" || event.inputType === "insertLineBreak") return "\n";
-  if (event.inputType === "insertText" && event.data && /[\r\n]/.test(event.data)) {
-    return event.data.replace(/\r\n?/g, "\n");
+  if (event.inputType === "insertText" || event.inputType === "insertReplacementText") {
+    const payload = event.data ?? event.dataTransfer?.getData("text/plain") ?? null;
+    if (payload && /[\r\n]/.test(payload)) {
+      return payload.replace(/\r\n?/g, "\n");
+    }
   }
   return null;
 }
@@ -652,6 +654,8 @@ export function ComposerInlineEditor({
   const justEndedCompositionRef = useRef(false);
   const pendingSelectionRef = useRef<ComposerSelection | null>(null);
   const lastDomSigRef = useRef<string | null>(null);
+  const latestDocRef = useRef<ComposerDocument>(doc);
+  latestDocRef.current = doc;
   const [dropCaret, setDropCaret] = useState<DropCaretPosition | null>(null);
 
   const bindRef = useCallback(
@@ -678,8 +682,7 @@ export function ComposerInlineEditor({
     if (!root) return;
     if (composingRef.current && !disabled && !readOnly) return;
     const domMatches =
-      lastDomSigRef.current === docSig &&
-      isDomCanonical(root, doc.segments, doc.attachments, lang);
+      lastDomSigRef.current === docSig && isDomCanonical(root, doc.segments, doc.attachments, lang);
     if (!domMatches) {
       renderSegmentsIntoRoot(root, doc.segments, doc.attachments, lang);
       lastDomSigRef.current = docSig;
@@ -710,6 +713,7 @@ export function ComposerInlineEditor({
 
   const emitDoc = useCallback(
     (next: ComposerDocument, recordHistory: boolean) => {
+      latestDocRef.current = next;
       pendingSelectionRef.current = next.selection;
       onDocChange(next, recordHistory);
       onSelectionChange?.(next.selection);
@@ -726,28 +730,53 @@ export function ComposerInlineEditor({
       if (!event.cancelable || event.defaultPrevented || event.isComposing || composingRef.current)
         return;
       event.preventDefault();
-      const { anchor, focus } = readSelectionFromDom(root, doc.segments);
-      emitDoc(replaceRangeAtomic(doc, anchor, focus, text), true);
+      const baseDoc = latestDocRef.current;
+      const domSegments = readSegmentsFromDom(root);
+      const ranks = imageRankMap(baseDoc.attachments);
+      const presentChipIds = new Set<string>();
+      for (const seg of domSegments) {
+        if (seg.kind === "chip") presentChipIds.add(seg.id);
+      }
+      const prevChipIds = new Set<string>();
+      for (const seg of baseDoc.segments) {
+        if (seg.kind === "chip") prevChipIds.add(seg.id);
+      }
+      const liveAttachments = baseDoc.attachments.filter((att) => {
+        if (!ranks.has(att.id) || !prevChipIds.has(att.id)) return true;
+        return presentChipIds.has(att.id);
+      });
+      const sel = readSelectionFromDom(root, domSegments);
+      const liveDoc: ComposerDocument = {
+        segments: domSegments,
+        attachments: liveAttachments,
+        selection: sel,
+      };
+      const nextDoc = replaceRangeAtomic(liveDoc, sel.anchor, sel.focus, text);
+      renderSegmentsIntoRoot(root, nextDoc.segments, nextDoc.attachments, lang);
+      setDomSelection(root, nextDoc.selection);
+      lastDomSigRef.current = segmentsSignature(nextDoc.segments, nextDoc.attachments);
+      emitDoc(nextDoc, true);
     };
     root.addEventListener("beforeinput", insertLines);
     return () => root.removeEventListener("beforeinput", insertLines);
-  }, [disabled, doc, emitDoc, readOnly]);
+  }, [disabled, emitDoc, lang, readOnly]);
 
   const syncFromDom = useCallback(
     (recordHistory: boolean) => {
       const root = internalRef.current;
       if (!root) return;
-      const ranks = imageRankMap(doc.attachments);
+      const baseDoc = latestDocRef.current;
+      const ranks = imageRankMap(baseDoc.attachments);
       const domSegments = readSegmentsFromDom(root);
       const presentChipIds = new Set<string>();
       for (const seg of domSegments) {
         if (seg.kind === "chip") presentChipIds.add(seg.id);
       }
       const prevChipIds = new Set<string>();
-      for (const seg of doc.segments) {
+      for (const seg of baseDoc.segments) {
         if (seg.kind === "chip") prevChipIds.add(seg.id);
       }
-      const nextAttachments = doc.attachments.filter((att) => {
+      const nextAttachments = baseDoc.attachments.filter((att) => {
         if (!ranks.has(att.id) || !prevChipIds.has(att.id)) return true;
         return presentChipIds.has(att.id);
       });
@@ -761,11 +790,13 @@ export function ComposerInlineEditor({
       lastDomSigRef.current = canonical
         ? segmentsSignature(nextDoc.segments, nextDoc.attachments)
         : null;
+      pendingSelectionRef.current = null;
+      latestDocRef.current = nextDoc;
       onOpenSuggestions?.();
       onDocChange(nextDoc, recordHistory);
       onSelectionChange?.(sel);
     },
-    [doc.attachments, doc.segments, lang, onDocChange, onOpenSuggestions, onSelectionChange],
+    [lang, onDocChange, onOpenSuggestions, onSelectionChange],
   );
 
   const handleInput = (event: FormEvent<HTMLDivElement>) => {
@@ -863,7 +894,9 @@ export function ComposerInlineEditor({
       const sel = readSelectionFromDom(root, doc.segments);
       const currentDoc: ComposerDocument = { ...doc, selection: sel };
       const next =
-        event.key === "Backspace" ? deleteBackwardAtomic(currentDoc) : deleteForwardAtomic(currentDoc);
+        event.key === "Backspace"
+          ? deleteBackwardAtomic(currentDoc)
+          : deleteForwardAtomic(currentDoc);
       if (next.attachments.length !== doc.attachments.length) {
         event.preventDefault();
         emitDoc(next, true);
@@ -941,7 +974,13 @@ export function ComposerInlineEditor({
     const root = internalRef.current;
     const wrapper = wrapperRef.current;
     if (!root || !wrapper) return;
-    const pos = resolveDropCaretFromPoint(root, wrapper, event.clientX, event.clientY, doc.segments);
+    const pos = resolveDropCaretFromPoint(
+      root,
+      wrapper,
+      event.clientX,
+      event.clientY,
+      doc.segments,
+    );
     setDropCaret(pos);
   };
 

@@ -55,6 +55,7 @@ import {
   splitForDismiss,
   type UiInboxFilter,
 } from "@/lib/inbox";
+import { formatVisibleApprovalText } from "@/lib/invisible-chars";
 import { useProject, useSnapshot, useTranscript } from "@/lib/queries";
 import {
   fetchSessionToolApprovals,
@@ -376,7 +377,11 @@ function InboxInspector({
 
           <div className="bot-prose" data-slot="bot-prose" data-authority="untrusted-bot-text">
             <span className="bh">{t("inbox.authorityBoundary")}</span>
-            <p className="m-0">{item.body?.trim() ? item.body : t("inbox.authorityBody")}</p>
+            <p className="m-0">
+              {typeof item.body === "string" && item.body.trim().length > 0
+                ? formatVisibleApprovalText(item.body)
+                : t("inbox.authorityBody")}
+            </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -692,7 +697,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
               <ArrowLeft className="size-5" aria-hidden="true" />
             </Button>
             <h1 className="min-w-0 flex-1 truncate pl-1 text-[length:var(--t-title)] font-semibold text-[var(--fg)]">
-              {selectedItem.title}
+              {formatVisibleApprovalText(selectedItem.title)}
             </h1>
           </>
         ) : (
