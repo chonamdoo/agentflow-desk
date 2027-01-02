@@ -401,7 +401,7 @@ pub async fn handle(
                     ));
                 }
                 if let Err(resp) = runtime_settings::validate_optional_host_body(&body, ctx) {
-                    return Some(*resp);
+                    return Some(resp);
                 }
                 if let Some(rejection) = reserved_account_id_rejection(&body, ctx) {
                     return Some(rejection);
@@ -1139,7 +1139,7 @@ pub async fn handle(
                         }
                         if let Err(resp) = runtime_settings::validate_optional_host_body(&body, ctx)
                         {
-                            return Some(*resp);
+                            return Some(resp);
                         }
                         if runtime_settings::account_has_running_turn(ctx.state, &id) {
                             return Some(json_error_opts(
@@ -5231,29 +5231,18 @@ fn find_duplicate_isolated_identity_in_probes(
     )
 }
 
-struct ProbeCommitContext<'a> {
-    candidate_is_isolated: bool,
-    acc_gen: i64,
-    authoritative_db_gen: bool,
-    prev_bound_sub: Option<&'a str>,
-    prev_bound_org: Option<&'a str>,
-}
-
 fn commit_probe_snapshot_checking_duplicate(
     data_dir: &Path,
     existing_accounts: &[Value],
     account_id: &str,
     provider_kind: &str,
-    options: ProbeCommitContext<'_>,
+    candidate_is_isolated: bool,
+    acc_gen: i64,
+    authoritative_db_gen: bool,
+    prev_bound_sub: Option<&str>,
+    prev_bound_org: Option<&str>,
     snap: &mut AccountProbeSnapshot,
 ) -> ProbeCommitResult {
-    let ProbeCommitContext {
-        candidate_is_isolated,
-        acc_gen,
-        authoritative_db_gen,
-        prev_bound_sub,
-        prev_bound_org,
-    } = options;
     let _guard = PROBE_CACHE_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
@@ -5404,13 +5393,11 @@ async fn persist_checked_probe_outcome_parts(
                     &all_accounts,
                     account_id,
                     provider_kind,
-                    ProbeCommitContext {
-                        candidate_is_isolated,
-                        acc_gen,
-                        authoritative_db_gen: true,
-                        prev_bound_sub: prev_bound_sub.as_deref(),
-                        prev_bound_org: prev_bound_org.as_deref(),
-                    },
+                    candidate_is_isolated,
+                    acc_gen,
+                    true,
+                    prev_bound_sub.as_deref(),
+                    prev_bound_org.as_deref(),
                     &mut snap,
                 ) {
                     ProbeCommitResult::Committed => {
@@ -9292,13 +9279,11 @@ exit 1
                 &existing_accounts,
                 "acc-1",
                 "claude",
-                super::ProbeCommitContext {
-                    candidate_is_isolated: true,
-                    acc_gen: 1,
-                    authoritative_db_gen: false,
-                    prev_bound_sub: None,
-                    prev_bound_org: None
-                },
+                true,
+                1,
+                false,
+                None,
+                None,
                 &mut first,
             ),
             super::ProbeCommitResult::Committed
@@ -9322,13 +9307,11 @@ exit 1
             &existing_accounts,
             "acc-2",
             "claude",
-            super::ProbeCommitContext {
-                candidate_is_isolated: true,
-                acc_gen: 1,
-                authoritative_db_gen: false,
-                prev_bound_sub: None,
-                prev_bound_org: None,
-            },
+            true,
+            1,
+            false,
+            None,
+            None,
             &mut duplicate,
         ) {
             super::ProbeCommitResult::Duplicate(dup) => dup,
@@ -9376,13 +9359,11 @@ exit 1
                 &existing_accounts,
                 "acc-2",
                 "claude",
-                super::ProbeCommitContext {
-                    candidate_is_isolated: true,
-                    acc_gen: 2,
-                    authoritative_db_gen: false,
-                    prev_bound_sub: None,
-                    prev_bound_org: None
-                },
+                true,
+                2,
+                false,
+                None,
+                None,
                 &mut other_org,
             ),
             super::ProbeCommitResult::Committed
@@ -9396,13 +9377,11 @@ exit 1
                 &existing_accounts,
                 "acc-2",
                 "claude",
-                super::ProbeCommitContext {
-                    candidate_is_isolated: true,
-                    acc_gen: 1,
-                    authoritative_db_gen: false,
-                    prev_bound_sub: None,
-                    prev_bound_org: None
-                },
+                true,
+                1,
+                false,
+                None,
+                None,
                 &mut stale_gen,
             ),
             super::ProbeCommitResult::SkippedStaleGeneration
@@ -9427,13 +9406,11 @@ exit 1
                 &existing_accounts,
                 "acc-3",
                 "codex",
-                super::ProbeCommitContext {
-                    candidate_is_isolated: true,
-                    acc_gen: 1,
-                    authoritative_db_gen: false,
-                    prev_bound_sub: None,
-                    prev_bound_org: None
-                },
+                true,
+                1,
+                false,
+                None,
+                None,
                 &mut other_provider,
             ),
             super::ProbeCommitResult::Committed
@@ -9445,13 +9422,11 @@ exit 1
                 &existing_accounts,
                 "acc-1",
                 "claude",
-                super::ProbeCommitContext {
-                    candidate_is_isolated: true,
-                    acc_gen: 1,
-                    authoritative_db_gen: false,
-                    prev_bound_sub: Some("owner@example.test"),
-                    prev_bound_org: Some("org-1")
-                },
+                true,
+                1,
+                false,
+                Some("owner@example.test"),
+                Some("org-1"),
                 &mut first,
             ),
             super::ProbeCommitResult::Committed
@@ -9483,13 +9458,11 @@ exit 1
                 &existing_accounts,
                 "acc-2",
                 "claude",
-                super::ProbeCommitContext {
-                    candidate_is_isolated: true,
-                    acc_gen: 3,
-                    authoritative_db_gen: true,
-                    prev_bound_sub: None,
-                    prev_bound_org: None
-                },
+                true,
+                3,
+                true,
+                None,
+                None,
                 &mut steal_during_transient,
             ),
             super::ProbeCommitResult::Duplicate(_)
@@ -9521,13 +9494,11 @@ exit 1
                 &existing_accounts,
                 "acc-2",
                 "claude",
-                super::ProbeCommitContext {
-                    candidate_is_isolated: true,
-                    acc_gen: 4,
-                    authoritative_db_gen: true,
-                    prev_bound_sub: None,
-                    prev_bound_org: None
-                },
+                true,
+                4,
+                true,
+                None,
+                None,
                 &mut sibling_after_downgrade,
             ),
             super::ProbeCommitResult::Committed
@@ -9553,13 +9524,11 @@ exit 1
                 &existing_accounts,
                 "acc-host-1",
                 "claude",
-                super::ProbeCommitContext {
-                    candidate_is_isolated: false,
-                    acc_gen: 1,
-                    authoritative_db_gen: false,
-                    prev_bound_sub: None,
-                    prev_bound_org: None
-                },
+                false,
+                1,
+                false,
+                None,
+                None,
                 &mut host_1,
             ),
             super::ProbeCommitResult::Committed
@@ -9570,13 +9539,11 @@ exit 1
                 &existing_accounts,
                 "acc-host-2",
                 "claude",
-                super::ProbeCommitContext {
-                    candidate_is_isolated: false,
-                    acc_gen: 1,
-                    authoritative_db_gen: false,
-                    prev_bound_sub: None,
-                    prev_bound_org: None
-                },
+                false,
+                1,
+                false,
+                None,
+                None,
                 &mut host_2,
             ),
             super::ProbeCommitResult::Committed

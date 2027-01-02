@@ -541,7 +541,7 @@ fn validate_command(
     provider: SupportedProvider,
     host_kind: &str,
     data_dir: &Path,
-) -> Result<(), Box<RuntimeValidationIssue>> {
+) -> Result<(), RuntimeValidationIssue> {
     if command != command.trim()
         || command.contains('\0')
         || command.chars().any(char::is_control)
@@ -549,67 +549,67 @@ fn validate_command(
             .chars()
             .any(|c| FORBIDDEN_COMMAND_CHARS.contains(&c))
     {
-        return Err(Box::new(RuntimeValidationIssue::new(
+        return Err(RuntimeValidationIssue::new(
             "command",
             "invalid_command",
             "실행 명령에 사용할 수 없는 문자가 포함되어 있습니다.",
-        )));
+        ));
     }
     if command.contains('\\') || command.chars().any(char::is_whitespace) {
-        return Err(Box::new(RuntimeValidationIssue::new(
+        return Err(RuntimeValidationIssue::new(
             "command",
             "invalid_command",
             "실행 명령은 공백 없는 파일 이름 또는 절대 경로여야 합니다.",
-        )));
+        ));
     }
     let allowed_binary = provider.descriptor().binary_name;
     if command.contains('/') {
         let path = Path::new(command);
         if !path.is_absolute() || has_disallowed_path_components(command) || command == "/" {
-            return Err(Box::new(RuntimeValidationIssue::new(
+            return Err(RuntimeValidationIssue::new(
                 "command",
                 "invalid_command",
                 "실행 명령 경로는 '..', '.' 없는 절대 경로여야 합니다.",
-            )));
+            ));
         }
         if host_kind == "cloud_vm" {
             let data_key = comparable_dir_key(data_dir);
             let cmd_key = comparable_dir_key(path);
             if cmd_key == data_key || !path_equals_or_under_folded(&cmd_key, &data_key) {
-                return Err(Box::new(RuntimeValidationIssue::new(
+                return Err(RuntimeValidationIssue::new(
                     "command",
                     "command_outside_data_dir",
                     "클라우드 실행 환경의 실행 명령 절대 경로는 서버 데이터 폴더 아래여야 합니다.",
-                )));
+                ));
             }
             if has_symlink_under(data_dir, path) {
-                return Err(Box::new(RuntimeValidationIssue::new(
+                return Err(RuntimeValidationIssue::new(
                     "command",
                     "command_symlink",
                     "클라우드 실행 환경의 실행 명령 경로에 심볼릭 링크를 사용할 수 없습니다.",
-                )));
+                ));
             }
             if path.exists() {
                 let Ok(canon_data) = fs::canonicalize(data_dir) else {
-                    return Err(Box::new(RuntimeValidationIssue::new(
+                    return Err(RuntimeValidationIssue::new(
                         "command",
                         "command_outside_data_dir",
                         "클라우드 실행 환경의 데이터 폴더 실제 위치를 확인할 수 없습니다.",
-                    )));
+                    ));
                 };
                 let Ok(canon_cmd) = fs::canonicalize(path) else {
-                    return Err(Box::new(RuntimeValidationIssue::new(
+                    return Err(RuntimeValidationIssue::new(
                         "command",
                         "command_outside_data_dir",
                         "클라우드 실행 환경의 실행 명령 실제 위치를 확인할 수 없습니다.",
-                    )));
+                    ));
                 };
                 if canon_cmd == canon_data || !canon_cmd.starts_with(&canon_data) {
-                    return Err(Box::new(RuntimeValidationIssue::new(
+                    return Err(RuntimeValidationIssue::new(
                         "command",
                         "command_outside_data_dir",
                         "클라우드 실행 환경의 실행 명령이 서버 데이터 폴더 밖을 가리킵니다.",
-                    )));
+                    ));
                 }
             }
             let base_name = path
@@ -617,31 +617,31 @@ fn validate_command(
                 .and_then(|n| n.to_str())
                 .unwrap_or_default();
             if base_name != allowed_binary {
-                return Err(Box::new(RuntimeValidationIssue::new(
+                return Err(RuntimeValidationIssue::new(
                     "command",
                     "invalid_command",
                     format!(
                         "클라우드 실행 환경에서는 기본 실행 파일 이름({allowed_binary})만 지정할 수 있습니다."
                     ),
-                )));
+                ));
             }
         }
     } else {
         if matches!(command, "." | "..") {
-            return Err(Box::new(RuntimeValidationIssue::new(
+            return Err(RuntimeValidationIssue::new(
                 "command",
                 "invalid_command",
                 "올바른 실행 파일 이름을 입력하세요.",
-            )));
+            ));
         }
         if host_kind == "cloud_vm" && command != allowed_binary {
-            return Err(Box::new(RuntimeValidationIssue::new(
+            return Err(RuntimeValidationIssue::new(
                 "command",
                 "invalid_command",
                 format!(
                     "클라우드 실행 환경에서는 기본 실행 파일 이름({allowed_binary})만 지정할 수 있습니다."
                 ),
-            )));
+            ));
         }
     }
     Ok(())
@@ -651,53 +651,53 @@ fn validate_config_dir(
     raw: &str,
     ctx: &RuntimeValidationContext<'_>,
     caps: &ProviderRuntimeCapabilities,
-) -> Result<PathBuf, Box<RuntimeValidationIssue>> {
+) -> Result<PathBuf, RuntimeValidationIssue> {
     if !caps.config_dir_supported {
-        return Err(Box::new(RuntimeValidationIssue::new(
+        return Err(RuntimeValidationIssue::new(
             "configDir",
             "config_dir_unsupported",
             "이 프로바이더는 별도 설정 폴더 지정을 지원하지 않습니다.",
-        )));
+        ));
     }
     if raw.is_empty() || raw != raw.trim() || raw.contains('\0') || raw.contains('\\') {
-        return Err(Box::new(RuntimeValidationIssue::new(
+        return Err(RuntimeValidationIssue::new(
             "configDir",
             "invalid_config_dir",
             "설정 폴더는 공백 패딩·백슬래시·NUL 없는 경로여야 합니다.",
-        )));
+        ));
     }
     if !raw.starts_with('/') && !raw.starts_with("~/") {
-        return Err(Box::new(RuntimeValidationIssue::new(
+        return Err(RuntimeValidationIssue::new(
             "configDir",
             "invalid_config_dir",
             "설정 폴더는 절대 경로(/) 또는 홈 경로(~/)로 시작해야 합니다.",
-        )));
+        ));
     }
     if raw == "/" || raw == "~/" || has_disallowed_path_components(raw) {
-        return Err(Box::new(RuntimeValidationIssue::new(
+        return Err(RuntimeValidationIssue::new(
             "configDir",
             "invalid_config_dir",
             "설정 폴더에 '.', '..' 또는 루트 경로는 사용할 수 없습니다.",
-        )));
+        ));
     }
     let resolved = expand_user_path(raw, ctx.home_dir);
     if ctx.host_kind == "cloud_vm" {
         let data_key = comparable_dir_key(ctx.data_dir);
         let cfg_key = comparable_dir_key(&resolved);
         if cfg_key == data_key || !path_equals_or_under_folded(&cfg_key, &data_key) {
-            return Err(Box::new(RuntimeValidationIssue::new(
+            return Err(RuntimeValidationIssue::new(
                 "configDir",
                 "config_dir_outside_data_dir",
                 "클라우드 실행 환경의 설정 폴더는 서버 데이터 폴더 아래여야 합니다.",
-            )));
+            ));
         }
     }
     if has_symlink_under(ctx.home_dir, &resolved) {
-        return Err(Box::new(RuntimeValidationIssue::new(
+        return Err(RuntimeValidationIssue::new(
             "configDir",
             "config_dir_symlink",
             "설정 폴더 경로에 심볼릭 링크를 사용할 수 없습니다.",
-        )));
+        ));
     }
     Ok(resolved)
 }
@@ -940,26 +940,22 @@ fn validate_single_profile_dir_syntax(
     raw: &str,
     account: &AccountDirSnapshot,
     ctx: &RuntimeValidationContext<'_>,
-) -> Result<PathBuf, Box<RuntimeValidationIssue>> {
+) -> Result<PathBuf, RuntimeValidationIssue> {
     if raw.is_empty() || raw != raw.trim() || raw.contains('\0') || raw.contains('\\') {
-        return Err(Box::new(
-            RuntimeValidationIssue::new(
-                "accountDirs",
-                "invalid_profile_dir",
-                "계정 폴더는 공백 패딩·백슬래시·NUL 없는 경로여야 합니다.",
-            )
-            .with_accounts(&account.id, Option::<&str>::None),
-        ));
+        return Err(RuntimeValidationIssue::new(
+            "accountDirs",
+            "invalid_profile_dir",
+            "계정 폴더는 공백 패딩·백슬래시·NUL 없는 경로여야 합니다.",
+        )
+        .with_accounts(&account.id, Option::<&str>::None));
     }
     if has_disallowed_path_components(raw) {
-        return Err(Box::new(
-            RuntimeValidationIssue::new(
-                "accountDirs",
-                "invalid_profile_dir",
-                "계정 폴더에 '.', '..' 경로 구성 요소를 사용할 수 없습니다.",
-            )
-            .with_accounts(&account.id, Option::<&str>::None),
-        ));
+        return Err(RuntimeValidationIssue::new(
+            "accountDirs",
+            "invalid_profile_dir",
+            "계정 폴더에 '.', '..' 경로 구성 요소를 사용할 수 없습니다.",
+        )
+        .with_accounts(&account.id, Option::<&str>::None));
     }
     let path = Path::new(raw);
     let data_key = comparable_dir_key(ctx.data_dir);
@@ -967,27 +963,23 @@ fn validate_single_profile_dir_syntax(
         let expanded = expand_user_path(raw, ctx.home_dir);
         let key = comparable_dir_key(&expanded);
         if key == data_key || !path_equals_or_under_folded(&key, &data_key) {
-            return Err(Box::new(
-                RuntimeValidationIssue::new(
-                    "accountDirs",
-                    "profile_dir_outside_data_dir",
-                    "계정 폴더는 서버 데이터 폴더 아래 경로여야 합니다.",
-                )
-                .with_accounts(&account.id, Option::<&str>::None),
-            ));
+            return Err(RuntimeValidationIssue::new(
+                "accountDirs",
+                "profile_dir_outside_data_dir",
+                "계정 폴더는 서버 데이터 폴더 아래 경로여야 합니다.",
+            )
+            .with_accounts(&account.id, Option::<&str>::None));
         }
         expanded
     } else if path.is_absolute() {
         let key = comparable_dir_key(path);
         if key == data_key || !path_equals_or_under_folded(&key, &data_key) {
-            return Err(Box::new(
-                RuntimeValidationIssue::new(
-                    "accountDirs",
-                    "profile_dir_outside_data_dir",
-                    "계정 폴더는 서버 데이터 폴더 아래 경로여야 합니다.",
-                )
-                .with_accounts(&account.id, Option::<&str>::None),
-            ));
+            return Err(RuntimeValidationIssue::new(
+                "accountDirs",
+                "profile_dir_outside_data_dir",
+                "계정 폴더는 서버 데이터 폴더 아래 경로여야 합니다.",
+            )
+            .with_accounts(&account.id, Option::<&str>::None));
         }
         path.to_path_buf()
     } else {
@@ -999,25 +991,21 @@ fn validate_single_profile_dir_syntax(
     });
     if ctx.host_kind == "cloud_vm" {
         let Some(rel_path) = rel else {
-            return Err(Box::new(
-                RuntimeValidationIssue::new(
-                    "accountDirs",
-                    "profile_dir_outside_data_dir",
-                    "클라우드 실행 환경의 계정 폴더는 data_dir/profiles/ 아래여야 합니다.",
-                )
-                .with_accounts(&account.id, Option::<&str>::None),
-            ));
+            return Err(RuntimeValidationIssue::new(
+                "accountDirs",
+                "profile_dir_outside_data_dir",
+                "클라우드 실행 환경의 계정 폴더는 data_dir/profiles/ 아래여야 합니다.",
+            )
+            .with_accounts(&account.id, Option::<&str>::None));
         };
         let parts: Vec<_> = rel_path.components().collect();
         if parts.len() < 2 || parts[0].as_os_str() != "profiles" {
-            return Err(Box::new(
-                RuntimeValidationIssue::new(
-                    "accountDirs",
-                    "profile_dir_outside_profiles",
-                    "클라우드 실행 환경의 계정 폴더는 data_dir/profiles/ 아래여야 합니다.",
-                )
-                .with_accounts(&account.id, Option::<&str>::None),
-            ));
+            return Err(RuntimeValidationIssue::new(
+                "accountDirs",
+                "profile_dir_outside_profiles",
+                "클라우드 실행 환경의 계정 폴더는 data_dir/profiles/ 아래여야 합니다.",
+            )
+            .with_accounts(&account.id, Option::<&str>::None));
         }
     }
     if let Ok(provider) = SupportedProvider::from_id(&account.provider_kind)
@@ -1025,28 +1013,24 @@ fn validate_single_profile_dir_syntax(
     {
         let expected_rel = PathBuf::from("profiles").join(&account.id);
         if rel != Some(expected_rel.as_path()) {
-            return Err(Box::new(
-                RuntimeValidationIssue::new(
-                    "accountDirs",
-                    "exact_profile_dir_required",
-                    format!(
-                        "이 프로바이더의 계정 폴더는 profiles/{} 경로로 고정됩니다.",
-                        account.id
-                    ),
-                )
-                .with_accounts(&account.id, Option::<&str>::None),
-            ));
+            return Err(RuntimeValidationIssue::new(
+                "accountDirs",
+                "exact_profile_dir_required",
+                format!(
+                    "이 프로바이더의 계정 폴더는 profiles/{} 경로로 고정됩니다.",
+                    account.id
+                ),
+            )
+            .with_accounts(&account.id, Option::<&str>::None));
         }
     }
     if has_symlink_under(ctx.data_dir, &resolved) {
-        return Err(Box::new(
-            RuntimeValidationIssue::new(
-                "accountDirs",
-                "profile_dir_symlink",
-                "계정 폴더 경로에 심볼릭 링크를 사용할 수 없습니다.",
-            )
-            .with_accounts(&account.id, Option::<&str>::None),
-        ));
+        return Err(RuntimeValidationIssue::new(
+            "accountDirs",
+            "profile_dir_symlink",
+            "계정 폴더 경로에 심볼릭 링크를 사용할 수 없습니다.",
+        )
+        .with_accounts(&account.id, Option::<&str>::None));
     }
     Ok(resolved)
 }
@@ -1145,14 +1129,14 @@ pub fn validate_runtime_config(
     if let Some(ref command) = normalized.command
         && let Err(issue) = validate_command(command, ctx.provider, ctx.host_kind, ctx.data_dir)
     {
-        issues.push(*issue);
+        issues.push(issue);
     }
 
     let effective_config_dir: Option<PathBuf> = match normalized.config_dir.as_deref() {
         Some(raw) => match validate_config_dir(raw, ctx, &caps) {
             Ok(path) => Some(path),
             Err(issue) => {
-                issues.push(*issue);
+                issues.push(issue);
                 None
             }
         },
@@ -1236,7 +1220,7 @@ pub fn validate_runtime_config(
             }
             match validate_single_profile_dir_syntax(trimmed, account, ctx) {
                 Ok(path) => effective_account_dirs.push((account, path)),
-                Err(issue) => issues.push(*issue),
+                Err(issue) => issues.push(issue),
             }
         } else if account.profile_isolation == "isolated_dir" {
             let raw = account

@@ -657,7 +657,6 @@ fn collect_metadata_ancestors(denied_paths: &[PathBuf], allowed_paths: &[PathBuf
     ancestors
 }
 
-#[cfg(any(test, feature = "test-support"))]
 fn build_seatbelt_profile_with_leader(
     config: &AgyPmSandboxConfig,
 ) -> Result<(String, PathBuf), AgyPmSandboxError> {
@@ -887,8 +886,10 @@ fn parse_single_pin_manifest_arg(skill_mcp_args: &[String]) -> Option<&Path> {
         let value = if arg == "--pin-manifest" {
             idx += 1;
             skill_mcp_args.get(idx).map(String::as_str)?
+        } else if let Some(val) = arg.strip_prefix("--pin-manifest=") {
+            val
         } else {
-            arg.strip_prefix("--pin-manifest=")?
+            return None;
         };
         if found.is_some() || value.is_empty() {
             return None;

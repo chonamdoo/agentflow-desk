@@ -908,25 +908,16 @@ fn structured_reset_hint(error: &Value) -> Option<String> {
         .find_map(reset_hint)
 }
 
-struct CliErrorPolicy<'a> {
-    fallback_code: &'static str,
-    allow_unsupported_model_text: bool,
-    disabled_providers: &'a [String],
-}
-
 fn classify_error_from_parts(
     provider: &str,
     human_reason: Option<String>,
     raw_hint: Option<&str>,
     status_code: Option<i64>,
     tags: &[String],
-    options: CliErrorPolicy<'_>,
+    fallback_code: &'static str,
+    allow_unsupported_model_text: bool,
+    disabled_providers: &[String],
 ) -> CliTurnError {
-    let CliErrorPolicy {
-        fallback_code,
-        allow_unsupported_model_text,
-        disabled_providers,
-    } = options;
     let classified_failure = crate::account_auth_runtime::classify_cli_failure(
         status_code.and_then(|v| u16::try_from(v).ok()),
         tags,
@@ -1108,11 +1099,9 @@ pub fn classify_cli_turn_error(
             raw_direct.as_deref(),
             status_code,
             &tags,
-            CliErrorPolicy {
-                fallback_code: "cli_error",
-                allow_unsupported_model_text: true,
-                disabled_providers,
-            },
+            "cli_error",
+            true,
+            disabled_providers,
         )
         .with_reset_hint(resets_at);
     }
@@ -1139,11 +1128,9 @@ pub fn classify_cli_turn_error(
             Some(&plain),
             status_code,
             &tags,
-            CliErrorPolicy {
-                fallback_code: "cli_exit_nonzero",
-                allow_unsupported_model_text: true,
-                disabled_providers,
-            },
+            "cli_exit_nonzero",
+            true,
+            disabled_providers,
         )
         .with_reset_hint(structured_reset_hint(&nested));
     }
@@ -1154,11 +1141,9 @@ pub fn classify_cli_turn_error(
         None,
         None,
         &[],
-        CliErrorPolicy {
-            fallback_code: "cli_exit_nonzero",
-            allow_unsupported_model_text: from_stderr,
-            disabled_providers,
-        },
+        "cli_exit_nonzero",
+        from_stderr,
+        disabled_providers,
     )
 }
 

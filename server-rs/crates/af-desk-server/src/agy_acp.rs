@@ -3322,16 +3322,14 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
     fn pending_permission_ids(&self) -> Vec<Value> {
         self.permission_rpcs
             .iter()
-            .filter(|(_, status)| *status == PermissionRpcState::Pending)
-            .map(|(id, _)| id.clone())
+            .filter_map(|(id, status)| (*status == PermissionRpcState::Pending).then(|| id.clone()))
             .collect()
     }
 
     fn unreplied_permission_ids(&self) -> Vec<Value> {
         self.permission_rpcs
             .iter()
-            .filter(|(_, status)| *status != PermissionRpcState::Replied)
-            .map(|(id, _)| id.clone())
+            .filter_map(|(id, status)| (*status != PermissionRpcState::Replied).then(|| id.clone()))
             .collect()
     }
 

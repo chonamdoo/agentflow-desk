@@ -725,12 +725,9 @@ fn open_source_dirs_checked(
     Ok((handles, symlinked_sources))
 }
 
-type UniqueSources = (BTreeMap<String, (&'static str, String)>, BTreeSet<String>);
-type SavedProjectApprovals<'a> = (Option<&'a serde_json::Map<String, Value>>, Vec<Approval>);
-
 fn collect_unique_sources(
     handles: &BTreeMap<&'static str, PinnedDirHandle>,
-) -> Result<UniqueSources, ScanError> {
+) -> Result<(BTreeMap<String, (&'static str, String)>, BTreeSet<String>), ScanError> {
     let mut shadowed_keys = BTreeSet::new();
     let mut sources = BTreeMap::new();
     for (&dir, handle) in handles {
@@ -760,7 +757,7 @@ fn collect_unique_sources(
 fn check_persisted_approvals<'a>(
     settings: &'a Value,
     pid: &str,
-) -> Result<SavedProjectApprovals<'a>, ProjectSkillVerifyError> {
+) -> Result<(Option<&'a serde_json::Map<String, Value>>, Vec<Approval>), ProjectSkillVerifyError> {
     let entry = af_desk_db::settings::read_project_settings_entry(settings, pid);
     let raw_list =
         match entry.and_then(|p| p.get(af_desk_db::settings::PROJECT_APPROVED_SKILLS_KEY)) {

@@ -780,10 +780,11 @@ pub fn validate_and_build_claude_session_isolation(
         canonical_extra_readable_dirs.push(canon_dir);
     }
 
-    use crate::cli_turn_types::TurnPermissionPolicy;
     let ask_tools: &[&str] = match request.permission.policy() {
-        TurnPermissionPolicy::Supervised => crate::tool_approvals::CLAUDE_SUPERVISED_ASK_TOOLS,
-        TurnPermissionPolicy::WorkspaceAutoEdit
+        crate::cli_turn_types::TurnPermissionPolicy::Supervised => {
+            crate::tool_approvals::CLAUDE_SUPERVISED_ASK_TOOLS
+        }
+        crate::cli_turn_types::TurnPermissionPolicy::WorkspaceAutoEdit
             if super::claude::ClaudeAdapter::uses_interactive_stdio(
                 request.permission,
                 request.isolation,
@@ -791,11 +792,7 @@ pub fn validate_and_build_claude_session_isolation(
         {
             crate::turn_control_wire::CLAUDE_AUTO_EDIT_ASK_TOOLS
         }
-        TurnPermissionPolicy::ReadOnly
-        | TurnPermissionPolicy::UnattendedReject
-        | TurnPermissionPolicy::BotWorkspaceWrite
-        | TurnPermissionPolicy::WorkspaceAutoEdit
-        | TurnPermissionPolicy::FullBypass => &[],
+        _ => &[],
     };
     let settings_json = build_claude_session_isolation_settings_json_for_env_with_ask(
         synthetic_home.as_deref(),

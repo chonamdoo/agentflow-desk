@@ -497,7 +497,7 @@ fn read_secure_hex_file(
     }
     let mut out = Vec::with_capacity(trimmed.len() / 2);
     let bytes = trimmed.as_bytes();
-    for pair in bytes.as_chunks::<2>().0 {
+    for pair in bytes.chunks_exact(2) {
         let Some(hi) = decode_hex_nibble(pair[0]) else {
             clear_string(&mut raw);
             return Err(RemoteRelayConfigError::InvalidKeyMaterial(label));
@@ -788,7 +788,7 @@ enum RouteStage {
     },
     Authenticated {
         handle: RemoteChannelHandle,
-        session: Box<VerifiedRemoteSession>,
+        session: VerifiedRemoteSession,
         cancellation: ChannelCancellation,
         pending_http: BTreeMap<u32, PendingHttpStream>,
     },
@@ -2115,7 +2115,7 @@ async fn handle_route_data(
                     requires_activation: false,
                     stage: RouteStage::Authenticated {
                         handle,
-                        session: Box::new(session),
+                        session,
                         cancellation,
                         pending_http: BTreeMap::new(),
                     },
@@ -2228,13 +2228,10 @@ async fn handle_route_data(
                                     stream_id,
                                     &session,
                                     &handle,
-                                    PendingHttpStream {
-                                        method,
-                                        uri,
-                                        headers: sanitized_headers,
-                                        body: Vec::new(),
-                                        created_at: tokio::time::Instant::now(),
-                                    },
+                                    method,
+                                    uri,
+                                    sanitized_headers,
+                                    Bytes::new(),
                                 )
                                 .await;
                             }
@@ -2292,7 +2289,15 @@ async fn handle_route_data(
                 } => {
                     if let Some(stream) = pending_http.remove(&stream_id) {
                         send_status = spawn_http_dispatch(
-                            ctx, route_id, stream_id, &session, &handle, stream,
+                            ctx,
+                            route_id,
+                            stream_id,
+                            &session,
+                            &handle,
+                            stream.method,
+                            stream.uri,
+                            stream.headers,
+                            Bytes::from(stream.body),
                         )
                         .await;
                     }
@@ -2365,16 +2370,11 @@ async fn spawn_http_dispatch(
     stream_id: u32,
     session: &VerifiedRemoteSession,
     handle: &RemoteChannelHandle,
-    stream: PendingHttpStream,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> SendStatus {
-    let PendingHttpStream {
-        method,
-        uri,
-        headers,
-        body,
-        ..
-    } = stream;
-    let body = Bytes::from(body);
     let Ok(permit) = Arc::clone(ctx.dispatch_sem).try_acquire_owned() else {
         close_tunnel_stream(ctx.state, session.connection_id(), stream_id);
         return send_encrypted_error(
@@ -3059,7 +3059,7 @@ mod tests {
     fn read_hex_vec(raw: &str) -> Vec<u8> {
         let bytes = raw.as_bytes();
         let mut out = Vec::with_capacity(bytes.len() / 2);
-        for pair in bytes.as_chunks::<2>().0 {
+        for pair in bytes.chunks_exact(2) {
             let hi = decode_hex_nibble(pair[0]).unwrap();
             let lo = decode_hex_nibble(pair[1]).unwrap();
             out.push((hi << 4) | lo);
@@ -4494,7 +4494,7 @@ mod tests {
                 requires_activation: false,
                 stage: RouteStage::Authenticated {
                     handle,
-                    session: Box::new(session),
+                    session,
                     cancellation,
                     pending_http: BTreeMap::new(),
                 },
