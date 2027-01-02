@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use af_desk_db::bot_workflows::MAX_WORKFLOW_STEPS;
 use af_desk_db::workflow_trials::{STAGE1_WALL_TIMEOUT_MS, compute_canonical_sha256};
@@ -119,23 +119,59 @@ fn conditional_approval(steps: &[Value], pos: usize) -> bool {
         && skip_rules(steps, pos).next().is_some()
 }
 
+fn effect_counts(steps: &[Value]) -> BTreeMap<EffectClass, usize> {
+    let mut counts = BTreeMap::new();
+    for class in steps.iter().filter_map(tool_effect_class) {
+        *counts.entry(class).or_default() += 1;
+    }
+    counts
+}
+
 fn later_classes(steps: &[Value], pos: usize) -> BTreeSet<EffectClass> {
+    let prior = effect_counts(&steps[..pos]);
     steps[pos + 1..]
         .iter()
         .filter_map(tool_effect_class)
+        .filter(|class| !prior.contains_key(class))
         .collect()
 }
 
-fn validate_conditional_approvals(stored: &[Value], draft: &[Value]) -> Result<(), FenceViolation> {
+fn validate_stored_order(
+    stored: &[Value],
+    draft: &[Value],
+    protections: &[Protection<'_>],
+) -> Result<(), FenceViolation> {
+    let mut used = BTreeSet::new();
     for (pos, step) in stored.iter().enumerate() {
-        if conditional_approval(stored, pos)
-            && (draft.get(pos) != Some(step)
-                || !skip_rules(stored, pos).eq(skip_rules(draft, pos))
-                || !ProtectedStepOrder::EffectClasses(later_classes(stored, pos))
-                    .permits(&draft[..pos]))
+        if !matches!(
+            step["kind"].as_str(),
+            Some("ask_owner" | "review" | "check")
+        ) {
+            continue;
+        }
+        let current = if conditional_approval(stored, pos) {
+            if draft.get(pos) != Some(step) || !skip_rules(stored, pos).eq(skip_rules(draft, pos)) {
+                return Err(FenceViolation::invariant(
+                    "Stored conditional approval or its branch changed",
+                ));
+            }
+            pos
+        } else {
+            protections
+                .iter()
+                .map(|p| p.position)
+                .filter(|idx| !used.contains(idx) && draft[*idx] == *step)
+                .min()
+                .ok_or_else(|| FenceViolation::invariant("Stored protected step missing"))?
+        };
+        used.insert(current);
+        let prior = effect_counts(&stored[..pos]);
+        if effect_counts(&draft[..current])
+            .iter()
+            .any(|(class, count)| *count > prior.get(class).copied().unwrap_or_default())
         {
             return Err(FenceViolation::invariant(
-                "Stored conditional approval or its branch changed",
+                "More effects precede a protected step",
             ));
         }
     }
@@ -164,6 +200,9 @@ pub fn default_locked_spec(
                 "beforeEffectClasses": later_classes(steps, idx),
             }));
         }
+    }
+    if from_workflow {
+        allowed.extend(["data.compute", "owner.ask", "model.review"].map(str::to_string));
     }
     if allowed.is_empty() {
         allowed.insert("data.compute".to_string());
@@ -425,6 +464,7 @@ fn protected_positions<'a>(
         let position = (0..steps.len())
             .find(|&pos| {
                 !used.contains(&pos)
+                    && skip_rules(steps, pos).next().is_none()
                     && match guard.sha {
                         Some(sha) => shas[pos] == sha,
                         None => steps[pos]["kind"].as_str() == guard.kind,
@@ -438,11 +478,8 @@ fn protected_positions<'a>(
             ));
         }
         guard.kind = guard.kind.or(actual_kind);
-        if !guard.order.permits(&steps[..position]) || skip_rules(steps, position).next().is_some()
-        {
-            return Err(FenceViolation::invariant(
-                "Protected step is out of order or skippable",
-            ));
+        if !guard.order.permits(&steps[..position]) {
+            return Err(FenceViolation::invariant("Protected step is out of order"));
         }
         used.insert(position);
         protections.push(Protection { position, guard });
@@ -664,10 +701,19 @@ pub fn validate_locked_spec_and_steps(
     let must_reach = require_string_array(obj, "mustReach", false)?.unwrap_or_default();
     let approval_before = require_string_array(obj, "approvalBefore", false)?.unwrap_or_default();
     let preserve = require_string_array(obj, "preserve", false)?.unwrap_or_default();
-    if let Some(stored) = stored_steps {
-        validate_conditional_approvals(stored, steps)?;
+    if approval_before.iter().any(|id| !is_reserved_target(id)) {
+        return Err(FenceViolation::invariant("Unknown approvalBefore target"));
+    }
+    if preserve
+        .iter()
+        .any(|key| !matches!(key.as_str(), "link_count" | "text_outside_href"))
+    {
+        return Err(FenceViolation::invariant("Unknown preserve invariant"));
     }
     let parsed_protected = protected_positions(steps, locked_spec)?;
+    if let Some(stored) = stored_steps {
+        validate_stored_order(stored, steps, &parsed_protected)?;
+    }
     let acceptance_arr = require_array(obj, "acceptance")?;
 
     for base in base_locked_specs {

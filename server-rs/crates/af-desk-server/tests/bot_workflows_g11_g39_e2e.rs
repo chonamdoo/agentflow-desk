@@ -10018,11 +10018,34 @@ async fn verify_trial_protection(
     let workflow = create_delegate_workflow(h, bot_id, json!([check, write])).await;
     write["relPath"] = json!("v2.md");
     let mixed = create_delegate_workflow(h, bot_id, json!([write, check, steps[7]])).await;
+    let mut second = write.clone();
+    second["stepName"] = json!("second");
+    second["relPath"] = json!("after.md");
+    let repeated = create_delegate_workflow(h, bot_id, json!([write, check, second])).await;
+    let duplicate_steps = json!([conditional[0], conditional[1], conditional[1]]);
+    let duplicate = create_delegate_workflow(h, bot_id, duplicate_steps.clone()).await;
+    let mut branch = conditional[0].clone();
+    branch["thenNextIndex"] = json!(3);
+    branch["elseNextIndex"] = json!(2);
+    let split_steps = json!([write, branch, conditional[1], second]);
+    let split = create_delegate_workflow(h, bot_id, split_steps.clone()).await;
+    let write_only = create_delegate_workflow(h, bot_id, json!([write])).await;
+    let review = json!({"kind": "review", "stepName": "review", "goalPrompt": "Review", "outputKey": "reviewed"});
     let optional = create_delegate_workflow(h, bot_id, conditional.clone()).await;
     let mut required = conditional.clone();
     required[0]["thenNextIndex"] = json!(1);
     let mandatory = create_delegate_workflow(h, bot_id, required).await;
     for (id, draft, allowed) in [
+        (&repeated, json!([write, check, second]), true),
+        (&repeated, json!([write, second, check]), false),
+        (&duplicate, duplicate_steps, true),
+        (&split, split_steps, true),
+        (
+            &write_only,
+            json!([check, conditional[1], review, write]),
+            true,
+        ),
+        (&write_only, json!([write, steps[7]]), false),
         (&workflow, json!([check, write]), true),
         (&workflow, json!([write, check]), false),
         (&workflow, json!([conditional[0], check, write]), false),
@@ -10041,10 +10064,70 @@ async fn verify_trial_protection(
             assert_eq!(body["trial"]["status"], "passed", "{body}");
             assert!(body["trial"]["verifiedTrialReceipt"].is_object(), "{body}");
         } else {
-            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{id} {body}");
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{id} {draft} {body}"
+            );
             assert_eq!(body["error"]["code"], "invariant_violation");
         }
     }
+
+    let (status, denied) = h.req(Method::POST, &path, Some(json!({
+        "source": {"kind": "workflow", "workflowId": write_only, "definition": {"steps": [check, write]}},
+        "baseLockedSpec": {"allowedToolIds": ["workspace.write"]}
+    }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{denied}");
+    assert_eq!(denied["error"]["code"], "invariant_violation");
+    for (key, unknown) in [
+        ("approvalBefore", "workspace.typo"),
+        ("preserve", "link_typo"),
+    ] {
+        let (status, denied) = h.req(Method::POST, &path, Some(json!({
+            "source": {"kind": "definition", "steps": [check]},
+            "lockedSpec": {"schema": 1, "allowedToolIds": ["data.compute"], (key): [unknown]}
+        }))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{denied}");
+        assert_eq!(denied["error"]["code"], "invariant_violation");
+    }
+    let trigger = json!({"type": "schedule", "cron": "0 9 * * *", "timezone": "Asia/Seoul"});
+    let (status, saved) = h.req(Method::POST, &format!("/api/bots/{bot_id}/workflows"), Some(json!({
+        "name": "Scheduled report", "skillIds": ["skill-a"], "trigger": trigger, "steps": [write]
+    }))).await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+    let saved_id = &saved["workflow"]["workflowId"];
+    let (status, invalid) = h
+        .req(
+            Method::POST,
+            &path,
+            Some(json!({
+                "source": {"kind": "workflow", "workflowId": saved_id, "definition": []}
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+    assert_eq!(invalid["error"]["code"], "invalid_workflow_trial");
+    let (status, trial) = h.req(Method::POST, &path, Some(json!({
+        "source": {"kind": "workflow", "workflowId": saved_id, "definition": {"steps": [check, second]}},
+        "initialState": {"summaryText": "ok"}
+    }))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{trial}");
+    let trial = &trial["trial"];
+    assert_eq!(trial["draftDefinition"]["skillIds"], json!(["skill-a"]));
+    assert_eq!(trial["triggerProfile"], "schedule");
+    let (status, adopted) = h
+        .req(
+            Method::POST,
+            &format!("{path}/{}/adopt", trial["trialId"].as_str().unwrap()),
+            Some(json!({
+                "expectedRevision": trial["revision"]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{adopted}");
+    assert_eq!(adopted["workflow"]["workflowId"], *saved_id);
+    assert_eq!(adopted["workflow"]["skillIds"], json!(["skill-a"]));
+    assert_eq!(adopted["workflow"]["trigger"], trigger);
 
     let read_sha = af_desk_db::workflow_trials::compute_canonical_sha256(&steps[0]);
     let check_sha = af_desk_db::workflow_trials::compute_canonical_sha256(check);
@@ -10119,6 +10202,44 @@ async fn verify_trial_protection(
     }))).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["trial"]["status"], "passed", "{body}");
+    let id = body["trial"]["trialId"].as_str().unwrap();
+    let (status, deleted) = h.req(Method::DELETE, &format!("{path}/{id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    let remaining: i64 = h
+        .open_db()
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM workflow_trial_receipts WHERE trial_id = ?1",
+                [id],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(remaining, 0);
+
+    write["relPath"] = json!("input");
+    let (status, directory) = h.req(Method::POST, &path, Some(json!({
+        "source": {"kind": "definition", "steps": [write]}, "initialState": {"summaryText": "ok"}
+    }))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{directory}");
+    assert_eq!(directory["trial"]["reasonCode"], "E_WF_UNSAFE_PATH");
+    assert!(directory["trial"]["verifiedTrialReceipt"].is_null());
+    write["relPath"] = json!("Out.md");
+    let mut read = steps[0].clone();
+    read["relPath"] = if cfg!(any(target_os = "macos", windows)) {
+        json!("out.md")
+    } else {
+        json!("Out.md")
+    };
+    let (status, overlay) = h.req(Method::POST, &path, Some(json!({
+        "source": {"kind": "definition", "steps": [write, read]},
+        "initialState": {"summaryText": "overlay data"},
+        "lockedSpec": {"schema": 1, "allowedToolIds": ["workspace.read", "workspace.write"],
+            "acceptance": [{"id":"overlay", "kind":"state_equals","stateKey":"csvText","expected":"overlay data"}]}
+    }))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{overlay}");
+    assert_eq!(overlay["trial"]["status"], "passed", "{overlay}");
+    assert_eq!(overlay["trial"]["effects"][0]["targetLabel"], "Out.md");
 }
 
 #[tokio::test]
@@ -10746,6 +10867,29 @@ async fn u18_pr3_model_free_trial_engine_isolation_fences_receipts_and_auth() {
         .to_string();
     let restart_rev = pending_restart["trial"]["revision"].as_i64().unwrap();
 
+    let multi = "bot-u18-multi";
+    let (status, created) = h.req(Method::POST, "/api/bots", Some(json!({
+        "botId": multi, "slug": multi, "displayName": "Multi", "role": "ops", "autonomyLevel": 2
+    }))).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert!(h.open_db().get_bot(multi).unwrap()["projectId"].is_null());
+    let scoped_path = format!("/api/bots/{multi}/workflow-trials");
+    let scoped_trial = json!({
+        "runImmediately": false,
+        "source": {"kind": "definition", "steps": [steps[4]]},
+        "lockedSpec": {"schema": 1, "allowedToolIds": ["data.compute"], "scope": {"projectId": proj_id}}
+    });
+    let mut scoped_now = scoped_trial.clone();
+    scoped_now["runImmediately"] = json!(true);
+    scoped_now["initialState"] = json!({"summaryText": "ok"});
+    let (status, scoped) = h.req(Method::POST, &scoped_path, Some(scoped_now)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{scoped}");
+    let scoped_id = scoped["trial"]["trialId"].as_str().unwrap();
+    let event_project: String = h.open_db().with_conn(|conn| Ok(conn.query_row(
+        "SELECT json_extract(payload, '$.projectId') FROM events WHERE type = 'workflow.trial.updated' AND json_extract(payload, '$.trialId') = ?1 LIMIT 1",
+        [scoped_id], |row| row.get(0)
+    )?)).unwrap();
+    assert_eq!(event_project, proj_id);
     for (scope, dev_id, allowed_proj, expected_get) in [
         ("mobile:standard", "dev-p3-std-ok", proj_id, StatusCode::OK),
         ("mobile:readonly", "dev-p3-ro-ok", proj_id, StatusCode::OK),
@@ -10795,6 +10939,18 @@ async fn u18_pr3_model_free_trial_engine_isolation_fences_receipts_and_auth() {
             .or_else(|| auth["accessToken"].as_str())
             .or_else(|| auth["token"].as_str())
             .expect("mobile token");
+        let (st, scoped_detail) = h
+            .req_with_token(
+                Method::GET,
+                &format!("{scoped_path}/{scoped_id}"),
+                Some(tok),
+                None,
+            )
+            .await;
+        assert_eq!(st, expected_get, "{scoped_detail}");
+        if st == StatusCode::NOT_FOUND {
+            assert_eq!(scoped_detail["error"]["code"], "workflow_trial_not_found");
+        }
         let (st, mob_detail) = h
             .req_with_token(
                 Method::GET,
@@ -11280,18 +11436,6 @@ async fn u18_pr3_model_free_trial_engine_isolation_fences_receipts_and_auth() {
         .unwrap()
         .to_string();
 
-    let multi = "bot-u18-multi";
-    let (status, created) = h2.req(Method::POST, "/api/bots", Some(json!({
-        "botId": multi, "slug": multi, "displayName": "Multi", "role": "ops", "autonomyLevel": 2
-    }))).await;
-    assert_eq!(status, StatusCode::CREATED, "{created}");
-    assert!(h2.open_db().get_bot(multi).unwrap()["projectId"].is_null());
-    let scoped_path = format!("/api/bots/{multi}/workflow-trials");
-    let scoped_trial = json!({
-        "runImmediately": false,
-        "source": {"kind": "definition", "steps": [steps[4]]},
-        "lockedSpec": {"schema": 1, "allowedToolIds": ["data.compute"], "scope": {"projectId": proj_id}}
-    });
     let (status, pending) = h2
         .req(Method::POST, &scoped_path, Some(scoped_trial.clone()))
         .await;
@@ -11325,6 +11469,25 @@ async fn u18_pr3_model_free_trial_engine_isolation_fences_receipts_and_auth() {
             }),
         ),
     ] {
+        if path.ends_with("/confirm") {
+            h2.open_db()
+                .with_conn(|conn| {
+                    conn.execute(
+                        "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)",
+                        af_desk_db::rusqlite::params![
+                            format!("bot_project_id:{multi}"),
+                            other_proj,
+                            now_millis()
+                        ],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                h2.open_db().get_bot(multi).unwrap()["projectId"],
+                other_proj
+            );
+        }
         let (status, denied) = h2.req(Method::POST, &path, Some(body)).await;
         assert_eq!(status, StatusCode::CONFLICT, "{denied}");
         assert_eq!(denied["error"]["code"], "project_paused");

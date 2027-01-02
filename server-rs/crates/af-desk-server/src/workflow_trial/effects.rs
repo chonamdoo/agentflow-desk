@@ -7,7 +7,9 @@ use std::str;
 
 use af_desk_db::bot_workflows::{MAX_HANDED_INPUT_BYTES, cap_value, valid_rel_path};
 use af_desk_db::workflow_trials::TrialEffectWrite;
-use af_protocol::policy::{is_protected_write_target, resolve_path_for_policy_strict};
+use af_protocol::policy::{
+    fold_path_case, is_protected_write_target, resolve_path_for_policy_strict,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -40,7 +42,12 @@ fn normalize_rel_path(rel_path: &str) -> Result<(String, Vec<OsString>), &'stati
         .map(|p| p.to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join("/");
-    Ok((normalized, parts))
+    let key = if cfg!(any(target_os = "macos", windows)) {
+        fold_path_case(&normalized)
+    } else {
+        normalized
+    };
+    Ok((key, parts))
 }
 
 impl TrialOverlayFs {
@@ -160,7 +167,10 @@ impl TrialOverlayFs {
         let (rel, parts) = normalize_rel_path(rel_path)?;
         if self.workspace_root.is_some() {
             let (resolved_root, target) = self.resolve_target_path(&parts)?;
-            if target.exists() {
+            if target.try_exists().map_err(|_| "E_WF_UNSAFE_PATH")? {
+                if !target.is_file() {
+                    return Err("E_WF_UNSAFE_PATH");
+                }
                 let Some(resolved_target) = resolve_path_for_policy_strict(&target) else {
                     return Err("E_WF_UNSAFE_PATH");
                 };
@@ -174,6 +184,9 @@ impl TrialOverlayFs {
             } else if let Some(parent) = target.parent()
                 && parent.exists()
             {
+                if !parent.is_dir() {
+                    return Err("E_WF_UNSAFE_PATH");
+                }
                 let Some(resolved_parent) = resolve_path_for_policy_strict(parent) else {
                     return Err("E_WF_UNSAFE_PATH");
                 };
@@ -201,14 +214,14 @@ impl TrialOverlayFs {
         self.total_bytes = next_total;
         let payload_sha = sha256_hex(&bytes);
         let payload_bytes = bytes.len();
-        self.overlay_writes.insert(rel.clone(), bytes);
+        self.overlay_writes.insert(rel, bytes);
         let effect_index = self.effects.len() as i64;
         self.effects.push(TrialEffectWrite {
             step_index,
             effect_index,
             effect_kind: "file.write".into(),
             disposition: "overlay".into(),
-            target_label: rel,
+            target_label: rel_path.to_string(),
             payload_sha256: payload_sha.clone(),
             payload_bytes: payload_bytes as i64,
             captured_at,
@@ -267,13 +280,16 @@ impl TrialOverlayFs {
         if !need_count && !need_outside {
             return Ok(());
         }
-        let written_keys: Vec<String> = self.overlay_writes.keys().cloned().collect();
-        for rel in written_keys {
-            if !self.read_snapshots.contains_key(&rel)
-                && self.workspace_root.is_some()
-                && let Ok((norm_rel, parts)) = normalize_rel_path(&rel)
-            {
-                let _ = self.load_disk_snapshot_into_cache(&norm_rel, &parts);
+        let paths: Vec<_> = self
+            .effects
+            .iter()
+            .filter(|e| e.effect_kind == "file.write")
+            .map(|e| e.target_label.clone())
+            .collect();
+        for path in paths {
+            let (rel, parts) = normalize_rel_path(&path)?;
+            if !self.read_snapshots.contains_key(&rel) && self.workspace_root.is_some() {
+                let _ = self.load_disk_snapshot_into_cache(&rel, &parts);
             }
             let Some(orig_bytes) = self.read_snapshots.get(&rel) else {
                 return Err("invariant_violation");

@@ -19,7 +19,7 @@ use crate::features::read_api::registry::Registry;
 use crate::http_primitives::{is_owner_approval_actor, run_db};
 use crate::mobile_project_scope::bot_in_scope;
 use crate::policy_shadow::{is_bot_scope_paused, is_project_scope_paused};
-use crate::routes_batch3::Batch3Context;
+use crate::routes_batch3::{Batch3Context, request_read_scope};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::stop_guard::{enforce_stop_policy, stop_deny_http_response};
 use crate::workflow_trial::effects::TrialOverlayFs;
@@ -103,7 +103,7 @@ async fn check_bot_scope_or_404(
     ctx: &Batch3Context<'_>,
     bot_id: &str,
 ) -> Result<(), Box<Response<Full<Bytes>>>> {
-    let scope = crate::routes_batch3::request_read_scope(ctx);
+    let scope = request_read_scope(ctx);
     let bid = bot_id.to_string();
     let ok = run_db(ctx.db, move |db| {
         let aliases = Registry::aliases(db)?;
@@ -359,6 +359,7 @@ pub async fn handle_bot_workflow_trials_subroute(
                 body.pointer("/lockedSpec/scope/projectId")
                     .and_then(Value::as_str)
                     .map(str::trim)
+                    .filter(|s| !s.is_empty())
             })
             .map(str::to_string);
         if let Err(resp) = check_stop_gate(ctx, bot_id, requested_project.as_deref()).await {
@@ -506,7 +507,7 @@ async fn handle_create_trial(
     let bid_lookup = bot_id.to_string();
     let source_clone = source.clone();
     let source_kind_owned = source_kind.to_string();
-    let trig_clone = trigger_profile.clone();
+    let infer_trigger = source_kind == "workflow" && body.get("triggerProfile").is_none();
 
     let resolved = run_db(ctx.db, move |db| {
         let (canonical_bot_id, policy_epoch) = db.get_workflow_trial_policy_epoch(&bid_lookup)?;
@@ -520,14 +521,6 @@ async fn handle_create_trial(
             });
         }
         let effective_project = bot_project.or(requested_project);
-        let (catalog, tools_sha) = build_tool_catalog(
-            &canonical_bot_id,
-            effective_project.as_deref(),
-            &trig_clone,
-            policy_epoch,
-            autonomy,
-        );
-
         let (src_wf_id, src_ver, src_sha, draft_def, stored_steps) = match source_kind_owned
             .as_str()
         {
@@ -555,21 +548,28 @@ async fn handle_create_trial(
                         message: "Source workflow SHA mismatch".into(),
                     });
                 }
-                let stored_def = existing["definition"].clone();
+                let mut stored_def = existing["definition"].clone();
                 let stored_steps = stored_def
                     .get("steps")
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
-                let def_val = source_clone
-                    .get("definition")
-                    .cloned()
-                    .unwrap_or(stored_def);
+                if let Some(patch) = source_clone.get("definition").filter(|v| !v.is_null()) {
+                    let fields = patch.as_object().ok_or_else(|| DbError::InvalidInput {
+                        code: "invalid_workflow_trial",
+                        message: "source.definition must be an object".into(),
+                    })?;
+                    for field in ["steps", "trigger", "skillIds", "name", "description"] {
+                        if let Some(value) = fields.get(field) {
+                            stored_def[field] = value.clone();
+                        }
+                    }
+                }
                 (
                     Some(wf_id.to_string()),
                     ver,
                     sha,
-                    def_val,
+                    stored_def,
                     Some(stored_steps),
                 )
             }
@@ -587,7 +587,7 @@ async fn handle_create_trial(
                 let raw_trigger = source_clone
                     .get("trigger")
                     .cloned()
-                    .unwrap_or_else(|| json!({ "type": trig_clone }));
+                    .unwrap_or_else(|| json!({ "type": trigger_profile }));
                 let raw_skills = source_clone
                     .get("skillIds")
                     .cloned()
@@ -611,18 +611,31 @@ async fn handle_create_trial(
         let norm_trigger = valid_trigger(
             draft_def
                 .get("trigger")
-                .unwrap_or(&json!({ "type": trig_clone })),
+                .unwrap_or(&json!({ "type": trigger_profile })),
         )?;
         let trigger_type = norm_trigger
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or("manual");
-        if trigger_type != trig_clone {
+        let trigger_profile = if infer_trigger {
+            trigger_type.to_string()
+        } else {
+            trigger_profile
+        };
+        if trigger_type != trigger_profile {
             return Err(DbError::InvalidInput {
                 code: "invalid_workflow_trial",
                 message: "triggerProfile must match definition trigger.type".into(),
             });
         }
+        let (catalog, tools_sha) = build_tool_catalog(
+            &canonical_bot_id,
+            effective_project.as_deref(),
+            &trigger_profile,
+            policy_epoch,
+            autonomy,
+        );
+
         let norm_skills = match draft_def.get("skillIds").filter(|v| !v.is_null()) {
             Some(v) => validate_skill_ids(v)?,
             None => Vec::new(),
@@ -643,6 +656,7 @@ async fn handle_create_trial(
             src_sha,
             normalized_def,
             stored_steps,
+            trigger_profile,
         ))
     })
     .await;
@@ -657,6 +671,7 @@ async fn handle_create_trial(
         src_sha,
         draft_def,
         stored_steps,
+        trigger_profile,
     ) = match resolved {
         Ok(v) => v,
         Err(e) => return db_error_response(e, &ctx.as_batch1()),
@@ -681,18 +696,18 @@ async fn handle_create_trial(
     let stored_base_lock = stored_steps.as_deref().map(|saved| {
         default_locked_spec(saved, &trigger_profile, effective_project.as_deref(), true)
     });
-    let locked_spec = body
-        .get("lockedSpec")
-        .or(stored_base_lock.as_ref())
-        .cloned()
-        .unwrap_or_else(|| {
-            default_locked_spec(
-                &steps,
-                &trigger_profile,
-                effective_project.as_deref(),
-                false,
-            )
-        });
+    let locked_spec = body.get("lockedSpec").cloned().unwrap_or_else(|| {
+        let mut lock = default_locked_spec(
+            &steps,
+            &trigger_profile,
+            effective_project.as_deref(),
+            false,
+        );
+        if let Some(saved) = &stored_base_lock {
+            lock["protectedSteps"] = saved["protectedSteps"].clone();
+        }
+        lock
+    });
     let base_refs: Vec<_> = stored_base_lock
         .iter()
         .chain(request_base_locked.iter())
@@ -800,11 +815,20 @@ async fn handle_get_trial(
     trial_id: &str,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
+    let scope = request_read_scope(ctx);
     let bid = bot_id.to_string();
     let tid = trial_id.to_string();
     let res = run_db(ctx.db, move |db| {
         let (canonical_bot_id, epoch) = db.get_workflow_trial_policy_epoch(&bid)?;
         let meta = db.get_workflow_trial_meta(&canonical_bot_id, &tid)?;
+        if scope.is_restricted()
+            && !scope.allows_or_projectless(meta.project_id.as_deref(), &Registry::aliases(db)?)
+        {
+            return Err(DbError::NotFound {
+                code: "workflow_trial_not_found",
+                message: "Workflow trial not found".into(),
+            });
+        }
         let (autonomy, project_id) = bot_autonomy_and_project(db, &canonical_bot_id)?;
         let effective_project = project_id.or(meta.project_id);
         let (_, exact_tools_sha) = build_tool_catalog(
@@ -819,7 +843,7 @@ async fn handle_get_trial(
     .await;
     match res {
         Ok(payload) => {
-            let final_body = if ctx.actor.starts_with("mobile:") {
+            let final_body = if !is_owner_approval_actor(ctx.actor) {
                 redact_trial_for_mobile(payload)
             } else {
                 payload
@@ -891,15 +915,15 @@ async fn handle_confirm_trial(
             epoch,
             autonomy,
         );
-        Ok((meta, effective_project, live_tools_sha))
+        Ok((meta, live_tools_sha))
     })
     .await;
-    let (meta, effective_project, live_tools_sha) = match pre {
+    let (meta, live_tools_sha) = match pre {
         Ok(v) => v,
         Err(e) => return db_error_response(e, &ctx.as_batch1()),
     };
 
-    if let Err(resp) = check_stop_gate(ctx, bot_id, effective_project.as_deref()).await {
+    if let Err(resp) = check_stop_gate(ctx, bot_id, meta.project_id.as_deref()).await {
         return *resp;
     }
 

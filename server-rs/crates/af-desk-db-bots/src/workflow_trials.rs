@@ -152,7 +152,13 @@ fn emit_trial_event(
     step_index: Option<i64>,
     step_state: Option<&str>,
 ) -> Result<(), DbError> {
+    let project_id: Option<String> = tx.query_row(
+        "SELECT project_id FROM workflow_trials WHERE trial_id = ?1 AND bot_id = ?2",
+        params![trial_id, bot_id],
+        |row| row.get(0),
+    )?;
     let mut payload = json!({
+        "projectId": project_id,
         "botId": bot_id,
         "trialId": trial_id,
         "revision": revision,
@@ -1628,6 +1634,10 @@ impl BotsDb<'_> {
                         "Cannot delete an active workflow trial; cancel it first".into(),
                     ));
                 }
+                tx.execute(
+                    "DELETE FROM workflow_trial_receipts WHERE trial_id = ?1 AND consumed_at IS NULL",
+                    [trial_id],
+                )?;
                 tx.execute(
                     "DELETE FROM workflow_trials WHERE trial_id = ?1 AND bot_id = ?2",
                     params![trial_id, bid],
