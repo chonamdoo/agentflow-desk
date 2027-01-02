@@ -27,6 +27,7 @@ const RETIRED_MIGRATIONS: &[&str] = &[
     "20261217100000_provider_account_key_generations",
     "20261217110000_provider_account_key_registration_ids",
     "20261222060000_completion_check_chains",
+    "20270102220000_turn_delivery_state",
 ];
 const AF_DELEGATION_APPROVALS_MILLIS: i64 = 1_795_695_405_000;
 

@@ -13,10 +13,8 @@ agy subagent_stop #5016
 agy subagents #4987
 agy text_only_one_shot #5019
 claude history_hide #5010
-codex auto_edit_tool_approval #4996
 codex forbids_supervised_mutating_mcp #4996
 codex interactive_question #5001
-codex live_tool_approval #4996
 codex reports_compaction #5008
 codex subagent_stop #4996
 grok af_coding_delegation #5017

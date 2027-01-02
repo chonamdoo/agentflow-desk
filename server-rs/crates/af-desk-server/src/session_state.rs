@@ -74,7 +74,14 @@ pub trait WorkTasksHost: Send + Sync {
     ) -> WorkDigestFuture<'a>;
 }
 
+#[derive(Clone)]
+pub struct TurnSteering {
+    pub provenance: crate::policy_shadow::TurnProvenance,
+    pub sender: tokio::sync::mpsc::Sender<crate::providers::drivers::Steer>,
+}
+
 pub struct SessionRuntimeState {
+    pub steering: Mutex<HashMap<String, TurnSteering>>,
     pub env: Arc<ExecEnvState>,
     pub bot: Arc<BotRuntimeState>,
     pub automation_admission: Mutex<()>,
@@ -125,6 +132,7 @@ impl SessionRuntimeState {
             in_flight_deliveries: Mutex::default(),
             active_turns: Mutex::default(),
             team_turns: Mutex::default(),
+            steering: Mutex::default(),
             pm_turn_closers: Mutex::default(),
             session_locks: Mutex::default(),
             team_record_locks: Mutex::default(),

@@ -10004,7 +10004,7 @@ async fn refresh_session_skill_mcp_for_retry(
         args.prev_attempt_outcome,
         args.prev_prompt_dispatched,
     );
-    *args.permission = args.permission.with_unattended_skill_catalog(
+    *args.permission = args.permission.with_pm_work_task(
         crate::work_items::is_open_approved_pm_work_session(
             args.db,
             args.data_dir,
@@ -10411,6 +10411,20 @@ async fn run_gated_session_turn_attempt(
         ctx.session_id.to_string(),
         ctx.turn_id.to_string(),
     );
+    let accepts_steer = matches!(transport,TurnTransport::OneShotCli { interactive_control:Some(spec),.. } if spec.app_server.is_some());
+    if accepts_steer {
+        ctx.state
+            .steering
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                ctx.turn_id.to_string(),
+                crate::session_state::TurnSteering {
+                    provenance: ctx.provenance,
+                    sender: cli_tracker.steering_channel(),
+                },
+            );
+    }
     let _delivery = match transport {
         TurnTransport::OneShotCli {
             spawn,
@@ -10547,6 +10561,13 @@ async fn run_gated_session_turn_attempt(
             }
         }
     };
+    if accepts_steer {
+        ctx.state
+            .steering
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(ctx.turn_id);
+    }
     family.end();
     approval_guard.mark_closed();
     if !matches!(outcome, GatedSessionAttemptOutcome::Finished(_)) {
@@ -13182,9 +13203,26 @@ pub fn spawn_session_turn_holding_workspace(
             enforced_ask,
         )
         .with_request_web_url(crate::chat_attachments::prompt_contains_http_url(&prompt))
-        .with_unattended_skill_catalog(
+        .with_pm_work_task(
             crate::work_items::is_open_approved_pm_work_session(&db, &data_dir, &session.id).await,
         );
+        if provider.descriptor().team.work_session_control
+            && session.resume_token.is_some()
+            && permission.policy() == TurnPermissionPolicy::WorkspaceAutoEdit
+            && !permission.has_team_control()
+            && crate::capability::pm_work_tasks_enabled_for_data_dir(Some(&data_dir))
+            && !crate::mcp_schema_compat::is_class_b_disabled()
+        {
+            let sid = session.id.clone();
+            let resumed = run_db(&db, move |db| {
+                let reading =
+                    db.read_session_team(&sid, af_desk_db::session_team::TeamScope::RecentTurns)?;
+                Ok(reading.team.state.is_some())
+            })
+            .await
+            .unwrap_or(false);
+            permission = permission.with_resumed_team(resumed);
+        }
         if let Err(err) = crate::providers::ensure_provider_supports_permission(
             Some(&data_dir),
             provider,
@@ -15300,7 +15338,7 @@ pub fn spawn_session_turn_holding_workspace(
                     ev_snapshot.prompt_dispatched,
                 );
                 let reseed_home_dir = Some(resolve_turn_home_dir(&state.env, &data_dir));
-                permission = permission.with_unattended_skill_catalog(
+                permission = permission.with_resumed_team(false).with_pm_work_task(
                     crate::work_items::is_open_approved_pm_work_session(
                         &db,
                         &data_dir,
@@ -18105,6 +18143,9 @@ const fn is_live_tool_approval_enabled(
     permission: ResolvedPermission,
 ) -> bool {
     provider_supports_live_tool_approval(provider)
+        && (!provider.descriptor().team.work_session_control
+            || permission.has_team_control()
+                && matches!(permission.policy(), TurnPermissionPolicy::WorkspaceAutoEdit))
         && (matches!(permission.policy(), TurnPermissionPolicy::Supervised)
             || provider.descriptor().capabilities.auto_edit_tool_approval
                 && matches!(permission.policy(), TurnPermissionPolicy::WorkspaceAutoEdit))
@@ -28167,7 +28208,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
     }
 
     #[test]
-    fn live_tool_approval_gate_excludes_codex_and_non_supervised_or_unattended_turns() {
+    fn live_tool_approval_gate_keeps_exec_and_unattended_turns_closed() {
         use crate::providers::SupportedProvider;
         use af_protocol::policy::{ApprovalAskPolicy, AutonomyLevel};
 
@@ -28177,7 +28218,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         assert!(super::provider_supports_live_tool_approval(
             SupportedProvider::Agy
         ));
-        assert!(!super::provider_supports_live_tool_approval(
+        assert!(super::provider_supports_live_tool_approval(
             SupportedProvider::Codex
         ));
 
@@ -28248,6 +28289,10 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         assert!(super::is_live_tool_approval_enabled(
             SupportedProvider::Agy,
             workspace_auto
+        ));
+        assert!(super::is_live_tool_approval_enabled(
+            SupportedProvider::Codex,
+            workspace_auto.with_resumed_team(true)
         ));
         assert!(!super::is_live_tool_approval_enabled(
             SupportedProvider::Codex,

@@ -28,14 +28,14 @@ use crate::providers::drivers::{
 };
 use crate::providers::login_dirs::{LoginDirGuard, LoginDirRule};
 use crate::providers::{
-    AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, BotRouting, Capabilities, ClaudeControlStdioSpec,
-    CliSyncSpec, CliUpdateSpec, ConfigRootSpec, DiscoveryContext, InstallHint, InstructionChannel,
+    AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec,
+    CliUpdateSpec, ConfigRootSpec, DiscoveryContext, InstallHint, InstructionChannel,
     InstructionPolicy, IsolationScope, LoginVerification, ModelDiscoverer, ModelOrchestrationEntry,
     ModelOrchestrationQuery, ModelPolicy, ModelRefreshPolicy, OrchestrationTransport,
     PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter, ProviderDescriptor,
     ProviderError, QuotaProbe, QuotaRefreshPolicy, ResolvedPermission, SetupProbe, SetupSpec,
-    StartupTimeout, StreamDialect, SubscriptionGuard, SupportedProvider, TurnLauncher, TurnOutput,
-    TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
+    StartupTimeout, StdioControlSpec, StreamDialect, SubscriptionGuard, SupportedProvider,
+    TurnLauncher, TurnOutput, TurnRequest, TurnSpec, TurnTransport, VisualDecisionSupport,
     resolve_model_orchestration_from_table,
 };
 use crate::setup_status::{
@@ -2645,7 +2645,8 @@ impl ClaudeAdapter {
             }
         }
 
-        let interactive_control = interactive_stdio.then(|| ClaudeControlStdioSpec {
+        let interactive_control = interactive_stdio.then(|| StdioControlSpec {
+            app_server: None,
             initial_user_message: serde_json::json!({
                 "type": "user",
                 "message": {
