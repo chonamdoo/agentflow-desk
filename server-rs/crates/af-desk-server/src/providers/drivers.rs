@@ -5231,8 +5231,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             run.stdout
         );
         assert!(
-            run.stdout
-                .contains("ANTHROPIC_BASE_URL=https://example.invalid\n"),
+            run.stdout.contains("ANTHROPIC_BASE_URL=__UNSET__\n"),
             "{}",
             run.stdout
         );
