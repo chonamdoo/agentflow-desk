@@ -400,6 +400,10 @@ async fn b1_settings_api_validates_per_provider_failover_and_isolates_legacy_glo
     let fx = ChildFixture::start("b1-settings", &[]).await;
     let (st, initial) = fx.api(Method::GET, "/api/settings", None).await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        initial["providers"]["accountFailover"]["grok"]["ownerAutoRotate"],
+        false
+    );
     let legacy = fx
         .patch_settings(json!({"providers":{"autoSwitchOnLimit":true}}))
         .await;
@@ -1303,11 +1307,14 @@ printf '{{\"type\":\"result\",\"result\":\"bot-%s-ok\",\"session_id\":\"b-%s\"}}
 
 #[tokio::test]
 async fn auto_pool_agy_grok_filters_unavailable_accounts_before_delegation() {
-    let fx = ChildFixture::start("auto-pool", &[]).await;
+    let fx = ChildFixture::start("auto-pool", &[("AFDESK_AGY_PM_SANDBOX", "0")]).await;
     fx.install_fake_clis(&fx.sub("limit"), &fx.sub("auth"));
     for (id, provider) in [
         ("primary", "codex"),
         ("alpha", "agy"),
+        ("alpha2", "agy"),
+        ("stale", "grok"),
+        ("broken", "grok"),
         ("beta", "grok"),
         ("archived", "grok"),
         ("disabled", "agy"),
@@ -1352,6 +1359,10 @@ async fn auto_pool_agy_grok_filters_unavailable_accounts_before_delegation() {
     );
     let probes = fx.sub("data/provider-account-probes.json");
     let mut snapshots: Value = serde_json::from_slice(&fs::read(&probes).unwrap()).unwrap();
+    snapshots["stale"]["loginExpiresAt"] = json!("2020-01-01T00:00:00Z");
+    snapshots["broken"]["failureClass"] = json!("account_org_mismatch");
+    snapshots["beta"]["authState"] = json!("error");
+    snapshots["beta"]["failureClass"] = json!("auth_check_delayed");
     snapshots["expired"]["authState"] = json!("needs_login");
     fs::write(probes, serde_json::to_vec(&snapshots).unwrap()).unwrap();
     let cli = fx.sub("bin/codex");
@@ -1368,24 +1379,92 @@ async fn auto_pool_agy_grok_filters_unavailable_accounts_before_delegation() {
         .lines()
         .filter(|line| line.contains("harness="))
         .collect();
-    for (provider, label) in [("agy", "alpha"), ("grok", "beta")] {
-        assert!(
-            slots
-                .iter()
-                .any(|line| line.contains(&format!("harness={provider},"))
-                    && line.contains(&format!("role={label}"))),
-            "{slots:?}"
-        );
-    }
     assert!(
-        !slots
+        slots
             .iter()
-            .any(|line| ["disabled", "archived", "expired", "limited"]
-                .iter()
-                .any(|id| line.contains(id))),
+            .any(|line| line.contains("harness=grok,") && line.contains("role=beta")),
+        "{slots:?}"
+    );
+    assert!(
+        slots.iter().all(|line| !line.contains("harness=agy,")),
+        "{slots:?}"
+    );
+    assert!(
+        slots.iter().all(|line| [
+            "disabled", "archived", "expired", "limited", "stale", "broken"
+        ]
+        .iter()
+        .all(|id| !line.contains(id))),
         "{slots:?}"
     );
     assert_eq!(fx.log_hits("codex-primary.log"), 1);
+    if cfg!(target_os = "macos") {
+        fx.patch_settings(json!({"providers":{"agyReadOnlySandbox":true}}))
+            .await;
+        fx.create_bot("unlocked", "codex", "primary").await;
+        let chat = fx.send_bot("unlocked", "check unlocked", 2).await;
+        assert!(last_content(&chat).contains("codex-primary-ok"), "{chat}");
+        let prompt = fs::read_to_string(fx.sub("prompt")).unwrap();
+        assert_eq!(prompt.matches("harness=agy,").count(), 1);
+        let config = json!({"subagentConfig":{
+            "mode":"auto",
+            "subAgents":[
+                {"harness":"agy","accountId":"alpha","role":"first"},
+                {"harness":"agy","accountId":"alpha2","role":"second"}
+            ]
+        }});
+        let (status, body) = fx
+            .api(Method::PATCH, "/api/bots/unlocked", Some(config))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        fx.send_bot("unlocked", "check explicit", 4).await;
+        let prompt = fs::read_to_string(fx.sub("prompt")).unwrap();
+        assert_eq!(prompt.matches("harness=agy,").count(), 1);
+        assert!(prompt.contains("role=first"));
+        assert!(!prompt.contains("role=second"));
+    }
+    fx.patch_settings(json!({"providers":{"accountFailover":{"agy":{"ownerAutoRotate":true}}}}))
+        .await;
+    for id in ["acc-a1", "acc-a2"] {
+        fx.create_account(id, "agy", id, false).await;
+        fx.seed_verified_probe(id, 1);
+    }
+    fx.create_bot("single", "agy", "acc-a1").await;
+    let chat = fx.send_bot("single", "limit", 2).await;
+    assert!(last_content(&chat).starts_with("실행 실패"), "{chat}");
+    assert_eq!(fx.hits(&["agy-acc-a1.log", "agy-acc-a2.log"]), vec![1, 0]);
+    assert!(
+        !fx.events()
+            .iter()
+            .any(|e| e.event_type == "provider.failover"
+                && e.payload["from"]["provider"] == "agy"
+                && !e.payload["to"].is_null())
+    );
+}
+
+fn seed_grok_usage(db: &DeskDb, used_percent: Option<f64>) {
+    let generation = db.begin_quota_probe("grok", "acc-g3").unwrap();
+    let now = chrono::Utc::now().to_rfc3339();
+    let scope = af_desk_db::RateLimitWriteScope {
+        provider: "grok".into(),
+        account_id: "acc-g3".into(),
+        auth_generation: 1,
+    };
+    let window = af_desk_db::RecordRateLimitWindowInput {
+        provider: "grok".into(),
+        account_id: "acc-g3".into(),
+        window_id: "5h".into(),
+        status: "ok".into(),
+        used_percent,
+        resets_at: Some("2098-01-01T00:00:00Z".into()),
+        window_minutes: Some(300),
+        observed_at: Some(now.clone()),
+        session_id: None,
+    };
+    assert!(
+        db.apply_quota_probe_scoped("grok", &scope, generation, &now, vec![window])
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -1403,6 +1482,8 @@ async fn auto_pool_grok_limit_requires_owner_and_verified_isolation() {
             json!({"providers":{"accountFailover":{"grok":{"ownerAutoRotate":opt_in}}}}),
         )
         .await;
+        let db = DeskDb::open(&fx.sub("data/agentflow.db"), None).unwrap();
+        seed_grok_usage(&db, None);
         fx.create_bot("rotate", "grok", "acc-g1").await;
         let chat = fx.send_bot("rotate", "limit", 2).await;
         let allowed = opt_in && off == "0";
@@ -1420,19 +1501,22 @@ async fn auto_pool_grok_limit_requires_owner_and_verified_isolation() {
             "{chat}"
         );
         if allowed {
-            let db = DeskDb::open(&fx.sub("data/agentflow.db"), None).unwrap();
-            af_desk_server::account_failover::set_account_rate_limit(
-                &db,
-                "grok",
-                Some("acc-g3"),
-                Some(1),
-                Some("2099-01-01T00:00:00Z"),
-                true,
-                None,
-            );
+            seed_grok_usage(&db, Some(100.0));
             fx.create_bot("exhausted", "grok", "acc-g1").await;
             let stopped = fx.send_bot("exhausted", "no backup", 2).await;
             assert!(last_content(&stopped).starts_with("실행 실패"), "{stopped}");
+            let events = fx.events();
+            assert!(
+                events.iter().any(|e| e.event_type == "provider.failover"
+                    && e.payload["reason"] == "all_exhausted"
+                    && e.payload["resetsAt"] == "2098-01-01T00:00:00Z"),
+                "{:?}",
+                events
+                    .iter()
+                    .filter(|e| e.event_type == "provider.failover")
+                    .map(|e| &e.payload)
+                    .collect::<Vec<_>>()
+            );
             assert_eq!(fx.hits(&["grok-acc-g2.log", "grok-acc-g3.log"]), vec![0, 1]);
         }
         let args = fs::read_to_string(fx.sub("cli-logs/args")).unwrap();
