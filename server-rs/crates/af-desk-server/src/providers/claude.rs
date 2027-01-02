@@ -18,7 +18,7 @@ use crate::cli_turn_types::{
 use crate::model_discovery::{
     ChildDiscoveryEnv, DISCOVERY_TIMEOUT, DiscoveryBatch, DiscoveryFailure, MAX_DISCOVERY_ITEMS,
     OmittedModelCollector, OmittedModelReason, apply_child_discovery_env, non_empty_str,
-    read_discovery_json_line_matching, run_discovery_cli, run_discovery_rpc,
+    read_discovery_json_line_matching, run_discovery_cli_with_auth_check, run_discovery_rpc,
     validate_discovered_model_id,
 };
 use crate::provider_update::compare_cli_versions;
@@ -3564,7 +3564,12 @@ async fn discover_claude_models(
             .stdin(Stdio::null())
             .kill_on_drop(true);
         apply_child_discovery_env(&mut status, child_env);
-        let stdout_text = run_discovery_cli(&mut status, DISCOVERY_TIMEOUT).await?;
+        let stdout_text =
+            run_discovery_cli_with_auth_check(&mut status, DISCOVERY_TIMEOUT, |text| {
+                super::claude_auth::parse_claude_auth_status(text)
+                    .is_some_and(|status| !status.logged_in)
+            })
+            .await?;
         let parsed = super::claude_auth::parse_claude_auth_status(&stdout_text);
         let valid_subscription = parsed.as_ref().is_some_and(|status| {
             status.logged_in

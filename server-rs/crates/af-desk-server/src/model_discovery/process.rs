@@ -79,6 +79,14 @@ pub(crate) async fn run_discovery_cli(
     cmd: &mut Command,
     budget: Duration,
 ) -> Result<String, DiscoveryFailure> {
+    run_discovery_cli_with_auth_check(cmd, budget, |_| false).await
+}
+
+pub(crate) async fn run_discovery_cli_with_auth_check(
+    cmd: &mut Command,
+    budget: Duration,
+    logged_out: impl FnOnce(&str) -> bool,
+) -> Result<String, DiscoveryFailure> {
     if budget.is_zero() {
         return Err(DiscoveryFailure::Timeout);
     }
@@ -107,6 +115,9 @@ pub(crate) async fn run_discovery_cli(
     let stdout = String::from_utf8_lossy(&output);
     let stderr = String::from_utf8_lossy(&errors);
     if truncated || !status.is_ok_and(|s| s.success()) {
+        if !truncated && logged_out(&stdout) {
+            return Err(DiscoveryFailure::AuthRequired);
+        }
         return Err(DiscoveryFailure::classify(format!("{stderr}\n{stdout}")));
     }
     Ok(stdout.into_owned())
@@ -190,7 +201,13 @@ pub(crate) async fn run_discovery_rpc(
     };
     let (bytes, _) = diagnostics.unwrap_or_default();
     let stderr = String::from_utf8_lossy(&bytes);
-    let stdout = String::from_utf8_lossy(&reader.get_ref().prefix);
+    let prefix = &reader.get_ref().prefix;
+    let stdout = prefix
+        .split_inclusive(|b| *b == b'\n')
+        .filter(|line| prefix.len() < MAX_DISCOVERY_STDOUT_BYTES || line.ends_with(b"\n"))
+        .filter(|line| serde_json::from_slice::<serde::de::IgnoredAny>(line).is_err())
+        .map(String::from_utf8_lossy)
+        .collect::<String>();
     Err(DiscoveryFailure::classify(format!(
         "{reason}\n{stderr}\n{stdout}"
     )))

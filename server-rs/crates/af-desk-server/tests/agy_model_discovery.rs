@@ -1511,6 +1511,11 @@ async fn model_discovery_omitted_reasons_contract_across_all_four_providers_and_
         let modes = format!(
             r#"read -r mode < '{}'
 case "$mode" in
+  rpc_description)
+    if [ "$1" = "models" ]; then exit 1; fi
+    read -r _line
+    echo '{{"result":{{"description":"Please sign in"}}}}'
+    exit 1 ;;
   stdout_auth)
     printf 'unrelated failure\n' >&2
     printf 'starting\nsecond line\nPlease sign in\n'
@@ -1652,7 +1657,7 @@ printf 'Fetching available models...\nMODEL_PLACEHOLDER_1\tPlaceholder\n\tEmpty 
             r##"#!/bin/sh
 read -r mode < '{}'
 if [ "$1" != "models" ]; then
-  if [ "$mode" = "acp_auth" ] || [ "$mode" = "acp_auth_empty" ] || [ "$mode" = "acp_auth_timeout" ]; then
+  if [ "$mode" = "acp_auth" ] || [ "$mode" = "acp_auth_empty" ] || [ "$mode" = "acp_auth_omitted" ] || [ "$mode" = "acp_auth_timeout" ]; then
     while IFS= read -r line; do
       case "$line" in
         *'"id":1'*) echo '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}' ;;
@@ -1673,6 +1678,7 @@ if [ "$1" != "models" ]; then
   exit 1
 fi
 if [ -n "$GROK_HOME" ] && [ "$mode" = "acp_auth" ]; then printf 'Available models:\n* should-not-run\n'; exit 0; fi
+if [ "$mode" = "acp_auth_omitted" ]; then printf 'Available models:\n- default\n'; exit 0; fi
 if [ "$mode" = "acp_auth_empty" ]; then echo 'Available models:'; exit 0; fi
 if [ "$mode" = "truncated" ]; then cat '{}'; exit 0; fi
 if [ "$mode" = "acp_auth" ]; then echo 'generic failure' >&2; exit 1; fi
@@ -2235,7 +2241,13 @@ printf 'Available models:\n- default\n- \n- {secret}\nbad-line\n'
         assert!(entry["capabilities"].get("omittedModelReasons").is_none());
     }
 
-    for mode in ["stdout_auth", "stderr_auth", "long_stderr", "unsafe"] {
+    for mode in [
+        "stdout_auth",
+        "stderr_auth",
+        "long_stderr",
+        "unsafe",
+        "rpc_description",
+    ] {
         fs::write(&mode_file, mode).unwrap();
         for (provider, _) in providers_expected {
             let (status, body) = http_req(
@@ -2246,7 +2258,7 @@ printf 'Available models:\n- default\n- \n- {secret}\nbad-line\n'
             )
             .await;
             assert_eq!(status, StatusCode::OK);
-            let (kind, message) = if mode == "unsafe" {
+            let (kind, message) = if matches!(mode, "unsafe" | "rpc_description") {
                 ("unavailable", "Model discovery failed")
             } else {
                 ("auth_required", "Authentication required")
@@ -2413,17 +2425,20 @@ printf 'Available models:\n- default\n- \n- {secret}\nbad-line\n'
         .await
         .unwrap_err();
     assert_eq!(socket_failure.message(), "Authentication required");
-    fs::write(&mode_file, "acp_auth_empty").unwrap();
-    let (st, empty) = http_req(
-        acp_port,
-        Method::POST,
-        "/api/providers/grok/refresh-models",
-        Some(json!({})),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(empty["discoveryFailureKind"], "auth_required");
-    assert_eq!(empty["error"], "Authentication required");
+    for mode in ["acp_auth_empty", "acp_auth_omitted"] {
+        fs::write(&mode_file, mode).unwrap();
+        let (st, empty) = http_req(
+            acp_port,
+            Method::POST,
+            "/api/providers/grok/refresh-models",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(empty["discoveryFailureKind"], "auth_required");
+        assert_eq!(empty["error"], "Authentication required");
+        assert!(empty.get("omittedModelCount").is_none());
+    }
 
     fs::write(&mode_file, "acp_auth_timeout").expect("acp_auth_timeout mode");
     let (st, grok_acp_auth_timeout) = http_req(
@@ -2503,6 +2518,39 @@ printf 'Available models:\n- default\n- \n- {secret}\nbad-line\n'
 
     drop(_acp_guard);
     let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn subscription_logout_with_nonzero_exit_requires_authentication() {
+    let root = unique_temp_dir("subscription-logout");
+    let bin = root.join("claude");
+    fs::write(
+        &bin,
+        r#"#!/bin/sh
+[ "$*" = "auth status" ] || exit 2
+echo '{"loggedIn":false,"authMethod":"none"}'
+exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let env = af_desk_server::model_discovery::isolated_subscription_child_env(
+        &root, &root, &root, "claude", None,
+    )
+    .unwrap();
+    let failure = SupportedProvider::Claude
+        .discover_models(&af_desk_server::providers::DiscoveryContext {
+            bin_path: &bin,
+            child_env: &env,
+            extra_env: None,
+        })
+        .await
+        .unwrap_err();
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(
+        failure,
+        af_desk_server::model_discovery::DiscoveryFailure::AuthRequired
+    );
 }
 
 #[tokio::test]

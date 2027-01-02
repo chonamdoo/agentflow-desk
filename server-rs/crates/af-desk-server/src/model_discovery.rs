@@ -30,7 +30,8 @@ pub(crate) use outcomes::{
 use outcomes::{finalize_discovery_batch, normalize_persisted_entry};
 
 pub(crate) use process::{
-    DiscoveryReader, read_discovery_json_line_matching, run_discovery_cli, run_discovery_rpc,
+    DiscoveryReader, read_discovery_json_line_matching, run_discovery_cli,
+    run_discovery_cli_with_auth_check, run_discovery_rpc,
 };
 
 pub use crate::account_selection::select_active_account_for_provider;
@@ -1926,7 +1927,7 @@ pub(crate) fn subscription_child_env(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) fn isolated_subscription_child_env(
+pub fn isolated_subscription_child_env(
     data: &Path,
     home: &Path,
     bin_dir: &Path,

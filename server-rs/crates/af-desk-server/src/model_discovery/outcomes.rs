@@ -293,10 +293,13 @@ pub(crate) fn resolve_discovery_fallback(
     cli: Result<DiscoveryBatch, DiscoveryFailure>,
 ) -> Result<DiscoveryBatch, DiscoveryFailure> {
     match cli {
-        Ok(batch) if !batch.models.is_empty() || batch.omitted.total_omitted() > 0 => Ok(batch),
+        Ok(batch) if !batch.models.is_empty() => Ok(batch),
+        _ if matches!(acp, Err(DiscoveryFailure::AuthRequired)) => {
+            Err(DiscoveryFailure::AuthRequired)
+        }
+        Ok(batch) if batch.omitted.total_omitted() > 0 => Ok(batch),
         other => match acp {
             Ok(batch) if batch.omitted.total_omitted() > 0 => Ok(batch),
-            Err(DiscoveryFailure::AuthRequired) => Err(DiscoveryFailure::AuthRequired),
             _ => Err(other.err().unwrap_or(DiscoveryFailure::Unavailable)),
         },
     }

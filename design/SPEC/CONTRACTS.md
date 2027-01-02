@@ -7230,8 +7230,8 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | 기타 실패 | `unavailable` | `Model discovery failed` |
 
 - 발견 전용 `read_discovery_json_line_matching`은 초기화부터 한 줄 1 MiB, 총 4,096줄로 제한한다. 공용 `read_json_line_matching`과 세션·기록·사용량 초기화에는 이 상한을 적용하지 않는다.
-- 발견용 stderr는 64 KiB, 목록 CLI의 stdout은 2 MiB까지 보관하고 EOF까지 계속 읽는다. stdout을 잘랐거나 읽기에 실패하면 목록을 거절한다. RPC 진단용 stdout은 앞 2 MiB까지 보관한다. 종료와 시간 초과 모두 자식 프로세스 그룹을 회수한다.
-- `agy` ACP는 앞 64개만 설정을 조회하고 현재 모델에는 설정 요청을 보내지 않는다. `agy`와 `grok`은 CLI 재시도가 실패하거나 빈 목록을 반환하면 앞선 ACP의 누락 집계 또는 인증 실패를 유지한다. 소켓 준비 실패도 같은 규칙을 따른다.
+- 발견용 stderr는 64 KiB, 목록 CLI의 stdout은 2 MiB까지 보관하고 EOF까지 계속 읽는다. stdout을 잘랐거나 읽기에 실패하면 목록을 거절한다. RPC 진단용 stdout은 앞 2 MiB까지 보관한다. RPC 인증 오류는 오류 사유, stderr, JSON 해석에 실패한 줄에서만 찾는다. 구독 상태 조회가 비정상 종료해도 완전한 응답의 `loggedIn`이 `false`이면 `auth_required`로 판정한다. 종료와 시간 초과 모두 자식 프로세스 그룹을 회수한다.
+- `agy` ACP는 앞 64개만 설정을 조회하고 현재 모델에는 설정 요청을 보내지 않는다. `agy`와 `grok`은 CLI 재시도가 실패하거나 빈 목록을 반환하면 앞선 ACP의 누락 집계 또는 인증 실패를 유지한다. 소켓 준비 실패도 같은 규칙을 따른다. 앞선 ACP에서 인증에 실패했고 재시도 결과에 유효 모델이 없으면 모두 누락된 경우에도 `auth_required`를 우선한다.
 - 디스크 캐시는 `version: 2`를 유지한다. `failureKind`가 응답의 `discoveryFailureKind`에 대응한다. 적재할 때 사유를 병합하고 합계를 다시 구하며 표본과 오류 문구를 다시 검사한다. `all_omitted`의 누락 합계가 0이면 `unavailable`로 고친다. 인증 실패와 조회 실패에는 누락 필드를 모두 제거한다. 집계가 없는 구버전 정상 목록은 누락 수를 생략한다.
 
 | # | 무엇을 | 왜 | 닿는 패키지 |
