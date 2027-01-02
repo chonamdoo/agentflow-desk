@@ -111,6 +111,7 @@ import com.agentflow.mobile.ui.BiometricAuthGate
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.LocalMobileMenu
 import com.agentflow.mobile.ui.components.SubscriptionLinks
+import com.agentflow.mobile.ui.components.resolveDeviceKoreanSpeechSupportKo
 import com.agentflow.mobile.viewmodel.UpdatesViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import java.time.LocalTime
@@ -467,11 +468,18 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.labelMedium,
                         color = tokens.fg3,
                     )
+                    val koreanSpeechSupport = remember(context) { resolveDeviceKoreanSpeechSupportKo(context) }
                     Text(
                         text = stringResource(R.string.voice_processing_location_android),
                         style = MaterialTheme.typography.labelMedium,
                         color = tokens.fg3,
                         modifier = Modifier.testTag("settings-voice-processing-location"),
+                    )
+                    Text(
+                        text = koreanSpeechSupport,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg3,
+                        modifier = Modifier.testTag("settings-voice-korean-support"),
                     )
                 }
                 HorizontalDivider(color = tokens.line)
@@ -577,6 +585,7 @@ fun SettingsScreen(
                 onRefreshUpdates = effectiveOnRefreshUpdates,
                 onRequestProviderCliUpdate = effectiveOnRequestProviderCliUpdate,
                 onOpenCliUpdatesSettings = null,
+                isOnline = reachable,
             )
         }
         item {
@@ -609,6 +618,7 @@ fun SettingsScreen(
                         host = host,
                         updatesState = effectiveUpdatesState,
                         onRefreshUpdates = effectiveOnRefreshUpdates,
+                        isOnline = reachable,
                     )
                 }
             } else {

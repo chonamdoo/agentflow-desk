@@ -68,6 +68,8 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraPickItem
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
+import com.agentflow.mobile.core.designsystem.components.nara.NaraUnsupportedCapabilityReason
+import com.agentflow.mobile.core.designsystem.components.nara.NaraUnsupportedCapabilityStyle
 import com.agentflow.mobile.core.designsystem.components.nara.naraFocusBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
@@ -510,7 +512,12 @@ internal fun AccountFields(
             )
         }
         providers.filterNot { it.usesLogin }.forEach { option ->
-            NaraRow(title = option.displayName, subtitle = "이 프로바이더는 로그인 계정을 쓰지 않습니다.")
+            NaraUnsupportedCapabilityReason(
+                label = option.displayName,
+                reason = "로그인 계정을 쓰지 않아 계정을 추가할 수 없어요.",
+                style = NaraUnsupportedCapabilityStyle.ROW,
+                testTag = "account-dialog-unsupported-${option.id.wire}",
+            )
         }
     }
     val rawText = nameValue?.text ?: name
@@ -587,7 +594,12 @@ internal fun ImageDialog(
                     searchPlaceholder = "이미지 모델 찾기",
                 )
                 engines.orEmpty().filterNot { it.available }.forEach { engine ->
-                    NaraRow(title = engine.label, subtitle = "사용할 수 없음")
+                    NaraUnsupportedCapabilityReason(
+                        label = engine.label,
+                        reason = "이 컴퓨터에서 사용할 수 없는 이미지 모델이에요.",
+                        style = NaraUnsupportedCapabilityStyle.ROW,
+                        testTag = "image-dialog-unsupported-${engine.id}",
+                    )
                 }
             }
         }

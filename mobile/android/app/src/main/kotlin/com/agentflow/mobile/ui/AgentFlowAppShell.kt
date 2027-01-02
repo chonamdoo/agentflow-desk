@@ -3575,6 +3575,7 @@ fun AgentFlowAppShell(
                         host = activeHost,
                         updatesState = hostUpdatesState,
                         onRefreshUpdates = { updatesViewModel.load(refresh = true) },
+                        isOnline = connected,
                     )
                 }
                 entry<AppDestination.Pairing> {

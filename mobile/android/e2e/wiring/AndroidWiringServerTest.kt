@@ -4,14 +4,18 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.net.Uri
 import android.view.inspector.WindowInspector
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalCursorBlinkEnabled
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
@@ -29,15 +33,19 @@ import com.agentflow.mobile.SoftwareAndroidKeyStore
 import com.agentflow.mobile.core.designsystem.components.WorkingCopy
 import com.agentflow.mobile.core.designsystem.components.nara.TurnJumpRailDefaults
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.AccountFailoverUiState
 import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.ChatModelDroppedRegistry
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.DeviceCalendarOption
 import com.agentflow.mobile.core.model.DevicePermissionStatus
+import com.agentflow.mobile.core.model.DroppedModelsSummary
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
@@ -50,14 +58,18 @@ import com.agentflow.mobile.core.model.PersonalActionSummaryModel
 import com.agentflow.mobile.core.model.PersonalContactField
 import com.agentflow.mobile.core.model.PersonalWebHandoffState
 import com.agentflow.mobile.core.model.ProjectSessionDetail
+import com.agentflow.mobile.core.model.ProviderFailoverSlice
+import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.SessionOverviewFormatter
 import com.agentflow.mobile.core.model.SessionSchedulesSnapshot
 import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.core.model.UpdatesUiState
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.dto.CapabilitiesSnapshotDto
 import com.agentflow.mobile.core.network.dto.CapabilityEntryDto
+import com.agentflow.mobile.core.network.dto.ChatModelsResponseDto
 import com.agentflow.mobile.core.network.dto.SessionScheduleActionRequestDto
 import com.agentflow.mobile.core.network.dto.SessionSchedulesResponseDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
@@ -83,13 +95,16 @@ import com.agentflow.mobile.personal.CalendarBusyReadResult
 import com.agentflow.mobile.personal.DeviceCalendarBusyProvider
 import com.agentflow.mobile.personal.DeviceSelectedContactReader
 import com.agentflow.mobile.personal.SelectedContactReadResult
+import com.agentflow.mobile.ui.components.ChatModelPickerContent
 import com.agentflow.mobile.ui.components.HostResourcesSheetBody
 import com.agentflow.mobile.ui.components.HostResourcesUiState
 import com.agentflow.mobile.ui.components.SessionOverviewBindings
 import com.agentflow.mobile.ui.components.SessionSchedulesSheet
+import com.agentflow.mobile.ui.screens.AccountFailoverSectionPanel
 import com.agentflow.mobile.ui.screens.NotificationsScreen
 import com.agentflow.mobile.ui.screens.PersonalAssistantScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
+import com.agentflow.mobile.ui.screens.ProviderCliUpdatesReadOnlySection
 import com.agentflow.mobile.ui.screens.RegisteredHostsCard
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
 import com.agentflow.mobile.ui.screens.roomMemberState
@@ -548,6 +563,8 @@ class AndroidWiringServerTest : WiringServerCase() {
         var darkThemeMode by mutableStateOf(false)
         var stopOnlySnapshotOverride by mutableStateOf<SessionSchedulesSnapshot?>(null)
         var rejectedReloadVmOverride by mutableStateOf<SessionOverviewViewModel?>(null)
+        var batch2ModelOptionsOverride by mutableStateOf<List<ChatModelOption>>(emptyList())
+        var batch2DroppedSummaryOverride by mutableStateOf(DroppedModelsSummary.EMPTY)
         var inboxResolved by mutableStateOf(false)
         val evidenceDir = (System.getenv("AF_EVIDENCE_DIR") ?: System.getProperty("af.evidence.dir"))
             ?.takeIf { it.isNotBlank() }
@@ -645,6 +662,59 @@ class AndroidWiringServerTest : WiringServerCase() {
                                     onDeleteSchedule = {},
                                     onDismiss = {},
                                 )
+                            }
+                            "batch2_model_picker" -> {
+                                val snackbar = remember { SnackbarHostState() }
+                                Surface(color = AgentFlowTokens.colors.bg) {
+                                    ChatModelPickerContent(
+                                        result = Result.success(batch2ModelOptionsOverride),
+                                        selected = batch2ModelOptionsOverride.firstOrNull(),
+                                        currentModel = batch2ModelOptionsOverride.firstOrNull()?.model,
+                                        permission = null,
+                                        refresh = null,
+                                        retryEnabled = false,
+                                        snackbar = snackbar,
+                                        onRetry = {},
+                                        onSelectModel = {},
+                                        onSelectEffort = {},
+                                        onBack = {},
+                                        currentProvider = batch2ModelOptionsOverride.firstOrNull()?.provider,
+                                        currentAccountId = batch2ModelOptionsOverride.firstOrNull()?.accountId,
+                                        showServiceTier = true,
+                                        droppedModels = batch2DroppedSummaryOverride,
+                                    )
+                                }
+                            }
+                            "batch2_accounts" -> {
+                                Surface(color = AgentFlowTokens.colors.bg) {
+                                    AccountFailoverSectionPanel(
+                                        stateProvider = {
+                                            AccountFailoverUiState(
+                                                slices = persistentListOf(
+                                                    ProviderFailoverSlice(
+                                                        provider = ProviderId("local-cli"),
+                                                        providerName = "로컬 CLI",
+                                                        usesLogin = false,
+                                                        autoRotateSupported = false,
+                                                    ),
+                                                ),
+                                            )
+                                        },
+                                        onRetryLoad = {},
+                                        hostName = owner.host.displayName,
+                                    )
+                                }
+                            }
+                            "batch2_updates_offline" -> {
+                                Surface(color = AgentFlowTokens.colors.bg) {
+                                    ProviderCliUpdatesReadOnlySection(
+                                        host = owner.host,
+                                        updatesState = UpdatesUiState(activeScope = owner.host.scope),
+                                        onRefreshUpdates = {},
+                                        showRefreshButton = true,
+                                        isOnline = false,
+                                    )
+                                }
                             }
                             "schedules_rejected_reload_failed" -> {
                                 val targetVm = rejectedReloadVmOverride ?: overviewVm
@@ -1150,12 +1220,73 @@ class AndroidWiringServerTest : WiringServerCase() {
             }
             compose.waitForIdle()
 
+            val chatModelsResp = runBlocking { overviewApi.getSessionChatModels(sessionId) }
+            assertTrue(chatModelsResp.isSuccessful)
+            val chatModelsBody = requireNotNull(chatModelsResp.body())
+            assertEquals(chatModelsBody.dropped, ChatModelDroppedRegistry.resolveFor(chatModelsBody.models))
+            try {
+                val partialDecoded = json.decodeFromString(
+                    ChatModelsResponseDto.serializer(),
+                    """{"models":[{"accountId":"acct-1","provider":"provider-a","model":"model-ok","label":"Model OK"},{"provider":"provider-a","model":"model-omitted","reason":"버전 미지원"},{"bad":true}]}""",
+                )
+                assertEquals(1, partialDecoded.models.size)
+                assertEquals(2, partialDecoded.dropped.count)
+                assertEquals(partialDecoded.dropped, ChatModelDroppedRegistry.resolveFor(partialDecoded.models))
+                assertTrue(partialDecoded.dropped.noticeLineKo("provider-a")?.contains("목록에서 빠진 모델 2개") == true)
+
+                compose.runOnIdle {
+                    batch2ModelOptionsOverride = partialDecoded.models
+                    batch2DroppedSummaryOverride = partialDecoded.dropped
+                    screenMode = "batch2_model_picker"
+                }
+                compose.waitForIdle()
+                compose.onNodeWithTag("model-picker-dropped-models-notice").assertIsDisplayed()
+                compose.onAllNodesWithTag("model-picker-speed").assertCountEquals(0)
+                captureThemePair("batch2-model-picker-dropped")
+
+                compose.runOnIdle { screenMode = "batch2_accounts" }
+                compose.waitForIdle()
+                compose.onNodeWithTag("account-rotation-unsupported-local-cli").assertIsDisplayed()
+                captureThemePair("batch2-accounts-unsupported")
+
+                compose.runOnIdle { screenMode = "batch2_updates_offline" }
+                compose.waitForIdle()
+                compose.onNodeWithTag("provider-cli-offline-notice").assertIsDisplayed()
+                compose.onNodeWithTag("provider-cli-readonly-refresh-btn").assertIsNotEnabled()
+                captureThemePair("batch2-updates-offline")
+
+                val allDroppedNoReason = json.decodeFromString(
+                    ChatModelsResponseDto.serializer(),
+                    """{"models":[{"id":"model-x"}]}""",
+                )
+                assertTrue(allDroppedNoReason.models.isEmpty())
+                assertEquals(1, allDroppedNoReason.dropped.count)
+                assertEquals(DroppedModelsSummary.UNREADABLE_REASON_KO, allDroppedNoReason.dropped.reasonForProvider(null))
+                assertEquals(
+                    "서버가 보낸 모델 1개를 표시하지 못했어요 · 응답 형식을 읽지 못했어요",
+                    allDroppedNoReason.dropped.allDroppedMessageKo(),
+                )
+
+                val cleanDecoded = json.decodeFromString(
+                    ChatModelsResponseDto.serializer(),
+                    """{"models":[{"accountId":"acct-1","provider":"provider-a","model":"model-ok","label":"Model OK"}]}""",
+                )
+                assertTrue(cleanDecoded.dropped.isEmpty)
+                assertEquals(null, cleanDecoded.dropped.noticeLineKo())
+            } finally {
+                ChatModelDroppedRegistry.clear()
+                compose.runOnIdle { screenMode = "session" }
+                compose.waitForIdle()
+            }
+
             call("POST", "/api/sessions/$sessionId/archive", "{}")
             await { conversation.state.value.session?.isArchived == true }
             compose.onNodeWithText("보관된 대화입니다").performScrollTo().assertIsDisplayed()
             val archivedSnapshot = runBlocking { owner.snapshots.fetchSnapshot().getOrThrow() }
             assertTrue(archivedSnapshot.knownSessionIds?.contains(sessionId) == true)
             assertTrue(archivedSnapshot.projects.flatMap { it.sessions }.none { it.sessionId == sessionId })
+            assertTrue(archivedSnapshot.providers.entries.isNotEmpty())
+            assertTrue(archivedSnapshot.providers.entries.all { it.displayName.isNotBlank() })
 
             compose.onNodeWithContentDescription("보내기").assertDoesNotExist()
             compose.runOnIdle { conversation.sendMessage() }
