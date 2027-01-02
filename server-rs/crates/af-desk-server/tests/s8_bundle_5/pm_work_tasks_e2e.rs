@@ -217,7 +217,7 @@ def rpc(server, token, method, params):
 def allowed(session_id, name, args, title=None):
     call = {"sessionUpdate": "tool_call", "toolCallId": "call-1", "name": name, "args": args, "status": "pending", "kind": "other", "title": title or "Run " + name, "rawInput": args}
     options = [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}, {"optionId": "deny", "name": "Deny", "kind": "reject_once"}]
-    emit({"jsonrpc": "2.0", "id": "ask-" + name, "method": "session/request_permission", "params": {"sessionId": session_id, "toolCall": call, "options": options}})
+    emit({"jsonrpc": "2.0", "id": "ask-" + (title or name), "method": "session/request_permission", "params": {"sessionId": session_id, "toolCall": call, "options": options}})
     return json.loads(sys.stdin.readline())["result"]["outcome"].get("optionId")
 
 def work(session_id):
@@ -13431,6 +13431,16 @@ async fn worker_tool_result_allows_empty_reply_across_providers_and_rejects_unsu
     let grok = SupportedProvider::Grok;
 
     let fx = Fx::start("empty-reply-tool-result").await;
+    #[cfg(feature = "synthetic-provider")]
+    for provider in [
+        SupportedProvider::Synthetic,
+        SupportedProvider::SyntheticLocal,
+    ] {
+        write_exec(
+            &fx.root.join("bin").join(provider.descriptor().binary_name),
+            &SCRIPTED_PROVIDER.replace("__PY__", python3_path()),
+        );
+    }
     let empty_acp = r##"#!__PY__
 import json, sys, urllib.request
 if sys.argv[1:] == ["--version"]:
