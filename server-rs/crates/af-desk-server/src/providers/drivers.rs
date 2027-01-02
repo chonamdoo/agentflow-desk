@@ -1529,16 +1529,15 @@ where
             {
                 if let Some(terminal) = claude_terminal.as_ref() {
                     let parsed = parse_claude_output(&stdout, Some(terminal));
-                    if !parsed.text.is_empty() {
-                        return Ok(ProviderCliOutput {
-                            parsed,
-                            reply: TurnReply::Answered,
-                            usage,
-                            routing_call: None,
-                            observed_account_identity: None,
-                            team_results,
-                        });
-                    }
+                    let reply = TurnReply::blank_when(parsed.text.trim().is_empty());
+                    return Ok(ProviderCliOutput {
+                        parsed,
+                        reply,
+                        usage,
+                        routing_call: None,
+                        observed_account_identity: None,
+                        team_results,
+                    });
                 }
                 let provider_name = SupportedProvider::from_id(provider_label)
                     .map_or(provider_label, |provider| {

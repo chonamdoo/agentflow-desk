@@ -877,6 +877,7 @@ fn finish_connection(
     crate::write::ensure_notification_install_origin_on_conn(conn, is_verified_new_install)?;
     let _ = crate::write::prune_orphaned_queued_turn_provenance_on_conn(conn)?;
     let _ = crate::write::prune_orphaned_home_bound_turns_on_conn(conn)?;
+    af_desk_db_sessions::pm_swarm::work::clear_all_work_request_turn_flags_on_conn(conn)?;
     crate::qa_nodes_leases::rearm_qa_leases_on_conn(conn)?;
     crate::write_bots::backfill_subscription_bot_channel_bindings_on_conn(conn, data_dir)?;
     af_desk_db_bots::bot_workflows::backfill_workflow_definition_versions_on_conn(conn)?;

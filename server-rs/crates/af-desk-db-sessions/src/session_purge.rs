@@ -69,7 +69,7 @@ const SESSION_FLAG_NAMES: [&str; 12] = [
     "pm_delegation_isolated_v1",
 ];
 
-const SESSION_SCOPED_FLAG_NAMES: [&str; 8] = [
+const SESSION_SCOPED_FLAG_NAMES: [&str; 9] = [
     "session_login",
     "bot_turn_login",
     "home_bound_turn",
@@ -78,6 +78,7 @@ const SESSION_SCOPED_FLAG_NAMES: [&str; 8] = [
     "recovery_source_turn",
     "queued_msg_artifacts",
     "usage_open_turn",
+    crate::pm_swarm::work::WORK_REQUEST_TURN_FLAG_NAME,
 ];
 
 const PERMISSION_START_META_KEYS: [&str; 7] = [

@@ -10,6 +10,7 @@ use af_desk_db_core::append_event_on_conn;
 use af_desk_db_core::models::TURN_STOP_REASON_USER_STOP;
 
 pub const WORK_REQUEST_PREFIX: &str = "wreq-";
+pub const WORK_REQUEST_TURN_FLAG_NAME: &str = "pm_work_req_turn";
 pub const WORK_SESSION_PURPOSE: &str = "work_task";
 pub const WORK_RUN_FAILED_SUFFIX: &str = "run_failed";
 pub const MCP_ROLE_SESSION_WORK_TASK: &str = "session_work_task";
@@ -970,6 +971,20 @@ fn open_request_on_conn(
         approved_epoch: None,
     };
     store_request(conn, &task.slice.slice_id, Some(&request))?;
+    if matches!(
+        request.request_type,
+        WorkRequestType::Result | WorkRequestType::Question | WorkRequestType::Send
+    ) && let Some(turn_id) = request.turn_id.as_deref()
+    {
+        conn.execute(
+            "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, '1', ?2) \
+             ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at",
+            params![
+                work_request_turn_flag_key(session_id, turn_id),
+                request.created_at
+            ],
+        )?;
+    }
     conn.execute(
         "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, project_id, \
          session_id, thread_id, request_id, attempts, created_at, updated_at) \
@@ -1001,6 +1016,59 @@ fn running_turn_id(conn: &Connection, session_id: &str) -> Result<Option<String>
         .optional()?)
 }
 
+pub fn work_request_turn_flag_key(session_id: &str, turn_id: &str) -> String {
+    format!("{WORK_REQUEST_TURN_FLAG_NAME}:{session_id}:{turn_id}")
+}
+
+pub fn clear_work_request_turn_flag_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    turn_id: &str,
+) -> Result<(), DbError> {
+    conn.execute(
+        "DELETE FROM desk_flags WHERE key = ?1",
+        [work_request_turn_flag_key(session_id, turn_id)],
+    )?;
+    Ok(())
+}
+
+pub fn clear_session_work_request_turn_flags_on_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<(), DbError> {
+    conn.execute(
+        "DELETE FROM desk_flags WHERE key >= ?1 AND key < ?2",
+        [
+            format!("{WORK_REQUEST_TURN_FLAG_NAME}:{session_id}:"),
+            format!("{WORK_REQUEST_TURN_FLAG_NAME}:{session_id};"),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn clear_all_work_request_turn_flags_on_conn(conn: &Connection) -> Result<(), DbError> {
+    conn.execute(
+        "DELETE FROM desk_flags WHERE key >= ?1 AND key < ?2",
+        [
+            format!("{WORK_REQUEST_TURN_FLAG_NAME}:"),
+            format!("{WORK_REQUEST_TURN_FLAG_NAME};"),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn has_pm_work_request_for_turn_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    turn_id: &str,
+) -> Result<bool, DbError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM desk_flags WHERE key = ?1 AND value = '1')",
+        [work_request_turn_flag_key(session_id, turn_id)],
+        |r| r.get(0),
+    )?)
+}
+
 pub fn withdraw_requests_of_turn_on_conn(
     conn: &Connection,
     session_id: &str,
@@ -1010,6 +1078,7 @@ pub fn withdraw_requests_of_turn_on_conn(
     let Some(task) = pm_work_task_for_session_on_conn(conn, session_id)? else {
         return Ok(());
     };
+    clear_work_request_turn_flag_on_conn(conn, session_id, turn_id)?;
     let Some(request) = task.open_request().filter(|request| {
         matches!(
             request.request_type,
@@ -2517,6 +2586,14 @@ impl SessionsDb<'_> {
         session_id: &str,
     ) -> Result<Option<PmWorkTask>, DbError> {
         self.with_conn(|conn| load_work_task(conn, "session_id", session_id))
+    }
+
+    pub fn has_pm_work_request_for_turn(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<bool, DbError> {
+        self.with_conn(|conn| has_pm_work_request_for_turn_on_conn(conn, session_id, turn_id))
     }
 
     pub fn is_open_approved_pm_work_session(&self, session_id: &str) -> Result<bool, DbError> {

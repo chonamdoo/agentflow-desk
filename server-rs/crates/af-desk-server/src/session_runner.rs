@@ -8665,6 +8665,18 @@ struct TurnCompletion {
     team_results: af_desk_db::write_sessions::TurnTeamResults,
 }
 
+async fn has_open_pm_work_request_for_turn(
+    db: &Arc<DeskDb>,
+    session_id: &str,
+    turn_id: &str,
+) -> bool {
+    let sid = session_id.to_string();
+    let tid = turn_id.to_string();
+    run_db(db, move |d| d.has_pm_work_request_for_turn(&sid, &tid))
+        .await
+        .unwrap_or(false)
+}
+
 fn turn_team_results(
     provider: SupportedProvider,
     output: &ProviderCliOutput,
@@ -16689,10 +16701,10 @@ pub fn spawn_session_turn_holding_workspace(
             emit_native_provider_limit: true,
         };
         let genui_blocks = match &outcome {
-            Ok(output) => {
+            Ok(output) if output.reply == TurnReply::Answered => {
                 build_session_turn_genui_blocks(&db, &data_dir, &session, &output.parsed.text).await
             }
-            Err(_) => crate::session_genui::SessionGenuiBlocks::default(),
+            Ok(_) | Err(_) => crate::session_genui::SessionGenuiBlocks::default(),
         };
         let mut pending_turn_results = turn_results.stage().await;
         let prepared_checkpoint = if outcome.is_ok() {
@@ -16963,13 +16975,26 @@ pub fn spawn_session_turn_holding_workspace(
                 }
                 let team_results = turn_team_results(provider, &output);
                 let reply = output.reply;
-                let (final_text, final_genui_blocks) = resolve_turn_output_with_inline_report(
+                let (raw_text, final_genui_blocks) = resolve_turn_output_with_inline_report(
                     reply != TurnReply::Answered,
                     output.parsed.text,
                     genui_blocks,
                     staged_inline_report.take(),
                 );
-                if let Some(failure) = reply.failure(&final_text) {
+                let final_text = if reply == TurnReply::Blank {
+                    String::new()
+                } else {
+                    raw_text
+                };
+                let has_tool_result = matches!(reply, TurnReply::Answered | TurnReply::Blank)
+                    && final_text.trim().is_empty()
+                    && matches!(
+                        team_results,
+                        af_desk_db::write_sessions::TurnTeamResults::Collected
+                    )
+                    && has_open_pm_work_request_for_turn(&db, &session.id, &turn_id).await;
+                if let Some(failure) = reply.failure_with_tool_result(&final_text, has_tool_result)
+                {
                     if has_one_shot_quotes {
                         let sid_clear = session.id.clone();
                         let _ = run_db(&db, move |d| {

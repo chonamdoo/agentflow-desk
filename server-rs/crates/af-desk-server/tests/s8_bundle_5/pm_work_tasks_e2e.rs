@@ -169,10 +169,12 @@ if rule.get("fail"):
     sys.exit(3)
 text = rule.get("say", "ok")
 if codex:
-    emit({"type": "item.completed", "item": {"type": "agent_message", "text": text}})
+    if text:
+        emit({"type": "item.completed", "item": {"type": "agent_message", "text": text}})
     emit({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}})
 else:
-    emit({"type": "assistant", "message": {"id": "m-" + sid, "content": [{"type": "text", "text": text}]}})
+    if text:
+        emit({"type": "assistant", "message": {"id": "m-" + sid, "content": [{"type": "text", "text": text}]}})
     emit({"type": "result", "subtype": "success", "session_id": sid, "result": text, "usage": rule.get("usage", {})})
 "#;
 
@@ -11018,4 +11020,406 @@ async fn plan_slices_resolves_head_when_base_oid_omitted_and_keeps_explicit_vali
         unborn["structuredContent"]["error"]["code"], "invalid_base_oid",
         "{unborn}"
     );
+}
+
+#[tokio::test]
+async fn worker_tool_result_allows_empty_reply_across_providers_and_rejects_unsubmitted_blanks() {
+    let claude = SupportedProvider::Claude;
+    let codex = SupportedProvider::Codex;
+    let agy = SupportedProvider::Agy;
+    let grok = SupportedProvider::Grok;
+
+    let fx = Fx::start("empty-reply-tool-result").await;
+    let empty_acp = r##"#!__PY__
+import json, sys, urllib.request
+if sys.argv[1:] == ["--version"]:
+    print("1.6.7", flush=True)
+    sys.exit(0)
+if "acp" not in sys.argv and "--no-memory" not in sys.argv:
+    sys.exit(0)
+responses = json.loads(r'''__RESPONSES__''')
+servers = {}
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+def rpc(server, token, method, params):
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+    headers = {"Content-Type": "application/json", "Authorization": token}
+    req = urllib.request.Request(server["url"], data=body, method="POST", headers=headers)
+    return json.loads(urllib.request.urlopen(req, timeout=20).read().decode())
+def ask_allow(session_id, name, args):
+    call = {"sessionUpdate": "tool_call", "toolCallId": "call-1", "name": name, "args": args, "status": "pending", "kind": "other", "title": "Run " + name, "rawInput": args}
+    options = [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}, {"optionId": "deny", "name": "Deny", "kind": "reject_once"}]
+    emit({"jsonrpc": "2.0", "id": "ask-" + name, "method": "session/request_permission", "params": {"sessionId": session_id, "toolCall": call, "options": options}})
+    return json.loads(sys.stdin.readline())["result"]["outcome"].get("optionId")
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    method, params = msg.get("method"), msg.get("params", {})
+    if method is None or "id" not in msg:
+        continue
+    result = responses.get(method, {})
+    if method == "session/new":
+        servers = {server["name"]: server for server in params.get("mcpServers", [])}
+        result = result or {"sessionId": "empty-acp-1"}
+    elif method == "session/set_mode":
+        result = {"modeId": params["modeId"]}
+    elif method == "session/set_config_option":
+        result = {"configOptions": [{"id": params["configId"], "type": "select", "currentValue": params["value"]}]}
+    elif method == "session/prompt":
+        prompt_text = "".join(part.get("text", "") for part in params.get("prompt", []) if isinstance(part, dict))
+        if "# agy-ok" in prompt_text and "afdesk_work_items" in servers:
+            server = servers["afdesk_work_items"]
+            token = server["headers"][0]["value"]
+            if ask_allow(params["sessionId"], "mcp_afdesk_work_items_desk_session_work_submit_result", {"title": "t"}) == "allow":
+                res = rpc(server, token, "tools/call", {"name": "desk_session_work_submit_result", "arguments": {"title": "AGY result", "content": "ok"}})
+                assert "result" in res, res
+        result = {"stopReason": "end_turn"}
+    emit({"jsonrpc": "2.0", "id": msg["id"], "result": result})
+    if method == "session/close":
+        break
+"##;
+    let agy_responses = super::support::agy_measured_acp_responses();
+    write_exec(
+        &fx.root.join("bin").join(agy.descriptor().binary_name),
+        &empty_acp
+            .replace("__PY__", python3_path())
+            .replace("__RESPONSES__", &agy_responses.to_string()),
+    );
+    let grok_responses = json!({
+        "initialize": { "protocolVersion": 1, "agentCapabilities": { "mcpCapabilities": { "http": true, "sse": true } } },
+        "session/new": { "sessionId": "grok-empty-1" },
+        "_x.ai/hooks/list": {
+            "result": {
+                "hooks": [
+                    { "name": "plugin/desk-ask-first/shell", "matcher": "^Bash$", "disabled": false },
+                    { "name": "plugin/desk-ask-first/other", "matcher": "^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$", "disabled": false }
+                ]
+            }
+        }
+    });
+    write_exec(
+        &fx.root.join("bin").join(grok.descriptor().binary_name),
+        &empty_acp
+            .replace("__PY__", python3_path())
+            .replace("__RESPONSES__", &grok_responses.to_string()),
+    );
+    fx.turn_on().await;
+    if cfg!(target_os = "macos") {
+        fx.ok(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "providers": { "agyReadOnlySandbox": true } })),
+        )
+        .await;
+    }
+
+    let desk = fx.project("empty-reply").await;
+    fx.rule_with(json!({
+        "when": "# claude-ok",
+        "say": "",
+        "steps": [work_tool("submit_result", json!({ "title": "Claude result", "content": "done" }))]
+    }));
+    fx.rule_with(json!({
+        "when": "# codex-ok",
+        "say": "",
+        "steps": [work_tool("submit_result", json!({ "title": "Codex result", "content": "done" }))]
+    }));
+    fx.rule_with(json!({
+        "when": "# claude-bad",
+        "say": "",
+        "steps": [work_tool("submit_result", json!({ "title": "Missing content" }))]
+    }));
+    fx.rule_with(json!({
+        "when": "# claude-early",
+        "say": "",
+        "steps": [
+            work_tool("submit_result", json!({ "title": "Early result", "content": "done" })),
+            { "hold": "claude-early" }
+        ]
+    }));
+    fx.rule_with(json!({
+        "when": "# claude-stop",
+        "say": "",
+        "steps": [
+            work_tool("submit_result", json!({ "title": "Stopped result", "content": "done" })),
+            { "hold": "claude-stop" }
+        ]
+    }));
+    let mut slices = vec![
+        slice(
+            "claude-ok",
+            claude.id(),
+            json!({ "completion": "human_approval" }),
+        ),
+        slice(
+            "codex-ok",
+            codex.id(),
+            json!({ "completion": "human_approval" }),
+        ),
+        slice(
+            "claude-bad",
+            claude.id(),
+            json!({ "completion": "human_approval" }),
+        ),
+        slice(
+            "claude-early",
+            claude.id(),
+            json!({ "completion": "human_approval" }),
+        ),
+        slice(
+            "claude-stop",
+            claude.id(),
+            json!({ "completion": "human_approval" }),
+        ),
+    ];
+    if cfg!(target_os = "macos") {
+        slices.push(slice(
+            "agy-ok",
+            agy.id(),
+            json!({ "completion": "human_approval", "model": "gemini-4-neon" }),
+        ));
+    }
+    fx.run_plan(&desk, Value::Array(slices)).await;
+
+    let wait_turn_done = |sid: String, want_turns: usize| {
+        let fx = &fx;
+        async move {
+            tokio::time::timeout(TIMEOUT, async {
+                loop {
+                    let snap = fx
+                        .ok(Method::GET, &format!("/api/sessions/{sid}/snapshot"), None)
+                        .await;
+                    let turns = snap["turns"].as_array().expect("turns");
+                    if turns.len() >= want_turns
+                        && turns[want_turns - 1]["status"]
+                            .as_str()
+                            .is_some_and(|st| matches!(st, "completed" | "failed" | "interrupted"))
+                    {
+                        return snap;
+                    }
+                    tokio::time::sleep(POLL).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("session {sid} turn {want_turns} did not settle"))
+        }
+    };
+
+    fx.held("claude-early").await;
+    let early_view = fx
+        .until(&desk, "claude-early request opened", |view| {
+            task(view, "claude-early")["request"]["id"].is_string()
+        })
+        .await;
+    let early = task(&early_view, "claude-early");
+    let early_sid = early["sessionId"].as_str().expect("early sid").to_string();
+    let (early_status, early_resp) = fx
+        .answer(
+            &early,
+            json!({ "kind": "approval", "decision": "allow_once" }),
+        )
+        .await;
+    assert_eq!(early_status, StatusCode::OK, "{early_resp}");
+    let after_early = fx
+        .until(&desk, "claude-early accepted before turn end", |view| {
+            task(view, "claude-early")["request"].is_null()
+        })
+        .await;
+    assert_eq!(
+        task(&after_early, "claude-early")["status"],
+        "done",
+        "{after_early}"
+    );
+    fx.release("claude-early");
+    let early_snap = wait_turn_done(early_sid.clone(), 1).await;
+    assert_eq!(
+        early_snap["turns"][0]["status"], "completed",
+        "{early_snap}"
+    );
+    assert!(early_snap["turns"][0]["error"].is_null(), "{early_snap}");
+    let early_turn_id = early_snap["turns"][0]["id"]
+        .as_str()
+        .expect("early turn id");
+    assert!(
+        !fx.db()
+            .has_pm_work_request_for_turn(&early_sid, early_turn_id)
+            .expect("flag check"),
+        "turn flag must be cleared after turn completion"
+    );
+    let early_text = early_snap["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|row| &row["item"])
+        .find(|item| item["kind"] == "assistant_message")
+        .and_then(|item| item["text"].as_str())
+        .expect("early assistant message");
+    assert!(
+        early_text.is_empty(),
+        "claude-early leaked text: {early_text}"
+    );
+
+    fx.held("claude-stop").await;
+    let stop_view = fx
+        .until(&desk, "claude-stop request opened", |view| {
+            task(view, "claude-stop")["request"]["id"].is_string()
+        })
+        .await;
+    let stop_sid = task(&stop_view, "claude-stop")["sessionId"]
+        .as_str()
+        .expect("stop sid")
+        .to_string();
+    let stop_turn_id = fx
+        .ok(
+            Method::GET,
+            &format!("/api/sessions/{stop_sid}/snapshot"),
+            None,
+        )
+        .await["turns"][0]["id"]
+        .as_str()
+        .expect("stop turn id")
+        .to_string();
+    assert!(
+        fx.db()
+            .has_pm_work_request_for_turn(&stop_sid, &stop_turn_id)
+            .expect("stop flag set"),
+        "turn flag must exist while request is open"
+    );
+    fx.ok(
+        Method::POST,
+        &format!("/api/sessions/{stop_sid}/interrupt"),
+        None,
+    )
+    .await;
+    let stop_snap = wait_turn_done(stop_sid.clone(), 1).await;
+    assert_eq!(
+        stop_snap["turns"][0]["status"], "interrupted",
+        "{stop_snap}"
+    );
+    assert!(
+        !fx.db()
+            .has_pm_work_request_for_turn(&stop_sid, &stop_turn_id)
+            .expect("stop flag cleared"),
+        "turn flag must be cleared on interrupt"
+    );
+    fx.release("claude-stop");
+
+    let view = fx
+        .until(&desk, "empty-reply tasks settled", |view| {
+            let ok_names: &[&str] = if cfg!(target_os = "macos") {
+                &["claude-ok", "codex-ok", "agy-ok"]
+            } else {
+                &["claude-ok", "codex-ok"]
+            };
+            task(view, "claude-bad")["sessionId"].is_string()
+                && ok_names.iter().all(|name| {
+                    task(view, name)["status"] == "needs_review"
+                        && task(view, name)["reason"] == "result"
+                })
+        })
+        .await;
+
+    let ok_names: &[&str] = if cfg!(target_os = "macos") {
+        &["claude-ok", "codex-ok", "agy-ok"]
+    } else {
+        &["claude-ok", "codex-ok"]
+    };
+    for name in ok_names {
+        let sid = task(&view, name)["sessionId"]
+            .as_str()
+            .expect("sid")
+            .to_string();
+        let snap = wait_turn_done(sid, 1).await;
+        let turn = &snap["turns"][0];
+        assert_eq!(turn["status"], "completed", "{name}: {snap}");
+        assert!(turn["error"].is_null(), "{name}: {snap}");
+        let text = snap["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|row| &row["item"])
+            .find(|item| item["kind"] == "assistant_message")
+            .and_then(|item| item["text"].as_str())
+            .expect("assistant message");
+        assert!(text.is_empty(), "{name} leaked text: {text}");
+    }
+
+    let codex_sid = task(&view, "codex-ok")["sessionId"]
+        .as_str()
+        .expect("codex sid")
+        .to_string();
+    fx.rule_with(json!({
+        "when": "follow-up-empty",
+        "say": "",
+        "steps": []
+    }));
+    fx.say(&codex_sid, "follow-up-empty").await;
+    let codex_followup = wait_turn_done(codex_sid, 2).await;
+    assert_eq!(
+        codex_followup["turns"][1]["status"], "failed",
+        "{codex_followup}"
+    );
+    assert_eq!(
+        codex_followup["turns"][1]["error"]["code"], "empty_cli_response",
+        "{codex_followup}"
+    );
+    assert_eq!(
+        codex_followup["turns"][1]["error"]["message"], "모델이 답변을 반환하지 않았습니다.",
+        "{codex_followup}"
+    );
+
+    let claude_bad_sid = task(&view, "claude-bad")["sessionId"]
+        .as_str()
+        .expect("claude-bad sid")
+        .to_string();
+    let claude_bad_snap = wait_turn_done(claude_bad_sid, 1).await;
+    assert_eq!(
+        claude_bad_snap["turns"][0]["status"], "failed",
+        "{claude_bad_snap}"
+    );
+    assert_eq!(
+        claude_bad_snap["turns"][0]["error"]["code"], "empty_cli_response",
+        "{claude_bad_snap}"
+    );
+
+    for provider in SupportedProvider::ALL {
+        let when = format!("plain-empty-{}", provider.id());
+        fx.rule_with(json!({
+            "when": when,
+            "say": "",
+            "steps": []
+        }));
+        let mut body = json!({
+            "provider": provider.id(),
+            "cwd": desk.dir.display().to_string()
+        });
+        if provider == agy {
+            body["model"] = json!("gemini-4-neon");
+        }
+        let sid = fx.ok(Method::POST, "/api/sessions", Some(body)).await["session"]["id"]
+            .as_str()
+            .expect("plain sid")
+            .to_string();
+        fx.say(&sid, &when).await;
+        let snap = wait_turn_done(sid, 1).await;
+        assert_eq!(
+            snap["turns"][0]["status"],
+            "failed",
+            "{}: {snap}",
+            provider.id()
+        );
+        assert_eq!(
+            snap["turns"][0]["error"]["code"],
+            "empty_cli_response",
+            "{}: {snap}",
+            provider.id()
+        );
+        assert_eq!(
+            snap["turns"][0]["error"]["message"],
+            "모델이 답변을 반환하지 않았습니다.",
+            "{}: {snap}",
+            provider.id()
+        );
+    }
 }
