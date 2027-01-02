@@ -4864,6 +4864,19 @@ impl TranscriptWindow<'_> {
                 }
             }
         }
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT session_id, thread_id, turn_id, position, data, created_at, updated_at, rowid
+                 FROM items
+                 WHERE session_id = ?1 AND thread_id = ?2 AND turn_id LIKE 'context-handoff:%'",
+            )?;
+            let rows = stmt.query_map(params![self.session_id, self.root], |r| {
+                Ok((r.get::<_, i64>(7)?, row_to_item(r)?))
+            })?;
+            for row in rows {
+                item_rows.push(row?);
+            }
+        }
         if !child_threads.is_empty() {
             let child_ids: Vec<&str> = child_threads.iter().copied().collect();
             for chunk in child_ids.chunks(500) {

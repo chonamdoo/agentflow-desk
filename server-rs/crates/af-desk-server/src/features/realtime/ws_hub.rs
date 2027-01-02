@@ -338,6 +338,38 @@ where
                     is_replay,
                 );
             }
+            for ev in &mut events {
+                if ev.event_type == "session.updated"
+                    && let Some(session_obj) = ev.payload.get_mut("session")
+                {
+                    let sid = session_obj
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                    if let Some(sid) = sid {
+                        if let Some(existing) = session_obj.get_mut("contextHandoff") {
+                            if !drain_viewer.owner {
+                                af_desk_db::context_handoff::redact_context_handoff_value_for_non_owner(
+                                    existing,
+                                );
+                            }
+                        } else {
+                            let _ = d.enrich_session_value_context_handoff(
+                                &sid,
+                                session_obj,
+                                drain_viewer.owner,
+                            );
+                        }
+                    }
+                } else if ev.event_type == "agent.item.completed"
+                    && !drain_viewer.owner
+                    && let Some(item_obj) = ev.payload.get_mut("item")
+                {
+                    af_desk_db::context_handoff::redact_context_handoff_item_for_non_owner(
+                        item_obj,
+                    );
+                }
+            }
             crate::features::read_api::registry::Registry::events_with_aliases(
                 d,
                 &mut events,

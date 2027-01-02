@@ -5187,6 +5187,14 @@ fn safe_account_display_name_for_handoff(db: &DeskDb, account_id: Option<&str>) 
     let is_safe_label = |raw: &str| {
         let trimmed = raw.trim();
         !trimmed.is_empty()
+            && trimmed.chars().count() <= 64
+            && !trimmed.chars().any(|c| {
+                c.is_control()
+                    || matches!(
+                        c,
+                        '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{061c}'
+                    )
+            })
             && !trimmed.contains('@')
             && !trimmed.contains("://")
             && !trimmed.contains('/')
@@ -5204,6 +5212,58 @@ fn safe_account_display_name_for_handoff(db: &DeskDb, account_id: Option<&str>) 
     Some(af_desk_db::multi_account::default_account_display_label(
         default_num,
     ))
+}
+
+fn verify_mobile_context_handoff_grant(
+    ctx: &Batch3Context<'_>,
+) -> Result<(bool, Option<String>, Option<Vec<String>>), RouteErr> {
+    let actor = ctx.actor;
+    let is_encrypted_remote = matches!(ctx.ingress_mode, IngressMode::EncryptedRemote { .. });
+    let is_mobile_standard = actor == crate::http_primitives::SCOPE_MOBILE_STANDARD
+        || actor.starts_with("mobile:standard:");
+    if let IngressMode::EncryptedRemote { session } = ctx.ingress_mode {
+        if session.permission_scope() == "mobile:readonly" {
+            return Err(RouteErr::json(
+                StatusCode::FORBIDDEN,
+                "readonly_forbidden",
+                "Read-only sessions cannot perform context handoff",
+            ));
+        }
+        return Ok((
+            true,
+            Some(session.device_id().to_string()),
+            Some(session.allowed_project_ids().to_vec()),
+        ));
+    }
+    if !is_mobile_standard {
+        return Ok((is_encrypted_remote, None, None));
+    }
+    let verified = ctx
+        .bearer_token
+        .and_then(|token| ctx.b2.verify_cds_token(token))
+        .filter(|v| v.scope == crate::http_primitives::SCOPE_MOBILE_STANDARD)
+        .ok_or_else(|| {
+            RouteErr::json(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Missing or invalid mobile session token",
+            )
+        })?;
+    Ok((
+        true,
+        Some(verified.session_id),
+        Some(verified.allowed_project_ids),
+    ))
+}
+
+fn db_error_reason_code(err: &DbError) -> &'static str {
+    match err {
+        DbError::Forbidden { code, .. }
+        | DbError::Conflict { code, .. }
+        | DbError::InvalidInput { code, .. }
+        | DbError::NotFound { code, .. } => code,
+        _ => "context_handoff_failed",
+    }
 }
 
 async fn run_context_handoff(
@@ -5227,15 +5287,18 @@ async fn run_context_handoff(
             "Read-only sessions cannot perform context handoff",
         ));
     }
+    let is_owner = crate::http_primitives::is_owner_approval_actor(actor);
     let is_standard = actor == crate::http_primitives::SCOPE_MOBILE_STANDARD
         || actor.starts_with("mobile:standard:");
-    if !crate::http_primitives::is_owner_approval_actor(actor) && !is_standard {
+    if !is_owner && !is_standard {
         return Err(RouteErr::json(
             StatusCode::FORBIDDEN,
             "forbidden",
             "This actor cannot perform context handoff",
         ));
     }
+    let (is_mobile_actor, mobile_device_id, mobile_allowed_projects) =
+        verify_mobile_context_handoff_grant(ctx)?;
     let scope = crate::routes_batch3::recall_scope_for_request(ctx)
         .map_err(|err| RouteErr::Raw(Box::new(err.into_response(ctx.csp_host, ctx.skip_csp))))?;
 
@@ -5288,6 +5351,7 @@ async fn run_context_handoff(
         }
         Some(_) => return Err(bad_req("invalid_request", "model must be a string")),
     };
+    let raw_effort = body.get("effort").cloned();
     let note = parse_optional_str(&body, "note", Some(HANDOFF_NOTE_MAX), true)?;
     if let Some(ref txt) = note
         && inspect_text_for_persistence(txt) != SecretVerdict::Clean
@@ -5314,241 +5378,311 @@ async fn run_context_handoff(
         ));
     }
 
-    let sid_pre = sid.to_string();
-    let scope_pre = scope.clone();
-    let (source, snapshot) = run_db(ctx.db, move |db| {
-        if scope_pre.is_restricted() {
-            let aliases = Registry::aliases(db)?;
-            if !crate::mobile_project_scope::session_in_scope(db, &aliases, &scope_pre, &sid_pre)? {
-                return Err(DbError::NotFound {
-                    code: "session_not_found",
-                    message: format!("No such session {sid_pre}"),
-                });
-            }
-        }
-        let source = db.get_session(&sid_pre)?;
-        source.validate_wire_role()?;
-        let snapshot = db.load_derived_source_snapshot(&sid_pre)?;
-        Ok((source, snapshot))
-    })
-    .await
-    .map_err(|e| RouteErr::db(e, ctx))?;
-
-    if is_af_run_session(&source) {
-        return Err(conflict_err(
-            "af_session_unsupported",
-            "Session is managed by af run and cannot switch context directly",
-        ));
-    }
-    if af_desk_db::models::is_read_only_chat(source.forked_from.as_ref()) {
-        return Err(conflict_err(
-            "session_read_only",
-            "Review and side chats are read-only",
-        ));
-    }
-    if is_session_archived(&source) {
-        return Err(conflict_err(
-            "session_archived",
-            "Cannot hand off context on an archived session",
-        ));
-    }
-    if source.status == "waiting" || source.status == "running" || snapshot.has_active_turn {
-        return Err(conflict_err(
-            "turn_running",
-            "Wait for the running or waiting turn to finish first",
-        ));
-    }
-
-    let same_provider = target_provider.id() == source.provider;
-    let resolved_model = match explicit_model {
-        Some(m) => m,
-        None => same_provider.then(|| source.model.clone()).flatten(),
-    };
-    let resolved_account_id = match explicit_account {
-        Some(a) => a,
-        None => same_provider.then(|| source.account_id.clone()).flatten(),
-    };
-
-    let effort_probe = json!({
-        "provider": target_provider.id(),
-        "model": resolved_model,
-        "effort": body.get("effort").cloned().unwrap_or_else(|| {
-            if same_provider {
-                source.effort.clone().map(Value::String).unwrap_or(Value::Null)
-            } else {
-                Value::Null
-            }
-        }),
-    });
-    let (resolved_effort, clear_effort) = match body.get("effort") {
-        Some(Value::Null) => (None, true),
-        Some(_) => {
-            match validate_and_normalize_session_create_effort(ctx.model_discovery, &effort_probe)
-                .map_err(|e| RouteErr::db(e, ctx))?
-            {
-                af_desk_db::write_sessions::TurnEffortPatch::Set(v) => (Some(v), false),
-                af_desk_db::write_sessions::TurnEffortPatch::Clear => (None, true),
-                af_desk_db::write_sessions::TurnEffortPatch::Unchanged => (None, false),
-            }
-        }
-        None if same_provider && resolved_model == source.model => (None, false),
-        None => match source.effort.as_deref() {
-            Some(_) => match validate_and_normalize_session_create_effort(
-                ctx.model_discovery,
-                &effort_probe,
-            ) {
-                Ok(af_desk_db::write_sessions::TurnEffortPatch::Set(v)) => (Some(v), false),
-                _ => (None, true),
-            },
-            None => (None, false),
-        },
-    };
-    let clear_service_tier = if same_provider && resolved_model == source.model {
-        false
-    } else if let Some(existing_tier) = source.service_tier.as_deref() {
-        let probe = Value::String(existing_tier.to_string());
-        crate::session_runner::validate_provider_service_tier_patch(
-            ctx.model_discovery,
-            target_provider.id(),
-            resolved_model.as_deref(),
-            Some(&probe),
-        )
-        .is_err()
-    } else {
-        false
-    };
-
-    let summary_hash = {
-        let last_reply = snapshot.root_items.iter().rev().find_map(|item| {
-            (item.get("kind").and_then(Value::as_str) == Some("assistant_message"))
-                .then(|| item.get("text").and_then(Value::as_str))
-                .flatten()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| sanitize_redacted_text(s, ctx.install_token))
-        });
-        if let Some(reply) = last_reply {
-            let settings = af_desk_db::read_settings_json(ctx.data_dir);
-            let turn_label = snapshot
-                .last_turn
-                .as_ref()
-                .map(|t| t.id.clone())
-                .unwrap_or_else(|| "none".to_string());
-            let dedup_key = format!(
-                "handoff:in_thread:{}:{turn_label}:{}",
-                source.id,
-                crate::utility_model::digest_hex(&reply)
-            );
-            let exec = crate::utility_model::make_utility_executor(
-                Arc::clone(ctx.db),
-                Arc::clone(&ctx.state.session),
-                ctx.data_dir.to_path_buf(),
-            );
-            crate::utility_model::resolve_handoff_summary_with_executor(
-                &settings,
-                &dedup_key,
-                &reply,
-                None,
-                Some(&exec),
-            )
-            .await
-            .map(|summary| crate::utility_model::digest_hex(&summary))
-        } else {
-            None
-        }
-    };
-
+    let multi_account_available =
+        crate::capability::misc::is_multi_account_login_available(None, Some(ctx.data_dir));
+    let probes = crate::provider_secrets_store::read_probes_map(ctx.data_dir);
     let sid_commit = sid.to_string();
+    let scope_commit = scope.clone();
     let target_provider_id = target_provider.id().to_string();
-    let resolved_model_commit = resolved_model.clone();
-    let resolved_account_commit = resolved_account_id.clone();
     let data_dir_commit = ctx.data_dir.to_path_buf();
     let host_mode = ctx.host_state.current_mode();
     let provenance = crate::policy_shadow::TurnProvenance::for_actor(actor);
     let provider_update = Arc::clone(&ctx.state.env.provider_update);
     let checks_enabled = crate::completion_checks::is_feature_enabled(&ctx.state.session);
+    let actor_label = actor.to_string();
+    let model_discovery_arc = ctx
+        .state
+        .model_discovery
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+
     let commit = run_db(ctx.db, move |db| {
-        let current = db.get_session(&sid_commit)?;
-        current.validate_wire_role()?;
-        let settings = af_desk_db::read_settings_json(&data_dir_commit);
-        let raw_autonomy =
-            crate::session_runner::resolve_raw_session_autonomy_on_db(db, &settings, &current);
-        let autonomy = crate::policy_shadow::build_session_autonomy_input(
-            db,
-            &settings,
-            &current,
-            &raw_autonomy,
-            resolved_model_commit.as_deref(),
-            Some(provenance),
-        );
-        let (clamped, _) = af_protocol::policy::effective_autonomy(&autonomy);
-        if crate::providers::is_agy_read_only_session_input(
-            &data_dir_commit,
-            &target_provider_id,
-            &current.role,
-            Some(clamped.as_str()),
-            current.plan_mode,
-        ) {
-            return Err(DbError::Conflict {
-                code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-                message: crate::providers::agy_read_only_unavailable_message(),
-            });
+        if scope_commit.is_restricted() {
+            let aliases = Registry::aliases(db)?;
+            if !crate::mobile_project_scope::session_in_scope(
+                db,
+                &aliases,
+                &scope_commit,
+                &sid_commit,
+            )? {
+                return Err(DbError::NotFound {
+                    code: "session_not_found",
+                    message: format!("No such session {sid_commit}"),
+                });
+            }
         }
-        let write_targets =
-            crate::policy_shadow::resolve_session_write_targets_on_db(db, &current, &autonomy);
-        let policy_account = crate::policy_shadow::precheck_account(
-            db,
-            &target_provider_id,
-            resolved_account_commit.as_deref(),
-        );
-        let enforced = crate::policy_shadow::enforce_provider_policy(
-            crate::policy_shadow::ProviderPolicyParams {
-                db,
-                data_dir: &data_dir_commit,
-                host_mode,
-                scope_paused: false,
-                project_paused: false,
-                requested_provider: &target_provider_id,
-                requested_model: resolved_model_commit.as_deref(),
-                requested_account: policy_account,
-                account_ready: true,
-                backup_accounts: Vec::new(),
-                write_targets,
-                autonomy,
-            },
-        )
-        .map_err(|reason| {
-            crate::policy_shadow::stop_deny_db_error_for_account(
-                db,
-                &target_provider_id,
-                policy_account,
-                reason,
-            )
-        })?;
-        if provider_update.is_provider_id_updating(&enforced.resolved_model.provider) {
-            return Err(crate::provider_update::provider_update_in_progress_db_error());
+        let source = db.get_session(&sid_commit)?;
+        source.validate_wire_role()?;
+        let registry = Registry::aliases(db)?;
+
+        let source_provider_norm =
+            af_desk_db::write_sessions::normalize_session_provider_id(&source.provider)
+                .unwrap_or_else(|| source.provider.clone());
+        let same_provider = target_provider_id == source_provider_norm;
+        let resolved_model = match explicit_model {
+            Some(m) => m,
+            None => same_provider.then(|| source.model.clone()).flatten(),
+        };
+        let resolved_account_id = match explicit_account {
+            Some(a) => a,
+            None => same_provider.then(|| source.account_id.clone()).flatten(),
+        };
+        let provider_changed = !same_provider;
+        let account_changed = resolved_account_id != source.account_id;
+
+        if is_mobile_actor && (provider_changed || account_changed) {
+            let allow_setting = af_desk_db::read_mobile_allow_conversation_account_switch_from_dir(
+                &data_dir_commit,
+            );
+            let project_allowed = mobile_allowed_projects.as_ref().is_some_and(|allowed| {
+                !allowed.is_empty()
+                    && source.project_id.as_deref().is_some_and(|storage_pid| {
+                        let mut public_pid = storage_pid.to_string();
+                        registry.public_id(&mut public_pid);
+                        allowed.iter().any(|p| p == storage_pid || *p == public_pid)
+                    })
+            });
+            if !allow_setting || !project_allowed {
+                let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
+                    actor_kind: &actor_label,
+                    device_id: mobile_device_id.as_deref(),
+                    provider: &target_provider_id,
+                    account_id: resolved_account_id.as_deref(),
+                    project_id: source.project_id.as_deref(),
+                    session_id: Some(&sid_commit),
+                    action: "session_context_handoff",
+                    outcome: "denied",
+                    reason_code: Some("mobile_account_switch_forbidden"),
+                    auth_generation: None,
+                });
+                return Err(DbError::Forbidden {
+                    code: "mobile_account_switch_forbidden",
+                    message:
+                        "Mobile conversation account switching is not permitted for this session"
+                            .to_string(),
+                });
+            }
         }
 
-        let current_label =
-            safe_account_display_name_for_handoff(db, current.account_id.as_deref());
-        let target_label =
-            safe_account_display_name_for_handoff(db, resolved_account_commit.as_deref());
-        let committed = db.commit_session_context_handoff(
-            af_desk_db::context_handoff::ContextHandoffCommitInput {
-                session_id: &sid_commit,
-                target_provider: &target_provider_id,
-                target_model: resolved_model_commit.as_deref(),
-                target_account_id: resolved_account_commit.as_deref(),
-                target_effort: resolved_effort.as_deref(),
-                target_account_display_name: target_label.as_deref(),
-                current_account_display_name: current_label.as_deref(),
-                note: note.as_deref(),
-                summary_hash: summary_hash.as_deref(),
-                clear_effort,
-                clear_service_tier,
+        let effort_probe = json!({
+            "provider": target_provider_id,
+            "model": resolved_model,
+            "effort": raw_effort.clone().unwrap_or_else(|| {
+                if same_provider {
+                    source.effort.clone().map(Value::String).unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                }
+            }),
+        });
+        let effort_patch = match (raw_effort, model_discovery_arc.as_deref()) {
+            (Some(Value::Null), _) => af_desk_db::write_sessions::TurnEffortPatch::Clear,
+            (Some(_), Some(md)) => validate_and_normalize_session_create_effort(md, &effort_probe)?,
+            (Some(_), None) => af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+            (None, _) if same_provider && resolved_model == source.model => {
+                af_desk_db::write_sessions::TurnEffortPatch::Unchanged
+            }
+            (None, Some(md)) => match source.effort.as_deref() {
+                Some(_) => match validate_and_normalize_session_create_effort(md, &effort_probe) {
+                    Ok(patch) => patch,
+                    Err(_) => af_desk_db::write_sessions::TurnEffortPatch::Clear,
+                },
+                None => af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
             },
-            |_, _, _, _| Ok(()),
-        )?;
+            (None, None) => af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+        };
+        let clear_service_tier = if same_provider && resolved_model == source.model {
+            false
+        } else if let (Some(existing_tier), Some(md)) = (
+            source.service_tier.as_deref(),
+            model_discovery_arc.as_deref(),
+        ) {
+            let probe = Value::String(existing_tier.to_string());
+            crate::session_runner::validate_provider_service_tier_patch(
+                md,
+                &target_provider_id,
+                resolved_model.as_deref(),
+                Some(&probe),
+            )
+            .is_err()
+        } else {
+            false
+        };
+
+        let target_probe = resolved_account_id
+            .as_deref()
+            .and_then(|aid| probes.get(aid));
+        let target_verification_state =
+            target_probe.map(|p| p.effective_verification_state().to_string());
+        let target_isolation_unsupported = target_probe
+            .and_then(|p| p.isolation_status.as_deref())
+            .is_some_and(|s| s == "unsupported");
+
+        let pre_commit_check = (multi_account_available && resolved_account_id.is_some()).then(
+            || -> Box<dyn FnOnce() -> Result<(), DbError>> {
+                let ver_state = target_verification_state.clone();
+                let iso_bad = target_isolation_unsupported;
+                Box::new(move || {
+                    if iso_bad {
+                        return Err(DbError::Conflict {
+                            code: "account_multi_login_unsupported",
+                            message:
+                                "Multi-account login isolation is unsupported for this account"
+                                    .to_string(),
+                        });
+                    }
+                    match ver_state.as_deref() {
+                        Some("verified") => Ok(()),
+                        Some("needs_login") => Err(DbError::Conflict {
+                            code: "account_login_required",
+                            message: "Target account requires official CLI login before switching"
+                                .to_string(),
+                        }),
+                        Some("unsupported") => Err(DbError::Conflict {
+                            code: "account_multi_login_unsupported",
+                            message:
+                                "Multi-account login isolation is unsupported for this account"
+                                    .to_string(),
+                        }),
+                        _ => Err(DbError::Conflict {
+                            code: "account_identity_unverified",
+                            message: "Target account identity must be verified before switching"
+                                .to_string(),
+                        }),
+                    }
+                })
+            },
+        );
+
+        let current_label = safe_account_display_name_for_handoff(db, source.account_id.as_deref());
+        let target_label =
+            safe_account_display_name_for_handoff(db, resolved_account_id.as_deref());
+        let settings_for_policy = af_desk_db::read_settings_json(&data_dir_commit);
+        let precheck_res: Result<(), DbError> = (|| {
+            db.check_context_handoff_target_ready(
+                &sid_commit,
+                &target_provider_id,
+                resolved_model.as_deref(),
+                resolved_account_id.as_deref(),
+            )?;
+            if let Some(pre) = pre_commit_check {
+                pre()?;
+            }
+            let raw_autonomy = crate::session_runner::resolve_raw_session_autonomy_on_db(
+                db,
+                &settings_for_policy,
+                &source,
+            );
+            let autonomy = crate::policy_shadow::build_session_autonomy_input(
+                db,
+                &settings_for_policy,
+                &source,
+                &raw_autonomy,
+                resolved_model.as_deref(),
+                Some(provenance),
+            );
+            let (clamped, _) = af_protocol::policy::effective_autonomy(&autonomy);
+            if crate::providers::is_agy_read_only_session_input(
+                &data_dir_commit,
+                &target_provider_id,
+                &source.role,
+                Some(clamped.as_str()),
+                source.plan_mode,
+            ) {
+                return Err(DbError::Conflict {
+                    code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                    message: crate::providers::agy_read_only_unavailable_message(),
+                });
+            }
+            let write_targets =
+                crate::policy_shadow::resolve_session_write_targets_on_db(db, &source, &autonomy);
+            let policy_account = crate::policy_shadow::precheck_account(
+                db,
+                &target_provider_id,
+                resolved_account_id.as_deref(),
+            );
+            let enforced = crate::policy_shadow::enforce_provider_policy(
+                crate::policy_shadow::ProviderPolicyParams {
+                    db,
+                    data_dir: &data_dir_commit,
+                    host_mode,
+                    scope_paused: false,
+                    project_paused: false,
+                    requested_provider: &target_provider_id,
+                    requested_model: resolved_model.as_deref(),
+                    requested_account: policy_account,
+                    account_ready: true,
+                    backup_accounts: Vec::new(),
+                    write_targets,
+                    autonomy,
+                },
+            )
+            .map_err(|reason| {
+                crate::policy_shadow::stop_deny_db_error_for_account(
+                    db,
+                    &target_provider_id,
+                    policy_account,
+                    reason,
+                )
+            })?;
+            if provider_update.is_provider_id_updating(&enforced.resolved_model.provider) {
+                return Err(crate::provider_update::provider_update_in_progress_db_error());
+            }
+            Ok(())
+        })();
+        let commit_res = precheck_res.and_then(|()| {
+            db.commit_session_context_handoff(
+                af_desk_db::context_handoff::ContextHandoffCommitInput {
+                    session_id: &sid_commit,
+                    target_provider: &target_provider_id,
+                    target_model: resolved_model.as_deref(),
+                    target_account_id: resolved_account_id.as_deref(),
+                    effort: effort_patch,
+                    target_account_display_name: target_label.as_deref(),
+                    current_account_display_name: current_label.as_deref(),
+                    note: note.as_deref(),
+                    clear_service_tier,
+                    allow_mobile_switch_check: is_mobile_actor.then_some(data_dir_commit.as_path()),
+                    pre_commit_check: None,
+                },
+                |_, _, _, _| Ok(()),
+            )
+        });
+        let committed = match commit_res {
+            Ok(res) => res,
+            Err(err) => {
+                if provider_changed || account_changed {
+                    let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
+                        actor_kind: &actor_label,
+                        device_id: mobile_device_id.as_deref(),
+                        provider: &target_provider_id,
+                        account_id: resolved_account_id.as_deref(),
+                        project_id: source.project_id.as_deref(),
+                        session_id: Some(&sid_commit),
+                        action: "session_context_handoff",
+                        outcome: "blocked",
+                        reason_code: Some(db_error_reason_code(&err)),
+                        auth_generation: None,
+                    });
+                }
+                return Err(err);
+            }
+        };
+        if committed.provider_changed || committed.account_changed {
+            let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
+                actor_kind: &actor_label,
+                device_id: mobile_device_id.as_deref(),
+                provider: &target_provider_id,
+                account_id: resolved_account_id.as_deref(),
+                project_id: committed.session.project_id.as_deref(),
+                session_id: Some(&committed.session.id),
+                action: "session_context_handoff",
+                outcome: "allowed",
+                reason_code: None,
+                auth_generation: None,
+            });
+        }
         let mut session = crate::completion_checks::show_approved_commands_on_db(
             db,
             checks_enabled,
@@ -5560,7 +5694,6 @@ async fn run_context_handoff(
             &data_dir_commit,
             &mut session,
         );
-        let registry = Registry::aliases(db)?;
         registry.session(&mut session);
         let mut session_val = serde_json::to_value(&session)?;
         crate::policy_shadow::enrich_session_host_login_in_use_on_db(
@@ -5568,13 +5701,19 @@ async fn run_context_handoff(
             &session,
             &mut session_val,
         );
+        let mut out_handoff = committed.context_handoff;
+        let mut out_item = committed.item;
+        if !is_owner {
+            af_desk_db::context_handoff::redact_context_handoff_for_non_owner(&mut out_handoff);
+            af_desk_db::context_handoff::redact_context_handoff_item_for_non_owner(&mut out_item);
+        }
         if let Some(obj) = session_val.as_object_mut() {
             obj.insert(
                 "contextHandoff".to_string(),
-                serde_json::to_value(&committed.context_handoff)?,
+                serde_json::to_value(&out_handoff)?,
             );
         }
-        Ok((session_val, committed.context_handoff, committed.item))
+        Ok((session_val, out_handoff, out_item))
     })
     .await
     .map_err(|e| map_derived_db_err(e, ctx))?;

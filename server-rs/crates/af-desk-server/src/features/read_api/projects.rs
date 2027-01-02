@@ -188,6 +188,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 .unwrap_or(50);
             let cursor = q.get("cursor").cloned();
             let data_dir = ctx.data_dir.to_path_buf();
+            let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
                 let registry = Registry::aliases(db)?;
                 let mut id = id;
@@ -211,6 +212,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                             .map(|s| (s.id.as_str(), s.provider.as_str(), s.account_id.as_deref())),
                         sessions_val,
                     );
+                    db.enrich_sessions_array_context_handoff(sessions_val, is_owner)?;
                 }
                 Ok(body)
             })

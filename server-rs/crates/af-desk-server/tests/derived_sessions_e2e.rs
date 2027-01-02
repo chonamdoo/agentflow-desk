@@ -1606,6 +1606,11 @@ async fn checkpoints_restore_handoff_and_review_real_server_journey() {
         "model": "gpt-5.4",
         "account": "default"
     }));
+    hop_allowlist.push(json!({
+        "provider": "codex",
+        "model": "gpt-5.4-mini",
+        "account": "default"
+    }));
     let (st, hop_policy_res) = harness
         .call(
             Method::PATCH,
@@ -1622,12 +1627,109 @@ async fn checkpoints_restore_handoff_and_review_real_server_journey() {
             Some(json!({
                 "provider": "claude",
                 "model": "claude-sonnet-4-6",
+                "accountId": "no-such-account-5272"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{hop1}");
+    assert_eq!(hop1["error"]["code"], "provider_account_not_found");
+
+    let (st, mismatch_hop) = harness
+        .call(
+            Method::POST,
+            &ctx_path,
+            Some(json!({
+                "provider": "codex",
+                "model": "gpt-5.4",
+                "accountId": "acc-ctx-b"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{mismatch_hop}");
+    assert_eq!(mismatch_hop["error"]["code"], "account_provider_mismatch");
+
+    let (st, same_pair) = harness
+        .call(
+            Method::POST,
+            "/api/network/mobile-pair",
+            Some(json!({
+                "scope": "mobile:standard",
+                "allowLoopback": true,
+                "projectIds": [project_id]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{same_pair}");
+    let (_, same_ex) = harness
+        .call_as(
+            "",
+            Method::POST,
+            "/api/auth/pair/exchange",
+            Some(json!({
+                "code": same_pair["code"],
+                "deviceName": "same-phone",
+                "host": format!("127.0.0.1:{}", harness.server().port())
+            })),
+        )
+        .await;
+    let same_tok = same_ex["sessionToken"]
+        .as_str()
+        .expect("same project token")
+        .to_string();
+    let (st, mob_denied) = harness
+        .call_as(
+            &same_tok,
+            Method::POST,
+            &ctx_path,
+            Some(json!({
+                "provider": "claude",
+                "model": "claude-sonnet-4-6",
+                "accountId": "acc-ctx-b"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{mob_denied}");
+    assert_eq!(
+        mob_denied["error"]["code"],
+        "mobile_account_switch_forbidden"
+    );
+    let denied_audit_count = db_ctx
+        .list_account_audit_events(None, 50)
+        .expect("list account audit events")
+        .into_iter()
+        .filter(|ev| {
+            ev.session_id.as_deref() == Some(sid.as_str())
+                && ev.action == "session_context_handoff"
+                && ev.outcome == "denied"
+        })
+        .count();
+    assert!(
+        denied_audit_count >= 1,
+        "denied mobile context handoff must be audited"
+    );
+
+    let long_kr_note = format!(
+        "Continue implementation note 5272\n{}\nEND_LONG_KR_NOTE_5272",
+        "한글컨텍스트유지확인".repeat(110)
+    );
+    assert!(long_kr_note.chars().count() > 1_000);
+    let (st, hop1) = harness
+        .call(
+            Method::POST,
+            &ctx_path,
+            Some(json!({
+                "provider": "claude",
+                "model": "claude-sonnet-4-6",
                 "accountId": "acc-ctx-b",
-                "note": "Continue implementation note 5272"
+                "note": long_kr_note
             })),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{hop1}");
+    assert!(
+        db_ctx.get_session_account_version(&sid).unwrap_or(0) >= 2,
+        "switching provider/account must increment session_account_versions"
+    );
     assert_eq!(hop1["session"]["id"], sid);
     assert_eq!(hop1["session"]["provider"], "claude");
     assert_eq!(hop1["session"]["model"], "claude-sonnet-4-6");
@@ -1665,8 +1767,9 @@ async fn checkpoints_restore_handoff_and_review_real_server_journey() {
         fs::read_to_string(harness.root.join("provider-args")).expect("provider args");
     assert!(
         logged_args.contains("[Context Handoff Note]")
-            && logged_args.contains("Continue implementation note 5272"),
-        "next turn must receive context handoff note: {logged_args}"
+            && logged_args.contains("Continue implementation note 5272")
+            && logged_args.contains("\nEND_LONG_KR_NOTE_5272"),
+        "next turn must receive full multi-line >1000-char Korean context handoff note: {logged_args}"
     );
     assert!(
         logged_args.contains("[Previous Conversation Handoff]"),
@@ -1728,18 +1831,189 @@ async fn checkpoints_restore_handoff_and_review_real_server_journey() {
     assert!(hop3["contextHandoff"]["target"]["accountId"].is_null());
     assert!(hop3["session"]["resumeToken"].is_null());
 
+    let (st, prime_codex) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "prime-codex-resume-token" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{prime_codex}");
+    let primed_sess = wait_for_session_idle(&harness, &sid).await;
+    assert!(
+        primed_sess["resumeToken"].is_string(),
+        "codex turn must populate resumeToken before model-only switch test: {primed_sess}"
+    );
+
+    let (st, model_only_note) = harness
+        .call(
+            Method::POST,
+            &ctx_path,
+            Some(json!({
+                "provider": "codex",
+                "model": "gpt-5.4-mini",
+                "note": "MODEL_ONLY_NOTE_5272"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{model_only_note}");
+    assert_eq!(model_only_note["contextHandoff"]["seqIndex"], 4);
+    assert!(
+        model_only_note["session"]["resumeToken"].is_string(),
+        "model-only switch must preserve resumeToken: {model_only_note}"
+    );
+    let _ = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "after-model-only-switch" })),
+        )
+        .await;
+    let _ = wait_for_session_idle(&harness, &sid).await;
+    let logged_after_model =
+        fs::read_to_string(harness.root.join("provider-args")).expect("provider args");
+    assert!(
+        logged_after_model.contains("MODEL_ONLY_NOTE_5272"),
+        "model-only switch with resume_token must inject note: {logged_after_model}"
+    );
+    assert_eq!(
+        db_ctx
+            .read_pending_context_handoff_note(&sid)
+            .expect("read note after model-only"),
+        None,
+        "model-only note must be consumed once"
+    );
+
+    let (st, stale_set) = harness
+        .call(
+            Method::POST,
+            &ctx_path,
+            Some(json!({
+                "provider": "codex",
+                "model": "gpt-5.4",
+                "note": "STALE_NOTE_TO_CLEAR_5272"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{stale_set}");
+    assert_eq!(
+        db_ctx
+            .read_pending_context_handoff_note(&sid)
+            .expect("stale note present")
+            .as_deref(),
+        Some("STALE_NOTE_TO_CLEAR_5272")
+    );
+    let (st, clear_hop) = harness
+        .call(
+            Method::POST,
+            &ctx_path,
+            Some(json!({
+                "provider": "codex",
+                "model": "gpt-5.4-mini"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{clear_hop}");
+    assert_eq!(
+        db_ctx
+            .read_pending_context_handoff_note(&sid)
+            .expect("stale note cleared"),
+        None,
+        "consecutive handoff without note must delete stale pending note"
+    );
+
     let (st, dup_hop) = harness
         .call(
             Method::POST,
             &ctx_path,
             Some(json!({
                 "provider": "codex",
-                "model": "gpt-5.4"
+                "model": "gpt-5.4-mini"
             })),
         )
         .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{dup_hop}");
     assert_eq!(dup_hop["error"]["code"], "handoff_no_change");
+
+    let (st, zero_sess) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "provider": "codex",
+                "purpose": "Zero-turn context handoff check"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{zero_sess}");
+    let zero_sid = zero_sess["session"]["id"]
+        .as_str()
+        .expect("zero sid")
+        .to_string();
+    let (st, zero_hop) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{zero_sid}/context-handoff"),
+            Some(json!({ "provider": "claude", "model": "claude-sonnet-4-6", "accountId": "acc-ctx-b" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{zero_hop}");
+    let (st, zero_win) = harness
+        .call(
+            Method::GET,
+            &format!("/api/sessions/{zero_sid}/snapshot?turns=5"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{zero_win}");
+    assert!(
+        zero_win["items"]
+            .as_array()
+            .expect("zero snapshot items")
+            .iter()
+            .any(|rec| rec["item"]["code"] == "context_handoff"),
+        "0-turn session ?turns=5 snapshot must include context_handoff divider: {zero_win}"
+    );
+    let (st, fork_res) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid}/fork"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{fork_res}");
+    let fork_sid = fork_res["sessionId"]
+        .as_str()
+        .expect("fork sid")
+        .to_string();
+    let (st, fork_hop) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{fork_sid}/context-handoff"),
+            Some(json!({
+                "provider": "claude",
+                "model": "claude-sonnet-4-6",
+                "accountId": "acc-ctx-b",
+                "note": "FORK_NOTE_5272"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{fork_hop}");
+    let _ = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{fork_sid}/messages"),
+            Some(json!({ "text": "after-fork-handoff" })),
+        )
+        .await;
+    let _ = wait_for_session_idle(&harness, &fork_sid).await;
+    let logged_after_fork =
+        fs::read_to_string(harness.root.join("provider-args")).expect("provider args");
+    assert!(
+        logged_after_fork.contains("FORK_NOTE_5272"),
+        "forked session must receive context_handoff_note: {logged_after_fork}"
+    );
 
     drop(db_ctx);
     drop(db);
@@ -1748,13 +2022,13 @@ async fn checkpoints_restore_handoff_and_review_real_server_journey() {
         .call(Method::GET, &format!("/api/sessions/{sid}"), None)
         .await;
     assert_eq!(st, StatusCode::OK, "{after_detail}");
-    assert_eq!(after_detail["session"]["contextHandoff"]["seqIndex"], 3);
+    assert_eq!(after_detail["session"]["contextHandoff"]["seqIndex"], 6);
     assert_eq!(
         after_detail["session"]["contextHandoff"]["sources"]
             .as_array()
             .unwrap()
             .len(),
-        3
+        6
     );
     assert_eq!(
         after_detail["session"]["contextHandoff"]["target"]["provider"],
@@ -1764,35 +2038,104 @@ async fn checkpoints_restore_handoff_and_review_real_server_journey() {
         .call(Method::GET, &format!("/api/sessions/{sid}/snapshot"), None)
         .await;
     assert_eq!(st, StatusCode::OK, "{after_snap}");
-    assert_eq!(after_snap["session"]["contextHandoff"]["seqIndex"], 3);
+    assert_eq!(after_snap["session"]["contextHandoff"]["seqIndex"], 6);
     let dividers: Vec<&Value> = after_snap["items"]
         .as_array()
         .expect("snapshot items")
         .iter()
         .filter(|rec| rec["item"]["code"] == "context_handoff")
         .collect();
-    assert_eq!(dividers.len(), 3, "{dividers:?}");
-    assert_eq!(dividers[2]["item"]["data"]["seqIndex"], 3);
+    assert_eq!(dividers.len(), 6, "{dividers:?}");
+    assert_eq!(dividers[5]["item"]["data"]["seqIndex"], 6);
     assert_eq!(
-        dividers[2]["item"]["data"]["sources"]
+        dividers[5]["item"]["data"]["sources"]
             .as_array()
             .unwrap()
             .len(),
-        3
+        6
+    );
+    let (st, post_restart_pair) = harness
+        .call(
+            Method::POST,
+            "/api/network/mobile-pair",
+            Some(json!({
+                "scope": "mobile:standard",
+                "allowLoopback": true,
+                "projectIds": [project_id]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{post_restart_pair}");
+    let (_, post_restart_ex) = harness
+        .call_as(
+            "",
+            Method::POST,
+            "/api/auth/pair/exchange",
+            Some(json!({
+                "code": post_restart_pair["code"],
+                "deviceName": "same-phone-after-restart",
+                "host": format!("127.0.0.1:{}", harness.server().port())
+            })),
+        )
+        .await;
+    let same_tok = post_restart_ex["sessionToken"]
+        .as_str()
+        .expect("re-paired same project token")
+        .to_string();
+    let (st, mob_detail) = harness
+        .call_as(
+            &same_tok,
+            Method::GET,
+            &format!("/api/sessions/{sid}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{mob_detail}");
+    assert!(
+        !mob_detail.to_string().contains("개인 Claude"),
+        "non-owner GET /api/sessions/:id leaked user alias: {mob_detail}"
+    );
+    let (st, mob_snap) = harness
+        .call_as(
+            &same_tok,
+            Method::GET,
+            &format!("/api/sessions/{sid}/snapshot"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{mob_snap}");
+    assert!(
+        !mob_snap.to_string().contains("개인 Claude"),
+        "non-owner GET /api/sessions/:id/snapshot leaked user alias: {mob_snap}"
+    );
+    let (st, mob_list) = harness
+        .call_as(&same_tok, Method::GET, "/api/sessions", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{mob_list}");
+    assert!(
+        mob_list
+            .as_array()
+            .expect("list sessions")
+            .iter()
+            .any(|s| s["id"] == sid && s["contextHandoff"]["seqIndex"] == 6)
+    );
+    assert!(
+        !mob_list.to_string().contains("개인 Claude"),
+        "non-owner GET /api/sessions leaked user alias: {mob_list}"
     );
     let (st, global_snap) = harness.call(Method::GET, "/api/snapshot", None).await;
     assert_eq!(st, StatusCode::OK, "{global_snap}");
     let all_sessions = global_snap["sessions"].as_array().expect("global sessions");
     assert_eq!(
         all_sessions.len(),
-        sessions_before,
-        "in-thread context handoff must not create new sessions"
+        sessions_before + 2,
+        "only explicit zero_sess and fork_sess may be added"
     );
     let global_s = all_sessions
         .iter()
         .find(|s| s["id"] == sid)
         .expect("sid in global snapshot");
-    assert_eq!(global_s["contextHandoff"]["seqIndex"], 3);
+    assert_eq!(global_s["contextHandoff"]["seqIndex"], 6);
     let (st, restore_after_hops) = harness
         .call(
             Method::PATCH,
