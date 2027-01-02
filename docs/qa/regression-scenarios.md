@@ -28,8 +28,9 @@ cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features tes
   --test mobile_auth_surface --test bots_fail_closed --test af_abort_target --test dark_factory_integration
 bash experiments/desk-gpui/scripts/test-codesign-identity.sh
 swift test --package-path native/computer-use-macos --filter CodeSigningTests
+sh tools/gallery-gate.sh
 cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpui --features test-support \
-  --test agent_config_scroll_layout --test pane_layout_audit --test project_header_layout --test settings_pane_layout --test ux_reliability_layout
+  --test settings_pane_layout
 ```
 
 ---
@@ -118,7 +119,7 @@ cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpu
 | **UI-4** | Web UI DOM 오버플로 및 무오류 | 실제 `af-desk-server --web-dir app/apps/web/dist` 대상으로 Chromium에서 `설정 → 일반`, `에이전트 → 메모리`, 주요 세션 화면 검증 | 가로 overflow `0건` (`scrollWidth <= clientWidth`), `console` 오류 `0건`, `pageerror` `0건`, 예상 외 HTTP 4xx/5xx `0건`. |
 | **UI-5** | 네 제공자 훅 설정 조회 및 경계 차단 (`#5006`) | 격리 홈·프로젝트에 `claude`(`.claude/settings.json`), `codex`(`.codex/hooks.json`·`.codex/config.toml`), `agy`(`.gemini/config/hooks.json`·`.agents/hooks.json`), `grok`(`.grok/hooks/*.json`·`.grok/config.toml`) 훅을 배치하고 `GET /api/agent-config/hooks`, `GET /api/sessions/:id/agent-config/loaded`, `/agents?tab=hooks` 확인 | 모델 호출 `0회`로 네 제공자 훅이 각 출처 파일과 함께 모두 표시되고, 세션별 조회는 해당 제공자 훅만 반환한다. 심볼릭 링크·중간 조상 링크·잘못된 JSON/TOML은 오류로 분리되며 다른 제공자 훅 조회는 깨지지 않는다. TOML 오류 원문 줄과 민감 키/커스텀 헤더/배열 값/URL/matcher 비밀 값은 마스킹된다. |
 
-- [ ] **UI-1 ~ UI-3** `pane_layout_audit`, `agent_config_scroll_layout`, `settings_pane_layout`, `ux_reliability_layout` 전 조합 통과
+- [ ] **UI-1 ~ UI-3** `sh tools/gallery-gate.sh`, `settings_pane_layout` 전 조합 통과
 - [ ] **UI-4** 실제 브라우저 DOM 오버플로 `0건` 확인
 - [ ] **UI-5** 네 제공자 훅 조회·경계 차단·비밀 마스킹(`#5006`) 확인
 
@@ -201,9 +202,9 @@ macOS 릴리스 직전과 직후에 순서대로 확인한다.
 |---|---|---|---|
 | **Q2-1** | 구독 사용 가능 집계·오류 거부 (`T-D1`, `T-D2`) | `GET /api/af/review/status?projectId=<id>`, `PUT /api/af/review/config`, `POST /api/af/review/floor` | 미로그인·비활성·미설치 공급자 제외 후 `usableCount`와 `drift`(`fewer`/`none`/`more`)를 계산한다. `provider_unusable`(`409`), `invalid_effort`(`422`), `confirm: true` 누락(`400`)을 거부한다. |
 | **Q2-2** | Web/GPUI 슬롯·병렬 제한·하한 확인 (`T-D3`, `T-D4`) | Web `af-workflow-dialog`/`af-start-dialog`, GPUI `AfWorkflowModal`/`AfStartTaskModal` | `usableCount < 2`이면 `af-review-parallel-2`를 숨기고 `af-review-degraded-notice`를 표시한다. `supportsEffort=false` 공급자는 강도 선택기를 숨기고, `af-review-floor-toggle`은 확인 후 `confirm: true`만 전송한다. |
-| **Q2-3** | 실행 카드 원장 스냅샷 분리 (`T-D5`, `T-D6`) | `af-board/1` `runs[].review`, Web `AfRunReviewersView`, GPUI `render_run_reviewers`, `review_slots_layout` | 실행 카드는 라이브 구독 캐시가 아닌 `run.review` 원장 스냅샷으로만 배지(`단일 리뷰` 포함)를 렌더링하며, 다크/라이트·창 크기별 `review_slots_layout`과 `af-feature-map-check`를 모두 통과한다. |
+| **Q2-3** | 실행 카드 원장 스냅샷 분리 (`T-D5`, `T-D6`) | `af-board/1` `runs[].review`, Web `AfRunReviewersView`, GPUI `render_run_reviewers`, `sh tools/gallery-gate.sh` | 실행 카드는 라이브 구독 캐시가 아닌 `run.review` 원장 스냅샷으로만 배지(`단일 리뷰` 포함)를 렌더링하며, 다크/라이트·창 크기별 `sh tools/gallery-gate.sh`와 `af-feature-map-check`를 모두 통과한다. |
 
-- [ ] **Q2-1 ~ Q2-3** `af_review_q2_e2e`, Web `af-review-panel.test.tsx`, GPUI `review_slots_layout`, `af-feature-map-check` 통과
+- [ ] **Q2-1 ~ Q2-3** `af_review_q2_e2e`, Web 실서버 리뷰 슬롯 점검, `sh tools/gallery-gate.sh`, `af-feature-map-check` 통과
 
 ---
 

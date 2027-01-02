@@ -195,7 +195,10 @@ fn lower_factory_projects_to_assisted_on_tx(
                 None,
                 FactoryTuningPatch::default(),
                 now,
-                LimitsWriter::OWNER,
+                LimitsWriter {
+                    is_owner: false,
+                    watch_unavailable: None,
+                },
             )?;
         }
     }

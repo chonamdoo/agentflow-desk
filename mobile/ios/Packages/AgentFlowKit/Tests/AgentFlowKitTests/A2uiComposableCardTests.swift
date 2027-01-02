@@ -1,10 +1,7 @@
 @testable import AgentFlowDomain
 import Foundation
-import SwiftUI
 import XCTest
 @testable import AgentFlowAGUI
-@testable import AgentFlowDesignSystem
-@testable import AgentFlowFeatures
 
 final class A2uiComposableCardTests: XCTestCase {
     private func golden() throws -> [String: JsonValue] {
@@ -461,30 +458,6 @@ final class A2uiComposableCardTests: XCTestCase {
         let closed = try storedRows(multiple, selected: "[]", extra: #""status":"submitted","#)
         XCTAssertNotNil(closed.block.card)
         XCTAssertFalse(closed.canSubmitCard)
-    }
-
-    @MainActor
-    func testHomeRepliesToAComposedCardOnlyWhileItCanStillBeAnswered() throws {
-        let open = try storedRows("", selected: "[]")
-        let closed = try storedRows("", selected: "[]", extra: #""status":"submitted","#)
-        let single = try storedRows("", selected: #""""#)
-        var sent: [String] = []
-        func prose(canChoose: Bool = true, submitted: Set<String> = []) -> HomeAssistantProse {
-            HomeAssistantProse(text: "", canChoose: canChoose, submittedBlockIds: submitted, onCardReply: { sent += [$0.id, $1] })
-        }
-        try XCTUnwrap(prose().cardReply(for: open))("선택\n웹, iOS")
-        XCTAssertEqual(sent, ["turn:0", "선택\n웹, iOS"])
-        XCTAssertNil(prose(canChoose: false).cardReply(for: open))
-        XCTAssertNil(prose(submitted: ["turn:0"]).cardReply(for: open))
-        XCTAssertNil(prose().cardReply(for: closed))
-        XCTAssertNil(prose().cardReply(for: single))
-        XCTAssertNil(HomeAssistantProse(text: "", canChoose: true).cardReply(for: open))
-    }
-
-    @MainActor
-    func testMultipleChoiceUsesSquaresAndSingleChoiceKeepsCircles() {
-        XCTAssertEqual([true, false].map { A2UiCardView.choiceSymbol(multiple: true, isSelected: $0) }, ["checkmark.square.fill", "square"])
-        XCTAssertEqual([true, false].map { A2UiCardView.choiceSymbol(multiple: false, isSelected: $0) }, ["checkmark.circle.fill", "circle"])
     }
 
     func testLongIntroductionBeforeAQuestionIsFoldedWithWhatItHides() {

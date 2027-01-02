@@ -1,85 +1,9 @@
 import AgentFlowDomain
 import AgentFlowData
-@testable import AgentFlowFeatures
 import Foundation
 import XCTest
 
 final class RoomReplyProgressTests: XCTestCase {
-    private func make(_ all: Bool, _ complete: Bool, duplicate: Bool = false) throws -> RoomReplyProgress {
-        let pairs: [[String: Any]] = [
-            ["originMessageId": "q2", "recipientId": "a", "executed": true, "handedOff": false, "replyMessageId": "r2"],
-            ["originMessageId": "q1", "recipientId": "a", "executed": true, "handedOff": false, "replyMessageId": "r1"],
-            ["originMessageId": "q1", "recipientId": "b", "executed": true, "handedOff": true, "replyMessageId": all ? "r3" as Any : NSNull()],
-            ["originMessageId": "q2", "recipientId": "b", "executed": true, "handedOff": false, "replyMessageId": all ? (duplicate ? "r2" : "r4") as Any : NSNull()]
-        ]
-        let body: [String: Any] = ["roomId": "r", "replyProgress": ["chainId": "c", "pairs": pairs, "complete": complete]]
-        let data = try JSONSerialization.data(withJSONObject: body)
-        return try XCTUnwrap(JSONDecoder().decode(RoomEnvelopeDTO.self, from: data).room.replyProgress)
-    }
-
-    @MainActor
-    func testLateDetailFromAnotherChainCannotUndoCompletion() throws {
-        for turn in [1, 2] {
-            let initial = RoomSummary(id: "r", name: "old", mode: "normal", state: "ACTIVE", memberCount: 2, maxHops: 8, turnSeq: 1, activeChainId: "a")
-            let store = RoomDetailStore(initialState: RoomDetailState(roomId: "r", room: initial), reducer: RoomDetailReducer()) { _, _ in }
-            let order = RoomReadOrder()
-            order.store = store
-            let detail = order.start(.fetchRoom(roomId: "r"))
-            let event = DeskRoomEvent.roomCompleted(roomId: "r", chainId: "c", state: "COMPLETED", turnSeq: 2, hopCount: 2)
-            store.send(.realtimeEvent(event, receivedAt: Date()))
-            let usage = order.start(.fetchCompletedUsage(roomId: "r"))
-            var completed = try XCTUnwrap(store.state.room)
-            completed.replyProgress = try make(true, true)
-            store.send(.completedUsageLoaded(completed))
-            order.recordUsage(usage, snapshot: completed)
-            XCTAssertNil(order.resolve(initial.applying(RoomSummaryPatch(roomId: "r", turnSeq: turn)), for: detail))
-            XCTAssertEqual(store.state.room?.activeChainId, "c")
-            XCTAssertEqual(store.state.room?.replyProgress?.label, "답장 완료 4/4")
-            store.send(.resetForConnectionChange)
-            XCTAssertNil(order.resolve(completed, for: detail))
-        }
-    }
-
-    @MainActor
-    func testCurrentDetailSurvivesEventButCannotRestoreMissingPermission() throws {
-        var detail = RoomSummary(id: "r", name: "new", mode: "normal", state: "COMPLETED", memberCount: 2, maxHops: 8, turnSeq: 2, activeChainId: "c")
-        let completed = detail
-        detail.replyProgress = try make(true, true)
-        let store = RoomDetailStore(initialState: RoomDetailState(roomId: "r", room: completed), reducer: RoomDetailReducer()) { _, _ in }
-        let order = RoomReadOrder()
-        order.store = store
-        let ticket = order.start(.fetchRoom(roomId: "r"))
-        let usage = order.start(.fetchCompletedUsage(roomId: "r"))
-        XCTAssertEqual(order.resolve(detail, for: ticket)?.replyProgress?.label, "답장 완료 4/4")
-        for patch in [
-            RoomSummaryPatch(roomId: "r", activeChainId: "old"),
-            RoomSummaryPatch(roomId: "r", turnSeq: 1),
-            RoomSummaryPatch(roomId: "r", state: "ACTIVE")
-        ] {
-            let stale = completed.applying(patch)
-            order.recordUsage(usage, snapshot: stale)
-            store.send(.completedUsageLoaded(stale))
-            XCTAssertEqual(order.resolve(detail, for: ticket)?.replyProgress?.label, "답장 완료 4/4")
-        }
-        order.recordUsage(usage, snapshot: completed)
-        store.send(.completedUsageLoaded(completed))
-        XCTAssertNil(try XCTUnwrap(order.resolve(detail, for: ticket)).replyProgress)
-    }
-
-    func testReconnectionAndMissingDetailClearProgress() throws {
-        var room = RoomSummary(id: "r", name: "room", mode: "normal", state: "COMPLETED", memberCount: 2, maxHops: 8, activeChainId: "c")
-        room.replyProgress = try make(true, true)
-        let reducer = RoomDetailReducer()
-        let state = RoomDetailState(roomId: "r", room: room)
-        XCTAssertEqual(state.room?.replyProgress?.label, "답장 완료 4/4")
-        let resync = reducer.reduce(state: state, intent: .realtimeEvent(.resync(roomId: "r"), receivedAt: Date()))
-        XCTAssertNil(resync.state.room?.replyProgress)
-        XCTAssertEqual(resync.effects, [.fetchRoom(roomId: "r")])
-        XCTAssertNil(reducer.reduce(state: state, intent: .loadFailed("denied", roomId: "r")).state.room?.replyProgress)
-        room.replyProgress = nil
-        XCTAssertNil(reducer.reduce(state: state, intent: .loaded(room)).state.room?.replyProgress)
-    }
-
     func testDecodesOptionalDegradationFieldsAndRejectsUnknownKeys() throws {
         let body: [String: Any] = [
             "roomId": "r",

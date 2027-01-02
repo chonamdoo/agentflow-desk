@@ -30,7 +30,7 @@ node tools/local-verification/qa-execute.mjs run --base BASE_SHA --head HEAD_SHA
 - 다섯 값이 모두 필요하다. 선택 옵션 `--concurrency <1|2|3|4>`로 제한 병렬도를 지정할 수 있다(기본값 `2`, 최대 `4`, 직렬 `1`, `AFDESK_B_OFF=1` 또는 `AF_B_OFF=1`이면 직렬 `1`과 중복 억제 비활성). `--base`는 `--head`의 조상이어야 한다. 다른 체크아웃에서 실행하면 `foreign_checkout`으로 거절한다.
 - 검사는 파일 안의 고정 목록 `catalog`에서만 고른다. 핸들러 경로, 모듈, 명령 문자열을 입력으로 받지 않는다.
 - 선택은 항상 최종 단계 기준이다. 같은 대상의 파일이 여러 개 바뀌어도 검사별로 한 번만 실행한다.
-- 격리된 임시 폴더(`per-scratch`), 자원 잠금(`locks`), 취소 신호(`AbortSignal`)를 갖춘 읽기 전용·순수 검사만 제한 병렬로 겹쳐 실행한다. 변이 검사(`mutation`)와 상태를 공유하는 검사(`sidebar`)는 항상 직렬로 실행한다. 보고서의 `checks` 순서는 항상 결정론적으로 유지한다.
+- 격리된 임시 폴더(`per-scratch`), 자원 잠금(`locks`), 취소 신호(`AbortSignal`)를 갖춘 읽기 전용·순수 검사만 제한 병렬로 겹쳐 실행한다. 변이 검사(`mutation`)와 상태를 공유하는 검사는 항상 직렬로 실행한다. 보고서의 `checks` 순서는 항상 결정론적으로 유지한다.
 
 | `state` | 종료 코드 | 뜻 |
 |---|---|---|
@@ -44,7 +44,7 @@ node tools/local-verification/qa-execute.mjs run --base BASE_SHA --head HEAD_SHA
 - `requiredChecks`는 이 명령이 실행하지 않은 기존 필수 검사다. `passed`여도 그대로 실행한다.
 - `metrics`에는 검사 건수, 시간(`probeMs`, `wallMs`, `totalMs`), 병렬 겹침(`concurrency`, `maxOverlap`, `overlappedChecks`), 같은 턴 순수 중복 억제 건수(`duplicateChecksSuppressed`, `duplicateProbesSuppressed`)가 있다. 모델을 호출하지 않으므로 `modelCalls`는 0이고 `tokens`는 `null`이다.
 
-선택기와 실행 명령은 실제 Node 시험과 선택 규칙 검사를 실행한다. 완료 어댑터와 종료 훅은 실제 종료 코드, 반복 종료, 검사 무력화를 확인한다. 사이드바 표시 변경에는 웹 렌더링 시험도 필요하다. 추가 검사가 필요한 경로 중 연결하지 않은 파일은 `held`다. 대상을 늘릴 때는 그 파일을 실제로 실행하는 검사를 `catalog`에 추가한다. `--base`가 작업의 실제 시작점인지는 확인하지 못한다.
+선택기와 실행 명령은 실제 Node 시험과 선택 규칙 검사를 실행한다. 완료 어댑터와 종료 훅은 실제 종료 코드, 반복 종료, 검사 무력화를 확인한다. 추가 검사가 필요한 경로 중 연결하지 않은 파일은 `held`다. 대상을 늘릴 때는 그 파일을 실제로 실행하는 검사를 `catalog`에 추가한다. `--base`가 작업의 실제 시작점인지는 확인하지 못한다.
 
 ## 피처맵 검사 범위
 

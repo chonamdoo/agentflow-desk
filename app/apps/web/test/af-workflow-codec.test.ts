@@ -1,8 +1,11 @@
-import { AF_BUILTIN_COMPOSITION_SEEDS } from "@codeden/contracts";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { AF_BUILTIN_COMPOSITION_SEEDS, PlannedWorkflow } from "@codeden/contracts";
 import { describe, expect, it } from "vitest";
 import {
   applyCollectorToStage,
   defaultStageForKind,
+  explainStartRefusal,
   formatCompositionFinding,
   formatRouteKeyLabel,
   formatStageKindLabel,
@@ -214,5 +217,41 @@ describe("af-workflow-codec", () => {
     });
     expect(withNewReview).toContain(`${createdReview.name}: {`);
     expect(withNewReview).toContain("min_approvals: 2");
+  });
+
+  it("matches every core start refusal fixture in design/fixtures/af-start-refusals.json", () => {
+    const samples = JSON.parse(
+      readFileSync(
+        resolve(import.meta.dirname, "../../../../design/fixtures/af-start-refusals.json"),
+        "utf8",
+      ),
+    ) as readonly {
+      readonly name: string;
+      readonly stdout: string;
+      readonly shows: string | null;
+    }[];
+    expect(samples.length).toBeGreaterThanOrEqual(11);
+    for (const sample of samples) {
+      expect(explainStartRefusal(sample.stdout), sample.name).toBe(sample.shows);
+    }
+  });
+
+  it("parses design/fixtures/pm-plan-workflow.json with PlannedWorkflow schema", () => {
+    const raw = JSON.parse(
+      readFileSync(
+        resolve(import.meta.dirname, "../../../../design/fixtures/pm-plan-workflow.json"),
+        "utf8",
+      ),
+    ) as unknown;
+    const parsed = PlannedWorkflow.safeParse(raw);
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data).toMatchObject({
+        selector: ".agent-flow/compositions/ad-copy.yaml",
+        label: "ad-copy",
+        disposition: "pr",
+      });
+      expect(parsed.data.sha256).toHaveLength(64);
+    }
   });
 });

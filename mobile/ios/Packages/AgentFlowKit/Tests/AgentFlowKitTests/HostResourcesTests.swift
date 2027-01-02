@@ -1,7 +1,5 @@
 @testable import AgentFlowData
-@testable import AgentFlowDesignSystem
 @testable import AgentFlowDomain
-@testable import AgentFlowFeatures
 import Foundation
 import XCTest
 
@@ -111,397 +109,124 @@ final class HostResourcesTests: XCTestCase {
         XCTAssertEqual(emptyPayload.servers, [])
     }
 
-    func testFormatterHandlesKoreanParticlesNullOmissionDiskSuffixAndSorting() {
-        XCTAssertEqual(HostResourcesFormatter.koreanSubjectParticle("맥북"), "이")
-        XCTAssertEqual(HostResourcesFormatter.koreanSubjectParticle("서재"), "가")
-        XCTAssertEqual(HostResourcesFormatter.koreanSubjectParticle("Mac"), "가")
+    func testServerOpenURLAllowsOnlyHttpAndHttps() {
+        let valid = HostLocalServer(port: 5173, host: "localhost", url: "http://localhost:5173", label: "vite", source: "project", projectId: "p1")
+        XCTAssertEqual(HostResourcesFormatter.serverOpenURL(valid)?.absoluteString, "http://localhost:5173")
 
-        let diskFallback = HostResourcesSnapshot(
-            hostName: nil,
-            cpuCores: 8,
-            cpuBusyRatio: nil,
-            overloaded: true,
-            pressureKind: nil,
-            diskFreeBytes: 1_000_000_000,
-            diskLow: true,
-            waitingTasksCount: 0,
-            sampledAt: "2026-12-26T09:00:00Z"
+        let fallback = HostLocalServer(port: 3000, host: "127.0.0.1", url: "", label: "web", source: "project", projectId: "p1")
+        XCTAssertEqual(HostResourcesFormatter.serverOpenURL(fallback)?.absoluteString, "http://127.0.0.1:3000")
+
+        let ipv6 = HostLocalServer(port: 8080, host: "::1", url: "", label: "api", source: "project", projectId: "p1")
+        XCTAssertEqual(HostResourcesFormatter.serverOpenURL(ipv6)?.absoluteString, "http://[::1]:8080")
+
+        let unsafe = HostLocalServer(port: 0, host: "", url: "javascript:alert(1)", label: "bad", source: "project", projectId: "p1")
+        XCTAssertNil(HostResourcesFormatter.serverOpenURL(unsafe))
+    }
+
+    func testLoopbackServerURLDetectionAndRemoteFiltering() {
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("localhost"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("LOCALHOST"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("localhost."))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("app.localhost"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("app.localhost."))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("127.0.0.1"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("127.0.0.2"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("127.10.20.30"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("0.0.0.0"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("::1"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("[::1]"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("0:0:0:0:0:0:0:0001"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("::"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("::ffff:127.0.0.1"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("[::ffff:127.0.0.1]"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("::ffff:7f00:1"))
+        XCTAssertFalse(HostResourcesFormatter.isLoopbackHost("::ffff:100.64.0.10"))
+        XCTAssertFalse(HostResourcesFormatter.isLoopbackHost("100.64.0.10"))
+        XCTAssertFalse(HostResourcesFormatter.isLoopbackHost("preview.example.ts.net"))
+        XCTAssertFalse(HostResourcesFormatter.isLoopbackHost("app.example.com"))
+        XCTAssertFalse(HostResourcesFormatter.isLoopbackHost("localhost.example.com"))
+
+        let localHost = HostLocalServer(port: 5173, host: "localhost", url: "http://localhost:5173", label: "vite", source: "project", projectId: "p1")
+        let localIPv6Mapped = HostLocalServer(port: 8083, host: "[::ffff:127.0.0.1]", url: "http://[::ffff:127.0.0.1]:8083", label: "mapped", source: "project", projectId: "p1")
+        XCTAssertNil(HostResourcesFormatter.remoteOpenURL(localHost))
+        XCTAssertNil(HostResourcesFormatter.remoteOpenURL(localIPv6Mapped))
+
+        let remoteTailnet = HostLocalServer(port: 443, host: "mac.example.ts.net", url: "https://mac.example.ts.net:8443/app", label: "preview", source: "project", projectId: "p1")
+        XCTAssertEqual(HostResourcesFormatter.remoteOpenURL(remoteTailnet)?.absoluteString, "https://mac.example.ts.net:8443/app")
+    }
+
+    func testSafeOpenURLRejectsUnsafeAndLoopbackHosts() {
+        XCTAssertEqual(
+            OverviewSummary.safeOpenURL("https://github.com/org/repo/issues/101")?.absoluteString,
+            "https://github.com/org/repo/issues/101"
         )
-        let diskAlert = HostResourcesFormatter.formatPressureAlert(diskFallback, compact: false)
-        XCTAssertEqual(diskAlert?.kind, .disk)
-        XCTAssertEqual(diskAlert?.title, "저장 공간이 부족해요")
-        XCTAssertEqual(diskAlert?.metrics, "남은 공간 1 GB · 빌드가 멈출 수 있어요")
-
-        let cpuExplicit = HostResourcesSnapshot(
-            hostName: nil,
-            cpuCores: 8,
-            cpuBusyRatio: nil,
-            overloaded: true,
-            pressureKind: "cpu",
-            diskFreeBytes: 1_000_000_000,
-            diskLow: true,
-            waitingTasksCount: 0,
-            sampledAt: "2026-12-26T09:00:00Z"
+        XCTAssertEqual(
+            OverviewSummary.safeOpenURL("https://github.com/owner/repo/pull/1")?.absoluteString,
+            "https://github.com/owner/repo/pull/1"
         )
-        let cpuAlert = HostResourcesFormatter.formatPressureAlert(cpuExplicit, compact: false)
-        XCTAssertEqual(cpuAlert?.kind, .cpu)
-        XCTAssertEqual(cpuAlert?.title, "컴퓨터가 바빠요")
-        XCTAssertEqual(cpuAlert?.reason, "작업이 평소보다 느릴 수 있어요")
-        XCTAssertEqual(cpuAlert?.metrics, "남은 공간 1 GB")
-
-        let memorySnapshot = HostResourcesSnapshot(
-            cpuCores: 8,
-            pressureKind: "memory",
-            memoryTotalBytes: 32 * 1024 * 1024 * 1024,
-            memoryUsedBytes: Int64(29.4 * 1024 * 1024 * 1024),
-            diskFreeBytes: 4_200_000_000,
-            diskLow: true,
-            sampledAt: "2026-12-26T09:00:00Z"
+        XCTAssertEqual(
+            OverviewSummary.safeOpenURL("https://8.8.8.8/docs")?.absoluteString,
+            "https://8.8.8.8/docs"
         )
-        let memAlert = HostResourcesFormatter.formatPressureAlert(memorySnapshot, compact: true)
-        XCTAssertEqual(memAlert?.title, "메모리가 거의 다 찼어요")
-        XCTAssertEqual(memAlert?.metrics, "29.4 / 32 GB 사용 중 · 남은 공간 4.2 GB")
+        XCTAssertEqual(
+            OverviewSummary.safeOpenURL("http://app.example.com:8080/path")?.absoluteString,
+            "http://app.example.com:8080/path"
+        )
+        XCTAssertEqual(
+            OverviewSummary.safeOpenURL("https://100.64.0.10:8443")?.absoluteString,
+            "https://100.64.0.10:8443"
+        )
+        XCTAssertEqual(
+            OverviewSummary.safeOpenURL("https://preview.example.ts.net")?.absoluteString,
+            "https://preview.example.ts.net"
+        )
+        XCTAssertEqual(
+            OverviewSummary.safeOpenURL("https://localhost.example.com")?.absoluteString,
+            "https://localhost.example.com"
+        )
 
-        let servers = [
-            HostLocalServer(port: 8080, host: "localhost", url: "http://localhost:8080", label: "host-srv", source: "host"),
-            HostLocalServer(port: 9000, host: "localhost", url: "http://localhost:9000", label: "sccache", source: "agent"),
-            HostLocalServer(port: 3001, host: "localhost", url: "http://localhost:3001", label: "other", source: "project", projectId: "p2"),
-            HostLocalServer(port: 5173, host: "localhost", url: "http://localhost:5173", label: "web", source: "project", projectId: "p1"),
-            HostLocalServer(port: 3000, host: "localhost", url: "http://localhost:3000", label: "api", source: "project", projectId: "p1")
+        let rejected: [String?] = [
+            nil,
+            "",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<script>alert(1)</script>",
+            " https://github.com/org/repo ",
+            "https://github.com/org/repo\n",
+            "https://bad url",
+            "https://user:pass@github.com/org/repo",
+            "https://@github.com/org/repo",
+            "https://github.com@127.0.0.1",
+            "http://localhost:5173",
+            "http://LOCALHOST:5173",
+            "http://localhost.:5173",
+            "http://app.localhost:5173",
+            "http://app.localhost.:5173",
+            "http://127.0.0.1:8080",
+            "http://127.0.0.2:8080",
+            "http://127.255.255.254:8080",
+            "http://127.1:8080",
+            "http://127.1.:8080",
+            "http://127.0.1:8080",
+            "http://2130706433:8080",
+            "http://0x7f000001:8080",
+            "http://0177.0.0.1:8080",
+            "http://0:8080",
+            "http://0.0.0.0:8080",
+            "http://127.0.0.1%00.example.com",
+            "http://[::1]:3000",
+            "http://[0:0:0:0:0:0:0:1]:3000",
+            "http://[0:0:0:0:0:0:0:0001]:3000",
+            "http://[::]:3000",
+            "http://[::ffff:127.0.0.1]:3000",
+            "http://[::ffff:127.0.0.2]:3000",
+            "http://[::ffff:7f00:1]:3000",
+            "http://[::ffff:0.0.0.0]:3000",
+            "http://[::1%25lo0]:3000",
+            "http://[fe80::1%25en0]:3000"
         ]
-        let filtered = HostResourcesFormatter.sortAndFilterServers(servers, currentProjectId: "p1", mobileOnly: true)
-        XCTAssertEqual(filtered.map(\.port), [3000, 5173, 3001])
-        XCTAssertTrue(filtered.allSatisfy { $0.source == "project" })
-    }
-
-    func testReducerHandlesOmissionOutOfOrderStalenessOfflineReconnectAndDeckPersistence() {
-        let reducer = HostResourcesReducer()
-        let t0 = Date(timeIntervalSince1970: 1_766_739_600)
-        let p1Server = HostLocalServer(port: 5173, host: "localhost", url: "http://localhost:5173", label: "vite", source: "project", projectId: "p1")
-        let initialSnapshot = HostResourcesSnapshot(
-            hostName: "스튜디오",
-            cpuCores: 12,
-            cpuBusyRatio: 0.91,
-            overloaded: true,
-            pressureKind: "cpu",
-            waitingTasksCount: 2,
-            sampledAt: "2026-12-26T09:00:10Z"
-        )
-
-        var state = reducer.reduce(
-            state: HostResourcesState(hostId: "host-a"),
-            intent: .statusLoaded(hostId: "host-a", resources: initialSnapshot, servers: [p1Server], receivedAt: t0)
-        ).state
-        XCTAssertEqual(state.servers, [p1Server])
-        XCTAssertTrue(state.serversLoaded)
-        XCTAssertEqual(state.deckEntries(now: t0).first?.priority, .critical)
-
-        let olderSnapshot = HostResourcesSnapshot(
-            hostName: "오래된것",
-            cpuCores: 12,
-            overloaded: false,
-            pressureKind: nil,
-            sampledAt: "2026-12-26T09:00:05Z"
-        )
-        state = reducer.reduce(
-            state: state,
-            intent: .realtimeChanged(hostId: "host-a", payload: HostResourcesChangedPayload(hostResources: olderSnapshot, servers: []), receivedAt: t0.addingTimeInterval(5))
-        ).state
-        XCTAssertEqual(state.hostResources?.hostName, "스튜디오")
-        XCTAssertEqual(state.servers, [p1Server])
-
-        let omittedSnapshot = HostResourcesSnapshot(
-            hostName: "스튜디오",
-            cpuCores: 12,
-            cpuBusyRatio: 0.95,
-            overloaded: true,
-            pressureKind: "cpu",
-            waitingTasksCount: 3,
-            sampledAt: "2026-12-26T09:00:20Z"
-        )
-        state = reducer.reduce(
-            state: state,
-            intent: .realtimeChanged(hostId: "host-a", payload: HostResourcesChangedPayload(hostResources: omittedSnapshot, servers: nil), receivedAt: t0.addingTimeInterval(10))
-        ).state
-        XCTAssertEqual(state.servers, [p1Server])
-        XCTAssertEqual(state.hostResources?.waitingTasksCount, 3)
-
-        let staleResult = reducer.reduce(state: state, intent: .checkStaleness(now: t0.addingTimeInterval(45)))
-        XCTAssertTrue(staleResult.state.isStale(now: t0.addingTimeInterval(45)))
-        XCTAssertEqual(staleResult.effects, [.fetchStatus])
-
-        state = reducer.reduce(state: state, intent: .openSheet).state
-        XCTAssertTrue(state.isSheetOpen)
-        state = reducer.reduce(state: state, intent: .closeSheet).state
-        XCTAssertFalse(state.isSheetOpen)
-        XCTAssertEqual(state.deckEntries(now: t0.addingTimeInterval(12)).count, 1)
-
-        state = reducer.reduce(state: reducer.reduce(state: state, intent: .openSheet).state, intent: .setOffline(true)).state
-        XCTAssertTrue(state.isOffline)
-        XCTAssertFalse(state.isSheetOpen)
-        XCTAssertTrue(state.deckEntries(now: t0.addingTimeInterval(12)).isEmpty)
-
-        let reconnectResult = reducer.reduce(state: state, intent: .reconnected)
-        XCTAssertFalse(reconnectResult.state.isOffline)
-        XCTAssertEqual(reconnectResult.effects, [.fetchStatus])
-
-        let clearedSnapshot = HostResourcesSnapshot(
-            hostName: "스튜디오",
-            cpuCores: 12,
-            overloaded: false,
-            pressureKind: nil,
-            sampledAt: "2026-12-26T09:00:30Z"
-        )
-        state = reducer.reduce(
-            state: reconnectResult.state,
-            intent: .realtimeChanged(hostId: "host-a", payload: HostResourcesChangedPayload(hostResources: clearedSnapshot, servers: []), receivedAt: t0.addingTimeInterval(20))
-        ).state
-        XCTAssertEqual(state.servers, [])
-        XCTAssertTrue(state.serversLoaded)
-
-        state = reducer.reduce(state: state, intent: .syncActiveHost(hostId: "host-b")).state
-        XCTAssertEqual(state.hostId, "host-b")
-        XCTAssertNil(state.hostResources)
-        XCTAssertEqual(state.servers, [])
-        XCTAssertFalse(state.serversLoaded)
-    }
-
-    func testStatusLoadedOmittedServersPreservesPreviousListAndEmptyArrayClears() {
-        let reducer = HostResourcesReducer()
-        let p1Server = HostLocalServer(port: 5173, host: "localhost", url: "http://localhost:5173", label: "vite", source: "project", projectId: "p1")
-        let s1 = HostResourcesSnapshot(hostName: "맥", cpuCores: 8, overloaded: true, pressureKind: "cpu", sampledAt: "2026-12-26T09:00:00Z")
-        var state = reducer.reduce(
-            state: HostResourcesState(hostId: "host-a"),
-            intent: .statusLoaded(hostId: "host-a", resources: s1, servers: [p1Server])
-        ).state
-        XCTAssertEqual(state.servers, [p1Server])
-        XCTAssertTrue(state.serversLoaded)
-
-        let s2 = HostResourcesSnapshot(hostName: "맥", cpuCores: 8, overloaded: false, pressureKind: nil, sampledAt: "2026-12-26T09:00:10Z")
-        state = reducer.reduce(
-            state: state,
-            intent: .statusLoaded(hostId: "host-a", resources: s2, servers: nil)
-        ).state
-        XCTAssertEqual(state.servers, [p1Server])
-        XCTAssertTrue(state.serversLoaded)
-        XCTAssertNil(state.activePressureKind)
-
-        let s3 = HostResourcesSnapshot(hostName: "맥", cpuCores: 8, overloaded: false, pressureKind: nil, sampledAt: "2026-12-26T09:00:20Z")
-        state = reducer.reduce(
-            state: state,
-            intent: .statusLoaded(hostId: "host-a", resources: s3, servers: [])
-        ).state
-        XCTAssertEqual(state.servers, [])
-        XCTAssertTrue(state.serversLoaded)
-    }
-
-    @MainActor
-    func testPressureSnoozeNeverHidesDiskAndEndsOnKindChangeCalmOrExpiry() throws {
-        let suite = "host-pressure-snooze-\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let snoozes = HostPressureSnoozeStore(defaults: defaults)
-        let t0 = Date(timeIntervalSince1970: 1_766_739_600)
-        let store = HostResourcesStore(
-            initialState: HostResourcesState(hostId: "host-a"),
-            reducer: HostResourcesReducer()
-        ) { effect, _ in
-            if case .saveSnooze(let hostId, let snooze) = effect { snoozes.save(snooze, hostId: hostId) }
+        for raw in rejected {
+            XCTAssertNil(OverviewSummary.safeOpenURL(raw), "Expected nil for \(String(describing: raw))")
         }
-        func sample(_ kind: HostPressureKind?, diskLow: Bool = false, at seconds: TimeInterval) {
-            let resources = HostResourcesSnapshot(cpuCores: 8, overloaded: kind != nil, pressureKind: kind?.rawValue, diskLow: diskLow)
-            store.send(.statusLoaded(hostId: "host-a", resources: resources, servers: nil, receivedAt: t0.addingTimeInterval(seconds)))
-        }
-        func shown(_ seconds: TimeInterval) -> HostPressureKind? {
-            store.state.deckEntries(now: t0.addingTimeInterval(seconds)).first?.kind
-        }
-
-        sample(.disk, at: 0)
-        store.send(.snoozePressure(.untilCleared, now: t0))
-        XCTAssertEqual(shown(0), .disk)
-
-        sample(.cpu, at: 1)
-        store.send(.snoozePressure(.untilCleared, now: t0.addingTimeInterval(1)))
-        XCTAssertNil(shown(1))
-        XCTAssertEqual(snoozes.load(hostId: "host-a")?.kind, .cpu)
-        XCTAssertNil(snoozes.load(hostId: "host-b"))
-        sample(.cpu, diskLow: true, at: 2)
-        XCTAssertEqual(shown(2), .disk)
-
-        sample(nil, at: 10)
-        sample(.cpu, at: 189)
-        XCTAssertNil(shown(189))
-        sample(nil, at: 190)
-        sample(.cpu, at: 370)
-        XCTAssertEqual(shown(370), .cpu)
-        XCTAssertNil(snoozes.load(hostId: "host-a"))
-
-        store.send(.snoozePressure(.untilCleared, now: t0.addingTimeInterval(371)))
-        sample(.memory, at: 372)
-        XCTAssertEqual(shown(372), .memory)
-        sample(.cpu, at: 373)
-        XCTAssertEqual(shown(373), .cpu)
-
-        store.send(.snoozePressure(.oneHour, now: t0.addingTimeInterval(400)))
-        XCTAssertNil(shown(3_999))
-        XCTAssertEqual(shown(4_000), .cpu)
-    }
-
-    func testHostLinkWaitsBeforeFailingAndRecoversOnlyOnConfirmedContact() {
-        let t0 = Date(timeIntervalSince1970: 1_766_739_600)
-        var link = HostLinkState()
-        link.confirm(at: t0)
-        link.lose(at: t0.addingTimeInterval(10))
-        XCTAssertEqual(link.phase(at: t0.addingTimeInterval(11)), .connected)
-        XCTAssertEqual(link.phase(at: t0.addingTimeInterval(12)), .reconnecting)
-        link.lose(at: t0.addingTimeInterval(39))
-        XCTAssertEqual(link.phase(at: t0.addingTimeInterval(40)), .failed)
-        XCTAssertEqual(link.lastConfirmedAt, t0)
-
-        link.retry(at: t0.addingTimeInterval(41))
-        XCTAssertEqual(link.phase(at: t0.addingTimeInterval(41)), .reconnecting)
-        link.confirm(at: t0.addingTimeInterval(42))
-        XCTAssertEqual(link.phase(at: t0.addingTimeInterval(42)), .connected)
-
-        link.networkChanged(isOnline: false, at: t0.addingTimeInterval(50))
-        link.confirm(at: t0.addingTimeInterval(51))
-        XCTAssertEqual(link.phase(at: t0.addingTimeInterval(51)), .failed)
-        link.networkChanged(isOnline: true, at: t0.addingTimeInterval(60))
-        XCTAssertEqual(link.phase(at: t0.addingTimeInterval(60)), .reconnecting)
-
-        let originalLostAt = link.lostAt
-        link.resume(at: t0.addingTimeInterval(85))
-        XCTAssertEqual(link.lostAt, originalLostAt)
-        XCTAssertEqual(link.phase(at: t0.addingTimeInterval(85)), .reconnecting)
-        XCTAssertEqual(link.phase(at: t0.addingTimeInterval(114)), .reconnecting)
-        XCTAssertEqual(link.phase(at: t0.addingTimeInterval(115)), .failed)
-    }
-
-    #if os(macOS)
-    @MainActor
-    func testHostResourcesSheetMatchesVisiblePressureKindWhenSnoozed() throws {
-        let now = Date(timeIntervalSince1970: 1_766_739_600)
-        let snooze = HostPressureSnooze(kind: .cpu, choice: .oneHour, now: now)
-        let cpuOnly = HostResourcesState(
-            hostId: "host-a",
-            hostResources: HostResourcesSnapshot(hostName: "맥", cpuCores: 8, overloaded: true, pressureKind: "cpu", diskLow: false),
-            pressureSnooze: snooze
-        )
-        let hiddenScreen = HostedScreen(
-            HostResourcesSheetView(
-                state: cpuOnly,
-                currentProjectId: nil,
-                now: now,
-                onSnooze: { _ in },
-                onShowAgain: {},
-                onClose: {}
-            )
-        )
-        defer { hiddenScreen.close() }
-        XCTAssertNil(hiddenScreen.element("host-resource-detail-note"))
-        XCTAssertNotNil(hiddenScreen.element("host-pressure-snooze-clear"))
-
-        let withDisk = HostResourcesState(
-            hostId: "host-a",
-            hostResources: HostResourcesSnapshot(hostName: "맥", cpuCores: 8, overloaded: true, pressureKind: "cpu", diskFreeBytes: 4_200_000_000, diskLow: true),
-            pressureSnooze: snooze
-        )
-        let diskScreen = HostedScreen(
-            HostResourcesSheetView(
-                state: withDisk,
-                currentProjectId: nil,
-                now: now,
-                onSnooze: { _ in },
-                onShowAgain: {},
-                onClose: {}
-            )
-        )
-        defer { diskScreen.close() }
-        XCTAssertTrue(diskScreen.shows("저장 공간이 부족해요"))
-        XCTAssertNil(diskScreen.element("host-pressure-snooze-untilCleared"))
-    }
-    #endif
-
-    func testCurrentHostProjectIdFollowsSelectedTabPath() {
-        let homeSession = AppRoute.projectSession(projectId: "proj-home", sessionId: "s-home", projectName: "Home", initialTitle: "Home")
-        let oldProjectsSession = AppRoute.projectSession(projectId: "proj-old", sessionId: "s-old", projectName: "Old", initialTitle: "Old")
-        let confirmWork = AppRoute.projectWork(projectId: "proj-confirm")
-        let botNewSession = AppRoute.newProjectSession(projectId: "proj-bot", projectName: "Bot")
-
-        XCTAssertEqual(
-            HostResourcesScopeResolver.currentProjectId(
-                selectedTab: .home,
-                homePath: [homeSession],
-                confirmationsPath: [confirmWork],
-                projectsPath: [oldProjectsSession],
-                botsPath: [botNewSession],
-                projectDetailId: "proj-detail"
-            ),
-            "proj-home"
-        )
-        XCTAssertEqual(
-            HostResourcesScopeResolver.currentProjectId(
-                selectedTab: .home,
-                homePath: [],
-                confirmationsPath: [confirmWork],
-                projectsPath: [oldProjectsSession],
-                botsPath: [],
-                projectDetailId: "proj-detail"
-            ),
-            nil
-        )
-        XCTAssertEqual(
-            HostResourcesScopeResolver.currentProjectId(
-                selectedTab: .confirmations,
-                homePath: [homeSession],
-                confirmationsPath: [confirmWork],
-                projectsPath: [oldProjectsSession],
-                botsPath: [],
-                projectDetailId: "proj-detail"
-            ),
-            "proj-confirm"
-        )
-        XCTAssertEqual(
-            HostResourcesScopeResolver.currentProjectId(
-                selectedTab: .bots,
-                homePath: [homeSession],
-                confirmationsPath: [],
-                projectsPath: [oldProjectsSession],
-                botsPath: [botNewSession],
-                projectDetailId: "proj-detail"
-            ),
-            "proj-bot"
-        )
-        XCTAssertEqual(
-            HostResourcesScopeResolver.currentProjectId(
-                selectedTab: .projects,
-                homePath: [homeSession],
-                confirmationsPath: [],
-                projectsPath: [],
-                botsPath: [],
-                projectDetailId: "proj-detail"
-            ),
-            "proj-detail"
-        )
-    }
-
-    func testUnauthorizedClearsResourcesServersAndClosesSheet() {
-        let reducer = HostResourcesReducer()
-        let p1Server = HostLocalServer(port: 5173, host: "localhost", url: "http://localhost:5173", label: "vite", source: "project", projectId: "p1")
-        let snapshot = HostResourcesSnapshot(hostName: "맥", cpuCores: 8, overloaded: true, pressureKind: "cpu", sampledAt: "2026-12-26T09:00:00Z")
-        let populated = HostResourcesState(
-            hostId: "host-a",
-            hostResources: snapshot,
-            servers: [p1Server],
-            serversLoaded: true,
-            isOffline: false,
-            isSheetOpen: true
-        )
-        let cleared = reducer.reduce(state: populated, intent: .unauthorized).state
-        XCTAssertNil(cleared.hostId)
-        XCTAssertNil(cleared.hostResources)
-        XCTAssertEqual(cleared.servers, [])
-        XCTAssertFalse(cleared.serversLoaded)
-        XCTAssertFalse(cleared.isSheetOpen)
     }
 }

@@ -157,7 +157,7 @@ sh tools/lint-diff.sh --staged
 
 ```sh
 python3 tools/dev-check.py --parallel --wait 60 server -p af-protocol --test a2ui_express_contract
-python3 tools/dev-check.py --parallel --wait 60 web test/browser-viewport.test.ts
+python3 tools/dev-check.py --parallel --wait 60 web test/af-workflow-codec.test.ts
 python3 tools/dev-check.py --parallel --wait 60 android :core:designsystem:testDebugUnitTest
 python3 tools/dev-check.py --parallel --wait 60 ios
 python3 tools/dev-check.py --parallel --wait 60 core -p af-git --lib
