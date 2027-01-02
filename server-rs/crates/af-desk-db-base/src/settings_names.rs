@@ -136,6 +136,8 @@ const SETTINGS: &[(&str, Rule)] = &[
     ),
     ("projects.*.approvedSkills", Rule::Known),
     ("projects.*.approvedSkillsVersion", Rule::Known),
+    ("projects.*.skillSourceChoices.*", Rule::Known),
+    ("skillSourceChoices.*", Rule::Known),
     ("projects.*.autonomy", Rule::Known),
     ("projects.*.provider", Rule::Known),
     ("projects.*.defaultProvider", Rule::Known),

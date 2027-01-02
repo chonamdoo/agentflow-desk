@@ -1598,9 +1598,34 @@ async fn handle_agent_config(
             proj_dir.as_deref(),
             pid_opt.as_deref(),
         );
+        let is_owner = crate::personal_access::is_install_owner(ctx);
         let mut payload = json!({"skills":skills});
+        {
+            let data_dir = ctx.data_dir.to_path_buf();
+            let home_for_collisions = home_path.clone();
+            let pid_for_collisions = pid_opt.clone();
+            let proj_for_collisions = proj_dir.clone();
+            let collisions = tokio::task::spawn_blocking(move || {
+                let resolved_proj = proj_for_collisions.map(|root| {
+                    crate::session_runner::real_project_folder(&root.to_string_lossy())
+                        .unwrap_or(root)
+                });
+                crate::agent_instructions::discover_skill_collisions(
+                    &data_dir,
+                    &home_for_collisions,
+                    pid_for_collisions.as_deref(),
+                    resolved_proj.as_deref(),
+                    is_owner,
+                )
+            })
+            .await
+            .unwrap_or_default();
+            if !collisions.is_empty() {
+                payload["skillCollisions"] = json!(collisions);
+            }
+        }
         if let (Some(pid), Some(root)) = (pid_opt, proj_dir)
-            && crate::personal_access::is_install_owner(ctx)
+            && is_owner
         {
             let data_dir = ctx.data_dir.to_path_buf();
             let trust = tokio::task::spawn_blocking(move || {

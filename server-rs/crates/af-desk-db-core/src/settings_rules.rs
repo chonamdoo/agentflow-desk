@@ -105,6 +105,8 @@ pub fn is_map_delete_container(path: &[&str]) -> bool {
     matches!(
         path,
         ["projects"]
+            | ["skillSourceChoices"]
+            | ["projects", _, "skillSourceChoices"]
             | ["models", "custom"]
             | ["models", "hidden"]
             | ["providers", "fallbacks"]

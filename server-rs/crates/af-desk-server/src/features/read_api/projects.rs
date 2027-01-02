@@ -634,6 +634,8 @@ pub(super) fn read_slash_commands_for_context(
     let mut out = Vec::new();
     let mut blocked_commands = std::collections::HashSet::new();
     let mut approved_project_skills = Vec::new();
+    let mut user_skills = Vec::new();
+    let mut data_dir_skills = Vec::new();
     if let Some(root) = root {
         for (dir, _) in crate::providers::feature_flags::project_command_dirs() {
             if !provider_filter
@@ -700,7 +702,7 @@ pub(super) fn read_slash_commands_for_context(
                         scan_skills_dir(
                             &home.join(dir),
                             crate::providers::feature_flags::sole_reader_of_user_skill_dir(dir),
-                            &mut out,
+                            &mut user_skills,
                         );
                     }
                 }
@@ -711,7 +713,7 @@ pub(super) fn read_slash_commands_for_context(
                         scan_skills_dir(
                             &home.join(dir),
                             crate::providers::feature_flags::sole_reader_of_user_skill_dir(dir),
-                            &mut out,
+                            &mut user_skills,
                         );
                     }
                 }
@@ -719,39 +721,114 @@ pub(super) fn read_slash_commands_for_context(
             CommandProviderFilter::SharedOnly => {}
         }
     }
-    for entry in approved_project_skills {
-        if out.len() >= MAX_SLASH_COMMANDS {
-            break;
-        }
-        out.push(entry);
-    }
     if let Some(dir) = data_dir {
-        scan_data_dir_skills(dir, &mut out);
+        scan_data_dir_skills(dir, &mut data_dir_skills);
     }
     if !blocked_commands.is_empty() {
         out.retain(|entry| entry.kind != "command" || !blocked_commands.contains(&entry.name));
     }
-    if include_bundled && let Ok(releases) = reviewed_releases() {
+    let choices = data_dir
+        .map(|dir| {
+            crate::agent_instructions::read_skill_source_choices(
+                dir,
+                approved_project.map(|(pid, _)| pid),
+            )
+        })
+        .unwrap_or_default();
+    let mut active_products = std::collections::BTreeMap::new();
+    if let Ok(releases) = reviewed_releases() {
         for release in releases {
-            if release.release.revoked || release.id == MANDATORY_CODING_PRINCIPLES_SKILL_ID {
+            if release.release.revoked
+                || release.release.purged
+                || release.id == MANDATORY_CODING_PRINCIPLES_SKILL_ID
+                || release.id.chars().any(char::is_whitespace)
+            {
                 continue;
             }
-            if out.len() >= MAX_SLASH_COMMANDS {
-                break;
+            active_products.insert(
+                release.id.to_ascii_lowercase(),
+                SlashCommandEntry {
+                    name: release.id.clone(),
+                    description: one_line_truncated(
+                        &release.parsed.description,
+                        MAX_SLASH_DESCRIPTION_CHARS,
+                    ),
+                    kind: "skill",
+                    provider: None,
+                    argument_hint: None,
+                },
+            );
+        }
+    }
+    let mut push_skill = |entry: SlashCommandEntry| {
+        if out.len() < MAX_SLASH_COMMANDS {
+            out.push(entry);
+        }
+    };
+    let mut user_by_slug: std::collections::BTreeMap<String, Vec<SlashCommandEntry>> =
+        std::collections::BTreeMap::new();
+    for entry in user_skills {
+        let key = entry.name.to_ascii_lowercase();
+        if active_products.contains_key(&key) {
+            user_by_slug.entry(key).or_default().push(entry);
+        } else {
+            push_skill(entry);
+        }
+    }
+    let mut project_by_slug: std::collections::BTreeMap<String, Vec<SlashCommandEntry>> =
+        std::collections::BTreeMap::new();
+    for entry in approved_project_skills {
+        let key = entry.name.to_ascii_lowercase();
+        if active_products.contains_key(&key) {
+            project_by_slug.entry(key).or_default().push(entry);
+        } else {
+            push_skill(entry);
+        }
+    }
+    let mut data_by_slug: std::collections::BTreeMap<String, Vec<SlashCommandEntry>> =
+        std::collections::BTreeMap::new();
+    for entry in data_dir_skills {
+        let key = entry.name.to_ascii_lowercase();
+        if active_products.contains_key(&key) {
+            data_by_slug.entry(key).or_default().push(entry);
+        } else {
+            push_skill(entry);
+        }
+    }
+    for (key, product_entry) in active_products {
+        match choices.effective_for(&key) {
+            crate::agent_instructions::SkillSourceChoice::Project => {
+                if let Some(entries) = project_by_slug.remove(&key) {
+                    for entry in entries {
+                        push_skill(entry);
+                    }
+                } else if include_bundled {
+                    push_skill(product_entry);
+                }
             }
-            if release.id.chars().any(char::is_whitespace) {
-                continue;
+            crate::agent_instructions::SkillSourceChoice::User => {
+                let mut pushed_override = false;
+                if let Some(entries) = user_by_slug.remove(&key) {
+                    for entry in entries {
+                        push_skill(entry);
+                        pushed_override = true;
+                    }
+                }
+                if let Some(entries) = data_by_slug.remove(&key) {
+                    for entry in entries {
+                        push_skill(entry);
+                        pushed_override = true;
+                    }
+                }
+                if !pushed_override && include_bundled {
+                    push_skill(product_entry);
+                }
             }
-            out.push(SlashCommandEntry {
-                name: release.id.clone(),
-                description: one_line_truncated(
-                    &release.parsed.description,
-                    MAX_SLASH_DESCRIPTION_CHARS,
-                ),
-                kind: "skill",
-                provider: None,
-                argument_hint: None,
-            });
+            crate::agent_instructions::SkillSourceChoice::Product => {
+                if include_bundled {
+                    push_skill(product_entry);
+                }
+            }
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.kind.cmp(b.kind)));

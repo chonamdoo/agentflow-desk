@@ -493,13 +493,44 @@ fn check_skill_companions_metadata(
     collect_skill_companions_no_follow(child, "", 0, &mut file_count, &mut total_bytes, None)
 }
 
-fn scan(pid: &str, root: &Path, requested: Option<&[Approval]>) -> Result<ScanReport, ScanError> {
-    let (project, root_identity, scope) = open_and_check_project_root(pid, root)?;
-    let bundled_reserved = reviewed_releases()
-        .map_err(|_| ScanError::RootUnavailable)?
+fn active_product_skill_keys() -> Result<BTreeSet<String>, ()> {
+    reviewed_releases().map_err(|_| ()).map(|list| {
+        list.iter()
+            .filter(|r| !r.release.revoked && !r.release.purged)
+            .map(|r| r.id.to_ascii_lowercase())
+            .collect()
+    })
+}
+
+fn blocked_reserved_keys(settings: Option<&Value>, pid: &str) -> Result<BTreeSet<String>, ()> {
+    let releases = reviewed_releases().map_err(|_| ())?;
+    let active: BTreeSet<String> = releases
+        .iter()
+        .filter(|r| !r.release.revoked && !r.release.purged)
+        .map(|r| r.id.to_ascii_lowercase())
+        .collect();
+    let project_choices = settings
+        .map(|s| af_desk_db::settings::read_project_skill_source_choices(s, pid))
+        .unwrap_or_default();
+    Ok(releases
         .iter()
         .map(|r| r.id.to_ascii_lowercase())
-        .collect::<BTreeSet<_>>();
+        .filter(|key| {
+            !(active.contains(key)
+                && project_choices.get(key).map(String::as_str) == Some("project"))
+        })
+        .collect())
+}
+
+fn scan(
+    pid: &str,
+    root: &Path,
+    requested: Option<&[Approval]>,
+    settings: Option<&Value>,
+) -> Result<ScanReport, ScanError> {
+    let (project, root_identity, scope) = open_and_check_project_root(pid, root)?;
+    let bundled_reserved =
+        blocked_reserved_keys(settings, pid).map_err(|_| ScanError::RootUnavailable)?;
     let mut shadowed_keys = BTreeSet::new();
     let mut unavailable_sources = BTreeSet::new();
     let mut standalone_symlinks = BTreeMap::new();
@@ -632,7 +663,7 @@ fn scan(pid: &str, root: &Path, requested: Option<&[Approval]>) -> Result<ScanRe
 }
 
 pub fn scan_report(pid: &str, root: &Path) -> Result<ScanReport, ScanError> {
-    scan(pid, root, None)
+    scan(pid, root, None, None)
 }
 
 fn is_lower_hex_64(value: &str) -> bool {
@@ -660,7 +691,7 @@ fn parse(value: &Value) -> Option<Vec<Approval>> {
     list.iter().all(is_valid_approval).then_some(list)
 }
 
-fn saved_approvals(settings: &Value, pid: &str) -> Vec<Approval> {
+pub(super) fn saved_approvals(settings: &Value, pid: &str) -> Vec<Approval> {
     af_desk_db::settings::read_project_settings_entry(settings, pid)
         .and_then(|p| p.get("approvedSkills"))
         .and_then(Value::as_array)
@@ -680,7 +711,7 @@ pub fn allowed(settings: &Value, pid: &str, root: &Path) -> Vec<Candidate> {
     if list.is_empty() {
         return Vec::new();
     }
-    match scan(pid, root, Some(&list)) {
+    match scan(pid, root, Some(&list), None) {
         Ok(report) => report.candidates,
         Err(ScanError::DirectoryLimitExceeded { source, limit }) => {
             eprintln!(
@@ -822,11 +853,10 @@ fn verify_persisted_pin_set(
             return Err(ProjectSkillVerifyError::Revoked);
         }
     }
-    let bundled_reserved = reviewed_releases()
-        .map_err(|_| ProjectSkillVerifyError::RootUnavailable)?
-        .iter()
-        .map(|r| r.id.to_ascii_lowercase())
-        .collect::<BTreeSet<_>>();
+    let active_product =
+        active_product_skill_keys().map_err(|_| ProjectSkillVerifyError::RootUnavailable)?;
+    let bundled_reserved = blocked_reserved_keys(Some(settings), pid)
+        .map_err(|_| ProjectSkillVerifyError::RootUnavailable)?;
     let mut seen_slugs = BTreeSet::new();
     let mut pins = Vec::with_capacity(pin_set.pins.len());
     for pin in pin_set.pins {
@@ -838,7 +868,13 @@ fn verify_persisted_pin_set(
             return Err(ProjectSkillVerifyError::Revoked);
         }
         let slug_key = pin.approval.slug.to_ascii_lowercase();
-        if bundled_reserved.contains(&slug_key) || !seen_slugs.insert(slug_key) {
+        if !seen_slugs.insert(slug_key.clone()) {
+            return Err(ProjectSkillVerifyError::Revoked);
+        }
+        if bundled_reserved.contains(&slug_key) {
+            if active_product.contains(&slug_key) && !required_approvals.contains(&pin.approval) {
+                continue;
+            }
             return Err(ProjectSkillVerifyError::Revoked);
         }
         if !af_skill_bundle::skill_md::is_valid_skill_name(&pin.name)
@@ -1016,11 +1052,11 @@ pub fn verify_and_read_project_skill_file(
         (file.sha256.as_str(), file.bytes, MAX_TEXT_FILE_BYTES)
     };
     let slug_key = pin.approval.slug.to_ascii_lowercase();
-    let bundled_reserved = reviewed_releases()
-        .map_err(|_| ProjectSkillVerifyError::RootUnavailable)?
-        .iter()
-        .any(|r| r.id.eq_ignore_ascii_case(&slug_key));
-    if bundled_reserved {
+    let settings = af_desk_db::settings::try_read_persisted_settings_json(&binding.data_dir)
+        .map_err(|_| ProjectSkillVerifyError::Revoked)?;
+    let bundled_reserved = blocked_reserved_keys(Some(&settings), &binding.project_id)
+        .map_err(|_| ProjectSkillVerifyError::RootUnavailable)?;
+    if bundled_reserved.contains(&slug_key) {
         return Err(ProjectSkillVerifyError::Excluded(
             ProjectSkillExclusionKind::Security("reserved"),
         ));
@@ -1419,6 +1455,16 @@ pub fn capture_approval_pins(
     value: &Value,
     next_version: u64,
 ) -> Result<Option<Value>, PatchValidationError> {
+    capture_approval_pins_with_settings(None, pid, root, value, next_version)
+}
+
+pub fn capture_approval_pins_with_settings(
+    settings: Option<&Value>,
+    pid: &str,
+    root: &Path,
+    value: &Value,
+    next_version: u64,
+) -> Result<Option<Value>, PatchValidationError> {
     let list = parse(value).ok_or(PatchValidationError::InvalidFormat)?;
     if list.is_empty() {
         return Ok(None);
@@ -1439,11 +1485,8 @@ pub fn capture_approval_pins(
                 PatchValidationError::DirectoryLimitExceeded { source, limit }
             }
         })?;
-    let bundled_reserved = reviewed_releases()
-        .map_err(|_| PatchValidationError::RootUnavailable)?
-        .iter()
-        .map(|r| r.id.to_ascii_lowercase())
-        .collect::<BTreeSet<_>>();
+    let bundled_reserved =
+        blocked_reserved_keys(settings, pid).map_err(|_| PatchValidationError::RootUnavailable)?;
     let (handles, symlinked_sources) =
         open_source_dirs_checked(&project).map_err(|_| PatchValidationError::RootUnavailable)?;
     let (sources, shadowed_keys) = collect_unique_sources(&handles).map_err(|err| match err {
@@ -1562,7 +1605,7 @@ pub fn validate_patch(pid: &str, root: &Path, value: &Value) -> Result<(), Patch
     if list.is_empty() {
         return Ok(());
     }
-    let report = scan(pid, root, Some(&list)).map_err(|err| match err {
+    let report = scan(pid, root, Some(&list), None).map_err(|err| match err {
         ScanError::RootUnavailable => PatchValidationError::RootUnavailable,
         ScanError::DirectoryLimitExceeded { source, limit } => {
             PatchValidationError::DirectoryLimitExceeded { source, limit }
@@ -1637,7 +1680,7 @@ pub fn catalog(settings: &Value, pid: &str, root: &Path) -> Value {
         return unavailable_catalog();
     };
     let saved = saved_approvals(settings, pid);
-    let (candidates, issues) = match scan(pid, root, None) {
+    let (candidates, issues) = match scan(pid, root, None, Some(settings)) {
         Ok(report) => {
             if !report.collisions.is_empty() || !report.reserved_matches.is_empty() {
                 eprintln!(

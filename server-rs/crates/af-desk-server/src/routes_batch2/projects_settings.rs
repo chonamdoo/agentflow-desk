@@ -769,6 +769,7 @@ pub async fn handle(
         }
         let persisted_settings_for_gate = af_desk_db::read_settings_json(ctx.data_dir);
         let changes_skill_trust = af_desk_db::settings::touches_project_skill_approvals(&body)
+            || af_desk_db::settings::touches_skill_source_choices(&body)
             || af_desk_db::settings::touches_project_skill_approval_removal(
                 &body,
                 Some(&persisted_settings_for_gate),
@@ -945,16 +946,24 @@ pub async fn handle(
             if let Some(projects) = body.get("projects").and_then(Value::as_object) {
                 let touches_approvals =
                     af_desk_db::settings::touches_project_skill_approvals(&body);
-                let approval_updates = if touches_approvals {
-                    let base = af_desk_db::settings::try_read_persisted_settings_json(
+                let base_for_pins = if touches_approvals {
+                    Some(af_desk_db::settings::try_read_persisted_settings_json(
                         &data_dir_for_write,
-                    )?;
+                    )?)
+                } else {
+                    None
+                };
+                let approval_updates = if let Some(base) = base_for_pins.as_ref() {
                     af_desk_db::settings::validate_project_skill_approval_patch_against_base(
-                        &base, &body,
+                        base, &body,
                     )?
                 } else {
                     Vec::new()
                 };
+                let merged_for_pins = base_for_pins.map(|mut base| {
+                    af_desk_db::write::merge_settings_value(&mut base, &body);
+                    base
+                });
                 let mut captured_pins = std::collections::BTreeMap::new();
                 for (pid, entry) in projects {
                     let Some(list) = entry.get(af_desk_db::settings::PROJECT_APPROVED_SKILLS_KEY)
@@ -984,7 +993,8 @@ pub async fn handle(
                     };
                     let resolved_root = crate::session_runner::real_project_folder(&project.path)
                         .unwrap_or_else(|| PathBuf::from(&project.path));
-                    match crate::agent_instructions::project_skill_trust::capture_approval_pins(
+                    match crate::agent_instructions::project_skill_trust::capture_approval_pins_with_settings(
+                        merged_for_pins.as_ref(),
                         &project.id,
                         &resolved_root,
                         list,

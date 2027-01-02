@@ -38,13 +38,13 @@ pub use crate::account_selection::{
 use crate::agent_instructions::{
     AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, ProjectSkillCatalogContext,
     RepoInstructionFiles, SkillDeliveryChannel, SkillDeliveryMode, SkillPinDiagnostic,
-    SkillWorkspace, SkillsInjectionRequest, WorkerSkillCatalogSnapshot, append_bounded_skill_notes,
-    format_resumed_turn_skill_reminder, format_skill_pin_diagnostic_notes,
-    has_notable_pin_diagnostics, is_class_b_auto_skills_disabled, persist_session_skill_receipts,
-    project_instructions_path, read_persisted_session_skill_fingerprint,
-    reset_session_skill_receipts, resolve_local_slash_command_for_provider,
-    resolve_required_skills_for_turn_with_project,
-    resolve_worker_product_skill_catalog_for_project, skill_receipt_set_fingerprint,
+    SkillWorkspace, SkillsInjectionRequest, WorkerSkillCatalogSnapshot,
+    WorkerSkillCatalogTurnOptions, append_bounded_skill_notes, format_resumed_turn_skill_reminder,
+    format_skill_pin_diagnostic_notes, has_notable_pin_diagnostics,
+    is_class_b_auto_skills_disabled, persist_session_skill_receipts, project_instructions_path,
+    read_persisted_session_skill_fingerprint, reset_session_skill_receipts,
+    resolve_local_slash_command_for_provider, resolve_required_skills_for_turn_with_project,
+    resolve_worker_product_skill_catalog_for_turn, skill_receipt_set_fingerprint,
     worker_skill_catalog_scope_key,
 };
 use crate::agy_account::resolve_agy_account_env;
@@ -5341,6 +5341,8 @@ fn sanitize_skill_pin_reason(raw: &str) -> &'static str {
         "local_precedence_selected" => "local_precedence_selected",
         "project_approved_owner_pin" => "project_approved_owner_pin",
         "project_approved_precedence_over_data_dir" => "project_approved_precedence_over_data_dir",
+        "project_override_selected" => "project_override_selected",
+        "user_override_selected" => "user_override_selected",
         "project_skill_unapproved" => "project_skill_unapproved",
         "project_skills_reapproval_required" => "project_skills_reapproval_required",
         "project_skills_excluded_security" => "project_skills_excluded_security",
@@ -6292,16 +6294,19 @@ async fn prepare_session_turn_context_with_options(
             } else {
                 None
             };
+        let home_for_catalog = home_for_skills.clone();
         let (injection, worker_skill_catalog, catalog_v2_ready, unavailable_reason) =
             tokio::task::spawn_blocking(move || {
                 let worker_skill_catalog = if allows_worker_skill_catalog {
-                    resolve_worker_product_skill_catalog_for_project(
-                        &catalog_scope_key,
-                        Some(official),
-                        &turn_policy,
-                        catalog_class_b_off,
-                        project_skill_context.as_ref(),
-                    )
+                    resolve_worker_product_skill_catalog_for_turn(WorkerSkillCatalogTurnOptions {
+                        scope_key: &catalog_scope_key,
+                        provider: Some(official),
+                        policy: &turn_policy,
+                        class_b_off: catalog_class_b_off,
+                        project_context: project_skill_context.as_ref(),
+                        data_dir: Some(&data_dir_owned),
+                        home_dir: home_for_catalog.as_deref(),
+                    })
                 } else {
                     None
                 };

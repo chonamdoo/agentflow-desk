@@ -801,8 +801,139 @@ impl OptInSettingsPatchTouch {
 pub const PROJECT_APPROVED_SKILLS_KEY: &str = "approvedSkills";
 pub const PROJECT_APPROVED_SKILLS_VERSION_KEY: &str = "approvedSkillsVersion";
 pub const PROJECT_APPROVED_SKILLS_PINS_KEY: &str = "approvedSkillsPins";
+pub const SKILL_SOURCE_CHOICES_KEY: &str = "skillSourceChoices";
+pub const MAX_SKILL_SOURCE_CHOICES: usize = 64;
 pub const PROJECT_SKILL_APPROVAL_VERSION_CONFLICT_CODE: &str =
     "project_skill_approval_version_conflict";
+
+fn is_valid_skill_source_choice_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 64
+        && !slug.contains("..")
+        && slug
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+pub fn touches_skill_source_choices(patch: &Value) -> bool {
+    if patch.get(SKILL_SOURCE_CHOICES_KEY).is_some() {
+        return true;
+    }
+    patch
+        .get("projects")
+        .and_then(Value::as_object)
+        .is_some_and(|map| {
+            map.values()
+                .any(|entry| entry.get(SKILL_SOURCE_CHOICES_KEY).is_some())
+        })
+}
+
+pub fn read_global_skill_source_choices(
+    settings: &Value,
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(map) = settings
+        .get(SKILL_SOURCE_CHOICES_KEY)
+        .and_then(Value::as_object)
+    else {
+        return out;
+    };
+    for (slug, val) in map {
+        if !is_valid_skill_source_choice_slug(slug) {
+            continue;
+        }
+        if let Some(choice) = val.as_str()
+            && matches!(choice, "product" | "user")
+        {
+            out.insert(slug.clone(), choice.to_owned());
+        }
+    }
+    out
+}
+
+pub fn read_project_skill_source_choices(
+    settings: &Value,
+    project_id: &str,
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(map) = read_project_settings_entry(settings, project_id)
+        .and_then(|entry| entry.get(SKILL_SOURCE_CHOICES_KEY))
+        .and_then(Value::as_object)
+    else {
+        return out;
+    };
+    for (slug, val) in map {
+        if !is_valid_skill_source_choice_slug(slug) {
+            continue;
+        }
+        if let Some(choice) = val.as_str()
+            && matches!(choice, "product" | "project")
+        {
+            out.insert(slug.clone(), choice.to_owned());
+        }
+    }
+    out
+}
+
+fn validate_skill_source_choices_map(
+    path_label: &str,
+    value: &Value,
+    allowed_override: &str,
+) -> Result<(), DbError> {
+    if value.is_null() {
+        return Ok(());
+    }
+    let Some(map) = value.as_object() else {
+        return Err(invalid_settings_patch(format!(
+            "{path_label} must be an object or null"
+        )));
+    };
+    if map.len() > MAX_SKILL_SOURCE_CHOICES {
+        return Err(invalid_settings_patch(format!(
+            "{path_label} exceeds the {MAX_SKILL_SOURCE_CHOICES}-entry limit"
+        )));
+    }
+    for (slug, entry) in map {
+        if !is_valid_skill_source_choice_slug(slug) {
+            return Err(invalid_settings_patch(format!(
+                "{path_label} contains an invalid skill slug"
+            )));
+        }
+        if entry.is_null() {
+            continue;
+        }
+        let Some(choice) = entry.as_str() else {
+            return Err(invalid_settings_patch(format!(
+                "{path_label}.{slug} must be 'product', '{allowed_override}', or null"
+            )));
+        };
+        if choice != "product" && choice != allowed_override {
+            return Err(invalid_settings_patch(format!(
+                "{path_label}.{slug} must be 'product', '{allowed_override}', or null"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_skill_source_choices_patch(patch: &Value) -> Result<(), DbError> {
+    if let Some(global) = patch.get(SKILL_SOURCE_CHOICES_KEY) {
+        validate_skill_source_choices_map(SKILL_SOURCE_CHOICES_KEY, global, "user")?;
+    }
+    if let Some(projects) = patch.get("projects").and_then(Value::as_object) {
+        for (pid, entry) in projects {
+            if let Some(choices) = entry.get(SKILL_SOURCE_CHOICES_KEY) {
+                let label = format!("projects.{pid}.{SKILL_SOURCE_CHOICES_KEY}");
+                validate_skill_source_choices_map(&label, choices, "project")?;
+            }
+        }
+    }
+    Ok(())
+}
 
 fn is_valid_project_skill_approval_version(value: &Value) -> bool {
     value
@@ -1150,7 +1281,8 @@ fn strip_private_project_skill_pins_in_place(settings: &mut Value) {
 
 pub fn inspect_opt_in_settings_patch(patch: &Value) -> OptInSettingsPatchTouch {
     let mut out = OptInSettingsPatchTouch {
-        project_skill_approvals: touches_project_skill_approvals(patch),
+        project_skill_approvals: touches_project_skill_approvals(patch)
+            || touches_skill_source_choices(patch),
         ..Default::default()
     };
     match patch.get("lsp") {
@@ -3532,6 +3664,7 @@ pub fn validate_settings_patch(patch: &Value) -> Result<(), DbError> {
     af_desk_db_core::validate_idle_compaction_patch(patch)?;
     validate_runtime_settings_sections(patch)?;
     validate_project_skill_approval_static_patch(patch)?;
+    validate_skill_source_choices_patch(patch)?;
     if let Some(providers) = patch.get("providers") {
         let Some(obj) = providers.as_object() else {
             return Err(DbError::InvalidInput {
