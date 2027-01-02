@@ -29880,6 +29880,7 @@ impl DeskApp {
         workspace_width: f32,
         viewport_height: f32,
         show_work_tasks_trigger: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let project = self.active_project().cloned();
@@ -31404,7 +31405,7 @@ impl DeskApp {
             .overflow_hidden();
 
         let host_notice_in_chrome = compact_project_chrome
-            .then(|| self.render_host_notice_banner(workspace_width, palette, cx))
+            .then(|| self.render_host_notice_banner(workspace_width, palette, window, cx))
             .flatten();
         if compact_project_chrome {
             let chrome_scroll = div()
@@ -33681,11 +33682,12 @@ impl DeskApp {
         &self,
         center_width: f32,
         palette: &'static ThemePalette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let host_device_id = self.host_alert_device_id();
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let notice = self
+        let mut notice = self
             .surface_state
             .visible_host_resource_notice(&host_device_id, now_ms)?;
         let menu_open = self.surface_state.host_alert_menu_open;
@@ -33708,6 +33710,17 @@ impl DeskApp {
                     .into_any_element(),
             );
         }
+        let more_label = if menu_open {
+            self.display_lang.text("접기", "Less")
+        } else {
+            self.display_lang.text("더 보기", "More")
+        };
+        let full_title = notice.fit_bar_title(
+            center_width,
+            host_bar_compact,
+            if can_expand { more_label } else { "" },
+            window,
+        );
         if can_expand {
             action_items.push(
                 div()
@@ -33726,11 +33739,7 @@ impl DeskApp {
                             !this.surface_state.host_alert_menu_open;
                         cx.notify();
                     }))
-                    .child(if menu_open {
-                        self.display_lang.text("접기", "Less")
-                    } else {
-                        self.display_lang.text("더 보기", "More")
-                    })
+                    .child(more_label)
                     .into_any_element(),
             );
         }
@@ -33880,6 +33889,10 @@ impl DeskApp {
                         }
                     })
                 })
+                .id("host-notice-area")
+                .when_some(full_title, |el, title| {
+                    el.tooltip(ui_components::build_room_hint_tooltip(title, palette))
+                })
                 .child(ui_components::nara::nara_host_notice_bar_with_actions(
                     &notice,
                     trailing_action,
@@ -33934,6 +33947,7 @@ impl DeskApp {
                 mode_workspace_width,
                 viewport_height,
                 overview != overview_rail::OverviewPlacement::Side,
+                window,
                 cx,
             ),
             CenterMode::Bots => render_fill_clip().child(self.bots_pane.clone()),
@@ -34079,14 +34093,17 @@ impl DeskApp {
         let host_notice_in_project_chrome = self.center_mode == CenterMode::Project
             && self.should_use_compact_project_chrome(viewport_height, cx);
         if !host_notice_in_project_chrome
-            && let Some(banner) = self.render_host_notice_banner(host_center_width, palette, cx)
+            && let Some(banner) =
+                self.render_host_notice_banner(host_center_width, palette, window, cx)
         {
             let banner = if viewport_height < theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX {
                 div()
                     .id("host-notice-compact-scroll")
                     .w_full()
                     .flex_shrink_0()
-                    .max_h(px(component_size::CONTROL_MD))
+                    .max_h(px(theme::nara_layout::compact_notice_max_height(
+                        self.surface_state.host_alert_menu_open,
+                    )))
                     .overflow_y_scroll()
                     .child(banner)
                     .into_any_element()

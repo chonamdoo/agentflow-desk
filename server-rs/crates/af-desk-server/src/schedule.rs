@@ -360,7 +360,7 @@ impl ParsedCron {
         out
     }
 
-    pub(crate) fn latest_due_in_range_tz_local(
+    pub fn latest_due_in_range_tz_local(
         &self,
         start_ms_exclusive: i64,
         end_ms_inclusive: i64,
@@ -4111,7 +4111,12 @@ async fn dispatch_bot_routine_run_with_context(
                 autonomy: routine_autonomy,
             },
         ) {
-            return Err(crate::policy_shadow::stop_deny_db_error(reason));
+            return Err(crate::policy_shadow::stop_deny_db_error_for_account(
+                db,
+                &req_provider,
+                pref_account.as_deref(),
+                reason,
+            ));
         }
         if provider_update_dispatch.is_provider_id_updating(&req_provider) {
             return Err(crate::provider_update::provider_update_in_progress_db_error());

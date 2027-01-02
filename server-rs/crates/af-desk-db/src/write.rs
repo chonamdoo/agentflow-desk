@@ -216,7 +216,7 @@ fn align_automation_cursors_on_tx(
     Ok(())
 }
 
-pub use af_desk_db_base::write::LegacyServerRollbackPlan;
+pub use af_desk_db_base::write::{LegacyServerRollbackPlan, read_raw_settings_object_if_exists};
 
 fn open_existing_db_without_migrations(
     db_path: &Path,
@@ -284,6 +284,236 @@ pub fn verify_legacy_server_rollback_offline(
 ) -> Result<crate::settings::LegacyServerRollbackRecord, DbError> {
     let conn = open_existing_db_without_migrations(db_path, true)?;
     af_desk_db_base::write::verify_legacy_server_rollback_on_conn(&conn, data_dir)
+}
+
+pub fn confirm_install_origin_recovery_on_conn(
+    conn: &Connection,
+    data_dir: &Path,
+    expected_generation: Option<u64>,
+    reply_style_enabled: bool,
+) -> Result<crate::settings::InstallOriginRecoveryReport, DbError> {
+    let now_ms = now_millis();
+    with_write_tx(conn, |tx| {
+        let (origin, previous_marker_state) =
+            af_desk_db_base::write::read_install_origin_marker_state_on_conn(tx)?;
+        if origin != crate::settings::LimitResumeInstallOrigin::Unknown {
+            return Err(DbError::Conflict {
+                code: "install_origin_already_confirmed",
+                message: "Installation origin is already confirmed and cannot be overwritten"
+                    .into(),
+            });
+        }
+        match af_desk_db_base::write::read_legacy_server_rollback_record_on_conn(tx) {
+            Ok(Some(record)) if record.active => {
+                return Err(DbError::Conflict {
+                    code: "rollback_reconciliation_required",
+                    message: "Cannot confirm installation origin while a legacy server rollback is active"
+                        .into(),
+                });
+            }
+            Err(_) => {
+                return Err(DbError::Conflict {
+                    code: "rollback_reconciliation_required",
+                    message: "Cannot confirm installation origin while legacy server rollback metadata is invalid"
+                        .into(),
+                });
+            }
+            Ok(_) => {}
+        }
+        let current_generation =
+            af_desk_db_base::write::read_limit_resume_settings_generation_on_conn(tx)?;
+        if let Some(expected) = expected_generation
+            && current_generation != expected
+        {
+            return Err(DbError::Conflict {
+                code: "settings_generation_conflict",
+                message: format!(
+                    "Settings generation changed (expected {expected}, current {current_generation})"
+                ),
+            });
+        }
+        let validated_persisted = try_read_persisted_settings_json_on_conn(tx, data_dir)?;
+        af_desk_db_base::settings::validate_merged_settings(&validated_persisted)?;
+        let mut next_settings =
+            af_desk_db_base::write::read_raw_settings_object_if_exists(data_dir)?
+                .unwrap_or_else(|| json!({ "version": crate::settings::SETTINGS_SCHEMA_VERSION }));
+        let mut event_settings = validated_persisted.clone();
+        let counts = af_desk_db_base::write::read_install_origin_recovery_counts_on_conn(tx)?;
+        let previous_limit_resume_mode =
+            crate::settings::read_persisted_limit_resume_mode(&next_settings);
+        let saved_limit_resume_mode = match previous_limit_resume_mode {
+            Some(crate::settings::LimitResumeMode::Notify) => {
+                crate::settings::LimitResumeMode::Notify
+            }
+            Some(crate::settings::LimitResumeMode::Manual) => {
+                crate::settings::LimitResumeMode::Manual
+            }
+            Some(crate::settings::LimitResumeMode::AutoResume) | None => {
+                crate::settings::LimitResumeMode::Manual
+            }
+        };
+        if previous_limit_resume_mode != Some(saved_limit_resume_mode) {
+            for target in [&mut next_settings, &mut event_settings] {
+                let root = target
+                    .as_object_mut()
+                    .ok_or_else(|| DbError::InvalidInput {
+                        code: "invalid_settings_patch",
+                        message: "Persisted settings.json must be an object".into(),
+                    })?;
+                if !root.get("sessions").is_some_and(Value::is_object) {
+                    root.insert("sessions".to_string(), json!({}));
+                }
+                if let Some(sessions) = root.get_mut("sessions").and_then(Value::as_object_mut) {
+                    sessions.insert(
+                        "limitResumeMode".to_string(),
+                        Value::String(saved_limit_resume_mode.as_str().to_string()),
+                    );
+                }
+            }
+        }
+        let allowlist_absent = crate::settings::providers_allowlist_key_is_absent(&next_settings);
+        if allowlist_absent {
+            let disabled = disabled_providers_from_settings(&validated_persisted);
+            let seeded =
+                initial_provider_policy_on_conn(tx, data_dir, validated_persisted, &disabled);
+            let allowlist_value = seeded
+                .settings
+                .get("providers")
+                .and_then(|p| p.get("allowlist"))
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            for target in [&mut next_settings, &mut event_settings] {
+                let root = target
+                    .as_object_mut()
+                    .ok_or_else(|| DbError::InvalidInput {
+                        code: "invalid_settings_patch",
+                        message: "Persisted settings.json must be an object".into(),
+                    })?;
+                if !root.get("providers").is_some_and(Value::is_object) {
+                    root.insert("providers".to_string(), json!({}));
+                }
+                if let Some(providers) = root.get_mut("providers").and_then(Value::as_object_mut) {
+                    providers.insert("allowlist".to_string(), allowlist_value.clone());
+                }
+            }
+            write_allowlist_seed_record_on_conn(tx, crate::settings::TRANSIT_PROVIDER_IDS)?;
+            write_allowlist_mode_if_absent_on_conn(tx, AllowlistEnrollmentMode::OwnerManaged)?;
+        }
+        let (closed_resumes, closed_notifications) =
+            if af_desk_db_core::has_table(tx, "session_limit_resumes")?
+                && af_desk_db_core::has_table(tx, "session_limit_notifications")?
+            {
+                let closed = crate::limit_resume::close_pending_limit_reservations_on_tx(tx, true)?;
+                (closed.closed_resumes, closed.closed_notifications)
+            } else {
+                (
+                af_desk_db_base::write::close_unconsented_exec_resumes_for_offline_rollback_on_tx(
+                    tx, false,
+                )?,
+                0,
+            )
+            };
+        let closed_restart_continues =
+            if af_desk_db_core::has_table(tx, "session_restart_continues")? {
+                let pending_sessions: Vec<String> = tx
+                    .prepare(
+                        "SELECT session_id FROM session_restart_continues WHERE state = 'pending'",
+                    )?
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut closed = 0usize;
+                for session_id in pending_sessions {
+                    if crate::restart_continue::close_restart_continue_on_conn(
+                        tx,
+                        &session_id,
+                        crate::restart_continue::RestartContinueReason::SettingOff,
+                    )? {
+                        closed += 1;
+                    }
+                }
+                closed
+            } else {
+                0
+            };
+        let closed_bot_restart_continues =
+            if af_desk_db_core::has_table(tx, "bot_restart_continues")? {
+                af_desk_db_bots::bot_restart_continue::close_all_pending_with_notice_on_conn(
+                    tx,
+                    af_desk_db_bots::bot_restart_continue::BotRestartContinueReason::SettingOff,
+                    Some(crate::read::get_inbox_item_on_conn),
+                )?
+            } else {
+                0
+            };
+        af_desk_db_base::write::set_policy_flag_on_tx(
+            tx,
+            crate::settings::LIMIT_RESUME_INSTALL_ORIGIN_KEY,
+            crate::settings::LIMIT_RESUME_INSTALL_ORIGIN_OWNER_CONFIRMED,
+            now_ms,
+        )?;
+        let settings_generation =
+            af_desk_db_base::write::bump_limit_resume_settings_generation_on_tx(tx, now_ms)?;
+        #[derive(serde::Serialize)]
+        struct SettingsUpdated<'a> {
+            settings: &'a Value,
+        }
+        let policy =
+            af_desk_db_base::write::resolve_effective_sessions_limit_policy_with_persisted_on_conn(
+                tx,
+                Some(&event_settings),
+                data_dir,
+            );
+        let projected =
+            crate::settings::project_settings_for_read_with_reply_style_and_limit_resume_policy(
+                &event_settings,
+                reply_style_enabled,
+                policy,
+            );
+        af_desk_db_core::append_serialized_event_on_conn(
+            tx,
+            None,
+            "settings.updated",
+            &SettingsUpdated {
+                settings: &projected,
+            },
+        )?;
+        af_desk_db_base::write::write_atomic_json_file(
+            &data_dir.join("settings.json"),
+            &next_settings,
+            true,
+        )?;
+        Ok(crate::settings::InstallOriginRecoveryReport {
+            ok: true,
+            previous_marker_state,
+            origin: crate::settings::LIMIT_RESUME_INSTALL_ORIGIN_OWNER_CONFIRMED.to_string(),
+            previous_limit_resume_mode,
+            saved_limit_resume_mode,
+            seeded_allowlist: allowlist_absent,
+            closed_resumes,
+            closed_notifications,
+            closed_restart_continues,
+            closed_bot_restart_continues,
+            settings_generation,
+            counts,
+        })
+    })
+}
+
+pub fn inspect_install_origin_recovery_offline(
+    db_path: &Path,
+    data_dir: &Path,
+) -> Result<crate::settings::InstallOriginRecoveryInspection, DbError> {
+    let conn = open_existing_db_without_migrations(db_path, true)?;
+    af_desk_db_base::write::inspect_install_origin_recovery_on_conn(&conn, data_dir)
+}
+
+pub fn confirm_install_origin_recovery_offline(
+    db_path: &Path,
+    data_dir: &Path,
+    expected_generation: Option<u64>,
+) -> Result<crate::settings::InstallOriginRecoveryReport, DbError> {
+    let conn = open_existing_db_without_migrations(db_path, false)?;
+    confirm_install_origin_recovery_on_conn(&conn, data_dir, expected_generation, false)
 }
 
 pub enum GlobalFactoryCommand {
@@ -1466,6 +1696,39 @@ impl DeskDb {
         &self,
     ) -> Result<crate::settings::LimitResumeInstallOrigin, DbError> {
         self.with_conn(af_desk_db_base::write::read_limit_resume_install_origin_on_conn)
+    }
+
+    pub fn inspect_install_origin_recovery(
+        &self,
+        data_dir: &Path,
+    ) -> Result<crate::settings::InstallOriginRecoveryInspection, DbError> {
+        self.with_conn(|conn| {
+            af_desk_db_base::write::inspect_install_origin_recovery_on_conn(conn, data_dir)
+        })
+    }
+
+    pub fn confirm_install_origin_recovery(
+        &self,
+        data_dir: &Path,
+        expected_generation: Option<u64>,
+    ) -> Result<crate::settings::InstallOriginRecoveryReport, DbError> {
+        self.confirm_install_origin_recovery_with_reply_style(data_dir, expected_generation, false)
+    }
+
+    pub fn confirm_install_origin_recovery_with_reply_style(
+        &self,
+        data_dir: &Path,
+        expected_generation: Option<u64>,
+        reply_style_enabled: bool,
+    ) -> Result<crate::settings::InstallOriginRecoveryReport, DbError> {
+        self.with_conn(|conn| {
+            confirm_install_origin_recovery_on_conn(
+                conn,
+                data_dir,
+                expected_generation,
+                reply_style_enabled,
+            )
+        })
     }
 
     pub fn resolve_effective_sessions_limit_policy(

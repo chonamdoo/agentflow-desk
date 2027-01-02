@@ -874,6 +874,7 @@ pub fn is_retryable_failure_code(error_code: &str) -> bool {
             | "unsupported_provider"
             | "provider_disabled"
             | "model_not_allowed"
+            | "install_origin_unknown"
             | "protected_path"
             | "account_unavailable"
             | "credential_forwarding_forbidden"

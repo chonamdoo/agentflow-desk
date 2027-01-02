@@ -401,7 +401,7 @@ def check_legacy_running_state(home):
         if (
             record.get("schema") != SCHEMA
             or record.get("active") is not True
-            or record.get("origin") not in ("new_install", "existing_install")
+            or record.get("origin") not in ("new_install", "existing_install", "owner_confirmed")
             or not isinstance(record.get("preRollbackAutoRetry"), bool)
             or record.get("preRollbackLimitResumeMode") not in ("manual", "notify", "auto_resume")
             or not isinstance(record.get("preRollbackLimitResumeModeExplicit"), bool)
@@ -551,7 +551,7 @@ def check_legacy_running_state(home):
 def is_valid_rollback_plan(plan):
     return (
         isinstance(plan, dict)
-        and plan.get("origin") in ("new_install", "existing_install")
+        and plan.get("origin") in ("new_install", "existing_install", "owner_confirmed")
         and isinstance(plan.get("preRollbackAutoRetry"), bool)
         and plan.get("preRollbackLimitResumeMode") in ("manual", "notify", "auto_resume")
         and isinstance(plan.get("preRollbackLimitResumeModeExplicit"), bool)

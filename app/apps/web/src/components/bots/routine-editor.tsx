@@ -23,17 +23,18 @@ import { useOptionalSnapshotData } from "@/lib/queries";
 import { scheduleCalendarKey } from "@/lib/schedule-calendar";
 import {
   buildLocalPreviewRequest,
+  COMMON_TIMEZONES,
   dstTransitionNote,
   isValidLocalIanaTimezone,
   LOCAL_MAX_INTERVAL_HOURS,
   LOCAL_MAX_INTERVAL_MINUTES,
   type LocalPreviewDraftInput,
   parseStrictTimeOfDay,
+  renderLocalPreviewText,
   type SchedulePreviewBuildResult,
   type SchedulePreviewNotice,
-  type SchedulePreviewState,
-  schedulePreviewStatusNotice,
   scheduleValidationMessage,
+  timezoneDisplayLabel,
   timezoneRuleOptions,
   useSchedulePreview,
 } from "@/lib/schedule-preview";
@@ -118,45 +119,6 @@ const WEEKDAY_TO_CRON: Record<string, string> = {
   fri: "5",
   sat: "6",
 };
-
-const COMMON_TIMEZONES = [
-  "Asia/Seoul",
-  "UTC",
-  "America/New_York",
-  "Europe/London",
-  "Asia/Kolkata",
-  "America/Los_Angeles",
-  "Asia/Tokyo",
-] as const;
-
-function timezoneDisplayLabel(tz: string, lang: "ko" | "en"): string {
-  if (lang === "en") {
-    switch (tz) {
-      case "Asia/Seoul":
-        return "Korea Time (Seoul)";
-      case "America/New_York":
-        return "US Eastern (New York)";
-      case "Europe/London":
-        return "UK (London)";
-      case "Asia/Kolkata":
-        return "India (Kolkata)";
-      default:
-        return tz;
-    }
-  }
-  switch (tz) {
-    case "Asia/Seoul":
-      return "한국 시간(서울)";
-    case "America/New_York":
-      return "미국 동부(뉴욕)";
-    case "Europe/London":
-      return "영국(런던)";
-    case "Asia/Kolkata":
-      return "인도(콜카타)";
-    default:
-      return tz;
-  }
-}
 
 const UTC_OFFSET_RE = /^UTC([+-])(\d{2}):(\d{2})$/i;
 const MAX_INTERVAL_MINUTES = 365 * 24 * 60;
@@ -300,33 +262,43 @@ function toLocalPreviewInput(opts: {
   }
 }
 
-function renderLocalPreviewText(
-  state: SchedulePreviewState,
-  timezone: string,
-  lang: "ko" | "en",
-): SchedulePreviewNotice {
-  const ko = lang === "ko";
-  if (state.status !== "ready") {
-    return schedulePreviewStatusNotice(
-      state,
-      lang,
-      ko ? "다음 3회: 서버에서 계산 중..." : "Next 3 runs: calculating on server...",
-    );
-  }
-  if (state.response.nextRunsMs.length === 0) {
-    return {
-      text: ko ? "다음 3회: 예정된 실행 시각 없음" : "Next 3 runs: no upcoming runs",
-      tone: "muted",
-    };
-  }
-  const formatted = state.response.nextRunsMs
-    .map((ms) => formatRoutineNextRun(ms, timezone, lang))
-    .filter(Boolean)
-    .join(" · ");
-  return {
-    text: ko ? `다음 3회: ${formatted}` : `Next 3 runs: ${formatted}`,
-    tone: "muted",
-  };
+export function SchedulePreviewSurface({
+  testId,
+  role,
+  header,
+  notice,
+  children,
+}: {
+  readonly testId: string;
+  readonly role: "status" | "alert";
+  readonly header?: ReactNode;
+  readonly notice?: SchedulePreviewNotice;
+  readonly children?: ReactNode;
+}) {
+  return (
+    <div
+      data-testid={testId}
+      role={role}
+      className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-2.5 py-1.5 text-[length:var(--t-2xs)] text-muted-foreground"
+    >
+      {header}
+      {notice ? (
+        <div
+          className={
+            notice.tone === "error"
+              ? "text-[var(--failed,var(--status-failed))]"
+              : notice.tone === "warn"
+                ? "text-[var(--needs,var(--status-waiting))]"
+                : undefined
+          }
+        >
+          {notice.text}
+        </div>
+      ) : (
+        children
+      )}
+    </div>
+  );
 }
 
 export interface RoutineDraftFormProps {
@@ -718,7 +690,7 @@ export function RoutineDraftForm({
 
   const shownError = localError ?? externalError;
   const localPreviewView = isLocalPreview
-    ? renderLocalPreviewText(serverPreview, timezoneDraft, lang)
+    ? renderLocalPreviewText(serverPreview, timezoneDraft, lang, formatRoutineNextRun)
     : null;
 
   return (
@@ -936,40 +908,28 @@ export function RoutineDraftForm({
         ) : null}
 
         {needsPreview ? (
-          <div
-            data-testid="routine-next-runs-preview"
+          <SchedulePreviewSurface
+            testId="routine-next-runs-preview"
             role={localPreviewView?.tone === "error" ? "alert" : "status"}
-            className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-2.5 py-1.5 text-[length:var(--t-2xs)] text-muted-foreground"
+            header={
+              <div className="font-mono text-[length:var(--t-2xs)] text-foreground">
+                {scheduleMode === "interval" && !previewCron && intervalValid
+                  ? `${intervalValue}${intervalUnit === "minutes" ? "분" : "시간"}마다`
+                  : `Cron: ${previewCron ?? "-"}`}
+              </div>
+            }
+            notice={localPreviewView ?? undefined}
           >
-            <div className="font-mono text-[length:var(--t-2xs)] text-foreground">
-              {scheduleMode === "interval" && !previewCron && intervalValid
-                ? `${intervalValue}${intervalUnit === "minutes" ? "분" : "시간"}마다`
-                : `Cron: ${previewCron ?? "-"}`}
+            <div>
+              다음 3회:{" "}
+              {legacyPreviewRuns.length > 0
+                ? legacyPreviewRuns
+                    .map((d) => formatRoutineNextRun(d.getTime(), timezoneDraft, lang))
+                    .filter(Boolean)
+                    .join(" · ")
+                : "표현식을 확인해 주세요"}
             </div>
-            {localPreviewView ? (
-              <div
-                className={
-                  localPreviewView.tone === "error"
-                    ? "text-[var(--failed,var(--status-failed))]"
-                    : localPreviewView.tone === "warn"
-                      ? "text-[var(--needs,var(--status-waiting))]"
-                      : undefined
-                }
-              >
-                {localPreviewView.text}
-              </div>
-            ) : (
-              <div>
-                다음 3회:{" "}
-                {legacyPreviewRuns.length > 0
-                  ? legacyPreviewRuns
-                      .map((d) => formatRoutineNextRun(d.getTime(), timezoneDraft, lang))
-                      .filter(Boolean)
-                      .join(" · ")
-                  : "표현식을 확인해 주세요"}
-              </div>
-            )}
-          </div>
+          </SchedulePreviewSurface>
         ) : null}
 
         <div className="grid grid-cols-2 gap-2">

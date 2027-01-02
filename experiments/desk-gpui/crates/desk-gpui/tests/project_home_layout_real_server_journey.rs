@@ -1561,6 +1561,183 @@ async fn assert_pre_send_keyboard_order(
 }
 
 #[cfg(feature = "gallery-observe")]
+async fn assert_compact_host_notice(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+) {
+    use crate::ui_components::nara::{HostPressureKind, HostResourcesSnapshot};
+
+    let original = window.update(cx, |_, w, _| w.viewport_size()).unwrap();
+    let small = size(px(400.), px(380.));
+    window.update(cx, |_, w, _| w.resize(small)).unwrap();
+    wait_for_ui(cx, app, "compact host notice", |cx| {
+        window
+            .update(cx, |_, w, _| w.viewport_size() == small)
+            .unwrap()
+    })
+    .await;
+    let prior = app
+        .update(cx, |app, cx| {
+            let state = &mut app.surface_state;
+            let prior = (state.host_resources.take(), state.host_alert_menu_open);
+            state.host_alert_menu_open = false;
+            cx.notify();
+            prior
+        })
+        .unwrap();
+    let absent = observe_frame(cx, window);
+    assert!(
+        !absent
+            .iter()
+            .any(|n| n.id.as_deref() == Some("host-notice-compact-scroll"))
+    );
+    visible_center(&absent, "thread-composer-card");
+    let long_name = "사무실 디자인 작업용 공유 컴퓨터 ".repeat(5);
+    let decomposed = "\u{1109}\u{1162}".repeat(60);
+    let fits_two_lines = "가".repeat(33);
+    for name in [
+        "작업실",
+        "Office-MacBook-Pro",
+        "studio-mac-seoul-a.local",
+        "studio-mac-seoul-b.local",
+        "사무실 디자인 작업용 공유 \u{1109}\u{1162}맥북",
+        "very-long-development-workstation-hostname-01",
+        fits_two_lines.as_str(),
+        decomposed.as_str(),
+        long_name.as_str(),
+    ] {
+        app.update(cx, |app, cx| {
+            app.surface_state.host_resources = Some(HostResourcesSnapshot {
+                host_name: Some(name.into()),
+                cpu_busy_ratio: Some(0.94),
+                overloaded: true,
+                pressure_kind: Some(HostPressureKind::Cpu),
+                memory_total_bytes: None,
+                memory_used_bytes: None,
+                disk_free_bytes: None,
+                disk_low: false,
+                waiting_tasks_count: Some(2),
+            });
+            cx.notify();
+        })
+        .unwrap();
+        let nodes = observe_frame(cx, window);
+        let title = nodes
+            .iter()
+            .filter_map(|node| node.text.as_ref())
+            .find(|t| t.shown.ends_with("바빠요"))
+            .expect("visible host pressure title");
+        assert!(title.shown.starts_with(name.chars().next().unwrap()));
+        if name == decomposed {
+            let (first, last) = title.shown.split_once('…').expect("shortened host name");
+            assert!(first.replace("\u{1109}\u{1162}", "").is_empty());
+            let tail = last.strip_suffix("가 바빠요").unwrap();
+            assert!(!tail.is_empty() && tail.replace("\u{1109}\u{1162}", "").is_empty());
+        } else if name == long_name {
+            assert!(title.shown.contains('…'));
+        } else if name != "very-long-development-workstation-hostname-01" {
+            assert!(
+                title.shown.starts_with(name),
+                "unnecessary abbreviation: {}",
+                title.shown
+            );
+        }
+        let metrics = nodes
+            .iter()
+            .find(|n| n.text.as_ref().is_some_and(|t| t.shown.contains("CPU 94%")))
+            .expect("host metrics");
+        assert!(
+            metrics.bounds.top() >= metrics.clip.top()
+                && metrics.bounds.bottom() <= metrics.clip.bottom(),
+            "host metrics clipped {:?} in {:?}",
+            metrics.bounds,
+            metrics.clip
+        );
+        visible_center(&nodes, "host-alert-more");
+        visible_center(&nodes, "thread-composer-card");
+        if name == long_name {
+            capture_product(cx, app, window, "host-compact").await;
+        }
+        click_node(cx, window, "host-alert-more");
+        let expanded = observe_frame(cx, window);
+        let reason = expanded
+            .iter()
+            .find(|node| {
+                node.text
+                    .as_ref()
+                    .is_some_and(|t| t.shown.contains("기다리고"))
+            })
+            .expect("host reason");
+        assert!(
+            reason.bounds.top() >= reason.clip.top()
+                && reason.bounds.bottom() <= reason.clip.bottom()
+        );
+        visible_center(&expanded, "host-alert-snooze-hour");
+        visible_center(&expanded, "thread-composer-card");
+        if name == long_name {
+            capture_product(cx, app, window, "host-expanded").await;
+        }
+        click_node(cx, window, "host-alert-more");
+        let folded = observe_frame(cx, window);
+        assert!(
+            !folded
+                .iter()
+                .any(|n| n.id.as_deref() == Some("host-alert-snooze-hour"))
+        );
+        visible_center(&folded, "host-alert-more");
+    }
+    for (kind, text, metric) in [
+        (
+            HostPressureKind::Disk,
+            "저장 공간이 부족해요",
+            "남은 공간 3 GB",
+        ),
+        (
+            HostPressureKind::Memory,
+            "메모리가 거의 다 찼어요",
+            "15 / 16 GB 사용 중",
+        ),
+        (HostPressureKind::Cpu, "바빠요", "CPU 94%"),
+    ] {
+        app.update(cx, |app, cx| {
+            let snapshot = app.surface_state.host_resources.as_mut().unwrap();
+            snapshot.pressure_kind = Some(kind);
+            snapshot.disk_low = true;
+            snapshot.disk_free_bytes = Some(3_000_000_000);
+            snapshot.memory_total_bytes = Some(16 << 30);
+            snapshot.memory_used_bytes = Some(15 << 30);
+            cx.notify();
+        })
+        .unwrap();
+        let nodes = observe_frame(cx, window);
+        for expected in [text, metric, "남은 공간 3 GB"] {
+            let n = nodes
+                .iter()
+                .find(|n| n.text.as_ref().is_some_and(|t| t.shown.contains(expected)))
+                .unwrap_or_else(|| panic!("missing {expected}"));
+            assert!(
+                n.bounds.top() >= n.clip.top() && n.bounds.bottom() <= n.clip.bottom(),
+                "clipped {expected} {:?} in {:?}",
+                n.bounds,
+                n.clip
+            );
+        }
+        visible_center(&nodes, "thread-composer-card");
+    }
+    app.update(cx, |app, cx| {
+        (
+            app.surface_state.host_resources,
+            app.surface_state.host_alert_menu_open,
+        ) = prior;
+        cx.notify();
+    })
+    .unwrap();
+    window.update(cx, |_, w, _| w.resize(original)).unwrap();
+    settle_and_draw(cx, window).await;
+}
+
+#[cfg(feature = "gallery-observe")]
 async fn reveal_account_preview(
     cx: &mut gpui::AsyncApp,
     app: &Entity<DeskApp>,
@@ -3337,6 +3514,7 @@ pub fn run() {
                     assert_home_bar_state(cx, any_win, &[], "home-zero");
                     assert_other_add_project_entries(cx, &app_entity, any_win).await;
                     capture_product(cx, &app_entity, any_win, "home-zero").await;
+                    assert_compact_host_notice(cx, &app_entity, any_win).await;
                 }
 
                 trigger_sidebar_add_project(cx, any_win, &ui_tx_flow);

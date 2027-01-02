@@ -5046,7 +5046,7 @@ async fn grok_images_and_plan_mode_e2e() {
     write_executable(
         &fake_grok,
         &format!(
-            r#"#!/usr/bin/env python3
+            r#"#!/usr/bin/python3
 import json, os, sys
 
 capture_dir = {capture_dir:?}
@@ -5324,14 +5324,25 @@ for line in sys.stdin:
         .iter()
         .filter_map(|v| v.as_str().map(str::to_string))
         .collect();
-    for required_deny in ["Bash", "Edit", "MCPTool", "WebFetch", "WebSearch"] {
+    for required_deny in ["Bash", "Edit", "MCPTool"] {
         assert!(
             argv.windows(2)
                 .any(|w| w[0] == "--deny" && w[1] == required_deny),
             "missing --deny {required_deny} in {argv:?}"
         );
     }
-    assert!(argv.iter().any(|a| a == "--disable-web-search"), "{argv:?}");
+    for web_tool in ["WebSearch", "WebFetch"] {
+        assert!(
+            !argv
+                .windows(2)
+                .any(|w| w[0] == "--deny" && w[1] == web_tool),
+            "read-only plan mode must not deny {web_tool}: {argv:?}"
+        );
+    }
+    assert!(
+        !argv.iter().any(|a| a == "--disable-web-search"),
+        "read-only plan mode must not pass --disable-web-search: {argv:?}"
+    );
     assert!(argv.iter().any(|a| a == "--no-subagents"), "{argv:?}");
     assert_eq!(turn2["hooks_listed"], json!(true), "{turn2}");
     let replies = turn2["permission_replies"]
@@ -5339,7 +5350,12 @@ for line in sys.stdin:
         .expect("permission replies");
     assert_eq!(replies.len(), 4, "{turn2}");
     for reply in replies {
-        assert_eq!(reply["optionId"], json!("no"), "{reply}");
+        let expected = if reply["kind"] == json!("web") {
+            json!("once")
+        } else {
+            json!("no")
+        };
+        assert_eq!(reply["optionId"], expected, "{reply}");
     }
     assert!(
         !workspace.join("plan-mode-probe.txt").exists(),
