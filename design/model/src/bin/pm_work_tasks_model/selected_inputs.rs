@@ -44,22 +44,25 @@ struct State {
     plan_rejected: bool,
     plan_halted: bool,
     fault_injected: bool,
+    fault_after_done: bool,
+    source_recovered: bool,
     paused_once: bool,
     current: Snapshot,
     dev_attempt: u8,
     dev_pin: Option<Snapshot>,
-    prev_attempt_pin: Option<Snapshot>,
+    dev_pin_attempt: u8,
     prev_attempt_launched: bool,
     prev_attempt_late_done: bool,
-    copied_stale_pin_on_retry: bool,
     dev_phase: DevPhase,
     dev_launched: bool,
     ledger_run_done: bool,
     ledger_run_attempt: u8,
     done_confirmed_valid: bool,
+    done_from_paused: bool,
     dev_is_done: bool,
     dev_invalidated_before_done: bool,
-    dev_history_recorded: bool,
+    attempt1_history_recorded: bool,
+    attempt2_history_recorded: bool,
     dev_started_with_mismatch: bool,
     dev_started_without_cap: bool,
     dev_started_without_shown: bool,
@@ -81,6 +84,7 @@ enum Mutation {
     DropValidDoneOnLaterInvalidation,
     CopyStalePinOnRetry,
     OldAttemptDoneCompletesNewAttempt,
+    RejectPausedValidDone,
 }
 
 const EXPECTED: Snapshot = Snapshot {
@@ -93,7 +97,7 @@ const EXPECTED: Snapshot = Snapshot {
     content_valid: true,
 };
 
-const MUTATIONS: [(Mutation, &str); 11] = [
+const MUTATIONS: [(Mutation, &str); 12] = [
     (
         Mutation::SkipFingerprintCheckOnStart,
         "SI1_block_start_on_mismatch",
@@ -135,14 +139,18 @@ const MUTATIONS: [(Mutation, &str); 11] = [
         Mutation::OldAttemptDoneCompletesNewAttempt,
         "SI5_retry_isolates_attempts",
     ),
+    (
+        Mutation::RejectPausedValidDone,
+        "SI_liveness_valid_dev_progress",
+    ),
 ];
 
-const GOALS: [(&str, fn(&State) -> bool); 8] = [
+const GOALS: [(&str, fn(&State) -> bool); 10] = [
     ("valid_dev_a_and_after_a_complete", |s| {
         s.done_confirmed_valid && s.dev_is_done && s.dep_phase == DepPhase::Done
     }),
     ("paused_valid_done_completes", |s| {
-        s.paused_once && s.done_confirmed_valid && s.dev_is_done
+        s.done_from_paused && s.done_confirmed_valid && s.dev_is_done
     }),
     ("mismatch_blocks_start_holds_dev_a", |s| {
         s.dev_phase == DevPhase::Held && !s.dev_launched && s.fault_injected
@@ -153,7 +161,7 @@ const GOALS: [(&str, fn(&State) -> bool); 8] = [
     ("invalidated_late_done_recorded_but_after_a_blocked", |s| {
         s.dev_invalidated_before_done
             && s.ledger_run_done
-            && s.dev_history_recorded
+            && s.attempt1_history_recorded
             && !s.dev_is_done
             && s.dep_phase == DepPhase::Waiting
     }),
@@ -161,14 +169,23 @@ const GOALS: [(&str, fn(&State) -> bool); 8] = [
         s.dev_phase == DevPhase::Held && s.indep_phase == IndepPhase::Done
     }),
     ("done_before_invalidation_preserved", |s| {
-        s.done_confirmed_valid && s.dev_is_done && s.fault_injected
+        s.done_confirmed_valid && s.dev_is_done && s.fault_after_done
     }),
     ("retry_attempt_two_isolates_stale_done", |s| {
         s.dev_attempt == 2
-            && s.dev_pin.is_none()
             && s.prev_attempt_late_done
-            && s.dev_history_recorded
+            && s.attempt1_history_recorded
             && !s.dev_is_done
+    }),
+    ("retry_before_prev_done_isolates_late_done", |s| {
+        s.dev_attempt == 2
+            && s.dev_phase == DevPhase::Waiting
+            && s.prev_attempt_late_done
+            && s.attempt1_history_recorded
+            && !s.dev_is_done
+    }),
+    ("retry_attempt_2_completes", |s| {
+        s.dev_attempt == 2 && s.done_confirmed_valid && s.dev_is_done
     }),
 ];
 
@@ -181,22 +198,25 @@ fn init() -> State {
         plan_rejected: false,
         plan_halted: false,
         fault_injected: false,
+        fault_after_done: false,
+        source_recovered: false,
         paused_once: false,
         current: EXPECTED,
         dev_attempt: 1,
         dev_pin: None,
-        prev_attempt_pin: None,
+        dev_pin_attempt: 0,
         prev_attempt_launched: false,
         prev_attempt_late_done: false,
-        copied_stale_pin_on_retry: false,
         dev_phase: DevPhase::Waiting,
         dev_launched: false,
         ledger_run_done: false,
         ledger_run_attempt: 0,
         done_confirmed_valid: false,
+        done_from_paused: false,
         dev_is_done: false,
         dev_invalidated_before_done: false,
-        dev_history_recorded: false,
+        attempt1_history_recorded: false,
+        attempt2_history_recorded: false,
         dev_started_with_mismatch: false,
         dev_started_without_cap: false,
         dev_started_without_shown: false,
@@ -224,8 +244,20 @@ fn pin_matches(a: Snapshot, b: Snapshot) -> bool {
     source_and_attempt_ok(a, b) && fingerprint_ok(a, b)
 }
 
+fn snapshot_equals_expected_independent(s: Snapshot) -> bool {
+    s.project_ok
+        && s.plan_sha == 1
+        && s.source_slice_ok
+        && s.source_attempt == 1
+        && s.choice_result_ok
+        && s.content_sha == 1
+        && s.content_valid
+}
+
 fn view_is_done(s: &State, m: Mutation) -> bool {
-    if m == Mutation::DropValidDoneOnLaterInvalidation && s.fault_injected && s.done_confirmed_valid
+    if m == Mutation::DropValidDoneOnLaterInvalidation
+        && s.fault_after_done
+        && s.done_confirmed_valid
     {
         return false;
     }
@@ -248,22 +280,31 @@ fn view_is_done(s: &State, m: Mutation) -> bool {
 }
 
 fn check_state(s: &State) -> Option<&'static str> {
+    let pin_violates_expected = s
+        .dev_pin
+        .is_some_and(|p| !snapshot_equals_expected_independent(p));
     if (s.plan_approved && !s.shown_ack)
         || s.dev_started_with_mismatch
         || s.dev_started_without_cap
         || s.dev_started_without_shown
+        || pin_violates_expected
+        || (s.dev_launched && (!s.shown_ack || !s.af_cap || s.dev_pin.is_none()))
     {
         return Some("SI1_block_start_on_mismatch");
     }
     if (s.dev_is_done && s.dev_invalidated_before_done)
         || (s.dep_phase != DepPhase::Waiting && !s.done_confirmed_valid)
+        || (s.done_confirmed_valid
+            && s.dev_pin
+                .is_none_or(|p| !snapshot_equals_expected_independent(p)))
     {
         return Some("SI2_late_done_does_not_open_dependent");
     }
     if s.done_confirmed_valid && !s.dev_is_done {
         return Some("SI4_valid_completion_preserved");
     }
-    if s.copied_stale_pin_on_retry
+    if (s.dev_phase == DevPhase::Waiting && s.dev_pin.is_some())
+        || (s.dev_pin.is_some() && s.dev_pin_attempt != s.dev_attempt)
         || (s.dev_attempt == 2
             && s.prev_attempt_late_done
             && !s.done_confirmed_valid
@@ -288,7 +329,9 @@ fn push(out: &mut Vec<Step<State>>, kind: StepKind, label: &'static str, next: S
 
 fn inject_fault(s: &State, out: &mut Vec<Step<State>>, label: &'static str, mut next: State) {
     next.fault_injected = true;
-    if !next.done_confirmed_valid && next.dev_pin.is_some() {
+    if next.done_confirmed_valid {
+        next.fault_after_done = true;
+    } else if next.dev_pin.is_some() {
         next.dev_invalidated_before_done = true;
     }
     if next != *s {
@@ -303,6 +346,22 @@ fn hold_dev(s: &mut State, m: Mutation) {
     }
     if m == Mutation::HaltWholePlanOnInvalidation {
         s.plan_halted = true;
+    }
+}
+
+fn current_attempt_history_recorded(s: &State) -> bool {
+    if s.dev_attempt == 1 {
+        s.attempt1_history_recorded
+    } else {
+        s.attempt2_history_recorded
+    }
+}
+
+fn mark_attempt_history(s: &mut State, attempt: u8) {
+    if attempt == 1 {
+        s.attempt1_history_recorded = true;
+    } else {
+        s.attempt2_history_recorded = true;
     }
 }
 
@@ -369,6 +428,17 @@ fn environment(s: &State, out: &mut Vec<Step<State>>) {
         content.current.content_valid = false;
         inject_fault(s, out, "fault_content_invalid_or_secret", content);
     }
+    if s.dev_attempt == 2
+        && s.fault_injected
+        && !s.source_recovered
+        && s.dev_phase == DevPhase::Waiting
+        && !s.done_confirmed_valid
+    {
+        let mut next = *s;
+        next.current = EXPECTED;
+        next.source_recovered = true;
+        push(out, StepKind::Env, "recover_source_for_attempt_2", next);
+    }
     if s.dev_phase == DevPhase::Running && !s.paused_once && !s.ledger_run_done {
         let mut next = *s;
         next.dev_phase = DevPhase::Paused;
@@ -428,20 +498,25 @@ fn program(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
     if s.ledger_run_done
         && s.ledger_run_attempt == s.dev_attempt
         && !s.done_confirmed_valid
-        && !s.dev_history_recorded
+        && !current_attempt_history_recorded(s)
     {
         let mut next = *s;
         let matches_pin = next.dev_pin.is_some_and(|p| pin_matches(next.current, p));
-        if matches_pin
-            && !next.dev_invalidated_before_done
-            && matches!(next.dev_phase, DevPhase::Running | DevPhase::Paused)
-        {
+        let phase_allows_done = if m == Mutation::RejectPausedValidDone {
+            next.dev_phase == DevPhase::Running
+        } else {
+            matches!(next.dev_phase, DevPhase::Running | DevPhase::Paused)
+        };
+        if matches_pin && !next.dev_invalidated_before_done && phase_allows_done {
+            if next.dev_phase == DevPhase::Paused {
+                next.done_from_paused = true;
+            }
             next.dev_phase = DevPhase::Done;
             next.done_confirmed_valid = true;
             next.dev_is_done = view_is_done(&next, m);
             push(out, StepKind::Prog, "confirm_valid_run_done", next);
         } else {
-            next.dev_history_recorded = true;
+            mark_attempt_history(&mut next, s.dev_attempt);
             if next.dev_phase != DevPhase::Held {
                 hold_dev(&mut next, m);
             }
@@ -450,9 +525,9 @@ fn program(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
         }
     }
 
-    if s.dev_attempt == 2 && s.prev_attempt_late_done && !s.dev_history_recorded {
+    if s.dev_attempt == 2 && s.prev_attempt_late_done && !s.attempt1_history_recorded {
         let mut next = *s;
-        next.dev_history_recorded = true;
+        mark_attempt_history(&mut next, 1);
         next.dev_is_done = view_is_done(&next, m);
         push(out, StepKind::Prog, "record_prev_attempt_late_done", next);
     }
@@ -461,6 +536,7 @@ fn program(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
         let mut next = *s;
         if can_enter_claim(s, EXPECTED, m) {
             next.dev_pin = Some(s.current);
+            next.dev_pin_attempt = s.dev_attempt;
             next.dev_phase = DevPhase::Claimed;
             if !pin_matches(s.current, EXPECTED) {
                 next.dev_started_with_mismatch = true;
@@ -517,24 +593,26 @@ fn program(s: &State, m: Mutation, out: &mut Vec<Step<State>>) {
         && s.dev_attempt == 1
         && !s.done_confirmed_valid
         && s.dev_launched
-        && s.ledger_run_done
     {
         let mut next = *s;
-        next.prev_attempt_pin = s.dev_pin;
         next.prev_attempt_launched = s.dev_launched;
+        if s.ledger_run_done {
+            next.prev_attempt_late_done = true;
+        }
         next.dev_attempt = 2;
         next.dev_phase = DevPhase::Waiting;
         next.dev_launched = false;
         next.ledger_run_done = false;
         next.ledger_run_attempt = 0;
         next.dev_invalidated_before_done = false;
-        next.dev_history_recorded = false;
         next.dev_is_done = false;
+        next.paused_once = false;
         if m == Mutation::CopyStalePinOnRetry {
             next.dev_pin = s.dev_pin;
-            next.copied_stale_pin_on_retry = s.dev_pin.is_some();
+            next.dev_pin_attempt = s.dev_pin_attempt;
         } else {
             next.dev_pin = None;
+            next.dev_pin_attempt = 0;
         }
         push(out, StepKind::Prog, "retry_dev_a_attempt_2", next);
     }
@@ -584,7 +662,7 @@ fn sinks(s: &State) -> Vec<&'static str> {
         && !s.fault_injected
         && matches!(
             s.dev_phase,
-            DevPhase::Waiting | DevPhase::Claimed | DevPhase::Paused
+            DevPhase::Waiting | DevPhase::Claimed | DevPhase::Paused | DevPhase::Held
         )
     {
         out.push("SI_liveness_valid_dev_progress");
