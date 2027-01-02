@@ -245,14 +245,20 @@ struct ProjectWorkspace: View {
                     },
                     onResetFilter: !sessionQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? {
                         sessionQuery = ""
+                    } : nil,
+                    onTogglePin: connection.state.canEditWorkspace ? { session in
+                        ConversationPinActions.toggle(
+                            session: session,
+                            projects: store,
+                            connection: connection,
+                            onError: { pinErrorMessage = $0 }
+                        )
                     } : nil
                 ) { entry in
                     SessionActions(
                         session: entry.session,
                         connection: connection,
-                        projects: store,
-                        onArchiveNotice: handleArchiveNotice,
-                        onPinError: { pinErrorMessage = $0 }
+                        onArchiveNotice: handleArchiveNotice
                     ) {
                         store.send(.load)
                     }
@@ -304,12 +310,23 @@ struct ProjectWorkspace: View {
                                 }
                             }
                             .accessibilityIdentifier("project-regular-session-\(entry.session.id)")
+                            .contextMenu {
+                                if connection.state.canEditWorkspace && !entry.session.isArchived {
+                                    Button(entry.session.isPinned ? "고정 해제" : "고정") {
+                                        ConversationPinActions.toggle(
+                                            session: entry.session,
+                                            projects: store,
+                                            connection: connection,
+                                            onError: { pinErrorMessage = $0 }
+                                        )
+                                    }
+                                    .accessibilityIdentifier("conversation-pin-toggle-\(entry.session.id)")
+                                }
+                            }
                             SessionActions(
                                 session: entry.session,
                                 connection: connection,
-                                projects: store,
-                                onArchiveNotice: handleArchiveNotice,
-                                onPinError: { pinErrorMessage = $0 }
+                                onArchiveNotice: handleArchiveNotice
                             ) {
                                 store.send(.load)
                             }
@@ -573,9 +590,7 @@ enum SessionArchiveOutcomeHandler {
 struct SessionActions: View {
     let session: ProjectSessionSummary
     let connection: ConnectionStore
-    var projects: ProjectsStore? = nil
     var onArchiveNotice: ((SessionArchiveNotice) -> Void)? = nil
-    var onPinError: ((String) -> Void)? = nil
     let reload: @MainActor @Sendable () -> Void
     @State private var action = WorkspaceAction()
     @State private var title = ""
@@ -589,19 +604,6 @@ struct SessionActions: View {
         if connection.state.canEditWorkspace {
             HStack {
                 if !effectivelyArchived {
-                    Button {
-                        ConversationPinActions.toggle(
-                            session: session,
-                            projects: projects,
-                            connection: connection,
-                            onError: onPinError
-                        )
-                    } label: {
-                        Label(session.isPinned ? "고정 해제" : "고정하기", systemImage: session.isPinned ? "pin.slash" : "pin")
-                            .frame(minHeight: AgentFlowComponentSize.composerButton)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityIdentifier("session-pin-\(session.id)")
                     Button("이름 변경") { title = session.title; renaming = true }
                         .accessibilityIdentifier("session-rename-\(session.id)")
                         .alert("대화 이름 변경", isPresented: $renaming) {

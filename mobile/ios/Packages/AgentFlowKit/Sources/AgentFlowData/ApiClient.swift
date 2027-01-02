@@ -810,6 +810,25 @@ public final class AgentFlowAPIClient: Sendable {
         return try await execute(request)
     }
 
+    public func delete<Body: Encodable & Sendable, Response: Decodable & Sendable>(
+        baseURL: URL,
+        path: String,
+        body: Body,
+        queryItems: [URLQueryItem] = [],
+        bearerToken: String? = nil
+    ) async throws -> Response {
+        let bodyData = try JSONEncoder().encode(body)
+        let request = try buildRequest(
+            baseURL: baseURL,
+            path: path,
+            method: "DELETE",
+            queryItems: queryItems,
+            bearerToken: bearerToken,
+            bodyData: bodyData
+        )
+        return try await execute(request)
+    }
+
     private func buildRequest(
         baseURL: URL,
         path: String,

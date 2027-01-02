@@ -4,7 +4,7 @@ import SwiftUI
 public struct BotCharacterView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let identity: BotVisualIdentity
-    private let preset: BotProfilePreset?
+    private let preset: BotProfilePreset
     private let state: BotCharacterState
     private let size: CGFloat
     private let groundColor: Color?
@@ -19,7 +19,7 @@ public struct BotCharacterView: View {
         showPip: Bool = true
     ) {
         self.identity = identity
-        self.preset = preset
+        self.preset = preset ?? identity.profilePreset
         self.state = state
         self.size = size
         self.groundColor = groundColor
@@ -34,9 +34,10 @@ public struct BotCharacterView: View {
         groundColor: Color? = nil,
         showPip: Bool = true
     ) {
+        let resolvedPreset = preset ?? BotProfilePreset.resolve(avatarSeed: seed, fallbackKey: seed)
         self.init(
             identity: BotVisualIdentity.derived(from: seed),
-            preset: preset,
+            preset: resolvedPreset,
             state: state,
             size: size,
             groundColor: groundColor,
@@ -50,7 +51,6 @@ public struct BotCharacterView: View {
 
     private var presetImage: Image? {
         #if canImport(UIKit)
-        guard let preset else { return nil }
         let traits = UITraitCollection(userInterfaceStyle: colorScheme == .dark ? .dark : .light)
         guard let sheet = UIImage(named: "BotProfiles", in: .main, compatibleWith: traits)?.cgImage else { return nil }
         let side = 4
@@ -89,7 +89,7 @@ public struct BotCharacterView: View {
                     state: state,
                     compact: isSmallOpticalMaster,
                     scale: s,
-                    ground: ground
+                    ground: ground == .clear ? palette.s1 : ground
                 )
             }
 
@@ -104,7 +104,9 @@ public struct BotCharacterView: View {
                     width: notchRadius * 2,
                     height: notchRadius * 2
                 )
+                context.blendMode = .copy
                 context.fill(Path(ellipseIn: notchRect), with: .color(ground))
+                context.blendMode = .normal
 
                 let pipRect = CGRect(
                     x: center.x - pipRadius,
@@ -121,7 +123,6 @@ public struct BotCharacterView: View {
 
     private var accessibilityTitle: String {
         let status = "봇 상태 \(state.localizedLabelKo)"
-        guard let preset else { return status }
         return "\(preset.localizedLabelKo), \(status)"
     }
 

@@ -920,6 +920,26 @@ public final class LiveSurfaceMirrorViewModel {
                 failOpening(LiveSurfaceOpenCopy.noRunningDevice(choice.kind))
                 return
             }
+            if choice.kind == .ios {
+                if !LiveSurfaceDevice.isValidIosSimulatorUdid(resolvedTargetId) {
+                    if case .loaded = deviceList {
+                    } else {
+                        await refreshDevices(client: client)
+                        guard contextGeneration == generation else { return }
+                    }
+                    resolvedTargetId = deviceList.uniqueBootedIosSimulatorUdid()
+                }
+                guard let iosUdid = resolvedTargetId,
+                      LiveSurfaceDevice.isValidIosSimulatorUdid(iosUdid) else {
+                    failOpening(LiveSurfaceOpenCopy.explicitIosRequired)
+                    return
+                }
+                if case .loaded = deviceList, !deviceList.hasBootedIosSimulator(udid: iosUdid) {
+                    failOpening(LiveSurfaceOpenCopy.noRunningDevice(.ios))
+                    return
+                }
+                resolvedTargetId = iosUdid
+            }
             let created = try await client.createSurface(
                 sessionId: sessionId,
                 request: LiveSurfaceCreateRequest(kind: choice.kind, targetId: resolvedTargetId)
@@ -1917,6 +1937,8 @@ public struct LiveSurfaceMirrorView: View {
         self.onCaptureScreenshot = onCaptureScreenshot
     }
 
+    @State private var isViewportExpanded = false
+
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let surface = viewModel.activeSurface
@@ -1926,14 +1948,16 @@ public struct LiveSurfaceMirrorView: View {
 
         VStack(spacing: 0) {
             if let surface {
-                minimalMirrorBar(
-                    surface: surface,
-                    isReadonly: isReadonly,
-                    isDisconnected: isDisconnected || isReconnecting,
-                    palette: palette
-                )
+                if !isViewportExpanded {
+                    minimalMirrorBar(
+                        surface: surface,
+                        isReadonly: isReadonly,
+                        isDisconnected: isDisconnected || isReconnecting,
+                        palette: palette
+                    )
 
-                Divider().overlay(palette.line)
+                    Divider().overlay(palette.line)
+                }
 
                 if let error = viewModel.errorMessage, !error.isEmpty {
                     NaraNote(message: error, tone: .failed)
@@ -1954,12 +1978,52 @@ public struct LiveSurfaceMirrorView: View {
                         .accessibilityIdentifier("live-surface-toast")
                 }
 
-                Spacer(minLength: AgentFlowSpace.u2)
+                if !isViewportExpanded {
+                    Spacer(minLength: AgentFlowSpace.u2)
+                }
 
-                frameViewport(surface: surface, isDisconnected: isDisconnected, isReconnecting: isReconnecting, palette: palette)
-                    .padding(.horizontal, AgentFlowSpace.u4)
+                ZStack(alignment: .topTrailing) {
+                    frameViewport(surface: surface, isDisconnected: isDisconnected, isReconnecting: isReconnecting, palette: palette)
+                        .frame(
+                            maxWidth: .infinity,
+                            maxHeight: isViewportExpanded ? .infinity : nil
+                        )
+                        .padding(.horizontal, isViewportExpanded ? 0 : AgentFlowSpace.u4)
 
-                Spacer(minLength: AgentFlowSpace.u2)
+                    if isViewportExpanded {
+                        Button {
+                            viewModel.closeOverlay(client: client)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
+                                .foregroundStyle(palette.fg)
+                                .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                                .background(palette.s2.opacity(0.9), in: Circle())
+                                .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+                        }
+                        .buttonStyle(TactilePillButtonStyle())
+                        .padding(.top, AgentFlowSpace.u2)
+                        .padding(.trailing, AgentFlowSpace.u3)
+                        .accessibilityLabel("미러링 닫기")
+                        .accessibilityIdentifier("live-surface-close")
+                    }
+                }
+                .overlay(alignment: .bottom) {
+                    if isViewportExpanded {
+                        mirrorToolbar(
+                            surface: surface,
+                            isReadonly: isReadonly,
+                            isDisconnected: isDisconnected || isReconnecting,
+                            palette: palette
+                        )
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .padding(.bottom, AgentFlowSpace.u3)
+                    }
+                }
+
+                if !isViewportExpanded {
+                    Spacer(minLength: AgentFlowSpace.u2)
+                }
 
                 if viewModel.isShowingTextInput
                     && !isReadonly
@@ -1978,14 +2042,16 @@ public struct LiveSurfaceMirrorView: View {
                         .padding(.bottom, AgentFlowSpace.u2)
                 }
 
-                Divider().overlay(palette.line)
-
-                mirrorToolbar(
-                    surface: surface,
-                    isReadonly: isReadonly,
-                    isDisconnected: isDisconnected || isReconnecting,
-                    palette: palette
-                )
+                if !isViewportExpanded {
+                    mirrorToolbar(
+                        surface: surface,
+                        isReadonly: isReadonly,
+                        isDisconnected: isDisconnected || isReconnecting,
+                        palette: palette
+                    )
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                    .padding(.bottom, AgentFlowSpace.u3)
+                }
             } else {
                 NaraHead(
                     title: "실행 화면",
@@ -2141,9 +2207,9 @@ public struct LiveSurfaceMirrorView: View {
         if surface.state == .paused { return "일시정지" }
         if surface.state == .starting { return "여는 중" }
         if isReadonly { return "보기 전용" }
-        if viewModel.isControllingLocally { return "내가 다루는 중" }
+        if viewModel.isControllingLocally { return "내가 제어 중" }
         if surface.controlOwner == .user { return "다른 기기" }
-        return "AI가 다루는 중"
+        return "AI 제어 중"
     }
 
     private func mirrorToolbar(
@@ -2223,6 +2289,19 @@ public struct LiveSurfaceMirrorView: View {
                     .padding(.horizontal, AgentFlowSpace.u1)
             }
 
+            Button {
+                isViewportExpanded.toggle()
+            } label: {
+                Image(systemName: isViewportExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
+                    .foregroundStyle(isViewportExpanded ? palette.fg : palette.fg2)
+                    .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(TactilePillButtonStyle())
+            .accessibilityLabel(isViewportExpanded ? "화면 축소" : "화면 확대")
+            .accessibilityIdentifier("live-surface-zoom-toggle")
+
             Menu {
                 ForEach(menuItems) { item in
                     if item.choices.isEmpty {
@@ -2267,10 +2346,22 @@ public struct LiveSurfaceMirrorView: View {
             .accessibilityLabel("더보기")
             .accessibilityIdentifier("live-surface-menu")
         }
-        .frame(maxWidth: .infinity)
         .padding(.horizontal, AgentFlowSpace.u2)
-        .padding(.vertical, AgentFlowSpace.u1_5)
-        .background(palette.bg)
+        .padding(.vertical, AgentFlowSpace.u1)
+        .background(
+            Capsule(style: .continuous)
+                .fill(palette.s2)
+        )
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
+        )
+        .shadow(
+            color: colorScheme == .dark ? .clear : Color.black.opacity(0.08),
+            radius: 10,
+            x: 0,
+            y: 3
+        )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("live-surface-toolbar")
     }
@@ -2292,7 +2383,17 @@ public struct LiveSurfaceMirrorView: View {
                 )
             )
         }
-        if surface.kind != .chrome && surface.actions.home {
+        if surface.kind == .chrome {
+            list.append(
+                NaraHeadAction(
+                    id: "live-surface-key-refresh",
+                    systemImage: "arrow.clockwise",
+                    label: "새로고침",
+                    isEnabled: client != nil,
+                    action: { viewModel.reloadStream(client: client) }
+                )
+            )
+        } else if surface.actions.home {
             list.append(
                 NaraHeadAction(
                     id: "live-surface-key-home",
@@ -2425,12 +2526,13 @@ public struct LiveSurfaceMirrorView: View {
         let baseRatio = (viewModel.latestGeometry ?? surface.geometry)?.aspectRatio ?? (9.0 / 19.5)
         let isRotated = viewModel.isActiveSurfaceRotated
         let ratio = isRotated && baseRatio > 0 ? (1.0 / baseRatio) : baseRatio
+        let cornerRadius: CGFloat = isViewportExpanded ? 0 : AgentFlowRadius.lg
         ZStack {
-            RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .fill(palette.s1)
                 .overlay(
-                    RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-                        .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(palette.line, lineWidth: isViewportExpanded ? 0 : AgentFlowBorder.hairline)
                 )
 
             if surface.state != .paused,
@@ -2479,7 +2581,7 @@ public struct LiveSurfaceMirrorView: View {
                                 }
                         )
                 }
-                .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             }
 
             if surface.isSensitivePaused {

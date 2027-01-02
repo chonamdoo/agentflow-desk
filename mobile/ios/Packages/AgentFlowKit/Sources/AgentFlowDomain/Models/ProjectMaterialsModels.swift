@@ -12,6 +12,7 @@ public enum PhaseBCapabilityContract {
     public static let sessionsPromote = "sessions.promote"
     public static let sessionsCheckpoints = "sessions.checkpoints"
     public static let sessionsPmWorkTasks = "sessions.pm_work_tasks"
+    public static let sessionsSchedules = "sessions.schedules"
 }
 
 public enum ServerCapabilityAvailability: Sendable, Equatable, Hashable {
@@ -35,6 +36,7 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
     public let sessionsPromote: ServerCapabilityAvailability
     public let sessionsCheckpoints: ServerCapabilityAvailability
     public let sessionsPmWorkTasks: ServerCapabilityAvailability
+    public let sessionsSchedules: ServerCapabilityAvailability
     public let liveSurface: LiveSurfaceCapabilities
 
     public init(
@@ -49,6 +51,7 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
         sessionsPromote: ServerCapabilityAvailability = .unavailable(reason: nil),
         sessionsCheckpoints: ServerCapabilityAvailability = .unavailable(reason: nil),
         sessionsPmWorkTasks: ServerCapabilityAvailability = .unavailable(reason: nil),
+        sessionsSchedules: ServerCapabilityAvailability = .unavailable(reason: nil),
         liveSurface: LiveSurfaceCapabilities = LiveSurfaceCapabilities()
     ) {
         self.schema = schema
@@ -62,6 +65,7 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
         self.sessionsPromote = sessionsPromote
         self.sessionsCheckpoints = sessionsCheckpoints
         self.sessionsPmWorkTasks = sessionsPmWorkTasks
+        self.sessionsSchedules = sessionsSchedules
         self.liveSurface = liveSurface
     }
 
@@ -78,7 +82,8 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
         sessionsSideChat: .available,
         sessionsPromote: .available,
         sessionsCheckpoints: .available,
-        sessionsPmWorkTasks: .available
+        sessionsPmWorkTasks: .available,
+        sessionsSchedules: .available
     )
 
     public var supportsProjectsModes: Bool {
@@ -121,6 +126,10 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
         schema == PhaseBCapabilityContract.schemaVersion && sessionsPmWorkTasks.isAvailable
     }
 
+    public var supportsSessionSchedules: Bool {
+        schema == PhaseBCapabilityContract.schemaVersion && sessionsSchedules.isAvailable
+    }
+
     public static func resolve(
         schema: Int?,
         items: [String: ServerCapabilityAvailability]
@@ -140,6 +149,7 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
             sessionsPromote: items[PhaseBCapabilityContract.sessionsPromote] ?? .unavailable(reason: nil),
             sessionsCheckpoints: items[PhaseBCapabilityContract.sessionsCheckpoints] ?? .unavailable(reason: nil),
             sessionsPmWorkTasks: items[PhaseBCapabilityContract.sessionsPmWorkTasks] ?? .unavailable(reason: nil),
+            sessionsSchedules: items[PhaseBCapabilityContract.sessionsSchedules] ?? .unavailable(reason: nil),
             liveSurface: LiveSurfaceCapabilities.from(schema: schema, items: items)
         )
     }

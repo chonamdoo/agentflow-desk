@@ -33,12 +33,38 @@ private func isRoomEligibleBot(_ bot: BotSummary) -> Bool {
     return !isScheduleOnly
 }
 
+struct RoomBotDisplay {
+    let state: BotCharacterState
+    let isSpeaking: Bool
+
+    init(id: String, bot: BotSummary?, room: RoomSummary?, estopActive: Bool) {
+        let member = room?.memberDetails.first { $0.botId == id }
+        let rawStates = [member?.state, bot?.serverState].compactMap {
+            $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        let stopped = estopActive || bot?.state == .estopped || rawStates.contains("estopped")
+        let paused = bot?.state == .paused || bot?.cardState == .paused ||
+            rawStates.contains { ["paused", "archived", "disabled"].contains($0) }
+        isSpeaking = !stopped && !paused && room?.isActive == true && room?.turnOwner == id
+        if stopped {
+            state = .estopped
+        } else if paused {
+            state = .paused
+        } else if isSpeaking {
+            state = .working
+        } else {
+            state = bot?.state ?? .idle
+        }
+    }
+}
+
 /// Modal sheet for creating a multi-bot group room with at least two selected bots.
 public struct CreateRoomSheetView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
     private let bots: [BotSummary]
     private let isCreating: Bool
+    private let estopActive: Bool
     private let errorMessage: String?
     private let onCreate: (String, String, [String], String?) -> Void
 
@@ -51,10 +77,12 @@ public struct CreateRoomSheetView: View {
         bots: [BotSummary],
         isCreating: Bool,
         errorMessage: String?,
+        estopActive: Bool,
         onCreate: @escaping (String, String, [String], String?) -> Void
     ) {
         self.bots = bots.filter(isRoomEligibleBot)
         self.isCreating = isCreating
+        self.estopActive = estopActive
         self.errorMessage = errorMessage
         self.onCreate = onCreate
     }
@@ -153,20 +181,21 @@ public struct CreateRoomSheetView: View {
                         VStack(spacing: AgentFlowSpace.u1) {
                             ForEach(bots) { bot in
                                 let isSelected = selectedBotIds.contains(bot.id)
+                                let display = RoomBotDisplay(id: bot.id, bot: bot, room: nil, estopActive: estopActive)
                                 NaraRow(
                                     title: bot.displayName,
-                                    subtitle: UserFacingCopy.botRoleLabelKo(bot.role),
+                                    subtitle: "\(display.state.localizedLabelKo) · \(UserFacingCopy.botRoleLabelKo(bot.role))",
                                     trailingText: isSelected ? "선택됨" : nil,
                                     state: isSelected ? .selected : .normal,
                                     action: { toggleSelection(bot.id) }
                                 ) {
                                     NaraRemoteBotFace(
                                         url: bot.avatarURL,
-                                        seed: NaraBotFaceMapper.canonicalSeed(slug: bot.slug, id: bot.id),
-                                        preset: bot.avatarPreset,
-                                        state: bot.state,
+                                        seed: bot.id,
+                                        preset: bot.resolvedAvatarPreset,
+                                        state: display.state,
                                         size: AgentFlowComponentSize.avatarMd,
-                                        groundColor: isSelected ? palette.sel : palette.sheetBg
+                                        groundColor: .clear
                                     )
                                 }
                                 .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -237,6 +266,8 @@ public struct EditRoomMembersSheetView: View {
     private let room: RoomSummary
     private let allBots: [BotSummary]
     private let isUpdating: Bool
+    private let liveRoom: RoomSummary
+    private let estopActive: Bool
     private let errorMessage: String?
     private let onSave: (String?, [String], String?, Int) -> Void
 
@@ -265,11 +296,15 @@ public struct EditRoomMembersSheetView: View {
         allBots: [BotSummary],
         isUpdating: Bool,
         errorMessage: String? = nil,
+        liveRoom: RoomSummary? = nil,
+        estopActive: Bool,
         onSave: @escaping (String?, [String], String?, Int) -> Void
     ) {
         self.room = room
         self.allBots = allBots
         self.isUpdating = isUpdating
+        self.liveRoom = liveRoom.flatMap { $0.id == room.id ? $0 : nil } ?? room
+        self.estopActive = estopActive
         self.errorMessage = errorMessage
         self.onSave = onSave
         let initialMembers = Self.initialMemberIds(for: room)
@@ -285,6 +320,7 @@ public struct EditRoomMembersSheetView: View {
         allBots: [BotSummary],
         isUpdating: Bool,
         errorMessage: String? = nil,
+        estopActive: Bool,
         onSave: @escaping (String?, [String], String?) -> Void
     ) {
         self.init(
@@ -292,6 +328,7 @@ public struct EditRoomMembersSheetView: View {
             allBots: allBots,
             isUpdating: isUpdating,
             errorMessage: errorMessage,
+            estopActive: estopActive,
             onSave: { name, botIds, mode, _ in
                 onSave(name, botIds, mode)
             }
@@ -366,20 +403,21 @@ public struct EditRoomMembersSheetView: View {
                     VStack(spacing: AgentFlowSpace.u1) {
                         ForEach(displayedBots) { bot in
                             let isSelected = selectedBotIds.contains(bot.id)
+                            let display = RoomBotDisplay(id: bot.id, bot: bot, room: liveRoom, estopActive: estopActive)
                             NaraRow(
                                 title: bot.displayName,
-                                subtitle: UserFacingCopy.botRoleLabelKo(bot.role),
+                                subtitle: "\(display.state.localizedLabelKo) · \(UserFacingCopy.botRoleLabelKo(bot.role))",
                                 trailingText: isSelected ? "선택됨" : nil,
                                 state: isSelected ? .selected : .normal,
                                 action: { toggleSelection(bot.id) }
                             ) {
                                 NaraRemoteBotFace(
                                     url: bot.avatarURL,
-                                    seed: NaraBotFaceMapper.canonicalSeed(slug: bot.slug, id: bot.id),
-                                    preset: bot.avatarPreset,
-                                    state: bot.state,
+                                    seed: bot.id,
+                                    preset: bot.resolvedAvatarPreset,
+                                    state: display.state,
                                     size: AgentFlowComponentSize.avatarMd,
-                                    groundColor: isSelected ? palette.sel : palette.sheetBg
+                                    groundColor: .clear
                                 )
                             }
                             .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -812,6 +850,7 @@ public struct RoomDetailView: View {
                         WorkingCardView(
                             model: roomWorkingCardModel(
                                 progress: progress,
+                                room: room,
                                 elapsedSeconds: elapsed,
                                 silenceSeconds: silence
                             ),
@@ -997,7 +1036,9 @@ public struct RoomDetailView: View {
                     room: draftRoom,
                     allBots: allBots,
                     isUpdating: state.isUpdatingMembers,
-                    errorMessage: state.errorMessage
+                    errorMessage: state.errorMessage,
+                    liveRoom: room,
+                    estopActive: estopActive
                 ) { nextName, nextBotIds, nextMode, expectedTurnSeq in
                     store.send(
                         .updateMembers(
@@ -1074,15 +1115,18 @@ public struct RoomDetailView: View {
                 AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
                     ForEach(details) { member in
                         let resolvedName = member.displayName ?? botById[member.botId]?.displayName ?? member.botId
-                        let isSpeaking = room.isActive && room.turnOwner == member.botId
+                        let display = RoomBotDisplay(
+                            id: member.botId,
+                            bot: botById[member.botId],
+                            room: room,
+                            estopActive: estopActive
+                        )
                         HStack(spacing: AgentFlowLegacySpace.v5) {
-                            NaraBotFace(
-                                seed: NaraBotFaceMapper.canonicalSeed(
-                                    slug: member.slug ?? botById[member.botId]?.slug ?? "",
-                                    id: member.botId
-                                ),
-                                preset: botById[member.botId]?.avatarPreset,
-                                state: memberCharacterState(for: member, in: room),
+                            BotCharacterView(
+                                seed: member.botId,
+                                preset: botById[member.botId]?.resolvedAvatarPreset
+                                    ?? BotProfilePreset.resolve(avatarSeed: member.avatarSeed, fallbackKey: member.botId),
+                                state: display.state,
                                 size: AgentFlowComponentSize.avatarSm,
                                 groundColor: palette.s2
                             )
@@ -1100,7 +1144,7 @@ public struct RoomDetailView: View {
                         .background(Capsule(style: .continuous).fill(palette.s2))
                         .overlay(
                             Capsule(style: .continuous)
-                                .strokeBorder(isSpeaking ? palette.running : palette.line, lineWidth: AgentFlowBorder.hairline)
+                                .strokeBorder(display.isSpeaking ? palette.running : palette.line, lineWidth: AgentFlowBorder.hairline)
                         )
                     }
                 }
@@ -1186,11 +1230,9 @@ public struct RoomDetailView: View {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                 HStack(spacing: AgentFlowSpace.u2) {
                     NaraBotFace(
-                        seed: NaraBotFaceMapper.canonicalSeed(
-                            slug: memberDetail?.slug ?? matchedBot?.slug ?? "",
-                            id: botId
-                        ),
-                        preset: matchedBot?.avatarPreset,
+                        seed: botId,
+                        preset: matchedBot?.resolvedAvatarPreset
+                            ?? BotProfilePreset.resolve(avatarSeed: memberDetail?.avatarSeed, fallbackKey: botId),
                         state: message.isFailed ? .blocked : .idle,
                         size: AgentFlowComponentSize.avatarSm,
                         groundColor: palette.s1
@@ -2054,23 +2096,9 @@ public struct RoomDetailView: View {
         }
     }
 
-    private func memberCharacterState(for member: RoomMemberDetail, in room: RoomSummary) -> BotCharacterState {
-        let botState = botById[member.botId]?.state
-        let rawState = member.state?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if botState == .estopped || rawState == "estopped" {
-            return .estopped
-        }
-        if botState == .paused || rawState == "paused" {
-            return .paused
-        }
-        if room.turnOwner == member.botId && room.isActive {
-            return .working
-        }
-        return .idle
-    }
-
     private func roomWorkingCardModel(
         progress: RoomProgressEvent,
+        room: RoomSummary?,
         elapsedSeconds: Double,
         silenceSeconds: Double
     ) -> WorkingCardModel {
@@ -2078,6 +2106,9 @@ public struct RoomDetailView: View {
         let cardState: WorkingCardState = isLate ? .late : .running
         let stage = WorkingCardMapper.stage(forProgressPhase: progress.phase)
         let botName = progress.displayName ?? botById[progress.botId]?.displayName ?? progress.botId
+        let memberSeed = room?.memberDetails.first { $0.botId == progress.botId }?.avatarSeed
+        let resolvedPreset = botById[progress.botId]?.resolvedAvatarPreset
+            ?? BotProfilePreset.resolve(avatarSeed: memberSeed, fallbackKey: progress.botId)
         let detailText = [progress.provider.map { ComposerModelFormatters.providerDisplayName($0, providers: providers) }, progress.model]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -2089,13 +2120,8 @@ public struct RoomDetailView: View {
             id: "\(progress.roomId)-\(progress.botId)",
             isPlain: false,
             botName: botName,
-            botIdentity: NaraBotFaceMapper.identity(
-                for: NaraBotFaceMapper.canonicalSeed(
-                    slug: botById[progress.botId]?.slug ?? "",
-                    id: progress.botId
-                ),
-                preset: botById[progress.botId]?.avatarPreset
-            ),
+            botIdentity: NaraBotFaceMapper.identity(for: progress.botId, preset: resolvedPreset),
+            botPreset: resolvedPreset,
             stage: stage,
             state: cardState,
             elapsedSeconds: elapsedSeconds,
