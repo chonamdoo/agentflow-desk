@@ -2706,6 +2706,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
   - `sessions.limit_reset_notify`(`CapabilityId::SessionsLimitResetNotify`, 미구현 단계 `routes: []`, `#4739` 라우트 도입 시 `POST /api/sessions/*/limit-resume/cancel`과 `POST /api/sessions/*/limit-resume/change` 두 단건 예약 경로를 게이트): `#4739`에서 한도 초기화 알림 예약(`session_limit_notifications`), `limitNotification` 응답, 확인함·허용 채널 1회 발송, 이번 예약 1건 취소·변경 및 늦은 요청 `409` 구현과 검증을 모두 마친 뒤에만 `Available`로 연다.
   - 구버전 앱에는 실제 자동 실행 예약만 `limitResume`으로 노출하고, 알림 예약(`limitNotification`)은 `sessions.limit_reset_notify`를 지원하는 앱에만 보인다. 클라이언트는 두 표지가 모두 `available`일 때만 3선택(직접 계속·알림만·자동 계속)과 이번 예약 취소·변경 전체 UI(`#4740`, `ADR-0008 §3.5` 별도 승인)를 노출한다. 표지가 없거나 `unavailable`인 구형·전환기 서버에서는 `#4730` 안내와 서버가 지원하는 조작만 노출한다. `AFDESK_B_OFF=1`은 Class A 권한 분리·읽기 실패 보류·자동 권한 확대 차단·알림 전용 실행 `0`건 불변식을 끄지 않는다.
 - **대화 예약 표지 (`sessions.schedules`, `#5230`, §61).** 데이터베이스와 데이터 폴더가 있으면 `available`이다. 없으면 `disabled`이고 §61의 경로는 `503 capability_unavailable`이다. 앱은 이 표지가 `available`일 때만 대화 예약 화면을 보인다.
+- **대화 에이전트 목록 표지 (`sessions.agents`, `#5231`, §62).** 데이터베이스와 데이터 폴더가 있으면 `available`이다. 없으면 `disabled`이고 `GET /api/sessions/*/agents`는 `503 capability_unavailable`이다. 앱은 이 표지가 `available`일 때만 §62를 읽는다.
 - **일반 대화 완료 알림 분류 표지 (`notifications.turn_completed_category`, `#4741`, §7.6, `NotBuilt == 0` 래칫 준수).** 스냅샷 전용 표지 `notifications.turn_completed_category`(`CapabilityId::NotificationsTurnCompletedCategory`, `routes: []`, `capabilities.schema` `1` 유지)를 등록해 서버가 독립 영속 키 `notifications.categories.turn_completed` 저장·소비와 기존 `needs_you` 호환 규칙을 지원함을 알린다. 새 라우트나 권한/인증 정책을 추가하지 않으며 기본 상태는 `Available`이다. 구형 서버(`items` 부재)에서는 클라이언트가 이 키를 지원하지 않는 것으로 본다.
 
 ### 28.1 프로바이더 설명자 필드 (`providers[]`, `runner.providers[].capabilities`, `runner.providers[].models[]`, ADR-0013 §2.2)
@@ -5803,6 +5804,83 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ---
 
+## 62. 대화의 에이전트 목록 (`#5231`)
+
+대화 하나에서 일하는 에이전트와 일한 에이전트를 페이지로 나눠 읽는다. 일반 대화와 PM 대화 모두 읽는다. 읽기만 한다. 새 표는 없다. 표지는 `sessions.agents`다(§28).
+
+### 62.1 경로
+
+`GET /api/sessions/:id/agents?scope=active|past&limit=&cursor=`
+
+- `scope`를 빼면 `active`다. `limit`은 1~100이고 빼면 50이다. 다른 값은 `400 invalid_request`다.
+- 인증이 없으면 `401`이다. 허용 프로젝트 밖이거나 없는 대화는 같은 `404 session_not_found`다. `mobile:readonly`도 읽는다. 프로젝트가 없는 대화는 `GET /api/sessions/:id`와 같은 범위 규칙으로 읽는다.
+- `settings.sessions.pmWorkTasks`가 꺼져 있으면 작업을 읽지 않고 `af`도 부르지 않는다. 작업 줄은 없고 `taskCounts`는 `null`이다. 대화의 팀원은 그대로 준다.
+- 한 응답의 대화·작업·앞 시도·팀원은 DB의 한 순간을 함께 읽은 것이다. run의 상태는 그다음에 읽는다.
+
+```json
+{"schema":"desk-session-agents/1","sessionId":"<대화>","projectId":"<프로젝트 또는 null>",
+ "scope":"active","revision":"<16자리>","observation":"observed","unobserved":[],
+ "counts":{"running":1,"waiting":1,"blocked":0,"done":1,"failed":1,"cancelled":0,"unconfirmed":0,
+   "active":2,"past":2,"total":4},
+ "taskCounts":{"running":0,"waiting":1,"blocked":0,"done":0,"failed":1,"cancelled":0,"unconfirmed":0,
+   "active":1,"past":1,"total":2},
+ "items":[{"key":"thread:<대화>:<childThreadId>","parentKey":null,"kind":"teammate","status":"running",
+   "title":"자료 조사","role":null,"provider":"<id>","model":"<모델 또는 null>","reason":null,"detail":null,
+   "attempt":null,"startedAt":"2027-01-02T05:00:00.000Z","endedAt":null,"unobserved":[],
+   "target":{"type":"teammate","sessionId":"<대화>","threadId":"<childThreadId>","turnId":"<턴>","itemId":"<카드>"},
+   "accountLabel":"<소유자에게만>"}],
+ "nextCursor":null}
+```
+
+### 62.2 세는 규칙
+
+- **한 실행은 한 줄이다.** 줄의 이름은 `key`다.
+  - 작업은 `task:<부모 대화>:<작업>:<시도>`다. 작업 세션과 `af` run은 따로 줄을 만들지 않는다. 앞 시도는 다른 줄이다. 승인을 기다리는 계획의 작업은 넣지 않는다.
+  - 팀원은 `thread:<대화>:<childThreadId>`다. 여러 턴에 나와도 한 줄이다. 중복 제거와 끝 판정은 §54.8의 집계 하나(`session_team_on_conn`, 모든 턴)를 그대로 쓴다. 토큰은 읽지 않는다. 끝난 뒤 늦게 온 진행은 되살리지 않는다. 감독 역할(`coordinator`, `monitor`, `narrator`)은 넣지 않는다.
+- `parentKey`는 부모 줄의 `key`다. 작업 안 팀원은 그 작업이나 부모 팀원을 가리킨다. 부모 줄은 다른 `scope`나 다른 페이지에 있을 수 있다.
+- `counts`는 작업과 팀원을 더한 줄 수다. `taskCounts`는 작업만 센다. 프로젝트가 있는 PM 대화가 아니면 `taskCounts`는 `null`이다. 작업 안 팀원은 `taskCounts`에 넣지 않는다.
+- `scope`마다 마지막 페이지까지 읽은 줄 수는 `counts.active`, `counts.past`와 같다.
+
+| 묶음 | `status` | 작업 | 팀원 |
+|---|---|---|---|
+| `active` | `running` | 일하는 중 | 일하는 중 |
+| `active` | `waiting` | 순서·자리·사람의 답을 기다림 | 차례나 승인을 기다림 |
+| `active` | `blocked` | 멈췄거나 막힘, 시작을 확인하지 못함 | 한도 |
+| `past` | `done` · `failed` | 완료 · 실패 | 완료 · 실패 |
+| `past` | `cancelled` | 취소, 또는 다시 시도해 바뀐 앞 시도(`reason: "superseded"`) | 취소나 거절 |
+| `past` | `unconfirmed` | 바뀌었지만 끝을 보지 못한 앞 시도 | 끝을 보지 못함 |
+
+- `reason`은 까닭의 코드다. 작업은 §54.4의 값과 `superseded`, 팀원은 `turn`, `approval`, `usage_limit`, `declined`다. `detail`은 기다리거나 막히거나 실패한 줄의 한 줄 설명이다(200자, 비밀 가림). 둘 다 없으면 `null`이다.
+- `target`은 상세로 갈 곳이다. `type`은 `session`(`sessionId`), `run`(`runId`), `task`(`sessionId`는 부모 대화, `taskId`), `teammate`(`sessionId`, `threadId`, `turnId`, `itemId`) 가운데 하나다. 모르는 값이면 이동을 그리지 않는다. 작업의 대화가 보관됐거나 지워졌으면 `session`을 쓰지 않는다. 앞 시도의 `task`는 지금 시도의 `taskId`를 가리킨다.
+- 새것이 먼저다. `active`는 시작, `past`는 끝난 시각 순이다. 끝을 확인한 앞 시도의 `endedAt`은 마지막 턴이 끝난 시각이다.
+
+### 62.3 확인할 수 없음
+
+`0`과 "모름"을 섞지 않는다.
+
+| `observation` | 뜻 | `counts` |
+|---|---|---|
+| `observed` | 모두 볼 수 있다. `0`은 정말 없다는 뜻이다 | 수 |
+| `unsupported` | 제공자가 팀원을 알려 주지 않는다 | `null` |
+| `unobservable` | 지금은 읽을 수 없다(모르는 제공자, 지워진 작업 대화, `AFDESK_B_OFF=1`) | `null` |
+
+- `unobserved`는 못 본 곳이다. `children`은 이 대화의 팀원, `taskChildren`은 작업 안 팀원이다. 못 본 작업 줄의 `unobserved`에는 `children`이 있다. 보관된 작업 대화의 팀원은 계속 읽는다.
+- 한 곳이라도 못 보면 `counts`는 `null`이다. 둘이 섞이면 `unobservable`이 이긴다. 본 줄은 `items`에 그대로 준다. `taskCounts`는 작업 기록에서 세므로 그대로 준다.
+
+### 62.4 이어 읽기
+
+- `cursor`는 뜻을 풀지 않는 문자열이다. `(대화, scope, revision)`에 묶인다.
+- 그사이 목록이 바뀌면 `409 agents_cursor_stale`이다. 첫 페이지부터 다시 읽는다. 다른 대화나 다른 `scope`의 커서, 깨진 커서, 목록 밖을 가리키는 커서는 `400 invalid_cursor`다.
+- `revision`은 두 `scope`의 모든 줄로 만든다. 누가 읽어도 같다. 진행 중인 팀원의 말과 토큰은 넣지 않으므로 그것만으로 커서가 낡지 않는다. 계정 이름도 넣지 않는다.
+
+### 62.5 계정 이름
+
+`accountLabel`은 소유자에게만 준다(`desktop_owner`, `ssh_attach`). 없으면 `null`이다. 다른 사람의 응답에는 이 필드가 없다. 지금 그 대화에 고른 계정이며, 앞 턴이 쓴 계정과 다를 수 있다.
+
+### 62.6 이벤트
+
+목록이 바뀌면 `/ws`로 `{"type":"session_agents","action":"updated","projectId","sessionId","revision","at"}`를 보낸다. 내용은 싣지 않는다. 허용 프로젝트 밖의 휴대폰에는 가지 않는다. `projectId`가 `null`이면 그 대화를 읽을 수 있는 휴대폰에 간다. 클라이언트는 `revision`이 다르면 다시 읽는다. 저장하지 않는 알림이라 대화를 열 때와 다시 연결할 때 한 번 읽는다. 앞 시도의 대화를 보관하는 것처럼 턴과 작업이 그대로인 변경은 알리지 않는다. 다음에 읽으면 `revision`이 바뀌어 있다.
+
 ## 변경 기록
 
 ### 2027-01-02 · 전체 봇 멈춤(E-Stop) 전면 폐기 2단계: 이행 함수 준비와 복원 크래시 경계 정정 (`§26.3`·`§26.4`, #5237)
@@ -7048,3 +7126,10 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 |---|---|---|---|
 | 1 | §54.8의 `children`, `team`, `unobserved`, `childItems`를 구현됨으로 바꾸고 세는 범위, 중복 제거, `0`과 `null`의 뜻을 적었다. 선택 필드라 모르는 앱의 동작은 바뀌지 않는다. | 작업이 없는 PM 대화에서는 팀이 보이지 않았고, 화면마다 따로 세면 수가 달라진다. | `af-desk-db-sessions`, `af-desk-db`, `af-desk-server` |
 | 2 | 팀 키와 상한이 생기기 전(`#4990`)의 `usedTokens`, `limitTokens`, `budget`의 한계를 적었다. | 아직 집행하지 않는 상한을 집행하는 것처럼 읽히면 안 된다. | 문서만 |
+
+### 2027-01-02 · 대화의 에이전트 목록 (`§28`·`§62`, #5231)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §62의 `GET /api/sessions/:id/agents`, 알림 `session_agents`, 표지 `sessions.agents`를 더했다. 표는 더하지 않았고 팀원 집계는 §54.8과 같은 구현을 쓴다. | 일반 대화에는 목록이 없었고, 최근 턴만 가진 앱이 세면 지난 수와 실패 수가 틀린다. | `af-protocol`, `af-desk-db-sessions`, `af-desk-db`, `af-desk-server` |
+| 2 | 못 본 것이 있으면 `counts`를 `null`로 준다. | `0`으로 보이면 에이전트가 없는 것으로 읽힌다. | `af-desk-server` |

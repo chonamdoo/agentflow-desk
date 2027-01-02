@@ -29,6 +29,7 @@ pub(crate) mod qa_evidence_contract;
 pub mod qa_summary_turn;
 mod queued_turns;
 pub mod room_summary;
+pub mod session_agents;
 pub mod session_delete;
 mod session_flow;
 pub mod session_schedule_routes;

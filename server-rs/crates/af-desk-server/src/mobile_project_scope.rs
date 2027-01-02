@@ -76,6 +76,7 @@ pub struct RealtimeEventPolicyEntry {
 pub enum RealtimeFrameScopePolicy {
     GlobalSafe,
     PayloadProjectId(&'static str),
+    PayloadSessionOwner,
     ScopedInboxItems,
 }
 
@@ -1868,6 +1869,10 @@ pub const REALTIME_FRAME_POLICIES: &[RealtimeFramePolicyEntry] = &[
         policy: RealtimeFrameScopePolicy::PayloadProjectId("/projectId"),
     },
     RealtimeFramePolicyEntry {
+        frame_type: "session_agents",
+        policy: RealtimeFrameScopePolicy::PayloadSessionOwner,
+    },
+    RealtimeFramePolicyEntry {
         frame_type: "inbox",
         policy: RealtimeFrameScopePolicy::ScopedInboxItems,
     },
@@ -3317,6 +3322,17 @@ pub fn filter_raw_ws_frame(
             scope
                 .allows(Some(pid), aliases)
                 .then(|| raw_text.to_string())
+        }
+        RealtimeFrameScopePolicy::PayloadSessionOwner => {
+            let is_visible = match non_empty_pointer(&parsed, "/projectId") {
+                Some(project_id) => scope.allows(Some(project_id), aliases),
+                None => {
+                    let session_id = non_empty_pointer(&parsed, "/sessionId")?;
+                    scope.allows_projectless()
+                        && session_in_scope(db, aliases, scope, session_id).ok()?
+                }
+            };
+            is_visible.then(|| raw_text.to_string())
         }
         RealtimeFrameScopePolicy::ScopedInboxItems => {
             let mut items = db

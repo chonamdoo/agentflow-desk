@@ -355,6 +355,39 @@ fn session_is_deleted(conn: &Connection, session_id: &str) -> Result<bool, DbErr
     )?)
 }
 
+fn work_session_notes_on_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<WorkSessionNotes, DbError> {
+    if session_is_deleted(conn, session_id)? {
+        return Ok(WorkSessionNotes::default());
+    }
+    let latest = |kind: &str| -> Result<Option<Value>, DbError> {
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT data FROM items WHERE session_id = ?1 AND kind = ?2 \
+                 ORDER BY position DESC LIMIT 1",
+                params![session_id, kind],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|text| serde_json::from_str(&text).ok()))
+    };
+    let error = latest("error")?;
+    Ok(WorkSessionNotes {
+        todo_list: latest("todo_list")?,
+        last_text: latest("assistant_message")?
+            .as_ref()
+            .and_then(|item| require_text(item, "text"))
+            .map(str::to_string),
+        last_error: error
+            .as_ref()
+            .and_then(|item| item.get("error"))
+            .and_then(|error| require_text(error, "message"))
+            .map(str::to_string),
+    })
+}
+
 fn attach_session_facts(conn: &Connection, task: &mut PmWorkTask) -> Result<(), DbError> {
     let Some(session_id) = task.session_id.as_deref() else {
         return Ok(());
@@ -2141,35 +2174,7 @@ impl SessionsDb<'_> {
     }
 
     pub fn pm_work_session_notes(&self, session_id: &str) -> Result<WorkSessionNotes, DbError> {
-        self.with_conn(|conn| {
-            if session_is_deleted(conn, session_id)? {
-                return Ok(WorkSessionNotes::default());
-            }
-            let latest = |kind: &str| -> Result<Option<Value>, DbError> {
-                let raw: Option<String> = conn
-                    .query_row(
-                        "SELECT data FROM items WHERE session_id = ?1 AND kind = ?2 \
-                         ORDER BY position DESC LIMIT 1",
-                        params![session_id, kind],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                Ok(raw.and_then(|text| serde_json::from_str(&text).ok()))
-            };
-            let error = latest("error")?;
-            Ok(WorkSessionNotes {
-                todo_list: latest("todo_list")?,
-                last_text: latest("assistant_message")?
-                    .as_ref()
-                    .and_then(|item| require_text(item, "text"))
-                    .map(str::to_string),
-                last_error: error
-                    .as_ref()
-                    .and_then(|item| item.get("error"))
-                    .and_then(|error| require_text(error, "message"))
-                    .map(str::to_string),
-            })
-        })
+        self.with_conn(|conn| work_session_notes_on_conn(conn, session_id))
     }
 
     pub fn latest_pm_work_skill_telemetry(
@@ -3063,5 +3068,7 @@ fn note_interruptions(conn: &Connection, reason: &str) -> Result<usize, DbError>
     Ok(noted)
 }
 
+#[path = "agent_facts.rs"]
+pub mod agent_facts;
 #[path = "attempts.rs"]
 pub mod attempts;
