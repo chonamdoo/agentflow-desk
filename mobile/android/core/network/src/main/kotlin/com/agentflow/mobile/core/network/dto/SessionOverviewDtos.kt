@@ -165,7 +165,7 @@ data class SessionAgentItemDto(
     val parentKey: String? = null,
     val kind: String = "",
     val status: String = "",
-    val title: String = "",
+    val title: String? = null,
     val role: String? = null,
     val provider: String = "",
     val model: String? = null,

@@ -74,8 +74,8 @@ abstract class WiringServerCase {
             isActive = true,
             pairedAtEpochMs = System.currentTimeMillis(),
         )
-        private val hosts = InMemoryHostRepository(listOf(host), token)
-        private val expiry = SessionExpiry()
+        val hosts: com.agentflow.mobile.domain.repository.HostConnectionRepository = InMemoryHostRepository(listOf(host), token)
+        val expiry = SessionExpiry()
         private val registry = ActiveHostRegistry().apply { update(baseUrl, token, host.id, host.pairedAtEpochMs) }
         val answered = CopyOnWriteArrayList<String>()
         private val http = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry)).newBuilder()

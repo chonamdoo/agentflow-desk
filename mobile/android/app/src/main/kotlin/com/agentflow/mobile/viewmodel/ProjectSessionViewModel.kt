@@ -477,7 +477,6 @@ class ProjectSessionViewModel internal constructor(
     private var selectedModelBaseProvider: String? = null
     private var selectedModelBaseModel: String? = null
     private var selectedModelBaseAccountId: String? = null
-    private val modelHandoffHistory = mutableListOf<NaraModelHandoffHop>()
     private var failedModelHandoffRetry: FailedModelHandoffRetry? = null
     private var failedContextHandoffRequest: FailedContextHandoffRequest? = null
     private var contextHandoffJob: Job? = null
@@ -1018,7 +1017,6 @@ class ProjectSessionViewModel internal constructor(
         contextHandoffJob = null
         failedContextHandoffRequest = null
         failedModelHandoffRetry = null
-        modelHandoffHistory.clear()
         compactionBySession.clear()
         mutableState.value = ProjectSessionUiState()
     }
@@ -1150,7 +1148,6 @@ class ProjectSessionViewModel internal constructor(
             selectedModelBaseProvider = null
             selectedModelBaseModel = null
             selectedModelBaseAccountId = null
-            modelHandoffHistory.clear()
             failedModelHandoffRetry = null
             failedContextHandoffRequest = null
             contextHandoffJob?.cancel()
@@ -1870,7 +1867,7 @@ class ProjectSessionViewModel internal constructor(
         return false
     }
 
-    fun performContextHandoff(
+    private fun performContextHandoff(
         selection: ChatModelOption,
         note: String? = null,
         providers: ProviderDirectory = ProviderDirectory(),
@@ -1881,15 +1878,16 @@ class ProjectSessionViewModel internal constructor(
         val sid = current.sessionId
         if (sid.isBlank() || current.isDeleted || current.isContextHandoffInFlight) return
         val anchorBeforeHandoff = current.messages.lastOrNull()?.messageId
-        val cleanAccountId = selection.accountId.trim().takeIf {
-            it.isNotEmpty() && !it.startsWith("host:") && it != "default"
-        }
+        val cleanAccountId = SessionContextHandoffPolicy.normalizeAccountId(selection.accountId)
+        val clearAccount = cleanAccountId == null &&
+            SessionContextHandoffPolicy.requestsHostDefaultAccount(selection.accountId) &&
+            SessionContextHandoffPolicy.normalizeAccountId(current.session?.accountId) != null
         val request = ContextHandoffRequest(
             provider = selection.provider.trim(),
             model = selection.model.trim().takeIf { it.isNotEmpty() },
             accountId = cleanAccountId,
+            clearAccount = clearAccount,
             effort = selection.effort?.trim()?.takeIf { it.isNotEmpty() },
-            serviceTier = selection.serviceTier?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "standard" },
             note = note?.takeIf { it.isNotBlank() },
         )
         failedContextHandoffRequest = null
@@ -2068,14 +2066,6 @@ class ProjectSessionViewModel internal constructor(
         )
     }
 
-    private fun normalizeHandoffAccountId(raw: String?): String? =
-        raw?.trim()?.takeIf {
-            it.isNotEmpty() &&
-                it != "default" &&
-                !it.startsWith("default:") &&
-                !it.startsWith("host:")
-        }
-
     private fun isContextHandoffSelection(
         selection: ChatModelOption?,
         baseProvider: String?,
@@ -2085,7 +2075,12 @@ class ProjectSessionViewModel internal constructor(
         if (selection == null) return false
         val sameProvider = selection.provider.equals(baseProvider.orEmpty(), ignoreCase = true)
         val sameModel = selection.model.equals(baseModel.orEmpty(), ignoreCase = true)
-        val sameAccount = normalizeHandoffAccountId(selection.accountId) == normalizeHandoffAccountId(baseAccountId)
+        val sameAccount = if (selection.accountId.isBlank()) {
+            sameProvider
+        } else {
+            SessionContextHandoffPolicy.normalizeAccountId(selection.accountId) ==
+                SessionContextHandoffPolicy.normalizeAccountId(baseAccountId)
+        }
         return !(sameProvider && sameModel && sameAccount)
     }
     fun editInput(text: String) {
@@ -2960,6 +2955,7 @@ class ProjectSessionViewModel internal constructor(
         if (trimmed.isEmpty() ||
             current.sessionId.isBlank() ||
             current.isSending ||
+            current.isContextHandoffInFlight ||
             current.sideChat.isSendingFollowUp ||
             current.sessionId in inFlightFollowUpTokens ||
             current.starter.isRevalidatingForSend ||
@@ -2981,6 +2977,7 @@ class ProjectSessionViewModel internal constructor(
             current.session.isArchived ||
             (sentText.isEmpty() && sentAttachments.isEmpty()) ||
             current.isSending ||
+            current.isContextHandoffInFlight ||
             current.sideChat.isSendingFollowUp ||
             current.sessionId in inFlightFollowUpTokens ||
             current.starter.isRevalidatingForSend ||
@@ -4716,7 +4713,7 @@ class ProjectSessionViewModel internal constructor(
 
     fun submitChoice(optionText: String) {
         val current = mutableState.value
-        if (!current.canSubmitChoice) return
+        if (!current.canSubmitChoice || current.isContextHandoffInFlight) return
         val answer = optionText.trim()
         val questionId = (current.lastSentMessage ?: return).messageId
         if (questionId in current.choiceOutcomeStates) return
@@ -4743,7 +4740,7 @@ class ProjectSessionViewModel internal constructor(
         val current = mutableState.value
         val sentSessionId = current.sessionId
         val sentSelection = current.selectedModel
-        if (sentSessionId.isBlank() || (sentText.isEmpty() && sentAttachments.isEmpty()) || current.isSending || current.isDeleted) return
+        if (sentSessionId.isBlank() || (sentText.isEmpty() && sentAttachments.isEmpty()) || current.isSending || current.isContextHandoffInFlight || current.isDeleted) return
 
         val sentAttachmentIds = sentAttachments.mapTo(mutableSetOf()) { it.id }
         val sendId = ++nextSendId

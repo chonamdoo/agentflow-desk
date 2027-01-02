@@ -24,6 +24,21 @@ data class ContextHandoffEligibility(
 )
 
 object SessionContextHandoffPolicy {
+    fun normalizeAccountId(raw: String?): String? =
+        raw?.trim()?.takeIf {
+            it.isNotEmpty() &&
+                !it.equals("default", ignoreCase = true) &&
+                !it.startsWith("default:", ignoreCase = true) &&
+                !it.startsWith("host:", ignoreCase = true)
+        }
+
+    fun requestsHostDefaultAccount(raw: String?): Boolean {
+        val clean = raw?.trim().orEmpty()
+        return clean.startsWith("host:", ignoreCase = true) ||
+            clean.equals("default", ignoreCase = true) ||
+            clean.startsWith("default:", ignoreCase = true)
+    }
+
     fun isTurnBlockingStatus(rawStatus: String?): Boolean {
         val normalized = rawStatus?.trim()?.lowercase().orEmpty()
         return ProjectSessionSummary.isActiveTurnStatus(normalized) || normalized == "waiting"
@@ -167,8 +182,8 @@ data class ContextHandoffRequest(
     val provider: String,
     val model: String? = null,
     val accountId: String? = null,
+    val clearAccount: Boolean = false,
     val effort: String? = null,
-    val serviceTier: String? = null,
     val note: String? = null,
 )
 

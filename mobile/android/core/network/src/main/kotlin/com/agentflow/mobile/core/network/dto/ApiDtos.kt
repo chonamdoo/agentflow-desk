@@ -370,9 +370,8 @@ data class ContextHandoffDto(
 data class ContextHandoffRequestDto(
     val provider: String,
     val model: String? = null,
-    val accountId: String? = null,
+    val accountId: JsonElement? = null,
     val effort: String? = null,
-    val serviceTier: String? = null,
     val note: String? = null,
 )
 

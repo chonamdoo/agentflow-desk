@@ -122,9 +122,6 @@ class SessionOverviewViewModel @Inject constructor(
     private var generation: Long = 0L
     private var schedulesGeneration: Long = 0L
     private var agentsGeneration: Long = 0L
-    private var observedAgentsWsGen: Long = 0L
-    private var observedAgentsWsRevision: String? = null
-    private var reconciledAgentsWsGen: Long = 0L
     private var lastAgentsRevision: String? = null
     private var previewGeneration: Long = 0L
     private var htmlPreviewEpoch: Long = 0L
@@ -225,9 +222,6 @@ class SessionOverviewViewModel @Inject constructor(
         generation += 1L
         schedulesGeneration += 1L
         agentsGeneration += 1L
-        observedAgentsWsGen = 0L
-        observedAgentsWsRevision = null
-        reconciledAgentsWsGen = 0L
         lastAgentsRevision = null
         previewGeneration += 1L
         val nextEpoch = htmlPreviewEpoch + 1L
@@ -299,12 +293,10 @@ class SessionOverviewViewModel @Inject constructor(
             } else {
                 schedulesLoadJob?.cancel()
                 schedulesGeneration += 1L
+                agentsJob?.cancel()
+                agentsJob = null
+                agentsGeneration += 1L
                 if (!agentsAvailable) {
-                    agentsJob?.cancel()
-                    agentsGeneration += 1L
-                    observedAgentsWsGen = 0L
-                    observedAgentsWsRevision = null
-                    reconciledAgentsWsGen = 0L
                     lastAgentsRevision = null
                 }
                 purgeHtmlPreviews(offline = true, revoked = false, cancelOverview = true)
@@ -328,14 +320,12 @@ class SessionOverviewViewModel @Inject constructor(
             loadJob?.cancel()
             schedulesLoadJob?.cancel()
             agentsJob?.cancel()
+            agentsJob = null
             previewJob?.cancel()
             cancelHtmlPreviewJobs()
             generation += 1L
             schedulesGeneration += 1L
             agentsGeneration += 1L
-            observedAgentsWsGen = 0L
-            observedAgentsWsRevision = null
-            reconciledAgentsWsGen = 0L
             lastAgentsRevision = null
             previewGeneration += 1L
             val nextEpoch = htmlPreviewEpoch + 1L
@@ -377,10 +367,8 @@ class SessionOverviewViewModel @Inject constructor(
         }
         if (!agentsAvailable) {
             agentsJob?.cancel()
+            agentsJob = null
             agentsGeneration += 1L
-            observedAgentsWsGen = 0L
-            observedAgentsWsRevision = null
-            reconciledAgentsWsGen = 0L
             lastAgentsRevision = null
         }
         mutableState.update { prev ->
@@ -520,9 +508,8 @@ class SessionOverviewViewModel @Inject constructor(
                         !currentAgents.isLoadingMore &&
                         agentsJob?.isActive != true
                     if (!alreadyCurrent) {
-                        observedAgentsWsGen += 1L
-                        observedAgentsWsRevision = incomingRev
                         agentsJob?.cancel()
+                        agentsJob = null
                         agentsGeneration += 1L
                         if (canShowAndFetchHtml) {
                             refreshSessionAgents()
@@ -636,7 +623,6 @@ class SessionOverviewViewModel @Inject constructor(
         if (!agentsAvailable || !canShowAndFetchHtml) return
         agentsJob?.cancel()
         val reqGen = ++agentsGeneration
-        val startWsGen = observedAgentsWsGen
         val expectedRevision = if (append) mutableState.value.agents.revision else null
         mutableState.update { prev ->
             if (prev.sessionId != sessionId || prev.hostKey != expectedHostKey) return@update prev
@@ -672,10 +658,8 @@ class SessionOverviewViewModel @Inject constructor(
             }
             if (error is SessionAgentsException && error.isCapabilityUnavailable) {
                 agentsAvailable = false
+                agentsJob = null
                 agentsGeneration += 1L
-                observedAgentsWsGen = 0L
-                observedAgentsWsRevision = null
-                reconciledAgentsWsGen = 0L
                 lastAgentsRevision = null
                 mutableState.update { prev ->
                     if (prev.sessionId != sessionId || prev.hostKey != expectedHostKey) return@update prev
@@ -726,16 +710,14 @@ class SessionOverviewViewModel @Inject constructor(
                 )
                 return@launch
             }
-            var appliedRevision: String? = null
             mutableState.update { prev ->
-                if (prev.sessionId != sessionId || prev.hostKey != expectedHostKey || prev.isOffline || prev.isRevoked) {
+                if (reqGen != agentsGeneration || prev.sessionId != sessionId || prev.hostKey != expectedHostKey || prev.isOffline || prev.isRevoked) {
                     return@update prev
                 }
                 result.fold(
                     onSuccess = { nextPage ->
                         val rev = nextPage.revision.takeIf { it.isNotBlank() }
                         lastAgentsRevision = rev
-                        appliedRevision = rev
                         val mergedItems = if (append) {
                             (prev.agents.items + nextPage.items).distinctBy { it.key }
                         } else {
@@ -771,25 +753,6 @@ class SessionOverviewViewModel @Inject constructor(
                         )
                     },
                 )
-            }
-            if (appliedRevision != null &&
-                observedAgentsWsGen > startWsGen &&
-                observedAgentsWsGen != reconciledAgentsWsGen &&
-                agentsAvailable &&
-                canShowAndFetchHtml
-            ) {
-                val latestWsRev = observedAgentsWsRevision
-                if (latestWsRev == null || appliedRevision != latestWsRev) {
-                    reconciledAgentsWsGen = observedAgentsWsGen
-                    loadSessionAgentsInternal(
-                        host = host,
-                        sessionId = sessionId,
-                        scope = scope,
-                        append = false,
-                        cursor = null,
-                        expectedHostKey = expectedHostKey,
-                    )
-                }
             }
         }
     }
@@ -1135,7 +1098,15 @@ class SessionOverviewViewModel @Inject constructor(
         }
     }
 
+    private fun cancelOpenAgentsSheetFetch() {
+        if (!mutableState.value.agentsSheetOpen) return
+        agentsJob?.cancel()
+        agentsJob = null
+        agentsGeneration += 1L
+    }
+
     fun openHostSwitcher() {
+        cancelOpenAgentsSheetFetch()
         mutableState.update {
             it.copy(
                 hostSwitcherOpen = true,
@@ -1145,6 +1116,7 @@ class SessionOverviewViewModel @Inject constructor(
                 todoSheetOpen = false,
                 schedulesSheetOpen = false,
                 agentsSheetOpen = false,
+                agents = it.agents.copy(isLoading = false, isLoadingMore = false),
             )
         }
     }
@@ -1154,6 +1126,7 @@ class SessionOverviewViewModel @Inject constructor(
     }
 
     fun openFlowSheet() {
+        cancelOpenAgentsSheetFetch()
         mutableState.update {
             it.copy(
                 hostSwitcherOpen = false,
@@ -1163,6 +1136,7 @@ class SessionOverviewViewModel @Inject constructor(
                 todoSheetOpen = false,
                 schedulesSheetOpen = false,
                 agentsSheetOpen = false,
+                agents = it.agents.copy(isLoading = false, isLoadingMore = false),
             )
         }
     }
@@ -1172,6 +1146,7 @@ class SessionOverviewViewModel @Inject constructor(
     }
 
     fun openArtifactsSheet() {
+        cancelOpenAgentsSheetFetch()
         mutableState.update {
             it.copy(
                 hostSwitcherOpen = false,
@@ -1181,6 +1156,7 @@ class SessionOverviewViewModel @Inject constructor(
                 todoSheetOpen = false,
                 schedulesSheetOpen = false,
                 agentsSheetOpen = false,
+                agents = it.agents.copy(isLoading = false, isLoadingMore = false),
             )
         }
     }
@@ -1199,6 +1175,7 @@ class SessionOverviewViewModel @Inject constructor(
     }
 
     fun openGithubSheet() {
+        cancelOpenAgentsSheetFetch()
         mutableState.update {
             it.copy(
                 hostSwitcherOpen = false,
@@ -1208,6 +1185,7 @@ class SessionOverviewViewModel @Inject constructor(
                 todoSheetOpen = false,
                 schedulesSheetOpen = false,
                 agentsSheetOpen = false,
+                agents = it.agents.copy(isLoading = false, isLoadingMore = false),
             )
         }
     }
@@ -1217,6 +1195,7 @@ class SessionOverviewViewModel @Inject constructor(
     }
 
     fun openTodoSheet() {
+        cancelOpenAgentsSheetFetch()
         mutableState.update {
             it.copy(
                 hostSwitcherOpen = false,
@@ -1226,6 +1205,7 @@ class SessionOverviewViewModel @Inject constructor(
                 todoSheetOpen = true,
                 schedulesSheetOpen = false,
                 agentsSheetOpen = false,
+                agents = it.agents.copy(isLoading = false, isLoadingMore = false),
             )
         }
     }
@@ -1236,6 +1216,7 @@ class SessionOverviewViewModel @Inject constructor(
 
     fun openSchedulesSheet() {
         if (!schedulesAvailableFlag) return
+        cancelOpenAgentsSheetFetch()
         mutableState.update {
             it.copy(
                 hostSwitcherOpen = false,
@@ -1245,6 +1226,7 @@ class SessionOverviewViewModel @Inject constructor(
                 todoSheetOpen = false,
                 schedulesSheetOpen = true,
                 agentsSheetOpen = false,
+                agents = it.agents.copy(isLoading = false, isLoadingMore = false),
                 scheduleError = null,
                 scheduleErrorTitle = null,
                 scheduleReloadFailed = false,
@@ -1350,7 +1332,15 @@ class SessionOverviewViewModel @Inject constructor(
     }
 
     fun closeAgentsSheet() {
-        mutableState.update { it.copy(agentsSheetOpen = false) }
+        agentsJob?.cancel()
+        agentsJob = null
+        agentsGeneration += 1L
+        mutableState.update {
+            it.copy(
+                agentsSheetOpen = false,
+                agents = it.agents.copy(isLoading = false, isLoadingMore = false),
+            )
+        }
     }
 
     fun confirmScheduleDraft(draft: SessionScheduleDraft) {

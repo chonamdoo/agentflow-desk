@@ -51,9 +51,6 @@ data class SessionOverviewBindings(
     val sessionStatusLabel: String? = null,
     val data: SessionOverviewData = SessionOverviewData(),
     val workItems: List<SessionWorkItem> = emptyList(),
-    val runningAgentsCount: Int = 0,
-    val totalAgentsCount: Int = 0,
-    val failedAgentsCount: Int = 0,
     val sessionAgentsAvailable: Boolean = false,
     val sessionAgentsPage: SessionAgentsPage? = null,
     val sessionAgentsLoadedCount: Int = 0,
@@ -191,11 +188,6 @@ private fun SessionOverviewSection(overview: SessionOverviewBindings) {
     } else {
         SessionOverviewFormatter.formatSchedulesSummary(data.schedules)
     }
-    val agentsTrailing = when {
-        overview.totalAgentsCount > 0 -> "${overview.runningAgentsCount}/${overview.totalAgentsCount}"
-        else -> "없음"
-    }
-    val agentsSubtitle = if (overview.failedAgentsCount > 0) "실패 ${overview.failedAgentsCount}건" else null
     val workItemsCount = SessionOverviewFormatter.formatWorkItemsCount(overview.workItems)
     val diffText = SessionOverviewFormatter.formatDiffSummary(data.diff)
     val artifactsCount = SessionOverviewFormatter.formatArtifactsCount(data.artifacts)

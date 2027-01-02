@@ -588,13 +588,18 @@ object SessionOverviewMapper {
         val items = dto.items.mapNotNull { item ->
             val key = item.key.trim()
             if (key.isEmpty()) return@mapNotNull null
+            val kind = SessionAgentKind.fromWire(item.kind)
+            val role = item.role?.trim()?.takeIf { it.isNotEmpty() }
+            val resolvedTitle = item.title?.trim()?.takeIf { it.isNotEmpty() }
+                ?: role
+                ?: kind.labelKo
             SessionAgentItem(
                 key = key,
                 parentKey = item.parentKey?.trim()?.takeIf { it.isNotEmpty() },
-                kind = SessionAgentKind.fromWire(item.kind),
+                kind = kind,
                 status = SessionAgentStatus.fromWire(item.status),
-                title = item.title.trim().ifEmpty { key },
-                role = item.role?.trim()?.takeIf { it.isNotEmpty() },
+                title = resolvedTitle,
+                role = role,
                 provider = item.provider.trim(),
                 model = item.model?.trim()?.takeIf { it.isNotEmpty() },
                 reason = item.reason?.trim()?.takeIf { it.isNotEmpty() },

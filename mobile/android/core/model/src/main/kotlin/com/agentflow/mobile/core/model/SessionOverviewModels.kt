@@ -2,7 +2,9 @@ package com.agentflow.mobile.core.model
 
 import androidx.compose.runtime.Immutable
 import java.net.URI
+import java.time.Instant
 import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 enum class SessionFlowStepState {
@@ -734,6 +736,45 @@ object SessionOverviewFormatter {
             return fallback
         }
         return text
+    }
+
+    private val agentDateTimeFormatter = DateTimeFormatter.ofPattern("MM/dd HH:mm", Locale.KOREA)
+    private val agentTimeOnlyFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.KOREA)
+
+    fun formatAgentParentLabel(parentKey: String?, parentTitle: String?): String? {
+        val cleanKey = parentKey?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val cleanTitle = parentTitle?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanTitle != null) return "상위 · $cleanTitle"
+        return when {
+            cleanKey.startsWith("task:", ignoreCase = true) -> "상위 작업 소속"
+            cleanKey.startsWith("teammate:", ignoreCase = true) -> "상위 팀원 소속"
+            else -> "상위 에이전트 소속"
+        }
+    }
+
+    fun formatAgentTimeRange(
+        startedAt: String?,
+        endedAt: String?,
+        zoneId: ZoneId = ZoneId.systemDefault(),
+    ): String? {
+        val start = startedAt?.trim()?.takeIf { it.isNotEmpty() }
+            ?.let { runCatching { Instant.parse(it).atZone(zoneId) }.getOrNull() }
+        val end = endedAt?.trim()?.takeIf { it.isNotEmpty() }
+            ?.let { runCatching { Instant.parse(it).atZone(zoneId) }.getOrNull() }
+        return when {
+            start != null && end != null -> {
+                val startText = agentDateTimeFormatter.format(start)
+                val endText = if (start.toLocalDate() == end.toLocalDate()) {
+                    agentTimeOnlyFormatter.format(end)
+                } else {
+                    agentDateTimeFormatter.format(end)
+                }
+                "시작 $startText · 종료 $endText"
+            }
+            start != null -> "시작 ${agentDateTimeFormatter.format(start)}"
+            end != null -> "종료 ${agentDateTimeFormatter.format(end)}"
+            else -> null
+        }
     }
 
     fun formatAgentsSummary(page: SessionAgentsPage?, loadedItemsCount: Int = page?.items?.size ?: 0): String =

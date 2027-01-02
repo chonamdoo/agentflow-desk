@@ -828,6 +828,7 @@ fun SessionAgentsSheet(
     onOpenTarget: ((SessionAgentTarget) -> Unit)?,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    isOffline: Boolean = false,
 ) {
     NaraSheet(
         title = "에이전트",
@@ -847,6 +848,7 @@ fun SessionAgentsSheet(
             onLoadMore = onLoadMore,
             onRetry = onRetry,
             onOpenTarget = onOpenTarget,
+            isOffline = isOffline,
             modifier = Modifier
                 .verticalScroll(rememberScrollState())
                 .padding(bottom = AgentFlowSpacing.s2u),
@@ -868,6 +870,7 @@ internal fun SessionAgentsSheetBody(
     onRetry: () -> Unit,
     onOpenTarget: ((SessionAgentTarget) -> Unit)?,
     modifier: Modifier = Modifier,
+    isOffline: Boolean = false,
 ) {
     val tokens = AgentFlowTokens.colors
     val cardShape = RoundedCornerShape(AgentFlowRadius.lg)
@@ -928,7 +931,7 @@ internal fun SessionAgentsSheetBody(
                         .clip(tabShape)
                         .background(tokens.s1, tabShape)
                         .border(AgentFlowBorder.hairline, tokens.line, tabShape)
-                        .clickable(enabled = !isLoading && !isLoadingMore, role = Role.Button, onClick = onRetry)
+                        .clickable(enabled = !isOffline && !isLoading && !isLoadingMore, role = Role.Button, onClick = onRetry)
                         .padding(horizontal = AgentFlowSpacing.s2_5u)
                         .testTag("session-agents-refresh"),
                     contentAlignment = Alignment.Center,
@@ -936,7 +939,7 @@ internal fun SessionAgentsSheetBody(
                     Text(
                         text = "새로고침",
                         style = MaterialTheme.typography.labelMedium,
-                        color = if (isLoading || isLoadingMore) tokens.fg4 else tokens.fg2,
+                        color = if (isOffline || isLoading || isLoadingMore) tokens.fg4 else tokens.fg2,
                         maxLines = 1,
                     )
                 }
@@ -1008,6 +1011,20 @@ internal fun SessionAgentsSheetBody(
                     state = NaraLoadState.LOADING,
                     modifier = Modifier.testTag("session-agents-loading"),
                 )
+            } else if (page == null && items.isEmpty() && errorMessage.isNullOrBlank()) {
+                val reason = if (isOffline) {
+                    "연결이 끊겨 에이전트 상태를 확인하지 못했어요. 다시 연결되면 새로고침해 주세요."
+                } else {
+                    "아직 에이전트 상태를 확인하지 못했어요. 새로고침해서 다시 확인해 주세요."
+                }
+                NaraNote(
+                    title = "확인할 수 없음",
+                    reason = reason,
+                    actionLabel = if (isOffline) null else "새로고침",
+                    onAction = if (isOffline) null else onRetry,
+                    isError = false,
+                    modifier = Modifier.testTag("session-agents-unqueried-note"),
+                )
             } else if (items.isEmpty() && errorMessage.isNullOrBlank()) {
                 val emptyText = when {
                     page?.isCountUnobservable == true -> "표시할 에이전트를 확인할 수 없어요."
@@ -1020,6 +1037,7 @@ internal fun SessionAgentsSheetBody(
                     modifier = Modifier.testTag("session-agents-empty"),
                 )
             } else {
+                val itemTitleByKey = remember(items) { items.associate { it.key to it.title } }
                 items.forEach { item ->
                     val navigableTarget = item.target?.takeIf { it.isNavigable }
                     val clickAction = if (navigableTarget != null && onOpenTarget != null) {
@@ -1027,6 +1045,14 @@ internal fun SessionAgentsSheetBody(
                     } else {
                         null
                     }
+                    val parentLabel = SessionOverviewFormatter.formatAgentParentLabel(
+                        parentKey = item.parentKey,
+                        parentTitle = item.parentKey?.let(itemTitleByKey::get),
+                    )
+                    val timeLine = SessionOverviewFormatter.formatAgentTimeRange(
+                        startedAt = item.startedAt,
+                        endedAt = item.endedAt,
+                    )
                     val metaLine = listOfNotNull(
                         item.kind.labelKo,
                         item.role?.takeIf { it.isNotBlank() },
@@ -1042,6 +1068,7 @@ internal fun SessionAgentsSheetBody(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .padding(start = if (parentLabel != null) AgentFlowSpacing.s3u else 0.dp)
                             .clip(cardShape)
                             .background(tokens.s1, cardShape)
                             .border(AgentFlowBorder.hairline, tokens.line, cardShape)
@@ -1056,6 +1083,16 @@ internal fun SessionAgentsSheetBody(
                             .testTag("session-agent-item-${item.key}"),
                         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                     ) {
+                        if (parentLabel != null) {
+                            Text(
+                                text = parentLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tokens.fg3,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("session-agent-parent-${item.key}"),
+                            )
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
@@ -1089,6 +1126,16 @@ internal fun SessionAgentsSheetBody(
                                 color = tokens.fg3,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (timeLine != null) {
+                            Text(
+                                text = timeLine,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tokens.fg3,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("session-agent-time-${item.key}"),
                             )
                         }
                         if (detailLine.isNotEmpty()) {

@@ -51,6 +51,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -815,12 +817,17 @@ class SessionOverviewRepositoryImpl internal constructor(
             )
         }
         val endpoint = requireMatchingEndpoint(host)
+        val cleanAccountId = request.accountId?.trim()?.takeIf { it.isNotEmpty() }
+        val accountIdJson: JsonElement? = when {
+            cleanAccountId != null -> JsonPrimitive(cleanAccountId)
+            request.clearAccount -> JsonNull
+            else -> null
+        }
         val dto = ContextHandoffRequestDto(
             provider = cleanProvider,
             model = request.model?.trim()?.takeIf { it.isNotEmpty() },
-            accountId = request.accountId?.trim()?.takeIf { it.isNotEmpty() },
+            accountId = accountIdJson,
             effort = request.effort?.trim()?.takeIf { it.isNotEmpty() },
-            serviceTier = request.serviceTier?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() && it != "standard" },
             note = request.note?.takeIf { it.isNotBlank() },
         )
         withContext(ioDispatcher) {

@@ -1066,6 +1066,14 @@ fun AgentFlowAppShell(
     }
     val activeSessionId = (currentKey as? AppDestination.ProjectSession)?.sessionId
     val overviewHostKey = activeHost?.let(::pinHostKey)
+    var pendingAgentPreviewTask by remember { mutableStateOf<com.agentflow.mobile.core.model.SessionAgentTarget.Task?>(null) }
+    var pendingTeammateSheetTarget by remember { mutableStateOf<Pair<String, Int>?>(null) }
+    var teammateSheetOpenNonce by remember { mutableStateOf(0) }
+    fun sessionProjectNameOf(sessionId: String): String =
+        snapshot?.projects.orEmpty()
+            .firstOrNull { project -> project.sessions.any { it.sessionId == sessionId } }
+            ?.name
+            .orEmpty()
     var mirrorReturnOverviewTarget by remember { mutableStateOf<OverviewMirrorReturnTarget?>(null) }
     LaunchedEffect(overviewHostKey, activeSessionId, hostResourcesOffline) {
         val matchesCurrent = overviewHostKey != null &&
@@ -1137,22 +1145,6 @@ fun AgentFlowAppShell(
     } else {
         null
     }
-    val activeSessionSubagents = if (activeSessionId != null && projectSessionState.sessionId == activeSessionId) {
-        projectSessionState.subagents.items
-    } else {
-        emptyList()
-    }
-    val activeSessionParentTurnActive = activeSessionId != null &&
-        projectSessionState.sessionId == activeSessionId &&
-        (projectSessionState.isSending ||
-            projectSessionState.session?.isActiveTurn == true ||
-            !projectSessionState.liveProgressLabel.isNullOrBlank())
-    val runningAgentsCount = activeSessionSubagents.count {
-        it.isActivelyRunning(activeSessionParentTurnActive)
-    }
-    val failedAgentsCount = activeSessionSubagents.count {
-        it.status == com.agentflow.mobile.core.model.SubagentStatus.FAILED
-    }
     val activeBackgroundChecks = if (activeSessionId != null && projectSessionState.sessionId == activeSessionId) {
         projectSessionState.completionChecks
     } else {
@@ -1178,9 +1170,6 @@ fun AgentFlowAppShell(
         } else {
             emptyList()
         },
-        runningAgentsCount = runningAgentsCount,
-        totalAgentsCount = activeSessionSubagents.size,
-        failedAgentsCount = failedAgentsCount,
         sessionAgentsAvailable = sessionsAgentsAvailable && sessionOverviewState.agents.available,
         sessionAgentsPage = sessionOverviewState.agents.page.takeIf {
             sessionsAgentsAvailable &&
@@ -2089,6 +2078,41 @@ fun AgentFlowAppShell(
                     val workTasksAvailable = snapshot?.pmWorkTasksAvailable == true
                     var showWorkTasksSheet by remember(key.sessionId) { mutableStateOf(false) }
                     var previewTaskId by remember(key.sessionId) { mutableStateOf<String?>(null) }
+                    var openSubagentsSignal by remember(key.sessionId) { mutableStateOf(0) }
+                    LaunchedEffect(pendingAgentPreviewTask, key.sessionId, workTasksParentSessionId) {
+                        val pending = pendingAgentPreviewTask ?: return@LaunchedEffect
+                        if (key.sessionId == pending.sessionId || workTasksParentSessionId == pending.sessionId) {
+                            previewTaskId = pending.taskId
+                            pendingAgentPreviewTask = null
+                            if (pmWorkTasksState.parentSessionId == pending.sessionId) {
+                                pmWorkTasksViewModel.openTask(pending.taskId)
+                            }
+                        }
+                    }
+                    LaunchedEffect(previewTaskId, pmWorkTasksState.parentSessionId, workTasksParentSessionId) {
+                        val targetTaskId = previewTaskId ?: return@LaunchedEffect
+                        val parentSid = workTasksParentSessionId ?: return@LaunchedEffect
+                        if (pmWorkTasksState.parentSessionId == parentSid && pmWorkTasksState.activeTaskId != targetTaskId) {
+                            pmWorkTasksViewModel.openTask(targetTaskId)
+                        }
+                    }
+                    LaunchedEffect(
+                        pendingTeammateSheetTarget,
+                        key.sessionId,
+                        projectSessionState.sessionId,
+                        projectSessionState.isLoading,
+                        projectSessionState.subagents.items.size,
+                    ) {
+                        val pending = pendingTeammateSheetTarget ?: return@LaunchedEffect
+                        if (pending.first == key.sessionId && projectSessionState.sessionId == key.sessionId) {
+                            if (projectSessionState.subagents.items.isNotEmpty()) {
+                                openSubagentsSignal += 1
+                                pendingTeammateSheetTarget = null
+                            } else if (!projectSessionState.isLoading) {
+                                pendingTeammateSheetTarget = null
+                            }
+                        }
+                    }
                     LaunchedEffect(
                         homeState.activeHost,
                         sessionSynced,
@@ -2380,6 +2404,7 @@ fun AgentFlowAppShell(
                             } else {
                                 null
                             },
+                            openSubagentsSignal = openSubagentsSignal,
                             onScrollPositionChanged = if (workTasksParentSessionId != null) {
                                 { index, offset ->
                                     pmWorkTasksViewModel.saveScrollPosition(key.sessionId, index, offset)
@@ -2991,6 +3016,7 @@ fun AgentFlowAppShell(
                         }
                         val previewTask = previewTaskId?.let { id ->
                             pmWorkTasksState.tasks.firstOrNull { it.id == id }
+                                ?: pmWorkTasksState.activeDetail?.task?.takeIf { it.id == id }
                         }
                         if (previewTask != null) {
                             val previewDetail = pmWorkTasksState.activeDetail?.takeIf { it.task.id == previewTask.id }
@@ -4033,31 +4059,32 @@ fun AgentFlowAppShell(
                     if (!target.isNavigable) return@SessionAgentsSheet
                     sessionOverviewViewModel.closeAgentsSheet()
                     when (target) {
-                        is com.agentflow.mobile.core.model.SessionAgentTarget.Session ->
-                            openSession(target.sessionId, "")
-                        is com.agentflow.mobile.core.model.SessionAgentTarget.Run -> Unit
-                        is com.agentflow.mobile.core.model.SessionAgentTarget.Task -> {
-                            val currentPmState = pmWorkTasksViewModel.state.value
-                            val matchedTask = currentPmState.tasks.firstOrNull { it.id == target.taskId }
-                            val taskSessionId = matchedTask?.sessionId?.takeIf { it.isNotBlank() }
-                            if (taskSessionId != null) {
-                                pmWorkTasksViewModel.openTask(target.taskId)
-                                openSession(taskSessionId, "")
-                            } else {
-                                openSession(target.sessionId, "")
+                        is com.agentflow.mobile.core.model.SessionAgentTarget.Session -> {
+                            if (target.sessionId != activeSessionId) {
+                                openSession(target.sessionId, sessionProjectNameOf(target.sessionId))
                             }
                         }
-                        is com.agentflow.mobile.core.model.SessionAgentTarget.Teammate ->
-                            push(
-                                AppDestination.ProjectSession(
-                                    sessionId = target.sessionId,
-                                    projectName = "",
-                                    focusItemId = target.itemId,
-                                ),
-                            )
+                        is com.agentflow.mobile.core.model.SessionAgentTarget.Run -> Unit
+                        is com.agentflow.mobile.core.model.SessionAgentTarget.Task -> {
+                            pendingAgentPreviewTask = target
+                            if (pmWorkTasksViewModel.state.value.parentSessionId == target.sessionId) {
+                                pmWorkTasksViewModel.openTask(target.taskId)
+                            }
+                            if (activeSessionId != target.sessionId) {
+                                openSession(target.sessionId, sessionProjectNameOf(target.sessionId))
+                            }
+                        }
+                        is com.agentflow.mobile.core.model.SessionAgentTarget.Teammate -> {
+                            teammateSheetOpenNonce += 1
+                            pendingTeammateSheetTarget = target.sessionId to teammateSheetOpenNonce
+                            if (target.sessionId != activeSessionId) {
+                                openSession(target.sessionId, sessionProjectNameOf(target.sessionId))
+                            }
+                        }
                     }
                 },
                 onDismiss = sessionOverviewViewModel::closeAgentsSheet,
+                isOffline = sessionOverviewState.isOffline,
             )
         }
         if (sessionOverviewState.todoSheetOpen &&

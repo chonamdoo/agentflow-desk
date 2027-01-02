@@ -357,6 +357,7 @@ fun ProjectSessionScreen(
     composerLockNoticeOverride: String? = null,
     initialScrollPosition: Pair<Int, Int>? = null,
     onScrollPositionChanged: ((Int, Int) -> Unit)? = null,
+    openSubagentsSignal: Int = 0,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -583,6 +584,11 @@ fun ProjectSessionScreen(
     LaunchedEffect(state.subagents.items.isEmpty()) {
         if (state.subagents.items.isEmpty()) {
             subagentSheetOpen = false
+        }
+    }
+    LaunchedEffect(openSubagentsSignal) {
+        if (openSubagentsSignal > 0 && state.subagents.items.isNotEmpty()) {
+            subagentSheetOpen = true
         }
     }
     var lastFocusedRevision by rememberSaveable(state.sessionId) {
@@ -1612,6 +1618,7 @@ fun ProjectSessionScreen(
             )
             val questionSendBusy = state.sideChat.isSendingFollowUp || (canShowQuestionDock && state.sideChat.isSending)
             val composerBusy = state.isSending ||
+                state.isContextHandoffInFlight ||
                 state.starter.isRevalidatingForSend ||
                 state.recall.isVerifyingForSend
             val selectedIssueRef = state.starter.selectedIssueRef
@@ -1723,7 +1730,7 @@ fun ProjectSessionScreen(
                     onEditInput(next)
                 },
                 onSend = {
-                    if (questionSendBusy) return@UnifiedChatComposer
+                    if (questionSendBusy || composerBusy) return@UnifiedChatComposer
                     if (canShowQuestionDock && activeDockState != null) {
                         val rawFollowUp = state.inputText
                         val trimmedFollowUp = rawFollowUp.trim()
