@@ -644,14 +644,14 @@ fn normalize_plan_text(raw: &str) -> String {
     raw.chars()
         .filter_map(|c| match c {
             ' ' | '\t' | '\n' | '\r' => Some(c),
+            _ if c.is_whitespace() => Some(' '),
             '\u{061c}'
             | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}'
+            | '\u{202a}'..='\u{202e}'
             | '\u{2060}'..='\u{206f}'
             | '\u{feff}'
             | '\u{e0000}'..='\u{e007f}' => None,
             _ if c.is_control() => None,
-            _ if c.is_whitespace() => Some(' '),
             _ => Some(c),
         })
         .collect()
@@ -721,17 +721,33 @@ fn approval_fields<'a>(data: &'a Value, keys: [&str; 2]) -> impl Iterator<Item =
         .filter(|v| !v.is_null() && !v.as_str().is_some_and(|s| s.trim().is_empty()))
 }
 
-fn is_plan_request(data: &Value) -> bool {
-    data.get("action")
+fn plan_title(title: &str) -> bool {
+    let label = title
+        .split(['(', ':', '['])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    is_plan_tool(label)
+        || label.starts_with("계획 승인")
+        || label.to_ascii_lowercase().starts_with("plan approval")
+}
+
+fn requires_plan_body(data: &Value, inbox_title: &str) -> bool {
+    let action = data
+        .get("action")
         .and_then(Value::as_str)
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("plan"))
-        || [["toolName", "tool_name"], ["toolKind", "tool_kind"]]
-            .into_iter()
-            .any(|keys| {
-                approval_fields(data, keys)
-                    .find_map(Value::as_str)
-                    .is_some_and(is_plan_tool)
-            })
+        .and_then(normalized_id);
+    let [name, kind] = [["toolName", "tool_name"], ["toolKind", "tool_kind"]]
+        .map(|keys| approval_fields(data, keys).find_map(Value::as_str));
+    action.is_some_and(|s| s.eq_ignore_ascii_case("plan"))
+        || name.is_some_and(is_plan_tool)
+        || kind.is_some_and(is_plan_tool)
+        || plan_title(inbox_title)
+        || data
+            .get("title")
+            .and_then(Value::as_str)
+            .is_some_and(plan_title)
+        || (action.is_none() && name.is_none() && kind.is_none())
 }
 
 fn normalized_id(id: &str) -> Option<&str> {
@@ -765,35 +781,42 @@ fn matches_approval_request(
 
 pub fn validate_inbox_approval(
     conn: &Connection,
-    session_id: &str,
+    session_id: Option<&str>,
     item_id: Option<&str>,
     request_id: Option<&str>,
+    title: &str,
 ) -> Result<(), DbError> {
+    let item_id = item_id.and_then(normalized_id);
     let request_id = request_id.and_then(normalized_id);
-    if let Some(id) = item_id.and_then(normalized_id) {
-        let mut stmt = conn.prepare_cached(
+    if let Some(session_id) = session_id
+        && (item_id.is_some() || request_id.is_some())
+    {
+        let selector = if item_id.is_some() {
+            "AND id = ?2"
+        } else {
+            "ORDER BY position DESC, id DESC"
+        };
+        let mut stmt = conn.prepare_cached(&format!(
             "SELECT thread_id, turn_id, position, data FROM items \
-             WHERE session_id = ?1 AND kind = 'approval_request' AND id = ?2",
-        )?;
-        let mut rows = stmt.query(params![session_id, id])?;
-        if let Some(row) = rows.next()? {
-            let data = serde_json::from_str(&row.get::<_, String>(3)?)?;
-            matches_approval_request(&data, request_id, true)?;
-            return validate_approval_body(conn, session_id, row, &data);
-        }
-    }
-    if request_id.is_some() {
-        let mut stmt = conn.prepare_cached(
-            "SELECT thread_id, turn_id, position, data FROM items \
-             WHERE session_id = ?1 AND kind = 'approval_request' ORDER BY position DESC, id DESC",
-        )?;
-        let mut rows = stmt.query([session_id])?;
+             WHERE session_id = ?1 AND (kind = 'approval_request' OR \
+               CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END = 'approval_request') {selector}"
+        ))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(
+            [Some(session_id), item_id].into_iter().flatten(),
+        ))?;
         while let Some(row) = rows.next()? {
-            let data = serde_json::from_str(&row.get::<_, String>(3)?)?;
-            if matches_approval_request(&data, request_id, false)? {
+            let data =
+                serde_json::from_str(&row.get::<_, String>(3)?).map_err(|_| empty_plan_error())?;
+            if matches_approval_request(&data, request_id, item_id.is_some())? {
+                if !requires_plan_body(&data, title) {
+                    return Ok(());
+                }
                 return validate_approval_body(conn, session_id, row, &data);
             }
         }
+    }
+    if item_id.is_some() || plan_title(title) {
+        return Err(empty_plan_error());
     }
     Ok(())
 }
@@ -804,10 +827,9 @@ fn validate_approval_body(
     row: &rusqlite::Row<'_>,
     data: &Value,
 ) -> Result<(), DbError> {
-    if !is_plan_request(data)
-        || approval_fields(data, ["toolInput", "tool_input"])
-            .next()
-            .is_some_and(has_plan_value)
+    if approval_fields(data, ["toolInput", "tool_input"])
+        .next()
+        .is_some_and(has_plan_value)
     {
         return Ok(());
     }
@@ -817,15 +839,15 @@ fn validate_approval_body(
     let previous: Option<String> = conn
         .query_row(
             "SELECT data FROM items WHERE session_id = ?1 AND thread_id = ?2 AND turn_id = ?3 \
-             AND kind = 'plan' AND position < ?4 ORDER BY position DESC, id DESC LIMIT 1",
+             AND (kind = 'plan' OR CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END = 'plan') \
+             AND position < ?4 ORDER BY position DESC, id DESC LIMIT 1",
             params![session_id, thread_id, turn_id, position],
             |r| r.get(0),
         )
         .optional()?;
     let plan = previous
         .as_deref()
-        .map(serde_json::from_str::<Value>)
-        .transpose()?;
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
     if !plan
         .as_ref()
         .and_then(|v| v.get("text"))

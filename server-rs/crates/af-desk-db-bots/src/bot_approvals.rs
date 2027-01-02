@@ -864,10 +864,11 @@ impl BotsDb<'_> {
                     status: String,
                     item_id: Option<String>,
                     resolution: Option<String>,
+                    title: String,
                 }
 
                 let mut stmt = tx.prepare(
-                    "SELECT id, kind, status, item_id, resolution \
+                    "SELECT id, kind, status, item_id, resolution, title \
                      FROM inbox_items \
                      WHERE session_id = ?1 AND request_id = ?2 \
                      ORDER BY created_at ASC, id ASC",
@@ -880,6 +881,7 @@ impl BotsDb<'_> {
                             status: r.get(2)?,
                             item_id: r.get(3)?,
                             resolution: r.get(4)?,
+                            title: r.get(5)?,
                         })
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
@@ -1077,7 +1079,7 @@ impl BotsDb<'_> {
                 }
 
                 if row.kind == "approval" && target_status == "resolved" {
-                    af_desk_db_core::validation::validate_inbox_approval(tx, sid, row.item_id.as_deref(), Some(req_id))?;
+                    af_desk_db_core::validation::validate_inbox_approval(tx, Some(sid), row.item_id.as_deref(), Some(req_id), &row.title)?;
                 }
 
                 let updated = tx.execute(

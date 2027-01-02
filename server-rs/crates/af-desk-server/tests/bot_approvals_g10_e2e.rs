@@ -2656,19 +2656,19 @@ async fn check_plan_responses(h: &Harness) {
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'in_progress', ?7, ?8, ?8)",
-                af_desk_db::rusqlite::params![&sid, id, &thread_id, turn_id, pos, kind, data.to_string(), now],
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?9, ?7, ?8, ?8)",
+                af_desk_db::rusqlite::params![&sid, id, &thread_id, turn_id, pos, kind, data.to_string(), now, data["status"].as_str().unwrap_or("in_progress")],
             )?;
             Ok(())
         })
         .expect("seed item");
     };
-    let seed_inbox = |inbox_id: &str, item_id: Option<&str>, req_id: &str| {
+    let seed_inbox = |inbox_id: &str, item_id: Option<&str>, req_id: &str, title: &str| {
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, project_id, session_id, thread_id, item_id, request_id, attempts, created_at, updated_at) \
-                 VALUES (?1, 'approval', 'open', 'high', 'needs_you', 'Plan approval', '', ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)",
-                af_desk_db::rusqlite::params![inbox_id, &project_id, &sid, &thread_id, item_id, req_id, now],
+                 VALUES (?1, 'approval', 'open', 'high', 'needs_you', ?8, '', ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)",
+                af_desk_db::rusqlite::params![inbox_id, &project_id, &sid, &thread_id, item_id, req_id, now, title],
             )?;
             Ok(())
         })
@@ -2734,7 +2734,7 @@ async fn check_plan_responses(h: &Harness) {
                 );
             }
             seed_item(name, name, plans.len() as i64, "approval_request", data);
-            seed_inbox(&format!("inb-{name}"), linked, req_id);
+            seed_inbox(&format!("inb-{name}"), linked, req_id, "Approval");
         };
     let respond = format!("/api/sessions/{sid}/respond");
     let approve = |id: &str, decision: &str| {
@@ -2759,6 +2759,21 @@ async fn check_plan_responses(h: &Harness) {
         assert_eq!(read_inbox(&inbox_id), ("open".into(), None));
     };
     for (name, plans, input) in [
+        (
+            "line-separator",
+            vec![],
+            json!({"plan":"```json\u{2028}null\u{2028}```"}),
+        ),
+        (
+            "paragraph-separator",
+            vec![],
+            json!({"plan":"```json\u{2029}null\u{2029}```"}),
+        ),
+        (
+            "other-space",
+            vec![],
+            json!({"plan":"```json\u{000b}\u{000c}\u{0085}null\u{0085}```"}),
+        ),
         ("nbsp", vec![], json!({"plan":"{\u{00A0}}"})),
         ("braces", vec!["{}"], Value::Null),
         ("whitespace", vec!["   \n\t  "], Value::Null),
@@ -2796,6 +2811,78 @@ async fn check_plan_responses(h: &Harness) {
         seed_approval(&name, &req_id, Some(&name), data, &plans);
         check_empty(&name, &req_id).await;
     }
+    seed_inbox("inb-lost", Some("lost"), "lost", "Approval");
+    check_empty("lost", "lost").await;
+    seed_inbox("inb-unlinked", None, "unlinked", "Plan approval (empty)");
+    check_empty("unlinked", "unlinked").await;
+    seed_approval(
+        "incomplete",
+        "incomplete",
+        Some("incomplete"),
+        json!({"requestId":"incomplete"}),
+        &[],
+    );
+    check_empty("incomplete", "incomplete").await;
+    for (name, stored_kind, link, text) in [
+        ("mirror-empty", "approval_request", true, "{}"),
+        ("mirror-deny", "approval_request", true, "1. 검증 실행"),
+        ("data-empty", "tool_call", false, "{}"),
+        ("data-valid", "tool_call", true, "1. 검증 실행"),
+    ] {
+        seed_turn(name);
+        let plan_id = format!("plan-{name}");
+        seed_item(
+            &plan_id,
+            name,
+            0,
+            if stored_kind == "approval_request" {
+                "plan"
+            } else {
+                "assistant_message"
+            },
+            json!({"id":plan_id,"kind":"plan","status":"completed","text":text}),
+        );
+        seed_item(
+            name,
+            name,
+            1,
+            stored_kind,
+            json!({
+                "id":name,"kind":"approval_request","status":"in_progress","requestId":name,
+                "action":"plan","title":"Plan approval","options":["allow_once","deny"]
+            }),
+        );
+        seed_inbox(
+            &format!("inb-{name}"),
+            link.then_some(name),
+            name,
+            "Approval",
+        );
+        if text == "{}" {
+            check_empty(name, name).await;
+        }
+    }
+    seed_turn("live");
+    seed_item(
+        "live-call",
+        "live",
+        0,
+        "tool_call",
+        json!({
+            "id":"live-call","kind":"tool_call","status":"in_progress","toolKind":"command","toolName":"Shell","title":"pwd"
+        }),
+    );
+    seed_item(
+        "live",
+        "live",
+        1,
+        "approval_request",
+        json!({
+            "id":"live","kind":"approval_request","status":"in_progress","requestId":"live",
+            "action":"command","title":"Run command","toolCallItemId":"live-call","command":"pwd","options":["allow_once","deny"]
+        }),
+    );
+    seed_inbox("inb-live", Some("live"), "live", "Run command");
     for (name, id, link, data) in [
         (
             "tab",
@@ -2983,6 +3070,32 @@ async fn check_plan_responses(h: &Harness) {
     ));
     assert_eq!(read_inbox(&ids[0]), ("open".into(), None));
     assert_eq!(read_inbox(&ids[1]).0, "dismissed");
+    let (st, body) = approve("mirror-deny", "deny").await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let denied = read_inbox("inb-mirror-deny");
+    assert_eq!(denied.0, "dismissed");
+    let (st, body) = req_json(
+        p,
+        "POST",
+        "/api/inbox/inb-mirror-deny/resolve",
+        Some(json!({"status":"resolved"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "request_already_settled");
+    assert!(matches!(
+        db.mutate_inbox_items(
+            &["inb-visible".into(), "inb-mirror-deny".into()],
+            "resolved",
+            None
+        ),
+        Err(af_desk_db::DbError::Conflict {
+            code: "request_already_settled",
+            ..
+        })
+    ));
+    assert_eq!(read_inbox("inb-mirror-deny"), denied);
+    assert_eq!(read_inbox("inb-visible"), ("open".into(), None));
     for (id, input) in [
         ("null", Value::Null),
         ("blank-input", json!("")),
@@ -2996,7 +3109,14 @@ async fn check_plan_responses(h: &Harness) {
             &["{}"],
         );
     }
-    for id in ["visible", "null", "blank-input", "spaces"] {
+    for id in [
+        "data-valid",
+        "live",
+        "visible",
+        "null",
+        "blank-input",
+        "spaces",
+    ] {
         let (st, body) = approve(id, "allow_once").await;
         assert_eq!(st, StatusCode::OK, "{id}: {body}");
         assert_eq!(body["status"], "resolved");
