@@ -1268,6 +1268,7 @@ async fn t8_direct_api_runtime_capabilities_track_dependencies_and_vault() {
         input_micro_usd_per_m: 1_000_000,
         cache_read_micro_usd_per_m: 100_000,
         cache_write_micro_usd_per_m: 1_000_000,
+        cache_write_micro_usd_per_m_by_ttl: None,
         output_micro_usd_per_m: 2_000_000,
         reasoning_micro_usd_per_m: 2_000_000,
     };

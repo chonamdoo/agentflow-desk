@@ -25,6 +25,7 @@ import {
 } from "@/components/bots/bot-chat-progress";
 import { isBotChatRowTerminal } from "@/components/bots/bot-chat-state";
 import { unifiedConnectorsQuery } from "@/components/channels/unified-connectors";
+import { CLAUDE_SDK_KEY } from "@/components/setup/claude-support";
 import { usageKeys } from "@/components/usage/api";
 import { sessionArtifactsKey, sessionFlowKey } from "@/components/workbench/overview-api";
 import {
@@ -616,9 +617,17 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     clearPolicyScopeQueries();
     clearAccountRecoveryQueries();
     void queryClient.cancelQueries({ queryKey: ["auth", "status", "owner-settings"] });
+    void queryClient.cancelQueries({ queryKey: setupKey });
+    void queryClient.cancelQueries({ queryKey: CLAUDE_SDK_KEY });
+    void queryClient.cancelQueries({ queryKey: providerAccountsKey });
+    void queryClient.cancelQueries({ queryKey: ["provider-login-status"] });
     void queryClient.cancelQueries({ queryKey: updatesKey });
     void queryClient.cancelQueries({ queryKey: ["about"] });
     queryClient.removeQueries({ queryKey: ["auth", "status", "owner-settings"] });
+    queryClient.removeQueries({ queryKey: setupKey });
+    queryClient.removeQueries({ queryKey: CLAUDE_SDK_KEY });
+    queryClient.removeQueries({ queryKey: providerAccountsKey });
+    queryClient.removeQueries({ queryKey: ["provider-login-status"] });
     queryClient.removeQueries({ queryKey: ["session"] });
     queryClient.removeQueries({ queryKey: ["session-record"] });
     queryClient.removeQueries({ queryKey: ["pm-work-tasks"] });

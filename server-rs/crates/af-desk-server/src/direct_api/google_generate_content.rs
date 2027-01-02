@@ -278,6 +278,7 @@ pub(crate) fn parse_response(
                 input_tokens,
                 cache_read_tokens: cached,
                 cache_write_tokens: 0,
+                cache_write_tokens_by_ttl: None,
                 output_tokens: candidates_tokens,
                 reasoning_tokens: thoughts_tokens,
             };
@@ -332,6 +333,7 @@ pub(crate) fn parse_response(
         input_tokens,
         cache_read_tokens: cached,
         cache_write_tokens: 0,
+        cache_write_tokens_by_ttl: None,
         output_tokens: candidates_tokens,
         reasoning_tokens: thoughts_tokens,
     };

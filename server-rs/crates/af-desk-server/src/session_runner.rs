@@ -11,7 +11,8 @@ use af_desk_db::limit_resume::{
 };
 use af_desk_db::validation::truncate_utf8_chars;
 use af_desk_db::write_sessions::{
-    EverydayLens, FailSessionTurnWithLimitPlanParams, SessionModeKind, TurnOrigin,
+    EverydayLens, FailSessionTurnWithLimitPlanParams, FailedTurnResume, ResumeIdentity,
+    ResumeUpdate, SessionModeKind, TurnOrigin,
 };
 use af_desk_db::write_usage::CodexCumulativeContext;
 use af_desk_db::{
@@ -37,13 +38,14 @@ pub use crate::account_selection::{
 use crate::agent_instructions::{
     AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, ProjectSkillCatalogContext,
     RepoInstructionFiles, SkillDeliveryChannel, SkillDeliveryMode, SkillPinDiagnostic,
-    SkillWorkspace, WorkerSkillCatalogSnapshot, append_bounded_skill_notes,
+    SkillWorkspace, SkillsInjectionRequest, WorkerSkillCatalogSnapshot, append_bounded_skill_notes,
     format_resumed_turn_skill_reminder, format_skill_pin_diagnostic_notes,
     has_notable_pin_diagnostics, is_class_b_auto_skills_disabled, persist_session_skill_receipts,
     project_instructions_path, read_persisted_session_skill_fingerprint,
     reset_session_skill_receipts, resolve_local_slash_command_for_provider,
-    resolve_required_skills_for_turn, resolve_worker_product_skill_catalog_for_project,
-    skill_receipt_set_fingerprint, worker_skill_catalog_scope_key,
+    resolve_required_skills_for_turn_with_project,
+    resolve_worker_product_skill_catalog_for_project, skill_receipt_set_fingerprint,
+    worker_skill_catalog_scope_key,
 };
 use crate::agy_account::resolve_agy_account_env;
 use crate::agy_acp::AcpTurnPlan;
@@ -701,8 +703,8 @@ async fn maybe_prepare_inline_report_mcp_for_turn(
     {
         return None;
     }
-    let write_mcp_config_file =
-        provider.skill_transport() == crate::providers::SkillTransport::StdioConfig;
+    let write_mcp_config_file = provider.descriptor().capabilities.mcp_transport
+        == crate::providers::SkillTransport::StdioConfig;
     crate::inline_report_mcp::maybe_prepare_session_inline_report_mcp(
         data_dir,
         capability_enabled,
@@ -4232,21 +4234,8 @@ fn normalized_session_path_eq(a: &str, b: &str) -> bool {
     !na.is_empty() && na == nb
 }
 
-fn real_project_folder(registered: &str) -> Option<PathBuf> {
-    let registered = PathBuf::from(registered.trim());
-    let folder = if !registered.is_absolute()
-        || registered
-            .components()
-            .any(|part| part == Component::ParentDir)
-        || verify_dir_no_symlinks_from_root(&registered)
-    {
-        registered
-    } else {
-        std::fs::canonicalize(&registered).unwrap_or(registered)
-    };
-    resolve_path_for_policy_strict(&folder)
-        .is_some()
-        .then_some(folder)
+pub fn real_project_folder(registered: &str) -> Option<PathBuf> {
+    crate::agent_instructions::project_skill_trust::real_project_folder(registered)
 }
 
 fn inside_real_project_folder(cwd: &str, registered: &str) -> String {
@@ -4505,7 +4494,7 @@ fn is_macos_root_alias(path: &Path) -> bool {
     cfg!(target_os = "macos") && matches!(path.to_str(), Some("/var" | "/tmp" | "/etc"))
 }
 
-fn normalize_non_traversing_path(raw: &str) -> Option<PathBuf> {
+pub fn normalize_non_traversing_path(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -4525,7 +4514,7 @@ fn normalize_non_traversing_path(raw: &str) -> Option<PathBuf> {
     has_any.then_some(normalized)
 }
 
-fn verify_dir_no_symlinks_from_root(path: &Path) -> bool {
+pub fn verify_dir_no_symlinks_from_root(path: &Path) -> bool {
     let components: Vec<Component<'_>> = path.components().collect();
     if components.is_empty() {
         return false;
@@ -4562,7 +4551,7 @@ fn verify_dir_no_symlinks_from_root(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn verify_dir_within_allowed_root(candidate: &Path, allowed_root: &Path) -> bool {
+pub fn verify_dir_within_allowed_root(candidate: &Path, allowed_root: &Path) -> bool {
     let Ok(canon_root) = std::fs::canonicalize(allowed_root) else {
         return false;
     };
@@ -5276,6 +5265,7 @@ fn sanitize_skill_source_label(raw: &str) -> Option<&'static str> {
         "local_shared_project" => Some("local_shared_project"),
         "local_data_dir" => Some("local_data_dir"),
         "local_cross_provider_project" => Some("local_cross_provider_project"),
+        "project_approved" => Some("project_approved"),
         "owner_pin" => Some("owner_pin"),
         "host_pre_turn_injection" => Some("host_pre_turn_injection"),
         _ => None,
@@ -5349,6 +5339,14 @@ fn sanitize_skill_pin_reason(raw: &str) -> &'static str {
         "embedded_release_revoked" => "embedded_release_revoked",
         "local_only" => "local_only",
         "local_precedence_selected" => "local_precedence_selected",
+        "project_approved_owner_pin" => "project_approved_owner_pin",
+        "project_approved_precedence_over_data_dir" => "project_approved_precedence_over_data_dir",
+        "project_skill_unapproved" => "project_skill_unapproved",
+        "project_skills_reapproval_required" => "project_skills_reapproval_required",
+        "project_skills_excluded_security" => "project_skills_excluded_security",
+        "project_skills_excluded_capacity" => "project_skills_excluded_capacity",
+        "project_skills_root_unavailable" => "project_skills_root_unavailable",
+        "project_unavailable" => "project_unavailable",
         "invalid_skill_slug" => "invalid_skill_slug",
         "symlink_root_skipped" => "symlink_root_skipped",
         "symlink_rejected" => "symlink_rejected",
@@ -5369,12 +5367,16 @@ fn sanitize_skill_pin_reason(raw: &str) -> &'static str {
     }
 }
 
-fn split_skill_receipt_digest(version: &str, raw: &str) -> (Option<String>, Option<String>) {
+fn split_skill_receipt_digest(
+    version: &str,
+    raw: &str,
+    is_project_approved: bool,
+) -> (Option<String>, Option<String>) {
     let hex = raw.strip_prefix("sha256:").unwrap_or(raw);
     if version.is_empty() || !af_skill_bundle::lock::is_lower_hex(hex, 64) {
         return (None, None);
     }
-    if version == crate::agent_instructions::LOCAL_SKILL_VERSION {
+    if version == crate::agent_instructions::LOCAL_SKILL_VERSION || is_project_approved {
         (None, Some(hex.to_owned()))
     } else {
         (Some(hex.to_owned()), None)
@@ -5419,7 +5421,11 @@ fn build_skill_entry_observations(
         };
         let version = matched_receipt.and_then(|r| sanitize_skill_version_label(&r.version));
         let (tree_sha256, body_sha256) = matched_receipt.map_or((None, None), |r| {
-            split_skill_receipt_digest(r.version.trim(), r.sha256.trim())
+            split_skill_receipt_digest(
+                r.version.trim(),
+                r.sha256.trim(),
+                source == Some("project_approved"),
+            )
         });
         let missing = failed || channel.is_none();
         let body_delivered_to_worker = delivered_allowed
@@ -5453,11 +5459,15 @@ fn build_skill_entry_observations(
         let body_delivered_to_worker = delivered_allowed
             && inline_bodies_sent
             && channel == Some(SkillDeliveryChannel::InlineBody);
-        let (tree_sha256, body_sha256) =
-            split_skill_receipt_digest(receipt.version.trim(), receipt.sha256.trim());
+        let source = sanitize_skill_source_label(&receipt.source);
+        let (tree_sha256, body_sha256) = split_skill_receipt_digest(
+            receipt.version.trim(),
+            receipt.sha256.trim(),
+            source == Some("project_approved"),
+        );
         out.push(SkillEntryObservation {
             slug: sanitize_skill_slug_label(&receipt.slug),
-            source: sanitize_skill_source_label(&receipt.source),
+            source,
             version: sanitize_skill_version_label(&receipt.version),
             tree_sha256,
             body_sha256,
@@ -5487,7 +5497,7 @@ impl TurnSkillObservationTracker {
                 loaded_receipt: prepared.loaded_receipt.clone(),
                 attempt_reason,
                 captured_catalog: None,
-                exposed_project_approvals: Vec::new(),
+                exposed_project_approvals: prepared.exposed_project_approvals.clone(),
                 recorded: false,
             },
         }
@@ -5540,7 +5550,7 @@ impl TurnSkillObservationTracker {
             loaded_receipt: prepared.loaded_receipt.clone(),
             attempt_reason,
             captured_catalog: None,
-            exposed_project_approvals: Vec::new(),
+            exposed_project_approvals: prepared.exposed_project_approvals.clone(),
             recorded: false,
         };
     }
@@ -5559,7 +5569,7 @@ impl TurnSkillObservationTracker {
             loaded_receipt: self.current.loaded_receipt.clone(),
             attempt_reason,
             captured_catalog: None,
-            exposed_project_approvals: Vec::new(),
+            exposed_project_approvals: self.current.exposed_project_approvals.clone(),
             recorded: false,
         };
     }
@@ -5568,6 +5578,43 @@ impl TurnSkillObservationTracker {
         &self,
     ) -> &[crate::agent_instructions::project_skill_trust::ProjectSkillExposureSnapshot] {
         &self.current.exposed_project_approvals
+    }
+
+    async fn record_before_resume(
+        &self,
+        db: &Arc<DeskDb>,
+        data_dir: &std::path::Path,
+        session_id: &str,
+        token: Option<&str>,
+    ) -> Result<(), crate::providers::ProviderError> {
+        let Some(token) = token.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let exposures = self.current_exposed_project_approvals();
+        if exposures.is_empty() {
+            return Ok(());
+        }
+        let exposures = exposures.to_vec();
+        let dir = data_dir.to_owned();
+        let sid = session_id.to_owned();
+        let token = token.to_owned();
+        let exposure_ok = tokio::task::spawn_blocking(move || {
+            crate::agent_instructions::project_skill_trust::persist_project_skill_exposures(
+                &dir, &sid, &token, &exposures,
+            )
+        })
+        .await
+        .is_ok_and(|res| res.is_ok());
+        if exposure_ok {
+            return Ok(());
+        }
+        let sid = session_id.to_owned();
+        let _ = run_db(db, move |d| d.clear_session_resume_token(&sid)).await;
+        Err(crate::providers::ProviderError::IsolationRejected {
+            code: "project_skills_exposure_persist_failed",
+            message: "Failed to record approved project skill exposure before resuming session."
+                .to_owned(),
+        })
     }
 
     fn revoke_and_capture_current(
@@ -5779,6 +5826,8 @@ pub struct PreparedSessionTurnContext {
     pub worker_skill_catalog: Option<WorkerSkillCatalogSnapshot>,
     pub skill_pin_diagnostics: Vec<SkillPinDiagnostic>,
     pub skill_delivery_channels: Vec<(String, SkillDeliveryChannel)>,
+    pub exposed_project_approvals:
+        Vec<crate::agent_instructions::project_skill_trust::ProjectSkillExposureSnapshot>,
     pub skill_observation_meta: Option<PreparedSkillObservationMeta>,
 }
 
@@ -6036,7 +6085,7 @@ fn product_catalog_block_reason(
     if options.skill_mcp_class_b_off {
         return Some("skill_mcp_disabled");
     }
-    if official.skill_transport() == crate::providers::SkillTransport::Host {
+    if !official.supports_skills_mcp() {
         return Some("skill_transport_unsupported");
     }
     match options.skill_mcp_permission {
@@ -6087,6 +6136,7 @@ async fn prepare_session_turn_context_with_options(
             worker_skill_catalog: None,
             skill_pin_diagnostics: Vec::new(),
             skill_delivery_channels: Vec::new(),
+            exposed_project_approvals: Vec::new(),
             skill_observation_meta: Some(PreparedSkillObservationMeta {
                 attempt_id: format!("att-{}", uuid::Uuid::new_v4().simple()),
                 provider: session.provider.clone(),
@@ -6278,15 +6328,16 @@ async fn prepare_session_turn_context_with_options(
                     None => None,
                 };
                 let injection = workspace.and_then(|scope| {
-                    resolve_required_skills_for_turn(
-                        &data_dir_owned,
-                        scope,
-                        home_for_skills.as_deref(),
-                        Some(official),
-                        &turn_policy,
-                        false,
-                        &SkillDeliveryMode::InlineBody,
-                    )
+                    resolve_required_skills_for_turn_with_project(SkillsInjectionRequest {
+                        data_dir: &data_dir_owned,
+                        workspace: scope,
+                        home_dir: home_for_skills.as_deref(),
+                        provider: Some(official),
+                        policy: &turn_policy,
+                        class_b_off: false,
+                        delivery_mode: &SkillDeliveryMode::InlineBody,
+                        project_context: project_skill_context.as_ref(),
+                    })
                 });
                 (
                     injection,
@@ -6712,6 +6763,7 @@ async fn prepare_session_turn_context_with_options(
             worker_skill_catalog,
             skill_pin_diagnostics: Vec::new(),
             skill_delivery_channels: Vec::new(),
+            exposed_project_approvals: Vec::new(),
             skill_observation_meta: Some(PreparedSkillObservationMeta {
                 attempt_id: catalog_attempt_id,
                 provider: official.id().to_string(),
@@ -6900,6 +6952,7 @@ async fn prepare_session_turn_context_with_options(
             worker_skill_catalog,
             skill_pin_diagnostics: injection.pin_diagnostics,
             skill_delivery_channels: injection.delivery_channels,
+            exposed_project_approvals: injection.exposed_project_approvals,
             skill_observation_meta: Some(PreparedSkillObservationMeta {
                 attempt_id: catalog_attempt_id,
                 provider: official.id().to_string(),
@@ -6940,6 +6993,7 @@ async fn prepare_session_turn_context_with_options(
             worker_skill_catalog,
             skill_pin_diagnostics: injection.pin_diagnostics,
             skill_delivery_channels: injection.delivery_channels,
+            exposed_project_approvals: injection.exposed_project_approvals,
             skill_observation_meta: Some(PreparedSkillObservationMeta {
                 attempt_id: catalog_attempt_id,
                 provider: official.id().to_string(),
@@ -6989,6 +7043,7 @@ async fn prepare_session_turn_context_with_options(
             worker_skill_catalog,
             skill_pin_diagnostics: injection.pin_diagnostics,
             skill_delivery_channels: injection.delivery_channels,
+            exposed_project_approvals: injection.exposed_project_approvals,
             skill_observation_meta: Some(PreparedSkillObservationMeta {
                 attempt_id: catalog_attempt_id,
                 provider: official.id().to_string(),
@@ -8583,6 +8638,7 @@ async fn fail_turn_and_notify(
 
 #[derive(Default)]
 struct FailTurnNotifyExtra<'a> {
+    resume: Option<FailedTurnResume>,
     resets_at: Option<&'a str>,
     limit_reset: Option<String>,
     limit_resume: Option<PendingLimitResume>,
@@ -8606,6 +8662,7 @@ async fn fail_turn_and_notify_extra(
     let limit_payload = (turn.emit_native_provider_limit && code == "usage_limit_reached")
         .then(|| turn.limit_reached_payload(&msg_owned, extra.resets_at, extra.limit_meta));
     let FailTurnNotifyExtra {
+        resume,
         limit_reset,
         limit_resume,
         file_evidence,
@@ -8625,15 +8682,18 @@ async fn fail_turn_and_notify_extra(
                 action: LimitFailureAction::None,
             },
         };
-        let failed = d.fail_session_turn_with_limit_plan(FailSessionTurnWithLimitPlanParams {
-            session_id: &sid,
-            thread_id: &tid,
-            turn_id: &trid,
-            error_code: &code_owned,
-            error_message: &msg_owned,
-            file_evidence,
-            limit,
-        })?;
+        let failed = d.fail_session_turn_with_resume(
+            FailSessionTurnWithLimitPlanParams {
+                session_id: &sid,
+                thread_id: &tid,
+                turn_id: &trid,
+                error_code: &code_owned,
+                error_message: &msg_owned,
+                file_evidence,
+                limit,
+            },
+            resume,
+        )?;
         if failed["ok"] == true
             && let Some(payload) = limit_payload
         {
@@ -8695,6 +8755,7 @@ async fn complete_turn_and_notify(
         file_evidence,
         genui,
         TurnCompletion {
+            resume_update: None,
             pm_delegation_isolated: None,
             team_results: af_desk_db::write_sessions::TurnTeamResults::Collected,
         },
@@ -8719,7 +8780,20 @@ pub fn usage_total_tokens(provider: SupportedProvider, snapshot: &CliUsageSnapsh
     })
 }
 
+fn resume_identity(
+    identity: Option<crate::agy_account::AgyAccountIdentity>,
+) -> Option<ResumeIdentity> {
+    identity
+        .filter(|id| id.source != crate::agy_account::AgyIdentitySource::None)
+        .map(|id| ResumeIdentity {
+            subject: id.subject,
+            organization: id.organization,
+            source: id.source.as_str(),
+        })
+}
+
 struct TurnCompletion {
+    resume_update: Option<ResumeUpdate>,
     pm_delegation_isolated: Option<bool>,
     team_results: af_desk_db::write_sessions::TurnTeamResults,
 }
@@ -8800,6 +8874,7 @@ async fn complete_turn_and_notify_with_pm_isolation(
             human_check_finalize,
             completion.pm_delegation_isolated,
             completion.team_results,
+            completion.resume_update,
         )
     })
     .await
@@ -14829,11 +14904,19 @@ pub fn spawn_session_turn_holding_workspace(
                 has_one_shot_quotes || turn_material.is_some(),
             )
         });
-        let launched_transport = match launch_session_turn(
-            first_launch_prompt.as_deref().unwrap_or(&effective_prompt),
-        ) {
-            Ok(transport) => apply_runtime_launch(transport),
+        let pre_launch = async {
+            let transport =
+                launch_session_turn(first_launch_prompt.as_deref().unwrap_or(&effective_prompt))?;
+            skill_obs_tracker
+                .record_before_resume(&db, &data_dir, &session.id, session.resume_token.as_deref())
+                .await?;
+            Ok::<_, crate::providers::ProviderError>(apply_runtime_launch(transport))
+        }
+        .await;
+        let launched_transport = match pre_launch {
+            Ok(transport) => transport,
             Err(err) => {
+                reseed_guard.revert_now().await;
                 close_and_drop_pm_turn_mcp(&state, &session.id, &turn_id, &mut pm_turn_mcp);
                 skill_obs_tracker.revoke_and_capture_current(&mut session_skill_mcp);
                 if let Some(active_mcp) = session_work_items_mcp {
@@ -17363,13 +17446,8 @@ pub fn spawn_session_turn_holding_workspace(
                     && has_open_pm_work_request_for_turn(&db, &session.id, &turn_id).await;
                 if let Some(failure) = reply.failure_with_tool_result(&final_text, has_tool_result)
                 {
-                    if has_one_shot_quotes {
-                        let sid_clear = session.id.clone();
-                        let _ = run_db(&db, move |d| {
-                            let _ = d.clear_session_resume_token(&sid_clear)?;
-                            Ok(())
-                        })
-                        .await;
+                    let update = if has_one_shot_quotes {
+                        Some(ResumeUpdate::Clear)
                     } else if let Some(tok) = output
                         .parsed
                         .resume_token
@@ -17397,55 +17475,30 @@ pub fn spawn_session_turn_holding_workspace(
                             .await
                             .is_ok_and(|res| res.is_ok())
                         };
-                        let sid_tok = session.id.clone();
-                        let tok_owned = tok.to_string();
-                        let exp_provider = session.provider.clone();
-                        let exp_account = session.account_id.clone();
-                        let resolved_acct = resolved_account_id.clone();
-                        let observed_agy_id = output.observed_account_identity.clone();
-                        let focus_delivery = observed_compact_focus_gen.map_or(
+                        Some(if exposure_ok {
+                            ResumeUpdate::Bind {
+                                token: tok.to_owned(),
+                                account_id: resolved_account_id.clone(),
+                                identity: resume_identity(output.observed_account_identity),
+                                seen_turn_ids: Vec::new(),
+                                floor_position: 0,
+                            }
+                        } else {
+                            ResumeUpdate::Clear
+                        })
+                    } else {
+                        None
+                    };
+                    let resume = update.map(|update| FailedTurnResume {
+                        update,
+                        expected_provider: session.provider.clone(),
+                        expected_account_id: session.account_id.clone(),
+                        focus: observed_compact_focus_gen.map_or(
                             af_desk_db::write_sessions::CompactFocusDelivery::NotDelivered,
                             af_desk_db::write_sessions::CompactFocusDelivery::Delivered,
-                        );
-                        let pm_delegation_isolated = pm_delegation_check.then_some(true);
-                        let _ = run_db(&db, move |d| {
-                            if !exposure_ok {
-                                let _ = d.clear_session_resume_token(&sid_tok)?;
-                                return Ok(());
-                            }
-                            d.set_session_resume_token_if_identity_matches_with_focus_and_pm_isolation(
-                                &sid_tok,
-                                &tok_owned,
-                                &exp_provider,
-                                exp_account.as_deref(),
-                                focus_delivery,
-                                pm_delegation_isolated,
-                            )?;
-                            if d.get_session(&sid_tok)?.resume_token.as_deref()
-                                == Some(tok_owned.as_str())
-                            {
-                                d.set_session_resume_account_id(
-                                    &sid_tok,
-                                    &tok_owned,
-                                    resolved_acct.as_deref(),
-                                )?;
-                                if let Some(ref identity) = observed_agy_id
-                                    && identity.source
-                                        != crate::agy_account::AgyIdentitySource::None
-                                {
-                                    d.set_agy_session_identity(
-                                        &sid_tok,
-                                        &tok_owned,
-                                        &identity.subject,
-                                        identity.organization.as_deref(),
-                                        identity.source.as_str(),
-                                    )?;
-                                }
-                            }
-                            Ok(())
-                        })
-                        .await;
-                    }
+                        ),
+                        pm_isolated: pm_delegation_check.then_some(true),
+                    });
                     let observed_for_empty = output
                         .usage
                         .as_ref()
@@ -17479,21 +17532,28 @@ pub fn spawn_session_turn_holding_workspace(
                         Ok(())
                     })
                     .await;
-                    fail_turn_and_notify(
+                    fail_turn_and_notify_extra(
                         &db,
                         &realtime,
                         &turn,
                         failure.code,
                         &failure.message,
-                        None,
-                        files,
+                        FailTurnNotifyExtra {
+                            resume,
+                            limit_reset: crate::session_extensions::known_reset(
+                                None,
+                                &failure.message,
+                            ),
+                            file_evidence: files,
+                            ..Default::default()
+                        },
                     )
                     .await;
                     if let Some(pending) = pending_turn_results.take() {
                         pending.commit().await;
                     }
                 } else {
-                    let observed_agy_id = output.observed_account_identity.clone();
+                    let observed_agy_id = output.observed_account_identity;
                     let mut persisted_resume_token = if has_one_shot_quotes {
                         None
                     } else {
@@ -17588,6 +17648,17 @@ pub fn spawn_session_turn_holding_workspace(
                                 files,
                                 final_genui_blocks,
                                 TurnCompletion {
+                                    resume_update: if clear_stale_resume {
+                                        Some(ResumeUpdate::Clear)
+                                    } else {
+                                        anchor_token.map(|token| ResumeUpdate::Bind {
+                                            token,
+                                            account_id: resolved_account_id.clone(),
+                                            identity: resume_identity(observed_agy_id),
+                                            seen_turn_ids: anchor_seen_turn_ids,
+                                            floor_position: anchor_floor_position,
+                                        })
+                                    },
                                     pm_delegation_isolated,
                                     team_results,
                                 },
@@ -17704,9 +17775,6 @@ pub fn spawn_session_turn_holding_workspace(
                             let _ = run_db(&db, move |d| {
                                 use crate::account_failover::*;
                                 let (sid, prov, acct, exec_m, obs_m, att_m, proj, req_m) = d_args;
-                                if clear_stale_resume {
-                                    let _ = d.clear_session_resume_token(&sid)?;
-                                }
                                 if !downgraded {
                                     clear_account_rate_limit(
                                         d,
@@ -17773,41 +17841,6 @@ pub fn spawn_session_turn_holding_workspace(
                             })
                             .await;
                             sync_db_events_and_notify(&db, &realtime).await;
-                            if let Some(tok) = anchor_token {
-                                let sid_anchor = session.id.clone();
-                                let resolved_acct = resolved_account_id.clone();
-                                let _ = run_db(&db, move |d| {
-                                    d.set_session_resume_anchor(
-                                        &sid_anchor,
-                                        &tok,
-                                        &anchor_seen_turn_ids,
-                                        anchor_floor_position,
-                                    )?;
-                                    if d.get_session(&sid_anchor)?.resume_token.as_deref()
-                                        == Some(tok.as_str())
-                                    {
-                                        d.set_session_resume_account_id(
-                                            &sid_anchor,
-                                            &tok,
-                                            resolved_acct.as_deref(),
-                                        )?;
-                                        if let Some(ref identity) = observed_agy_id
-                                            && identity.source
-                                                != crate::agy_account::AgyIdentitySource::None
-                                        {
-                                            d.set_agy_session_identity(
-                                                &sid_anchor,
-                                                &tok,
-                                                &identity.subject,
-                                                identity.organization.as_deref(),
-                                                identity.source.as_str(),
-                                            )?;
-                                        }
-                                    }
-                                    Ok(())
-                                })
-                                .await;
-                            }
                         }
                     }
                 }
@@ -17917,6 +17950,7 @@ pub fn spawn_session_turn_holding_workspace(
                     meta.model_observed = observed_for_telemetry.clone();
                     meta.attempted_models = attempted_models.clone();
                     let extra = FailTurnNotifyExtra {
+                        resume: None,
                         resets_at: reset_override.as_deref().or(error.resets_at.as_deref()),
                         limit_reset,
                         limit_resume,
@@ -17940,6 +17974,7 @@ pub fn spawn_session_turn_holding_workspace(
                         final_error_code,
                         &final_error_message,
                         FailTurnNotifyExtra {
+                            resume: None,
                             resets_at: error.resets_at.as_deref(),
                             limit_reset,
                             limit_resume,
@@ -30216,6 +30251,7 @@ sys.stdout.flush()
                     crate::agent_instructions::SkillDeliveryChannel::StagedPath,
                 ),
             ],
+            exposed_project_approvals: Vec::new(),
         };
 
         crate::skill_mcp::apply_product_catalog_to_injection(

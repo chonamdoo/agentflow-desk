@@ -24,7 +24,7 @@ grok reports_compaction #5008
 grok room_routing #5013
 grok session_work_tools_mcp #4797
 grok skill_switches #5007
-grok skill_transport #4797
+grok skills_mcp #4797
 grok skills.project_dir #5054
 grok skills.subagent_dir #5054
 grok skills.user_dir #5054

@@ -584,6 +584,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         None,
                         home_dir.as_deref(),
                         Some(&data_dir),
+                        None,
                         provider_filter,
                         true,
                     )
@@ -609,12 +610,71 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         ));
                     }
                 };
+                let approved_project =
+                    if !crate::session_runner::is_everyday_session_record(&session)
+                        && !session.is_af_bound()
+                    {
+                        match session
+                            .project_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(pid) => {
+                                let pid_owned = pid.to_string();
+                                run_db(ctx.db, move |db| Registry::project(db, &pid_owned))
+                                    .await
+                                    .ok()
+                                    .filter(|project| project.archived_at.is_none())
+                                    .and_then(|project| {
+                                        let root = crate::session_runner::real_project_folder(
+                                            &project.path,
+                                        )?;
+                                        let normalized_cwd =
+                                            crate::session_runner::normalize_non_traversing_path(
+                                                &folder,
+                                            )?;
+                                        let cwd_in_project =
+                                            crate::session_runner::verify_dir_within_allowed_root(
+                                                &normalized_cwd,
+                                                &root,
+                                            );
+                                        let cwd_in_worktree = session
+                                        .worktree_path
+                                        .as_deref()
+                                        .and_then(
+                                            crate::session_runner::normalize_non_traversing_path,
+                                        )
+                                        .filter(|wt| {
+                                            crate::session_runner::verify_dir_no_symlinks_from_root(
+                                                wt,
+                                            )
+                                        })
+                                        .is_some_and(|wt| {
+                                            crate::session_runner::verify_dir_within_allowed_root(
+                                                &normalized_cwd,
+                                                &wt,
+                                            )
+                                        });
+                                        (cwd_in_project || cwd_in_worktree)
+                                            .then_some((project.id, root))
+                                    })
+                            }
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
                 let folder_path = PathBuf::from(&folder);
                 tokio::task::spawn_blocking(move || {
+                    let approved_ref = approved_project
+                        .as_ref()
+                        .map(|(pid, root)| (pid.as_str(), root.as_path()));
                     read_slash_commands_for_context(
                         Some(&folder_path),
                         home_dir.as_deref(),
                         Some(&data_dir),
+                        approved_ref,
                         provider_filter,
                         false,
                     )
@@ -1261,7 +1321,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let owner_arr: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
-        assert!(owner_arr.iter().any(|v| v["name"] == "sub-shared-skill"));
+        assert!(!owner_arr.iter().any(|v| v["name"] == "sub-shared-skill"));
         assert!(owner_arr.iter().any(|v| v["name"] == "private-home-skill"));
 
         let restricted_ctx = Batch1Context {
@@ -1293,7 +1353,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let arr: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
-        assert!(arr.iter().any(|v| v["name"] == "sub-shared-skill"));
+        assert!(!arr.iter().any(|v| v["name"] == "sub-shared-skill"));
         assert!(!arr.iter().any(|v| v["name"] == "private-home-skill"));
         let _ = fs::remove_dir_all(&root);
     }

@@ -115,9 +115,6 @@ impl af_desk_server::providers::QuotaProbe for FakeUnwiredAdapter {
 }
 
 impl af_desk_server::providers::ProviderAdapter for FakeUnwiredAdapter {
-    const SKILL_TRANSPORT: af_desk_server::providers::SkillTransport =
-        af_desk_server::providers::SkillTransport::Stdio;
-    const SUPPORTS_SESSION_WORK_TOOLS_MCP: bool = true;
     const ORCHESTRATION_TRANSPORT: af_desk_server::providers::OrchestrationTransport =
         af_desk_server::providers::OrchestrationTransport::StreamJson;
     const ACCOUNT_CAPABILITIES: af_protocol::ProviderAccountCapabilities =
@@ -242,6 +239,9 @@ impl af_desk_server::providers::ProviderAdapter for FakeUnwiredAdapter {
                 subagent_stop: true,
                 history_hide: true,
                 hooks: true,
+                mcp_transport: af_desk_server::providers::SkillTransport::Stdio,
+                skills_mcp: true,
+                session_work_tools_mcp: false,
                 skill_switches: true,
                 mcp_sse: af_desk_server::providers::McpSseSupport::Native,
                 forbids_supervised_mutating_mcp: false,
@@ -399,6 +399,8 @@ async fn fake_unwired_open_capabilities_fail_wiring_check_while_real_providers_p
                     subagent_stop: false,
                     history_hide: false,
                     hooks: false,
+                    skills_mcp: false,
+                    session_work_tools_mcp: true,
                     skill_switches: false,
                     mcp_sse: af_desk_server::providers::McpSseSupport::Unsupported,
                     forbids_supervised_mutating_mcp: true,
@@ -490,8 +492,7 @@ async fn fake_unwired_open_capabilities_fail_wiring_check_while_real_providers_p
         "skills.user_dir",
         "skills.project_dir",
         "skills.subagent_dir",
-        "skill_transport",
-        "session_work_tools_mcp",
+        "skills_mcp",
     ];
     if !af_desk_server::mcp_schema_compat::is_class_b_off() {
         expected_unwired.push("todo_scoped_mcp");
@@ -506,13 +507,44 @@ async fn fake_unwired_open_capabilities_fail_wiring_check_while_real_providers_p
 
     let conflict_found =
         capability_wiring_problems_for_adapter(&FakeConflictAdapter, &probe_root).await;
-    for capability in ["concurrent_multi_account", "visual_decision"] {
+    for capability in [
+        "concurrent_multi_account",
+        "visual_decision",
+        "session_work_tools_mcp",
+    ] {
         let prefix = format!("fake-conflict {capability} is open without wiring:");
         assert!(
             conflict_found
                 .iter()
                 .any(|entry| entry.starts_with(&prefix)),
             "missing conflict failure for {capability}: {conflict_found:#?}"
+        );
+    }
+
+    for (desc, issues, skills) in [
+        (
+            <FakeUnwiredAdapter as af_desk_server::providers::ProviderAdapter>::DESCRIPTOR,
+            &found,
+            true,
+        ),
+        (
+            <FakeConflictAdapter as af_desk_server::providers::ProviderAdapter>::DESCRIPTOR,
+            &conflict_found,
+            false,
+        ),
+    ] {
+        let advertised = desc.to_dto(true).capabilities;
+        assert_eq!(advertised.skills_mcp, skills);
+        assert_eq!(advertised.session_work_tools_mcp, !skills);
+        let closed = if skills {
+            "session_work_tools_mcp"
+        } else {
+            "skills_mcp"
+        };
+        assert!(
+            !issues
+                .iter()
+                .any(|issue| issue.starts_with(&format!("{} {closed} ", desc.id)))
         );
     }
 

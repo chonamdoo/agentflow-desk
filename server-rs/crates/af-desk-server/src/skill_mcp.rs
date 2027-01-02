@@ -2015,6 +2015,7 @@ pub fn apply_product_catalog_to_injection(
         injection.resolution.skills.clear();
         injection.loaded_receipt.clear();
         injection.delivery_channels.clear();
+        injection.exposed_project_approvals.clear();
         for diag in &mut injection.pin_diagnostics {
             if mandatory_or_pin_ids.contains(diag.slug.as_str()) && diag.status != "failed" {
                 diag.status = "failed".to_string();
@@ -2174,6 +2175,15 @@ pub fn apply_product_catalog_to_injection(
     }
     injection.resolution.truncated_by_budget = truncated;
     injection.resolution.total_body_bytes = kept_skills.iter().map(|s| s.body_bytes).sum();
+    injection.exposed_project_approvals.retain(|exp| {
+        kept_skills.iter().any(|skill| {
+            skill.version == exp.pin_version
+                && skill
+                    .reasons
+                    .iter()
+                    .any(|reason| reason == "source:project_approved")
+        })
+    });
     injection.resolution.skills = kept_skills;
     injection.loaded_receipt = kept_receipts;
     injection.delivery_channels = delivery_channels;
@@ -4478,10 +4488,7 @@ pub fn maybe_prepare_session_skill_mcp_with_af_bin(
     resolution: &AutoSkillResolution,
     class_b_off: bool,
 ) -> Option<ActiveSkillMcpSession> {
-    if class_b_off
-        || provider.skill_transport() == SkillTransport::Host
-        || !has_non_mandatory_auto_skill(resolution)
-    {
+    if class_b_off || !provider.supports_skills_mcp() || !has_non_mandatory_auto_skill(resolution) {
         return None;
     }
     if !probe_af_supports_skill_mcp(af_bin) {

@@ -1,3 +1,4 @@
+use af_desk_db::direct_api_ledger::{CacheWriteByTtl, SHORT_CONTEXT_MAX_INPUT_TOKENS};
 use std::collections::BTreeMap;
 
 use af_desk_db::{
@@ -17,7 +18,7 @@ pub trait DirectApiPricingCatalog: Send + Sync {
 
 #[derive(Default)]
 pub struct StaticDirectApiPricingCatalog {
-    entries: BTreeMap<(&'static str, String), DirectApiTokenRates>,
+    pub(super) entries: BTreeMap<(&'static str, String), DirectApiTokenRates>,
 }
 
 impl StaticDirectApiPricingCatalog {
@@ -31,6 +32,7 @@ impl StaticDirectApiPricingCatalog {
                     input_micro_usd_per_m: 1_000_000,
                     cache_read_micro_usd_per_m: 100_000,
                     cache_write_micro_usd_per_m: 1_250_000,
+                    cache_write_micro_usd_per_m_by_ttl: None,
                     output_micro_usd_per_m: 5_000_000,
                     reasoning_micro_usd_per_m: 5_000_000,
                 },
@@ -43,6 +45,7 @@ impl StaticDirectApiPricingCatalog {
                     input_micro_usd_per_m: 3_000_000,
                     cache_read_micro_usd_per_m: 300_000,
                     cache_write_micro_usd_per_m: 3_750_000,
+                    cache_write_micro_usd_per_m_by_ttl: None,
                     output_micro_usd_per_m: 15_000_000,
                     reasoning_micro_usd_per_m: 15_000_000,
                 },
@@ -55,6 +58,7 @@ impl StaticDirectApiPricingCatalog {
                     input_micro_usd_per_m: 5_000_000,
                     cache_read_micro_usd_per_m: 500_000,
                     cache_write_micro_usd_per_m: 6_250_000,
+                    cache_write_micro_usd_per_m_by_ttl: None,
                     output_micro_usd_per_m: 25_000_000,
                     reasoning_micro_usd_per_m: 25_000_000,
                 },
@@ -67,6 +71,7 @@ impl StaticDirectApiPricingCatalog {
                     input_micro_usd_per_m: 1_250_000,
                     cache_read_micro_usd_per_m: 125_000,
                     cache_write_micro_usd_per_m: 1_250_000,
+                    cache_write_micro_usd_per_m_by_ttl: None,
                     output_micro_usd_per_m: 10_000_000,
                     reasoning_micro_usd_per_m: 10_000_000,
                 },
@@ -79,6 +84,7 @@ impl StaticDirectApiPricingCatalog {
                     input_micro_usd_per_m: 250_000,
                     cache_read_micro_usd_per_m: 25_000,
                     cache_write_micro_usd_per_m: 250_000,
+                    cache_write_micro_usd_per_m_by_ttl: None,
                     output_micro_usd_per_m: 2_000_000,
                     reasoning_micro_usd_per_m: 2_000_000,
                 },
@@ -91,6 +97,7 @@ impl StaticDirectApiPricingCatalog {
                     input_micro_usd_per_m: 200_000,
                     cache_read_micro_usd_per_m: 20_000,
                     cache_write_micro_usd_per_m: 200_000,
+                    cache_write_micro_usd_per_m_by_ttl: None,
                     output_micro_usd_per_m: 1_250_000,
                     reasoning_micro_usd_per_m: 1_250_000,
                 },
@@ -103,8 +110,57 @@ impl StaticDirectApiPricingCatalog {
                     input_micro_usd_per_m: 750_000,
                     cache_read_micro_usd_per_m: 75_000,
                     cache_write_micro_usd_per_m: 750_000,
+                    cache_write_micro_usd_per_m_by_ttl: None,
                     output_micro_usd_per_m: 4_500_000,
                     reasoning_micro_usd_per_m: 4_500_000,
+                },
+            ),
+            (
+                DirectApiRuntime::OpenaiResponses,
+                "gpt-5.6-sol".to_string(),
+                DirectApiTokenRates {
+                    rate_revision: 1,
+                    input_micro_usd_per_m: 5_000_000,
+                    cache_read_micro_usd_per_m: 500_000,
+                    cache_write_micro_usd_per_m: 0,
+                    cache_write_micro_usd_per_m_by_ttl: Some(CacheWriteByTtl {
+                        ttl_30m: 6_250_000,
+                        ttl_12h: 12_500_000,
+                    }),
+                    output_micro_usd_per_m: 30_000_000,
+                    reasoning_micro_usd_per_m: 30_000_000,
+                },
+            ),
+            (
+                DirectApiRuntime::OpenaiResponses,
+                "gpt-5.6-terra".to_string(),
+                DirectApiTokenRates {
+                    rate_revision: 1,
+                    input_micro_usd_per_m: 2_000_000,
+                    cache_read_micro_usd_per_m: 200_000,
+                    cache_write_micro_usd_per_m: 0,
+                    cache_write_micro_usd_per_m_by_ttl: Some(CacheWriteByTtl {
+                        ttl_30m: 2_500_000,
+                        ttl_12h: 5_000_000,
+                    }),
+                    output_micro_usd_per_m: 12_000_000,
+                    reasoning_micro_usd_per_m: 12_000_000,
+                },
+            ),
+            (
+                DirectApiRuntime::OpenaiResponses,
+                "gpt-5.6-luna".to_string(),
+                DirectApiTokenRates {
+                    rate_revision: 1,
+                    input_micro_usd_per_m: 200_000,
+                    cache_read_micro_usd_per_m: 20_000,
+                    cache_write_micro_usd_per_m: 0,
+                    cache_write_micro_usd_per_m_by_ttl: Some(CacheWriteByTtl {
+                        ttl_30m: 250_000,
+                        ttl_12h: 500_000,
+                    }),
+                    output_micro_usd_per_m: 1_200_000,
+                    reasoning_micro_usd_per_m: 1_200_000,
                 },
             ),
             (
@@ -115,6 +171,7 @@ impl StaticDirectApiPricingCatalog {
                     input_micro_usd_per_m: 300_000,
                     cache_read_micro_usd_per_m: 30_000,
                     cache_write_micro_usd_per_m: 300_000,
+                    cache_write_micro_usd_per_m_by_ttl: None,
                     output_micro_usd_per_m: 2_500_000,
                     reasoning_micro_usd_per_m: 2_500_000,
                 },
@@ -127,6 +184,7 @@ impl StaticDirectApiPricingCatalog {
                     input_micro_usd_per_m: 300_000,
                     cache_read_micro_usd_per_m: 30_000,
                     cache_write_micro_usd_per_m: 300_000,
+                    cache_write_micro_usd_per_m_by_ttl: None,
                     output_micro_usd_per_m: 2_500_000,
                     reasoning_micro_usd_per_m: 2_500_000,
                 },
@@ -161,7 +219,9 @@ impl DirectApiPricingCatalog for StaticDirectApiPricingCatalog {
     fn has_verified_rates(&self, runtime: DirectApiRuntime) -> bool {
         let target = runtime.as_str();
         self.entries.iter().any(|((rt, model), rates)| {
-            *rt == target && !model.trim().is_empty() && validate_rates(rates).is_ok()
+            *rt == target
+                && !model.trim().is_empty()
+                && validate_model_rates(runtime, model, rates).is_ok()
         })
     }
 }
@@ -184,11 +244,37 @@ pub fn lookup_verified_rates(
     let rates = catalog
         .lookup_rates(runtime, trimmed)
         .ok_or_else(|| pricing_unavailable("No verified pricing rates for runtime/model"))?;
-    validate_rates(&rates)?;
+    validate_model_rates(runtime, trimmed, &rates)?;
     Ok(rates)
 }
 
+fn validate_model_rates(
+    runtime: DirectApiRuntime,
+    model: &str,
+    rates: &DirectApiTokenRates,
+) -> Result<(), DirectApiError> {
+    if runtime == DirectApiRuntime::OpenaiResponses
+        && !matches!(
+            model.trim(),
+            "gpt-5" | "gpt-5-mini" | "gpt-5.4-nano" | "gpt-5.4-mini"
+        )
+        && rates.cache_write_micro_usd_per_m_by_ttl.is_none()
+    {
+        return Err(pricing_unavailable(
+            "missing cache write rates by retention",
+        ));
+    }
+    validate_rates(rates)
+}
+
 pub(crate) fn validate_rates(rates: &DirectApiTokenRates) -> Result<(), DirectApiError> {
+    if let Some(prices) = rates.cache_write_micro_usd_per_m_by_ttl
+        && (prices.ttl_30m <= 0 || prices.ttl_12h <= 0 || rates.cache_write_micro_usd_per_m != 0)
+    {
+        return Err(pricing_unavailable(
+            "retention rates must be positive and exclude flat pricing",
+        ));
+    }
     if rates.rate_revision <= 0 {
         return Err(pricing_unavailable("rate_revision must be positive"));
     }
@@ -245,10 +331,16 @@ pub(crate) fn compute_max_reservation_micro_usd(
                 .ok_or_else(|| pricing_unavailable("implicit input token bound overflowed i64"))?
         }
     };
-    let worst_input_rate = rates
+    let mut worst_input_rate = rates
         .input_micro_usd_per_m
         .max(rates.cache_read_micro_usd_per_m)
         .max(rates.cache_write_micro_usd_per_m);
+    if let Some(prices) = rates.cache_write_micro_usd_per_m_by_ttl {
+        if max_input_tokens > SHORT_CONTEXT_MAX_INPUT_TOKENS {
+            return Err(pricing_unavailable("long context pricing unavailable"));
+        }
+        worst_input_rate = worst_input_rate.max(prices.ttl_30m).max(prices.ttl_12h);
+    }
     let worst_output_rate = rates
         .output_micro_usd_per_m
         .max(rates.reasoning_micro_usd_per_m);
@@ -257,6 +349,7 @@ pub(crate) fn compute_max_reservation_micro_usd(
         input_micro_usd_per_m: worst_input_rate,
         cache_read_micro_usd_per_m: 0,
         cache_write_micro_usd_per_m: 0,
+        cache_write_micro_usd_per_m_by_ttl: None,
         output_micro_usd_per_m: worst_output_rate,
         reasoning_micro_usd_per_m: 0,
     };
@@ -264,6 +357,7 @@ pub(crate) fn compute_max_reservation_micro_usd(
         input_tokens: max_input_tokens,
         cache_read_tokens: 0,
         cache_write_tokens: 0,
+        cache_write_tokens_by_ttl: None,
         output_tokens: i64::from(max_output_tokens),
         reasoning_tokens: 0,
     };

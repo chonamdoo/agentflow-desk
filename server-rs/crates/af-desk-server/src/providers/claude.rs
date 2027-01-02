@@ -1278,10 +1278,8 @@ impl ProviderAdapter for ClaudeAdapter {
         super::runtime_settings::AllowedArgRule::Bool("--verbose"),
         super::runtime_settings::AllowedArgRule::Bool("--debug"),
     ];
-    const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::StdioConfig;
     const MCP_CALL_DEADLINE: super::McpCallDeadline =
         super::McpCallDeadline::Configured(super::mcp_call_deadline::LONG_SESSION_MCP_CALL_LIMIT);
-    const SUPPORTS_SESSION_WORK_TOOLS_MCP: bool = true;
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport = OrchestrationTransport::StreamJson;
     const TODO_TRACKING_CAPABILITY: af_protocol::session_todos::TodoTrackingCapability =
         af_protocol::session_todos::TodoTrackingCapability {
@@ -1429,6 +1427,9 @@ impl ProviderAdapter for ClaudeAdapter {
             subagent_stop: true,
             history_hide: false,
             hooks: true,
+            mcp_transport: super::SkillTransport::StdioConfig,
+            skills_mcp: true,
+            session_work_tools_mcp: true,
             skill_switches: true,
             mcp_sse: super::McpSseSupport::Native,
             forbids_supervised_mutating_mcp: false,
@@ -2339,7 +2340,7 @@ impl ClaudeAdapter {
             None => {
                 let mut dirs =
                     crate::chat_attachments::collect_attachment_parent_dirs(request.attachments);
-                for extra_dir in request.extra_readable_dirs {
+                for extra_dir in request.allowed_extra_readable_dirs() {
                     if !extra_dir.as_os_str().is_empty()
                         && !dirs.iter().any(|existing| existing == extra_dir)
                     {
@@ -2371,8 +2372,7 @@ impl ClaudeAdapter {
         }
         let has_attachments = !request.attachments.is_empty();
         let has_web_url = request.permission.grants_web_url(request.prompt);
-        let has_extra_readable_dirs = !request.extra_readable_dirs.is_empty()
-            && request.permission.profile() != ToolProfile::NoTools;
+        let has_extra_readable_dirs = !request.allowed_extra_readable_dirs().is_empty();
         if request.permission.policy() == TurnPermissionPolicy::BotWorkspaceWrite {
             let mut scoped_rules: Vec<String> = Vec::new();
             if let Some(cwd) = effective_cwd {

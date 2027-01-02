@@ -446,13 +446,38 @@ async fn real_server_slash_commands_provider_override_and_multi_account_lifecycl
         .expect("project id")
         .to_string();
 
+    let before = client
+        .list_project_slash_commands(&project_id, None)
+        .await
+        .expect("commands before approval");
+    assert!(
+        before
+            .iter()
+            .all(|entry| !matches!(entry.name.as_str(), "proj-claude-only" | "proj-agents-only"))
+    );
+    let trust = client
+        .get_agent_config_skills(Some(&project_id))
+        .await
+        .expect("skills")
+        .project_trust
+        .expect("project trust");
+    let approvals: Vec<_> = trust
+        .candidates
+        .iter()
+        .map(|candidate| candidate.approval.clone())
+        .collect();
+    assert_eq!(approvals.len(), 2);
+    client
+        .patch_project_approved_skills(&project_id, &approvals, trust.version.expect("version"))
+        .await
+        .expect("approve skills");
     let proj_claude_cmds = client
         .list_project_slash_commands(&project_id, Some("claude"))
         .await
         .expect("project claude commands");
     let proj_claude_names: Vec<&str> = proj_claude_cmds.iter().map(|c| c.name.as_str()).collect();
     assert!(proj_claude_names.contains(&"proj-claude-only"));
-    assert!(!proj_claude_names.contains(&"proj-agents-only"));
+    assert!(proj_claude_names.contains(&"proj-agents-only"));
 
     let proj_codex_cmds = client
         .list_project_slash_commands(&project_id, Some("codex"))
@@ -460,7 +485,7 @@ async fn real_server_slash_commands_provider_override_and_multi_account_lifecycl
         .expect("project codex commands");
     let proj_codex_names: Vec<&str> = proj_codex_cmds.iter().map(|c| c.name.as_str()).collect();
     assert!(proj_codex_names.contains(&"proj-agents-only"));
-    assert!(!proj_codex_names.contains(&"proj-claude-only"));
+    assert!(proj_codex_names.contains(&"proj-claude-only"));
 
     let (sess_status, sess_body) = raw_post_json(
         &base_url,
@@ -488,7 +513,7 @@ async fn real_server_slash_commands_provider_override_and_multi_account_lifecycl
         .expect("session default commands");
     let sess_default_names: Vec<&str> = sess_default_cmds.iter().map(|c| c.name.as_str()).collect();
     assert!(sess_default_names.contains(&"proj-claude-only"));
-    assert!(!sess_default_names.contains(&"proj-agents-only"));
+    assert!(sess_default_names.contains(&"proj-agents-only"));
 
     let sess_override_cmds = client
         .list_session_slash_commands(&session_id, Some("codex"))
@@ -497,7 +522,7 @@ async fn real_server_slash_commands_provider_override_and_multi_account_lifecycl
     let sess_override_names: Vec<&str> =
         sess_override_cmds.iter().map(|c| c.name.as_str()).collect();
     assert!(sess_override_names.contains(&"proj-agents-only"));
-    assert!(!sess_override_names.contains(&"proj-claude-only"));
+    assert!(sess_override_names.contains(&"proj-claude-only"));
 
     let bad_provider = client
         .list_session_slash_commands(&session_id, Some("unsupported-provider-x"))

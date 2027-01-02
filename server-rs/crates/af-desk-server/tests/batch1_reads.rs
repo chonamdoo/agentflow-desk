@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::ServerState;
 use http::StatusCode;
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Empty, Full};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
@@ -34,6 +34,37 @@ fn temp_dir(label: &str) -> PathBuf {
 
 fn migrations_dir() -> PathBuf {
     af_desk_db::test_support::migrations_dir()
+}
+
+async fn send_patch_json(port: u16, path_and_query: &str, body: Value) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let payload = serde_json::to_vec(&body).expect("json body");
+    let req = Request::builder()
+        .method("PATCH")
+        .uri(path_and_query)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {TEST_TOKEN}"))
+        .header("content-type", "application/json")
+        .body(Full::new(bytes::Bytes::from(payload)))
+        .expect("build patch req");
+    let resp = sender.send_request(req).await.expect("send patch req");
+    let status = resp.status();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    (status, serde_json::from_slice(&raw).unwrap_or(Value::Null))
 }
 
 async fn send_get(
@@ -2071,6 +2102,63 @@ async fn slash_commands_filter_by_provider_scan_user_dirs_and_reject_symlinks() 
         arr.iter().find(|v| v["name"] == name).cloned()
     };
 
+    let (st, pre_union) = fetch("/api/projects/p-par/commands".to_string()).await;
+    assert_eq!(st, StatusCode::OK);
+    let pre_union_arr = pre_union.as_array().expect("pre union array");
+    for name in [
+        "p-claude-skill",
+        "p-agents-skill",
+        "p-af-skill",
+        "root-shared-skill",
+        "sub-shared-skill",
+    ] {
+        assert!(
+            find(pre_union_arr, name).is_none(),
+            "unapproved repo skill {name} must be hidden before approval"
+        );
+    }
+
+    let (st, skills_cfg) = fetch("/api/agent-config/skills?projectId=p-par".to_string()).await;
+    assert_eq!(st, StatusCode::OK, "{skills_cfg}");
+    let approve_slugs = [
+        "p-claude-skill",
+        "p-agents-skill",
+        "p-af-skill",
+        "override-skill",
+        "prec-user-vs-af",
+    ];
+    let approvals: Vec<Value> = skills_cfg["projectTrust"]["candidates"]
+        .as_array()
+        .expect("candidates")
+        .iter()
+        .filter(|c| {
+            c["approval"]["slug"]
+                .as_str()
+                .is_some_and(|s| approve_slugs.contains(&s))
+        })
+        .map(|c| c["approval"].clone())
+        .collect();
+    assert_eq!(
+        approvals.len(),
+        approve_slugs.len(),
+        "candidates={:?}",
+        skills_cfg["projectTrust"]["candidates"]
+    );
+    let (st, patch_resp) = send_patch_json(
+        port,
+        "/api/settings",
+        serde_json::json!({
+            "projects": {
+                "p-par": {
+                    "approvedSkills": approvals,
+                    "approvedSkillsVersion": 0
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{patch_resp}");
+
     for provider in af_desk_server::providers::SupportedProvider::ALL {
         let id = provider.id();
         let desc = provider.descriptor();
@@ -2128,15 +2216,14 @@ async fn slash_commands_filter_by_provider_scan_user_dirs_and_reject_symlinks() 
                 desc.skills.reads_user_skill_dir(".gemini/config/skills"),
                 "url={url}"
             );
-            assert_eq!(
-                find(arr, "p-agents-skill").is_some(),
-                desc.skills.project_dir == Some(".agents/skills"),
-                "url={url}"
-            );
+            for slug in ["p-agents-skill", "p-claude-skill"] {
+                let entry = find(arr, slug).unwrap_or_else(|| panic!("missing {slug} in {url}"));
+                assert!(entry.get("provider").is_none(), "url={url}");
+            }
             if desc.skills.reads_user_skill_dir(".claude/skills") {
                 assert_eq!(
                     find(arr, "override-skill").expect("override")["description"],
-                    "project desc",
+                    "user desc",
                     "url={url}"
                 );
                 assert_eq!(
@@ -2189,7 +2276,7 @@ async fn slash_commands_filter_by_provider_scan_user_dirs_and_reject_symlinks() 
             let (st, body) = fetch(url.clone()).await;
             assert_eq!(st, StatusCode::OK, "url={url}");
             let arr = body.as_array().expect("array");
-            assert!(find(arr, "sub-shared-skill").is_some(), "url={url}");
+            assert!(find(arr, "sub-shared-skill").is_none(), "url={url}");
             assert!(find(arr, "root-shared-skill").is_none(), "url={url}");
             assert_eq!(
                 find(arr, "sub-check").is_some(),

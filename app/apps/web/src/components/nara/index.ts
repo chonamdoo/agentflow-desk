@@ -1,3 +1,20 @@
+export {
+  type ApprovalWarningReason,
+  type AttentionToastNotifyOffer,
+  buildApprovalWarningReasons,
+  type ConfirmModalItem,
+  NaraApprovalWarningSlot,
+  type NaraApprovalWarningSlotProps,
+  NaraAttentionToastSlot,
+  type NaraAttentionToastSlotProps,
+  NaraConfirmModalSlot,
+  type NaraConfirmModalSlotProps,
+  NaraPmTaskRowSlot,
+  type NaraPmTaskRowSlotProps,
+  NaraThreadScheduleRowSlot,
+  type NaraThreadScheduleRowSlotProps,
+  type PmTaskRowStatusTone,
+} from "./closed-slots";
 export { CompactionStatusBar, type CompactionStatusBarProps } from "./compaction-status-bar";
 export { NARA_DOCK_WIDTH, NaraDock, type NaraDockState } from "./dock-panel";
 export {

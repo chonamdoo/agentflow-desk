@@ -82,7 +82,7 @@ function Working({
         stage={derived.stage}
         status={waitLabel ? "waiting" : undefined}
         statusText={waitLabel ?? undefined}
-        progressLabel={waitLabel ? null : progressLabel}
+        progressLabel={progressLabel}
         startedAt={timing?.startedAtMs ?? turn.startedAt}
         lastActivityAt={Math.max(Date.parse(derived.lastActivityAt), heardAt ?? 0)}
         steps={waitLabel ? [] : derived.steps}

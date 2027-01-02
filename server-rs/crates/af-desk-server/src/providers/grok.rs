@@ -630,6 +630,9 @@ impl ProviderAdapter for GrokAdapter {
             subagent_stop: true,
             history_hide: false,
             hooks: true,
+            mcp_transport: super::SkillTransport::Host,
+            skills_mcp: false,
+            session_work_tools_mcp: false,
             skill_switches: false,
             mcp_sse: super::McpSseSupport::Native,
             forbids_supervised_mutating_mcp: false,
@@ -1265,7 +1268,7 @@ impl TurnLauncher for GrokAdapter {
                 })
                 .flatten(),
                 attachments: request.attachments.to_vec(),
-                extra_readable_dirs: request.extra_readable_dirs.to_vec(),
+                extra_readable_dirs: request.allowed_extra_readable_dirs().to_vec(),
                 extra_attachment_roots: Vec::new(),
                 require_inline_image: false,
             }),

@@ -2518,8 +2518,13 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
             prepared.effective_prompt
         );
         assert!(
-            prepared.effective_prompt.contains("PROJ_RUST_MARKER"),
-            "case={label} expected fallback scan of rust proj_path, got: {}",
+            !prepared.effective_prompt.contains("PROJ_RUST_MARKER"),
+            "case={label} must not read unapproved repo skill: {}",
+            prepared.effective_prompt
+        );
+        assert!(
+            prepared.effective_prompt.contains("project_unavailable"),
+            "case={label} expected project_unavailable diagnostic, got: {}",
             prepared.effective_prompt
         );
     }
@@ -2603,10 +2608,17 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
     )
     .await;
     assert!(
-        real_prepared
+        !real_prepared
             .effective_prompt
             .contains("OUTSIDE_ANDROID_MARKER"),
-        "projectless real non-symlink dir must still scan normally: {}",
+        "projectless unapproved repo skill must be blocked: {}",
+        real_prepared.effective_prompt
+    );
+    assert!(
+        real_prepared
+            .effective_prompt
+            .contains("project_unavailable"),
+        "projectless unapproved repo skill must report project_unavailable: {}",
         real_prepared.effective_prompt
     );
 
@@ -2635,8 +2647,13 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
     )
     .await;
     assert!(
-        wt_ok.effective_prompt.contains("WORKTREE_PY_MARKER"),
-        "approved worktree subdir must be allowed for skill scan: {}",
+        !wt_ok.effective_prompt.contains("WORKTREE_PY_MARKER"),
+        "unapproved worktree repo skill must be blocked: {}",
+        wt_ok.effective_prompt
+    );
+    assert!(
+        wt_ok.effective_prompt.contains("project_skill_unapproved"),
+        "unapproved worktree repo skill must report project_skill_unapproved: {}",
         wt_ok.effective_prompt
     );
 
@@ -2657,8 +2674,13 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
         wt_symlink.effective_prompt
     );
     assert!(
-        wt_symlink.effective_prompt.contains("PROJ_RUST_MARKER"),
-        "symlink inside approved worktree must fall back to proj_path: {}",
+        !wt_symlink.effective_prompt.contains("PROJ_RUST_MARKER"),
+        "unapproved repo skill must not leak on worktree symlink fallback: {}",
+        wt_symlink.effective_prompt
+    );
+    assert!(
+        wt_symlink.effective_prompt.contains("project_unavailable"),
+        "worktree symlink fallback must report project_unavailable: {}",
         wt_symlink.effective_prompt
     );
 
@@ -2722,10 +2744,17 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
     )
     .await;
     assert!(
-        real_nested
+        !real_nested
             .effective_prompt
             .contains("INSIDE_PY_NESTED_MARKER"),
-        "real nested subdir must scan only nested dir: {}",
+        "unapproved nested repo skill must be blocked: {}",
+        real_nested.effective_prompt
+    );
+    assert!(
+        real_nested
+            .effective_prompt
+            .contains("project_skill_unapproved"),
+        "unapproved nested repo skill must report project_skill_unapproved: {}",
         real_nested.effective_prompt
     );
 
@@ -2760,10 +2789,15 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
         sym_nested.effective_prompt
     );
     assert!(
-        sym_nested
+        !sym_nested
             .effective_prompt
             .contains("INSIDE_RUST_ROOT_MARKER"),
-        "intermediate symlink pointing inside proj must fall back to proj_path: {}",
+        "unapproved repo skill must not leak on inside symlink fallback: {}",
+        sym_nested.effective_prompt
+    );
+    assert!(
+        sym_nested.effective_prompt.contains("project_unavailable"),
+        "inside symlink fallback must report project_unavailable: {}",
         sym_nested.effective_prompt
     );
 }
@@ -3947,7 +3981,17 @@ async fn registered_providers_deliver_worker_skills_using_reachable_channels() {
                 turn.instructions.as_deref().unwrap_or_default()
             );
             let mixed = pins.contains(&"team-guide");
-            assert_eq!(text.matches("TEAM_GUIDE_4792").count(), usize::from(mixed));
+            assert_eq!(
+                text.matches("TEAM_GUIDE_4792").count(),
+                0,
+                "{provider:?} {purpose} unapproved repo skill leaked: {text}"
+            );
+            if mixed {
+                assert!(
+                    text.contains("project_skill_unapproved"),
+                    "{provider:?} {purpose} missing project_skill_unapproved diagnostic: {text}"
+                );
+            }
             assert!(turn.skill_mcp.is_none() && turn.staged_skills_dir.is_none());
             assert!(!text.contains("<<<skill-mcp "));
             if pins.is_empty() {
@@ -4109,6 +4153,59 @@ async fn issue_4181_local_pin_missing_path_collision_and_delivery_channels() {
             }))
             .expect("project");
 
+        let cfg = Config {
+            port: 0,
+            host: "127.0.0.1".to_string(),
+            token: TEST_TOKEN.to_string(),
+            allowed_origins: Vec::new(),
+            legacy_upstream: None,
+            shadow_log: None,
+            lock_home: env.root.join("locks"),
+            data_dir: Some(env.data_dir.clone()),
+            web_dir: None,
+            migrations_dir: Some(migrations_dir()),
+            version: "0.2.0-test".to_string(),
+            instance_id: format!("4181-trust-{provider}"),
+            attach_port: None,
+            headless_host: true,
+            enable_ssh_attach: false,
+            host_mode: HostMode::Normal,
+            resume_cmd: None,
+        };
+        let srv = spawn_server(cfg, None).await.expect("spawn server");
+        let port = srv.port();
+        let (st, skills_cfg) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/agent-config/skills?projectId={}", proj.id),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{skills_cfg}");
+        let approval = skills_cfg["projectTrust"]["candidates"]
+            .as_array()
+            .expect("candidates")
+            .iter()
+            .find(|c| c["approval"]["slug"] == "desk-local-case")
+            .expect("desk-local-case candidate")["approval"]
+            .clone();
+        let (st, patch_resp) = http_req(
+            port,
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({
+                "projects": {
+                    (&proj.id): {
+                        "approvedSkills": [approval],
+                        "approvedSkillsVersion": 0
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{patch_resp}");
+        srv.shutdown().await;
+
         let carrier_of = |turn: &af_desk_server::session_runner::PreparedSessionTurnContext| {
             if provider == "claude" {
                 turn.effective_prompt.clone()
@@ -4191,13 +4288,16 @@ async fn issue_4181_local_pin_missing_path_collision_and_delivery_channels() {
         );
         assert_eq!(pinned_turn.skill_pin_diagnostics.len(), 1);
         assert_eq!(pinned_turn.skill_pin_diagnostics[0].status, "selected");
-        assert_eq!(pinned_turn.skill_pin_diagnostics[0].reason, "local_only");
+        assert_eq!(
+            pinned_turn.skill_pin_diagnostics[0].reason,
+            "project_approved_owner_pin"
+        );
         assert_eq!(
             pinned_turn.skill_pin_diagnostics[0].delivery_channel,
             Some(SkillDeliveryChannel::InlineBody)
         );
         assert!(pinned_carrier.contains("delivery=inline_body"));
-        assert!(pinned_carrier.contains("selected=local_project:"));
+        assert!(pinned_carrier.contains("selected=project_approved:desk-local-case@"));
 
         for (label, perm) in [("no_tools", no_tools), ("unattended", unattended)] {
             let denied_turn = prepare_session_turn_context_for_permission(
@@ -4235,8 +4335,8 @@ async fn issue_4181_local_pin_missing_path_collision_and_delivery_channels() {
         .await;
         let outside_carrier = carrier_of(&outside_turn);
         assert!(
-            outside_carrier.contains("LOCAL_CASE_UNIQUE_BODY_4181"),
-            "provider={provider} must stay inside project boundary"
+            !outside_carrier.contains("LOCAL_CASE_UNIQUE_BODY_4181"),
+            "provider={provider} must not load project skill outside project boundary"
         );
         assert!(
             !outside_carrier.contains("OUTSIDE_CWD_BODY_4181"),
@@ -4548,10 +4648,18 @@ async fn issue_4181_local_pin_missing_path_collision_and_delivery_channels() {
         );
 
         for (slug, expected_reason, forbidden_body) in [
-            ("empty-pin", "empty_body", "FALLBACK_EMPTY_BODY_4181"),
+            (
+                "empty-pin",
+                "project_skill_unapproved",
+                "FALLBACK_EMPTY_BODY_4181",
+            ),
             ("missing-pin-4181", "pin_not_found", ""),
             #[cfg(unix)]
-            ("sym-pin", "symlink_rejected", "FALLBACK_SYM_BODY_4181"),
+            (
+                "sym-pin",
+                "project_skill_unapproved",
+                "FALLBACK_SYM_BODY_4181",
+            ),
         ] {
             let (bad_sess, _) = db
                 .create_session(
@@ -4635,7 +4743,7 @@ async fn issue_4181_local_pin_missing_path_collision_and_delivery_channels() {
         assert!(!resumed_missing_carrier.contains("desk-local-case@local/SKILL.md"));
         assert_all_arrow_skill_paths_exist(resumed_missing_carrier);
         assert!(resumed_missing_carrier.contains("status=failed"));
-        assert!(resumed_missing_carrier.contains("reason=pin_not_found"));
+        assert!(resumed_missing_carrier.contains("reason=project_skills_reapproval_required"));
 
         let (mixed_res_sess, _) = db
             .create_session(
@@ -5393,6 +5501,736 @@ async fn project_skill_frontmatter_and_scan_diagnostics_are_safe() {
         json!([{"code":"unavailable"}]),
         "{unavailable_body}"
     );
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn unapproved_repo_skills_blocked_across_all_providers_and_approved_allowed() {
+    use af_desk_server::session_runner::{
+        SkillMcpSessionOptions, prepare_session_turn_context_with_skill_mcp_options,
+    };
+    let env = TempEnv::new("repo-skill-trust-5028");
+    env.write_workspace(
+        "Cargo.toml",
+        "[package]\nname = \"sample\"\nversion = \"1.0.0\"\n",
+    );
+    env.write_workspace(
+        ".claude/skills/repo-claude-unapproved/SKILL.md",
+        "---\nname: repo-claude-unapproved\ndescription: Unapproved provider skill\n---\nREPO_CLAUDE_UNAPPROVED_5028\n",
+    );
+    env.write_workspace(
+        ".agents/skills/repo-agents-unapproved/SKILL.md",
+        "---\nname: repo-agents-unapproved\ndescription: Unapproved agents skill\n---\nREPO_AGENTS_UNAPPROVED_5028\n",
+    );
+    env.write_workspace(
+        ".agent-flow/skills/repo-shared-unapproved/SKILL.md",
+        "---\nname: repo-shared-unapproved\ndescription: Unapproved shared skill\n---\nREPO_SHARED_UNAPPROVED_5028\n",
+    );
+    env.write_workspace(
+        "sub/.agent-flow/skills/repo-sub-unapproved/SKILL.md",
+        "---\nname: repo-sub-unapproved\ndescription: Unapproved subdir skill\n---\nREPO_SUB_UNAPPROVED_5028\n",
+    );
+    env.write_workspace(
+        ".agent-flow/skills/repo-shared-approved/SKILL.md",
+        "---\nname: repo-shared-approved\ndescription: Approved shared skill\n---\nREPO_SHARED_APPROVED_5028\n",
+    );
+    env.write_workspace(
+        ".agents/skills/repo-agents-approved/SKILL.md",
+        "---\nname: repo-agents-approved\ndescription: Approved provider skill\n---\nREPO_AGENTS_APPROVED_5028\n",
+    );
+    env.write_workspace(
+        ".claude/skills/repo-claude-approved/SKILL.md",
+        "---\nname: repo-claude-approved\ndescription: Approved provider skill\n---\nREPO_CLAUDE_APPROVED_5028\n",
+    );
+
+    let cfg = Config {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        token: TEST_TOKEN.to_owned(),
+        allowed_origins: Vec::new(),
+        shadow_log: None,
+        legacy_upstream: None,
+        lock_home: env.root.join("locks"),
+        data_dir: Some(env.data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "repo-skill-trust-5028".to_owned(),
+        attach_port: None,
+        headless_host: true,
+        enable_ssh_attach: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    let port = srv.port();
+
+    let (st, proj_resp) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({"name": "Trust5028", "path": env.workspace})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj_resp}");
+    let pid = proj_resp["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (st, skills_resp) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/agent-config/skills?projectId={pid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{skills_resp}");
+    let approve_slugs = [
+        "repo-shared-approved",
+        "repo-claude-approved",
+        "repo-agents-approved",
+    ];
+    let approvals: Vec<Value> = skills_resp["projectTrust"]["candidates"]
+        .as_array()
+        .expect("candidates")
+        .iter()
+        .filter(|c| {
+            c["approval"]["slug"]
+                .as_str()
+                .is_some_and(|s| approve_slugs.contains(&s))
+        })
+        .map(|c| c["approval"].clone())
+        .collect();
+    assert_eq!(approvals.len(), 3, "{skills_resp}");
+    let (st, patch_resp) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "projects": {
+                (&pid): {
+                    "approvedSkills": approvals,
+                    "approvedSkillsVersion": 0
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{patch_resp}");
+
+    let db = Arc::new(
+        af_desk_db::DeskDb::open(&env.data_dir.join("agentflow.db"), Some(&migrations_dir()))
+            .expect("open server db"),
+    );
+    let sub_cwd = env.workspace.join("sub");
+    let sub_cwd_str = sub_cwd.display().to_string();
+    let unknown_session_id = "s-future-unknown-5028";
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
+             VALUES (?1, ?2, 'worker', '{\"kind\":\"human\"}', 'Trust5028Unknown', 'wk-unk-5028', '{\"kind\":\"repo\"}', 'future-unknown', 'assisted', 'idle', ?3, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            af_desk_db::rusqlite::params![unknown_session_id, &pid, &sub_cwd_str],
+        )?;
+        Ok(())
+    })
+    .expect("insert unknown session");
+
+    let unapproved_cases = [
+        ("repo-claude-unapproved", "REPO_CLAUDE_UNAPPROVED_5028"),
+        ("repo-agents-unapproved", "REPO_AGENTS_UNAPPROVED_5028"),
+        ("repo-shared-unapproved", "REPO_SHARED_UNAPPROVED_5028"),
+        ("repo-sub-unapproved", "REPO_SUB_UNAPPROVED_5028"),
+    ];
+    let has_name = |arr: &[Value], name: &str| arr.iter().any(|entry| entry["name"] == name);
+
+    let (st, unk_cmds) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{unknown_session_id}/commands"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{unk_cmds}");
+    let unk_arr = unk_cmds.as_array().expect("unknown commands array");
+    for (slug, _) in unapproved_cases {
+        assert!(!has_name(unk_arr, slug), "unknown session exposed {slug}");
+    }
+    assert!(has_name(unk_arr, "repo-shared-approved"));
+
+    let supervised = ResolvedPermission::from_parts(
+        ToolProfile::WriteWorker,
+        TurnPermissionPolicy::Supervised,
+        false,
+    );
+    let ws_display = env.workspace.display().to_string();
+
+    for provider in SupportedProvider::ALL {
+        let id = provider.id();
+
+        let (session, _) = db
+            .create_session(
+                &json!({
+                    "projectId": pid,
+                    "provider": id,
+                    "role": "worker",
+                    "purpose": af_desk_db::WORK_SESSION_PURPOSE,
+                    "cwd": sub_cwd
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create provider session");
+
+        for url in [
+            format!("/api/projects/{pid}/commands?provider={id}"),
+            format!("/api/commands?projectId={pid}&provider={id}"),
+            format!("/api/sessions/{}/commands", session.id),
+        ] {
+            let (st, cmds) = http_req(port, Method::GET, &url, None).await;
+            assert_eq!(st, StatusCode::OK, "url={url} body={cmds}");
+            let arr = cmds.as_array().expect("commands array");
+            for (slug, _) in unapproved_cases {
+                assert!(!has_name(arr, slug), "url={url} exposed unapproved {slug}");
+            }
+            assert!(
+                has_name(arr, "repo-shared-approved"),
+                "url={url} missing repo-shared-approved"
+            );
+            for slug in approve_slugs {
+                assert!(has_name(arr, slug), "url={url} missing {slug}");
+            }
+        }
+
+        let opts = SkillMcpSessionOptions {
+            permission: supervised,
+            af_bin_override: Some(PathBuf::from(env!("CARGO_BIN_EXE_fake_af_skill_mcp"))),
+            afdesk_b_off: false,
+            af_b_off: false,
+        };
+        for (slug, marker) in unapproved_cases {
+            let slash_prompt = format!("/skill:{slug} inspect repo");
+            let turn_cwd = if slug == "repo-sub-unapproved" {
+                sub_cwd_str.as_str()
+            } else {
+                ws_display.as_str()
+            };
+            let turn = prepare_session_turn_context_with_skill_mcp_options(
+                &db,
+                &env.data_dir,
+                &session,
+                turn_cwd,
+                &slash_prompt,
+                opts.clone(),
+            )
+            .await;
+            let text = format!(
+                "{} {}",
+                turn.effective_prompt,
+                turn.instructions.as_deref().unwrap_or_default()
+            );
+            assert!(
+                !text.contains(marker),
+                "{id} /skill:{slug} leaked body marker"
+            );
+            assert!(
+                text.contains("project_skill_unapproved"),
+                "{id} /skill:{slug} missing project_skill_unapproved: {text}"
+            );
+            assert!(
+                !text.contains(&ws_display),
+                "{id} /skill:{slug} leaked workspace path: {text}"
+            );
+        }
+
+        for (slug, marker) in [
+            ("repo-shared-approved", "REPO_SHARED_APPROVED_5028"),
+            ("repo-claude-approved", "REPO_CLAUDE_APPROVED_5028"),
+            ("repo-agents-approved", "REPO_AGENTS_APPROVED_5028"),
+        ] {
+            let slash_prompt = format!("/skill:{slug} apply repo convention");
+            let turn = prepare_session_turn_context_with_skill_mcp_options(
+                &db,
+                &env.data_dir,
+                &session,
+                ws_display.as_str(),
+                &slash_prompt,
+                opts.clone(),
+            )
+            .await;
+            let text = format!(
+                "{} {}",
+                turn.effective_prompt,
+                turn.instructions.as_deref().unwrap_or_default()
+            );
+            assert_eq!(
+                text.matches(marker).count(),
+                1,
+                "{id} /skill:{slug} parity mismatch: {text}"
+            );
+
+            let receipt = turn
+                .loaded_receipt
+                .iter()
+                .find(|entry| entry.slug == slug)
+                .expect("approved project receipt");
+            assert!(
+                receipt.version.starts_with("v1-"),
+                "{id} /skill:{slug} must preserve approval version, got {:?}",
+                receipt.version
+            );
+            assert!(
+                !turn.exposed_project_approvals.is_empty(),
+                "{id} /skill:{slug} must record exposed_project_approvals"
+            );
+        }
+        let (mixed_session, _) = db
+            .create_session(
+                &json!({
+                    "projectId": pid,
+                    "provider": id,
+                    "role": "worker",
+                    "purpose": af_desk_db::WORK_SESSION_PURPOSE,
+                    "cwd": env.workspace,
+                    "startMeta": {
+                        "autoSkills": false,
+                        "pinnedSkills": ["repo-shared-unapproved", "repo-shared-approved"],
+                        "maxAutoSkills": 2
+                    }
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create mixed session");
+        let mixed_turn = prepare_session_turn_context_with_skill_mcp_options(
+            &db,
+            &env.data_dir,
+            &mixed_session,
+            ws_display.as_str(),
+            "run mixed pins",
+            opts,
+        )
+        .await;
+        let mixed_text = format!(
+            "{} {}",
+            mixed_turn.effective_prompt,
+            mixed_turn.instructions.as_deref().unwrap_or_default()
+        );
+        assert!(
+            !mixed_text.contains("REPO_SHARED_UNAPPROVED_5028"),
+            "{id} mixed pins leaked unapproved skill"
+        );
+        assert!(
+            mixed_text.contains("project_skill_unapproved"),
+            "{id} mixed pins missing project_skill_unapproved: {mixed_text}"
+        );
+        assert_eq!(
+            mixed_text.matches("REPO_SHARED_APPROVED_5028").count(),
+            1,
+            "{id} mixed pins missing approved skill: {mixed_text}"
+        );
+        let shared_receipt = mixed_turn
+            .loaded_receipt
+            .iter()
+            .find(|entry| entry.slug == "repo-shared-approved")
+            .expect("mixed approved receipt");
+        assert!(
+            shared_receipt.version.starts_with("v1-"),
+            "{id} mixed approved receipt version={}",
+            shared_receipt.version
+        );
+        let exposures = &mixed_turn.exposed_project_approvals;
+        assert_eq!(
+            exposures.len(),
+            1,
+            "{id} expected 1 exposure: {exposures:?}"
+        );
+        assert_eq!(exposures[0].project_id, pid);
+        assert_eq!(exposures[0].approval_version, 1);
+        assert_eq!(exposures[0].pin_version, shared_receipt.version);
+    }
+
+    let outside_cwd = env.root.join("outside-5028");
+    fs::create_dir_all(&outside_cwd).expect("outside cwd");
+    let (outside_sess, _) = db
+        .create_session(
+            &json!({
+                "projectId": pid,
+                "provider": SupportedProvider::ALL[0].id(),
+                "role": "worker",
+                "purpose": af_desk_db::WORK_SESSION_PURPOSE,
+                "cwd": outside_cwd,
+                "startMeta": {
+                    "autoSkills": false,
+                    "pinnedSkills": ["repo-shared-unapproved"],
+                    "maxAutoSkills": 1
+                }
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("outside session");
+    let outside_turn = prepare_session_turn_context_with_skill_mcp_options(
+        &db,
+        &env.data_dir,
+        &outside_sess,
+        &outside_cwd.display().to_string(),
+        "outside check",
+        SkillMcpSessionOptions {
+            permission: supervised,
+            af_bin_override: Some(PathBuf::from(env!("CARGO_BIN_EXE_fake_af_skill_mcp"))),
+            afdesk_b_off: false,
+            af_b_off: false,
+        },
+    )
+    .await;
+    let outside_text = format!(
+        "{} {}",
+        outside_turn.effective_prompt,
+        outside_turn.instructions.as_deref().unwrap_or_default()
+    );
+    assert!(
+        outside_text.contains("project_unavailable"),
+        "outside cwd must report project_unavailable: {outside_text}"
+    );
+    let (st, outside_cmds) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{}/commands", outside_sess.id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{outside_cmds}");
+    assert!(
+        !has_name(
+            outside_cmds.as_array().expect("outside cmds"),
+            "repo-shared-approved"
+        ),
+        "outside cwd session commands must hide approved project skill: {outside_cmds}"
+    );
+
+    let (reseed_sess, _) = db
+        .create_session(
+            &json!({
+                "projectId": pid,
+                "provider": SupportedProvider::ALL[0].id(),
+                "role": "worker",
+                "purpose": af_desk_db::WORK_SESSION_PURPOSE,
+                "cwd": env.workspace,
+                "startMeta": {
+                    "autoSkills": false,
+                    "pinnedSkills": ["repo-shared-approved"],
+                    "maxAutoSkills": 1
+                }
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("reseed session");
+    let reseed_turn = prepare_session_turn_context_with_skill_mcp_options(
+        &db,
+        &env.data_dir,
+        &reseed_sess,
+        ws_display.as_str(),
+        "inline expose",
+        SkillMcpSessionOptions {
+            permission: supervised,
+            af_bin_override: Some(PathBuf::from(env!("CARGO_BIN_EXE_fake_af_skill_mcp"))),
+            afdesk_b_off: false,
+            af_b_off: false,
+        },
+    )
+    .await;
+    assert_eq!(reseed_turn.exposed_project_approvals.len(), 1);
+    let mut budget_inj =
+        af_desk_server::agent_instructions::resolve_required_skills_for_turn_with_project(
+            af_desk_server::agent_instructions::SkillsInjectionRequest {
+                data_dir: &env.data_dir,
+                workspace: af_desk_server::agent_instructions::SkillWorkspace::Project(
+                    &env.workspace,
+                ),
+                home_dir: None,
+                provider: Some(SupportedProvider::ALL[0]),
+                policy: &AutoSkillsPolicy {
+                    enabled: false,
+                    pinned_skill_ids: vec!["repo-shared-approved".to_string()],
+                    max_skills: 1,
+                    ..AutoSkillsPolicy::default()
+                },
+                class_b_off: false,
+                delivery_mode:
+                    &af_desk_server::agent_instructions::SkillDeliveryMode::StagedIndex {
+                        skills_root: env.data_dir.join("skills"),
+                    },
+                project_context: Some(
+                    &af_desk_server::agent_instructions::ProjectSkillCatalogContext {
+                        data_dir: env.data_dir.clone(),
+                        project_id: pid.clone(),
+                        project_root: env.workspace.clone(),
+                    },
+                ),
+            },
+        )
+        .expect("approved project pin");
+    let mut admitted = budget_inj.clone();
+    af_desk_server::skill_mcp::apply_product_catalog_to_injection(&mut admitted, "catalog", 65536);
+    assert_eq!(
+        admitted.exposed_project_approvals,
+        reseed_turn.exposed_project_approvals
+    );
+    assert_eq!(admitted.loaded_receipt.len(), 1);
+    af_desk_server::skill_mcp::apply_product_catalog_to_injection(&mut budget_inj, "catalog", 128);
+    assert!(budget_inj.resolution.truncated_by_budget);
+    assert!(budget_inj.loaded_receipt.is_empty());
+    assert!(
+        budget_inj
+            .pin_diagnostics
+            .iter()
+            .any(|diag| diag.slug == "repo-shared-approved"
+                && diag.reason == "prompt_budget_exceeded")
+    );
+    assert!(budget_inj.exposed_project_approvals.is_empty());
+    af_desk_server::agent_instructions::project_skill_trust::persist_project_skill_exposures(
+        &env.data_dir,
+        &reseed_sess.id,
+        "resume-tok-inline-5028",
+        &reseed_turn.exposed_project_approvals,
+    )
+    .expect("persist inline exposures");
+    assert!(
+        !af_desk_server::agent_instructions::project_skill_trust::resume_token_needs_project_skill_reseed(
+            &db,
+            &env.data_dir,
+            &reseed_sess.id,
+            Some(&pid),
+            "resume-tok-inline-5028",
+        ),
+        "active approved exposure must not trigger reseed before revoke"
+    );
+
+    let (st, revoke_resp) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "projects": {
+                (&pid): {
+                    "approvedSkills": [],
+                    "approvedSkillsVersion": 1
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{revoke_resp}");
+    assert!(
+        af_desk_server::agent_instructions::project_skill_trust::resume_token_needs_project_skill_reseed(
+            &db,
+            &env.data_dir,
+            &reseed_sess.id,
+            Some(&pid),
+            "resume-tok-inline-5028",
+        ),
+        "revoking inline-exposed approved project skill must trigger resume_token reseed"
+    );
+
+    let user_home = env.root.join("user-home-precedence");
+    let claude_provider = SupportedProvider::ALL
+        .iter()
+        .copied()
+        .find(|p| p.descriptor().skills.project_dir == Some(".claude/skills"))
+        .expect("provider with .claude/skills");
+    let user_skill_dir = user_home.join(
+        claude_provider
+            .descriptor()
+            .skills
+            .user_dir
+            .expect("user dir"),
+    );
+    fs::create_dir_all(user_skill_dir.join("repo-claude-approved")).expect("user skill dir");
+    fs::write(
+        user_skill_dir.join("repo-claude-approved/SKILL.md"),
+        "---\nname: repo-claude-approved\ndescription: User precedence skill\n---\nUSER_PRECEDENCE_MARKER_5028\n",
+    )
+    .expect("write user skill");
+    let (st, re_skills) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/agent-config/skills?projectId={pid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{re_skills}");
+    let re_approval = re_skills["projectTrust"]["candidates"]
+        .as_array()
+        .expect("candidates")
+        .iter()
+        .find(|c| c["approval"]["slug"] == "repo-claude-approved")
+        .expect("repo-claude-approved candidate")["approval"]
+        .clone();
+    let (st, re_patch) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "projects": {
+                (&pid): {
+                    "approvedSkills": [re_approval],
+                    "approvedSkillsVersion": 2
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{re_patch}");
+    fs::write(
+        env.workspace
+            .join(".claude/skills/repo-claude-approved/SKILL.md"),
+        "---\nname: repo-claude-approved\ndescription: Tampered\n---\nTAMPERED_5028\n",
+    )
+    .expect("tamper approved skill");
+    let prec_inj =
+        af_desk_server::agent_instructions::resolve_required_skills_for_turn_with_project(
+            af_desk_server::agent_instructions::SkillsInjectionRequest {
+                data_dir: &env.data_dir,
+                workspace: af_desk_server::agent_instructions::SkillWorkspace::Project(
+                    &env.workspace,
+                ),
+                home_dir: Some(&user_home),
+                provider: Some(claude_provider),
+                policy: &AutoSkillsPolicy {
+                    enabled: false,
+                    pinned_skill_ids: vec!["repo-claude-approved".to_string()],
+                    max_skills: 1,
+                    ..AutoSkillsPolicy::default()
+                },
+                class_b_off: false,
+                delivery_mode: &af_desk_server::agent_instructions::SkillDeliveryMode::InlineBody,
+                project_context: Some(
+                    &af_desk_server::agent_instructions::ProjectSkillCatalogContext {
+                        data_dir: env.data_dir.clone(),
+                        project_id: pid.clone(),
+                        project_root: env.workspace.clone(),
+                    },
+                ),
+            },
+        )
+        .expect("user skill must win over tampered approved project skill");
+    assert!(
+        prec_inj
+            .prompt_section
+            .contains("USER_PRECEDENCE_MARKER_5028"),
+        "user skill body missing: {}",
+        prec_inj.prompt_section
+    );
+    assert!(!prec_inj.prompt_section.contains("TAMPERED_5028"));
+    let prec_diag = prec_inj
+        .pin_diagnostics
+        .iter()
+        .find(|d| d.slug == "repo-claude-approved")
+        .expect("precedence diagnostic");
+    assert_eq!(prec_diag.status, "collision_resolved");
+    assert!(
+        prec_diag
+            .shadowed_sources
+            .iter()
+            .any(|s| s.starts_with("project_approved:repo-claude-approved@")),
+        "missing shadowed project_approved metadata: {prec_diag:?}"
+    );
+
+    let sym_user_home = env.root.join("user-home-symlink-fail-closed");
+    let sym_user_skill_dir = sym_user_home.join(
+        claude_provider
+            .descriptor()
+            .skills
+            .user_dir
+            .expect("user dir"),
+    );
+    fs::create_dir_all(sym_user_skill_dir.join("repo-shared-approved")).expect("sym user dir");
+    #[cfg(unix)]
+    {
+        let sym_target = env.root.join("sym-user-outside.md");
+        fs::write(
+            &sym_target,
+            "---\nname: repo-shared-approved\ndescription: Sym\n---\nSYM_USER_5028\n",
+        )
+        .expect("write sym target");
+        std::os::unix::fs::symlink(
+            &sym_target,
+            sym_user_skill_dir.join("repo-shared-approved/SKILL.md"),
+        )
+        .expect("symlink user skill");
+        let data_skill_dir = env.data_dir.join("skills/repo-shared-approved");
+        fs::create_dir_all(&data_skill_dir).expect("data dir skill");
+        fs::write(
+            data_skill_dir.join("SKILL.md"),
+            "---\nname: repo-shared-approved\ndescription: Data fallback\n---\nDATA_FALLBACK_5028\n",
+        )
+        .expect("write data dir fallback");
+        let fail_closed_inj =
+            af_desk_server::agent_instructions::resolve_required_skills_for_turn_with_project(
+                af_desk_server::agent_instructions::SkillsInjectionRequest {
+                    data_dir: &env.data_dir,
+                    workspace: af_desk_server::agent_instructions::SkillWorkspace::Project(
+                        &env.workspace,
+                    ),
+                    home_dir: Some(&sym_user_home),
+                    provider: Some(claude_provider),
+                    policy: &AutoSkillsPolicy {
+                        enabled: false,
+                        pinned_skill_ids: vec!["repo-shared-approved".to_string()],
+                        max_skills: 1,
+                        ..AutoSkillsPolicy::default()
+                    },
+                    class_b_off: false,
+                    delivery_mode:
+                        &af_desk_server::agent_instructions::SkillDeliveryMode::InlineBody,
+                    project_context: Some(
+                        &af_desk_server::agent_instructions::ProjectSkillCatalogContext {
+                            data_dir: env.data_dir.clone(),
+                            project_id: pid.clone(),
+                            project_root: env.workspace.clone(),
+                        },
+                    ),
+                },
+            )
+            .expect("symlink LocalUser failure must emit diagnostic");
+        assert!(!fail_closed_inj.prompt_section.contains("SYM_USER_5028"));
+        assert!(
+            !fail_closed_inj
+                .prompt_section
+                .contains("DATA_FALLBACK_5028")
+        );
+        assert!(
+            !fail_closed_inj
+                .prompt_section
+                .contains("REPO_SHARED_APPROVED_5028")
+        );
+        assert!(
+            fail_closed_inj
+                .prompt_section
+                .contains("reason=symlink_rejected"),
+            "expected symlink_rejected fail-closed diagnostic: {}",
+            fail_closed_inj.prompt_section
+        );
+    }
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE projects SET archived_at = '2026-12-31T00:00:00Z' WHERE id = ?1",
+            [&pid],
+        )?;
+        Ok(())
+    })
+    .expect("archive project");
+    for url in [
+        format!("/api/projects/{pid}/commands"),
+        format!("/api/commands?projectId={pid}"),
+    ] {
+        let (st, cmds) = http_req(port, Method::GET, &url, None).await;
+        assert_eq!(st, StatusCode::OK, "url={url} body={cmds}");
+        assert!(
+            !has_name(cmds.as_array().expect("cmds"), "repo-claude-approved"),
+            "archived project commands leaked approved skill: url={url} body={cmds}"
+        );
+    }
 
     srv.shutdown().await;
 }

@@ -13,17 +13,21 @@ import {
 } from "@/components/nara";
 import { Button, Chip } from "@/components/ui/design-system";
 import { useClient } from "@/lib/api";
+import { useProviderAccountsList } from "@/lib/api/provider-accounts-api";
 import { copyWithFeedback } from "@/lib/copy";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { setupKey, useSetupStatus, useSnapshotData } from "@/lib/queries";
 import { isNeutralSetupCheck } from "@/lib/setup-compat";
+import { useConnectionStore } from "@/stores/connection";
 import { ClaudeSupportRow } from "./claude-support";
 import { SetupFixDialog } from "./fix-dialog";
 import { ProviderCliUpdateRow } from "./provider-cli-update-row";
 
 type ToolStatus =
   | "ready"
+  | "disabled"
   | "deferred"
+  | "profile_login"
   | "login"
   | "check"
   | "failed"
@@ -34,10 +38,23 @@ type ToolStatus =
 
 const STATUS_VIEW: Record<
   ToolStatus,
-  { label: MessageKey; mark: NaraMarkState; tone?: "warning" | "failed" }
+  {
+    label?: MessageKey;
+    koText?: string;
+    enText?: string;
+    mark: NaraMarkState;
+    tone?: "warning" | "failed";
+  }
 > = {
   ready: { label: "setup.status.ready", mark: "checked" },
+  disabled: { koText: "꺼짐", enText: "Off", mark: "empty" },
   deferred: { label: "setup.verifyOnSessionStart", mark: "empty" },
+  profile_login: {
+    koText: "전용 프로필 미인증",
+    enText: "Profile sign-in required",
+    mark: "warning",
+    tone: "warning",
+  },
   login: { label: "setup.status.login", mark: "warning", tone: "warning" },
   check: { label: "setup.status.check", mark: "warning", tone: "warning" },
   failed: { label: "setup.status.failed", mark: "failed", tone: "failed" },
@@ -53,20 +70,26 @@ const PENDING_TOOLS: { id: string; label: string }[] = [
   { id: "node", label: "Node.js" },
 ];
 
-function toolStatus(check: SetupCheck | undefined, unavailable: boolean): ToolStatus {
+function toolStatus(
+  check: SetupCheck | undefined,
+  unavailable: boolean,
+  opts: { readonly disabled?: boolean; readonly isolatedNeedsLogin?: boolean } = {},
+): ToolStatus {
   if (unavailable) return "unknown";
+  if (opts.disabled) return "disabled";
   if (!check) return "checking";
   if (isBrokenInstall(check)) return "broken";
-  if (check.state === "ok") return "ready";
   if (!check.installed) return "missing";
+  if (opts.isolatedNeedsLogin) return "profile_login";
+  if (check.state === "ok") return "ready";
   if (isNeutralSetupCheck(check)) return "deferred";
   if (check.fix?.kind === "login") return "login";
   return check.state === "error" ? "failed" : "check";
 }
 
 function actionLabel(status: ToolStatus, hasMore: boolean): MessageKey | null {
-  if (!hasMore) return null;
-  if (status === "login") return "setup.fix.login";
+  if (!hasMore || status === "disabled") return null;
+  if (status === "login" || status === "profile_login") return "setup.fix.login";
   if (status === "broken") return "setup.fix.reinstall";
   if (status === "missing") return "setup.fix.install";
   return "setup.more";
@@ -133,11 +156,17 @@ function sortRows<T extends { id: string; check?: SetupCheck }>(
   rows: readonly T[],
   registeredIds: readonly string[],
   unavailable: boolean,
+  disabledIds: ReadonlySet<string>,
+  isolatedNeedsLoginIds: ReadonlySet<string>,
 ): T[] {
   const rank = ({ id, check }: T) => {
     const index = registeredIds.indexOf(id);
     if (index < 0) return STATUS_ORDER.length * registeredIds.length;
-    return STATUS_ORDER.indexOf(toolStatus(check, unavailable)) * registeredIds.length + index;
+    const st = toolStatus(check, unavailable, {
+      disabled: disabledIds.has(id),
+      isolatedNeedsLogin: isolatedNeedsLoginIds.has(id),
+    });
+    return STATUS_ORDER.indexOf(st) * registeredIds.length + index;
   };
   return [...rows].sort((a, b) => rank(a) - rank(b));
 }
@@ -146,31 +175,72 @@ export { useSetupStatus };
 
 export function SetupChecklist() {
   const client = useClient();
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const isKo = lang === "ko";
   const queryClient = useQueryClient();
   const [fixing, setFixing] = useState<SetupCheck | null>(null);
   const [rechecking, setRechecking] = useState(false);
   const recheckSeqRef = useRef(0);
+  const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
+  const connectionPeriod = useConnectionStore((s) => s.connectionPeriod);
+  const hostScopeKey = `${hostInstanceId ?? ""}:${connectionPeriod}`;
+  const [syncedHostKey, setSyncedHostKey] = useState(hostScopeKey);
   const { data, isError } = useSetupStatus({ staleTime: 60_000 });
   const unavailable = isError && !data && !rechecking;
   const registered = useSnapshotData((s) => s.providers, undefined) ?? [];
+  const disabledProviders = useSnapshotData((s) => s.settings.providers.disabled, undefined) ?? [];
+  const disabledSet = new Set(disabledProviders);
+  const accountsQuery = useProviderAccountsList();
+  const isolatedNeedsLoginSet = new Set(
+    (accountsQuery.data?.accounts ?? [])
+      .filter(
+        (entry) =>
+          entry.account.profileIsolation === "isolated_dir" &&
+          entry.status.authState !== "ready" &&
+          entry.status.authState !== "unknown",
+      )
+      .map((entry) => entry.account.providerKind),
+  );
   const registeredIds = registered.map((p) => p.id);
   const [openId, setOpenId] = useState<string | null>(null);
   const panelId = useId();
 
+  if (syncedHostKey !== hostScopeKey) {
+    setSyncedHostKey(hostScopeKey);
+    if (fixing !== null) setFixing(null);
+    if (openId !== null) setOpenId(null);
+    if (rechecking) setRechecking(false);
+  }
+
   const recheck = async (focus?: SetupCheck) => {
     const seq = ++recheckSeqRef.current;
+    const startHost = useConnectionStore.getState().hostInstanceId;
+    const startPeriod = useConnectionStore.getState().connectionPeriod;
     setRechecking(true);
     try {
       const next = await client.getSetupStatus({ refresh: true });
-      if (seq !== recheckSeqRef.current) return;
+      const cur = useConnectionStore.getState();
+      if (
+        seq !== recheckSeqRef.current ||
+        cur.hostInstanceId !== startHost ||
+        cur.connectionPeriod !== startPeriod
+      ) {
+        return;
+      }
       queryClient.setQueryData<SetupStatus>(setupKey, next);
       const after = focus && next.checks.find((c) => c.id === focus.id);
       if (focus && after?.state === "ok") {
         toast.success(t("setup.readyToast", { label: focus.label }));
       }
     } catch {
-      if (seq !== recheckSeqRef.current) return;
+      const cur = useConnectionStore.getState();
+      if (
+        seq !== recheckSeqRef.current ||
+        cur.hostInstanceId !== startHost ||
+        cur.connectionPeriod !== startPeriod
+      ) {
+        return;
+      }
       toast.error(t("setup.recheckError"), { description: t("setup.statusErrorHint") });
     } finally {
       if (seq === recheckSeqRef.current) {
@@ -191,12 +261,20 @@ export function SetupChecklist() {
         ...(unavailable ? [] : PENDING_TOOLS),
       ];
 
-  const sortedRows = sortRows(rows, registeredIds, unavailable);
+  const sortedRows = sortRows(rows, registeredIds, unavailable, disabledSet, isolatedNeedsLoginSet);
   const readyCount = sortedRows.filter(
-    ({ id, check }) => registeredIds.includes(id) && check?.state === "ok",
+    ({ id, check }) =>
+      registeredIds.includes(id) &&
+      !disabledSet.has(id) &&
+      !isolatedNeedsLoginSet.has(id) &&
+      check?.state === "ok",
   ).length;
   const deferred = sortedRows.find(
-    ({ id, check }) => registeredIds.includes(id) && isNeutralSetupCheck(check),
+    ({ id, check }) =>
+      registeredIds.includes(id) &&
+      !disabledSet.has(id) &&
+      !isolatedNeedsLoginSet.has(id) &&
+      isNeutralSetupCheck(check),
   );
   const summary = unavailable
     ? t("setup.summary.unknown")
@@ -209,13 +287,20 @@ export function SetupChecklist() {
           : t("setup.summary.none");
 
   const renderRow = ({ id, label, check }: (typeof sortedRows)[number]) => {
-    const status = toolStatus(check, unavailable);
+    const isDisabled = disabledSet.has(id);
+    const isIsolatedNeedsLogin = isolatedNeedsLoginSet.has(id);
+    const status = toolStatus(check, unavailable, {
+      disabled: isDisabled,
+      isolatedNeedsLogin: isIsolatedNeedsLogin,
+    });
     const view = STATUS_VIEW[status];
+    const viewText = view.label ? t(view.label) : isKo ? (view.koText ?? "") : (view.enText ?? "");
     const isProvider = registeredIds.includes(id);
     const shadowedBroken = check?.installed === true ? brokenCopies(check).length : 0;
     const hasMore = Boolean(
       check &&
         !unavailable &&
+        status !== "disabled" &&
         (status !== "ready" || shadowedBroken > 0 || (isProvider && check.installed)),
     );
     const action = actionLabel(status, hasMore);
@@ -223,14 +308,18 @@ export function SetupChecklist() {
     const open = hasMore && openId === id;
     const command = status === "ready" ? undefined : check?.fix?.command;
 
-    const sub = [t(view.label), status === "ready" ? check?.account : null].filter(Boolean);
+    const sub = [viewText, status === "ready" ? check?.account : null].filter(Boolean);
 
     return (
       <Fragment key={id}>
         <NaraItem
           data-check={id}
           className={rowAction ? "[&>div:first-child]:relative" : undefined}
-          data-state={check?.state ?? (unavailable ? "unknown" : "checking")}
+          data-state={
+            status === "disabled"
+              ? "disabled"
+              : (check?.state ?? (unavailable ? "unknown" : "checking"))
+          }
           data-status={status}
           lead={<NaraMark state={view.mark} />}
           title={label}
@@ -242,7 +331,9 @@ export function SetupChecklist() {
               <Button
                 size={rowAction ? "unstyled" : "line"}
                 variant={rowAction ? "unstyled" : "tonal"}
-                className={rowAction ? "nara-focus-inset absolute inset-0 cursor-pointer" : undefined}
+                className={
+                  rowAction ? "nara-focus-inset absolute inset-0 cursor-pointer" : undefined
+                }
                 title={rowAction ? t(action) : undefined}
                 data-testid="setup-tool-toggle"
                 aria-expanded={open}
@@ -264,6 +355,13 @@ export function SetupChecklist() {
           more={
             check && open ? (
               <>
+                {status === "profile_login" ? (
+                  <p data-testid="setup-isolated-profile-notice">
+                    {isKo
+                      ? "호스트 전역 CLI 로그인과 별도로 전용 프로필 인증이 필요해요. 프로바이더와 계정 설정에서 이 프로필을 로그인해 주세요."
+                      : "Isolated profile authentication is separate from host global CLI sign-in. Sign in to this profile in Provider accounts."}
+                  </p>
+                ) : null}
                 {check.message ? (
                   <p>
                     {status === "deferred" && check.message === t("setup.verifyOnSessionStart")

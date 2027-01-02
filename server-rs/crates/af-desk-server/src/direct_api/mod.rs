@@ -71,6 +71,7 @@ pub mod test_helpers {
             input_micro_usd_per_m: 1_000_000,
             cache_read_micro_usd_per_m: 100_000,
             cache_write_micro_usd_per_m: 1_200_000,
+            cache_write_micro_usd_per_m_by_ttl: None,
             output_micro_usd_per_m: 2_000_000,
             reasoning_micro_usd_per_m: 3_000_000,
         }
@@ -316,7 +317,7 @@ pub mod test_helpers {
             let account_id = "acc-direct-1".to_string();
             let model = match runtime {
                 DirectApiRuntime::AnthropicMessages => "claude-test-model".to_string(),
-                DirectApiRuntime::OpenaiResponses => "gpt-test-model".to_string(),
+                DirectApiRuntime::OpenaiResponses => "gpt-5".to_string(),
                 DirectApiRuntime::GoogleGenerateContent => "gemini-test-model".to_string(),
             };
             write_settings(&data_dir, &base_settings(runtime, &model, &account_id));

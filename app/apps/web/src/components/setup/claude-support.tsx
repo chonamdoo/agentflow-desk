@@ -7,7 +7,8 @@ import { Button } from "@/components/ui/design-system";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 
-const KEY = ["setup", "claude-sdk"] as const;
+export const CLAUDE_SDK_KEY = ["setup", "claude-sdk"] as const;
+const KEY = CLAUDE_SDK_KEY;
 
 export function useClaudeSdkStatus(enabled: boolean) {
   const client = useClient();

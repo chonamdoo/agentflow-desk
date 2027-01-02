@@ -735,15 +735,6 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
                 }}
                 testIdPrefix="new-session-materials"
               />
-              <NewSessionSkillPicker
-                key={`skills-${project.id}`}
-                projectId={project.id}
-                provider={resolved.provider?.id ?? null}
-                selectedSkills={draft.pinnedSkills ?? []}
-                disabled={blockKind !== null || start.sending || Boolean(start.conflict)}
-                onToggleSkill={(skillId) => togglePinnedSkill(projectId, skillId)}
-                onPruneBlockedSkills={(nextSkills) => setPinnedSkills(projectId, nextSkills)}
-              />
             </div>
             <div
               className="w-full min-w-0"
@@ -776,6 +767,17 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             />
           </div>
         )}
+        <div className="w-full px-3 sm:px-6">
+          <NewSessionSkillPicker
+            key={`skills-${project.id}`}
+            projectId={project.id}
+            provider={resolved.provider?.id ?? null}
+            selectedSkills={draft.pinnedSkills ?? []}
+            disabled={blockKind !== null || start.sending || Boolean(start.conflict)}
+            onToggleSkill={(skillId) => togglePinnedSkill(projectId, skillId)}
+            onPruneBlockedSkills={(nextSkills) => setPinnedSkills(projectId, nextSkills)}
+          />
+        </div>
         <Composer
           draftKey={newSessionDraftKey(projectId)}
           source={{

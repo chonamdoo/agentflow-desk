@@ -190,6 +190,7 @@ async fn direct_api_runtimes_close_at_capability_after_stop_and_provider_disable
         input_micro_usd_per_m: 1_000_000,
         cache_read_micro_usd_per_m: 100_000,
         cache_write_micro_usd_per_m: 1_000_000,
+        cache_write_micro_usd_per_m_by_ttl: None,
         output_micro_usd_per_m: 2_000_000,
         reasoning_micro_usd_per_m: 2_000_000,
     };

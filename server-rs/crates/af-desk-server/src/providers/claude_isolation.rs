@@ -762,8 +762,9 @@ pub fn validate_and_build_claude_session_isolation(
         canonical_attachments.push(canon_att);
     }
 
-    let mut canonical_extra_readable_dirs = Vec::with_capacity(request.extra_readable_dirs.len());
-    for extra_dir in request.extra_readable_dirs {
+    let extra_dirs = request.allowed_extra_readable_dirs();
+    let mut canonical_extra_readable_dirs = Vec::with_capacity(extra_dirs.len());
+    for extra_dir in extra_dirs {
         let (norm_dir, canon_dir) =
             validate_directory_path(extra_dir, "extra_readable_dir", synthetic_home.as_deref())?;
         check_lexical_escape(

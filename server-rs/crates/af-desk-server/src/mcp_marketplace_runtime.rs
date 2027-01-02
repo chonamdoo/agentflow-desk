@@ -6542,7 +6542,7 @@ pub async fn maybe_prepare_external_mcp_installs_with_class_b_off(
     if servers.is_empty() {
         return None;
     }
-    let claude_config_guard = match scope.provider.skill_transport() {
+    let claude_config_guard = match scope.provider.descriptor().capabilities.mcp_transport {
         crate::providers::SkillTransport::StdioConfig => {
             let mut servers_obj = Map::new();
             for srv in &servers {

@@ -1605,9 +1605,16 @@ async fn handle_agent_config(
             let data_dir = ctx.data_dir.to_path_buf();
             let trust = tokio::task::spawn_blocking(move || {
                 match af_desk_db::settings::try_read_persisted_settings_json(&data_dir) {
-                    Ok(settings) => crate::agent_instructions::project_skill_trust::catalog(
-                        &settings, &pid, &root,
-                    ),
+                    Ok(settings) => {
+                        let resolved_root =
+                            crate::session_runner::real_project_folder(&root.to_string_lossy())
+                                .unwrap_or(root);
+                        crate::agent_instructions::project_skill_trust::catalog(
+                            &settings,
+                            &pid,
+                            &resolved_root,
+                        )
+                    }
                     Err(_) => crate::agent_instructions::project_skill_trust::unavailable_catalog(),
                 }
             })

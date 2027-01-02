@@ -369,7 +369,7 @@ async fn maybe_prepare_fallback_todo_mcp_inner(
     .await
     .ok()?;
 
-    let claude_config_guard = match input.provider.skill_transport() {
+    let claude_config_guard = match input.provider.descriptor().capabilities.mcp_transport {
         SkillTransport::StdioConfig => {
             let tmp_dir = input.data_dir.join("tmp");
             match TempMcpConfigFile::create_with_prefix(

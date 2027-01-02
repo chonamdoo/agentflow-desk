@@ -213,3 +213,128 @@ fn a_waiting_continue_stays_closed_after_a_pause_an_archive_or_an_emergency_stop
             .expect_err(name);
     }
 }
+
+#[test]
+fn resume_atomic_completion_and_failure_survive_reopen() {
+    use af_desk_db::limit_resume::{LimitFailureAction, LimitFailurePlan};
+    use af_desk_db::write_sessions::{
+        CompactFocusDelivery, CompleteSessionTurnParams, FailSessionTurnWithLimitPlanParams,
+        FailedTurnResume, ResumeIdentity, ResumeUpdate, TurnTeamResults,
+    };
+
+    let dir = std::env::temp_dir().join(format!("af-resume-{}", af_desk_db::write::new_uuid()));
+    let path = dir.join("desk.db");
+    let open = || DeskDb::open(&path, Some(&migrations_dir())).unwrap();
+    for failed in [false, true] {
+        let db = open();
+        let (session, _) = db
+            .create_session(
+                &json!({"provider":"agy","cwd":"/tmp/ws"}),
+                UsageInitiatorKind::Unknown,
+            )
+            .unwrap();
+        let sid = &session.id;
+        let turn = send(&db, sid, "messages");
+        let tid = turn["turnId"].as_str().unwrap();
+        let thread = turn["threadId"].as_str().unwrap();
+        db.start_queued_session_turn(sid, thread, tid).unwrap();
+        let sql = |statement| {
+            db.with_conn(|conn| {
+                conn.execute_batch(statement)?;
+                Ok(())
+            })
+            .unwrap()
+        };
+        sql("CREATE TRIGGER reject_identity BEFORE INSERT ON desk_flags
+             WHEN NEW.key GLOB 'agy_session_identity:*'
+             BEGIN SELECT RAISE(ABORT, 'identity refused'); END;");
+        let finish = || {
+            let update = ResumeUpdate::Bind {
+                token: "new".into(),
+                account_id: Some("account".into()),
+                identity: Some(ResumeIdentity {
+                    subject: "subject".into(),
+                    organization: Some("org".into()),
+                    source: "acp_session",
+                }),
+                seen_turn_ids: if failed { vec![] } else { vec![tid.into()] },
+                floor_position: 0,
+            };
+            let focus = CompactFocusDelivery::NotDelivered;
+            if failed {
+                db.fail_session_turn_with_resume(
+                    FailSessionTurnWithLimitPlanParams {
+                        session_id: sid,
+                        thread_id: thread,
+                        turn_id: tid,
+                        error_code: "cli_error",
+                        error_message: "empty",
+                        file_evidence: None,
+                        limit: LimitFailurePlan {
+                            resets_at: None,
+                            action: LimitFailureAction::None,
+                        },
+                    },
+                    Some(FailedTurnResume {
+                        update,
+                        expected_provider: session.provider.clone(),
+                        expected_account_id: None,
+                        focus,
+                        pm_isolated: None,
+                    }),
+                )
+            } else {
+                db.complete_session_turn_with_human_check_and_pm_isolation(
+                    CompleteSessionTurnParams {
+                        session_id: sid,
+                        thread_id: thread,
+                        turn_id: tid,
+                        assistant_text: "done",
+                        resume_token: Some("new"),
+                        file_evidence: None,
+                        genui_blocks: vec![],
+                        expected_provider: Some(&session.provider),
+                        expected_account_id: Some(None),
+                    },
+                    focus,
+                    None,
+                    None,
+                    TurnTeamResults::Collected,
+                    Some(update),
+                )
+            }
+        };
+        assert!(
+            finish()
+                .unwrap_err()
+                .to_string()
+                .contains("identity refused")
+        );
+        assert_eq!(db.get_session(sid).unwrap().resume_token, None);
+        assert!(db.get_session_resume_anchor(sid).unwrap().is_none());
+        assert_eq!(db.get_session_resume_account_id(sid, "new").unwrap(), None);
+        assert_eq!(db.get_agy_session_identity(sid, "new").unwrap(), None);
+        sql("DROP TRIGGER reject_identity");
+        assert_eq!(finish().unwrap()["ok"], true);
+        drop(db);
+        let db = open();
+        assert_eq!(
+            db.get_session(sid).unwrap().resume_token.as_deref(),
+            Some("new")
+        );
+        assert_eq!(
+            db.get_session_resume_account_id(sid, "new").unwrap(),
+            Some(Some("account".into()))
+        );
+        assert_eq!(
+            db.get_agy_session_identity(sid, "new").unwrap(),
+            Some(("subject".into(), Some("org".into()), "acp_session".into()))
+        );
+        if !failed {
+            let anchor = db.get_session_resume_anchor(sid).unwrap().unwrap();
+            assert_eq!(anchor.resume_token, "new");
+            assert_eq!(anchor.seen_turn_ids, [tid]);
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

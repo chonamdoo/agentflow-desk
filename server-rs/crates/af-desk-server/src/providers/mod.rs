@@ -113,10 +113,16 @@ macro_rules! supported_providers {
                 }
             }
 
-            pub fn skill_transport(self) -> SkillTransport {
-                match self {
-                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::SKILL_TRANSPORT),+
+            pub const fn skill_transport(self) -> SkillTransport {
+                if self.supports_skills_mcp() {
+                    self.descriptor().capabilities.mcp_transport
+                } else {
+                    SkillTransport::Host
                 }
+            }
+
+            pub const fn supports_skills_mcp(self) -> bool {
+                self.descriptor().capabilities.supports_skills_mcp()
             }
 
             pub const fn teammate_approval_limit(self) -> Option<Duration> {
@@ -132,9 +138,7 @@ macro_rules! supported_providers {
             }
 
             pub const fn supports_session_work_tools_mcp(self) -> bool {
-                match self {
-                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::SUPPORTS_SESSION_WORK_TOOLS_MCP),+
-                }
+                self.descriptor().capabilities.session_work_tools_mcp
             }
 
             pub const fn supervised_shell_notice(self) -> Option<&'static str> {
@@ -1428,6 +1432,8 @@ impl ProviderDescriptor {
                     && !crate::mcp_schema_compat::is_class_b_disabled(),
                 history_hide: self.capabilities.history_hide,
                 hooks: self.capabilities.hooks,
+                skills_mcp: self.capabilities.supports_skills_mcp(),
+                session_work_tools_mcp: self.capabilities.session_work_tools_mcp,
                 skill_switches: self.capabilities.skill_switches,
                 mcp_sse: self.capabilities.mcp_sse.is_native(),
                 mcp_sse_installs: self
@@ -1871,6 +1877,9 @@ pub struct Capabilities {
     pub subagent_stop: bool,
     pub history_hide: bool,
     pub hooks: bool,
+    pub mcp_transport: SkillTransport,
+    pub skills_mcp: bool,
+    pub session_work_tools_mcp: bool,
     pub skill_switches: bool,
     pub mcp_sse: McpSseSupport,
     pub forbids_supervised_mutating_mcp: bool,
@@ -1879,6 +1888,10 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
+    pub const fn supports_skills_mcp(self) -> bool {
+        self.skills_mcp && !matches!(self.mcp_transport, SkillTransport::Host)
+    }
+
     pub const fn supports_display_text(&self, read_only: bool) -> bool {
         self.text_only_one_shot || (self.display_only_text.is_some() && read_only)
     }
@@ -2167,6 +2180,10 @@ pub struct ProviderCapabilitiesDto {
     pub subagent_stop: bool,
     pub history_hide: bool,
     pub hooks: bool,
+    #[serde(default)]
+    pub skills_mcp: bool,
+    #[serde(default)]
+    pub session_work_tools_mcp: bool,
     pub skill_switches: bool,
     #[serde(default)]
     pub mcp_sse: bool,
@@ -2524,10 +2541,8 @@ pub trait ProviderAdapter:
     PermissionMapping + TurnLauncher + SetupProbe + ModelDiscoverer + QuotaProbe
 {
     const QUESTION_MCP: Option<question_mcp::Channel> = None;
-    const SKILL_TRANSPORT: SkillTransport = SkillTransport::Host;
     const TEAMMATE_APPROVAL_LIMIT: Option<Duration> = None;
     const MCP_CALL_DEADLINE: McpCallDeadline = McpCallDeadline::Unverified;
-    const SUPPORTS_SESSION_WORK_TOOLS_MCP: bool = false;
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport;
     const SUPERVISED_SHELL_NOTICE: Option<&'static str> = None;
     const ACCOUNT_CAPABILITIES: ProviderAccountCapabilities =
@@ -4034,6 +4049,15 @@ pub struct TurnRequest<'a> {
     pub attachments: &'a [SavedChatAttachment],
     pub extra_readable_dirs: &'a [PathBuf],
     pub cwd: Option<&'a Path>,
+}
+
+impl TurnRequest<'_> {
+    fn allowed_extra_readable_dirs(&self) -> &[PathBuf] {
+        match self.permission.profile() {
+            ToolProfile::NoTools => &[],
+            ToolProfile::ReadOnlyExplorer | ToolProfile::WriteWorker => self.extra_readable_dirs,
+        }
+    }
 }
 
 /// Concrete arguments and environment overrides for spawning a provider child process.

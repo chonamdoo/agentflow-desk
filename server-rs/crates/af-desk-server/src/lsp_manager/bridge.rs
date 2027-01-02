@@ -160,7 +160,7 @@ pub async fn maybe_prepare_session_lsp_bridge_mcp(
         Uuid::new_v4().simple()
     );
     let url = format!("http://127.0.0.1:{port}{MCP_PATH}");
-    let claude_config_guard = match input.provider.skill_transport() {
+    let claude_config_guard = match input.provider.descriptor().capabilities.mcp_transport {
         SkillTransport::StdioConfig => {
             let tmp_dir = input.data_dir.join("tmp");
             TempMcpConfigFile::create_with_prefix(
@@ -174,7 +174,7 @@ pub async fn maybe_prepare_session_lsp_bridge_mcp(
         }
         SkillTransport::Host | SkillTransport::Stdio | SkillTransport::SandboxedStdio => None,
     };
-    if input.provider.skill_transport() == SkillTransport::StdioConfig
+    if input.provider.descriptor().capabilities.mcp_transport == SkillTransport::StdioConfig
         && claude_config_guard.is_none()
     {
         return None;

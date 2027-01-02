@@ -3987,7 +3987,9 @@ pub async fn start_pm_turn_mcp(
         }
     }
     .ok()?;
-    if provider.skill_transport() == crate::providers::SkillTransport::StdioConfig {
+    if provider.descriptor().capabilities.mcp_transport
+        == crate::providers::SkillTransport::StdioConfig
+    {
         let dir = crate::workspace_isolation::ensure_isolated_mcp_tmp_dir().ok()?;
         handle.write_claude_mcp_config(&dir).ok()?;
     }

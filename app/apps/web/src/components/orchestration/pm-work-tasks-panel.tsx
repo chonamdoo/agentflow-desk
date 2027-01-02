@@ -11,7 +11,7 @@ import { ChevronDown, ChevronRight, ListChecks, Pause, Play, RotateCcw, X } from
 import { useCallback, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { listQueryFailed, QueryErrorAlert } from "@/components/common/query-error-alert";
-import { NaraNote, type NaraNoteTone, NaraSheet } from "@/components/nara";
+import { NaraNote, type NaraNoteTone, NaraPmTaskRowSlot, NaraSheet } from "@/components/nara";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { useClient } from "@/lib/api";
@@ -996,36 +996,186 @@ export function WorkTaskEvidenceCard({
 
 function WorkTaskDetailBody({
   sessionId,
+  projectId,
   expectedTask,
   scopeMatches,
   connectionStale,
+  disabled,
+  busy,
   onOpenTask,
+  onPause,
+  onResume,
 }: {
   sessionId: string;
+  projectId: string;
   expectedTask: WorkTaskItem;
   scopeMatches: boolean;
   connectionStale: boolean;
+  disabled: boolean;
+  busy: boolean;
   onOpenTask: () => void;
+  onPause: () => void;
+  onResume: () => void;
 }) {
+  const meta = workTaskStatusMeta(expectedTask.status, expectedTask.reason);
+  const evidence = resolveWorkTaskEvidence(expectedTask);
+  const bucketMeta = RESULT_BUCKET_META[evidence.bucket];
+  const elapsed = formatWorkTaskElapsedKo(expectedTask.elapsedMs);
+  const isRetryFailed = meta.tone === "failed";
+  const limitStopped = isTeamLimitStopped(expectedTask.team);
+  const unobservedTodo = hasUnobservedField(expectedTask.unobserved, "todo");
+  const unobservedFiles = hasUnobservedField(expectedTask.unobserved, "changedFiles");
   const detailQuery = useQuery({
     queryKey: pmWorkTasksKeys.detail(sessionId, expectedTask.id),
     queryFn: ({ signal }) => fetchPmWorkTaskDetail(sessionId, expectedTask.id, signal),
     retry: false,
   });
 
+  const detailActions = (
+    <div
+      data-testid={`pm-work-task-detail-actions-${expectedTask.id}`}
+      className="flex flex-wrap items-center gap-1.5 border-b border-[var(--line,var(--border))] pb-2"
+    >
+      {limitStopped ? (
+        (() => {
+          const continueBlockedReason = !expectedTask.canResume
+            ? expectedTask.status === "needs_review"
+              ? "먼저 확인 요청에 답해야 이어 할 수 있어요"
+              : expectedTask.waitingFor.length > 0
+                ? "선행 작업이 끝난 뒤 이어 할 수 있어요"
+                : "지금은 이어 할 수 없는 상태예요"
+            : null;
+          return (
+            <>
+              <Button
+                type="button"
+                variant="default"
+                size="xs"
+                className="min-h-8 pointer-coarse:min-h-11"
+                data-testid={`pm-work-task-continue-${expectedTask.id}`}
+                disabled={disabled || !expectedTask.canResume}
+                title={continueBlockedReason ?? undefined}
+                onClick={onResume}
+              >
+                <Play className="size-3" aria-hidden="true" />
+                {busy ? "이어 하는 중…" : "이어 하기"}
+              </Button>
+              {continueBlockedReason ? (
+                <span
+                  data-testid={`pm-work-task-continue-reason-${expectedTask.id}`}
+                  className="text-[length:var(--t-3xs)] text-[var(--fg3,var(--muted-foreground))]"
+                >
+                  {continueBlockedReason}
+                </span>
+              ) : null}
+            </>
+          );
+        })()
+      ) : (
+        <>
+          <UnblockLink unblock={expectedTask.unblock} projectId={projectId} />
+          {expectedTask.canPause ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              className="min-h-8 pointer-coarse:min-h-11"
+              data-testid={`pm-work-task-pause-${expectedTask.id}`}
+              disabled={disabled}
+              onClick={onPause}
+            >
+              <Pause className="size-3" aria-hidden="true" />
+              {busy ? "멈추는 중…" : "멈추기"}
+            </Button>
+          ) : null}
+          {expectedTask.canResume ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              className="min-h-8 pointer-coarse:min-h-11"
+              data-testid={`pm-work-task-resume-${expectedTask.id}`}
+              disabled={disabled}
+              onClick={onResume}
+            >
+              {isRetryFailed ? (
+                <RotateCcw className="size-3" aria-hidden="true" />
+              ) : (
+                <Play className="size-3" aria-hidden="true" />
+              )}
+              {busy
+                ? isRetryFailed
+                  ? "다시 시도 중…"
+                  : "이어 가는 중…"
+                : isRetryFailed
+                  ? "다시 시도"
+                  : "이어 가기"}
+            </Button>
+          ) : null}
+        </>
+      )}
+    </div>
+  );
+
+  const detailMetaSummary = (
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[length:var(--t-3xs)] text-[var(--fg3,var(--muted-foreground))]">
+      <span data-testid={`pm-work-task-provider-${expectedTask.id}`}>{expectedTask.provider}</span>
+      <span>{evidence.workKindLabel}</span>
+      <span className="tabular-nums">시도 {expectedTask.attempt}</span>
+      <span
+        data-testid={`pm-result-outcome-${expectedTask.id}`}
+        className={cn("font-medium", statusTextToneClass(bucketMeta.tone))}
+      >
+        결과 {bucketMeta.labelKo}
+      </span>
+      {evidence.submitTone !== "idle" ? (
+        <span className={cn("font-medium", statusTextToneClass(evidence.submitTone))}>
+          {evidence.submitSupport}
+        </span>
+      ) : null}
+      {expectedTask.todo ? (
+        <span className="tabular-nums">
+          할 일 {expectedTask.todo.done}/{expectedTask.todo.total}
+        </span>
+      ) : unobservedTodo ? (
+        <span data-testid={`pm-work-task-unobserved-todo-${expectedTask.id}`}>
+          할 일 확인할 수 없음
+        </span>
+      ) : null}
+      {elapsed ? <span className="tabular-nums">{elapsed}</span> : null}
+      {expectedTask.changedFiles !== null ? (
+        <span className="tabular-nums">바뀐 파일 {expectedTask.changedFiles}</span>
+      ) : unobservedFiles ? (
+        <span data-testid={`pm-work-task-unobserved-files-${expectedTask.id}`}>
+          바뀐 파일 확인할 수 없음
+        </span>
+      ) : null}
+      {expectedTask.waitingFor.length > 0 ? (
+        <span className="break-words">
+          기다림:{" "}
+          {expectedTask.waitingFor.map((item) => sanitizeEvidenceText(item.title)).join(", ")}
+        </span>
+      ) : null}
+    </div>
+  );
+
   if (detailQuery.isLoading) {
     return (
-      <p className="text-[length:var(--t-2xs)] text-[var(--fg3,var(--muted-foreground))]">
-        자세히 불러오는 중이에요…
-      </p>
+      <div className="space-y-2 border-t border-[var(--line)] bg-[var(--s1)] px-3 py-2.5 text-[length:var(--t-2xs)] text-[var(--fg2)]">
+        {detailActions}
+        {detailMetaSummary}
+        <p className="text-[var(--fg3)]">자세히 불러오는 중이에요…</p>
+      </div>
     );
   }
   if (!detailQuery.data) {
     return (
       <div
         data-testid={`pm-work-task-detail-${expectedTask.id}`}
-        className="space-y-2 rounded-[var(--r-sm)] border border-[var(--line,var(--border))] bg-[var(--paper,var(--background))] p-2.5 text-[length:var(--t-2xs)] text-[var(--fg2,var(--muted-foreground))]"
+        className="space-y-2 border-t border-[var(--line,var(--border))] bg-[var(--s1)] px-3 py-2.5 text-[length:var(--t-2xs)] text-[var(--fg2,var(--muted-foreground))]"
       >
+        {detailActions}
+        {detailMetaSummary}
         <p role="alert" className="text-[var(--failed,var(--status-failed))]">
           {workTaskReadErrorMessageKo(detailQuery.error)}
         </p>
@@ -1052,7 +1202,7 @@ function WorkTaskDetailBody({
     detailTask.sessionId === expectedTask.sessionId;
   if (!detailScopeMatches) {
     return (
-      <p role="status" className="text-[length:var(--t-2xs)] text-[var(--fg3)]">
+      <p role="status" className="px-3 py-2 text-[length:var(--t-2xs)] text-[var(--fg3)]">
         작업이 바뀌었어요. 최신 결과를 확인해 주세요.
       </p>
     );
@@ -1062,8 +1212,10 @@ function WorkTaskDetailBody({
   return (
     <div
       data-testid={`pm-work-task-detail-${expectedTask.id}`}
-      className="space-y-2 rounded-[var(--r-sm)] border border-[var(--line,var(--border))] bg-[var(--paper,var(--background))] p-2.5 text-[length:var(--t-2xs)] text-[var(--fg2,var(--muted-foreground))]"
+      className="space-y-2 border-t border-[var(--line,var(--border))] bg-[var(--s1)] px-3 py-2.5 text-[length:var(--t-2xs)] text-[var(--fg2,var(--muted-foreground))]"
     >
+      {detailActions}
+      {detailMetaSummary}
       {detailQuery.isError ? (
         <p role="alert" className="text-[var(--failed,var(--status-failed))]">
           {workTaskReadErrorMessageKo(detailQuery.error)}
@@ -1163,7 +1315,6 @@ function WorkTaskRow({
   projectId,
   task,
   active,
-  compact,
   locked,
   scopeMatches,
   connectionStale,
@@ -1190,227 +1341,48 @@ function WorkTaskRow({
   onResume: () => void;
 }) {
   const meta = workTaskStatusMeta(task.status, task.reason);
-  const evidence = resolveWorkTaskEvidence(task);
-  const bucketMeta = RESULT_BUCKET_META[evidence.bucket];
   const elapsed = formatWorkTaskElapsedKo(task.elapsedMs);
   const busy = busyTaskId === task.id;
   const disabled = locked || busyTaskId !== null;
-  const isRetryFailed = meta.tone === "failed";
-  const limitStopped = isTeamLimitStopped(task.team);
-  const teamState = task.team ? teamStateMeta(task.team.state) : null;
-  const teamStopLabel = task.team ? teamStopReasonLabelKo(task.team.stopReason) : null;
-  const teamMemberParts = summarizeTeamChildrenParts(task.children, task.unobserved);
-  const unobservedTodo = hasUnobservedField(task.unobserved, "todo");
-  const unobservedFiles = hasUnobservedField(task.unobserved, "changedFiles");
   const safeTitle = sanitizeEvidenceText(task.title);
   const safeActivity = task.activity ? sanitizeEvidenceText(task.activity) : null;
+  const todoLabel =
+    task.todo && task.todo.total > 0 ? `할 일 ${task.todo.done}/${task.todo.total}` : null;
+  const metaParts = [task.provider, todoLabel, `시도 ${task.attempt}`, elapsed].filter(Boolean);
 
   return (
     <li
       data-testid={`pm-work-task-row-${task.id}`}
       data-active={active ? "true" : "false"}
-      className={cn(
-        "min-w-0 space-y-2 border-b border-[var(--line,var(--border))] last:border-b-0",
-        compact
-          ? "rounded-[var(--r-md)] px-2 py-2.5 transition-colors hover:bg-[var(--hov)]"
-          : "rounded-[var(--r-md)] border bg-[var(--paper,var(--background))] p-2.5",
-        active && "bg-[var(--sel)]",
-      )}
+      className="min-w-0 border-b border-[var(--line,var(--border))] last:border-b-0"
     >
-      <div
-        className={cn(
-          "flex min-w-0 flex-col gap-1.5",
-          !compact && "sm:flex-row sm:items-start sm:justify-between",
-        )}
-      >
-        <div className="min-w-0 flex-1 space-y-1">
-          <div className="flex min-w-0 items-center justify-between gap-2">
-            {task.sessionId ? (
-              <Link
-                to="/sessions/$sessionId"
-                params={{ sessionId: task.sessionId }}
-                data-testid={`pm-work-task-open-${task.id}`}
-                aria-current={active ? "page" : undefined}
-                onClick={onOpenTask}
-                className="nara-focus-inset min-w-0 flex-1 truncate rounded-[var(--r-sm)] text-[length:var(--t-ui)] font-semibold text-[var(--fg,var(--foreground))] hover:underline"
-              >
-                {safeTitle}
-              </Link>
-            ) : (
-              <span className="min-w-0 flex-1 truncate text-[length:var(--t-ui)] font-semibold text-[var(--fg,var(--foreground))]">
-                {safeTitle}
-              </span>
-            )}
-            <span
-              data-testid={`pm-work-task-status-${task.id}`}
-              className={cn(
-                "inline-flex shrink-0 items-center rounded-[var(--r-pill)] border px-2 py-0.5 text-[length:var(--t-3xs)] font-medium",
-                statusToneClass(meta.tone),
-              )}
-            >
-              {meta.labelKo}
-            </span>
-          </div>
-          {safeActivity ? (
-            <p className="line-clamp-2 break-words text-[length:var(--t-2xs)] text-[var(--fg2,var(--muted-foreground))]">
-              {safeActivity}
-            </p>
-          ) : null}
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[length:var(--t-3xs)] text-[var(--fg3,var(--muted-foreground))]">
-            <span data-testid={`pm-work-task-provider-${task.id}`}>{task.provider}</span>
-            <span>{evidence.workKindLabel}</span>
-            <span className="tabular-nums">시도 {task.attempt}</span>
-            <span
-              data-testid={`pm-result-outcome-${task.id}`}
-              className={cn("font-medium", statusTextToneClass(bucketMeta.tone))}
-            >
-              결과 {bucketMeta.labelKo}
-            </span>
-            {evidence.submitTone !== "idle" ? (
-              <span className={cn("font-medium", statusTextToneClass(evidence.submitTone))}>
-                {evidence.submitSupport}
-              </span>
-            ) : null}
-            {task.todo ? (
-              <span className="tabular-nums">
-                할 일 {task.todo.done}/{task.todo.total}
-              </span>
-            ) : unobservedTodo ? (
-              <span data-testid={`pm-work-task-unobserved-todo-${task.id}`}>
-                할 일 확인할 수 없음
-              </span>
-            ) : null}
-            {elapsed ? <span className="tabular-nums">{elapsed}</span> : null}
-            {task.changedFiles !== null ? (
-              <span className="tabular-nums">바뀐 파일 {task.changedFiles}</span>
-            ) : unobservedFiles ? (
-              <span data-testid={`pm-work-task-unobserved-files-${task.id}`}>
-                바뀐 파일 확인할 수 없음
-              </span>
-            ) : null}
-            {teamState || teamMemberParts.length > 0 ? (
-              <span
-                data-testid={`pm-work-task-team-${task.id}`}
-                className={cn(
-                  "break-words font-medium",
-                  teamState ? statusTextToneClass(teamState.tone) : "text-[var(--needs)]",
-                )}
-              >
-                {[
-                  ...(teamState ? [teamState.labelKo] : ["팀원"]),
-                  ...(teamStopLabel ? [teamStopLabel] : []),
-                  ...teamMemberParts,
-                ].join(" · ")}
-              </span>
-            ) : null}
-            {task.waitingFor.length > 0 ? (
-              <span className="break-words">
-                기다림: {task.waitingFor.map((item) => sanitizeEvidenceText(item.title)).join(", ")}
-              </span>
-            ) : null}
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-1">
-          {limitStopped ? (
-            (() => {
-              const continueBlockedReason = !task.canResume
-                ? task.status === "needs_review"
-                  ? "먼저 확인 요청에 답해야 이어 할 수 있어요"
-                  : task.waitingFor.length > 0
-                    ? "선행 작업이 끝난 뒤 이어 할 수 있어요"
-                    : "지금은 이어 할 수 없는 상태예요"
-                : null;
-              return (
-                <>
-                  <Button
-                    type="button"
-                    variant="default"
-                    size="xs"
-                    className="min-h-8 pointer-coarse:min-h-11"
-                    data-testid={`pm-work-task-continue-${task.id}`}
-                    disabled={disabled || !task.canResume}
-                    title={continueBlockedReason ?? undefined}
-                    onClick={onResume}
-                  >
-                    <Play className="size-3" aria-hidden="true" />
-                    {busy ? "이어 하는 중…" : "이어 하기"}
-                  </Button>
-                  {continueBlockedReason ? (
-                    <span
-                      data-testid={`pm-work-task-continue-reason-${task.id}`}
-                      className="text-[length:var(--t-3xs)] text-[var(--fg3,var(--muted-foreground))]"
-                    >
-                      {continueBlockedReason}
-                    </span>
-                  ) : null}
-                </>
-              );
-            })()
-          ) : (
-            <>
-              <UnblockLink unblock={task.unblock} projectId={projectId} />
-              {task.canPause ? (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="xs"
-                  className="min-h-8 pointer-coarse:min-h-11"
-                  data-testid={`pm-work-task-pause-${task.id}`}
-                  disabled={disabled}
-                  onClick={onPause}
-                >
-                  <Pause className="size-3" aria-hidden="true" />
-                  {busy ? "멈추는 중…" : "멈추기"}
-                </Button>
-              ) : null}
-              {task.canResume ? (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="xs"
-                  className="min-h-8 pointer-coarse:min-h-11"
-                  data-testid={`pm-work-task-resume-${task.id}`}
-                  disabled={disabled}
-                  onClick={onResume}
-                >
-                  {isRetryFailed ? (
-                    <RotateCcw className="size-3" aria-hidden="true" />
-                  ) : (
-                    <Play className="size-3" aria-hidden="true" />
-                  )}
-                  {busy
-                    ? isRetryFailed
-                      ? "다시 시도 중…"
-                      : "이어 가는 중…"
-                    : isRetryFailed
-                      ? "다시 시도"
-                      : "이어 가기"}
-                </Button>
-              ) : null}
-            </>
-          )}
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            className="min-h-8 pointer-coarse:min-h-11"
-            data-testid={`pm-work-task-detail-toggle-${task.id}`}
-            aria-expanded={expanded}
-            onClick={onToggleDetail}
-          >
-            {expanded ? "접기" : "자세히"}
-          </Button>
-        </div>
-      </div>
+      <NaraPmTaskRowSlot
+        taskId={task.id}
+        title={safeTitle}
+        statusLabel={meta.labelKo}
+        statusTone={meta.tone}
+        summary={safeActivity}
+        metaLine={metaParts.join(" · ")}
+        active={active}
+        expanded={expanded}
+        sessionId={task.sessionId}
+        detailLabel={expanded ? "접기" : "자세히"}
+        onOpenSession={onOpenTask}
+        onOpenDetail={onToggleDetail}
+      />
 
       {expanded ? (
         <WorkTaskDetailBody
           sessionId={sessionId}
+          projectId={projectId}
           expectedTask={task}
           scopeMatches={scopeMatches}
           connectionStale={connectionStale}
+          disabled={disabled}
+          busy={busy}
           onOpenTask={onOpenTask}
+          onPause={onPause}
+          onResume={onResume}
         />
       ) : null}
     </li>

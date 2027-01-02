@@ -344,10 +344,8 @@ impl ProviderAdapter for CodexAdapter {
         super::runtime_settings::AllowedArgRule::Enum("--color", &["always", "never", "auto"]),
         super::runtime_settings::AllowedArgRule::Bool("--skip-git-repo-check"),
     ];
-    const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::Stdio;
     const MCP_CALL_DEADLINE: super::McpCallDeadline =
         super::McpCallDeadline::Configured(super::mcp_call_deadline::LONG_SESSION_MCP_CALL_LIMIT);
-    const SUPPORTS_SESSION_WORK_TOOLS_MCP: bool = true;
     const REQUIRES_PM_DELEGATION_ISOLATION_RESEED: bool = true;
     const TEXT_ONLY_ONE_SHOT_EFFORT: Option<&'static str> = Some("low");
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport =
@@ -489,6 +487,9 @@ impl ProviderAdapter for CodexAdapter {
             subagent_stop: false,
             history_hide: true,
             hooks: true,
+            mcp_transport: super::SkillTransport::Stdio,
+            skills_mcp: true,
+            session_work_tools_mcp: true,
             skill_switches: true,
             mcp_sse: super::McpSseSupport::ServerRelay,
             forbids_supervised_mutating_mcp: true,
