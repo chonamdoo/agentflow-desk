@@ -202,7 +202,7 @@ macOS 릴리스 직전과 직후에 순서대로 확인한다.
 | **Q2-2** | Web/GPUI 슬롯·병렬 제한·하한 확인 (`T-D3`, `T-D4`) | Web `af-workflow-dialog`/`af-start-dialog`, GPUI `AfWorkflowModal`/`AfStartTaskModal` | `usableCount < 2`이면 `af-review-parallel-2`를 숨기고 `af-review-degraded-notice`를 표시한다. `supportsEffort=false` 공급자는 강도 선택기를 숨기고, `af-review-floor-toggle`은 확인 후 `confirm: true`만 전송한다. |
 | **Q2-3** | 실행 카드 원장 스냅샷 분리 (`T-D5`, `T-D6`) | `af-board/1` `runs[].review`, Web `AfRunReviewersView`, GPUI `render_run_reviewers`, `review_slots_layout` | 실행 카드는 라이브 구독 캐시가 아닌 `run.review` 원장 스냅샷으로만 배지(`단일 리뷰` 포함)를 렌더링하며, 다크/라이트·창 크기별 `review_slots_layout`과 `af-feature-map-check`를 모두 통과한다. |
 
-- [ ] **Q2-1 ~ Q2-3** `af_review_q2_e2e`, Web `af-review-panel.test.tsx`, GPUI `review_slots_layout`, `af-feature-map-check` 통과
+- [ ] **Q2-1 ~ Q2-3** `af_review_q2_e2e`, Web 실서버 리뷰 슬롯 점검, GPUI `review_slots_layout`, `af-feature-map-check` 통과
 
 ---
 
