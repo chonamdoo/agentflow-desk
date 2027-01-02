@@ -518,10 +518,12 @@ pub fn collect_uncached_cli_check_errors(
     targets: &[(String, String)],
 ) -> Vec<(String, String, String)> {
     let mut seen_ids: HashSet<String> = targets.iter().map(|(id, _)| id.clone()).collect();
-    for cached_id in state.cli_updates.keys() {
-        let norm = state.registry.normalize_or_raw(cached_id);
-        if !norm.is_empty() {
-            seen_ids.insert(norm);
+    for (cached_id, status) in &state.cli_updates {
+        if status.installed {
+            let norm = state.registry.normalize_or_raw(cached_id);
+            if !norm.is_empty() {
+                seen_ids.insert(norm);
+            }
         }
     }
     let mut rows = Vec::new();
