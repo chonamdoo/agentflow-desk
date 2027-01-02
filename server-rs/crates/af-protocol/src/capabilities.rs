@@ -134,6 +134,7 @@ define_capability_ids!(
     LiveRemoteControl => "live.remote_control",
     RemoteEncrypted => "remote.encrypted",
     NotificationsTurnCompletedCategory => "notifications.turn_completed_category",
+    BotsWorkflowTrials => "bots.workflow_trials",
 );
 
 impl CapabilityId {

@@ -144,7 +144,12 @@ pub fn is_boot_hold_blocked_start_path(method: &str, path: &str) -> bool {
                     | "compact",
             ]
             | ["sessions", _, "queue", _, "send-now"]
-            | ["bots", _, "runs" | "messages" | "delegate-af"]
+            | [
+                "bots",
+                _,
+                "runs" | "messages" | "delegate-af" | "workflow-trials"
+            ]
+            | ["bots", _, "workflow-trials", _, "confirm"]
             | ["bots", _, "routines" | "workflows", _, "run"]
             | ["bots", _, "approvals", _, "execute"]
             | [

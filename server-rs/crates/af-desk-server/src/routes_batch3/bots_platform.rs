@@ -8405,6 +8405,13 @@ async fn handle_bot_subroute(
         .await;
     }
 
+    if tail == "workflow-trials" || tail.starts_with("workflow-trials/") {
+        return crate::routes_batch3::workflow_trials::handle_bot_workflow_trials_subroute(
+            method, &bot_id, tail, ctx,
+        )
+        .await;
+    }
+
     if tail == "library" && *method == Method::GET {
         let bid = bot_id.clone();
         let res = run_db(ctx.db, move |db| {

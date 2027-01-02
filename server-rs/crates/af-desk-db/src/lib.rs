@@ -22,6 +22,7 @@ pub mod bot_templates;
 pub mod bot_turn_context;
 pub mod bot_workflows;
 pub mod budget_alerts;
+pub mod workflow_trials;
 pub use af_desk_db_usage::budget_periods;
 pub mod channel_pairings;
 pub mod channel_tickets;

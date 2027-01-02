@@ -178,6 +178,7 @@ pub use af_desk_bots::visual_choice;
 pub use af_desk_bots::wake_coalesce;
 pub use af_desk_bots::work_items;
 pub mod workflow_runtime;
+pub mod workflow_trial;
 pub use af_desk_bots::workspace_isolation;
 pub use af_desk_bots::worktree_conflict;
 pub use af_desk_bots::worktree_identity;

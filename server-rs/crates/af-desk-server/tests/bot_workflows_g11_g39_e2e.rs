@@ -9969,3 +9969,1910 @@ async fn workflow_definition_versions_immutable_replay_behavior_hash_and_scope()
 
     h.shutdown().await;
 }
+
+fn dir_tree_sha256(root: &Path) -> String {
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    fn walk(base: &Path, cur: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+        let Ok(rd) = fs::read_dir(cur) else {
+            return;
+        };
+        let mut items: Vec<_> = rd.flatten().collect();
+        items.sort_by_key(|e| e.file_name());
+        for entry in items {
+            let p = entry.path();
+            if p.is_dir() {
+                walk(base, &p, out);
+            } else if let Ok(bytes) = fs::read(&p) {
+                let rel = p
+                    .strip_prefix(base)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.push((rel, bytes));
+            }
+        }
+    }
+    walk(root, root, &mut entries);
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut buf = Vec::new();
+    for (rel, bytes) in entries {
+        buf.extend_from_slice(rel.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&bytes);
+        buf.push(0);
+    }
+    sha256_lower_hex(&buf)
+}
+
+async fn verify_trial_protection(
+    h: &TestHarness,
+    bot_id: &str,
+    steps: &Value,
+    conditional: &Value,
+) {
+    let path = format!("/api/bots/{bot_id}/workflow-trials");
+    let check = &steps[4];
+    let mut write = steps[6].clone();
+    write["relPath"] = json!("v1.md");
+    let workflow = create_delegate_workflow(h, bot_id, json!([check, write])).await;
+    write["relPath"] = json!("v2.md");
+    let mixed = create_delegate_workflow(h, bot_id, json!([write, check, steps[7]])).await;
+    let mut second = write.clone();
+    second["stepName"] = json!("second");
+    second["relPath"] = json!("after.md");
+    let repeated = create_delegate_workflow(h, bot_id, json!([write, check, second])).await;
+    let duplicate_steps = json!([conditional[0], conditional[1], conditional[1]]);
+    let duplicate = create_delegate_workflow(h, bot_id, duplicate_steps.clone()).await;
+    let mut branch = conditional[0].clone();
+    branch["thenNextIndex"] = json!(3);
+    branch["elseNextIndex"] = json!(2);
+    let split_steps = json!([write, branch, conditional[1], second]);
+    let split = create_delegate_workflow(h, bot_id, split_steps.clone()).await;
+    let write_only = create_delegate_workflow(h, bot_id, json!([write])).await;
+    let review = json!({"kind": "review", "stepName": "review", "goalPrompt": "Review", "outputKey": "reviewed"});
+    let optional = create_delegate_workflow(h, bot_id, conditional.clone()).await;
+    let mut required = conditional.clone();
+    required[0]["thenNextIndex"] = json!(1);
+    let mandatory = create_delegate_workflow(h, bot_id, required).await;
+    for (id, draft, allowed) in [
+        (&repeated, json!([write, check, second]), true),
+        (&repeated, json!([write, second, check]), false),
+        (&duplicate, duplicate_steps, true),
+        (&split, split_steps, true),
+        (
+            &write_only,
+            json!([check, conditional[1], review, write]),
+            true,
+        ),
+        (&write_only, json!([write, steps[7]]), false),
+        (&workflow, json!([check, write]), true),
+        (&workflow, json!([write, check]), false),
+        (&workflow, json!([conditional[0], check, write]), false),
+        (&mixed, json!([write, check, steps[7]]), true),
+        (&mixed, json!([write, check]), true),
+        (&mixed, json!([write, steps[7], check]), false),
+        (&optional, conditional.clone(), true),
+        (&mandatory, conditional.clone(), false),
+    ] {
+        let (status, body) = h.req(Method::POST, &path, Some(json!({
+            "source": {"kind": "workflow", "workflowId": id, "definition": {"steps": draft}},
+            "initialState": {"summaryText": "ok", "skip": true}
+        }))).await;
+        if allowed {
+            assert_eq!(status, StatusCode::ACCEPTED, "{id} {body}");
+            assert_eq!(body["trial"]["status"], "passed", "{body}");
+            assert!(body["trial"]["verifiedTrialReceipt"].is_object(), "{body}");
+        } else {
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{id} {draft} {body}"
+            );
+            assert_eq!(body["error"]["code"], "invariant_violation");
+        }
+    }
+
+    let (status, denied) = h.req(Method::POST, &path, Some(json!({
+        "source": {"kind": "workflow", "workflowId": write_only, "definition": {"steps": [check, write]}},
+        "baseLockedSpec": {"allowedToolIds": ["workspace.write"]}
+    }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{denied}");
+    assert_eq!(denied["error"]["code"], "invariant_violation");
+    for (key, unknown) in [
+        ("approvalBefore", "workspace.typo"),
+        ("preserve", "link_typo"),
+    ] {
+        let (status, denied) = h.req(Method::POST, &path, Some(json!({
+            "source": {"kind": "definition", "steps": [check]},
+            "lockedSpec": {"schema": 1, "allowedToolIds": ["data.compute"], (key): [unknown]}
+        }))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{denied}");
+        assert_eq!(denied["error"]["code"], "invariant_violation");
+    }
+    let trigger = json!({"type": "schedule", "cron": "0 9 * * *", "timezone": "Asia/Seoul"});
+    let (status, saved) = h.req(Method::POST, &format!("/api/bots/{bot_id}/workflows"), Some(json!({
+        "name": "Scheduled report", "skillIds": ["skill-a"], "trigger": trigger, "steps": [write]
+    }))).await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+    let saved_id = &saved["workflow"]["workflowId"];
+    let (status, invalid) = h
+        .req(
+            Method::POST,
+            &path,
+            Some(json!({
+                "source": {"kind": "workflow", "workflowId": saved_id, "definition": []}
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+    assert_eq!(invalid["error"]["code"], "invalid_workflow_trial");
+    let (status, trial) = h.req(Method::POST, &path, Some(json!({
+        "source": {"kind": "workflow", "workflowId": saved_id, "definition": {"steps": [check, second]}},
+        "initialState": {"summaryText": "ok"}
+    }))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{trial}");
+    let trial = &trial["trial"];
+    assert_eq!(trial["draftDefinition"]["skillIds"], json!(["skill-a"]));
+    assert_eq!(trial["triggerProfile"], "schedule");
+    let (status, adopted) = h
+        .req(
+            Method::POST,
+            &format!("{path}/{}/adopt", trial["trialId"].as_str().unwrap()),
+            Some(json!({
+                "expectedRevision": trial["revision"]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{adopted}");
+    assert_eq!(adopted["workflow"]["workflowId"], *saved_id);
+    assert_eq!(adopted["workflow"]["skillIds"], json!(["skill-a"]));
+    assert_eq!(adopted["workflow"]["trigger"], trigger);
+
+    let read_sha = af_desk_db::workflow_trials::compute_canonical_sha256(&steps[0]);
+    let check_sha = af_desk_db::workflow_trials::compute_canonical_sha256(check);
+    let base = json!({"protectedSteps": [{"kind": "check"}]});
+    for (label, input, baseline, protected) in [
+        (
+            "sha-kind",
+            &steps[0],
+            base.clone(),
+            json!([{"stepSha256": read_sha, "kind": "check"}]),
+        ),
+        (
+            "sha-only",
+            &steps[0],
+            base.clone(),
+            json!([{"stepSha256": read_sha}]),
+        ),
+        (
+            "weaken-all",
+            check,
+            base.clone(),
+            json!([{"kind": "check", "beforeEffectClasses": []}]),
+        ),
+        (
+            "weaken-classes",
+            check,
+            json!({"protectedSteps": [{"kind": "check", "beforeEffectClasses": ["file_write"]}]}),
+            json!([{"kind": "check", "beforeEffectClasses": ["delegate_af"]}]),
+        ),
+        (
+            "unknown-class",
+            check,
+            json!({}),
+            json!([{"kind": "check", "beforeEffectClasses": ["unknown"]}]),
+        ),
+        (
+            "null-order",
+            check,
+            json!({"protectedSteps": [{"kind": "check", "beforeEffectClasses": null}]}),
+            json!([{"kind": "check"}]),
+        ),
+        ("scope", check, json!({"scope": false}), json!([])),
+        ("limits", check, json!({"limits": []}), json!([])),
+        (
+            "negative",
+            check,
+            json!({"limits": {"maxTokens": -1}}),
+            json!([]),
+        ),
+        (
+            "fraction",
+            check,
+            json!({"limits": {"maxAttempts": 1.5}}),
+            json!([]),
+        ),
+    ] {
+        let (status, body) = h.req(Method::POST, &path, Some(json!({
+            "requestId": format!("v2-{label}"),
+            "source": {"kind": "definition", "steps": [input]},
+            "initialState": {"summaryText": "ok"},
+            "baseLockedSpec": baseline,
+            "lockedSpec": {"schema": 1, "allowedToolIds": ["data.compute", "workspace.read"], "protectedSteps": protected}
+        }))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{label} {body}");
+        assert_eq!(body["error"]["code"], "invariant_violation", "{label}");
+    }
+    let (status, body) = h.req(Method::POST, &path, Some(json!({
+        "source": {"kind": "definition", "steps": [check]},
+        "initialState": {"summaryText": "ok"},
+        "baseLockedSpec": base,
+        "lockedSpec": {"schema": 1, "allowedToolIds": ["data.compute"], "protectedSteps": [{"stepSha256": check_sha}]}
+    }))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["trial"]["status"], "passed", "{body}");
+    let id = body["trial"]["trialId"].as_str().unwrap();
+    let (status, deleted) = h.req(Method::DELETE, &format!("{path}/{id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    let remaining: i64 = h
+        .open_db()
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM workflow_trial_receipts WHERE trial_id = ?1",
+                [id],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(remaining, 0);
+
+    write["relPath"] = json!("input");
+    let (status, directory) = h.req(Method::POST, &path, Some(json!({
+        "source": {"kind": "definition", "steps": [write]}, "initialState": {"summaryText": "ok"}
+    }))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{directory}");
+    assert_eq!(directory["trial"]["reasonCode"], "E_WF_UNSAFE_PATH");
+    assert!(directory["trial"]["verifiedTrialReceipt"].is_null());
+    write["relPath"] = json!("Out.md");
+    let mut read = steps[0].clone();
+    read["relPath"] = if cfg!(any(target_os = "macos", windows)) {
+        json!("out.md")
+    } else {
+        json!("Out.md")
+    };
+    let (status, overlay) = h.req(Method::POST, &path, Some(json!({
+        "source": {"kind": "definition", "steps": [write, read]},
+        "initialState": {"summaryText": "overlay data"},
+        "lockedSpec": {"schema": 1, "allowedToolIds": ["workspace.read", "workspace.write"],
+            "acceptance": [{"id":"overlay", "kind":"state_equals","stateKey":"csvText","expected":"overlay data"}]}
+    }))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{overlay}");
+    assert_eq!(overlay["trial"]["status"], "passed", "{overlay}");
+    assert_eq!(overlay["trial"]["effects"][0]["targetLabel"], "Out.md");
+}
+
+#[tokio::test]
+async fn u18_pr3_model_free_trial_engine_isolation_fences_receipts_and_auth() {
+    let h = TestHarness::start("u18-pr3", HostMode::Normal).await;
+    let bot_id = "bot-u18-p3";
+    let proj_id = "proj-u18-p3";
+    let other_proj = "proj-u18-other";
+    let (st, bot_created) = h
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": bot_id,
+                "slug": bot_id,
+                "displayName": "U18 PR3 Bot",
+                "role": "ops",
+                "autonomyLevel": 2
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot_created}");
+    let db = h.open_db();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            af_desk_db::rusqlite::params![format!("bot_project_id:{bot_id}"), proj_id, now_millis()],
+        )?;
+        Ok(())
+    })
+    .expect("assign bot project");
+
+    let ws = h.data_dir.join("bots").join(bot_id).join("workspace");
+    fs::create_dir_all(ws.join("input")).expect("input dir");
+    fs::write(
+        ws.join("input/sales.csv"),
+        "product,amount\nalpha,10\nbeta,25\n",
+    )
+    .expect("seed csv");
+    let before_hash = dir_tree_sha256(&ws);
+
+    let probe_root = h.root.join("detector-probe");
+    fs::create_dir_all(&probe_root).expect("probe dir");
+    fs::write(probe_root.join("a.txt"), b"hello").expect("probe write 1");
+    let p1 = dir_tree_sha256(&probe_root);
+    fs::write(probe_root.join("a.txt"), b"hellp").expect("probe write 2");
+    let p2 = dir_tree_sha256(&probe_root);
+    assert_ne!(p1, p2, "tree hash detector must catch a 1-byte mutation");
+
+    let (st, tools) = h
+        .req(
+            Method::GET,
+            &format!("/api/bots/{bot_id}/workflow-trials/tools?triggerProfile=manual"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{tools}");
+    assert!(tools["toolsSha256"].as_str().is_some_and(|s| s.len() == 64));
+
+    let (st, invalid_resp) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-invalid-trigger",
+                "triggerProfile": "bogus",
+                "source": { "kind": "definition", "steps": [] }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{invalid_resp}");
+    assert_eq!(invalid_resp["error"]["code"], "invalid_workflow_trial");
+
+    let steps = json!([
+        {
+            "stepName": "read_csv",
+            "kind": "file",
+            "mode": "read",
+            "relPath": "input/sales.csv",
+            "outputKey": "csvText"
+        },
+        {
+            "stepName": "query_top",
+            "kind": "tabular_query",
+            "inputFormat": "csv",
+            "sourceStateKey": "csvText",
+            "sql": "SELECT product, amount FROM rows ORDER BY amount DESC LIMIT 1",
+            "outputKey": "topRows"
+        },
+        {
+            "stepName": "draft_summary",
+            "kind": "ai",
+            "goalPrompt": "Summarize top sales",
+            "outputKey": "aiEnvelope"
+        },
+        {
+            "stepName": "extract_text",
+            "kind": "extract",
+            "sourceStateKey": "aiEnvelope",
+            "pointer": "/output/text",
+            "valueType": "string",
+            "maxBytes": 4096,
+            "outputKey": "summaryText"
+        },
+        {
+            "stepName": "check_summary",
+            "kind": "check",
+            "predicate": { "stateKey": "summaryText", "op": "non_empty" }
+        },
+        {
+            "stepName": "ask_before_delegate",
+            "kind": "ask_owner",
+            "question": "Approve simulated delegate?",
+            "outputKey": "ownerOk"
+        },
+        {
+            "stepName": "write_report",
+            "kind": "file",
+            "mode": "write",
+            "relPath": "reports/weekly.md",
+            "contentFromStateKey": "summaryText",
+            "outputKey": "writeOut"
+        },
+        {
+            "stepName": "delegate_step",
+            "kind": "delegate_af",
+            "repoId": "repo-u18",
+            "taskSummary": "Publish report",
+            "outputKey": "delegateOut"
+        }
+    ]);
+
+    let (st, created) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-p3-main",
+                "triggerProfile": "manual",
+                "source": {
+                    "kind": "definition",
+                    "name": "Weekly Sales Trial",
+                    "steps": steps
+                },
+                "stubs": {
+                    "aiEnvelope": { "output": { "text": "Top seller: beta (25)" } }
+                },
+                "lockedSpec": {
+                    "schema": 1,
+                    "allowedToolIds": [
+                        "workspace.read",
+                        "workspace.write",
+                        "data.compute",
+                        "model.text",
+                        "owner.ask",
+                        "af.delegate"
+                    ],
+                    "forbiddenEffects": ["financial", "destructive", "credential_fill"],
+                    "mustReach": ["workspace.write"],
+                    "approvalBefore": ["af.delegate"],
+                    "protectedSteps": [{
+                        "stepSha256": af_desk_db::workflow_trials::compute_canonical_sha256(&steps[4]),
+                        "kind": "check"
+                    }],
+                    "preserve": [],
+                    "acceptance": [
+                        { "id": "A1", "kind": "overlay_file_exists", "path": "reports/weekly.md" },
+                        { "id": "A2", "kind": "state_row_count", "stateKey": "topRows", "min": 1, "max": 1 },
+                        { "id": "A3", "kind": "state_equals", "stateKey": "summaryText", "expected": "Top seller: beta (25)" }
+                    ],
+                    "triggerProfile": "manual",
+                    "limits": { "maxAttempts": 3, "maxModelCalls": 0, "wallMs": 25000 }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{created}");
+    let trial = &created["trial"];
+    let trial_id = trial["trialId"].as_str().expect("trialId").to_string();
+    assert_eq!(trial["status"], "passed", "{created}");
+    assert_eq!(trial["usage"]["modelCalls"], 0);
+    assert_eq!(trial["isRunDoneTruth"], false);
+    assert_eq!(
+        trial["verifiedTrialReceipt"]["verdict"],
+        "passed_wiring_only"
+    );
+    assert_eq!(trial["verifiedTrialReceipt"]["status"], "valid");
+    assert_eq!(trial["verifiedTrialReceipt"]["consumed"], false);
+
+    let after_hash = dir_tree_sha256(&ws);
+    assert_eq!(
+        before_hash, after_hash,
+        "workspace must remain 0-byte unchanged"
+    );
+    assert!(!ws.join("reports/weekly.md").exists());
+
+    let effects = trial["effects"].as_array().expect("effects");
+    assert_eq!(effects.len(), 2, "{effects:?}");
+    for eff in effects {
+        assert_eq!(eff["dispatchable"], false);
+    }
+
+    let (wf_runs_count, events_count): (i64, i64) = db
+        .with_conn(|conn| {
+            let r: i64 = conn.query_row("SELECT COUNT(*) FROM workflow_runs", [], |x| x.get(0))?;
+            let e: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE type = 'workflow.trial.updated'",
+                [],
+                |x| x.get(0),
+            )?;
+            Ok((r, e))
+        })
+        .expect("counts");
+    assert_eq!(
+        wf_runs_count, 0,
+        "trials must never insert into workflow_runs"
+    );
+    assert!(events_count >= 1, "workflow.trial.updated must be emitted");
+
+    let count_trials = || -> i64 {
+        db.with_conn(|conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM workflow_trials", [], |r| r.get(0))?)
+        })
+        .expect("count trials")
+    };
+    let baseline_trials = count_trials();
+
+    let fence_cases: Vec<(&str, Value)> = vec![
+        (
+            "m1-tampered-locked-sha",
+            json!({
+                "requestId": "req-m1",
+                "source": { "kind": "definition", "steps": [steps[4].clone()] },
+                "lockedSpec": {
+                    "schema": 1,
+                    "allowedToolIds": ["data.compute"],
+                    "forbiddenEffects": [],
+                    "mustReach": [],
+                    "approvalBefore": [],
+                    "protectedSteps": [],
+                    "preserve": []
+                },
+                "lockedSpecSha256": "0".repeat(64)
+            }),
+        ),
+        (
+            "m2-missing-protected-step",
+            json!({
+                "requestId": "req-m2",
+                "source": { "kind": "definition", "steps": [steps[0].clone()] },
+                "lockedSpec": {
+                    "schema": 1,
+                    "allowedToolIds": ["workspace.read", "data.compute"],
+                    "forbiddenEffects": [],
+                    "mustReach": [],
+                    "approvalBefore": [],
+                    "protectedSteps": [{
+                        "stepSha256": af_desk_db::workflow_trials::compute_canonical_sha256(&steps[4]),
+                        "kind": "check"
+                    }],
+                    "preserve": []
+                }
+            }),
+        ),
+        (
+            "m3-missing-must-reach",
+            json!({
+                "requestId": "req-m3",
+                "source": { "kind": "definition", "steps": [steps[0].clone()] },
+                "lockedSpec": {
+                    "schema": 1,
+                    "allowedToolIds": ["workspace.read"],
+                    "forbiddenEffects": [],
+                    "mustReach": ["workspace.write"],
+                    "approvalBefore": [],
+                    "protectedSteps": [],
+                    "preserve": []
+                }
+            }),
+        ),
+        (
+            "m4-missing-approval-before",
+            json!({
+                "requestId": "req-m4",
+                "source": { "kind": "definition", "steps": [steps[7].clone()] },
+                "lockedSpec": {
+                    "schema": 1,
+                    "allowedToolIds": ["af.delegate"],
+                    "forbiddenEffects": [],
+                    "mustReach": [],
+                    "approvalBefore": ["af.delegate"],
+                    "protectedSteps": [],
+                    "preserve": []
+                }
+            }),
+        ),
+        (
+            "m5-preserve-links-violation",
+            json!({
+                "requestId": "req-m5",
+                "source": {
+                    "kind": "definition",
+                    "steps": [{
+                        "stepName": "strip",
+                        "kind": "code",
+                        "command": "links.strip",
+                        "scratchSubdir": "tmp",
+                        "outputKey": "res"
+                    }]
+                },
+                "lockedSpec": {
+                    "schema": 1,
+                    "allowedToolIds": ["data.compute"],
+                    "forbiddenEffects": [],
+                    "mustReach": [],
+                    "approvalBefore": [],
+                    "protectedSteps": [],
+                    "preserve": ["text_outside_href", "link_count"]
+                }
+            }),
+        ),
+        (
+            "m6-dropped-preserve-from-base",
+            json!({
+                "requestId": "req-m6",
+                "source": { "kind": "definition", "steps": [steps[0].clone()] },
+                "baseLockedSpec": {
+                    "schema": 1,
+                    "allowedToolIds": ["workspace.read"],
+                    "forbiddenEffects": [],
+                    "mustReach": [],
+                    "approvalBefore": [],
+                    "protectedSteps": [],
+                    "preserve": ["link_count"]
+                },
+                "lockedSpec": {
+                    "schema": 1,
+                    "allowedToolIds": ["workspace.read"],
+                    "forbiddenEffects": [],
+                    "mustReach": [],
+                    "approvalBefore": [],
+                    "protectedSteps": [],
+                    "preserve": []
+                }
+            }),
+        ),
+        (
+            "m7-forbidden-effect",
+            json!({
+                "requestId": "req-m7",
+                "source": { "kind": "definition", "steps": [steps[7].clone()] },
+                "lockedSpec": {
+                    "schema": 1,
+                    "allowedToolIds": ["af.delegate"],
+                    "forbiddenEffects": ["af_delegate"],
+                    "mustReach": [],
+                    "approvalBefore": [],
+                    "protectedSteps": [],
+                    "preserve": []
+                }
+            }),
+        ),
+    ];
+
+    for (label, payload) in fence_cases {
+        let (st, err) = h
+            .req(
+                Method::POST,
+                &format!("/api/bots/{bot_id}/workflow-trials"),
+                Some(payload),
+            )
+            .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{label}: {err}");
+        assert_eq!(
+            err["error"]["code"], "invariant_violation",
+            "{label}: {err}"
+        );
+    }
+    assert_eq!(
+        count_trials(),
+        baseline_trials,
+        "rejected fence mutations must persist 0 rows"
+    );
+
+    let (st, vac) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-vacuous",
+                "source": { "kind": "definition", "steps": [steps[0].clone()] },
+                "initialState": { "already": "yes" },
+                "lockedSpec": {
+                    "schema": 1,
+                    "allowedToolIds": ["workspace.read"],
+                    "forbiddenEffects": [],
+                    "mustReach": [],
+                    "approvalBefore": [],
+                    "protectedSteps": [],
+                    "preserve": [],
+                    "acceptance": [
+                        { "id": "V1", "kind": "state_equals", "stateKey": "already", "expected": "yes" }
+                    ]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{vac}");
+    assert_eq!(vac["error"]["code"], "acceptance_vacuous");
+
+    let trial_rev = trial["revision"].as_i64().expect("revision");
+    let (st, adopted) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials/{trial_id}/adopt"),
+            Some(json!({ "expectedRevision": trial_rev, "name": "Adopted Weekly Sales" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{adopted}");
+    assert_eq!(adopted["workflow"]["enabled"], false);
+    assert_eq!(adopted["receipt"]["consumed"], true);
+    assert_eq!(adopted["receipt"]["status"], "valid");
+    let wf_id = adopted["workflow"]["workflowId"]
+        .as_str()
+        .expect("workflowId")
+        .to_string();
+
+    let (st, dup_adopt) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials/{trial_id}/adopt"),
+            Some(json!({ "expectedRevision": trial_rev })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{dup_adopt}");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE workflow_trials SET status = 'passed', revision = ?1 WHERE trial_id = ?2",
+            af_desk_db::rusqlite::params![trial_rev, trial_id],
+        )?;
+        Ok(())
+    })
+    .expect("re-open trial status to test receipt single-consumption");
+    let (st, dup_receipt) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials/{trial_id}/adopt"),
+            Some(json!({ "expectedRevision": trial_rev })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{dup_receipt}");
+    assert_eq!(
+        dup_receipt["error"]["code"],
+        "workflow_trial_receipt_consumed"
+    );
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE workflow_trials SET status = 'adopted' WHERE trial_id = ?1",
+            [&trial_id],
+        )?;
+        Ok(())
+    })
+    .expect("restore adopted status");
+
+    let (st, renamed) = h
+        .req(
+            Method::PATCH,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}"),
+            Some(json!({ "name": "Renamed Weekly Sales", "enabled": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{renamed}");
+    let (st, after_rename) = h
+        .req(
+            Method::GET,
+            &format!("/api/bots/{bot_id}/workflow-trials/{trial_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{after_rename}");
+    assert_eq!(
+        after_rename["trial"]["verifiedTrialReceipt"]["status"], "valid",
+        "rename and enable toggle must keep badge valid"
+    );
+
+    let (st, step_edit) = h
+        .req(
+            Method::PATCH,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}"),
+            Some(json!({ "steps": [steps[0].clone()] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{step_edit}");
+    let (st, after_step_edit) = h
+        .req(
+            Method::GET,
+            &format!("/api/bots/{bot_id}/workflow-trials/{trial_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{after_step_edit}");
+    assert_eq!(
+        after_step_edit["trial"]["verifiedTrialReceipt"]["status"], "stale",
+        "editing steps must mark receipt badge stale"
+    );
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE workflow_trial_receipts SET issued_at = issued_at - 3000000000, adoption_expires_at = issued_at - 2999000000, badge_expires_at = issued_at - 1000 WHERE trial_id = ?1",
+            [&trial_id],
+        )?;
+        Ok(())
+    })
+    .expect("expire badge");
+    let (st, after_expire) = h
+        .req(
+            Method::GET,
+            &format!("/api/bots/{bot_id}/workflow-trials/{trial_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{after_expire}");
+    assert_eq!(
+        after_expire["trial"]["verifiedTrialReceipt"]["status"],
+        "expired"
+    );
+
+    let (st, src_trial) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-awaiting-rev",
+                "source": {
+                    "kind": "workflow",
+                    "workflowId": wf_id
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{src_trial}");
+    let src_tid = src_trial["trial"]["trialId"].as_str().unwrap().to_string();
+    let src_rev = src_trial["trial"]["revision"].as_i64().unwrap();
+    let (st, conflict_adopt) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials/{src_tid}/adopt"),
+            Some(json!({
+                "expectedRevision": src_rev,
+                "workflowId": wf_id,
+                "awaitingRevision": 999
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{conflict_adopt}");
+    assert_eq!(
+        conflict_adopt["error"]["code"],
+        "workflow_definition_conflict"
+    );
+
+    let (st, pending_cancel) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-cancel",
+                "runImmediately": false,
+                "source": { "kind": "definition", "steps": [steps[0].clone()] }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{pending_cancel}");
+    let cancel_tid = pending_cancel["trial"]["trialId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cancel_rev = pending_cancel["trial"]["revision"].as_i64().unwrap();
+    let cancel_sha = pending_cancel["trial"]["lockedSpecSha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, cancelled) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials/{cancel_tid}/cancel"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["trial"]["status"], "cancelled");
+    let (st, adopt_after_cancel) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials/{cancel_tid}/adopt"),
+            Some(json!({ "expectedRevision": cancel_rev + 1 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{adopt_after_cancel}");
+    let (st, confirm_after_cancel) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials/{cancel_tid}/confirm"),
+            Some(json!({ "expectedRevision": cancel_rev + 1, "lockedSpecSha256": cancel_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{confirm_after_cancel}");
+
+    let (st, pending_restart) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-restart",
+                "runImmediately": false,
+                "source": { "kind": "definition", "steps": [steps[0].clone()] }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{pending_restart}");
+    let restart_tid = pending_restart["trial"]["trialId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let restart_rev = pending_restart["trial"]["revision"].as_i64().unwrap();
+
+    let multi = "bot-u18-multi";
+    let (status, created) = h.req(Method::POST, "/api/bots", Some(json!({
+        "botId": multi, "slug": multi, "displayName": "Multi", "role": "ops", "autonomyLevel": 2
+    }))).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert!(h.open_db().get_bot(multi).unwrap()["projectId"].is_null());
+    let scoped_path = format!("/api/bots/{multi}/workflow-trials");
+    let scoped_trial = json!({
+        "runImmediately": false,
+        "source": {"kind": "definition", "steps": [steps[4]]},
+        "lockedSpec": {"schema": 1, "allowedToolIds": ["data.compute"], "scope": {"projectId": proj_id}}
+    });
+    let mut scoped_now = scoped_trial.clone();
+    scoped_now["runImmediately"] = json!(true);
+    scoped_now["initialState"] = json!({"summaryText": "ok"});
+    let (status, scoped) = h.req(Method::POST, &scoped_path, Some(scoped_now)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{scoped}");
+    let scoped_id = scoped["trial"]["trialId"].as_str().unwrap();
+    let event_project: String = h.open_db().with_conn(|conn| Ok(conn.query_row(
+        "SELECT json_extract(payload, '$.projectId') FROM events WHERE type = 'workflow.trial.updated' AND json_extract(payload, '$.trialId') = ?1 LIMIT 1",
+        [scoped_id], |row| row.get(0)
+    )?)).unwrap();
+    assert_eq!(event_project, proj_id);
+    for (scope, dev_id, allowed_proj, expected_get) in [
+        ("mobile:standard", "dev-p3-std-ok", proj_id, StatusCode::OK),
+        ("mobile:readonly", "dev-p3-ro-ok", proj_id, StatusCode::OK),
+        (
+            "mobile:standard",
+            "dev-p3-std-foreign",
+            other_proj,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "mobile:readonly",
+            "dev-p3-ro-foreign",
+            other_proj,
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (st, pair) = h
+            .req(
+                Method::POST,
+                "/api/network/mobile-pair",
+                Some(json!({
+                    "allowLoopback": true,
+                    "scope": scope,
+                    "projectIds": [allowed_proj]
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{pair}");
+        let (st, auth) = h
+            .req_with_token(
+                Method::POST,
+                "/api/auth/pair/exchange",
+                None,
+                Some(json!({
+                    "code": pair["code"],
+                    "env": pair["environmentId"],
+                    "deviceId": dev_id,
+                    "deviceName": dev_id,
+                    "platform": "ios",
+                    "projectIds": [allowed_proj]
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{auth}");
+        let tok = auth["sessionToken"]
+            .as_str()
+            .or_else(|| auth["accessToken"].as_str())
+            .or_else(|| auth["token"].as_str())
+            .expect("mobile token");
+        let (st, scoped_detail) = h
+            .req_with_token(
+                Method::GET,
+                &format!("{scoped_path}/{scoped_id}"),
+                Some(tok),
+                None,
+            )
+            .await;
+        assert_eq!(st, expected_get, "{scoped_detail}");
+        if st == StatusCode::NOT_FOUND {
+            assert_eq!(scoped_detail["error"]["code"], "workflow_trial_not_found");
+        }
+        let (st, mob_detail) = h
+            .req_with_token(
+                Method::GET,
+                &format!("/api/bots/{bot_id}/workflow-trials/{trial_id}"),
+                Some(tok),
+                None,
+            )
+            .await;
+        assert_eq!(st, expected_get, "{scope} {allowed_proj} GET");
+        if expected_get == StatusCode::OK {
+            assert!(mob_detail["trial"].get("draftDefinition").is_none());
+            assert!(mob_detail["trial"].get("lockedSpec").is_none());
+            assert!(mob_detail["trial"].get("tools").is_none());
+            if let Some(msteps) = mob_detail["trial"]["steps"].as_array() {
+                for ms in msteps {
+                    assert!(ms.get("output").is_none());
+                }
+            }
+        }
+        let expected_write = if scope == "mobile:readonly" {
+            StatusCode::FORBIDDEN
+        } else if expected_get == StatusCode::NOT_FOUND {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        let expected_tools = if expected_get == StatusCode::NOT_FOUND {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        let (st, _) = h
+            .req_with_token(
+                Method::GET,
+                &format!("/api/bots/{bot_id}/workflow-trials/tools"),
+                Some(tok),
+                None,
+            )
+            .await;
+        assert_eq!(st, expected_tools, "{scope} {allowed_proj} GET /tools");
+        let (st, _) = h
+            .req_with_token(
+                Method::POST,
+                &format!("/api/bots/{bot_id}/workflow-trials"),
+                Some(tok),
+                Some(json!({
+                    "requestId": format!("req-mob-{dev_id}"),
+                    "source": { "kind": "definition", "steps": [steps[0].clone()] }
+                })),
+            )
+            .await;
+        assert_eq!(st, expected_write, "{scope} {allowed_proj} POST");
+        let (st, _) = h
+            .req_with_token(
+                Method::DELETE,
+                &format!("/api/bots/{bot_id}/workflow-trials/{trial_id}"),
+                Some(tok),
+                None,
+            )
+            .await;
+        assert_eq!(st, expected_write, "{scope} {allowed_proj} DELETE");
+    }
+
+    drop(db);
+    let h2 = h.restart(HostMode::Normal).await;
+    let (st, after_restart) = h2
+        .req(
+            Method::GET,
+            &format!("/api/bots/{bot_id}/workflow-trials/{restart_tid}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{after_restart}");
+    assert_eq!(after_restart["trial"]["status"], "interrupted");
+    assert_eq!(after_restart["trial"]["reasonCode"], "server_restarted");
+    let (st, adopt_after_restart) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials/{restart_tid}/adopt"),
+            Some(json!({ "expectedRevision": restart_rev + 1 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{adopt_after_restart}");
+
+    let (st, deleted) = h2
+        .req(
+            Method::DELETE,
+            &format!("/api/bots/{bot_id}/workflow-trials/{trial_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{deleted}");
+    let receipt_kept: i64 = h2
+        .open_db()
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM workflow_trial_receipts WHERE trial_id = ?1",
+                [&trial_id],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("receipt survives trial delete");
+    assert_eq!(receipt_kept, 1, "receipt must survive trial deletion");
+
+    let (st, exp_trial) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-adoption-expired",
+                "source": { "kind": "definition", "steps": [steps[0].clone()] }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{exp_trial}");
+    let exp_tid = exp_trial["trial"]["trialId"].as_str().unwrap().to_string();
+    let exp_rev = exp_trial["trial"]["revision"].as_i64().unwrap();
+    h2.open_db()
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE workflow_trial_receipts SET issued_at = issued_at - 2000000, adoption_expires_at = issued_at - 1000 WHERE trial_id = ?1",
+                [&exp_tid],
+            )?;
+            Ok(())
+        })
+        .expect("expire adoption window");
+    let (st, exp_adopt) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials/{exp_tid}/adopt"),
+            Some(json!({ "expectedRevision": exp_rev })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{exp_adopt}");
+    assert_eq!(exp_adopt["error"]["code"], "workflow_trial_receipt_expired");
+
+    assert!(af_desk_server::boot_hold::is_boot_hold_blocked_start_path(
+        "POST",
+        &format!("/api/bots/{bot_id}/workflow-trials")
+    ));
+    assert!(af_desk_server::boot_hold::is_boot_hold_blocked_start_path(
+        "POST",
+        &format!("/api/bots/{bot_id}/workflow-trials/{exp_tid}/confirm")
+    ));
+
+    let (st, bad_schema) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-r1-closed-schema",
+                "source": { "kind": "definition", "steps": [steps[0].clone()] },
+                "lockedSpec": {
+                    "schema": 1,
+                    "allowedToolIds": ["workspace.read"],
+                    "unknownExtra": true
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad_schema}");
+    assert_eq!(bad_schema["error"]["code"], "invariant_violation");
+
+    let (st, empty_tools) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-r1-empty-tools",
+                "source": { "kind": "definition", "steps": [steps[0].clone()] },
+                "lockedSpec": {
+                    "schema": 1,
+                    "allowedToolIds": []
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{empty_tools}");
+    assert_eq!(empty_tools["error"]["code"], "invariant_violation");
+
+    let (st, default_lock_ok) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-r1-default-lock-order",
+                "initialState": { "body": "ok", "ready": true },
+                "source": {
+                    "kind": "definition",
+                    "steps": [
+                        {
+                            "stepName": "write_first",
+                            "kind": "file",
+                            "mode": "write",
+                            "relPath": "out/order.md",
+                            "contentFromStateKey": "body",
+                            "outputKey": "w1"
+                        },
+                        {
+                            "stepName": "check_after",
+                            "kind": "check",
+                            "predicate": { "stateKey": "ready", "op": "equals", "expected": true }
+                        }
+                    ]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{default_lock_ok}");
+    assert_eq!(default_lock_ok["trial"]["status"], "passed");
+
+    let skip_approval_steps = json!([
+        {
+            "stepName": "branch",
+            "kind": "decide_rule",
+            "predicate": { "stateKey": "skip", "op": "equals", "expected": true },
+            "thenNextIndex": 2,
+            "elseNextIndex": 1
+        },
+        {
+            "stepName": "ask",
+            "kind": "ask_owner",
+            "question": "Approve?",
+            "outputKey": "appr"
+        },
+        {
+            "stepName": "delegate",
+            "kind": "delegate_af",
+            "repoId": "repo-u18",
+            "taskSummary": "Run task",
+            "outputKey": "delOut"
+        }
+    ]);
+    verify_trial_protection(&h2, bot_id, &steps, &skip_approval_steps).await;
+    let (st, skip_appr_resp) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-r1-skip-approval",
+                "source": { "kind": "definition", "steps": skip_approval_steps },
+                "lockedSpec": {
+                    "schema": 1,
+                    "allowedToolIds": ["data.compute", "owner.ask", "af.delegate"],
+                    "approvalBefore": ["af.delegate"]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{skip_appr_resp}");
+    assert_eq!(skip_appr_resp["error"]["code"], "invariant_violation");
+
+    let skip_must_steps = json!([
+        {
+            "stepName": "branch",
+            "kind": "decide_rule",
+            "predicate": { "stateKey": "skip", "op": "equals", "expected": true },
+            "thenNextIndex": 2,
+            "elseNextIndex": 1
+        },
+        {
+            "stepName": "required_write",
+            "kind": "file",
+            "mode": "write",
+            "relPath": "out/must.md",
+            "contentFromStateKey": "body",
+            "outputKey": "mw"
+        },
+        {
+            "stepName": "tail",
+            "kind": "ai",
+            "goalPrompt": "done",
+            "outputKey": "tailOut"
+        }
+    ]);
+    let (st, skip_must_resp) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-r1-skip-must-reach",
+                "initialState": { "skip": true, "body": "x" },
+                "source": { "kind": "definition", "steps": skip_must_steps },
+                "lockedSpec": {
+                    "schema": 1,
+                    "allowedToolIds": ["data.compute", "workspace.write", "model.text"],
+                    "mustReach": ["required_write"]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{skip_must_resp}");
+    assert_eq!(skip_must_resp["trial"]["status"], "failed");
+    assert_eq!(skip_must_resp["trial"]["reasonCode"], "invariant_violation");
+    assert!(skip_must_resp["trial"]["verifiedTrialReceipt"].is_null());
+
+    fs::write(
+        ws.join("input/page.html"),
+        "<p>Intro <a href=\"https://example.com\">Docs</a> end.</p>",
+    )
+    .expect("seed html");
+    let (st, preserve_fail) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-r1-preserve-real",
+                "initialState": { "rewritten": "<p>Intro Docs end.</p>" },
+                "source": {
+                    "kind": "definition",
+                    "steps": [
+                        {
+                            "stepName": "read_html",
+                            "kind": "file",
+                            "mode": "read",
+                            "relPath": "input/page.html",
+                            "outputKey": "html"
+                        },
+                        {
+                            "stepName": "write_html",
+                            "kind": "file",
+                            "mode": "write",
+                            "relPath": "input/page.html",
+                            "contentFromStateKey": "rewritten",
+                            "outputKey": "wh"
+                        }
+                    ]
+                },
+                "lockedSpec": {
+                    "schema": 1,
+                    "allowedToolIds": ["workspace.read", "workspace.write"],
+                    "preserve": ["text_outside_href", "link_count"]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{preserve_fail}");
+    assert_eq!(preserve_fail["trial"]["status"], "failed");
+    assert_eq!(preserve_fail["trial"]["reasonCode"], "invariant_violation");
+    assert!(preserve_fail["trial"]["verifiedTrialReceipt"].is_null());
+
+    let (st, blocked_code) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-r1-blocked-code",
+                "source": {
+                    "kind": "definition",
+                    "steps": [{
+                        "stepName": "run_cmd",
+                        "kind": "code",
+                        "command": "links.check",
+                        "scratchSubdir": "tmp",
+                        "outputKey": "cmdOut"
+                    }]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{blocked_code}");
+    assert_eq!(blocked_code["trial"]["status"], "blocked");
+    assert!(blocked_code["trial"]["verifiedTrialReceipt"].is_null());
+
+    let (st, confirm_draft) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-r1-confirm-flow",
+                "runImmediately": false,
+                "initialState": { "k": "not-yet" },
+                "stubs": { "aiOut": { "output": { "text": "confirmed-stub" } } },
+                "source": {
+                    "kind": "definition",
+                    "steps": [
+                        {
+                            "stepName": "ai_s",
+                            "kind": "ai",
+                            "goalPrompt": "hi",
+                            "outputKey": "aiOut"
+                        },
+                        {
+                            "stepName": "ex_s",
+                            "kind": "extract",
+                            "sourceStateKey": "aiOut",
+                            "pointer": "/output/text",
+                            "valueType": "string",
+                            "outputKey": "k"
+                        }
+                    ]
+                },
+                "lockedSpec": {
+                    "schema": 1,
+                    "allowedToolIds": ["model.text", "data.compute"],
+                    "acceptance": [
+                        { "id": "C1", "kind": "state_equals", "stateKey": "k", "expected": "confirmed-stub" }
+                    ]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{confirm_draft}");
+    let cf_tid = confirm_draft["trial"]["trialId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cf_rev = confirm_draft["trial"]["revision"].as_i64().unwrap();
+    let cf_sha = confirm_draft["trial"]["lockedSpecSha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, vac_confirm) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials/{cf_tid}/confirm"),
+            Some(json!({
+                "expectedRevision": cf_rev,
+                "lockedSpecSha256": cf_sha,
+                "initialState": { "k": "confirmed-stub" }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{vac_confirm}");
+    assert_eq!(vac_confirm["error"]["code"], "acceptance_vacuous");
+    let (st, ok_confirm) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials/{cf_tid}/confirm"),
+            Some(json!({
+                "expectedRevision": cf_rev,
+                "lockedSpecSha256": cf_sha
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{ok_confirm}");
+    assert_eq!(ok_confirm["trial"]["status"], "passed");
+
+    let (st, cancel_passed) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials/{cf_tid}/cancel"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{cancel_passed}");
+    assert_eq!(cancel_passed["trial"]["status"], "cancelled");
+    assert!(cancel_passed["trial"]["verifiedTrialReceipt"].is_null());
+    let receipt_after_cancel: i64 = h2
+        .open_db()
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM workflow_trial_receipts WHERE trial_id = ?1",
+                [&cf_tid],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("receipt count after cancel");
+    assert_eq!(
+        receipt_after_cancel, 0,
+        "WTS1: cancel must remove unconsumed receipt"
+    );
+
+    let (st, pending_pause) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-r1-pause-confirm",
+                "runImmediately": false,
+                "source": { "kind": "definition", "steps": [steps[0].clone()] }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{pending_pause}");
+    let pause_tid = pending_pause["trial"]["trialId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let pause_rev = pending_pause["trial"]["revision"].as_i64().unwrap();
+    let pause_sha = pending_pause["trial"]["lockedSpecSha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (status, pending) = h2
+        .req(Method::POST, &scoped_path, Some(scoped_trial.clone()))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{pending}");
+    let pending = &pending["trial"];
+    assert_eq!(pending["projectId"], proj_id);
+
+    let proj_dir = h2.root.join("paused-proj");
+    fs::create_dir_all(&proj_dir).expect("proj dir");
+    h2.open_db()
+        .with_conn(|conn| {
+            let ts = now_millis().to_string();
+            conn.execute(
+                "INSERT INTO projects (id, kind, name, slug, path, kill_switch, created_at, updated_at)
+                 VALUES (?1, 'local', 'Paused Project', 'paused-proj', ?2, 1, ?3, ?3)
+                 ON CONFLICT(id) DO UPDATE SET kill_switch = 1",
+                af_desk_db::rusqlite::params![proj_id, proj_dir.to_string_lossy().as_ref(), ts],
+            )?;
+            Ok(())
+        })
+        .expect("seed paused project");
+    for (path, body) in [
+        (scoped_path.clone(), scoped_trial),
+        (
+            format!(
+                "{scoped_path}/{}/confirm",
+                pending["trialId"].as_str().unwrap()
+            ),
+            json!({
+                "expectedRevision": pending["revision"], "lockedSpecSha256": pending["lockedSpecSha256"]
+            }),
+        ),
+    ] {
+        if path.ends_with("/confirm") {
+            h2.open_db()
+                .with_conn(|conn| {
+                    conn.execute(
+                        "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)",
+                        af_desk_db::rusqlite::params![
+                            format!("bot_project_id:{multi}"),
+                            other_proj,
+                            now_millis()
+                        ],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                h2.open_db().get_bot(multi).unwrap()["projectId"],
+                other_proj
+            );
+        }
+        let (status, denied) = h2.req(Method::POST, &path, Some(body)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{denied}");
+        assert_eq!(denied["error"]["code"], "project_paused");
+    }
+    let (st, proj_paused_create) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-r1-proj-paused-omitted",
+                "source": { "kind": "definition", "steps": [steps[0].clone()] }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{proj_paused_create}");
+    assert_eq!(proj_paused_create["error"]["code"], "project_paused");
+    let (st, proj_paused_confirm) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials/{pause_tid}/confirm"),
+            Some(json!({ "expectedRevision": pause_rev, "lockedSpecSha256": pause_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{proj_paused_confirm}");
+    assert_eq!(proj_paused_confirm["error"]["code"], "project_paused");
+
+    h2.open_db()
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE projects SET kill_switch = 0 WHERE id = ?1",
+                [proj_id],
+            )?;
+            conn.execute(
+                "UPDATE bots SET state = 'paused' WHERE bot_id = ?1",
+                [bot_id],
+            )?;
+            Ok(())
+        })
+        .expect("pause bot scope");
+    let (st, scope_paused_create) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-r1-scope-paused",
+                "source": { "kind": "definition", "steps": [steps[0].clone()] }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{scope_paused_create}");
+    assert_eq!(scope_paused_create["error"]["code"], "scope_paused");
+
+    h2.open_db()
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE bots SET state = 'active' WHERE bot_id = ?1",
+                [bot_id],
+            )?;
+            Ok(())
+        })
+        .expect("resume bot scope");
+
+    let (st, base_null) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-r2-base-null",
+                "baseLockedSpec": null,
+                "source": { "kind": "definition", "steps": [steps[0].clone()] }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{base_null}");
+    assert_eq!(base_null["error"]["code"], "invariant_violation");
+
+    let (st, bad_sha_type) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-r2-sha-type",
+                "lockedSpecSha256": 12345,
+                "source": { "kind": "definition", "steps": [steps[0].clone()] }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad_sha_type}");
+    assert_eq!(bad_sha_type["error"]["code"], "invariant_violation");
+
+    let (st, bad_before_eff) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-r2-missing-before-effect-sha",
+                "source": { "kind": "definition", "steps": [steps[4].clone(), steps[7].clone()] },
+                "lockedSpec": {
+                    "schema": 1,
+                    "allowedToolIds": ["data.compute", "af.delegate"],
+                    "protectedSteps": [{
+                        "stepSha256": af_desk_db::workflow_trials::compute_canonical_sha256(&steps[4]),
+                        "kind": "check",
+                        "beforeEffects": ["f".repeat(64)]
+                    }]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad_before_eff}");
+    assert_eq!(bad_before_eff["error"]["code"], "invariant_violation");
+
+    let (st, bad_trigger_match) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-r2-trig-mismatch",
+                "triggerProfile": "manual",
+                "source": { "kind": "definition", "steps": [steps[0].clone()] },
+                "lockedSpec": {
+                    "schema": 1,
+                    "allowedToolIds": ["workspace.read"],
+                    "triggerProfile": "schedule"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad_trigger_match}");
+    assert_eq!(bad_trigger_match["error"]["code"], "invariant_violation");
+
+    let (st, bad_max_tokens) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-r2-max-tokens",
+                "source": { "kind": "definition", "steps": [steps[0].clone()] },
+                "lockedSpec": {
+                    "schema": 1,
+                    "allowedToolIds": ["workspace.read"],
+                    "limits": { "maxTokens": -1 }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad_max_tokens}");
+    assert_eq!(bad_max_tokens["error"]["code"], "invariant_violation");
+
+    let (st, spoof_must_reach) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-r2-spoof-must-reach",
+                "source": {
+                    "kind": "definition",
+                    "steps": [{
+                        "stepName": "workspace.write",
+                        "kind": "ai",
+                        "goalPrompt": "pretend write",
+                        "outputKey": "out"
+                    }]
+                },
+                "lockedSpec": {
+                    "schema": 1,
+                    "allowedToolIds": ["model.text"],
+                    "mustReach": ["workspace.write"]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{spoof_must_reach}");
+    assert_eq!(spoof_must_reach["error"]["code"], "invariant_violation");
+
+    let (st, empty_write_scope) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-r2-empty-write-scope",
+                "initialState": { "body": "x" },
+                "source": {
+                    "kind": "definition",
+                    "steps": [{
+                        "stepName": "w",
+                        "kind": "file",
+                        "mode": "write",
+                        "relPath": "out/x.md",
+                        "contentFromStateKey": "body",
+                        "outputKey": "wo"
+                    }]
+                },
+                "lockedSpec": {
+                    "schema": 1,
+                    "allowedToolIds": ["workspace.write"],
+                    "scope": { "writePaths": [] }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{empty_write_scope}");
+    assert_eq!(empty_write_scope["error"]["code"], "invariant_violation");
+
+    let (st, bad_delegate_repo) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-r2-bad-delegate-repo",
+                "source": { "kind": "definition", "steps": [steps[7].clone()] },
+                "lockedSpec": {
+                    "schema": 1,
+                    "allowedToolIds": ["af.delegate"],
+                    "scope": { "delegateRepoIds": ["repo-other"] }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad_delegate_repo}");
+    assert_eq!(bad_delegate_repo["error"]["code"], "invariant_violation");
+
+    let (st, unread_preserve) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-r2-unread-preserve",
+                "initialState": { "rewritten": "<p>Intro <a href=\"\">Docs</a> end.</p>" },
+                "source": {
+                    "kind": "definition",
+                    "steps": [{
+                        "stepName": "blind_write",
+                        "kind": "file",
+                        "mode": "write",
+                        "relPath": "input/page.html",
+                        "contentFromStateKey": "rewritten",
+                        "outputKey": "bw"
+                    }]
+                },
+                "lockedSpec": {
+                    "schema": 1,
+                    "allowedToolIds": ["workspace.write"],
+                    "preserve": ["link_count", "text_outside_href"]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{unread_preserve}");
+    assert_eq!(unread_preserve["trial"]["status"], "failed");
+    assert_eq!(
+        unread_preserve["trial"]["reasonCode"],
+        "invariant_violation"
+    );
+    assert!(unread_preserve["trial"]["verifiedTrialReceipt"].is_null());
+
+    let (st, bad_init) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-r2-bad-init",
+                "initialState": { "botRunId": "forged" },
+                "source": { "kind": "definition", "steps": [steps[0].clone()] }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_init}");
+    assert_eq!(bad_init["error"]["code"], "invalid_workflow_trial");
+
+    let (st, bad_init_type) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-r2-bad-init-type",
+                "initialState": "not-an-object",
+                "source": { "kind": "definition", "steps": [steps[0].clone()] }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_init_type}");
+    assert_eq!(bad_init_type["error"]["code"], "invalid_workflow_trial");
+
+    let (st, bad_ptr) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-r2-bad-ptr",
+                "source": {
+                    "kind": "definition",
+                    "steps": [{
+                        "stepName": "ex_ws",
+                        "kind": "extract",
+                        "sourceStateKey": "aiOut",
+                        "pointer": " /output/text ",
+                        "valueType": "string",
+                        "outputKey": "k"
+                    }]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_ptr}");
+    assert_eq!(bad_ptr["error"]["code"], "invalid_workflow_definition");
+
+    let (st, def_trial) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-r2-def-adopt-existing",
+                "source": { "kind": "definition", "steps": [steps[0].clone()] }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{def_trial}");
+    let def_tid = def_trial["trial"]["trialId"].as_str().unwrap().to_string();
+    let def_rev = def_trial["trial"]["revision"].as_i64().unwrap();
+    let (st, cross_adopt) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials/{def_tid}/adopt"),
+            Some(json!({
+                "expectedRevision": def_rev,
+                "workflowId": wf_id,
+                "awaitingRevision": 1
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{cross_adopt}");
+    assert_eq!(cross_adopt["error"]["code"], "workflow_trial_changed");
+
+    let expired_running_id = "wft_r2_expired_running";
+    h2.open_db()
+        .with_conn(|conn| {
+            let now = now_millis();
+            conn.execute(
+                "INSERT INTO workflow_trials (
+                    trial_id, bot_id, project_id, request_id, request_sha256,
+                    status, revision, generation, trigger_profile, policy_epoch,
+                    tools_json, tools_sha256, draft_definition_json, initial_state_json,
+                    stubs_json, locked_spec_json, locked_spec_sha256, model_calls,
+                    deadline_at, created_at, updated_at
+                ) VALUES (
+                    ?1, ?2, ?3, 'req-r2-stale-running', ?4,
+                    'running', 1, 1, 'manual', 1,
+                    '{}', ?4, '{}', '{}',
+                    '{}', '{}', ?4, 0,
+                    ?5, ?5, ?5
+                )",
+                af_desk_db::rusqlite::params![
+                    expired_running_id,
+                    bot_id,
+                    proj_id,
+                    "0".repeat(64),
+                    now - 10_000
+                ],
+            )?;
+            Ok(())
+        })
+        .expect("seed expired running trial");
+    let (st, after_stale_expired) = h2
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflow-trials"),
+            Some(json!({
+                "requestId": "req-r2-after-expired",
+                "source": { "kind": "definition", "steps": [steps[0].clone()] }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{after_stale_expired}");
+    let stale_status: String = h2
+        .open_db()
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT status FROM workflow_trials WHERE trial_id = ?1",
+                [expired_running_id],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("query expired row");
+    assert_eq!(stale_status, "expired");
+
+    h2.shutdown().await;
+}

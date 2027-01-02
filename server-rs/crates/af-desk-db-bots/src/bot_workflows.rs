@@ -172,7 +172,7 @@ pub fn valid_id(raw: &str, l: &str, max: usize, run: bool) -> Result<String, DbE
     Ok(t.into())
 }
 
-fn valid_rel_path(raw: &str, l: &str) -> Result<String, DbError> {
+pub fn valid_rel_path(raw: &str, l: &str) -> Result<String, DbError> {
     let (t, b) = (raw.trim(), raw.trim().as_bytes());
     let drv = b.get(1) == Some(&b':') && b.first().is_some_and(u8::is_ascii_alphabetic);
     let dot = af_protocol::policy::is_protected_write_target(t, &[])
@@ -184,7 +184,7 @@ fn valid_rel_path(raw: &str, l: &str) -> Result<String, DbError> {
     Ok(t.into())
 }
 
-fn valid_trigger(val: &Value) -> Result<Value, DbError> {
+pub fn valid_trigger(val: &Value) -> Result<Value, DbError> {
     let o = val.as_object().ok_or_else(|| bd("trigger object"))?;
     match jstr(val, "type") {
         "manual" => Ok(json!({ "type": "manual" })),
@@ -238,7 +238,152 @@ fn req_pred(v: Option<&Value>) -> Result<(), DbError> {
     }
 }
 
-fn validate_steps(steps: &[Value]) -> Result<Vec<Value>, DbError> {
+pub fn validate_skill_ids(v: &Value) -> Result<Vec<Value>, DbError> {
+    let a = v.as_array().ok_or_else(|| bd("skillIds array"))?;
+    if a.len() > MAX_WORKFLOW_SKILLS {
+        return Err(bd("too many skills"));
+    }
+    let mut list = Vec::with_capacity(a.len());
+    for x in a {
+        list.push(Value::String(
+            opt_str(Some(x), "skillIds", 128, false)?.ok_or_else(|| bd("skill"))?,
+        ));
+    }
+    Ok(list)
+}
+
+fn is_strict_rfc6901_array_index(token: &str) -> Option<usize> {
+    if token == "0" {
+        return Some(0);
+    }
+    let mut bytes = token.bytes();
+    let first = bytes.next()?;
+    if !(b'1'..=b'9').contains(&first) || !bytes.all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    token.parse::<usize>().ok()
+}
+
+fn has_truncated_envelope(val: &Value) -> bool {
+    match val {
+        Value::Object(map) => {
+            if map.get("truncated") == Some(&Value::Bool(true)) && map.contains_key("preview") {
+                return true;
+            }
+            map.values().any(has_truncated_envelope)
+        }
+        Value::Array(arr) => arr.iter().any(has_truncated_envelope),
+        _ => false,
+    }
+}
+
+fn valid_json_pointer(raw: &str) -> Result<Vec<String>, String> {
+    if raw.trim() != raw || !raw.starts_with('/') || raw.len() > 256 {
+        return Err("E_EXTRACT_POINTER_INVALID".into());
+    }
+    let mut tokens = Vec::new();
+    for part in raw[1..].split('/') {
+        let mut decoded = String::with_capacity(part.len());
+        let mut chars = part.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '~' {
+                match chars.next() {
+                    Some('0') => decoded.push('~'),
+                    Some('1') => decoded.push('/'),
+                    _ => return Err("E_EXTRACT_POINTER_INVALID".into()),
+                }
+            } else {
+                decoded.push(ch);
+            }
+        }
+        tokens.push(decoded);
+    }
+    Ok(tokens)
+}
+
+fn value_matches_extract_type(value: &Value, expected_type: &str) -> bool {
+    match expected_type {
+        "string" => value.is_string(),
+        "number" => value.as_f64().is_some_and(f64::is_finite),
+        "boolean" => value.is_boolean(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        _ => false,
+    }
+}
+
+pub fn eval_extract_step(
+    step: &Value,
+    state: &Map<String, Value>,
+) -> Result<(Value, Value), String> {
+    let source_key = jstr(step, "sourceStateKey");
+    if source_key.is_empty() {
+        return Err("E_EXTRACT_SOURCE_MISSING".into());
+    }
+    let pointer = jstr(step, "pointer");
+    let tokens = valid_json_pointer(pointer)?;
+    let expected_type = jstr(step, "valueType");
+    if !matches!(
+        expected_type,
+        "string" | "number" | "boolean" | "array" | "object"
+    ) {
+        return Err("E_EXTRACT_TYPE_INVALID".into());
+    }
+    let max_bytes = match step.get("maxBytes").filter(|v| !v.is_null()) {
+        Some(v) => v
+            .as_u64()
+            .filter(|&n| (1..=65_536).contains(&n))
+            .ok_or_else(|| "E_EXTRACT_MAX_BYTES_INVALID".to_string())? as usize,
+        None => MAX_HANDED_INPUT_BYTES,
+    };
+    let root = state
+        .get(source_key)
+        .ok_or_else(|| "E_EXTRACT_SOURCE_MISSING".to_string())?;
+    if root.as_object().is_some_and(|o| {
+        o.get("truncated") == Some(&Value::Bool(true)) && o.contains_key("preview")
+    }) {
+        return Err("E_EXTRACT_TRUNCATED_ENVELOPE".into());
+    }
+    let mut cur = root;
+    for tok in &tokens {
+        cur = match cur {
+            Value::Object(map) => map
+                .get(tok)
+                .ok_or_else(|| "E_EXTRACT_PATH_MISSING".to_string())?,
+            Value::Array(arr) => {
+                let idx = is_strict_rfc6901_array_index(tok)
+                    .ok_or_else(|| "E_EXTRACT_PATH_MISSING".to_string())?;
+                arr.get(idx)
+                    .ok_or_else(|| "E_EXTRACT_PATH_MISSING".to_string())?
+            }
+            _ => return Err("E_EXTRACT_PATH_MISSING".to_string()),
+        };
+        if cur.as_object().is_some_and(|o| {
+            o.get("truncated") == Some(&Value::Bool(true)) && o.contains_key("preview")
+        }) {
+            return Err("E_EXTRACT_TRUNCATED_ENVELOPE".into());
+        }
+    }
+    if has_truncated_envelope(cur) {
+        return Err("E_EXTRACT_TRUNCATED_ENVELOPE".into());
+    }
+    if !value_matches_extract_type(cur, expected_type) {
+        return Err("E_EXTRACT_TYPE_MISMATCH".into());
+    }
+    let bytes = match cur {
+        Value::String(s) => s.len(),
+        other => jlen(other),
+    };
+    if bytes > max_bytes {
+        return Err("E_EXTRACT_TOO_LARGE".into());
+    }
+    Ok((
+        cur.clone(),
+        json!({ "pointer": pointer, "valueType": expected_type, "bytes": bytes }),
+    ))
+}
+
+pub fn validate_steps(steps: &[Value]) -> Result<Vec<Value>, DbError> {
     if steps.is_empty() || steps.len() > MAX_WORKFLOW_STEPS {
         return Err(bd("steps count"));
     }
@@ -261,6 +406,25 @@ fn validate_steps(steps: &[Value]) -> Result<Vec<Value>, DbError> {
                 "csv" | "json" => &["sourceStateKey", "sql", "outputKey"],
                 _ => return Err(bd("inputFormat")),
             },
+            "extract" => {
+                let ptr = o
+                    .get("pointer")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| bd("extract.pointer"))?;
+                if valid_json_pointer(ptr).is_err() {
+                    return Err(bd("extract.pointer"));
+                }
+                match jstr(step, "valueType") {
+                    "string" | "number" | "boolean" | "array" | "object" => {}
+                    _ => return Err(bd("extract.valueType")),
+                }
+                if let Some(mb) = o.get("maxBytes").filter(|v| !v.is_null())
+                    && mb.as_u64().filter(|&n| (1..=65_536).contains(&n)).is_none()
+                {
+                    return Err(bd("extract.maxBytes"));
+                }
+                &["sourceStateKey", "outputKey"]
+            }
             "connector_read" => &["connectorId", "operation", "outputKey"],
             "decide_rule" => {
                 req_pred(o.get("predicate"))?;
@@ -1544,14 +1708,14 @@ pub(crate) fn propagate_workflow_delegation_status_on_conn(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PredicateError {
+pub enum PredicateError {
     InvalidDefinition,
     MissingStateKey,
     NonNumericState,
 }
 
 impl PredicateError {
-    fn code(self) -> &'static str {
+    pub fn code(self) -> &'static str {
         match self {
             Self::InvalidDefinition => "E_WORKFLOW_PREDICATE_INVALID",
             Self::MissingStateKey => "E_WORKFLOW_PREDICATE_STATE_MISSING",
@@ -1580,7 +1744,7 @@ fn values_equal(a: &Value, b: &Value) -> bool {
     ) || a == b
 }
 
-fn eval_pred(state: &Map<String, Value>, pred: &Value) -> Result<bool, PredicateError> {
+pub fn eval_pred(state: &Map<String, Value>, pred: &Value) -> Result<bool, PredicateError> {
     req_pred(Some(pred)).map_err(|_| PredicateError::InvalidDefinition)?;
     let key = jstr(pred, "stateKey");
     let actual = state.get(key);
@@ -1765,9 +1929,17 @@ fn parse_tabular_rows(
     ))
 }
 
-fn execute_tabular_query(
+pub fn execute_tabular_query(
     step: &Value,
     state: &Map<String, Value>,
+) -> Result<(Value, Value), String> {
+    execute_tabular_query_with_deadline(step, state, None)
+}
+
+pub fn execute_tabular_query_with_deadline(
+    step: &Value,
+    state: &Map<String, Value>,
+    deadline: Option<std::time::Instant>,
 ) -> Result<(Value, Value), String> {
     let (sql, table) = check_tabular_sql(jstr(step, "sql")).map_err(str::to_string)?;
     let (cols, rows) = parse_tabular_rows(step, state)?;
@@ -1776,6 +1948,10 @@ fn execute_tabular_query(
     }
     let sq = |e: rusqlite::Error| format!("E_TABULAR_SQLITE:{e}");
     let mem = Connection::open_in_memory().map_err(sq)?;
+    if let Some(dl) = deadline {
+        mem.progress_handler(1_000, Some(move || std::time::Instant::now() >= dl))
+            .map_err(sq)?;
+    }
     if cols.is_empty() {
         mem.execute_batch(&format!("CREATE TABLE {table} (__empty TEXT);"))
             .map_err(sq)?;
@@ -1854,7 +2030,7 @@ fn execute_tabular_query(
     ))
 }
 
-pub(crate) fn cap_value(value: Value, max_bytes: usize) -> (Value, usize, bool) {
+pub fn cap_value(value: Value, max_bytes: usize) -> (Value, usize, bool) {
     let raw = serde_json::to_string(&value).unwrap_or_else(|_| "null".into());
     if raw.len() <= max_bytes {
         return (value, raw.len(), false);
@@ -2248,6 +2424,15 @@ pub fn execute_steps(
                 }
                 Err(c) => Err(sf(c)),
             },
+            "extract" => match eval_extract_step(step, &rs.state) {
+                Ok((val, sum)) => {
+                    if let Some(k) = &okey {
+                        rs.state.insert(k.clone(), val);
+                    }
+                    Ok(sum)
+                }
+                Err(c) => Err(sf(c)),
+            },
             "file" => exec_file_step(files, step, &mut rs),
             "connector_read" => Err(sf("E_WF_CONNECTOR_CONTEXT_REQUIRED")),
             "code" if rs.taint == 1 || rs.ceil <= 1 => {
@@ -2347,12 +2532,13 @@ fn parse_expected_sha256(val: Option<&Value>) -> Result<Option<&str>, DbError> {
         .ok_or_else(|| bd("expectedSha256 must be 64 lowercase hex characters"))
 }
 
-fn upsert_def_tx(
-    conn: &Connection,
+pub(crate) fn upsert_def_on_tx(
+    tx: &Connection,
     bot_id: &str,
     wf_opt: Option<&str>,
     val: &Value,
     create: bool,
+    now: i64,
     invalidate_personal_definition: InvalidatePersonalDefinitionFn,
 ) -> Result<Value, DbError> {
     let obj = val.as_object().ok_or_else(|| bd("Body must be object"))?;
@@ -2376,134 +2562,139 @@ fn upsert_def_tx(
             None => format!("wf_{}", &new_uuid().replace('-', "")[..12]),
         },
     };
+    let (bid, _) = bot_info(tx, bot_id)?;
+    let (prev_ver, prev_sha, mut d): (Option<i64>, Option<String>, Map<String, Value>) = if create {
+        if has_row(tx, "workflow_definitions", "workflow_id", &wf_id)? {
+            return Err(cf(
+                "workflow_definition_exists",
+                format!("Workflow {wf_id} exists"),
+            ));
+        }
+        (
+            None,
+            None,
+            serde_json::from_value(
+                json!({ "workflowId": wf_id, "version": 0, "botId": bid, "name": "", "description": "", "enabled": false, "trigger": { "type": "manual" }, "skillIds": [], "steps": [] }),
+            )?,
+        )
+    } else {
+        let existing = get_def_json(tx, &bid, &wf_id)?;
+        let pv = existing["version"].as_i64().unwrap_or(1);
+        let ps = jstr(&existing, "definitionSha256").to_string();
+        if expected_ver.is_some_and(|v| v != pv) || expected_sha.is_some_and(|s| s != ps.as_str()) {
+            return Err(cf(
+                "workflow_definition_conflict",
+                format!(
+                    "Workflow {wf_id} definition changed (currentVersion={pv}, currentSha256={ps}). Reload and try again."
+                ),
+            ));
+        }
+        (
+            Some(pv),
+            Some(ps),
+            serde_json::from_value(existing["definition"].clone())?,
+        )
+    };
+    if let Some(n) = opt_str(obj.get("name"), "name", 160, false)? {
+        d.insert("name".into(), Value::String(n));
+    } else if create {
+        return Err(bd("name required"));
+    }
+    if let Some(ds) = opt_str(obj.get("description"), "description", 1_024, true)? {
+        d.insert("description".into(), Value::String(ds));
+    }
+    if let Some(v) = obj.get("enabled").filter(|v| !v.is_null()) {
+        d.insert(
+            "enabled".into(),
+            Value::Bool(v.as_bool().ok_or_else(|| bd("enabled bool"))?),
+        );
+    }
+    let en = i64::from(d["enabled"].as_bool().unwrap_or(false));
+    if create || en == 1 {
+        check_estop(tx)?;
+    }
+    let mut bump = false;
+    if let Some(v) = obj.get("trigger").filter(|v| !v.is_null()) {
+        d.insert("trigger".into(), valid_trigger(v)?);
+        bump = true;
+    }
+    if let Some(v) = obj.get("skillIds").filter(|v| !v.is_null()) {
+        d.insert("skillIds".into(), Value::Array(validate_skill_ids(v)?));
+        bump = true;
+    }
+    if let Some(v) = obj.get("steps").filter(|v| !v.is_null()) {
+        d.insert(
+            "steps".into(),
+            Value::Array(validate_steps(
+                v.as_array().ok_or_else(|| bd("steps array"))?,
+            )?),
+        );
+        bump = true;
+    } else if create {
+        return Err(bd("steps required"));
+    } else {
+        validate_steps(d["steps"].as_array().map(Vec::as_slice).unwrap_or(&[]))?;
+    }
+    let ver = if create {
+        1
+    } else {
+        d["version"].as_i64().unwrap_or(1) + i64::from(bump)
+    };
+    d.insert("version".into(), json!(ver));
+    let def_v = Value::Object(d);
+    let (ds, ts, ks) = (
+        serde_json::to_string(&def_v)?,
+        serde_json::to_string(&def_v["trigger"])?,
+        serde_json::to_string(&def_v["skillIds"])?,
+    );
+    let (sh, nm, dsc) = (
+        sha256_lower_hex(ds.as_bytes()),
+        jstr(&def_v, "name").to_string(),
+        jstr(&def_v, "description").to_string(),
+    );
+    let q = if create {
+        "INSERT INTO workflow_definitions (workflow_id,bot_id,version,definition_sha256,name,description,enabled,trigger_json,skill_ids_json,definition_json,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11)"
+    } else {
+        "UPDATE workflow_definitions SET version=?3,definition_sha256=?4,name=?5,description=?6,enabled=?7,trigger_json=?8,skill_ids_json=?9,definition_json=?10,updated_at=?11 WHERE workflow_id=?1 AND bot_id=?2"
+    };
+    tx.execute(
+        q,
+        params![wf_id, bid, ver, sh, nm, dsc, en, ts, ks, ds, now],
+    )?;
+    record_workflow_definition_version_on_conn(tx, &wf_id, &bid, ver, &sh, &def_v, &ds, now)?;
+    if !create && (prev_ver != Some(ver) || prev_sha.as_deref() != Some(sh.as_str())) {
+        invalidate_pending_handoffs_on_def_change(tx, &bid, &wf_id, now)?;
+    }
+    invalidate_personal_definition(tx, &bid, &wf_id, Some(&sh))?;
+    let ev_n = if create {
+        "workflow.definition.created"
+    } else {
+        "workflow.definition.updated"
+    };
+    let ev = json!({ "workflowId": wf_id, "botId": bid, "version": ver, "definitionSha256": sh });
+    append_event_on_conn(tx, None, ev_n, &ev)?;
+    get_def_json(tx, &bid, &wf_id)
+}
+
+fn upsert_def_tx(
+    conn: &Connection,
+    bot_id: &str,
+    wf_opt: Option<&str>,
+    val: &Value,
+    create: bool,
+    invalidate_personal_definition: InvalidatePersonalDefinitionFn,
+) -> Result<Value, DbError> {
     let now = now_millis();
     with_write_tx(conn, |tx| {
-        let (bid, _) = bot_info(tx, bot_id)?;
-        let (prev_ver, prev_sha, mut d): (Option<i64>, Option<String>, Map<String, Value>) =
-            if create {
-                if has_row(tx, "workflow_definitions", "workflow_id", &wf_id)? {
-                    return Err(cf(
-                        "workflow_definition_exists",
-                        format!("Workflow {wf_id} exists"),
-                    ));
-                }
-                (
-                    None,
-                    None,
-                    serde_json::from_value(
-                        json!({ "workflowId": wf_id, "version": 0, "botId": bid, "name": "", "description": "", "enabled": false, "trigger": { "type": "manual" }, "skillIds": [], "steps": [] }),
-                    )?,
-                )
-            } else {
-                let existing = get_def_json(tx, &bid, &wf_id)?;
-                let pv = existing["version"].as_i64().unwrap_or(1);
-                let ps = jstr(&existing, "definitionSha256").to_string();
-                if expected_ver.is_some_and(|v| v != pv)
-                    || expected_sha.is_some_and(|s| s != ps.as_str())
-                {
-                    return Err(cf(
-                        "workflow_definition_conflict",
-                        format!(
-                            "Workflow {wf_id} definition changed (currentVersion={pv}, currentSha256={ps}). Reload and try again."
-                        ),
-                    ));
-                }
-                (
-                    Some(pv),
-                    Some(ps),
-                    serde_json::from_value(existing["definition"].clone())?,
-                )
-            };
-        if let Some(n) = opt_str(obj.get("name"), "name", 160, false)? {
-            d.insert("name".into(), Value::String(n));
-        } else if create {
-            return Err(bd("name required"));
-        }
-        if let Some(ds) = opt_str(obj.get("description"), "description", 1_024, true)? {
-            d.insert("description".into(), Value::String(ds));
-        }
-        if let Some(v) = obj.get("enabled").filter(|v| !v.is_null()) {
-            d.insert(
-                "enabled".into(),
-                Value::Bool(v.as_bool().ok_or_else(|| bd("enabled bool"))?),
-            );
-        }
-        let en = i64::from(d["enabled"].as_bool().unwrap_or(false));
-        if create || en == 1 {
-            check_estop(tx)?;
-        }
-        let mut bump = false;
-        if let Some(v) = obj.get("trigger").filter(|v| !v.is_null()) {
-            d.insert("trigger".into(), valid_trigger(v)?);
-            bump = true;
-        }
-        if let Some(v) = obj.get("skillIds").filter(|v| !v.is_null()) {
-            let a = v.as_array().ok_or_else(|| bd("skillIds array"))?;
-            if a.len() > MAX_WORKFLOW_SKILLS {
-                return Err(bd("too many skills"));
-            }
-            let mut list = Vec::with_capacity(a.len());
-            for x in a {
-                list.push(Value::String(
-                    opt_str(Some(x), "skillIds", 128, false)?.ok_or_else(|| bd("skill"))?,
-                ));
-            }
-            d.insert("skillIds".into(), Value::Array(list));
-            bump = true;
-        }
-        if let Some(v) = obj.get("steps").filter(|v| !v.is_null()) {
-            d.insert(
-                "steps".into(),
-                Value::Array(validate_steps(
-                    v.as_array().ok_or_else(|| bd("steps array"))?,
-                )?),
-            );
-            bump = true;
-        } else if create {
-            return Err(bd("steps required"));
-        } else {
-            validate_steps(d["steps"].as_array().map(Vec::as_slice).unwrap_or(&[]))?;
-        }
-        let ver = if create {
-            1
-        } else {
-            d["version"].as_i64().unwrap_or(1) + i64::from(bump)
-        };
-        d.insert("version".into(), json!(ver));
-        let def_v = Value::Object(d);
-        let (ds, ts, ks) = (
-            serde_json::to_string(&def_v)?,
-            serde_json::to_string(&def_v["trigger"])?,
-            serde_json::to_string(&def_v["skillIds"])?,
-        );
-        let (sh, nm, dsc) = (
-            sha256_lower_hex(ds.as_bytes()),
-            jstr(&def_v, "name").to_string(),
-            jstr(&def_v, "description").to_string(),
-        );
-        let q = if create {
-            "INSERT INTO workflow_definitions (workflow_id,bot_id,version,definition_sha256,name,description,enabled,trigger_json,skill_ids_json,definition_json,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11)"
-        } else {
-            "UPDATE workflow_definitions SET version=?3,definition_sha256=?4,name=?5,description=?6,enabled=?7,trigger_json=?8,skill_ids_json=?9,definition_json=?10,updated_at=?11 WHERE workflow_id=?1 AND bot_id=?2"
-        };
-        tx.execute(
-            q,
-            params![wf_id, bid, ver, sh, nm, dsc, en, ts, ks, ds, now],
-        )?;
-        record_workflow_definition_version_on_conn(tx, &wf_id, &bid, ver, &sh, &def_v, &ds, now)?;
-        if !create && (prev_ver != Some(ver) || prev_sha.as_deref() != Some(sh.as_str())) {
-            invalidate_pending_handoffs_on_def_change(tx, &bid, &wf_id, now)?;
-        }
-        invalidate_personal_definition(tx, &bid, &wf_id, Some(&sh))?;
-        let ev_n = if create {
-            "workflow.definition.created"
-        } else {
-            "workflow.definition.updated"
-        };
-        let ev =
-            json!({ "workflowId": wf_id, "botId": bid, "version": ver, "definitionSha256": sh });
-        append_event_on_conn(tx, None, ev_n, &ev)?;
-        get_def_json(tx, &bid, &wf_id)
+        upsert_def_on_tx(
+            tx,
+            bot_id,
+            wf_opt,
+            val,
+            create,
+            now,
+            invalidate_personal_definition,
+        )
     })
 }
 

@@ -1681,6 +1681,10 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
         RealtimeEventScopePolicy::BotOrRoomBound,
     ),
     event_policy(
+        "workflow.trial.updated",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
         "af.compositions.updated",
         RealtimeEventScopePolicy::PayloadProjectId(&["/projectId"]),
     ),
