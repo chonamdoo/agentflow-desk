@@ -5,7 +5,7 @@ import AgentFlowDomain
 import SwiftUI
 
 public enum NaraBotFaceMapper {
-    public static func canonicalSeed(slug: String, id: String) -> String {
+    public static func canonicalSeed(id: String) -> String {
         id
     }
 

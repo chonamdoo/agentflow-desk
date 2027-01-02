@@ -725,27 +725,6 @@ enum ConversationPinActions {
     }
 }
 
-struct NaraConversationPinButton: View {
-    @Environment(\.colorScheme) private var colorScheme
-    let session: ProjectSessionSummary
-    let action: () -> Void
-
-    var body: some View {
-        let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let pinned = session.isPinned
-        Button(action: action) {
-            Image(systemName: pinned ? "pin.fill" : "pin")
-                .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
-                .foregroundStyle(pinned ? palette.fg : palette.fg3)
-                .frame(minWidth: AgentFlowComponentSize.composerButton, minHeight: AgentFlowComponentSize.composerButton)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(pinned ? "고정 해제" : "고정하기")
-        .accessibilityIdentifier("conversation-pin-toggle-\(session.id)")
-    }
-}
-
 struct NaraPinnedConversationsSection: View {
     @Environment(\.colorScheme) private var colorScheme
     let entries: [ConversationPinOrdering.PinnedEntry]

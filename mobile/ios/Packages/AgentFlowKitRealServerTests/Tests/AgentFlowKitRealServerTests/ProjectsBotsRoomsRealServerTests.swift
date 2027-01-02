@@ -5,6 +5,18 @@ import AgentFlowDomain
 import Foundation
 import XCTest
 
+private actor SessionScheduleEventCollector {
+    private var items: [DeskSessionEvent] = []
+
+    func append(_ event: DeskSessionEvent) {
+        items.append(event)
+    }
+
+    func snapshot() -> [DeskSessionEvent] {
+        items
+    }
+}
+
 @MainActor
 final class ProjectsBotsRoomsRealServerTests: XCTestCase {
     func testProjectGroupingFiltersAndMultiBotRoomAgainstRealServer() async throws {
@@ -129,6 +141,111 @@ final class ProjectsBotsRoomsRealServerTests: XCTestCase {
                 lastReadAt: baseDate.addingTimeInterval(10)
             )
             XCTAssertTrue(projectionRead.items.isEmpty)
+
+            let capabilities = try await repo.fetchServerCapabilities()
+            XCTAssertTrue(capabilities.supportsSessionSchedules)
+
+            let workspace = WorkspaceClient(api: phone.api, profiles: phone.profiles, host: phone.profile)
+            let readonlyPhone = try await desk.pair(.readonly)
+            let readonlyWorkspace = WorkspaceClient(api: readonlyPhone.api, profiles: readonlyPhone.profiles, host: readonlyPhone.profile)
+
+            await assertRefused("없는 대화 예약 조회는 session_not_found 오류", codes: ["session_not_found"]) {
+                _ = try await workspace.fetchSessionSchedules(sessionId: "missing-session-r2")
+            }
+
+            try await desk.call(
+                "POST",
+                "/api/sessions/\(sessionId1)/schedule-drafts",
+                [
+                    "requestId": "ios-r2-draft-1",
+                    "title": "아침 점검",
+                    "promptMd": "진행 상황을 요약해 줘",
+                    "scheduleText": "평일 오전 9시",
+                    "timezone": "Asia/Seoul"
+                ]
+            )
+
+            let draftSnapshot = try await workspace.fetchSessionSchedules(sessionId: sessionId1)
+            XCTAssertTrue(draftSnapshot.isSupported)
+            XCTAssertTrue(draftSnapshot.canManage)
+            XCTAssertEqual(draftSnapshot.drafts.count, 1)
+            let draft = try XCTUnwrap(draftSnapshot.drafts.first)
+            XCTAssertTrue(draft.isReadyToConfirm)
+            XCTAssertEqual(draft.nextRunsMs.count, SessionScheduleDraft.requiredPreviewRunCount)
+            XCTAssertEqual(draft.timing?.timezone, "Asia/Seoul")
+            XCTAssertEqual(draft.timing?.summaryKo, "평일 09:00")
+
+            let readonlySnapshot = try await readonlyWorkspace.fetchSessionSchedules(sessionId: sessionId1)
+            XCTAssertTrue(readonlySnapshot.isSupported)
+            XCTAssertFalse(readonlySnapshot.canManage)
+
+            let realtime = LiveDeskRoomRealtimeClient(profileStore: phone.profiles)
+            let scheduleCollector = SessionScheduleEventCollector()
+            let scheduleStreamTask = Task {
+                for await event in realtime.streamSessionEvents(sessionId: sessionId1) {
+                    await scheduleCollector.append(event)
+                }
+            }
+            defer { scheduleStreamTask.cancel() }
+            try await Task.sleep(for: .milliseconds(300))
+
+            try await workspace.confirmSessionScheduleDraft(sessionId: sessionId1, draft: draft)
+            try await desk.wait("session_schedules 실시간 프레임 수신") {
+                let events = await scheduleCollector.snapshot()
+                return events.contains(.schedulesUpdated(sessionId: sessionId1))
+            }
+
+            let activeSnapshot = try await workspace.fetchSessionSchedules(sessionId: sessionId1)
+            XCTAssertEqual(activeSnapshot.schedules.count, 1)
+            let activeSchedule = try XCTUnwrap(activeSnapshot.schedules.first)
+            XCTAssertTrue(activeSchedule.isActive)
+            XCTAssertTrue(activeSchedule.canRunNow)
+            XCTAssertTrue(activeSchedule.canPause)
+
+            try await desk.call("PATCH", "/api/settings", ["automations": ["enabled": false]])
+            let rejectedRun = try await workspace.runSessionScheduleNow(
+                sessionId: sessionId1,
+                scheduleId: activeSchedule.id,
+                expectedRevision: activeSchedule.revision
+            )
+            let runInfo = try XCTUnwrap(rejectedRun.run)
+            XCTAssertTrue(runInfo.isRejectedOrHeld)
+            XCTAssertTrue(runInfo.isFailure)
+            XCTAssertFalse(runInfo.isSkipped)
+            XCTAssertEqual(runInfo.reason, "automations_paused")
+            XCTAssertTrue(SessionScheduleReasonCopy.rejectedMessageKo(reason: runInfo.reason).contains("자동화가 일시중지"))
+
+            try await desk.call("PATCH", "/api/settings", ["automations": ["enabled": true]])
+            let refreshedBeforePause = try await workspace.fetchSessionSchedules(sessionId: sessionId1)
+            let beforePauseSchedule = try XCTUnwrap(refreshedBeforePause.schedules.first)
+            XCTAssertEqual(beforePauseSchedule.lastRun?.reason, "automations_paused")
+            XCTAssertEqual(beforePauseSchedule.lastRun?.isRejectedOrHeld, true)
+
+            await assertRefused("읽기 전용 기기 예약 일시정지 거절") {
+                try await readonlyWorkspace.pauseSessionSchedule(
+                    sessionId: sessionId1,
+                    scheduleId: beforePauseSchedule.id,
+                    expectedRevision: beforePauseSchedule.revision
+                )
+            }
+
+            try await workspace.pauseSessionSchedule(
+                sessionId: sessionId1,
+                scheduleId: beforePauseSchedule.id,
+                expectedRevision: beforePauseSchedule.revision
+            )
+            let pausedSnapshot = try await workspace.fetchSessionSchedules(sessionId: sessionId1)
+            let pausedSchedule = try XCTUnwrap(pausedSnapshot.schedules.first)
+            XCTAssertFalse(pausedSchedule.isActive)
+            XCTAssertTrue(pausedSchedule.canResume)
+
+            try await workspace.resumeSessionSchedule(
+                sessionId: sessionId1,
+                scheduleId: pausedSchedule.id,
+                expectedRevision: pausedSchedule.revision
+            )
+            let resumedSnapshot = try await workspace.fetchSessionSchedules(sessionId: sessionId1)
+            XCTAssertEqual(resumedSnapshot.schedules.first?.isActive, true)
 
             _ = try await repo.engageEstop(reason: "ios-3564-test")
             let estop = try await repo.fetchEstopState()

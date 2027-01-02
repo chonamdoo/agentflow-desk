@@ -397,7 +397,7 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
                     .font(AgentFlowFont.xxs.weight(.semibold))
                     .foregroundStyle(palette.fg2)
                     .accessibilityAddTraits(.isHeader)
-                ForEach(Array(accounts.enumerated()), id: \.element.id) { index, account in
+                ForEach(accounts) { account in
                     let recovery = AccountRecoveryClassifier.classify(account)
                     let billingDetail = slice.billingInactiveDetail(for: account)
                     let subtitle = billingDetail ?? recovery?.title ?? quotaSummaryLine(for: account)
@@ -412,7 +412,7 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
                                         .foregroundStyle(palette.fg)
                                         .lineLimit(1)
                                         .fixedSize(horizontal: false, vertical: true)
-                                    if index == 0 {
+                                    if account.isDefault {
                                         StatusPill(text: "기본", tone: .idle)
                                             .fixedSize()
                                             .layoutPriority(1)

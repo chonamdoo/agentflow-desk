@@ -38,6 +38,7 @@ public final class OverviewPanelModel {
     public private(set) var diffFiles: [DiffFile] = []
     public private(set) var githubLinks = SessionGitHubLinks(linkedPr: nil, linkedIssue: nil)
     public private(set) var schedules: SessionSchedulesSnapshot = .empty(sessionId: "")
+    public private(set) var schedulesLoadError: String?
     public private(set) var isLoading = false
     public private(set) var loadError: String?
     public let liveSurfaceModel = LiveSurfaceMirrorViewModel()
@@ -66,6 +67,7 @@ public final class OverviewPanelModel {
         diffFiles = []
         githubLinks = SessionGitHubLinks(linkedPr: nil, linkedIssue: nil)
         schedules = .empty(sessionId: sessionId ?? "")
+        schedulesLoadError = nil
         loadError = nil
         isLoading = false
         liveSurfaceModel.close()
@@ -78,7 +80,8 @@ public final class OverviewPanelModel {
         authContextKey: String,
         scope: MobileScope?,
         workspace: WorkspaceClient?,
-        liveSurfaceCapabilities: LiveSurfaceCapabilities?
+        liveSurfaceCapabilities: LiveSurfaceCapabilities?,
+        schedulesSupported: Bool = true
     ) async {
         if activeSessionId != sessionId || activeHostId != hostId {
             reset(sessionId: sessionId, hostId: hostId)
@@ -101,7 +104,12 @@ public final class OverviewPanelModel {
             fetchWorkItems: { try await workItemsRepo.fetchWorkItems(sessionId: sessionId).workItems },
             fetchDiff: { try await workspace.fetchSessionDiff(sessionId: sessionId) },
             fetchGitHub: { try await workspace.fetchSessionGitHubLinks(sessionId: sessionId, projectId: resolvedProjectId) },
-            fetchSchedules: { try await workspace.fetchSessionSchedules(sessionId: sessionId) }
+            fetchSchedules: {
+                guard schedulesSupported else {
+                    return .empty(sessionId: sessionId, isSupported: false)
+                }
+                return try await workspace.fetchSessionSchedules(sessionId: sessionId)
+            }
         )
 
         async let liveSurfaceTask: Void = liveSurfaceModel.load(
@@ -198,8 +206,14 @@ public final class OverviewPanelModel {
         case .failure(let error): recordFailure(label: "이슈 · PR", error: error)
         }
         switch schedulesResult {
-        case .success(let value): schedules = value
-        case .failure: break
+        case .success(let value):
+            schedules = value
+            schedulesLoadError = nil
+        case .failure(let error):
+            if !Self.isCancellationError(error) {
+                schedulesLoadError = UserFacingCopy.errorMessageKo(error)
+            }
+            recordFailure(label: "스레드 자동화", error: error)
         }
 
         if let firstFailure {
@@ -233,12 +247,29 @@ public final class OverviewPanelModel {
         workItems = items
     }
 
-    package func reloadSchedules(sessionId: String, hostId: String?, workspace: WorkspaceClient?) async {
-        guard let workspace, activeSessionId == sessionId, activeHostId == hostId else { return }
-        if let updated = try? await workspace.fetchSessionSchedules(sessionId: sessionId),
-           activeSessionId == sessionId,
-           activeHostId == hostId {
+    package func reloadSchedules(
+        sessionId: String,
+        hostId: String?,
+        workspace: WorkspaceClient?,
+        isSupported: Bool = true
+    ) async {
+        guard activeSessionId == sessionId, activeHostId == hostId else { return }
+        guard isSupported else {
+            schedules = .empty(sessionId: sessionId, isSupported: false)
+            schedulesLoadError = nil
+            return
+        }
+        guard let workspace else { return }
+        do {
+            let updated = try await workspace.fetchSessionSchedules(sessionId: sessionId)
+            guard activeSessionId == sessionId, activeHostId == hostId else { return }
             schedules = updated
+            schedulesLoadError = nil
+        } catch {
+            guard activeSessionId == sessionId, activeHostId == hostId else { return }
+            if !Self.isCancellationError(error) {
+                schedulesLoadError = UserFacingCopy.errorMessageKo(error)
+            }
         }
     }
 
@@ -292,6 +323,7 @@ struct OverviewRightPanelView: View {
     @State private var workItemsViewModel = SessionWorkItemsViewModel()
     @State private var activeWorkItemsDestination: SessionWorkItemsDestination?
     @State private var refreshNonce = 0
+    @State private var realtimeRefreshNonce: UInt64 = 0
 
     private var authContextKey: String {
         let profile = stores.connection.state.activeProfile
@@ -308,13 +340,34 @@ struct OverviewRightPanelView: View {
         OverviewPanelModel.reportedLiveSurfaceCapabilities(stores.projects.state.serverCapabilities.liveSurface)
     }
 
+    private var supportsSessionSchedules: Bool {
+        stores.projects.state.serverCapabilities.supportsSessionSchedules
+    }
+
+    private var realtimeStreamTaskId: String {
+        let hostId = stores.connection.state.activeProfile?.id ?? "offline"
+        let sessionId = activeSession?.sessionId ?? "none"
+        let gen = stores.connection.state.pairedGeneration
+        let repair = stores.connection.state.requiresRepair ? 1 : 0
+        return "\(hostId):\(gen):\(sessionId):\(repair)"
+    }
+
     private var refreshTaskId: String {
         let hostId = stores.connection.state.activeProfile?.id ?? "offline"
         let sessionId = activeSession?.sessionId ?? "none"
         let gen = stores.connection.state.pairedGeneration
         let caps = stores.projects.state.serverCapabilities.liveSurface
-        let capsKey = "\(caps.isReported ? 1 : 0):\(caps.surface ? 1 : 0):\(caps.android ? 1 : 0):\(caps.ios ? 1 : 0):\(caps.chrome ? 1 : 0):\(caps.remoteControl ? 1 : 0)"
-        return "\(hostId):\(gen):\(sessionId):\(authContextKey):\(capsKey):\(refreshNonce)"
+        let capsKey = "\(caps.isReported ? 1 : 0):\(caps.surface ? 1 : 0):\(caps.android ? 1 : 0):\(caps.ios ? 1 : 0):\(caps.chrome ? 1 : 0):\(caps.remoteControl ? 1 : 0):\(supportsSessionSchedules ? 1 : 0)"
+        let matchedUpdatedMs = matchedSession?.updatedAt.map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) } ?? 0
+        let matchedKey = "\(matchedSession?.status ?? ""):\(matchedSession?.isArchived == true ? 1 : 0):\(matchedUpdatedMs)"
+        let sessionState = stores.projectSession.state
+        let liveSessionKey: String
+        if let activeSession, sessionState.sessionId == activeSession.sessionId {
+            liveSessionKey = "\(sessionState.session?.status ?? ""):\(sessionState.session?.isArchived == true ? 1 : 0):\(sessionState.isTurnInFlight ? 1 : 0):\(sessionState.realtimeOverviewRevision)"
+        } else {
+            liveSessionKey = ""
+        }
+        return "\(hostId):\(gen):\(sessionId):\(authContextKey):\(capsKey):\(matchedKey):\(liveSessionKey):\(realtimeRefreshNonce):\(refreshNonce)"
     }
 
     private func syncWorkItemsIfLoadedForActiveSession() {
@@ -522,17 +575,19 @@ struct OverviewRightPanelView: View {
                         }
 
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                            NaraRow(
-                                title: "스레드 자동화",
-                                trailingText: model.schedules.trailingSummaryKo,
-                                state: .normal,
-                                action: { openSheet(.schedules) }
-                            ) {
-                                Image(systemName: "calendar.badge.clock")
-                                    .foregroundStyle(palette.fg2)
-                                    .accessibilityHidden(true)
+                            if supportsSessionSchedules {
+                                NaraRow(
+                                    title: "스레드 자동화",
+                                    trailingText: model.schedulesLoadError != nil ? "불러오기 실패" : model.schedules.trailingSummaryKo,
+                                    state: model.schedulesLoadError != nil ? .failed : .normal,
+                                    action: { openSheet(.schedules) }
+                                ) {
+                                    Image(systemName: "calendar.badge.clock")
+                                        .foregroundStyle(palette.fg2)
+                                        .accessibilityHidden(true)
+                                }
+                                .accessibilityIdentifier("overview-schedules-row")
                             }
-                            .accessibilityIdentifier("overview-schedules-row")
 
                             NaraRow(
                                 title: "실행 중인 에이전트",
@@ -669,6 +724,18 @@ struct OverviewRightPanelView: View {
             )
             activeWorkItemsDestination = nil
         }
+        .task(id: realtimeStreamTaskId) {
+            guard let activeSession, !stores.connection.state.requiresRepair else { return }
+            for await event in stores.roomRealtimeClient.streamSessionEvents(sessionId: activeSession.sessionId) {
+                if Task.isCancelled { break }
+                switch event {
+                case .schedulesUpdated, .terminal, .changed, .resync, .autonomyUpdated, .deleted:
+                    realtimeRefreshNonce &+= 1
+                default:
+                    break
+                }
+            }
+        }
         .task(id: refreshTaskId) {
             guard let activeSession else {
                 model.reset(sessionId: nil, hostId: stores.connection.state.activeProfile?.id)
@@ -681,7 +748,8 @@ struct OverviewRightPanelView: View {
                 authContextKey: authContextKey,
                 scope: stores.connection.state.activeProfile?.scope,
                 workspace: stores.connection.state.workspace,
-                liveSurfaceCapabilities: reportedLiveSurfaceCapabilities
+                liveSurfaceCapabilities: reportedLiveSurfaceCapabilities,
+                schedulesSupported: supportsSessionSchedules
             )
         }
         .sheet(
@@ -743,6 +811,7 @@ struct OverviewRightPanelView: View {
         case .schedules:
             OverviewSchedulesSheet(
                 snapshot: model.schedules,
+                loadError: model.schedulesLoadError,
                 workspace: stores.connection.state.workspace,
                 canMutate: stores.connection.state.canEditWorkspace && !stores.halt.state.estop.active,
                 onReload: {
@@ -750,7 +819,8 @@ struct OverviewRightPanelView: View {
                         await model.reloadSchedules(
                             sessionId: activeSession.sessionId,
                             hostId: stores.connection.state.activeProfile?.id,
-                            workspace: stores.connection.state.workspace
+                            workspace: stores.connection.state.workspace,
+                            isSupported: supportsSessionSchedules
                         )
                     }
                 },
@@ -1277,7 +1347,7 @@ struct OverviewDiffSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     let files: [DiffFile]
     let projectId: String?
-    let onOpenProjectDiff: (String) -> Void
+    let onOpenProjectDiff: ((String) -> Void)?
     let onClose: () -> Void
 
     @State private var expandedFileIds: Set<String> = []
@@ -1337,7 +1407,7 @@ struct OverviewDiffSheet: View {
                         }
                     }
                 }
-                if let projectId, !projectId.isEmpty {
+                if let projectId, !projectId.isEmpty, let onOpenProjectDiff {
                     Button("프로젝트 변경 파일 열기") {
                         onOpenProjectDiff(projectId)
                     }
@@ -1373,7 +1443,7 @@ struct OverviewGitHubLinksSheet: View {
     @Environment(\.openURL) private var openURL
     let links: SessionGitHubLinks
     let projectId: String?
-    let onOpenProjectDiff: (String) -> Void
+    let onOpenProjectDiff: ((String) -> Void)?
     let onClose: () -> Void
 
     var body: some View {
@@ -1416,7 +1486,7 @@ struct OverviewGitHubLinksSheet: View {
                         .accessibilityIdentifier("overview-github-pr-row")
                     }
                 }
-                if let projectId, !projectId.isEmpty {
+                if let projectId, !projectId.isEmpty, let onOpenProjectDiff {
                     Button("GitHub · PR 상세 보기") {
                         onOpenProjectDiff(projectId)
                     }
@@ -1434,6 +1504,7 @@ struct OverviewGitHubLinksSheet: View {
 struct OverviewSchedulesSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     let snapshot: SessionSchedulesSnapshot
+    var loadError: String? = nil
     let workspace: WorkspaceClient?
     let canMutate: Bool
     let onReload: () async -> Void
@@ -1441,13 +1512,28 @@ struct OverviewSchedulesSheet: View {
 
     @State private var busyId: String?
     @State private var statusMessage: String?
+    @State private var statusTone: NaraNoteTone = .neutral
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         NaraSheet(title: "스레드 자동화", onClose: onClose) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                if let loadError, !loadError.isEmpty {
+                    NaraNote(
+                        message: "예약 정보를 불러오지 못했어요",
+                        reason: loadError,
+                        tone: .failed,
+                        actionTitle: "다시 시도",
+                        actionIdentifier: "overview-schedules-retry-button",
+                        onAction: {
+                            Task { await onReload() }
+                        }
+                    )
+                    .accessibilityIdentifier("overview-schedules-load-error")
+                }
                 if let statusMessage, !statusMessage.isEmpty {
-                    NaraNote(message: statusMessage, tone: .neutral)
+                    NaraNote(message: statusMessage, tone: statusTone)
+                        .accessibilityIdentifier("overview-schedules-status-note")
                 }
                 if !snapshot.isSupported {
                     EmptyStateCard(
@@ -1461,12 +1547,12 @@ struct OverviewSchedulesSheet: View {
                         tone: .neutral
                     )
                 }
-                if snapshot.isSupported && snapshot.drafts.isEmpty && snapshot.schedules.isEmpty {
+                if snapshot.isSupported && snapshot.drafts.isEmpty && snapshot.schedules.isEmpty && (loadError?.isEmpty ?? true) {
                     EmptyStateCard(
                         title: "이 대화에 등록된 예약이 없어요",
                         detail: "대화에서 반복 작업을 요청하면 확인 초안이 여기에 표시돼요."
                     )
-                } else {
+                } else if snapshot.isSupported {
                     ForEach(snapshot.drafts) { draft in
                         draftCard(draft, palette: palette)
                     }
@@ -1482,6 +1568,7 @@ struct OverviewSchedulesSheet: View {
 
     private func draftCard(_ draft: SessionScheduleDraft, palette: AgentFlowPalette) -> some View {
         let isBusy = busyId == draft.id
+        let scheduleTimeZone = draft.timing?.resolvedTimeZone ?? .current
         return VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack(spacing: AgentFlowSpace.u2) {
                 Text(verbatim: draft.title)
@@ -1511,7 +1598,7 @@ struct OverviewSchedulesSheet: View {
                         .foregroundStyle(palette.fg3)
                     AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
                         ForEach(draft.nextRunsMs, id: \.self) { runMs in
-                            Text(verbatim: SessionSchedulesSnapshot.formatRunTimeMs(runMs))
+                            Text(verbatim: SessionSchedulesSnapshot.formatRunTimeMs(runMs, timeZone: scheduleTimeZone))
                                 .font(AgentFlowFont.xxs.monospacedDigit())
                                 .foregroundStyle(palette.fg)
                                 .padding(.horizontal, AgentFlowSpace.u2)
@@ -1535,6 +1622,7 @@ struct OverviewSchedulesSheet: View {
                                 draftId: draft.id,
                                 expectedRevision: draft.revision
                             )
+                            return nil
                         }
                     }
                     .buttonStyle(.plain)
@@ -1552,6 +1640,7 @@ struct OverviewSchedulesSheet: View {
                                     sessionId: draft.sessionId,
                                     draft: draft
                                 )
+                                return nil
                             }
                         }
                         .buttonStyle(.plain)
@@ -1570,9 +1659,17 @@ struct OverviewSchedulesSheet: View {
 
     private func scheduleCard(_ item: SessionScheduleItem, palette: AgentFlowPalette) -> some View {
         let isBusy = busyId == item.id
-        let nextLabel = item.nextRunsMs.first.map { "다음 \(SessionSchedulesSnapshot.formatRunTimeMs($0))" }
-        let timingLine = [item.timing?.summaryKo, item.isActive ? nextLabel : "꺼짐"]
-            .compactMap { $0 }
+        let scheduleTimeZone = item.timing?.resolvedTimeZone ?? .current
+        let nextLabel = item.nextRunsMs.first.map {
+            "다음 \(SessionSchedulesSnapshot.formatRunTimeMs($0, timeZone: scheduleTimeZone))"
+        }
+        let timingLine = [item.timing?.summaryKo, item.timing?.timezone, item.isActive ? nextLabel : "꺼짐"]
+            .compactMap { value -> String? in
+                guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+                    return nil
+                }
+                return trimmed
+            }
             .joined(separator: " · ")
         return VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack(spacing: AgentFlowSpace.u2) {
@@ -1589,20 +1686,45 @@ struct OverviewSchedulesSheet: View {
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
             }
-            if let lastRun = item.lastRun, lastRun.isFailure {
-                Text("최근 실행 실패\(lastRun.reason.map { " · \($0)" } ?? "")")
-                    .font(AgentFlowFont.xxxs)
-                    .foregroundStyle(palette.failed)
+            if let lastRun = item.lastRun {
+                if lastRun.isSkipped {
+                    let reasonSuffix = SessionScheduleReasonCopy.shortLabelKo(for: lastRun.reason).map { " · \($0)" } ?? ""
+                    Text("최근 실행 건너뜀\(reasonSuffix)")
+                        .font(AgentFlowFont.xxxs)
+                        .foregroundStyle(palette.fg3)
+                } else if lastRun.isRejectedOrHeld {
+                    let reasonSuffix = SessionScheduleReasonCopy.shortLabelKo(for: lastRun.reason).map { " · \($0)" } ?? ""
+                    Text("최근 실행 거절됨\(reasonSuffix)")
+                        .font(AgentFlowFont.xxxs)
+                        .foregroundStyle(palette.failed)
+                } else if lastRun.isFailure {
+                    let reasonSuffix = SessionScheduleReasonCopy.shortLabelKo(for: lastRun.reason).map { " · \($0)" } ?? ""
+                    Text("최근 실행 실패\(reasonSuffix)")
+                        .font(AgentFlowFont.xxxs)
+                        .foregroundStyle(palette.failed)
+                }
             }
             if canMutate, let workspace, item.canRunNow || item.canPause || item.canResume {
                 HStack(spacing: AgentFlowSpace.u3) {
                     if item.canRunNow {
                         Button("지금 실행") {
                             runAction(id: item.id) {
-                                try await workspace.runSessionScheduleNow(
+                                let result = try await workspace.runSessionScheduleNow(
                                     sessionId: item.sessionId,
                                     scheduleId: item.id,
                                     expectedRevision: item.revision
+                                )
+                                if let run = result.run {
+                                    if run.isRejectedOrHeld {
+                                        return (SessionScheduleReasonCopy.rejectedMessageKo(reason: run.reason), .failed)
+                                    }
+                                    if run.isSkipped {
+                                        return (SessionScheduleReasonCopy.skippedMessageKo(reason: run.reason), .neutral)
+                                    }
+                                }
+                                return (
+                                    result.idempotentReplay ? "이미 실행 요청이 접수됐어요." : "지금 실행을 시작했어요.",
+                                    .neutral
                                 )
                             }
                         }
@@ -1621,6 +1743,7 @@ struct OverviewSchedulesSheet: View {
                                     scheduleId: item.id,
                                     expectedRevision: item.revision
                                 )
+                                return nil
                             }
                         }
                         .buttonStyle(.plain)
@@ -1636,6 +1759,7 @@ struct OverviewSchedulesSheet: View {
                                     scheduleId: item.id,
                                     expectedRevision: item.revision
                                 )
+                                return nil
                             }
                         }
                         .buttonStyle(.plain)
@@ -1652,17 +1776,22 @@ struct OverviewSchedulesSheet: View {
         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).fill(palette.s1))
     }
 
-    private func runAction(id: String, operation: @escaping () async throws -> Void) {
+    private func runAction(id: String, operation: @escaping () async throws -> (String, NaraNoteTone)?) {
         guard busyId == nil else { return }
         busyId = id
         statusMessage = nil
+        statusTone = .neutral
         Task {
             defer { busyId = nil }
             do {
-                try await operation()
+                if let outcome = try await operation() {
+                    statusMessage = outcome.0
+                    statusTone = outcome.1
+                }
                 await onReload()
             } catch {
                 statusMessage = UserFacingCopy.errorMessageKo(error)
+                statusTone = .failed
                 await onReload()
             }
         }
@@ -1822,14 +1951,18 @@ struct OverviewBackgroundSheet: View {
 struct OverviewContinuitySheet: View {
     @Environment(\.colorScheme) private var colorScheme
     let connection: ConnectionStore
-    let onOpenHostSwitcher: () -> Void
+    let onOpenHostSwitcher: (() -> Void)?
     let onClose: () -> Void
+    @State private var switchingProfileId: String?
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = connection.state
         NaraSheet(title: "다른 기기에서 이어보기", onClose: onClose) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                if let error = state.profileActionError, !error.isEmpty {
+                    NaraNote(message: "기기를 전환하지 못했어요", reason: error, tone: .failed)
+                }
                 if state.profiles.isEmpty {
                     EmptyStateCard(
                         title: "연결된 기기가 없어요",
@@ -1838,21 +1971,48 @@ struct OverviewContinuitySheet: View {
                 } else {
                     ForEach(state.profiles) { profile in
                         let isActive = state.activeProfile?.id == profile.id
+                        let isSwitching = state.profileAction == .select(profile.id)
+                        let rowAction: (() -> Void)? = if !isActive && state.canChangeProfiles {
+                            {
+                                switchingProfileId = profile.id
+                                connection.send(.selectProfile(profile.id))
+                            }
+                        } else if isActive {
+                            onOpenHostSwitcher
+                        } else {
+                            nil
+                        }
                         NaraRow(
                             title: profile.label,
                             subtitle: profile.transport == .loopback ? "로컬" : "원격",
-                            trailingText: isActive ? "연결됨" : "이어서 보기 가능",
+                            trailingText: isActive ? "연결됨" : (isSwitching ? "전환 중…" : "전환"),
                             state: isActive ? .selected : .normal,
-                            action: onOpenHostSwitcher
+                            action: rowAction
                         ) {
                             Image(systemName: isActive ? "desktopcomputer" : "iphone.and.arrow.forward")
                                 .foregroundStyle(isActive ? palette.done : palette.fg2)
                                 .accessibilityHidden(true)
                         }
+                        .accessibilityIdentifier("overview-continuity-profile-\(profile.id)")
                     }
+                }
+                if let onOpenHostSwitcher {
+                    Button("실행 컴퓨터 전환") {
+                        onOpenHostSwitcher()
+                    }
+                    .buttonStyle(SurfaceSecondaryButtonStyle())
+                    .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd)
+                    .accessibilityIdentifier("overview-continuity-host-switcher-button")
                 }
             }
             .padding(.top, AgentFlowSpace.u2)
+        }
+        .onChange(of: state.profileAction) { _, newAction in
+            guard newAction == nil, let targetId = switchingProfileId else { return }
+            switchingProfileId = nil
+            if state.activeProfile?.id == targetId && (state.profileActionError?.isEmpty ?? true) {
+                onClose()
+            }
         }
         .accessibilityIdentifier("overview-continuity-sheet")
     }

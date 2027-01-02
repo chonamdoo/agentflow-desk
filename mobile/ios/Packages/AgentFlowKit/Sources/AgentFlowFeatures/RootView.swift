@@ -506,7 +506,18 @@ public struct RootView: View {
         .environment(\.deskRealtimeSignals, stores.realtimeSignals.snapshot)
         .environment(\.naraSheetCoordinator, router.sheetCoordinator)
         .environment(\.naraMotionPausedAt, isHostLinkLineVisible ? stores.hostLink.pausedAt : nil)
-        .environment(\.searchHitHost, SearchHitHost(stores: stores))
+        .environment(
+            \.searchHitHost,
+            SearchHitHost(
+                stores: stores,
+                onOpenProjectDiff: { targetProjectId in
+                    router.push(.projectDiff(projectId: targetProjectId))
+                },
+                onOpenHostSwitcher: {
+                    openOverviewHostSwitcher()
+                }
+            )
+        )
         .environment(
             \.projectWorkspaceContext,
             ProjectWorkspaceContext(
@@ -1877,6 +1888,12 @@ public struct RootView: View {
                         )
                     )
                     openProjectSession(projectId, projectName, parentId)
+                },
+                onOpenProjectDiff: { targetProjectId in
+                    router.push(.projectDiff(projectId: targetProjectId))
+                },
+                onOpenHostSwitcher: {
+                    openOverviewHostSwitcher()
                 },
                 hostResourcesStore: stores.hostResources,
                 hasPendingApproval: stores.inbox.state.approvals.contains { $0.source == .sessionTool && $0.botId == sessionId },

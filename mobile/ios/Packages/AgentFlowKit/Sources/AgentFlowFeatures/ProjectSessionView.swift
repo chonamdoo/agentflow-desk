@@ -51,6 +51,8 @@ public struct ProjectSessionView: View {
     private let onOpenWorkTaskSession: ((String, String, String, String) -> Void)?
     private let onReturnToParentPm: ((String, String, String) -> Void)?
     private let onInsertIntoParentMainChat: ((String, String) -> Void)?
+    private let onOpenProjectDiff: ((String) -> Void)?
+    private let onOpenHostSwitcher: (() -> Void)?
     private let hostResourcesStore: HostResourcesStore?
     private let followupsSettings: FollowupsSettings?
     private let hasPendingApproval: Bool
@@ -91,6 +93,8 @@ public struct ProjectSessionView: View {
         onOpenWorkTaskSession: ((String, String, String, String) -> Void)? = nil,
         onReturnToParentPm: ((String, String, String) -> Void)? = nil,
         onInsertIntoParentMainChat: ((String, String) -> Void)? = nil,
+        onOpenProjectDiff: ((String) -> Void)? = nil,
+        onOpenHostSwitcher: (() -> Void)? = nil,
         hostResourcesStore: HostResourcesStore? = nil,
         followupsSettings: FollowupsSettings? = nil,
         hasPendingApproval: Bool = false,
@@ -124,6 +128,8 @@ public struct ProjectSessionView: View {
         self.onOpenWorkTaskSession = onOpenWorkTaskSession
         self.onReturnToParentPm = onReturnToParentPm
         self.onInsertIntoParentMainChat = onInsertIntoParentMainChat
+        self.onOpenProjectDiff = onOpenProjectDiff
+        self.onOpenHostSwitcher = onOpenHostSwitcher
         self.hostResourcesStore = hostResourcesStore
         self.followupsSettings = followupsSettings
         self.hasPendingApproval = hasPendingApproval
@@ -301,6 +307,7 @@ public struct ProjectSessionView: View {
     @State private var sessionViewportHeight: CGFloat = 0
     @State private var composerBarHeight: CGFloat = 0
     @State private var workItemsRefreshToken: UInt64 = 0
+    @State private var threadOverviewRefreshNonce: UInt64 = 0
     @State private var showRecallSearch = false
     @State private var activeRecallSheetId: String?
     @State private var isVerifyingQuotes = false
@@ -2069,6 +2076,9 @@ public struct ProjectSessionView: View {
         case .changed:
             store.send(.realtimeChanged)
             onRefresh?()
+        case .schedulesUpdated(let eventSessionId):
+            store.send(.realtimeSchedulesUpdated(sessionId: eventSessionId))
+            onRefresh?()
         case .failover(let eventSessionId, let event):
             store.send(.realtimeFailover(sessionId: eventSessionId, event: event))
         case .secretRequestUpdated:
@@ -2273,10 +2283,22 @@ public struct ProjectSessionView: View {
             CompletionCheckList(entries: completionChecks.after(message.id))
             questionCards(after: message.id, state: state, isConnected: !disconnected)
             secretRequestCards(settledSecrets.after(message.id))
-            if let failover, message.id == failoverAnchor { SessionFailoverLine(events: failover.events) }
+            if let failover, message.id == failoverAnchor {
+                SessionFailoverLine(
+                    events: failover.events,
+                    onCancel: { cancelFailoverHandoff() },
+                    onRetry: { retryFailoverHandoff(canCompose: canCompose, disconnected: disconnected) }
+                )
+            }
         }
         CompletionCheckList(entries: completionChecks.trailing)
-        if let failover, failoverAnchor == nil { SessionFailoverLine(events: failover.events) }
+        if let failover, failoverAnchor == nil {
+            SessionFailoverLine(
+                events: failover.events,
+                onCancel: { cancelFailoverHandoff() },
+                onRetry: { retryFailoverHandoff(canCompose: canCompose, disconnected: disconnected) }
+            )
+        }
         if state.isSending {
             let uploadLabel = state.sendingAttachmentCount > 0
                 ? "파일 전송 중… (\(state.sendingAttachmentCount)개)"
@@ -3340,6 +3362,7 @@ public struct ProjectSessionView: View {
         }()
         let diffTotals = threadOverviewModel.diffTotals
         let githubCount = threadOverviewModel.githubLinks.linkedCount
+        let supportsSessionSchedules = projectsStore?.state.serverCapabilities.supportsSessionSchedules == true
         let bodyContent = VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             SessionInfoSummary(
                 session: session,
@@ -3349,17 +3372,33 @@ public struct ProjectSessionView: View {
                     blockedReason: usageSource?.mutationDisabledReason
                 )
             )
+            if let loadError = threadOverviewModel.loadError {
+                NaraNote(
+                    message: "요약 정보를 불러오지 못했어요",
+                    reason: loadError,
+                    tone: .failed,
+                    actionTitle: "다시 시도",
+                    actionIdentifier: "session-thread-overview-retry-button",
+                    onAction: { threadOverviewRefreshNonce &+= 1 }
+                )
+                .accessibilityIdentifier("session-thread-overview-load-error")
+            }
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                NaraRow(
-                    title: "스레드 자동화",
-                    trailingText: threadOverviewModel.schedules.trailingSummaryKo,
-                    action: { activeThreadOverviewSheet = .schedules }
-                ) {
-                    Image(systemName: "calendar.badge.clock")
-                        .foregroundStyle(palette.fg2)
-                        .accessibilityHidden(true)
+                if supportsSessionSchedules {
+                    NaraRow(
+                        title: "스레드 자동화",
+                        trailingText: threadOverviewModel.schedulesLoadError != nil
+                            ? "불러오기 실패"
+                            : threadOverviewModel.schedules.trailingSummaryKo,
+                        state: threadOverviewModel.schedulesLoadError != nil ? .failed : .normal,
+                        action: { activeThreadOverviewSheet = .schedules }
+                    ) {
+                        Image(systemName: "calendar.badge.clock")
+                            .foregroundStyle(palette.fg2)
+                            .accessibilityHidden(true)
+                    }
+                    .accessibilityIdentifier("session-thread-schedules-row")
                 }
-                .accessibilityIdentifier("session-thread-schedules-row")
 
                 NaraRow(
                     title: "실행 중인 에이전트",
@@ -3475,7 +3514,7 @@ public struct ProjectSessionView: View {
                 #endif
             }
         }
-        .task(id: "\(hostId ?? "")|\(sessionId)|\(workItemsRefreshToken)") {
+        .task(id: "\(hostId ?? "")|\(sessionId)|\(supportsSessionSchedules ? 1 : 0)|\(session?.status ?? "")|\(session?.isArchived == true ? 1 : 0)|\(state.realtimeOverviewRevision)|\(workItemsRefreshToken)|\(threadOverviewRefreshNonce)") {
             await threadOverviewModel.refresh(
                 sessionId: sessionId,
                 projectId: sessionProjectId,
@@ -3485,7 +3524,8 @@ public struct ProjectSessionView: View {
                 workspace: connectionStore?.state.workspace,
                 liveSurfaceCapabilities: projectsStore.map {
                     OverviewPanelModel.reportedLiveSurfaceCapabilities($0.state.serverCapabilities.liveSurface)
-                } ?? nil
+                } ?? nil,
+                schedulesSupported: supportsSessionSchedules
             )
         }
         .sheet(item: $activeThreadOverviewSheet) { destination in
@@ -3493,13 +3533,15 @@ public struct ProjectSessionView: View {
             case .schedules:
                 OverviewSchedulesSheet(
                     snapshot: threadOverviewModel.schedules,
+                    loadError: threadOverviewModel.schedulesLoadError,
                     workspace: connectionStore?.state.workspace,
                     canMutate: (connectionStore?.state.canEditWorkspace == true) && !estopActive,
                     onReload: {
                         await threadOverviewModel.reloadSchedules(
                             sessionId: sessionId,
                             hostId: hostId,
-                            workspace: connectionStore?.state.workspace
+                            workspace: connectionStore?.state.workspace,
+                            isSupported: supportsSessionSchedules
                         )
                     },
                     onClose: { activeThreadOverviewSheet = nil }
@@ -3527,14 +3569,28 @@ public struct ProjectSessionView: View {
                 OverviewDiffSheet(
                     files: threadOverviewModel.diffFiles,
                     projectId: sessionProjectId,
-                    onOpenProjectDiff: { _ in activeThreadOverviewSheet = nil },
+                    onOpenProjectDiff: onOpenProjectDiff.map { handler in
+                        { targetProjectId in
+                            activeThreadOverviewSheet = nil
+                            showsPushedInfo = false
+                            closeDetailSheet()
+                            handler(targetProjectId)
+                        }
+                    },
                     onClose: { activeThreadOverviewSheet = nil }
                 )
             case .github:
                 OverviewGitHubLinksSheet(
                     links: threadOverviewModel.githubLinks,
                     projectId: sessionProjectId,
-                    onOpenProjectDiff: { _ in activeThreadOverviewSheet = nil },
+                    onOpenProjectDiff: onOpenProjectDiff.map { handler in
+                        { targetProjectId in
+                            activeThreadOverviewSheet = nil
+                            showsPushedInfo = false
+                            closeDetailSheet()
+                            handler(targetProjectId)
+                        }
+                    },
                     onClose: { activeThreadOverviewSheet = nil }
                 )
             case .background:
@@ -3547,7 +3603,17 @@ public struct ProjectSessionView: View {
                 if let connectionStore {
                     OverviewContinuitySheet(
                         connection: connectionStore,
-                        onOpenHostSwitcher: { activeThreadOverviewSheet = nil },
+                        onOpenHostSwitcher: onOpenHostSwitcher.map { handler in
+                            {
+                                activeThreadOverviewSheet = nil
+                                showsPushedInfo = false
+                                closeDetailSheet()
+                                Task { @MainActor in
+                                    await Task.yield()
+                                    handler()
+                                }
+                            }
+                        },
                         onClose: { activeThreadOverviewSheet = nil }
                     )
                 }
@@ -3568,6 +3634,25 @@ public struct ProjectSessionView: View {
                 showsCancelButton: false,
                 onClose: { activeWorkItemsDestination = nil }
             )
+        }
+    }
+
+    private func cancelFailoverHandoff() {
+        store.send(.clearFailoverNotice)
+        if store.state.selectedModel != nil {
+            store.send(.selectModel(nil))
+        }
+    }
+
+    private func retryFailoverHandoff(canCompose: Bool, disconnected: Bool) {
+        store.send(.clearFailoverNotice)
+        let liveState = store.state
+        let hasDraft = !liveState.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !liveState.attachments.isEmpty
+        if canCompose, !disconnected, !liveState.isSendBusy, !liveState.isTurnInFlight, hasDraft {
+            store.send(.sendMessage)
+        } else {
+            store.send(.forceRefresh)
         }
     }
 

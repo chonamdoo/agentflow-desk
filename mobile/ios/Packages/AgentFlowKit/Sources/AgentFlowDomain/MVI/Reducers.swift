@@ -3401,6 +3401,7 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var deliveryBySessionId: [String: SessionDelivery] = [:]
     public var retiredSendToken = 0
     public var failoverNotice: SessionFailoverNotice?
+    public var realtimeOverviewRevision: UInt64 = 0
 
     public init(
         sessionId: String = "",
@@ -3625,6 +3626,7 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case forceRefresh
     case realtimeResync
     case realtimeChanged
+    case realtimeSchedulesUpdated(sessionId: String)
     case realtimeFailover(sessionId: String, event: ProviderFailoverNotification)
     case clearFailoverNotice
     case loaded(ProjectSessionDetail, generation: Int)
@@ -3822,6 +3824,7 @@ public struct ProjectSessionReducer: MviReducer {
                 next.projectName = projectName
                 next.movedSession = nil
                 next.failoverNotice = nil
+                next.realtimeOverviewRevision = 0
                 next.session = cachedSession
                 next.messages = []
                 next.reportedTodoLists = []
@@ -3905,6 +3908,7 @@ public struct ProjectSessionReducer: MviReducer {
             if intent == .realtimeResync { next.failoverNotice = nil }
             guard !next.sessionId.isEmpty else { return ReduceResult(state: next) }
             next.isRealtimeConnected = true
+            next.realtimeOverviewRevision &+= 1
             Self.stripSubagentControlsOnly(in: &next)
             if next.isFetching {
                 next.hasPendingResync = true
@@ -5024,15 +5028,25 @@ public struct ProjectSessionReducer: MviReducer {
             next.failoverNotice = nil
             return ReduceResult(state: next)
 
+        case .realtimeSchedulesUpdated(let eventSessionId):
+            guard !next.sessionId.isEmpty, next.sessionId == eventSessionId, !next.isDeleted else {
+                return ReduceResult(state: next)
+            }
+            next.isRealtimeConnected = true
+            next.realtimeOverviewRevision &+= 1
+            return ReduceResult(state: next)
+
         case .realtimeAutonomyUpdated(let eventSessionId, let autonomy):
             guard next.sessionId == eventSessionId, !next.isDeleted else { return ReduceResult(state: next) }
             next.isRealtimeConnected = true
+            next.realtimeOverviewRevision &+= 1
             next.session = next.session?.withAutonomy(autonomy)
             return ReduceResult(state: next)
 
         case .realtimePinnedUpdated(let eventSessionId, let pinnedAt):
             guard next.sessionId == eventSessionId, !next.isDeleted else { return ReduceResult(state: next) }
             next.isRealtimeConnected = true
+            next.realtimeOverviewRevision &+= 1
             next.session = next.session?.withPinnedAt(pinnedAt)
             return ReduceResult(state: next)
 
@@ -5097,6 +5111,7 @@ public struct ProjectSessionReducer: MviReducer {
 
         case .realtimeTerminal(let turnId):
             next.isRealtimeConnected = true
+            next.realtimeOverviewRevision &+= 1
             if let turnId = turnId?.trimmingCharacters(in: .whitespacesAndNewlines), !turnId.isEmpty {
                 next.livenessGuard.markTurnTerminal(turnId)
             }

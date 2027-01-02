@@ -21,7 +21,11 @@ struct SearchHitHost {
 }
 
 extension SearchHitHost {
-    init(stores: AppStores) {
+    init(
+        stores: AppStores,
+        onOpenProjectDiff: ((String) -> Void)? = nil,
+        onOpenHostSwitcher: (() -> Void)? = nil
+    ) {
         self.init(
             makeStore: { stores.searchHitSessionStore($0) },
             conversation: { target, store in
@@ -49,6 +53,8 @@ extension SearchHitHost {
                     projectsStore: stores.projects,
                     connectionStore: stores.connection,
                     recallClient: connection.workspace?.conversationRecallClient(),
+                    onOpenProjectDiff: onOpenProjectDiff,
+                    onOpenHostSwitcher: onOpenHostSwitcher,
                     hostResourcesStore: stores.hostResources,
                     hasPendingApproval: stores.inbox.state.approvals.contains { $0.source == .sessionTool && $0.botId == target.sessionId },
                     secretRequestRepository: connection.workspace?.secretRequestClient()

@@ -1900,8 +1900,6 @@ public struct LiveSurfaceMirrorChip: View {
         self.action = action
     }
 
-    @State private var isViewportExpanded = false
-
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         Button(action: action) {
@@ -1950,14 +1948,16 @@ public struct LiveSurfaceMirrorView: View {
 
         VStack(spacing: 0) {
             if let surface {
-                minimalMirrorBar(
-                    surface: surface,
-                    isReadonly: isReadonly,
-                    isDisconnected: isDisconnected || isReconnecting,
-                    palette: palette
-                )
+                if !isViewportExpanded {
+                    minimalMirrorBar(
+                        surface: surface,
+                        isReadonly: isReadonly,
+                        isDisconnected: isDisconnected || isReconnecting,
+                        palette: palette
+                    )
 
-                Divider().overlay(palette.line)
+                    Divider().overlay(palette.line)
+                }
 
                 if let error = viewModel.errorMessage, !error.isEmpty {
                     NaraNote(message: error, tone: .failed)
@@ -1978,12 +1978,52 @@ public struct LiveSurfaceMirrorView: View {
                         .accessibilityIdentifier("live-surface-toast")
                 }
 
-                Spacer(minLength: AgentFlowSpace.u2)
+                if !isViewportExpanded {
+                    Spacer(minLength: AgentFlowSpace.u2)
+                }
 
-                frameViewport(surface: surface, isDisconnected: isDisconnected, isReconnecting: isReconnecting, palette: palette)
-                    .padding(.horizontal, isViewportExpanded ? AgentFlowSpace.u1 : AgentFlowSpace.u4)
+                ZStack(alignment: .topTrailing) {
+                    frameViewport(surface: surface, isDisconnected: isDisconnected, isReconnecting: isReconnecting, palette: palette)
+                        .frame(
+                            maxWidth: .infinity,
+                            maxHeight: isViewportExpanded ? .infinity : nil
+                        )
+                        .padding(.horizontal, isViewportExpanded ? 0 : AgentFlowSpace.u4)
 
-                Spacer(minLength: AgentFlowSpace.u2)
+                    if isViewportExpanded {
+                        Button {
+                            viewModel.closeOverlay(client: client)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
+                                .foregroundStyle(palette.fg)
+                                .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                                .background(palette.s2.opacity(0.9), in: Circle())
+                                .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+                        }
+                        .buttonStyle(TactilePillButtonStyle())
+                        .padding(.top, AgentFlowSpace.u2)
+                        .padding(.trailing, AgentFlowSpace.u3)
+                        .accessibilityLabel("미러링 닫기")
+                        .accessibilityIdentifier("live-surface-close")
+                    }
+                }
+                .overlay(alignment: .bottom) {
+                    if isViewportExpanded {
+                        mirrorToolbar(
+                            surface: surface,
+                            isReadonly: isReadonly,
+                            isDisconnected: isDisconnected || isReconnecting,
+                            palette: palette
+                        )
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .padding(.bottom, AgentFlowSpace.u3)
+                    }
+                }
+
+                if !isViewportExpanded {
+                    Spacer(minLength: AgentFlowSpace.u2)
+                }
 
                 if viewModel.isShowingTextInput
                     && !isReadonly
@@ -2002,14 +2042,16 @@ public struct LiveSurfaceMirrorView: View {
                         .padding(.bottom, AgentFlowSpace.u2)
                 }
 
-                mirrorToolbar(
-                    surface: surface,
-                    isReadonly: isReadonly,
-                    isDisconnected: isDisconnected || isReconnecting,
-                    palette: palette
-                )
-                .padding(.horizontal, AgentFlowSpace.u4)
-                .padding(.bottom, AgentFlowSpace.u3)
+                if !isViewportExpanded {
+                    mirrorToolbar(
+                        surface: surface,
+                        isReadonly: isReadonly,
+                        isDisconnected: isDisconnected || isReconnecting,
+                        palette: palette
+                    )
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                    .padding(.bottom, AgentFlowSpace.u3)
+                }
             } else {
                 NaraHead(
                     title: "실행 화면",
@@ -2484,12 +2526,13 @@ public struct LiveSurfaceMirrorView: View {
         let baseRatio = (viewModel.latestGeometry ?? surface.geometry)?.aspectRatio ?? (9.0 / 19.5)
         let isRotated = viewModel.isActiveSurfaceRotated
         let ratio = isRotated && baseRatio > 0 ? (1.0 / baseRatio) : baseRatio
+        let cornerRadius: CGFloat = isViewportExpanded ? 0 : AgentFlowRadius.lg
         ZStack {
-            RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .fill(palette.s1)
                 .overlay(
-                    RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-                        .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(palette.line, lineWidth: isViewportExpanded ? 0 : AgentFlowBorder.hairline)
                 )
 
             if surface.state != .paused,
@@ -2538,7 +2581,7 @@ public struct LiveSurfaceMirrorView: View {
                                 }
                         )
                 }
-                .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             }
 
             if surface.isSensitivePaused {

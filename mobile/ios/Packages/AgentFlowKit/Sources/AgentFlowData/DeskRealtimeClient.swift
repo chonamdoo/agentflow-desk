@@ -14,8 +14,18 @@ public enum DeskRealtimeFrameParser {
     private struct WsEventEnvelope: Decodable {
         let seq: Int64?
         let type: String
+        let sessionId: String?
         let payload: JsonValue?
         let ts: EventTime?
+    }
+
+    private struct SessionSchedulesFrameDTO: Decodable {
+        let type: String?
+        let action: String?
+        let projectId: String?
+        let sessionId: String?
+        let revision: String?
+        let at: String?
     }
 
     private struct EventTime: Decodable {
@@ -242,6 +252,12 @@ public enum DeskRealtimeFrameParser {
 
     static func parseSessionEvents(from data: Data, sessionId: String, cursor: inout SessionCursor) -> [DeskSessionEvent] {
         let decoder = JSONDecoder()
+        if let scheduleFrame = try? decoder.decode(SessionSchedulesFrameDTO.self, from: data),
+           scheduleFrame.type == "session_schedules",
+           let frameSessionId = scheduleFrame.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !frameSessionId.isEmpty {
+            return frameSessionId == sessionId ? [.schedulesUpdated(sessionId: sessionId)] : []
+        }
         let envelopes: [WsEventEnvelope]
         if let frame = try? decoder.decode(WsEventsFrame.self, from: data),
            let events = frame.events {
@@ -260,6 +276,7 @@ public enum DeskRealtimeFrameParser {
             case followupsUpdated(DeskSessionEvent)
             case autonomyUpdated(DeskSessionEvent)
             case pinnedUpdated(DeskSessionEvent)
+            case schedulesUpdated(DeskSessionEvent)
             case failover(DeskSessionEvent)
             case archived(DeskSessionEvent)
             case secretRequestUpdated(DeskSessionEvent)
@@ -296,7 +313,13 @@ public enum DeskRealtimeFrameParser {
                     ?? obj["turn"]?.objectValue?["sessionId"]?.stringValue
                 guard eventSessionId == sessionId, cursor.accept(envelope.seq, ephemeral: false) else { continue }
                 signals.append(.resyncSignal)
-            case "session.todo_plan.changed", "session.needs_input", "session_schedules":
+            case "session_schedules":
+                let eventSessionId = envelope.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    ?? envelope.payload?.objectValue?["sessionId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    ?? envelope.payload?.objectValue?["session"]?.objectValue?["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard eventSessionId == sessionId, cursor.accept(envelope.seq, ephemeral: false) else { continue }
+                signals.append(.schedulesUpdated(.schedulesUpdated(sessionId: sessionId)))
+            case "session.todo_plan.changed", "session.needs_input":
                 guard let obj = envelope.payload?.objectValue else { continue }
                 let eventSessionId = obj["sessionId"]?.stringValue
                     ?? obj["session"]?.objectValue?["id"]?.stringValue
@@ -443,7 +466,7 @@ public enum DeskRealtimeFrameParser {
         var emittedResync = false
         for signal in signals {
             switch signal {
-            case .progress(let event), .explicitTerminal(let event), .deleted(let event), .subagentUpdated(let event), .followupsUpdated(let event), .autonomyUpdated(let event), .pinnedUpdated(let event), .failover(let event), .archived(let event), .secretRequestUpdated(let event):
+            case .progress(let event), .explicitTerminal(let event), .deleted(let event), .subagentUpdated(let event), .followupsUpdated(let event), .autonomyUpdated(let event), .pinnedUpdated(let event), .schedulesUpdated(let event), .failover(let event), .archived(let event), .secretRequestUpdated(let event):
                 output.append(event)
             case .sessionNonActiveTerminal:
                 if !hasExplicitTerminal && !emittedFallbackTerminal {

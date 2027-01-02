@@ -20,13 +20,16 @@ public struct NaraModelHandoffView: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         if let failedTarget = chain.failedTarget, !failedTarget.isEmpty {
+            let failureHeadline = failedTarget == ModelHandoffChain.noAvailableTargetLabel
+                ? "\(failedTarget) · 대화를 전달하지 못했어요."
+                : "\(failedTarget)에 대화를 전달하지 못했어요."
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                 HStack(spacing: AgentFlowSpace.u1_5) {
                     Image(systemName: "exclamationmark.triangle")
                         .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
                         .foregroundStyle(palette.failed)
                         .accessibilityHidden(true)
-                    Text("\(failedTarget)에 대화를 전달하지 못했어요.")
+                    Text(failureHeadline)
                         .font(AgentFlowFont.ui.weight(.semibold))
                         .foregroundStyle(palette.fg)
                         .fixedSize(horizontal: false, vertical: true)

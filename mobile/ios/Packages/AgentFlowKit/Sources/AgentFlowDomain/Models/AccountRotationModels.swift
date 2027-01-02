@@ -230,6 +230,8 @@ public struct ModelHandoffStep: Identifiable, Sendable, Equatable {
 }
 
 public struct ModelHandoffChain: Sendable, Equatable {
+    public static let noAvailableTargetLabel = "전환할 계정 없음"
+
     public let steps: [ModelHandoffStep]
     public let failedTarget: String?
     public let detailText: String?
@@ -289,7 +291,7 @@ public struct ModelHandoffChain: Sendable, Equatable {
             )
             appendIfDistinct(fromStep)
             if event.reason == "all_exhausted" {
-                failureTarget = line.from
+                failureTarget = Self.noAvailableTargetLabel
                 detail = line.text
             } else if event.hasDestination, let toName = line.to {
                 let toStep = ModelHandoffStep(
@@ -304,6 +306,7 @@ public struct ModelHandoffChain: Sendable, Equatable {
                 failureTarget = nil
                 detail = nil
             } else {
+                failureTarget = Self.noAvailableTargetLabel
                 detail = line.text
             }
         }
