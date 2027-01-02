@@ -3,11 +3,13 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Factory, FileCheck, Newspaper, ShieldAlert } from "lucide-react";
 import { toast } from "sonner";
+import { InvisibleCharsWarning } from "@/components/common/invisible-chars-warning";
 import { InboxSpecDecision } from "@/components/factory/spec-approval";
 import { Markdown } from "@/components/thread/markdown";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
+import { countInvisibleControlChars, formatVisibleApprovalText } from "@/lib/invisible-chars";
 import { snapshotKey } from "@/lib/queries";
 import { PrReviewStatus } from "./inbox-actions";
 import { SettledLine } from "./settled-line";
@@ -62,6 +64,8 @@ function DigestCard({ item }: { item: InboxItem }) {
       toast.success("Digest read");
     },
   });
+  const rawTitle = item.title.replace(/^Factory digest: /, "");
+  const invisibleCount = countInvisibleControlChars([rawTitle, item.body]);
   return (
     <div
       className="rounded-[var(--r-xl,16px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-1)]"
@@ -74,11 +78,15 @@ function DigestCard({ item }: { item: InboxItem }) {
       />
       <div className="space-y-3 px-4 py-3">
         <h3 className="text-[length:var(--t-body)] font-medium">
-          {item.title.replace(/^Factory digest: /, "")}
+          {formatVisibleApprovalText(rawTitle)}
         </h3>
+        <InvisibleCharsWarning
+          count={invisibleCount}
+          testId="factory-digest-invisible-chars-warning"
+        />
         {item.body && (
           <div className="max-h-80 overflow-y-auto rounded-lg border border-border bg-surface px-3 py-2 text-[length:var(--t-ui)] scroll-thin">
-            <Markdown>{item.body}</Markdown>
+            <Markdown>{formatVisibleApprovalText(item.body)}</Markdown>
           </div>
         )}
         <div className="flex items-center gap-1.5">
@@ -109,6 +117,7 @@ function DigestCard({ item }: { item: InboxItem }) {
 function EscalationCard({ item }: { item: InboxItem }) {
   const { t } = useI18n();
   const open = item.status === "open";
+  const invisibleCount = countInvisibleControlChars([item.title, item.body]);
   return (
     <div
       className="rounded-[var(--r-xl,16px)] border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_34%,transparent)] bg-[var(--s1,var(--card))] shadow-[var(--lift-2)]"
@@ -120,10 +129,14 @@ function EscalationCard({ item }: { item: InboxItem }) {
         tone={open ? WAITING : SETTLED}
       />
       <div className="space-y-3 px-4 py-3">
-        <h3 className="t-body font-medium">{item.title}</h3>
+        <h3 className="t-body font-medium">{formatVisibleApprovalText(item.title)}</h3>
+        <InvisibleCharsWarning
+          count={invisibleCount}
+          testId="factory-escalation-invisible-chars-warning"
+        />
         {item.body && (
           <p className="t-ui leading-relaxed whitespace-pre-wrap text-muted-foreground">
-            {item.body}
+            {formatVisibleApprovalText(item.body)}
           </p>
         )}
         {open ? <PrReviewStatus item={item} /> : <SettledLine item={item} />}
@@ -155,6 +168,8 @@ function EscalationCard({ item }: { item: InboxItem }) {
 function SpecCard({ item }: { item: InboxItem }) {
   const { t } = useI18n();
   const open = item.status === "open";
+  const rawTitle = item.title.replace(/^Approve the spec: /, "");
+  const invisibleCount = countInvisibleControlChars([rawTitle, item.body]);
   return (
     <div
       className="rounded-[var(--r-xl,16px)] border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_34%,transparent)] bg-[var(--s1,var(--card))] shadow-[var(--lift-2)]"
@@ -167,11 +182,15 @@ function SpecCard({ item }: { item: InboxItem }) {
       />
       <div className="space-y-3 px-4 py-3">
         <h3 className="text-[length:var(--t-body)] font-medium">
-          {item.title.replace(/^Approve the spec: /, "")}
+          {formatVisibleApprovalText(rawTitle)}
         </h3>
+        <InvisibleCharsWarning
+          count={invisibleCount}
+          testId="factory-spec-invisible-chars-warning"
+        />
         {item.body && (
           <div className="max-h-80 overflow-y-auto rounded-lg border border-border bg-surface px-3 py-2 text-[length:var(--t-ui)] scroll-thin">
-            <Markdown>{item.body}</Markdown>
+            <Markdown>{formatVisibleApprovalText(item.body)}</Markdown>
           </div>
         )}
         {open && item.projectId && item.itemId && (

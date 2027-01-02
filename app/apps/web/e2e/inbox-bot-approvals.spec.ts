@@ -1,5 +1,5 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { delimiter, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, type Page, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
@@ -434,6 +434,547 @@ test("skill script approval card shows on /bots and /inbox and settles deny and 
         .prepare("SELECT status FROM bot_approvals WHERE approval_id = ?")
         .get(secondApprovalId);
       expect(row?.status).toBe("approved");
+    });
+  } finally {
+    await server.stop();
+  }
+});
+
+const R2_SCREENSHOT_DIR = resolve(
+  import.meta.dirname,
+  "../../../../.agent-flow/verify/web-b3-r2-screenshots",
+);
+
+function saveR2Shot(name: string) {
+  mkdirSync(R2_SCREENSHOT_DIR, { recursive: true });
+  return join(R2_SCREENSHOT_DIR, name);
+}
+
+async function applyR2Theme(api: ReturnType<typeof apiFor>, page: Page, theme: "dark" | "light") {
+  await api("PATCH", "/settings", { appearance: { theme, language: "ko" } });
+  await page.evaluate((nextTheme) => {
+    window.localStorage.setItem(
+      "codeden.theme",
+      JSON.stringify({ state: { preference: nextTheme }, version: 0 }),
+    );
+    document.documentElement.classList.toggle("dark", nextTheme === "dark");
+    document.documentElement.dataset.theme = nextTheme;
+    document.documentElement.style.colorScheme = nextTheme;
+  }, theme);
+  await expect
+    .poll(() => page.evaluate(() => document.documentElement.classList.contains("dark")))
+    .toBe(theme === "dark");
+}
+
+function startBidiApprovalStubServer() {
+  return startE2eServer({
+    builtin: true,
+    pinPath: true,
+    env: (base, env) => {
+      const binDir = join(base, "stub-bin-5102");
+      mkdirSync(binDir, { recursive: true });
+      const codexBin = join(binDir, "codex");
+      writeFileSync(
+        codexBin,
+        `#!/bin/sh
+if [ "$1" = app-server ]; then
+  while IFS= read -r line; do
+    case "$line" in
+      *'"method":"initialize"'*) echo '{"id":1,"result":{}}' ;;
+      *'"method":"account/read"'*) echo '{"id":42,"result":{"account":{"type":"chatgpt","planType":"plus"}}}' ;;
+      *'"method":"model/list"'*) echo '{"id":2,"result":{"data":[{"model":"gpt-5.4","isDefault":true}]}}'; exit 0 ;;
+      *) echo '{"id":3,"result":{}}' ;;
+    esac
+  done
+  exit 0
+fi
+printf '%s\\n' '{"type":"thread.started","thread_id":"b3-r2-thread"}' '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"ok"}}' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+`,
+        { mode: 0o755 },
+      );
+      const claudeScript = join(binDir, "stub-claude-5102.mjs");
+      writeFileSync(
+        claudeScript,
+        [
+          'import readline from "node:readline";',
+          "const args = process.argv.slice(2);",
+          'if (args.includes("--version") || args.includes("-v")) { console.log("claude 1.2.3-stub"); process.exit(0); }',
+          'if (args[0] === "auth" && args[1] === "status") { console.log(JSON.stringify({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", email: "stub@local.test" })); process.exit(0); }',
+          'if (args.includes("--permission-prompt-tool") && args.includes("stdio")) {',
+          "  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });",
+          '  process.stdout.write(JSON.stringify({ type: "control_request", request_id: "req-bidi-toast", request: { subtype: "can_use_tool", tool_name: "토스트 \\u202E승인 알림", input: { command: "echo toast" } } }) + "\\n");',
+          '  rl.on("line", (line) => {',
+          '    try { const msg = JSON.parse(line); if (msg.type === "control_response") { console.log(JSON.stringify({ type: "result", subtype: "success", session_id: "cl-5102", result: "done" })); process.exit(0); } } catch {}',
+          "  });",
+          "} else {",
+          '  console.log(JSON.stringify({ type: "result", subtype: "success", session_id: "cl-5102", result: "ok" }));',
+          "}",
+        ].join("\n"),
+        "utf8",
+      );
+      const claudeBin = join(binDir, "claude");
+      writeFileSync(claudeBin, `#!/bin/sh\nexec "${process.execPath}" "${claudeScript}" "$@"\n`);
+      chmodSync(claudeBin, 0o755);
+      const filteredEnv = Object.fromEntries(
+        Object.entries(env).filter(([k]) => k !== "AFDESK_TEST_PROVIDER_BIN"),
+      );
+      return {
+        ...filteredEnv,
+        PATH: `${binDir}${delimiter}${env.PATH ?? "/usr/bin:/bin"}`,
+        AFDESK_TEST_DISCOVERY_BIN_CODEX: codexBin,
+      };
+    },
+  });
+}
+
+test("#5102 approval, plan, toast, inbox, factory, triage, AF, and settled surfaces visualize invisible chars", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const server = await startBidiApprovalStubServer();
+  try {
+    const api = apiFor(page, server);
+    await page.goto(server.launchUrl);
+    await api("POST", "/setup/complete", {});
+    await applyR2Theme(api, page, "light");
+
+    const project = (await api("POST", "/projects", { path: server.repo })) as {
+      project: { id: string };
+    };
+    const started = (await api("POST", "/sessions", {
+      projectId: project.project.id,
+      provider: "codex",
+      input: { text: "Check hidden bidi characters across every surface" },
+    })) as { session?: { id: string }; sessionId?: string };
+    const sid = started.session?.id ?? started.sessionId ?? "";
+    expect(sid).toBeTruthy();
+
+    const englandFlag = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+    const bidiCommand = `echo \u202E#safe\u2066 && rm\u200D-rf /tmp/x\u200B\uFEFF\u{E0061} # 한글 👨‍👩‍👧‍👦 ${englandFlag} مرحبا שלום`;
+    const bidiTitle = `실행 승인 \u202E명령\u200B 확인 👨‍👩‍👧‍👦 ${englandFlag}`;
+    const settledTitle = "처리 기록 \u202E승인됨\u2066 مرحبا שלום";
+    const planText = `1. 배포 전 점검\n2. \u202E비밀 명령\u200B 확인 ${englandFlag}`;
+    const nowIso = new Date().toISOString();
+
+    const sessionInfo = (await api("GET", `/sessions/${encodeURIComponent(sid)}`)) as {
+      session: { rootThreadId: string };
+    };
+    const threadId = sessionInfo.session.rootThreadId;
+    const turnId = "turn-bidi-r2-e2e";
+
+    writeDb(server, (db) => {
+      db.prepare(
+        `INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at)
+         VALUES (?, ?, ?, 'completed', ?, ?)`,
+      ).run(sid, turnId, threadId, nowIso, nowIso);
+      const planData = {
+        id: "plan-bidi-r2",
+        kind: "plan",
+        status: "completed",
+        text: planText,
+      };
+      const settledData = {
+        id: "approval-settled-bidi",
+        kind: "approval_request",
+        status: "completed",
+        requestId: "req-bidi-settled",
+        action: "command",
+        title: settledTitle,
+        command: bidiCommand,
+        decision: "allow_once",
+        decidedBy: "user",
+        options: ["allow_once", "deny"],
+      };
+      const pendingData = {
+        id: "approval-pending-bidi",
+        kind: "approval_request",
+        status: "in_progress",
+        requestId: "req-bidi-pending",
+        action: "command",
+        title: bidiTitle,
+        command: bidiCommand,
+        toolName: "bash\u200B\u202E",
+        toolInput: { command: bidiCommand },
+        options: ["allow_once", "deny"],
+      };
+      const insertItem = db.prepare(
+        `INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      insertItem.run(
+        sid,
+        "plan-bidi-r2",
+        threadId,
+        turnId,
+        99,
+        "plan",
+        "completed",
+        JSON.stringify(planData),
+        nowIso,
+        nowIso,
+      );
+      insertItem.run(
+        sid,
+        "approval-settled-bidi",
+        threadId,
+        turnId,
+        100,
+        "approval_request",
+        "completed",
+        JSON.stringify(settledData),
+        nowIso,
+        nowIso,
+      );
+      insertItem.run(
+        sid,
+        "approval-pending-bidi",
+        threadId,
+        turnId,
+        101,
+        "approval_request",
+        "in_progress",
+        JSON.stringify(pendingData),
+        nowIso,
+        nowIso,
+      );
+      const insertInbox = db.prepare(
+        `INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, project_id, session_id, request_id, attempts, created_at, updated_at, resolved_at, resolution)
+         VALUES (?, ?, ?, 'high', 'needs_you', ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
+      );
+      insertInbox.run(
+        "inbox-bidi-open",
+        "approval",
+        "open",
+        bidiTitle,
+        bidiCommand,
+        project.project.id,
+        sid,
+        "req-bidi-pending",
+        nowIso,
+        nowIso,
+        null,
+        null,
+      );
+      insertInbox.run(
+        "inbox-bidi-settled",
+        "message",
+        "open",
+        settledTitle,
+        bidiCommand,
+        project.project.id,
+        sid,
+        null,
+        nowIso,
+        nowIso,
+        null,
+        null,
+      );
+      insertInbox.run(
+        "factory:spec-bidi",
+        "spec_approval",
+        "open",
+        "Approve the spec: 규격 \u202E승인 제목",
+        "규격 본문 \u2066확인",
+        project.project.id,
+        null,
+        null,
+        nowIso,
+        nowIso,
+        null,
+        null,
+      );
+      insertInbox.run(
+        "factory:esc-bidi",
+        "conflict",
+        "open",
+        "보류 \u202E충돌 제목",
+        "보류 본문 \u200B상세",
+        project.project.id,
+        null,
+        null,
+        nowIso,
+        nowIso,
+        null,
+        null,
+      );
+      insertInbox.run(
+        "inbox:factory-digest:bidi",
+        "message",
+        "open",
+        "Factory digest: 일일 요약 \u202E보고",
+        "요약 본문 \u2066내역",
+        project.project.id,
+        null,
+        null,
+        nowIso,
+        nowIso,
+        null,
+        null,
+      );
+      insertInbox.run(
+        "inbox-bidi-triage",
+        "triage",
+        "open",
+        "Should I take this on? 분류 \u202E제목",
+        "분류 근거 \u200B설명",
+        project.project.id,
+        null,
+        null,
+        nowIso,
+        nowIso,
+        null,
+        null,
+      );
+      insertInbox.run(
+        "inbox-bidi-spec-plain",
+        "spec_approval",
+        "open",
+        "일반 규격 \u202E제목",
+        "일반 규격 본문 \u2066상세",
+        project.project.id,
+        null,
+        null,
+        nowIso,
+        nowIso,
+        null,
+        null,
+      );
+      insertInbox.run(
+        "af:decide-bidi",
+        "question",
+        "open",
+        "AF 결정 \u202E질문",
+        "AF 본문 \u200B안내",
+        project.project.id,
+        null,
+        null,
+        nowIso,
+        nowIso,
+        null,
+        JSON.stringify({
+          af: {
+            op: "act",
+            body: { action_key: "act-bidi-1" },
+            action: {
+              op: "decide",
+              choices: [
+                {
+                  label: "선택\u202E옵션",
+                  value: "choice-raw-1",
+                  argv: ["decision", "answer", "--option", "1"],
+                },
+              ],
+            },
+          },
+        }),
+      );
+    });
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${server.url}/sessions/${encodeURIComponent(sid)}`);
+
+    const pendingCard = page.getByTestId("approval-card-req-bidi-pending");
+    await expect(pendingCard).toBeVisible();
+    const warningBanner = pendingCard.getByTestId("approval-invisible-chars-warning");
+    await expect(warningBanner).toBeVisible();
+    await expect(warningBanner).toHaveAttribute("data-invisible-count", "8");
+    await expect(warningBanner).toContainText("8개");
+
+    const cmdEl = pendingCard.getByTestId("approval-command");
+    await expect(cmdEl).toContainText("<U+202E>");
+    await expect(cmdEl).toContainText("<U+2066>");
+    await expect(cmdEl).toContainText("<U+200D>");
+    await expect(cmdEl).toContainText("<U+200B>");
+    await expect(cmdEl).toContainText("<U+FEFF>");
+    await expect(cmdEl).toContainText("<U+E0061>");
+    await expect(cmdEl).toContainText(englandFlag);
+    await expect(cmdEl).toContainText("한글");
+    await expect(cmdEl).toContainText("👨‍👩‍👧‍👦");
+    await expect(cmdEl).toContainText("مرحبا");
+    await expect(cmdEl).toContainText("שלום");
+
+    const settledCard = page.getByTestId("approval-card-settled-req-bidi-settled");
+    await expect(settledCard).toBeVisible();
+    await expect(settledCard).toContainText("<U+202E>");
+    await expect(settledCard).toContainText("<U+2066>");
+
+    const planCard = page.getByTestId("plan-card-plan-bidi-r2");
+    await expect(planCard).toBeVisible();
+    await expect(planCard.getByTestId("plan-card-invisible-chars-warning")).toBeVisible();
+    await expect(planCard).toContainText("<U+202E>");
+    await expect(planCard).toContainText("<U+200B>");
+    await expect(planCard).toContainText(englandFlag);
+
+    const captureApprovalShot = async (shotName: string) => {
+      await expect
+        .poll(async () => {
+          await pendingCard.evaluate((el) => el.scrollIntoView({ block: "start" }));
+          const [wBox, cBox] = await Promise.all([
+            warningBanner.boundingBox(),
+            cmdEl.boundingBox(),
+          ]);
+          const vp = page.viewportSize();
+          if (!wBox || !cBox || !vp) return false;
+          return (
+            wBox.y >= 0 && wBox.y + wBox.height <= vp.height && cBox.y >= 0 && cBox.y < vp.height
+          );
+        })
+        .toBe(true);
+      await expect(warningBanner).toBeInViewport();
+      await expect(cmdEl).toBeInViewport();
+      expect(
+        await page.evaluate(
+          () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+        ),
+      ).toBe(true);
+      await page.screenshot({ path: saveR2Shot(shotName), animations: "disabled" });
+    };
+
+    await captureApprovalShot("5102-approval-1280-light.png");
+    await planCard.evaluate((el) => el.scrollIntoView({ block: "center" }));
+    await page.screenshot({
+      path: saveR2Shot("5102-plan-1280-light.png"),
+      animations: "disabled",
+    });
+
+    await page.setViewportSize({ width: 320, height: 640 });
+    await captureApprovalShot("5102-approval-320-light.png");
+
+    await applyR2Theme(api, page, "dark");
+    await captureApprovalShot("5102-approval-320-dark.png");
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await captureApprovalShot("5102-approval-1280-dark.png");
+    await planCard.evaluate((el) => el.scrollIntoView({ block: "center" }));
+    await page.screenshot({
+      path: saveR2Shot("5102-plan-1280-dark.png"),
+      animations: "disabled",
+    });
+
+    await applyR2Theme(api, page, "light");
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${server.url}/inbox`);
+
+    const openInboxItem = page.locator("#inbox-item-inbox-bidi-open");
+    await expect(openInboxItem).toBeVisible();
+    await expect(openInboxItem).toContainText("<U+202E>");
+    await expect(openInboxItem).toContainText("<U+200B>");
+    await expect(openInboxItem).toContainText(englandFlag);
+    await openInboxItem.click();
+    const inspector = page.getByTestId("inbox-inspector");
+    await expect(inspector).toContainText("<U+202E>");
+    await expect(inspector).toContainText("<U+2066>");
+    await expect(inspector.getByTestId("inbox-inspector-invisible-chars-warning")).toBeVisible();
+
+    const specCard = page.locator("#inbox-item-factory\\:spec-bidi");
+    await expect(specCard).toBeVisible();
+    await expect(specCard).toContainText("<U+202E>");
+    await expect(specCard).toContainText("<U+2066>");
+    await expect(specCard.getByTestId("factory-spec-invisible-chars-warning")).toBeVisible();
+
+    const escCard = page.locator("#inbox-item-factory\\:esc-bidi");
+    await expect(escCard).toBeVisible();
+    await expect(escCard).toContainText("<U+202E>");
+    await expect(escCard).toContainText("<U+200B>");
+    await expect(escCard.getByTestId("factory-escalation-invisible-chars-warning")).toBeVisible();
+
+    const digestCard = page.locator("#inbox-item-inbox\\:factory-digest\\:bidi");
+    await expect(digestCard).toBeVisible();
+    await expect(digestCard).toContainText("<U+202E>");
+    await expect(digestCard).toContainText("<U+2066>");
+    await expect(digestCard.getByTestId("factory-digest-invisible-chars-warning")).toBeVisible();
+
+    const triageCard = page.locator("#inbox-item-inbox-bidi-triage");
+    await expect(triageCard).toBeVisible();
+    await expect(triageCard).toContainText("<U+202E>");
+    await expect(triageCard).toContainText("<U+200B>");
+    await expect(triageCard.getByTestId("triage-invisible-chars-warning")).toBeVisible();
+
+    const plainSpecCard = page.locator("#inbox-item-inbox-bidi-spec-plain");
+    await expect(plainSpecCard).toBeVisible();
+    await expect(plainSpecCard).toContainText("<U+202E>");
+    await expect(plainSpecCard).toContainText("<U+2066>");
+    await expect(plainSpecCard.getByTestId("inbox-entry-invisible-chars-warning")).toBeVisible();
+
+    const afCard = page.getByTestId("af-inbox-entry-af:decide-bidi");
+    await expect(afCard).toBeVisible();
+    await expect(afCard.getByTestId("af-inbox-invisible-chars-warning")).toBeVisible();
+    await expect(afCard.getByTestId("af-inbox-decide-0")).toContainText("선택<U+202E>옵션");
+
+    const settledInboxItem = page.locator("#inbox-item-inbox-bidi-settled");
+    await expect(settledInboxItem).toBeVisible();
+    await api("POST", "/inbox/inbox-bidi-settled/resolve", {
+      status: "resolved",
+      by: "codeden",
+      note: "기록\u202E메모",
+    });
+    await expect(settledInboxItem).toBeVisible();
+    await expect(settledInboxItem).toContainText("기록<U+202E>메모");
+
+    await specCard.evaluate((el) => el.scrollIntoView({ block: "start" }));
+    await page.screenshot({
+      path: saveR2Shot("5102-inbox-1280-light.png"),
+      animations: "disabled",
+    });
+    await settledInboxItem.evaluate((el) => el.scrollIntoView({ block: "center" }));
+    await page.screenshot({
+      path: saveR2Shot("5102-inbox-settled-1280-light.png"),
+      animations: "disabled",
+    });
+    await applyR2Theme(api, page, "dark");
+    await specCard.evaluate((el) => el.scrollIntoView({ block: "start" }));
+    await page.screenshot({
+      path: saveR2Shot("5102-inbox-1280-dark.png"),
+      animations: "disabled",
+    });
+    await page.setViewportSize({ width: 320, height: 640 });
+    await triageCard.evaluate((el) => el.scrollIntoView({ block: "start" }));
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+      ),
+    ).toBe(true);
+    await page.screenshot({
+      path: saveR2Shot("5102-inbox-320-dark.png"),
+      animations: "disabled",
+    });
+    await applyR2Theme(api, page, "light");
+    await triageCard.evaluate((el) => el.scrollIntoView({ block: "start" }));
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+      ),
+    ).toBe(true);
+    await page.screenshot({
+      path: saveR2Shot("5102-inbox-320-light.png"),
+      animations: "disabled",
+    });
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const toastSession = (await api("POST", "/sessions", {
+      projectId: project.project.id,
+      role: "worker",
+      provider: "claude",
+      autonomy: "supervised",
+      purpose: "Check attention toast bidi rendering",
+      title: "Check attention toast bidi rendering",
+      workKey: `task:bidi-toast-${Date.now()}`,
+    })) as { session?: { id: string }; sessionId?: string };
+    const toastSid = toastSession.session?.id ?? toastSession.sessionId ?? "";
+    expect(toastSid).toBeTruthy();
+    await api("POST", `/sessions/${encodeURIComponent(toastSid)}/messages`, {
+      input: { text: "trigger bidi tool approval toast", attachments: [] },
+      whenBusy: "queue",
+    });
+    const attentionToast = page.getByTestId("attention-toast");
+    await expect(attentionToast).toBeVisible();
+    await expect(attentionToast).toContainText("토스트 <U+202E>승인 알림");
+    await expect(
+      attentionToast.getByTestId("attention-toast-invisible-chars-warning"),
+    ).toBeVisible();
+    await page.screenshot({
+      path: saveR2Shot("5102-attention-toast-1280-light.png"),
+      animations: "disabled",
     });
   } finally {
     await server.stop();

@@ -4,6 +4,7 @@ import { Badge, Chip } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { DsIcon } from "@/components/ui/ds-icon";
 import { useI18n } from "@/lib/i18n";
+import { hasHiddenControlChar, isHiddenControlCodePoint } from "@/lib/invisible-chars";
 import { useDecisionMetricsContext } from "./decision-metrics-summary";
 
 type Rec = Record<string, unknown>;
@@ -13,7 +14,11 @@ type Labels = ReadonlyMap<string, string>;
 const MAX_UNVERIFIED_ITEMS = 24;
 const MAX_EVIDENCE_LINE = 1_000_000;
 const MAX_EVIDENCE_PATH_CHARS = 256;
-const FORBIDDEN_TITLE_PHRASES = ["nara 검증 요약", "agentflow 검증 요약", "actiondescriptor"] as const;
+const FORBIDDEN_TITLE_PHRASES = [
+  "nara 검증 요약",
+  "agentflow 검증 요약",
+  "actiondescriptor",
+] as const;
 const KNOWN_TOP_KEYS = new Set(
   "impact pros cons recommendation unverified unverifiedOverflow triangulation groundingSkipped".split(
     " ",
@@ -188,24 +193,17 @@ const mapObj = <T,>(raw: unknown, fn: (o: Rec, i: number) => T | null): T[] =>
       })
     : [];
 
-const isHidden = (c: number) =>
-  c <= 0x1f ||
-  (c >= 0x7f && c <= 0x9f) ||
-  c === 0x061c ||
-  (c >= 0x200b && c <= 0x200f) ||
-  (c >= 0x2028 && c <= 0x202e) ||
-  c === 0x2060 ||
-  (c >= 0x2066 && c <= 0x2069) ||
-  c === 0xfeff ||
-  (c >= 0xe0000 && c <= 0xe007f);
-const hasHidden = (raw: string) => Array.from(raw).some((ch) => isHidden(ch.codePointAt(0) ?? 0));
+const hasHidden = hasHiddenControlChar;
 export const cleanText = (raw: string | undefined, keepNl = false) =>
   typeof raw !== "string"
     ? ""
     : Array.from(raw)
         .filter((ch) => {
           const cp = ch.codePointAt(0);
-          return cp !== undefined && (!isHidden(cp) || (keepNl && (ch === "\n" || ch === "\t")));
+          return (
+            cp !== undefined &&
+            (!isHiddenControlCodePoint(cp) || (keepNl && (ch === "\n" || ch === "\t")))
+          );
         })
         .join("")
         .trim();

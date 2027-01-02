@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
+import { InvisibleCharsWarning } from "@/components/common/invisible-chars-warning";
 import { useNow } from "@/components/factory-view/hooks";
 import {
   ApprovalFileEvidenceList,
@@ -364,19 +365,50 @@ function ActionApprovalCard({
   const visibleUrl = item.url ? formatVisibleApprovalText(item.url) : null;
   const visibleCwd = item.cwd ? formatVisibleApprovalText(item.cwd) : null;
   const visibleToolName = formatVisibleApprovalText(item.toolName ?? item.title);
+  const fileEvidenceStrings = evidence.files.flatMap((file) => [
+    file.path,
+    ...file.changes.flatMap((c) => [
+      c.before,
+      c.after,
+      c.diff,
+      ...(c.given ?? []).flatMap((g) => [g.name, g.text]),
+    ]),
+  ]);
+  const mainAlreadyCounted = new Set(
+    [item.command, item.url, item.cwd, ...fileEvidenceStrings].filter(
+      (value): value is string => typeof value === "string" && value.length > 0,
+    ),
+  );
+  const mainToolInputStrings =
+    toolArgs.kind === "present"
+      ? extractUniqueToolInputStrings(item.toolInput, mainAlreadyCounted)
+      : [];
   const invisibleCharCount = countInvisibleControlChars([
     item.title,
     evidence.originalRequest,
-    item.reason,
+    !compact ? item.reason : null,
     item.command,
     item.url,
     item.cwd,
-    item.toolName,
-    toolArgs.kind === "present" ? toolArgs.formattedJson : null,
-    ...evidence.files.flatMap((file) => [
-      file.path,
-      ...file.changes.flatMap((c) => [c.before, c.after, c.diff]),
-    ]),
+    ...fileEvidenceStrings,
+    ...mainToolInputStrings,
+  ]);
+  const confirmCommand = toolArgs.kind === "not_applicable" ? item.command : null;
+  const confirmAlreadyCounted = new Set(
+    [confirmCommand, item.cwd, ...fileEvidenceStrings].filter(
+      (value): value is string => typeof value === "string" && value.length > 0,
+    ),
+  );
+  const confirmToolInputStrings =
+    toolArgs.kind === "present"
+      ? extractUniqueToolInputStrings(item.toolInput, confirmAlreadyCounted)
+      : [];
+  const confirmInvisibleCharCount = countInvisibleControlChars([
+    item.toolName ?? item.title,
+    confirmCommand,
+    item.cwd,
+    ...fileEvidenceStrings,
+    ...confirmToolInputStrings,
   ]);
 
   return (
@@ -408,19 +440,10 @@ function ActionApprovalCard({
           {visibleTitle}
         </p>
 
-        {invisibleCharCount > 0 ? (
-          <div
-            role="alert"
-            data-testid="approval-invisible-chars-warning"
-            className="flex items-start gap-[var(--s2u)] rounded-lg bg-[color-mix(in_oklch,var(--failed)_12%,transparent)] px-[var(--s3u)] py-[var(--s2u)] text-2xs text-[var(--fg,var(--foreground))]"
-          >
-            <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-[var(--failed)]" />
-            <span>
-              숨은 방향·제어 문자 {invisibleCharCount}개를 &lt;U+XXXX&gt;로 표시했어요. 실행되는
-              원문과 보이는 순서를 꼭 확인하세요.
-            </span>
-          </div>
-        ) : null}
+        <InvisibleCharsWarning
+          count={invisibleCharCount}
+          testId="approval-invisible-chars-warning"
+        />
 
         {visibleOriginalRequest || evidence.executor || evidence.projectName ? (
           <dl
@@ -638,17 +661,11 @@ function ActionApprovalCard({
             </DialogDescription>
           </DialogHeader>
           <div className="min-w-0 max-w-full space-y-[var(--s2u)] overflow-hidden">
-            {invisibleCharCount > 0 ? (
-              <div
-                role="alert"
-                className="flex items-start gap-[var(--s2u)] rounded-lg bg-[color-mix(in_oklch,var(--failed)_12%,transparent)] px-[var(--s3u)] py-[var(--s2u)] text-2xs text-[var(--fg,var(--foreground))]"
-              >
-                <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-[var(--failed)]" />
-                <span>
-                  숨은 방향·제어 문자 {invisibleCharCount}개를 &lt;U+XXXX&gt;로 표시했어요.
-                </span>
-              </div>
-            ) : null}
+            <InvisibleCharsWarning
+              count={confirmInvisibleCharCount}
+              compact
+              testId="approval-confirm-invisible-chars-warning"
+            />
             <div className="min-w-0 break-all text-2xs">
               <span className="font-semibold text-[var(--fg3,var(--muted-foreground))]">
                 {t("approval.toolLabel")}:{" "}
@@ -761,6 +778,35 @@ const CORE_ARG_KEYS = new Set([
   "replace_all",
   "cwd",
 ]);
+
+function extractUniqueToolInputStrings(
+  value: unknown,
+  alreadyCounted: ReadonlySet<string>,
+): string[] {
+  const out: string[] = [];
+  const visit = (node: unknown) => {
+    if (typeof node === "string") {
+      if (node.length > 0 && !alreadyCounted.has(node)) {
+        out.push(node);
+      }
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const entry of node) visit(entry);
+      return;
+    }
+    if (typeof node === "object" && node !== null) {
+      for (const [key, entry] of Object.entries(node as Record<string, unknown>)) {
+        if (key.length > 0 && !alreadyCounted.has(key)) {
+          out.push(key);
+        }
+        visit(entry);
+      }
+    }
+  };
+  visit(value);
+  return out;
+}
 
 function formatArgValue(value: unknown): string {
   if (typeof value === "string") return value;

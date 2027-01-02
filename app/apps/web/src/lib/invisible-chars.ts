@@ -12,12 +12,42 @@ function isBidiOrInvisibleControlCodePoint(cp: number): boolean {
   );
 }
 
+export function isHiddenControlCodePoint(cp: number): boolean {
+  return cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f) || isBidiOrInvisibleControlCodePoint(cp);
+}
+
+export function hasHiddenControlChar(raw: string): boolean {
+  for (const ch of raw) {
+    const cp = ch.codePointAt(0);
+    if (cp !== undefined && isHiddenControlCodePoint(cp)) return true;
+  }
+  return false;
+}
+
 function isEmojiModifierOrVariant(cp: number): boolean {
   return cp === 0xfe0f || (cp >= 0x1f3fb && cp <= 0x1f3ff);
 }
 
 function isEmojiChar(ch: string): boolean {
   return EXTENDED_PICTOGRAPHIC_RE.test(ch);
+}
+
+function isRegionalFlagTagSpecCodePoint(cp: number): boolean {
+  return (cp >= 0xe0061 && cp <= 0xe007a) || (cp >= 0xe0030 && cp <= 0xe0039);
+}
+
+function regionalFlagTagSequenceEnd(chars: readonly string[], startIndex: number): number {
+  if (chars[startIndex]?.codePointAt(0) !== 0x1f3f4) return -1;
+  let j = startIndex + 1;
+  let tagCount = 0;
+  while (j < chars.length && tagCount < 6) {
+    const cp = chars[j]?.codePointAt(0);
+    if (cp === undefined || !isRegionalFlagTagSpecCodePoint(cp)) break;
+    tagCount += 1;
+    j += 1;
+  }
+  if (tagCount < 1 || j >= chars.length) return -1;
+  return chars[j]?.codePointAt(0) === 0xe007f ? j : -1;
 }
 
 function isEmojiZwjInContext(chars: readonly string[], index: number): boolean {
@@ -54,6 +84,16 @@ function visualizeInvisibleChars(text: string): InvisibleCharsVisualization {
   for (let i = 0; i < chars.length; i += 1) {
     const ch = chars[i] ?? "";
     const cp = ch.codePointAt(0);
+    if (cp === 0x1f3f4) {
+      const flagEnd = regionalFlagTagSequenceEnd(chars, i);
+      if (flagEnd > i) {
+        for (let k = i; k <= flagEnd; k += 1) {
+          out.push(chars[k] ?? "");
+        }
+        i = flagEnd;
+        continue;
+      }
+    }
     if (cp !== undefined && isBidiOrInvisibleControlCodePoint(cp)) {
       if (cp === 0x200d && isEmojiZwjInContext(chars, i)) {
         out.push(ch);

@@ -1,6 +1,7 @@
 import {
   type InboxItem,
   type InboxItemKind,
+  InboxSettlement,
   isKnownInboxItemKind,
   type UiLanguage,
 } from "@codeden/contracts";
@@ -9,6 +10,7 @@ import { Link, useRouter } from "@tanstack/react-router";
 import { ArrowUpRight, CircleDot, GitPullRequest } from "lucide-react";
 import type * as React from "react";
 import { AfInboxCard } from "@/components/af/af-inbox-card";
+import { InvisibleCharsWarning } from "@/components/common/invisible-chars-warning";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { usePendingToolApprovals } from "@/components/shell/sidebar/sidebar-bots";
 import { ApprovalCard } from "@/components/thread/cards/approval-card";
@@ -24,7 +26,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { ago } from "@/lib/format";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { isAfInboxItem, isBudgetAlert } from "@/lib/inbox";
-import { formatVisibleApprovalText } from "@/lib/invisible-chars";
+import { countInvisibleControlChars, formatVisibleApprovalText } from "@/lib/invisible-chars";
 import { platform } from "@/lib/platform";
 import { useProject, useTranscript } from "@/lib/queries";
 import {
@@ -52,11 +54,16 @@ function planBefore(transcript: TranscriptState, itemId: string): string | undef
 }
 
 function MirroredFallback({ item }: { item: InboxItem }) {
+  const invisibleCount = countInvisibleControlChars([item.title, item.body]);
   return (
-    <div className="rounded-[var(--r-xl)] bg-[var(--card)] px-4 py-3 shadow-[var(--lift-1)]">
+    <div className="space-y-2 rounded-[var(--r-xl)] bg-[var(--card)] px-4 py-3 shadow-[var(--lift-1)]">
       <h3 className="text-[length:var(--t-body)] font-medium text-[var(--fg)]">
         {formatVisibleApprovalText(item.title)}
       </h3>
+      <InvisibleCharsWarning
+        count={invisibleCount}
+        testId="inbox-fallback-invisible-chars-warning"
+      />
       {item.body && (
         <p className="mt-1 whitespace-pre-wrap break-words text-[length:var(--t-ui)] text-[var(--fg3)]">
           {formatVisibleApprovalText(item.body)}
@@ -401,7 +408,9 @@ export function InboxEntry({
           ground="bg"
         />
         {project && <ProjectTile project={project} />}
-        <span className="font-medium text-foreground/80">{project?.name ?? t("inbox.global")}</span>
+        <span className="font-medium text-foreground/80">
+          {project?.name ? formatVisibleApprovalText(project.name) : t("inbox.global")}
+        </span>
         <span className="text-muted-foreground/40">·</span>
         <span className="tabular-nums">{ago(item.createdAt, lang)}</span>
         {kindMeta.known && (
@@ -485,6 +494,19 @@ export function InboxEntry({
           <h3 className="text-[length:var(--t-body)] font-semibold tracking-tight text-foreground">
             {formatVisibleApprovalText(item.title)}
           </h3>
+          <InvisibleCharsWarning
+            count={countInvisibleControlChars([
+              item.title,
+              item.body,
+              resolved
+                ? (() => {
+                    const settled = InboxSettlement.safeParse(item.resolution);
+                    return settled.success ? settled.data.note : null;
+                  })()
+                : null,
+            ])}
+            testId="inbox-entry-invisible-chars-warning"
+          />
           {verifiedRows.length > 0 && (
             <AuthoritySummary heading={t("inbox.verifiedMetadata")} items={verifiedRows} />
           )}

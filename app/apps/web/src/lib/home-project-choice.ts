@@ -11,6 +11,7 @@ import {
   setJsonPointer,
 } from "@codeden/contracts";
 import type { HomeProjectCandidate, HomeProjectChoiceSurface } from "./api/feature-apis";
+import { isHiddenControlCodePoint } from "./invisible-chars";
 
 export const CHOICE_SURFACE_CATALOG_ID = "agentflow.a2ui.v1";
 export const CHOICE_SURFACE_SELECTED_PATH = "/selectedChoice";
@@ -43,26 +44,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isHiddenCodePoint(cp: number): boolean {
-  return (
-    cp <= 0x1f ||
-    (cp >= 0x7f && cp <= 0x9f) ||
-    cp === 0x061c ||
-    (cp >= 0x200b && cp <= 0x200f) ||
-    (cp >= 0x2028 && cp <= 0x202e) ||
-    cp === 0x2060 ||
-    (cp >= 0x2066 && cp <= 0x2069) ||
-    cp === 0xfeff ||
-    (cp >= 0xe0000 && cp <= 0xe007f)
-  );
-}
-
 function cleanSurfaceText(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   let out = "";
   for (const ch of raw) {
     const cp = ch.codePointAt(0);
-    if (cp !== undefined && !isHiddenCodePoint(cp)) out += ch;
+    if (cp !== undefined && !isHiddenControlCodePoint(cp)) out += ch;
   }
   const trimmed = out.trim();
   if (!trimmed || redactAndCount(trimmed).count > 0) return null;

@@ -610,15 +610,251 @@ function segmentsSignature(
     .join("|");
 }
 
-function lineBreakInput(event: InputEvent): string | null {
+function extractBeforeInputText(event: InputEvent): string | null {
   if (event.inputType === "insertParagraph" || event.inputType === "insertLineBreak") return "\n";
   if (event.inputType === "insertText" || event.inputType === "insertReplacementText") {
     const payload = event.data ?? event.dataTransfer?.getData("text/plain") ?? null;
-    if (payload && /[\r\n]/.test(payload)) {
-      return payload.replace(/\r\n?/g, "\n");
+    if (payload === null) return null;
+    return payload.replace(/\r\n?/g, "\n");
+  }
+  return null;
+}
+
+function resolveBeforeInputRange(
+  root: HTMLElement,
+  event: InputEvent,
+  preferTargetRanges: boolean,
+): Range | null {
+  if (preferTargetRanges && typeof event.getTargetRanges === "function") {
+    const targetRanges = event.getTargetRanges();
+    const first = targetRanges[0];
+    if (first && root.contains(first.startContainer) && root.contains(first.endContainer)) {
+      try {
+        const range = document.createRange();
+        range.setStart(first.startContainer, first.startOffset);
+        range.setEnd(first.endContainer, first.endOffset);
+        return range;
+      } catch {
+        return null;
+      }
+    }
+  }
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) return null;
+  return range.cloneRange();
+}
+
+function isFlatEditableRoot(root: HTMLElement): boolean {
+  for (const child of Array.from(root.childNodes)) {
+    if (child.nodeType === 3) continue;
+    if (child.nodeType !== 1) return false;
+    const el = child as HTMLElement;
+    if (el.tagName === "BR" || isChipElement(el)) continue;
+    return false;
+  }
+  return true;
+}
+
+function normalizeFlatRangePoint(
+  root: HTMLElement,
+  container: Node,
+  offset: number,
+): { node: Node; offset: number } | null {
+  if (container === root) {
+    return { node: root, offset: Math.max(0, Math.min(root.childNodes.length, offset)) };
+  }
+  if (container.parentNode === root && container.nodeType === 3) {
+    return {
+      node: container,
+      offset: Math.max(0, Math.min((container.textContent ?? "").length, offset)),
+    };
+  }
+  let cur: Node | null = container;
+  while (cur && cur.parentNode !== root) {
+    cur = cur.parentNode;
+  }
+  if (cur && isChipElement(cur)) {
+    const idx = Array.from(root.childNodes).indexOf(cur as ChildNode);
+    if (idx >= 0) {
+      return { node: root, offset: offset <= 0 ? idx : idx + 1 };
     }
   }
   return null;
+}
+
+function ensureTrailingSentinel(root: HTMLElement, caret: { node: Node; offset: number }): void {
+  for (const child of Array.from(root.childNodes)) {
+    if (
+      child.nodeType === 1 &&
+      (child as HTMLElement).tagName === "BR" &&
+      (child as HTMLElement).hasAttribute("data-composer-sentinel")
+    ) {
+      const isLast = child === root.lastChild;
+      const prev = child.previousSibling;
+      const keep =
+        isLast && (!prev || (prev.nodeType === 1 && (prev as HTMLElement).tagName === "BR"));
+      if (!keep) {
+        if (caret.node === root) {
+          const idx = Array.from(root.childNodes).indexOf(child);
+          if (idx >= 0 && idx < caret.offset) caret.offset -= 1;
+        }
+        child.remove();
+      }
+    }
+  }
+  const last = root.lastChild;
+  if (
+    !last ||
+    (last.nodeType === 1 &&
+      (last as HTMLElement).tagName === "BR" &&
+      !(last as HTMLElement).hasAttribute("data-composer-sentinel"))
+  ) {
+    const sentinel = document.createElement("br");
+    sentinel.setAttribute("data-composer-sentinel", "");
+    root.appendChild(sentinel);
+  }
+}
+
+function applyIncrementalRangeReplace(root: HTMLElement, domRange: Range, text: string): boolean {
+  if (!isFlatEditableRoot(root)) return false;
+  const startPt = normalizeFlatRangePoint(root, domRange.startContainer, domRange.startOffset);
+  const endPt = normalizeFlatRangePoint(root, domRange.endContainer, domRange.endOffset);
+  if (!startPt || !endPt) return false;
+  const workRange = document.createRange();
+  try {
+    workRange.setStart(startPt.node, startPt.offset);
+    workRange.setEnd(endPt.node, endPt.offset);
+  } catch {
+    return false;
+  }
+  if (!workRange.collapsed) {
+    workRange.deleteContents();
+  }
+  let container: Node = workRange.startContainer;
+  let offset: number = workRange.startOffset;
+  if (container.nodeType === 3 && (container as Text).length === 0) {
+    const idx = Array.from(root.childNodes).indexOf(container as ChildNode);
+    container.parentNode?.removeChild(container);
+    container = root;
+    offset = Math.max(0, idx);
+  }
+  const caret: { node: Node; offset: number } = { node: container, offset };
+  if (text.length > 0 && !text.includes("\n")) {
+    if (container.nodeType === 3) {
+      const tn = container as Text;
+      tn.insertData(offset, text);
+      caret.node = tn;
+      caret.offset = offset + text.length;
+    } else {
+      const insertBefore = root.childNodes[offset] ?? null;
+      const prev = insertBefore ? insertBefore.previousSibling : root.lastChild;
+      if (prev && prev.nodeType === 3) {
+        const prevText = prev as Text;
+        prevText.appendData(text);
+        caret.node = prevText;
+        caret.offset = prevText.length;
+      } else {
+        const tn = document.createTextNode(text);
+        root.insertBefore(tn, insertBefore);
+        caret.node = tn;
+        caret.offset = tn.length;
+      }
+      if (caret.node.nodeType === 3 && insertBefore && insertBefore.nodeType === 3) {
+        const tail = insertBefore as Text;
+        if (tail !== caret.node) {
+          (caret.node as Text).appendData(tail.data);
+          tail.remove();
+        }
+      }
+    }
+  } else if (text.length > 0) {
+    let insertBefore: Node | null = null;
+    if (container.nodeType === 3) {
+      const tn = container as Text;
+      if (offset <= 0) {
+        insertBefore = tn;
+      } else if (offset >= tn.length) {
+        insertBefore = tn.nextSibling;
+      } else {
+        insertBefore = tn.splitText(offset);
+      }
+    } else {
+      insertBefore = root.childNodes[offset] ?? null;
+    }
+    const parts = text.split("\n");
+    for (let i = 0; i < parts.length; i += 1) {
+      if (i > 0) {
+        const br = document.createElement("br");
+        root.insertBefore(br, insertBefore);
+        caret.node = root;
+        caret.offset = Array.from(root.childNodes).indexOf(br) + 1;
+      }
+      const part = parts[i] ?? "";
+      if (part.length > 0) {
+        const prev = insertBefore ? insertBefore.previousSibling : root.lastChild;
+        if (prev && prev.nodeType === 3) {
+          const prevText = prev as Text;
+          prevText.appendData(part);
+          caret.node = prevText;
+          caret.offset = prevText.length;
+        } else {
+          const tn = document.createTextNode(part);
+          root.insertBefore(tn, insertBefore);
+          caret.node = tn;
+          caret.offset = tn.length;
+        }
+      }
+    }
+    if (caret.node.nodeType === 3 && insertBefore && insertBefore.nodeType === 3) {
+      const tail = insertBefore as Text;
+      if (tail !== caret.node) {
+        (caret.node as Text).appendData(tail.data);
+        tail.remove();
+      }
+    }
+  }
+  ensureTrailingSentinel(root, caret);
+  if (caret.node === root) {
+    caret.offset = Math.max(0, Math.min(root.childNodes.length, caret.offset));
+  }
+  const sel = window.getSelection();
+  if (sel) {
+    try {
+      if (typeof sel.setBaseAndExtent === "function") {
+        sel.setBaseAndExtent(caret.node, caret.offset, caret.node, caret.offset);
+      } else {
+        const nextRange = document.createRange();
+        nextRange.setStart(caret.node, caret.offset);
+        nextRange.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(nextRange);
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function retainPresentAttachments(
+  baseDoc: ComposerDocument,
+  domSegments: readonly ComposerSegment[],
+): ComposerAttachment[] {
+  const ranks = imageRankMap(baseDoc.attachments);
+  const presentChipIds = new Set<string>();
+  for (const seg of domSegments) {
+    if (seg.kind === "chip") presentChipIds.add(seg.id);
+  }
+  const prevChipIds = new Set<string>();
+  for (const seg of baseDoc.segments) {
+    if (seg.kind === "chip") prevChipIds.add(seg.id);
+  }
+  return baseDoc.attachments.filter((att) => {
+    if (!ranks.has(att.id) || !prevChipIds.has(att.id)) return true;
+    return presentChipIds.has(att.id);
+  });
 }
 
 export function ComposerInlineEditor({
@@ -656,7 +892,32 @@ export function ComposerInlineEditor({
   const lastDomSigRef = useRef<string | null>(null);
   const latestDocRef = useRef<ComposerDocument>(doc);
   latestDocRef.current = doc;
+  const langRef = useRef(lang);
+  langRef.current = lang;
+  const onOpenSuggestionsRef = useRef(onOpenSuggestions);
+  onOpenSuggestionsRef.current = onOpenSuggestions;
+  const lineBreakBurstRef = useRef(false);
+  const lineBreakBurstTimerRef = useRef<number | null>(null);
   const [dropCaret, setDropCaret] = useState<DropCaretPosition | null>(null);
+
+  const clearLineBreakBurst = useCallback(() => {
+    lineBreakBurstRef.current = false;
+    if (lineBreakBurstTimerRef.current !== null) {
+      window.clearTimeout(lineBreakBurstTimerRef.current);
+      lineBreakBurstTimerRef.current = null;
+    }
+  }, []);
+
+  const markLineBreakBurst = useCallback(() => {
+    lineBreakBurstRef.current = true;
+    if (lineBreakBurstTimerRef.current !== null) {
+      window.clearTimeout(lineBreakBurstTimerRef.current);
+    }
+    lineBreakBurstTimerRef.current = window.setTimeout(() => {
+      lineBreakBurstRef.current = false;
+      lineBreakBurstTimerRef.current = null;
+    }, 0);
+  }, []);
 
   const bindRef = useCallback(
     (node: HTMLDivElement | null) => {
@@ -720,66 +981,91 @@ export function ComposerInlineEditor({
     },
     [onDocChange, onSelectionChange],
   );
+  const emitDocRef = useRef(emitDoc);
+  emitDocRef.current = emitDoc;
 
   useLayoutEffect(() => {
     const root = internalRef.current;
     if (!root || disabled || readOnly) return;
     const insertLines = (event: InputEvent) => {
-      const text = lineBreakInput(event);
-      if (text === null) return;
       if (!event.cancelable || event.defaultPrevented || event.isComposing || composingRef.current)
         return;
+      const inputType = event.inputType;
+      const isBreak = inputType === "insertParagraph" || inputType === "insertLineBreak";
+      const isReplacement = inputType === "insertReplacementText";
+      const isText = inputType === "insertText";
+      if (!isBreak && !isReplacement && !isText) return;
+      const text = extractBeforeInputText(event);
+      if (text === null) return;
+      if (isText && !text.includes("\n") && !lineBreakBurstRef.current) return;
       event.preventDefault();
+      const wasInBurst = lineBreakBurstRef.current;
+      if (isBreak) {
+        markLineBreakBurst();
+      }
+      const domRange = resolveBeforeInputRange(root, event, isReplacement);
       const baseDoc = latestDocRef.current;
-      const domSegments = readSegmentsFromDom(root);
-      const ranks = imageRankMap(baseDoc.attachments);
-      const presentChipIds = new Set<string>();
-      for (const seg of domSegments) {
-        if (seg.kind === "chip") presentChipIds.add(seg.id);
+      const currentLang = langRef.current;
+      const applied = domRange ? applyIncrementalRangeReplace(root, domRange, text) : false;
+      let nextDoc: ComposerDocument;
+      if (applied) {
+        const domSegments = readSegmentsFromDom(root);
+        const liveAttachments = retainPresentAttachments(baseDoc, domSegments);
+        const sel = readSelectionFromDom(root, domSegments);
+        nextDoc = {
+          segments: domSegments,
+          attachments: liveAttachments,
+          selection: sel,
+        };
+        const canonical = isDomCanonical(root, nextDoc.segments, nextDoc.attachments, currentLang);
+        lastDomSigRef.current = canonical
+          ? segmentsSignature(nextDoc.segments, nextDoc.attachments)
+          : null;
+      } else {
+        const domSegments = readSegmentsFromDom(root);
+        const liveAttachments = retainPresentAttachments(baseDoc, domSegments);
+        const sel = readSelectionFromDom(root, domSegments);
+        const anchor = domRange
+          ? clampBoundary(
+              domSegments,
+              domPointToBoundary(root, domRange.startContainer, domRange.startOffset),
+            )
+          : sel.anchor;
+        const focus = domRange
+          ? clampBoundary(
+              domSegments,
+              domPointToBoundary(root, domRange.endContainer, domRange.endOffset),
+            )
+          : sel.focus;
+        const liveDoc: ComposerDocument = {
+          segments: domSegments,
+          attachments: liveAttachments,
+          selection: { anchor, focus },
+        };
+        nextDoc = replaceRangeAtomic(liveDoc, anchor, focus, text);
+        renderSegmentsIntoRoot(root, nextDoc.segments, nextDoc.attachments, currentLang);
+        setDomSelection(root, nextDoc.selection);
+        lastDomSigRef.current = segmentsSignature(nextDoc.segments, nextDoc.attachments);
       }
-      const prevChipIds = new Set<string>();
-      for (const seg of baseDoc.segments) {
-        if (seg.kind === "chip") prevChipIds.add(seg.id);
+      if (isText || isReplacement) {
+        onOpenSuggestionsRef.current?.();
       }
-      const liveAttachments = baseDoc.attachments.filter((att) => {
-        if (!ranks.has(att.id) || !prevChipIds.has(att.id)) return true;
-        return presentChipIds.has(att.id);
-      });
-      const sel = readSelectionFromDom(root, domSegments);
-      const liveDoc: ComposerDocument = {
-        segments: domSegments,
-        attachments: liveAttachments,
-        selection: sel,
-      };
-      const nextDoc = replaceRangeAtomic(liveDoc, sel.anchor, sel.focus, text);
-      renderSegmentsIntoRoot(root, nextDoc.segments, nextDoc.attachments, lang);
-      setDomSelection(root, nextDoc.selection);
-      lastDomSigRef.current = segmentsSignature(nextDoc.segments, nextDoc.attachments);
-      emitDoc(nextDoc, true);
+      emitDocRef.current(nextDoc, !wasInBurst);
     };
     root.addEventListener("beforeinput", insertLines);
-    return () => root.removeEventListener("beforeinput", insertLines);
-  }, [disabled, emitDoc, lang, readOnly]);
+    return () => {
+      root.removeEventListener("beforeinput", insertLines);
+      clearLineBreakBurst();
+    };
+  }, [clearLineBreakBurst, disabled, markLineBreakBurst, readOnly]);
 
   const syncFromDom = useCallback(
     (recordHistory: boolean) => {
       const root = internalRef.current;
       if (!root) return;
       const baseDoc = latestDocRef.current;
-      const ranks = imageRankMap(baseDoc.attachments);
       const domSegments = readSegmentsFromDom(root);
-      const presentChipIds = new Set<string>();
-      for (const seg of domSegments) {
-        if (seg.kind === "chip") presentChipIds.add(seg.id);
-      }
-      const prevChipIds = new Set<string>();
-      for (const seg of baseDoc.segments) {
-        if (seg.kind === "chip") prevChipIds.add(seg.id);
-      }
-      const nextAttachments = baseDoc.attachments.filter((att) => {
-        if (!ranks.has(att.id) || !prevChipIds.has(att.id)) return true;
-        return presentChipIds.has(att.id);
-      });
+      const nextAttachments = retainPresentAttachments(baseDoc, domSegments);
       const sel = readSelectionFromDom(root, domSegments);
       const nextDoc: ComposerDocument = {
         segments: domSegments,
@@ -865,6 +1151,7 @@ export function ComposerInlineEditor({
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    clearLineBreakBurst();
     if (disabled || readOnly) return;
     const isUndo =
       (event.metaKey || event.ctrlKey) &&
@@ -1056,7 +1343,10 @@ export function ComposerInlineEditor({
             }
           : {})}
         className={cn("message-body keep composer-inline-editor", className)}
-        onPointerDown={onPointerDown}
+        onPointerDown={() => {
+          clearLineBreakBurst();
+          onPointerDown?.();
+        }}
         onClick={onClick}
         onFocus={() => {
           const pendingSel = pendingSelectionRef.current;
@@ -1068,10 +1358,12 @@ export function ComposerInlineEditor({
           onFocus?.();
         }}
         onBlur={(event) => {
+          clearLineBreakBurst();
           setDropCaret(null);
           onBlur?.(event.relatedTarget);
         }}
         onCompositionStart={() => {
+          clearLineBreakBurst();
           if (disabled || readOnly) return;
           composingRef.current = true;
           justEndedCompositionRef.current = false;

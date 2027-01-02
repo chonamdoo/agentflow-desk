@@ -19,13 +19,14 @@ import {
 import type * as React from "react";
 import { useState } from "react";
 import { toast } from "sonner";
+import { InvisibleCharsWarning } from "@/components/common/invisible-chars-warning";
 import { AuthoritySummary } from "@/components/ui/authority";
 import { Badge, type DsStatusTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import type { KeyValueItem } from "@/components/ui/card";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
-import { formatVisibleApprovalText } from "@/lib/invisible-chars";
+import { countInvisibleControlChars, formatVisibleApprovalText } from "@/lib/invisible-chars";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import {
   extractAttachRetryTarget,
@@ -204,6 +205,25 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
       : []),
   ];
 
+  const actionLabelText = typeof action?.label === "string" ? action.label : null;
+  const actionQuestionText =
+    typeof action?.question === "string" && !item.body ? action.question : null;
+  const choiceLabels = choices.flatMap((value) => {
+    const parsed = AfActionChoice.safeParse(value);
+    return parsed.success ? [parsed.data.label] : [];
+  });
+  const invisibleCount = countInvisibleControlChars([
+    item.title,
+    item.body,
+    ...conflictFiles,
+    op === "act" &&
+    (action?.op === "approve" || action?.op === "spec_approve" || action?.op === "spec_confirm")
+      ? actionLabelText
+      : null,
+    op === "act" && action?.op === "decide" && action.input === "text" ? actionQuestionText : null,
+    ...(op === "act" && action?.op === "decide" && action.input !== "text" ? choiceLabels : []),
+  ]);
+
   return (
     <div
       data-testid={`af-inbox-entry-${item.id}`}
@@ -233,6 +253,8 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
           검증됨
         </span>
       </div>
+
+      <InvisibleCharsWarning count={invisibleCount} testId="af-inbox-invisible-chars-warning" />
 
       <AuthoritySummary heading="Nara 검증 요약" items={summaryItems}>
         {conflictFiles.length > 0 && (
@@ -323,7 +345,7 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
               onClick={() => void handleAction()}
             >
               <Check className="mr-1.5 size-3.5" />
-              {(action.label as string) || "승인"}
+              {actionLabelText ? formatVisibleApprovalText(actionLabelText) : "승인"}
             </Button>
           )}
 
@@ -338,16 +360,14 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
                 onClick={() => void handleAction()}
               >
                 <CheckCircle2 className="mr-1.5 size-3.5" />
-                {(action.label as string) || "규격 승인"}
+                {actionLabelText ? formatVisibleApprovalText(actionLabelText) : "규격 승인"}
               </Button>
             )}
 
           {op === "act" && action?.op === "decide" && action.input === "text" && body && (
             <AfTextDecision
               key={String(body.action_key)}
-              question={
-                typeof action.question === "string" && !item.body ? action.question : "답변"
-              }
+              question={actionQuestionText ? formatVisibleApprovalText(actionQuestionText) : "답변"}
               busy={busy}
               onAnswer={(text) => handleAction({ ...body, text })}
             />
@@ -380,7 +400,7 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
                       }
                     >
                       <HelpCircle className="mr-1.5 size-3.5" />
-                      {label}
+                      {formatVisibleApprovalText(label)}
                     </Button>
                   );
                 })}

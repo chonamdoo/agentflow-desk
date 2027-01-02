@@ -4,8 +4,9 @@ import {
   SkillScriptDetailsSchema,
 } from "@codeden/contracts";
 import { useState } from "react";
+import { InvisibleCharsWarning } from "@/components/common/invisible-chars-warning";
 import { useI18n } from "@/lib/i18n";
-import { formatVisibleApprovalText } from "@/lib/invisible-chars";
+import { countInvisibleControlChars, formatVisibleApprovalText } from "@/lib/invisible-chars";
 import { useConnectionStore } from "@/stores/connection";
 import { ApprovalSendPreviewCard } from "./approval-send-preview-card";
 import { BotAvatar, type BotCharacterState } from "./bot-character";
@@ -270,6 +271,15 @@ export function BotCardView({
           </ToneBadge>
         </header>
 
+        <InvisibleCharsWarning
+          count={countInvisibleControlChars([
+            card.botName,
+            skillScript.skillName,
+            ...skillScript.files.map((file) => file.relPath),
+          ])}
+          testId={`bot-card-invisible-chars-warning-${card.cardId}`}
+        />
+
         <div
           data-testid={`desk-action-summary-${card.cardId}`}
           className="flex flex-col gap-[var(--s2u)] rounded-[var(--r-lg)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-[var(--s3u)]"
@@ -408,6 +418,25 @@ export function BotCardView({
           </ToneBadge>
         ) : null}
       </header>
+
+      <InvisibleCharsWarning
+        count={countInvisibleControlChars([
+          card.botName,
+          card.descriptor.tool,
+          card.descriptor.actionClass,
+          card.descriptor.target,
+          card.descriptor.amountLabel,
+          card.descriptor.artifactFilename,
+          card.descriptor.wallKind,
+          card.sendPreview ? card.sendPreview.recipientsOrTarget.join(", ") : null,
+          card.sendPreview?.accountLabel,
+          card.sendPreview?.subject,
+          card.sendPreview?.bodyPreview,
+          card.botExplanation ? sanitizeBotSummaryDisplay(card.botExplanation) : null,
+          ...(card.questionOptions ?? []),
+        ])}
+        testId={`bot-card-invisible-chars-warning-${card.cardId}`}
+      />
 
       <div
         data-testid={`desk-action-summary-${card.cardId}`}

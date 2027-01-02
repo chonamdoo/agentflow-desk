@@ -10,6 +10,7 @@ import { AlertTriangle, ArrowDown, ArrowLeft, Check, SlidersHorizontal } from "l
 import type * as React from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { EmptyState, SectionLabel } from "@/components/common/bits";
+import { InvisibleCharsWarning } from "@/components/common/invisible-chars-warning";
 import { listQueryFailed, QueryErrorAlert } from "@/components/common/query-error-alert";
 import {
   ApprovalReviewDetail,
@@ -55,7 +56,7 @@ import {
   splitForDismiss,
   type UiInboxFilter,
 } from "@/lib/inbox";
-import { formatVisibleApprovalText } from "@/lib/invisible-chars";
+import { countInvisibleControlChars, formatVisibleApprovalText } from "@/lib/invisible-chars";
 import { useProject, useSnapshot, useTranscript } from "@/lib/queries";
 import {
   fetchSessionToolApprovals,
@@ -374,6 +375,13 @@ function InboxInspector({
           </div>
 
           <AuthoritySummary heading={t("inbox.verifiedSummary")} items={kvItems} />
+
+          <InvisibleCharsWarning
+            count={countInvisibleControlChars([
+              typeof item.body === "string" && item.body.trim().length > 0 ? item.body : null,
+            ])}
+            testId="inbox-inspector-invisible-chars-warning"
+          />
 
           <div className="bot-prose" data-slot="bot-prose" data-authority="untrusted-bot-text">
             <span className="bh">{t("inbox.authorityBoundary")}</span>
