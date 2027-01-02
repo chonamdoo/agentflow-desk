@@ -2951,6 +2951,7 @@ def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
 
+effort = {{"id": "reasoning_effort", "currentValue": "high", "options": [{{"value": "low"}}, {{"value": "high"}}]}}
 pending_prompt_id = None
 for raw in sys.stdin:
     raw = raw.strip()
@@ -2981,7 +2982,7 @@ for raw in sys.stdin:
     if method == "initialize":
         send({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1}}}})
     elif method == "session/new":
-        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "s1", "modes": {{"currentModeId": "default"}}}}}})
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "s1", "configOptions": [effort], "modes": {{"currentModeId": "default"}}}}}})
     elif method == "session/resume":
         send({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32600, "message": "resume forbidden"}}}})
     elif method == "_x.ai/hooks/list":
@@ -2990,7 +2991,9 @@ for raw in sys.stdin:
             {{"name": "plugin/desk-ask-first/1", "matcher": "^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$", "disabled": False}}
         ]}}}}}})
     elif method == "session/set_config_option":
-        send({{"jsonrpc": "2.0", "id": rid, "result": {{"configOptions": []}}}})
+        if msg["params"]["configId"] == effort["id"]:
+            effort["currentValue"] = msg["params"]["value"]
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"configOptions": [effort]}}}})
     elif method == "session/prompt":
         if is_no_tools and mode == "fail":
             send({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32000, "message": "simulated failure"}}}})

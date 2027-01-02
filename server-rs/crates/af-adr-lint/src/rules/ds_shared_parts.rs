@@ -7,7 +7,10 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::Violation;
-use crate::diff::{FileDiff, FileStatus, HunkLine, load_git_batch_blobs_map_lossy};
+use crate::diff::{
+    DiffSource, FileDiff, FileStatus, HunkLine, load_git_batch_blobs_map_lossy, run_git,
+    validate_git_ref_arg,
+};
 use crate::lexer::{Language, LexedFile, lex_source};
 use crate::text::{is_word_end, is_word_start, parallel_flat_map};
 
@@ -295,11 +298,17 @@ pub fn parse_shared_parts_manifest(raw: &str) -> Result<DsSharedPartsManifest, S
         ));
     }
     let mut parts = Vec::with_capacity(parts_val.len());
+    let mut seen_ids = BTreeSet::new();
     for entry in parts_val {
         let obj = entry
             .as_object()
             .ok_or_else(|| "each entry in `parts` must be an object".to_string())?;
         let id = parse_non_empty_str(obj, "id")?;
+        if !seen_ids.insert(id.clone()) {
+            return Err(format!(
+                "duplicate part id `{id}` in {DS_SHARED_PARTS_MANIFEST}"
+            ));
+        }
         let label = parse_non_empty_str(obj, "label")?;
         let forbidden_suffixes = parse_string_array(obj, "forbidden_suffixes")?;
         if forbidden_suffixes.is_empty() {
@@ -1370,6 +1379,15 @@ fn list_violation(line: usize, message: String) -> Violation {
     }
 }
 
+fn manifest_violation(message: String) -> Violation {
+    Violation {
+        rule: DS_SHARED_PARTS_RULE,
+        path: DS_SHARED_PARTS_MANIFEST.to_string(),
+        line: 1,
+        message,
+    }
+}
+
 fn mount_violation(path: String, message: String) -> Violation {
     Violation {
         rule: DS_PART_MOUNTED_RULE,
@@ -1600,6 +1618,408 @@ pub fn check_ds_shared_parts_list_diff(file_diffs: &[FileDiff], violations: &mut
             }
         }
     }
+}
+
+struct RawPlatformSpec {
+    is_valid_object: bool,
+    canonical_path: String,
+    symbol: String,
+    search_roots: Vec<String>,
+    exclude_prefixes: Vec<String>,
+}
+
+struct RawPartEntry {
+    forbidden_suffixes: Vec<String>,
+    platforms: BTreeMap<String, RawPlatformSpec>,
+}
+
+struct RawRegistry {
+    parts: BTreeMap<String, RawPartEntry>,
+    duplicate_ids: Vec<String>,
+}
+
+fn read_opt_string_vec(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Vec<String>, String> {
+    let Some(val) = obj.get(key) else {
+        return Ok(Vec::new());
+    };
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("field `{key}` must be an array of strings"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .ok_or_else(|| format!("field `{key}` must contain only strings"))?;
+        out.push(s.to_string());
+    }
+    Ok(out)
+}
+
+fn parse_raw_registry(raw: &str) -> Result<RawRegistry, String> {
+    let root: Value = serde_json::from_str(raw)
+        .map_err(|err| format!("failed to parse {DS_SHARED_PARTS_MANIFEST}: {err}"))?;
+    let root_obj = root
+        .as_object()
+        .ok_or_else(|| format!("{DS_SHARED_PARTS_MANIFEST} root must be an object"))?;
+    let parts_arr = root_obj
+        .get("parts")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{DS_SHARED_PARTS_MANIFEST} missing `parts` array"))?;
+    if parts_arr.is_empty() {
+        return Err(format!(
+            "{DS_SHARED_PARTS_MANIFEST} `parts` must not be empty"
+        ));
+    }
+    let mut parts = BTreeMap::new();
+    let mut duplicate_ids = Vec::new();
+    for entry in parts_arr {
+        let obj = entry
+            .as_object()
+            .ok_or_else(|| "each entry in `parts` must be an object".to_string())?;
+        let id = parse_non_empty_str(obj, "id")?;
+        let forbidden_suffixes = read_opt_string_vec(obj, "forbidden_suffixes")?;
+        let mut platforms = BTreeMap::new();
+        if let Some(p_obj) = obj.get("platforms").and_then(Value::as_object) {
+            for (platform, pval) in p_obj {
+                let spec = match pval.as_object() {
+                    Some(sobj) => RawPlatformSpec {
+                        is_valid_object: !sobj.is_empty(),
+                        canonical_path: sobj
+                            .get("canonical_path")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        symbol: sobj
+                            .get("symbol")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        search_roots: read_opt_string_vec(sobj, "search_roots")?,
+                        exclude_prefixes: read_opt_string_vec(sobj, "exclude_prefixes")?,
+                    },
+                    None => RawPlatformSpec {
+                        is_valid_object: false,
+                        canonical_path: String::new(),
+                        symbol: String::new(),
+                        search_roots: Vec::new(),
+                        exclude_prefixes: Vec::new(),
+                    },
+                };
+                platforms.insert(platform.clone(), spec);
+            }
+        }
+        if parts.contains_key(&id) {
+            duplicate_ids.push(id);
+            continue;
+        }
+        parts.insert(
+            id,
+            RawPartEntry {
+                forbidden_suffixes,
+                platforms,
+            },
+        );
+    }
+    Ok(RawRegistry {
+        parts,
+        duplicate_ids,
+    })
+}
+
+fn is_valid_registry_path(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.trim() == raw
+        && !raw.trim_end_matches('/').is_empty()
+        && !raw.split('/').any(|seg| seg == "..")
+}
+
+fn paths_overlap(a: &str, b: &str) -> bool {
+    let a = a.trim_end_matches('/');
+    let b = b.trim_end_matches('/');
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    matches_prefix(a, b) || matches_prefix(b, a)
+}
+
+fn exclude_prefix_is_subsumed(candidate: &str, base_prefixes: &[String]) -> bool {
+    if !is_valid_registry_path(candidate) {
+        return false;
+    }
+    base_prefixes
+        .iter()
+        .any(|old| is_valid_registry_path(old) && matches_prefix(candidate, old))
+}
+
+fn path_allowed_for_base_platform(path: &str, base_spec: &RawPlatformSpec) -> bool {
+    exclude_prefix_is_subsumed(path, &base_spec.exclude_prefixes)
+        || (is_valid_registry_path(&base_spec.canonical_path) && path == base_spec.canonical_path)
+}
+
+pub fn check_ds_shared_parts_manifest_diff(
+    base_raw: Option<&str>,
+    current_raw: &str,
+    violations: &mut Vec<Violation>,
+) {
+    let current = match parse_raw_registry(current_raw) {
+        Ok(reg) => reg,
+        Err(err) => {
+            violations.push(manifest_violation(err));
+            return;
+        }
+    };
+    for dup_id in &current.duplicate_ids {
+        violations.push(manifest_violation(format!(
+            "duplicate shared part id `{dup_id}` in {DS_SHARED_PARTS_MANIFEST} (ADR-0008)"
+        )));
+    }
+    let Some(base_str) = base_raw else {
+        for (id, cur_part) in &current.parts {
+            for (platform, cur_spec) in &cur_part.platforms {
+                for prefix in &cur_spec.exclude_prefixes {
+                    if !is_valid_registry_path(prefix) {
+                        violations.push(manifest_violation(format!(
+                            "shared part `{id}.{platform}` has invalid `exclude_prefixes` entry `{prefix}` in {DS_SHARED_PARTS_MANIFEST} (ADR-0008)"
+                        )));
+                    }
+                }
+            }
+        }
+        return;
+    };
+    let base = match parse_raw_registry(base_str) {
+        Ok(reg) => reg,
+        Err(err) => {
+            violations.push(manifest_violation(format!(
+                "failed to parse base {DS_SHARED_PARTS_MANIFEST}: {err} (ADR-0008)"
+            )));
+            return;
+        }
+    };
+
+    for (id, cur_part) in &current.parts {
+        if base.parts.contains_key(id) {
+            continue;
+        }
+        for (platform, cur_spec) in &cur_part.platforms {
+            for prefix in &cur_spec.exclude_prefixes {
+                if !is_valid_registry_path(prefix) {
+                    violations.push(manifest_violation(format!(
+                        "new shared part `{id}.{platform}` has invalid `exclude_prefixes` entry `{prefix}` in {DS_SHARED_PARTS_MANIFEST} (ADR-0008)"
+                    )));
+                }
+            }
+        }
+    }
+
+    for (id, base_part) in &base.parts {
+        let Some(cur_part) = current.parts.get(id) else {
+            violations.push(manifest_violation(format!(
+                "shared part `{id}` was removed from {DS_SHARED_PARTS_MANIFEST}; registry may only grow or strengthen (ADR-0008)"
+            )));
+            continue;
+        };
+        let cur_suffixes: BTreeSet<&str> = cur_part
+            .forbidden_suffixes
+            .iter()
+            .map(String::as_str)
+            .collect();
+        for suffix in &base_part.forbidden_suffixes {
+            if !cur_suffixes.contains(suffix.as_str()) {
+                violations.push(manifest_violation(format!(
+                    "shared part `{id}` removed `forbidden_suffixes` entry `{suffix}` in {DS_SHARED_PARTS_MANIFEST} (ADR-0008)"
+                )));
+            }
+        }
+        for (platform, base_spec) in &base_part.platforms {
+            let Some(cur_spec) = cur_part.platforms.get(platform) else {
+                violations.push(manifest_violation(format!(
+                    "platform `{platform}` mapping for shared part `{id}` was removed from {DS_SHARED_PARTS_MANIFEST} (ADR-0008)"
+                )));
+                continue;
+            };
+            if !cur_spec.is_valid_object {
+                violations.push(manifest_violation(format!(
+                    "platform `{platform}` mapping for shared part `{id}` must be a non-empty object in {DS_SHARED_PARTS_MANIFEST} (ADR-0008)"
+                )));
+                continue;
+            }
+            if !base_spec.canonical_path.is_empty()
+                && cur_spec.canonical_path != base_spec.canonical_path
+            {
+                violations.push(manifest_violation(format!(
+                    "shared part `{id}.{platform}` changed `canonical_path` from `{}` to `{}` in {DS_SHARED_PARTS_MANIFEST} (ADR-0008)",
+                    base_spec.canonical_path, cur_spec.canonical_path
+                )));
+            } else if cur_spec.canonical_path.trim().is_empty() {
+                violations.push(manifest_violation(format!(
+                    "shared part `{id}.{platform}` must have a non-empty `canonical_path` in {DS_SHARED_PARTS_MANIFEST} (ADR-0008)"
+                )));
+            }
+            if !base_spec.symbol.is_empty() && cur_spec.symbol != base_spec.symbol {
+                violations.push(manifest_violation(format!(
+                    "shared part `{id}.{platform}` changed `symbol` from `{}` to `{}` in {DS_SHARED_PARTS_MANIFEST} (ADR-0008)",
+                    base_spec.symbol, cur_spec.symbol
+                )));
+            } else if cur_spec.symbol.trim().is_empty() {
+                violations.push(manifest_violation(format!(
+                    "shared part `{id}.{platform}` must have a non-empty `symbol` in {DS_SHARED_PARTS_MANIFEST} (ADR-0008)"
+                )));
+            }
+            let cur_roots: BTreeSet<&str> =
+                cur_spec.search_roots.iter().map(String::as_str).collect();
+            for root in &base_spec.search_roots {
+                if !cur_roots.contains(root.as_str()) {
+                    violations.push(manifest_violation(format!(
+                        "shared part `{id}.{platform}` removed `search_roots` entry `{root}` in {DS_SHARED_PARTS_MANIFEST} (ADR-0008)"
+                    )));
+                }
+            }
+            for prefix in &cur_spec.exclude_prefixes {
+                if !exclude_prefix_is_subsumed(prefix, &base_spec.exclude_prefixes) {
+                    violations.push(manifest_violation(format!(
+                        "shared part `{id}.{platform}` expanded `exclude_prefixes` with `{prefix}` in {DS_SHARED_PARTS_MANIFEST} (ADR-0008)"
+                    )));
+                }
+            }
+        }
+        for (platform, cur_spec) in &cur_part.platforms {
+            if base_part.platforms.contains_key(platform) {
+                continue;
+            }
+            if !cur_spec.is_valid_object {
+                violations.push(manifest_violation(format!(
+                    "new platform `{platform}` mapping for shared part `{id}` must be a non-empty object in {DS_SHARED_PARTS_MANIFEST} (ADR-0008)"
+                )));
+                continue;
+            }
+            if !is_valid_registry_path(&cur_spec.canonical_path) {
+                violations.push(manifest_violation(format!(
+                    "new platform `{platform}` for shared part `{id}` has invalid `canonical_path` `{}` in {DS_SHARED_PARTS_MANIFEST} (ADR-0008)",
+                    cur_spec.canonical_path
+                )));
+            } else {
+                for (base_plat, base_spec) in &base_part.platforms {
+                    if base_spec
+                        .search_roots
+                        .iter()
+                        .any(|root| paths_overlap(&cur_spec.canonical_path, root))
+                        && !path_allowed_for_base_platform(&cur_spec.canonical_path, base_spec)
+                    {
+                        violations.push(manifest_violation(format!(
+                            "new platform `{id}.{platform}` `canonical_path` `{}` overlaps existing platform `{id}.{base_plat}` search_roots in {DS_SHARED_PARTS_MANIFEST} (ADR-0008)",
+                            cur_spec.canonical_path
+                        )));
+                    }
+                }
+            }
+            for prefix in &cur_spec.exclude_prefixes {
+                if !is_valid_registry_path(prefix) {
+                    violations.push(manifest_violation(format!(
+                        "new platform `{id}.{platform}` has invalid `exclude_prefixes` entry `{prefix}` in {DS_SHARED_PARTS_MANIFEST} (ADR-0008)"
+                    )));
+                    continue;
+                }
+                for (base_plat, base_spec) in &base_part.platforms {
+                    if base_spec
+                        .search_roots
+                        .iter()
+                        .any(|root| paths_overlap(prefix, root))
+                        && !path_allowed_for_base_platform(prefix, base_spec)
+                    {
+                        violations.push(manifest_violation(format!(
+                            "new platform `{id}.{platform}` `exclude_prefixes` entry `{prefix}` overlaps existing platform `{id}.{base_plat}` search_roots in {DS_SHARED_PARTS_MANIFEST} (ADR-0008)"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn check_ds_shared_parts_manifest_shrink_only(
+    repo_root: &Path,
+    file_diffs: &[FileDiff],
+    source: &DiffSource,
+    violations: &mut Vec<Violation>,
+) -> Result<(), String> {
+    if is_disabled() {
+        return Ok(());
+    }
+    if !matches!(source, DiffSource::Staged | DiffSource::Base(_)) {
+        return Ok(());
+    }
+    let Some(manifest_diff) = file_diffs.iter().find(|diff| {
+        [diff.old_path.as_deref(), diff.new_path.as_deref()]
+            .into_iter()
+            .any(|path| path == Some(DS_SHARED_PARTS_MANIFEST))
+    }) else {
+        return Ok(());
+    };
+    if !repo_root.join(".git").exists() {
+        return Ok(());
+    }
+    if manifest_diff.is_binary
+        || matches!(
+            manifest_diff.status,
+            FileStatus::Deleted | FileStatus::Renamed
+        )
+    {
+        violations.push(manifest_violation(format!(
+            "{DS_SHARED_PARTS_MANIFEST} may not be deleted, renamed, or replaced by a binary (ADR-0008)"
+        )));
+        return Ok(());
+    }
+    let manifest_paths = [DS_SHARED_PARTS_MANIFEST.to_string()];
+    let (base_ref, current_raw) = match source {
+        DiffSource::Staged => {
+            let staged = load_git_batch_blobs_map_lossy(repo_root, "", &manifest_paths)
+                .remove(DS_SHARED_PARTS_MANIFEST);
+            ("HEAD".to_string(), staged)
+        }
+        DiffSource::Base(git_ref) => {
+            validate_git_ref_arg(git_ref, "--base")?;
+            let merge_base = run_git(
+                repo_root,
+                &[
+                    "-c",
+                    "core.quotepath=false",
+                    "merge-base",
+                    git_ref.as_str(),
+                    "HEAD",
+                ],
+            )?
+            .trim()
+            .to_string();
+            if merge_base.is_empty() {
+                return Err(format!(
+                    "git merge-base returned empty output for {git_ref}"
+                ));
+            }
+            let wt = fs::read_to_string(repo_root.join(DS_SHARED_PARTS_MANIFEST)).ok();
+            (merge_base, wt)
+        }
+        _ => return Ok(()),
+    };
+    let Some(cur_text) = current_raw else {
+        violations.push(manifest_violation(format!(
+            "missing {DS_SHARED_PARTS_MANIFEST} while DS shared-parts guard is enabled (ADR-0008)"
+        )));
+        return Ok(());
+    };
+    let base_raw = load_git_batch_blobs_map_lossy(repo_root, &base_ref, &manifest_paths)
+        .remove(DS_SHARED_PARTS_MANIFEST);
+    if manifest_diff.status != FileStatus::Added && base_raw.is_none() {
+        violations.push(manifest_violation(format!(
+            "failed to load base {DS_SHARED_PARTS_MANIFEST} from `{base_ref}` while DS shared-parts guard is enabled (ADR-0008)"
+        )));
+        return Ok(());
+    }
+    check_ds_shared_parts_manifest_diff(base_raw.as_deref(), &cur_text, violations);
+    Ok(())
 }
 
 #[cfg(test)]

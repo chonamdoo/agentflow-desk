@@ -4261,3 +4261,1050 @@ fn server_rs_dep_guard_blocks_toml_triple_quotes_unicode_escapes_replace_and_und
         ));
     }
 }
+
+fn run_ds_registry_cli(repo: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-adr-lint"));
+    cmd.current_dir(repo)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("AF_DS_GUARD_OFF")
+        .env_remove("AFDESK_B_OFF")
+        .env_remove("AF_B_OFF")
+        .env_remove("ADR_ALLOW_LEGACY_TS");
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("run af-adr-lint")
+}
+
+fn init_ds_registry_repo(prefix: &str, base_manifest: &str) -> TempDir {
+    let repo = TempDir::new(prefix);
+    run_git_cmd(repo.path(), &["init", "-q", "-b", "main"]);
+    repo.write(af_adr_lint::rules::DS_SHARED_PARTS_MANIFEST, base_manifest);
+    repo.write(af_adr_lint::rules::DS_SHARED_PARTS_LIST, "");
+    repo.write(
+        "app/apps/web/src/components/ui/brand-logo.tsx",
+        "export function BrandLogo() { return null; }\n",
+    );
+    repo.write(
+        "app/apps/web/src/components/nara/nara-ask.tsx",
+        "export function AskCardSurface() { return null; }\n",
+    );
+    repo.write(
+        "app/apps/web/src/components/shell/header.tsx",
+        "import { BrandLogo } from \"../ui/brand-logo\";\nimport { AskCardSurface } from \"../nara/nara-ask\";\nexport const Header = () => <><BrandLogo /><AskCardSurface /></>;\n",
+    );
+    run_git_cmd(repo.path(), &["add", "-A"]);
+    run_git_cmd(repo.path(), &["commit", "-q", "-m", "base"]);
+    repo
+}
+
+#[test]
+fn shared_parts_registry_rejects_weakening_on_staged_and_base() {
+    let base_manifest = r#"{
+  "schema": "agentflow.design.shared-parts.v1",
+  "parts": [
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/brand-logo.tsx",
+          "symbol": "BrandLogo",
+          "search_roots": ["app/apps/web/src", "app/apps/web/shared"],
+          "exclude_prefixes": ["app/apps/web/src/components/ui/brand-logo.tsx"]
+        }
+      }
+    },
+    {
+      "id": "ask_card",
+      "label": "Ask Card",
+      "forbidden_suffixes": ["AskCard", "ask_card"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
+          "symbol": "AskCardSurface",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components/nara"]
+        }
+      }
+    }
+  ]
+}"#;
+
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "removed-id",
+            r#"{
+  "schema": "agentflow.design.shared-parts.v1",
+  "parts": [
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/brand-logo.tsx",
+          "symbol": "BrandLogo",
+          "search_roots": ["app/apps/web/src", "app/apps/web/shared"],
+          "exclude_prefixes": ["app/apps/web/src/components/ui/brand-logo.tsx"]
+        }
+      }
+    }
+  ]
+}"#,
+            "shared part `ask_card` was removed",
+        ),
+        (
+            "duplicate-id",
+            r#"{
+  "schema": "agentflow.design.shared-parts.v1",
+  "parts": [
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/brand-logo.tsx",
+          "symbol": "BrandLogo",
+          "search_roots": ["app/apps/web/src", "app/apps/web/shared"],
+          "exclude_prefixes": ["app/apps/web/src/components/ui/brand-logo.tsx"]
+        }
+      }
+    },
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo Dup",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/brand-logo.tsx",
+          "symbol": "BrandLogo",
+          "search_roots": ["app/apps/web/src", "app/apps/web/shared"],
+          "exclude_prefixes": ["app/apps/web/src/components/ui/brand-logo.tsx"]
+        }
+      }
+    },
+    {
+      "id": "ask_card",
+      "label": "Ask Card",
+      "forbidden_suffixes": ["AskCard", "ask_card"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
+          "symbol": "AskCardSurface",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components/nara"]
+        }
+      }
+    }
+  ]
+}"#,
+            "duplicate shared part id `brand_logo`",
+        ),
+        (
+            "removed-platform",
+            r#"{
+  "schema": "agentflow.design.shared-parts.v1",
+  "parts": [
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {}
+    },
+    {
+      "id": "ask_card",
+      "label": "Ask Card",
+      "forbidden_suffixes": ["AskCard", "ask_card"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
+          "symbol": "AskCardSurface",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components/nara"]
+        }
+      }
+    }
+  ]
+}"#,
+            "platform `web` mapping for shared part `brand_logo` was removed",
+        ),
+        (
+            "empty-platform-object",
+            r#"{
+  "schema": "agentflow.design.shared-parts.v1",
+  "parts": [
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {
+        "web": {}
+      }
+    },
+    {
+      "id": "ask_card",
+      "label": "Ask Card",
+      "forbidden_suffixes": ["AskCard", "ask_card"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
+          "symbol": "AskCardSurface",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components/nara"]
+        }
+      }
+    }
+  ]
+}"#,
+            "platform `web` mapping for shared part `brand_logo` must be a non-empty object",
+        ),
+        (
+            "shrunk-suffixes",
+            r#"{
+  "schema": "agentflow.design.shared-parts.v1",
+  "parts": [
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/brand-logo.tsx",
+          "symbol": "BrandLogo",
+          "search_roots": ["app/apps/web/src", "app/apps/web/shared"],
+          "exclude_prefixes": ["app/apps/web/src/components/ui/brand-logo.tsx"]
+        }
+      }
+    },
+    {
+      "id": "ask_card",
+      "label": "Ask Card",
+      "forbidden_suffixes": ["AskCard"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
+          "symbol": "AskCardSurface",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components/nara"]
+        }
+      }
+    }
+  ]
+}"#,
+            "shared part `ask_card` removed `forbidden_suffixes` entry `ask_card`",
+        ),
+        (
+            "expanded-exclude-prefixes",
+            r#"{
+  "schema": "agentflow.design.shared-parts.v1",
+  "parts": [
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/brand-logo.tsx",
+          "symbol": "BrandLogo",
+          "search_roots": ["app/apps/web/src", "app/apps/web/shared"],
+          "exclude_prefixes": ["app/apps/web/src/components/ui/brand-logo.tsx"]
+        }
+      }
+    },
+    {
+      "id": "ask_card",
+      "label": "Ask Card",
+      "forbidden_suffixes": ["AskCard", "ask_card"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
+          "symbol": "AskCardSurface",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components"]
+        }
+      }
+    }
+  ]
+}"#,
+            "shared part `ask_card.web` expanded `exclude_prefixes` with `app/apps/web/src/components`",
+        ),
+        (
+            "expanded-exclude-boundary",
+            r#"{
+  "schema": "agentflow.design.shared-parts.v1",
+  "parts": [
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/brand-logo.tsx",
+          "symbol": "BrandLogo",
+          "search_roots": ["app/apps/web/src", "app/apps/web/shared"],
+          "exclude_prefixes": ["app/apps/web/src/components/ui/brand-logo.tsx"]
+        }
+      }
+    },
+    {
+      "id": "ask_card",
+      "label": "Ask Card",
+      "forbidden_suffixes": ["AskCard", "ask_card"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
+          "symbol": "AskCardSurface",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components/nara2"]
+        }
+      }
+    }
+  ]
+}"#,
+            "shared part `ask_card.web` expanded `exclude_prefixes` with `app/apps/web/src/components/nara2`",
+        ),
+        (
+            "expanded-exclude-empty",
+            r#"{
+  "schema": "agentflow.design.shared-parts.v1",
+  "parts": [
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/brand-logo.tsx",
+          "symbol": "BrandLogo",
+          "search_roots": ["app/apps/web/src", "app/apps/web/shared"],
+          "exclude_prefixes": ["app/apps/web/src/components/ui/brand-logo.tsx"]
+        }
+      }
+    },
+    {
+      "id": "ask_card",
+      "label": "Ask Card",
+      "forbidden_suffixes": ["AskCard", "ask_card"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
+          "symbol": "AskCardSurface",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": [""]
+        }
+      }
+    }
+  ]
+}"#,
+            "shared part `ask_card.web` expanded `exclude_prefixes` with ``",
+        ),
+        (
+            "expanded-exclude-traversal",
+            r#"{
+  "schema": "agentflow.design.shared-parts.v1",
+  "parts": [
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/brand-logo.tsx",
+          "symbol": "BrandLogo",
+          "search_roots": ["app/apps/web/src", "app/apps/web/shared"],
+          "exclude_prefixes": ["app/apps/web/src/components/ui/brand-logo.tsx"]
+        }
+      }
+    },
+    {
+      "id": "ask_card",
+      "label": "Ask Card",
+      "forbidden_suffixes": ["AskCard", "ask_card"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
+          "symbol": "AskCardSurface",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components/nara/../pages"]
+        }
+      }
+    }
+  ]
+}"#,
+            "shared part `ask_card.web` expanded `exclude_prefixes` with `app/apps/web/src/components/nara/../pages`",
+        ),
+        (
+            "shadow-platform-exclude",
+            r#"{
+  "schema": "agentflow.design.shared-parts.v1",
+  "parts": [
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/brand-logo.tsx",
+          "symbol": "BrandLogo",
+          "search_roots": ["app/apps/web/src", "app/apps/web/shared"],
+          "exclude_prefixes": ["app/apps/web/src/components/ui/brand-logo.tsx"]
+        },
+        "web_shadow": {
+          "canonical_path": "experiments/desk-gpui/crates/desk-ui-kit/src/icons.rs",
+          "symbol": "brand_logo_with_ring",
+          "search_roots": ["experiments/desk-gpui/crates"],
+          "exclude_prefixes": ["app/apps/web/src/components/shell"]
+        }
+      }
+    },
+    {
+      "id": "ask_card",
+      "label": "Ask Card",
+      "forbidden_suffixes": ["AskCard", "ask_card"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
+          "symbol": "AskCardSurface",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components/nara"]
+        }
+      }
+    }
+  ]
+}"#,
+            "new platform `brand_logo.web_shadow` `exclude_prefixes` entry `app/apps/web/src/components/shell` overlaps existing platform `brand_logo.web` search_roots",
+        ),
+        (
+            "cross-platform-exclude",
+            r#"{
+  "schema": "agentflow.design.shared-parts.v1",
+  "parts": [
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/brand-logo.tsx",
+          "symbol": "BrandLogo",
+          "search_roots": ["app/apps/web/src", "app/apps/web/shared"],
+          "exclude_prefixes": ["app/apps/web/src/components/ui/brand-logo.tsx"]
+        },
+        "ios": {
+          "canonical_path": "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/BrandLogoView.swift",
+          "symbol": "BrandLogoView",
+          "search_roots": ["mobile/ios/Packages/AgentFlowKit/Sources"],
+          "exclude_prefixes": ["app/apps/web/src/components/shell"]
+        }
+      }
+    },
+    {
+      "id": "ask_card",
+      "label": "Ask Card",
+      "forbidden_suffixes": ["AskCard", "ask_card"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
+          "symbol": "AskCardSurface",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components/nara"]
+        }
+      }
+    }
+  ]
+}"#,
+            "new platform `brand_logo.ios` `exclude_prefixes` entry `app/apps/web/src/components/shell` overlaps existing platform `brand_logo.web` search_roots",
+        ),
+        (
+            "shadow-platform-canonical",
+            r#"{
+  "schema": "agentflow.design.shared-parts.v1",
+  "parts": [
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/brand-logo.tsx",
+          "symbol": "BrandLogo",
+          "search_roots": ["app/apps/web/src", "app/apps/web/shared"],
+          "exclude_prefixes": ["app/apps/web/src/components/ui/brand-logo.tsx"]
+        },
+        "web2": {
+          "canonical_path": "app/apps/web/src/components/shell/dup-logo.tsx",
+          "symbol": "DupBrandLogo",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": []
+        }
+      }
+    },
+    {
+      "id": "ask_card",
+      "label": "Ask Card",
+      "forbidden_suffixes": ["AskCard", "ask_card"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
+          "symbol": "AskCardSurface",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components/nara"]
+        }
+      }
+    }
+  ]
+}"#,
+            "new platform `brand_logo.web2` `canonical_path` `app/apps/web/src/components/shell/dup-logo.tsx` overlaps existing platform `brand_logo.web` search_roots",
+        ),
+        (
+            "new-part-invalid-exclude",
+            r#"{
+  "schema": "agentflow.design.shared-parts.v1",
+  "parts": [
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/brand-logo.tsx",
+          "symbol": "BrandLogo",
+          "search_roots": ["app/apps/web/src", "app/apps/web/shared"],
+          "exclude_prefixes": ["app/apps/web/src/components/ui/brand-logo.tsx"]
+        }
+      }
+    },
+    {
+      "id": "ask_card",
+      "label": "Ask Card",
+      "forbidden_suffixes": ["AskCard", "ask_card"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
+          "symbol": "AskCardSurface",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components/nara"]
+        }
+      }
+    },
+    {
+      "id": "new_part",
+      "label": "New Part",
+      "forbidden_suffixes": ["NewPart"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/new-part.tsx",
+          "symbol": "NewPart",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components/../pages"]
+        }
+      }
+    }
+  ]
+}"#,
+            "new shared part `new_part.web` has invalid `exclude_prefixes` entry",
+        ),
+        (
+            "non-string-exclude-entry",
+            r#"{
+  "schema": "agentflow.design.shared-parts.v1",
+  "parts": [
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/brand-logo.tsx",
+          "symbol": "BrandLogo",
+          "search_roots": ["app/apps/web/src", "app/apps/web/shared"],
+          "exclude_prefixes": [123]
+        }
+      }
+    },
+    {
+      "id": "ask_card",
+      "label": "Ask Card",
+      "forbidden_suffixes": ["AskCard", "ask_card"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
+          "symbol": "AskCardSurface",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components/nara"]
+        }
+      }
+    }
+  ]
+}"#,
+            "field `exclude_prefixes` must contain only strings",
+        ),
+        (
+            "corrupt-current-json",
+            "{ broken",
+            "failed to parse design/tokens/shared-parts.json",
+        ),
+        (
+            "changed-canonical-path",
+            r#"{
+  "schema": "agentflow.design.shared-parts.v1",
+  "parts": [
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/other-logo.tsx",
+          "symbol": "BrandLogo",
+          "search_roots": ["app/apps/web/src", "app/apps/web/shared"],
+          "exclude_prefixes": ["app/apps/web/src/components/ui/brand-logo.tsx"]
+        }
+      }
+    },
+    {
+      "id": "ask_card",
+      "label": "Ask Card",
+      "forbidden_suffixes": ["AskCard", "ask_card"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
+          "symbol": "AskCardSurface",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components/nara"]
+        }
+      }
+    }
+  ]
+}"#,
+            "changed `canonical_path`",
+        ),
+        (
+            "changed-symbol",
+            r#"{
+  "schema": "agentflow.design.shared-parts.v1",
+  "parts": [
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/brand-logo.tsx",
+          "symbol": "RenamedLogo",
+          "search_roots": ["app/apps/web/src", "app/apps/web/shared"],
+          "exclude_prefixes": ["app/apps/web/src/components/ui/brand-logo.tsx"]
+        }
+      }
+    },
+    {
+      "id": "ask_card",
+      "label": "Ask Card",
+      "forbidden_suffixes": ["AskCard", "ask_card"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
+          "symbol": "AskCardSurface",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components/nara"]
+        }
+      }
+    }
+  ]
+}"#,
+            "changed `symbol`",
+        ),
+        (
+            "removed-search-root",
+            r#"{
+  "schema": "agentflow.design.shared-parts.v1",
+  "parts": [
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/brand-logo.tsx",
+          "symbol": "BrandLogo",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components/ui/brand-logo.tsx"]
+        }
+      }
+    },
+    {
+      "id": "ask_card",
+      "label": "Ask Card",
+      "forbidden_suffixes": ["AskCard", "ask_card"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
+          "symbol": "AskCardSurface",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components/nara"]
+        }
+      }
+    }
+  ]
+}"#,
+            "removed `search_roots` entry `app/apps/web/shared`",
+        ),
+    ];
+
+    for (label, next_manifest, expected_msg) in cases {
+        let repo = init_ds_registry_repo(label, base_manifest);
+        repo.write(af_adr_lint::rules::DS_SHARED_PARTS_MANIFEST, next_manifest);
+        run_git_cmd(
+            repo.path(),
+            &["add", af_adr_lint::rules::DS_SHARED_PARTS_MANIFEST],
+        );
+
+        let staged_out = run_ds_registry_cli(repo.path(), &["--staged"], &[]);
+        let staged_err = String::from_utf8_lossy(&staged_out.stderr);
+        assert!(
+            !staged_out.status.success()
+                && staged_err.contains(af_adr_lint::rules::DS_SHARED_PARTS_RULE)
+                && staged_err.contains(expected_msg),
+            "case `{label}` --staged should reject `{expected_msg}`, got:\n{staged_err}"
+        );
+
+        if *label == "removed-id" {
+            repo.write(af_adr_lint::rules::DS_SHARED_PARTS_MANIFEST, base_manifest);
+            let isolated_out = run_ds_registry_cli(repo.path(), &["--staged"], &[]);
+            let isolated_err = String::from_utf8_lossy(&isolated_out.stderr);
+            assert!(
+                !isolated_out.status.success() && isolated_err.contains(expected_msg),
+                "--staged must check index even when working tree is restored:\n{isolated_err}"
+            );
+            for kill_env in [
+                af_adr_lint::rules::DS_GUARD_DISABLE_ENV,
+                "AFDESK_B_OFF",
+                "AF_B_OFF",
+            ] {
+                let off_out = run_ds_registry_cli(repo.path(), &["--staged"], &[(kill_env, "1")]);
+                assert!(
+                    off_out.status.success(),
+                    "kill switch {kill_env}=1 should disable registry guard, got:\n{}",
+                    String::from_utf8_lossy(&off_out.stderr)
+                );
+            }
+            repo.write(af_adr_lint::rules::DS_SHARED_PARTS_MANIFEST, next_manifest);
+        }
+
+        run_git_cmd(repo.path(), &["checkout", "-q", "-b", "feat"]);
+        run_git_cmd(repo.path(), &["commit", "-q", "-m", "weaken"]);
+        let base_out = run_ds_registry_cli(repo.path(), &["--base", "main"], &[]);
+        let base_err = String::from_utf8_lossy(&base_out.stderr);
+        assert!(
+            !base_out.status.success()
+                && base_err.contains(af_adr_lint::rules::DS_SHARED_PARTS_RULE)
+                && base_err.contains(expected_msg),
+            "case `{label}` --base main should reject `{expected_msg}`, got:\n{base_err}"
+        );
+    }
+
+    let trailing_slash_base = base_manifest.replace(
+        "\"exclude_prefixes\": [\"app/apps/web/src/components/nara\"]",
+        "\"exclude_prefixes\": [\"app/apps/web/src/components/nara/\"]",
+    );
+    let ts_repo = init_ds_registry_repo("trailing-slash-expand", &trailing_slash_base);
+    ts_repo.write(af_adr_lint::rules::DS_SHARED_PARTS_MANIFEST, base_manifest);
+    run_git_cmd(
+        ts_repo.path(),
+        &["add", af_adr_lint::rules::DS_SHARED_PARTS_MANIFEST],
+    );
+    let ts_staged = run_ds_registry_cli(ts_repo.path(), &["--staged"], &[]);
+    let ts_err = String::from_utf8_lossy(&ts_staged.stderr);
+    assert!(
+        !ts_staged.status.success()
+            && ts_err.contains(af_adr_lint::rules::DS_SHARED_PARTS_RULE)
+            && ts_err
+                .contains("expanded `exclude_prefixes` with `app/apps/web/src/components/nara`"),
+        "trailing slash widening must fail:\n{ts_err}"
+    );
+    run_git_cmd(ts_repo.path(), &["checkout", "-q", "-b", "feat"]);
+    run_git_cmd(ts_repo.path(), &["commit", "-q", "-m", "widen-slash"]);
+    let ts_base = run_ds_registry_cli(ts_repo.path(), &["--base", "main"], &[]);
+    let ts_base_err = String::from_utf8_lossy(&ts_base.stderr);
+    assert!(
+        !ts_base.status.success()
+            && ts_base_err.contains(af_adr_lint::rules::DS_SHARED_PARTS_RULE)
+            && ts_base_err
+                .contains("expanded `exclude_prefixes` with `app/apps/web/src/components/nara`"),
+        "trailing slash widening on --base main must fail:\n{ts_base_err}"
+    );
+
+    let corrupt_base_repo = init_ds_registry_repo("corrupt-base", "{ broken");
+    corrupt_base_repo.write(af_adr_lint::rules::DS_SHARED_PARTS_MANIFEST, base_manifest);
+    run_git_cmd(
+        corrupt_base_repo.path(),
+        &["add", af_adr_lint::rules::DS_SHARED_PARTS_MANIFEST],
+    );
+    let cb_staged = run_ds_registry_cli(corrupt_base_repo.path(), &["--staged"], &[]);
+    let cb_err = String::from_utf8_lossy(&cb_staged.stderr);
+    assert!(
+        !cb_staged.status.success()
+            && cb_err.contains(af_adr_lint::rules::DS_SHARED_PARTS_RULE)
+            && cb_err.contains("failed to parse base design/tokens/shared-parts.json"),
+        "corrupt base JSON must fail closed on --staged:\n{cb_err}"
+    );
+    run_git_cmd(corrupt_base_repo.path(), &["checkout", "-q", "-b", "feat"]);
+    run_git_cmd(
+        corrupt_base_repo.path(),
+        &["commit", "-q", "-m", "fix-base"],
+    );
+    let cb_base = run_ds_registry_cli(corrupt_base_repo.path(), &["--base", "main"], &[]);
+    let cb_base_err = String::from_utf8_lossy(&cb_base.stderr);
+    assert!(
+        !cb_base.status.success()
+            && cb_base_err.contains(af_adr_lint::rules::DS_SHARED_PARTS_RULE)
+            && cb_base_err.contains("failed to parse base design/tokens/shared-parts.json"),
+        "corrupt base JSON must fail closed on --base main:\n{cb_base_err}"
+    );
+
+    let mv_repo = init_ds_registry_repo("renamed-manifest", base_manifest);
+    run_git_cmd(
+        mv_repo.path(),
+        &[
+            "mv",
+            af_adr_lint::rules::DS_SHARED_PARTS_MANIFEST,
+            "design/tokens/shared-parts-renamed.json",
+        ],
+    );
+    let mv_out = run_ds_registry_cli(mv_repo.path(), &["--staged"], &[]);
+    let mv_err = String::from_utf8_lossy(&mv_out.stderr);
+    assert!(
+        !mv_out.status.success()
+            && mv_err.contains(af_adr_lint::rules::DS_SHARED_PARTS_RULE)
+            && mv_err.contains("may not be deleted, renamed"),
+        "renaming manifest must fail:\n{mv_err}"
+    );
+    run_git_cmd(mv_repo.path(), &["checkout", "-q", "-b", "feat"]);
+    run_git_cmd(mv_repo.path(), &["commit", "-q", "-m", "rename"]);
+    let mv_base_out = run_ds_registry_cli(mv_repo.path(), &["--base", "main"], &[]);
+    let mv_base_err = String::from_utf8_lossy(&mv_base_out.stderr);
+    assert!(
+        !mv_base_out.status.success()
+            && mv_base_err.contains(af_adr_lint::rules::DS_SHARED_PARTS_RULE)
+            && mv_base_err.contains("may not be deleted, renamed"),
+        "renaming manifest on --base main must fail:\n{mv_base_err}"
+    );
+
+    let del_repo = init_ds_registry_repo("deleted-manifest", base_manifest);
+    run_git_cmd(
+        del_repo.path(),
+        &["rm", "-q", af_adr_lint::rules::DS_SHARED_PARTS_MANIFEST],
+    );
+    let del_out = run_ds_registry_cli(del_repo.path(), &["--staged"], &[]);
+    let del_err = String::from_utf8_lossy(&del_out.stderr);
+    assert!(
+        !del_out.status.success()
+            && del_err.contains(af_adr_lint::rules::DS_SHARED_PARTS_RULE)
+            && del_err.contains("may not be deleted"),
+        "deleting manifest must fail:\n{del_err}"
+    );
+    run_git_cmd(del_repo.path(), &["checkout", "-q", "-b", "feat"]);
+    run_git_cmd(del_repo.path(), &["commit", "-q", "-m", "delete"]);
+    let del_base_out = run_ds_registry_cli(del_repo.path(), &["--base", "main"], &[]);
+    let del_base_err = String::from_utf8_lossy(&del_base_out.stderr);
+    assert!(
+        !del_base_out.status.success()
+            && del_base_err.contains(af_adr_lint::rules::DS_SHARED_PARTS_RULE)
+            && del_base_err.contains("may not be deleted"),
+        "deleting manifest on --base main must fail:\n{del_base_err}"
+    );
+}
+
+#[test]
+fn shared_parts_registry_allows_growth_and_strengthening_on_staged_and_base() {
+    let base_manifest = r#"{
+  "schema": "agentflow.design.shared-parts.v1",
+  "parts": [
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/brand-logo.tsx",
+          "symbol": "BrandLogo",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components/ui/brand-logo.tsx"]
+        }
+      }
+    },
+    {
+      "id": "ask_card",
+      "label": "Ask Card",
+      "forbidden_suffixes": ["AskCard"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
+          "symbol": "AskCardSurface",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components/nara"]
+        }
+      }
+    }
+  ]
+}"#;
+    let strengthened_manifest = r#"{
+  "schema": "agentflow.design.shared-parts.v1",
+  "parts": [
+    {
+      "id": "ask_card",
+      "label": "Ask Card",
+      "forbidden_suffixes": ["AskCard", "ask_card"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
+          "symbol": "AskCardSurface",
+          "search_roots": ["app/apps/web/src", "app/apps/web/shared"],
+          "exclude_prefixes": ["app/apps/web/src/components/nara/nara-ask.tsx"]
+        }
+      }
+    },
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/brand-logo.tsx",
+          "symbol": "BrandLogo",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": []
+        },
+        "gpui": {
+          "canonical_path": "experiments/desk-gpui/crates/desk-ui-kit/src/icons.rs",
+          "symbol": "brand_logo_with_ring",
+          "search_roots": ["experiments/desk-gpui/crates"],
+          "exclude_prefixes": ["experiments/desk-gpui/crates/desk-ui-kit"]
+        }
+      }
+    },
+    {
+      "id": "turn_jump_rail",
+      "label": "Turn Jump Rail",
+      "forbidden_suffixes": ["TurnJumpRail"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/turn-jump-rail.tsx",
+          "symbol": "TurnJumpRail",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components/ui/turn-jump-rail.tsx"]
+        }
+      }
+    }
+  ]
+}"#;
+
+    let repo = init_ds_registry_repo("strengthened", base_manifest);
+    repo.write(
+        "experiments/desk-gpui/crates/desk-ui-kit/src/icons.rs",
+        "pub fn brand_logo_with_ring() {}\n",
+    );
+    repo.write(
+        "experiments/desk-gpui/crates/desk-gpui/src/header.rs",
+        "pub fn draw() { brand_logo_with_ring(); }\n",
+    );
+    repo.write(
+        "app/apps/web/src/components/ui/turn-jump-rail.tsx",
+        "export function TurnJumpRail() { return null; }\n",
+    );
+    repo.write(
+        "app/apps/web/src/components/shell/header.tsx",
+        "import { BrandLogo } from \"../ui/brand-logo\";\nimport { AskCardSurface } from \"../nara/nara-ask\";\nimport { TurnJumpRail } from \"../ui/turn-jump-rail\";\nexport const Header = () => <><BrandLogo /><AskCardSurface /><TurnJumpRail /></>;\n",
+    );
+    repo.write(
+        af_adr_lint::rules::DS_SHARED_PARTS_MANIFEST,
+        strengthened_manifest,
+    );
+    run_git_cmd(repo.path(), &["add", "-A"]);
+
+    let staged_out = run_ds_registry_cli(repo.path(), &["--staged"], &[]);
+    let staged_err = String::from_utf8_lossy(&staged_out.stderr);
+    assert!(
+        staged_out.status.success(),
+        "valid strengthening on --staged must pass, got:\n{staged_err}"
+    );
+
+    run_git_cmd(repo.path(), &["checkout", "-q", "-b", "feat"]);
+    run_git_cmd(repo.path(), &["commit", "-q", "-m", "strengthen"]);
+    let base_out = run_ds_registry_cli(repo.path(), &["--base", "main"], &[]);
+    let base_err = String::from_utf8_lossy(&base_out.stderr);
+    assert!(
+        !base_err.contains(af_adr_lint::rules::DS_SHARED_PARTS_RULE)
+            && !base_err.contains(af_adr_lint::rules::DS_PART_MOUNTED_RULE),
+        "valid strengthening on --base main must have zero DS violations, got:\n{base_err}"
+    );
+    for line in base_err.lines() {
+        assert!(
+            line.starts_with("[ADR-0029-VERTICAL-SLICE-DOD]") || line.starts_with("af-adr-lint: "),
+            "unexpected violation on valid strengthening --base main: {line}"
+        );
+    }
+
+    let manifest_only_repo = init_ds_registry_repo("strengthened-manifest-only", base_manifest);
+    let manifest_only_next = r#"{
+  "schema": "agentflow.design.shared-parts.v1",
+  "parts": [
+    {
+      "id": "ask_card",
+      "label": "Ask Card",
+      "forbidden_suffixes": ["AskCard", "ask_card"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
+          "symbol": "AskCardSurface",
+          "search_roots": ["app/apps/web/src", "app/apps/web/shared"],
+          "exclude_prefixes": ["app/apps/web/src/components/nara/nara-ask.tsx"]
+        }
+      }
+    },
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/brand-logo.tsx",
+          "symbol": "BrandLogo",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": []
+        }
+      }
+    }
+  ]
+}"#;
+    manifest_only_repo.write(
+        af_adr_lint::rules::DS_SHARED_PARTS_MANIFEST,
+        manifest_only_next,
+    );
+    run_git_cmd(
+        manifest_only_repo.path(),
+        &["add", af_adr_lint::rules::DS_SHARED_PARTS_MANIFEST],
+    );
+    let mo_staged = run_ds_registry_cli(manifest_only_repo.path(), &["--staged"], &[]);
+    assert!(
+        mo_staged.status.success(),
+        "manifest-only strengthening on --staged must succeed, got:\n{}",
+        String::from_utf8_lossy(&mo_staged.stderr)
+    );
+    run_git_cmd(manifest_only_repo.path(), &["checkout", "-q", "-b", "feat"]);
+    run_git_cmd(
+        manifest_only_repo.path(),
+        &["commit", "-q", "-m", "strengthen"],
+    );
+    let mo_base = run_ds_registry_cli(manifest_only_repo.path(), &["--base", "main"], &[]);
+    assert!(
+        mo_base.status.success(),
+        "manifest-only strengthening on --base main must succeed, got:\n{}",
+        String::from_utf8_lossy(&mo_base.stderr)
+    );
+}
