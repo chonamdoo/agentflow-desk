@@ -146,14 +146,15 @@
 
 `H0`(계약·위협·임대 모델) → `H1`(맥북 QA 노드 E2EE 등록) → `H2`(능력 등록·호스트 선택기·통합 화면) → `H3`(PM 병렬 배정·서명 임대) → `H4`(Git bundle·격리 macOS 빌드) → `H5`(증거 분할 전송·원격 미러링) → `H6`(잠자기·네트워크 전환 복구) → `H7`(격리 강화·외부 감사).
 
-### 4.3 구현 상태 (2027-01-01)
+### 4.3 구현 상태 (2027-01-03)
 
-| 단계 | 병합된 것 |
+| 단계 | 병합·구현된 것 |
 |---|---|
 | `R0` | 계약(#4158), 중단·임대 모델(#4165) |
 | `R1` | 원격 프레임과 암호화 크레이트 `af-remote-secure`(#4164), 중계 크레이트 `af-remote-relay`(#4167), 기기 등록과 키 교체(#4232), 서버 진입(#4248), Mac(#4240)·iOS(#4256)·Android(#4242)·웹(#4239) 연결 부품 |
 | `R2`·`R3` | 연결 유지와 등록 보안(#4246) |
 | `H0`–`H6` | 이중 서명 임대와 저널 분리(#4229), 실행 노드(#4260), 실행 컴퓨터 화면(#4372) |
+| `S1` (선행 경계 강화) | 원격 셋업·전용 프로필 결속 모델 `remote_setup_binding_model.rs`, 모바일 `/api/setup/*` 쓰기 차단(`auth.rs`·`mobile_project_writes.rs` `DeniedForMobile`·`providers_secrets.rs`/`smalls.rs` 소유자/SSH-attach 가드) 및 `PATCH /api/settings` `setupCompleted`/`setup` 비소유자 차단(`projects_settings.rs`), `setup_status.rs` 4종(`claude`·`codex`·`agy`·`grok`) 구독 API 키 env 제거·`disabled_providers` 제외·`GrokAdapter::probe` JSON/`api_key_auth` 거부, `provider_login_sessions.rs`·`mobile_oauth_callback_relay.rs` 정규 `provider_id`·`profile_dir` 결속 및 불일치 시 리스너 즉시 회수(#5328) |
 
 병합은 출시가 아니다. 기능 표지 `remote.encrypted`는 아직 `unavailable(disabled)`이다. 중계 서버 배포, 외부 감사, §5의 실기기·성능 수락 기준은 통과했다는 기록이 없다(`[미확인]`).
 
@@ -167,6 +168,7 @@
 
 - `design/model/src/bin/abort_model.rs`: 연결 단절(`transport_lost`)을 접수 성공이나 중단 완료로 오판하지 않는 불변식 유지 확인.
 - `design/model/src/bin/qa_lease_model.rs`: 연결 교체, 중복 임대, 노드 철회, 실행 중 잠자기, 늦은 증거 제출, 현재 활성 임대 재검증 시나리오 추가 및 반례 `0`건 확인.
+- `design/model/src/bin/remote_setup_binding_model.rs`: 원격 호스트 연결·세대별 셋업 판정·전용 프로필 결속·모바일 `/api/setup/*` 및 `PATCH /api/settings` 셋업 쓰기 차단·비-`normal` 모드 변이 차단(목표 설계 포함) 10종 가드 전수 BFS 및 1:1 반례 도달 확인(#5328, 반례 `0`건).
 
 ### 5.2 필수 보안 수락 조건
 

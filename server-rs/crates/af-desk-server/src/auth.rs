@@ -1357,6 +1357,9 @@ pub fn is_cds_denied_path_with_flags(
             return true;
         }
     }
+    if !is_read && matches_path_prefix(path, "/api/setup") {
+        return true;
+    }
     if !is_read && matches_path_prefix(path, "/api/qa-evidence") {
         return true;
     }
@@ -3328,5 +3331,51 @@ mod cds_denied_path_tests {
                 label: "Phone".to_string(),
             }))
         );
+    }
+
+    #[test]
+    fn mobile_scopes_cannot_mutate_setup_routes_even_with_account_management_enabled() {
+        for path in [
+            "/api/setup/complete",
+            "/api/setup/login/claude",
+            "/api/setup/login/codex",
+            "/api/setup/login/agy",
+            "/api/setup/login/grok",
+            "/api/setup/claude-sdk/install",
+        ] {
+            for scope in ["mobile:standard", "mobile:readonly", "qa:node"] {
+                for allow_mgmt in [false, true] {
+                    assert!(
+                        super::is_cds_denied_path_with_flags(
+                            &Method::POST,
+                            path,
+                            scope,
+                            allow_mgmt
+                        ),
+                        "POST {path} must be denied for {scope} (allow_mgmt={allow_mgmt})"
+                    );
+                }
+            }
+        }
+        for scope in ["mobile:standard", "mobile:readonly"] {
+            assert!(
+                !super::is_cds_denied_path_with_flags(
+                    &Method::GET,
+                    "/api/setup/status",
+                    scope,
+                    false
+                ),
+                "GET /api/setup/status stays readable for {scope}"
+            );
+            assert!(
+                !super::is_cds_denied_path_with_flags(
+                    &Method::GET,
+                    "/api/setup/claude-sdk",
+                    scope,
+                    false
+                ),
+                "GET /api/setup/claude-sdk stays readable for {scope}"
+            );
+        }
     }
 }

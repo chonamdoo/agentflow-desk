@@ -109,7 +109,7 @@ pub trait ProviderAdapter:
 3. **무인 비-`full` 가드**: `ResolvedPermission::rejects_interactive_prompts()`를 통해 Claude(`--permission-mode dontAsk`), Codex(`approval_policy="never"`를 프롬프트 앞 위치에 배치), AGY(비대화식 ACP 거절), Grok(ACP, 거부 규칙과 `reject_once`. ACP에서는 CLI가 `dontAsk`를 무시한다)으로 원천 인코딩한다.
 4. **턴 수명·PGID 회수**: `drivers::run_turn`이 `TurnTransport`에 따라 `drivers::run_one_shot`(PGID 격리·회수 `ProcessGroupGuard`, 1MiB/64KiB 상한, 기동 타임아웃) 또는 `run_agy_acp_turn`으로 라우팅한다.
 5. **수동 CLI 동기화**: `agent_instructions.rs`가 `SupportedProvider::from_id` + `descriptor().cli_sync`만 조회하여 전역 전용 동기화·심볼릭 링크 차단·`.bak-<ts>` 백업을 수행한다.
-6. **메타·진단 일관성**: `all_provider_dtos`(`/api/snapshot`), `setup_status::run_all_checks`(`/api/setup/status`), `model_discovery.rs`, `routes_batch*`가 모두 `SupportedProvider::ALL`과 `DESCRIPTOR`를 단일 출처로 읽는다.
+6. **메타·진단 일관성**: `all_provider_dtos`(`/api/snapshot`), `setup_status::run_all_checks`(`/api/setup/status`), `model_discovery.rs`, `routes_batch*`가 모두 `SupportedProvider::ALL`과 `DESCRIPTOR`를 단일 출처로 읽는다. `#5328`(2027-01-03)부터 `setup_status::run_cli_command`도 `SupportedProvider::ALL` 서술자의 `account_env.subscription_removals(false)`를 문자열 분기 없이 일괄 제거해 API 키 환경 오염을 막고(서버가 상속한 호스트 기본 홈 env는 기본 로그인·세션과 일치하도록 유지), `is_setup_ready`는 `disabled_providers`를 제외하며, `GrokAdapter::probe`는 `grok whoami --format json` 파싱 및 `api_key_auth` 거부를 수행하고 `setup_status_broken_tests.rs`는 `SupportedProvider::ALL` 4종 전체를 검증한다.
 
 ### 2.4 `TurnTransport`와 공통 `drivers` 엔진
 

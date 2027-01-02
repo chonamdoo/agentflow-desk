@@ -853,6 +853,8 @@ pub async fn handle(
                 }),
                 Some(_) => true,
             };
+        let modifies_owner_setup_state =
+            body.get("setupCompleted").is_some() || body.get("setup").is_some();
         let modifies_owner_limit_resume_policy =
             af_desk_db::settings::patch_requests_limit_resume_auto_resume(&body)
                 || body.get("sessions").is_some_and(|v| !v.is_object());
@@ -860,6 +862,7 @@ pub async fn handle(
             || modifies_owner_registry_hosts
             || modifies_owner_mobile_policy
             || modifies_owner_autonomy_policy
+            || modifies_owner_setup_state
             || modifies_owner_limit_resume_policy)
             && !crate::oncall_repro::is_owner_approval_actor(ctx.actor)
         {

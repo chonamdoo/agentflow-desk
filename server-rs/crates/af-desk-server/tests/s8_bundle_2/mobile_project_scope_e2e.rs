@@ -1502,6 +1502,43 @@ async fn issue_2777_approval_deny_ticket_dispatch_and_kill_switch_scope_guards()
     assert_eq!(unrest_conf_st, StatusCode::FORBIDDEN, "{unrest_conf_raw}");
     assert_eq!(unrest_conf_body["error"]["code"], "owner_required");
 
+    for (path, body) in [
+        ("/api/setup/complete", json!({})),
+        ("/api/setup/login/claude", json!({})),
+        ("/api/setup/login/grok", json!({})),
+        ("/api/setup/claude-sdk/install", json!({})),
+    ] {
+        let (st, reply, raw) =
+            send_json(fx.port, UNRESTRICTED_PHONE, "POST", path, Some(&body)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "unrestricted POST {path}: {raw}");
+        assert_eq!(
+            reply["error"]["code"], "forbidden",
+            "unrestricted POST {path}: {raw}"
+        );
+    }
+    for patch_body in [
+        json!({ "setupCompleted": true }),
+        json!({ "setup": { "completed": true } }),
+    ] {
+        let (st, reply, raw) = send_json(
+            fx.port,
+            UNRESTRICTED_PHONE,
+            "PATCH",
+            "/api/settings",
+            Some(&patch_body),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "unrestricted PATCH /api/settings {patch_body}: {raw}"
+        );
+        assert_eq!(
+            reply["error"]["code"], "owner_required",
+            "unrestricted PATCH /api/settings {patch_body}: {raw}"
+        );
+    }
+
     let (unrest_ks_st, unrest_ks_body, unrest_ks_raw) = send_json(
         fx.port,
         UNRESTRICTED_PHONE,
