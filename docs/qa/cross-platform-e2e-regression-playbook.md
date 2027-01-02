@@ -25,7 +25,7 @@ cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features tes
 cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test s8_bundle_4 -- bot_resume_reseed_e2e::
 cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features skills-sync,test-support --test skills_sync_e2e
 cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml --features desk-gpui/test-support --tests
-cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml --features desk-gpui/test-support --test pane_layout_audit
+sh tools/gallery-gate.sh
 ANDROID_HOME="$HOME/Library/Android/sdk" ./mobile/android/gradlew -p mobile/android \
   :core:model:test :core:network:testDebugUnitTest :domain:test :data:testDebugUnitTest :app:assembleDebug
 (cd mobile/ios/Packages/AgentFlowKit && swift test)
@@ -96,7 +96,7 @@ xcodebuild -project mobile/ios/AgentFlow.xcodeproj -scheme AgentFlow -destinatio
 |---|---|---|---|
 | **G25** | MCP 마켓플레이스 설치 목록·봇별 MCP 프리뷰·스킬 동기화 | `GET /api/mcp-marketplace/installs`, `GET /api/mcp/preview?botId=...`, `bot_runner_mcp_4axis` (`3/3`), `skills_sync_e2e` (`--features skills-sync`, `5/5`) | PASS |
 | **G26** | 봇 템플릿 카탈로그·다중 기기 페어링·기기 해지 즉시 `401` 무효화 | `GET /api/bots/templates`, `GET /api/mobile/devices`, `DELETE /api/mobile/devices/{id}` → `401`, `mobile_pair_e2e`, `tailscale_serve_pairing` (`17/17`), `security_fs_cors_repairing` (`4/4`) | PASS |
-| **G27** | Mac GPUI 전체 팬 실측 레이아웃 감사 (Dark/Light, 좁은 창 폭 클리핑·겹침 0건) | `pane_layout_audit` (`schedule_pane`, `inbox_pane`, `qa_pane`, `bots_pane`, `thread_pane+diff`, `task_pane`, `mcp_marketplace`, `working_card`, `turn_diff`, `media_preview`, `settings_computer_control`) | PASS |
+| **G27** | Mac GPUI 전체 팬 실측 레이아웃 감사 (Dark/Light, 좁은 창 폭 클리핑·겹침 0건) | `sh tools/gallery-gate.sh` (`schedule_pane`, `inbox_pane`, `qa_pane`, `bots_pane`, `thread_pane+diff`, `task_pane`, `mcp_marketplace`, `working_card`, `turn_diff`, `media_preview`, `settings_computer_control`) | PASS |
 
 ### Group H · 커스텀 워크플로우 생성 & 멀티 모델(`AGY` / `Codex` / `Claude`) 혼합 기능 개발
 

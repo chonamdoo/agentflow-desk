@@ -70,7 +70,7 @@ export const manual = [
   ["live-ab", "프롬프트와 스킬 줄이기", "같은 모델과 추론 강도로 지침 한 줄 또는 스킬 하나만 뺍니다. 새 누락, 오발동, 말투 변화와 비용을 기록합니다."],
   ["ui-web", "웹 입력창과 제안 목록", "작은 화면과 두 테마에서 파일·멘션·명령 목록과 보내기 버튼을 확인합니다. project-home-1193.spec.ts"],
   ["ui-desktop", "데스크톱 여백", "공통 간격 변경 후 입력창과 양쪽 여백을 실측합니다."],
-  ["ui-mobile", "모바일 입력창과 여백", "키보드를 열고 화살표와 전송 버튼이 잘리지 않는지 확인합니다. AppUpdateAndComposerTests 및 SpacingTokensLayoutRealServerE2eTest"],
+  ["ui-mobile", "모바일 입력창과 여백", "키보드를 열고 화살표와 전송 버튼이 잘리지 않는지 확인합니다. 실서버 iOS 시뮬레이터 점검 및 SpacingTokensLayoutRealServerE2eTest"],
 ].map(([id, title, expect]) => ({ id, title, expect }));
 
 function execute(check) {

@@ -750,17 +750,11 @@ impl DeskDb {
         self.bots().cancel_workflow_run(run_id)
     }
 
-    pub fn cancel_workflow_run_with_abort_targets(
+    pub fn cancel_workflow_run_with_result(
         &self,
         run_id: &str,
-    ) -> Result<
-        (
-            Value,
-            Vec<af_desk_db_bots::write_bots::CancelWorkflowAbortTarget>,
-        ),
-        DbError,
-    > {
-        self.bots().cancel_workflow_run_with_abort_targets(run_id)
+    ) -> Result<af_desk_db_bots::write_bots::WorkflowCancelResult, DbError> {
+        self.bots().cancel_workflow_run_with_result(run_id)
     }
 
     pub fn upsert_bot_watch_cursor(&self, body: &Value) -> Result<Value, DbError> {

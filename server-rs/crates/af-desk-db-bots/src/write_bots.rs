@@ -3076,9 +3076,39 @@ type ExistingMemoryNoteRow = (
     Option<i64>,
 );
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkflowTerminalStatus {
+    Succeeded,
+    Failed,
+}
+
+impl WorkflowTerminalStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "SUCCEEDED",
+            Self::Failed => "FAILED",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkflowCancelOutcome {
+    Cancelled,
+    AlreadyCancelled,
+    AlreadyTerminal { status: WorkflowTerminalStatus },
+}
+
 pub struct CancelWorkflowAbortTarget {
     pub record: AfDelegationRecord,
     pub prev_status: String,
+}
+
+pub struct WorkflowCancelResult {
+    pub run: Value,
+    pub outcome: WorkflowCancelOutcome,
+    pub abort_targets: Vec<CancelWorkflowAbortTarget>,
+    pub stopped_delegation_count: usize,
+    pub abort_requested_count: usize,
 }
 
 pub fn stop_all_work_for_estop_on_tx(
@@ -7223,56 +7253,78 @@ impl BotsDb<'_> {
     }
 
     pub fn cancel_workflow_run(&self, run_id: &str) -> Result<Value, DbError> {
-        let (run, _) = self.cancel_workflow_run_with_abort_targets(run_id)?;
-        Ok(run)
+        let res = self.cancel_workflow_run_with_result(run_id)?;
+        Ok(res.run)
     }
 
-    pub fn cancel_workflow_run_with_abort_targets(
+    pub fn cancel_workflow_run_with_result(
         &self,
         run_id: &str,
-    ) -> Result<(Value, Vec<CancelWorkflowAbortTarget>), DbError> {
+    ) -> Result<WorkflowCancelResult, DbError> {
         let now = now_millis();
         let rid = run_id.to_string();
-        let abort_targets = self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                let status: Option<String> = tx
-                    .query_row(
-                        "SELECT status FROM workflow_runs WHERE workflow_run_id = ?1 LIMIT 1",
+        let (outcome, abort_targets, stopped_delegation_count, abort_requested_count) = self
+            .with_conn(|conn| {
+                with_write_tx(conn, |tx| {
+                    let status: Option<String> = tx
+                        .query_row(
+                            "SELECT status FROM workflow_runs WHERE workflow_run_id = ?1 LIMIT 1",
+                            [&rid],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if status.is_none() {
+                        return Err(DbError::NotFound {
+                            code: "workflow_run_not_found",
+                            message: format!("Workflow run {rid} not found"),
+                        });
+                    }
+                    let changed = tx.execute(
+                        "UPDATE workflow_runs SET status = 'CANCELLED', updated_at = ?2 \
+                     WHERE workflow_run_id = ?1 AND status NOT IN ('SUCCEEDED', 'FAILED', 'CANCELLED')",
+                        params![rid, now],
+                    )?;
+                    let outcome = if changed == 1 {
+                        WorkflowCancelOutcome::Cancelled
+                    } else {
+                        match status.as_deref() {
+                            Some("CANCELLED") => WorkflowCancelOutcome::AlreadyCancelled,
+                            Some("SUCCEEDED") => WorkflowCancelOutcome::AlreadyTerminal {
+                                status: WorkflowTerminalStatus::Succeeded,
+                            },
+                            Some("FAILED") => WorkflowCancelOutcome::AlreadyTerminal {
+                                status: WorkflowTerminalStatus::Failed,
+                            },
+                            _ => WorkflowCancelOutcome::Cancelled,
+                        }
+                    };
+                    let delegation_cancel_reason = match outcome {
+                        WorkflowCancelOutcome::Cancelled
+                        | WorkflowCancelOutcome::AlreadyCancelled => "workflow_cancelled",
+                        WorkflowCancelOutcome::AlreadyTerminal { .. } => {
+                            "workflow_cancelled_after_terminal"
+                        }
+                    };
+                    tx.execute(
+                        "UPDATE workflow_handoffs SET state = 'superseded', updated_at = ?2 \
+                     WHERE workflow_run_id = ?1 AND state IN ('queued', 'dispatched')",
+                        params![rid, now],
+                    )?;
+                    crate::bot_restart_continue::close_pending_for_workflow_run_on_conn(
+                        tx,
+                        &rid,
+                        crate::bot_restart_continue::BotRestartContinueReason::Stopped,
+                    )?;
+                    let has_linked_delegations: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM workflow_af_delegations WHERE workflow_run_id = ?1)",
                         [&rid],
                         |r| r.get(0),
-                    )
-                    .optional()?;
-                if status.is_none() {
-                    return Err(DbError::NotFound {
-                        code: "workflow_run_not_found",
-                        message: format!("Workflow run {rid} not found"),
-                    });
-                }
-                let changed = tx.execute(
-                    "UPDATE workflow_runs SET status = 'CANCELLED', updated_at = ?2 \
-                     WHERE workflow_run_id = ?1 AND status NOT IN ('SUCCEEDED', 'FAILED', 'CANCELLED')",
-                    params![rid, now],
-                )?;
-                tx.execute(
-                    "UPDATE workflow_handoffs SET state = 'superseded', updated_at = ?2 \
-                     WHERE workflow_run_id = ?1 AND state IN ('queued', 'dispatched')",
-                    params![rid, now],
-                )?;
-                crate::bot_restart_continue::close_pending_for_workflow_run_on_conn(
-                    tx,
-                    &rid,
-                    crate::bot_restart_continue::BotRestartContinueReason::Stopped,
-                )?;
-                let has_linked_delegations: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM workflow_af_delegations WHERE workflow_run_id = ?1)",
-                    [&rid],
-                    |r| r.get(0),
-                )?;
-                let mut abort_targets = Vec::new();
-                let workflow_cancelled = changed == 1 || status.as_deref() == Some("CANCELLED");
-                if has_linked_delegations && workflow_cancelled {
-                    let mut stmt = tx.prepare(
-                        "SELECT d.delegation_id, d.request_id, d.bot_id, d.run_id,
+                    )?;
+                    let mut abort_targets = Vec::new();
+                    let mut stopped_delegation_count = 0usize;
+                    if has_linked_delegations {
+                        let mut stmt = tx.prepare(
+                            "SELECT d.delegation_id, d.request_id, d.bot_id, d.run_id,
                                 d.step_id, d.repo_id, d.task_sha256,
                                 d.repeat_failed_task_key, d.taint, d.af_run_id,
                                 d.status, d.observed_at, d.run_done_event_sha256,
@@ -7283,105 +7335,117 @@ impl BotsDb<'_> {
                          WHERE l.workflow_run_id = ?1
                            AND d.status IN ('PENDING', 'SUBMITTED', 'RUNNING', 'NEEDS_YOU')
                          ORDER BY l.created_at ASC, l.delegation_id ASC",
-                    )?;
-                    let active_rows = stmt
-                        .query_map([&rid], |r| {
-                            Ok((map_af_delegation_row(r)?, r.get::<_, i64>(15)? != 0))
-                        })?
-                        .collect::<Result<Vec<_>, _>>()?;
-                    drop(stmt);
-                    for (rec, start_attempted) in active_rows {
-                        let prev_status = rec.status.clone();
-                        let af_run_id = rec
-                            .af_run_id
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string);
-                        let needs_abort = af_run_id.is_some() || start_attempted;
-                        let mut receipt_obj = rec
-                            .receipt_json
-                            .as_ref()
-                            .and_then(Value::as_object)
-                            .cloned()
-                            .unwrap_or_default();
-                        receipt_obj.insert("verificationPending".to_string(), Value::Bool(false));
-                        receipt_obj.insert(
-                            "terminalStatus".to_string(),
-                            Value::String("cancelled".to_string()),
-                        );
-                        receipt_obj.insert(
-                            "reason".to_string(),
-                            Value::String("workflow_cancelled".to_string()),
-                        );
-                        if let Some(ref af_rid) = af_run_id {
-                            receipt_obj.insert("afRunId".to_string(), Value::String(af_rid.clone()));
-                        }
-                        if needs_abort {
-                            receipt_obj
-                                .insert("afAbort".to_string(), Value::String("pending".to_string()));
-                            receipt_obj.remove("afAbortReason");
-                        }
-                        let receipt_raw = serde_json::to_string(&Value::Object(receipt_obj))?;
-                        let del_changed = tx.execute(
-                            "UPDATE af_delegations
+                        )?;
+                        let active_rows = stmt
+                            .query_map([&rid], |r| {
+                                Ok((map_af_delegation_row(r)?, r.get::<_, i64>(15)? != 0))
+                            })?
+                            .collect::<Result<Vec<_>, _>>()?;
+                        drop(stmt);
+                        for (rec, start_attempted) in active_rows {
+                            let prev_status = rec.status.clone();
+                            let af_run_id = rec
+                                .af_run_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string);
+                            let needs_abort = af_run_id.is_some() || start_attempted;
+                            let mut receipt_obj = rec
+                                .receipt_json
+                                .as_ref()
+                                .and_then(Value::as_object)
+                                .cloned()
+                                .unwrap_or_default();
+                            receipt_obj.insert("verificationPending".to_string(), Value::Bool(false));
+                            receipt_obj.insert(
+                                "terminalStatus".to_string(),
+                                Value::String("cancelled".to_string()),
+                            );
+                            receipt_obj.insert(
+                                "reason".to_string(),
+                                Value::String(delegation_cancel_reason.to_string()),
+                            );
+                            if let Some(ref af_rid) = af_run_id {
+                                receipt_obj
+                                    .insert("afRunId".to_string(), Value::String(af_rid.clone()));
+                            }
+                            if needs_abort {
+                                receipt_obj.insert(
+                                    "afAbort".to_string(),
+                                    Value::String("pending".to_string()),
+                                );
+                                receipt_obj.remove("afAbortReason");
+                                receipt_obj.remove("afAbortNextRetryAt");
+                            }
+                            let receipt_raw = serde_json::to_string(&Value::Object(receipt_obj))?;
+                            let del_changed = tx.execute(
+                                "UPDATE af_delegations
                              SET status = ?1,
                                  observed_at = ?2,
                                  receipt_json = ?3,
                                  submit_json = NULL
                              WHERE delegation_id = ?4
                                AND status NOT IN ('DONE_VERIFIED', 'FAILED', 'CANCELLED')",
-                            params![
-                                AF_DELEGATION_STATUS_CANCELLED,
-                                now,
-                                receipt_raw,
-                                rec.delegation_id,
-                            ],
-                        )?;
-                        if del_changed == 1 {
-                            crate::bot_workflows::touch_workflow_af_delegation_updated_at_on_conn(
-                                tx,
-                                &rec.delegation_id,
-                                now,
+                                params![
+                                    AF_DELEGATION_STATUS_CANCELLED,
+                                    now,
+                                    receipt_raw,
+                                    rec.delegation_id,
+                                ],
                             )?;
-                            let updated = load_af_delegation_by_id(tx, &rec.delegation_id)?;
-                            let mut event_payload = json!({
-                                "delegationId": updated.delegation_id,
-                                "requestId": updated.request_id,
-                                "botId": updated.bot_id,
-                                "repoId": updated.repo_id,
-                                "afRunId": updated.af_run_id,
-                                "status": updated.status,
-                            });
-                            if needs_abort {
-                                event_payload["afAbort"] = Value::String("pending".to_string());
-                            }
-                            append_event_on_conn(
-                                tx,
-                                Some(&updated.repo_id),
-                                "af.delegation.updated",
-                                &event_payload,
-                            )?;
-                            if needs_abort {
-                                abort_targets.push(CancelWorkflowAbortTarget {
-                                    record: updated,
-                                    prev_status,
+                            if del_changed == 1 {
+                                stopped_delegation_count += 1;
+                                crate::bot_workflows::touch_workflow_af_delegation_updated_at_on_conn(
+                                    tx,
+                                    &rec.delegation_id,
+                                    now,
+                                )?;
+                                let updated = load_af_delegation_by_id(tx, &rec.delegation_id)?;
+                                let mut event_payload = json!({
+                                    "delegationId": updated.delegation_id,
+                                    "requestId": updated.request_id,
+                                    "botId": updated.bot_id,
+                                    "repoId": updated.repo_id,
+                                    "afRunId": updated.af_run_id,
+                                    "status": updated.status,
                                 });
+                                if needs_abort {
+                                    event_payload["afAbort"] =
+                                        Value::String("pending".to_string());
+                                }
+                                append_event_on_conn(
+                                    tx,
+                                    Some(&updated.repo_id),
+                                    "af.delegation.updated",
+                                    &event_payload,
+                                )?;
+                                if needs_abort {
+                                    abort_targets.push(CancelWorkflowAbortTarget {
+                                        record: updated,
+                                        prev_status,
+                                    });
+                                }
                             }
                         }
                     }
-                }
-                if changed == 1 {
-                    append_event_on_conn(
-                        tx,
-                        None,
-                        "workflow.run.cancelled",
-                        &json!({ "workflowRunId": rid }),
-                    )?;
-                }
-                Ok(abort_targets)
-            })
-        })?;
+                    if matches!(outcome, WorkflowCancelOutcome::Cancelled) {
+                        append_event_on_conn(
+                            tx,
+                            None,
+                            "workflow.run.cancelled",
+                            &json!({ "workflowRunId": rid }),
+                        )?;
+                    }
+                    let abort_requested_count = abort_targets.len();
+                    Ok((
+                        outcome,
+                        abort_targets,
+                        stopped_delegation_count,
+                        abort_requested_count,
+                    ))
+                })
+            })?;
         let runs = self.list_workflow_runs(None)?;
         let run = runs
             .into_iter()
@@ -7390,7 +7454,13 @@ impl BotsDb<'_> {
                 code: "workflow_run_not_found",
                 message: format!("Workflow run {run_id} not found"),
             })?;
-        Ok((run, abort_targets))
+        Ok(WorkflowCancelResult {
+            run,
+            outcome,
+            abort_targets,
+            stopped_delegation_count,
+            abort_requested_count,
+        })
     }
 
     pub fn upsert_bot_watch_cursor(&self, body: &Value) -> Result<Value, DbError> {
