@@ -5364,9 +5364,10 @@ impl DeskApp {
             pane.set_on_open_moved_chat(Arc::new(move |sid| {
                 let _ = moved_chat_tx.try_send(BackendMsg::SelectSession(sid));
             }));
+            let recovery_tx = backend_for_recovery.ui_tx.clone();
             pane.set_recovery_handlers(
                 Arc::new(move |sid| {
-                    backend_for_recovery.resume_session_recovery(sid);
+                    let _ = recovery_tx.try_send(BackendMsg::RequestResumeSessionRecovery(sid));
                 }),
                 Arc::new(|_| {}),
             );
@@ -14512,8 +14513,35 @@ impl DeskApp {
                 self.resumable_sessions = sessions;
                 self.sync_thread_resumable_session(cx);
             }
+            BackendMsg::RequestResumeSessionRecovery(sid) => {
+                if self
+                    .pm_work_tasks_state
+                    .continuing_team_session_id
+                    .is_some()
+                {
+                    return;
+                }
+                self.pm_work_tasks_state.continuing_team_session_id = Some(sid.clone());
+                self.backend.resume_session_recovery(sid);
+                cx.notify();
+            }
             BackendMsg::SessionResumeRecoveryResult { session_id, result } => {
-                self.pm_work_tasks_state.continuing_team_session_id = None;
+                let target_sid_from_ok = result
+                    .as_ref()
+                    .ok()
+                    .map(|resp| resp.session_id.trim())
+                    .filter(|s| !s.is_empty());
+                if self
+                    .pm_work_tasks_state
+                    .continuing_team_session_id
+                    .as_deref()
+                    .is_some_and(|active| {
+                        active == session_id.as_str()
+                            || target_sid_from_ok.is_some_and(|tid| tid == active)
+                    })
+                {
+                    self.pm_work_tasks_state.continuing_team_session_id = None;
+                }
                 match result {
                     Ok(resp) => {
                         let target_sid = if resp.session_id.trim().is_empty() {
@@ -15531,6 +15559,16 @@ impl DeskApp {
                     result,
                     viewing_pm,
                 ) {
+                    if let Some(pid) = self.pm_work_tasks_state.project_id.clone() {
+                        self.swarm_batches_state
+                            .prune_retry_selections_for_work_tasks(
+                                &pid,
+                                self.pm_work_tasks_state
+                                    .list
+                                    .as_ref()
+                                    .map(|l| l.tasks.as_slice()),
+                            );
+                    }
                     if let Some(active_sid) = self.active_session_id.as_deref()
                         && !viewing_pm
                     {
@@ -15579,6 +15617,13 @@ impl DeskApp {
                 action: _,
                 result,
             } => {
+                if connection != self.pm_work_tasks_state.connection_gen
+                    || self.pm_work_tasks_state.parent_session_id.as_deref()
+                        != Some(parent_session_id.as_str())
+                    || mutation_seq != self.pm_work_tasks_state.mutation_seq
+                {
+                    return;
+                }
                 let mutation_ok = result.is_ok();
                 let should_refresh = self.pm_work_tasks_state.accept_mutation(
                     connection,
@@ -15587,22 +15632,86 @@ impl DeskApp {
                     mutation_seq,
                     result,
                 );
-                if mutation_ok {
-                    if let Some(next_tid) =
-                        self.pm_work_tasks_state.pending_resume_task_ids.pop_front()
-                        && let Some((c, p, tid, mseq)) =
-                            self.pm_work_tasks_state.begin_mutation(&next_tid)
-                    {
-                        self.backend.mutate_pm_work_task(
-                            c,
-                            p,
-                            tid,
-                            mseq,
-                            pm_work_tasks::PmWorkTaskMutationAction::Resume,
-                            self.display_lang,
+                if let Some(pid) = self.pm_work_tasks_state.project_id.clone() {
+                    self.swarm_batches_state
+                        .prune_retry_selections_for_work_tasks(
+                            &pid,
+                            self.pm_work_tasks_state
+                                .list
+                                .as_ref()
+                                .map(|l| l.tasks.as_slice()),
                         );
-                        cx.notify();
-                        return;
+                }
+                if mutation_ok {
+                    if self.pm_work_tasks_state.loading
+                        || self.pm_work_tasks_state.device_read_only
+                        || self.pm_work_tasks_state.error_blocks_writes
+                        || self.pm_work_tasks_state.error.is_some()
+                    {
+                        self.pm_work_tasks_state.pending_resume_task_ids.clear();
+                    } else {
+                        while let Some(next_tid) =
+                            self.pm_work_tasks_state.pending_resume_task_ids.pop_front()
+                        {
+                            let next_task = self
+                                .pm_work_tasks_state
+                                .list
+                                .as_ref()
+                                .and_then(|l| l.tasks.iter().find(|t| t.id == next_tid))
+                                .cloned();
+                            let Some(task) = next_task else {
+                                continue;
+                            };
+                            let known_status = matches!(
+                                task.status.as_str(),
+                                "not_started"
+                                    | "waiting"
+                                    | "running"
+                                    | "needs_review"
+                                    | "paused"
+                                    | "failed"
+                                    | "done"
+                            );
+                            let status = task.effective_status();
+                            if !known_status
+                                || !task.can_resume
+                                || matches!(
+                                    status,
+                                    desk_protocol::WorkTaskStatus::Done
+                                        | desk_protocol::WorkTaskStatus::Running
+                                )
+                            {
+                                continue;
+                            }
+                            let task_sid = task
+                                .session_id
+                                .as_deref()
+                                .or(self.active_session_id.as_deref())
+                                .unwrap_or_default();
+                            let guard = self.pm_work_task_action_guard(task_sid);
+                            if !self.pm_work_tasks_state.can_mutate(
+                                self.capabilities.as_ref(),
+                                guard,
+                                self.active_session_id.as_deref(),
+                            ) {
+                                self.pm_work_tasks_state.pending_resume_task_ids.clear();
+                                break;
+                            }
+                            if let Some((c, p, tid, mseq)) =
+                                self.pm_work_tasks_state.begin_mutation(&next_tid)
+                            {
+                                self.backend.mutate_pm_work_task(
+                                    c,
+                                    p,
+                                    tid,
+                                    mseq,
+                                    pm_work_tasks::PmWorkTaskMutationAction::Resume,
+                                    self.display_lang,
+                                );
+                                cx.notify();
+                                return;
+                            }
+                        }
                     }
                 } else {
                     self.pm_work_tasks_state.pending_resume_task_ids.clear();
@@ -16991,10 +17100,20 @@ impl DeskApp {
                                 latest_plan_for_inbox,
                                 plans_by_turn_for_inbox,
                                 turn_scoped_for_inbox,
-                            ) = thread_pane::extract_latest_turn_plan_and_map(
-                                &payload.items,
-                                &payload.rail_meta_by_item_id,
-                            );
+                            ) = if payload.latest_turn_plan.is_some()
+                                || !payload.plans_by_turn.is_empty()
+                            {
+                                let turn_scoped = !payload.plans_by_turn.is_empty()
+                                    || payload.rail_meta_by_item_id.values().any(|m| {
+                                        m.turn_id.as_deref().is_some_and(|t| !t.trim().is_empty())
+                                    });
+                                (payload.latest_turn_plan, payload.plans_by_turn, turn_scoped)
+                            } else {
+                                thread_pane::extract_latest_turn_plan_and_map(
+                                    &payload.items,
+                                    &payload.rail_meta_by_item_id,
+                                )
+                            };
                             pane.set_rail_meta(
                                 payload.rail_meta_by_item_id,
                                 payload.has_more_before,
@@ -17008,6 +17127,11 @@ impl DeskApp {
                                 &user_questions,
                             );
                             pane.set_items(session_id.clone(), payload.items);
+                            pane.set_turn_plans(
+                                latest_plan_for_inbox.clone(),
+                                plans_by_turn_for_inbox.clone(),
+                                turn_scoped_for_inbox,
+                            );
                             pane.sync_turn_rail(cx);
                             pane.set_has_pending_user_question(has_pending_user_question);
                             pane.set_followups(&session_id, followups);
@@ -20194,6 +20318,7 @@ impl DeskApp {
                     .should_apply_bot_model_snapshot(&bot_id, requested_at);
                 let has_verified_settings =
                     allow_metadata_snapshot && detail_loaded && settings.is_some();
+                let skills_loaded_ok = skills.is_some();
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.set_runs(&bot_id, run_views, requested_at, cx);
                     if allow_metadata_snapshot {
@@ -20213,7 +20338,9 @@ impl DeskApp {
                         automations,
                         cx,
                     );
-                    pane.set_bot_skills(&bot_id, skills, cx);
+                    if let Some(skills) = skills {
+                        pane.set_bot_skills(&bot_id, skills, cx);
+                    }
                     pane.set_workflows(&bot_id, workflows, workflow_runs, cx);
                     if allow_model_snapshot {
                         pane.set_bot_model_preference(
@@ -20225,14 +20352,19 @@ impl DeskApp {
                         );
                     }
                 });
-                let skills_for_modal = self.bots_pane.read(cx).loaded_skills_for_bot(&bot_id);
-                if self.show_workflow_modal
-                    && let Some(skills_for_modal) = skills_for_modal
-                {
+                if self.show_workflow_modal {
+                    let skills_for_modal = skills_loaded_ok
+                        .then(|| self.bots_pane.read(cx).loaded_skills_for_bot(&bot_id))
+                        .flatten();
                     self.workflow_modal.update(cx, |modal, cx| {
                         if modal.state.bot_id == bot_id {
-                            modal.state.set_available_skills(skills_for_modal);
-                            cx.notify();
+                            if let Some(skills_for_modal) = skills_for_modal {
+                                modal.state.set_available_skills(skills_for_modal);
+                                cx.notify();
+                            } else {
+                                modal.state.set_available_skills_failed();
+                                cx.notify();
+                            }
                         }
                     });
                 }
@@ -20488,17 +20620,31 @@ impl DeskApp {
                 });
             }
             BackendMsg::BotSkillsLoaded { bot_id, skills } => {
-                let skills_for_modal = skills.clone();
-                self.bots_pane.update(cx, |pane, cx| {
-                    pane.set_bot_skills(&bot_id, skills, cx);
-                });
-                if self.show_workflow_modal {
-                    self.workflow_modal.update(cx, |modal, cx| {
-                        if modal.state.bot_id == bot_id {
-                            modal.state.set_available_skills(skills_for_modal);
-                            cx.notify();
+                match skills {
+                    Some(skills) => {
+                        let skills_for_modal = skills.clone();
+                        self.bots_pane.update(cx, |pane, cx| {
+                            pane.set_bot_skills(&bot_id, skills, cx);
+                        });
+                        if self.show_workflow_modal {
+                            self.workflow_modal.update(cx, |modal, cx| {
+                                if modal.state.bot_id == bot_id {
+                                    modal.state.set_available_skills(skills_for_modal);
+                                    cx.notify();
+                                }
+                            });
                         }
-                    });
+                    }
+                    None => {
+                        if self.show_workflow_modal {
+                            self.workflow_modal.update(cx, |modal, cx| {
+                                if modal.state.bot_id == bot_id {
+                                    modal.state.set_available_skills_failed();
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }
                 }
                 cx.notify();
             }
@@ -31515,6 +31661,10 @@ impl DeskApp {
                                                 || this.pm_work_tasks_state.error_blocks_writes
                                                 || this.pm_work_tasks_state.error.is_some()
                                                 || this.pm_work_tasks_state.busy_task_id.is_some()
+                                                || !this
+                                                    .pm_work_tasks_state
+                                                    .pending_resume_task_ids
+                                                    .is_empty()
                                                 || this.pm_work_tasks_state.device_read_only
                                             {
                                                 Some(false)

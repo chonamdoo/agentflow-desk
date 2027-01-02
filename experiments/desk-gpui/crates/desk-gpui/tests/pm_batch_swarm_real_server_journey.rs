@@ -8249,6 +8249,7 @@ pub fn run() {
                 let proj_a_batch4 = proj_a_flow.clone();
                 let pm_session_id_batch4 = pm_session_id_flow.clone();
                 let repo_a_batch4 = repo_a_flow.clone();
+                let server_data_dir_batch4 = server_data_dir_flow.clone();
                 let runtime_batch4 = Arc::clone(&runtime_flow);
 
                 run_swarm_third_task_question_journey(
@@ -8404,31 +8405,28 @@ pub fn run() {
                 ));
                 let _ = std::fs::remove_dir_all(repo_a_batch4.join(".agent-flow/skills"));
 
-                let multi_parsed = crate::thread_pane::slash_commands::parse_composer_slash_skills(
-                    "/skill:write-for-work /skill:rust-check\n    let x  =  1;",
-                );
-                assert_eq!(
-                    multi_parsed.skills,
-                    vec!["write-for-work".to_string(), "rust-check".to_string()]
-                );
-                assert_eq!(multi_parsed.stripped_text, "    let x  =  1;");
-                let multi_req = desk_protocol::StartSessionRequest {
+                let initial_submit = crate::new_session_modal::NewSessionSubmit {
                     project_id: Some(proj_a_batch4.clone()),
                     provider: Some("claude".to_string()),
                     model: None,
                     effort: None,
-                    service_tier: None,
                     account_id: None,
-                    autonomy: None,
-                    purpose: None,
-                    title: Some("batch4 pinned skills & resume".to_string()),
-                    text: Some(multi_parsed.stripped_text.clone()),
+                    text: "/skill:write-for-work /skill:rust-check\n    let x  =  1;".to_string(),
                     attachments: Vec::new(),
-                    create_worktree: Some(false),
                     work_key: Some("b4-work-key-1".to_string()),
                     issue: None,
-                    pinned_skills: multi_parsed.skills.clone(),
+                    autonomy: None,
+                    pinned_skills: Vec::new(),
                 };
+                let mut multi_req =
+                    crate::backend::build_new_session_start_request(initial_submit.clone());
+                multi_req.create_worktree = Some(false);
+                multi_req.title = Some("batch4 pinned skills & resume".to_string());
+                assert_eq!(
+                    multi_req.pinned_skills,
+                    vec!["write-for-work".to_string(), "rust-check".to_string()]
+                );
+                assert_eq!(multi_req.text.as_deref(), Some("    let x  =  1;"));
                 let pinned_start = runtime_batch4
                     .block_on(verify_client.start_session(&multi_req))
                     .expect("start_session with 2 pinnedSkills");
@@ -8438,11 +8436,20 @@ pub fn run() {
                     | desk_protocol::StartSessionOutcome::Joined { session_id } => session_id,
                     other => panic!("unexpected start_session outcome: {other:?}"),
                 };
+                let mut retry_submit = initial_submit;
+                retry_submit.work_key = None;
+                retry_submit.text = multi_req.text.clone().unwrap_or_default();
+                retry_submit.pinned_skills = multi_req.pinned_skills.clone();
+                let mut retry_req = crate::backend::build_new_session_start_request(retry_submit);
+                retry_req.create_worktree = Some(false);
+                assert_eq!(retry_req.work_key, None);
+                assert_eq!(
+                    retry_req.pinned_skills,
+                    vec!["write-for-work".to_string(), "rust-check".to_string()]
+                );
+                assert_eq!(retry_req.text.as_deref(), Some("    let x  =  1;"));
                 let pinned_retry_outcome = runtime_batch4
-                    .block_on(verify_client.start_session(&desk_protocol::StartSessionRequest {
-                        work_key: None,
-                        ..multi_req.clone()
-                    }))
+                    .block_on(verify_client.start_session(&retry_req))
                     .expect("retry start_session preserving pinnedSkills");
                 let retry_sid = match pinned_retry_outcome {
                     desk_protocol::StartSessionOutcome::Started { session_id, .. }
@@ -8450,6 +8457,49 @@ pub fn run() {
                     | desk_protocol::StartSessionOutcome::Joined { session_id } => session_id,
                     other => panic!("unexpected retry start_session outcome: {other:?}"),
                 };
+                let read_session_start_meta = |sid: &str| -> serde_json::Value {
+                    let db_path = std::fs::read_dir(&server_data_dir_batch4)
+                        .expect("read server_data_dir")
+                        .filter_map(Result::ok)
+                        .map(|e| e.path())
+                        .find(|p| {
+                            p.extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| matches!(e, "db" | "sqlite" | "sqlite3"))
+                        })
+                        .expect("server sqlite db in server_data_dir");
+                    let out = std::process::Command::new("sqlite3")
+                        .arg("-readonly")
+                        .arg("-bail")
+                        .arg(&db_path)
+                        .arg(format!(
+                            "SELECT COALESCE(start_meta, '') FROM sessions WHERE id = '{}';",
+                            sid.replace('\'', "''")
+                        ))
+                        .output()
+                        .expect("query sessions.start_meta via sqlite3");
+                    assert!(
+                        out.status.success(),
+                        "sqlite3 start_meta query failed: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    serde_json::from_str(&raw).unwrap_or_else(|e| {
+                        panic!("expected valid start_meta JSON for {sid}, got {raw:?}: {e}")
+                    })
+                };
+                let started_meta = read_session_start_meta(&started_sid);
+                assert_eq!(
+                    started_meta.get("pinnedSkills"),
+                    Some(&serde_json::json!(["write-for-work", "rust-check"])),
+                    "real server must persist startMeta.pinnedSkills on initial start_session: {started_meta}"
+                );
+                let retry_meta = read_session_start_meta(&retry_sid);
+                assert_eq!(
+                    retry_meta.get("pinnedSkills"),
+                    Some(&serde_json::json!(["write-for-work", "rust-check"])),
+                    "real server must persist startMeta.pinnedSkills on conflict-retry start_session: {retry_meta}"
+                );
                 let _ = runtime_batch4.block_on(verify_client.stop_session(&retry_sid));
                 let _ = runtime_batch4.block_on(verify_client.stop_session(&started_sid));
                 let resume_resp = runtime_batch4
@@ -8486,13 +8536,19 @@ pub fn run() {
                         &desk_protocol::InstallBotSkillReleaseRequest {
                             id: "grilling".to_string(),
                             version: "1.0.0".to_string(),
-                            expected_tree_sha256: "0".repeat(64),
+                            expected_tree_sha256:
+                                "c430f457b15fd1ae711eaebc7a11aed3d0ae4e961562b6ef7b1d3def7f0bc6ef"
+                                    .to_string(),
                         },
                     ),
                 );
-                assert!(
-                    withdrawn_install_res.is_err(),
-                    "real server must reject installing withdrawn skill release grilling@1.0.0"
+                let withdrawn_err = withdrawn_install_res.expect_err(
+                    "real server must reject installing withdrawn skill release grilling@1.0.0",
+                );
+                assert_eq!(
+                    withdrawn_err.api_error_code().as_deref(),
+                    Some("release_revoked"),
+                    "withdrawn release with real tree_sha256 must fail with release_revoked, got {withdrawn_err:?}"
                 );
                 let real_bot_skills = runtime_batch4
                     .block_on(verify_client.list_bot_skills(&b4_bot.bot_id))
@@ -8536,12 +8592,25 @@ pub fn run() {
                         replacement: Some("plan-review-v2".to_string()),
                     }),
                 }]);
+                wf_guard
+                    .name_composer
+                    .replace_text_in_range(None, "철회 차단 검증 흐름");
                 assert!(!wf_guard.can_toggle_skill("grilling"));
                 wf_guard.skill_ids.push("grilling".to_string());
-                assert!(wf_guard.build_payload().is_err());
+                let withdrawn_wf_err = wf_guard
+                    .build_payload()
+                    .expect_err("withdrawn skill must fail build_payload");
+                assert!(
+                    withdrawn_wf_err.contains("철회"),
+                    "workflow modal must reject specifically for withdrawn skill, got: {withdrawn_wf_err}"
+                );
                 assert!(wf_guard.can_toggle_skill("grilling"));
                 wf_guard.toggle_skill("grilling");
                 assert!(wf_guard.skill_ids.is_empty());
+                assert!(
+                    wf_guard.build_payload().is_ok(),
+                    "unpinning withdrawn skill must allow saving workflow"
+                );
                 let _ = runtime_batch4.block_on(verify_client.delete_bot(&b4_bot.bot_id));
 
                 let work_tasks_list = runtime_batch4

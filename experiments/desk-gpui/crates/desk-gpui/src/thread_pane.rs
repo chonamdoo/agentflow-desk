@@ -11016,6 +11016,17 @@ impl ThreadPane {
         self.effort_cycle.on_key_up(event.keystroke.key.as_str());
     }
 
+    pub fn set_turn_plans(
+        &mut self,
+        latest_turn_plan: Option<String>,
+        plans_by_turn: HashMap<String, String>,
+        turn_scoped: bool,
+    ) {
+        self.latest_plan_text = latest_turn_plan.clone();
+        self.tool_approvals
+            .set_session_plan_context(latest_turn_plan, plans_by_turn, turn_scoped);
+    }
+
     pub fn set_items(&mut self, sid: String, items: Vec<ThreadItemView>) {
         let (latest_turn_plan, plans_by_turn, turn_scoped) =
             extract_latest_turn_plan_and_map(&items, &self.rail_meta_by_item_id);

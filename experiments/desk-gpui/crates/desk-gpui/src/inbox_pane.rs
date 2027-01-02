@@ -1754,14 +1754,30 @@ impl Render for InboxPane {
                             )),
                         )
                         .child(
-                            nara_action_button(hold_id, "보류", false, false, palette)
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                            nara_action_button(
+                                hold_id,
+                                if lead_is_plan {
+                                    "그만두기"
+                                } else {
+                                    "보류"
+                                },
+                                false,
+                                false,
+                                palette,
+                            )
+                            .cursor_pointer()
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
                                     if let Some(current) = this.current_sift_target(&hold_item) {
-                                        this.defer_sift_item(&current);
+                                        if lead_is_plan {
+                                            this.cancel(&current);
+                                        } else {
+                                            this.defer_sift_item(&current);
+                                        }
                                     }
                                     cx.notify();
-                                })),
+                                },
+                            )),
                         )
                         .into_any_element()
                 });

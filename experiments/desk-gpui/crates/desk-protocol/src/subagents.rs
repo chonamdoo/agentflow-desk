@@ -362,7 +362,12 @@ impl SubagentParentProjection {
                 clamp_child_autonomy(parent_autonomy, SubagentAutonomyLevel::ReadOnly);
             let parent_turn_ended = turn_status_by_id
                 .get(rec.turn_id.as_str())
-                .is_some_and(|st| *st != TurnStatus::Running);
+                .is_some_and(|st| {
+                    matches!(
+                        st,
+                        TurnStatus::Completed | TurnStatus::Failed | TurnStatus::Interrupted
+                    )
+                });
             let unconfirmed = sub.unconfirmed == Some(true)
                 || (sub.status == ItemStatus::InProgress && parent_turn_ended);
 
@@ -1517,5 +1522,32 @@ mod tests {
         );
         assert!(ended_proj.child("thr-1").unwrap().unconfirmed);
         assert!(!ended_proj.child("thr-2").unwrap().unconfirmed);
+
+        for non_terminal in [TurnStatus::Queued, TurnStatus::Unknown] {
+            let non_terminal_snap = SessionSnapshot {
+                turns: vec![crate::transcript::Turn {
+                    id: "turn-1".to_string(),
+                    thread_id: "thr-root".to_string(),
+                    session_id: "sess-dup".to_string(),
+                    status: non_terminal,
+                    started_at: String::new(),
+                    row_id: None,
+                    completed_at: None,
+                    error: None,
+                    fork_point: None,
+                    kind: None,
+                }],
+                ..ended_turn_snap.clone()
+            };
+            let non_terminal_proj = SubagentParentProjection::from_snapshot(
+                &non_terminal_snap,
+                LiveStreamSupport::Supported,
+                SubagentAutonomyLevel::Supervised,
+            );
+            assert!(
+                !non_terminal_proj.child("thr-1").unwrap().unconfirmed,
+                "{non_terminal:?} must not mark in-progress subagent unconfirmed"
+            );
+        }
     }
 }

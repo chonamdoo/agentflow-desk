@@ -543,37 +543,31 @@ fn looks_like_spaced_path_continuation(rest_after_space: &str, sep: char, cur_se
         return false;
     }
     let mut prev = ' ';
-    let mut saw_sep = false;
+    let mut span_end = rest_after_space.len();
     for (idx, ch) in rest_after_space.char_indices() {
         if is_path_hard_delim(ch) || ch == ':' {
+            span_end = idx;
             break;
         }
         if prev == ' ' && starts_with_any_path_root(&rest_after_space[idx..], Some(' ')).is_some() {
+            span_end = idx;
             break;
         }
         if prev == ' ' && (ch == '/' || ch == '\\') {
+            span_end = idx;
             break;
         }
         if ch == sep {
-            saw_sep = true;
-            break;
+            return true;
         }
         prev = ch;
-    }
-    if saw_sep {
-        return true;
     }
     if segment_has_file_ext(cur_seg) {
         return false;
     }
-    let next_tok_end = rest_after_space
-        .find(|c: char| c.is_whitespace() || is_path_hard_delim(c) || c == ':')
-        .unwrap_or(rest_after_space.len());
-    let next_tok = &rest_after_space[..next_tok_end];
-    !next_tok.is_empty()
-        && next_tok.is_ascii()
-        && segment_has_file_ext(next_tok)
-        && !next_tok.contains('@')
+    let span = &rest_after_space[..span_end];
+    span.split_whitespace()
+        .any(|tok| !tok.is_empty() && !tok.contains('@') && segment_has_file_ext(tok))
 }
 
 fn consume_local_path_end(text: &str, start: usize, root_len: usize, sep: char) -> usize {
@@ -2673,7 +2667,7 @@ pub fn render_pm_work_task_decision_card(
                 let on_pick = Arc::clone(&callbacks.on_respond);
                 opts = opts.child(action_button(
                     SharedString::from(format!("pm-task-opt-{}", opt.id)),
-                    opt.title.clone(),
+                    sanitize_pm_display_text(&opt.title),
                     false,
                     opt_enabled,
                     palette,
@@ -3963,6 +3957,18 @@ mod tests {
 
         assert_eq!(
             sanitize_pm_display_text("파일 /Users/alice/My Project/src/main.rs 확인"),
+            "파일 [경로 숨김] 확인"
+        );
+        assert_eq!(
+            sanitize_pm_display_text("파일 \"/Users/alice/계약 기밀자료.pdf\" 확인"),
+            "파일 \"[경로 숨김]\" 확인"
+        );
+        assert_eq!(
+            sanitize_pm_display_text("파일 \"/Users/alice/May Payroll Report.pdf\" 확인"),
+            "파일 \"[경로 숨김]\" 확인"
+        );
+        assert_eq!(
+            sanitize_pm_display_text("파일 /Users/alice/May Payroll Report.pdf 확인"),
             "파일 [경로 숨김] 확인"
         );
         assert_eq!(

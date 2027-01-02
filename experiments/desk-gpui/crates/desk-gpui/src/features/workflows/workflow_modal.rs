@@ -93,6 +93,7 @@ pub struct WorkflowModalState {
     pub skill_ids: Vec<String>,
     pub available_skills: Vec<BotSkillItem>,
     pub skills_loaded: bool,
+    pub skills_load_failed: bool,
     pub steps: Vec<Value>,
     pub selected_step_idx: usize,
     pub host_mode: HostMode,
@@ -123,6 +124,7 @@ impl Default for WorkflowModalState {
             skill_ids: Vec::new(),
             available_skills: Vec::new(),
             skills_loaded: false,
+            skills_load_failed: false,
             steps,
             selected_step_idx: 0,
             host_mode: HostMode::Normal,
@@ -327,6 +329,7 @@ impl WorkflowModalState {
     pub fn set_available_skills(&mut self, skills: Vec<BotSkillItem>) {
         self.available_skills = skills;
         self.skills_loaded = true;
+        self.skills_load_failed = false;
     }
 
     pub fn set_available_skills_state(&mut self, skills: Option<Vec<BotSkillItem>>) {
@@ -334,12 +337,20 @@ impl WorkflowModalState {
             Some(list) => {
                 self.available_skills = list;
                 self.skills_loaded = true;
+                self.skills_load_failed = false;
             }
             None => {
                 self.available_skills.clear();
                 self.skills_loaded = false;
+                self.skills_load_failed = false;
             }
         }
+    }
+
+    pub fn set_available_skills_failed(&mut self) {
+        self.available_skills.clear();
+        self.skills_loaded = false;
+        self.skills_load_failed = true;
     }
 
     pub fn is_skill_withdrawn(&self, skill_id: &str) -> Option<&BotSkillWithdrawn> {
@@ -1182,10 +1193,16 @@ impl Render for WorkflowModal {
                 div()
                     .id("wf-skills-loading-notice")
                     .text_size(px(type_scale::XS3))
-                    .text_color(rgb(palette.fg3))
-                    .child(
-                        "봇 스킬 목록을 불러오는 중이에요. 확인 전에는 새 스킬을 연결할 수 없어요.",
-                    ),
+                    .text_color(if self.state.skills_load_failed {
+                        rgb(palette.failed)
+                    } else {
+                        rgb(palette.fg3)
+                    })
+                    .child(if self.state.skills_load_failed {
+                        "봇 스킬 목록을 불러오지 못해 새 스킬을 연결할 수 없어요."
+                    } else {
+                        "봇 스킬 목록을 불러오는 중이에요. 확인 전에는 새 스킬을 연결할 수 없어요."
+                    }),
             );
         }
         for (ix, notice) in withdrawn_notices.into_iter().enumerate() {
@@ -1946,6 +1963,10 @@ mod tests {
         assert!(!state.can_toggle_skill("skill-new"));
         state.toggle_skill("skill-new");
         assert!(!state.skill_ids.contains(&"skill-new".to_string()));
+        state.set_available_skills_failed();
+        assert!(state.skills_load_failed);
+        assert!(!state.skills_loaded);
+        assert!(!state.can_toggle_skill("skill-new"));
         state.skill_ids.push("skill-unverified".to_string());
         assert!(state.build_payload().is_err());
         state.skill_ids.retain(|s| s != "skill-unverified");

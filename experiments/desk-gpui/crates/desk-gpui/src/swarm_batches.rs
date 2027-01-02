@@ -230,6 +230,7 @@ pub struct SwarmBatchesState {
     batches: Vec<SwarmBatchDetail>,
     selected_batch_id: Option<String>,
     selected_retry_refs_by_key: HashMap<String, BTreeSet<String>>,
+    pm_override_retry_refs_by_key: HashMap<String, BTreeSet<String>>,
     in_flight_batches: BTreeSet<String>,
     loading: bool,
     unsupported_server: bool,
@@ -598,6 +599,7 @@ impl SwarmBatchesState {
         self.batches.clear();
         self.selected_batch_id = None;
         self.selected_retry_refs_by_key.clear();
+        self.pm_override_retry_refs_by_key.clear();
         self.in_flight_batches.clear();
         self.loading = false;
         self.unsupported_server = false;
@@ -748,9 +750,20 @@ impl SwarmBatchesState {
             return false;
         }
         let key = batch_selection_key(&project_id, batch_id);
-        let set = self.selected_retry_refs_by_key.entry(key).or_default();
+        let set = self
+            .selected_retry_refs_by_key
+            .entry(key.clone())
+            .or_default();
         if !set.remove(trimmed_ref) {
             set.insert(trimmed_ref.to_string());
+            if retryable_override == Some(true) {
+                self.pm_override_retry_refs_by_key
+                    .entry(key)
+                    .or_default()
+                    .insert(trimmed_ref.to_string());
+            }
+        } else if let Some(overrides) = self.pm_override_retry_refs_by_key.get_mut(&key) {
+            overrides.remove(trimmed_ref);
         }
         true
     }
@@ -917,6 +930,7 @@ impl SwarmBatchesState {
                         .retain(|existing| existing.batch_id != batch_id);
                     let key = batch_selection_key(project_id, batch_id);
                     self.selected_retry_refs_by_key.remove(&key);
+                    self.pm_override_retry_refs_by_key.remove(&key);
                     self.ensure_valid_selected_batch();
                     self.set_plain_action_notice(
                         "요청한 작업 묶음을 찾을 수 없어요. 최신 목록을 확인해 주세요.".to_string(),
@@ -1445,18 +1459,70 @@ impl SwarmBatchesState {
     fn prune_retry_selections(&mut self, project_id: &str) {
         for batch in &self.batches {
             let key = batch_selection_key(project_id, &batch.batch_id);
+            let pm_overrides = self.pm_override_retry_refs_by_key.get(&key);
             if let Some(selected) = self.selected_retry_refs_by_key.get_mut(&key) {
-                if !allows_batch_retry(batch.state) {
-                    selected.clear();
-                    continue;
-                }
+                let raw_allowed = allows_batch_retry(batch.state);
+                let allow_pm_override = batch.state != SwarmBatchState::Proposed;
                 let eligible: BTreeSet<&str> = batch
                     .slices
                     .iter()
-                    .filter(|s| s.is_retry_eligible())
+                    .filter(|s| {
+                        let trimmed = s.slice_ref.trim();
+                        (raw_allowed && s.is_retry_eligible())
+                            || (allow_pm_override
+                                && s.status != SwarmBatchSliceStatus::Running
+                                && pm_overrides.is_some_and(|set| set.contains(trimmed)))
+                    })
                     .map(|s| s.slice_ref.trim())
                     .collect();
                 selected.retain(|r| eligible.contains(r.as_str()));
+                if let Some(overrides) = self.pm_override_retry_refs_by_key.get_mut(&key) {
+                    overrides.retain(|r| selected.contains(r));
+                }
+            }
+        }
+    }
+
+    pub fn prune_retry_selections_for_work_tasks(
+        &mut self,
+        project_id: &str,
+        tasks: Option<&[desk_protocol::WorkTaskItem]>,
+    ) {
+        let Some(tasks) = tasks else {
+            self.pm_override_retry_refs_by_key.clear();
+            self.prune_retry_selections(project_id);
+            return;
+        };
+        for batch in &self.batches {
+            let key = batch_selection_key(project_id, &batch.batch_id);
+            if let Some(selected) = self.selected_retry_refs_by_key.get_mut(&key) {
+                let eligible: BTreeSet<&str> = tasks
+                    .iter()
+                    .filter(|t| {
+                        t.batch_id == batch.batch_id
+                            && matches!(
+                                t.status.as_str(),
+                                "not_started"
+                                    | "waiting"
+                                    | "running"
+                                    | "needs_review"
+                                    | "paused"
+                                    | "failed"
+                                    | "done"
+                            )
+                            && t.can_resume
+                            && !matches!(
+                                t.effective_status(),
+                                desk_protocol::WorkTaskStatus::Done
+                                    | desk_protocol::WorkTaskStatus::Running
+                            )
+                    })
+                    .map(|t| t.slice_ref.trim())
+                    .collect();
+                selected.retain(|r| eligible.contains(r.as_str()));
+                if let Some(overrides) = self.pm_override_retry_refs_by_key.get_mut(&key) {
+                    overrides.retain(|r| selected.contains(r));
+                }
             }
         }
     }
@@ -1857,7 +1923,7 @@ pub fn reconcile_presentations_with_work_tasks(
                     slice.selected_for_retry =
                         slice.retryable && selected_set.contains(slice.slice_ref.trim());
                 }
-            } else if lock_all {
+            } else if lock_all || input.tasks.is_some() {
                 slice.retryable = false;
             }
             if !slice.retryable {
@@ -1876,6 +1942,10 @@ pub fn reconcile_presentations_with_work_tasks(
                 .slices
                 .iter()
                 .any(|s| s.badge.tone == StatusTone::Running);
+            let any_idle = batch
+                .slices
+                .iter()
+                .any(|s| s.badge.tone == StatusTone::Idle);
             let all_done = !batch.slices.is_empty()
                 && batch
                     .slices
@@ -1911,6 +1981,16 @@ pub fn reconcile_presentations_with_work_tasks(
                 batch.integration_ready = false;
                 batch.integration_label = "개별 작업 진행 중 · 통합 대기";
                 batch.integration_tone = StatusTone::Running;
+            } else if any_idle {
+                batch.title = "대기·일시정지 작업 있음";
+                batch.badge = SwarmBadgePresentation {
+                    glyph: "◌",
+                    label: "대기/보류",
+                    tone: StatusTone::Idle,
+                };
+                batch.integration_ready = false;
+                batch.integration_label = "대기·일시정지 조각 있음 · 통합 대기";
+                batch.integration_tone = StatusTone::Idle;
             } else if all_done && !batch.integration_ready {
                 batch.title = "개별 실행 완료 · 통합 미확정";
                 batch.badge = SwarmBadgePresentation {
@@ -4101,6 +4181,7 @@ mod tests {
         assert_ne!(g1, g2);
         assert_ne!(g2, g3);
         assert_ne!(g1, g3);
+        let retry_batch_for_poll = retry_batch.clone();
         assert!(state.apply_list_result(
             &p3,
             g3,
@@ -4219,7 +4300,28 @@ mod tests {
             }
         }
         assert!(state.toggle_retry_slice_ref_with_override("plan-shared", "s1", Some(true)));
+        let mut non_raw_retryable_batch = retry_batch_for_poll;
+        non_raw_retryable_batch.state = SwarmBatchState::Completed;
+        non_raw_retryable_batch.slices[0].status = SwarmBatchSliceStatus::Done;
+        non_raw_retryable_batch.slices[0].retryable = false;
+        let polled_list = SwarmBatchListResponse {
+            batches: vec![non_raw_retryable_batch.clone()],
+        };
+        assert!(state.apply_list_result(&p3, g3, e3 + 1, Ok(polled_list)));
+        assert!(state.apply_detail_result(
+            &p3,
+            "plan-shared",
+            g3,
+            e3 + 2,
+            Ok(non_raw_retryable_batch)
+        ));
         let selected_map = state.active_selected_retry_refs_by_batch();
+        assert!(
+            selected_map
+                .get("plan-shared")
+                .is_some_and(|set| set.contains("s1")),
+            "PM-overridden needs_review+no_result selection must survive list/detail polling"
+        );
         let mut selected_copy = presentations.clone();
         let no_result_tasks = vec![mk_task("needs_review", Some("no_result"), true)];
         reconcile_presentations_with_work_tasks(
@@ -4235,6 +4337,49 @@ mod tests {
         );
         assert_eq!(selected_copy[0].selected_retry_refs, vec!["s1".to_string()]);
         assert_eq!(selected_copy[0].bulk_retry_refs, vec!["s1".to_string()]);
+
+        let done_tasks = vec![mk_task("done", None, false)];
+        state.prune_retry_selections_for_work_tasks(&p3, Some(&done_tasks));
+        assert!(state.active_selected_retry_refs_by_batch().is_empty());
+
+        let mut unmatched_copy = presentations.clone();
+        let empty_tasks: Vec<desk_protocol::WorkTaskItem> = Vec::new();
+        reconcile_presentations_with_work_tasks(
+            &mut unmatched_copy,
+            WorkTasksReconcileInput {
+                tasks: Some(&empty_tasks),
+                can_mutate: true,
+                has_error: false,
+                busy: false,
+                lang: NaraDisplayLang::Ko,
+                selected_retry_refs_by_batch: None,
+            },
+        );
+        assert!(!unmatched_copy[0].slices[0].retryable);
+        assert!(unmatched_copy[0].bulk_retry_refs.is_empty());
+
+        let mut idle_copy = presentations.clone();
+        idle_copy[0].integration_ready = true;
+        idle_copy[0].badge = SwarmBadgePresentation {
+            glyph: "✓",
+            label: "통합 가능",
+            tone: StatusTone::Done,
+        };
+        let paused_tasks = vec![mk_task("paused", None, true)];
+        reconcile_presentations_with_work_tasks(
+            &mut idle_copy,
+            WorkTasksReconcileInput {
+                tasks: Some(&paused_tasks),
+                can_mutate: true,
+                has_error: false,
+                busy: false,
+                lang: NaraDisplayLang::Ko,
+                selected_retry_refs_by_batch: None,
+            },
+        );
+        assert!(!idle_copy[0].integration_ready);
+        assert_eq!(idle_copy[0].badge.tone, StatusTone::Idle);
+        assert_eq!(idle_copy[0].badge.label, "대기/보류");
 
         reconcile_presentations_with_work_tasks(
             &mut presentations,
