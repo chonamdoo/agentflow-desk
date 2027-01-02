@@ -2005,6 +2005,7 @@ pub fn read_sessions_settings(settings: &Value) -> SessionsSettingsData {
 pub const LIMIT_RESUME_INSTALL_ORIGIN_KEY: &str = "sessions_limit_resume_install_origin_v1";
 pub const LIMIT_RESUME_INSTALL_ORIGIN_NEW: &str = "new_install";
 pub const LIMIT_RESUME_INSTALL_ORIGIN_EXISTING: &str = "existing_install";
+pub const LIMIT_RESUME_INSTALL_ORIGIN_OWNER_CONFIRMED: &str = "owner_confirmed";
 pub const LIMIT_RESUME_SETTINGS_GENERATION_KEY: &str =
     "sessions_limit_resume_settings_generation_v1";
 pub const LIMIT_RESUME_ROLLBACK_RECORD_KEY: &str = "sessions_limit_resume_rollback_v1";
@@ -2051,6 +2052,7 @@ impl LimitResumeMode {
 pub enum LimitResumeInstallOrigin {
     VerifiedNewInstall,
     VerifiedExistingInstall,
+    OwnerConfirmed,
     Unknown,
 }
 
@@ -2059,6 +2061,7 @@ impl LimitResumeInstallOrigin {
         match raw {
             LIMIT_RESUME_INSTALL_ORIGIN_NEW => Self::VerifiedNewInstall,
             LIMIT_RESUME_INSTALL_ORIGIN_EXISTING => Self::VerifiedExistingInstall,
+            LIMIT_RESUME_INSTALL_ORIGIN_OWNER_CONFIRMED => Self::OwnerConfirmed,
             _ => Self::Unknown,
         }
     }
@@ -2067,8 +2070,81 @@ impl LimitResumeInstallOrigin {
         match self {
             Self::VerifiedNewInstall => Some(LIMIT_RESUME_INSTALL_ORIGIN_NEW),
             Self::VerifiedExistingInstall => Some(LIMIT_RESUME_INSTALL_ORIGIN_EXISTING),
+            Self::OwnerConfirmed => Some(LIMIT_RESUME_INSTALL_ORIGIN_OWNER_CONFIRMED),
             Self::Unknown => None,
         }
+    }
+
+    pub const fn as_api_str(self) -> &'static str {
+        match self.as_flag_value() {
+            Some(value) => value,
+            None => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallOriginMarkerState {
+    Missing,
+    Corrupt,
+    Recorded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallOriginRollbackState {
+    None,
+    Active,
+    Invalid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallOriginRecoveryCounts {
+    pub sessions: u64,
+    pub pending_limit_resumes: u64,
+    pub pending_limit_notifications: u64,
+    pub enabled_automations: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallOriginRecoveryInspection {
+    pub origin: String,
+    pub marker_state: InstallOriginMarkerState,
+    pub rollback_state: InstallOriginRollbackState,
+    pub settings_readable: bool,
+    pub allowlist_key_absent: bool,
+    pub current_limit_resume_mode: Option<LimitResumeMode>,
+    pub effective_limit_resume_mode: Option<LimitResumeMode>,
+    pub settings_generation: u64,
+    pub counts: InstallOriginRecoveryCounts,
+    pub can_confirm: bool,
+    pub blocked_code: Option<String>,
+    pub blocked_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallOriginRecoveryReport {
+    pub ok: bool,
+    pub previous_marker_state: InstallOriginMarkerState,
+    pub origin: String,
+    pub previous_limit_resume_mode: Option<LimitResumeMode>,
+    pub saved_limit_resume_mode: LimitResumeMode,
+    pub seeded_allowlist: bool,
+    pub closed_resumes: usize,
+    pub closed_notifications: usize,
+    pub settings_generation: u64,
+    pub counts: InstallOriginRecoveryCounts,
+}
+
+pub fn providers_allowlist_key_is_absent(settings: &Value) -> bool {
+    match settings.get("providers") {
+        None => true,
+        Some(Value::Object(providers)) => !providers.contains_key("allowlist"),
+        Some(_) => false,
     }
 }
 
@@ -2315,6 +2391,7 @@ pub fn resolve_sessions_limit_policy(
                 LimitResumeMode::Manual
             }
         }
+        LimitResumeInstallOrigin::OwnerConfirmed => LimitResumeMode::Manual,
         LimitResumeInstallOrigin::Unknown => {
             return EffectiveSessionsLimitPolicy::Withheld(
                 LimitResumePolicyBlockReason::InstallOriginUnknown,
@@ -2483,10 +2560,17 @@ pub fn ensure_limit_resume_policy_for_initial_seed(
         });
     }
     validate_persisted_sessions_section(settings)?;
-    if origin == LimitResumeInstallOrigin::VerifiedNewInstall
-        && read_persisted_limit_resume_mode(settings).is_none()
-    {
-        pin_sessions_limit_resume_mode(settings, LimitResumeMode::Notify);
+    if read_persisted_limit_resume_mode(settings).is_none() {
+        match origin {
+            LimitResumeInstallOrigin::VerifiedNewInstall => {
+                pin_sessions_limit_resume_mode(settings, LimitResumeMode::Notify);
+            }
+            LimitResumeInstallOrigin::OwnerConfirmed => {
+                pin_sessions_limit_resume_mode(settings, LimitResumeMode::Manual);
+            }
+            LimitResumeInstallOrigin::VerifiedExistingInstall
+            | LimitResumeInstallOrigin::Unknown => {}
+        }
     }
     Ok(())
 }

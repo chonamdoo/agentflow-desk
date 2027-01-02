@@ -4884,7 +4884,10 @@ pub async fn handle(
                                 ),
                             ) =>
                         {
-                            Err(crate::policy_shadow::stop_deny_db_error(
+                            Err(crate::policy_shadow::stop_deny_db_error_for_account(
+                                db,
+                                target.provider,
+                                target.account_id,
                                 af_policy::PolicyDenyReason::ModelNotAllowed,
                             ))
                         }

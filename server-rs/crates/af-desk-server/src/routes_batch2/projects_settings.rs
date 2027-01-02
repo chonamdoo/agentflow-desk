@@ -637,6 +637,121 @@ pub async fn handle(
         return Some(resp);
     }
 
+    if path == "/settings/install-origin/recovery"
+        && (*method == Method::GET || *method == Method::POST)
+    {
+        if !crate::http_primitives::is_owner_approval_actor(ctx.actor) {
+            let mut resp = json_error_opts(
+                StatusCode::FORBIDDEN,
+                "owner_required",
+                "Only the Nara owner can inspect or confirm installation origin recovery.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+            resp.headers_mut().insert(
+                http::header::CACHE_CONTROL,
+                http::HeaderValue::from_static("no-store"),
+            );
+            return Some(resp);
+        }
+        let data_dir = ctx.data_dir.to_path_buf();
+        if *method == Method::GET {
+            let res = run_db(ctx.db, move |db| {
+                db.inspect_install_origin_recovery(&data_dir)
+            })
+            .await;
+            let mut resp = match res {
+                Ok(inspection) => {
+                    json_response_opts(StatusCode::OK, &inspection, ctx.csp_host, ctx.skip_csp)
+                }
+                Err(err) => db_error_response(err, &b1),
+            };
+            resp.headers_mut().insert(
+                http::header::CACHE_CONTROL,
+                http::HeaderValue::from_static("no-store"),
+            );
+            return Some(resp);
+        }
+        let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let Some(body_obj) = body.as_object() else {
+            return Some(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Expected a JSON object.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        };
+        if body_obj.get("confirm").and_then(Value::as_bool) != Some(true) {
+            let mut resp = json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "confirmation_required",
+                "Pass {\"confirm\": true} to confirm installation origin recovery.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+            resp.headers_mut().insert(
+                http::header::CACHE_CONTROL,
+                http::HeaderValue::from_static("no-store"),
+            );
+            return Some(resp);
+        }
+        let expected_generation = match body_obj.get("expectedGeneration") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(n)) => match n.as_u64() {
+                Some(generation) => Some(generation),
+                None => {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "expectedGeneration must be a non-negative integer.",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+            },
+            Some(_) => {
+                return Some(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "expectedGeneration must be a non-negative integer.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+        };
+        let limit_resume_policy_lock = ctx
+            .server_state
+            .as_ref()
+            .map(|srv| std::sync::Arc::clone(&srv.batch3_state.env.limit_resume_policy_lock))
+            .or_else(|| ctx.state.limit_resume_policy_lock());
+        let _limit_resume_policy_guard = match limit_resume_policy_lock.as_ref() {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        let res = run_db(ctx.db, move |db| {
+            db.confirm_install_origin_recovery(&data_dir, expected_generation)
+        })
+        .await;
+        let mut resp = match res {
+            Ok(report) => {
+                if let Some(ref srv) = ctx.server_state {
+                    crate::event_hub::sync_db_events_and_notify(ctx.db, &srv.batch4_state).await;
+                }
+                json_response_opts(StatusCode::OK, &report, ctx.csp_host, ctx.skip_csp)
+            }
+            Err(err) => db_error_response(err, &b1),
+        };
+        resp.headers_mut().insert(
+            http::header::CACHE_CONTROL,
+            http::HeaderValue::from_static("no-store"),
+        );
+        return Some(resp);
+    }
+
     if path == "/settings" && *method == Method::PATCH {
         let body = match parse_json_body(ctx.body, ctx) {
             Ok(v) => v,

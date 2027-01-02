@@ -705,20 +705,191 @@ pub fn ensure_limit_resume_install_origin_on_conn(
     })
 }
 
-pub fn read_limit_resume_install_origin_on_conn(
+pub fn read_raw_limit_resume_install_origin_on_conn(
     conn: &Connection,
-) -> Result<crate::settings::LimitResumeInstallOrigin, DbError> {
-    let stored: Option<String> = conn
+) -> Result<Option<String>, DbError> {
+    Ok(conn
         .query_row(
             "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
             [crate::settings::LIMIT_RESUME_INSTALL_ORIGIN_KEY],
             |row| row.get(0),
         )
-        .optional()?;
+        .optional()?)
+}
+
+pub fn read_limit_resume_install_origin_on_conn(
+    conn: &Connection,
+) -> Result<crate::settings::LimitResumeInstallOrigin, DbError> {
+    let stored = read_raw_limit_resume_install_origin_on_conn(conn)?;
     Ok(stored
         .as_deref()
         .map(crate::settings::LimitResumeInstallOrigin::from_flag_value)
         .unwrap_or(crate::settings::LimitResumeInstallOrigin::Unknown))
+}
+
+pub fn read_install_origin_marker_state_on_conn(
+    conn: &Connection,
+) -> Result<
+    (
+        crate::settings::LimitResumeInstallOrigin,
+        crate::settings::InstallOriginMarkerState,
+    ),
+    DbError,
+> {
+    match read_raw_limit_resume_install_origin_on_conn(conn)? {
+        None => Ok((
+            crate::settings::LimitResumeInstallOrigin::Unknown,
+            crate::settings::InstallOriginMarkerState::Missing,
+        )),
+        Some(raw) => {
+            let origin = crate::settings::LimitResumeInstallOrigin::from_flag_value(&raw);
+            let state = if origin == crate::settings::LimitResumeInstallOrigin::Unknown {
+                crate::settings::InstallOriginMarkerState::Corrupt
+            } else {
+                crate::settings::InstallOriginMarkerState::Recorded
+            };
+            Ok((origin, state))
+        }
+    }
+}
+
+fn count_table_rows_if_exists(conn: &Connection, table: &str, sql: &str) -> Result<u64, DbError> {
+    if !af_desk_db_core::has_table(conn, table)? {
+        return Ok(0);
+    }
+    let count: i64 = conn.query_row(sql, [], |row| row.get(0))?;
+    Ok(count.max(0) as u64)
+}
+
+pub fn read_install_origin_recovery_counts_on_conn(
+    conn: &Connection,
+) -> Result<crate::settings::InstallOriginRecoveryCounts, DbError> {
+    Ok(crate::settings::InstallOriginRecoveryCounts {
+        sessions: count_table_rows_if_exists(
+            conn,
+            "sessions",
+            "SELECT COUNT(*) FROM sessions WHERE deleted_at IS NULL",
+        )?,
+        pending_limit_resumes: count_table_rows_if_exists(
+            conn,
+            "session_limit_resumes",
+            "SELECT COUNT(*) FROM session_limit_resumes WHERE resume_at IS NOT NULL",
+        )?,
+        pending_limit_notifications: count_table_rows_if_exists(
+            conn,
+            "session_limit_notifications",
+            "SELECT COUNT(*) FROM session_limit_notifications WHERE notify_at IS NOT NULL",
+        )?,
+        enabled_automations: count_table_rows_if_exists(
+            conn,
+            "automations",
+            "SELECT COUNT(*) FROM automations WHERE enabled = 1",
+        )?,
+    })
+}
+
+pub fn read_raw_settings_object_if_exists(data_dir: &Path) -> Result<Option<Value>, DbError> {
+    let Some(bytes) = read_raw_settings_file_optional(data_dir)? else {
+        return Ok(None);
+    };
+    let parsed: Value = serde_json::from_slice(&bytes)?;
+    if !parsed.is_object() {
+        return Err(DbError::InvalidInput {
+            code: "invalid_settings_patch",
+            message: "Persisted settings.json must be an object".into(),
+        });
+    }
+    if parsed.get("providers").is_some_and(|p| !p.is_object()) {
+        return Err(DbError::InvalidInput {
+            code: "invalid_settings_patch",
+            message: "Persisted settings.providers must be an object".into(),
+        });
+    }
+    Ok(Some(parsed))
+}
+
+pub fn inspect_install_origin_recovery_on_conn(
+    conn: &Connection,
+    data_dir: &Path,
+) -> Result<crate::settings::InstallOriginRecoveryInspection, DbError> {
+    let (origin, marker_state) = read_install_origin_marker_state_on_conn(conn)?;
+    let rollback_state = match read_legacy_server_rollback_record_on_conn(conn) {
+        Ok(Some(record)) if record.active => crate::settings::InstallOriginRollbackState::Active,
+        Ok(_) => crate::settings::InstallOriginRollbackState::None,
+        Err(_) => crate::settings::InstallOriginRollbackState::Invalid,
+    };
+    let settings_generation = read_limit_resume_settings_generation_on_conn(conn)?;
+    let counts = read_install_origin_recovery_counts_on_conn(conn)?;
+    let validated = try_read_persisted_settings_json_on_conn(conn, data_dir);
+    let raw_disk = read_raw_settings_object_if_exists(data_dir);
+    let (
+        settings_readable,
+        allowlist_key_absent,
+        current_limit_resume_mode,
+        effective_limit_resume_mode,
+    ) = match (validated, raw_disk) {
+        (Ok(persisted), Ok(raw_opt)) => {
+            let allowlist_absent = raw_opt
+                .as_ref()
+                .map_or(true, crate::settings::providers_allowlist_key_is_absent);
+            let current_mode = raw_opt
+                .as_ref()
+                .and_then(crate::settings::read_persisted_limit_resume_mode);
+            let effective_mode = if origin == crate::settings::LimitResumeInstallOrigin::Unknown
+                || rollback_state != crate::settings::InstallOriginRollbackState::None
+            {
+                None
+            } else {
+                crate::settings::resolve_sessions_limit_policy(&persisted, origin)
+                    .limit_resume_mode()
+            };
+            (true, allowlist_absent, current_mode, effective_mode)
+        }
+        _ => (false, false, None, None),
+    };
+    let (can_confirm, blocked_code, blocked_reason) = if origin
+        != crate::settings::LimitResumeInstallOrigin::Unknown
+    {
+        (
+            false,
+            Some("install_origin_already_confirmed".to_string()),
+            Some("Installation origin is already confirmed and cannot be overwritten.".to_string()),
+        )
+    } else if rollback_state != crate::settings::InstallOriginRollbackState::None {
+        (
+            false,
+            Some("rollback_reconciliation_required".to_string()),
+            Some(
+                "Cannot confirm installation origin while legacy server rollback metadata is active or invalid."
+                    .to_string(),
+            ),
+        )
+    } else if !settings_readable {
+        (
+            false,
+            Some("settings_unreadable".to_string()),
+            Some(
+                "Cannot confirm installation origin while settings.json cannot be parsed or validated."
+                    .to_string(),
+            ),
+        )
+    } else {
+        (true, None, None)
+    };
+    Ok(crate::settings::InstallOriginRecoveryInspection {
+        origin: origin.as_api_str().to_string(),
+        marker_state,
+        rollback_state,
+        settings_readable,
+        allowlist_key_absent,
+        current_limit_resume_mode,
+        effective_limit_resume_mode,
+        settings_generation,
+        counts,
+        can_confirm,
+        blocked_code,
+        blocked_reason,
+    })
 }
 
 pub fn read_limit_resume_settings_generation_on_conn(conn: &Connection) -> Result<u64, DbError> {

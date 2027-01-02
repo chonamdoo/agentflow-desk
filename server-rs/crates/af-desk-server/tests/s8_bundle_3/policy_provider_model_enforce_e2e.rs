@@ -4225,3 +4225,633 @@ async fn boot_re_enrolls_cached_live_models_when_auto_managed() {
     drop(fx2);
     drop(fx1);
 }
+
+async fn start_recovery_server(
+    root: &Path,
+    tag: &str,
+    invoke_log: PathBuf,
+    cli: &Path,
+) -> ProviderPolicyFx {
+    let data = root.join("data");
+    let lock = root.join("lock");
+    let repo = root.join("repo");
+    let home = root.join("home");
+    let discovery_bin = root.join("discovery-bin");
+    for dir in [&data, &lock, &repo, &home, &discovery_bin] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+    if !repo.join(".git").exists() {
+        fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
+        fs::write(repo.join("README.md"), "# 4973\n").expect("write readme");
+    }
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".into(),
+        token: TOKEN.into(),
+        allowed_origins: vec![],
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock,
+        data_dir: Some(data),
+        web_dir: None,
+        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+        version: tag.into(),
+        instance_id: tag.into(),
+        attach_port: None,
+        headless_host: false,
+        enable_ssh_attach: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server_with_isolated_discovery(cfg, home, discovery_bin, true)
+        .await
+        .expect("spawn server");
+    srv.set_test_provider_bin(Some(cli.to_path_buf()));
+    ProviderPolicyFx {
+        srv: Some(srv),
+        root: root.to_path_buf(),
+        repo,
+        invoke_log,
+    }
+}
+
+fn recovery_cli_script(root: &Path) -> (PathBuf, PathBuf) {
+    fs::create_dir_all(root).expect("mkdir root");
+    let invoke_log = root.join("invocations.log");
+    let cli = root.join("fake-provider.sh");
+    let script = r#"#!/bin/sh
+printf '%s\n' "$*" >> "__LOG__"
+echo '{"type":"thread.started","thread_id":"t-4973"}'
+echo '{"type":"item.completed","item":{"id":"m-1","type":"agent_message","text":"recovered-ok"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+"#;
+    write_executable(
+        &cli,
+        &script.replace("__LOG__", &invoke_log.display().to_string()),
+    );
+    (cli, invoke_log)
+}
+
+#[tokio::test]
+async fn install_origin_unknown_surfaces_recovery_blocks_auto_exec_and_recovers_atomically() {
+    assert!(!af_desk_db::write_sessions::is_retryable_failure_code(
+        "install_origin_unknown"
+    ));
+
+    let zero_root = std::env::temp_dir().join(format!("af-4973-zero-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(zero_root.join("data")).expect("mkdir zero data");
+    fs::write(zero_root.join("data/agentflow.db"), b"").expect("write 0-byte db");
+    let (zero_cli, zero_log) = recovery_cli_script(&zero_root);
+    let mut zero_fx = start_recovery_server(&zero_root, "4973-zero", zero_log, &zero_cli).await;
+    assert_eq!(
+        zero_fx
+            .db()
+            .read_limit_resume_install_origin()
+            .expect("read zero origin"),
+        af_desk_db::settings::LimitResumeInstallOrigin::Unknown
+    );
+    assert!(
+        !zero_root.join("data/settings.json").exists(),
+        "0-byte Unknown DB must not create settings.json"
+    );
+    let (st, zero_eval) = zero_fx
+        .req(
+            Method::POST,
+            "/api/policy/evaluate",
+            Some(json!({ "provider": "codex", "surface": "session" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{zero_eval}");
+    assert_eq!(zero_eval["allowed"], false, "{zero_eval}");
+    assert_eq!(zero_eval["code"], "install_origin_unknown", "{zero_eval}");
+    assert!(
+        zero_eval["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("confirm-install-origin")),
+        "{zero_eval}"
+    );
+    let (st, zero_snap) = zero_fx.req(Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK, "{zero_snap}");
+    assert_eq!(
+        zero_snap["executionMatrix"]["codex"]["session"]["code"], "install_origin_unknown",
+        "{zero_snap}"
+    );
+    assert!(
+        !zero_root.join("data/settings.json").exists(),
+        "policy evaluate and snapshot must not create settings.json"
+    );
+    let (st, zero_create) = zero_fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "codex",
+                "cwd": zero_fx.repo.display().to_string(),
+                "text": "blocked"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{zero_create}");
+    assert_eq!(
+        zero_create["error"]["code"], "install_origin_unknown",
+        "{zero_create}"
+    );
+    let (st, zero_inspect) = zero_fx
+        .req(Method::GET, "/api/settings/install-origin/recovery", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{zero_inspect}");
+    assert_eq!(zero_inspect["markerState"], "missing", "{zero_inspect}");
+    assert_eq!(zero_inspect["canConfirm"], true, "{zero_inspect}");
+    zero_fx.srv.take().expect("shutdown zero").shutdown().await;
+    drop(zero_fx);
+
+    let root = std::env::temp_dir().join(format!("af-4973-main-{}", uuid::Uuid::new_v4()));
+    let (cli, invoke_log) = recovery_cli_script(&root);
+    let mut fx = start_recovery_server(&root, "4973-main", invoke_log.clone(), &cli).await;
+    let project_path = fx.repo.display().to_string();
+    let (st, proj_res) = fx
+        .req(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "source": { "type": "local", "path": project_path } })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {proj_res}");
+    let (st, auto_res) = fx
+        .req(
+            Method::POST,
+            "/api/automations",
+            Some(json!({
+                "name": "enabled-auto",
+                "enabled": true,
+                "source": "custom",
+                "trigger": { "type": "manual" },
+                "action": { "type": "agent", "provider": "codex", "prompt": "hi" },
+                "target": { "kind": "project", "projectId": proj_res["project"]["id"] },
+                "guards": {}
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{auto_res}");
+    let (st, sess_ok) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "codex",
+                "cwd": project_path
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess_ok}");
+    let session_id = sess_ok["session"]["id"].as_str().expect("sid").to_string();
+    let (st, sess_notif_ok) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "codex",
+                "cwd": project_path
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess_notif_ok}");
+    let notif_session_id = sess_notif_ok["session"]["id"]
+        .as_str()
+        .expect("notif sid")
+        .to_string();
+    let (st, sess_restart_ok) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "codex",
+                "cwd": project_path
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess_restart_ok}");
+    let restart_session_id = sess_restart_ok["session"]["id"]
+        .as_str()
+        .expect("restart sid")
+        .to_string();
+
+    fx.srv.take().expect("shutdown prep").shutdown().await;
+
+    let settings_no_allowlist = json!({
+        "version": 1,
+        "locale": "en",
+        "sessions": {
+            "autoRetry": true,
+            "limitResumeMode": "auto_resume"
+        }
+    });
+    let settings_path = root.join("data/settings.json");
+    let raw_before = serde_json::to_string_pretty(&settings_no_allowlist).expect("encode");
+    fs::write(&settings_path, &raw_before).expect("write settings without allowlist");
+
+    let db = DeskDb::open(
+        &root.join("data/agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open db");
+    let past_iso = (chrono::Utc::now() - chrono::Duration::seconds(10)).to_rfc3339();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE desk_flags SET value = 'corrupted_origin_value' WHERE key = ?1",
+            [af_desk_db::settings::LIMIT_RESUME_INSTALL_ORIGIN_KEY],
+        )?;
+        conn.execute(
+            "INSERT INTO session_limit_resumes
+             (session_id, failed_turn_id, resume_at, reason, estop_epoch, provider, provenance, revision, single_exec_grant)
+             VALUES (?1, 't-res', ?2, NULL, 0, 'codex', '', 'rev-res', 1)",
+            [&session_id, &past_iso],
+        )?;
+        conn.execute(
+            "INSERT INTO session_limit_notifications
+             (session_id, failed_turn_id, notify_at, notified_at, reason, estop_epoch, provider, provenance, revision, single_notify_grant)
+             VALUES (?1, 't-notif', ?2, NULL, NULL, 0, 'codex', '', 'rev-notif', 0)",
+            [&notif_session_id, &past_iso],
+        )?;
+        conn.execute(
+            "INSERT INTO session_restart_continues
+             (session_id, cut_turn_id, state, starts, provider, estop_epoch, created_at)
+             VALUES (?1, 't-cut', 'pending', 0, 'codex', 0, ?2)",
+            [&restart_session_id, &past_iso],
+        )?;
+        Ok(())
+    })
+    .expect("corrupt marker and seed pending rows");
+    db.close().expect("close db");
+    drop(db);
+
+    let mut fx = start_recovery_server(&root, "4973-unknown", invoke_log.clone(), &cli).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(
+        fs::read_to_string(&settings_path).expect("settings unchanged"),
+        raw_before,
+        "Unknown state must not overwrite settings.json"
+    );
+    assert!(
+        fx.invocation_lines().is_empty(),
+        "Unknown state must not auto-execute restart_continue or limit_resume"
+    );
+    let restart_state: String = fx
+        .db()
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT state FROM session_restart_continues WHERE session_id = ?1",
+                [&restart_session_id],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("read restart state");
+    assert_eq!(restart_state, "pending");
+
+    let (st, unauth_get) = fx
+        .req_with_token(
+            Method::GET,
+            "/api/settings/install-origin/recovery",
+            None,
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{unauth_get}");
+    let mobile_std = pair_mobile_token(&fx, "4973-mobile-std").await;
+    let (st, ro_pair) = fx
+        .req(
+            Method::POST,
+            "/api/network/mobile-pair",
+            Some(json!({ "allowLoopback": true, "scope": "mobile:readonly" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{ro_pair}");
+    let (st, ro_ex) = fx
+        .req_with_token(
+            Method::POST,
+            "/api/auth/pair/exchange",
+            Some(json!({
+                "code": ro_pair["code"],
+                "env": ro_pair["environmentId"],
+                "deviceId": "4973-mobile-ro",
+                "deviceName": "RO Mobile",
+                "platform": "ios"
+            })),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{ro_ex}");
+    let mobile_ro = ro_ex["sessionToken"]
+        .as_str()
+        .expect("ro token")
+        .to_string();
+    for tok in [&mobile_std, &mobile_ro] {
+        let (st, g) = fx
+            .req_with_token(
+                Method::GET,
+                "/api/settings/install-origin/recovery",
+                None,
+                tok,
+            )
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{g}");
+        let (st, p) = fx
+            .req_with_token(
+                Method::POST,
+                "/api/settings/install-origin/recovery",
+                Some(json!({ "confirm": true })),
+                tok,
+            )
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{p}");
+    }
+
+    let (st, turn_err) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{session_id}/messages"),
+            Some(json!({ "text": "try turn while unknown" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{turn_err}");
+    assert_eq!(
+        turn_err["error"]["code"], "install_origin_unknown",
+        "{turn_err}"
+    );
+
+    let (st, inspect) = fx
+        .req(Method::GET, "/api/settings/install-origin/recovery", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{inspect}");
+    assert_eq!(inspect["origin"], "unknown", "{inspect}");
+    assert_eq!(inspect["markerState"], "corrupt", "{inspect}");
+    assert_eq!(inspect["counts"]["sessions"], 3, "{inspect}");
+    assert_eq!(inspect["counts"]["pendingLimitResumes"], 1, "{inspect}");
+    assert_eq!(
+        inspect["counts"]["pendingLimitNotifications"], 1,
+        "{inspect}"
+    );
+    assert_eq!(inspect["counts"]["enabledAutomations"], 1, "{inspect}");
+    let generation = inspect["settingsGeneration"].as_u64().expect("gen");
+
+    let (st, bad_confirm) = fx
+        .req(
+            Method::POST,
+            "/api/settings/install-origin/recovery",
+            Some(json!({ "confirm": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_confirm}");
+
+    let (st, bad_gen) = fx
+        .req(
+            Method::POST,
+            "/api/settings/install-origin/recovery",
+            Some(json!({ "confirm": true, "expectedGeneration": generation + 99 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{bad_gen}");
+    assert_eq!(
+        bad_gen["error"]["code"], "settings_generation_conflict",
+        "{bad_gen}"
+    );
+
+    let (st, report) = fx
+        .req(
+            Method::POST,
+            "/api/settings/install-origin/recovery",
+            Some(json!({ "confirm": true, "expectedGeneration": generation })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{report}");
+    assert_eq!(report["origin"], "owner_confirmed", "{report}");
+    assert_eq!(report["previousMarkerState"], "corrupt", "{report}");
+    assert_eq!(report["savedLimitResumeMode"], "manual", "{report}");
+    assert_eq!(report["seededAllowlist"], true, "{report}");
+    assert_eq!(report["closedResumes"], 1, "{report}");
+    assert_eq!(report["closedNotifications"], 1, "{report}");
+    assert_eq!(
+        report["settingsGeneration"].as_u64().expect("next gen"),
+        generation + 1
+    );
+
+    let after_settings: Value =
+        serde_json::from_slice(&fs::read(&settings_path).expect("read settings")).expect("parse");
+    assert_eq!(after_settings["locale"], "en", "{after_settings}");
+    assert_eq!(
+        after_settings["sessions"]["limitResumeMode"], "manual",
+        "{after_settings}"
+    );
+    assert!(
+        after_settings["providers"]["allowlist"].is_array(),
+        "{after_settings}"
+    );
+
+    let (st, second) = fx
+        .req(
+            Method::POST,
+            "/api/settings/install-origin/recovery",
+            Some(json!({ "confirm": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{second}");
+    assert_eq!(
+        second["error"]["code"], "install_origin_already_confirmed",
+        "{second}"
+    );
+
+    let (res_reason, notif_reason): (Option<String>, Option<String>) = fx
+        .db()
+        .with_conn(|conn| {
+            let r = conn.query_row(
+                "SELECT reason FROM session_limit_resumes WHERE session_id = ?1",
+                [&session_id],
+                |row| row.get(0),
+            )?;
+            let n = conn.query_row(
+                "SELECT reason FROM session_limit_notifications WHERE session_id = ?1",
+                [&notif_session_id],
+                |row| row.get(0),
+            )?;
+            Ok((r, n))
+        })
+        .expect("read closed reasons");
+    assert_eq!(res_reason.as_deref(), Some("setting_off"));
+    assert_eq!(notif_reason.as_deref(), Some("setting_off"));
+
+    let (st, create_after) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "codex",
+                "cwd": project_path,
+                "text": "after recovery"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{create_after}");
+    fx.srv.take().expect("shutdown recovered").shutdown().await;
+
+    let mut fx_restarted = start_recovery_server(&root, "4973-restarted", invoke_log, &cli).await;
+    assert_eq!(
+        fx_restarted
+            .db()
+            .read_limit_resume_install_origin()
+            .expect("origin after restart"),
+        af_desk_db::settings::LimitResumeInstallOrigin::OwnerConfirmed
+    );
+    fx_restarted
+        .srv
+        .take()
+        .expect("shutdown restarted")
+        .shutdown()
+        .await;
+    drop(fx_restarted);
+
+    let empty_root = std::env::temp_dir().join(format!("af-4973-empty-{}", uuid::Uuid::new_v4()));
+    let (empty_cli, empty_log) = recovery_cli_script(&empty_root);
+    fs::create_dir_all(empty_root.join("data")).expect("mkdir empty data");
+    let empty_db = DeskDb::open(
+        &empty_root.join("data/agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open empty db");
+    empty_db
+        .with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM desk_flags WHERE key = ?1",
+                [af_desk_db::settings::LIMIT_RESUME_INSTALL_ORIGIN_KEY],
+            )?;
+            Ok(())
+        })
+        .expect("clear empty marker");
+    empty_db.close().expect("close empty db");
+    drop(empty_db);
+    fs::write(
+        empty_root.join("data/settings.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "providers": { "allowlist": [] },
+            "sessions": { "limitResumeMode": "notify" }
+        }))
+        .expect("encode empty"),
+    )
+    .expect("write empty allowlist");
+    let mut empty_fx =
+        start_recovery_server(&empty_root, "4973-empty", empty_log, &empty_cli).await;
+    assert_eq!(
+        empty_fx
+            .db()
+            .read_limit_resume_install_origin()
+            .expect("empty origin"),
+        af_desk_db::settings::LimitResumeInstallOrigin::Unknown
+    );
+    let (st, empty_eval) = empty_fx
+        .req(
+            Method::POST,
+            "/api/policy/evaluate",
+            Some(json!({ "provider": "codex", "surface": "session" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{empty_eval}");
+    assert_eq!(
+        empty_eval["code"], "model_not_allowed",
+        "explicit empty [] must not be overwritten with install_origin_unknown: {empty_eval}"
+    );
+    let (st, empty_rep) = empty_fx
+        .req(
+            Method::POST,
+            "/api/settings/install-origin/recovery",
+            Some(json!({ "confirm": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{empty_rep}");
+    assert_eq!(empty_rep["seededAllowlist"], false, "{empty_rep}");
+    assert_eq!(empty_rep["savedLimitResumeMode"], "notify", "{empty_rep}");
+    let empty_after: Value = serde_json::from_slice(
+        &fs::read(empty_root.join("data/settings.json")).expect("read empty after"),
+    )
+    .expect("parse empty after");
+    assert_eq!(empty_after["providers"]["allowlist"], json!([]));
+    assert_eq!(empty_after["sessions"]["limitResumeMode"], "notify");
+    empty_fx
+        .srv
+        .take()
+        .expect("shutdown empty")
+        .shutdown()
+        .await;
+    drop(empty_fx);
+
+    let corrupt_root =
+        std::env::temp_dir().join(format!("af-4973-corrupt-{}", uuid::Uuid::new_v4()));
+    let (corrupt_cli, corrupt_log) = recovery_cli_script(&corrupt_root);
+    fs::create_dir_all(corrupt_root.join("data")).expect("mkdir corrupt data");
+    let corrupt_db = DeskDb::open(
+        &corrupt_root.join("data/agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open corrupt db");
+    corrupt_db
+        .with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM desk_flags WHERE key = ?1",
+                [af_desk_db::settings::LIMIT_RESUME_INSTALL_ORIGIN_KEY],
+            )?;
+            Ok(())
+        })
+        .expect("clear corrupt marker");
+    corrupt_db.close().expect("close corrupt db");
+    drop(corrupt_db);
+    let bad_settings = "{not-valid-json";
+    fs::write(corrupt_root.join("data/settings.json"), bad_settings).expect("write bad json");
+    let mut corrupt_fx =
+        start_recovery_server(&corrupt_root, "4973-corrupt", corrupt_log, &corrupt_cli).await;
+    assert_eq!(
+        corrupt_fx
+            .db()
+            .read_limit_resume_install_origin()
+            .expect("corrupt origin"),
+        af_desk_db::settings::LimitResumeInstallOrigin::Unknown
+    );
+    let (st, bad_eval) = corrupt_fx
+        .req(
+            Method::POST,
+            "/api/policy/evaluate",
+            Some(json!({ "provider": "codex", "surface": "session" })),
+        )
+        .await;
+    assert_ne!(
+        bad_eval["code"], "install_origin_unknown",
+        "{st} {bad_eval}"
+    );
+    let (st, bad_rec) = corrupt_fx
+        .req(
+            Method::POST,
+            "/api/settings/install-origin/recovery",
+            Some(json!({ "confirm": true })),
+        )
+        .await;
+    assert!(
+        st.is_client_error() || st.is_server_error(),
+        "{st} {bad_rec}"
+    );
+    assert_eq!(
+        fs::read_to_string(corrupt_root.join("data/settings.json")).expect("read bad"),
+        bad_settings
+    );
+    assert_eq!(
+        corrupt_fx
+            .db()
+            .read_limit_resume_install_origin()
+            .expect("origin stays unknown"),
+        af_desk_db::settings::LimitResumeInstallOrigin::Unknown
+    );
+    corrupt_fx
+        .srv
+        .take()
+        .expect("shutdown corrupt")
+        .shutdown()
+        .await;
+    drop(corrupt_fx);
+}
