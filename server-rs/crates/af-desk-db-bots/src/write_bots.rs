@@ -7250,14 +7250,6 @@ impl BotsDb<'_> {
         Ok(res.run)
     }
 
-    pub fn cancel_workflow_run_with_abort_targets(
-        &self,
-        run_id: &str,
-    ) -> Result<(Value, Vec<CancelWorkflowAbortTarget>), DbError> {
-        let res = self.cancel_workflow_run_with_result(run_id)?;
-        Ok((res.run, res.abort_targets))
-    }
-
     pub fn cancel_workflow_run_with_result(
         &self,
         run_id: &str,

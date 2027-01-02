@@ -117,6 +117,7 @@ struct Cfg {
     enforce_abort_timeout_cap: bool,
     orphan_close_aborts_live_af: bool,
     block_reenter_from_failed: bool,
+    verified_done_close_aborts: bool,
 }
 
 impl Cfg {
@@ -139,6 +140,7 @@ impl Cfg {
         enforce_abort_timeout_cap: true,
         orphan_close_aborts_live_af: false,
         block_reenter_from_failed: true,
+        verified_done_close_aborts: false,
     };
 
     const PR5251: Self = Self {
@@ -160,6 +162,7 @@ impl Cfg {
         enforce_abort_timeout_cap: true,
         orphan_close_aborts_live_af: false,
         block_reenter_from_failed: false,
+        verified_done_close_aborts: false,
     };
 
     const FIXED: Self = Self {
@@ -181,6 +184,7 @@ impl Cfg {
         enforce_abort_timeout_cap: true,
         orphan_close_aborts_live_af: true,
         block_reenter_from_failed: true,
+        verified_done_close_aborts: false,
     };
 }
 
@@ -432,6 +436,39 @@ fn init_late_start_on_terminal_wf(wf: WfStatus) -> State {
         route_detached: false,
         req_connected: true,
         start_phase: StartPhase::InFlight,
+        lookup_phase: LookupPhase::Idle,
+        abort_inflight: false,
+        abort_concurrent: 0,
+        abort_sent_to_ended: false,
+        gave_up_on_disconnect: false,
+        crash_used: false,
+        disconnect_used: true,
+        ext_event_used: true,
+        lookup_unknown_used: false,
+        route_lookup_inflight: false,
+        bind_error_used: false,
+        wf_terminal_overwritten: false,
+        terminal_notice_sent: true,
+        abort_attempts: 0,
+        abort_retry_scheduled: false,
+        abort_timeout_budget: 0,
+    }
+}
+
+fn init_late_done_on_terminal_wf(wf: WfStatus) -> State {
+    State {
+        wf,
+        del: DelStatus::Running,
+        abort: AbortState::None,
+        has_run_id: true,
+        start_attempted: true,
+        af: AfState::EndedExternally,
+        server_up: true,
+        route_phase: RoutePhase::Idle,
+        route_abort_inflight: false,
+        route_detached: false,
+        req_connected: true,
+        start_phase: StartPhase::None,
         lookup_phase: LookupPhase::Idle,
         abort_inflight: false,
         abort_concurrent: 0,
@@ -1034,7 +1071,9 @@ fn trans(s: &State, cfg: &Cfg) -> Vec<Step<State>> {
             let was_needs_you = n.del == DelStatus::NeedsYou;
             n.del = DelStatus::Cancelled;
             if n.has_run_id {
-                n = start_abort(n, true, cfg.detach_whole_route);
+                if n.af != AfState::EndedExternally || cfg.verified_done_close_aborts {
+                    n = start_abort(n, true, cfg.detach_whole_route);
+                }
             } else if n.start_attempted {
                 n.abort = AbortState::Pending;
                 if was_needs_you && cfg.live_lookup_on_needs_you_cancel {
@@ -1063,7 +1102,24 @@ fn trans(s: &State, cfg: &Cfg) -> Vec<Step<State>> {
         n.del = DelStatus::Cancelled;
         n.route_phase = RoutePhase::Done;
         n.terminal_notice_sent = true;
-        if cfg.orphan_close_aborts_live_af {
+        if s.af == AfState::EndedExternally {
+            if cfg.verified_done_close_aborts {
+                n = start_abort(n, false, false);
+                push_step(
+                    &mut out,
+                    "close_verified_done_wrongly_aborts",
+                    n,
+                    StepKind::Prog,
+                );
+            } else {
+                push_step(
+                    &mut out,
+                    "close_verified_done_close_only",
+                    n,
+                    StepKind::Prog,
+                );
+            }
+        } else if cfg.orphan_close_aborts_live_af {
             n = start_abort(n, false, false);
             push_step(
                 &mut out,
@@ -1309,7 +1365,7 @@ pub fn check(show_trace: bool) -> bool {
         show_trace,
     );
 
-    let mutations: [(&str, Cfg, State, &str); 17] = [
+    let mutations: [(&str, Cfg, State, &str); 18] = [
         (
             "원자적 취소 끔 + 조회 재확인 끔",
             Cfg {
@@ -1464,6 +1520,15 @@ pub fn check(show_trace: bool) -> bool {
             init_timeout_retry(),
             "WCA6",
         ),
+        (
+            "종결 워크플로 검증된 늦은 run.done 오중단(#5253 R3 Neon M1)",
+            Cfg {
+                verified_done_close_aborts: true,
+                ..Cfg::FIXED
+            },
+            init_late_done_on_terminal_wf(WfStatus::Succeeded),
+            "WCA2",
+        ),
     ];
     let mut caught = 0;
     for (name, cfg, start, expected) in mutations {
@@ -1503,6 +1568,14 @@ pub fn check(show_trace: bool) -> bool {
         (
             "수정(늦은 af start 종결FAILED)",
             init_late_start_on_terminal_wf(WfStatus::Failed),
+        ),
+        (
+            "수정(종결SUCCEEDED+늦은 run.done)",
+            init_late_done_on_terminal_wf(WfStatus::Succeeded),
+        ),
+        (
+            "수정(종결FAILED+늦은 run.done)",
+            init_late_done_on_terminal_wf(WfStatus::Failed),
         ),
     ];
     for (name, start) in fixed_cases {
