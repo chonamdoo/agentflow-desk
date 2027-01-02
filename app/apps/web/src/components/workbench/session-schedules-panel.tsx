@@ -52,6 +52,18 @@ function formatQuestionReason(reason: string, isKo: boolean): string {
       return isKo
         ? "일회성 일정이 아니라 반복되는 주기를 적어 주세요."
         : "Enter a repeating schedule rather than a one-time date.";
+    case "missing_weekday":
+      return isKo
+        ? "반복할 요일을 함께 적어 주세요 (예: 매주 월요일)."
+        : "Specify which weekday to repeat on (e.g. every Monday).";
+    case "missing_day":
+      return isKo
+        ? "매달 실행할 날짜를 함께 적어 주세요 (예: 매달 1일)."
+        : "Specify the day of the month to repeat on (e.g. the 1st of each month).";
+    case "unsupported_cycle":
+      return isKo
+        ? "지원하는 반복 주기(매일·평일·매주·매달·시간 간격)로 다시 적어 주세요."
+        : "Use a supported repeating cycle (daily, weekdays, weekly, monthly, or interval).";
     default:
       return reason;
   }
@@ -507,7 +519,10 @@ export function SessionSchedulesPanel({ sessionId }: { sessionId: string }) {
                       <span className="min-w-0 flex-1 truncate font-medium text-[var(--fg)]">
                         {item.title}
                       </span>
-                      <span className="shrink-0 rounded-[var(--r-sm)] bg-[var(--hov)] px-1.5 py-0.5 text-[length:var(--t-3xs)] text-[var(--fg2)]">
+                      <span
+                        data-testid={`session-schedule-state-${item.id}`}
+                        className="shrink-0 rounded-[var(--r-sm)] bg-[var(--hov)] px-1.5 py-0.5 text-[length:var(--t-3xs)] text-[var(--fg2)]"
+                      >
                         {item.state === "active"
                           ? isKo
                             ? "켜짐"

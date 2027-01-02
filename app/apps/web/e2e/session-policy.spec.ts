@@ -614,7 +614,6 @@ test("real-server thread schedules draft confirm, WS session_schedules live upda
     const listSection = page.getByTestId("session-schedules-list");
     await expect(listSection).toBeVisible();
     await expect(listSection).toContainText("주간 점검");
-    await expect(listSection).toContainText(/켜짐|Active/);
 
     const listRes = await page.request.get(`${server.url}/api/sessions/${session.id}/schedules`, {
       headers: auth,
@@ -625,6 +624,9 @@ test("real-server thread schedules draft confirm, WS session_schedules live upda
     };
     const createdSchedule = listJson.schedules[0];
     if (!createdSchedule) throw new Error("expected created schedule");
+
+    const stateBadge = page.getByTestId(`session-schedule-state-${createdSchedule.id}`);
+    await expect(stateBadge).toHaveText(/켜짐|Active/);
 
     const extPauseRes = await page.request.post(
       `${server.url}/api/sessions/${session.id}/schedules/${createdSchedule.id}/pause`,
@@ -637,7 +639,8 @@ test("real-server thread schedules draft confirm, WS session_schedules live upda
       },
     );
     expect(extPauseRes.ok()).toBe(true);
-    await expect(listSection).toContainText(/일시정지|Paused/);
+    await expect(stateBadge).toHaveText(/일시정지|Paused/);
+    await expect(listSection.getByRole("button", { name: /재개|Resume/ })).toBeVisible();
 
     const pausedList = (await (
       await page.request.get(`${server.url}/api/sessions/${session.id}/schedules`, {
@@ -657,7 +660,22 @@ test("real-server thread schedules draft confirm, WS session_schedules live upda
       },
     );
     expect(extResumeRes.ok()).toBe(true);
-    await expect(listSection).toContainText(/켜짐|Active/);
+    await expect(stateBadge).toHaveText(/켜짐|Active/);
+    await expect(listSection.getByRole("button", { name: /일시정지|Pause/ })).toBeVisible();
+
+    await expect
+      .poll(
+        async () => {
+          const snapRes = await fetch(`${server.url}/api/snapshot`, { headers: auth });
+          if (!snapRes.ok) return "";
+          const snap = (await snapRes.json()) as {
+            sessions?: Array<{ id: string; status?: string }>;
+          };
+          return snap.sessions?.find((s) => s.id === session.id)?.status ?? "";
+        },
+        { timeout: 15_000 },
+      )
+      .toBe("idle");
 
     const runResponsePromise = page.waitForResponse(
       (res) =>
@@ -675,6 +693,35 @@ test("real-server thread schedules draft confirm, WS session_schedules live upda
     await expect(
       page.getByText(/예약 작업을 지금 실행했어요|Triggered schedule run/),
     ).toBeVisible();
+
+    if (process.env.CAPTURE_PR5282_SHOTS) {
+      const shotDir = process.env.CAPTURE_PR5282_SHOTS;
+      const row = page.getByTestId(`sidebar-project-task-${session.id}`);
+      await expect(row).toBeVisible();
+      await page.evaluate(() => {
+        document.documentElement.classList.add("dark");
+        document.documentElement.dataset.theme = "dark";
+      });
+      await row.hover();
+      await page.screenshot({ path: `${shotDir}/01-desktop-pin-dark.png` });
+      await row.click({ button: "right" });
+      await page.getByRole("menuitem", { name: /삭제|Delete/ }).click();
+      await expect(page.getByTestId(`permanent-delete-dialog-${session.id}`)).toBeVisible();
+      await page.getByTestId("confirm-permanent-delete-btn").click();
+      await expect(page.getByTestId("delete-session-cascade-schedules-warning")).toBeVisible();
+      await expect(page.getByTestId("delete-session-cascade-schedules-warning")).toContainText(
+        "주간 점검",
+      );
+      await page.screenshot({ path: `${shotDir}/02-delete-409-warning-dark.png` });
+      await page.evaluate(() => {
+        document.documentElement.classList.remove("dark");
+        document.documentElement.dataset.theme = "light";
+      });
+      await page.screenshot({ path: `${shotDir}/03-delete-409-warning-light.png` });
+      await page.keyboard.press("Escape");
+      await row.hover();
+      await page.screenshot({ path: `${shotDir}/04-desktop-pin-light.png` });
+    }
   } finally {
     await server.stop();
   }

@@ -45,7 +45,7 @@ export function DeleteSessionDialog({
   const [error, setError] = useState<string | null>(null);
   const [cascadeInfo, setCascadeInfo] = useState<{
     readonly revision: string;
-    readonly activeTitles: readonly string[];
+    readonly activeSchedules: readonly { readonly id: string; readonly title: string }[];
   } | null>(null);
   return (
     <AlertDialog
@@ -72,14 +72,14 @@ export function DeleteSessionDialog({
           >
             <p>
               {isKo
-                ? `이 대화에 켜져 있는 스레드 자동화 예약 ${cascadeInfo.activeTitles.length}개가 있습니다. 계속 삭제하면 연결된 예약도 함께 지워집니다.`
-                : `This conversation has ${cascadeInfo.activeTitles.length} active thread schedule(s). Confirming will permanently delete them too.`}
+                ? `이 대화에 켜져 있는 스레드 자동화 예약 ${cascadeInfo.activeSchedules.length}개가 있습니다. 계속 삭제하면 연결된 예약도 함께 지워집니다.`
+                : `This conversation has ${cascadeInfo.activeSchedules.length} active thread schedule(s). Confirming will permanently delete them too.`}
             </p>
-            {cascadeInfo.activeTitles.length > 0 && (
+            {cascadeInfo.activeSchedules.length > 0 && (
               <ul className="list-disc pl-4 text-[var(--fg2)]">
-                {cascadeInfo.activeTitles.map((name) => (
-                  <li key={name} className="truncate">
-                    {name}
+                {cascadeInfo.activeSchedules.map((item) => (
+                  <li key={item.id} className="truncate">
+                    {item.title}
                   </li>
                 ))}
               </ul>
@@ -114,12 +114,12 @@ export function DeleteSessionDialog({
                 if (cascadeDetail !== null) {
                   const latest = await listSessionSchedules(session.id).catch(() => null);
                   if (latest?.schedulesRevision) {
-                    const activeTitles = latest.schedules
+                    const activeSchedules = latest.schedules
                       .filter((item) => item.state === "active")
-                      .map((item) => item.title);
+                      .map((item) => ({ id: item.id, title: item.title }));
                     setCascadeInfo({
                       revision: latest.schedulesRevision,
-                      activeTitles,
+                      activeSchedules,
                     });
                     setError(
                       failure.startsWith("schedule_revision_conflict:")
