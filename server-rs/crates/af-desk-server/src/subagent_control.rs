@@ -16,9 +16,7 @@ use uuid::Uuid;
 use crate::approved_recall::RecallProjectScope;
 use crate::features::read_api::registry::Registry;
 use crate::providers::feature_flags::supports_subagent_stop;
-pub use crate::turn_control_wire::{
-    ClaudeControlChannelReceiver, ClaudeStopTaskCommand, StopTaskWireOutcome,
-};
+pub use crate::turn_control_wire::{StopTaskCommand, StopTaskWireOutcome, SubagentControlReceiver};
 #[cfg(test)]
 pub(crate) use crate::turn_control_wire::{
     build_claude_stop_task_request, parse_claude_control_response,
@@ -54,21 +52,20 @@ const MAX_EVER_ISSUED_TARGETS: usize = 4096;
 const STOP_CMD_CHANNEL_CAPACITY: usize = 32;
 
 #[derive(Clone)]
-pub struct ClaudeControlChannelSender {
-    cmd_tx: mpsc::Sender<ClaudeStopTaskCommand>,
+pub struct SubagentControlSender {
+    cmd_tx: mpsc::Sender<StopTaskCommand>,
     stdin_alive: Arc<AtomicBool>,
 }
 
-pub(crate) fn claude_control_channel() -> (ClaudeControlChannelSender, ClaudeControlChannelReceiver)
-{
+pub(crate) fn subagent_control_channel() -> (SubagentControlSender, SubagentControlReceiver) {
     let (cmd_tx, cmd_rx) = mpsc::channel(STOP_CMD_CHANNEL_CAPACITY);
     let stdin_alive = Arc::new(AtomicBool::new(false));
     (
-        ClaudeControlChannelSender {
+        SubagentControlSender {
             cmd_tx,
             stdin_alive: Arc::clone(&stdin_alive),
         },
-        ClaudeControlChannelReceiver {
+        SubagentControlReceiver {
             cmd_rx,
             stdin_alive,
         },
@@ -78,7 +75,7 @@ pub(crate) fn claude_control_channel() -> (ClaudeControlChannelSender, ClaudeCon
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DispatchError;
 
-impl ClaudeControlChannelSender {
+impl SubagentControlSender {
     pub(crate) fn is_available(&self) -> bool {
         !self.cmd_tx.is_closed() && self.stdin_alive.load(Ordering::Acquire)
     }
@@ -95,7 +92,7 @@ impl ClaudeControlChannelSender {
     ) -> Result<oneshot::Receiver<StopTaskWireOutcome>, DispatchError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
-            .try_send(ClaudeStopTaskCommand {
+            .try_send(StopTaskCommand {
                 request_id,
                 task_id,
                 response_timeout,
@@ -154,7 +151,7 @@ pub(crate) struct IssuedControlGrant {
 #[derive(Clone)]
 struct LiveSubagentHandle {
     binding: SubagentTargetBinding,
-    channel: ClaudeControlChannelSender,
+    channel: SubagentControlSender,
     handle_active: bool,
 }
 
@@ -167,7 +164,7 @@ pub struct ActiveGenerationMeta {
 pub struct ReservedStopDispatch {
     pub request_id: String,
     pub task_id: String,
-    pub channel: ClaudeControlChannelSender,
+    pub channel: SubagentControlSender,
     pub outcome_tx: watch::Sender<Option<SubagentStopState>>,
     pub outcome_rx: watch::Receiver<Option<SubagentStopState>>,
 }
@@ -540,14 +537,14 @@ impl SubagentControlCoordinator {
                 task_id: "task-1".to_string(),
                 execution_gen: 0,
             },
-            claude_control_channel().0,
+            subagent_control_channel().0,
         )
     }
 
     pub(crate) fn register_local_agent_handle(
         &self,
         mut binding: SubagentTargetBinding,
-        channel: ClaudeControlChannelSender,
+        channel: SubagentControlSender,
     ) -> bool {
         if binding.task_id.trim().is_empty() || !supports_subagent_stop(&binding.provider) {
             return false;
@@ -1387,7 +1384,7 @@ mod tests {
     #[test]
     fn coordinator_scopes_local_connections_and_revokes_previous_generation_grants() {
         let coord = Arc::new(SubagentControlCoordinator::default());
-        let (tx, _rx) = claude_control_channel();
+        let (tx, _rx) = subagent_control_channel();
         tx.stdin_alive.store(true, Ordering::Release);
 
         coord.record_turn_version_support("sess-1", "turn-1", true);
@@ -1532,7 +1529,7 @@ mod tests {
         seed_active_subagent_on_db(&db, "sess-1", "item-att", "child-item-att");
 
         let coord = Arc::new(SubagentControlCoordinator::default());
-        let (tx, _rx) = claude_control_channel();
+        let (tx, _rx) = subagent_control_channel();
         tx.stdin_alive.store(true, Ordering::Release);
         coord.record_turn_version_support("sess-1", "turn-1", true);
 

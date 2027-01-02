@@ -308,7 +308,9 @@ export const DeskSessionIdentity = z
   .object({
     authenticated: z.boolean().optional(),
     signedIn: z.boolean().optional(),
-    mode: z.enum(["loopback", "ssh-attach", "tailscale"]).optional(),
+    mode: z
+      .enum(["loopback", "ssh-attach", "tailscale", "encrypted-remote"])
+      .optional(),
     remote: z.boolean().optional(),
     userId: z.string().trim().min(1).optional(),
     accountId: z.string().trim().min(1).optional(),

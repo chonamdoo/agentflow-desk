@@ -46,6 +46,9 @@ use crate::providers::{
     ExternalMcpHttpKind, ExternalMcpTransport, ProviderError, SupportedProvider,
 };
 use crate::tool_approvals::{ToolApprovalVerdict, check_tool_hard_deny};
+use crate::turn_control_wire::{StopTaskCommand, StopTaskWireOutcome, SubagentControlReceiver};
+
+const CANCEL_SUBAGENT: &str = "_x.ai/subagent/cancel";
 
 const LABEL: &str = "Grok";
 const EFFORT_CONFIG_ID: &str = "reasoning_effort";
@@ -111,6 +114,7 @@ struct Teammate {
     description: Option<Arc<str>>,
     member: Box<SubagentMember>,
     spawn_call: Option<String>,
+    stop_session: Option<String>,
 }
 
 #[derive(Default)]
@@ -146,6 +150,8 @@ impl LeaderTools {
 
 #[derive(Default)]
 struct Team {
+    control: Option<SubagentControlReceiver>,
+    pending_stops: BTreeMap<u64, StopTaskCommand>,
     tx: Option<UnboundedSender<NormalizedProgressEvent>>,
     open: BTreeMap<String, Teammate>,
     sessions: BTreeSet<String>,
@@ -153,7 +159,53 @@ struct Team {
     results: TeamResultLedger,
 }
 
+fn supports_cancel(error: &AcpFailure) -> bool {
+    let AcpFailure::Rpc {
+        code: -32602,
+        message,
+        data,
+    } = error
+    else {
+        return false;
+    };
+    [
+        Some(message.as_str()),
+        data.as_ref().and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|text| {
+        text.contains("missing field `subagentId`")
+            || text
+                .split_once("missing field subagentId")
+                .is_some_and(|(_, rest)| rest.is_empty() || rest.starts_with([' ', ',', '.', ':']))
+    })
+}
+
+fn cancel_outcome(message: &Value, target: &str) -> StopTaskWireOutcome {
+    let result = &message["result"]["result"];
+    if !message["error"].is_null() || result["subagentId"].as_str() != Some(target) {
+        return StopTaskWireOutcome::Error;
+    }
+    match (
+        result["outcome"]["kind"].as_str(),
+        result["cancelled"].as_bool(),
+    ) {
+        (Some("cancelled"), Some(true)) => StopTaskWireOutcome::Success,
+        (Some("already_finished"), Some(false)) => StopTaskWireOutcome::AlreadyFinished,
+        (Some("not_found"), Some(false)) => StopTaskWireOutcome::NotFound,
+        _ => StopTaskWireOutcome::Error,
+    }
+}
+
 impl Team {
+    async fn next_stop(&mut self) -> Option<StopTaskCommand> {
+        match self.control.as_mut() {
+            Some(control) => control.cmd_rx.recv().await,
+            None => std::future::pending().await,
+        }
+    }
+
     fn spawn_call(&self) -> Option<String> {
         let taken = |id: &&String| {
             self.open
@@ -177,17 +229,31 @@ impl Team {
         let Some(child_id) = text_field(update, "subagent_id") else {
             return;
         };
-        let parent = text_field(update, "parent_session_id")
-            .or_else(|| text_field(&message["params"], "sessionId"));
-        if !parent.as_deref().is_some_and(|id| self.knows(lead, id)) {
-            return;
-        }
+        let parent = text_field(update, "parent_session_id");
         match update.get("sessionUpdate").and_then(Value::as_str) {
             Some("subagent_spawned") => {
+                if self.open.contains_key(&child_id)
+                    || !parent.as_deref().is_some_and(|id| self.knows(lead, id))
+                {
+                    return;
+                }
                 let works_for_lead = parent.as_deref() == lead;
+                let session =
+                    text_field(update, "child_session_id").unwrap_or_else(|| child_id.clone());
+                let stop_session = lead
+                    .filter(|id| {
+                        self.control.is_some()
+                            && update["parent_session_id"].as_str() == Some(*id)
+                            && message["params"]["sessionId"].as_str() == Some(*id)
+                            && update["subagent_id"].as_str() == Some(child_id.as_str())
+                            && child_id != *id
+                            && session != *id
+                            && !self.sessions.contains(&session)
+                    })
+                    .map(str::to_owned);
                 let mate = Teammate {
-                    session: text_field(update, "child_session_id")
-                        .unwrap_or_else(|| child_id.clone()),
+                    session,
+                    stop_session,
                     parent: parent.filter(|_| !works_for_lead),
                     agent_type: text_field(update, "subagent_type"),
                     description: text_field(update, "description").map(Arc::from),
@@ -208,6 +274,10 @@ impl Team {
                 self.open.insert(child_id, mate);
             }
             Some("subagent_finished") => {
+                let parent = parent.or_else(|| text_field(&message["params"], "sessionId"));
+                if !parent.as_deref().is_some_and(|id| self.knows(lead, id)) {
+                    return;
+                }
                 let Some(mate) = self.open.remove(&child_id) else {
                     return;
                 };
@@ -265,7 +335,8 @@ impl Team {
                 description: mate.description.clone(),
                 summary,
                 stats: stats.filter(|stats| !stats.is_empty()),
-                claude_stop_task_id: None,
+                stop_task_id: (mate.stop_session.is_some() && status == SubagentState::Working)
+                    .then(|| child_id.to_owned()),
                 member: mate.member.clone(),
             });
         }
@@ -919,6 +990,24 @@ where
     loop {
         let line = tokio::select! {
             biased;
+            Some(cmd) = turn.team.next_stop() => {
+                let Some(lead) = turn.team.open.get(&cmd.task_id).and_then(|mate| mate.stop_session.as_deref()) else {
+                    let _ = cmd.reply_tx.send(StopTaskWireOutcome::NotFound);
+                    continue;
+                };
+                if cmd.reply_tx.is_closed() {
+                    continue;
+                }
+                let params = json!({"sessionId": lead, "subagentId": cmd.task_id});
+                let Ok(id) = conn.send_request(CANCEL_SUBAGENT, params).await else {
+                    turn.team.control = None;
+                    let _ = cmd.reply_tx.send(StopTaskWireOutcome::Disconnected);
+                    continue;
+                };
+                turn.team.pending_stops.retain(|_, pending| !pending.reply_tx.is_closed());
+                turn.team.pending_stops.insert(id, cmd);
+                continue;
+            }
             line = read_bounded_line(
                 &mut conn.reader,
                 &mut conn.partial,
@@ -962,6 +1051,10 @@ where
         let Some(id) = request_id.and_then(Value::as_u64) else {
             return Ok(None);
         };
+        if let Some(cmd) = turn.team.pending_stops.remove(&id) {
+            let _ = cmd.reply_tx.send(cancel_outcome(message, &cmd.task_id));
+            return Ok(None);
+        }
         let result = match message.get("error").filter(|error| !error.is_null()) {
             Some(error) => Err(AcpFailure::from_rpc_error(error)),
             None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
@@ -1351,6 +1444,22 @@ where
         turn.state.data_dir.as_deref(),
     )
     .await?;
+    if let Some(control) = turn.team.control.take()
+        && !crate::mcp_schema_compat::is_class_b_disabled()
+    {
+        let probe = conn
+            .send_request(CANCEL_SUBAGENT, json!({"sessionId": session_id}))
+            .await?;
+        if let Ok(Err(error)) =
+            tokio::time::timeout(Duration::from_secs(1), await_reply(conn, turn, probe)).await
+            && supports_cancel(&error)
+        {
+            control
+                .stdin_alive
+                .store(true, std::sync::atomic::Ordering::Release);
+            turn.team.control = Some(control);
+        }
+    }
     turn.state.capture_updates = true;
     let prompt = json!({
         "sessionId": session_id,
@@ -1519,6 +1628,7 @@ pub(super) async fn run_turn<F>(
     command: Command,
     mut turn_request: AcpTurnRequest<'_, '_>,
     rules: SessionRules<'_>,
+    subagent_control: Option<SubagentControlReceiver>,
     on_progress: F,
 ) -> Result<ProviderCliOutput, CliTurnError>
 where
@@ -1614,6 +1724,7 @@ where
         state.tool_call_reader = Some(AcpToolCallReader::new(live.tx.clone()));
         state.todo_reader = Some(AcpTodoReader::new(live.tx.clone()));
         team.tx = Some(live.tx);
+        team.control = subagent_control;
     }
     let mut turn = GrokTurn::new(state, team, rules.asks_user);
     let mut conn = AcpConnection::new(stdin, stdout, turn_request.heartbeat_interval);
@@ -1632,6 +1743,8 @@ where
         driven = drive(&mut conn, &mut turn, plan, &opening) => Ok(driven),
         () = watch_child_groups(&mut groups) => Err(TurnInterrupt::Cancelled),
     };
+    turn.team.control = None;
+    turn.team.pending_stops.clear();
     let leaves_approvals = outcome.is_err() || !turn.state.waiting_approvals.is_empty();
     let approval = turn_request.tool_approval.as_ref();
     settle_waiting_approvals(&mut turn.state, approval.filter(|_| leaves_approvals)).await;
@@ -2727,6 +2840,7 @@ mod tests {
                 system_prompt: None,
                 asks_user: false,
             },
+            None,
             |_| {},
         )
         .await
@@ -2768,6 +2882,7 @@ mod tests {
                     system_prompt: None,
                     asks_user: false,
                 },
+                None,
                 |_| {},
             )
             .await

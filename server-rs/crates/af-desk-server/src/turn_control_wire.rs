@@ -119,19 +119,21 @@ pub fn build_claude_control_response(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopTaskWireOutcome {
     Success,
+    AlreadyFinished,
+    NotFound,
     Error,
     Disconnected,
 }
 
-pub struct ClaudeStopTaskCommand {
+pub struct StopTaskCommand {
     pub request_id: String,
     pub task_id: String,
     pub response_timeout: Duration,
     pub reply_tx: oneshot::Sender<StopTaskWireOutcome>,
 }
 
-pub struct ClaudeControlChannelReceiver {
-    pub cmd_rx: mpsc::Receiver<ClaudeStopTaskCommand>,
+pub struct SubagentControlReceiver {
+    pub cmd_rx: mpsc::Receiver<StopTaskCommand>,
     pub stdin_alive: Arc<AtomicBool>,
 }
 
