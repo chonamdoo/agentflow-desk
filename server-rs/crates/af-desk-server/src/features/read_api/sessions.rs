@@ -64,6 +64,7 @@ fn with_limit_resume(
         detail["limitNotification"] = views.limit_notification;
     }
     db.enrich_session_value_context_handoff(&session.id, &mut detail, is_owner)?;
+    db.enrich_session_value_pm_pending_wake(&session.id, &mut detail)?;
     crate::session_cli_process::StopState::of(&db.list_stopping_cli_processes(&session.id)?)
         .describe(&mut detail);
     Ok(detail)
@@ -208,6 +209,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 &mut list,
             );
             db.enrich_sessions_array_context_handoff(&mut list, is_owner)?;
+            db.enrich_sessions_array_pm_pending_wake(&mut list)?;
             Ok(list)
         })
         .await;
@@ -244,6 +246,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 &mut list,
             );
             db.enrich_sessions_array_context_handoff(&mut list, is_owner)?;
+            db.enrich_sessions_array_pm_pending_wake(&mut list)?;
             Ok(list)
         })
         .await;

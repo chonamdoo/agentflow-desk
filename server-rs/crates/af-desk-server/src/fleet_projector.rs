@@ -546,6 +546,7 @@ pub struct ProjectedProjectState {
 /// Metrics returned after executing one bounded incremental poll cycle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PollCycleReport {
+    pub refreshed: Vec<String>,
     /// Number of due projects attempted in this cycle.
     pub polled: usize,
     /// Number of projects that refreshed cleanly.
@@ -942,6 +943,7 @@ impl FleetProjector {
         let claimed = self.claim_due_projects_with_hints(now);
         if claimed.is_empty() {
             return PollCycleReport {
+                refreshed: Vec::new(),
                 polled: 0,
                 succeeded: 0,
                 timed_out: 0,
@@ -973,6 +975,7 @@ impl FleetProjector {
         );
 
         let mut report = PollCycleReport {
+            refreshed: Vec::new(),
             polled: 0,
             succeeded: 0,
             timed_out: 0,
@@ -983,6 +986,7 @@ impl FleetProjector {
         while let Some((pid, outcome, finished_at)) = tasks.next().await {
             report.polled += 1;
             record_outcome_into_report(
+                &pid,
                 claim_guard.complete(&pid, outcome, finished_at),
                 &mut report,
             );
@@ -1002,6 +1006,7 @@ impl FleetProjector {
         F: ProjectSnapshotFetcher + ?Sized,
     {
         let mut report = PollCycleReport {
+            refreshed: Vec::new(),
             polled: 0,
             succeeded: 0,
             timed_out: 0,
@@ -1032,6 +1037,7 @@ impl FleetProjector {
                 ProjectPollResult::TimedOut | ProjectPollResult::Err(_)
             );
             record_outcome_into_report(
+                &pid,
                 self.apply_poll_result(&pid, outcome, Instant::now()),
                 &mut report,
             );
@@ -1294,6 +1300,7 @@ impl SharedFleetProjector {
         });
         if claimed.is_empty() {
             return PollCycleReport {
+                refreshed: Vec::new(),
                 polled: 0,
                 succeeded: 0,
                 timed_out: 0,
@@ -1315,6 +1322,7 @@ impl SharedFleetProjector {
         );
 
         let mut report = PollCycleReport {
+            refreshed: Vec::new(),
             polled: 0,
             succeeded: 0,
             timed_out: 0,
@@ -1326,7 +1334,7 @@ impl SharedFleetProjector {
             report.polled += 1;
             let kind = self.with_projector(|p| p.apply_poll_result(&pid, outcome, finished_at));
             claim_guard.mark_completed(&pid);
-            record_outcome_into_report(kind, &mut report);
+            record_outcome_into_report(&pid, kind, &mut report);
         }
 
         report.peak_in_flight = peak_in_flight.load(Ordering::SeqCst);
@@ -1441,9 +1449,12 @@ where
     tasks
 }
 
-fn record_outcome_into_report(kind: PollOutcomeKind, report: &mut PollCycleReport) {
+fn record_outcome_into_report(pid: &str, kind: PollOutcomeKind, report: &mut PollCycleReport) {
     match kind {
-        PollOutcomeKind::Succeeded => report.succeeded += 1,
+        PollOutcomeKind::Succeeded => {
+            report.succeeded += 1;
+            report.refreshed.push(pid.to_string());
+        }
         PollOutcomeKind::TimedOut => report.timed_out += 1,
         PollOutcomeKind::Errored => report.errored += 1,
         PollOutcomeKind::Dropped => {}

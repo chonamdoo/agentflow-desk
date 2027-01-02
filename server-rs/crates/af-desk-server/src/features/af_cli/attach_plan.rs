@@ -39,6 +39,7 @@ pub struct BoardProject {
     pub cards: Vec<BoardCard>,
     pub runs: Vec<BoardRun>,
     pub requests: Vec<BoardRequest>,
+    pub open_pr_runs: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -468,12 +469,23 @@ pub fn parse_all_board_snapshot(raw: &str) -> Result<BoardSnapshot, String> {
             .and_then(Value::as_array)
             .map(|arr| arr.iter().map(parse_request).collect())
             .unwrap_or_default();
+        let open_pr_runs = board_obj
+            .get("prs")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|pr| pr.get("merged").and_then(Value::as_bool) == Some(false))
+                    .filter_map(|pr| non_empty_str(pr, "run"))
+                    .collect()
+            })
+            .unwrap_or_default();
         projects.push(BoardProject {
             id,
             path,
             cards,
             runs,
             requests,
+            open_pr_runs,
         });
     }
     Ok(BoardSnapshot { projects })
@@ -743,6 +755,7 @@ mod tests {
                         &["-c", "approval_policy=\"never\""],
                     )],
                     requests: vec![],
+                    open_pr_runs: BTreeSet::new(),
                 },
                 BoardProject {
                     id: "proj-a".to_string(),
@@ -755,6 +768,7 @@ mod tests {
                         &["--permission-mode", "auto"],
                     )],
                     requests: vec![],
+                    open_pr_runs: BTreeSet::new(),
                 },
             ],
         };
@@ -795,6 +809,7 @@ mod tests {
                 cards: vec![sample_card("card:a", "IDLE", Some(HOST_A), Some("r1"))],
                 runs: vec![run],
                 requests: vec![],
+                open_pr_runs: BTreeSet::new(),
             }],
         };
         let plan = plan_attach(&board, HOST_A, &local, 1_000);
@@ -899,6 +914,7 @@ mod tests {
                     },
                 ],
                 requests: vec![],
+                open_pr_runs: BTreeSet::new(),
             }],
         };
 
@@ -963,6 +979,7 @@ mod tests {
                     &["--permission-mode", "auto"],
                 )],
                 requests: vec![],
+                open_pr_runs: BTreeSet::new(),
             }],
         };
 
@@ -1232,6 +1249,7 @@ mod tests {
                 ],
                 runs: vec![perm, temp],
                 requests: vec![],
+                open_pr_runs: BTreeSet::new(),
             }],
         };
         let decisions = plan_attach(&board, HOST_A, &local, 1_000);

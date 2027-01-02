@@ -77,7 +77,9 @@ pub struct CoalescedWake {
     /// Retained individual transition events (bounded by `max_retained_events`).
     pub events: Vec<TransitionEvent>,
     pub latest_events: Vec<TransitionEvent>,
+    pub transition_ids: BTreeSet<(String, String)>,
     pub overflow_runs: Vec<String>,
+    pub overflow_latest: BTreeMap<String, TransitionEvent>,
     pub run_event_counts: BTreeMap<String, usize>,
     pub run_identities: BTreeMap<String, (Option<String>, Option<String>)>,
     /// Deterministic bounded UTF-8 summary of merged transitions.
@@ -165,11 +167,41 @@ struct ProjectWakeBucket {
     flush_at: Instant,
     total_events: usize,
     events: Vec<TransitionEvent>,
-    latest_by_run: BTreeMap<String, TransitionEvent>,
-    overflow_runs: BTreeSet<String>,
-    run_event_counts: BTreeMap<String, usize>,
+    latest_by_run: BTreeMap<String, RunTransitions>,
+    overflow_runs: BTreeMap<String, RunTransitions>,
     run_identities: BTreeMap<String, (Option<String>, Option<String>)>,
     overflow_runs_capped: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RunTransitions {
+    labels: Vec<(TransitionEvent, usize)>,
+}
+
+impl RunTransitions {
+    fn record(&mut self, event: TransitionEvent) {
+        let previous = self
+            .labels
+            .iter()
+            .position(|(e, _)| e.to_state == event.to_state)
+            .map(|index| self.labels.remove(index).1)
+            .unwrap_or(0);
+        self.labels.push((event, previous.saturating_add(1)));
+    }
+}
+
+impl ProjectWakeBucket {
+    fn transition_ids(&self) -> BTreeSet<(String, String)> {
+        self.latest_by_run
+            .values()
+            .chain(self.overflow_runs.values())
+            .flat_map(|run| {
+                run.labels
+                    .iter()
+                    .map(|(e, _)| (e.to_state.clone(), e.run_id.clone()))
+            })
+            .collect()
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -249,10 +281,20 @@ impl WakeCoalescer {
 
     /// Drains and returns all project buckets whose coalescing window has expired at `now`.
     pub fn flush_due(&mut self, now: Instant) -> Vec<CoalescedWake> {
+        self.flush_due_if(now, |_| true)
+    }
+
+    pub fn flush_due_if(
+        &mut self,
+        now: Instant,
+        can_flush: impl Fn(&str) -> bool,
+    ) -> Vec<CoalescedWake> {
         let due_keys: Vec<String> = self
             .buckets
             .iter()
-            .filter_map(|(pid, bucket)| (now >= bucket.flush_at).then_some(pid.clone()))
+            .filter_map(|(pid, bucket)| {
+                (now >= bucket.flush_at && can_flush(pid)).then_some(pid.clone())
+            })
             .collect();
 
         let mut out = Vec::with_capacity(due_keys.len());
@@ -274,6 +316,52 @@ impl WakeCoalescer {
             .collect()
     }
 
+    pub fn retain_projects(&mut self, keep: impl Fn(&str) -> bool) {
+        self.buckets.retain(|project_id, _| keep(project_id));
+    }
+
+    pub fn discard_project(&mut self, project: &str) -> BTreeSet<(String, String)> {
+        self.buckets
+            .remove(project)
+            .map(|bucket| bucket.transition_ids())
+            .unwrap_or_default()
+    }
+
+    pub fn retain_transitions(&mut self, project: &str, keep: impl Fn(&TransitionEvent) -> bool) {
+        let Some(bucket) = self.buckets.get_mut(project) else {
+            return;
+        };
+        let mut total = 0usize;
+        for runs in [&mut bucket.latest_by_run, &mut bucket.overflow_runs] {
+            runs.retain(|_, run| {
+                run.labels.retain(|(e, _)| keep(e));
+                for (_, count) in &run.labels {
+                    total = total.saturating_add(*count);
+                }
+                !run.labels.is_empty()
+            });
+        }
+        bucket.events.retain(|e| keep(e));
+        bucket.run_identities.retain(|id, _| {
+            bucket.latest_by_run.contains_key(id) || bucket.overflow_runs.contains_key(id)
+        });
+        bucket.total_events = total;
+        if total == 0 {
+            self.buckets.remove(project);
+        }
+    }
+
+    pub fn contains_transition(&self, project: &str, event: &TransitionEvent) -> bool {
+        self.buckets
+            .get(project)
+            .and_then(|b| {
+                b.latest_by_run
+                    .get(&event.run_id)
+                    .or_else(|| b.overflow_runs.get(&event.run_id))
+            })
+            .is_some_and(|run| run.labels.iter().any(|(e, _)| e.to_state == event.to_state))
+    }
+
     fn buffer_transition(&mut self, request: WakeRequest) -> WakeAction {
         let event = request.event.unwrap_or_else(|| TransitionEvent {
             run_id: "unknown".to_string(),
@@ -291,75 +379,43 @@ impl WakeCoalescer {
         let bucket = self
             .buckets
             .entry(request.project_id.clone())
-            .and_modify(|existing| {
-                existing.total_events = existing.total_events.saturating_add(1);
-                if request.received_at > existing.last_observed_at {
-                    existing.last_observed_at = request.received_at;
-                }
-                if sliding {
-                    existing.flush_at = saturating_instant_add(request.received_at, window);
-                }
-                if existing.latest_by_run.contains_key(&event.run_id)
-                    || existing.latest_by_run.len() < max_retained
-                {
-                    merge_run_identity(&mut existing.run_identities, &event);
-                    existing
-                        .latest_by_run
-                        .insert(event.run_id.clone(), event.clone());
-                    existing
-                        .run_event_counts
-                        .entry(event.run_id.clone())
-                        .and_modify(|count| *count = count.saturating_add(1))
-                        .or_insert(1);
-                } else if existing.overflow_runs.contains(&event.run_id) {
-                    merge_run_identity(&mut existing.run_identities, &event);
-                    existing
-                        .run_event_counts
-                        .entry(event.run_id.clone())
-                        .and_modify(|count| *count = count.saturating_add(1))
-                        .or_insert(1);
-                } else if existing.overflow_runs.len() < max_retained {
-                    merge_run_identity(&mut existing.run_identities, &event);
-                    existing.overflow_runs.insert(event.run_id.clone());
-                    existing
-                        .run_event_counts
-                        .entry(event.run_id.clone())
-                        .and_modify(|count| *count = count.saturating_add(1))
-                        .or_insert(1);
-                } else {
-                    existing.overflow_runs_capped = true;
-                }
-                if existing.events.len() < max_retained {
-                    existing.events.push(event.clone());
-                } else if let Some(last) = existing.events.last_mut() {
-                    *last = event.clone();
-                }
-            })
-            .or_insert_with(|| {
-                let mut latest_by_run = BTreeMap::new();
-                latest_by_run.insert(event.run_id.clone(), event.clone());
-                let mut run_event_counts = BTreeMap::new();
-                run_event_counts.insert(event.run_id.clone(), 1);
-                let mut run_identities = BTreeMap::new();
-                if event.origin.is_some() || event.request_id.is_some() {
-                    run_identities.insert(
-                        event.run_id.clone(),
-                        (event.origin.clone(), event.request_id.clone()),
-                    );
-                }
-                ProjectWakeBucket {
-                    first_observed_at: request.received_at,
-                    last_observed_at: request.received_at,
-                    flush_at: saturating_instant_add(request.received_at, window),
-                    total_events: 1,
-                    events: vec![event],
-                    latest_by_run,
-                    overflow_runs: BTreeSet::new(),
-                    run_event_counts,
-                    run_identities,
-                    overflow_runs_capped: false,
-                }
+            .or_insert_with(|| ProjectWakeBucket {
+                first_observed_at: request.received_at,
+                last_observed_at: request.received_at,
+                flush_at: saturating_instant_add(request.received_at, window),
+                total_events: 0,
+                events: Vec::new(),
+                latest_by_run: BTreeMap::new(),
+                overflow_runs: BTreeMap::new(),
+                run_identities: BTreeMap::new(),
+                overflow_runs_capped: false,
             });
+        bucket.total_events = bucket.total_events.saturating_add(1);
+        bucket.last_observed_at = bucket.last_observed_at.max(request.received_at);
+        if sliding {
+            bucket.flush_at = saturating_instant_add(request.received_at, window);
+        }
+        let runs = if bucket.latest_by_run.contains_key(&event.run_id)
+            || (bucket.latest_by_run.len() < max_retained
+                && !bucket.overflow_runs.contains_key(&event.run_id))
+        {
+            &mut bucket.latest_by_run
+        } else {
+            &mut bucket.overflow_runs
+        };
+        if runs.len() < max_retained || runs.contains_key(&event.run_id) {
+            merge_run_identity(&mut bucket.run_identities, &event);
+            runs.entry(event.run_id.clone())
+                .or_default()
+                .record(event.clone());
+        } else {
+            bucket.overflow_runs_capped = true;
+        }
+        if bucket.events.len() < max_retained {
+            bucket.events.push(event);
+        } else if let Some(last) = bucket.events.last_mut() {
+            *last = event;
+        }
 
         WakeAction::Buffered {
             project_id: request.project_id,
@@ -487,9 +543,14 @@ fn build_immediate_wake(request: WakeRequest, summary_max_bytes: usize) -> Coale
         project_id: request.project_id,
         provenance: request.provenance,
         event_count: 1,
+        transition_ids: events
+            .iter()
+            .map(|e| (e.to_state.clone(), e.run_id.clone()))
+            .collect(),
         events,
         latest_events,
         overflow_runs: Vec::new(),
+        overflow_latest: BTreeMap::new(),
         run_event_counts,
         run_identities,
         summary,
@@ -504,16 +565,30 @@ fn finalize_bucket(
     bucket: ProjectWakeBucket,
     summary_max_bytes: usize,
 ) -> CoalescedWake {
-    let total_runs = bucket.latest_by_run.len() + bucket.overflow_runs.len();
+    let transition_ids = bucket.transition_ids();
+    let mut run_event_counts = BTreeMap::new();
+    let mut latest = |runs: BTreeMap<String, RunTransitions>| {
+        runs.into_iter()
+            .filter_map(|(id, run)| {
+                let count = run.labels.iter().map(|(_, count)| count).sum();
+                let (event, _) = run.labels.into_iter().last()?;
+                run_event_counts.insert(id.clone(), count);
+                Some((id, event))
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let latest_by_run = latest(bucket.latest_by_run);
+    let overflow_latest = latest(bucket.overflow_runs);
+    let total_runs = latest_by_run.len() + overflow_latest.len();
     let summary = format_latest_by_run_summary(
         bucket.total_events,
         total_runs,
         bucket.overflow_runs_capped,
-        &bucket.latest_by_run,
+        &latest_by_run,
         summary_max_bytes,
     );
-    let latest_events = bucket.latest_by_run.into_values().collect();
-    let overflow_runs = bucket.overflow_runs.into_iter().collect();
+    let latest_events = latest_by_run.into_values().collect();
+    let overflow_runs = overflow_latest.keys().cloned().collect();
     CoalescedWake {
         project_id,
         provenance: WakeProvenance::TransitionNotice,
@@ -521,7 +596,9 @@ fn finalize_bucket(
         events: bucket.events,
         latest_events,
         overflow_runs,
-        run_event_counts: bucket.run_event_counts,
+        transition_ids,
+        overflow_latest,
+        run_event_counts,
         run_identities: bucket.run_identities,
         summary,
         first_observed_at: bucket.first_observed_at,

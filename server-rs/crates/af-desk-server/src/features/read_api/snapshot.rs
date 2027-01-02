@@ -511,6 +511,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                             sessions_val,
                             grant == af_policy::ElevationGrant::Owner,
                         )?;
+                        db.enrich_sessions_array_pm_pending_wake(sessions_val)?;
                     }
                     if let Some(af) = af_state {
                         obj.insert("af".to_string(), af);

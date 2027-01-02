@@ -8592,6 +8592,1059 @@ async fn a_failed_wake_about_failures_is_not_repeated_and_other_wakes_stop_at_si
     fx.woken(&desk, 7, "failed").await;
 }
 
+fn speed_fleet(fx: &Fx, gather: Duration) {
+    fx.server
+        .as_ref()
+        .expect("server")
+        .orchestration()
+        .fleet
+        .with_projector(|projector| {
+            *projector = FleetProjector::new(FleetProjectorConfig {
+                active_interval: Duration::from_secs(1),
+                idle_initial_backoff: Duration::from_secs(1),
+                idle_max_backoff: Duration::from_secs(1),
+                degraded_retry_interval: Duration::from_secs(1),
+                ..projector.config()
+            });
+        });
+    fx.gather_for(gather);
+}
+
+async fn wait_for_board_key(fx: &Fx, desk: &Desk, key: &str, present: bool) {
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    loop {
+        let state = fx.db().pm_wake_state(&desk.pm).expect("PM wake state");
+        if state.seen.contains(key) == present {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected {key} present={present}, found {:?}",
+            state.seen
+        );
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+#[tokio::test]
+async fn digest_seen_without_fleet_observation_is_cleared_before_refailure() {
+    let fx = Fx::start("digest-without-fleet").await;
+    speed_fleet(&fx, Duration::from_millis(250));
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    fx.run_plan(&desk, one_run(json!({"kind":"dev"}))).await;
+    let view = fx
+        .until(&desk, "app running", |v| {
+            task(v, "app")["runId"].is_string()
+        })
+        .await;
+    let app = task(&view, "app");
+    let slice = app["id"].as_str().expect("slice");
+    let run = app["runId"].as_str().expect("run");
+    let key = format!("board:{slice}:needs_you:{run}");
+    let publish = |raw: &str| {
+        let tmp = fx.root.join("project-board.part");
+        fs::write(&tmp, raw).expect("project board");
+        fs::rename(tmp, fx.root.join("project-board.json")).expect("publish");
+    };
+    let board = |waiting: &str| {
+        json!({"schema":"af-board/1","runs":[{
+        "run":run,"origin":format!("card:{slice}"),"desired":"live","waiting":{"kind":waiting},"card_state":"WORKING"
+    }],"requests":[],"prs":[]}).to_string()
+    };
+    publish(&board("none"));
+    let db = fx.db();
+    tokio::time::timeout(TIMEOUT, async {
+        while db.get_board_epoch(&desk.project_id).expect("epoch") == 0 {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("healthy baseline");
+    let epoch = db.get_board_epoch(&desk.project_id).expect("epoch");
+    publish(r#"{"schema":"af-board/1","runs":["#);
+    tokio::time::timeout(TIMEOUT, async {
+        while !fx
+            .server
+            .as_ref()
+            .expect("server")
+            .orchestration()
+            .fleet
+            .with_projector(|p| {
+                p.project_state(&desk.project_id)
+                    .is_some_and(|s| s.consecutive_failures > 0)
+            })
+        {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("fleet poll rejected the truncated board");
+    fx.board(
+        &desk,
+        slice,
+        run,
+        json!({"card_state":"WORKING","waiting":{"kind":"human"}}),
+    );
+    fx.rule("작업 상태 확인", json!([]));
+    fx.say(&desk.pm, "작업 상태 확인").await;
+    let turn = fx.turn("작업 상태 확인").await;
+    assert!(
+        turn["prompt"]
+            .as_str()
+            .expect("prompt")
+            .contains("board=needs_you")
+    );
+    wait_for_board_key(&fx, &desk, &key, true).await;
+    assert_eq!(db.get_board_epoch(&desk.project_id).expect("epoch"), epoch);
+    assert!(fx.pm_wakes(&desk).is_empty());
+    fx.board(
+        &desk,
+        slice,
+        run,
+        json!({"card_state":"WORKING","waiting":{"kind":"none"}}),
+    );
+    publish(&board("none"));
+    wait_for_board_key(&fx, &desk, &key, false).await;
+    assert!(fx.pm_wakes(&desk).is_empty());
+    publish(&board("human"));
+    let wakes = fx.woken(&desk, 1, "completed").await;
+    assert!(
+        wakes[0].1.contains("needs_you") && wakes[0].1.contains(run),
+        "{wakes:?}"
+    );
+    wait_for_board_key(&fx, &desk, &key, true).await;
+}
+
+#[tokio::test]
+async fn checks_failure_during_restart_wakes_pm_once_and_never_duplicates_on_second_restart() {
+    let mut fx = Fx::start("checks-restart").await;
+    speed_fleet(&fx, Duration::from_millis(300));
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    fx.rule("# follow", json!([{ "hold": "follow" }]));
+    fx.run_plan(
+        &desk,
+        json!([
+            slice(
+                "app",
+                "claude",
+                json!({
+                    "kind": "dev", "completion": "checks",
+                    "ownedPaths": ["src/a.rs"], "acceptanceCommand": "cargo test"
+                })
+            ),
+            approval_task("follow", json!({ "dependsOn": ["app"] })),
+        ]),
+    )
+    .await;
+    let started = fx
+        .until(&desk, "app running with runId", |view| {
+            task(view, "app")["status"] == "running" && task(view, "app")["runId"].is_string()
+        })
+        .await;
+    let app_id = task(&started, "app")["id"]
+        .as_str()
+        .expect("app task id")
+        .to_string();
+    let run_id = task(&started, "app")["runId"]
+        .as_str()
+        .expect("app run id")
+        .to_string();
+
+    let project_board = fx.root.join("project-board.json");
+    let project_board_part = fx.root.join("project-board.part");
+    let all_board = fx.root.join("board.json");
+    let all_board_part = fx.root.join("board.part");
+    let write_project_board = |card_state: &str, desired: &str| {
+        let board = json!({
+            "schema": "af-board/1",
+            "runs": [{
+                "run": &run_id,
+                "origin": format!("card:{app_id}"),
+                "desired": desired,
+                "waiting": { "kind": "none" },
+                "card_state": card_state,
+            }],
+            "requests": [],
+            "prs": [],
+        });
+        fs::write(&project_board_part, board.to_string()).expect("project board");
+        fs::rename(&project_board_part, &project_board).expect("publish project board");
+        let all = json!({
+            "projects": [{
+                "id": &desk.project_id,
+                "board": {
+                    "schema": "af-board/1",
+                    "cards": [{
+                        "key": format!("card:{app_id}"),
+                        "origin": format!("card:{app_id}"),
+                        "card_state": card_state,
+                        "run": &run_id,
+                    }],
+                    "runs": [{
+                        "run": &run_id,
+                        "origin": format!("card:{app_id}"),
+                        "desired": desired,
+                        "waiting": { "kind": "none" },
+                        "card_state": card_state,
+                    }],
+                    "requests": [],
+                    "prs": [],
+                },
+            }],
+        });
+        fs::write(&all_board_part, all.to_string()).expect("all board");
+        fs::rename(&all_board_part, &all_board).expect("publish all board");
+    };
+    let polled_path = fx.root.join("board-polled.log");
+    let poll_count = || {
+        fs::read_to_string(&polled_path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| *line == desk.project_id)
+            .count()
+    };
+
+    write_project_board("WORKING", "live");
+    tokio::time::timeout(TIMEOUT, async {
+        while poll_count() == 0 {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("baseline poll");
+
+    fx.server.take().expect("running").shutdown().await;
+    write_project_board("FAILED", "paused");
+
+    fx.boot().await;
+    speed_fleet(&fx, Duration::from_millis(300));
+    let wakes = fx.woken(&desk, 1, "completed").await;
+    assert!(wakes[0].1.contains(&run_id), "{wakes:#?}");
+    let expected_key = format!("board:{app_id}:blocked:{run_id}");
+    wait_for_board_key(&fx, &desk, &expected_key, true).await;
+
+    fx.restart().await;
+    speed_fleet(&fx, Duration::from_millis(300));
+    let polls_before = poll_count();
+    tokio::time::timeout(TIMEOUT, async {
+        while poll_count() < polls_before + 2 {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("polls after second restart");
+    assert_eq!(fx.settled_wakes(&desk).await.len(), 1);
+
+    write_project_board("WORKING", "live");
+    wait_for_board_key(&fx, &desk, &expected_key, false).await;
+
+    write_project_board("FAILED", "paused");
+    let wakes = fx.woken(&desk, 2, "completed").await;
+    assert!(wakes[1].1.contains(&run_id), "{wakes:#?}");
+
+    write_project_board("WORKING", "live");
+    wait_for_board_key(&fx, &desk, &expected_key, false).await;
+
+    fx.ok(
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "sessions": { "continueAfterRestart": false } })),
+    )
+    .await;
+    fx.rule("오래 걸리는 일", json!([{ "hold": "pm" }]));
+    fx.say(&desk.pm, "오래 걸리는 일").await;
+    fx.held("pm").await;
+    fx.server.take().expect("running").shutdown().await;
+
+    write_project_board("FAILED", "paused");
+    let polls_before_resume = poll_count();
+    fx.boot().await;
+    speed_fleet(&fx, Duration::from_millis(300));
+    fx.gather_for(Duration::from_secs(3));
+    fx.rule("이어서 해 줘", json!([]));
+    fx.say(&desk.pm, "이어서 해 줘").await;
+    fx.turn("이어서 해 줘").await;
+    tokio::time::timeout(TIMEOUT, async {
+        while poll_count() < polls_before_resume + 2 {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("polls during section 30.9 resume");
+    tokio::time::sleep(Duration::from_millis(3600)).await;
+    let wakes_after_resume = fx.pm_wakes(&desk);
+    assert_eq!(wakes_after_resume.len(), 2, "{wakes_after_resume:#?}");
+    let wake_seen_after_resume: Option<String> = fx
+        .db()
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT wake_seen FROM pm_swarm_slices WHERE slice_id = ?1",
+                [&app_id],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("wake_seen after section 30.9 resume");
+    assert!(
+        wake_seen_after_resume
+            .as_deref()
+            .is_some_and(|raw| raw.contains(&expected_key)),
+        "{wake_seen_after_resume:?}"
+    );
+
+    write_project_board("WORKING", "live");
+    wait_for_board_key(&fx, &desk, &expected_key, false).await;
+
+    fx.gather_for(Duration::from_secs(4));
+    let polls_before_window = poll_count();
+    write_project_board("FAILED", "paused");
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let buffered = fx
+                .server
+                .as_ref()
+                .expect("server")
+                .orchestration()
+                .coalescer
+                .with_coalescer(|c| c.buffered_project_count());
+            if poll_count() >= polls_before_window + 1 && buffered > 0 {
+                break;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("failure entered coalescing window");
+
+    let polls_before_recover = poll_count();
+    write_project_board("WORKING", "live");
+    tokio::time::timeout(TIMEOUT, async {
+        while poll_count() < polls_before_recover + 2 {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("recovery polled inside coalescing window");
+    let buffered_after_recovery = fx
+        .server
+        .as_ref()
+        .expect("server")
+        .orchestration()
+        .coalescer
+        .with_coalescer(|c| c.buffered_project_count());
+    assert_eq!(buffered_after_recovery, 0);
+
+    tokio::time::sleep(Duration::from_millis(4500)).await;
+    let wakes_after_window = fx.pm_wakes(&desk);
+    assert_eq!(wakes_after_window.len(), 2, "{wakes_after_window:#?}");
+    let wake_seen_after_window: Option<String> = fx
+        .db()
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT wake_seen FROM pm_swarm_slices WHERE slice_id = ?1",
+                [&app_id],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("wake_seen after expired in-window recovery");
+    assert!(
+        !wake_seen_after_window
+            .as_deref()
+            .is_some_and(|raw| raw.contains(&expected_key)),
+        "{wake_seen_after_window:?}"
+    );
+
+    fx.gather_for(Duration::from_millis(300));
+    write_project_board("FAILED", "paused");
+    let wakes = fx.woken(&desk, 3, "completed").await;
+    assert!(wakes[2].1.contains(&run_id), "{wakes:#?}");
+    wait_for_board_key(&fx, &desk, &expected_key, true).await;
+
+    write_project_board("WORKING", "live");
+    wait_for_board_key(&fx, &desk, &expected_key, false).await;
+
+    fx.server.take().expect("running").shutdown().await;
+    write_project_board("FAILED", "paused");
+    fx.rule("턴 대기 작업", json!([{ "hold": "hold-recover-refail" }]));
+    fx.boot().await;
+    speed_fleet(&fx, Duration::from_millis(300));
+    fx.gather_for(Duration::from_secs(6));
+    let polls_before_hold_fail = poll_count();
+    tokio::time::timeout(TIMEOUT, async {
+        while poll_count() < polls_before_hold_fail + 2 {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("initial failure polled before held turn");
+    fx.say(&desk.pm, "턴 대기 작업").await;
+    fx.held("hold-recover-refail").await;
+    let db = fx.db();
+    let held_turn = db
+        .running_turn_id(&desk.pm)
+        .expect("turn")
+        .expect("held turn");
+    let held_epoch = db.get_board_epoch(&desk.project_id).expect("held epoch");
+    let claimed = || {
+        db.with_conn(|conn| Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pm_board_wake_claims WHERE session_id=?1 AND turn_id=?2 AND wake_key=?3)",
+        [&desk.pm,&held_turn,&expected_key],|row|row.get::<_,bool>(0))?)).expect("board claim")
+    };
+    assert!(claimed());
+
+    let polls_before_hold_recover = poll_count();
+    write_project_board("WORKING", "live");
+    tokio::time::timeout(TIMEOUT, async {
+        while poll_count() < polls_before_hold_recover + 2 {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("recovery polled during held PM turn");
+
+    let polls_before_hold_refail = poll_count();
+    write_project_board("FAILED", "paused");
+    tokio::time::timeout(TIMEOUT, async {
+        while poll_count() < polls_before_hold_refail + 2 {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("refailure polled during held PM turn");
+
+    assert!(!claimed());
+    db.claim_board_wake_keys(
+        &desk.project_id,
+        &desk.pm,
+        &held_turn,
+        Some(held_epoch),
+        &[af_desk_db::pm_wake::PmWakeMark {
+            task_id: app_id.clone(),
+            keys: vec![expected_key.clone()],
+        }],
+    )
+    .expect("delayed digest");
+    assert!(!claimed());
+    fx.release("hold-recover-refail");
+    fx.turn("턴 대기 작업").await;
+
+    let wakes = fx.woken(&desk, 4, "completed").await;
+    assert!(wakes[3].1.contains(&run_id), "{wakes:#?}");
+    wait_for_board_key(&fx, &desk, &expected_key, true).await;
+
+    let done_with_pr = json!({
+        "schema": "af-board/1",
+        "runs": [{
+            "run": &run_id,
+            "origin": format!("card:{app_id}"),
+            "desired": "done",
+            "waiting": { "kind": "none" },
+            "card_state": "CONFLICT",
+        }],
+        "requests": [],
+        "prs": [{
+            "run": &run_id,
+            "sha": "abc122",
+            "url": "https://example.invalid/pr/2",
+            "number": 2,
+            "merged": true,
+        }, {
+            "run": &run_id,
+            "sha": "abc123",
+            "url": "https://example.invalid/pr/1",
+            "number": 1,
+            "merged": false,
+        }],
+    });
+    fs::write(&project_board_part, done_with_pr.to_string()).expect("project board done+pr");
+    fs::rename(&project_board_part, &project_board).expect("publish project board done+pr");
+    let done_all = json!({
+        "projects": [{
+            "id": &desk.project_id,
+            "board": {
+                "schema": "af-board/1",
+                "cards": [{
+                    "key": format!("card:{app_id}"),
+                    "origin": format!("card:{app_id}"),
+                    "card_state": "DONE",
+                    "run": &run_id,
+                }],
+                "runs": [{
+                    "run": &run_id,
+                    "origin": format!("card:{app_id}"),
+                    "desired": "done",
+                    "waiting": { "kind": "none" },
+                    "card_state": "DONE",
+                }],
+                "requests": [],
+                "prs": done_with_pr["prs"],
+            },
+        }],
+    });
+    fs::write(&all_board_part, done_all.to_string()).expect("all board done+pr");
+    fs::rename(&all_board_part, &all_board).expect("publish all board done+pr");
+    let done_view = fx.until_status(&desk, &[("app", "done", None)]).await;
+    let wakes = fx.woken(&desk, 5, "completed").await;
+    assert!(wakes[4].1.contains("conflict+ready_to_merge"), "{wakes:#?}");
+    for label in ["conflict", "ready_to_merge"] {
+        wait_for_board_key(
+            &fx,
+            &desk,
+            &format!("board:{app_id}:{label}:{run_id}"),
+            true,
+        )
+        .await;
+    }
+    assert!(
+        fx.server
+            .as_ref()
+            .expect("server")
+            .state()
+            .batch3_state
+            .work_tasks()
+            .is_run_done(&app_id),
+        "Done run with open PR (ready_to_merge) must stay in finished cache"
+    );
+    let pauses_before = fx.af_calls("pause").len();
+    fx.refused(
+        Method::POST,
+        &desk.action(&task(&done_view, "app"), "pause"),
+        None,
+        (StatusCode::CONFLICT, "task_already_done"),
+    )
+    .await;
+    assert_eq!(fx.af_calls("pause").len(), pauses_before);
+}
+
+#[tokio::test]
+async fn mixed_dev_and_non_dev_wakes_share_cap_six_and_track_pending_count_with_scope_isolation() {
+    let mut fx = Fx::start("mixed-wake-cap").await;
+    speed_fleet(&fx, Duration::from_millis(200));
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let other = fx.project("beta").await;
+
+    let connect = async |port: u16| {
+        let mut request = format!("ws://127.0.0.1:{port}/ws")
+            .into_client_request()
+            .expect("ws request");
+        request.headers_mut().insert(
+            "authorization",
+            format!("Bearer {TEST_TOKEN}").parse().expect("header"),
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.expect("ws");
+        let hello = tokio::time::timeout(TIMEOUT, socket.next())
+            .await
+            .expect("ws hello timeout")
+            .expect("ws open")
+            .expect("ws hello");
+        let frame: Value =
+            serde_json::from_str(hello.to_text().expect("text")).expect("hello frame");
+        assert_eq!(frame["type"], "hello");
+        socket
+    };
+    let mut ws = connect(fx.port()).await;
+    let ws_counts = async |ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<TcpStream>,
+    >,
+                           wanted: u64,
+                           pm_id: &str| {
+        let mut seen = Vec::new();
+        tokio::time::timeout(TIMEOUT, async {
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let Ok(frame) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                for event in frame["events"].as_array().into_iter().flatten() {
+                    if event["type"] == "session.updated"
+                        && event["payload"]["session"]["id"] == pm_id
+                        && let Some(count) =
+                            event["payload"]["session"]["pmPendingWakeCount"].as_u64()
+                    {
+                        seen.push(count);
+                        if count == wanted {
+                            return seen.clone();
+                        }
+                    }
+                }
+            }
+            panic!("ws closed before pmPendingWakeCount={wanted}, seen={seen:?}");
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("timed out waiting for ws pmPendingWakeCount={wanted}, seen={seen:?}")
+        })
+    };
+
+    fx.rule_with(json!({ "when": "# nd-1", "steps": [], "fail": true }));
+    for held_name in ["nd-2", "nd-3", "late-nd"] {
+        fx.rule_with(json!({
+            "when": format!("# {held_name}"),
+            "steps": [{ "hold": held_name }],
+            "fail": true,
+        }));
+    }
+    fx.run_plan(
+        &desk,
+        json!([
+            slice(
+                "d1",
+                "claude",
+                json!({
+                    "kind": "dev", "completion": "checks",
+                    "ownedPaths": ["src/d1.rs"], "acceptanceCommand": "cargo test"
+                })
+            ),
+            approval_task("nd-1", json!({})),
+            approval_task("nd-2", json!({})),
+            approval_task("nd-3", json!({})),
+            approval_task("late-nd", json!({})),
+            approval_task("late-nd-next", json!({ "dependsOn": ["late-nd"] })),
+        ]),
+    )
+    .await;
+    let d1_view = fx
+        .until(&desk, "d1 running with runId and nd-1 failed", |view| {
+            task(view, "d1")["runId"].is_string()
+                && task(view, "nd-1")["status"] == "failed"
+                && task(view, "nd-1")["sessionId"].is_string()
+        })
+        .await;
+    let d1_id = task(&d1_view, "d1")["id"]
+        .as_str()
+        .expect("d1 id")
+        .to_string();
+    let d1_run = task(&d1_view, "d1")["runId"]
+        .as_str()
+        .expect("d1 runId")
+        .to_string();
+    let worker_sid = task(&d1_view, "nd-1")["sessionId"]
+        .as_str()
+        .expect("nd-1 sessionId")
+        .to_string();
+    fx.held("nd-2").await;
+    fx.held("nd-3").await;
+    fx.held("late-nd").await;
+    fx.woken(&desk, 1, "completed").await;
+    fx.release("nd-2");
+    fx.until_status(&desk, &[("nd-2", "failed", Some("turn_failed"))])
+        .await;
+    fx.woken(&desk, 2, "completed").await;
+    fx.release("nd-3");
+    fx.until_status(&desk, &[("nd-3", "failed", Some("turn_failed"))])
+        .await;
+    fx.woken(&desk, 3, "completed").await;
+
+    let project_board = fx.root.join("project-board.json");
+    let project_board_part = fx.root.join("project-board.part");
+    let write_runs = |runs: &[(&str, &str, &str)]| {
+        let list: Vec<Value> = runs
+            .iter()
+            .map(|(run, origin, state)| {
+                json!({
+                    "run": run,
+                    "origin": origin,
+                    "desired": if *state == "FAILED" { "paused" } else { "live" },
+                    "waiting": { "kind": "none" },
+                    "card_state": state,
+                })
+            })
+            .collect();
+        let board = json!({
+            "schema": "af-board/1",
+            "runs": list,
+            "requests": [],
+            "prs": [],
+        });
+        fs::write(&project_board_part, board.to_string()).expect("project board");
+        fs::rename(&project_board_part, &project_board).expect("publish project board");
+    };
+    let polled_path = fx.root.join("board-polled.log");
+    let poll_count = || {
+        fs::read_to_string(&polled_path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| *line == desk.project_id)
+            .count()
+    };
+
+    let d1_origin = format!("card:{d1_id}");
+    write_runs(&[
+        (&d1_run, &d1_origin, "WORKING"),
+        ("run-d2", "card:run-d2", "WORKING"),
+        ("run-d3", "card:run-d3", "WORKING"),
+        ("run-d4", "card:run-d4", "WORKING"),
+    ]);
+    tokio::time::timeout(TIMEOUT, async {
+        while poll_count() == 0 {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("initial dev board poll");
+
+    for (idx, failed) in [
+        (
+            4usize,
+            vec![
+                (d1_run.as_str(), d1_origin.as_str(), "FAILED"),
+                ("run-d2", "card:run-d2", "WORKING"),
+                ("run-d3", "card:run-d3", "WORKING"),
+                ("run-d4", "card:run-d4", "WORKING"),
+            ],
+        ),
+        (
+            5usize,
+            vec![
+                (d1_run.as_str(), d1_origin.as_str(), "FAILED"),
+                ("run-d2", "card:run-d2", "FAILED"),
+                ("run-d3", "card:run-d3", "WORKING"),
+                ("run-d4", "card:run-d4", "WORKING"),
+            ],
+        ),
+        (
+            6usize,
+            vec![
+                (d1_run.as_str(), d1_origin.as_str(), "FAILED"),
+                ("run-d2", "card:run-d2", "FAILED"),
+                ("run-d3", "card:run-d3", "FAILED"),
+                ("run-d4", "card:run-d4", "WORKING"),
+            ],
+        ),
+    ] {
+        write_runs(&failed);
+        fx.woken(&desk, idx, "completed").await;
+    }
+
+    let find_session = |arr: &Value, sid: &str| -> Option<Value> {
+        arr.as_array()
+            .into_iter()
+            .flatten()
+            .find(|s| s["id"] == sid)
+            .cloned()
+    };
+    let check_pending = async |fx: &Fx, expected: u64| {
+        let detail = fx
+            .ok(Method::GET, &format!("/api/sessions/{}", desk.pm), None)
+            .await;
+        assert_eq!(
+            detail["session"]["pmPendingWakeCount"],
+            json!(expected),
+            "{detail}"
+        );
+        let worker_detail = fx
+            .ok(Method::GET, &format!("/api/sessions/{worker_sid}"), None)
+            .await;
+        assert!(
+            worker_detail["session"].get("pmPendingWakeCount").is_none(),
+            "{worker_detail}"
+        );
+        let list = fx
+            .ok(
+                Method::GET,
+                &format!("/api/sessions?projectId={}", desk.project_id),
+                None,
+            )
+            .await;
+        let listed = find_session(&list, &desk.pm).expect("pm in /api/sessions");
+        assert_eq!(listed["pmPendingWakeCount"], json!(expected), "{listed}");
+        let listed_worker = find_session(&list, &worker_sid).expect("worker in /api/sessions");
+        assert!(
+            listed_worker.get("pmPendingWakeCount").is_none(),
+            "{listed_worker}"
+        );
+        let snap = fx.ok(Method::GET, "/api/snapshot", None).await;
+        let snapped = find_session(&snap["sessions"], &desk.pm).expect("pm in /api/snapshot");
+        assert_eq!(snapped["pmPendingWakeCount"], json!(expected), "{snapped}");
+        let orch_status = fx
+            .ok(
+                Method::GET,
+                &format!("/api/orchestration/projects/{}/status", desk.project_id),
+                None,
+            )
+            .await;
+        let status_pm =
+            find_session(&orch_status["sessions"], &desk.pm).expect("pm in project status");
+        assert_eq!(
+            status_pm["pmPendingWakeCount"],
+            json!(expected),
+            "{status_pm}"
+        );
+        let status_worker =
+            find_session(&orch_status["sessions"], &worker_sid).expect("worker in project status");
+        assert!(
+            status_worker.get("pmPendingWakeCount").is_none(),
+            "{status_worker}"
+        );
+    };
+    check_pending(&fx, 0).await;
+
+    write_runs(&[
+        (&d1_run, &d1_origin, "FAILED"),
+        ("run-d2", "card:run-d2", "FAILED"),
+        ("run-d3", "card:run-d3", "FAILED"),
+        ("run-d4", "card:run-d4", "FAILED"),
+    ]);
+    ws_counts(&mut ws, 1, &desk.pm).await;
+    assert_eq!(fx.settled_wakes(&desk).await.len(), 6);
+    check_pending(&fx, 1).await;
+
+    write_runs(&[
+        (&d1_run, &d1_origin, "WORKING"),
+        ("run-d2", "card:run-d2", "FAILED"),
+        ("run-d3", "card:run-d3", "FAILED"),
+        ("run-d4", "card:run-d4", "WORKING"),
+    ]);
+    ws_counts(&mut ws, 0, &desk.pm).await;
+    check_pending(&fx, 0).await;
+    let d1_key = format!("board:{d1_id}:blocked:{d1_run}");
+    wait_for_board_key(&fx, &desk, &d1_key, false).await;
+    write_runs(&[
+        (&d1_run, &d1_origin, "FAILED"),
+        ("run-d2", "card:run-d2", "FAILED"),
+        ("run-d3", "card:run-d3", "FAILED"),
+        ("run-d4", "card:run-d4", "WORKING"),
+    ]);
+    ws_counts(&mut ws, 1, &desk.pm).await;
+    check_pending(&fx, 1).await;
+    fx.release("late-nd");
+    fx.until_status(&desk, &[("late-nd", "failed", Some("turn_failed"))])
+        .await;
+    ws_counts(&mut ws, 2, &desk.pm).await;
+    assert_eq!(fx.settled_wakes(&desk).await.len(), 6);
+    check_pending(&fx, 2).await;
+
+    fx.restart().await;
+    speed_fleet(&fx, Duration::from_millis(200));
+    let polls_before = poll_count();
+    tokio::time::timeout(TIMEOUT, async {
+        while poll_count() < polls_before + 2 {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("polls after restart while capped");
+    assert_eq!(fx.settled_wakes(&desk).await.len(), 6);
+    check_pending(&fx, 2).await;
+
+    let alpha_std = fx.phone("mobile:standard", &desk.project_id).await;
+    let alpha_ro = fx.phone("mobile:readonly", &desk.project_id).await;
+    for token in [&alpha_std, &alpha_ro] {
+        let (status, body) = fx
+            .call_as(
+                token,
+                Method::GET,
+                &format!("/api/sessions/{}", desk.pm),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["session"]["pmPendingWakeCount"], json!(2), "{body}");
+        let (list_status, list) = fx.call_as(token, Method::GET, "/api/sessions", None).await;
+        assert_eq!(list_status, StatusCode::OK);
+        let listed = find_session(&list, &desk.pm).expect("allowed pm in /api/sessions");
+        assert_eq!(listed["pmPendingWakeCount"], json!(2), "{listed}");
+        let (snap_status, snap) = fx.call_as(token, Method::GET, "/api/snapshot", None).await;
+        assert_eq!(snap_status, StatusCode::OK);
+        let snapped =
+            find_session(&snap["sessions"], &desk.pm).expect("allowed pm in /api/snapshot");
+        assert_eq!(snapped["pmPendingWakeCount"], json!(2), "{snapped}");
+    }
+
+    let stranger_std = fx.phone("mobile:standard", &other.project_id).await;
+    let stranger_ro = fx.phone("mobile:readonly", &other.project_id).await;
+    for token in [&stranger_std, &stranger_ro] {
+        let (status, _) = fx
+            .call_as(
+                token,
+                Method::GET,
+                &format!("/api/sessions/{}", desk.pm),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (list_status, list) = fx.call_as(token, Method::GET, "/api/sessions", None).await;
+        assert_eq!(list_status, StatusCode::OK);
+        assert!(find_session(&list, &desk.pm).is_none(), "{list}");
+        let (snap_status, snap) = fx.call_as(token, Method::GET, "/api/snapshot", None).await;
+        assert_eq!(snap_status, StatusCode::OK);
+        assert!(
+            find_session(&snap["sessions"], &desk.pm).is_none(),
+            "{snap}"
+        );
+    }
+
+    use af_desk_db::write_sessions::TurnOrigin;
+    let mut reset_ws = connect(fx.port()).await;
+    let busy = fx
+        .db()
+        .append_session_turn_message(
+            &desk.pm,
+            "messages",
+            &json!({"text":"상태 점검"}),
+            TurnOrigin::Host,
+        )
+        .expect("host turn");
+    assert_eq!(busy["status"], "running");
+    assert_eq!(
+        fx.db().pm_wake_readiness(&desk.pm, false).expect("busy PM"),
+        af_desk_db::pm_wake::PmWakeReadiness::Blocked
+    );
+    assert!(
+        !fx.db()
+            .record_pm_pending_wake_keys(&desk.pm, &["busy".to_string()])
+            .expect("defer while active")
+    );
+    let queued = fx
+        .db()
+        .append_session_turn_message(
+            &desk.pm,
+            "messages",
+            &json!({"text":"취소할 메시지"}),
+            TurnOrigin::Owner,
+        )
+        .expect("queue owner input");
+    assert_eq!(queued["status"], "queued");
+    check_pending(&fx, 2).await;
+    fx.db()
+        .change_queued_owner_turn_checked(&desk.pm, queued["turnId"].as_str().unwrap(), None, true)
+        .expect("delete queued input");
+    check_pending(&fx, 2).await;
+    fx.db()
+        .claim_board_wake_keys(
+            &desk.project_id,
+            &desk.pm,
+            busy["turnId"].as_str().unwrap(),
+            None,
+            &[af_desk_db::pm_wake::PmWakeMark {
+                task_id: d1_id.clone(),
+                keys: vec![d1_key.clone()],
+            }],
+        )
+        .expect("pending board key carried by active turn");
+    fx.db()
+        .complete_session_turn(
+            &desk.pm,
+            busy["threadId"].as_str().unwrap(),
+            busy["turnId"].as_str().unwrap(),
+            "확인",
+            None,
+            None,
+        )
+        .expect("complete host turn");
+    ws_counts(&mut reset_ws, 1, &desk.pm).await;
+    wait_for_board_key(&fx, &desk, &d1_key, true).await;
+    check_pending(&fx, 1).await;
+    let queued_id = "q-owner-reset-5112";
+    let queued_at = chrono::Utc::now().to_rfc3339();
+    let queued_input = json!({ "text": "대기열 확인했어", "attachments": [] }).to_string();
+    fx.db()
+        .with_conn(|conn| {
+            conn.execute_batch(&format!(
+                "INSERT INTO queued_messages (session_id, id, input, sender, created_at) \
+                 VALUES ('{}', '{queued_id}', '{queued_input}', 'user', '{queued_at}')",
+                desk.pm
+            ))?;
+            Ok(())
+        })
+        .expect("seed queued owner message");
+    let snapshot = match fx
+        .db()
+        .peek_next_queued_message_for_drain(&desk.pm)
+        .expect("peek queued")
+    {
+        af_desk_db::write_sessions::PeekQueuedMessageOutcome::Ready(row) => row,
+        other => panic!(
+            "expected ready queued message, got {:?}",
+            std::mem::discriminant(&other)
+        ),
+    };
+    let promoted = fx
+        .db()
+        .promote_queued_message_to_turn_for_drain(
+            af_desk_db::write_sessions::PromoteQueuedMessageParams {
+                session_id: &desk.pm,
+                snapshot: &snapshot,
+                connected_standard_device_ids: &HashSet::new(),
+                queued_prov_key_prefix: "queued_turn_prov:test:",
+                queued_prov_value: "owner",
+                mark_owner_origin: true,
+                effort_patch: &af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+                service_tier_patch: &af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged,
+            },
+        )
+        .expect("promote queued owner message");
+    let af_desk_db::write_sessions::PromoteQueuedOutcome::Promoted((thread, turn, _, _)) = promoted
+    else {
+        panic!("expected Promoted");
+    };
+    fx.server
+        .as_ref()
+        .expect("server")
+        .state()
+        .batch4_state
+        .notify_db_changed();
+    ws_counts(&mut reset_ws, 0, &desk.pm).await;
+    let flag_left: bool = fx
+        .db()
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM desk_flags WHERE key = ?1)",
+                [format!("pm_pending_wake_keys:{}", desk.pm)],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("check pending wake flag cleared");
+    assert!(!flag_left);
+    wait_for_board_key(&fx, &desk, &d1_key, true).await;
+    let after_reset = fx
+        .ok(Method::GET, &format!("/api/sessions/{}", desk.pm), None)
+        .await;
+    assert_eq!(
+        after_reset["session"]["pmPendingWakeCount"],
+        json!(0),
+        "{after_reset}"
+    );
+    fx.db()
+        .complete_session_turn(&desk.pm, &thread, &turn, "확인", None, None)
+        .expect("complete promoted turn");
+
+    fx.db()
+        .with_conn(|conn| {
+            conn.execute_batch(&format!(
+                "INSERT OR REPLACE INTO desk_flags (key, value, updated_at) \
+                 VALUES ('pm_pending_wake_keys:{}', '[\"direct-reset\"]', 0)",
+                desk.pm
+            ))?;
+            Ok(())
+        })
+        .expect("seed pending wake key for direct user message reset");
+    fx.rule("직접 확인했어", json!([]));
+    let mut say_ws = connect(fx.port()).await;
+    fx.say(&desk.pm, "직접 확인했어").await;
+    ws_counts(&mut say_ws, 0, &desk.pm).await;
+    let direct_flag_left: bool = fx
+        .db()
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM desk_flags WHERE key = ?1)",
+                [format!("pm_pending_wake_keys:{}", desk.pm)],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("check pending wake flag cleared after direct message");
+    assert!(!direct_flag_left);
+    let after_say = fx
+        .ok(Method::GET, &format!("/api/sessions/{}", desk.pm), None)
+        .await;
+    assert_eq!(
+        after_say["session"]["pmPendingWakeCount"],
+        json!(0),
+        "{after_say}"
+    );
+}
+
 #[tokio::test]
 async fn skill_evidence_projects_matching_turns_aliases_and_mixed_failures() {
     let fx = Fx::start("skill-evidence").await;

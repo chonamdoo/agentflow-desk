@@ -4404,6 +4404,7 @@ impl DeskDb {
                 )?;
                 if archived {
                     crate::archived_turns::end_running_turns_on_conn(tx, &sid, &now, crate::read::get_inbox_item_on_conn)?;
+                    crate::pm_wake::retire_session_wakes_on_tx(tx, &sid)?;
                     crate::held_queue::park_queued_for_archive_on_tx(tx, &sid, &now)?;
                     close_limit_resume_on_conn(tx, &sid, LimitResumeReason::Stopped)?;
                     if !was_archived {
@@ -5283,7 +5284,11 @@ impl DeskDb {
                     )?;
                     crate::pm_swarm::guard_role_turn_on_conn(tx, &sid, &session.role, role_guard)?;
                     if is_pm_wake {
-                        crate::pm_wake::require_ready_on_conn(tx, &sid)?;
+                        crate::pm_wake::require_ready_on_conn(
+                            tx,
+                            &sid,
+                            role_guard.is_some_and(|g| g.pm_wake_only_failures),
+                        )?;
                     }
                 }
                 let thread_id = payload
@@ -6047,7 +6052,15 @@ impl DeskDb {
                 if !should_queue || origin != TurnOrigin::Owner {
                     record_delivered_input(tx, &sid, &thread_id, &turn_id, &item_json)?;
                 }
-                let updated_val = serialize_session_record_value(&updated)?;
+                if origin == TurnOrigin::Owner && !should_queue {
+                    crate::pm_wake::clear_pm_pending_wake_keys_on_conn(tx, &sid)?;
+                }
+                let mut updated_val = serialize_session_record_value(&updated)?;
+                crate::pm_wake::enrich_session_value_pm_pending_wake_on_conn(
+                    tx,
+                    &updated,
+                    &mut updated_val,
+                )?;
                 let mut seq = append_event_on_conn(
                     tx,
                     Some(&sid),
@@ -6321,9 +6334,15 @@ impl DeskDb {
             let item: Value = serde_json::from_str(&raw)?;
             record_turn_dequeue(tx, sid, trid, "sent")?;
             record_delivered_input(tx, sid, tid, trid, &item)?;
+            crate::pm_wake::clear_pm_pending_wake_keys_on_conn(tx, sid)?;
         }
         clear_home_bound_turn_flag_on_tx(tx, sid, trid)?;
-        let updated_val = serialize_session_record_value(&updated)?;
+        let mut updated_val = serialize_session_record_value(&updated)?;
+        crate::pm_wake::enrich_session_value_pm_pending_wake_on_conn(
+            tx,
+            &updated,
+            &mut updated_val,
+        )?;
         append_event_on_conn(
             tx,
             Some(sid),
@@ -9019,6 +9038,23 @@ impl DeskDb {
                 upsert_item_search_on_conn(tx, &sid, &item_id, "user_message", &item_json)?;
                 if !mark_owner_origin {
                     record_delivered_input(tx, &sid, &thread_id, &turn_id, &item_json)?;
+                } else {
+                    crate::pm_wake::clear_pm_pending_wake_keys_on_conn(tx, &sid)?;
+                    let updated = get_session_on_conn(tx, &sid)?;
+                    if updated.role.eq_ignore_ascii_case("pm") {
+                        let mut updated_val = serialize_session_record_value(&updated)?;
+                        crate::pm_wake::enrich_session_value_pm_pending_wake_on_conn(
+                            tx,
+                            &updated,
+                            &mut updated_val,
+                        )?;
+                        append_event_on_conn(
+                            tx,
+                            Some(&sid),
+                            "session.updated",
+                            &json!({ "session": updated_val }),
+                        )?;
+                    }
                 }
                 rebind_queued_msg_artifacts_to_item_on_tx(
                     tx,
@@ -9466,6 +9502,7 @@ impl DeskDb {
                         params![sid, now],
                     )?;
                     crate::archived_turns::end_running_turns_on_conn(tx, sid, &now, crate::read::get_inbox_item_on_conn)?;
+                    crate::pm_wake::retire_session_wakes_on_tx(tx, sid)?;
                     crate::held_queue::park_queued_for_archive_on_tx(tx, sid, &now)?;
                     close_limit_resume_on_conn(tx, sid, LimitResumeReason::Stopped)?;
                     let board_json = if af_desk_db_sessions::pm_swarm::work::has_unfinished_checks_for_parent_on_conn(tx, sid)? {

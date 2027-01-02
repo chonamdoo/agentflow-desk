@@ -276,6 +276,7 @@ fn serialize_session_with_host_login(
 ) -> Result<Value, DbError> {
     let mut value = serde_json::to_value(session)?;
     crate::policy_shadow::enrich_session_host_login_in_use_on_db(db, session, &mut value);
+    db.enrich_session_value_pm_pending_wake(&session.id, &mut value)?;
     Ok(value)
 }
 
@@ -284,13 +285,16 @@ async fn serialize_session_with_host_login_async(
     session: &SessionRecord,
 ) -> Value {
     let mut value = serde_json::to_value(session).unwrap_or(Value::Null);
-    if session.account_id.is_some() || !value.is_object() {
+    if (session.account_id.is_some() && !session.role.eq_ignore_ascii_case("pm"))
+        || !value.is_object()
+    {
         return value;
     }
     let probe = session.clone();
     if let Ok(enriched) = run_db(ctx.db, move |db| {
         let mut val = serde_json::to_value(&probe)?;
         crate::policy_shadow::enrich_session_host_login_in_use_on_db(db, &probe, &mut val);
+        db.enrich_session_value_pm_pending_wake(&probe.id, &mut val)?;
         Ok(val)
     })
     .await
@@ -306,7 +310,11 @@ async fn refresh_session_response_value(
     registry: &Registry,
     refresh_autonomy: bool,
 ) -> Value {
-    let host_login_in_use = if refresh_autonomy || session.account_id.is_none() {
+    let is_pm = session.role.eq_ignore_ascii_case("pm");
+    let (host_login_in_use, pm_pending_wake_count) = if refresh_autonomy
+        || session.account_id.is_none()
+        || is_pm
+    {
         let data_dir = ctx.data_dir.to_path_buf();
         let mut probe = session.clone();
         let res = run_db(ctx.db, move |db| {
@@ -317,19 +325,23 @@ async fn refresh_session_response_value(
             }
             let mut value = serde_json::to_value(&probe)?;
             crate::policy_shadow::enrich_session_host_login_in_use_on_db(db, &probe, &mut value);
+            db.enrich_session_value_pm_pending_wake(&probe.id, &mut value)?;
             let host_login = value
                 .get("hostLoginInUse")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            Ok((probe.effective_autonomy, host_login))
+            let pending = value
+                .get(af_desk_db::pm_wake::PM_PENDING_WAKE_COUNT_FIELD)
+                .and_then(Value::as_u64);
+            Ok((probe.effective_autonomy, host_login, pending))
         })
         .await;
         match res {
-            Ok((eff, host_login)) => {
+            Ok((eff, host_login, pending)) => {
                 if refresh_autonomy {
                     session.effective_autonomy = eff;
                 }
-                host_login
+                (host_login, pending)
             }
             Err(_) => {
                 if refresh_autonomy {
@@ -339,16 +351,24 @@ async fn refresh_session_response_value(
                             .to_string(),
                     );
                 }
-                false
+                (false, None)
             }
         }
     } else {
-        false
+        (false, None)
     };
     registry.session(session);
     let mut value = serde_json::to_value(&*session).unwrap_or(Value::Null);
-    if host_login_in_use && let Some(obj) = value.as_object_mut() {
-        obj.insert("hostLoginInUse".to_string(), Value::Bool(true));
+    if let Some(obj) = value.as_object_mut() {
+        if host_login_in_use {
+            obj.insert("hostLoginInUse".to_string(), Value::Bool(true));
+        }
+        if let Some(count) = pm_pending_wake_count {
+            obj.insert(
+                af_desk_db::pm_wake::PM_PENDING_WAKE_COUNT_FIELD.to_string(),
+                json!(count),
+            );
+        }
     }
     value
 }
@@ -1343,21 +1363,25 @@ async fn deliver_host_turn(
 }
 
 pub(crate) fn dispatch_error_pair(err: SessionTurnDispatchError) -> (String, String) {
+    dispatch_error_pair_ref(&err)
+}
+
+fn dispatch_error_pair_ref(err: &SessionTurnDispatchError) -> (String, String) {
     match err {
         SessionTurnDispatchError::Db(DbError::Conflict { code, message })
         | SessionTurnDispatchError::Db(DbError::NotFound { code, message })
         | SessionTurnDispatchError::Db(DbError::InvalidInput { code, message })
         | SessionTurnDispatchError::Db(DbError::Forbidden { code, message }) => {
-            (code.to_string(), message)
+            ((*code).to_string(), message.clone())
         }
         SessionTurnDispatchError::Db(other) => ("db_error".to_string(), other.to_string()),
-        SessionTurnDispatchError::Attachment(att) => (att.code.to_string(), att.message),
+        SessionTurnDispatchError::Attachment(att) => (att.code.to_string(), att.message.clone()),
         SessionTurnDispatchError::CapabilityUnavailable => (
             crate::providers::CAPABILITY_UNAVAILABLE_CODE.to_string(),
             crate::providers::agy_read_only_unavailable_message(),
         ),
         SessionTurnDispatchError::Recall(recall_err) => {
-            (recall_err.code.to_string(), recall_err.message)
+            (recall_err.code.to_string(), recall_err.message.clone())
         }
         SessionTurnDispatchError::MobileDevice(
             crate::auth::MobileDeviceVerifyError::Unauthorized,
@@ -2446,6 +2470,10 @@ impl RoleWakePort for RouteRoleWakePort<'_, '_> {
         )
     }
 
+    fn wake_error_pair(err: &Self::Error) -> Option<(String, String)> {
+        Some(dispatch_error_pair_ref(err))
+    }
+
     fn ensure_role_session(
         &self,
         target: &RoleTarget,
@@ -2613,6 +2641,14 @@ impl RoleWakePort for EnvRoleWakePort {
         )
     }
 
+    fn wake_error_pair(err: &Self::Error) -> Option<(String, String)> {
+        Some(dispatch_error_pair_ref(err))
+    }
+
+    fn notify_db_changed(&self) {
+        self.realtime.notify_db_changed();
+    }
+
     fn host_mode(&self) -> af_protocol::host_mode::HostMode {
         self.state.current_host_mode()
     }
@@ -2717,6 +2753,7 @@ fn user_wake(target: RoleTarget, body: Value) -> WakeRequest {
         binding_id: None,
         raw_sha256: None,
         shared_turn: false,
+        pm_wake_only_failures: false,
         body,
     }
 }
@@ -3002,6 +3039,7 @@ async fn deliver_home_binding(
         binding_id: Some(binding.binding_id.clone()),
         raw_sha256: Some(raw_sha256),
         shared_turn: false,
+        pm_wake_only_failures: false,
         body,
     };
     match wake_role(&RouteRoleWakePort { ctx }, ctx.db, request).await {
@@ -8615,6 +8653,7 @@ async fn handle_orchestration(
                         .map(|s| (s.id.as_str(), s.provider.as_str(), s.account_id.as_deref())),
                     &mut sessions_val,
                 );
+                db.enrich_sessions_array_pm_pending_wake(&mut sessions_val)?;
                 Ok(json!({ "project": project, "sessions": sessions_val }))
             })
             .await;
