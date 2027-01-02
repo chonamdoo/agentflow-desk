@@ -462,7 +462,10 @@ async fn a_proposed_schedule_runs_only_after_confirmation_and_once_per_slot() {
 
     fs::write(desk.root.join("hold"), "").expect("hold");
     let other = desk
-        .chat("매일 19시에 정리해 줘", json!({ "sessionMode": "general" }))
+        .chat(
+            "매일 19시에 정리하고 매일 3시간마다 확인해 줘",
+            json!({ "sessionMode": "general" }),
+        )
         .await;
     desk.until("the everyday turn did not start", |desk| {
         desk.turns().len() == 3
@@ -472,12 +475,14 @@ async fn a_proposed_schedule_runs_only_after_confirmation_and_once_per_slot() {
     let listed = propose(&desk, &token, "tools/list", Value::Null).await;
     assert_eq!(listed["tools"].as_array().map(Vec::len), Some(1));
     assert_eq!(listed["tools"][0]["name"], "propose_schedule");
-    let cut = json!({ "promptMd": "정리해 줘", "scheduleQuotes": ["매일", "9시"] });
-    let cut = propose(&desk, &token, "tools/call", cut).await;
-    assert_eq!(
-        cut["structuredContent"]["error"]["code"],
-        "schedule_source_unverified"
-    );
+    for quotes in [json!(["매일", "9시"]), json!(["매일 3시"])] {
+        let cut = json!({ "promptMd": "정리해 줘", "scheduleQuotes": quotes });
+        let cut = propose(&desk, &token, "tools/call", cut).await;
+        assert_eq!(
+            cut["structuredContent"]["error"]["code"], "schedule_source_unverified",
+            "{quotes}"
+        );
+    }
     let ready = propose(&desk, &token, "tools/call", asked("매일 19시")).await;
     assert_eq!(ready["structuredContent"]["data"]["state"], "ready");
     fs::remove_file(desk.root.join("hold")).expect("release");
@@ -490,6 +495,29 @@ async fn a_proposed_schedule_runs_only_after_confirmation_and_once_per_slot() {
         ),
         (
             "매일 정오와 오후 6시",
+            json!("unsupported_cycle"),
+            Value::Null,
+        ),
+        (
+            "매일 오전 9시하고 오후 6시",
+            json!("unsupported_cycle"),
+            Value::Null,
+        ),
+        ("매일 9시나 18시", json!("unsupported_cycle"), Value::Null),
+        (
+            "매일 아침 9시고 저녁 6시",
+            json!("unsupported_cycle"),
+            Value::Null,
+        ),
+        ("매일 9, 18시", json!("unsupported_cycle"), Value::Null),
+        ("매일 9·18시", json!("unsupported_cycle"), Value::Null),
+        (
+            "매주 월요일 오전 9시하고 수요일 오후 3시",
+            json!("unsupported_cycle"),
+            Value::Null,
+        ),
+        (
+            "매일 9시부터 3시간마다",
             json!("unsupported_cycle"),
             Value::Null,
         ),

@@ -1727,7 +1727,7 @@ pub fn parse_natural_language_schedule(
 pub fn read_repeating_schedule(text: &str, timezone: &str) -> Result<Value, ScheduleQuestion> {
     let text = schedule_text::with_numeric_counts(text.trim());
     let clocks = schedule_text::stated_clocks(&text);
-    let clock = clocks.first().copied();
+    let clock = clocks.iter().find_map(|clock| *clock);
     let mut parsed =
         read_schedule_words(&text, 0, 0, clock).map_err(|_| ScheduleQuestion::MissingCycle)?;
     if !parsed["relativeMinutes"].is_null() {
@@ -1755,12 +1755,11 @@ pub fn read_repeating_schedule(text: &str, timezone: &str) -> Result<Value, Sche
     }
     let steps_through_the_day =
         mode == "custom" && parsed["cron"].as_str().is_some_and(runs_without_a_clock);
-    if !steps_through_the_day {
-        match clocks.len() {
-            0 => return Err(ScheduleQuestion::MissingTime),
-            1 => {}
-            _ => return Err(ScheduleQuestion::UnsupportedCycle),
-        }
+    match (steps_through_the_day, clocks.as_slice()) {
+        (true, []) => {}
+        (false, [Some(_)]) if !named.hourly => {}
+        (false, []) => return Err(ScheduleQuestion::MissingTime),
+        _ => return Err(ScheduleQuestion::UnsupportedCycle),
     }
     let mut schedule =
         json!({ "scheduleMode": mode, "timezone": timezone, "timezoneRule": "local" });

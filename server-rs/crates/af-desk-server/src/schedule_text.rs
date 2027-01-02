@@ -1484,22 +1484,30 @@ const NAMED_CLOCKS: [(&str, (u32, u32)); 4] = [
     ("midnight", (0, 0)),
 ];
 
-pub(crate) fn stated_clocks(text: &str) -> Vec<(u32, u32)> {
+const CLOCK_JOINS: [&str; 21] = [
+    ",", "·", "ㆍ", "・", "、", "/", "~", "-", "&", "와", "과", "랑", "하고", "이나", "나", "및",
+    "또는", "부터", "에서", "and", "or",
+];
+
+pub(crate) fn stated_clocks(text: &str) -> Vec<Option<(u32, u32)>> {
     let text = text.to_ascii_lowercase();
-    let mut clocks: Vec<(u32, u32)> = NAMED_CLOCKS
+    let mut clocks: Vec<Option<(u32, u32)>> = NAMED_CLOCKS
         .iter()
         .filter(|(name, _)| {
             text.match_indices(name)
                 .any(|(at, _)| !text[..at].ends_with(char::is_alphabetic))
         })
-        .map(|(_, clock)| *clock)
+        .map(|(_, clock)| Some(*clock))
         .collect();
     for (at, mark) in text.char_indices() {
         let after = &text[at + mark.len_utf8()..];
         let Some((before, hour)) = hour_before(&text[..at], mark) else {
             continue;
         };
-        let Some((minute, rest)) = (match mark {
+        if mark == '시' && after.starts_with('간') {
+            continue;
+        }
+        let read = match mark {
             '시' => minute_after_hour(after),
             ':' => after
                 .get(..2)
@@ -1507,24 +1515,48 @@ pub(crate) fn stated_clocks(text: &str) -> Vec<(u32, u32)> {
                 .and_then(|minute| Some((minute.parse().ok()?, &after[2..]))),
             'a' | 'p' if half_of_day(&text[at..]).is_some() => Some((0, &text[at..])),
             _ => None,
-        }) else {
+        };
+        let clock = read
+            .map(|(minute, rest)| (hour_of_day(hour, before, rest), minute))
+            .filter(|(hour, minute)| *hour < 24 && *minute < 60);
+        if clock.is_none() && mark != '시' {
             continue;
-        };
-        let hour = match half_of_day(rest).or_else(|| daypart_before(before)) {
-            Some("am" | "오전" | "새벽" | "아침") if hour == 12 => 0,
-            Some("밤") if hour == 12 => 0,
-            Some("밤") if hour < 5 => hour,
-            Some("낮" | "점심") if (6..=11).contains(&hour) => hour,
-            Some("pm" | "오후" | "저녁" | "밤" | "낮" | "점심") if (1..=11).contains(&hour) => {
-                hour + 12
-            }
-            _ => hour,
-        };
-        if hour < 24 && minute < 60 && !clocks.contains(&(hour, minute)) {
-            clocks.push((hour, minute));
+        }
+        if joins_an_earlier_hour(before) {
+            clocks.push(None);
+        }
+        if !clocks.contains(&clock) {
+            clocks.push(clock);
         }
     }
     clocks
+}
+
+fn joins_an_earlier_hour(before: &str) -> bool {
+    let before = before.trim_end();
+    let before = DAYPARTS
+        .iter()
+        .find_map(|part| before.strip_suffix(part))
+        .unwrap_or(before)
+        .trim_end();
+    let joined = CLOCK_JOINS
+        .iter()
+        .find_map(|join| before.strip_suffix(join));
+    joined.is_some_and(|earlier| hour_before(earlier, '시').is_some())
+        || before.ends_with(|c: char| c.is_ascii_digit())
+}
+
+fn hour_of_day(hour: u32, before: &str, rest: &str) -> u32 {
+    match half_of_day(rest).or_else(|| daypart_before(before)) {
+        Some("am" | "오전" | "새벽" | "아침") if hour == 12 => 0,
+        Some("밤") if hour == 12 => 0,
+        Some("밤") if hour < 5 => hour,
+        Some("낮" | "점심") if (6..=11).contains(&hour) => hour,
+        Some("pm" | "오후" | "저녁" | "밤" | "낮" | "점심") if (1..=11).contains(&hour) => {
+            hour + 12
+        }
+        _ => hour,
+    }
 }
 
 fn hour_before(before: &str, mark: char) -> Option<(&str, u32)> {
@@ -1594,6 +1626,7 @@ pub(crate) struct NamedCycle {
     pub(crate) day: bool,
     pub(crate) monday: bool,
     pub(crate) first_day: bool,
+    pub(crate) hourly: bool,
     pub(crate) once: bool,
 }
 
@@ -1621,6 +1654,13 @@ pub(crate) fn named_cycle(text: &str) -> NamedCycle {
                 strip_particle(word, &PARTICLES).0,
                 "1일" | "첫날" | "1st" | "first" | "1"
             )
+        }),
+        hourly: has(&|index, word| {
+            word.starts_with("매시간")
+                || strip_particle(word, &PARTICLES).0 == "매시"
+                || word.starts_with("시간") && words.before(index) == "매"
+                || word == "hourly"
+                || word == "hour" && words.before(index) == "every"
         }),
         once: has(&|index, word| {
             NOW_WORDS.contains(&strip_particle(word, &PARTICLES).0)

@@ -243,7 +243,8 @@ fn says_whole(message: &str, quote: &str) -> bool {
             b.is_ascii_digit() && a.is_some_and(|a| a.is_ascii_digit() || a == ':')
         };
         let cuts_word = first.is_alphabetic() && before.is_some_and(char::is_alphabetic);
-        !cuts_word && !cuts_number(before, first) && !cuts_number(after, last)
+        let cuts_hours = last == '시' && after == Some('간');
+        !cuts_word && !cuts_hours && !cuts_number(before, first) && !cuts_number(after, last)
     })
 }
 
