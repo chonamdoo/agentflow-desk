@@ -4571,6 +4571,7 @@ impl BotCliTurn {
                 }
             }
         }
+        let cli_tracker_turn_id = format!("{}:{}", cancel_ctx.progress_message_id, pass.turn_id);
         let pass_outcome = {
             let cancelled = async {
                 if let Some(receiver) = cancel_rx {
@@ -4592,8 +4593,6 @@ impl BotCliTurn {
                 cancel_rx: Some(acp_cancel_rx),
             };
             let evidence_for_turn = Arc::clone(&evidence_sink);
-            let cli_tracker_turn_id =
-                format!("{}:{}", cancel_ctx.progress_message_id, pass.turn_id);
             let cli_process_tracker = crate::session_cli_process::tracker(
                 Arc::clone(&self.db),
                 Arc::clone(&cancel_ctx.runtime.realtime),
@@ -4649,12 +4648,6 @@ impl BotCliTurn {
                         let _ = tx.send(());
                     }
                     let _ = tokio::time::timeout(cancel_timeout, &mut cli_fut).await;
-                    crate::session_cli_process::end_cut_turn(
-                        &self.db,
-                        cancel_ctx.conversation_id,
-                        &cli_tracker_turn_id,
-                    )
-                    .await;
                     BotPassOutcome::Cancelled
                 }
                 error = wait_for_bots_stop(
@@ -4667,12 +4660,6 @@ impl BotCliTurn {
                         let _ = tx.send(());
                     }
                     let _ = tokio::time::timeout(cancel_timeout, &mut cli_fut).await;
-                    crate::session_cli_process::end_cut_turn(
-                        &self.db,
-                        cancel_ctx.conversation_id,
-                        &cli_tracker_turn_id,
-                    )
-                    .await;
                     BotPassOutcome::Stopped(error)
                 }
                 result = &mut cli_fut => BotPassOutcome::Finished(Box::new(result)),
@@ -4714,6 +4701,12 @@ impl BotCliTurn {
                         .await;
                     persisted.store(true, Ordering::Release);
                 }
+                crate::session_cli_process::end_cut_turn(
+                    &self.db,
+                    cancel_ctx.conversation_id,
+                    &cli_tracker_turn_id,
+                )
+                .await;
                 let estop_now = run_db(&self.db, |db| {
                     Ok(crate::policy_shadow::read_estop_fail_closed(db))
                 })
@@ -4736,6 +4729,12 @@ impl BotCliTurn {
                         .await;
                     persisted.store(true, Ordering::Release);
                 }
+                crate::session_cli_process::end_cut_turn(
+                    &self.db,
+                    cancel_ctx.conversation_id,
+                    &cli_tracker_turn_id,
+                )
+                .await;
                 Err(Box::new((err, snapshot_evidence(&evidence_sink))))
             }
             BotPassOutcome::Finished(result) => match *result {
