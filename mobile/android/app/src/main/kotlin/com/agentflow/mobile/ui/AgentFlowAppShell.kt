@@ -2445,6 +2445,7 @@ fun AgentFlowAppShell(
                                                 offline = sessionOffline,
                                                 estopActive = estopActiveNow,
                                                 hostMode = effectiveHostMode,
+                                                isSessionArchived = sessionArchived,
                                                 onSettled = {
                                                     projectSessionViewModel.refresh()
                                                     swarmPlanViewModel.refresh()

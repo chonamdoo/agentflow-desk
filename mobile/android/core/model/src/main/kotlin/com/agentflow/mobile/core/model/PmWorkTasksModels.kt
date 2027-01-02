@@ -809,14 +809,12 @@ private fun scanLocalPathBody(raw: String, bodyStart: Int, sep: Char): Int {
             segStart = firstEnd + 1
             continue
         }
-        if (FILE_EXTENSION_REGEX.matches(firstToken)) {
-            return lastCommitted
-        }
+        val firstHasExt = FILE_EXTENSION_REGEX.matches(firstToken)
         var cursor = firstEnd
         var foundDirSep = -1
         var extEnd = -1
         var asciiTailEnd = -1
-        var asciiChainOpen = ASCII_FILENAME_TOKEN_REGEX.matches(firstToken)
+        var asciiChainOpen = !firstHasExt && ASCII_FILENAME_TOKEN_REGEX.matches(firstToken)
         var words = 0
         while (words < 4 && cursor < raw.length && (raw[cursor] == ' ' || raw[cursor] == '\t')) {
             var nextStart = cursor
@@ -826,24 +824,28 @@ private fun scanLocalPathBody(raw: String, bodyStart: Int, sep: Char): Int {
             val nextEnd = scanPathTokenEnd(raw, nextStart, sep)
             if (nextEnd <= nextStart) break
             val token = raw.substring(nextStart, nextEnd)
-            if (token in PATH_KOREAN_BREAK_TOKENS) break
             if (nextEnd < raw.length && raw[nextEnd] == sep) {
                 if (isNumericRatioAcrossSep(raw, token, nextEnd, sep)) break
                 foundDirSep = nextEnd
                 break
             }
-            if (FILE_EXTENSION_REGEX.matches(token)) {
-                extEnd = nextEnd
-                break
-            }
-            if (asciiChainOpen &&
-                ASCII_FILENAME_TOKEN_REGEX.matches(token) &&
-                token.lowercase() !in PATH_TRAILING_STOPWORDS &&
-                !token.all(Char::isDigit)
-            ) {
-                asciiTailEnd = nextEnd
+            if (token in PATH_KOREAN_BREAK_TOKENS) break
+            if (firstHasExt) {
+                if (token.lowercase() in PATH_TRAILING_STOPWORDS) break
             } else {
-                asciiChainOpen = false
+                if (FILE_EXTENSION_REGEX.matches(token)) {
+                    extEnd = nextEnd
+                    break
+                }
+                if (asciiChainOpen &&
+                    ASCII_FILENAME_TOKEN_REGEX.matches(token) &&
+                    token.lowercase() !in PATH_TRAILING_STOPWORDS &&
+                    !token.all(Char::isDigit)
+                ) {
+                    asciiTailEnd = nextEnd
+                } else {
+                    asciiChainOpen = false
+                }
             }
             cursor = nextEnd
             words++
@@ -853,6 +855,7 @@ private fun scanLocalPathBody(raw: String, bodyStart: Int, sep: Char): Int {
             segStart = foundDirSep + 1
             continue
         }
+        if (firstHasExt) return lastCommitted
         if (extEnd > lastCommitted) return extEnd
         if (asciiTailEnd > lastCommitted) return asciiTailEnd
         return lastCommitted
@@ -860,14 +863,24 @@ private fun scanLocalPathBody(raw: String, bodyStart: Int, sep: Char): Int {
     return lastCommitted
 }
 
+private fun isAsciiDriveLetter(ch: Char): Boolean =
+    ch in 'A'..'Z' || ch in 'a'..'z'
+
 private fun matchLocalPathEnd(raw: String, i: Int): Int {
     if (raw.regionMatches(i, "file://", 0, 7, ignoreCase = true)) {
         var bodyStart = i + 7
         if (bodyStart < raw.length && raw[bodyStart] == '/') bodyStart++
+        if (bodyStart + 2 < raw.length &&
+            isAsciiDriveLetter(raw[bodyStart]) &&
+            raw[bodyStart + 1] == ':' &&
+            raw[bodyStart + 2] == '/'
+        ) {
+            bodyStart += 3
+        }
         return scanLocalPathBody(raw, bodyStart, '/')
     }
     if (i + 2 < raw.length &&
-        raw[i].isLetter() &&
+        isAsciiDriveLetter(raw[i]) &&
         raw[i + 1] == ':' &&
         (raw[i + 2] == '\\' || raw[i + 2] == '/') &&
         (i == 0 || !isWinBoundaryChar(raw[i - 1]))

@@ -3272,6 +3272,14 @@ class AndroidWiringServerTest : WiringServerCase() {
 
         assertEquals("[경로 숨김]", sanitizeWorkTaskEvidenceText("/Users/alice/Acme Corp/Private/Plan.pdf"))
         assertEquals("[경로 숨김]", sanitizeWorkTaskEvidenceText("/Users/alice/Acme Corp (KR)/Private/Plan.pdf"))
+        assertEquals("[경로 숨김]", sanitizeWorkTaskEvidenceText("/Users/alice/Acme.Co Ltd/Private/Plan.pdf"))
+        assertEquals("[경로 숨김]", sanitizeWorkTaskEvidenceText("/Users/alice/결재 완료/Private/Plan.pdf"))
+        assertEquals("[경로 숨김]", sanitizeWorkTaskEvidenceText("file:///C:/Private/Plan.pdf"))
+        assertEquals("값:[경로 숨김]", sanitizeWorkTaskEvidenceText("값:/tmp/a.txt"))
+        assertEquals(
+            "See [경로 숨김] and a/b test",
+            sanitizeWorkTaskEvidenceText("See /Users/alice/report.pdf and a/b test"),
+        )
         assertEquals("[경로 숨김]", sanitizeWorkTaskEvidenceText("""C:\Users\Dev User\Private\Plan.pdf"""))
         assertEquals("[경로 숨김]", sanitizeWorkTaskEvidenceText("""C:\Users\Dev User\Acme (KR)\Private\Plan.pdf"""))
         assertEquals("[경로 숨김]", sanitizeWorkTaskEvidenceText("/Users/alice/Acme Corp/Private/Business Plan"))
@@ -3301,6 +3309,17 @@ class AndroidWiringServerTest : WiringServerCase() {
         val parsedNotice = noticeEvents.single() as DeskRealtimeEvent.SessionUpdated
         assertEquals(pmSessionId, parsedNotice.sessionId)
 
+        val defaultGeneralSettings = runBlocking { deviceWorkspaceRepo.generalSettings(device.host).getOrThrow() }
+        assertEquals("full", defaultGeneralSettings.ownerAutonomyCap)
+        assertEquals("full", defaultGeneralSettings.unattendedAutonomyCap)
+        call(
+            "PATCH",
+            "/api/settings",
+            """{"autonomy":{"ownerCap":null,"unattendedCap":"read_only"}}""",
+        )
+        val partialGeneralSettings = runBlocking { deviceWorkspaceRepo.generalSettings(device.host).getOrThrow() }
+        assertEquals("full", partialGeneralSettings.ownerAutonomyCap)
+        assertEquals("read_only", partialGeneralSettings.unattendedAutonomyCap)
         call(
             "PATCH",
             "/api/settings",
@@ -3433,6 +3452,7 @@ class AndroidWiringServerTest : WiringServerCase() {
         val stubDetailCalls = AtomicInteger(0)
         val stubResumeCalls = AtomicInteger(0)
         val stubFailWith503 = AtomicBoolean(true)
+        val stubListFails = AtomicBoolean(false)
         val stubDetailFails = AtomicBoolean(false)
         val stubTaskInRunning = AtomicBoolean(false)
         val stubReturnPresentResult = AtomicBoolean(false)
@@ -3450,6 +3470,9 @@ class AndroidWiringServerTest : WiringServerCase() {
                             message = "컴퓨터에서 작업 세션 기능이 꺼져 있습니다.",
                         ),
                     )
+                }
+                if (stubListFails.get()) {
+                    return Result.failure(IOException("list read failed"))
                 }
                 val listedTask = if (stubTaskInRunning.get()) {
                     doneWithoutResultTask.copy(status = WorkTaskStatus.RUNNING, rawStatus = "running")
@@ -3551,6 +3574,31 @@ class AndroidWiringServerTest : WiringServerCase() {
         )
         assertEquals(1, verifiedDoneSummary.succeeded)
         assertTrue(verifiedDoneSummary.allComplete)
+
+        stubDetailFails.set(true)
+        stubPmVm.loadDetail(doneWithoutResultTask.id)
+        await {
+            !stubPmVm.state.value.isLoadingDetail &&
+                stubPmVm.state.value.taskResultVerification(doneWithoutResultTask) == WorkTaskResultVerification.FAILED
+        }
+        stubListFails.set(true)
+        stubPmVm.forceRefreshAfterReconnect()
+        await {
+            !stubPmVm.state.value.isLoading &&
+                stubPmVm.state.value.loadError != null
+        }
+        assertEquals(
+            WorkTaskResultVerification.PENDING,
+            stubPmVm.state.value.taskResultVerification(doneWithoutResultTask),
+        )
+        val failedReconnectSummary = summarizeWorkTaskResults(
+            stubPmVm.state.value.tasks,
+            resultVerification = stubPmVm.state.value::taskResultVerification,
+        )
+        assertEquals(0, failedReconnectSummary.succeeded)
+        assertFalse(failedReconnectSummary.allComplete)
+        stubListFails.set(false)
+        stubDetailFails.set(false)
 
         stubReturnPresentResult.set(false)
         stubPmVm.forceRefreshAfterReconnect()

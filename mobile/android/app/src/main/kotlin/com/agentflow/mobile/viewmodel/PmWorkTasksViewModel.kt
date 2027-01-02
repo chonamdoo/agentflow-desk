@@ -100,6 +100,9 @@ data class PmWorkTasksUiState(
         }
         val key = workTaskScopeKey(task)
         resultVerificationByTaskKey[key]?.let { return it }
+        if (detailRefreshPendingAfterReconnect || detailError != null) {
+            return WorkTaskResultVerification.PENDING
+        }
         val detail = activeDetail
         if (detail != null && workTaskScopeKey(detail.task) == key) {
             return resolveWorkTaskDetailResultVerification(task, detail)
@@ -546,7 +549,7 @@ class PmWorkTasksViewModel @Inject constructor(
         _state.update { current ->
             current.copy(
                 resultVerificationByTaskKey = persistentMapOf(),
-                detailRefreshPendingAfterReconnect = current.activeTaskId != null || current.detailRefreshPendingAfterReconnect,
+                detailRefreshPendingAfterReconnect = true,
             )
         }
         refresh(forceReloadDetail = true)
@@ -859,6 +862,7 @@ class PmWorkTasksViewModel @Inject constructor(
         offline: Boolean,
         estopActive: Boolean,
         hostMode: HostMode,
+        isSessionArchived: Boolean = false,
         onSettled: (() -> Unit)? = null,
     ) {
         val host = boundHost ?: return
@@ -889,7 +893,7 @@ class PmWorkTasksViewModel @Inject constructor(
                 estopActive = estopActive,
                 hostMode = hostMode,
                 isPastAttempt = current.isViewingPastAttempt,
-                isTaskArchived = false,
+                isTaskArchived = isSessionArchived,
                 inFlight = requestId in current.inFlightRequestIds,
             )
         ) {
