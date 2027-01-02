@@ -3303,3 +3303,213 @@ mod property_routes;
 
 #[path = "../support/limit_resume.rs"]
 mod limit_resume;
+
+#[test]
+fn codex_attachment_mcp_document_extraction_and_limits() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let root = unique_temp_dir("attachment-mcp").canonicalize().unwrap();
+    let fixtures = r#"
+from pathlib import Path
+from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
+import zlib
+
+def pack(name, parts):
+    with ZipFile(name, "w", ZIP_DEFLATED) as z:
+        for key, value in parts:
+            z.writestr(key, value)
+
+doc = "word/document.xml"
+body = '<w:document xmlns:w="urn:w"><w:body><w:p><w:r><w:t>첨부 &amp; text</w:t></w:r></w:p></w:body></w:document>'
+pack("report.docx", [(doc, body)])
+pack("book.xlsx", [("xl/sharedStrings.xml", "<sst><si><t>Price</t></si></sst>"),
+                   ("xl/worksheets/sheet1.xml", '<worksheet><sheetData><row><c t="s"><v>0</v></c><c><v>42</v></c><c t="inlineStr"><is><t>USD</t></is></c></row></sheetData></worksheet>')])
+pack("slides.pptx", [("ppt/slides/slide%d.xml" % n, '<p:sld xmlns:p="urn:p" xmlns:a="urn:a"><a:p><a:r><a:t>Slide %d</a:t></a:r></a:p></p:sld>' % n) for n in (10, 2)])
+pack("bomb.docx", [(doc, body), ("word/media/big", b"x" * (1 << 20))])
+pack("expanded.docx", [(doc, body), ("word/media/big", b"".join(i.to_bytes(4, "little") + bytes(60) for i in range(270000)))])
+with ZipFile("output.xlsx", "w") as z:
+    z.writestr("xl/sharedStrings.xml", "<sst><si><t>" + "x" * 4096 + "</t></si></sst>")
+    z.writestr("xl/worksheets/sheet1.xml", "<worksheet><row>" + '<c t="s"><v>0</v></c>' * 513 + "</row></worksheet>")
+pack("deep.docx", [(doc, "<document>" + "<p>" * 65 + "</p>" * 65 + "</document>")])
+pack("count.docx", [(doc, body)] + [(str(i), "") for i in range(512)])
+pack("escape.docx", [(doc, body), ("../outside", "unsafe")])
+link = ZipInfo("word/link")
+link.external_attr = 0o120777 << 16
+pack("link.docx", [(doc, body), (link, "outside")])
+pack("entity.docx", [(doc, '<!DOCTYPE document [<!ENTITY e SYSTEM "file:///outside">]><document><t>&e;</t></document>')])
+pack("broken.docx", [(doc, "<document>")])
+Path("broken.pdf").write_bytes(b"%PDF-1.7\nbroken")
+Path("other.zip").write_text("unsupported")
+with open("large.txt", "wb") as f:
+    f.truncate((8 << 20) + 1)
+
+stream = zlib.compress(b"BT /F1 12 Tf 30 80 Td (PDF proof) Tj ET")
+objects = [b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+           b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 100] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+           b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+           b"<< /Length %d /Filter /FlateDecode >>\nstream\n" % len(stream) + stream + b"\nendstream"]
+pdf = b"%PDF-1.4\n"
+xref = b"xref\n0 6\n0000000000 65535 f \n"
+for i, obj in enumerate(objects, 1):
+    xref += b"%010d 00000 n \n" % len(pdf)
+    pdf += b"%d 0 obj\n" % i + obj + b"\nendobj\n"
+Path("report.pdf").write_bytes(pdf + xref + b"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % len(pdf))
+"#;
+    assert!(
+        Command::new("/usr/bin/python3")
+            .current_dir(&root)
+            .args(["-I", "-S", "-c", fixtures])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let files: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| {
+            let file = entry.unwrap();
+            let name = file.file_name().into_string().unwrap();
+            af_desk_server::chat_attachments::SavedChatAttachment {
+                id: name.clone(),
+                name,
+                path: file.path(),
+                mime_type: "application/octet-stream".into(),
+                size_bytes: file.metadata().unwrap().len() as usize,
+                is_image: false,
+                image_number: None,
+            }
+        })
+        .collect();
+    let transport = SupportedProvider::Codex.launch(&TurnRequest {
+        prompt: "read these documents",
+        resume_token: None,
+        model: None,
+        effort: None,
+        service_tier: None,
+        instructions: &TurnInstructions::empty(),
+        handoff_context: None,
+        permission: ResolvedPermission::for_bot(ToolProfile::NoTools),
+        isolation: IsolationScope::Bot,
+        account_env: &AccountRuntimeEnv::default(),
+        routing: None,
+        readonly_mcp: None,
+        session_work_items_mcp: None,
+        lsp_bridge_mcp: None,
+        inline_report_mcp: None,
+        fallback_todo_mcp: None,
+        secret_request_mcp: None,
+        skill_mcp: None,
+        external_mcp: None,
+        attachments: &files,
+        extra_readable_dirs: std::slice::from_ref(&root),
+        cwd: Some(&root),
+    });
+    let args = &transport.spawn_spec().args;
+    assert!(!args.iter().any(|arg| arg == "--add-dir"));
+    for flag in [
+        "features.shell_tool=false",
+        "features.unified_exec=false",
+        r#"mcp_servers.afdesk_attachments.enabled_tools=["read_attachment_file"]"#,
+    ] {
+        assert!(args.windows(2).any(|pair| pair == ["-c", flag]), "{flag}");
+    }
+    let raw = args
+        .iter()
+        .find_map(|s| s.strip_prefix("mcp_servers.afdesk_attachments.args="))
+        .unwrap();
+    let mcp_args: Vec<String> = serde_json::from_str(raw).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-desk-server"));
+    cmd.args(mcp_args);
+    let outside = root.join("outside.txt");
+    fs::write(&outside, "private-value").unwrap();
+    symlink(&outside, root.join("alias.txt")).unwrap();
+    symlink(&root, root.join("alias")).unwrap();
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut call = |args: Value| {
+        let request = json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+            "params":{"name":"read_attachment_file", "arguments":args}});
+        writeln!(input, "{request}").unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        assert!(!line.contains("private-value"));
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        let result = &reply["result"];
+        assert_eq!(
+            result["isError"],
+            result["structuredContent"]["ok"] == false
+        );
+        result["structuredContent"].clone()
+    };
+    for (name, expected) in [
+        ("report.pdf", "PDF proof"),
+        ("report.docx", "첨부 & text"),
+        ("book.xlsx", "Price\t42\tUSD"),
+        ("slides.pptx", "Slide 2\n\nSlide 10"),
+    ] {
+        let reply = call(json!({"path":name}));
+        assert_eq!(
+            reply["data"]["content"].as_str().map(str::trim),
+            Some(expected),
+            "{name}: {reply}"
+        );
+        assert_eq!(
+            reply["data"]["byteLen"],
+            fs::metadata(root.join(name)).unwrap().len()
+        );
+    }
+    let page = call(json!({"path":"report.docx","offset":1,"limit":3}));
+    assert_eq!(page["data"]["content"], "부 &");
+    assert_eq!(page["data"]["nextOffset"], 4);
+    for (code, files) in [
+        (
+            "ATTACHMENT_LIMIT_EXCEEDED",
+            &[
+                "bomb.docx",
+                "expanded.docx",
+                "output.xlsx",
+                "deep.docx",
+                "count.docx",
+            ][..],
+        ),
+        ("ATTACHMENT_TOO_LARGE", &["large.txt"]),
+        ("ATTACHMENT_UNSUPPORTED_FORMAT", &["other.zip"]),
+        (
+            "ATTACHMENT_PARSE_FAILED",
+            &["broken.pdf", "broken.docx", "entity.docx"],
+        ),
+        (
+            "ATTACHMENT_BOUNDARY_DENIED",
+            &["escape.docx", "link.docx", "../outside.txt"],
+        ),
+    ] {
+        for name in files {
+            let reply = call(json!({"path":name}));
+            assert_eq!(reply["error"]["code"], code, "{name}: {reply}");
+        }
+    }
+    for path in [
+        outside,
+        root.join("alias.txt"),
+        root.join("alias/report.docx"),
+    ] {
+        assert_eq!(
+            call(json!({"path":path}))["error"]["code"],
+            "ATTACHMENT_BOUNDARY_DENIED"
+        );
+    }
+    for args in [
+        json!({"path":"report.pdf","limit":0}),
+        json!({"path":""}),
+        json!({"offset":-1}),
+    ] {
+        assert_eq!(call(args)["error"]["code"], "ATTACHMENT_INVALID_ARGUMENTS");
+    }
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    fs::remove_dir_all(root).unwrap();
+}

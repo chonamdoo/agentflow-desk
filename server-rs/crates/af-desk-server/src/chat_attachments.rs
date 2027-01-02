@@ -421,7 +421,7 @@ fn infer_mime_from_name(raw_name: &str) -> Option<&'static str> {
     }
 }
 
-fn infer_text_ext_from_name(raw_name: &str) -> Option<&'static str> {
+pub fn infer_text_ext_from_name(raw_name: &str) -> Option<&'static str> {
     let base_name = raw_name
         .rsplit(['/', '\\'])
         .next()
