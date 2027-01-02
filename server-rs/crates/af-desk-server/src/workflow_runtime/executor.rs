@@ -999,8 +999,7 @@ async fn handle_workflow_live_event(
             .await;
             return true;
         }
-    } else if let crate::workflow_runtime::triggers::WorkflowEventCursor::Synced(last_seq) =
-        cursors.event_cursor
+    } else if let Some(last_seq) = cursors.last_event_seq()
         && ev.seq > 0
         && ev.seq <= last_seq
     {
@@ -1504,5 +1503,151 @@ mod tests {
         assert_eq!(init_seq, 1);
         assert!(cursors.needs_event_replay());
         assert_eq!(cursors.last_event_seq(), Some(1));
+    }
+
+    fn seed_event_workflow_db(bot_id: &str, event_name: &str) -> (Arc<DeskDb>, String, i64) {
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+        );
+        let now = now_millis();
+        let watermark = now - 10_000;
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, state, policy_epoch, created_at, updated_at) \
+                 VALUES (?1, ?1, 'Event Bot', 'specialist', 'assistant', ?2, 'active', 1, ?3, ?3)",
+                params![bot_id, sha256_lower_hex(bot_id.as_bytes()), watermark],
+            )?;
+            Ok(())
+        })
+        .expect("seed bot");
+        let wf = db
+            .create_bot_workflow_definition(
+                bot_id,
+                &json!({
+                    "name": "Event WF",
+                    "enabled": true,
+                    "trigger": { "type": "event", "event": event_name },
+                    "steps": [
+                        { "kind": "ai", "stepName": "s1", "goalPrompt": "test", "outputKey": "out" }
+                    ],
+                }),
+            )
+            .expect("create workflow");
+        let wf_id = wf["workflowId"].as_str().expect("wf_id").to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE workflow_definitions SET created_at = ?2, updated_at = ?2 WHERE workflow_id = ?1",
+                params![wf_id, watermark],
+            )?;
+            Ok(())
+        })
+        .expect("rewind watermark");
+        (db, wf_id, now)
+    }
+
+    #[tokio::test]
+    async fn boot_capture_replays_skipped_event_once_on_first_tick() {
+        let (db, wf_id, now) = seed_event_workflow_db("bot-boot-replay", "issue.opened");
+        let rt = Arc::new(Batch4State::default());
+        let (mut cursors, _rx) = capture_workflow_cursor_and_subscribe(&db, &rt);
+
+        let seq1 = db
+            .append_event(None, "issue.opened", &json!({ "n": 1 }))
+            .expect("append seq1");
+        let seq2 = db
+            .append_event(None, "issue.opened", &json!({ "n": 2 }))
+            .expect("append seq2");
+
+        let delivered = handle_workflow_live_event(
+            &db,
+            &rt,
+            &mut cursors,
+            crate::event_hub::RealtimeEvent {
+                seq: seq2,
+                event_type: "issue.opened".to_string(),
+                bot_id: None,
+                session_id: None,
+                payload: json!({ "n": 2 }),
+            },
+            now,
+        )
+        .await;
+        assert!(delivered);
+
+        crate::workflow_runtime::triggers::evaluate_workflow_triggers_tick(
+            &db,
+            &rt,
+            &mut cursors,
+            now,
+        )
+        .await
+        .expect("tick");
+
+        let mut fired_event_ids: Vec<String> = db
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT state_json FROM workflow_runs WHERE workflow_id = ?1 ORDER BY rowid ASC",
+                )?;
+                let rows = stmt
+                    .query_map([wf_id.as_str()], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows
+                    .into_iter()
+                    .filter_map(|raw| {
+                        serde_json::from_str::<Value>(&raw).ok().and_then(|v| {
+                            v["trigger"]["eventId"].as_str().map(ToString::to_string)
+                        })
+                    })
+                    .collect())
+            })
+            .expect("fired event ids");
+        fired_event_ids.sort();
+        let mut expected = vec![format!("db:{seq1}"), format!("db:{seq2}")];
+        expected.sort();
+        assert_eq!(fired_event_ids, expected);
+    }
+
+    #[tokio::test]
+    async fn needs_replay_skips_live_events_at_or_below_cursor() {
+        let (db, _wf_id, now) = seed_event_workflow_db("bot-replay-skip", "issue.opened");
+        let rt = Arc::new(Batch4State::default());
+        let seq_before = db
+            .append_event(None, "issue.opened", &json!({ "n": 1 }))
+            .expect("append before");
+        let seq_at = db
+            .append_event(None, "issue.opened", &json!({ "n": 2 }))
+            .expect("append at");
+
+        let (mut cursors, _rx) = capture_workflow_cursor_and_subscribe(&db, &rt);
+        assert_eq!(
+            cursors.event_cursor,
+            crate::workflow_runtime::triggers::WorkflowEventCursor::NeedsReplay(seq_at)
+        );
+
+        for seq in [seq_before, seq_at] {
+            let handled = handle_workflow_live_event(
+                &db,
+                &rt,
+                &mut cursors,
+                crate::event_hub::RealtimeEvent {
+                    seq,
+                    event_type: "issue.opened".to_string(),
+                    bot_id: None,
+                    session_id: None,
+                    payload: json!({ "n": seq }),
+                },
+                now,
+            )
+            .await;
+            assert!(
+                !handled,
+                "seq {seq} must be skipped in NeedsReplay({seq_at})"
+            );
+        }
+        assert!(
+            db.list_workflow_runs(Some("bot-replay-skip"))
+                .expect("runs")
+                .is_empty()
+        );
     }
 }

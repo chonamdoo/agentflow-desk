@@ -50,7 +50,7 @@ const SANDBOX_PROFILE: &str = "workspace";
 const SANDBOX_PROFILE_INSIDE_WRAPPER: &str = "off";
 const DENY_EVERY_TOOL: &[&str] = &["*"];
 const DENY_CHANGES: &[&str] = &["Bash", "Edit", "MCPTool", "WebFetch"];
-const DENY_CHANGES_AND_WEB: &[&str] = &["Bash", "Edit", "MCPTool", "WebFetch", "WebSearch"];
+const DENY_READ_ONLY: &[&str] = &["Bash", "Edit", "MCPTool"];
 const DENY_SHELL_AND_MCP: &[&str] = &["Bash", "MCPTool"];
 const AGENT_COMMAND: &str = "agent";
 const WORKFLOWS_ENV: &str = "GROK_WORKFLOWS";
@@ -1083,7 +1083,7 @@ impl PermissionMapping for GrokAdapter {
         let denied_tools = if no_tools {
             DENY_EVERY_TOOL
         } else if read_only {
-            DENY_CHANGES_AND_WEB
+            DENY_READ_ONLY
         } else if policy == TurnPermissionPolicy::BotWorkspaceWrite {
             DENY_SHELL_AND_MCP
         } else if policy != TurnPermissionPolicy::FullBypass
@@ -1095,7 +1095,8 @@ impl PermissionMapping for GrokAdapter {
         };
         GrokPermissionPlan {
             denied_tools,
-            disable_web_search: no_tools || read_only,
+            disable_web_search: no_tools
+                || (read_only && !permission.allows_read_only_web_search()),
             no_subagents: !denied_tools.is_empty(),
         }
     }
@@ -1892,22 +1893,22 @@ mod tests {
                 ToolProfile::WriteWorker,
                 Policy::ReadOnly,
                 false,
-                DENY_CHANGES_AND_WEB,
-                true,
+                DENY_READ_ONLY,
+                false,
             ),
             (
                 ToolProfile::ReadOnlyExplorer,
                 Policy::ReadOnly,
                 false,
-                DENY_CHANGES_AND_WEB,
-                true,
+                DENY_READ_ONLY,
+                false,
             ),
             (
                 ToolProfile::ReadOnlyExplorer,
                 Policy::ReadOnly,
                 true,
-                DENY_CHANGES_AND_WEB,
-                true,
+                DENY_READ_ONLY,
+                false,
             ),
             (
                 ToolProfile::WriteWorker,

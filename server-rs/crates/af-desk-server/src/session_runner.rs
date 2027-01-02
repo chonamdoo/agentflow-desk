@@ -19578,14 +19578,23 @@ done
             claude_ro
                 .args
                 .windows(2)
-                .any(|w| w == ["--tools", "Read,Grep,Glob"])
+                .any(|w| w == ["--tools", "Read,Grep,Glob,WebSearch,WebFetch"])
         );
-        assert!(
-            !claude_ro
-                .args
-                .iter()
-                .any(|a| a.contains("WebSearch") || a.contains("WebFetch"))
-        );
+        let claude_ro_allowed = claude_ro
+            .args
+            .windows(2)
+            .find(|w| w[0] == "--allowedTools")
+            .map(|w| w[1].as_str())
+            .expect("claude read_only allowedTools");
+        for required in ["WebSearch", "WebFetch"] {
+            assert!(
+                claude_ro_allowed.split(',').any(|r| r == required),
+                "missing {required} in {claude_ro_allowed}"
+            );
+        }
+        for forbidden in ["Edit", "Write", "Bash"] {
+            assert!(!claude_ro_allowed.contains(forbidden));
+        }
 
         let claude_write = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider: "claude",
@@ -22880,14 +22889,23 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 claude_inv
                     .args
                     .windows(2)
-                    .any(|w| w == ["--tools", "Read,Grep,Glob"])
+                    .any(|w| w == ["--tools", "Read,Grep,Glob,WebSearch,WebFetch"])
             );
-            assert!(
-                !claude_inv
-                    .args
-                    .iter()
-                    .any(|a| a.contains("WebSearch") || a.contains("WebFetch"))
-            );
+            let claude_inv_allowed = claude_inv
+                .args
+                .windows(2)
+                .find(|w| w[0] == "--allowedTools")
+                .map(|w| w[1].as_str())
+                .expect("claude read_only allowedTools");
+            for required in ["WebSearch", "WebFetch"] {
+                assert!(
+                    claude_inv_allowed.split(',').any(|r| r == required),
+                    "missing {required} in {claude_inv_allowed}"
+                );
+            }
+            for forbidden in ["Edit", "Write", "Bash"] {
+                assert!(!claude_inv_allowed.contains(forbidden));
+            }
             let codex_inv = build_cli_turn_invocation(&CliTurnInvocationInput {
                 provider: "codex",
                 prompt: "inspect",

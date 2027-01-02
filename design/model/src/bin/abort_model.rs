@@ -14,6 +14,8 @@ mod subagent;
 mod team_stop;
 #[path = "abort_model/web_stop.rs"]
 mod web_stop;
+#[path = "abort_model/workflow_cancel_abort.rs"]
+mod workflow_cancel_abort;
 
 use std::collections::BTreeSet;
 use std::process::ExitCode;
@@ -4438,6 +4440,8 @@ fn main() -> ExitCode {
     allok &= session_stop::check(tr);
     println!();
     allok &= team_stop::check(tr);
+    println!();
+    allok &= workflow_cancel_abort::check(tr);
     println!();
     println!(
         "결과: {}",

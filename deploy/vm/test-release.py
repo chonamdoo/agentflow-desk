@@ -152,7 +152,7 @@ elif args[:2] == ["host", "prepare-legacy-rollback"]:
         return row[0] if row else None
 
     def compute_plan(origin):
-        if origin not in ("new_install", "existing_install"):
+        if origin not in ("new_install", "existing_install", "owner_confirmed"):
             raise RuntimeError("rollback_origin_unknown")
         if os.path.exists(settings_path):
             raw = json.load(open(settings_path, encoding="utf-8"))
@@ -174,6 +174,8 @@ elif args[:2] == ["host", "prepare-legacy-rollback"]:
                 raise RuntimeError("invalid limitResumeMode")
         elif origin == "new_install":
             mode = "notify"
+        elif origin == "owner_confirmed":
+            mode = "manual"
         else:
             mode = "auto_resume" if auto_retry else "manual"
         combined = auto_retry and (mode == "auto_resume")

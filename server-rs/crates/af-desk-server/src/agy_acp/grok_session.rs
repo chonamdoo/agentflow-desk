@@ -602,8 +602,6 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
         let tool = tool_label(tool_call);
         let policy = self.state.permission_policy;
         let writes = self.state.tool_profile == ToolProfile::WriteWorker;
-        let read_only = self.state.tool_profile == ToolProfile::ReadOnlyExplorer
-            || policy == TurnPermissionPolicy::ReadOnly;
         let kind = tool_call.get("kind").and_then(Value::as_str);
         let no_tools = self.state.tool_profile == ToolProfile::NoTools
             || policy == TurnPermissionPolicy::UnattendedReject;
@@ -612,8 +610,7 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
             || !self.comes_from_team(params)
             || self.state.touches_closed_login_dir(params)
             || is_interaction_tool_call(tool_call)
-            || text_field(tool_call, "toolCallId").is_none()
-            || (read_only && matches!(kind, Some("fetch" | "web")));
+            || text_field(tool_call, "toolCallId").is_none();
         let outcome = if refused {
             select_permission(params, &REJECT_ONCE_ONLY)
         } else if self.asks_user
@@ -2503,29 +2500,79 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn closed_login_dirs_and_read_only_web_are_refused_in_every_mode() {
+    async fn closed_login_dirs_are_refused_and_read_only_allows_web_while_no_tools_denies() {
         let data = std::env::temp_dir().join(format!("af-grok-login-{}", uuid::Uuid::new_v4()));
         let dirs = LoginDirs::for_data_dir(&data);
         let login_dir = dirs.closed().first().expect("login dir").clone();
         let secret = login_dir.join("auth.json").display().to_string();
-        for (policy, kind, path, expected) in [
+        for (profile, policy, kind, path, expected) in [
             (
+                ToolProfile::WriteWorker,
                 TurnPermissionPolicy::FullBypass,
                 "read",
                 secret.as_str(),
                 "no",
             ),
             (
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::ReadOnly,
+                "fetch",
+                secret.as_str(),
+                "no",
+            ),
+            (
+                ToolProfile::WriteWorker,
                 TurnPermissionPolicy::FullBypass,
                 "fetch",
                 "notes.txt",
                 "once",
             ),
-            (TurnPermissionPolicy::ReadOnly, "fetch", "notes.txt", "no"),
-            (TurnPermissionPolicy::ReadOnly, "web", "notes.txt", "no"),
+            (
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::ReadOnly,
+                "fetch",
+                "notes.txt",
+                "once",
+            ),
+            (
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::ReadOnly,
+                "web",
+                "notes.txt",
+                "once",
+            ),
+            (
+                ToolProfile::NoTools,
+                TurnPermissionPolicy::ReadOnly,
+                "fetch",
+                "notes.txt",
+                "no",
+            ),
+            (
+                ToolProfile::NoTools,
+                TurnPermissionPolicy::ReadOnly,
+                "web",
+                "notes.txt",
+                "no",
+            ),
+            (
+                ToolProfile::NoTools,
+                TurnPermissionPolicy::UnattendedReject,
+                "fetch",
+                "notes.txt",
+                "no",
+            ),
+            (
+                ToolProfile::NoTools,
+                TurnPermissionPolicy::UnattendedReject,
+                "web",
+                "notes.txt",
+                "no",
+            ),
         ] {
             let (_, _, mut turn) = start(policy, None, Path::new("/w"));
             turn.asks_user = false;
+            turn.state.tool_profile = profile;
             turn.state.capture_updates = true;
             turn.state.session_id = Some("lead".to_string());
             turn.state.login_dirs = Some(dirs.clone());
@@ -2543,7 +2590,10 @@ mod tests {
                 ],
             });
             let outcome = turn.judge_permission(&json!(1), &params).expect("decided");
-            assert_eq!(outcome["optionId"], expected, "{policy:?} {kind}");
+            assert_eq!(
+                outcome["optionId"], expected,
+                "{profile:?} {policy:?} {kind}"
+            );
         }
     }
 
@@ -2950,10 +3000,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan_mode_readonly_refuses_mutating_and_web_tools() {
+    async fn plan_mode_readonly_allows_web_and_refuses_mutating_tools() {
         let dir = std::env::temp_dir().join(format!("af-grok-plan-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("workspace");
-        for kind in ["edit", "delete", "move", "execute", "fetch", "web", "other"] {
+        for (kind, expected_option) in [
+            ("edit", "no"),
+            ("delete", "no"),
+            ("move", "no"),
+            ("execute", "no"),
+            ("other", "no"),
+            ("fetch", "once"),
+            ("web", "once"),
+        ] {
             let (_, _, mut turn) = start(TurnPermissionPolicy::ReadOnly, None, &dir);
             turn.asks_user = false;
             turn.state.tool_profile = ToolProfile::ReadOnlyExplorer;
@@ -2965,7 +3023,7 @@ mod tests {
                 "toolCall": {
                     "toolCallId": "call-plan",
                     "kind": kind,
-                    "title": "attempt write",
+                    "title": "attempt tool",
                     "rawInput": { "target_file": target },
                 },
                 "options": [
@@ -2974,7 +3032,7 @@ mod tests {
                 ],
             });
             let outcome = turn.judge_permission(&json!(1), &params).expect("decided");
-            assert_eq!(outcome["optionId"], "no", "kind={kind}");
+            assert_eq!(outcome["optionId"], expected_option, "kind={kind}");
             assert!(
                 !dir.join("plan-mode-probe.txt").exists(),
                 "plan mode must not create probe file"

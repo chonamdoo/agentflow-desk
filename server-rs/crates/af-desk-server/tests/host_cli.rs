@@ -1354,3 +1354,81 @@ async fn prepare_legacy_rollback_cli_converts_verifies_preserves_schema_and_fail
     let locked = prepare_legacy_rollback(&home, &[s("--verify-only")]).await;
     assert_eq!(locked.status.code(), Some(1));
 }
+
+async fn confirm_install_origin(home: &Path, extra: &[String]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_af-desk-host"))
+        .args(["host", "confirm-install-origin", "--home", &p(home)])
+        .args(extra)
+        .output()
+        .await
+        .expect("run af-desk-host host confirm-install-origin")
+}
+
+#[tokio::test]
+async fn confirm_install_origin_cli_inspects_recovers_and_fails_closed() {
+    let dir = TempDir::new("confirm-install-origin");
+    let home = dir.path.join("home");
+    fs::create_dir_all(&home).expect("home");
+    let db_path = home.join("agentflow.db");
+    let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO desk_flags(key, value, updated_at) VALUES (?1, 'corrupt', 1)
+             ON CONFLICT(key) DO UPDATE SET value = 'corrupt'",
+            [af_desk_db::settings::LIMIT_RESUME_INSTALL_ORIGIN_KEY],
+        )?;
+        Ok(())
+    })
+    .expect("corrupt marker");
+    db.close().expect("close db");
+    drop(db);
+    fs::write(
+        home.join("settings.json"),
+        json!({
+            "version": 1,
+            "locale": "en",
+            "sessions": { "autoRetry": true }
+        })
+        .to_string(),
+    )
+    .expect("write settings");
+
+    let missing_flag = confirm_install_origin(&home, &[]).await;
+    assert_eq!(missing_flag.status.code(), Some(2));
+    let both_flags = confirm_install_origin(&home, &[s("--inspect"), s("--confirm")]).await;
+    assert_eq!(both_flags.status.code(), Some(2));
+    let bad_combo =
+        confirm_install_origin(&home, &[s("--inspect"), s("--expected-generation"), s("0")]).await;
+    assert_eq!(bad_combo.status.code(), Some(2));
+
+    let inspected = confirm_install_origin(&home, &[s("--inspect"), s("--json")]).await;
+    assert!(
+        inspected.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inspected.stderr)
+    );
+    let insp_val: Value = serde_json::from_slice(&inspected.stdout).expect("parse inspect");
+    assert_eq!(insp_val["origin"], "unknown");
+    assert_eq!(insp_val["canConfirm"], true);
+
+    fs::write(
+        home.join("desk.server.lock"),
+        format!("{}\n", std::process::id()),
+    )
+    .expect("write live lock");
+    let locked = confirm_install_origin(&home, &[s("--confirm"), s("--json")]).await;
+    assert_eq!(locked.status.code(), Some(1));
+    fs::remove_file(home.join("desk.server.lock")).expect("remove lock");
+
+    let confirmed = confirm_install_origin(&home, &[s("--confirm"), s("--json")]).await;
+    assert!(
+        confirmed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&confirmed.stderr)
+    );
+    let report: Value = serde_json::from_slice(&confirmed.stdout).expect("parse report");
+    assert_eq!(report["origin"], "owner_confirmed");
+
+    let replay = confirm_install_origin(&home, &[s("--confirm"), s("--json")]).await;
+    assert_eq!(replay.status.code(), Some(1));
+}

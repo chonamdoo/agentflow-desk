@@ -379,7 +379,7 @@ impl Context<'_> {
                 | PolicyDenyReason::ProviderDisabled),
             ) = decision
             {
-                return Ok(Evaluation::Slot(deny_slot(deny, &explanation)));
+                return Ok(Evaluation::Slot(self.deny_slot(deny, &explanation)));
             }
             let probe = match self.direct_api.probe {
                 Some(data) => capability::ProbeCtx::default().with_direct_api(data),
@@ -455,7 +455,7 @@ impl Context<'_> {
             PolicyDecision::Allow { autonomy, .. } => {
                 slot_json(true, None, None, Some(autonomy.as_str()), &explanation)
             }
-            PolicyDecision::Deny(reason) => deny_slot(reason, &explanation),
+            PolicyDecision::Deny(reason) => self.deny_slot(reason, &explanation),
         }))
     }
 }
@@ -532,14 +532,21 @@ fn slot_json(
     })
 }
 
-fn deny_slot(reason: PolicyDenyReason, explanation: &AutonomyExplanation) -> Value {
-    slot_json(
-        false,
-        Some(reason.as_str()),
-        Some(policy_shadow::stop_deny_message(reason)),
-        None,
-        explanation,
-    )
+fn deny_slot(
+    db: &DeskDb,
+    data_dir: &Path,
+    reason: PolicyDenyReason,
+    explanation: &AutonomyExplanation,
+) -> Value {
+    let (code, message) = policy_shadow::install_origin_unknown_override(db, data_dir, reason)
+        .unwrap_or_else(|| (reason.as_str(), policy_shadow::stop_deny_message(reason)));
+    slot_json(false, Some(code), Some(message), None, explanation)
+}
+
+impl Context<'_> {
+    fn deny_slot(&self, reason: PolicyDenyReason, explanation: &AutonomyExplanation) -> Value {
+        deny_slot(self.db, self.data_dir, reason, explanation)
+    }
 }
 
 fn context<'a>(

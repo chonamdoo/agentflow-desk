@@ -3454,12 +3454,46 @@ pub fn session_account_auth_conflict_on_db(
     classify_account_auth_conflict(&account, &account_id, &norm_provider)
 }
 
+pub const INSTALL_ORIGIN_UNKNOWN_CODE: &str = "install_origin_unknown";
+pub const INSTALL_ORIGIN_UNKNOWN_MESSAGE: &str = "설치 출처를 확인할 수 없어 모델 허용 목록을 자동으로 채우지 않았습니다. 소유자가 `POST /api/settings/install-origin/recovery` 또는 `af-desk-host host confirm-install-origin --confirm`으로 확인 복구한 뒤 다시 시도하세요.";
+
+pub fn install_origin_unknown_override(
+    db: &DeskDb,
+    data_dir: &Path,
+    reason: PolicyDenyReason,
+) -> Option<(&'static str, &'static str)> {
+    if reason != PolicyDenyReason::ModelNotAllowed {
+        return None;
+    }
+    if db.read_limit_resume_install_origin().ok()?
+        != af_desk_db::settings::LimitResumeInstallOrigin::Unknown
+    {
+        return None;
+    }
+    let raw = af_desk_db::write::read_raw_settings_object_if_exists(data_dir).ok()?;
+    let persisted = af_desk_db::settings::try_read_persisted_settings_json(data_dir).ok()?;
+    af_desk_db::settings::validate_merged_settings(&persisted).ok()?;
+    let allowlist_absent = raw
+        .as_ref()
+        .is_none_or(af_desk_db::settings::providers_allowlist_key_is_absent);
+    allowlist_absent.then_some((INSTALL_ORIGIN_UNKNOWN_CODE, INSTALL_ORIGIN_UNKNOWN_MESSAGE))
+}
+
 pub fn stop_deny_db_error_for_account(
     db: &DeskDb,
     requested_provider: &str,
     requested_account: Option<&str>,
     reason: PolicyDenyReason,
 ) -> DbError {
+    if reason == PolicyDenyReason::ModelNotAllowed
+        && let Some(data_dir) = db.data_dir()
+        && let Some((code, message)) = install_origin_unknown_override(db, data_dir, reason)
+    {
+        return DbError::Conflict {
+            code,
+            message: message.to_string(),
+        };
+    }
     if reason == PolicyDenyReason::AccountUnavailable
         && let Some((code, message)) =
             session_account_auth_conflict_on_db(db, requested_provider, requested_account)
