@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use syn::punctuated::Punctuated;
 
@@ -95,9 +96,24 @@ pub fn run_agy_terms_checks_batch(
     target_dir: &Path,
     rules: &[(&str, AgyCheckMode)],
 ) -> Result<Vec<CheckPayload>, String> {
+    run_agy_terms_checks_batch_bounded(
+        target_dir,
+        rules,
+        crate::adapter::MAX_CONCURRENT_ADAPTERS,
+        None,
+    )
+}
+
+pub(crate) fn run_agy_terms_checks_batch_bounded(
+    target_dir: &Path,
+    rules: &[(&str, AgyCheckMode)],
+    max_workers: usize,
+    timeout: Option<Duration>,
+) -> Result<Vec<CheckPayload>, String> {
     if rules.is_empty() {
         return Ok(Vec::new());
     }
+    let deadline = timeout.map(|d| Instant::now() + d);
     let want_keychain = rules.iter().any(|&(_, m)| m == AgyCheckMode::Keychain);
     let (mut files, mut stack) = (Vec::new(), vec![target_dir.join("server-rs/crates")]);
     while let Some(dir) = stack.pop() {
@@ -156,6 +172,9 @@ pub fn run_agy_terms_checks_batch(
         |chunk: &[(String, std::path::PathBuf, bool)]| -> Result<Vec<Emitter>, String> {
             let mut ems: Vec<Emitter> = rules.iter().map(|&(id, _)| Emitter::new(id)).collect();
             for (rel, full, toml) in chunk {
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Err("adapter_timeout: agy batch check exceeded timeout".to_string());
+                }
                 let raw = fs::read_to_string(full)
                     .map_err(|e| format!("read {}: {e}", full.display()))?;
                 if *toml {
@@ -187,6 +206,7 @@ pub fn run_agy_terms_checks_batch(
 
     let n_threads = thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
+        .min(max_workers.max(1))
         .min(work.len().max(1));
 
     let chunk_results: Vec<Result<Vec<Emitter>, String>> = if work.len() <= 8 || n_threads <= 1 {

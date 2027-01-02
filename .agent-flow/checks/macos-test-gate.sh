@@ -219,18 +219,22 @@ BRACE_RE = re.compile(r"[{}]")
 
 
 def module_scope_has_use(code_only: str, mod_open: int, mod_close: int) -> bool:
+    parts = []
     depth = 0
     seg_start = mod_open + 1
     for m in BRACE_RE.finditer(code_only, mod_open + 1, mod_close):
         if m.group(0) == "{":
-            if depth == 0 and USE_STMT_RE.search(code_only, seg_start, m.start()):
-                return True
+            if depth == 0:
+                parts.append(code_only[seg_start : m.start()])
             depth += 1
         else:
             depth = max(0, depth - 1)
             if depth == 0:
                 seg_start = m.end()
-    return depth == 0 and bool(USE_STMT_RE.search(code_only, seg_start, mod_close))
+    if depth == 0:
+        parts.append(code_only[seg_start:mod_close])
+    top_level = " ".join(parts)
+    return bool(USE_STMT_RE.search(top_level))
 
 
 def check_macos_tool_or_path(body_nc: str, body_start: int, no_comments: str) -> str:
@@ -376,7 +380,7 @@ def main():
     rule_id = os.environ.get("AF_ARCH_RULE_ID") or "macos-test-gate"
     violations = []
 
-    rs_files = []
+    rs_files_map = {}
     import shutil
     import subprocess
     rg_bin = shutil.which("rg")
@@ -385,13 +389,13 @@ def main():
         if existing_parents:
             terms = ["macos", "MACOS_TCC_PROTECTED_HOME_DIRS", *MACOS_TOOLS, *MACOS_PATHS]
             cmd = [
-                rg_bin, "-l", "-F", "--no-config", "--hidden", "--no-ignore",
+                rg_bin, "-a", "-l", "-F", "--no-config", "--hidden", "--no-ignore",
                 "-g", "*.rs", "-g", "!target/**", "-g", "!**/target/**",
                 "-g", "!.git/**", "-g", "!**/.git/**",
             ]
             for term in terms:
                 cmd.extend(["-e", term])
-            cmd.extend("--")
+            cmd.append("--")
             cmd.extend(existing_parents)
             res = subprocess.run(cmd, cwd=target, capture_output=True, text=True)
             if res.returncode not in (0, 1):
@@ -399,8 +403,18 @@ def main():
                 raise SystemExit(res.returncode)
             for line in res.stdout.splitlines():
                 if line:
-                    full = target / line
-                    rs_files.append((line.replace(os.sep, "/"), full))
+                    rel = line.replace(os.sep, "/")
+                    rs_files_map[rel] = target / line
+            for parent_rel in existing_parents:
+                parent = target / parent_rel
+                for root, dirs, files in os.walk(parent):
+                    dirs[:] = sorted(d for d in dirs if d not in ("target", ".git"))
+                    for fname in sorted(files):
+                        if fname.endswith(".rs"):
+                            full = Path(root) / fname
+                            if full.is_symlink():
+                                rel = full.relative_to(target).as_posix()
+                                rs_files_map[rel] = full
     else:
         for parent_rel in CRATE_ROOT_PARENTS:
             parent = target / parent_rel
@@ -412,7 +426,8 @@ def main():
                     if fname.endswith(".rs"):
                         full = Path(root) / fname
                         rel = full.relative_to(target).as_posix()
-                        rs_files.append((rel, full))
+                        rs_files_map[rel] = full
+    rs_files = list(rs_files_map.items())
 
     for rel, full in sorted(rs_files, key=lambda x: x[0]):
         try:

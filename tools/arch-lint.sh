@@ -4,9 +4,15 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 
+is_safe_cached_bin() {
+  [ -f "$1" ] && [ ! -L "$1" ] && [ -x "$1" ] && [ -O "$1" ]
+}
+
 exec_arch_lint() {
   BIN="$1"
   shift
+  BIN_DIR_ABS=$(CDPATH= cd -- "$(dirname -- "$BIN")" && pwd)
+  BIN="$BIN_DIR_ABS/$(basename -- "$BIN")"
   export AF_ARCH_LINT_BIN="$BIN"
   if [ "$#" -eq 0 ]; then
     exec "$BIN"
@@ -57,8 +63,13 @@ exec_debug_fallback() {
   else
     FB_TARGET_DIR="$REPO_ROOT/server-rs/target"
   fi
-  FB_BIN="$FB_TARGET_DIR/debug/af-arch-lint"
-  cargo build --quiet --manifest-path "$REPO_ROOT/server-rs/Cargo.toml" -p af-arch-lint --bin af-arch-lint
+  if [ -n "${CARGO_BUILD_TARGET:-}" ]; then
+    FB_BIN="$FB_TARGET_DIR/$CARGO_BUILD_TARGET/debug/af-arch-lint"
+    cargo build --quiet --manifest-path "$REPO_ROOT/server-rs/Cargo.toml" -p af-arch-lint --bin af-arch-lint --target "$CARGO_BUILD_TARGET"
+  else
+    FB_BIN="$FB_TARGET_DIR/debug/af-arch-lint"
+    cargo build --quiet --manifest-path "$REPO_ROOT/server-rs/Cargo.toml" -p af-arch-lint --bin af-arch-lint
+  fi
   exec_arch_lint "$FB_BIN" "$@"
 }
 
@@ -83,10 +94,10 @@ if [ -n "${CARGO_TARGET_DIR:-}" ]; then
   TARGET_DIR="$CARGO_TARGET_DIR"
   CACHE_ROOT="$TARGET_DIR/af-arch-lint-cache"
 elif [ -n "${XDG_CACHE_HOME:-}" ]; then
-  TARGET_DIR="$XDG_CACHE_HOME/af-desk-lint-target"
+  TARGET_DIR="$XDG_CACHE_HOME/af-desk-arch-lint-target"
   CACHE_ROOT="$TARGET_DIR/.af-arch-lint-cache"
 elif [ -n "${HOME:-}" ]; then
-  TARGET_DIR="$HOME/.cache/af-desk-lint-target"
+  TARGET_DIR="$HOME/.cache/af-desk-arch-lint-target"
   CACHE_ROOT="$TARGET_DIR/.af-arch-lint-cache"
 else
   if [ "$PRINT_BIN_PATH" -eq 1 ]; then
@@ -120,7 +131,7 @@ if [ "$PRINT_BIN_PATH" -eq 1 ]; then
   [ -d "$BIN_DIR" ] || exit 1
   HAS_ANY_BIN=0
   for cand in "$BIN_DIR"/af-arch-lint-*; do
-    if [ -f "$cand" ] && [ -x "$cand" ]; then
+    if is_safe_cached_bin "$cand"; then
       HAS_ANY_BIN=1
       break
     fi
@@ -239,6 +250,15 @@ ADR_SRC_LIST=$(cd "$REPO_ROOT" && find "server-rs/crates/af-adr-lint/src" -type 
 [ -n "$ADR_SRC_LIST" ] || exit 1
 printf "%s\n" "$ADR_SRC_LIST" >> "$LIST_RAW" || exit 1
 
+for tok_file in \
+  "design/tokens/colors.json" \
+  "design/tokens/primitives.json" \
+  "design/tokens/spacing.json"; do
+  if [ -f "$REPO_ROOT/$tok_file" ]; then
+    printf "%s\n" "$tok_file" >> "$LIST_RAW" || exit 1
+  fi
+done
+
 LC_ALL=C sort -- "$LIST_RAW" > "$LIST_SORTED" || exit 1
 
 (
@@ -285,7 +305,7 @@ if [ "$PRINT_BIN_PATH" -eq 1 ]; then
   trap - EXIT INT TERM HUP
   [ -n "$KEY" ] || exit 1
   CACHED_BIN="$BIN_DIR/af-arch-lint-$KEY"
-  if [ -f "$CACHED_BIN" ] && [ -x "$CACHED_BIN" ]; then
+  if is_safe_cached_bin "$CACHED_BIN"; then
     printf '%s\n' "$CACHED_BIN"
     exit 0
   fi
@@ -297,7 +317,7 @@ if [ -z "$KEY" ]; then
 fi
 
 CACHED_BIN="$BIN_DIR/af-arch-lint-$KEY"
-if [ -x "$CACHED_BIN" ]; then
+if is_safe_cached_bin "$CACHED_BIN"; then
   exec_arch_lint "$CACHED_BIN" "$@"
 fi
 
@@ -331,7 +351,7 @@ while [ "$ATTEMPT" -le 2 ]; do
   [ "${#KEY_BEFORE}" -eq 64 ] || exit 75
 
   DEST_BIN="$BIN_DIR/af-arch-lint-$KEY_BEFORE"
-  if [ -x "$DEST_BIN" ]; then
+  if [ -f "$DEST_BIN" ] && [ ! -L "$DEST_BIN" ] && [ -x "$DEST_BIN" ] && [ -O "$DEST_BIN" ]; then
     printf "%s\n" "$KEY_BEFORE" > "$RESULT_KEY_FILE"
     exit 0
   fi
@@ -340,12 +360,12 @@ while [ "$ATTEMPT" -le 2 ]; do
     CARGO_TARGET_DIR="$TARGET_DIR" \
     CARGO_PROFILE_RELEASE_LTO="$EFF_LTO" \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS="$EFF_CGU" \
-      cargo clean --locked --quiet --manifest-path "$REPO_ROOT/server-rs/Cargo.toml" -p af-arch-lint --release --target "$CARGO_BUILD_TARGET"
+      cargo clean --locked --quiet --manifest-path "$REPO_ROOT/server-rs/Cargo.toml" -p af-arch-lint -p af-adr-lint --release --target "$CARGO_BUILD_TARGET"
   else
     CARGO_TARGET_DIR="$TARGET_DIR" \
     CARGO_PROFILE_RELEASE_LTO="$EFF_LTO" \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS="$EFF_CGU" \
-      cargo clean --locked --quiet --manifest-path "$REPO_ROOT/server-rs/Cargo.toml" -p af-arch-lint --release
+      cargo clean --locked --quiet --manifest-path "$REPO_ROOT/server-rs/Cargo.toml" -p af-arch-lint -p af-adr-lint --release
   fi
 
   if [ -z "${RUSTC_WRAPPER+x}" ] && [ "$SCCACHE_OFF" != "1" ] && command -v sccache >/dev/null 2>&1; then
@@ -449,7 +469,7 @@ if [ "${#VERIFIED_KEY}" -ne 64 ]; then
 fi
 
 FINAL_BIN="$BIN_DIR/af-arch-lint-$VERIFIED_KEY"
-if [ ! -x "$FINAL_BIN" ]; then
+if ! is_safe_cached_bin "$FINAL_BIN"; then
   exec_debug_fallback "$@"
 fi
 

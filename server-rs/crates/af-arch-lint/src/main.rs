@@ -758,9 +758,16 @@ fn cmd_rust_module_graph(args: &[String]) -> ExitCode {
             .unwrap_or_else(|| ".".to_string());
         (PathBuf::from(dir), Vec::new())
     };
-    let payload = build_rust_module_graph(&target_dir, &extra_roots);
-    println!("{}", format_graph_payload_sorted_json(&payload));
-    ExitCode::SUCCESS
+    match build_rust_module_graph(&target_dir, &extra_roots) {
+        Ok(payload) => {
+            println!("{}", format_graph_payload_sorted_json(&payload));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("af-arch-lint rust-module-graph: {err}");
+            ExitCode::from(2)
+        }
+    }
 }
 
 fn print_usage() {

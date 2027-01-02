@@ -27,6 +27,29 @@ fn is_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_'
 }
 
+fn py_ws_len(bytes: &[u8], pos: usize) -> Option<usize> {
+    let b = *bytes.get(pos)?;
+    if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c') {
+        return Some(1);
+    }
+    if b < 0x80 {
+        return None;
+    }
+    let ch = std::str::from_utf8(&bytes[pos..]).ok()?.chars().next()?;
+    (ch.is_whitespace() || matches!(ch, '\u{001c}'..='\u{001f}')).then_some(ch.len_utf8())
+}
+
+fn is_ws_at(bytes: &[u8], pos: usize) -> bool {
+    py_ws_len(bytes, pos).is_some()
+}
+
+fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while let Some(len) = py_ws_len(bytes, pos) {
+        pos += len;
+    }
+    pos
+}
+
 fn is_ident_str(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty() && is_ident_start(b[0]) && b[1..].iter().all(|&c| is_ident_byte(c))
@@ -280,10 +303,7 @@ fn lex_strip_rust(src: &str) -> String {
 
 fn find_attr_end(clean: &[u8], hash_pos: usize) -> Option<usize> {
     let n = clean.len();
-    let mut j = hash_pos + 1;
-    while j < n && clean[j].is_ascii_whitespace() {
-        j += 1;
-    }
+    let mut j = skip_ws(clean, hash_pos + 1);
     if j < n && clean[j] == b'!' {
         return None;
     }
@@ -355,9 +375,7 @@ fn is_cfg_test_attr(attr_text: &str) -> bool {
 fn skip_ws_and_attrs(clean: &[u8], mut pos: usize) -> usize {
     let n = clean.len();
     while pos < n {
-        while pos < n && clean[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
+        pos = skip_ws(clean, pos);
         if pos < n
             && clean[pos] == b'#'
             && let Some(attr_end) = find_attr_end(clean, pos)
@@ -373,10 +391,7 @@ fn skip_ws_and_attrs(clean: &[u8], mut pos: usize) -> usize {
 fn skip_visibility(clean: &[u8], pos: usize) -> usize {
     let n = clean.len();
     if clean[pos..].starts_with(b"pub") && (pos + 3 >= n || !is_ident_byte(clean[pos + 3])) {
-        let mut j = pos + 3;
-        while j < n && clean[j].is_ascii_whitespace() {
-            j += 1;
-        }
+        let mut j = skip_ws(clean, pos + 3);
         if j < n && clean[j] == b'(' {
             let mut depth = 1usize;
             j += 1;
@@ -388,9 +403,7 @@ fn skip_visibility(clean: &[u8], pos: usize) -> usize {
                 }
                 j += 1;
             }
-            while j < n && clean[j].is_ascii_whitespace() {
-                j += 1;
-            }
+            j = skip_ws(clean, j);
         }
         return j;
     }
@@ -414,13 +427,10 @@ fn find_matching_brace(clean: &[u8], open_pos: usize) -> usize {
 
 fn match_mod_header(bytes: &[u8], pos: usize) -> Option<(usize, usize, usize)> {
     let n = bytes.len();
-    if !bytes[pos..].starts_with(b"mod") || pos + 3 >= n || !bytes[pos + 3].is_ascii_whitespace() {
+    if !bytes[pos..].starts_with(b"mod") || !is_ws_at(bytes, pos + 3) {
         return None;
     }
-    let mut j = pos + 3;
-    while j < n && bytes[j].is_ascii_whitespace() {
-        j += 1;
-    }
+    let mut j = skip_ws(bytes, pos + 3);
     if j >= n || !is_ident_start(bytes[j]) {
         return None;
     }
@@ -430,9 +440,7 @@ fn match_mod_header(bytes: &[u8], pos: usize) -> Option<(usize, usize, usize)> {
         j += 1;
     }
     let name_end = j;
-    while j < n && bytes[j].is_ascii_whitespace() {
-        j += 1;
-    }
+    j = skip_ws(bytes, j);
     Some((name_start, name_end, j))
 }
 
@@ -440,30 +448,21 @@ fn match_cfg_test_fn_kw(bytes: &[u8], mut pos: usize) -> bool {
     let n = bytes.len();
     loop {
         if bytes[pos..].starts_with(b"async") {
-            let mut j = pos + 5;
-            if j < n && bytes[j].is_ascii_whitespace() {
-                while j < n && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                pos = j;
+            let j = pos + 5;
+            if is_ws_at(bytes, j) {
+                pos = skip_ws(bytes, j);
                 continue;
             }
         } else if bytes[pos..].starts_with(b"const") {
-            let mut j = pos + 5;
-            if j < n && bytes[j].is_ascii_whitespace() {
-                while j < n && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                pos = j;
+            let j = pos + 5;
+            if is_ws_at(bytes, j) {
+                pos = skip_ws(bytes, j);
                 continue;
             }
         } else if bytes[pos..].starts_with(b"unsafe") {
-            let mut j = pos + 6;
-            if j < n && bytes[j].is_ascii_whitespace() {
-                while j < n && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                pos = j;
+            let j = pos + 6;
+            if is_ws_at(bytes, j) {
+                pos = skip_ws(bytes, j);
                 continue;
             }
         }
@@ -552,21 +551,17 @@ fn match_item_prefix(bytes: &[u8], pos: usize) -> Option<usize> {
     let n = bytes.len();
     if bytes[pos..].starts_with(b"pub") {
         let mut j = pos + 3;
-        if j < n && bytes[j].is_ascii_whitespace() {
-            while j < n && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
+        if is_ws_at(bytes, j) {
+            j = skip_ws(bytes, j);
             if j < n && bytes[j] == b'(' {
                 let Some(close) = find_byte(bytes, b')', j + 1) else {
                     return Some(pos);
                 };
                 j = close + 1;
-                if j >= n || !bytes[j].is_ascii_whitespace() {
+                if !is_ws_at(bytes, j) {
                     return Some(pos);
                 }
-                while j < n && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
+                j = skip_ws(bytes, j);
             }
             return Some(j);
         }
@@ -575,12 +570,10 @@ fn match_item_prefix(bytes: &[u8], pos: usize) -> Option<usize> {
                 return Some(pos);
             };
             j = close + 1;
-            if j >= n || !bytes[j].is_ascii_whitespace() {
+            if !is_ws_at(bytes, j) {
                 return Some(pos);
             }
-            while j < n && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
+            j = skip_ws(bytes, j);
             return Some(j);
         }
     }
@@ -835,10 +828,7 @@ fn parse_dep_key(line: &str) -> Option<&str> {
     if i == 0 {
         return None;
     }
-    let mut j = i;
-    while j < b.len() && b[j].is_ascii_whitespace() {
-        j += 1;
-    }
+    let j = skip_ws(b, i);
     (j < b.len() && b[j] == b'=').then_some(&t[..i])
 }
 
@@ -1142,15 +1132,8 @@ fn parse_use_stmts(
                     }
                 }
             };
-            if bytes[kw_pos..].starts_with(b"use")
-                && kw_pos + 3 < n
-                && bytes[kw_pos + 3].is_ascii_whitespace()
-            {
-                let mut j = kw_pos + 3;
-                while j < n && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                let tree_start = j;
+            if bytes[kw_pos..].starts_with(b"use") && is_ws_at(bytes, kw_pos + 3) {
+                let tree_start = skip_ws(bytes, kw_pos + 3);
                 if let Some(semi) = find_byte(bytes, b';', tree_start)
                     && semi > tree_start
                 {
@@ -1344,7 +1327,10 @@ fn walk_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-pub fn build_rust_module_graph(target_dir: &Path, extra_roots: &[String]) -> GraphPayload {
+pub fn build_rust_module_graph(
+    target_dir: &Path,
+    extra_roots: &[String],
+) -> Result<GraphPayload, String> {
     let target_canon = fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
     let crates = discover_crates(&target_canon, extra_roots);
     let mut known_crates: BTreeSet<String> = crates.keys().cloned().collect();
@@ -1419,9 +1405,12 @@ pub fn build_rust_module_graph(target_dir: &Path, extra_roots: &[String]) -> Gra
                 .collect();
             handles
                 .into_iter()
-                .map(|h| h.join().unwrap_or_default())
-                .collect()
-        });
+                .map(|h| {
+                    h.join()
+                        .map_err(|_| "rust-module-graph worker panicked".to_string())
+                })
+                .collect::<Result<Vec<_>, String>>()
+        })?;
         for chunk in chunks {
             parsed_files.extend(chunk);
         }
@@ -1488,11 +1477,11 @@ pub fn build_rust_module_graph(target_dir: &Path, extra_roots: &[String]) -> Gra
             line,
         })
         .collect();
-    GraphPayload {
+    Ok(GraphPayload {
         schema_version: GRAPH_PROTOCOL_VERSION.to_string(),
         nodes: nodes.into_iter().collect(),
         edges: sorted_edges,
-    }
+    })
 }
 
 pub fn format_graph_payload_sorted_json(payload: &GraphPayload) -> String {

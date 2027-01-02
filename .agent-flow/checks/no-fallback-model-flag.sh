@@ -29,20 +29,36 @@ if rg_bin:
         base = os.path.join(root, rel_root)
         if not os.path.isdir(base):
             continue
-        cmd = [rg_bin, "-l", "-F", "--no-config", "--hidden", "--no-ignore"]
+        cmd = [rg_bin, "-a", "-l", "-F", "--no-config", "--hidden", "--no-ignore"]
         for ext in exts:
             cmd.extend(["-g", "*" + ext])
         for sd in sorted(skip_dirs):
             cmd.extend(["-g", "!" + sd + "/**", "-g", "!**/" + sd + "/**"])
-        cmd.extend(["--", "fallback-model", base])
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        cmd.extend(["--", "fallback-model", rel_root])
+        res = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
         if res.returncode not in (0, 1):
             sys.stderr.write(res.stderr)
             raise SystemExit(res.returncode)
         for line in res.stdout.splitlines():
             if line:
-                rel = os.path.relpath(line, root).replace(os.sep, "/")
-                candidates.append((rel, line))
+                rel = line.replace(os.sep, "/")
+                candidates.append((rel, os.path.join(root, line)))
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+            for name in sorted(filenames):
+                if not name.endswith(exts):
+                    continue
+                full = os.path.join(dirpath, name)
+                if not os.path.islink(full):
+                    continue
+                try:
+                    with open(full, "rb") as fh:
+                        if b"fallback-model" not in fh.read():
+                            continue
+                except OSError:
+                    continue
+                rel = os.path.relpath(full, root).replace(os.sep, "/")
+                candidates.append((rel, full))
 else:
     for rel_root, exts in roots:
         base = os.path.join(root, rel_root)

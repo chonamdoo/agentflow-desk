@@ -17,7 +17,7 @@ symbols='SECRET_TOKEN_PREFIXES|SECRET_KEY_NAMES|is_mcp_sensitive_key'
 
 if command -v rg >/dev/null 2>&1; then
   rg_rc=0
-  rg_raw="$(rg -l --no-config --hidden --no-ignore -g '*.rs' -e "$prefix_pat|$symbols" server-rs/crates)" || rg_rc=$?
+  rg_raw="$(rg -a -l --no-config --hidden --no-ignore -g '*.rs' -e "$prefix_pat|$symbols" server-rs/crates)" || rg_rc=$?
   if [ "$rg_rc" -ne 0 ] && [ "$rg_rc" -ne 1 ]; then
     exit "$rg_rc"
   fi

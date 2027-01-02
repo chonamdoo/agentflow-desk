@@ -339,6 +339,7 @@ for req_file in \
   "server-rs/Cargo.toml" \
   "experiments/desk-gpui/Cargo.toml" \
   "tools/lint-diff.sh" \
+  "tools/arch-lint.sh" \
   "design/tokens/spacing.json" \
   "design/tokens/colors.json" \
   "design/tokens/primitives.json" \
@@ -515,6 +516,17 @@ else
 fi
 exit 0
 EOF
+
+  cat > "$box/tools/arch-lint.sh" <<'EOF'
+#!/bin/sh
+set -eu
+echo "arch-lint:$*" >> "${MOCK_LOG:?}"
+if [ "${MOCK_FAIL_STAGE:-}" = "9" ]; then
+  exit 42
+fi
+exit 0
+EOF
+  chmod +x "$box/tools/arch-lint.sh"
 
   printf '#!/bin/sh\nexit 0\n' > "$box/server-rs/target/dist/af-desk-server"
   chmod +x "$box/server-rs/target/dist/af-desk-server"
@@ -969,7 +981,7 @@ for shell_bin in "${shells[@]}"; do
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --test agy_pm_sandbox_e2e --test git_dir_isolation --test af_op_permissions_e2e --test lsp_manager_ls2_e2e --test lsp_swarm_advisory_ls8_e2e --test s8_bundle_1 --test s8_bundle_2 --test s8_bundle_3 --test s8_bundle_4 --test s8_bundle_5" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --lib -- creating_a_plan_closes_repro_requests decision_metrics conversation_grounding policy_shadow worktree_retirement tests::core::empty_or_missing_quote_is_rejected tests::core::t_ref_corpus_server_side_matches_shared_fixture tests::routes3::real_http_router_returns_503_by_default tests::sessions::running_server_guards_every_provider_login_path tests::sessions::every_provider_keeps_sessions_out_of_the_home_folder" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-server --features test-support --features synthetic-provider --test fourth_provider_e2e" \
-    "cargo:run --quiet --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-arch-lint --bin af-arch-lint -- check --repo-root $POS_BOX --config $POS_BOX/.agent-flow/arch-rules.toml --base main" \
+    "arch-lint:check --repo-root $POS_BOX --config $POS_BOX/.agent-flow/arch-rules.toml --base main" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-desk-tools" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-journey-runner --lib --bins" \
     "cargo:test --locked --manifest-path $POS_BOX/server-rs/Cargo.toml -p af-policy" \

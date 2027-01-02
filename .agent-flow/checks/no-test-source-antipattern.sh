@@ -50,7 +50,8 @@ RUST_INNER_SKIP_RE = re.compile(
     r"|\"(?:\\[\s\S]|[^\"\\])*(?:\"|$)"
     r"|[(\[{)\]}]"
 )
-JS_COMMENT_RE = re.compile(r"//[^\n]*|/\*[\s\S]*?(?:\*/|$)")
+JS_COMMENT_RE = re.compile(r"//[^\n\u2028\u2029]*|/\*[\s\S]*?(?:\*/|$)")
+LINE_BREAK_RE = re.compile(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
 
 def _blank_keep_nl(seg: str) -> str:
     if "\n" not in seg:
@@ -350,11 +351,11 @@ if web_root.is_dir():
             raw = path.read_text("utf-8", errors="ignore")
             if "totalVarRefs" not in raw:
                 continue
-            code = JS_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), raw)
+            code = JS_COMMENT_RE.sub(lambda m: "".join(LINE_BREAK_RE.findall(m.group(0))), raw)
             for m in WEB_COUNT_RE.finditer(code):
                 add(
                     rel,
-                    code.count("\n", 0, m.start()) + 1,
+                    len(LINE_BREAK_RE.findall(code, 0, m.start())) + 1,
                     "total-var-refs",
                     " ".join(m.group(0).split()),
                     "brittle totalVarRefs exact-count snapshot is forbidden",
