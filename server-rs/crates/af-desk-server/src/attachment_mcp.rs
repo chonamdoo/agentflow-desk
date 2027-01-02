@@ -19,6 +19,7 @@ use crate::mcp_http::{LATEST_PROTOCOL_VERSION, PROTOCOL_VERSIONS};
 pub const SUBCOMMAND: &str = "attachment-mcp";
 pub const SERVER_NAME: &str = "afdesk_attachments";
 pub const TOOL_READ_ATTACHMENT_FILE: &str = "read_attachment_file";
+const REGISTERED_PATH_FLAG: &str = "--registered-path";
 const ALLOW_FILE_FLAG: &str = "--allow-file";
 const BOUNDARY_DENIED_MSG: &str = "path outside allowed attachments is rejected";
 const MAX_REQUEST_LINE_BYTES: u64 = 1024 * 1024;
@@ -92,6 +93,10 @@ pub fn codex_mcp_spec(attachments: &[SavedChatAttachment]) -> Option<AttachmentM
     for entry in allowed {
         args.push(ALLOW_FILE_FLAG.to_string());
         args.push(entry.canonical_path.display().to_string());
+        if entry.registered_path != entry.canonical_path {
+            args.push(REGISTERED_PATH_FLAG.to_string());
+            args.push(entry.registered_path.display().to_string());
+        }
     }
     Some(AttachmentMcpSpec {
         server_name: SERVER_NAME.to_string(),
@@ -170,7 +175,21 @@ fn parse_allow_file_args(args: &[String]) -> Result<Vec<AllowedAttachment>, Stri
             .get(i)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("missing value for {ALLOW_FILE_FLAG}"))?;
-        let entry = validate_allowed_file(Path::new(raw))?;
+        let mut entry = validate_allowed_file(Path::new(raw))?;
+        if args
+            .get(i + 1)
+            .is_some_and(|arg| arg == REGISTERED_PATH_FLAG)
+        {
+            i += 2;
+            let path = args
+                .get(i)
+                .ok_or_else(|| format!("missing value for {REGISTERED_PATH_FLAG}"))?;
+            let registered = validate_allowed_file(Path::new(path))?;
+            if registered.canonical_path != entry.canonical_path {
+                return Err(BOUNDARY_DENIED_MSG.to_string());
+            }
+            entry.registered_path = registered.registered_path;
+        }
         if !allowed
             .iter()
             .any(|existing: &AllowedAttachment| existing.canonical_path == entry.canonical_path)
@@ -226,9 +245,16 @@ fn decode(entry: &AllowedAttachment, bytes: Vec<u8>) -> Result<String, ReadError
         .unwrap_or_default()
         .to_ascii_lowercase();
     match ext.as_str() {
-        "pdf" if !bytes.starts_with(b"%PDF-") => Err(ReadError::Parse),
+        "pdf"
+            if !bytes[..bytes.len().min(1024)]
+                .windows(5)
+                .any(|window| window == b"%PDF-") =>
+        {
+            Err(ReadError::Parse)
+        }
         "pdf" | "docx" | "xlsx" | "pptx" => document::extract(&ext, &bytes),
         _ if !ext.is_empty()
+            && ext != "rtf"
             && crate::chat_attachments::infer_text_ext_from_name(&entry.file_name).is_none() =>
         {
             Err(ReadError::Unsupported)
@@ -281,7 +307,9 @@ fn read_allowed_attachment(
         }
     };
 
-    if fs::canonicalize(&matched.registered_path).as_ref().ok() != Some(&matched.canonical_path) {
+    if !fs::symlink_metadata(&matched.registered_path).is_ok_and(|meta| meta.is_file())
+        || fs::canonicalize(&matched.registered_path).as_ref().ok() != Some(&matched.canonical_path)
+    {
         return Err(ReadError::Boundary);
     }
     let file = open_regular_file_openat(&matched.canonical_path).ok_or(ReadError::Boundary)?;
@@ -658,7 +686,7 @@ mod tests {
         fs::write(&large_path, &large_text).expect("write large");
 
         let pdf_path = dir.0.join("spec.pdf");
-        fs::write(&pdf_path, b"%PDF-1.7\n\xff\xfe").expect("write pdf");
+        fs::write(&pdf_path, b"not a PDF").expect("write pdf");
 
         let docx_path = dir.0.join("memo.docx");
         fs::write(&docx_path, b"PK\x03\x04\x14\x00\xff\xfe").expect("write docx");

@@ -2,15 +2,25 @@ import os
 import resource
 import sys
 
-resource.setrlimit(resource.RLIMIT_CPU, (3, 3))
+
+def clamp_limit(res, cap):
+    soft, hard = resource.getrlimit(res)
+    ceilings = [cap] + [n for n in (soft, hard) if n != resource.RLIM_INFINITY]
+    resource.setrlimit(res, (min(ceilings),) * 2)
+
+
+clamp_limit(resource.RLIMIT_CPU, 3)
 if sys.platform != "darwin":
-    resource.setrlimit(resource.RLIMIT_AS, (384 << 20, 384 << 20))
+    clamp_limit(resource.RLIMIT_AS, 384 << 20)
 
 kind = sys.argv[1]
 if kind == "pdf":
     for path in ("/usr/bin/pdftotext", "/opt/homebrew/bin/pdftotext", "/usr/local/bin/pdftotext"):
-        if os.access(path, os.X_OK):
-            os.execv(path, [path, "-enc", "UTF-8", "-nopgbrk", "-", "-"])
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            try:
+                os.execv(path, [path, "-enc", "UTF-8", "-nopgbrk", "-", "-"])
+            except OSError:
+                continue
     sys.exit(20)
 
 import io
@@ -46,7 +56,6 @@ def inspect_archive(raw):
     check(raw[end - 20:end - 16] != b"PK\x06\x07")
     archive = zipfile.ZipFile(io.BytesIO(raw))
     check(len(archive.infolist()) == len(set(archive.namelist())) == total)
-    expanded = 0
     for item in archive.infolist():
         name = item.orig_filename
         mode = stat.S_IFMT(item.external_attr >> 16)
@@ -56,8 +65,7 @@ def inspect_archive(raw):
             sys.exit(23)
         if item.flag_bits & 1 or item.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
             sys.exit(20)
-        expanded += item.file_size
-        limit(expanded > MAX_EXPANDED or item.file_size > item.compress_size * MAX_RATIO)
+        limit(item.file_size > 100 * 1024 and item.file_size > item.compress_size * MAX_RATIO)
     return archive
 
 
@@ -72,6 +80,8 @@ def part(archive, raw, name):
         data = decoder.decompress(data, item.file_size + 1)
         limit(len(data) > item.file_size or bool(decoder.unconsumed_tail))
         check(decoder.eof and not decoder.unused_data)
+    else:
+        limit(len(data) > item.file_size)
     check(len(data) == item.file_size and zlib.crc32(data) == item.CRC)
     return data
 
@@ -98,17 +108,21 @@ class Text:
             limit(len(stack) >= 64 or self.nodes > 250000)
             check(stack or name == root)
             stack.append(name)
+            if "Fallback" in stack:
+                return
             if kind == "xlsx" and name in ("c", "si"):
                 check(not any(parent in ("c", "si") for parent in stack[:-1]))
                 value.seek(0)
                 value.truncate()
                 shared = attrs.get("t") == "s"
-            elif name == "tab":
+            elif name == "tab" and kind == "docx" and len(stack) >= 2 and stack[-2] == "r":
                 self.write(b"\t")
-            elif name == "br":
+            elif name == "br" and kind in ("docx", "pptx"):
                 self.write(b"\n")
 
         def text(s):
+            if "Fallback" in stack or (kind == "xlsx" and "rPh" in stack):
+                return
             if stack[-1] == "t" or (root == "worksheet" and stack[-1] == "v"):
                 if kind == "xlsx":
                     value.write(s.encode())
@@ -117,16 +131,18 @@ class Text:
 
         def end(_):
             name = stack.pop()
+            if "Fallback" in stack:
+                return
             if root == "sst" and name == "si":
                 self.strings.append(value.getvalue())
             elif root == "worksheet" and name == "c":
                 cell = value.getvalue()
-                if shared:
+                if shared and cell:
                     check(cell.isdigit() and len(cell) <= 8)
                     cell = self.strings[int(cell)]
                 self.write(cell)
                 self.write(b"\t")
-            elif name in ("row", "p"):
+            elif (name == "row" and kind == "xlsx") or (name == "p" and kind in ("docx", "pptx")):
                 self.write(b"\n")
 
         parser = expat.ParserCreate(namespace_separator="}")
@@ -137,23 +153,31 @@ class Text:
         parser.Parse(data, True)
 
 
+def body_parts(archive):
+    if kind == "docx":
+        yield "word/document.xml", "document"
+        return
+    if kind == "xlsx":
+        if "xl/sharedStrings.xml" in archive.namelist():
+            yield "xl/sharedStrings.xml", "sst"
+        pattern, root = r"xl/worksheets/sheet([0-9]{1,9})\.xml", "worksheet"
+    else:
+        pattern, root = r"ppt/slides/slide([0-9]{1,9})\.xml", "sld"
+    pages = [(int(m[1]), name) for name in archive.namelist()
+             if (m := re.fullmatch(pattern, name))]
+    check(pages)
+    for _, name in sorted(pages):
+        yield name, root
+
+
 def extract(raw):
     result = Text()
     with inspect_archive(raw) as archive:
-        if kind == "docx":
-            result.parse(part(archive, raw, "word/document.xml"), "document")
-        else:
-            if kind == "xlsx":
-                if "xl/sharedStrings.xml" in archive.namelist():
-                    result.parse(part(archive, raw, "xl/sharedStrings.xml"), "sst")
-                pattern, root = r"xl/worksheets/sheet([0-9]{1,9})\.xml", "worksheet"
-            else:
-                pattern, root = r"ppt/slides/slide([0-9]{1,9})\.xml", "sld"
-            pages = [(int(m[1]), name) for name in archive.namelist()
-                     if (m := re.fullmatch(pattern, name))]
-            check(pages)
-            for _, name in sorted(pages):
-                result.parse(part(archive, raw, name), root)
+        parts = list(body_parts(archive))
+        limit(sum(archive.getinfo(name).file_size for name, _ in parts) > MAX_EXPANDED)
+        for name, root in parts:
+            result.parse(part(archive, raw, name), root)
+            if root in ("worksheet", "sld"):
                 result.write(b"\n")
     sys.stdout.buffer.write(result.body.getvalue().strip())
 

@@ -3308,7 +3308,8 @@ mod limit_resume;
 fn codex_attachment_mcp_document_extraction_and_limits() {
     use std::io::{BufRead, BufReader, Write};
 
-    let root = unique_temp_dir("attachment-mcp").canonicalize().unwrap();
+    let root = Path::new("/tmp").join(format!("af-documents-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
     let fixtures = r#"
 from pathlib import Path
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
@@ -3320,13 +3321,22 @@ def pack(name, parts):
             z.writestr(key, value)
 
 doc = "word/document.xml"
-body = '<w:document xmlns:w="urn:w"><w:body><w:p><w:r><w:t>첨부 &amp; text</w:t></w:r></w:p></w:body></w:document>'
+body = '<w:document xmlns:w="urn:w" xmlns:mc="urn:mc"><w:body><w:p><w:r><w:t>첨부 &amp; text</w:t></w:r><w:tabs><w:tab/></w:tabs><mc:AlternateContent><mc:Choice><w:r><w:t>!</w:t><w:tab/><w:t>end</w:t></w:r></mc:Choice><mc:Fallback><w:p><w:r><w:t>duplicate</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent></w:p></w:body></w:document>'
 pack("report.docx", [(doc, body)])
-pack("book.xlsx", [("xl/sharedStrings.xml", "<sst><si><t>Price</t></si></sst>"),
-                   ("xl/worksheets/sheet1.xml", '<worksheet><sheetData><row><c t="s"><v>0</v></c><c><v>42</v></c><c t="inlineStr"><is><t>USD</t></is></c></row></sheetData></worksheet>')])
-pack("slides.pptx", [("ppt/slides/slide%d.xml" % n, '<p:sld xmlns:p="urn:p" xmlns:a="urn:a"><a:p><a:r><a:t>Slide %d</a:t></a:r></a:p></p:sld>' % n) for n in (10, 2)])
-pack("bomb.docx", [(doc, body), ("word/media/big", b"x" * (1 << 20))])
-pack("expanded.docx", [(doc, body), ("word/media/big", b"".join(i.to_bytes(4, "little") + bytes(60) for i in range(270000)))])
+pack("book.xlsx", [("xl/sharedStrings.xml", "<sst><si><t>Price</t><rPh><t>ruby</t></rPh></si></sst>"),
+                   ("xl/worksheets/sheet1.xml", '<worksheet><sheetData><row><c t="s"><v>0</v></c><c t="s"/><c><v>42</v></c><c t="inlineStr"><is><t>USD</t></is></c></row></sheetData></worksheet>')])
+pack("slides.pptx", [("ppt/slides/slide%d.xml" % n, '<p:sld xmlns:p="urn:p" xmlns:a="urn:a"><a:p><a:r><a:t>Slide</a:t></a:r><a:tabLst><a:tab/></a:tabLst><a:r><a:t> %d</a:t></a:r></a:p></p:sld>' % n) for n in (10, 2)])
+pack("bomb.docx", [(doc, "<document>" + "x" * (1 << 20) + "</document>")])
+big = b"".join(i.to_bytes(4, "little") + bytes(60) for i in range(270000))
+pack("expanded.docx", [(doc, big)])
+pack("media.docx", [(doc, body), ("word/media/big", big), ("word/settings.xml", b"x" * (100 << 10))])
+for source, target, offset, value in [("bomb.docx", "forged.docx", 24, (64).to_bytes(4, "little")),
+                                      ("report.docx", "encrypted.docx", 8, b"\x01\x00")]:
+    raw = bytearray(Path(source).read_bytes())
+    start = raw.index(b"PK\x01\x02") + offset
+    raw[start:start + len(value)] = value
+    Path(target).write_bytes(raw)
+Path("memo.rtf").write_text(r"{\rtf1 note}")
 with ZipFile("output.xlsx", "w") as z:
     z.writestr("xl/sharedStrings.xml", "<sst><si><t>" + "x" * 4096 + "</t></si></sst>")
     z.writestr("xl/worksheets/sheet1.xml", "<worksheet><row>" + '<c t="s"><v>0</v></c>' * 513 + "</row></worksheet>")
@@ -3348,7 +3358,7 @@ objects = [b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Kids [3 0 R]
            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 100] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
            b"<< /Length %d /Filter /FlateDecode >>\nstream\n" % len(stream) + stream + b"\nendstream"]
-pdf = b"%PDF-1.4\n"
+pdf = b"   %PDF-1.4\n"
 xref = b"xref\n0 6\n0000000000 65535 f \n"
 for i, obj in enumerate(objects, 1):
     xref += b"%010d 00000 n \n" % len(pdf)
@@ -3356,7 +3366,7 @@ for i, obj in enumerate(objects, 1):
 Path("report.pdf").write_bytes(pdf + xref + b"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % len(pdf))
 "#;
     assert!(
-        Command::new("/usr/bin/python3")
+        Command::new("python3")
             .current_dir(&root)
             .args(["-I", "-S", "-c", fixtures])
             .status()
@@ -3447,8 +3457,10 @@ Path("report.pdf").write_bytes(pdf + xref + b"trailer\n<< /Size 6 /Root 1 0 R >>
     };
     for (name, expected) in [
         ("report.pdf", "PDF proof"),
-        ("report.docx", "첨부 & text"),
-        ("book.xlsx", "Price\t42\tUSD"),
+        ("report.docx", "첨부 & text!\tend"),
+        ("media.docx", "첨부 & text!\tend"),
+        ("memo.rtf", r"{\rtf1 note}"),
+        ("book.xlsx", "Price\t\t42\tUSD"),
         ("slides.pptx", "Slide 2\n\nSlide 10"),
     ] {
         let reply = call(json!({"path":name}));
@@ -3462,6 +3474,13 @@ Path("report.pdf").write_bytes(pdf + xref + b"trailer\n<< /Size 6 /Root 1 0 R >>
             fs::metadata(root.join(name)).unwrap().len()
         );
     }
+    let registered = root.join("report.docx");
+    for path in [&registered, &registered.canonicalize().unwrap()] {
+        assert_eq!(
+            call(json!({"path": path}))["data"]["content"],
+            "첨부 & text!\tend"
+        );
+    }
     let page = call(json!({"path":"report.docx","offset":1,"limit":3}));
     assert_eq!(page["data"]["content"], "부 &");
     assert_eq!(page["data"]["nextOffset"], 4);
@@ -3470,6 +3489,7 @@ Path("report.pdf").write_bytes(pdf + xref + b"trailer\n<< /Size 6 /Root 1 0 R >>
             "ATTACHMENT_LIMIT_EXCEEDED",
             &[
                 "bomb.docx",
+                "forged.docx",
                 "expanded.docx",
                 "output.xlsx",
                 "deep.docx",
@@ -3477,7 +3497,10 @@ Path("report.pdf").write_bytes(pdf + xref + b"trailer\n<< /Size 6 /Root 1 0 R >>
             ][..],
         ),
         ("ATTACHMENT_TOO_LARGE", &["large.txt"]),
-        ("ATTACHMENT_UNSUPPORTED_FORMAT", &["other.zip"]),
+        (
+            "ATTACHMENT_UNSUPPORTED_FORMAT",
+            &["other.zip", "encrypted.docx"],
+        ),
         (
             "ATTACHMENT_PARSE_FAILED",
             &["broken.pdf", "broken.docx", "entity.docx"],
@@ -3494,6 +3517,7 @@ Path("report.pdf").write_bytes(pdf + xref + b"trailer\n<< /Size 6 /Root 1 0 R >>
     }
     for path in [
         outside,
+        root.join("absent.txt"),
         root.join("alias.txt"),
         root.join("alias/report.docx"),
     ] {
