@@ -366,6 +366,11 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
         MobileReadScopePolicy::OwnerOnlyInHandler,
     ),
     route_policy(
+        "/api/settings/install-origin/recovery",
+        "/api/settings/install-origin/recovery",
+        MobileReadScopePolicy::OwnerOnlyInHandler,
+    ),
+    route_policy(
         "/api/conflicts",
         "/api/conflicts",
         MobileReadScopePolicy::OwnerOnlyInHandler,

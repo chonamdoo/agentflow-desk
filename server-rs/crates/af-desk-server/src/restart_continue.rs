@@ -208,6 +208,14 @@ fn look(
     host_mode: HostMode,
     cut: &RestartContinue,
 ) -> Result<Verdict, DbError> {
+    if !matches!(
+        crate::session_extensions::effective_sessions_limit_policy(db, data_dir),
+        af_desk_db::settings::EffectiveSessionsLimitPolicy::Active { .. }
+    ) {
+        return Ok(Verdict::Held {
+            waits_for_old_run: false,
+        });
+    }
     let Ok(settings) = db.provider_settings_for_limit_resume_check(data_dir) else {
         return Ok(Verdict::Held {
             waits_for_old_run: false,
@@ -376,17 +384,23 @@ async fn continue_cut_bot(runtime: &LimitResumeRuntime, cut: BotRestartContinue)
     }
     let data_dir = runtime.data_dir.clone();
     let settings_enabled = run_db(&runtime.db, move |db| {
+        if !matches!(
+            crate::session_extensions::effective_sessions_limit_policy(db, &data_dir),
+            af_desk_db::settings::EffectiveSessionsLimitPolicy::Active { .. }
+        ) {
+            return Ok(None);
+        }
         db.provider_settings_for_limit_resume_check(&data_dir)
-            .map(|settings| af_desk_db::settings::read_continue_after_restart(&settings))
+            .map(|settings| Some(af_desk_db::settings::read_continue_after_restart(&settings)))
     })
     .await;
     match settings_enabled {
-        Ok(true) => {}
-        Ok(false) => {
+        Ok(Some(true)) => {}
+        Ok(Some(false)) => {
             let _ = close_bot(runtime, &cut, BotRestartContinueReason::SettingOff).await;
             return RestartStep::Settled;
         }
-        Err(_) => return later(),
+        Ok(None) | Err(_) => return later(),
     }
     match cut.kind {
         BotRestartKind::BotMessage => {

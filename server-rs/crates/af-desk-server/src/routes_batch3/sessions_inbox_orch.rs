@@ -4909,6 +4909,15 @@ pub async fn handle(
                 }
                 let target_settings =
                     touches_target.then(|| af_desk_db::read_settings_json(&data_dir_patch));
+                let unknown_origin_override = touches_target
+                    .then(|| {
+                        crate::policy_shadow::install_origin_unknown_override(
+                            db,
+                            &data_dir_patch,
+                            af_policy::PolicyDenyReason::ModelNotAllowed,
+                        )
+                    })
+                    .flatten();
                 let stored_default_logins: Vec<String> = crate::providers::SupportedProvider::ALL
                     .iter()
                     .map(|provider| format!("default:{}", provider.id()))
@@ -4931,9 +4940,15 @@ pub async fn handle(
                                 ),
                             ) =>
                         {
-                            Err(crate::policy_shadow::stop_deny_db_error(
-                                af_policy::PolicyDenyReason::ModelNotAllowed,
-                            ))
+                            match unknown_origin_override {
+                                Some((code, message)) => Err(DbError::Conflict {
+                                    code,
+                                    message: message.to_string(),
+                                }),
+                                None => Err(crate::policy_shadow::stop_deny_db_error(
+                                    af_policy::PolicyDenyReason::ModelNotAllowed,
+                                )),
+                            }
                         }
                         _ => Ok(()),
                     },

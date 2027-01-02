@@ -11,7 +11,8 @@ use std::time::Duration;
 use af_desk_db::DbError;
 use af_desk_db::migrate::refuse_unknown_migrations;
 use af_desk_db::write::{
-    LegacyServerRollbackPlan, execute_legacy_server_rollback_offline,
+    LegacyServerRollbackPlan, confirm_install_origin_recovery_offline,
+    execute_legacy_server_rollback_offline, inspect_install_origin_recovery_offline,
     inspect_legacy_server_rollback_offline, verify_legacy_server_rollback_offline,
 };
 use af_protocol::host_mode::EXIT_UNKNOWN_MIGRATIONS;
@@ -51,7 +52,7 @@ const HOSTCTL_TIMEOUT: Duration = Duration::from_secs(30);
 
 const ROOT_HELP: &str = "\
 Usage:
-  af-desk-host host <status|resume|adopt|restore|check-db|prepare-legacy-rollback> [options]
+  af-desk-host host <status|resume|adopt|restore|check-db|prepare-legacy-rollback|confirm-install-origin> [options]
   af-desk-host session issue [options]
 
 Run \"af-desk-host host help\" or \"af-desk-host session help\" for details.
@@ -66,6 +67,7 @@ Usage:
   af-desk-host host restore --backup <fileName|path> [--json] [--home <dir>] [--lock-home <dir>]
   af-desk-host host check-db --migrations-dir <dir> [--home <dir>]
   af-desk-host host prepare-legacy-rollback [--inspect | --verify-only | --plan-json <json>] [--json] [--home <dir>] [--lock-home <dir>]
+  af-desk-host host confirm-install-origin (--inspect | --confirm) [--expected-generation <n>] [--json] [--home <dir>] [--lock-home <dir>]
 
 Options:
   --json                         Print JSON output
@@ -73,7 +75,9 @@ Options:
   --original-retired <id>        Record retired original instance ID before entering adopting mode
   --backup <fileName|path>       Backup file name under <home>/backups or explicit SQLite backup path
   --migrations-dir <dir>         Migrations of the release to compare with <home>/agentflow.db (exit 78 when the database is newer)
-  --inspect                      Capture pre-rollback policy plan without modifying DB or settings
+  --inspect                      Inspect recovery or rollback state without modifying DB or settings
+  --confirm                      Confirm unknown installation origin recovery as owner_confirmed (sets auto_resume/unset to manual, closes pending reservations)
+  --expected-generation <n>      Fail if current settings generation does not match <n>
   --verify-only                  Verify an already prepared legacy rollback record and settings.json
   --plan-json <json>             Apply a previously inspected rollback plan after DB restore
   --mode-file <path>             Override host mode file path (default /run/afdesk/mode)
@@ -214,6 +218,8 @@ struct ParsedArgs {
     json: bool,
     commit: bool,
     inspect: bool,
+    confirm: bool,
+    expected_generation: Option<u64>,
     verify_only: bool,
     plan_json: Option<String>,
     original_retired: Option<String>,
@@ -287,6 +293,15 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
             "--json" => parsed.json = true,
             "--commit" => parsed.commit = true,
             "--inspect" => parsed.inspect = true,
+            "--confirm" => parsed.confirm = true,
+            "--expected-generation" => {
+                let raw = next_flag_value(args, &mut idx, arg)?;
+                let value = raw
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| "Invalid value for --expected-generation.".to_string())?;
+                parsed.expected_generation = Some(value);
+            }
             "--verify-only" => parsed.verify_only = true,
             "--plan-json" => {
                 let raw = next_flag_value(args, &mut idx, arg)?;
@@ -776,6 +791,7 @@ async fn handle_host_command(
         "restore" => host_restore_command(home, parsed, deps).await,
         "check-db" => host_check_db_command(home, parsed),
         "prepare-legacy-rollback" => host_prepare_legacy_rollback_command(home, parsed, deps).await,
+        "confirm-install-origin" => host_confirm_install_origin_command(home, parsed, deps).await,
         other => CliOutput::err(
             2,
             format!("Unknown host subcommand \"{other}\".\n\n{HOST_HELP}"),
@@ -1613,6 +1629,103 @@ async fn host_prepare_legacy_rollback_command(
             1,
             format!("Legacy server rollback preparation failed: {err}"),
         ),
+    }
+}
+
+async fn host_confirm_install_origin_command(
+    home: &Path,
+    parsed: &ParsedArgs,
+    deps: &CliDeps,
+) -> CliOutput {
+    if parsed.inspect == parsed.confirm {
+        return CliOutput::err(
+            2,
+            "Pass exactly one of --inspect or --confirm for confirm-install-origin.",
+        );
+    }
+    if parsed.inspect && parsed.expected_generation.is_some() {
+        return CliOutput::err(2, "--expected-generation can only be used with --confirm.");
+    }
+
+    let lock_home = resolve_adopt_lock_home(parsed.lock_home.as_deref(), home);
+    if let Some(reason) = find_active_server_for_adopt(home, &lock_home, deps).await {
+        return CliOutput::err(
+            1,
+            format!("Cannot confirm installation origin while Nara server is active: {reason}"),
+        );
+    }
+
+    let db_path = home.join("agentflow.db");
+    if !db_path.is_file() {
+        return CliOutput::err(
+            1,
+            format!("Database \"{}\" does not exist.", db_path.display()),
+        );
+    }
+
+    let _locks = match acquire_offline_server_locks(&lock_home, home) {
+        Ok(locks) => locks,
+        Err(msg) => return CliOutput::err(1, msg),
+    };
+
+    if parsed.inspect {
+        return match inspect_install_origin_recovery_offline(&db_path, home) {
+            Ok(inspection) => {
+                let out = if parsed.json {
+                    format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&inspection)
+                            .unwrap_or_else(|_| "{}".to_string())
+                    )
+                } else {
+                    format!(
+                        "Install origin recovery inspect (origin={}, markerState={:?}, rollbackState={:?}, settingsReadable={}, allowlistKeyAbsent={}, generation={}, sessions={}, pendingResumes={}, pendingNotifications={}, pendingRestartContinues={}, pendingBotRestartContinues={}, enabledAutomations={}, canConfirm={}).\n",
+                        inspection.origin,
+                        inspection.marker_state,
+                        inspection.rollback_state,
+                        inspection.settings_readable,
+                        inspection.allowlist_key_absent,
+                        inspection.settings_generation,
+                        inspection.counts.sessions,
+                        inspection.counts.pending_limit_resumes,
+                        inspection.counts.pending_limit_notifications,
+                        inspection.counts.pending_restart_continues,
+                        inspection.counts.pending_bot_restart_continues,
+                        inspection.counts.enabled_automations,
+                        inspection.can_confirm
+                    )
+                };
+                CliOutput::ok(out)
+            }
+            Err(err) => CliOutput::err(1, format!("Install origin recovery inspect failed: {err}")),
+        };
+    }
+
+    match confirm_install_origin_recovery_offline(&db_path, home, parsed.expected_generation) {
+        Ok(report) => {
+            let out = if parsed.json {
+                format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+                )
+            } else {
+                format!(
+                    "Install origin recovery confirmed (origin={}, savedLimitResumeMode={}, seededAllowlist={}, closedResumes={}, closedNotifications={}, closedRestartContinues={}, closedBotRestartContinues={}, generation={}, sessions={}, enabledAutomations={}).\n",
+                    report.origin,
+                    report.saved_limit_resume_mode.as_str(),
+                    report.seeded_allowlist,
+                    report.closed_resumes,
+                    report.closed_notifications,
+                    report.closed_restart_continues,
+                    report.closed_bot_restart_continues,
+                    report.settings_generation,
+                    report.counts.sessions,
+                    report.counts.enabled_automations
+                )
+            };
+            CliOutput::ok(out)
+        }
+        Err(err) => CliOutput::err(1, format!("Install origin recovery failed: {err}")),
     }
 }
 
