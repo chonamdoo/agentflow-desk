@@ -43,8 +43,6 @@ use crate::af_exec::{
 };
 use crate::cli_turn_types::pgid_reap_grace_duration;
 use crate::http_primitives::run_db;
-#[cfg(any(test, feature = "test-support"))]
-pub use crate::provider_update::lookup::set_test_allow_cli_check;
 pub use crate::provider_update::lookup::{
     DEFAULT_LOOKUP_FAILURE_BACKOFF_BASE_MS, DEFAULT_LOOKUP_FAILURE_BACKOFF_MAX_MS,
     DEFAULT_LOOKUP_SUCCESS_TTL_MS, LatestVersionSnapshot, LookupCacheConfig, LookupCacheKey,
@@ -471,6 +469,8 @@ pub struct ProviderUpdateManager {
     auto_ctx: ProviderAutoUpdateContext,
     lookup_cache: Arc<OfficialLookupCache>,
     registry_override: Mutex<Option<TestRegistryOverride>>,
+    #[cfg(any(test, feature = "test-support"))]
+    test_allow_cli_check: std::sync::atomic::AtomicBool,
     cached_summaries: Mutex<BTreeMap<String, CachedProviderCliSummary>>,
 }
 
@@ -530,6 +530,8 @@ impl ProviderUpdateManager {
             auto_ctx: ProviderAutoUpdateContext::default(),
             lookup_cache: Arc::new(OfficialLookupCache::new()),
             registry_override: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            test_allow_cli_check: std::sync::atomic::AtomicBool::new(false),
             cached_summaries: Mutex::new(BTreeMap::new()),
         }
     }
@@ -906,6 +908,23 @@ impl ProviderUpdateManager {
         self.lookup_cache.set_clock(clock);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_allow_cli_check_for_test(&self, allow: bool) {
+        self.test_allow_cli_check
+            .store(allow, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn allow_cli_check_for_test(&self) -> bool {
+        self.test_allow_cli_check
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    fn allow_cli_check_for_test(&self) -> bool {
+        false
+    }
+
     fn current_registry_override(&self) -> Option<TestRegistryOverride> {
         self.registry_override
             .lock()
@@ -1166,6 +1185,7 @@ impl ProviderUpdateManager {
             let target_clone = target.clone();
             let probe_clone = probe_env.clone();
             let override_cfg = self.current_registry_override();
+            let allow_cli_check = self.allow_cli_check_for_test();
             let cache_ref = Arc::clone(&self.lookup_cache);
             let meta = cache_ref
                 .get_or_fetch(key, || {
@@ -1176,8 +1196,15 @@ impl ProviderUpdateManager {
                     let clk = Arc::clone(&cache_ref);
                     async move {
                         let clock_impl = ClockAdapter(clk);
-                        fetch_official_release_metadata(&pid, &tgt, &penv, ov.as_ref(), &clock_impl)
-                            .await
+                        fetch_official_release_metadata(
+                            &pid,
+                            &tgt,
+                            &penv,
+                            ov.as_ref(),
+                            allow_cli_check,
+                            &clock_impl,
+                        )
+                        .await
                     }
                 })
                 .await;

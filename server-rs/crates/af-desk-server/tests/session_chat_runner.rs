@@ -90,9 +90,13 @@ async fn spawn_server_subprocess_with_env(
     fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
 
     let bin = env!("CARGO_BIN_EXE_af-desk-server");
-    let mut child = af_desk_server::git_env::command_std_without_git_env(bin)
-        .env("AFDESK_TEST_PROVIDER_BIN", fake_provider_bin)
-        .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
+    let mut cmd = af_desk_server::git_env::command_std_without_git_env(bin);
+    cmd.env("AFDESK_TEST_PROVIDER_BIN", fake_provider_bin)
+        .env("AFDESK_MIGRATIONS_DIR", migrations_dir());
+    if envs.iter().any(|(k, _)| *k == "AFDESK_ISOLATED_BIN_DIR") {
+        cmd.env("AFDESK_TEST", "1");
+    }
+    let mut child = cmd
         .envs(envs.iter().copied())
         .args([
             "--host",
@@ -6039,15 +6043,17 @@ async fn grok_reasoning_effort_discovery_selection_and_rejection_e2e() {
     fs::create_dir_all(&workspace).expect("workspace");
     let capture_dir = root.join("captures");
     fs::create_dir_all(&capture_dir).expect("capture dir");
+    let discovery_log = root.join("discovery-calls.log");
 
     let fake_grok = root.join("fake-grok");
     write_executable(
         &fake_grok,
         &format!(
-            r#"#!/usr/bin/env python3
+            r#"#!/usr/bin/python3
 import json, os, sys
 
 capture_dir = {capture_dir:?}
+discovery_log = {discovery_log:?}
 seq = len([n for n in os.listdir(capture_dir) if n.endswith('.json')]) + 1
 record = {{"set_config_calls": [], "effort": None}}
 session_id = "grok-effort-session"
@@ -6059,6 +6065,8 @@ for line in sys.stdin:
     method = msg.get("method")
     mid = msg.get("id")
     if method == "initialize":
+        with open(discovery_log, "a") as lf:
+            lf.write("initialize\n")
         sys.stdout.write(json.dumps({{
             "jsonrpc": "2.0",
             "id": mid,
@@ -6066,6 +6074,8 @@ for line in sys.stdin:
         }}) + "\n")
         sys.stdout.flush()
     elif method == "session/new":
+        with open(discovery_log, "a") as lf:
+            lf.write("session/new\n")
         sys.stdout.write(json.dumps({{
             "jsonrpc": "2.0",
             "id": mid,
@@ -6188,7 +6198,18 @@ for line in sys.stdin:
         ),
     );
 
-    let srv = spawn_server_subprocess(&root, &fake_grok).await;
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&bin_dir).expect("bin dir");
+    std::os::unix::fs::symlink(&fake_grok, bin_dir.join("grok")).expect("symlink grok");
+    let srv = spawn_server_subprocess_with_env(
+        &root,
+        &fake_grok,
+        &[
+            ("AFDESK_ISOLATED_BIN_DIR", &bin_dir),
+            ("AFDESK_TEST_DISCOVERY_BIN_GROK", &fake_grok),
+        ],
+    )
+    .await;
     let port = srv.port;
 
     let (ref_st, ref_body) = http_req(port, Method::GET, "/api/providers/models?refresh=1", None)
@@ -6203,6 +6224,19 @@ for line in sys.stdin:
         .expect("grok provider")["models"]
         .as_array()
         .expect("models");
+    let logged = fs::read_to_string(&discovery_log).expect("discovery log written by fake_grok");
+    assert!(
+        logged.contains("initialize"),
+        "missing initialize in {logged}"
+    );
+    assert!(
+        logged.contains("session/new"),
+        "missing session/new in {logged}"
+    );
+    assert!(
+        models.iter().all(|m| m["id"] != "default"),
+        "default model must be excluded from {models:?}"
+    );
     let grok47 = models
         .iter()
         .find(|m| m["id"] == "grok-4.7")

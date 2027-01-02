@@ -2665,16 +2665,8 @@ async fn extensible_registry_supports_future_cli_and_excludes_api_only_models() 
 
 #[tokio::test]
 async fn grok_descriptor_cli_check_json_covers_up_to_date_update_available_error_and_timeout() {
-    struct AllowGuard;
-    impl Drop for AllowGuard {
-        fn drop(&mut self) {
-            af_desk_server::provider_update::set_test_allow_cli_check(false);
-        }
-    }
-    let _allow_guard = AllowGuard;
-    af_desk_server::provider_update::set_test_allow_cli_check(true);
-
     let mut fx = UpdateFx::start(HostMode::Normal).await;
+    af_desk_server::test_support::set_test_provider_update_allow_cli_check(fx.server(), true);
     let clock = Arc::new(ManualLookupClock::new(1_766_188_800_000));
     af_desk_server::test_support::set_test_provider_update_lookup_clock(fx.server(), clock.clone());
     af_desk_server::test_support::set_test_provider_update_lookup_cache_config(

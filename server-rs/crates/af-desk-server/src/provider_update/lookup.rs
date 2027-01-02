@@ -42,25 +42,6 @@ pub trait LookupClock: Send + Sync {
 
 static PROCESS_MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
 
-#[cfg(any(test, feature = "test-support"))]
-static TEST_ALLOW_CLI_CHECK: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(any(test, feature = "test-support"))]
-pub fn set_test_allow_cli_check(allow: bool) {
-    TEST_ALLOW_CLI_CHECK.store(allow, AtomicOrdering::SeqCst);
-}
-
-#[cfg(any(test, feature = "test-support"))]
-fn is_test_cli_check_allowed() -> bool {
-    TEST_ALLOW_CLI_CHECK.load(AtomicOrdering::SeqCst)
-}
-
-#[cfg(not(any(test, feature = "test-support")))]
-fn is_test_cli_check_allowed() -> bool {
-    false
-}
-
 #[derive(Debug, Default)]
 pub struct SystemLookupClock;
 
@@ -596,6 +577,7 @@ pub async fn fetch_official_release_metadata(
     target: &InstalledCliTarget,
     probe_env: &SetupProbeEnv,
     test_override: Option<&TestRegistryOverride>,
+    allow_cli_check_for_test: bool,
     clock: &dyn LookupClock,
 ) -> RemoteReleaseMetadata {
     let checked_at = clock.now_rfc3339();
@@ -607,7 +589,7 @@ pub async fn fetch_official_release_metadata(
     let cli_check_allowed = matches!(
         target.version_source,
         OfficialVersionSource::CliCheckJson { .. }
-    ) && is_test_cli_check_allowed();
+    ) && allow_cli_check_for_test;
     if effective_override.is_none() && !cli_check_allowed && !should_allow_live_network(probe_env) {
         return RemoteReleaseMetadata::unavailable(checked_at, "live_network_disabled");
     }

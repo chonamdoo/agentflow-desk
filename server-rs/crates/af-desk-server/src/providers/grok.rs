@@ -16,7 +16,6 @@ use crate::account_auth_runtime::{
 use crate::agy_account::resolve_user_home_dir;
 use crate::agy_acp::{AcpDialect, AcpTurnPlan};
 use crate::cli_turn_types::{CliRateLimitWindow, ToolProfile, TurnPermissionPolicy};
-use crate::mcp_schema_compat::is_class_b_disabled;
 use crate::model_discovery::{DISCOVERY_TIMEOUT, apply_child_discovery_env};
 use crate::provider_secrets_store::AccountProbeSnapshot;
 use crate::providers::claude_auth::shell_single_quote;
@@ -72,13 +71,19 @@ const GROK_ACP_MODEL_DESC_MAX_CHARS: usize = 512;
 const GROK_ACP_EFFORTS_PER_MODEL_MAX: usize = 16;
 const GROK_ACP_EFFORT_TOKEN_MAX_CHARS: usize = 32;
 const GROK_ACP_PROTOCOL_VERSION: u64 = 1;
+const GROK_ACP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub const GROK_ACP_MODEL_DISCOVERY_ENABLED: bool = true;
 
-#[cfg(test)]
 fn grok_acp_discovery_active_for_flags(afdesk_b_off: Option<&str>, af_b_off: Option<&str>) -> bool {
     GROK_ACP_MODEL_DISCOVERY_ENABLED
         && !crate::mcp_schema_compat::is_class_b_disabled_values(afdesk_b_off, af_b_off)
+}
+
+fn grok_acp_discovery_active() -> bool {
+    let afdesk_b_off = std::env::var(crate::mcp_schema_compat::CLASS_B_OFF_ENV).ok();
+    let af_b_off = std::env::var(crate::mcp_schema_compat::LEGACY_CLASS_B_OFF_ENV).ok();
+    grok_acp_discovery_active_for_flags(afdesk_b_off.as_deref(), af_b_off.as_deref())
 }
 
 struct GrokTempDirGuard(PathBuf);
@@ -1376,7 +1381,10 @@ pub fn parse_grok_acp_models_response(session_new_result: &Value) -> Vec<Value> 
         else {
             continue;
         };
-        if !is_safe_grok_model_id(id) || !seen_models.insert(id.to_string()) {
+        if id.eq_ignore_ascii_case("default")
+            || !is_safe_grok_model_id(id)
+            || !seen_models.insert(id.to_string())
+        {
             continue;
         }
         let label = entry
@@ -1747,8 +1755,10 @@ impl SetupProbe for GrokAdapter {
 impl ModelDiscoverer for GrokAdapter {
     async fn discover(&self, ctx: &DiscoveryContext<'_>) -> Result<Vec<Value>, String> {
         let deadline = tokio::time::Instant::now() + DISCOVERY_TIMEOUT;
-        if GROK_ACP_MODEL_DISCOVERY_ENABLED && !is_class_b_disabled() {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if grok_acp_discovery_active() {
+            let remaining = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .min(GROK_ACP_DISCOVERY_TIMEOUT);
             if !remaining.is_zero()
                 && let Ok(models) = discover_grok_acp_models(ctx, remaining).await
             {
@@ -3121,27 +3131,22 @@ esac
             }
         });
         let models = parse_grok_acp_models_response(&payload);
-        assert_eq!(models.len(), 3);
-        assert_eq!(models[0]["id"], "default");
-        assert_eq!(models[0]["efforts"], json!([]));
-        assert_eq!(models[0]["defaultEffort"], Value::Null);
-        assert_eq!(models[0]["isDefault"], false);
-        assert!(models[0].get("description").is_none());
+        assert_eq!(models.len(), 2);
 
-        assert_eq!(models[1]["id"], "grok-4.7");
-        assert_eq!(models[1]["label"], "Grok 4.7");
-        assert_eq!(models[1]["isDefault"], true);
+        assert_eq!(models[0]["id"], "grok-4.7");
+        assert_eq!(models[0]["label"], "Grok 4.7");
+        assert_eq!(models[0]["isDefault"], true);
         assert_eq!(
-            models[1]["efforts"],
+            models[0]["efforts"],
             json!(["low", "medium", "high", "xhigh"])
         );
-        assert_eq!(models[1]["defaultEffort"], "high");
-        assert!(models[1].get("description").is_none());
+        assert_eq!(models[0]["defaultEffort"], "high");
+        assert!(models[0].get("description").is_none());
 
-        assert_eq!(models[2]["id"], "grok-unknown-default");
-        assert_eq!(models[2]["description"], "Explicit description");
-        assert_eq!(models[2]["efforts"], json!(["low", "high"]));
-        assert_eq!(models[2]["defaultEffort"], Value::Null);
+        assert_eq!(models[1]["id"], "grok-unknown-default");
+        assert_eq!(models[1]["description"], "Explicit description");
+        assert_eq!(models[1]["efforts"], json!(["low", "high"]));
+        assert_eq!(models[1]["defaultEffort"], Value::Null);
     }
 
     #[tokio::test]
