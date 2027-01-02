@@ -4,6 +4,8 @@ mod d22_work_tasks;
 mod restart_family;
 #[path = "pm_work_tasks_model/restart_resume.rs"]
 mod restart_resume;
+#[path = "pm_work_tasks_model/selected_inputs.rs"]
+mod selected_inputs;
 #[path = "pm_work_tasks_model/team_turn.rs"]
 mod team_turn;
 
@@ -1487,5 +1489,7 @@ fn main() {
     restart_resume::check(show_trace);
     println!();
     restart_family::check(show_trace);
+    println!();
+    selected_inputs::check(show_trace);
     println!("결과: 기대대로");
 }
