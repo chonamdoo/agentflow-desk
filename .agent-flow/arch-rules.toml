@@ -637,8 +637,10 @@ deny_targets = [
     "af_desk_providers::*",
     "af_desk_sessions",
     "af_desk_sessions::*",
-    "af_desk_core",
-    "af_desk_core::*",
+    "af_desk_direct_api",
+    "af_desk_direct_api::*",
+    "af_desk_qa_browser",
+    "af_desk_qa_browser::*",
 ]
 transitive = true
 origin = "issue-5286"
@@ -652,7 +654,7 @@ id = "workflow-trial-no-direct-af-exec"
 kind = "graph_adapter"
 mode = "blocking"
 enabled = true
-description = "U18 workflow_trial 모듈은 af_exec를 직접 import하지 않는다 (skill_mcp·providers 등 전이 오탐 방지 분리, #5286)"
+description = "U18 workflow_trial 모듈은 af_exec 및 af_desk_core를 직접 import하지 않는다 (skill_mcp·providers·direct_api 전이 오탐 방지 분리, #5286)"
 command = [".agent-flow/checks/rust-module-graph.sh"]
 timeout_sec = 30
 graph_policy = "layer_deny"
@@ -663,6 +665,8 @@ from_modules = [
 deny_targets = [
     "af_desk_server::af_exec",
     "af_desk_server::af_exec::*",
+    "af_desk_core",
+    "af_desk_core::*",
 ]
 transitive = false
 origin = "issue-5286"

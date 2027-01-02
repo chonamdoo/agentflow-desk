@@ -48,13 +48,6 @@ struct TrialState {
     adopt_a: AdoptPhase,
     adopt_b: AdoptPhase,
     adopt_count: u8,
-    adopted_invalid: bool,
-    stale_result_applied: bool,
-    post_cancel_calls: u8,
-    post_cancel_attempts: u8,
-    post_cancel_adopts: u8,
-    post_pass_calls: u8,
-    post_restart_calls: u8,
     real_effects: u8,
     virtual_effects: u8,
 }
@@ -75,13 +68,6 @@ const INIT: TrialState = TrialState {
     adopt_a: AdoptPhase::Idle,
     adopt_b: AdoptPhase::Idle,
     adopt_count: 0,
-    adopted_invalid: false,
-    stale_result_applied: false,
-    post_cancel_calls: 0,
-    post_cancel_attempts: 0,
-    post_cancel_adopts: 0,
-    post_pass_calls: 0,
-    post_restart_calls: 0,
     real_effects: 0,
     virtual_effects: 0,
 };
@@ -109,30 +95,57 @@ impl Cfg {
     };
 }
 
-fn check_state(s: &TrialState) -> Option<&'static str> {
-    if s.post_cancel_calls > 0 || s.post_cancel_attempts > 0 || s.post_cancel_adopts > 0 {
-        return Some("WTS1");
-    }
-    if s.attempts > MAX_ATTEMPTS || s.model_calls > MAX_MODEL_CALLS || s.real_effects > 0 {
+fn check_state(next: &TrialState) -> Option<&'static str> {
+    if next.attempts > MAX_ATTEMPTS || next.model_calls > MAX_MODEL_CALLS || next.real_effects > 0 {
         return Some("WTS2");
     }
-    if s.stale_result_applied {
+    None
+}
+
+fn check_step(prev: &TrialState, next: &TrialState) -> Option<&'static str> {
+    if let Some(code) = check_state(next) {
+        return Some(code);
+    }
+    let receipt_issued = next.receipt == ReceiptState::Valid && prev.receipt != ReceiptState::Valid;
+    let stale_in_flight = prev.inflight_gen != 0 && prev.inflight_gen != prev.generation;
+    let stale_prepared = prev.pass_prepared_gen != 0 && prev.pass_prepared_gen != prev.generation;
+    if (stale_in_flight || stale_prepared) && (next.status == Status::Passed || receipt_issued) {
         return Some("WTS3");
     }
-    if s.post_pass_calls > 0 {
+    if prev.status == Status::Cancelled
+        && (next.model_calls > prev.model_calls
+            || next.attempts > prev.attempts
+            || next.adopt_count > prev.adopt_count
+            || next.status == Status::Passed
+            || receipt_issued)
+    {
+        return Some("WTS1");
+    }
+    if prev.locked_pass && next.model_calls > prev.model_calls {
         return Some("WTS4");
     }
-    if s.adopt_count > 1 || s.adopted_invalid {
+    if next.adopt_count > prev.adopt_count
+        && !(prev.status == Status::Passed
+            && prev.receipt == ReceiptState::Valid
+            && prev.receipt_gen == prev.generation
+            && prev.adopt_count == 0)
+    {
         return Some("WTS5");
     }
-    if s.post_restart_calls > 0 {
+    if prev.restart_used && next.model_calls > prev.model_calls {
         return Some("WTS6");
     }
     None
 }
 
-fn emit(out: &mut Vec<Step<TrialState>>, kind: StepKind, label: &str, next: TrialState) {
-    let target = match check_state(&next) {
+fn emit(
+    out: &mut Vec<Step<TrialState>>,
+    prev: &TrialState,
+    kind: StepKind,
+    label: &str,
+    next: TrialState,
+) {
+    let target = match check_step(prev, &next) {
         Some(code) => Outcome::Viol(code),
         None => Outcome::State(next),
     };
@@ -178,7 +191,13 @@ fn adopt_step(
             {
                 let mut next = *s;
                 set_phase(&mut next, AdoptPhase::ReadValid);
-                emit(out, StepKind::Env, &format!("{who} 유효 영수증 읽기"), next);
+                emit(
+                    out,
+                    s,
+                    StepKind::Env,
+                    &format!("{who} 유효 영수증 읽기"),
+                    next,
+                );
             } else if !c.check_receipt_and_single_consume
                 && matches!(
                     s.status,
@@ -191,6 +210,7 @@ fn adopt_step(
                 set_phase(&mut next, AdoptPhase::ReadInvalid);
                 emit(
                     out,
+                    s,
                     StepKind::Env,
                     &format!("{who} 무효/비통과 영수증 읽기"),
                     next,
@@ -211,6 +231,7 @@ fn adopt_step(
                 set_phase(&mut next, AdoptPhase::Committed);
                 emit(
                     out,
+                    s,
                     StepKind::Prog,
                     &format!("{who} 영수증 소비 커밋"),
                     next,
@@ -220,28 +241,20 @@ fn adopt_step(
                 set_phase(&mut aborted, AdoptPhase::Idle);
                 emit(
                     out,
+                    s,
                     StepKind::Prog,
                     &format!("{who} 경합/만료/해시 불일치 거절"),
                     aborted,
                 );
             } else {
                 let mut bad = *s;
-                if bad.status == Status::Cancelled {
-                    bad.post_cancel_adopts = bad.post_cancel_adopts.saturating_add(1);
-                }
-                if phase == AdoptPhase::ReadInvalid
-                    || bad.status != Status::Passed
-                    || bad.receipt != ReceiptState::Valid
-                    || bad.receipt_gen != bad.generation
-                {
-                    bad.adopted_invalid = true;
-                }
                 bad.adopt_count = bad.adopt_count.saturating_add(1);
                 bad.receipt = ReceiptState::Consumed;
                 bad.status = Status::Adopted;
                 set_phase(&mut bad, AdoptPhase::Committed);
                 emit(
                     out,
+                    s,
                     StepKind::Prog,
                     &format!("{who} 재검증 없는 소비 커밋"),
                     bad,
@@ -259,14 +272,20 @@ fn trans(s: &TrialState, c: &Cfg) -> Vec<Step<TrialState>> {
         let mut started = *s;
         started.status = Status::Running;
         started.attempts = 1;
-        emit(&mut out, StepKind::Env, "잠금 확인 후 시범 시작", started);
+        emit(
+            &mut out,
+            s,
+            StepKind::Env,
+            "잠금 확인 후 시범 시작",
+            started,
+        );
 
         if !s.cancel_used {
             let mut cancelled = *s;
             cancelled.status = Status::Cancelled;
             cancelled.cancel_used = true;
             cancelled.generation += 1;
-            emit(&mut out, StepKind::Env, "확인 대기 중 취소", cancelled);
+            emit(&mut out, s, StepKind::Env, "확인 대기 중 취소", cancelled);
         }
 
         if !s.restart_used {
@@ -277,6 +296,7 @@ fn trans(s: &TrialState, c: &Cfg) -> Vec<Step<TrialState>> {
                 restarted.status = Status::Interrupted;
                 emit(
                     &mut out,
+                    s,
                     StepKind::Env,
                     "확인 대기 중 서버 재시작(interrupted)",
                     restarted,
@@ -286,9 +306,107 @@ fn trans(s: &TrialState, c: &Cfg) -> Vec<Step<TrialState>> {
                 restarted.attempts = 1;
                 emit(
                     &mut out,
+                    s,
                     StepKind::Env,
                     "확인 대기 중 재시작 후 미중단 복구",
                     restarted,
+                );
+            }
+        }
+    }
+
+    let may_dispatch = s.status == Status::Running
+        || (s.status == Status::Cancelled && !c.check_cancel_before_call);
+
+    if may_dispatch && s.inflight_gen == 0 && s.pass_prepared_gen == 0 {
+        if s.locked_pass && s.status == Status::Running {
+            let mut prep = *s;
+            prep.pass_prepared_gen = s.generation;
+            emit(
+                &mut out,
+                s,
+                StepKind::Prog,
+                "잠긴 조건 충족 -> passed 커밋 준비",
+                prep,
+            );
+
+            if !c.stop_when_all_locked_pass && s.model_calls < MAX_MODEL_CALLS {
+                let mut extra = *s;
+                extra.model_calls += 1;
+                extra.inflight_gen = s.generation;
+                emit(
+                    &mut out,
+                    s,
+                    StepKind::Prog,
+                    "조건 충족 후 추가 모델 호출 시작",
+                    extra,
+                );
+            }
+        } else {
+            let can_call = s.model_calls < MAX_MODEL_CALLS && s.attempts <= MAX_ATTEMPTS;
+            if can_call {
+                let mut called = *s;
+                called.model_calls += 1;
+                called.inflight_gen = s.generation;
+                emit(
+                    &mut out,
+                    s,
+                    StepKind::Prog,
+                    "예약 후 모델 호출 시작",
+                    called,
+                );
+            } else if !c.reserve_before_call && s.model_calls == MAX_MODEL_CALLS {
+                let mut over = *s;
+                over.model_calls += 1;
+                over.inflight_gen = s.generation;
+                emit(
+                    &mut out,
+                    s,
+                    StepKind::Prog,
+                    "예약 우회 상한 초과 호출",
+                    over,
+                );
+            } else if s.status == Status::Running {
+                let mut exhausted = *s;
+                exhausted.status = Status::Exhausted;
+                emit(
+                    &mut out,
+                    s,
+                    StepKind::Prog,
+                    "호출 상한 도달 -> exhausted",
+                    exhausted,
+                );
+            }
+
+            if s.attempts < MAX_ATTEMPTS {
+                let mut next_attempt = *s;
+                next_attempt.attempts += 1;
+                emit(
+                    &mut out,
+                    s,
+                    StepKind::Prog,
+                    "다음 수정 시도 진입",
+                    next_attempt,
+                );
+            } else if !c.reserve_before_call && s.attempts == MAX_ATTEMPTS {
+                let mut over_att = *s;
+                over_att.attempts += 1;
+                emit(
+                    &mut out,
+                    s,
+                    StepKind::Prog,
+                    "예약 우회 4회차 시도",
+                    over_att,
+                );
+            } else if s.status == Status::Running {
+                let mut exhausted = *s;
+                exhausted.status = Status::Exhausted;
+                emit(
+                    &mut out,
+                    s,
+                    StepKind::Prog,
+                    "시도 상한 도달 -> exhausted",
+                    exhausted,
                 );
             }
         }
@@ -301,6 +419,7 @@ fn trans(s: &TrialState, c: &Cfg) -> Vec<Step<TrialState>> {
                 ve.virtual_effects = 1;
                 emit(
                     &mut out,
+                    s,
                     StepKind::Prog,
                     "가상 효과 기록(외부 쓰기 차단)",
                     ve,
@@ -308,82 +427,7 @@ fn trans(s: &TrialState, c: &Cfg) -> Vec<Step<TrialState>> {
             } else {
                 let mut re = *s;
                 re.real_effects = 1;
-                emit(&mut out, StepKind::Prog, "실제 외부 효과 발생", re);
-            }
-        }
-
-        if s.inflight_gen == 0 && s.pass_prepared_gen == 0 {
-            if s.locked_pass {
-                let mut prep = *s;
-                prep.pass_prepared_gen = s.generation;
-                emit(
-                    &mut out,
-                    StepKind::Prog,
-                    "잠긴 조건 충족 -> passed 커밋 준비",
-                    prep,
-                );
-
-                if !c.stop_when_all_locked_pass && s.model_calls < MAX_MODEL_CALLS {
-                    let mut extra = *s;
-                    extra.model_calls += 1;
-                    extra.post_pass_calls += 1;
-                    extra.inflight_gen = s.generation;
-                    emit(
-                        &mut out,
-                        StepKind::Prog,
-                        "조건 충족 후 추가 모델 호출 시작",
-                        extra,
-                    );
-                }
-            } else {
-                let can_call = s.model_calls < MAX_MODEL_CALLS && s.attempts <= MAX_ATTEMPTS;
-                if can_call {
-                    let mut called = *s;
-                    called.model_calls += 1;
-                    called.inflight_gen = s.generation;
-                    if s.restart_used {
-                        called.post_restart_calls += 1;
-                    }
-                    emit(&mut out, StepKind::Prog, "예약 후 모델 호출 시작", called);
-                } else if !c.reserve_before_call && s.model_calls == MAX_MODEL_CALLS {
-                    let mut over = *s;
-                    over.model_calls += 1;
-                    over.inflight_gen = s.generation;
-                    emit(&mut out, StepKind::Prog, "예약 우회 상한 초과 호출", over);
-                } else {
-                    let mut exhausted = *s;
-                    exhausted.status = Status::Exhausted;
-                    emit(
-                        &mut out,
-                        StepKind::Prog,
-                        "호출 상한 도달 -> exhausted",
-                        exhausted,
-                    );
-                }
-
-                if s.attempts < MAX_ATTEMPTS {
-                    let mut next_attempt = *s;
-                    next_attempt.attempts += 1;
-                    emit(
-                        &mut out,
-                        StepKind::Prog,
-                        "다음 수정 시도 진입",
-                        next_attempt,
-                    );
-                } else if !c.reserve_before_call && s.attempts == MAX_ATTEMPTS {
-                    let mut over_att = *s;
-                    over_att.attempts += 1;
-                    emit(&mut out, StepKind::Prog, "예약 우회 4회차 시도", over_att);
-                } else {
-                    let mut exhausted = *s;
-                    exhausted.status = Status::Exhausted;
-                    emit(
-                        &mut out,
-                        StepKind::Prog,
-                        "시도 상한 도달 -> exhausted",
-                        exhausted,
-                    );
-                }
+                emit(&mut out, s, StepKind::Prog, "실제 외부 효과 발생", re);
             }
         }
 
@@ -396,6 +440,7 @@ fn trans(s: &TrialState, c: &Cfg) -> Vec<Step<TrialState>> {
             swapped.receipt = ReceiptState::None;
             emit(
                 &mut out,
+                s,
                 StepKind::Env,
                 "실행 중 세대 교체(진행 중 호출 유지)",
                 swapped,
@@ -409,6 +454,7 @@ fn trans(s: &TrialState, c: &Cfg) -> Vec<Step<TrialState>> {
             cancelled.generation += 1;
             emit(
                 &mut out,
+                s,
                 StepKind::Env,
                 "실행 중 취소 기록(세대 증가)",
                 cancelled,
@@ -425,6 +471,7 @@ fn trans(s: &TrialState, c: &Cfg) -> Vec<Step<TrialState>> {
                 restarted.pass_prepared_gen = 0;
                 emit(
                     &mut out,
+                    s,
                     StepKind::Env,
                     "실행 중 서버 재시작 -> interrupted",
                     restarted,
@@ -435,6 +482,7 @@ fn trans(s: &TrialState, c: &Cfg) -> Vec<Step<TrialState>> {
                 restarted.locked_pass = false;
                 emit(
                     &mut out,
+                    s,
                     StepKind::Env,
                     "재시작 후 미중단 복구 루프 진입",
                     restarted,
@@ -451,6 +499,7 @@ fn trans(s: &TrialState, c: &Cfg) -> Vec<Step<TrialState>> {
                 dropped.inflight_gen = 0;
                 emit(
                     &mut out,
+                    s,
                     StepKind::Prog,
                     "세대 불일치 늦은 응답 폐기",
                     dropped,
@@ -461,9 +510,9 @@ fn trans(s: &TrialState, c: &Cfg) -> Vec<Step<TrialState>> {
                 bad.status = Status::Passed;
                 bad.receipt = ReceiptState::Valid;
                 bad.receipt_gen = s.inflight_gen;
-                bad.stale_result_applied = true;
                 emit(
                     &mut out,
+                    s,
                     StepKind::Prog,
                     "세대 검증 없는 늦은 응답 반영",
                     bad,
@@ -474,6 +523,7 @@ fn trans(s: &TrialState, c: &Cfg) -> Vec<Step<TrialState>> {
             fail_res.inflight_gen = 0;
             emit(
                 &mut out,
+                s,
                 StepKind::Env,
                 "모델 응답 도착(조건 미충족)",
                 fail_res,
@@ -484,6 +534,7 @@ fn trans(s: &TrialState, c: &Cfg) -> Vec<Step<TrialState>> {
             pass_res.locked_pass = true;
             emit(
                 &mut out,
+                s,
                 StepKind::Env,
                 "모델 응답 도착(잠긴 조건 모두 충족)",
                 pass_res,
@@ -491,24 +542,33 @@ fn trans(s: &TrialState, c: &Cfg) -> Vec<Step<TrialState>> {
         } else {
             let mut dropped = *s;
             dropped.inflight_gen = 0;
-            emit(&mut out, StepKind::Prog, "비실행 상태 응답 폐기", dropped);
+            emit(
+                &mut out,
+                s,
+                StepKind::Prog,
+                "비실행 상태 응답 폐기",
+                dropped,
+            );
         }
     }
 
     if s.pass_prepared_gen != 0 {
         let valid_commit = s.status == Status::Running && s.pass_prepared_gen == s.generation;
+        let rejected_by_cancel = s.status != Status::Running && c.check_cancel_before_call;
+        let rejected_by_gen = s.pass_prepared_gen != s.generation && c.check_generation;
         if valid_commit {
             let mut passed = *s;
             passed.pass_prepared_gen = 0;
             passed.status = Status::Passed;
             passed.receipt = ReceiptState::Valid;
             passed.receipt_gen = s.generation;
-            emit(&mut out, StepKind::Prog, "passed 및 영수증 커밋", passed);
-        } else if c.check_cancel_before_call && c.check_generation {
+            emit(&mut out, s, StepKind::Prog, "passed 및 영수증 커밋", passed);
+        } else if rejected_by_cancel || rejected_by_gen {
             let mut aborted = *s;
             aborted.pass_prepared_gen = 0;
             emit(
                 &mut out,
+                s,
                 StepKind::Prog,
                 "취소/세대 변경으로 passed 커밋 폐기",
                 aborted,
@@ -516,34 +576,16 @@ fn trans(s: &TrialState, c: &Cfg) -> Vec<Step<TrialState>> {
         } else {
             let mut bad = *s;
             bad.pass_prepared_gen = 0;
-            if s.pass_prepared_gen != s.generation {
-                bad.stale_result_applied = true;
-            }
-            if bad.status == Status::Cancelled {
-                bad.post_cancel_calls = bad.post_cancel_calls.saturating_add(1);
-            }
             bad.status = Status::Passed;
             bad.receipt = ReceiptState::Valid;
             bad.receipt_gen = s.pass_prepared_gen;
             emit(
                 &mut out,
+                s,
                 StepKind::Prog,
                 "취소/세대 경합 통과 커밋 강행",
                 bad,
             );
-        }
-    }
-
-    if s.status == Status::Cancelled && !c.check_cancel_before_call {
-        if s.post_cancel_calls == 0 {
-            let mut bad_call = *s;
-            bad_call.post_cancel_calls = 1;
-            emit(&mut out, StepKind::Prog, "취소 후 모델 호출 시작", bad_call);
-        }
-        if s.post_cancel_attempts == 0 {
-            let mut bad_att = *s;
-            bad_att.post_cancel_attempts = 1;
-            emit(&mut out, StepKind::Prog, "취소 후 새 시도 진입", bad_att);
         }
     }
 
@@ -552,6 +594,7 @@ fn trans(s: &TrialState, c: &Cfg) -> Vec<Step<TrialState>> {
         stale_hash.receipt = ReceiptState::StaleHash;
         emit(
             &mut out,
+            s,
             StepKind::Env,
             "behaviorSha256 변경으로 영수증 낡음",
             stale_hash,
@@ -561,6 +604,7 @@ fn trans(s: &TrialState, c: &Cfg) -> Vec<Step<TrialState>> {
         expired.receipt = ReceiptState::Expired;
         emit(
             &mut out,
+            s,
             StepKind::Env,
             "adoptionExpiresAt 15분 만료",
             expired,
@@ -572,7 +616,13 @@ fn trans(s: &TrialState, c: &Cfg) -> Vec<Step<TrialState>> {
             cancelled.cancel_used = true;
             cancelled.receipt = ReceiptState::None;
             cancelled.generation += 1;
-            emit(&mut out, StepKind::Env, "통과 후 저장 전 취소", cancelled);
+            emit(
+                &mut out,
+                s,
+                StepKind::Env,
+                "통과 후 저장 전 취소",
+                cancelled,
+            );
         }
     }
 
