@@ -1724,6 +1724,11 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
             ("subagentStop", desc.capabilities.subagent_stop),
             ("historyHide", desc.capabilities.history_hide),
             ("hooks", desc.capabilities.hooks),
+            ("skillsMcp", provider.supports_skills_mcp()),
+            (
+                "sessionWorkToolsMcp",
+                provider.supports_session_work_tools_mcp(),
+            ),
             ("skillSwitches", desc.capabilities.skill_switches),
             ("mcpSse", desc.capabilities.mcp_sse.is_native()),
             (
@@ -2008,7 +2013,15 @@ fn session_work_items_mcp_respects_no_tools_and_unattended_reject_across_provide
             inline_report_mcp: None,
             fallback_todo_mcp: None,
             secret_request_mcp: None,
-            skill_mcp: None,
+            skill_mcp: (!provider.supports_skills_mcp()).then(|| {
+                af_desk_server::providers::SkillMcpAttachment {
+                    server_name: "isolated_catalog".to_string(),
+                    command: PathBuf::from("unused"),
+                    args: Vec::new(),
+                    allowed_tool_names: vec!["skill_read".to_string()],
+                    mcp_config_path: None,
+                }
+            }),
             external_mcp: None,
             attachments: &[],
             extra_readable_dirs: &[],
@@ -2040,6 +2053,17 @@ fn session_work_items_mcp_respects_no_tools_and_unattended_reject_across_provide
                 TurnTransport::OneShotCli { .. } => panic!("AGY must produce AcpSession"),
             },
             SupportedProvider::Grok => {
+                let TurnTransport::AcpSession { plan, spawn, .. } = &ro_transport else {
+                    panic!("expected ACP transport");
+                };
+                assert!(!provider.todo_tracking_capability().scoped_mcp);
+                assert!(!provider.supports_skills_mcp());
+                assert!(!provider.supports_session_work_tools_mcp());
+                assert!(plan.skill_mcp.is_none() && plan.session_work_items_mcp.is_none());
+                assert!(!spawn.env.contains_key(&attachment.token_env_var));
+                assert!(!spawn.args.iter().any(|arg| arg.contains(&attachment.url)
+                    || arg.contains(&attachment.token)
+                    || arg.contains("isolated_catalog")));
                 assert!(
                     ro_transport
                         .spawn_spec()

@@ -5333,6 +5333,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ### 54.3 시작 근거
 
+등록부와 `/api/snapshot`은 선택형 스킬 조회(`skillsMcp`)와 작업 세션 결과 제출(`sessionWorkToolsMcp`)을 따로 알린다. 스킬 조회에는 `skills_mcp`와 격리된 전송 방식이 모두 필요하다. 제출에는 `session_work_tools_mcp`가 필요하다. 어느 쪽도 다른 쪽이나 할 일 도구 권한을 주지 않는다. 작업마다 별도 루프백 주소와 임의 32바이트 Bearer 토큰을 쓴다. 다른 작업의 토큰은 401로 거절하고 턴이 끝나거나 취소되면 주소를 닫는다.
+
+Grok 2.0.31에서 임시 프로필 두 개로 임의 이름의 HTTP 서버를 등록했다. `mcp list-tools`는 각 서버에서 자기 토큰으로 도구를 찾았고 상대 토큰은 서버가 401로 거절했다. 두 프로필 모두 같은 프로젝트의 서버를 발견했다. 신뢰하지 않은 폴더에서는 시작이 막혔지만 `--trust`를 쓰면 프로젝트 도구도 보였다. `--strict-mcp-config`는 인자 오류로 종료했다. `--deny`를 붙여도 목록에는 도구가 보였다. 목록만으로 실행 거절이나 승인 위장 차단을 확인할 수 없다. 따라서 현재 실행 경로에서는 제품 도구만 허용하는 격리를 보장하지 못한다. 스킬 조회, 결과 제출, 할 일 MCP를 모두 닫는다. 외부 MCP 연결이나 질문 도구의 성공을 제출 근거로 쓰지 않는다.
+
 결과 제출이 필요한 작업 세션은 실행 직전에 해당 시도의 `desk_session_work_submit_result` 전송 능력과 허가를 확인한다. 해당 작업자·시도·프로젝트에만 도구와 자료를 허용하는 격리도 확인한다. 제출이나 격리를 확인할 수 없으면 승인 소비·작업 턴 시작·제공자 호출 없이 §54.4의 `provider_mcp_unsupported`를 표시한다. 이미 진행 중인 턴이나 처리할 요청·결과가 있으면 먼저 기존 상태를 표시한다. 일반 대화와 `checks` 실행에는 이 검사를 적용하지 않는다.
 
 메시지를 세션에 인계한 뒤 실제 연결 준비가 실패하면 해당 시도를 실패로 남긴다. 일반 대화 권한으로 바꾸거나 인계한 메시지를 자동으로 다시 보내지 않는다. 재개는 §54.7을 따른다. 게시·메일에는 §54.6의 별도 승인이 필요하다.
@@ -5515,7 +5519,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 | `inbox` | `확인`(INBOX) |
 | `null` | 없음. `activity`에 적힌 대로 고친다 |
 
-승인 전에도 같은 이유를 보인다. `proposed` 계획은 `plan_slices`의 답과 `GET /api/projects/:id/swarm/batches`, `GET …/batches/:batchId`에 `warnings: [{"code","message","unblock"}]`을 담는다. 결과 제출이 필요한 작업은 §54.3과 같은 기준으로 검사한다. 제출이나 격리를 지원하지 않으면 작업자 종류마다 `provider_mcp_unsupported`를 한 번 담는다. `message`에 작업자 이름과 다른 작업자를 고르라는 안내를 넣고 `unblock`은 `null`로 둔다. 승인 시에는 다시 검사하고 §54.3에 따라 거절한다.
+승인 전에도 같은 이유를 보인다. `proposed` 계획은 `plan_slices`의 답과 `GET /api/projects/:id/swarm/batches`, `GET …/batches/:batchId`에 `warnings: [{"code","message","unblock"}]`을 담는다. 결과 제출이 필요한 작업은 §54.3과 같은 기준으로 검사한다. 선택형 스킬 조회 가능 여부는 이 경고의 기준에 넣지 않는다. 제출이나 격리를 지원하지 않으면 작업자 종류마다 `provider_mcp_unsupported`를 한 번 담는다. `message`에 작업자 이름과 다른 작업자를 고르라는 안내를 넣고 `unblock`은 `null`로 둔다. 승인 시에는 다시 검사하고 §54.3에 따라 거절한다.
 
 `checks` 작업에만 실행 권한과 검토자 경고를 더한다. `code`는 `worker_permission`, `reviewers_missing`(`af doctor`의 `host.reviewers` 경고), `reviewer_auth_missing`(`af doctor`의 `host.reviewer_auth` 안내, `unblock: null`, 비밀 값·홈 경로 마스킹 적용)이다. 경고는 승인을 막지 않는다. 검토자 수를 낮추지 않는다. `af doctor`는 호스트와 프로젝트마다 60초에 한 번만 읽는다. 답은 3초까지만 기다린다. 요청 하나에 계획이 여러 개여도 한 번만 확인하고 그 결과를 함께 쓴다. 더 늦으면 이번 답에는 넣지 않고, 읽기는 30초까지 이어서 다음 답에 넣는다.
 

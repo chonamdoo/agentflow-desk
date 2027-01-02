@@ -37,7 +37,7 @@ use crate::providers::feature_flags::{
 };
 use crate::providers::{
     HookFormat, HookSourcePath, HookSourceScope, HookSourceSpec, SkillOverrideStore,
-    SkillTransport, SupportedProvider,
+    SupportedProvider,
 };
 
 /// Canonical filename for unified AgentFlow agent instructions.
@@ -844,10 +844,7 @@ pub fn resolve_worker_product_skill_catalog_for_project(
     class_b_off: bool,
     project_context: Option<&ProjectSkillCatalogContext>,
 ) -> Option<WorkerSkillCatalogSnapshot> {
-    if class_b_off
-        || !policy.enabled
-        || provider.is_some_and(|p| p.skill_transport() == SkillTransport::Host)
-    {
+    if class_b_off || !policy.enabled || provider.is_some_and(|p| !p.supports_skills_mcp()) {
         return None;
     }
     let embedded = registered_embedded_skill_catalog().ok()?;

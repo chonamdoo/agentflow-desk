@@ -4488,10 +4488,7 @@ pub fn maybe_prepare_session_skill_mcp_with_af_bin(
     resolution: &AutoSkillResolution,
     class_b_off: bool,
 ) -> Option<ActiveSkillMcpSession> {
-    if class_b_off
-        || provider.skill_transport() == SkillTransport::Host
-        || !has_non_mandatory_auto_skill(resolution)
-    {
+    if class_b_off || !provider.supports_skills_mcp() || !has_non_mandatory_auto_skill(resolution) {
         return None;
     }
     if !probe_af_supports_skill_mcp(af_bin) {

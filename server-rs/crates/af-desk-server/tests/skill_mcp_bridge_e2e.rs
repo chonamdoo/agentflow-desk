@@ -3233,6 +3233,16 @@ async fn product_catalog_v2_lists_all_allowed_in_fixed_order_with_paging_and_zer
 
     #[cfg(unix)]
     {
+        let peer_raw = fs::read(&active_mail.manifest_path).expect("peer manifest");
+        let peer: Value = serde_json::from_slice(&peer_raw).expect("peer json");
+        let peer_key = peer["host_key"].as_str().expect("peer key");
+        let peer_grant = sha256_lower_hex(&peer_raw);
+        for (key, foreign) in [(peer_key, &grant), (host_key, &peer_grant)] {
+            assert_eq!(
+                raw_skill_host_rpc(key, &json!({"grant": foreign, "op": "read", "name": chosen_entry.id, "rel": "SKILL.md"})).expect("cross-turn read"),
+                b"no\n"
+            );
+        }
         assert_eq!(
             raw_skill_host_rpc(
                 host_key,
@@ -3596,7 +3606,7 @@ async fn product_catalog_v2_respects_b_off_no_tools_unattended_policy_and_host_t
         );
         assert_eq!(
             attached.is_some(),
-            provider.skill_transport() != SkillTransport::Host,
+            provider.descriptor().to_dto(true).capabilities.skills_mcp,
             "provider {provider:?} transport mismatch"
         );
     }
