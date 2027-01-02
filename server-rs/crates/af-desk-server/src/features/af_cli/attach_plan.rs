@@ -99,6 +99,7 @@ pub struct BoardRun {
     pub provider_block: Option<ProviderBlock>,
     pub exec_args: Option<Vec<String>>,
     pub worker_path: Option<WorkerPath>,
+    pub owner_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,6 +202,31 @@ pub struct LocalAttachState {
     pub estop_active: bool,
     pub global_factory_kill_switch: bool,
     pub project_factory_kill_switches: BTreeSet<String>,
+    pub finished_workers: BTreeSet<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachOwnership {
+    Keep,
+    Unowned,
+    TakeOver { owner_session_id: String },
+}
+
+fn attach_ownership(run: &BoardRun, local: &LocalAttachState) -> AttachOwnership {
+    let Some(owner) = &run.owner_session_id else {
+        return AttachOwnership::Unowned;
+    };
+    if !local.b_off
+        && local
+            .finished_workers
+            .contains(&(run.run.clone(), owner.clone()))
+    {
+        AttachOwnership::TakeOver {
+            owner_session_id: owner.clone(),
+        }
+    } else {
+        AttachOwnership::Keep
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,6 +242,7 @@ pub struct AttachTarget {
     pub attempt_n: u64,
     pub fingerprint: ProgressFingerprint,
     pub exec_args: Vec<String>,
+    pub ownership: AttachOwnership,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -373,6 +400,7 @@ fn parse_run(val: &Value) -> Option<BoardRun> {
         provider_block,
         exec_args: string_vec_field(val, "exec_args"),
         worker_path: parse_worker_path(val),
+        owner_session_id: non_empty_str(val, "owner_session_id"),
     })
 }
 
@@ -385,6 +413,16 @@ fn parse_request(val: &Value) -> BoardRequest {
         refused: non_empty_str(val, "refused"),
         exec_args: string_vec_field(val, "exec_args"),
     }
+}
+
+pub fn parse_run_board(raw: &str, run: &str) -> Option<BoardRun> {
+    serde_json::from_str::<Value>(raw.trim())
+        .ok()?
+        .get("runs")?
+        .as_array()?
+        .iter()
+        .filter_map(parse_run)
+        .find(|row| row.run == run)
 }
 
 pub fn parse_all_board_snapshot(raw: &str) -> Result<BoardSnapshot, String> {
@@ -638,6 +676,7 @@ pub fn plan_attach(
                 attempt_n: run_row.attempt_n.max(1),
                 fingerprint: progress_fingerprint_for_card(card, run_row),
                 exec_args,
+                ownership: attach_ownership(run_row, local),
             })));
         }
     }

@@ -1976,6 +1976,11 @@ fn project_board_with_self<'a>(
                 "provider_block": provider_block,
                 "worktree": validated_worktree,
                 "worker": recs.and_then(crate::workers::recorded),
+                "owner_session_id": recs
+                    .filter(|_| !inside_scope)
+                    .and_then(|records| {
+                        crate::lifecycle::public_owner_session_id(common, leader, run_id, records)
+                    }),
                 "actions": actions,
                 "next_command": next_cmd_val,
                 "host": run_host,

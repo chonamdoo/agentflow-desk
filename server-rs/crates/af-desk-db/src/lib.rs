@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod af_attach_worker_sessions;
 pub mod af_delegations;
 pub mod approved_recall;
 pub mod archived_turns;

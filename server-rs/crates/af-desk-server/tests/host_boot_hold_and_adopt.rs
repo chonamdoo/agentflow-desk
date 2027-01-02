@@ -1203,6 +1203,15 @@ fn adopt_enospc_leaves_adopting_and_db_intact_and_retry_succeeds_idempotently() 
 fn adopt_preserves_estop_and_monotonic_policy_epoch_and_sanitizes_runtime_state() {
     let env = TestEnv::new("adopt-monotonic");
     let (bot_id, _, _) = seed_adopt_home(&env.home);
+    Connection::open(env.home.join("agentflow.db"))
+        .expect("open db")
+        .execute(
+            "INSERT INTO af_attach_worker_sessions \
+             (run_id, owner_session_id, provider, state, supervisor_pid, supervisor_pgid, created_at, updated_at) \
+             VALUES ('run-1', 'session-1', 'claude', 'ended', 4242, 4242, 't', 't')",
+            [],
+        )
+        .expect("seed finished attach worker");
     let runtime_state_path = env.home.join("bot-runtime-state.json");
     fs::write(
         &runtime_state_path,
@@ -1265,6 +1274,15 @@ fn adopt_preserves_estop_and_monotonic_policy_epoch_and_sanitizes_runtime_state(
         .parse()
         .expect("parse estop_epoch");
     assert!(estop_epoch >= 6, "estop_epoch must never decrease");
+    let attach_workers: i64 = verify
+        .query_row("SELECT COUNT(*) FROM af_attach_worker_sessions", [], |r| {
+            r.get(0)
+        })
+        .expect("count attach workers");
+    assert_eq!(
+        attach_workers, 0,
+        "another host's finished workers must not survive"
+    );
 }
 
 #[test]

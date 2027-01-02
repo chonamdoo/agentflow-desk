@@ -396,6 +396,12 @@ macro_rules! supported_providers {
                 }
             }
 
+            pub fn headless_worker_session_id(self, event: &serde_json::Value) -> Option<String> {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.headless_worker_session_id(event)),+
+                }
+            }
+
             pub async fn check_post_update_account_auth(
                 self,
                 input: PostUpdateAuthCheckInput,
@@ -2455,6 +2461,10 @@ pub trait ProviderAdapter:
         _exec_args: &[String],
     ) -> Result<(), &'static str> {
         Err("unsupported")
+    }
+
+    fn headless_worker_session_id(&self, _event: &serde_json::Value) -> Option<String> {
+        None
     }
 
     fn check_post_update_account_auth(

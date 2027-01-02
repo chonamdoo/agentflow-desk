@@ -3660,6 +3660,8 @@ pub async fn spawn_af_supervised(
         .stderr(spawn.stderr)
         .kill_on_drop(false)
         .env_remove("AF_HUMAN_SURFACE");
+    #[cfg(unix)]
+    cmd.process_group(0);
     strip_publish_credential_env_with_isolation(&mut cmd, isolation_active);
     if let Some(ref root) = state_root {
         cmd.env("AGENT_FLOW_STATE_ROOT", root);
