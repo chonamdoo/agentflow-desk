@@ -45,8 +45,8 @@ use crate::event_hub::sync_db_events_and_notify;
 use crate::features::af_cli::delegation::{
     AfDelegationApprovalBinding, AfDelegationOutcome, AfDelegationParams, DelegationOrigin,
     abort_af_delegation_best_effort, check_project_allows_code_delegation,
-    extract_delegation_target_paths, lookup_and_abort_cancelled_workflow_delegation,
-    send_af_abort_and_record, start_af_delegation,
+    extract_delegation_target_paths, lookup_and_abort_cancelled_workflow_delegation_with_shutdown,
+    send_af_abort_and_record_with_shutdown, start_af_delegation,
 };
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::{parse_query_map, resolve_contained_path, run_db};
@@ -5609,12 +5609,11 @@ pub async fn handle(
             let b3 = Arc::clone(ctx.state);
             let data_dir = ctx.data_dir.to_path_buf();
             let rid = run_id.to_string();
+            let shutdown_rx = ctx.state.subscribe_shutdown();
             let res = tokio::spawn(async move {
                 let rid_tx = rid.clone();
-                let (run, abort_targets) = run_db(&db, move |db| {
-                    db.cancel_workflow_run_with_abort_targets(&rid_tx)
-                })
-                .await?;
+                let cancel_result =
+                    run_db(&db, move |db| db.cancel_workflow_run_with_result(&rid_tx)).await?;
                 crate::bot_chat_runner::cancel_active_bot_conversation_turns(
                     &b3.bot,
                     &format!("wf-run-{rid}"),
@@ -5623,7 +5622,7 @@ pub async fn handle(
                     &b3.bot.workflow_run_cancels,
                     &rid,
                 );
-                for target in abort_targets {
+                for target in cancel_result.abort_targets {
                     let rec = target.record;
                     let af_run_id = rec
                         .af_run_id
@@ -5637,13 +5636,14 @@ pub async fn handle(
                         match project {
                             Ok(project) if Path::new(&project.path).is_dir() => {
                                 let project_path = PathBuf::from(project.path);
-                                send_af_abort_and_record(
+                                send_af_abort_and_record_with_shutdown(
                                     &db,
                                     &realtime,
                                     &data_dir,
                                     &project_path,
                                     &rec.delegation_id,
                                     &af_run_id,
+                                    shutdown_rx.clone(),
                                 )
                                 .await;
                             }
@@ -5675,14 +5675,31 @@ pub async fn handle(
                             ),
                         }
                     } else if target.prev_status == af_desk_db::AF_DELEGATION_STATUS_NEEDS_YOU {
-                        lookup_and_abort_cancelled_workflow_delegation(
-                            &db, &realtime, &data_dir, rec,
+                        lookup_and_abort_cancelled_workflow_delegation_with_shutdown(
+                            &db,
+                            &realtime,
+                            &data_dir,
+                            rec,
+                            shutdown_rx.clone(),
                         )
                         .await;
                     }
                 }
                 sync_db_events_and_notify(&db, &realtime).await;
-                Ok::<Value, af_desk_db::DbError>(run)
+                Ok::<
+                    (
+                        Value,
+                        af_desk_db::write_bots::WorkflowCancelOutcome,
+                        usize,
+                        usize,
+                    ),
+                    af_desk_db::DbError,
+                >((
+                    cancel_result.run,
+                    cancel_result.outcome,
+                    cancel_result.stopped_delegation_count,
+                    cancel_result.abort_requested_count,
+                ))
             })
             .await
             .unwrap_or_else(|err| {
@@ -5691,8 +5708,35 @@ pub async fn handle(
                 ))))
             });
             return Some(match res {
-                Ok(run) => {
+                Ok((run, outcome, stopped_delegation_count, abort_requested_count)) => {
                     let mut payload = json!({ "workflowRun": run });
+                    match outcome {
+                        af_desk_db::write_bots::WorkflowCancelOutcome::Cancelled => {
+                            payload["cancelOutcome"] = Value::String("cancelled".to_string());
+                        }
+                        af_desk_db::write_bots::WorkflowCancelOutcome::AlreadyCancelled => {
+                            payload["cancelOutcome"] =
+                                Value::String("already_cancelled".to_string());
+                        }
+                        af_desk_db::write_bots::WorkflowCancelOutcome::AlreadyTerminal {
+                            status,
+                        } => {
+                            let terminal_label = status.as_str();
+                            payload["cancelOutcome"] =
+                                Value::String("already_terminal".to_string());
+                            payload["residualDelegationsStopped"] = json!(stopped_delegation_count);
+                            payload["residualAbortsRequested"] = json!(abort_requested_count);
+                            payload["notice"] = Value::String(if stopped_delegation_count > 0 {
+                                format!(
+                                    "Workflow run already ended as {terminal_label}; preserved {terminal_label} and cancelled {stopped_delegation_count} remaining delegation(s) ({abort_requested_count} abort requested)."
+                                )
+                            } else {
+                                format!(
+                                    "Workflow run already ended as {terminal_label}; preserved {terminal_label} with no remaining delegations."
+                                )
+                            });
+                        }
+                    }
                     crate::routes_batch3::bot_workflows::strip_delegation_fields(
                         &mut payload,
                         crate::routes_batch3::bot_workflows::include_delegation_from_query(

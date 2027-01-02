@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
@@ -95,6 +96,11 @@ pub struct Batch4State {
     ws_reconcile_interval: std::sync::Mutex<Option<Duration>>,
     #[cfg(any(test, feature = "test-support"))]
     delegation_poll_interval: std::sync::Mutex<Option<Duration>>,
+    #[cfg(any(test, feature = "test-support"))]
+    af_abort_timeout_override: std::sync::Mutex<Option<Duration>>,
+    #[cfg(any(test, feature = "test-support"))]
+    af_abort_retry_backoff_override_ms: std::sync::Mutex<Option<i64>>,
+    in_flight_af_abort_retries: std::sync::Mutex<HashSet<String>>,
     host_mode: std::sync::Mutex<Option<crate::routes_wave0::HostModeHandle>>,
     setup_status_cache: std::sync::Mutex<Option<Arc<dyn ProviderLoginStatusCache>>>,
 }
@@ -129,6 +135,11 @@ impl Default for Batch4State {
             ws_reconcile_interval: std::sync::Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             delegation_poll_interval: std::sync::Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            af_abort_timeout_override: std::sync::Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            af_abort_retry_backoff_override_ms: std::sync::Mutex::new(None),
+            in_flight_af_abort_retries: std::sync::Mutex::new(HashSet::new()),
             host_mode: std::sync::Mutex::new(None),
             setup_status_cache: std::sync::Mutex::new(None),
         }
@@ -163,6 +174,55 @@ impl Batch4State {
             .lock()
             .ok()
             .and_then(|guard| *guard)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_af_abort_timings(&self, timeout: Option<Duration>, base_backoff_ms: Option<i64>) {
+        if let Ok(mut guard) = self.af_abort_timeout_override.lock() {
+            *guard = timeout;
+        }
+        if let Ok(mut guard) = self.af_abort_retry_backoff_override_ms.lock() {
+            *guard = base_backoff_ms;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn af_abort_timeout_override(&self) -> Option<Duration> {
+        self.af_abort_timeout_override
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    pub fn af_abort_timeout_override(&self) -> Option<Duration> {
+        None
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn af_abort_retry_backoff_override_ms(&self) -> Option<i64> {
+        self.af_abort_retry_backoff_override_ms
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    pub fn af_abort_retry_backoff_override_ms(&self) -> Option<i64> {
+        None
+    }
+
+    pub fn try_begin_af_abort_retry(&self, delegation_id: &str) -> bool {
+        self.in_flight_af_abort_retries
+            .lock()
+            .map(|mut set| set.insert(delegation_id.to_string()))
+            .unwrap_or(false)
+    }
+
+    pub fn finish_af_abort_retry(&self, delegation_id: &str) {
+        if let Ok(mut set) = self.in_flight_af_abort_retries.lock() {
+            set.remove(delegation_id);
+        }
     }
 
     pub fn set_setup_status_cache(&self, cache: Option<Arc<dyn ProviderLoginStatusCache>>) {
