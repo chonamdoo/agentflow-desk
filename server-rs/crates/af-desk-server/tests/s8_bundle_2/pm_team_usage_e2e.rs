@@ -155,6 +155,7 @@ for raw in sys.stdin:
             out.write(json.dumps(record) + "\n")
         steps = next_turn()
         if "Please check the second part again" in prompt_text:
+            steps = turns[1]
             play([["gate", "followup"]])
         if "The server stopped before the previous turn finished." in prompt_text:
             play([["gate", "recovered"]])
@@ -1308,7 +1309,11 @@ async fn pm_team_command_runs_verbatim_in_isolated_turn_dir_and_cleans_up_safely
     } else {
         &[]
     };
-    let room = Room::idle("agy", &[team_turn, no_members_turn.clone()], env).await;
+    let revised = vec![
+        json!(["reply_text", "수정한 두 번째 항목"]),
+        agy_answer(&recorded["agy_team"]["result"]),
+    ];
+    let room = Room::idle("agy", &[team_turn, revised], env).await;
     let project_dir = room.root.join("work");
     let user_gemini = room.root.join("home/.gemini/antigravity-cli");
     fs::create_dir_all(&user_gemini).expect("user gemini");
@@ -1450,7 +1455,7 @@ async fn pm_team_command_runs_verbatim_in_isolated_turn_dir_and_cleans_up_safely
             && updated["request"]["id"] != detail["request"]["id"]
         {
             assert_eq!(
-                updated["request"]["content"]["content"], "no roster",
+                updated["request"]["content"]["content"], "수정한 두 번째 항목",
                 "{updated}"
             );
             break;
