@@ -141,6 +141,7 @@ impl DecisionFormat {
                     && plan.lsp_bridge_mcp.is_none()
                     && plan.inline_report_mcp.is_none()
                     && plan.fallback_todo_mcp.is_none()
+                    && plan.question_mcp.is_none()
                     && plan.secret_request_mcp.is_none() =>
             {
                 plan.web_url = false;
@@ -160,6 +161,7 @@ impl DecisionFormat {
                     && plan.lsp_bridge_mcp.is_none()
                     && plan.inline_report_mcp.is_none()
                     && plan.fallback_todo_mcp.is_none()
+                    && plan.question_mcp.is_none()
                     && plan.secret_request_mcp.is_none() =>
             {
                 plan.web_url = false;

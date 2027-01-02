@@ -2963,6 +2963,21 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         })
     }
 
+    fn active_question_mcp(&self) -> Option<&SessionWorkItemsMcpAttachment> {
+        use crate::providers::question_mcp::{SERVER, TOOL, allowed};
+        self.question_mcp.as_ref().filter(|mcp| {
+            allowed(self.tool_profile, self.permission_policy)
+                && mcp.server_name == SERVER
+                && mcp.allowed_tool_names == [TOOL]
+        })
+    }
+
+    fn is_question_mcp_permission(&self, params: &Value) -> bool {
+        self.active_question_mcp().is_some_and(|mcp| {
+            self.matches_allowed_mcp_tool(params, &mcp.server_name, &mcp.allowed_tool_names)
+        })
+    }
+
     fn is_desk_mcp_permission(&self, params: &Value) -> bool {
         self.is_routing_permission(params)
             || self.is_role_or_brief_mcp_permission(params)
@@ -2970,6 +2985,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             || self.is_lsp_bridge_mcp_permission(params)
             || self.is_inline_report_mcp_permission(params)
             || self.is_fallback_todo_mcp_permission(params)
+            || self.is_question_mcp_permission(params)
             || self.is_secret_request_mcp_permission(params)
             || self.is_skill_mcp_permission(params)
     }
@@ -3167,10 +3183,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             servers.push(fb.acp_server_entry());
             eager.push(Value::String(fb.server_name.clone()));
         }
-        if let Some(mcp) = &self.question_mcp
-            && http_supported
-            && !crate::mcp_schema_compat::is_class_b_disabled()
-        {
+        if http_supported && let Some(mcp) = self.active_question_mcp() {
             servers.push(mcp.acp_server_entry());
             eager.push(Value::String(mcp.server_name.clone()));
         }
@@ -5705,6 +5718,9 @@ where
         };
     let caps = AgentCapabilities::from_init(&init);
     state.capabilities = caps;
+    if !mcp_capabilities(&init).0 {
+        state.question_mcp = None;
+    }
     let session_fields = state.build_session_mcp_fields(&init)?;
     let opened = open_session(conn, state, effective_plan, cwd, caps, &session_fields).await?;
     state.session_id = Some(opened.session_id.clone());

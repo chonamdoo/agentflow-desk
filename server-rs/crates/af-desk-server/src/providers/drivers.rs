@@ -3728,6 +3728,7 @@ where
                                                             &req_id,
                                                             &tool_input,
                                                             None,
+                                                            None,
                                                         )
                                                         .await;
                                                     (req_id, updated_input, verdict)

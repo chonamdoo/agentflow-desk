@@ -147,7 +147,7 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 
 #### 세션 질문 카드 (#5001)
 
-- 제공자가 질문을 직접 보내면 기존 제어 채널을 쓴다. 직접 보낼 수 없는 어댑터는 `ProviderAdapter::QUESTION_MCP`에 ACP 전송 또는 CLI 설정 함수를 지정한다. 실측을 통과한 어댑터만 `interactive_question`을 연다.
+- 제공자가 질문을 직접 보내면 기존 제어 채널을 쓴다. 직접 보낼 수 없는 어댑터는 `ProviderAdapter::QUESTION_MCP`에 ACP 전송을 지정한다. 실측을 통과한 어댑터만 `interactive_question`을 연다.
 - `providers/question_mcp.rs`가 Class B 도구 하나를 시도별로 제공한다. `AFDESK_B_OFF=1` 또는 `AF_B_OFF=1`이면 도구와 해당 기능 표시를 함께 끈다. 직접 질문하는 제공자의 기능은 유지한다. 실행 권한, 샌드박스, 답변 권한, 질문 저장과 만료는 Class A다.
 - **Unship** 제공자가 직접 질문하고 답을 받으며 중단 후 열린 카드가 0개임을 확인하면 해당 선언을 지운다. 마지막 선언을 지울 때 소유자 확인 후 도구 모듈과 전송 배선을 함께 제거한다.
 

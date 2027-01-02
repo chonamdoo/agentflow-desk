@@ -340,8 +340,6 @@ pub const CODEX_INSTALL_METHODS: &[super::CliInstallMethodSpec] = &[
 ];
 
 impl ProviderAdapter for CodexAdapter {
-    const QUESTION_MCP: Option<super::question_mcp::Channel> =
-        Some(super::question_mcp::Channel::Cli(attach_question_mcp));
     const RUNTIME_SAFE_ARGS: &'static [super::runtime_settings::AllowedArgRule] = &[
         super::runtime_settings::AllowedArgRule::Enum("--color", &["always", "never", "auto"]),
         super::runtime_settings::AllowedArgRule::Bool("--skip-git-repo-check"),
@@ -1026,25 +1024,6 @@ impl PermissionMapping for CodexAdapter {
     }
 }
 
-fn attach_question_mcp(spawn: &mut ProcessSpec, mcp: &super::SessionWorkItemsMcpAttachment) {
-    let mut args = Vec::new();
-    append_codex_mcp_server_args(
-        &mut args,
-        &mut spawn.env,
-        &mcp.server_name,
-        &mcp.url,
-        &mcp.token_env_var,
-        &mcp.token,
-        &mcp.allowed_tool_names,
-    );
-    append_codex_mcp_call_limit_args(
-        &mut args,
-        &mcp.server_name,
-        super::mcp_call_deadline::configured_mcp_call_limit(SupportedProvider::Codex),
-    );
-    insert_mcp_args(spawn, args);
-}
-
 pub(crate) fn attach_room_routing(
     spawn: &mut ProcessSpec,
     url: &str,
@@ -1062,10 +1041,6 @@ pub(crate) fn attach_room_routing(
         token,
         names,
     );
-    insert_mcp_args(spawn, args);
-}
-
-fn insert_mcp_args(spawn: &mut ProcessSpec, args: Vec<String>) {
     let index = spawn
         .args
         .iter()

@@ -665,6 +665,25 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
         })
     }
 
+    fn question_permission(&self, params: &Value) -> bool {
+        use crate::providers::question_mcp::{SERVER, TOOL};
+        let call = &params["toolCall"];
+        let meta = &call["_meta"];
+        if !self.state.matches_active_session(params)
+            || meta
+                .get("x.ai/requestingSessionId")
+                .is_some_and(|id| id != &params["sessionId"])
+            || self.state.active_question_mcp().is_none()
+        {
+            return false;
+        }
+        if meta.get("mcp").is_some() || meta.get("is_mcp_tool_call").is_some() {
+            return self.state.is_question_mcp_permission(params);
+        }
+        let expected = format!("{SERVER}__{TOOL}");
+        call.get("name").unwrap_or(&call["title"]) == &expected && call["kind"] == "other"
+    }
+
     fn judge_permission(&mut self, request_id: &Value, params: &Value) -> Option<Value> {
         self.state.record_evidence(|evidence| {
             evidence.permission_requests = evidence.permission_requests.saturating_add(1);
@@ -685,6 +704,8 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
             || text_field(tool_call, "toolCallId").is_none();
         let baseline = if refused {
             PermissionDecision::reject(params)
+        } else if self.question_permission(params) {
+            PermissionDecision::allow_once(params)
         } else if self.asks_user
             && writes
             && !matches!(
@@ -1256,10 +1277,10 @@ where
         turn.state.record_diagnostic(message);
     }
     let mut mcp_servers: Vec<Value> = entries.into_iter().map(|(_, entry)| entry).collect();
-    if http_supported
-        && !crate::mcp_schema_compat::is_class_b_disabled()
-        && let Some(mcp) = &turn.state.question_mcp
-    {
+    if !http_supported {
+        turn.state.question_mcp = None;
+    }
+    if let Some(mcp) = turn.state.active_question_mcp() {
         mcp_servers.push(mcp.acp_server_entry());
     }
     let mut params = json!({ "cwd": opening.cwd, "mcpServers": mcp_servers });

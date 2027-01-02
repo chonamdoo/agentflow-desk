@@ -10,21 +10,17 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use super::{
-    ProcessSpec, ResolvedPermission, SessionWorkItemsMcpAttachment, SupportedProvider,
-    TurnTransport,
-};
+use super::{ResolvedPermission, SessionWorkItemsMcpAttachment, SupportedProvider, TurnTransport};
 use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
 use crate::mcp_http::{self, McpResponse};
 use crate::tool_approvals::{ToolApprovalVerdict, TurnToolApprovalContext};
 
-const TOOL: &str = "request_user_question";
-const SERVER: &str = "afdesk_question";
+pub(crate) const TOOL: &str = "request_user_question";
+pub(crate) const SERVER: &str = "afdesk_question";
 
 #[derive(Clone, Copy)]
 pub enum Channel {
     Acp,
-    Cli(fn(&mut ProcessSpec, &SessionWorkItemsMcpAttachment)),
 }
 
 pub fn available(id: &str) -> bool {
@@ -35,15 +31,16 @@ pub fn available(id: &str) -> bool {
 pub fn enabled(provider: SupportedProvider, permission: ResolvedPermission) -> bool {
     provider.descriptor().capabilities.interactive_question
         && provider.question_mcp().is_some()
-        && !crate::mcp_schema_compat::is_class_b_disabled()
-        && permission.profile() != ToolProfile::NoTools
         && !permission.rejects_interactive_prompts()
+        && allowed(permission.profile(), permission.policy())
+}
+
+pub(crate) fn allowed(profile: ToolProfile, policy: TurnPermissionPolicy) -> bool {
+    !crate::mcp_schema_compat::is_class_b_disabled()
+        && profile != ToolProfile::NoTools
         && matches!(
-            permission.policy(),
-            TurnPermissionPolicy::Supervised
-                | TurnPermissionPolicy::WorkspaceAutoEdit
-                | TurnPermissionPolicy::FullBypass
-                | TurnPermissionPolicy::ReadOnly
+            policy,
+            TurnPermissionPolicy::Supervised | TurnPermissionPolicy::WorkspaceAutoEdit
         )
 }
 
@@ -61,25 +58,9 @@ fn attachment(port: u16) -> SessionWorkItemsMcpAttachment {
 impl Channel {
     fn attach(self, transport: &mut TurnTransport, mcp: &SessionWorkItemsMcpAttachment) -> bool {
         match (self, transport) {
-            (
-                Self::Cli(install),
-                TurnTransport::OneShotCli {
-                    spawn,
-                    interactive_control: None,
-                    ..
-                },
-            ) => {
-                install(spawn, mcp);
-                true
-            }
             (Self::Acp, TurnTransport::AcpSession { plan, .. })
                 if !plan.dialect.allows_interactive_questions()
-                    && plan.tool_profile != ToolProfile::NoTools
-                    && !matches!(
-                        plan.permission_policy,
-                        TurnPermissionPolicy::UnattendedReject
-                            | TurnPermissionPolicy::BotWorkspaceWrite
-                    ) =>
+                    && allowed(plan.tool_profile, plan.permission_policy) =>
             {
                 plan.question_mcp = Some(Box::new(mcp.clone()));
                 true
@@ -92,17 +73,7 @@ impl Channel {
     pub(super) fn wired(self, mut transport: TurnTransport) -> bool {
         let mcp = attachment(9);
         self.attach(&mut transport, &mcp)
-            && match transport {
-                TurnTransport::OneShotCli { spawn, .. } => {
-                    spawn.env.get(&mcp.token_env_var) == Some(&mcp.token)
-                        && spawn.args.iter().any(|arg| arg.contains(TOOL))
-                        && spawn.args.iter().any(|arg| arg.contains(&mcp.url))
-                        && !spawn.args.iter().any(|arg| arg.contains(&mcp.token))
-                }
-                TurnTransport::AcpSession { plan, .. } => {
-                    plan.question_mcp.as_deref() == Some(&mcp)
-                }
-            }
+            && matches!(transport, TurnTransport::AcpSession { plan, .. } if plan.question_mcp.as_deref() == Some(&mcp))
     }
 }
 
@@ -198,11 +169,11 @@ async fn ask(ctx: &TurnToolApprovalContext, args: Value) -> Option<String> {
         let ctx = ctx.clone();
         let input = input.clone();
         async move {
-            ctx.request_user_question(&request_id, &input, Some(rx))
+            ctx.request_user_question(&request_id, &input, Some(rx), Some(limit))
                 .await
         }
     });
-    let (answer, verdict) = tokio::time::timeout(limit, wait).await.ok()?.ok()?;
+    let (answer, verdict) = wait.await.ok()?;
     if !matches!(verdict, ToolApprovalVerdict::Allow) || ctx.attempt.is_closed() {
         return None;
     }

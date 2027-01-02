@@ -524,10 +524,14 @@ impl ApprovalFixture {
     }
 
     async fn wait_turn_done(&self, session_id: &str) -> Value {
+        Self::wait_turn_done_at(self.port, session_id).await
+    }
+
+    async fn wait_turn_done_at(port: u16, session_id: &str) -> Value {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let (st, snap) = send_json(
-                self.port,
+                port,
                 "GET",
                 &format!("/api/sessions/{session_id}"),
                 None,
@@ -2988,7 +2992,7 @@ fn write_question_cli(path: &Path) {
     write_executable(
         path,
         r#"#!/usr/bin/env python3
-import json, os, sys, urllib.request, urllib.error
+import json, sys, urllib.request, urllib.error
 
 def emit(msg):
     print(json.dumps(msg), flush=True)
@@ -3011,19 +3015,22 @@ def ask(url, auth):
         assert error.code in (401,403)
     forged = dict(params, arguments=dict(params["arguments"],sessionId="another"))
     assert call("tools/call", forged)["isError"] is True
+    tool = {"toolCallId":"question-1","kind":"other","rawInput":params["arguments"]}
+    if "--no-memory" in sys.argv:
+        tool.update(title="afdesk_question__request_user_question", _meta={"x.ai/requestingSessionId":"lead"})
+    else:
+        tool.update(name="mcp_afdesk_question_request_user_question")
+    emit({"jsonrpc":"2.0","id":401,"method":"session/request_permission","params":{
+        "sessionId":"lead","toolCall":tool,"options":[{"optionId":"once","kind":"allow_once"},
+        {"optionId":"deny","kind":"reject_once"}]}})
+    permission = json.loads(sys.stdin.readline())
+    assert permission["id"] == 401 and permission["result"]["outcome"]["optionId"] == "once"
     result = call("tools/call", params)
+    if "expire-question" in json.dumps(current_prompt):
+        assert result["isError"] is True
+        return "question-expired"
     assert result["isError"] is False
     return "chosen-" + result["content"][0]["text"]
-
-if "AFDESK_QUESTION_TOKEN" in os.environ:
-    current_prompt = sys.stdin.read()
-    token = os.environ["AFDESK_QUESTION_TOKEN"]
-    assert all(token not in arg for arg in sys.argv)
-    url = next(json.loads(a.split("=",1)[1]) for a in sys.argv if a.startswith("mcp_servers.afdesk_question.url="))
-    emit({"type":"thread.started","thread_id":"question-thread"})
-    emit({"type":"item.completed","item":{"id":"m1","type":"agent_message","text":ask(url,"Bearer "+token)}})
-    emit({"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":2}})
-    sys.exit(0)
 
 for line in sys.stdin:
     msg = json.loads(line)
@@ -3032,15 +3039,17 @@ for line in sys.stdin:
     if method == "initialize":
         result = {"protocolVersion":1, "agentCapabilities":{"mcpCapabilities":{"http":True}}}
     elif method == "session/new":
-        server = next(s for s in msg["params"]["mcpServers"] if s["name"]=="afdesk_question")
+        server = next((s for s in msg["params"]["mcpServers"] if s["name"]=="afdesk_question"), None)
         result = {"sessionId":"lead"}
     elif method == "_x.ai/hooks/list":
         result = {"result":{"hooks":[{"name":"plugin/desk-ask-first/", "matcher":m, "disabled":False}
             for m in ("^Bash$", "^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$")]}}
     elif method == "session/prompt":
         current_prompt = msg["params"]
-        auth = next(h["value"] for h in server["headers"] if h["name"].lower()=="authorization")
-        answer = ask(server["url"],auth)
+        answer = "no-question-tool"
+        if server:
+            auth = next(h["value"] for h in server["headers"] if h["name"].lower()=="authorization")
+            answer = ask(server["url"],auth)
         emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"lead",
             "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":answer}}}})
         result = {"stopReason":"end_turn"}
@@ -3100,6 +3109,19 @@ async fn question_mcp_returns_the_choice_and_interrupt_closes_the_card() {
                 );
                 tokio::time::sleep(Duration::from_millis(30)).await;
             };
+            let approvals = fx
+                .server
+                .state()
+                .db
+                .as_ref()
+                .unwrap()
+                .list_session_tool_approvals(
+                    Some(&sid),
+                    Some("all"),
+                    &chrono::Utc::now().to_rfc3339(),
+                )
+                .unwrap();
+            assert!(approvals.is_empty(), "{approvals:?}");
             assert!(!card.to_string().contains("ghp_fixture4951"));
             let options = &card["questions"][0]["options"];
             assert_eq!(options[1]["label"], "Violet");
@@ -3149,8 +3171,117 @@ async fn question_mcp_returns_the_choice_and_interrupt_closes_the_card() {
                 );
             }
         }
+        fx.server
+            .set_test_tool_approval_ttl(Some(Duration::from_millis(250)));
+        let sid = fx.create_supervised_session(provider.id()).await;
+        fx.send_message(&sid, "expire-question").await;
+        let snap = fx.wait_turn_done(&sid).await;
+        assert!(
+            snap["items"].to_string().contains("question-expired"),
+            "{snap}"
+        );
+        let (status, inbox) = send_json(
+            fx.port,
+            "GET",
+            &format!("/api/inbox?sessionId={sid}"),
+            None,
+            Some(TEST_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(inbox[0]["status"], "dismissed", "{inbox}");
+        assert_eq!(inbox[0]["resolution"]["reason"], "expired", "{inbox}");
         fx.finish().await;
     }
+    fs::remove_dir_all(stage).unwrap();
+}
+
+async fn question_post(port: u16, path: &str, body: Value) -> Value {
+    let (status, result) = send_json(port, "POST", path, None, Some(TEST_TOKEN), Some(&body)).await;
+    assert!(status.is_success(), "{path} {result}");
+    result
+}
+
+async fn assert_no_question_tool(port: u16, session: &Value) {
+    let sid = session["sessionId"].as_str().expect("sessionId");
+    let snap = ApprovalFixture::wait_turn_done_at(port, sid).await;
+    assert_eq!(snap["turns"][0]["status"], "completed", "{snap}");
+    assert!(
+        snap["items"].to_string().contains("no-question-tool"),
+        "{snap}"
+    );
+}
+
+#[tokio::test]
+async fn question_mcp_stays_closed_for_read_only_automation_and_class_b_off() {
+    use af_desk_server::providers::SupportedProvider;
+    let stage = temp_dir("question-policy");
+    let bin = stage.join("provider");
+    write_question_cli(&bin);
+    let off = IsolatedServerProcess::start("question-off", bin.clone(), true).await;
+    let (status, snapshot) = send_json(
+        off.port,
+        "GET",
+        "/api/snapshot",
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let providers = snapshot["providers"].as_array().expect("providers");
+    for provider in SupportedProvider::ALL {
+        let row = providers.iter().find(|p| p["id"] == provider.id()).unwrap();
+        let native = provider.descriptor().capabilities.interactive_question
+            && provider.question_mcp().is_none();
+        assert_eq!(row["capabilities"]["interactiveQuestion"], native, "{row}");
+        if provider.question_mcp().is_none() {
+            continue;
+        }
+        let fx = ApprovalFixture::start("question-policy", bin.clone(), None).await;
+        for (port, cwd, autonomy) in [
+            (off.port, &off.workspace, "supervised"),
+            (fx.port, &fx.workspace, "read_only"),
+        ] {
+            let session = question_post(
+                port,
+                "/api/sessions",
+                json!({"provider":provider.id(),"role":"worker","autonomy":autonomy,"cwd":cwd}),
+            )
+            .await;
+            let sid = session["sessionId"].as_str().unwrap();
+            question_post(
+                port,
+                &format!("/api/sessions/{sid}/messages"),
+                json!({"text":"inspect available tools"}),
+            )
+            .await;
+            assert_no_question_tool(port, &session).await;
+        }
+        let project = question_post(
+            fx.port,
+            "/api/projects",
+            json!({"name":"Question policy","path":fx.workspace}),
+        )
+        .await;
+        let project_id = &project["project"]["id"];
+        let automation = question_post(fx.port, "/api/automations", json!({
+            "name":"Question policy","enabled":true,"trigger":{"type":"manual"},
+            "action":{"type":"start_session","provider":provider.id(),"prompt":"inspect available tools"},
+            "target":{"projectId":project_id}
+        })).await;
+        let id = automation["id"].as_str().unwrap();
+        let run = question_post(
+            fx.port,
+            &format!("/api/automations/{id}/run"),
+            json!({"projectId":project_id}),
+        )
+        .await;
+        assert_no_question_tool(fx.port, &run).await;
+        fx.finish().await;
+    }
+    drop(off);
     fs::remove_dir_all(stage).unwrap();
 }
 
@@ -3583,7 +3714,7 @@ impl Drop for IsolatedServerProcess {
 }
 
 impl IsolatedServerProcess {
-    async fn start(label: &str, provider_bin: PathBuf) -> Self {
+    async fn start(label: &str, provider_bin: PathBuf, class_b_off: bool) -> Self {
         let root = temp_dir(label);
         let home_dir = root.join("home");
         let lock_dir = root.join("lock");
@@ -3609,12 +3740,12 @@ impl IsolatedServerProcess {
             provider_bin,
             port: 0,
         };
-        fx.spawn_child();
+        fx.spawn_child(class_b_off);
         fx.wait_healthy().await;
         fx
     }
 
-    fn spawn_child(&mut self) {
+    fn spawn_child(&mut self, class_b_off: bool) {
         let stderr_file = fs::File::create(self.root.join("server.stderr")).expect("stderr log");
         let mut cmd = af_desk_server::git_env::command_std_without_git_env(env!(
             "CARGO_BIN_EXE_af-desk-server"
@@ -3629,7 +3760,7 @@ impl IsolatedServerProcess {
         .env_remove("AF_BIN")
         .env_remove("AGENT_FLOW_STATE_ROOT")
         .env_remove("AGY_HOME")
-        .env_remove("AFDESK_B_OFF")
+        .env("AFDESK_B_OFF", if class_b_off { "1" } else { "0" })
         .args([
             "--host",
             "127.0.0.1",
@@ -3694,7 +3825,7 @@ impl IsolatedServerProcess {
 
     async fn restart(&mut self) {
         self.terminate_server();
-        self.spawn_child();
+        self.spawn_child(false);
         self.wait_healthy().await;
     }
 }
@@ -3823,7 +3954,7 @@ async fn claude_supervised_ask_user_question_restart_expires_orphaned_once_and_p
     ]);
     write_fake_claude_ask_user_question_script(&fake_claude, &reply_log, &steps);
 
-    let mut fx = IsolatedServerProcess::start("claude-uq-restart", fake_claude).await;
+    let mut fx = IsolatedServerProcess::start("claude-uq-restart", fake_claude, false).await;
 
     let (st_bot, bot_resp) = send_json(
         fx.port,
