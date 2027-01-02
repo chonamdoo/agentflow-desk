@@ -3667,13 +3667,7 @@ fn trans16(s: &State16, c: &Cfg16) -> Vec<Step<State16>> {
         });
     }
 
-    if turn == 1 && !c.turn_epoch_fence && legacy_estop == 1 {
-        o.push(Step {
-            label: "turn:세대 펜스 끔(레거시 정지 미이행 중 등록 통과)".to_string(),
-            kind: StepKind::Env,
-            target: Outcome::Viol("I15 미이행 정지 중 턴이 실행 경계를 통과함"),
-        });
-    } else if turn == 1 {
+    if turn == 1 {
         let blocked = legacy_estop == 1 || epoch != turn_ep;
         if c.turn_epoch_fence {
             let mut t = *s;
@@ -3844,7 +3838,7 @@ fn sinks16(s: &State16) -> Vec<&'static str> {
         legacy_estop,
         epoch,
         notify_pending,
-        turn,
+        _,
         _,
         appr,
         appr_ep,
