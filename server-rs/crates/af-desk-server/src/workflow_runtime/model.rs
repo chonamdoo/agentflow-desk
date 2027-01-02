@@ -322,7 +322,7 @@ async fn call(
         json!({"goal":step["goalPrompt"],"outputSchema":step["outputSchema"],"input":inputs})
             .to_string()
     };
-    if step["kind"] == "bot_turn" && prompt.len() > MAX_HANDED_INPUT_BYTES {
+    if (proposal || step["kind"] == "bot_turn") && prompt.len() > MAX_HANDED_INPUT_BYTES {
         return Err("workflow_input_too_large");
     }
     let instructions = TurnInstructions::with_bot_identity(

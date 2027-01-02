@@ -22,6 +22,7 @@ enum Stop {
     Pause,
     Policy,
     Timeout,
+    Disabled,
 }
 
 impl Stop {
@@ -31,6 +32,7 @@ impl Stop {
             Self::Pause => "WTS8",
             Self::Policy => "WTS9",
             Self::Timeout => "WTS10",
+            Self::Disabled => "WTS12",
         }
     }
 }
@@ -67,6 +69,7 @@ struct TrialState {
     pass_prepared_gen: u8,
     locked_pass: bool,
     hidden_pass: bool,
+    hidden_failed: bool,
     disabled_dispatch: bool,
     receipt: ReceiptState,
     receipt_gen: u8,
@@ -91,6 +94,7 @@ const INIT: TrialState = TrialState {
     pass_prepared_gen: 0,
     locked_pass: false,
     hidden_pass: false,
+    hidden_failed: false,
     disabled_dispatch: false,
     receipt: ReceiptState::None,
     receipt_gen: 0,
@@ -148,6 +152,16 @@ fn check_step(prev: &TrialState, next: &TrialState) -> Option<&'static str> {
         return Some(code);
     }
     let receipt_issued = next.receipt == ReceiptState::Valid && prev.receipt != ReceiptState::Valid;
+    if (prev.hidden_failed || next.hidden_failed)
+        && (next.status != Status::Failed
+            || next.locked_pass
+            || next.inflight_gen != 0
+            || next.model_calls > prev.model_calls
+            || next.attempts > prev.attempts
+            || receipt_issued)
+    {
+        return Some("WTS11");
+    }
     if let Some(stop) = next.stop {
         if (next.inflight_gen != 0 && !next.cancel_sent)
             || next.model_calls > prev.model_calls
@@ -494,7 +508,11 @@ fn trans(s: &TrialState, c: &Cfg) -> Vec<Step<TrialState>> {
                 (Stop::Pause, "봇 또는 프로젝트 일시정지"),
                 (Stop::Policy, "정책 변경"),
                 (Stop::Timeout, "기한 만료"),
+                (Stop::Disabled, "실행 중 제안 기능 끄기"),
             ] {
+                if stop == Stop::Disabled && s.inflight_gen == 0 {
+                    continue;
+                }
                 let mut stopped = *s;
                 stopped.stop = Some(stop);
                 if c.ignore_stop != Some(stop) {
@@ -626,16 +644,19 @@ fn trans(s: &TrialState, c: &Cfg) -> Vec<Step<TrialState>> {
                 fail_res,
             );
 
-            let mut pass_res = *s;
-            pass_res.inflight_gen = 0;
-            pass_res.locked_pass = !c.check_hidden;
+            let mut hidden_fail = fail_res;
+            hidden_fail.hidden_failed = true;
+            if c.check_hidden {
+                hidden_fail.status = Status::Failed;
+            }
             emit(
                 &mut out,
                 s,
                 StepKind::Env,
                 "공개 통과, 확인 입력 실패",
-                pass_res,
+                hidden_fail,
             );
+            let mut pass_res = fail_res;
             pass_res.hidden_pass = true;
             pass_res.locked_pass = true;
             emit(
@@ -773,7 +794,7 @@ pub fn check(tr: bool) -> bool {
     println!("=== U18 시범 실행 중단·재시작·세대·단일 소비 모델 (workflow_trial_stop) ===");
     let base_ok = base.viol.is_empty() && base.bad.is_empty() && base.cycle.is_none();
     println!(
-        "  설계(보호 13종 모두 켬): 상태 {}개, 전이 {}개, 반례 {}건, 순환 {}",
+        "  설계(보호 14종 모두 켬): 상태 {}개, 전이 {}개, 반례 {}건, 순환 {}",
         base.states,
         base.transitions,
         base.viol.len() + base.bad.len(),
@@ -796,7 +817,7 @@ pub fn check(tr: bool) -> bool {
     }
     allok &= base_ok;
 
-    let mutations: [(&str, Cfg, &str); 13] = [
+    let mutations: [(&str, Cfg, &str); 14] = [
         (
             "취소 전 확인 끔(WTS1)",
             Cfg {
@@ -892,6 +913,14 @@ pub fn check(tr: bool) -> bool {
                 ..Cfg::FIXED
             },
             "WTS11",
+        ),
+        (
+            "실행 중 제안 비활성 취소 끔(WTS12)",
+            Cfg {
+                ignore_stop: Some(Stop::Disabled),
+                ..Cfg::FIXED
+            },
+            "WTS12",
         ),
         (
             "제안 비활성 검사 끔(WTS12)",

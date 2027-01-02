@@ -12329,24 +12329,75 @@ cat '{}'
     let extract = json!({"kind":"extract","stepName":"pick","sourceStateKey":"doc","pointer":"/title","valueType":"string","outputKey":"picked"});
     let mut bad = extract.clone();
     bad["pointer"] = json!("/missing");
-    respond(json!({"steps":[extract]}));
     let request = json!({
         "source":{"kind":"definition","steps":[]},
         "initialState":{"doc":{"title":"yes","first":"yes"}},
-        "lockedSpec":{"schema":1,"allowedToolIds":["data.compute"],"limits":{"maxAttempts":2,"maxModelCalls":3,"wallMs":900000},"acceptance":[{"kind":"state_equals","stateKey":"picked","expected":"yes"}]},
-        "assist":{"mode":"draft","intent":"Select title {observation} {task}","hidden":{"initialState":{"doc":{"title":"yes","first":"hidden-sentinel"}}}}
+        "lockedSpec":{"schema":1,"allowedToolIds":["data.compute"],"limits":{"maxAttempts":2,"maxModelCalls":3,"wallMs":900000},"acceptance":[{"id":"answer","kind":"state_equals","stateKey":"picked","expected":"yes"}]},
+        "assist":{"mode":"draft","intent":"Select title {observation} {task}","hidden":{"initialState":{"doc":{"title":"hidden-sentinel","first":"wrong"}},"expected":{"answer":{"expected":"hidden-sentinel"}}}}
     });
-    let (st, draft) = h.req(Method::POST, &path, Some(request.clone())).await;
     if mode != "enabled"
         || std::env::var("AFDESK_B_OFF").as_deref() == Ok("1")
         || std::env::var("AF_B_OFF").as_deref() == Ok("1")
     {
+        let (st, draft) = h.req(Method::POST, &path, Some(request.clone())).await;
         assert_eq!(calls(), 0, "{mode} called CLI");
         assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{draft}");
         assert_eq!(draft["error"]["code"], "capability_unavailable");
+        let mut ordinary = request.clone();
+        ordinary["assist"] = Value::Null;
+        ordinary["source"]["steps"] = json!([extract]);
+        ordinary["lockedSpec"]
+            .as_object_mut()
+            .unwrap()
+            .remove("limits");
+        let (st, res) = h.req(Method::POST, &path, Some(ordinary)).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+        assert_eq!(res["trial"]["status"], "passed");
+        assert_eq!(calls(), 0);
         h.shutdown().await;
         return;
     }
+    for invalid in [
+        json!({}),
+        json!({"answer":{"expected":"yes"}}),
+        json!({"bad":{"expected":"no"}}),
+        json!({"answer":{"min":1}}),
+    ] {
+        let mut req = request.clone();
+        req["assist"]["hidden"]["expected"] = invalid;
+        let (st, res) = h.req(Method::POST, &path, Some(req)).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+        assert_eq!(res["error"]["code"], "invariant_violation");
+    }
+    let mut large = request.clone();
+    large["initialState"]["padding"] = json!("x".repeat(8192));
+    let (_, res) = h.req(Method::POST, &path, Some(large)).await;
+    assert_eq!(
+        res["trial"]["reasonCode"], "workflow_input_too_large",
+        "{res}"
+    );
+    assert_eq!(calls(), 0);
+
+    let mut constant = request.clone();
+    constant["initialState"]["csv"] = json!("title\nyes");
+    constant["assist"]["hidden"]["initialState"]["csv"] = json!("title\nhidden-sentinel");
+    let query = json!({"kind":"tabular_query","stepName":"constant","sourceStateKey":"csv","inputFormat":"csv","sql":"SELECT 'yes' AS v FROM rows","outputKey":"table"});
+    let mut cell = extract.clone();
+    cell["sourceStateKey"] = json!("table");
+    cell["pointer"] = json!("/rows/0/v");
+    respond(json!({"steps":[query,cell]}));
+    let (st, res) = h.req(Method::POST, &path, Some(constant)).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    assert_eq!(res["trial"]["reasonCode"], "holdout_failed", "{res}");
+    assert!(res["trial"]["verifiedTrialReceipt"].is_null());
+    assert_eq!(res["trial"]["usage"]["modelCalls"], 1);
+    assert!(
+        !fs::read_to_string(&prompt)
+            .unwrap()
+            .contains("hidden-sentinel")
+    );
+    respond(json!({"steps":[extract]}));
+    let (st, draft) = h.req(Method::POST, &path, Some(request.clone())).await;
     assert_eq!(st, StatusCode::ACCEPTED, "{draft}");
     assert_eq!(draft["trial"]["status"], "passed", "{draft}");
     assert_eq!(
@@ -12362,7 +12413,7 @@ cat '{}'
         draft["trial"]["verifiedTrialReceipt"]["evidence"]["authorityCeiling"],
         1
     );
-    assert_eq!(calls(), 1);
+    assert_eq!(calls(), 2);
     let sent = fs::read_to_string(&prompt).unwrap();
     assert!(
         sent.contains("{observation} {task}") && !sent.contains("hidden-sentinel"),
@@ -12376,7 +12427,7 @@ cat '{}'
     assert_eq!(fixed["trial"]["attempt"], 2);
     assert_eq!(fixed["trial"]["usage"]["modelCalls"], 1);
     assert_eq!(fixed["trial"]["draftDefinition"]["steps"], json!([extract]));
-    assert_eq!(calls(), 2);
+    assert_eq!(calls(), 3);
     let sent = fs::read_to_string(&prompt).unwrap();
     assert!(
         !sent.contains("hidden-sentinel")
@@ -12388,7 +12439,7 @@ cat '{}'
     already["source"]["steps"] = json!([extract]);
     let (_, done) = h.req(Method::POST, &path, Some(already)).await;
     assert_eq!(done["trial"]["status"], "passed", "{done}");
-    assert_eq!(calls(), 2);
+    assert_eq!(calls(), 3);
     let mut decoy = extract.clone();
     decoy["pointer"] = json!("/first");
     respond(json!({"steps":[decoy]}));
@@ -12396,11 +12447,66 @@ cat '{}'
     assert_eq!(failed["trial"]["reasonCode"], "holdout_failed", "{failed}");
     assert!(failed["trial"]["verifiedTrialReceipt"].is_null());
     assert!(!failed.to_string().contains("hidden-sentinel"));
-    assert_eq!(calls(), 3);
+    assert_eq!(calls(), 4);
     respond(json!({"steps":[bad]}));
     let (_, exhausted) = h.req(Method::POST, &path, Some(request.clone())).await;
     assert_eq!(exhausted["trial"]["status"], "exhausted", "{exhausted}");
-    assert_eq!(calls(), 5);
+    assert_eq!(calls(), 6);
+    let branch = json!({"kind":"decide_rule","stepName":"branch","predicate":{"op":"equals","stateKey":"skip","expected":true},"thenNextIndex":2,"elseNextIndex":1});
+    let turn = json!({"kind":"bot_turn","stepName":"turn","assigneeBotId":bot,"goalPrompt":"Return JSON","inputStateKeys":[],"outputKey":"turnOutput"});
+    let ask =
+        json!({"kind":"ask_owner","stepName":"ask","question":"Approve?","outputKey":"approval"});
+    let mut conditional = request.clone();
+    conditional["lockedSpec"]["allowedToolIds"] =
+        json!(["data.compute", "owner.ask", "model.bot_turn"]);
+    conditional["initialState"]["skip"] = json!(true);
+    conditional["assist"]["hidden"]["initialState"]["skip"] = json!(true);
+    for protected in [&turn, &ask] {
+        conditional["source"]["steps"] = json!([protected, extract]);
+        respond(json!({"steps":[branch,protected,extract]}));
+        let (_, res) = h.req(Method::POST, &path, Some(conditional.clone())).await;
+        assert_eq!(res["trial"]["reasonCode"], "invariant_violation", "{res}");
+        assert!(res["trial"]["verifiedTrialReceipt"].is_null());
+    }
+    conditional["source"]["steps"] = json!([branch, ask, extract]);
+    let (_, res) = h.req(Method::POST, &path, Some(conditional.clone())).await;
+    assert_eq!(res["trial"]["status"], "passed", "{res}");
+    let mut changed = branch.clone();
+    changed["predicate"]["expected"] = json!(false);
+    respond(json!({"steps":[changed,ask,extract]}));
+    let (_, res) = h.req(Method::POST, &path, Some(conditional.clone())).await;
+    assert_eq!(res["trial"]["reasonCode"], "invariant_violation", "{res}");
+    conditional["assist"]["mode"] = json!("repair");
+    conditional["assist"]["hidden"]["initialState"]["skip"] = json!(false);
+    conditional["source"]["steps"] = json!([branch, turn, extract]);
+    respond(json!({"ok":true}));
+    let (_, res) = h.req(Method::POST, &path, Some(conditional)).await;
+    let receipt = &res["trial"]["verifiedTrialReceipt"];
+    assert_eq!(res["trial"]["status"], "passed", "{res}");
+    assert_eq!(res["trial"]["usage"]["modelCalls"], 1);
+    assert_eq!(receipt["evidence"]["taint"], 1);
+    assert_eq!(receipt["evidence"]["authorityCeiling"], 1);
+    assert_eq!(receipt["verdict"], "passed_with_simulation");
+    let mut ranges = repair.clone();
+    ranges["initialState"] = json!({"doc":{"n":1,"rows":[1]}});
+    ranges["assist"]["hidden"] = json!({
+        "initialState":{"doc":{"n":2.5,"rows":[1,2]}},
+        "expected":{"number":{"min":2,"max":3},"count":{"min":2,"max":2}}
+    });
+    ranges["lockedSpec"]["acceptance"] = json!([
+        {"id":"number","kind":"state_number_range","stateKey":"n","min":1,"max":1},
+        {"id":"count","kind":"state_row_count","stateKey":"rows","min":1,"max":1}
+    ]);
+    ranges["source"]["steps"] = json!([
+        {"kind":"extract","stepName":"number","sourceStateKey":"doc","pointer":"/n","valueType":"number","outputKey":"n"},
+        {"kind":"extract","stepName":"count","sourceStateKey":"doc","pointer":"/rows","valueType":"array","outputKey":"rows"}
+    ]);
+    let (_, res) = h.req(Method::POST, &path, Some(ranges.clone())).await;
+    assert_eq!(res["trial"]["status"], "passed", "{res}");
+    assert_eq!(res["trial"]["usage"]["modelCalls"], 0);
+    ranges["assist"]["hidden"]["expected"]["count"]["min"] = json!(1.5);
+    let (st, res) = h.req(Method::POST, &path, Some(ranges)).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
     let mut locked = repair.clone();
     let check =
         json!({"kind":"check","stepName":"check","predicate":{"op":"exists","stateKey":"doc"}});

@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use af_desk_db::bot_workflows::{valid_id, valid_trigger, validate_skill_ids, validate_steps};
 use af_desk_db::workflow_trials::{
-    ASSIST_CALL_LIMIT, ASSIST_WALL_TIMEOUT_MS, AdoptTrialInput, CreateTrialInput,
-    RecordTrialExecutionInput, compute_canonical_sha256,
+    AdoptTrialInput, CreateTrialInput, RecordTrialExecutionInput, compute_canonical_sha256,
+    trial_wall_cap,
 };
 use af_desk_db::{DbError, DeskDb};
 use bytes::Bytes;
@@ -270,7 +270,7 @@ async fn spawn_and_await_trial_execution(
                     history: Vec::new(),
                     attempt: 1,
                     steps: input.definition["steps"].clone(),
-                    output: run_trial(input, &caller),
+                    output: run_trial(input, &caller, None),
                 },
             }
         })
@@ -463,7 +463,7 @@ async fn handle_create_trial(
     requested_project: Option<String>,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
-    let assisted = body.get("assist").is_some();
+    let assisted = body.get("assist").is_some_and(|v| !v.is_null());
     if assisted && !assist::enabled() {
         return unavailable_response(
             Capability::BotsWorkflowTrialRepair,
@@ -522,14 +522,23 @@ async fn handle_create_trial(
     };
 
     let request = if assisted {
-        let Some(request) = assist::Request::parse(&body, &initial_state) else {
-            return ctx.err(
-                StatusCode::BAD_REQUEST,
-                "invalid_workflow_trial",
-                "Require intent, locked acceptance and distinct hidden input",
-            );
-        };
-        Some(request)
+        match assist::Request::parse(&body, &initial_state) {
+            Ok(req) => Some(req),
+            Err(assist::Invalid::Expectation) => {
+                return ctx.err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invariant_violation",
+                    "Require valid, distinct hidden expectations keyed by acceptance id",
+                );
+            }
+            Err(assist::Invalid::Request) => {
+                return ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_workflow_trial",
+                    "Require intent, locked acceptance and distinct hidden input",
+                );
+            }
+        }
     } else {
         None
     };
@@ -753,9 +762,11 @@ async fn handle_create_trial(
         );
     }
     let drafting = request.as_ref().is_some_and(assist::Request::is_draft);
-    if !(drafting && steps.is_empty() && stored_steps.is_none())
-        && let Err(e) = validate_steps(&steps)
-    {
+    let allow_empty_draft = drafting && steps.is_empty() && stored_steps.is_none();
+    let wall_cap = request
+        .as_ref()
+        .map_or_else(|| trial_wall_cap(&steps), assist::Request::wall_cap);
+    if !allow_empty_draft && let Err(e) = validate_steps(&steps) {
         return db_error_response(e, &ctx.as_batch1());
     }
 
@@ -766,9 +777,8 @@ async fn handle_create_trial(
             effective_project.as_deref(),
             Some(saved),
         );
-        if assisted {
-            base["limits"]["wallMs"] = json!(ASSIST_WALL_TIMEOUT_MS);
-            base["limits"]["maxModelCalls"] = json!(ASSIST_CALL_LIMIT);
+        if let Some(req) = &request {
+            req.set_base_limits(&mut base);
         }
         base
     });
@@ -792,7 +802,8 @@ async fn handle_create_trial(
         effective_project.as_deref(),
         stored_steps.as_deref(),
         &base_refs,
-        assisted,
+        wall_cap,
+        allow_empty_draft,
     ) {
         Ok(sha) => sha,
         Err(v) => {
@@ -834,9 +845,7 @@ async fn handle_create_trial(
         bases: base_refs.into_iter().cloned().collect(),
     });
     let wall_ms = if assisted {
-        locked_spec["limits"]["wallMs"]
-            .as_i64()
-            .unwrap_or(ASSIST_WALL_TIMEOUT_MS)
+        locked_spec["limits"]["wallMs"].as_i64().unwrap_or(wall_cap)
     } else {
         locked_spec_wall_ms(&locked_spec, &steps)
     };

@@ -86,7 +86,11 @@ fn model_failure_status(code: &str) -> &'static str {
     }
 }
 
-pub fn run_trial(input: TrialRunInput, model: &impl TrialModel) -> TrialRunOutput {
+pub fn run_trial(
+    input: TrialRunInput,
+    model: &impl TrialModel,
+    outer_deadline: Option<Instant>,
+) -> TrialRunOutput {
     let started_at = unix_ms();
     let timer = Instant::now();
 
@@ -97,7 +101,8 @@ pub fn run_trial(input: TrialRunInput, model: &impl TrialModel) -> TrialRunOutpu
         .cloned()
         .unwrap_or_default();
     let wall_ms = locked_spec_wall_ms(&input.locked_spec, &steps);
-    let deadline = timer + Duration::from_millis(wall_ms as u64);
+    let local_deadline = timer + Duration::from_millis(wall_ms as u64);
+    let deadline = outer_deadline.map_or(local_deadline, |end| end.min(local_deadline));
     let has_model = workflow_has_model(&steps);
     let mut model_steps = 0;
     let mut ceiling = if input.definition["trigger"]["type"] == "manual" {

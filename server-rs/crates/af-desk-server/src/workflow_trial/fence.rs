@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use af_desk_db::bot_workflows::{MAX_WORKFLOW_STEPS, workflow_has_model};
 use af_desk_db::workflow_trials::{
-    ASSIST_WALL_TIMEOUT_MS, MODEL_CALL_LIMIT, compute_canonical_sha256, trial_wall_cap,
+    MODEL_CALL_LIMIT, MODEL_WALL_TIMEOUT_MS, compute_canonical_sha256, trial_wall_cap,
 };
 use serde_json::{Map, Value, from_value, json};
 
@@ -97,7 +97,7 @@ impl FenceViolation {
     }
 }
 
-fn skip_rules(steps: &[Value], pos: usize) -> impl Iterator<Item = (usize, &Value)> {
+pub(super) fn skip_rules(steps: &[Value], pos: usize) -> impl Iterator<Item = (usize, &Value)> {
     steps.iter().enumerate().take(pos).filter(move |(_, step)| {
         step["kind"] == "decide_rule"
             && ["thenNextIndex", "elseNextIndex"].iter().any(|key| {
@@ -541,7 +541,7 @@ fn check_against_base_locked_spec(
     preserve: &BTreeSet<String>,
     cur_protected: &[Protection<'_>],
     cur_acceptance: &[Value],
-    assisted: bool,
+    wall_cap: i64,
 ) -> Result<(), FenceViolation> {
     let base_obj = base
         .as_object()
@@ -553,14 +553,7 @@ fn check_against_base_locked_spec(
         return Err(FenceViolation::invariant("Unknown baseLockedSpec field"));
     }
     validate_scope_object(base_obj, None)?;
-    validate_limits_object(
-        base_obj,
-        if assisted {
-            ASSIST_WALL_TIMEOUT_MS
-        } else {
-            af_desk_db::workflow_trials::MODEL_WALL_TIMEOUT_MS
-        },
-    )?;
+    validate_limits_object(base_obj, wall_cap.max(MODEL_WALL_TIMEOUT_MS))?;
     let base_allowed = require_string_array(base_obj, "allowedToolIds", false)?.unwrap_or_default();
     if base_obj.contains_key("allowedToolIds") && !allowed_tools.is_subset(&base_allowed) {
         return Err(FenceViolation::invariant(
@@ -674,7 +667,8 @@ pub fn validate_locked_spec_and_steps(
     expected_project_id: Option<&str>,
     stored_steps: Option<&[Value]>,
     base_locked_specs: &[&Value],
-    assisted: bool,
+    wall_cap: i64,
+    allow_empty_draft: bool,
 ) -> Result<String, FenceViolation> {
     let obj = locked_spec
         .as_object()
@@ -700,14 +694,7 @@ pub fn validate_locked_spec_and_steps(
         }
     }
     validate_scope_object(obj, expected_project_id)?;
-    let _ = validate_limits_object(
-        obj,
-        if assisted {
-            ASSIST_WALL_TIMEOUT_MS
-        } else {
-            trial_wall_cap(steps)
-        },
-    )?;
+    validate_limits_object(obj, wall_cap)?;
 
     let computed_sha = compute_canonical_sha256(locked_spec);
     if let Some(claimed) = claimed_locked_sha256
@@ -758,7 +745,7 @@ pub fn validate_locked_spec_and_steps(
             &preserve,
             &parsed_protected,
             &acceptance_arr,
-            assisted,
+            wall_cap,
         )?;
     }
 
@@ -861,7 +848,10 @@ pub fn validate_locked_spec_and_steps(
         ));
     }
 
-    for target in must_reach.iter().filter(|_| !assisted || !steps.is_empty()) {
+    for target in must_reach
+        .iter()
+        .filter(|_| !allow_empty_draft || !steps.is_empty())
+    {
         if !reached.matches(target) {
             return Err(FenceViolation::invariant(format!(
                 "mustReach target '{target}' is absent from steps"

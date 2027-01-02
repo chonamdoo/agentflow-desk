@@ -1,12 +1,15 @@
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use af_desk_db::bot_workflows::{compute_behavior_sha256, validate_steps};
-use af_desk_db::workflow_trials::{ASSIST_WALL_TIMEOUT_MS, TrialAttemptSummary};
+use af_desk_db::workflow_trials::{ASSIST_CALL_LIMIT, ASSIST_WALL_TIMEOUT_MS, TrialAttemptSummary};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::effects::TrialOverlayFs;
-use super::fence::{check_acceptance_vacuous, skips_check, validate_locked_spec_and_steps};
+use super::fence::{
+    check_acceptance_vacuous, skip_rules, skips_check, validate_locked_spec_and_steps,
+};
 use super::{
     ResultSet, TrialModel, TrialRunInput, TrialRunOutput, model_failure_status, run_trial, unix_ms,
 };
@@ -29,6 +32,10 @@ struct Hidden {
     initial_state: Map<String, Value>,
     #[serde(default)]
     stubs: Map<String, Value>,
+    #[serde(default)]
+    expected: Map<String, Value>,
+    #[serde(skip)]
+    acceptance: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -45,30 +52,113 @@ struct Proposal {
     steps: Vec<Value>,
 }
 
+pub(crate) enum Invalid {
+    Request,
+    Expectation,
+}
+
+#[derive(PartialEq)]
+enum Expectation<'a> {
+    Equal(&'a Value),
+    Range(f64, f64),
+    Rows(u64, u64),
+}
+
+fn expectation(cond: &Value) -> Option<Expectation<'_>> {
+    match cond["kind"].as_str()? {
+        "state_equals" => Some(Expectation::Equal(cond.get("expected")?)),
+        "state_number_range" => {
+            let min = cond.get("min").map_or(Some(f64::MIN), Value::as_f64)?;
+            let max = cond.get("max").map_or(Some(f64::MAX), Value::as_f64)?;
+            (min <= max).then_some(Expectation::Range(min, max))
+        }
+        "state_row_count" => {
+            let min = cond.get("min").map_or(Some(0), Value::as_u64)?;
+            let max = cond.get("max").map_or(Some(u64::MAX), Value::as_u64)?;
+            (min <= max).then_some(Expectation::Rows(min, max))
+        }
+        _ => None,
+    }
+}
+
+fn hidden_acceptance(public: &[Value], mut overrides: Map<String, Value>) -> Option<Vec<Value>> {
+    let mut ids = BTreeSet::new();
+    let mut changed = false;
+    let mut comparisons = false;
+    let mut hidden = public.to_vec();
+    for (cond, target) in public.iter().zip(&mut hidden) {
+        let id = cond.get("id").and_then(Value::as_str);
+        if let Some(key) = id
+            && !ids.insert(key)
+        {
+            return None;
+        }
+        let fields: &[&str] = match cond["kind"].as_str()? {
+            "state_equals" => &["expected"],
+            "state_number_range" | "state_row_count" => &["min", "max"],
+            _ => continue,
+        };
+        comparisons = true;
+        let id = id.filter(|k| !k.trim().is_empty())?;
+        let original = expectation(cond)?;
+        if let Some(patch) = overrides.remove(id) {
+            let patch = patch.as_object()?;
+            if patch.is_empty() || patch.keys().any(|k| !fields.contains(&k.as_str())) {
+                return None;
+            }
+            target.as_object_mut()?.extend(patch.clone());
+            changed |= expectation(target)? != original;
+        }
+    }
+    (overrides.is_empty() && (!comparisons || changed)).then_some(hidden)
+}
+
 impl Request {
     pub fn is_draft(&self) -> bool {
         self.mode == Mode::Draft
     }
 
-    pub fn parse(body: &Value, visible: &Map<String, Value>) -> Option<Self> {
-        let req: Self = serde_json::from_value(body["assist"].clone()).ok()?;
-        let spec = &body["lockedSpec"];
-        let acceptance = spec["acceptance"].as_array()?;
+    pub fn wall_cap(&self) -> i64 {
+        ASSIST_WALL_TIMEOUT_MS
+    }
+
+    pub fn set_base_limits(&self, base: &mut Value) {
+        base["limits"]["wallMs"] = json!(self.wall_cap());
+        base["limits"]["maxModelCalls"] = json!(ASSIST_CALL_LIMIT);
+    }
+
+    pub fn parse(body: &Value, visible: &Map<String, Value>) -> Result<Self, Invalid> {
+        if body["assist"]["hidden"]
+            .get("expected")
+            .is_some_and(|v| !v.is_object())
+        {
+            return Err(Invalid::Expectation);
+        }
+        let mut req: Self =
+            serde_json::from_value(body["assist"].clone()).map_err(|_| Invalid::Request)?;
+        let acceptance = body["lockedSpec"]["acceptance"]
+            .as_array()
+            .ok_or(Invalid::Request)?;
         if req.intent.trim().is_empty()
             || req.intent.len() > 8192
             || req.hidden.initial_state.contains_key("botRunId")
             || req.hidden.initial_state == *visible
             || body.get("runImmediately").is_some_and(|v| v != true)
             || acceptance.is_empty()
-            || check_acceptance_vacuous(
-                acceptance,
-                &req.hidden.initial_state,
-                &TrialOverlayFs::new(None, Vec::new()),
-            )
         {
-            return None;
+            return Err(Invalid::Request);
         }
-        Some(req)
+        req.hidden.acceptance =
+            hidden_acceptance(acceptance, std::mem::take(&mut req.hidden.expected))
+                .ok_or(Invalid::Expectation)?;
+        if check_acceptance_vacuous(
+            &req.hidden.acceptance,
+            &req.hidden.initial_state,
+            &TrialOverlayFs::new(None, Vec::new()),
+        ) {
+            return Err(Invalid::Expectation);
+        }
+        Ok(req)
     }
 
     fn propose(
@@ -135,13 +225,22 @@ fn validate_candidate(
     seed: &[Value],
 ) -> Result<(), &'static str> {
     validate_steps(steps).map_err(|_| "invariant_violation")?;
-    let fixed = |v: &&Value| {
+    let fixed = |(_, v): &(usize, &Value)| {
         matches!(
             v["kind"].as_str(),
             Some("bot_turn" | "ai" | "delegate_af" | "code" | "review" | "ask_owner" | "check")
         )
     };
-    if !seed.iter().filter(fixed).eq(steps.iter().filter(fixed))
+    let mut original = seed.iter().enumerate().filter(fixed);
+    for (pos, step) in steps.iter().enumerate().filter(fixed) {
+        let Some((old_pos, old_step)) = original.next() else {
+            return Err("invariant_violation");
+        };
+        if old_step != step || !skip_rules(seed, old_pos).eq(skip_rules(steps, pos)) {
+            return Err("invariant_violation");
+        }
+    }
+    if original.next().is_some()
         || skips_check(steps)
         || steps.iter().any(|step| match step["kind"].as_str() {
             Some("file") => {
@@ -168,7 +267,8 @@ fn validate_candidate(
         plan.project.as_deref(),
         plan.stored.as_deref(),
         &plan.bases.iter().collect::<Vec<_>>(),
-        true,
+        plan.request.wall_cap(),
+        false,
     )
     .map_err(|_| "invariant_violation")?;
     Ok(())
@@ -245,7 +345,7 @@ pub(crate) fn execute(
             }
         }
         model.context(attempt, "visible");
-        let mut out = run_trial(input.clone(), model);
+        let mut out = run_trial(input.clone(), model, Some(deadline));
         if let Some(obs) = &mut out.observation_json {
             obs["attempt"] = json!(attempt);
         }
@@ -254,7 +354,8 @@ pub(crate) fn execute(
             let mut hidden = input.clone();
             hidden.initial_state = plan.request.hidden.initial_state.clone();
             hidden.stubs = plan.request.hidden.stubs.clone();
-            let verified = run_trial(hidden, model);
+            hidden.locked_spec["acceptance"] = Value::Array(plan.request.hidden.acceptance.clone());
+            let verified = run_trial(hidden, model, Some(deadline));
             history.push(summary(attempt, "hidden", &steps, &verified));
             if verified.final_status != "passed" || verified.behavior_sha256 != out.behavior_sha256
             {
@@ -264,6 +365,7 @@ pub(crate) fn execute(
                     Some(
                         code @ ("trial_timeout"
                         | "workflow_model_limit"
+                        | "workflow_bot_unavailable"
                         | "workflow_policy_changed"
                         | "estop_active"
                         | "scope_paused"
@@ -273,6 +375,24 @@ pub(crate) fn execute(
                     ) => code.into(),
                     _ => "holdout_failed".into(),
                 });
+            } else {
+                let a = &mut out.evidence_counts;
+                let b = &verified.evidence_counts;
+                a["taint"] = json!(
+                    a["taint"]
+                        .as_i64()
+                        .unwrap_or(1)
+                        .max(b["taint"].as_i64().unwrap_or(1))
+                );
+                a["authorityCeiling"] = json!(
+                    a["authorityCeiling"]
+                        .as_i64()
+                        .unwrap_or(0)
+                        .min(b["authorityCeiling"].as_i64().unwrap_or(0))
+                );
+                if verified.receipt_verdict.as_deref() == Some("passed_with_simulation") {
+                    out.receipt_verdict = verified.receipt_verdict;
+                }
             }
             break out;
         }
