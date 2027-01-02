@@ -8,9 +8,11 @@ import android.view.inspector.WindowInspector
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.CompositionLocalProvider
@@ -21,9 +23,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalCursorBlinkEnabled
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToNodeAction
@@ -37,17 +43,24 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.R
 import com.agentflow.mobile.SoftwareAndroidKeyStore
+import com.agentflow.mobile.core.agui.AgUiConnectionStatus
+import com.agentflow.mobile.core.agui.AgUiStreamState
 import com.agentflow.mobile.core.designsystem.components.WorkingCopy
 import com.agentflow.mobile.core.designsystem.components.nara.TurnJumpRailDefaults
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AccountFailoverUiState
 import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotCharacterState
+import com.agentflow.mobile.core.model.BotControlPolicy
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.ChatModelDroppedRegistry
@@ -89,6 +102,7 @@ import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.dto.CapabilitiesSnapshotDto
 import com.agentflow.mobile.core.network.dto.CapabilityEntryDto
 import com.agentflow.mobile.core.network.dto.ChatModelsResponseDto
+import com.agentflow.mobile.core.network.dto.PatchBotRequestDto
 import com.agentflow.mobile.core.network.dto.SessionScheduleActionRequestDto
 import com.agentflow.mobile.core.network.dto.SessionSchedulesResponseDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
@@ -98,6 +112,7 @@ import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
 import com.agentflow.mobile.core.network.storage.EncryptedHostProfileStore
 import com.agentflow.mobile.core.network.storage.KeystoreTokenCipher
 import com.agentflow.mobile.core.network.vpn.AndroidVpnTransportMonitor
+import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.data.mapper.SessionOverviewMapper
 import com.agentflow.mobile.data.repository.DeskRealtimeRepositoryImpl
 import com.agentflow.mobile.data.repository.DeskSnapshotRepositoryImpl
@@ -105,6 +120,9 @@ import com.agentflow.mobile.data.repository.HostConnectionRepositoryImpl
 import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
 import com.agentflow.mobile.data.repository.SessionOverviewRepositoryImpl
 import com.agentflow.mobile.data.repository.WorkspaceRepository
+import com.agentflow.mobile.domain.mvi.BotChatComposerState
+import com.agentflow.mobile.domain.mvi.BotLiveUiState
+import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.domain.repository.BiometricKeyProvider
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
@@ -120,6 +138,7 @@ import com.agentflow.mobile.personal.CalendarBusyReadResult
 import com.agentflow.mobile.personal.DeviceCalendarBusyProvider
 import com.agentflow.mobile.personal.DeviceSelectedContactReader
 import com.agentflow.mobile.personal.SelectedContactReadResult
+import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.prefs.DevicePrefsState
 import com.agentflow.mobile.ui.components.AndroidSpeechBackend
@@ -129,6 +148,7 @@ import com.agentflow.mobile.ui.components.FavoriteModelsSource
 import com.agentflow.mobile.ui.components.HostResourcesSheetBody
 import com.agentflow.mobile.ui.components.HostResourcesUiState
 import com.agentflow.mobile.ui.components.LocalFavoriteModels
+import com.agentflow.mobile.ui.components.NaraResponsiveNavPane
 import com.agentflow.mobile.ui.components.SessionOverviewBindings
 import com.agentflow.mobile.ui.components.SessionSchedulesSheet
 import com.agentflow.mobile.ui.components.speechServiceStatusRes
@@ -138,6 +158,7 @@ import com.agentflow.mobile.ui.screens.AccountFailoverSectionPanel
 import com.agentflow.mobile.ui.screens.AccountFields
 import com.agentflow.mobile.ui.screens.AccountManagementEntry
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
+import com.agentflow.mobile.ui.screens.BotThreadScreen
 import com.agentflow.mobile.ui.screens.ImageEnginePickerFields
 import com.agentflow.mobile.ui.screens.NotificationsScreen
 import com.agentflow.mobile.ui.screens.PersonalAssistantScreen
@@ -147,6 +168,7 @@ import com.agentflow.mobile.ui.screens.RegisteredHostsCard
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
 import com.agentflow.mobile.ui.screens.SettingsScreen
 import com.agentflow.mobile.ui.screens.UpdateStatusSection
+import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.ui.screens.roomMemberState
 import com.agentflow.mobile.update.AppReleaseUpdateUiState
 import com.agentflow.mobile.viewmodel.ConnectionViewModel
@@ -168,6 +190,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.collections.immutable.toPersistentList
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
@@ -244,15 +268,15 @@ class AndroidWiringServerTest : WiringServerCase() {
             }
         }
         compose.onNodeWithTag("session-question-option-req-1-q0_o1").performScrollTo().performClick()
-        compose.onNodeWithTag("session-question-submit-req-1").performScrollTo().performClick()
+        compose.onNodeWithTag("session-question-submit-req-1").assertIsDisplayed().performClick()
         await { refusedVm.state.value.questionErrors["req-1"] != null }
         val refusal = refusedVm.state.value.questionErrors.getValue("req-1")
-        compose.onNodeWithText(refusal, substring = true).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(refusal, substring = true).assertIsDisplayed()
         assertTrue(load().messages.single { it.userQuestion != null }.userQuestion!!.isPending)
         assertTrue(!File(root, "replies.log").exists())
 
         compose.runOnIdle { vm = ownerVm }
-        compose.onNodeWithTag("session-question-submit-req-1").performScrollTo().performClick()
+        compose.onNodeWithTag("session-question-submit-req-1").assertIsDisplayed().performClick()
         await { "req-1" in ownerVm.state.value.answeredRequestIds }
         waitForFile("replies.log")
         val delivered = File(root, "replies.log").readLines().single()
@@ -268,6 +292,7 @@ class AndroidWiringServerTest : WiringServerCase() {
     }
 
     @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun onlyTheRespondingBotOfARealRoomCanBeStoppedFromTheScreen() {
         call(
             "PATCH",
@@ -282,30 +307,244 @@ class AndroidWiringServerTest : WiringServerCase() {
             )
         }
         call("POST", "/api/bots/rooms", """{"roomId":"room-1","name":"점검 방","mode":"standup","memberBotIds":["bot-a","bot-b"]}""")
-        val owner = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
-        val staleReadonly = Device(pairedToken(MobileScope.MOBILE_READONLY), MobileScope.MOBILE_STANDARD.wire)
+        sqlite(
+            """
+                INSERT INTO bot_conversations(conversation_id, bot_id, title, created_at, updated_at)
+                  VALUES ('conv-b3-bot-b', 'bot-b', '정리 봇 대화', 1000, 2000);
+                INSERT INTO bot_chat_messages(message_id, conversation_id, bot_id, seq, role, content, created_at)
+                  VALUES
+                    ('m-b3-1', 'conv-b3-bot-b', 'bot-b', 1, 'user', '이번 주 점검 결과 알려 줘', 1001),
+                    ('m-b3-2', 'conv-b3-bot-b', 'bot-b', 2, 'assistant', '점검 항목 2건을 모두 확인했어요.', 1002),
+                    ('m-b3-3', 'conv-b3-bot-b', 'bot-b', 3, 'user', '배포 일정도 정리해 줘', 1003);
+            """.trimIndent(),
+        )
+        val ownerToken = pairedToken(MobileScope.MOBILE_STANDARD)
+        val readonlyToken = pairedToken(MobileScope.MOBILE_READONLY)
+        val owner = Device(ownerToken, MobileScope.MOBILE_STANDARD.wire)
+        val staleReadonly = Device(readonlyToken, MobileScope.MOBILE_STANDARD.wire)
+        val ownerRegistry = ActiveHostRegistry().apply {
+            update(owner.host.baseUrl, ownerToken, owner.host.id, owner.host.pairedAtEpochMs)
+        }
+        val ownerRetrofit = NetworkModule.provideRetrofit(
+            NetworkModule.provideOkHttpClient(DynamicHostInterceptor(ownerRegistry)),
+            json,
+        )
+        val ownerApi = NetworkModule.provideApiService(ownerRetrofit)
+        val ownerWorkspaceRepo = WorkspaceRepository(
+            InMemoryHostRepository(listOf(owner.host), ownerToken),
+            ownerRegistry,
+            NetworkModule.provideWorkspaceApi(ownerRetrofit),
+            SessionExpiry(),
+        ) { error("unused") }
+        val ownerWorkspaceVm = WorkspaceViewModel(ownerWorkspaceRepo, DevicePrefs(RuntimeEnvironment.getApplication()))
+        val readonlyRegistry = ActiveHostRegistry().apply {
+            update(staleReadonly.host.baseUrl, readonlyToken, staleReadonly.host.id, staleReadonly.host.pairedAtEpochMs)
+        }
+        val readonlyApi = NetworkModule.provideApiService(
+            NetworkModule.provideRetrofit(NetworkModule.provideOkHttpClient(DynamicHostInterceptor(readonlyRegistry)), json),
+        )
+        val botMessagesResp = runBlocking { ownerApi.getBotMessages("bot-b") }
+        assertTrue(botMessagesResp.isSuccessful)
+        val botThreadBody = requireNotNull(botMessagesResp.body())
+        val botConvId = requireNotNull(botThreadBody.conversationId)
+        val botChatMessages = botThreadBody.messages
+            .map { DeskMappers.mapBotChatMessage(it, botConvId) }
+            .toPersistentList()
+        assertEquals(3, botChatMessages.size)
         val vm = RoomThreadViewModel(owner.rooms)
+        val evidenceDir = (System.getenv("AF_EVIDENCE_DIR") ?: System.getProperty("af.evidence.dir"))
+            ?.takeIf { it.isNotBlank() }
+            ?.let(::File)
+        var darkThemeMode by mutableStateOf(false)
+        var batch3Surface by mutableStateOf("room")
+        var activeBotForHeader by mutableStateOf<BotSummary?>(null)
+        var botHeaderMessages by mutableStateOf(botChatMessages)
+        var botHeaderScope by mutableStateOf(MobileScope.MOBILE_STANDARD.wire)
+        var botHeaderGrantedScope by mutableStateOf<String?>(MobileScope.MOBILE_STANDARD.wire)
+        var botHeaderConnected by mutableStateOf(true)
+        var botSendAttempts by mutableStateOf(0)
+        val botComposerFlow = MutableStateFlow(BotChatComposerState(input = "오프라인 초안"))
+        var emptyProjectsSnapshot by mutableStateOf<DeskSnapshot?>(null)
+        var emptyGuideOnline by mutableStateOf(true)
+        var emptyGuideScope by mutableStateOf(MobileScope.MOBILE_STANDARD.wire)
+        var navAddProjectClicks by mutableStateOf(0)
+        var openAddProjectPending by mutableStateOf(false)
+        var startWithoutProjectClicks by mutableStateOf(0)
+
+        fun captureBatch3Pair(baseName: String) {
+            val outDir = evidenceDir ?: return
+            outDir.mkdirs()
+            listOf(false to "light", true to "dark").forEach { (dark, suffix) ->
+                compose.runOnIdle { darkThemeMode = dark }
+                compose.waitForIdle()
+                val bitmap = compose.runOnIdle {
+                    val views = WindowInspector.getGlobalWindowViews().filter { it.width > 0 && it.height > 0 }
+                    val rootView = views.first()
+                    val rootLoc = IntArray(2)
+                    rootView.getLocationOnScreen(rootLoc)
+                    Bitmap.createBitmap(rootView.width, rootView.height, Bitmap.Config.ARGB_8888).also { bmp ->
+                        val canvas = Canvas(bmp)
+                        views.forEach { view ->
+                            val loc = IntArray(2)
+                            view.getLocationOnScreen(loc)
+                            canvas.save()
+                            canvas.translate((loc[0] - rootLoc[0]).toFloat(), (loc[1] - rootLoc[1]).toFloat())
+                            view.draw(canvas)
+                            canvas.restore()
+                        }
+                    }
+                }
+                FileOutputStream(File(outDir, "$baseName-$suffix.png")).use { out ->
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+            }
+            compose.runOnIdle { darkThemeMode = false }
+            compose.waitForIdle()
+        }
+
         compose.setContent {
             val state by vm.state.collectAsState()
-            AgentFlowTheme {
-                RoomThreadScreen(
-                    state = state,
-                    installedBots = persistentListOf(),
-                    scope = MobileScope.MOBILE_STANDARD.wire,
-                    estopActive = false,
-                    hostMode = HostMode.NORMAL,
-                    nowMs = System.currentTimeMillis(),
-                    onEditInput = {},
-                    onInsertMention = {},
-                    onSendMessage = {},
-                    onRetryDelivery = {},
-                    onDiscardDelivery = {},
-                    onUpdateRoom = { _, _, _ -> },
-                    onStopRoom = { vm.stopRoom() },
-                    onStopBot = { vm.stopRoom(botId = it) },
-                    onRetry = {},
-                    onBack = {},
-                )
+            AgentFlowTheme(darkTheme = darkThemeMode) {
+                CompositionLocalProvider(LocalCursorBlinkEnabled provides false) {
+                    Surface(
+                        modifier = Modifier.fillMaxSize(),
+                        color = AgentFlowTokens.colors.bg,
+                    ) {
+                        when (batch3Surface) {
+                            "bot" -> {
+                                val managedBot = activeBotForHeader
+                                val streamState = AgUiStreamState(
+                                    connectionStatus = if (botHeaderConnected) {
+                                        AgUiConnectionStatus.LIVE
+                                    } else {
+                                        AgUiConnectionStatus.FAILED
+                                    },
+                                )
+                                BotThreadScreen(
+                                    bot = managedBot,
+                                    live = BotLiveUiState(
+                                        bot = managedBot,
+                                        conversationId = botConvId,
+                                        chatMessages = botHeaderMessages,
+                                        isLiveAttached = botHeaderConnected,
+                                        streamState = streamState,
+                                    ),
+                                    composerStateFlow = botComposerFlow,
+                                    inbox = InboxUiState(),
+                                    nowMs = System.currentTimeMillis(),
+                                    dispatchInbox = {},
+                                    formStates = persistentMapOf(),
+                                    onSubmitForm = { _, _ -> },
+                                    onEditChatInput = { next -> botComposerFlow.value = botComposerFlow.value.copy(input = next) },
+                                    onSendChatMessage = { botSendAttempts += 1 },
+                                    onLoadModels = { Result.success(emptyList()) },
+                                    onSelectModel = {},
+                                    onOpenApproval = {},
+                                    onBack = {},
+                                    scope = botHeaderScope,
+                                    grantedScope = botHeaderGrantedScope,
+                                    estopActive = false,
+                                    hostMode = HostMode.NORMAL,
+                                    onToggleBotPaused = { paused ->
+                                        val targetBot = checkNotNull(managedBot)
+                                        val resp = runBlocking {
+                                            ownerApi.patchBot(
+                                                targetBot.botId,
+                                                PatchBotRequestDto(state = if (paused) "paused" else "active"),
+                                            )
+                                        }
+                                        assertTrue(resp.isSuccessful)
+                                        activeBotForHeader = runBlocking {
+                                            owner.snapshots.fetchSnapshot().getOrThrow().bots.first { it.botId == targetBot.botId }
+                                        }
+                                    },
+                                    onDeleteBot = {
+                                        val targetBot = checkNotNull(managedBot)
+                                        val resp = runBlocking { ownerApi.deleteBot(targetBot.botId) }
+                                        assertTrue(resp.isSuccessful)
+                                        activeBotForHeader = runBlocking {
+                                            owner.snapshots.fetchSnapshot().getOrThrow().bots.firstOrNull { it.botId == targetBot.botId }
+                                        }
+                                    },
+                                )
+                            }
+                            "nav_empty_project" -> {
+                                val snap = emptyProjectsSnapshot
+                                if (snap != null) {
+                                    Column(modifier = Modifier.fillMaxSize()) {
+                                        NaraResponsiveNavPane(
+                                            activeKey = AppDestination.Projects(),
+                                            pendingConfirmCount = 0,
+                                            unreadCount = 0,
+                                            projects = snap.projects,
+                                            projectlessSessions = snap.projectlessSessions,
+                                            onSelectTab = {},
+                                            onOpenDestination = {},
+                                            onOpenSession = { _, _ -> },
+                                            onOpenUsage = {},
+                                            onCloseDrawer = {},
+                                            onAddProject = {
+                                                navAddProjectClicks += 1
+                                                if (MobileScope.isMobileOwner(emptyGuideScope) && emptyGuideOnline) {
+                                                    openAddProjectPending = true
+                                                }
+                                            },
+                                            modifier = Modifier.height(620.dp),
+                                        )
+                                        HorizontalDivider(
+                                            thickness = AgentFlowBorder.hairline,
+                                            color = AgentFlowTokens.colors.line,
+                                        )
+                                        WorkspaceScreen(
+                                            host = owner.host.copy(scope = emptyGuideScope),
+                                            snapshot = snap,
+                                            splitProjects = false,
+                                            selected = null,
+                                            onSelectProject = {},
+                                            online = emptyGuideOnline,
+                                            scope = emptyGuideScope,
+                                            workspace = ownerWorkspaceVm,
+                                            onRefresh = {},
+                                            onSearch = {},
+                                            onRequest = {},
+                                            onSession = { _, _ -> },
+                                            onEvidence = {},
+                                            onModels = { Result.success(emptyList()) },
+                                            onBack = {},
+                                            onOpenDrawer = {},
+                                            onAllWork = {},
+                                            lastReadEpochMs = 0L,
+                                            openAddProjectPending = openAddProjectPending,
+                                            onConsumeOpenAddProject = { openAddProjectPending = false },
+                                            onStartWithoutProject = { startWithoutProjectClicks += 1 },
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                }
+                            }
+                            else -> {
+                                RoomThreadScreen(
+                                    state = state,
+                                    installedBots = persistentListOf(),
+                                    scope = MobileScope.MOBILE_STANDARD.wire,
+                                    estopActive = false,
+                                    hostMode = HostMode.NORMAL,
+                                    nowMs = System.currentTimeMillis(),
+                                    onEditInput = {},
+                                    onInsertMention = {},
+                                    onSendMessage = {},
+                                    onRetryDelivery = {},
+                                    onDiscardDelivery = {},
+                                    onUpdateRoom = { _, _, _ -> },
+                                    onStopRoom = { vm.stopRoom() },
+                                    onStopBot = { vm.stopRoom(botId = it) },
+                                    onRetry = {},
+                                    onBack = {},
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
         compose.runOnIdle { vm.openRoom("room-1") }
@@ -327,6 +566,355 @@ class AndroidWiringServerTest : WiringServerCase() {
         assertTrue(runBlocking { owner.rooms.getRoom("room-1").getOrThrow() }.isHalted)
         compose.waitForIdle()
         compose.onAllNodesWithText("이 봇 멈추기").assertCountEquals(0)
+
+        assertTrue(
+            BotControlPolicy.canToggleBotState(
+                scope = MobileScope.MOBILE_STANDARD.wire,
+                estopActive = false,
+                hostMode = HostMode.NORMAL,
+                currentlyPaused = false,
+            ),
+        )
+        assertFalse(
+            BotControlPolicy.canToggleBotState(
+                scope = MobileScope.MOBILE_READONLY.wire,
+                estopActive = false,
+                hostMode = HostMode.NORMAL,
+                currentlyPaused = false,
+            ),
+        )
+        assertTrue(
+            BotControlPolicy.canDeleteBot(
+                scope = MobileScope.MOBILE_STANDARD.wire,
+                estopActive = false,
+                hostMode = HostMode.NORMAL,
+            ),
+        )
+        assertFalse(
+            BotControlPolicy.canDeleteBot(
+                scope = MobileScope.MOBILE_READONLY.wire,
+                estopActive = false,
+                hostMode = HostMode.NORMAL,
+            ),
+        )
+        val readonlyBotPatch = runBlocking {
+            readonlyApi.patchBot("bot-b", PatchBotRequestDto(state = "paused"))
+        }
+        assertFalse(readonlyBotPatch.isSuccessful)
+        val liveEmptySnapshot = runBlocking { owner.snapshots.fetchSnapshot().getOrThrow() }
+        assertTrue(liveEmptySnapshot.projects.isEmpty())
+        val initialBotB = liveEmptySnapshot.bots.first { it.botId == "bot-b" }
+        assertFalse(initialBotB.isPaused)
+
+        compose.runOnIdle {
+            activeBotForHeader = initialBotB
+            botHeaderScope = MobileScope.MOBILE_STANDARD.wire
+            botHeaderGrantedScope = MobileScope.MOBILE_STANDARD.wire
+            botHeaderConnected = true
+            batch3Surface = "bot"
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("bot-search-open-btn").assertIsDisplayed()
+        compose.onNodeWithTag("bot-header-more-btn").assertIsDisplayed()
+        compose.onAllNodesWithText("봇 삭제").assertCountEquals(0)
+        compose.onAllNodesWithText("전체 봇 정지").assertCountEquals(0)
+        compose.onAllNodesWithText("전체 봇 멈춤").assertCountEquals(0)
+        captureBatch3Pair("batch3-bot-header-normal")
+        val normalBodyTop = compose.onNodeWithTag("bot-thread-body").fetchSemanticsNode().boundsInRoot.top
+        val normalTitleTop = compose.onNodeWithText("정리 봇").fetchSemanticsNode().boundsInRoot.top
+
+        compose.onNode(
+            SemanticsMatcher("answer menu opener") { node ->
+                val action = node.config.getOrNull(SemanticsActions.OnLongClick)
+                action?.label == "답변 메뉴 열기"
+            },
+        ).performSemanticsAction(SemanticsActions.OnLongClick)
+        compose.waitForIdle()
+        compose.onNodeWithTag("answer-context-menu").assertIsDisplayed()
+        compose.onAllNodesWithText("답변 메뉴").assertCountEquals(0)
+        compose.onNodeWithTag("answer-menu-item-msg-copy").assertIsDisplayed().performClick()
+        compose.waitForIdle()
+        compose.onAllNodesWithTag("answer-context-menu").assertCountEquals(0)
+
+        compose.onNodeWithTag("bot-search-open-btn").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("bot-search-bar").assertIsDisplayed()
+        compose.onNodeWithTag("bot-search-input").assertIsFocused()
+        val searchBodyTop = compose.onNodeWithTag("bot-thread-body").fetchSemanticsNode().boundsInRoot.top
+        val searchTitleTop = compose.onNodeWithText("정리 봇").fetchSemanticsNode().boundsInRoot.top
+        assertTrue(
+            "Expected body shift <= 1px, normal=$normalBodyTop search=$searchBodyTop",
+            kotlin.math.abs(searchBodyTop - normalBodyTop) <= 1f,
+        )
+        assertTrue(
+            "Expected title shift <= 1px, normal=$normalTitleTop search=$searchTitleTop",
+            kotlin.math.abs(searchTitleTop - normalTitleTop) <= 1f,
+        )
+        compose.onNodeWithTag("bot-search-prev").assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithTag("bot-search-next").assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithTag("bot-search-input").performTextReplacement("없는내용")
+        compose.onNodeWithText("0건").assertIsDisplayed()
+        compose.onNodeWithTag("bot-search-prev").assertIsNotEnabled()
+        compose.onNodeWithTag("bot-search-next").assertIsNotEnabled()
+        compose.onNodeWithTag("bot-search-input").performTextReplacement("점검")
+        compose.onNodeWithText("2건").assertIsDisplayed()
+        compose.onNodeWithTag("bot-search-prev").assertIsEnabled()
+        compose.onNodeWithTag("bot-search-next").assertIsEnabled()
+        compose.onNodeWithTag("bot-search-next").performClick()
+        compose.onNodeWithText("1 / 2").assertIsDisplayed()
+        captureBatch3Pair("batch3-bot-header-search")
+        compose.onNodeWithTag("bot-search-next").performClick()
+        compose.onNodeWithText("2 / 2").assertIsDisplayed()
+        compose.onNodeWithTag("bot-search-prev").performClick()
+        compose.onNodeWithText("1 / 2").assertIsDisplayed()
+        compose.onNodeWithTag("bot-search-close").performClick()
+        compose.waitForIdle()
+        compose.onAllNodesWithTag("bot-search-bar").assertCountEquals(0)
+        compose.onNodeWithTag("bot-search-open-btn").assertIsFocused()
+        val closedBodyTop = compose.onNodeWithTag("bot-thread-body").fetchSemanticsNode().boundsInRoot.top
+        assertTrue(
+            "Expected closed body shift <= 1px, normal=$normalBodyTop closed=$closedBodyTop",
+            kotlin.math.abs(closedBodyTop - normalBodyTop) <= 1f,
+        )
+        assertEquals("오프라인 초안", botComposerFlow.value.input)
+
+        val bulkInserts = (4..40).joinToString(",") { seq ->
+            "('m-b3-$seq','conv-b3-bot-b','bot-b',$seq,'user','진행 보고 $seq',${1000 + seq})"
+        }
+        sqlite(
+            "INSERT INTO bot_chat_messages(message_id, conversation_id, bot_id, seq, role, content, created_at) VALUES $bulkInserts;",
+        )
+        val longThreadResp = runBlocking { ownerApi.getBotMessages("bot-b") }
+        assertTrue(longThreadResp.isSuccessful)
+        val longMessages = requireNotNull(longThreadResp.body()).messages
+            .map { DeskMappers.mapBotChatMessage(it, botConvId) }
+            .toPersistentList()
+        assertEquals(40, longMessages.size)
+        compose.runOnIdle { botHeaderMessages = longMessages }
+        compose.waitForIdle()
+        compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("진행 보고 40"))
+        compose.waitForIdle()
+        compose.onNodeWithText("진행 보고 40").assertIsDisplayed()
+        compose.onNodeWithTag("bot-search-open-btn").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("bot-search-input").assertIsFocused()
+        compose.onNodeWithTag("bot-search-input").performTextReplacement("점검")
+        compose.waitForIdle()
+        compose.onNodeWithText("2건").assertIsDisplayed()
+        compose.onAllNodesWithText("진행 보고 40").assertCountEquals(0)
+        compose.onNodeWithTag("bot-search-close").performClick()
+        compose.waitForIdle()
+        compose.onAllNodesWithTag("bot-search-bar").assertCountEquals(0)
+        compose.onNodeWithTag("bot-search-open-btn").assertIsFocused()
+        compose.onNodeWithText("진행 보고 40").assertIsDisplayed()
+
+        compose.onNodeWithTag("bot-search-open-btn").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("bot-search-input").assertIsFocused()
+        compose.onNodeWithTag("bot-search-input").performTextReplacement("점검")
+        compose.waitForIdle()
+        compose.onNodeWithTag("bot-search-next").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("1 / 2").assertIsDisplayed()
+        compose.onNodeWithTag("bot-search-close").performClick()
+        compose.waitForIdle()
+        compose.onAllNodesWithTag("bot-search-bar").assertCountEquals(0)
+        compose.onNodeWithTag("bot-search-open-btn").assertIsFocused()
+        compose.onNodeWithText("이번 주 점검 결과 알려 줘").assertIsDisplayed()
+        compose.onAllNodesWithText("진행 보고 40").assertCountEquals(0)
+
+        compose.onNodeWithTag("bot-search-open-btn").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("bot-search-input").assertIsFocused()
+        compose.onNodeWithTag("bot-search-close").performClick()
+        compose.waitForIdle()
+        compose.onAllNodesWithTag("bot-search-bar").assertCountEquals(0)
+        compose.onNodeWithTag("bot-search-open-btn").assertIsFocused()
+        compose.onNodeWithText("이번 주 점검 결과 알려 줘").assertIsDisplayed()
+        compose.onAllNodesWithText("진행 보고 40").assertCountEquals(0)
+        compose.runOnIdle { botHeaderMessages = botChatMessages }
+        compose.waitForIdle()
+
+        compose.runOnIdle { botHeaderConnected = false }
+        compose.waitForIdle()
+        compose.onNodeWithTag("conversation-disconnected-note").assertIsDisplayed()
+        compose.onNodeWithContentDescription("보내기").assertIsNotEnabled()
+        assertEquals(0, botSendAttempts)
+        assertEquals("오프라인 초안", botComposerFlow.value.input)
+        compose.runOnIdle { botHeaderConnected = true }
+        compose.waitForIdle()
+
+        compose.runOnIdle {
+            botHeaderScope = MobileScope.MOBILE_READONLY.wire
+            botHeaderGrantedScope = MobileScope.MOBILE_STANDARD.wire
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("bot-header-more-btn").performClick()
+        compose.onNodeWithTag("bot-header-more-menu").assertIsDisplayed()
+        compose.onNodeWithTag("bot-menu-settings").assertIsDisplayed().assertIsEnabled()
+        compose.onNodeWithTag("bot-menu-toggle-pause").assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithTag("bot-menu-delete").assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithTag("bot-menu-settings").performClick()
+        compose.onNodeWithTag("bot-settings-sheet").assertIsDisplayed()
+        compose.onNodeWithTag("bot-settings-toggle-pause").performScrollTo().assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithTag("bot-settings-delete").performScrollTo().assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithContentDescription("닫기").performClick()
+        compose.waitForIdle()
+
+        compose.runOnIdle {
+            botHeaderScope = MobileScope.MOBILE_STANDARD.wire
+            botHeaderGrantedScope = null
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("bot-header-more-btn").performClick()
+        compose.onNodeWithTag("bot-header-more-menu").assertIsDisplayed()
+        compose.onNodeWithTag("bot-menu-toggle-pause").assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithTag("bot-menu-delete").assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithTag("bot-menu-settings").performClick()
+        compose.onNodeWithTag("bot-settings-sheet").assertIsDisplayed()
+        compose.onNodeWithTag("bot-settings-toggle-pause").performScrollTo().assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithTag("bot-settings-delete").performScrollTo().assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithContentDescription("닫기").performClick()
+        compose.waitForIdle()
+
+        compose.runOnIdle {
+            botHeaderScope = MobileScope.MOBILE_READONLY.wire
+            botHeaderGrantedScope = MobileScope.MOBILE_READONLY.wire
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("bot-header-more-btn").performClick()
+        compose.onNodeWithTag("bot-header-more-menu").assertIsDisplayed()
+        compose.onNodeWithTag("bot-menu-settings").assertIsDisplayed().assertIsEnabled()
+        compose.onNodeWithTag("bot-menu-toggle-pause").assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithTag("bot-menu-delete").assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithTag("bot-menu-settings").performClick()
+        compose.onNodeWithTag("bot-settings-sheet").assertIsDisplayed()
+        compose.onNodeWithContentDescription("닫기").performClick()
+        compose.waitForIdle()
+
+        compose.runOnIdle {
+            botHeaderScope = MobileScope.MOBILE_STANDARD.wire
+            botHeaderGrantedScope = MobileScope.MOBILE_STANDARD.wire
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("bot-header-more-btn").performClick()
+        compose.onNodeWithTag("bot-header-more-menu").assertIsDisplayed()
+        compose.onNodeWithText("봇 설정").assertIsDisplayed()
+        compose.onNodeWithText("봇 일시 정지").assertIsDisplayed()
+        compose.onNodeWithText("봇 삭제").assertIsDisplayed()
+        captureBatch3Pair("batch3-bot-header-menu")
+        compose.onNodeWithTag("bot-menu-settings").performClick()
+        compose.onNodeWithTag("bot-settings-sheet").assertIsDisplayed()
+        captureBatch3Pair("batch3-bot-settings-sheet")
+        compose.onNodeWithTag("bot-settings-toggle-pause").performScrollTo().assertIsDisplayed().assertIsEnabled().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("이 봇 멈추기").assertIsDisplayed()
+        compose.onNodeWithText("정리 봇에만 적용합니다. 다른 봇과 예약 설정은 그대로 유지됩니다.").assertIsDisplayed()
+        captureBatch3Pair("batch3-bot-pause-confirm")
+        compose.onNodeWithText("취소").performClick()
+        compose.waitForIdle()
+        compose.onAllNodesWithText("이 봇 멈추기").assertCountEquals(0)
+        assertFalse(requireNotNull(activeBotForHeader).isPaused)
+        assertFalse(runBlocking { owner.snapshots.fetchSnapshot().getOrThrow().bots.first { it.botId == "bot-b" }.isPaused })
+
+        compose.onNodeWithTag("bot-header-more-btn").performClick()
+        compose.onNodeWithTag("bot-menu-settings").performClick()
+        compose.onNodeWithTag("bot-settings-sheet").assertIsDisplayed()
+        compose.onNodeWithTag("bot-settings-toggle-pause").performScrollTo().assertIsDisplayed().assertIsEnabled().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("이 봇 멈추기").assertIsDisplayed()
+        compose.onNodeWithText("멈추기").performClick()
+        await { activeBotForHeader?.isPaused == true }
+        assertTrue(runBlocking { owner.snapshots.fetchSnapshot().getOrThrow().bots.first { it.botId == "bot-b" }.isPaused })
+
+        compose.onNodeWithTag("bot-header-more-btn").performClick()
+        compose.onNodeWithTag("bot-menu-settings").performClick()
+        compose.onNodeWithTag("bot-settings-sheet").assertIsDisplayed()
+        compose.onNodeWithText("봇 재개").assertIsDisplayed()
+        compose.onNodeWithTag("bot-settings-toggle-pause").performScrollTo().performClick()
+        await { activeBotForHeader?.isPaused == false }
+        compose.onAllNodesWithText("이 봇 멈추기").assertCountEquals(0)
+        assertFalse(runBlocking { owner.snapshots.fetchSnapshot().getOrThrow().bots.first { it.botId == "bot-b" }.isPaused })
+        val settingsAppCtx = RuntimeEnvironment.getApplication()
+        compose.onNodeWithTag("bot-settings-delete").performScrollTo().assertIsDisplayed().assertIsEnabled().performClick()
+        compose.onNodeWithText(settingsAppCtx.getString(R.string.bot_delete_confirm_title)).assertIsDisplayed()
+        compose.onNodeWithText(settingsAppCtx.getString(R.string.bot_delete_cancel_action)).performClick()
+        compose.waitForIdle()
+
+        compose.onNodeWithTag("bot-header-more-btn").performClick()
+        compose.onNodeWithTag("bot-menu-toggle-pause").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("이 봇 멈추기").assertIsDisplayed()
+        compose.onNodeWithText("취소").performClick()
+        compose.waitForIdle()
+        compose.onAllNodesWithText("이 봇 멈추기").assertCountEquals(0)
+        assertFalse(requireNotNull(activeBotForHeader).isPaused)
+        assertFalse(runBlocking { owner.snapshots.fetchSnapshot().getOrThrow().bots.first { it.botId == "bot-b" }.isPaused })
+
+        compose.onNodeWithTag("bot-header-more-btn").performClick()
+        compose.onNodeWithTag("bot-menu-toggle-pause").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("이 봇 멈추기").assertIsDisplayed()
+        compose.onNodeWithText("멈추기").performClick()
+        await { activeBotForHeader?.isPaused == true }
+        assertTrue(runBlocking { owner.snapshots.fetchSnapshot().getOrThrow().bots.first { it.botId == "bot-b" }.isPaused })
+
+        compose.onNodeWithTag("bot-header-more-btn").performClick()
+        compose.onNodeWithText("봇 재개").assertIsDisplayed()
+        compose.onNodeWithTag("bot-menu-toggle-pause").performClick()
+        await { activeBotForHeader?.isPaused == false }
+        compose.onAllNodesWithText("이 봇 멈추기").assertCountEquals(0)
+        assertFalse(runBlocking { owner.snapshots.fetchSnapshot().getOrThrow().bots.first { it.botId == "bot-b" }.isPaused })
+
+        val appCtx = RuntimeEnvironment.getApplication()
+        val koCtx = appCtx.createConfigurationContext(
+            Configuration(appCtx.resources.configuration).apply { setLocale(Locale.KOREAN) },
+        )
+        assertEquals("봇을 삭제할까요?", koCtx.getString(R.string.bot_delete_confirm_title))
+        assertEquals("삭제", koCtx.getString(R.string.bot_delete_confirm_action))
+        compose.onNodeWithTag("bot-header-more-btn").performClick()
+        compose.onNodeWithTag("bot-menu-delete").performClick()
+        compose.onNodeWithText(appCtx.getString(R.string.bot_delete_confirm_title)).assertIsDisplayed()
+        compose.onNodeWithText(appCtx.getString(R.string.bot_delete_confirm_action)).performClick()
+        await { activeBotForHeader == null }
+        assertTrue(runBlocking { owner.snapshots.fetchSnapshot().getOrThrow().bots.none { it.botId == "bot-b" } })
+
+        compose.runOnIdle {
+            emptyProjectsSnapshot = liveEmptySnapshot
+            emptyGuideOnline = true
+            emptyGuideScope = MobileScope.MOBILE_STANDARD.wire
+            batch3Surface = "nav_empty_project"
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("nav-pane-projects-row").assertIsDisplayed()
+        compose.onNodeWithTag("nav-pane-add-project-btn").assertIsDisplayed()
+        compose.onNodeWithTag("first-project-empty-guide").assertIsDisplayed()
+        compose.onNodeWithText("첫 프로젝트를 추가하세요").assertIsDisplayed()
+        compose.onNodeWithTag("first-project-add-btn").assertIsDisplayed()
+        compose.onNodeWithTag("first-project-new-chat-btn").assertIsDisplayed()
+        captureBatch3Pair("batch3-nav-empty-project")
+
+        compose.onNodeWithTag("first-project-new-chat-btn").performClick()
+        assertEquals(1, startWithoutProjectClicks)
+        compose.onNodeWithTag("nav-pane-add-project-btn").performClick()
+        assertEquals(1, navAddProjectClicks)
+        compose.onNodeWithTag("local-project-path-input").assertIsDisplayed()
+        compose.onNodeWithContentDescription("닫기").performClick()
+        compose.waitForIdle()
+
+        compose.runOnIdle { emptyGuideScope = MobileScope.MOBILE_READONLY.wire }
+        compose.waitForIdle()
+        compose.onNodeWithText("보기만 권한에서는 프로젝트를 추가할 수 없어요.").assertIsDisplayed()
+        compose.onAllNodesWithTag("first-project-add-btn").assertCountEquals(0)
+        compose.onAllNodesWithTag("first-project-new-chat-btn").assertCountEquals(0)
+
+        compose.runOnIdle {
+            emptyGuideScope = MobileScope.MOBILE_STANDARD.wire
+            emptyGuideOnline = false
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("컴퓨터가 연결되면 첫 프로젝트를 추가할 수 있어요.").assertIsDisplayed()
+        compose.onAllNodesWithTag("first-project-add-btn").assertCountEquals(0)
     }
 
     @Test

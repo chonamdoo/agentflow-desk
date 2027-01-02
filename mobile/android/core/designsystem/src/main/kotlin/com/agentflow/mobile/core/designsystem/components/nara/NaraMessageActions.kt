@@ -952,7 +952,7 @@ fun NaraAnswerActionSurface(
     messageId: String,
     groups: List<NaraAnswerMenuGroup>,
     modifier: Modifier = Modifier,
-    menuTitle: String = "답변 메뉴",
+    menuTitle: String? = null,
     selectionActive: Boolean = false,
     onMenuOpened: (() -> Unit)? = null,
     onMenuClosed: (() -> Unit)? = null,
@@ -1084,7 +1084,9 @@ fun NaraAnswerActionSurface(
             DropdownMenu(
                 expanded = true,
                 onDismissRequest = { closeMenu(true) },
+                shape = RoundedCornerShape(AgentFlowRadius.md),
                 containerColor = tokens.sheetBg,
+                border = BorderStroke(AgentFlowBorder.hairline, tokens.line),
                 modifier = Modifier.testTag("answer-context-menu"),
             ) {
                 nonEmptyGroups.forEachIndexed { groupIndex, group ->
@@ -1150,7 +1152,7 @@ fun NaraAnswerActionSurface(
 
 @Composable
 private fun AnswerMenuBottomDialog(
-    title: String,
+    title: String?,
     sheetId: String,
     groups: List<NaraAnswerMenuGroup>,
     onDismiss: () -> Unit,
@@ -1246,32 +1248,34 @@ private fun AnswerMenuBottomDialog(
                                 .background(tokens.line2),
                         )
                     }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = NaraTouchMetrics.touchTarget),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                    ) {
-                        Text(
-                            text = title,
-                            style = MaterialTheme.typography.headlineSmall,
-                            color = tokens.fg,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                    if (!title.isNullOrBlank()) {
+                        Row(
                             modifier = Modifier
-                                .weight(1f)
-                                .semantics { heading() },
-                        )
-                        IconButton(
-                            onClick = dismissAction,
-                            modifier = Modifier.size(NaraTouchMetrics.touchTarget),
+                                .fillMaxWidth()
+                                .heightIn(min = NaraTouchMetrics.touchTarget),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                         ) {
-                            Icon(
-                                imageVector = DsIcons.Close,
-                                contentDescription = "닫기",
-                                tint = tokens.fg2,
+                            Text(
+                                text = title,
+                                style = MaterialTheme.typography.headlineSmall,
+                                color = tokens.fg,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .semantics { heading() },
                             )
+                            IconButton(
+                                onClick = dismissAction,
+                                modifier = Modifier.size(NaraTouchMetrics.touchTarget),
+                            ) {
+                                Icon(
+                                    imageVector = DsIcons.Close,
+                                    contentDescription = "닫기",
+                                    tint = tokens.fg2,
+                                )
+                            }
                         }
                     }
                     Column(
