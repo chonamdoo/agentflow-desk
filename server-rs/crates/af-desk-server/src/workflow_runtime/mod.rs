@@ -18,10 +18,10 @@ pub use skills::{
     resolve_and_verify_workflow_skills,
 };
 pub use triggers::{
-    WorkflowTriggerCursors, WorkflowTriggerEvent, dispatch_workflow_event_trigger,
-    dispatch_workflow_watch_triggers, evaluate_workflow_schedule_triggers,
-    evaluate_workflow_schedule_triggers_with_default_tz, evaluate_workflow_triggers_tick,
-    replay_workflow_events_from_cursor,
+    WorkflowEventCursor, WorkflowTriggerCursors, WorkflowTriggerEvent,
+    dispatch_workflow_event_trigger, dispatch_workflow_watch_triggers,
+    evaluate_workflow_schedule_triggers, evaluate_workflow_schedule_triggers_with_default_tz,
+    evaluate_workflow_triggers_tick, replay_workflow_events_from_cursor,
 };
 pub use types::{
     DEFAULT_MODEL_HANDOFF_LEASE_TTL_MS, MAX_WORKFLOW_FINDINGS_BYTES, MAX_WORKFLOW_OUTPUT_BYTES,
