@@ -37,8 +37,9 @@ pub use ds_shared_parts::{
     CanonicalPartState, DS_GUARD_DISABLE_ENV, DS_PART_MOUNTED_RULE, DS_SHARED_PARTS_LIST,
     DS_SHARED_PARTS_MANIFEST, DS_SHARED_PARTS_RULE, DS_SHARED_PARTS_RULE_SOURCE,
     UNSHIP_TRIGGER as DS_SHARED_PARTS_UNSHIP_TRIGGER, check_ds_parts_mounted_state,
-    check_ds_shared_parts_list_diff, check_ds_shared_parts_state, count_duplicate_declarations,
-    has_canonical_symbol_declaration, has_live_mount_call,
+    check_ds_shared_parts_list_diff, check_ds_shared_parts_manifest_diff,
+    check_ds_shared_parts_manifest_shrink_only, check_ds_shared_parts_state,
+    count_duplicate_declarations, has_canonical_symbol_declaration, has_live_mount_call,
     is_disabled_with as ds_guard_is_disabled_with, parse_shared_parts_manifest,
     should_check_mounts_for_diff,
 };
