@@ -4709,6 +4709,50 @@ async fn d21_s4_s5_android_bridge_streams_png_maps_input_blocks_injection_and_cl
 
 #[tokio::test]
 async fn d21_s4_s5_ios_bridge_streams_jpeg_rejects_back_and_blocks_unsafe_udid() {
+    if std::env::var_os("AF_LIVE_IOS_SECRET_CHILD").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        let iso_root = temp_dir("bridge-ios-secret-env");
+        let child_home = iso_root.join("home");
+        let cred_file = iso_root.join("cred.txt");
+        fs::create_dir_all(&child_home).expect("child home");
+        fs::write(&cred_file, "synthetic-cred-token\n").expect("write cred file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cred_file, fs::Permissions::from_mode(0o600))
+                .expect("chmod cred file");
+        }
+        let exe = std::env::current_exe().expect("current test exe");
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "live_surface_e2e::d21_s4_s5_ios_bridge_streams_jpeg_rejects_back_and_blocks_unsafe_udid",
+                "--nocapture",
+            ])
+            .env("AF_LIVE_IOS_SECRET_CHILD", "1")
+            .env("AFDESK_TOKEN", "synthetic-secret-token-5273")
+            .env("CODEDEN_GIT_CREDENTIAL_FILE", &cred_file)
+            .env("HOME", &child_home)
+            .output()
+            .expect("spawn isolated ios secret-env child test");
+        let _ = fs::remove_dir_all(&iso_root);
+        assert!(
+            output.status.success(),
+            "child test failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    assert!(
+        std::env::var_os("AFDESK_TOKEN").is_some(),
+        "AFDESK_TOKEN must be present in child test parent env"
+    );
+    assert!(
+        std::env::var_os("CODEDEN_GIT_CREDENTIAL_FILE").is_some(),
+        "CODEDEN_GIT_CREDENTIAL_FILE must be present in child test parent env"
+    );
+
     let h = TestHarness::start("bridge-ios").await;
     let owner_auth = format!("Bearer {TOKEN}");
     let tool_dir = temp_dir("bridge-ios-bin");
@@ -4982,8 +5026,11 @@ async fn d21_s4_s5_ios_bridge_streams_jpeg_rejects_back_and_blocks_unsafe_udid()
 
     if cfg!(target_os = "macos")
         && std::env::var_os("AFDESK_DISABLE_HOST_AXE").as_deref() != Some(std::ffi::OsStr::new("1"))
-        && (std::path::Path::new("/opt/homebrew/bin/axe").is_file()
-            || std::path::Path::new("/usr/local/bin/axe").is_file())
+        && (af_desk_server::qa_tooling::is_executable_file(std::path::Path::new(
+            "/opt/homebrew/bin/axe",
+        )) || af_desk_server::qa_tooling::is_executable_file(std::path::Path::new(
+            "/usr/local/bin/axe",
+        )))
     {
         let ios_only_ctx = af_desk_server::capability::ProbeCtx::default()
             .with_live_browser_available(false)

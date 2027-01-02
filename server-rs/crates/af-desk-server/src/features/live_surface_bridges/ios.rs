@@ -560,9 +560,8 @@ pub(super) async fn dispatch_input(
         IosInputBackend::Axe(axe) => {
             let cmd = build_axe_command(udid, dimensions, scale, action)?;
             let timeout = match action {
-                LiveSurfaceInputAction::Tap { .. } => IOS_AXE_TAP_TIMEOUT,
                 LiveSurfaceInputAction::Text { .. } => IOS_AXE_TEXT_TIMEOUT,
-                _ => INPUT_TIMEOUT,
+                _ => IOS_AXE_TAP_TIMEOUT,
             };
             match run_status_command_with_stdin(&axe, &cmd.args, cmd.stdin, timeout).await {
                 Ok(()) => Ok(()),
@@ -600,21 +599,14 @@ fn build_axe_command<'a>(
     };
     match action {
         LiveSurfaceInputAction::Tap { point } => {
-            let (w, h) = dimensions.ok_or_else(|| {
-                (
-                    "geometry_unavailable".to_owned(),
-                    "Frame dimensions are not yet known.".to_owned(),
-                )
-            })?;
-            let px = f64::from(validate::normalized_to_pixel(point.x, w));
-            let py = f64::from(validate::normalized_to_pixel(point.y, h));
+            let (x, y) = ios_point_args(dimensions, scale, point)?;
             Ok(IosInputCommand {
                 args: vec![
                     "tap".to_owned(),
                     "-x".to_owned(),
-                    format_point(px / eff_scale),
+                    x,
                     "-y".to_owned(),
-                    format_point(py / eff_scale),
+                    y,
                     "--udid".to_owned(),
                     udid.to_owned(),
                 ],
@@ -700,12 +692,11 @@ fn build_axe_command<'a>(
     }
 }
 
-fn build_axe_touch_args(
-    udid: &str,
+fn ios_point_args(
     dimensions: Option<(u32, u32)>,
     scale: f64,
     point: &af_protocol::live_surface::LiveSurfaceNormalizedPoint,
-) -> Result<Vec<String>, (String, String)> {
+) -> Result<(String, String), (String, String)> {
     let eff_scale = if scale.is_finite() && scale >= 1.0 {
         scale
     } else {
@@ -722,12 +713,22 @@ fn build_axe_touch_args(
     })?;
     let px = f64::from(validate::normalized_to_pixel(point.x, w));
     let py = f64::from(validate::normalized_to_pixel(point.y, h));
+    Ok((format_point(px / eff_scale), format_point(py / eff_scale)))
+}
+
+fn build_axe_touch_args(
+    udid: &str,
+    dimensions: Option<(u32, u32)>,
+    scale: f64,
+    point: &af_protocol::live_surface::LiveSurfaceNormalizedPoint,
+) -> Result<Vec<String>, (String, String)> {
+    let (x, y) = ios_point_args(dimensions, scale, point)?;
     Ok(vec![
         "touch".to_owned(),
         "-x".to_owned(),
-        format_point(px / eff_scale),
+        x,
         "-y".to_owned(),
-        format_point(py / eff_scale),
+        y,
         "--down".to_owned(),
         "--up".to_owned(),
         "--udid".to_owned(),
