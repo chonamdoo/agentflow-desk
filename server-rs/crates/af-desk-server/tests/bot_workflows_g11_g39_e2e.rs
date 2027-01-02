@@ -11901,6 +11901,7 @@ async fn u18_pr4_isolated_bot_turn_policy_and_stop_fences() {
     let fake = h.root.join("fake-turn");
     fs::write(&fake,format!(r#"#!/bin/sh
 set -eu
+prompt="$(cat)"
 found=0
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "--tools" ] && [ "$2" = "" ]; then found=1; fi
@@ -11909,6 +11910,13 @@ done
 [ "$found" = 1 ] || exit 73
 printf '%s\n' "$PWD" >> '{}'
 while [ -f '{}' ]; do sleep 0.03; done
+case "$prompt" in
+  *whole-state-goal*)
+    case "$prompt" in *unselected*) ;; *) exit 74 ;; esac
+    printf '%s\n' '{{"type":"result","subtype":"success","result":"[3]","usage":{{"input_tokens":10,"output_tokens":4}}}}'
+    exit 0 ;;
+  *unselected*) exit 75 ;;
+esac
 printf '%s\n' '{{"type":"result","subtype":"success","result":"{{\"ok\":true}}","usage":{{"input_tokens":10,"output_tokens":4}}}}'
 "#,log.display(),block.display())).unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
@@ -12014,7 +12022,9 @@ printf '%s\n' '{{"type":"result","subtype":"success","result":"{{\"ok\":true}}",
     limited["lockedSpec"] = json!({
         "schema":1,"allowedToolIds":["model.bot_turn"],"limits":{"maxModelCalls":1}
     });
-    let (_, exhausted) = h.req(Method::POST, &path, Some(limited)).await;
+    let (_, exhausted) = h.req(Method::POST, &path, Some(limited.clone())).await;
+    assert_eq!(exhausted["trial"]["status"], "exhausted", "{exhausted}");
+    assert_eq!(exhausted["trial"]["attempts"][0]["status"], "failed");
     assert_eq!(
         exhausted["trial"]["reasonCode"], "workflow_model_limit",
         "{exhausted}"
@@ -12022,18 +12032,53 @@ printf '%s\n' '{{"type":"result","subtype":"success","result":"{{\"ok\":true}}",
     assert_eq!(exhausted["trial"]["usage"]["modelCalls"], 1);
     assert!(exhausted["trial"]["verifiedTrialReceipt"].is_null());
     assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 3);
-    let mut legacy = second.clone();
-    legacy["kind"] = json!("ai");
-    legacy["assigneeBotId"] = json!("bot-u18-other");
-    let (_, mixed) = h
-        .req(
-            Method::POST,
-            &path,
-            Some(json!({"source":{"kind":"definition","steps":[step,legacy]}})),
-        )
-        .await;
-    assert_eq!(mixed["trial"]["usage"]["modelCalls"], 2, "{mixed}");
-    assert_eq!(mixed["trial"]["status"], "passed", "{mixed}");
+    limited["lockedSpec"]["limits"] = json!({"maxTokens":13});
+    let (_, budget) = h.req(Method::POST, &path, Some(limited.clone())).await;
+    assert_eq!(budget["trial"]["status"], "exhausted", "{budget}");
+    assert_eq!(budget["trial"]["reasonCode"], "workflow_model_limit");
+    assert_eq!(budget["trial"]["usage"]["tokens"], 14);
+    assert_eq!(budget["trial"]["usage"]["modelCalls"], 1);
+    assert!(budget["trial"]["verifiedTrialReceipt"].is_null());
+
+    let legacy = json!({"kind":"ai","stepName":"legacy","goalPrompt":"whole-state-goal","inputStateKeys":[],"outputKey":"legacy"});
+    let review =
+        json!({"kind":"review","stepName":"review","goalPrompt":"Review","outputKey":"reviewed"});
+    let write = json!({"kind":"file","stepName":"write","mode":"write","relPath":"trial.md","contentFromStateKey":"body","outputKey":"written"});
+    let saved = create_delegate_workflow(&h, owner, json!([legacy, review, write])).await;
+    let mut empty = step.clone();
+    empty.as_object_mut().unwrap().remove("inputStateKeys");
+    for (draft, expected) in [
+        (json!([legacy, review, write, empty]), StatusCode::ACCEPTED),
+        (
+            json!([legacy, empty, review, write]),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let (status, mixed) = h
+            .req(
+                Method::POST,
+                &path,
+                Some(json!({
+                    "source":{"kind":"workflow","workflowId":saved,"definition":{"steps":draft}},
+                    "initialState":{"secretInput":"unselected","body":"hello"}
+                })),
+            )
+            .await;
+        assert_eq!(status, expected, "{mixed}");
+        if status == StatusCode::ACCEPTED {
+            assert_eq!(mixed["trial"]["status"], "passed", "{mixed}");
+            assert_eq!(mixed["trial"]["usage"]["modelCalls"], 2);
+            assert_eq!(mixed["trial"]["steps"][0]["output"]["output"], json!([3]));
+            assert_eq!(
+                mixed["trial"]["steps"][3]["inputSha256"],
+                af_desk_db::workflow_trials::compute_canonical_sha256(&json!({
+                    "kind":"bot_turn","stepIndex":3,"step":empty,"state":{}
+                }))
+            );
+        } else {
+            assert_eq!(mixed["error"]["code"], "invariant_violation");
+        }
+    }
     let id = trial["trialId"].as_str().unwrap();
     let (st, adopted) = h
         .req(
@@ -12065,18 +12110,30 @@ printf '%s\n' '{{"type":"result","subtype":"success","result":"{{\"ok\":true}}",
         if row.0 == "SUCCEEDED" {
             assert_eq!((row.1, row.2), (1, 1));
             assert_eq!(
-                serde_json::from_str::<Value>(&row.3).unwrap()["answer"]["ok"],
-                true
+                serde_json::from_str::<Value>(&row.3).unwrap()["answer"],
+                json!({"ok":true})
             );
             break;
         }
         assert!(Instant::now() < until && row.0 != "FAILED", "{row:?}");
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
-    for mode in ["cancel", "restart", "policy"] {
+    let project = "project-trial-pause";
+    let (repo, _) = h.init_git_repo("trial-pause");
+    h.register_project(project, "Trial pause", &repo).await;
+    for mode in [
+        "cancel", "restart", "wall", "step", "policy", "pause", "project", "estop",
+    ] {
         let calls = fs::read_to_string(&log).unwrap().lines().count();
         fs::write(&block, "hold").unwrap();
-        let mut body = request.clone();
+        let mut body = limited.clone();
+        body["lockedSpec"]["limits"] = json!({"maxTokens":100});
+        if mode == "project" {
+            body["lockedSpec"]["scope"] = json!({"projectId":project});
+        }
+        if mode == "wall" {
+            body["lockedSpec"]["limits"]["wallMs"] = json!(1200);
+        }
         body["requestId"] = json!(mode);
         let start = h.req(Method::POST, &path, Some(body));
         let stop = async {
@@ -12108,6 +12165,36 @@ printf '%s\n' '{{"type":"result","subtype":"success","result":"{{\"ok\":true}}",
                 "restart" => {
                     assert_eq!(db.interrupt_open_workflow_trials_on_boot().unwrap(), 1);
                 }
+                "estop" => {
+                    let (st, res) = h
+                        .req(
+                            Method::POST,
+                            "/api/bots/estop",
+                            Some(json!({"enabled":true})),
+                        )
+                        .await;
+                    assert_eq!(st, StatusCode::OK, "{res}");
+                }
+                "pause" => {
+                    db.with_conn(|c| {
+                        c.execute("UPDATE bots SET state='paused' WHERE bot_id=?1", [worker])?;
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+                "project" => {
+                    db.with_conn(|c| {
+                        c.execute("UPDATE projects SET kill_switch=1 WHERE id=?1", [project])?;
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+                "step" => {
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_secs(91)).await;
+                    tokio::time::resume();
+                }
+                "wall" => {}
                 _ => {
                     db.with_conn(|c| {
                         c.execute(
@@ -12119,9 +12206,41 @@ printf '%s\n' '{{"type":"result","subtype":"success","result":"{{\"ok\":true}}",
                     .unwrap();
                 }
             }
-            fs::remove_file(&block).unwrap();
+            if matches!(mode, "cancel" | "restart") {
+                fs::remove_file(&block).unwrap();
+            }
         };
-        let ((_, result), ()) = tokio::join!(start, stop);
+        let mut start = std::pin::pin!(start);
+        let result = tokio::select! {
+            biased;
+            _ = stop => tokio::time::timeout(Duration::from_secs(5), &mut start).await,
+            response = &mut start => Ok(response),
+        };
+        if block.exists() {
+            fs::remove_file(&block).unwrap();
+        }
+        let (_, result) =
+            result.unwrap_or_else(|_| panic!("model call still running after {mode}"));
+        if mode == "pause" {
+            db.with_conn(|c| {
+                c.execute("UPDATE bots SET state='active' WHERE bot_id=?1", [worker])?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let expected = match mode {
+            "wall" | "step" => Some("trial_timeout"),
+            "policy" => Some("workflow_policy_changed"),
+            "pause" => Some("scope_paused"),
+            "project" => Some("project_paused"),
+            "estop" => Some("estop_active"),
+            _ => None,
+        };
+        if let Some(code) = expected {
+            assert_eq!(result["trial"]["reasonCode"], code, "{mode} {result}");
+            assert_eq!(result["trial"]["attempts"][0]["status"], "failed");
+            assert_eq!(result["trial"]["steps"][0]["errorCode"], code);
+        }
         assert_eq!(
             fs::read_to_string(&log).unwrap().lines().count(),
             calls + 1,
@@ -12136,6 +12255,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","result":"{{\"ok\":true}}",
             match mode {
                 "cancel" => "cancelled",
                 "restart" => "interrupted",
+                "wall" | "step" => "expired",
                 _ => "failed",
             },
             "{result}"

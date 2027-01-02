@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::bot_workflows::{
     compute_behavior_sha256, compute_step_input_sha256, eval_extract_step, eval_pred,
-    execute_tabular_query_with_deadline, select_step_input_state, workflow_has_model,
+    execute_tabular_query_with_deadline, handed_input, workflow_has_model,
 };
 use af_desk_db::workflow_trials::{TrialEffectWrite, TrialStepWrite};
 use serde_json::{Map, Value, json};
@@ -65,6 +65,14 @@ pub trait TrialModel {
         inputs: Value,
         remaining: Duration,
     ) -> Result<(Value, String, i64), &'static str>;
+}
+
+fn model_failure_status(code: &str) -> &'static str {
+    match code {
+        "trial_timeout" => "expired",
+        "workflow_model_limit" => "exhausted",
+        _ => "failed",
+    }
 }
 
 pub fn run_trial(input: TrialRunInput, model: &impl TrialModel) -> TrialRunOutput {
@@ -134,7 +142,13 @@ pub fn run_trial(input: TrialRunInput, model: &impl TrialModel) -> TrialRunOutpu
         iters += 1;
 
         if has_model && let Err(reason) = model.check() {
-            failed_info = Some((idx, String::new(), "policy".into(), reason.into(), "failed"));
+            failed_info = Some((
+                idx,
+                String::new(),
+                "policy".into(),
+                reason.into(),
+                model_failure_status(reason),
+            ));
             break;
         }
         let step = &steps[idx];
@@ -303,13 +317,9 @@ pub fn run_trial(input: TrialRunInput, model: &impl TrialModel) -> TrialRunOutpu
                     _ => Err(("E_WORKFLOW_STEP_INVALID".into(), "failed")),
                 },
                 "ai" | "bot_turn" if has_model => {
-                    let handed = if step.get("inputStateKeys").is_some() {
-                        select_step_input_state(step, &state)
-                    } else {
-                        Map::new()
-                    };
+                    let handed = handed_input(step, &state);
                     let remaining = deadline.saturating_duration_since(Instant::now());
-                    match model.invoke(idx, step, Value::Object(handed), remaining) {
+                    match model.invoke(idx, step, handed, remaining) {
                         Ok((output, session, cap)) => {
                             model_steps += 1;
                             ceiling = ceiling.min(cap);
@@ -331,14 +341,7 @@ pub fn run_trial(input: TrialRunInput, model: &impl TrialModel) -> TrialRunOutpu
                                 }),
                             ))
                         }
-                        Err(code) => Err((
-                            code.into(),
-                            if code == "trial_timeout" {
-                                "expired"
-                            } else {
-                                "failed"
-                            },
-                        )),
+                        Err(code) => Err((code.into(), model_failure_status(code))),
                     }
                 }
                 "ai" | "review" | "ask_owner" => {

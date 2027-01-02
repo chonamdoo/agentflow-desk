@@ -644,6 +644,9 @@ pub fn select_step_input_state(step: &Value, state: &Map<String, Value>) -> Map<
         }
         return selected;
     }
+    if step["kind"] == "bot_turn" {
+        return selected;
+    }
     for field in ["sourceStateKey", "contentFromStateKey"] {
         if let Some(key) = step
             .get(field)
@@ -669,6 +672,15 @@ pub fn select_step_input_state(step: &Value, state: &Map<String, Value>) -> Map<
     state.clone()
 }
 
+pub fn handed_input(step: &Value, state: &Map<String, Value>) -> Value {
+    let input = if step["kind"] == "bot_turn" {
+        select_step_input_state(step, state)
+    } else {
+        state.clone()
+    };
+    cap_value(Value::Object(input), MAX_HANDED_INPUT_BYTES).0
+}
+
 pub fn compute_step_input_sha256(
     step_index: usize,
     kind: &str,
@@ -679,7 +691,11 @@ pub fn compute_step_input_sha256(
         "stepIndex": step_index,
         "kind": kind,
         "step": step,
-        "state": select_step_input_state(step, state),
+        "state": if matches!(kind, "bot_turn" | "ai") {
+            handed_input(step, state)
+        } else {
+            Value::Object(select_step_input_state(step, state))
+        },
     });
     sha256_lower_hex(canonical_json_string(&payload).as_bytes())
 }
@@ -2424,16 +2440,7 @@ impl RunState {
             jstr(step, "stepName"),
             step.get("outputKey").and_then(Value::as_str),
         );
-        let input = if k == "bot_turn" {
-            if step.get("inputStateKeys").is_some() {
-                select_step_input_state(step, &self.state)
-            } else {
-                Map::new()
-            }
-        } else {
-            self.state.clone()
-        };
-        let (capped, _, _) = cap_value(Value::Object(input), MAX_HANDED_INPUT_BYTES);
+        let capped = handed_input(step, &self.state);
         let mut goal = json!({ "stepIndex": self.cur, "stepName": sn, "kind": k, "outputKey": ok, "handedState": capped });
         for key in GOAL_KEYS {
             if let Some(v) = step.get(*key) {
@@ -3285,7 +3292,7 @@ impl BotsDb<'_> {
                     rs.state.insert(ok.clone(), capped.clone());
                 }
                 let out = json!({ "stepName": sname, "outputKey": okey, "approved": false, "result": capped });
-                rs.rec(tx, step_idx, &kind, decision.step_status(), &handoff_input_sha, &out, (0, h_cr, now))?;
+                rs.rec(tx, step_idx, jstr(&steps[step_idx], "kind"), decision.step_status(), &handoff_input_sha, &out, (0, h_cr, now))?;
                 rs.save(tx, "CANCELLED", rs.comp, rs.cur, now)?;
             } else {
                 tx.execute(

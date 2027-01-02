@@ -3,7 +3,7 @@ use serde_json::{Map, Value, json};
 
 use crate::BotsDb;
 use crate::bot_workflows::{
-    bot_info, cf, compute_behavior_sha256, effective_policy_epoch, get_def_json, jstr,
+    bot_info, cf, check_estop, compute_behavior_sha256, effective_policy_epoch, get_def_json, jstr,
     upsert_def_on_tx, verify_policy_pins, workflow_has_model, workflow_policy_pins,
 };
 use crate::write_bots::canonical_json_string;
@@ -31,19 +31,38 @@ fn trial_pins(row: &TrialRow) -> Result<Value, DbError> {
     Ok(tools["botPolicyPins"].clone())
 }
 
+fn check_model_policy(c: &Connection, row: &TrialRow, pins: &Value) -> Result<(), DbError> {
+    check_estop(c)?;
+    if let Some(id) = &row.project_id
+        && c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?1 AND kill_switch<>0)",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Err(cf("project_paused", "Workflow project paused".into()));
+    }
+    verify_policy_pins(c, pins)
+}
+
 fn check_trial_pins(c: &Connection, row: &TrialRow) -> Result<(), DbError> {
     let pins = trial_pins(row)?;
     if !pins.is_null() {
-        verify_policy_pins(c, &pins)?;
+        check_model_policy(c, row, &pins)?;
     }
     Ok(())
 }
 
-pub fn record_trial_tokens(c: &Connection, id: &str, tokens: Option<i64>) -> Result<bool, DbError> {
+pub fn record_trial_tokens(
+    c: &Connection,
+    id: &str,
+    generation: i64,
+    tokens: Option<i64>,
+) -> Result<bool, DbError> {
     if let Some(tokens) = tokens {
         c.execute(
-            "UPDATE workflow_trials SET tokens_used=coalesce(tokens_used,0)+?2 WHERE trial_id=?1",
-            params![id, tokens],
+            "UPDATE workflow_trials SET tokens_used=coalesce(tokens_used,0)+?2 WHERE trial_id=?1 AND generation=?3 AND status='running'",
+            params![id, tokens, generation],
         )?;
     }
     Ok(c.query_row(
@@ -63,17 +82,13 @@ pub fn check_trial_model_call(
     reserve: bool,
 ) -> Result<(), DbError> {
     let row = load_trial_row(c, owner, id)?.ok_or_else(|| trial_nf("Missing trial"))?;
-    if row.status != "running"
-        || row.generation != generation
-        || row.deadline_at.is_none_or(|end| end <= now_millis())
-    {
-        return Err(cf(
-            "workflow_trial_changed",
-            "Trial stopped or expired".into(),
-        ));
+    if row.status != "running" || row.generation != generation {
+        return Err(cf("workflow_trial_changed", "Trial stopped".into()));
     }
-    let pins = trial_pins(&row)?;
-    verify_policy_pins(c, &pins)?;
+    if row.deadline_at.is_none_or(|end| end <= now_millis()) {
+        return Err(cf("trial_timeout", "Trial deadline elapsed".into()));
+    }
+    check_model_policy(c, &row, &trial_pins(&row)?)?;
     if reserve {
         let spec: Value = serde_json::from_str(
             row.locked_spec_json
@@ -1154,9 +1169,9 @@ impl BotsDb<'_> {
         input: &RecordTrialExecutionInput,
         live_tools_sha256: &str,
     ) -> Result<Value, DbError> {
-        let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let now = now_millis();
                 let (bid, bot_epoch) = bot_info(tx, &input.bot_id)?;
                 let live_policy_epoch = effective_policy_epoch(tx, bot_epoch)?;
                 let row = load_trial_row(tx, &bid, &input.trial_id)?.ok_or_else(|| {
@@ -1175,13 +1190,15 @@ impl BotsDb<'_> {
                     );
                 }
 
-                let drifted =
-                    row.policy_epoch != live_policy_epoch
+                let expired = row.deadline_at.is_none_or(|end| end <= now);
+                let drifted = expired
+                    || row.policy_epoch != live_policy_epoch
                     || row.tools_sha256 != live_tools_sha256
-                    || check_trial_pins(tx, &row).is_err()
-                    || row.deadline_at.is_none_or(|end| end <= now);
+                    || check_trial_pins(tx, &row).is_err();
                 let (final_status, reason_code, emit_receipt) =
-                    if input.final_status == TrialStatus::Passed.as_str() && drifted {
+                    if input.final_status == TrialStatus::Passed.as_str() && expired {
+                        (TrialStatus::Expired.as_str(), Some("trial_timeout"), false)
+                    } else if input.final_status == TrialStatus::Passed.as_str() && drifted {
                         (
                             TrialStatus::Failed.as_str(),
                             Some("policy_or_tools_changed"),
@@ -1229,7 +1246,8 @@ impl BotsDb<'_> {
                     ],
                 )?;
 
-                for st in &input.step_records {
+                let discard = drifted && input.attempt_status == "passed";
+                for st in input.step_records.iter().filter(|_| !discard) {
                     let out_str = serde_json::to_string(&st.output_json)?;
                     tx.execute(
                         "INSERT INTO workflow_trial_steps (
@@ -1255,7 +1273,7 @@ impl BotsDb<'_> {
                     )?;
                 }
 
-                for eff in &input.virtual_effects {
+                for eff in input.virtual_effects.iter().filter(|_| !discard) {
                     tx.execute(
                         "INSERT INTO workflow_trial_effects (
                             trial_id, attempt, input_role, step_index, effect_index, generation,
@@ -1360,7 +1378,7 @@ impl BotsDb<'_> {
                     ],
                 )?;
                 if changed == 1 {
-                    let last_step = input.step_records.last();
+                    let last_step = input.step_records.last().filter(|_| !discard);
                     emit_trial_event(
                         tx,
                         &bid,

@@ -613,6 +613,8 @@ impl WorkflowExecutor {
         })
         .await?;
 
+        let bot_turn = serde_json::from_str::<Value>(&claimed.goal_json)
+            .is_ok_and(|goal| goal["kind"] == "bot_turn");
         let db_meta = Arc::clone(&self.db);
         let bot_id_skills = claimed.bot_id.clone();
         let workflow_id_skills = claimed.workflow_id.clone();
@@ -729,8 +731,11 @@ impl WorkflowExecutor {
         let finish_now = now_millis().max(req.now_ms);
         match runner_res {
             Ok(valid) => {
-                let output_with_skills =
-                    WorkflowRuntimeGate::inject_skill_audit_into_output(valid.output, &skill_audit);
+                let output_with_skills = if bot_turn {
+                    valid.output
+                } else {
+                    WorkflowRuntimeGate::inject_skill_audit_into_output(valid.output, &skill_audit)
+                };
                 let finish_input = FinishWorkflowModelHandoffInput {
                     claim_id: claimed.claim.claim_id.clone(),
                     workflow_run_id: claimed.claim.workflow_run_id.clone(),

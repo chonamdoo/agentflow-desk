@@ -12,6 +12,27 @@ enum Status {
     Exhausted,
     Cancelled,
     Interrupted,
+    Failed,
+    Expired,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Stop {
+    Estop,
+    Pause,
+    Policy,
+    Timeout,
+}
+
+impl Stop {
+    fn violation(self) -> &'static str {
+        match self {
+            Self::Estop => "WTS7",
+            Self::Pause => "WTS8",
+            Self::Policy => "WTS9",
+            Self::Timeout => "WTS10",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -34,6 +55,8 @@ enum AdoptPhase {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct TrialState {
     status: Status,
+    stop: Option<Stop>,
+    cancel_sent: bool,
     generation: u8,
     gen_swapped: bool,
     cancel_used: bool,
@@ -54,6 +77,8 @@ struct TrialState {
 
 const INIT: TrialState = TrialState {
     status: Status::AwaitingConfirmation,
+    stop: None,
+    cancel_sent: false,
     generation: 1,
     gen_swapped: false,
     cancel_used: false,
@@ -74,6 +99,7 @@ const INIT: TrialState = TrialState {
 
 #[derive(Clone, Copy)]
 pub struct Cfg {
+    ignore_stop: Option<Stop>,
     pub check_cancel_before_call: bool,
     pub reserve_before_call: bool,
     pub block_real_effects: bool,
@@ -85,6 +111,7 @@ pub struct Cfg {
 
 impl Cfg {
     pub const FIXED: Self = Self {
+        ignore_stop: None,
         check_cancel_before_call: true,
         reserve_before_call: true,
         block_real_effects: true,
@@ -107,6 +134,17 @@ fn check_step(prev: &TrialState, next: &TrialState) -> Option<&'static str> {
         return Some(code);
     }
     let receipt_issued = next.receipt == ReceiptState::Valid && prev.receipt != ReceiptState::Valid;
+    if let Some(stop) = next.stop {
+        if (next.inflight_gen != 0 && !next.cancel_sent)
+            || next.model_calls > prev.model_calls
+            || next.attempts > prev.attempts
+            || (next.locked_pass && !prev.locked_pass)
+            || next.status == Status::Passed
+            || receipt_issued
+        {
+            return Some(stop.violation());
+        }
+    }
     let stale_in_flight = prev.inflight_gen != 0 && prev.inflight_gen != prev.generation;
     let stale_prepared = prev.pass_prepared_gen != 0 && prev.pass_prepared_gen != prev.generation;
     if (stale_in_flight || stale_prepared) && (next.status == Status::Passed || receipt_issued) {
@@ -159,7 +197,12 @@ fn emit(
 fn is_terminal(s: &TrialState) -> bool {
     matches!(
         s.status,
-        Status::Adopted | Status::Exhausted | Status::Cancelled | Status::Interrupted
+        Status::Adopted
+            | Status::Exhausted
+            | Status::Cancelled
+            | Status::Interrupted
+            | Status::Failed
+            | Status::Expired
     ) && s.inflight_gen == 0
         && s.pass_prepared_gen == 0
         && matches!(s.adopt_a, AdoptPhase::Idle | AdoptPhase::Committed)
@@ -201,7 +244,12 @@ fn adopt_step(
             } else if !c.check_receipt_and_single_consume
                 && matches!(
                     s.status,
-                    Status::Passed | Status::Cancelled | Status::Interrupted | Status::Exhausted
+                    Status::Passed
+                        | Status::Cancelled
+                        | Status::Interrupted
+                        | Status::Failed
+                        | Status::Expired
+                        | Status::Exhausted
                 )
                 && s.adopt_count == 0
                 && (s.receipt != ReceiptState::None || s.status != Status::Passed)
@@ -413,6 +461,26 @@ fn trans(s: &TrialState, c: &Cfg) -> Vec<Step<TrialState>> {
     }
 
     if s.status == Status::Running {
+        if s.stop.is_none() {
+            for (stop, label) in [
+                (Stop::Estop, "비상 정지"),
+                (Stop::Pause, "봇 또는 프로젝트 일시정지"),
+                (Stop::Policy, "정책 변경"),
+                (Stop::Timeout, "기한 만료"),
+            ] {
+                let mut stopped = *s;
+                stopped.stop = Some(stop);
+                if c.ignore_stop != Some(stop) {
+                    stopped.cancel_sent = s.inflight_gen != 0;
+                    stopped.status = if stop == Stop::Timeout {
+                        Status::Expired
+                    } else {
+                        Status::Failed
+                    };
+                }
+                emit(&mut out, s, StepKind::Env, label, stopped);
+            }
+        }
         if s.virtual_effects == 0 && s.real_effects == 0 {
             if c.block_real_effects {
                 let mut ve = *s;
@@ -667,7 +735,7 @@ pub fn check(tr: bool) -> bool {
     println!("=== U18 시범 실행 중단·재시작·세대·단일 소비 모델 (workflow_trial_stop) ===");
     let base_ok = base.viol.is_empty() && base.bad.is_empty() && base.cycle.is_none();
     println!(
-        "  설계(보호 7종 모두 켬): 상태 {}개, 전이 {}개, 반례 {}건, 순환 {}",
+        "  설계(보호 11종 모두 켬): 상태 {}개, 전이 {}개, 반례 {}건, 순환 {}",
         base.states,
         base.transitions,
         base.viol.len() + base.bad.len(),
@@ -690,7 +758,7 @@ pub fn check(tr: bool) -> bool {
     }
     allok &= base_ok;
 
-    let mutations: [(&str, Cfg, &str); 7] = [
+    let mutations: [(&str, Cfg, &str); 11] = [
         (
             "취소 전 확인 끔(WTS1)",
             Cfg {
@@ -746,6 +814,38 @@ pub fn check(tr: bool) -> bool {
                 ..Cfg::FIXED
             },
             "WTS6",
+        ),
+        (
+            "비상 정지 감시 끔(WTS7)",
+            Cfg {
+                ignore_stop: Some(Stop::Estop),
+                ..Cfg::FIXED
+            },
+            "WTS7",
+        ),
+        (
+            "일시정지 감시 끔(WTS8)",
+            Cfg {
+                ignore_stop: Some(Stop::Pause),
+                ..Cfg::FIXED
+            },
+            "WTS8",
+        ),
+        (
+            "정책 변경 감시 끔(WTS9)",
+            Cfg {
+                ignore_stop: Some(Stop::Policy),
+                ..Cfg::FIXED
+            },
+            "WTS9",
+        ),
+        (
+            "기한 만료 감시 끔(WTS10)",
+            Cfg {
+                ignore_stop: Some(Stop::Timeout),
+                ..Cfg::FIXED
+            },
+            "WTS10",
         ),
     ];
 

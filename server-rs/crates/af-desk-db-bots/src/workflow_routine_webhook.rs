@@ -1389,20 +1389,20 @@ impl BotWorkflowModelHandoffStore for BotsDb<'_> {
                         params![claim.workflow_run_id, claim.step_index],
                         |r| r.get(0),
                     )?;
+                    let goal: String = tx.query_row(
+                        "SELECT goal_json FROM workflow_handoffs WHERE handoff_id=?1",
+                        [&claim.handoff_id],
+                        |r| r.get(0),
+                    )?;
                     let fail_input_sha =
-                        crate::bot_workflows::load_handoff_goal_input_sha256_on_conn(
-                            tx,
-                            &claim.workflow_run_id,
-                            claim.step_index,
-                            claim.generation,
-                        )
-                        .unwrap_or_else(|| {
-                            crate::bot_workflows::compute_handoff_input_sha256(&json!({
-                                "stepIndex": claim.step_index,
-                                "generation": claim.generation,
-                                "kind": claim.kind.as_str(),
-                            }))
-                        });
+                        crate::bot_workflows::compute_goal_json_input_sha256(&goal);
+                    let step_kind = if serde_json::from_str::<Value>(&goal)
+                        .is_ok_and(|v| v["kind"] == "bot_turn")
+                    {
+                        "bot_turn"
+                    } else {
+                        claim.kind.as_str()
+                    };
                     tx.execute(
                         "INSERT INTO workflow_step_executions \
                          (workflow_run_id,step_index,attempt,kind,status,input_sha256,\
@@ -1412,7 +1412,7 @@ impl BotWorkflowModelHandoffStore for BotsDb<'_> {
                             claim.workflow_run_id,
                             claim.step_index,
                             attempt,
-                            claim.kind.as_str(),
+                            step_kind,
                             step_status,
                             fail_input_sha,
                             out_sha,

@@ -717,15 +717,16 @@ async fn handle_create_trial(
     }
 
     let stored_base_lock = stored_steps.as_deref().map(|saved| {
-        default_locked_spec(saved, &trigger_profile, effective_project.as_deref(), true)
-    });
-    let locked_spec = body.get("lockedSpec").cloned().unwrap_or_else(|| {
-        let mut lock = default_locked_spec(
+        default_locked_spec(
             &steps,
             &trigger_profile,
             effective_project.as_deref(),
-            false,
-        );
+            Some(saved),
+        )
+    });
+    let locked_spec = body.get("lockedSpec").cloned().unwrap_or_else(|| {
+        let mut lock =
+            default_locked_spec(&steps, &trigger_profile, effective_project.as_deref(), None);
         if let Some(saved) = &stored_base_lock {
             lock["protectedSteps"] = saved["protectedSteps"].clone();
         }

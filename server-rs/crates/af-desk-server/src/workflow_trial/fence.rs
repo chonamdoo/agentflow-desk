@@ -121,9 +121,8 @@ fn conditional_approval(steps: &[Value], pos: usize) -> bool {
         && skip_rules(steps, pos).next().is_some()
 }
 
-fn effect_counts(steps: &[Value], pos: usize) -> BTreeMap<EffectClass, usize> {
+fn effect_counts(steps: &[Value], pos: usize, model_trial: bool) -> BTreeMap<EffectClass, usize> {
     let mut counts = BTreeMap::new();
-    let model_trial = workflow_has_model(steps);
     for class in steps[..pos]
         .iter()
         .filter_map(|s| tool_effect_class(s, model_trial))
@@ -133,9 +132,8 @@ fn effect_counts(steps: &[Value], pos: usize) -> BTreeMap<EffectClass, usize> {
     counts
 }
 
-fn later_classes(steps: &[Value], pos: usize) -> BTreeSet<EffectClass> {
-    let prior = effect_counts(steps, pos);
-    let model_trial = workflow_has_model(steps);
+fn later_classes(steps: &[Value], pos: usize, model_trial: bool) -> BTreeSet<EffectClass> {
+    let prior = effect_counts(steps, pos, model_trial);
     steps[pos + 1..]
         .iter()
         .filter_map(|s| tool_effect_class(s, model_trial))
@@ -149,6 +147,7 @@ fn validate_stored_order(
     protections: &[Protection<'_>],
 ) -> Result<(), FenceViolation> {
     let mut used = BTreeSet::new();
+    let model_trial = workflow_has_model(draft);
     for (pos, step) in stored.iter().enumerate() {
         if !matches!(
             step["kind"].as_str(),
@@ -172,8 +171,8 @@ fn validate_stored_order(
                 .ok_or_else(|| FenceViolation::invariant("Stored protected step missing"))?
         };
         used.insert(current);
-        let prior = effect_counts(stored, pos);
-        if effect_counts(draft, current)
+        let prior = effect_counts(stored, pos, model_trial);
+        if effect_counts(draft, current, model_trial)
             .iter()
             .any(|(class, count)| *count > prior.get(class).copied().unwrap_or_default())
         {
@@ -189,8 +188,12 @@ pub fn default_locked_spec(
     steps: &[Value],
     trigger_profile: &str,
     project_id: Option<&str>,
-    from_workflow: bool,
+    stored: Option<&[Value]>,
 ) -> Value {
+    let wall_cap = trial_wall_cap(steps);
+    let model_trial = workflow_has_model(steps);
+    let from_workflow = stored.is_some();
+    let steps = stored.unwrap_or(steps);
     let mut allowed = BTreeSet::new();
     let mut protected = Vec::new();
     for (idx, step) in steps.iter().enumerate() {
@@ -204,11 +207,14 @@ pub fn default_locked_spec(
             protected.push(json!({
                 "stepSha256": compute_canonical_sha256(step),
                 "kind": kind,
-                "beforeEffectClasses": later_classes(steps, idx),
+                "beforeEffectClasses": later_classes(steps, idx, model_trial),
             }));
         }
     }
     if from_workflow {
+        if model_trial && allowed.contains("model.text") {
+            allowed.insert("model.bot_turn".to_string());
+        }
         allowed.extend(["data.compute", "owner.ask", "model.review"].map(str::to_string));
     }
     if allowed.is_empty() {
@@ -229,8 +235,8 @@ pub fn default_locked_spec(
         "triggerProfile": trigger_profile,
         "limits": {
             "maxAttempts": 3,
-            "maxModelCalls": if trial_wall_cap(steps)==MODEL_WALL_TIMEOUT_MS{MODEL_CALL_LIMIT}else{0},
-            "wallMs": trial_wall_cap(steps),
+            "maxModelCalls": if model_trial { MODEL_CALL_LIMIT } else { 0 },
+            "wallMs": wall_cap,
         },
     })
 }
