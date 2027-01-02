@@ -59,6 +59,7 @@ export function applyTheme(
   if (typeof document === "undefined") return;
   const resolved = resolveTheme(preference, systemScheme);
   document.documentElement.classList.toggle("dark", resolved === "dark");
+  document.documentElement.setAttribute("data-theme", resolved);
   document.documentElement.style.colorScheme = resolved;
 }
 

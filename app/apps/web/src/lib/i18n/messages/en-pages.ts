@@ -2877,6 +2877,7 @@ export const enPages = {
   "transcript.earlierTurnOne": "1 earlier turn",
   "transcript.earlierTurnMany": "{count} earlier turns",
   "transcript.loadEarlier": "Load earlier turns",
+  "transcript.earlierError": "Couldn't load earlier turns.",
   "transcript.sessionStart": "Start of the session",
   "schedules.loading": "Loading schedules…",
   "schedules.loadFailed": "Failed to load schedules",

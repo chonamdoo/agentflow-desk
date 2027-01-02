@@ -1,7 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CalendarClock, Pause, Play, Plus, Trash2, Zap } from "lucide-react";
-import { useState } from "react";
+import { Plus, Trash2 } from "lucide-react";
+import { Fragment, useState } from "react";
 import { toast } from "sonner";
+import { NaraNote, NaraThreadScheduleRowSlot } from "@/components/nara";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/lib/i18n";
 import { useClientDisconnected } from "@/lib/offline-guard";
@@ -16,8 +17,10 @@ import {
   resumeSessionSchedule,
   runSessionScheduleNow,
   type SessionScheduleDraft,
+  type SessionScheduleEditPreview,
   type SessionScheduleItem,
   sessionSchedulesKey,
+  updateSessionSchedule,
 } from "./session-schedules-api";
 
 function formatAutonomyLabel(autonomy: string | null | undefined, isKo: boolean): string {
@@ -138,6 +141,15 @@ export function SessionSchedulesPanel({ sessionId }: { sessionId: string }) {
   const offline = useClientDisconnected();
   const viewOnly = useConnectionStore((s) => s.viewOnly);
   const [composerOpen, setComposerOpen] = useState(false);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [editingItem, setEditingItem] = useState<SessionScheduleItem | null>(null);
+  const [editTitle, setEditTitle] = useState("");
+  const [editScheduleText, setEditScheduleText] = useState("");
+  const [editPromptMd, setEditPromptMd] = useState("");
+  const [editPreview, setEditPreview] = useState<SessionScheduleEditPreview | null>(null);
+  const [feedbackById, setFeedbackById] = useState<
+    Record<string, { readonly tone: "info" | "warning" | "failed"; readonly text: string }>
+  >({});
   const [title, setTitle] = useState("");
   const [promptMd, setPromptMd] = useState("");
   const [scheduleText, setScheduleText] = useState("");
@@ -217,20 +229,29 @@ export function SessionSchedulesPanel({ sessionId }: { sessionId: string }) {
         : resumeSessionSchedule(sessionId, item.id, item.revision),
     onSuccess: (_data, item) => {
       invalidate();
-      toast.success(
+      const nextMessage =
         item.state === "active"
           ? isKo
-            ? "예약을 일시정지했어요"
-            : "Schedule paused"
+            ? "예약을 일시정지했어요."
+            : "Schedule paused."
           : isKo
-            ? "예약을 다시 켰어요"
-            : "Schedule resumed",
-      );
+            ? "예약을 다시 켰어요."
+            : "Schedule resumed.";
+      setFeedbackById((prev) => ({
+        ...prev,
+        [item.id]: { tone: "info", text: nextMessage },
+      }));
+      toast.success(nextMessage);
     },
-    onError: (err) => {
+    onError: (err, item) => {
       invalidate();
+      const desc = err instanceof Error ? err.message : String(err);
+      setFeedbackById((prev) => ({
+        ...prev,
+        [item.id]: { tone: "failed", text: desc },
+      }));
       toast.error(isKo ? "예약 상태를 바꾸지 못했어요" : "Couldn't update schedule", {
-        description: err instanceof Error ? err.message : String(err),
+        description: desc,
       });
     },
   });
@@ -238,20 +259,26 @@ export function SessionSchedulesPanel({ sessionId }: { sessionId: string }) {
   const runNow = useMutation({
     mutationFn: (item: SessionScheduleItem) =>
       runSessionScheduleNow(sessionId, item.id, item.revision),
-    onSuccess: (run) => {
+    onSuccess: (run, item) => {
       invalidate();
       if (run.decision === "started") {
-        toast.success(isKo ? "예약 작업을 지금 실행했어요" : "Triggered schedule run");
+        const msg = isKo ? "예약 작업을 지금 실행했어요." : "Triggered schedule run.";
+        setFeedbackById((prev) => ({ ...prev, [item.id]: { tone: "info", text: msg } }));
+        toast.success(msg);
       } else {
+        const reason = formatRunRejectionReason(run.reason, isKo);
+        setFeedbackById((prev) => ({ ...prev, [item.id]: { tone: "warning", text: reason } }));
         toast.warning(isKo ? "예약 실행이 보류됐어요" : "Schedule run held", {
-          description: formatRunRejectionReason(run.reason, isKo),
+          description: reason,
         });
       }
     },
-    onError: (err) => {
+    onError: (err, item) => {
       invalidate();
+      const desc = err instanceof Error ? err.message : String(err);
+      setFeedbackById((prev) => ({ ...prev, [item.id]: { tone: "failed", text: desc } }));
       toast.error(isKo ? "지금 실행하지 못했어요" : "Couldn't trigger run", {
-        description: err instanceof Error ? err.message : String(err),
+        description: desc,
       });
     },
   });
@@ -259,13 +286,61 @@ export function SessionSchedulesPanel({ sessionId }: { sessionId: string }) {
   const removeSchedule = useMutation({
     mutationFn: (item: SessionScheduleItem) =>
       deleteSessionSchedule(sessionId, item.id, item.revision),
-    onSuccess: () => {
+    onSuccess: (_data, item) => {
+      setExpandedId((prev) => (prev === item.id ? null : prev));
       invalidate();
       toast.success(isKo ? "스레드 자동화를 삭제했어요" : "Schedule deleted");
     },
     onError: (err) => {
       invalidate();
       toast.error(isKo ? "예약을 삭제하지 못했어요" : "Couldn't delete schedule", {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    },
+  });
+
+  const saveEdit = useMutation({
+    mutationFn: (opts: { readonly confirm?: boolean }) => {
+      if (!editingItem) {
+        return Promise.reject(new Error("No schedule selected"));
+      }
+      const trimmedTitle = editTitle.trim();
+      const trimmedPrompt = editPromptMd.trim();
+      const trimmedSchedule = editScheduleText.trim();
+      return updateSessionSchedule(sessionId, editingItem.id, {
+        expectedRevision: editingItem.revision,
+        ...(trimmedTitle ? { title: trimmedTitle } : {}),
+        ...(trimmedPrompt !== editingItem.promptMd ? { promptMd: trimmedPrompt } : {}),
+        ...(trimmedSchedule
+          ? {
+              scheduleText: trimmedSchedule,
+              timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || undefined,
+            }
+          : {}),
+        ...(opts.confirm && editPreview
+          ? {
+              confirmedNextRunsMs: editPreview.nextRunsMs,
+              confirmedAutonomy: editPreview.autonomy,
+            }
+          : {}),
+      });
+    },
+    onSuccess: (result) => {
+      if (result.kind === "needs_confirmation") {
+        setEditPreview(result.preview);
+        return;
+      }
+      const updatedId = result.schedule.id;
+      setEditingItem(null);
+      setEditPreview(null);
+      invalidate();
+      const msg = isKo ? "스레드 자동화를 수정했어요." : "Schedule updated.";
+      setFeedbackById((prev) => ({ ...prev, [updatedId]: { tone: "info", text: msg } }));
+      toast.success(msg);
+    },
+    onError: (err) => {
+      invalidate();
+      toast.error(isKo ? "예약을 수정하지 못했어요" : "Couldn't update schedule", {
         description: err instanceof Error ? err.message : String(err),
       });
     },
@@ -279,7 +354,17 @@ export function SessionSchedulesPanel({ sessionId }: { sessionId: string }) {
     cancelDraft.isPending ||
     togglePause.isPending ||
     runNow.isPending ||
-    removeSchedule.isPending;
+    removeSchedule.isPending ||
+    saveEdit.isPending;
+
+  const openEditComposer = (item: SessionScheduleItem) => {
+    setComposerOpen(false);
+    setEditingItem(item);
+    setEditTitle(item.title);
+    setEditPromptMd(item.promptMd);
+    setEditScheduleText("");
+    setEditPreview(null);
+  };
 
   return (
     <div
@@ -287,43 +372,141 @@ export function SessionSchedulesPanel({ sessionId }: { sessionId: string }) {
       data-panel-scroll="schedules"
       className="flex h-full min-h-0 flex-col gap-3 overflow-y-auto px-3 py-3 scroll-thin"
     >
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <CalendarClock className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
-          <h3 className="truncate text-[length:var(--t-ui)] font-semibold text-[var(--fg)]">
-            {isKo ? "스레드 자동화" : "Thread schedules"}
-          </h3>
-        </div>
-        {canManage && (
+      {canManage ? (
+        <div className="flex items-center justify-end gap-2">
           <Button
             type="button"
             size="sm"
             variant="outline"
             data-testid="session-schedule-new-btn"
-            onClick={() => setComposerOpen((prev) => !prev)}
+            onClick={() => {
+              setEditingItem(null);
+              setEditPreview(null);
+              setComposerOpen((prev) => !prev);
+            }}
           >
             <Plus className="mr-1 size-3.5" aria-hidden="true" />
             {isKo ? "새 예약" : "New schedule"}
           </Button>
-        )}
-      </div>
+        </div>
+      ) : null}
 
-      {data && !data.automationsEnabled && (
-        <p
-          role="status"
-          data-testid="session-schedules-global-paused"
-          className="rounded-[var(--r-md)] bg-[var(--hov)] px-3 py-2 text-[length:var(--t-2xs)] text-[var(--needs)]"
+      {editingItem && canManage ? (
+        <form
+          data-testid="session-schedule-edit-form"
+          className="flex flex-col gap-2 border-y border-[var(--line)] py-3 text-xs"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!editPromptMd.trim() || busy) return;
+            saveEdit.mutate({ confirm: Boolean(editPreview) });
+          }}
         >
-          {isKo
-            ? "전체 자동화가 멈춰 있어 정기 회차는 잠시 보류됩니다."
-            : "Global automations are paused; recurring slots are held."}
-        </p>
-      )}
+          <div className="font-medium text-[var(--fg)]">{isKo ? "예약 수정" : "Edit schedule"}</div>
+          <input
+            type="text"
+            value={editTitle}
+            onChange={(e) => {
+              setEditTitle(e.target.value);
+              setEditPreview(null);
+            }}
+            placeholder={isKo ? "예약 이름" : "Title"}
+            data-testid="session-schedule-edit-title-input"
+            className="nara-focus-inset h-8 rounded-[var(--r-sm)] border border-[var(--line-2)] bg-[var(--bg)] px-2.5 text-xs text-[var(--fg)]"
+          />
+          <input
+            type="text"
+            value={editScheduleText}
+            onChange={(e) => {
+              setEditScheduleText(e.target.value);
+              setEditPreview(null);
+            }}
+            placeholder={
+              isKo
+                ? "새 반복 주기 (비우면 기존 주기 유지)"
+                : "New cadence (leave empty to keep current)"
+            }
+            data-testid="session-schedule-edit-cadence-input"
+            className="nara-focus-inset h-8 rounded-[var(--r-sm)] border border-[var(--line-2)] bg-[var(--bg)] px-2.5 text-xs text-[var(--fg)]"
+          />
+          <textarea
+            rows={2}
+            value={editPromptMd}
+            onChange={(e) => {
+              setEditPromptMd(e.target.value);
+              setEditPreview(null);
+            }}
+            placeholder={isKo ? "실행할 요청" : "Prompt"}
+            data-testid="session-schedule-edit-prompt-input"
+            required
+            className="nara-focus-inset rounded-[var(--r-sm)] border border-[var(--line-2)] bg-[var(--bg)] p-2 text-xs text-[var(--fg)]"
+          />
+          {editPreview ? (
+            <div
+              data-testid="session-schedule-edit-preview"
+              className="space-y-1 border-t border-[var(--line)] pt-2 text-[length:var(--t-2xs)] text-[var(--fg2)]"
+            >
+              <div>
+                {isKo ? "적용 권한: " : "Autonomy: "}
+                <strong className="text-[var(--fg)]">
+                  {formatAutonomyLabel(editPreview.autonomy, isKo)}
+                </strong>
+              </div>
+              <ol className="space-y-0.5 pl-4 list-decimal tabular-nums text-[var(--fg3)]">
+                {editPreview.nextRunsMs.slice(0, 3).map((ms) => (
+                  <li key={ms}>{formatRunInstant(ms, locale)}</li>
+                ))}
+              </ol>
+            </div>
+          ) : null}
+          <div className="flex justify-end gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={busy}
+              onClick={() => {
+                setEditingItem(null);
+                setEditPreview(null);
+              }}
+            >
+              {isKo ? "취소" : "Cancel"}
+            </Button>
+            <Button
+              type="submit"
+              size="sm"
+              variant="action"
+              disabled={busy || !editPromptMd.trim()}
+              data-testid="session-schedule-save-edit-btn"
+            >
+              {editPreview
+                ? isKo
+                  ? "변경 확인 및 저장"
+                  : "Confirm & save"
+                : isKo
+                  ? "수정 저장"
+                  : "Save changes"}
+            </Button>
+          </div>
+        </form>
+      ) : null}
 
-      {composerOpen && canManage && (
+      {data && !data.automationsEnabled ? (
+        <NaraNote
+          tone="info"
+          testId="session-schedules-global-paused"
+          title={isKo ? "전체 자동화가 꺼져 있어요" : "Global automations are paused"}
+          reason={
+            isKo
+              ? "정기 회차는 전체 자동화를 다시 켤 때까지 잠시 보류됩니다."
+              : "Recurring runs are held until global automations are enabled."
+          }
+        />
+      ) : null}
+
+      {composerOpen && canManage ? (
         <form
           data-testid="session-schedule-draft-form"
-          className="flex flex-col gap-2 rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--card)] p-3 text-xs"
+          className="flex flex-col gap-2 border-y border-[var(--line)] py-3 text-xs"
           onSubmit={(event) => {
             event.preventDefault();
             if (!promptMd.trim() || !scheduleText.trim() || busy) return;
@@ -336,7 +519,7 @@ export function SessionSchedulesPanel({ sessionId }: { sessionId: string }) {
             onChange={(e) => setTitle(e.target.value)}
             placeholder={isKo ? "예약 이름 (선택)" : "Title (optional)"}
             data-testid="session-schedule-title-input"
-            className="h-8 rounded-[var(--r-sm)] border border-[var(--line)] bg-[var(--bg)] px-2.5 text-xs text-[var(--fg)] outline-none"
+            className="nara-focus-inset h-8 rounded-[var(--r-sm)] border border-[var(--line-2)] bg-[var(--bg)] px-2.5 text-xs text-[var(--fg)]"
           />
           <input
             type="text"
@@ -349,7 +532,7 @@ export function SessionSchedulesPanel({ sessionId }: { sessionId: string }) {
             }
             data-testid="session-schedule-cadence-input"
             required
-            className="h-8 rounded-[var(--r-sm)] border border-[var(--line)] bg-[var(--bg)] px-2.5 text-xs text-[var(--fg)] outline-none"
+            className="nara-focus-inset h-8 rounded-[var(--r-sm)] border border-[var(--line-2)] bg-[var(--bg)] px-2.5 text-xs text-[var(--fg)]"
           />
           <textarea
             rows={2}
@@ -360,7 +543,7 @@ export function SessionSchedulesPanel({ sessionId }: { sessionId: string }) {
             }
             data-testid="session-schedule-prompt-input"
             required
-            className="rounded-[var(--r-sm)] border border-[var(--line)] bg-[var(--bg)] p-2 text-xs text-[var(--fg)] outline-none"
+            className="nara-focus-inset rounded-[var(--r-sm)] border border-[var(--line-2)] bg-[var(--bg)] p-2 text-xs text-[var(--fg)]"
           />
           <div className="flex justify-end gap-2">
             <Button
@@ -383,16 +566,17 @@ export function SessionSchedulesPanel({ sessionId }: { sessionId: string }) {
             </Button>
           </div>
         </form>
-      )}
+      ) : null}
 
       {query.isPending ? (
         <p className="py-4 text-center text-[length:var(--t-2xs)] text-[var(--fg3)]">
           {isKo ? "예약 목록을 불러오는 중..." : "Loading schedules..."}
         </p>
       ) : query.isError ? (
-        <div className="rounded-[var(--r-md)] bg-[var(--hov)] p-3 text-xs text-[var(--failed)]">
-          {isKo ? "스레드 자동화를 불러오지 못했어요." : "Couldn't load thread schedules."}
-        </div>
+        <NaraNote
+          tone="failed"
+          title={isKo ? "예약을 불러오지 못했어요." : "Couldn't load thread schedules."}
+        />
       ) : !data ? (
         <p className="py-4 text-center text-[length:var(--t-2xs)] text-[var(--fg3)]">
           {isKo
@@ -401,22 +585,25 @@ export function SessionSchedulesPanel({ sessionId }: { sessionId: string }) {
         </p>
       ) : (
         <>
-          {data.drafts.length > 0 && (
-            <section className="flex flex-col gap-2" data-testid="session-schedule-drafts">
-              <h4 className="text-[length:var(--t-2xs)] font-medium text-[var(--fg3)]">
+          {data.drafts.length > 0 ? (
+            <section
+              className="flex flex-col divide-y divide-[var(--line)] border-b border-[var(--line)] pb-2"
+              data-testid="session-schedule-drafts"
+            >
+              <p className="pb-1.5 text-[length:var(--t-2xs)] font-medium text-[var(--fg3)]">
                 {isKo
                   ? `확인 대기 초안 (${data.drafts.length})`
                   : `Drafts awaiting confirmation (${data.drafts.length})`}
-              </h4>
+              </p>
               {data.drafts.map((draft) => (
                 <div
                   key={draft.id}
                   data-testid={`session-schedule-draft-${draft.id}`}
-                  className="flex flex-col gap-2 rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--card)] p-3 text-xs"
+                  className="flex flex-col gap-2 py-2.5 text-xs"
                 >
                   <div className="flex items-start justify-between gap-2">
                     <span className="font-medium text-[var(--fg)]">{draft.title}</span>
-                    <span className="shrink-0 rounded-[var(--r-sm)] bg-[var(--hov)] px-1.5 py-0.5 text-[length:var(--t-3xs)] text-[var(--needs)]">
+                    <span className="shrink-0 text-[length:var(--t-2xs)] font-medium text-[var(--needs)]">
                       {draft.state === "ready"
                         ? isKo
                           ? "확인 대기"
@@ -431,19 +618,17 @@ export function SessionSchedulesPanel({ sessionId }: { sessionId: string }) {
                   </p>
                   <div
                     data-testid={`session-schedule-draft-autonomy-${draft.id}`}
-                    className="flex items-center justify-between gap-2 rounded-[var(--r-sm)] bg-[var(--s1)] px-2.5 py-1 text-[length:var(--t-2xs)] text-[var(--fg2)]"
+                    className="flex items-center justify-between gap-2 text-[length:var(--t-2xs)] text-[var(--fg2)]"
                   >
-                    <span className="font-medium text-[var(--fg3)]">
-                      {isKo ? "실행 권한" : "Autonomy"}
-                    </span>
+                    <span className="text-[var(--fg3)]">{isKo ? "실행 권한" : "Autonomy"}</span>
                     <span className="font-medium text-[var(--fg)]">
                       {formatAutonomyLabel(draft.autonomy, isKo)}
                     </span>
                   </div>
-                  {draft.state === "needs_input" && draft.questions.length > 0 && (
+                  {draft.state === "needs_input" && draft.questions.length > 0 ? (
                     <div
                       data-testid={`session-schedule-draft-questions-${draft.id}`}
-                      className="space-y-1 rounded-[var(--r-sm)] border border-[var(--line)] bg-[var(--s1)] px-2.5 py-1.5 text-[length:var(--t-2xs)] text-[var(--needs)]"
+                      className="space-y-1 text-[length:var(--t-2xs)] text-[var(--needs)]"
                     >
                       {draft.questions.map((question) => (
                         <div key={`${question.field}-${question.reason}`}>
@@ -451,9 +636,9 @@ export function SessionSchedulesPanel({ sessionId }: { sessionId: string }) {
                         </div>
                       ))}
                     </div>
-                  )}
-                  {draft.nextRunsMs.length > 0 && (
-                    <div className="space-y-0.5 rounded-[var(--r-sm)] bg-[var(--s1)] px-2.5 py-1.5 text-[length:var(--t-2xs)] text-[var(--fg2)] tabular-nums">
+                  ) : null}
+                  {draft.nextRunsMs.length > 0 ? (
+                    <div className="space-y-0.5 text-[length:var(--t-2xs)] text-[var(--fg2)] tabular-nums">
                       <div className="font-medium text-[var(--fg3)]">
                         {isKo ? "다음 3회 예정 시각" : "Next 3 runs"}
                       </div>
@@ -461,7 +646,7 @@ export function SessionSchedulesPanel({ sessionId }: { sessionId: string }) {
                         <div key={ms}>{formatRunInstant(ms, locale)}</div>
                       ))}
                     </div>
-                  )}
+                  ) : null}
                   <div className="flex flex-wrap items-center justify-end gap-2">
                     <Button
                       type="button"
@@ -473,122 +658,142 @@ export function SessionSchedulesPanel({ sessionId }: { sessionId: string }) {
                       {isKo ? "초안 취소" : "Cancel"}
                     </Button>
                     {draft.state === "ready" &&
-                      draft.nextRunsMs.length === 3 &&
-                      Boolean(draft.autonomy?.trim()) && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="action"
-                          disabled={busy || !canManage}
-                          data-testid={`session-schedule-confirm-${draft.id}`}
-                          onClick={() => confirmDraft.mutate(draft)}
-                        >
-                          {isKo ? "확인하고 켜기" : "Confirm and enable"}
-                        </Button>
-                      )}
+                    draft.nextRunsMs.length === 3 &&
+                    draft.autonomy?.trim() ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="action"
+                        disabled={busy || !canManage}
+                        data-testid={`session-schedule-confirm-${draft.id}`}
+                        onClick={() => confirmDraft.mutate(draft)}
+                      >
+                        {isKo ? "확인하고 켜기" : "Confirm and enable"}
+                      </Button>
+                    ) : null}
                   </div>
                 </div>
               ))}
             </section>
-          )}
+          ) : null}
 
           {data.schedules.length === 0 && data.drafts.length === 0 ? (
             <p
               data-testid="session-schedules-empty"
-              className="rounded-[var(--r-lg)] bg-[var(--card)] px-3 py-5 text-center text-[length:var(--t-2xs)] text-[var(--fg3)]"
+              className="py-5 text-center text-[length:var(--t-2xs)] text-[var(--fg3)]"
             >
               {isKo
                 ? "이 대화에 연결된 반복 예약이 아직 없어요."
                 : "No repeating schedules attached to this thread yet."}
             </p>
           ) : (
-            <div className="flex flex-col gap-2" data-testid="session-schedules-list">
+            <div
+              className="flex flex-col divide-y divide-[var(--line)]"
+              data-testid="session-schedules-list"
+            >
               {data.schedules.map((item) => {
                 const canPause = item.allowedActions.includes("pause");
                 const canResume = item.allowedActions.includes("resume");
                 const canRun = item.allowedActions.includes("run");
                 const canDelete = item.allowedActions.includes("delete");
                 const nextMs = item.nextRunsMs[0];
+                const isExpanded = expandedId === item.id;
+                const feedback = feedbackById[item.id];
+                const summary =
+                  item.state === "active"
+                    ? !data.automationsEnabled
+                      ? isKo
+                        ? "전체 자동화 꺼짐"
+                        : "Global paused"
+                      : nextMs !== undefined
+                        ? `${isKo ? "다음" : "Next"} ${formatRunInstant(nextMs, locale)}`
+                        : isKo
+                          ? "예정됨"
+                          : "Scheduled"
+                    : isKo
+                      ? "일시정지됨"
+                      : "Paused";
                 return (
-                  <div
-                    key={item.id}
-                    data-testid={`session-schedule-item-${item.id}`}
-                    className="flex flex-col gap-2 rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--card)] p-3 text-xs"
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <span className="min-w-0 flex-1 truncate font-medium text-[var(--fg)]">
-                        {item.title}
-                      </span>
-                      <span
-                        data-testid={`session-schedule-state-${item.id}`}
-                        className="shrink-0 rounded-[var(--r-sm)] bg-[var(--hov)] px-1.5 py-0.5 text-[length:var(--t-3xs)] text-[var(--fg2)]"
-                      >
-                        {item.state === "active"
-                          ? isKo
-                            ? "켜짐"
-                            : "Active"
-                          : isKo
-                            ? "일시정지"
-                            : "Paused"}
-                      </span>
+                  <Fragment key={item.id}>
+                    <div>
+                      <NaraThreadScheduleRowSlot
+                        scheduleId={item.id}
+                        name={item.title}
+                        summary={summary}
+                        stateLabel={
+                          item.state === "active"
+                            ? isKo
+                              ? "켜짐"
+                              : "Active"
+                            : isKo
+                              ? "꺼짐"
+                              : "Paused"
+                        }
+                        enabled={item.state === "active"}
+                        expanded={isExpanded}
+                        canEdit={canManage}
+                        canRun={canRun && data.automationsEnabled}
+                        canToggle={canPause || canResume}
+                        locked={offline || viewOnly}
+                        busy={busy}
+                        editLabel={isKo ? "편집" : "Edit"}
+                        runLabel={isKo ? "지금 실행" : "Run now"}
+                        toggleLabel={isKo ? "예약 켜기/끄기" : "Toggle schedule"}
+                        statusMessage={feedback?.text ?? null}
+                        statusTone={feedback?.tone ?? "info"}
+                        onToggleExpand={() =>
+                          setExpandedId((prev) => (prev === item.id ? null : item.id))
+                        }
+                        onEdit={() => openEditComposer(item)}
+                        onRunNow={() => runNow.mutate(item)}
+                        onToggleEnabled={() => togglePause.mutate(item)}
+                      />
+                      {isExpanded ? (
+                        <div
+                          data-testid={`session-schedule-detail-${item.id}`}
+                          className="space-y-2 pb-3 pl-1 text-[length:var(--t-2xs)] text-[var(--fg2)]"
+                        >
+                          <p className="whitespace-pre-wrap break-words text-[var(--fg)]">
+                            {item.promptMd}
+                          </p>
+                          {item.state === "active" &&
+                          data.automationsEnabled &&
+                          item.nextRunsMs.length > 0 ? (
+                            <div className="space-y-0.5 tabular-nums text-[var(--fg3)]">
+                              {item.nextRunsMs.slice(0, 3).map((ms) => (
+                                <div key={ms}>{formatRunInstant(ms, locale)}</div>
+                              ))}
+                            </div>
+                          ) : null}
+                          <div className="flex flex-wrap items-center justify-end gap-1.5 pt-1">
+                            {canDelete ? (
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="ghost"
+                                disabled={busy || offline || viewOnly}
+                                data-testid={`session-schedule-delete-${item.id}`}
+                                aria-label={isKo ? "예약 삭제" : "Delete schedule"}
+                                onClick={() => removeSchedule.mutate(item)}
+                                className="text-[var(--failed)]"
+                              >
+                                <Trash2 className="mr-1 size-3" aria-hidden="true" />
+                                {isKo ? "삭제" : "Delete"}
+                              </Button>
+                            ) : null}
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="ghost"
+                              onClick={() => setExpandedId(null)}
+                            >
+                              {isKo ? "접기" : "Collapse"}
+                            </Button>
+                          </div>
+                        </div>
+                      ) : null}
                     </div>
-                    <p className="line-clamp-2 text-[length:var(--t-2xs)] text-[var(--fg3)]">
-                      {item.promptMd}
-                    </p>
-                    {nextMs !== undefined && item.state === "active" && (
-                      <div className="text-[length:var(--t-2xs)] text-[var(--fg2)] tabular-nums">
-                        {isKo ? "다음 실행: " : "Next run: "}
-                        {formatRunInstant(nextMs, locale)}
-                      </div>
-                    )}
-                    <div className="flex flex-wrap items-center justify-end gap-1.5">
-                      {canRun && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="ghost"
-                          disabled={busy || offline || viewOnly}
-                          onClick={() => runNow.mutate(item)}
-                        >
-                          <Zap className="mr-1 size-3.5" aria-hidden="true" />
-                          {isKo ? "지금 실행" : "Run now"}
-                        </Button>
-                      )}
-                      {(canPause || canResume) && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          disabled={busy || offline || viewOnly}
-                          onClick={() => togglePause.mutate(item)}
-                        >
-                          {item.state === "active" ? (
-                            <>
-                              <Pause className="mr-1 size-3.5" aria-hidden="true" />
-                              {isKo ? "일시정지" : "Pause"}
-                            </>
-                          ) : (
-                            <>
-                              <Play className="mr-1 size-3.5" aria-hidden="true" />
-                              {isKo ? "재개" : "Resume"}
-                            </>
-                          )}
-                        </Button>
-                      )}
-                      {canDelete && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="ghost"
-                          disabled={busy || offline || viewOnly}
-                          aria-label={isKo ? "예약 삭제" : "Delete schedule"}
-                          onClick={() => removeSchedule.mutate(item)}
-                        >
-                          <Trash2 className="size-3.5 text-[var(--failed)]" aria-hidden="true" />
-                        </Button>
-                      )}
-                    </div>
-                  </div>
+                  </Fragment>
                 );
               })}
             </div>

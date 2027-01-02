@@ -1,18 +1,11 @@
-import {
-  type ApprovalDecision,
-  type InboxItem,
-  type InboxItemKind,
-  isKnownInboxItemKind,
-} from "@codeden/contracts";
+import { type ApprovalDecision, type InboxItem, isKnownInboxItemKind } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { AlertTriangle, ArrowDown, ArrowLeft, Check, SlidersHorizontal } from "lucide-react";
 import type * as React from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { EmptyState, SectionLabel } from "@/components/common/bits";
-import { InvisibleCharsWarning } from "@/components/common/invisible-chars-warning";
 import { listQueryFailed, QueryErrorAlert } from "@/components/common/query-error-alert";
-import { SecurityWarningBanner } from "@/components/common/security-warning-banner";
 import {
   ApprovalReviewDetail,
   resolveSafeApprovalTarget,
@@ -22,13 +15,12 @@ import { DismissView, useBulkDismiss } from "@/components/inbox/bulk-dismiss";
 import { InboxEmptyState } from "@/components/inbox/inbox-empty-state";
 import {
   FOCUSED_ENTRY,
-  INBOX_KIND_SPEC,
   InboxEntry,
   inboxEntryId,
   inboxKindLabel,
   inboxKindMeta,
 } from "@/components/inbox/inbox-entry";
-import { NaraSheet } from "@/components/nara";
+import { buildApprovalWarningReasons, NaraApprovalWarningSlot, NaraSheet } from "@/components/nara";
 import { ConflictCard } from "@/components/project/conflict-card";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import {
@@ -93,18 +85,6 @@ const UI_FILTER_TO_EMPTY_FILTER: Record<UiInboxFilter, InboxFilter> = {
 
 const conflictUiFilters: ReadonlySet<UiInboxFilter> = new Set(["all", "approve"]);
 
-const CANONICAL_INBOX_KINDS: readonly InboxItemKind[] = [
-  "pr_review",
-  "approval",
-  "spec_approval",
-  "question",
-  "run_failed",
-  "conflict",
-  "setup_change",
-  "cleanup_failed",
-  "message",
-];
-
 const failedRuns = (n: number) => `${n} failed run${n === 1 ? "" : "s"}`;
 
 function DismissFailedRuns({ items }: { items: InboxItem[] }) {
@@ -152,12 +132,13 @@ function InboxApprovalInspectorDetail({
   const safeTarget = resolveSafeApprovalTarget(item, sessions);
   const targetSessionId = safeTarget.kind === "detail" ? safeTarget.sessionId : undefined;
 
-  const { data: toolApprovals = [] } = useQuery({
+  const toolApprovalsQuery = useQuery({
     queryKey: sessionToolApprovalsKey(targetSessionId ?? ""),
     queryFn: () => fetchSessionToolApprovals(targetSessionId ?? ""),
     enabled: Boolean(targetSessionId) && !isMockMode,
     refetchOnWindowFocus: true,
   });
+  const toolApprovals = toolApprovalsQuery.data ?? [];
 
   const { transcript, focusedTranscript } = useTranscript(targetSessionId, {
     turns: 1,
@@ -206,6 +187,10 @@ function InboxApprovalInspectorDetail({
       sessions={sessions}
       disconnected={disconnected}
       onFallbackToList={() => onFallbackToList()}
+      onReloadDetail={() => {
+        void toolApprovalsQuery.refetch();
+      }}
+      reloadingDetail={toolApprovalsQuery.isFetching}
       onRevisionDraftReady={(sid) => {
         void router?.navigate({
           to: "/sessions/$sessionId",
@@ -235,6 +220,7 @@ function InboxInspector({
 }) {
   const project = useProject(item?.projectId);
   const { lang, t } = useI18n();
+  const locale = lang === "ko" ? "ko" : "en";
   const bindMobileSubpage = useCallback(
     (node: HTMLElement | null) => {
       if (!node || !mobileDetailOpen) return;
@@ -245,10 +231,6 @@ function InboxInspector({
     },
     [mobileDetailOpen],
   );
-  const kindCounts = new Map<InboxItem["kind"], number>();
-  for (const entry of openItems) {
-    kindCounts.set(entry.kind, (kindCounts.get(entry.kind) ?? 0) + 1);
-  }
 
   const spec = item ? inboxKindMeta(item.kind) : null;
   const isAf = item ? isAfInboxItem(item) : false;
@@ -332,7 +314,7 @@ function InboxInspector({
         }
       }}
       className={cn(
-        "ds-drawer-enter space-y-4 rounded-[var(--r-xl)] bg-[var(--card)] p-4 xl:sticky xl:top-5",
+        "ds-drawer-enter min-w-0 max-w-full space-y-4 rounded-[var(--r-xl)] bg-[var(--card)] p-4 xl:sticky xl:top-5",
         isNeedsAttention ? "shadow-[var(--lift-2)]" : "shadow-[var(--lift-1)]",
         mobileDetailOpen ? "block" : "hidden xl:block",
       )}
@@ -351,7 +333,7 @@ function InboxInspector({
       </div>
 
       {item && spec ? (
-        <div key={item.id} className="ds-card-enter space-y-3">
+        <div key={item.id} className="ds-card-enter min-w-0 max-w-full space-y-3">
           {item.kind === "approval" && item.status === "open" && (
             <InboxApprovalInspectorDetail
               item={item}
@@ -381,7 +363,17 @@ function InboxInspector({
             </div>
           </div>
 
-          <AuthoritySummary heading={t("inbox.verifiedSummary")} items={kvItems} />
+          <details
+            data-testid="inbox-inspector-details"
+            className="border-t border-[var(--line)] pt-2"
+          >
+            <summary className="cursor-pointer py-1 text-2xs font-medium text-[var(--fg2)] select-none">
+              {locale === "ko" ? "세부 정보 보기" : "View details"}
+            </summary>
+            <div className="pt-2">
+              <AuthoritySummary heading={t("inbox.verifiedSummary")} items={kvItems} />
+            </div>
+          </details>
 
           {(() => {
             const showsApprovalDetail = item.kind === "approval" && item.status === "open";
@@ -397,32 +389,40 @@ function InboxInspector({
             const inspectorInvisibleCount = countInvisibleControlChars(
               showsApprovalDetail ? [inspectorBody] : [inspectorBody, inspectorSecurityWarning],
             );
+            const inspectorWarningReasons = showsApprovalDetail
+              ? []
+              : buildApprovalWarningReasons({
+                  securityWarning: inspectorSecurityWarning,
+                  invisibleCount: inspectorInvisibleCount,
+                  securityLabel: t("approval.securityWarningLabel"),
+                  lang: locale,
+                  securityTestId: "inbox-inspector-security-warning",
+                  invisibleTestId: "inbox-inspector-invisible-chars-warning",
+                });
             return (
               <>
-                {!showsApprovalDetail && (
-                  <SecurityWarningBanner
-                    warning={inspectorSecurityWarning}
-                    compact
-                    testId="inbox-inspector-security-warning"
+                {!showsApprovalDetail ? (
+                  <NaraApprovalWarningSlot
+                    requestId={item.id}
+                    reasons={inspectorWarningReasons}
+                    testId="inbox-inspector-unified-warning"
                   />
-                )}
-                <InvisibleCharsWarning
-                  count={inspectorInvisibleCount}
-                  testId="inbox-inspector-invisible-chars-warning"
-                />
+                ) : null}
 
-                <div
-                  className="bot-prose"
-                  data-slot="bot-prose"
-                  data-authority="untrusted-bot-text"
-                >
-                  <span className="bh">{t("inbox.authorityBoundary")}</span>
-                  <p className="m-0">
-                    {inspectorBody
-                      ? formatVisibleApprovalText(inspectorBody)
-                      : t("inbox.authorityBody")}
-                  </p>
-                </div>
+                {!showsApprovalDetail || inspectorBody ? (
+                  <div
+                    className="bot-prose"
+                    data-slot="bot-prose"
+                    data-authority="untrusted-bot-text"
+                  >
+                    <span className="bh">{t("inbox.authorityBoundary")}</span>
+                    <p className="m-0">
+                      {inspectorBody
+                        ? formatVisibleApprovalText(inspectorBody)
+                        : t("inbox.authorityBody")}
+                    </p>
+                  </div>
+                ) : null}
               </>
             );
           })()}
@@ -450,34 +450,6 @@ function InboxInspector({
       ) : (
         <p className="text-xs leading-relaxed text-[var(--fg3)]">{t("inbox.inspectorEmpty")}</p>
       )}
-
-      <div
-        className="border-t border-[var(--line,var(--border))] pt-3"
-        data-testid="inbox-kind-breakdown"
-      >
-        <div className="mb-2 t-kicker text-[var(--fg4)]">{t("inbox.kindsHeading")}</div>
-        <div className="flex flex-wrap gap-1.5">
-          {CANONICAL_INBOX_KINDS.map((kind) => {
-            const count = kindCounts.get(kind) ?? 0;
-            const meta = INBOX_KIND_SPEC[kind];
-            return (
-              <span
-                key={kind}
-                data-inbox-kind={kind}
-                className="chip"
-                style={
-                  count > 0
-                    ? ({ "--tone": `var(--${meta.tone})` } as React.CSSProperties)
-                    : undefined
-                }
-              >
-                <span className="mono">{inboxKindLabel(kind, lang)}</span>
-                <span className="mono tabular-nums opacity-75">{count}</span>
-              </span>
-            );
-          })}
-        </div>
-      </div>
     </section>
   );
 }
@@ -542,15 +514,16 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
     }
   }, [focusItemId]);
 
+  const { phone } = useViewport();
+  const isStackedInbox = useWindowWidth() < 1280;
   const viewItems = body === "list" ? groups.flatMap((g) => g.items) : NO_ITEMS;
+  const desktopAutoSelect = !isStackedInbox && viewItems.length > 0;
   const selectedItem =
     viewItems.find((i) => i.id === selectedId) ??
     resolved.find((i) => i.id === selectedId) ??
-    (inspectorOpen ? (viewItems[0] ?? resolved[0]) : undefined);
-  const showInspector = loaded && inspectorOpen && Boolean(selectedItem);
+    (inspectorOpen || desktopAutoSelect ? (viewItems[0] ?? resolved[0]) : undefined);
+  const showInspector = loaded && (inspectorOpen || desktopAutoSelect) && Boolean(selectedItem);
   const showMobileDetail = mobileDetailOpen && selectedItem?.id === selectedId;
-  const { phone } = useViewport();
-  const isStackedInbox = useWindowWidth() < 1280;
   const empty = body === "empty" && !showInspector;
   const meta =
     loaded && !(conflictsShown && (conflicts.isPending || approvalsLoading || approvalsFailed))
@@ -778,11 +751,16 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
         data-testid="inbox-scroll"
         className="min-h-0 flex-1 overflow-y-auto scroll-pb-[calc(var(--s7u)+var(--s2u))] scroll-thin"
       >
-        <div className="mx-auto flex min-h-full w-full max-w-[680px] flex-col px-6 pt-3 pb-8 max-md:px-4">
+        <div
+          className={cn(
+            "mx-auto flex min-h-full w-full flex-col px-6 pt-3 pb-8 max-md:px-4",
+            showInspector ? "max-w-[1040px]" : "max-w-[680px]",
+          )}
+        >
           <div
             className={cn(
-              "grid flex-1 gap-6",
-              showInspector && "xl:grid-cols-[minmax(0,1fr)_340px] xl:items-start",
+              "grid min-w-0 grid-cols-1 flex-1 gap-6",
+              showInspector && "xl:grid-cols-[340px_minmax(0,1fr)] xl:items-start",
             )}
           >
             <div className={cn("flex min-w-0 flex-col", showMobileDetail && "hidden xl:flex")}>
@@ -881,6 +859,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                                 item={item}
                                 focused={item.id === focusItemId}
                                 selected={selectedItem?.id === item.id}
+                                listSummaryMode
                                 staggerIndex={idx}
                                 onSelect={() => {
                                   setSelectedId(item.id);
@@ -914,6 +893,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                                 item={item}
                                 focused={item.id === focusItemId}
                                 selected={selectedItem?.id === item.id}
+                                listSummaryMode
                                 staggerIndex={idx}
                                 onSelect={() => {
                                   setSelectedId(item.id);

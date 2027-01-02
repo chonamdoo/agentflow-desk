@@ -280,6 +280,87 @@ export async function runSessionScheduleNow(
     .parse(raw).run;
 }
 
+const SessionScheduleEditPreviewSchema = z.object({
+  title: z.string(),
+  promptMd: z.string(),
+  schedule: z.unknown().optional(),
+  nextRunsMs: z.array(z.number()),
+  autonomy: z.string(),
+});
+export type SessionScheduleEditPreview = z.infer<typeof SessionScheduleEditPreviewSchema>;
+
+type UpdateSessionScheduleResult =
+  | { readonly kind: "updated"; readonly schedule: SessionScheduleItem }
+  | { readonly kind: "needs_confirmation"; readonly preview: SessionScheduleEditPreview };
+
+export async function updateSessionSchedule(
+  sessionId: string,
+  scheduleId: string,
+  input: {
+    readonly expectedRevision: string;
+    readonly title?: string;
+    readonly promptMd?: string;
+    readonly scheduleText?: string;
+    readonly timezone?: string;
+    readonly confirmedNextRunsMs?: readonly number[];
+    readonly confirmedAutonomy?: string;
+  },
+  origin: string = serverOrigin,
+): Promise<UpdateSessionScheduleResult> {
+  const res = await fetch(
+    `${origin}/api/sessions/${encodeURIComponent(sessionId)}/schedules/${encodeURIComponent(scheduleId)}`,
+    {
+      method: "PATCH",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        requestId: makeScheduleRequestId(),
+        expectedRevision: input.expectedRevision,
+        ...(input.title !== undefined ? { title: input.title } : {}),
+        ...(input.promptMd !== undefined ? { promptMd: input.promptMd } : {}),
+        ...(input.scheduleText !== undefined ? { scheduleText: input.scheduleText } : {}),
+        ...(input.timezone !== undefined ? { timezone: input.timezone } : {}),
+        ...(input.confirmedNextRunsMs !== undefined
+          ? { confirmedNextRunsMs: [...input.confirmedNextRunsMs] }
+          : {}),
+        ...(input.confirmedAutonomy !== undefined
+          ? { confirmedAutonomy: input.confirmedAutonomy }
+          : {}),
+      }),
+    },
+  );
+  if (res.status === 401) {
+    useConnectionStore.getState().setAuth("unauthorized");
+  }
+  const raw: unknown = await res.json().catch(() => null);
+  if (res.status === 409) {
+    const previewParsed = z
+      .object({
+        error: z.object({ code: z.string().optional() }).optional(),
+        preview: SessionScheduleEditPreviewSchema,
+      })
+      .safeParse(raw);
+    if (previewParsed.success) {
+      return { kind: "needs_confirmation", preview: previewParsed.data.preview };
+    }
+  }
+  if (!res.ok) {
+    const parsed = ErrorEnvelopeSchema.safeParse(raw);
+    const code =
+      parsed.success && parsed.data.error?.code ? parsed.data.error.code : `http_${res.status}`;
+    const message =
+      parsed.success && parsed.data.error?.message
+        ? parsed.data.error.message
+        : `Request failed with HTTP ${res.status}`;
+    explainDeviceRefusal(res, code, message);
+    throw new SessionSchedulesApiError(res.status, code, message);
+  }
+  return {
+    kind: "updated",
+    schedule: z.object({ schedule: SessionScheduleItemSchema }).parse(raw).schedule,
+  };
+}
+
 export async function deleteSessionSchedule(
   sessionId: string,
   scheduleId: string,

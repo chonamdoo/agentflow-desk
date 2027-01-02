@@ -232,7 +232,7 @@
   --nara-select-ink: #ffffff;
 }
 
-.dark,
+.dark:not([data-theme="light"]),
 [data-theme="dark"] {
   color-scheme: dark;
 
@@ -242,6 +242,7 @@
 
   --rail: var(--bg);
   --popover: var(--s1);
+  --popover-foreground: var(--fg);
   --paper: var(--bg);
   --well: var(--sunk);
   --muted: var(--s2);
@@ -251,6 +252,11 @@
   --modal-scrim: rgba(0, 0, 0, 0.6);
   --nara-select: #3d8bff;
   --nara-select-ink: #06101f;
+}
+
+[data-theme="light"] {
+  --popover: var(--bg);
+  --popover-foreground: var(--fg);
 }
 
 @layer base {

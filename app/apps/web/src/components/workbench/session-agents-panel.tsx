@@ -1,17 +1,41 @@
 import type { Snapshot } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { AlertCircle, ChevronRight, RefreshCw } from "lucide-react";
+import {
+  AlertCircle,
+  ArrowLeft,
+  ArrowUpRight,
+  ChevronRight,
+  RefreshCw,
+  Send,
+  Square,
+  X,
+} from "lucide-react";
 import { useCallback, useRef, useState } from "react";
+import { toast } from "sonner";
 import { ProviderMark } from "@/components/common/bits";
-import { Badge, Button, type DsStatusTone } from "@/components/ui/design-system";
+import { useSubagentStop } from "@/components/thread/cards/use-subagent-stop";
+import { formatWorkingElapsed } from "@/components/thread/working-card";
+import { Badge, BotCharacter, Button, type DsStatusTone } from "@/components/ui/design-system";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { useClient } from "@/lib/api";
 import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
+import { useClientDisconnected } from "@/lib/offline-guard";
+import { pausePmWorkTask, pmWorkTasksKeys } from "@/lib/pm-work-tasks";
 import { snapshotKey, useCachedProviders, useSession } from "@/lib/queries";
+import { useSecondClock } from "@/lib/second-clock";
+import { threadItems } from "@/lib/transcript/reducer";
 import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
+import { useTranscriptsStore } from "@/stores/transcripts";
 import {
   captureSessionAgentsGeneration,
   fetchSessionAgents,
@@ -250,7 +274,364 @@ export async function executeSessionAgentsLoadMore(params: {
   }
 }
 
-export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }) {
+type SessionAgentTab = SessionAgentScope | "unobserved";
+
+function agentBotCharacterState(status: string) {
+  if (status === "running") return "WORKING" as const;
+  if (status === "waiting" || status === "blocked" || status === "unconfirmed") {
+    return "NEEDS_YOU" as const;
+  }
+  if (status === "failed") return "BLOCKED" as const;
+  if (status === "done") return "READY_TO_MERGE" as const;
+  return "IDLE" as const;
+}
+
+function SessionAgentLiveDetail({
+  sessionId,
+  item,
+  locale,
+  locked,
+  onBack,
+  onExpandExternal,
+  onClose,
+}: {
+  readonly sessionId: string;
+  readonly item: SessionAgentItem;
+  readonly locale: "ko" | "en";
+  readonly locked: boolean;
+  readonly onBack: () => void;
+  readonly onExpandExternal?: () => void;
+  readonly onClose: () => void;
+}) {
+  const isKo = locale === "ko";
+  const client = useClient();
+  const queryClient = useQueryClient();
+  const [expandedModal, setExpandedModal] = useState(false);
+  const [instruction, setInstruction] = useState("");
+  const [sending, setSending] = useState(false);
+  const [stoppingTask, setStoppingTask] = useState(false);
+  const [localCommands, setLocalCommands] = useState<
+    readonly { readonly id: string; readonly text: string }[]
+  >([]);
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [openedAt] = useState(() => Date.now());
+  const parsedStartedAt = item.startedAt ? Date.parse(item.startedAt) : Number.NaN;
+  const elapsedOriginMs = Number.isFinite(parsedStartedAt) ? parsedStartedAt : openedAt;
+  const isRunning = item.status === "running" || item.status === "waiting";
+  const now = useSecondClock(isRunning);
+  const elapsedLabel = formatWorkingElapsed(Math.max(0, now - elapsedOriginMs));
+  const st = agentStatusMeta(item.status, locale);
+  const reason = agentReasonLabel(item.reason, locale);
+
+  const targetSessionId =
+    item.target && "sessionId" in item.target && typeof item.target.sessionId === "string"
+      ? item.target.sessionId
+      : sessionId;
+  const targetThreadId =
+    item.target?.type === "teammate" &&
+    "threadId" in item.target &&
+    typeof item.target.threadId === "string"
+      ? item.target.threadId
+      : null;
+  const targetTaskId =
+    item.target?.type === "task" &&
+    "taskId" in item.target &&
+    typeof item.target.taskId === "string"
+      ? item.target.taskId
+      : null;
+
+  const transcript = useTranscriptsStore((s) => s.byId[targetSessionId]);
+  const childThread = targetThreadId ? transcript?.threads[targetThreadId] : undefined;
+  const parentItem =
+    childThread?.parentItemId && transcript
+      ? transcript.items[childThread.parentItemId]?.item
+      : undefined;
+  const subagentItem = parentItem?.kind === "subagent" ? parentItem : undefined;
+  const {
+    canStop: canStopSubagent,
+    stopPhase,
+    requestStop,
+  } = useSubagentStop(targetSessionId, subagentItem);
+
+  const liveEntries = (() => {
+    const out: { readonly id: string; readonly text: string }[] = [];
+    if (item.detail) out.push({ id: "detail", text: item.detail });
+    if (transcript && targetThreadId && childThread) {
+      for (const entry of threadItems(transcript, targetThreadId)) {
+        const cur = entry.item;
+        if (cur.kind === "assistant_message" && cur.text.trim()) {
+          out.push({ id: `item:${cur.id}`, text: cur.text.trim() });
+        } else if (cur.kind === "tool_call") {
+          const toolSummary =
+            cur.toolKind === "command"
+              ? cur.command
+              : cur.toolKind === "file_read"
+                ? cur.path
+                : cur.toolName;
+          if (toolSummary) out.push({ id: `item:${cur.id}`, text: toolSummary });
+        } else if (cur.kind === "notice" && cur.message.trim()) {
+          out.push({ id: `item:${cur.id}`, text: cur.message.trim() });
+        }
+      }
+    }
+    if (out.length === 0) {
+      out.push({
+        id: "empty-status",
+        text: isRunning
+          ? isKo
+            ? "실시간 작업 상태를 지켜보고 있어요."
+            : "Watching live agent activity."
+          : isKo
+            ? "기록된 작업 요약이 여기에 표시돼요."
+            : "Recorded task activity appears here.",
+      });
+    }
+    return out;
+  })();
+
+  const writable = isRunning && !locked;
+  const canStopHere =
+    writable && (canStopSubagent || Boolean(targetTaskId) || item.target?.type === "session");
+
+  const handleStop = async () => {
+    if (canStopSubagent) {
+      await requestStop();
+      setFeedback(isKo ? "중지를 요청했어요." : "Stop requested.");
+      return;
+    }
+    if (targetTaskId) {
+      setStoppingTask(true);
+      try {
+        await pausePmWorkTask(sessionId, targetTaskId);
+        void queryClient.invalidateQueries({ queryKey: pmWorkTasksKeys.list(sessionId) });
+        void queryClient.invalidateQueries({ queryKey: sessionAgentsKey(sessionId) });
+        setFeedback(isKo ? "작업 중지를 요청했어요." : "Task stop requested.");
+      } catch (err) {
+        toast.error(
+          err instanceof Error ? err.message : isKo ? "중지하지 못했어요." : "Failed to stop.",
+        );
+      } finally {
+        setStoppingTask(false);
+      }
+      return;
+    }
+    if (item.target?.type === "session" && targetSessionId) {
+      setStoppingTask(true);
+      try {
+        await client.interrupt(targetSessionId);
+        void queryClient.invalidateQueries({ queryKey: sessionAgentsKey(sessionId) });
+        setFeedback(isKo ? "중지를 요청했어요." : "Stop requested.");
+      } catch (err) {
+        toast.error(
+          err instanceof Error ? err.message : isKo ? "중지하지 못했어요." : "Failed to stop.",
+        );
+      } finally {
+        setStoppingTask(false);
+      }
+    }
+  };
+
+  const handleSendInstruction = async () => {
+    const trimmed = instruction.trim();
+    if (!trimmed || !writable || sending) return;
+    setSending(true);
+    setFeedback(null);
+    try {
+      await client.sendMessage(targetSessionId, { text: trimmed, attachments: [] }, "queue");
+      setLocalCommands((prev) => [
+        ...prev,
+        { id: `cmd:${Date.now()}:${prev.length}`, text: trimmed },
+      ]);
+      setInstruction("");
+      setFeedback(isKo ? "추가 지시를 보냈어요." : "Follow-up sent.");
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : isKo ? "지시를 보내지 못했어요." : "Failed to send.";
+      setFeedback(msg);
+      toast.error(msg);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const detailTitle = item.title || item.role || item.key;
+
+  const detailSurface = (inModal: boolean) => (
+    <section
+      data-testid={inModal ? "session-agent-detail-modal-body" : "session-agent-live-detail"}
+      aria-label={detailTitle}
+      className="flex h-full min-h-0 flex-1 flex-col bg-[var(--s1)]"
+    >
+      <header className="flex shrink-0 items-center gap-2 border-b border-[var(--line)] px-3 py-2.5">
+        <button
+          type="button"
+          data-testid="session-agent-detail-back"
+          aria-label={isKo ? "에이전트 목록으로 돌아가기" : "Back to agent list"}
+          title={isKo ? "에이전트 목록으로 돌아가기" : "Back to agent list"}
+          onClick={inModal ? () => setExpandedModal(false) : onBack}
+          className="nara-focus-inset grid size-8 shrink-0 place-items-center rounded-[var(--r-sm)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)] pointer-coarse:size-11"
+        >
+          <ArrowLeft className="size-4" aria-hidden="true" />
+        </button>
+        <BotCharacter
+          seed={item.key}
+          state={agentBotCharacterState(item.status)}
+          size={28}
+          ground="s1"
+          showPip={isRunning}
+        />
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-[length:var(--t-ui)] font-semibold text-[var(--fg)]">
+            {detailTitle}
+          </div>
+          <div className="truncate text-[length:var(--t-2xs)] text-[var(--fg3)] tabular-nums">
+            {isRunning
+              ? `${st.label}${reason ? ` · ${reason}` : ""} · ${elapsedLabel}`
+              : `${st.label}${reason ? ` · ${reason}` : ""}`}
+          </div>
+        </div>
+        {canStopHere ? (
+          <button
+            type="button"
+            data-testid="session-agent-detail-stop"
+            aria-label={isKo ? "중지" : "Stop"}
+            title={isKo ? "중지" : "Stop"}
+            disabled={stoppingTask || stopPhase === "stopping"}
+            onClick={() => void handleStop()}
+            className="nara-focus-inset grid size-8 shrink-0 place-items-center rounded-[var(--r-sm)] bg-[color-mix(in_srgb,var(--failed)_14%,transparent)] text-[var(--failed)] hover:bg-[color-mix(in_srgb,var(--failed)_22%,transparent)] disabled:opacity-45 pointer-coarse:size-11"
+          >
+            <Square className="size-3.5 fill-current" aria-hidden="true" />
+          </button>
+        ) : null}
+        {!inModal ? (
+          <button
+            type="button"
+            data-testid="session-agent-detail-expand"
+            aria-label={isKo ? "전체 열기" : "Expand"}
+            title={isKo ? "전체 열기" : "Expand"}
+            onClick={() => {
+              if (onExpandExternal) {
+                onExpandExternal();
+              } else {
+                setExpandedModal(true);
+              }
+            }}
+            className="nara-focus-inset grid size-8 shrink-0 place-items-center rounded-[var(--r-sm)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)] pointer-coarse:size-11"
+          >
+            <ArrowUpRight className="size-4" aria-hidden="true" />
+          </button>
+        ) : null}
+        <button
+          type="button"
+          data-testid="session-agent-detail-close"
+          aria-label={isKo ? "닫기" : "Close"}
+          title={isKo ? "닫기" : "Close"}
+          onClick={() => {
+            if (inModal) {
+              setExpandedModal(false);
+            } else {
+              onBack();
+              onClose();
+            }
+          }}
+          className="nara-focus-inset grid size-8 shrink-0 place-items-center rounded-[var(--r-sm)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)] pointer-coarse:size-11"
+        >
+          <X className="size-4" aria-hidden="true" />
+        </button>
+      </header>
+
+      <div
+        role="log"
+        aria-label={isKo ? "실시간 작업 기록" : "Live agent log"}
+        data-testid="session-agent-detail-log"
+        className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-3 py-3 text-[length:var(--t-2xs)] leading-relaxed text-[var(--fg)] scroll-thin"
+      >
+        {liveEntries.map((entry) => (
+          <p key={entry.id} className="whitespace-pre-wrap break-words">
+            {entry.text}
+          </p>
+        ))}
+        {localCommands.map((cmd) => (
+          <p
+            key={cmd.id}
+            className="border-t border-[var(--line)] pt-2 font-medium text-[var(--fg2)]"
+          >
+            {isKo ? `추가 지시 · ${cmd.text}` : `Follow-up · ${cmd.text}`}
+          </p>
+        ))}
+      </div>
+
+      <div className="shrink-0 border-t border-[var(--line)] px-3 py-2.5">
+        {feedback ? (
+          <p role="status" className="mb-1.5 text-[length:var(--t-3xs)] text-[var(--fg2)]">
+            {feedback}
+          </p>
+        ) : null}
+        {writable ? (
+          <form
+            data-testid="session-agent-detail-composer"
+            className="flex items-center gap-1.5"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void handleSendInstruction();
+            }}
+          >
+            <input
+              type="text"
+              value={instruction}
+              onChange={(e) => setInstruction(e.target.value)}
+              placeholder={isKo ? "추가 지시 보내기" : "Send follow-up instruction"}
+              aria-label={isKo ? "추가 지시" : "Follow-up instruction"}
+              data-testid="session-agent-detail-input"
+              disabled={sending}
+              className="nara-focus-inset h-9 min-w-0 flex-1 rounded-[var(--r-md)] border border-[var(--line-2)] bg-[var(--bg)] px-2.5 text-xs text-[var(--fg)] placeholder:text-[var(--fg4)]"
+            />
+            <Button
+              type="submit"
+              size="sm"
+              variant="action"
+              data-testid="session-agent-detail-send"
+              disabled={sending || !instruction.trim()}
+            >
+              <Send className="size-3.5" aria-hidden="true" />
+              <span>{isKo ? "보내기" : "Send"}</span>
+            </Button>
+          </form>
+        ) : (
+          <p
+            data-testid="session-agent-detail-readonly"
+            className="text-[length:var(--t-2xs)] text-[var(--fg3)]"
+          >
+            {isKo ? "관찰 전용 · 작업 기록만 볼 수 있어요." : "Read-only · live activity log only."}
+          </p>
+        )}
+      </div>
+    </section>
+  );
+
+  return (
+    <>
+      {detailSurface(false)}
+      <Dialog open={expandedModal} onOpenChange={setExpandedModal}>
+        <DialogContent className="h-[80dvh] max-w-2xl overflow-hidden p-0">
+          <DialogHeader className="sr-only">
+            <DialogTitle>{detailTitle}</DialogTitle>
+            <DialogDescription>{st.label}</DialogDescription>
+          </DialogHeader>
+          {detailSurface(true)}
+        </DialogContent>
+      </Dialog>
+    </>
+  );
+}
+
+export function SessionAgentsPanel({
+  sessionId,
+  onClosePanel,
+}: {
+  readonly sessionId: string;
+  readonly onClosePanel?: () => void;
+}) {
   const { lang } = useI18n();
   const locale = lang === "ko" ? "ko" : "en";
   const client = useClient();
@@ -259,12 +640,16 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
   const session = useSession(sessionId);
   const capabilities = useCapabilities();
   const providers = useCachedProviders();
+  const offline = useClientDisconnected();
   const openChildThread = useLayoutStore((s) => s.openChildThread);
   const openWorkTaskDetail = useLayoutStore((s) => s.openWorkTaskDetail);
   const hostOriginExpired = useConnectionStore((s) => s.hostOriginExpired);
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
   const agentsCapable = isCapabilityAvailable(capabilities, "sessions.agents");
 
-  const [scope, setScope] = useState<SessionAgentScope>("active");
+  const [tab, setTab] = useState<SessionAgentTab>("active");
+  const scope: SessionAgentScope = tab === "past" ? "past" : "active";
+  const [selectedAgentKey, setSelectedAgentKey] = useState<string | null>(null);
   const [extraPages, setExtraPages] = useState<{
     readonly key: string;
     readonly items: readonly SessionAgentItem[];
@@ -492,6 +877,35 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
   const counts = data?.counts ?? null;
   const taskCounts = data?.taskCounts ?? null;
   const projectId = data?.projectId ?? session?.projectId ?? null;
+  const selectedItem = selectedAgentKey
+    ? (items.find((entry) => entry.key === selectedAgentKey) ?? null)
+    : null;
+
+  if (selectedItem) {
+    const canExternal = canNavigateAgentTarget(selectedItem.target, projectId);
+    return (
+      <div
+        ref={rootRef}
+        data-panel-scroll="agents"
+        data-testid="session-agents-panel"
+        className="flex min-h-0 flex-1 flex-col"
+      >
+        <SessionAgentLiveDetail
+          key={selectedItem.key}
+          sessionId={sessionId}
+          item={selectedItem}
+          locale={locale}
+          locked={offline || viewOnly}
+          onBack={() => setSelectedAgentKey(null)}
+          onExpandExternal={canExternal ? () => handleOpenTarget(selectedItem) : undefined}
+          onClose={() => {
+            setSelectedAgentKey(null);
+            onClosePanel?.();
+          }}
+        />
+      </div>
+    );
+  }
 
   return (
     <div
@@ -503,29 +917,29 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
       <div className="flex items-center justify-between gap-2">
         <div
           role="tablist"
-          aria-label={locale === "ko" ? "에이전트 범위" : "Agent scope"}
-          className="inline-flex items-center gap-1 rounded-[var(--r-md)] bg-[var(--s2)] p-0.5"
+          aria-label={locale === "ko" ? "작업 중인 에이전트" : "Active agents"}
+          className="inline-flex min-w-0 items-center gap-1 rounded-[var(--r-md)] bg-[var(--s2)] p-0.5"
         >
           <button
             type="button"
             role="tab"
-            aria-selected={scope === "active"}
+            aria-selected={tab === "active"}
             data-testid="session-agents-scope-active"
             onClick={() => {
               loadMoreAbortRef.current?.abort();
               loadMoreAbortRef.current = null;
-              setScope("active");
+              setTab("active");
               setExtraPages(null);
               setCursorNotice(null);
             }}
             className={cn(
               "nara-focus-inset rounded-[var(--r-sm)] px-2 py-1 text-[length:var(--t-2xs)] font-medium transition-colors",
-              scope === "active"
+              tab === "active"
                 ? "bg-[var(--paper,var(--background))] text-[var(--fg)] shadow-xs"
                 : "text-[var(--fg3)] hover:text-[var(--fg)]",
             )}
           >
-            {locale === "ko" ? "작업 중인 에이전트" : "Active agents"}
+            {locale === "ko" ? "활성" : "Active"}
             {counts !== null && !unobserved ? (
               <span className="ml-1 tabular-nums text-[var(--fg2)]">{counts.active}</span>
             ) : null}
@@ -533,26 +947,47 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
           <button
             type="button"
             role="tab"
-            aria-selected={scope === "past"}
+            aria-selected={tab === "past"}
             data-testid="session-agents-scope-past"
             onClick={() => {
               loadMoreAbortRef.current?.abort();
               loadMoreAbortRef.current = null;
-              setScope("past");
+              setTab("past");
               setExtraPages(null);
               setCursorNotice(null);
             }}
             className={cn(
               "nara-focus-inset rounded-[var(--r-sm)] px-2 py-1 text-[length:var(--t-2xs)] font-medium transition-colors",
-              scope === "past"
+              tab === "past"
                 ? "bg-[var(--paper,var(--background))] text-[var(--fg)] shadow-xs"
                 : "text-[var(--fg3)] hover:text-[var(--fg)]",
             )}
           >
-            {locale === "ko" ? "이전 실행" : "Past runs"}
+            {locale === "ko" ? "이전" : "Past"}
             {counts !== null && !unobserved ? (
               <span className="ml-1 tabular-nums text-[var(--fg2)]">{counts.past}</span>
             ) : null}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "unobserved"}
+            data-testid="session-agents-scope-unobserved"
+            onClick={() => {
+              loadMoreAbortRef.current?.abort();
+              loadMoreAbortRef.current = null;
+              setTab("unobserved");
+              setExtraPages(null);
+              setCursorNotice(null);
+            }}
+            className={cn(
+              "nara-focus-inset rounded-[var(--r-sm)] px-2 py-1 text-[length:var(--t-2xs)] font-medium transition-colors",
+              tab === "unobserved"
+                ? "bg-[var(--paper,var(--background))] text-[var(--fg)] shadow-xs"
+                : "text-[var(--fg3)] hover:text-[var(--fg)]",
+            )}
+          >
+            {locale === "ko" ? "관측 불가" : "Unobserved"}
           </button>
         </div>
         <Button
@@ -727,10 +1162,33 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
             ? "이 서버에서는 에이전트 목록을 지원하지 않아요."
             : "The agent list is unavailable on this server."}
         </p>
+      ) : tab === "unobserved" && !unobserved ? (
+        <div
+          role="status"
+          data-testid="session-agents-unobserved-tab-empty"
+          className="space-y-2 border-t border-[var(--line)] py-4 text-center text-[length:var(--t-2xs)] text-[var(--fg3)]"
+        >
+          <p>
+            {locale === "ko"
+              ? "관측할 수 없는 에이전트 작업이 없어요."
+              : "No unobservable agent activity right now."}
+          </p>
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            onClick={() => {
+              setTab("active");
+              void firstPageQuery.refetch();
+            }}
+          >
+            {locale === "ko" ? "다시 확인" : "Recheck"}
+          </Button>
+        </div>
       ) : items.length === 0 ? (
         <p
           data-testid="session-agents-empty"
-          className="rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--paper,var(--background))] px-3 py-4 text-center text-[length:var(--t-2xs)] text-[var(--fg3)]"
+          className="border-t border-[var(--line)] px-3 py-4 text-center text-[length:var(--t-2xs)] text-[var(--fg3)]"
         >
           {unobserved
             ? locale === "ko"
@@ -745,102 +1203,70 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
                 : "No past agent runs."}
         </p>
       ) : (
-        <ul data-testid="session-agents-list" className="space-y-1.5">
+        <ul data-testid="session-agents-list" className="divide-y divide-[var(--line)]">
           {items.map((item) => {
             const st = agentStatusMeta(item.status, locale);
             const reason = agentReasonLabel(item.reason, locale);
-            const clickable = canNavigateAgentTarget(item.target, projectId);
             const providerDisplay = item.provider
               ? (providers?.find((p) => p.id === item.provider)?.displayName ?? item.provider)
               : null;
             const accountBadge = item.accountLabel?.trim() || null;
             const hasUnobservedChildren = item.unobserved.includes("children");
-            const content = (
-              <div className="flex min-w-0 items-start justify-between gap-2">
-                <div className="min-w-0 flex-1 space-y-1">
-                  <div className="flex min-w-0 items-center gap-1.5">
-                    {item.provider ? (
-                      <ProviderMark provider={item.provider} className="size-3.5 shrink-0" />
-                    ) : null}
-                    <span className="min-w-0 truncate text-[length:var(--t-ui)] font-medium text-[var(--fg)]">
-                      {item.title || item.role || item.key}
-                    </span>
-                    <Badge tone={st.tone} className="shrink-0">
-                      {st.label}
-                    </Badge>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[length:var(--t-3xs)] text-[var(--fg3)]">
-                    <span>
-                      {item.kind === "task"
-                        ? locale === "ko"
-                          ? "작업"
-                          : "Task"
-                        : locale === "ko"
-                          ? "팀원"
-                          : "Teammate"}
-                    </span>
-                    {item.role ? <span>{item.role}</span> : null}
-                    {item.model ? (
-                      <span className="truncate">{item.model}</span>
-                    ) : providerDisplay ? (
-                      <span>{providerDisplay}</span>
-                    ) : null}
-                    {accountBadge ? (
-                      <span
-                        data-testid={`session-agent-account-${item.key}`}
-                        className="rounded-[var(--r-sm)] bg-[var(--s2)] px-1 text-[var(--fg2)]"
-                      >
-                        {accountBadge}
-                      </span>
-                    ) : null}
-                    {item.attempt !== null ? (
-                      <span className="tabular-nums">
-                        {locale === "ko" ? `시도 ${item.attempt}` : `Attempt ${item.attempt}`}
-                      </span>
-                    ) : null}
-                    {reason ? <span className="text-[var(--fg2)]">{reason}</span> : null}
-                    {hasUnobservedChildren ? (
-                      <span className="text-[var(--needs)]">
-                        {locale === "ko" ? "팀원 확인할 수 없음" : "Teammates unconfirmed"}
-                      </span>
-                    ) : null}
-                  </div>
-                  {item.detail ? (
-                    <p className="line-clamp-2 break-words text-[length:var(--t-2xs)] text-[var(--fg2)]">
-                      {item.detail}
-                    </p>
-                  ) : null}
-                </div>
-                {clickable ? (
-                  <ChevronRight
-                    className="mt-0.5 size-4 shrink-0 text-[var(--fg3)]"
-                    aria-hidden="true"
-                  />
-                ) : null}
-              </div>
-            );
+            const subParts = [
+              item.role ||
+                (item.kind === "task"
+                  ? locale === "ko"
+                    ? "작업"
+                    : "Task"
+                  : locale === "ko"
+                    ? "팀원"
+                    : "Teammate"),
+              st.label,
+              item.model || providerDisplay,
+              accountBadge,
+              reason,
+              hasUnobservedChildren
+                ? locale === "ko"
+                  ? "팀원 확인할 수 없음"
+                  : "Teammates unconfirmed"
+                : null,
+            ].filter(Boolean);
 
             return (
               <li
                 key={item.key}
                 data-testid={`session-agent-row-${item.key}`}
-                className={cn(
-                  "rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--paper,var(--background))]",
-                  item.parentKey && "ml-3 border-l-2",
-                )}
+                className={cn(item.parentKey && "pl-3")}
               >
-                {clickable ? (
-                  <button
-                    type="button"
-                    data-testid={`session-agent-open-${item.key}`}
-                    onClick={() => handleOpenTarget(item)}
-                    className="nara-focus-inset w-full cursor-pointer rounded-[var(--r-md)] p-2.5 text-left transition-colors hover:bg-[var(--hov)]"
-                  >
-                    {content}
-                  </button>
-                ) : (
-                  <div className="p-2.5">{content}</div>
-                )}
+                <button
+                  type="button"
+                  data-testid={`session-agent-open-${item.key}`}
+                  data-status={item.status}
+                  onClick={() => setSelectedAgentKey(item.key)}
+                  className="nara-focus-inset flex w-full cursor-pointer items-center gap-2.5 px-1.5 py-2.5 text-left transition-colors hover:bg-[var(--hov)]"
+                >
+                  <BotCharacter
+                    seed={item.key}
+                    state={agentBotCharacterState(item.status)}
+                    size={26}
+                    ground="s1"
+                    showPip={item.status === "running"}
+                  />
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      {item.provider ? (
+                        <ProviderMark provider={item.provider} className="size-3.5 shrink-0" />
+                      ) : null}
+                      <span className="min-w-0 flex-1 truncate text-[length:var(--t-ui)] font-medium text-[var(--fg)]">
+                        {item.title || item.role || item.key}
+                      </span>
+                    </div>
+                    <div className="truncate text-[length:var(--t-2xs)] text-[var(--fg3)]">
+                      {subParts.join(" · ")}
+                    </div>
+                  </div>
+                  <ChevronRight className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
+                </button>
               </li>
             );
           })}

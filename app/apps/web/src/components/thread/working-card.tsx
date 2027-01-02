@@ -582,14 +582,22 @@ export function WorkingCard({
   });
   const normalizedStatusText = statusText?.trim() || null;
   const normalizedLiveText = liveText?.trim() || null;
+  const normalizedProgressLabel = progressLabel?.trim() || null;
   const resolvedStatusText =
-    normalizedStatusText ?? defaultStatusText(effectiveStatus, effectiveSteps, details);
+    normalizedStatusText ??
+    (effectiveStatus === "waiting" && normalizedProgressLabel
+      ? normalizedProgressLabel
+      : defaultStatusText(effectiveStatus, effectiveSteps, details));
   const resolvedLiveText = resolveWorkingProgressLabel(
     progressLabel,
     normalizedLiveText ?? defaultStageLiveText(stage),
   );
   const isActive = effectiveStatus === "running" || effectiveStatus === "late";
-  const showLiveBar = effectiveStatus === "running" && resolvedLiveText.length > 0;
+  const showLiveBar =
+    (effectiveStatus === "running" && resolvedLiveText.length > 0) ||
+    (effectiveStatus === "waiting" &&
+      Boolean(normalizedProgressLabel) &&
+      normalizedProgressLabel !== resolvedStatusText);
   const showDetailsBlock =
     effectiveStatus === "done"
       ? expanded
