@@ -3980,6 +3980,138 @@ fn main16(show: bool) -> bool {
     ok
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BudgetFault {
+    None,
+    WholeSession,
+    DropQueue,
+    LeaveOldCard,
+    LateMark,
+    SplitClose,
+}
+
+fn budget_stop(fault: BudgetFault, resume_at: usize) -> bool {
+    let mut running = [true, false];
+    let mut cards = [true, false];
+    let mut queued = true;
+    let mut paused = false;
+    let mut denied = false;
+    let mut renewed = false;
+    let mut pending_close = false;
+    let marked = fault != BudgetFault::LateMark;
+    for step in 0..4 {
+        if step == resume_at {
+            if !marked {
+                return false;
+            }
+            renewed = true;
+            running[1] = true;
+            cards[1] = true;
+            paused = false;
+            denied = false;
+        }
+        match step {
+            0 if !renewed => {
+                paused = true;
+                pending_close = fault == BudgetFault::SplitClose;
+                denied = !pending_close;
+            }
+            1 if pending_close => denied = true,
+            2 => {
+                let another_turn_runs = running[1];
+                running[0] = false;
+                if fault == BudgetFault::WholeSession {
+                    running[1] = false;
+                }
+                if fault == BudgetFault::DropQueue {
+                    queued = false;
+                }
+                if !another_turn_runs || fault != BudgetFault::LeaveOldCard {
+                    cards[0] = false;
+                }
+            }
+            _ => {}
+        }
+        if renewed && (paused || denied) {
+            return false;
+        }
+    }
+    queued
+        && running == [false, renewed]
+        && cards == running
+        && paused == !renewed
+        && denied == paused
+}
+
+fn budget_races() -> bool {
+    use BudgetFault::*;
+    let failures = |fault| (0..=4).filter(|at| !budget_stop(fault, *at)).count();
+    let normal = failures(None);
+    let faults = [WholeSession, DropQueue, LeaveOldCard, LateMark, SplitClose];
+    let mut detected = 0;
+    for fault in faults {
+        let count = failures(fault);
+        println!("budget stop {fault:?}: {count} counterexamples");
+        detected += usize::from(count > 0);
+    }
+    println!(
+        "budget stop: {normal} counterexamples, {detected}/{} mutations",
+        faults.len()
+    );
+    if normal != 0 || detected != faults.len() {
+        return false;
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Event {
+        Resume,
+        LateUsage,
+        Recheck,
+    }
+    use Event::*;
+    let mut checked = 0;
+    for first in [Resume, LateUsage, Recheck] {
+        for second in [Resume, LateUsage, Recheck] {
+            for third in [Resume, LateUsage, Recheck] {
+                if first == second || first == third || second == third {
+                    continue;
+                }
+                for blocked in [false, true] {
+                    let started_with = 0;
+                    let mut current = started_with;
+                    let mut spent = [100, 0];
+                    let mut paused = true;
+                    let mut reservation_denied = false;
+                    for event in [first, second, third] {
+                        match event {
+                            Resume if !blocked => {
+                                current = 1;
+                                paused = false;
+                            }
+                            Resume => {}
+                            LateUsage => spent[started_with] += 1,
+                            Recheck if spent[current] >= 100 => {
+                                paused = true;
+                                reservation_denied = true;
+                            }
+                            Recheck => {}
+                        }
+                        if paused != (current == started_with) || spent[1] != 0 {
+                            return false;
+                        }
+                    }
+                    if blocked && !reservation_denied {
+                        return false;
+                    }
+                    checked += 1;
+                }
+            }
+        }
+    }
+    println!("budget stop / resume: {checked} schedules");
+    checked == 12
+}
+
 fn main() -> ExitCode {
     let mut allok = true;
     let p1 = [
@@ -4505,6 +4637,7 @@ fn main() -> ExitCode {
     allok &= session_stop::check(tr);
     println!();
     allok &= team_stop::check(tr);
+    allok &= budget_races();
     println!();
     allok &= stop_check::check(tr);
     println!();

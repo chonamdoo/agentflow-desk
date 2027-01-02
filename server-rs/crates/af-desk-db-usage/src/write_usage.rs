@@ -5,10 +5,12 @@ use serde_json::Value;
 
 use af_protocol::providers::ProviderId;
 
+use af_desk_db_core::team_budget::{
+    CACHE_READ_DISCOUNT, claim_usage_of_turn_on_conn, team_key_for_usage_on_conn,
+};
 use af_desk_db_core::{DbError, DbHandle, normalize_provider_id, now_iso, with_write_tx};
 
 const SAME_RESET_MS: i64 = 120_000;
-const CACHE_READ_DISCOUNT: i64 = 10;
 
 pub use af_desk_db_core::UsageInitiatorKind;
 
@@ -792,6 +794,7 @@ pub fn record_turn_usage_on_conn(
         || last_context_tokens > 0
         || peak_context_tokens.is_some_and(|v| v > 0)
         || input.usage_observed;
+    let team_key = team_key_for_usage_on_conn(conn, session_id, turn_id)?;
 
     conn.execute(
         "INSERT INTO usage_ledger (
@@ -802,8 +805,8 @@ pub fn record_turn_usage_on_conn(
             turn_kind, api_request_count, last_context_tokens,
             cache_write_5m_tokens, cache_write_1h_tokens, idle_gap_ms,
             prefix_sha256, peak_context_tokens, started_at, tokens_observed, initiator_kind,
-            provisional
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)
+            provisional, team_key
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)
         ON CONFLICT(session_id, turn_id) DO UPDATE SET
             thread_id = excluded.thread_id,
             project_id = excluded.project_id,
@@ -830,7 +833,8 @@ pub fn record_turn_usage_on_conn(
             peak_context_tokens = COALESCE(excluded.peak_context_tokens, usage_ledger.peak_context_tokens),
             started_at = COALESCE(excluded.started_at, usage_ledger.started_at),
             tokens_observed = excluded.tokens_observed,
-            provisional = excluded.provisional",
+            provisional = excluded.provisional,
+            team_key = COALESCE(usage_ledger.team_key, excluded.team_key)",
         params![
             session_id,
             turn_id,
@@ -861,8 +865,12 @@ pub fn record_turn_usage_on_conn(
             i64::from(tokens_observed),
             input.initiator_kind.as_str(),
             i64::from(input.stage.is_provisional()),
+            team_key,
         ],
     )?;
+    if let Some(key) = team_key {
+        claim_usage_of_turn_on_conn(conn, session_id, turn_id, &key)?;
+    }
     Ok(())
 }
 
@@ -1269,9 +1277,10 @@ pub fn recover_cut_turn_usage_on_conn(
         turn.cache_write_1h_tokens = Some(cells.cache_write_1h_tokens);
         return record_turn_usage_on_conn(tx, &turn);
     }
+    let team_key = team_key_for_usage_on_conn(tx, turn.session_id.trim(), turn.turn_id.trim())?;
     tx.execute(
         "UPDATE usage_ledger
-         SET input_tokens = ?3, output_tokens = ?4, cache_read_tokens = ?5,
+         SET team_key = COALESCE(team_key, ?9), input_tokens = ?3, output_tokens = ?4, cache_read_tokens = ?5,
              cache_write_tokens = ?6, cache_write_1h_tokens = ?7,
              cache_write_5m_tokens = CASE WHEN cache_write_5m_tokens + cache_write_1h_tokens > 0
                                           THEN MAX(?6 - ?7, 0) ELSE 0 END,
@@ -1286,8 +1295,12 @@ pub fn recover_cut_turn_usage_on_conn(
             cells.cache_write_tokens,
             cells.cache_write_1h_tokens,
             cells.reasoning_tokens,
+            team_key,
         ],
     )?;
+    if let Some(key) = team_key {
+        claim_usage_of_turn_on_conn(tx, turn.session_id.trim(), turn.turn_id.trim(), &key)?;
+    }
     Ok(())
 }
 

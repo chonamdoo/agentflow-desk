@@ -268,6 +268,7 @@ fn readiness_on_conn(
 ) -> Result<PmWakeReadiness, DbError> {
     if is_archived_on_conn(conn, session_id)?
         || crate::held_queue::has_held_messages_in_session_on_conn(conn, session_id)?
+        || crate::team_budget::is_team_spent_on_conn(conn, session_id)?
     {
         return Ok(PmWakeReadiness::Blocked);
     }

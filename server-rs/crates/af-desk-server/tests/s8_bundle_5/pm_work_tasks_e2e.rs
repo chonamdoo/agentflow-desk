@@ -36,7 +36,7 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(40);
 
 const SCRIPTED_PROVIDER: &str = r#"#!__PY__
-import json, os, subprocess, sys, time, urllib.request
+import json, os, signal, subprocess, sys, time, urllib.request
 log = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[0]))), "logs")
 argv = sys.argv[1:]
 
@@ -64,8 +64,11 @@ for i, arg in enumerate(argv):
         if prop == "bearer_token_env_var":
             servers.setdefault(name, {})["headers"] = {"Authorization": "Bearer " + os.environ[json.loads(value)]}
 at = -1 if codex else argv.index("-p") + 1
-piped = argv[at] == "-" if codex else argv[at].startswith("--") and "--input-format" not in argv
-prompt = sys.stdin.read() if piped else argv[at]
+if "--input-format" in argv and argv[argv.index("--input-format") + 1] == "stream-json":
+    prompt = json.loads(sys.stdin.readline())["message"]["content"]
+else:
+    piped = argv[at] == "-" if codex else argv[at].startswith("--")
+    prompt = sys.stdin.read() if piped else argv[at]
 if not prompt:
     sys.exit("fake cli: empty input")
 said = prompt.rsplit("\n[User Message]\n", 1)[-1]
@@ -146,6 +149,8 @@ def start_teammate(name, roles):
         time.sleep(0.02)
 
 for step in rule.get("steps", []):
+    if "stubborn" in step:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if "teammate" in step:
         start_teammate(step["teammate"], step["roles"])
     if "todos" in step:
@@ -839,6 +844,25 @@ impl Fx {
         })
         .await
         .unwrap_or_else(|_| panic!("no turn for {when}"))
+    }
+
+    async fn turn_matching_prompt(&self, part: &str) -> Value {
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let said = self.turns().into_iter().find(|turn| {
+                    turn["finished"] == true
+                        && turn["prompt"]
+                            .as_str()
+                            .is_some_and(|text| text.contains(part))
+                });
+                if let Some(turn) = said {
+                    return turn;
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("nothing said {part}"))
     }
 
     fn af_calls(&self, verb: &str) -> Vec<String> {
@@ -4813,6 +4837,1074 @@ enum SendVerdict {
     Sent,
 }
 
+fn spending(id: &str, tokens: i64) -> Value {
+    json!({
+        "type": "assistant", "parent_tool_use_id": null,
+        "message": {
+            "id": id, "role": "assistant", "content": [{ "type": "text", "text": id }],
+            "usage": {
+                "input_tokens": tokens / 2, "output_tokens": tokens / 4,
+                "cache_creation_input_tokens": tokens / 4 - 1_000,
+                "cache_read_input_tokens": 10_000,
+            },
+        },
+    })
+}
+
+fn two_teammates(finished: bool) -> Value {
+    let recorded: Value =
+        serde_json::from_str(include_str!("../fixtures/recorded_teams.json")).expect("recording");
+    let rows = recorded["claude_agents"]["stream"]
+        .as_array()
+        .expect("rows");
+    let last = rows
+        .iter()
+        .position(|row| {
+            let (subtype, mate) = if finished {
+                ("task_notification", "red")
+            } else {
+                ("task_started", "blue")
+            };
+            row["subtype"] == subtype && row["description"] == mate
+        })
+        .expect("recorded row");
+    json!(rows[..=last])
+}
+
+const CONTINUED: &str = "automatic notice from the server";
+
+impl Fx {
+    fn budget_notices(&self, session_id: &str) -> Vec<String> {
+        self.db()
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT json_extract(data, '$.code') FROM items \
+                     WHERE kind = 'notice' AND json_extract(data, '$.code') LIKE 'team_budget_%' \
+                       AND (?1 = '' OR session_id = ?1) ORDER BY rowid",
+                )?;
+                let codes = stmt.query_map([session_id], |r| r.get(0))?;
+                Ok(codes.collect::<Result<Vec<_>, _>>()?)
+            })
+            .expect("budget notices")
+    }
+
+    fn host_says(&self, session_id: &str, text: &str) {
+        self.db()
+            .append_session_turn_message(
+                session_id,
+                "messages",
+                &json!({ "text": text }),
+                af_desk_db::write_sessions::TurnOrigin::Host,
+            )
+            .expect("host message");
+    }
+
+    async fn set_team_turn_limit(&self, limit: Value) -> (StatusCode, Value) {
+        let body = json!({ "sessions": { "teamTurnLimit": limit } });
+        self.call(Method::PATCH, "/api/settings", Some(body)).await
+    }
+}
+
+async fn tasks_of_one_plan_share_a_limit_until_a_person_allows_more() {
+    let mut fx = Fx::start("plan-budget").await;
+    fx.gather_for(Duration::from_millis(300));
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let other = fx.project("beta").await;
+    fx.rule(
+        "# left",
+        json!([{ "emit": [spending("left", 450_000)] }, { "hold": "left" }]),
+    );
+    fx.rule(
+        "# right",
+        json!([{ "emit": [spending("right", 400_000)] }, { "hold": "right" }]),
+    );
+    fx.run_plan(
+        &desk,
+        json!([
+            approval_task("left", json!({})),
+            approval_task("right", json!({})),
+            approval_task("later", json!({ "dependsOn": ["left"] })),
+        ]),
+    )
+    .await;
+    fx.held("left").await;
+    fx.held("right").await;
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    while fx.budget_notices("").is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "no warning at 80%");
+        tokio::time::sleep(POLL).await;
+    }
+    let both_run = fx
+        .until_status(
+            &desk,
+            &[("left", "running", None), ("right", "running", None)],
+        )
+        .await;
+    assert_eq!(fx.budget_notices(""), ["team_budget_warning"], "{both_run}");
+
+    fx.rule(
+        CONTINUED,
+        json!([{ "emit": [spending("more", 200_000)] }, { "hold": "more" }]),
+    );
+    let used = json!({ "input_tokens": 10, "output_tokens": 5 });
+    fx.rule_with(json!({
+        "when": CONTINUED, "steps": [{ "hold": "idle" }], "usage": used,
+    }));
+    fx.restart().await;
+    fx.gather_for(Duration::from_millis(300));
+    let spent = [
+        ("left", "paused", Some("budget")),
+        ("right", "paused", Some("budget")),
+        ("later", "paused", Some("budget")),
+    ];
+    let stopped = fx.until_status(&desk, &spent).await;
+    assert_eq!(
+        fx.budget_notices(""),
+        ["team_budget_warning", "team_budget_spent"]
+    );
+    let left = task(&stopped, "left");
+    let left_session = left["sessionId"].as_str().expect("session").to_string();
+    let before = fx.turns().len();
+    fx.host_says(&left_session, "서버가 넣어 둔 말");
+    fx.restart().await;
+    fx.gather_for(Duration::from_millis(300));
+    fx.until_status(&desk, &spent).await;
+    assert_eq!(fx.settled_wakes(&desk).await, Vec::new());
+    assert_eq!(fx.turns().len(), before);
+
+    let resume = desk.action(&left, "resume");
+    let (status, denied) = fx.call_as("wrong", Method::POST, &resume, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{denied}");
+    let reader = fx.phone("mobile:readonly", &desk.project_id).await;
+    let (status, denied) = fx.call_as(&reader, Method::POST, &resume, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    let stranger = fx.phone("mobile:standard", &other.project_id).await;
+    fx.hides(&stranger, Method::POST, &resume, &desk.pm, None)
+        .await;
+    fx.until_status(&desk, &spent).await;
+
+    fx.rule_with(json!({
+        "when": "서버가 넣어 둔 말", "steps": [{ "emit": two_teammates(true) }], "usage": used,
+    }));
+    for _ in 0..3 {
+        fx.rule_with(json!({ "when": "멈췄던 작업을 이어서", "usage": used }));
+    }
+    fx.release("idle");
+    fx.ok(Method::POST, &resume, None).await;
+    fx.until_status(
+        &desk,
+        &[
+            ("left", "needs_review", Some("no_result")),
+            ("right", "needs_review", Some("no_result")),
+            ("later", "waiting", Some("dependency")),
+        ],
+    )
+    .await;
+    let said = fx.turn_matching_prompt("서버가 넣어 둔 말").await;
+    assert_eq!(said["finished"], true, "{said}");
+    assert_eq!(fx.budget_notices("").len(), 2);
+
+    let change_usage = |sql: &str, session: &str| {
+        fx.db()
+            .with_conn(|conn| Ok(conn.execute(sql, [session])?))
+            .expect("usage")
+    };
+    let confirm = "UPDATE usage_ledger SET provisional = 0 WHERE session_id = ?1";
+    assert!(change_usage(confirm, &left_session) > 0);
+    let view = fx.tasks(&desk).await;
+    let team = &task(&view, "left")["team"];
+    assert_eq!(team["usageComplete"], true, "{view:#}");
+    let right = task(&view, "right");
+    let right_session = right["sessionId"].as_str().expect("session");
+    let lose = "DELETE FROM usage_ledger WHERE session_id = ?1";
+    assert!(change_usage(lose, right_session) > 0);
+    let view = fx.tasks(&desk).await;
+    let team = &task(&view, "left")["team"];
+    assert_eq!(team["usageComplete"], false, "{view:#}");
+}
+
+async fn a_provider_team_stops_at_its_limit_and_only_a_person_starts_it_again() {
+    let mut fx = Fx::start("team-budget").await;
+    fx.gather_for(Duration::from_millis(300));
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    fx.rule_with(json!({ "when": "# bad", "steps": [{ "hold": "bad" }], "fail": true }));
+    fx.rule("# quiet", json!([{ "hold": "quiet" }]));
+    let tasks = ["bad", "quiet"].map(|name| approval_task(name, json!({})));
+    fx.run_plan(&desk, json!(tasks)).await;
+    fx.held("quiet").await;
+    fx.held("bad").await;
+    fx.rule(
+        "팀으로 해 줘",
+        json!([
+            { "emit": two_teammates(true) },
+            { "emit": [spending("most", 850_000)] },
+            { "hold": "most" },
+            { "emit": [spending("rest", 200_000)] },
+            { "hold": "never" },
+        ]),
+    );
+    fx.say(&desk.pm, "팀으로 해 줘").await;
+    fx.held("most").await;
+    fx.until(&desk, "the team is counted", |view| {
+        view["pm"]["team"]["usedTokens"] == 850_000
+    })
+    .await;
+    fx.release("most");
+    let stopped = fx
+        .until(&desk, "the team stops at its limit", |view| {
+            view["pm"]["team"]["state"] == "stopped"
+        })
+        .await;
+    let team = &stopped["pm"]["team"];
+    assert_eq!(team["stopReason"], "budget", "{stopped}");
+    assert_eq!(team["usedTokens"], 1_050_000, "{stopped}");
+    let mut children = counts(0, 1);
+    children["cancelled"] = json!(1);
+    assert_eq!(stopped["pm"]["children"], children, "{stopped}");
+    let told = ["team_budget_warning", "team_budget_spent"];
+    assert_eq!(fx.budget_notices(&desk.pm), told);
+
+    fx.host_says(&desk.pm, "서버가 넣어 둔 말");
+    fx.release("bad");
+    fx.release("quiet");
+    fx.until_status(
+        &desk,
+        &[
+            ("bad", "failed", Some("turn_failed")),
+            ("quiet", "needs_review", Some("no_result")),
+        ],
+    )
+    .await;
+    assert_eq!(fx.settled_wakes(&desk).await, Vec::new());
+    let before = fx.turns().len();
+    fx.restart().await;
+    fx.gather_for(Duration::from_millis(300));
+    assert_eq!(fx.settled_wakes(&desk).await, Vec::new());
+    assert_eq!(fx.turns().len(), before, "only a person starts it again");
+
+    fx.rule(
+        "이제 이어서 해 줘",
+        json!([
+            { "emit": two_teammates(false) },
+            { "emit": [spending("again", 100_000)] },
+            { "hold": "again" },
+        ]),
+    );
+    fx.say(&desk.pm, "이제 이어서 해 줘").await;
+    fx.held("again").await;
+    fx.until(&desk, "a new count starts from zero", |view| {
+        view["pm"]["team"]["usedTokens"] == 100_000
+    })
+    .await;
+    fx.release("again");
+    fx.turn_matching_prompt("서버가 넣어 둔 말").await;
+    assert_eq!(fx.budget_notices(&desk.pm), told);
+}
+
+async fn a_person_goes_on_past_the_limit_of_a_team_while_others_wait() {
+    let fx = Fx::start("team-budget-line").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let queue = format!("/api/sessions/{}/queue", desk.pm);
+    let waiting = async |text: &str| {
+        let line = fx.ok(Method::GET, &queue, None).await;
+        line["messages"]
+            .as_array()
+            .expect("line")
+            .iter()
+            .find(|message| message["input"]["text"] == text)
+            .and_then(|message| message["id"].as_str().map(str::to_string))
+            .unwrap_or_else(|| panic!("{text} does not wait: {line}"))
+    };
+    fx.rule(
+        "팀으로 해 줘",
+        json!([
+            { "hold": "early" },
+            { "emit": two_teammates(false) },
+            { "emit": [spending("all", 1_050_000)] },
+            { "hold": "never" },
+        ]),
+    );
+    fx.say(&desk.pm, "팀으로 해 줘").await;
+    fx.held("early").await;
+    fx.say(&desk.pm, "지울 말").await;
+    let deleted = waiting("지울 말").await;
+    fx.ok(Method::DELETE, &format!("{queue}/{deleted}"), None)
+        .await;
+    fx.release("early");
+    fx.until(&desk, "the team stops at its limit", |view| {
+        view["pm"]["team"]["state"] == "stopped"
+    })
+    .await;
+    let refused = fx
+        .db()
+        .append_session_turn_message(
+            &desk.pm,
+            "messages",
+            &json!({ "text": "바쁘면 그만", "whenBusy": "reject" }),
+            af_desk_db::write_sessions::TurnOrigin::Host,
+        )
+        .expect_err("a spent team does not start");
+    assert!(
+        matches!(
+            refused,
+            af_desk_db::DbError::Conflict {
+                code: "team_budget_spent",
+                ..
+            }
+        ),
+        "{refused}"
+    );
+    fx.host_says(&desk.pm, "서버가 넣어 둔 말");
+    let before = fx.turns().len();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(fx.turns().len(), before);
+
+    let resume = format!("/api/sessions/{}/resume-recovery", desk.pm);
+    let resumed = fx.ok(Method::POST, &resume, None).await;
+    assert_eq!(resumed["alreadyQueued"], true, "{resumed}");
+    fx.turn_matching_prompt("서버가 넣어 둔 말").await;
+
+    fx.rule(
+        "한 번 더 팀으로",
+        json!([
+            { "stubborn": true },
+            { "emit": two_teammates(false) },
+            { "hold": "again" },
+            { "emit": [spending("more", 1_050_000)] },
+            { "hold": "never" },
+        ]),
+    );
+    fx.say(&desk.pm, "한 번 더 팀으로").await;
+    fx.held("again").await;
+    fx.say(&desk.pm, "지금 보낼 말").await;
+    let urgent = waiting("지금 보낼 말").await;
+    fx.rule("지금 보낼 말", json!([{ "hold": "urgent" }]));
+    fx.release("again");
+    fx.until(&desk, "the team is being stopped", |view| {
+        view["pm"]["team"]["state"] == "stopping"
+    })
+    .await;
+    fx.ok(
+        Method::POST,
+        &format!("{queue}/{urgent}/send-now"),
+        Some(json!({})),
+    )
+    .await;
+    fx.held("urgent").await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    fx.release("urgent");
+    fx.turn_matching_prompt("지금 보낼 말").await;
+    let last = fx
+        .until(&desk, "the message ends by itself", |view| {
+            view["pm"]["team"]["state"] != "stopping"
+        })
+        .await;
+    let ended: (String, Option<String>) = fx
+        .db()
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT t.status, t.stop_reason FROM turns t JOIN items i \
+                   ON i.session_id = t.session_id AND i.turn_id = t.id AND i.kind = 'user_message' \
+                 WHERE t.session_id = ?1 AND json_extract(i.data, '$.input.text') = '지금 보낼 말'",
+                [&desk.pm],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .expect("turn");
+    assert_ne!(ended.0, "interrupted", "{ended:?} {last}");
+    assert_eq!(ended.1, None, "{last}");
+}
+
+type TurnUsage = (String, i64, Option<String>);
+
+impl Fx {
+    fn usage_rows(&self, session_id: &str) -> Vec<TurnUsage> {
+        self.db()
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT turn_id, input_tokens + output_tokens + cache_write_tokens \
+                       + cache_read_tokens / 10, team_key \
+                     FROM usage_ledger WHERE session_id = ?1 ORDER BY rowid",
+                )?;
+                let rows =
+                    stmt.query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            })
+            .expect("usage rows")
+    }
+
+    async fn usage_when(
+        &self,
+        session_id: &str,
+        ready: impl Fn(&[TurnUsage]) -> bool,
+    ) -> Vec<TurnUsage> {
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        loop {
+            let rows = self.usage_rows(session_id);
+            if ready(&rows) {
+                return rows;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{rows:?}");
+            tokio::time::sleep(POLL).await;
+        }
+    }
+}
+
+async fn a_person_resumes_a_team_that_is_still_stopping() {
+    let fx = Fx::start("team-resume").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    fx.rule(
+        "팀으로 해 줘",
+        json!([
+            { "stubborn": true },
+            { "emit": [spending("solo", 200_000)] },
+            { "hold": "solo" },
+            { "emit": two_teammates(false) },
+            { "emit": [spending("team", 650_000)] },
+            { "hold": "never" },
+        ]),
+    );
+    fx.rule(
+        "팀으로 해 줘",
+        json!([{ "emit": [spending("lead", 300_000)] }, { "hold": "lead" }]),
+    );
+    fx.say(&desk.pm, "팀으로 해 줘").await;
+    fx.held("solo").await;
+    fx.usage_when(&desk.pm, |rows| matches!(rows, [(_, 200_000, None)]))
+        .await;
+    fx.db()
+        .with_conn(|conn| {
+            Ok(conn.execute(
+                "UPDATE usage_ledger SET turn_id = turn_id || ':retry:transient_0' \
+                 WHERE session_id = ?1",
+                [&desk.pm],
+            )?)
+        })
+        .expect("the usage of an earlier attempt");
+    fx.release("solo");
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    let is_stopping = || {
+        fx.db()
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 \
+                     AND status = 'running' AND stop_reason = 'policy_stop')",
+                    [&desk.pm],
+                    |r| r.get::<_, bool>(0),
+                )?)
+            })
+            .expect("turn")
+    };
+    while !is_stopping() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{:?}",
+            fx.usage_rows(&desk.pm)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let resume = format!("/api/sessions/{}/resume-recovery", desk.pm);
+    let resumed = fx.ok(Method::POST, &resume, None).await;
+    assert_eq!(resumed["alreadyQueued"], false, "{resumed}");
+    let again = fx.ok(Method::POST, &resume, None).await;
+    assert_eq!(again["alreadyQueued"], true, "{again}");
+    assert_eq!(again["turnId"], resumed["turnId"], "{again}");
+
+    fx.held("lead").await;
+    let rows = fx
+        .usage_when(&desk.pm, |rows| {
+            rows.iter().any(|row| resumed["turnId"] == row.0.as_str())
+        })
+        .await;
+    let (next, first): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .partition(|row| resumed["turnId"] == row.0.as_str());
+    assert_eq!(first.len(), 2, "{first:?}");
+    assert!(
+        first[0].2.is_some() && first[0].2 == first[1].2,
+        "{first:?}"
+    );
+    assert_eq!(first.iter().map(|row| row.1).sum::<i64>(), 1_050_000);
+    assert!(next[0].2.is_some() && next[0].2 != first[0].2, "{next:?}");
+    fx.release("lead");
+}
+
+#[tokio::test]
+async fn a_sibling_spends_the_budget_while_a_limit_resume_waits() {
+    race_limit_resume(false).await;
+    race_limit_resume(true).await;
+}
+
+async fn race_limit_resume(renew_before_due: bool) {
+    let fx = Fx::start("budget-reservation").await;
+    fx.turn_on().await;
+    let desk = fx.project("shared").await;
+    fx.server
+        .as_ref()
+        .unwrap()
+        .set_test_session_auto_retry_delays(Some(vec![Duration::from_secs(3)]));
+    fx.ok(
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({"sessions":{"limitResumeMode":"auto_resume"}})),
+    )
+    .await;
+    let resets_at = (chrono::Utc::now()
+        + chrono::TimeDelta::seconds(if renew_before_due { 90 } else { 10 }))
+    .to_rfc3339();
+    fx.rule_with(json!({
+        "when":"# limited", "fail":true,
+        "steps":[{"emit":[{"type":"result","is_error":true,"result":format!("You've hit your limit · resets {resets_at}")}]}]
+    }));
+    fx.rule(
+        "# spender",
+        json!([{"hold":"allow"}, {"emit":[spending("limit",1_000_000)]}, {"hold":"stopped"}]),
+    );
+    fx.rule("# quiet", json!([{"hold":"quiet"}]));
+    fx.run_plan(
+        &desk,
+        json!(["limited", "spender", "quiet"].map(|n| approval_task(n, json!({})))),
+    )
+    .await;
+    fx.held("allow").await;
+    fx.held("quiet").await;
+    let view = fx.tasks(&desk).await;
+    let limited = task(&view, "limited");
+    let sid = limited["sessionId"].as_str().unwrap();
+    let quiet = task(&view, "quiet");
+    let other = quiet["sessionId"].as_str().unwrap();
+    let db = fx.db();
+    let (turn_id, thread_id): (String, String) = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT id, thread_id FROM turns WHERE session_id=?1 AND status='running'",
+                [other],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    let wait_for = async |wanted: &str| {
+        let until = tokio::time::Instant::now() + TIMEOUT;
+        loop {
+            let reason: Option<String> = db.with_conn(|conn|Ok(conn.query_row(
+                "SELECT (SELECT COALESCE(reason, 'scheduled') FROM session_limit_resumes WHERE session_id = ?1)",
+                [sid],|r|r.get(0))?)).unwrap();
+            if reason.as_deref() == Some(wanted) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < until,
+                "{reason:?} expected {wanted}"
+            );
+            tokio::time::sleep(POLL).await;
+        }
+    };
+    wait_for("scheduled").await;
+    let reservation = db.next_limit_resume_except(&[]).unwrap().unwrap();
+    assert_eq!(reservation.session_id, sid);
+    assert!(!db.close_limit_resume_for_spent_team(&reservation).unwrap());
+    wait_for("scheduled").await;
+    fx.release("allow");
+    fx.until_status(
+        &desk,
+        &[
+            ("limited", "paused", Some("budget")),
+            ("spender", "paused", Some("budget")),
+            ("quiet", "paused", Some("budget")),
+        ],
+    )
+    .await;
+    if renew_before_due {
+        use af_desk_db::limit_resume::{LimitResumeCheck, LimitResumeReason};
+        let check = || {
+            db.check_limit_resume(
+                sid,
+                &reservation.failed_turn_id,
+                chrono::Utc::now(),
+                af_desk_server::session_runner::next_turn_account,
+            )
+            .unwrap()
+        };
+        assert!(matches!(
+            check(),
+            LimitResumeCheck::Refused(LimitResumeReason::PolicyDenied)
+        ));
+        assert!(db.is_team_spent(sid).unwrap());
+        fx.ok(Method::POST, &desk.action(&quiet, "resume"), None)
+            .await;
+        assert!(!db.close_limit_resume_for_spent_team(&reservation).unwrap());
+        assert_eq!(
+            db.next_limit_resume_except(&[]).unwrap().unwrap().revision,
+            reservation.revision
+        );
+        assert!(!db.is_team_spent(sid).unwrap());
+        assert!(matches!(check(), LimitResumeCheck::Ready(_)));
+        return;
+    }
+    wait_for("policy_denied").await;
+    let old_key = fx.usage_rows(task(&view, "spender")["sessionId"].as_str().unwrap())[0]
+        .2
+        .clone()
+        .unwrap();
+    assert!(fx.usage_rows(other).is_empty());
+    assert!(db.pause_spent_team(sid).unwrap());
+    fx.ok(Method::POST, &desk.action(&quiet, "resume"), None)
+        .await;
+    assert!(
+        !db.pause_spent_team(sid).unwrap(),
+        "a renewed team must stay open"
+    );
+    assert!(!db.close_limit_resume_for_spent_team(&reservation).unwrap());
+    for suffix in [":retry:transient_0", ""] {
+        let id = format!("{turn_id}{suffix}");
+        db.record_turn_usage(af_desk_db::RecordTurnUsageInput {
+            session_id: other.to_string(),
+            turn_id: id.clone(),
+            thread_id: thread_id.clone(),
+            provider: "claude".to_string(),
+            input_tokens: 50_000,
+            ..Default::default()
+        })
+        .unwrap();
+        let rows = fx.usage_rows(other);
+        let row = rows.iter().find(|r| r.0 == id).unwrap();
+        assert_eq!(row.2.as_ref(), Some(&old_key), "{rows:?}");
+    }
+    assert!(!db.is_team_spent(other).unwrap());
+}
+
+#[tokio::test]
+async fn a_restarted_team_keeps_its_owner_period_until_spent() {
+    use af_desk_db::write_sessions::{TurnOrigin, repair_orphaned_running_turns_on_conn};
+    let mut fx = Fx::start("owner-period").await;
+    fx.turn_on().await;
+    let desk = fx.project("owner-period").await;
+    let sid = &desk.pm;
+    fx.rule(
+        "owner-budget",
+        json!([{"emit":two_teammates(false)},{"hold":"owner-cut"}]),
+    );
+    fx.say(sid, "owner-budget").await;
+    fx.held("owner-cut").await;
+    fx.until(&desk, "owner team", |v| {
+        v["pm"]["team"]["state"] == "running"
+    })
+    .await;
+    let db = fx.db();
+    let (first, thread): (String, String) = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT id,thread_id FROM turns WHERE session_id=?1 AND status='running'",
+                [sid],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    fx.server.take().unwrap().shutdown().await;
+    let restart = || db.with_conn(repair_orphaned_running_turns_on_conn).unwrap();
+    restart();
+    let key = |id: &str| {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT team_key FROM turns WHERE session_id=?1 AND id=?2",
+                (sid, id),
+                |row| row.get::<_, Option<String>>(0),
+            )?)
+        })
+        .unwrap()
+    };
+    let charge = |turn: &str, tokens| {
+        db.record_turn_usage(af_desk_db::RecordTurnUsageInput {
+            session_id: sid.clone(),
+            thread_id: thread.clone(),
+            turn_id: turn.to_string(),
+            provider: "claude".to_string(),
+            input_tokens: tokens,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let say = || {
+        db.append_session_turn_message(
+            sid,
+            "messages",
+            &json!({"text":"owner continues"}),
+            TurnOrigin::Owner,
+        )
+        .unwrap()["turnId"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let recovery = db
+        .resume_session_recovery_for_turn(sid, Some(&first))
+        .unwrap();
+    let resumed = recovery["turnId"].as_str().unwrap();
+    db.start_queued_session_turn(sid, &thread, resumed).unwrap();
+    let old = key(&first).expect("cut turn pinned before renewal");
+    let renewed = key(resumed).expect("manual recovery has its own period");
+    assert_ne!(old, renewed);
+    charge(&first, 1_000_000);
+    assert!(!db.is_team_spent(sid).unwrap());
+    charge(resumed, 900_000);
+    restart();
+    db.with_conn(|conn| af_desk_db::team_budget::end_session_team_period_on_conn(conn, sid))
+        .unwrap();
+    let continued = say();
+    assert_eq!(key(&continued).as_ref(), Some(&renewed));
+    charge(&continued, 100_000);
+    assert!(db.is_team_spent(sid).unwrap());
+    restart();
+    let fresh = say();
+    let fresh_key = key(&fresh).unwrap();
+    assert_ne!(fresh_key, renewed);
+    assert_ne!(fresh_key, old);
+    assert!(!db.is_team_spent(sid).unwrap());
+    db.append_session_turn_message(sid, "interrupt", &json!({}), TurnOrigin::Owner)
+        .unwrap();
+    let plain = say();
+    assert_eq!(key(&plain), None);
+    restart();
+    assert_eq!(key(&say()), None);
+}
+
+#[tokio::test]
+async fn restart_slots_protect_the_claim_and_the_queued_recovery_prompt() {
+    let mut fx = Fx::start("recovery-slots").await;
+    fx.turn_on().await;
+    let mut chats = Vec::new();
+    for n in 0..6 {
+        let name = format!("slot-cut-{n}");
+        let desk = fx.project(&name).await;
+        fx.rule(&name, json!([{"emit":two_teammates(false)},{"hold":name}]));
+        fx.say(&desk.pm, &name).await;
+        fx.held(&name).await;
+        fx.until(&desk, "before restart", |v| {
+            v["pm"]["team"]["state"] == "running"
+        })
+        .await;
+        chats.push(desk.pm);
+    }
+    for n in 0..4 {
+        fx.rule(CONTINUED, json!([{"hold":format!("automatic-{n}")}]));
+    }
+    fx.restart().await;
+    fx.held("automatic-3").await;
+    let db = fx.db();
+    let waiting: Vec<_> = chats
+        .iter()
+        .filter(|s| db.waits_for_team_slot(s).unwrap())
+        .collect();
+    assert_eq!(waiting.len(), 2);
+    let sid = waiting[0];
+    let pending = || {
+        db.with_conn(|conn|Ok(conn.query_row(
+        "SELECT cut_turn_id,state,starts,turn_id FROM session_restart_continues WHERE session_id=?1",[sid],
+        |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,Option<String>>(3)?)))?)).unwrap()
+    };
+    let before = pending();
+    assert_eq!(before.1, "pending");
+    assert!(matches!(
+        db.continue_session_after_restart(sid, &before.0, None),
+        Err(af_desk_db::DbError::Conflict {
+            code: "team_slot_full",
+            ..
+        })
+    ));
+    assert_eq!(pending(), before);
+    let owner = waiting[1];
+    fx.rule("owner-slot", json!([{"hold":"owner-started"}]));
+    fx.say(owner, "owner-slot").await;
+    assert!(db.waits_for_team_slot(owner).unwrap());
+    let notice = "The server stopped before the previous turn finished.";
+    fx.rule(notice, json!([{"hold":"manual-started"}]));
+    let queued = fx
+        .ok(
+            Method::POST,
+            &format!("/api/sessions/{sid}/resume-recovery"),
+            None,
+        )
+        .await;
+    assert_eq!(queued["alreadyQueued"], false, "{queued}");
+    let (_, id, prompt, _) = db
+        .next_queued_session_turn_with_attachments(sid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(id, queued["turnId"]);
+    assert!(prompt.contains(notice), "{prompt}");
+    assert!(db.waits_for_team_slot(sid).unwrap());
+    fx.release("automatic-0");
+    fx.release("automatic-1");
+    fx.held("manual-started").await;
+    fx.held("owner-started").await;
+    for name in [
+        "automatic-2",
+        "automatic-3",
+        "manual-started",
+        "owner-started",
+    ] {
+        fx.release(name);
+    }
+}
+
+#[tokio::test]
+async fn plain_queued_slot_after_restart_before_the_first_usage() {
+    let mut fx = Fx::start("plain-queued-slot").await;
+    fx.turn_on().await;
+    let mut sessions = Vec::new();
+    for n in 0..5 {
+        let desk = fx.project(&format!("project-{n}")).await;
+        let first = format!("first-{n}");
+        let next = format!("next-{n}");
+        fx.rule(
+            &first,
+            json!([{"emit":two_teammates(false)},{"hold":first}]),
+        );
+        fx.rule(
+            &next,
+            json!([{"emit":[spending(&next,50_000)]},{"hold":next}]),
+        );
+        fx.say(&desk.pm, &first).await;
+        fx.held(&first).await;
+        fx.until(&desk, "members before usage", |v| {
+            v["pm"]["team"]["state"] == "running"
+        })
+        .await;
+        fx.say(&desk.pm, &next).await;
+        assert!(fx.usage_rows(&desk.pm).is_empty());
+        sessions.push(desk.pm);
+    }
+    fx.restart().await;
+    let db = fx.db();
+    let until = tokio::time::Instant::now() + TIMEOUT;
+    let (sid, thread, turn) = loop {
+        let running = sessions
+            .iter()
+            .filter(|sid| !fx.usage_rows(sid).is_empty())
+            .count();
+        let waiting: Vec<_> = sessions
+            .iter()
+            .filter(|sid| db.waits_for_team_slot(sid).unwrap())
+            .collect();
+        assert!(running <= 4, "started {running} teams");
+        if running == 4 && waiting.len() == 1 {
+            let sid = waiting[0];
+            let queued: (String, String) = db
+                .with_conn(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT thread_id,id FROM turns WHERE session_id=?1 AND status='queued'",
+                        [sid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?)
+                })
+                .unwrap();
+            break (sid, queued.0, queued.1);
+        }
+        assert!(
+            tokio::time::Instant::now() < until,
+            "running={running}, waiting={waiting:?}"
+        );
+        tokio::time::sleep(POLL).await;
+    };
+    let outcome = db
+        .start_queued_session_turn_checked_with_leftover(
+            (sid, &thread, &turn),
+            false,
+            &HashSet::new(),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    assert_eq!(outcome.0, af_desk_db::PreStartTurnOutcome::WaitsForTeamSlot);
+    assert!(fx.usage_rows(sid).is_empty());
+    let other = sessions.iter().position(|s| s != sid).unwrap();
+    fx.release(&format!("next-{other}"));
+    let rows = fx.usage_when(sid, |rows| !rows.is_empty()).await;
+    assert_eq!(rows[0].0, turn);
+    assert!(rows[0].2.is_some(), "{rows:?}");
+    for n in 0..5 {
+        fx.release(&format!("next-{n}"));
+    }
+}
+
+async fn a_limit_resume_of_a_spent_team_does_not_wait_for_a_slot(fx: &Fx) {
+    let desk = fx.project("limited").await;
+    fx.server
+        .as_ref()
+        .expect("server")
+        .set_test_session_auto_retry_delays(Some(vec![Duration::from_secs(3)]));
+    let mode = json!({ "sessions": { "limitResumeMode": "auto_resume" } });
+    fx.ok(Method::PATCH, "/api/settings", Some(mode)).await;
+    let resets_at = (chrono::Utc::now() + chrono::TimeDelta::seconds(6)).to_rfc3339();
+    let limited = json!({
+        "type": "result", "is_error": true,
+        "result": format!("You've hit your limit · resets {resets_at}"),
+    });
+    fx.rule_with(json!({
+        "when": "한도에 걸린 팀", "fail": true,
+        "steps": [
+            { "emit": two_teammates(false) },
+            { "emit": [spending("limited", 200_000), limited] },
+        ],
+    }));
+    fx.say(&desk.pm, "한도에 걸린 팀").await;
+    let reservation = || {
+        fx.db()
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT (SELECT COALESCE(reason, 'scheduled') FROM session_limit_resumes \
+                             WHERE session_id = ?1), \
+                            EXISTS(SELECT 1 FROM items WHERE session_id = ?1 \
+                                   AND data LIKE '%team_slot_full%')",
+                    [&desk.pm],
+                    |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, bool>(1)?)),
+                )?)
+            })
+            .expect("limit resume")
+    };
+    let wait_for = async |state: &str| {
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        while reservation() != (Some(state.to_string()), false) {
+            let found = reservation();
+            assert!(
+                tokio::time::Instant::now() < deadline && !found.1,
+                "{found:?}"
+            );
+            tokio::time::sleep(POLL).await;
+        }
+    };
+    wait_for("scheduled").await;
+    let spent = "UPDATE usage_ledger SET input_tokens = 1000000 \
+                 WHERE session_id = ?1 AND team_key IS NOT NULL";
+    let changed = fx
+        .db()
+        .with_conn(|conn| Ok(conn.execute(spent, [&desk.pm])?))
+        .expect("usage");
+    assert_eq!(changed, 1);
+    wait_for("policy_denied").await;
+}
+
+async fn a_cut_team_waits_while_four_teams_run() {
+    let mut fx = Fx::start("team-slots").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    for wrong in [json!(0), json!(9), json!(2.5), json!("4"), Value::Null] {
+        let (status, refused) = fx.set_team_turn_limit(wrong.clone()).await;
+        assert_eq!(
+            (status, refused["error"]["code"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("invalid_settings_patch")),
+            "{wrong}: {refused}"
+        );
+    }
+    let phone = fx.phone("mobile:standard", &desk.project_id).await;
+    let one = json!({ "sessions": { "teamTurnLimit": 1 } });
+    for (token, want) in [
+        ("wrong", StatusCode::UNAUTHORIZED),
+        (phone.as_str(), StatusCode::FORBIDDEN),
+    ] {
+        let (status, denied) = fx
+            .call_as(token, Method::PATCH, "/api/settings", Some(one.clone()))
+            .await;
+        assert_eq!(status, want, "{denied}");
+    }
+    let settings = fx.ok(Method::GET, "/api/settings", None).await;
+    assert_eq!(settings["sessions"]["teamTurnLimit"], 4, "{settings}");
+    for limit in [1, 8, 4] {
+        let (status, reply) = fx.set_team_turn_limit(json!(limit)).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let settings = fx.ok(Method::GET, "/api/settings", None).await;
+        assert_eq!(settings["sessions"]["teamTurnLimit"], limit, "{settings}");
+    }
+
+    let names = ["a", "b", "c", "d", "e"];
+    for name in names {
+        fx.rule(
+            &format!("# cut-{name}"),
+            json!([{ "emit": two_teammates(false) }, { "hold": format!("cut-{name}") }]),
+        );
+    }
+    let plan = names.map(|name| approval_task(&format!("cut-{name}"), json!({})));
+    fx.run_plan(&desk, json!(plan)).await;
+    for name in names {
+        fx.held(&format!("cut-{name}")).await;
+    }
+    fx.until(&desk, "every started team runs", |view| {
+        names
+            .iter()
+            .all(|name| task(view, &format!("cut-{name}"))["team"]["state"] == "running")
+    })
+    .await;
+    for name in &names[..4] {
+        fx.rule(CONTINUED, json!([{ "hold": format!("go-{name}") }]));
+    }
+    let view = fx.tasks(&desk).await;
+    let last_to_go_on = names
+        .iter()
+        .filter_map(|name| {
+            task(&view, &format!("cut-{name}"))["sessionId"]
+                .as_str()
+                .map(str::to_string)
+        })
+        .max()
+        .expect("session");
+    fx.host_says(&last_to_go_on, "끊긴 팀에 줄 선 말");
+    fx.rule("끊긴 팀에 줄 선 말", json!([{ "hold": "go-e" }]));
+    fx.restart().await;
+    let four_run = |view: &Value| {
+        count(view, "running", None) == 4 && count(view, "waiting", Some("slot")) == 1
+    };
+    let view = fx
+        .until(&desk, "four teams go on and one waits", four_run)
+        .await;
+    for name in &names[..4] {
+        fx.held(&format!("go-{name}")).await;
+    }
+    let waiting = names
+        .iter()
+        .map(|name| task(&view, &format!("cut-{name}")))
+        .find(|task| task["status"] == "waiting")
+        .expect("waiting team");
+    assert_eq!(waiting["sessionId"], last_to_go_on.as_str(), "{view:#}");
+    let agents = format!("/api/sessions/{}/agents", desk.pm);
+    let listed = fx.ok(Method::GET, &agents, None).await;
+    assert_eq!(listed["counts"]["waiting"], 1, "{listed}");
+
+    fx.rule(
+        "팀을 불러 줘",
+        json!([{ "emit": two_teammates(false) }, { "hold": "own" }]),
+    );
+    fx.say(&desk.pm, "팀을 불러 줘").await;
+    fx.held("own").await;
+    fx.until(&desk, "a team the model made is not stopped", |view| {
+        view["pm"]["team"]["state"] == "running"
+    })
+    .await;
+    fx.release("go-a");
+    fx.until(&desk, "one team ended", |view| {
+        count(view, "running", None) == 3
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let still = fx.tasks(&desk).await;
+    assert_eq!(count(&still, "waiting", Some("slot")), 1, "{still:#}");
+    assert_eq!(still["pm"]["team"]["state"], "running", "{still:#}");
+    fx.release("own");
+    fx.held("go-e").await;
+    fx.until(&desk, "the waiting team goes on", |view| {
+        count(view, "running", None) == 4 && count(view, "waiting", Some("slot")) == 0
+    })
+    .await;
+    a_limit_resume_of_a_spent_team_does_not_wait_for_a_slot(&fx).await;
+    for name in &names[1..] {
+        fx.release(&format!("go-{name}"));
+    }
+}
+
 #[tokio::test]
 async fn after_a_restart_only_the_task_that_was_running_goes_on() {
     let mut fx = Fx::start("restart").await;
@@ -4849,6 +5941,14 @@ async fn after_a_restart_only_the_task_that_was_running_goes_on() {
     let turns = fx.turns();
     assert_eq!(turns.len(), before + 1, "{turns:#?}");
     assert_eq!(turns[before]["provider"], "codex");
+
+    tokio::join!(
+        tasks_of_one_plan_share_a_limit_until_a_person_allows_more(),
+        a_provider_team_stops_at_its_limit_and_only_a_person_starts_it_again(),
+        a_person_goes_on_past_the_limit_of_a_team_while_others_wait(),
+        a_person_resumes_a_team_that_is_still_stopping(),
+        a_cut_team_waits_while_four_teams_run(),
+    );
 }
 
 #[tokio::test]

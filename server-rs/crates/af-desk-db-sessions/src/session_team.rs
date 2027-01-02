@@ -8,15 +8,7 @@ use crate::SessionsDb;
 use crate::pm_swarm::work::WORK_SESSION_PURPOSE;
 use crate::session_cli_processes::is_session_stopping_on_conn;
 use af_desk_db_core::DbError;
-
-const RAN_TURNS_SQL: &str = "SELECT id, status, stop_reason, \
-     CASE WHEN json_valid(error) THEN json_extract(error, '$.code') END, completed_at \
-     FROM turns WHERE session_id = ?1 AND status != 'queued' \
-     AND NOT (status = 'interrupted' AND EXISTS (\
-         SELECT 1 FROM items WHERE items.session_id = turns.session_id \
-           AND items.thread_id = turns.thread_id AND items.turn_id = turns.id \
-           AND items.kind = 'user_message' AND items.status = 'cancelled')) \
-     ORDER BY started_at DESC, rowid DESC";
+use af_desk_db_core::team_budget::{RAN_AT_SQL, RAN_TURN_SQL, TEAM_BUDGET_SPENT};
 
 const CARDS_SQL: &str = "SELECT i.turn_id, i.thread_id, i.data, i.created_at, i.updated_at \
      FROM threads t CROSS JOIN items i \
@@ -199,6 +191,7 @@ pub enum TeamStopReason {
     Timeout,
     ServerRestarted,
     Denied,
+    Budget,
     Other,
 }
 
@@ -207,6 +200,7 @@ impl TeamStopReason {
         match (raw, error_code) {
             ("user_stop", _) => Self::User,
             ("policy_stop", None | Some("" | "estop_active")) => Self::Estop,
+            ("policy_stop", Some(TEAM_BUDGET_SPENT)) => Self::Budget,
             ("server_restart", _) => Self::ServerRestarted,
             _ => Self::Other,
         }
@@ -227,6 +221,7 @@ impl TeamStopReason {
             Self::Timeout => Some("timeout"),
             Self::ServerRestarted => Some("server_restarted"),
             Self::Denied => Some("denied"),
+            Self::Budget => Some("budget"),
             Self::Other => None,
         }
     }
@@ -329,7 +324,12 @@ fn ran_turns(
     session_id: &str,
     scope: TeamScope,
 ) -> Result<Vec<RanTurn>, DbError> {
-    let mut stmt = conn.prepare_cached(RAN_TURNS_SQL)?;
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT id, status, stop_reason, \
+         CASE WHEN json_valid(error) THEN json_extract(error, '$.code') END, completed_at \
+         FROM turns WHERE session_id = ?1 AND {RAN_TURN_SQL} \
+         ORDER BY {RAN_AT_SQL} DESC, rowid DESC"
+    ))?;
     let mut rows = stmt.query([session_id])?;
     let mut turns = Vec::new();
     while let Some(row) = rows.next()? {

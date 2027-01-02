@@ -5109,6 +5109,7 @@ pub async fn handle(
                 let lock = ctx.state.session_lock(&sid);
                 let _guard = lock.lock().await;
                 crate::session_cli_process::refresh_unverified_for_session(ctx.db, &sid).await;
+                crate::cut_turn_usage::recover_cut_turns(ctx.db, Some(&sid)).await;
                 let res = resume_recovery::resume_session(
                     resume_recovery::ResumeHost {
                         db: ctx.db,
@@ -5127,6 +5128,15 @@ pub async fn handle(
                         sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                         if let Some(turn) = turn {
                             turn.spawn(ctx.db, &ctx.state.session, ctx.realtime, ctx.data_dir);
+                        } else {
+                            crate::session_runner::drain_next_queued_turn(
+                                ctx.db,
+                                &ctx.state.session,
+                                ctx.realtime,
+                                ctx.data_dir,
+                                &sid,
+                            )
+                            .await;
                         }
                         json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp)
                     }

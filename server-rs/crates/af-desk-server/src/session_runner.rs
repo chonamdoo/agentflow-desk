@@ -2270,6 +2270,7 @@ const QUEUE_DRAIN_RETRY_BACKOFFS: &[Duration] = &[
     Duration::from_millis(1_000),
 ];
 const CLI_CLEAR_WAIT_INTERVAL: Duration = Duration::from_millis(250);
+const TEAM_SLOT_WAIT_INTERVAL: Duration = Duration::from_secs(1);
 const CLI_CLEAR_WAIT_MAX: Duration = Duration::from_secs(5);
 
 struct CliClearDrainWaiterGuard {
@@ -2285,6 +2286,45 @@ impl Drop for CliClearDrainWaiterGuard {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&self.session_id);
     }
+}
+
+enum WaitingLine {
+    Nothing,
+    TeamSlot,
+    PreviousCli,
+    Ready,
+}
+
+fn look_at_waiting_line(
+    db: &DeskDb,
+    session_id: &str,
+    host_mode: af_protocol::host_mode::HostMode,
+) -> Result<WaitingLine, DbError> {
+    if crate::policy_shadow::enforce_stop_policy(db, host_mode, false, false).is_err() {
+        return Ok(WaitingLine::Nothing);
+    }
+    let has_queued = db
+        .next_queued_session_turn_with_attachments(session_id)?
+        .is_some()
+        || matches!(
+            db.peek_next_queued_message_for_drain(session_id)?,
+            af_desk_db::write_sessions::PeekQueuedMessageOutcome::Ready(_)
+        );
+    if !has_queued {
+        return Ok(WaitingLine::Nothing);
+    }
+    if db.waits_for_team_slot(session_id)? {
+        return Ok(WaitingLine::TeamSlot);
+    }
+    let has_unverified = db
+        .list_session_cli_processes(Some(session_id))?
+        .iter()
+        .any(|row| row.unverified_at.is_some());
+    Ok(if has_unverified {
+        WaitingLine::PreviousCli
+    } else {
+        WaitingLine::Ready
+    })
 }
 
 fn spawn_cli_clear_drain_waiter(
@@ -2339,55 +2379,40 @@ fn spawn_cli_clear_drain_waiter(
             }
             let drain_host_mode = state.current_host_mode();
             let sid_db = sid.clone();
-            let (stop_blocked, has_queued, has_unverified) = match run_db(&db, move |d| {
-                let stop_blocked =
-                    crate::policy_shadow::enforce_stop_policy(d, drain_host_mode, false, false)
-                        .is_err();
-                if stop_blocked {
-                    return Ok((true, false, false));
-                }
-                let has_queued = d
-                    .next_queued_session_turn_with_attachments(&sid_db)?
-                    .is_some()
-                    || matches!(
-                        d.peek_next_queued_message_for_drain(&sid_db)?,
-                        af_desk_db::write_sessions::PeekQueuedMessageOutcome::Ready(_)
-                    );
-                let has_unverified = if has_queued {
-                    d.list_session_cli_processes(Some(&sid_db))?
-                        .iter()
-                        .any(|row| row.unverified_at.is_some())
-                } else {
-                    false
-                };
-                Ok((false, has_queued, has_unverified))
+            let line = match run_db(&db, move |d| {
+                look_at_waiting_line(d, &sid_db, drain_host_mode)
             })
             .await
             {
-                Ok(state) => state,
+                Ok(line) => line,
                 Err(err) => {
                     eprintln!("cli clear drain waiter db warning for session {sid}: {err}");
                     continue;
                 }
             };
-            if stop_blocked || !has_queued {
-                return;
-            }
-            if has_unverified {
-                match crate::session_cli_process::try_refresh_unverified_for_session(&db, &sid)
-                    .await
-                {
-                    Ok(true) => {}
-                    Ok(false) => continue,
-                    Err(err) => {
-                        eprintln!(
-                            "cli clear drain waiter refresh warning for session {sid}: {err}"
-                        );
-                        continue;
+            match line {
+                WaitingLine::Nothing => return,
+                WaitingLine::TeamSlot => {
+                    wait = TEAM_SLOT_WAIT_INTERVAL;
+                    continue;
+                }
+                WaitingLine::PreviousCli => {
+                    match crate::session_cli_process::try_refresh_unverified_for_session(&db, &sid)
+                        .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(err) => {
+                            eprintln!(
+                                "cli clear drain waiter refresh warning for session {sid}: {err}"
+                            );
+                            continue;
+                        }
                     }
                 }
+                WaitingLine::Ready => {}
             }
-            if state.subscribe_shutdown().is_some_and(|rx| *rx.borrow()) {
+            if is_shutting_down(&state) {
                 return;
             }
             let session_lock = state.session_lock(&sid);
@@ -2434,6 +2459,10 @@ where
         }
     }
     Err(DbError::Poisoned)
+}
+
+fn is_shutting_down(state: &SessionRuntimeState) -> bool {
+    state.subscribe_shutdown().is_some_and(|rx| *rx.borrow())
 }
 
 fn has_active_turn(state: &SessionRuntimeState, session_id: &str) -> bool {
@@ -3029,7 +3058,7 @@ async fn drain_next_queued_turn_once(
     needs_redrain: &mut bool,
     progressed: &mut bool,
 ) {
-    if has_active_turn(state, session_id) {
+    if is_shutting_down(state) || has_active_turn(state, session_id) {
         return;
     }
     if retry_queue_drain_db(
@@ -3095,7 +3124,7 @@ async fn drain_next_queued_turn_once(
     let mut skipped_any = false;
     let mut stale_any = false;
     for _ in 0..MAX_LEGACY_QUEUE_DRAIN_STEPS {
-        if has_active_turn(state, session_id) {
+        if is_shutting_down(state) || has_active_turn(state, session_id) {
             return;
         }
         let step =
@@ -3145,6 +3174,9 @@ async fn drain_next_queued_turn_once(
                                 &snapshot.record.id,
                             )
                             .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest);
+                            if !provenance.attended && d.is_team_spent(&sid_q)? && !d.person_waits(&sid_q)? {
+                                return Ok(DrainLegacyQueueStep::Blocked);
+                            }
                             if !queued_message_drain_allowed(
                                 d,
                                 &data_dir_q,
@@ -3287,7 +3319,7 @@ async fn drain_next_queued_turn_once(
                 else {
                     return;
                 };
-                if has_active_turn(state, session_id) {
+                if is_shutting_down(state) || has_active_turn(state, session_id) {
                     return;
                 }
                 spawn_session_turn_with_provenance(
@@ -3381,7 +3413,7 @@ async fn drain_next_queued_turn_once(
     .ok()
     .flatten()
     .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest);
-    if has_active_turn(state, session_id) {
+    if is_shutting_down(state) || has_active_turn(state, session_id) {
         return;
     }
     spawn_session_turn_with_provenance(
@@ -9449,6 +9481,9 @@ pub async fn persist_usage_snapshot(
                 stage,
                 team_threads,
             });
+            let counted = usage_input
+                .as_ref()
+                .map(|input| (input.session_id.clone(), input.turn_id.clone()));
             let codex_ctx = matches!(usage_mode, UsageMode::CumulativeThread).then_some(CodexCumulativeContext {
                 codex_thread_id,
                 is_resumed: codex_is_resumed,
@@ -9500,6 +9535,9 @@ pub async fn persist_usage_snapshot(
                     codex_ctx,
                     &[],
                 )?;
+            }
+            if let Some((session_id, turn_id)) = counted {
+                af_desk_db::team_budget::check_team_budget_on_tx(tx, &session_id, &turn_id, stage)?;
             }
             if let Some((flag_key, next_state)) = session_cost_update
                 && let Ok(payload) = serde_json::to_string(&next_state)
@@ -9995,6 +10033,7 @@ async fn run_gated_session_turn_attempt(
     let gate_model = ctx.requested_model.map(ToString::to_string);
     let gate_account = ctx.requested_account.map(ToString::to_string);
     let gate_sid = ctx.session_id.to_string();
+    let gate_turn = ctx.turn_id.to_string();
     let gate_provenance = ctx.provenance;
     let gate_authorized_estop_epoch = ctx.authorized_estop_epoch;
     let gate_cli_cwd = cli.cwd.clone();
@@ -10043,7 +10082,9 @@ async fn run_gated_session_turn_attempt(
             &gate_provider,
             gate_account.as_deref(),
         )?;
+        let is_team_spent = d.is_turn_team_spent(&gate_sid, &gate_turn)?;
         Ok((
+            is_team_spent,
             crate::policy_shadow::enforce_provider_policy_with_stop(
                 crate::policy_shadow::ProviderPolicyStopParams {
                     stop: af_protocol::policy::StopInput {
@@ -10072,15 +10113,21 @@ async fn run_gated_session_turn_attempt(
     })
     .await;
     let (enforced, disabled_providers) = match policy_check {
-        Ok((Ok(enforced), disabled_providers)) => (enforced, disabled_providers),
-        Ok((Err(reason), _)) if !reason.is_stop_reason() => {
+        Ok((false, Ok(enforced), disabled_providers)) => (enforced, disabled_providers),
+        Ok((true, Ok(_), _)) => {
+            revoke_skill_mcp();
+            return GatedSessionAttemptOutcome::PolicyDenied(
+                crate::policy_shadow::StopEnforceError::TeamBudgetSpent,
+            );
+        }
+        Ok((_, Err(reason), _)) if !reason.is_stop_reason() => {
             revoke_skill_mcp();
             return GatedSessionAttemptOutcome::Finished(Box::new(Err(CliTurnError::new(
                 reason.as_str(),
                 crate::policy_shadow::stop_deny_message(reason),
             ))));
         }
-        Ok((Err(reason), _)) => {
+        Ok((_, Err(reason), _)) => {
             revoke_skill_mcp();
             return GatedSessionAttemptOutcome::PolicyDenied(
                 crate::policy_shadow::StopEnforceError::Denied(reason),
@@ -10238,7 +10285,9 @@ async fn run_gated_session_turn_attempt(
     );
     let cancel_answer_sink = cli_tracker.shared_answer_sink();
     let stopped_cli = cli_tracker.clone();
+    let (budget_spent, mut budget_rx) = oneshot::channel();
     let running_usage = RunningUsage::start(RunningUsageCfg {
+        budget_spent: Some(budget_spent),
         db: Arc::clone(ctx.db),
         realtime: Arc::clone(ctx.realtime),
         turn_id: ctx.turn_id.to_string(),
@@ -10298,21 +10347,25 @@ async fn run_gated_session_turn_attempt(
                 );
             }
         ));
-        tokio::select! {
+        let ended = tokio::select! {
             biased;
-            _ = cancel_rx => {
-                revoke_skill_mcp();
+            _ = cancel_rx => Err(GatedSessionAttemptOutcome::Cancelled),
+            Ok(()) = &mut budget_rx => Err(GatedSessionAttemptOutcome::PolicyDenied(
+                crate::policy_shadow::StopEnforceError::TeamBudgetSpent,
+            )),
+            result = &mut cli_fut => Ok(result),
+        };
+        revoke_skill_mcp();
+        match ended {
+            Ok(result) => GatedSessionAttemptOutcome::Finished(Box::new(result)),
+            Err(stopped) => {
                 family.end();
                 stopped_cli.begin_stop().await;
                 if let Some(tx) = acp_cancel_tx.take() {
                     let _ = tx.send(());
                 }
                 let _ = tokio::time::timeout(ctx.cancel_timeout, &mut cli_fut).await;
-                if let Some(answer) = cancel_answer_sink
-                    .lock()
-                    .ok()
-                    .and_then(|mut g| g.take())
-                {
+                if let Some(answer) = cancel_answer_sink.lock().ok().and_then(|mut g| g.take()) {
                     let sid = ctx.session_id.to_string();
                     let tid = ctx.turn_id.to_string();
                     let saved = run_db(ctx.db, move |d| {
@@ -10323,16 +10376,12 @@ async fn run_gated_session_turn_attempt(
                         sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                     }
                 }
-                GatedSessionAttemptOutcome::Cancelled
-            }
-            result = &mut cli_fut => {
-                revoke_skill_mcp();
-                GatedSessionAttemptOutcome::Finished(Box::new(result))
+                stopped
             }
         }
     };
     family.end();
-    if matches!(outcome, GatedSessionAttemptOutcome::Cancelled) {
+    if !matches!(outcome, GatedSessionAttemptOutcome::Finished(_)) {
         crate::session_cli_process::end_cut_turn(ctx.db, ctx.session_id, ctx.turn_id).await;
         let settled = ctx
             .cli_settled
@@ -12524,6 +12573,10 @@ pub fn spawn_session_turn_holding_workspace(
                 slot_guard.leave_to_next_turn();
                 return;
             }
+            if is_shutting_down(&state) {
+                crate::held_queue::clear_owner_send_now(&session.id, &turn_id);
+                return;
+            }
             if crate::session_cli_process::block_before_turn(&db, &session.id, &turn_id)
                 .await
                 .is_some()
@@ -12575,6 +12628,19 @@ pub fn spawn_session_turn_holding_workspace(
                 {
                     crate::held_queue::PreStartStartResult::Ready => {}
                     crate::held_queue::PreStartStartResult::StopNoDrain => return,
+                    crate::held_queue::PreStartStartResult::WaitForTeamSlot => {
+                        if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx)
+                        {
+                            spawn_cli_clear_drain_waiter(
+                                &db,
+                                &state,
+                                &realtime,
+                                &data_dir,
+                                &session.id,
+                            );
+                        }
+                        return;
+                    }
                     crate::held_queue::PreStartStartResult::FallthroughDrain => {
                         if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx)
                         {
@@ -15562,7 +15628,6 @@ pub fn spawn_session_turn_holding_workspace(
                 .await;
             let files = std::mem::take(&mut *file_sink.lock().unwrap_or_else(|e| e.into_inner()))
                 .finish(false);
-            drop(slot_guard);
             {
                 let lock = state.session_lock(&session.id);
                 let _guard = lock.lock().await;
@@ -15602,22 +15667,26 @@ pub fn spawn_session_turn_holding_workspace(
                 )
                 .await;
                 reseed_guard.revert_now().await;
-                if let Some(stop_err) = policy_stop_reason {
-                    crate::held_queue::interrupt_preserving_held(
+                if let Some(stop_err) = &policy_stop_reason {
+                    crate::held_queue::interrupt_for_policy(
                         &db,
                         &state,
                         &realtime,
-                        &session.id,
-                        json!({
-                            "reason": stop_err.code("internal_error"),
-                            "message": stop_err.message(),
-                        }),
+                        (&session.id, &turn_id),
+                        stop_err,
                     )
                     .await;
                 }
+                drop(slot_guard);
             }
             turn_results.finish().await;
             drop(_write_lease);
+            if matches!(
+                policy_stop_reason,
+                Some(crate::policy_shadow::StopEnforceError::TeamBudgetSpent)
+            ) {
+                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+            }
             return;
         };
         let mut failover_origin: Option<(
@@ -16682,27 +16751,30 @@ pub fn spawn_session_turn_holding_workspace(
                 Ok(())
             })
             .await;
-            drop(slot_guard);
             {
                 let lock = state.session_lock(&session.id);
                 let _guard = lock.lock().await;
                 persist_interrupted_files(&db, &realtime, &interrupted_turn, files).await;
-                if let Some(stop_err) = maybe_stop_err {
-                    crate::held_queue::interrupt_preserving_held(
+                if let Some(stop_err) = &maybe_stop_err {
+                    crate::held_queue::interrupt_for_policy(
                         &db,
                         &state,
                         &realtime,
-                        &session.id,
-                        json!({
-                            "reason": stop_err.code("internal_error"),
-                            "message": stop_err.message(),
-                        }),
+                        (&session.id, &turn_id),
+                        stop_err,
                     )
                     .await;
                 }
+                drop(slot_guard);
             }
             turn_results.finish().await;
             drop(_write_lease);
+            if matches!(
+                maybe_stop_err,
+                Some(crate::policy_shadow::StopEnforceError::TeamBudgetSpent)
+            ) {
+                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+            }
             return;
         }
         stage_timing.mark_execution_finished();

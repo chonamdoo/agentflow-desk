@@ -55,7 +55,8 @@ const SESSION_BACKGROUND_TABLES: [&str; 5] = [
     "approved_recall_injections",
 ];
 
-const SESSION_FLAG_NAMES: [&str; 13] = [
+const SESSION_FLAG_NAMES: [&str; 14] = [
+    "queued_recovery",
     "context_handoff_note",
     "session_resume_account",
     "session_resume_anchor",
@@ -588,6 +589,7 @@ pub fn purge_session_batch_on_conn(
     delete_session_rows(conn, session_id, &SESSION_OWNED_TABLES)?;
     delete_session_flags(conn, session_id)?;
     delete_scoped_session_flag(conn, "codex_cum", session_id)?;
+    af_desk_db_core::team_budget::forget_session_team_on_conn(conn, session_id)?;
     conn.execute(
         "UPDATE history_purge SET done = 1, finished_ms = ?1
          WHERE kind = 'session' AND owner_id = ?2",

@@ -1,13 +1,12 @@
 use af_desk_db::session_team::{
     TeamReading, TeamScope, TeamState, TeamUsagePrecision, Teammate, TeammateState,
 };
+use af_desk_db::team_budget::TEAM_LIMIT_TOKENS;
 use af_desk_db::{DbError, DeskDb};
 use serde_json::{Value, json};
 
 use crate::mcp_schema_compat::is_class_b_off;
 use crate::providers::contract::lookup_provider_contract;
-
-pub const TEAM_LIMIT_TOKENS: i64 = 1_000_000;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum TeamSight {
@@ -42,12 +41,17 @@ pub fn observe_team(
     provider: &str,
     scope: TeamScope,
 ) -> Result<TeamSight, DbError> {
+    observe_team_with(provider, || db.read_session_team(session_id, scope))
+}
+
+pub fn observe_team_with(
+    provider: &str,
+    read: impl FnOnce() -> Result<TeamReading, DbError>,
+) -> Result<TeamSight, DbError> {
     Ok(match team_support(provider) {
         TeamSupport::Unsupported => TeamSight::Unsupported,
         TeamSupport::Unobservable => TeamSight::Unobservable,
-        TeamSupport::Observable => {
-            TeamSight::Observed(Box::new(db.read_session_team(session_id, scope)?))
-        }
+        TeamSupport::Observable => TeamSight::Observed(Box::new(read()?)),
     })
 }
 

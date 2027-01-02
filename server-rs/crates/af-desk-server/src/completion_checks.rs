@@ -1622,9 +1622,32 @@ pub async fn before_auto_turn_start(
         origin_autonomy,
         current_grant: provenance.grant,
     });
-    let Some(gate) = auto_turn_gate(decision) else {
+    let Some(mut gate) = auto_turn_gate(decision) else {
         return AutoTurnStartDecision::Denied;
     };
+    match db.is_team_spent(&session.id) {
+        Err(_) => {
+            let env = CheckEnv {
+                db: Arc::clone(db),
+                state: Arc::clone(state),
+                realtime: Arc::clone(realtime),
+                data_dir: data_dir.to_path_buf(),
+            };
+            tokio::spawn(async move {
+                if env.wait_before_retry().await {
+                    wake_auto_turn(env, chain.id).await;
+                }
+            });
+            return AutoTurnStartDecision::Denied;
+        }
+        Ok(false) => {}
+        Ok(true) => {
+            gate = AutoTurnGate::Stop {
+                stopped_by: af_desk_db::completion_checks::STOP_POLICY_DENIED,
+                stop_detail: Some(af_desk_db::team_budget::TEAM_BUDGET_SPENT),
+            }
+        }
+    }
     match db.try_start_completion_check_auto_turn(&chain.id, turn_id, gate) {
         Ok(TryStartAutoTurnOutcome::Started { .. }) => {
             sync_db_events_and_notify(db, realtime).await;

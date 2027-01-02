@@ -5,7 +5,8 @@ use std::time::Instant;
 use af_desk_db::pm_wake::{PM_WAKE_NOT_NOW, PmTurnHearing, PmWakeMark, PmWakeReadiness};
 use af_desk_db::session_cli_processes::PREVIOUS_CLI_UNVERIFIED_CODE;
 use af_desk_db::{
-    DeskDb, PAUSED_BY_INTERRUPT, PAUSED_BY_RESTART, PAUSED_BY_USER, PmWorkTask, SliceState,
+    DeskDb, PAUSED_BY_BUDGET, PAUSED_BY_INTERRUPT, PAUSED_BY_RESTART, PAUSED_BY_USER, PmWorkTask,
+    SliceState,
 };
 use serde_json::Value;
 
@@ -67,7 +68,7 @@ fn needs_pm(
                 && (task.runs_in_session() || task.slice.state == SliceState::Withdrawn)
         }
         WorkStatus::Paused => {
-            !matches!(reason, PAUSED_BY_USER | "estop")
+            !matches!(reason, PAUSED_BY_USER | PAUSED_BY_BUDGET | "estop")
                 && !(matches!(reason, PAUSED_BY_INTERRUPT | PAUSED_BY_RESTART)
                     && (stopped_by_user.contains(&task.slice.slice_id)
                         || pending_restart.contains(&task.slice.slice_id)))

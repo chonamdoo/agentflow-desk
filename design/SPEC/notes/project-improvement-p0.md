@@ -21,7 +21,7 @@
 | `server-rs/crates/af-desk-server/src/workspace_isolation.rs:412-416,436-456,480-499` | `BotCwdKind`와 예상·실제 경로 판정에 연결 여부를 반영한다. |
 | `server-rs/crates/af-desk-server/src/providers/mod.rs:638-663,684-724,2640-2651,2664-2709` | `resolve_bot_turn_permission` 한 곳에서 쓰기를 제한한다. 기존 사유와 읽기 전용 잠금을 적용한다. |
 | `server-rs/crates/af-desk-server/src/bot_chat_runner.rs:714-734,3005,5469-5509,5538` | 1:1 대화의 `planned_turn_cwd`가 반환한 연결 여부를 사전 검사와 실행에 함께 전달한다. |
-| `server-rs/crates/af-desk-server/src/session_runner.rs:7363-7377,7398-7404` | 세션의 프로젝트 연결 여부를 `@봇` 권한 계산 전에 확인한다. |
+| `server-rs/crates/af-desk-server/src/session_runner.rs:8848-8872` | 세션의 프로젝트 연결 여부를 `@봇` 권한 계산 전에 확인한다. |
 | `server-rs/crates/af-desk-server/src/bot_shared.rs:645-666` | `BotChatOrigin::Session`의 전달값과 실행 경로를 다시 대조한다. |
 | `server-rs/crates/af-desk-server/src/room_runner.rs:1583,2115,3081-3098,3192-3200,3884,6276-6277` | 방 전용 격리 경로와 단일 대상 턴의 쓰기 조건을 유지한다. |
 | `server-rs/crates/af-desk-server/src/bot_write_scope.rs:18-35,168,193-205`, `server-rs/crates/af-desk-server/src/bot_answer.rs:88-99` | `effectiveWriteScope.direct`와 응답 가능 여부가 실행 판정과 일치해야 한다. |
@@ -402,7 +402,7 @@ P0-05의 공통 형식, 기능 표지, 웹 계약, 대화와 서버 경로에 �
 2. **승인 후 제출한다.** 일반 승인 소비 전에 개선용 분기를 둔다. 실제 Git 저장소와 기준 커밋을 다시 확인한 뒤 서버에 저장한 값으로 `start_af_delegation`을 호출한다. 승인 소비와 제출 기록은 기존 `submit_af_delegation` 안에서 한 번만 처리한다. 검토와 승인 기록은 `submit_af_delegation_on_conn`의 승인 소비 직전에도 대조한다(`server-rs/crates/af-desk-db-bots/src/af_delegations.rs:835`). 클라이언트가 두 번째로 `delegate-af`를 보내지 않는다. 다른 봇의 기존 요청 형식은 유지한다.
 3. **결과를 알린다.** 제출은 `200 {ok:true,status:"submitted"}`다. 제출 증거가 없으면 성공으로 돌려주지 않는다. 중복 요청은 같은 제출을 조회한다. 전송 여부가 불명확하면 기존 요청 ID로 대조하고 자동 재전송하지 않는다. 앱은 새 board, summary, watch와 검증 결과를 확인한 후에만 해당 `run.done`을 완료로 표시한다.
 
-기존 서버는 `/execute`와 코딩 전달 경로에서 각각 승인을 소비한다(`server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs:6063`, `server-rs/crates/af-desk-server/src/features/af_cli/delegation.rs:1220`). 두 번 소비하면 정상 요청도 실패한다. 별도 승인 저장소를 두지 않는다.
+기존 서버는 `/execute`와 코딩 전달 경로에서 각각 승인을 소비한다(`server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs:6063`, `server-rs/crates/af-desk-server/src/features/af_cli/delegation.rs:1221`). 두 번 소비하면 정상 요청도 실패한다. 별도 승인 저장소를 두지 않는다.
 
 수락 시험 `improvement_select_once`는 대화와 확인에서 동시에 승인해도 선택 한 건, 승인 소비 한 건, 제출 한 건을 확인한다. `improvement_denied_or_stale`은 거절, 만료, 정지, 다른 프로젝트, 커밋 변경과 검토 삭제 후 제출 0건을 확인한다. `improvement_done_requires_evidence`는 종료 코드 0이어도 `run.done`이 없으면 완료 표시가 없는지 확인한다.
 

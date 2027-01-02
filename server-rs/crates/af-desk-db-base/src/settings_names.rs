@@ -58,6 +58,7 @@ const SETTINGS: &[(&str, Rule)] = &[
     ("worktrees.cleanup", Rule::Known),
     ("worktrees.afterDays", Rule::Known),
     ("sessions.limitResumeMode", Rule::Value(limit_resume_mode)),
+    ("sessions.teamTurnLimit", Rule::Known),
     ("updates.mode", Rule::Known),
     ("factory.lessonsAutoInject", Rule::Known),
     ("autonomy.ownerCap", Rule::Known),

@@ -3,8 +3,9 @@ use std::collections::{HashMap, HashSet};
 use af_desk_db::conversation_quotes::ConversationWindow;
 use af_desk_db::pm_swarm::work::has_untruncated_work_result;
 use af_desk_db::{
-    COMPOSITION_CHANGED, DbError, PAUSED_BY_INTERRUPT, PAUSED_BY_USER, PmAnswerSummary, PmWorkTask,
-    START_FAILED, SliceState, WorkCompletion, WorkRequestPhase, WorkSessionNotes,
+    COMPOSITION_CHANGED, DbError, PAUSED_BY_BUDGET, PAUSED_BY_INTERRUPT, PAUSED_BY_USER,
+    PmAnswerSummary, PmWorkTask, START_FAILED, SliceState, WorkCompletion, WorkRequestPhase,
+    WorkSessionNotes,
 };
 use af_protocol::FactoryWorkerRefusal;
 use serde_json::{Value, json};
@@ -103,6 +104,7 @@ pub struct WorkSnapshot {
     pub blocks: HashMap<String, WorkBlock>,
     pub answers: PmAnswerSummary,
     pub teams: WorkTeams,
+    pub waiting_teams: HashSet<String>,
     pub estop: bool,
     pub estop_epoch: i64,
     pub host_hold: bool,
@@ -270,6 +272,7 @@ impl WorkSnapshot {
             blocks: HashMap::new(),
             answers: PmAnswerSummary::default(),
             teams: WorkTeams::default(),
+            waiting_teams: HashSet::new(),
             estop,
             estop_epoch,
             host_hold: false,
@@ -303,6 +306,7 @@ impl WorkSnapshot {
             blocks: HashMap::new(),
             answers: PmAnswerSummary::default(),
             teams: WorkTeams::default(),
+            waiting_teams: HashSet::new(),
             estop: false,
             estop_epoch,
             host_hold: false,
@@ -388,6 +392,16 @@ impl WorkSnapshot {
         let waits_for_host = task.runs_in_session() || task.slice.state == SliceState::Approved;
         if self.estop || (waits_for_host && !task.has_active_turn() && !self.holds_epoch(task)) {
             return Some(Standing::new(WorkStatus::Paused, "estop"));
+        }
+        if pause == Some(PAUSED_BY_BUDGET) {
+            return Some(Standing::new(WorkStatus::Paused, PAUSED_BY_BUDGET));
+        }
+        let waits_for_teams = task
+            .session_id
+            .as_ref()
+            .is_some_and(|session_id| self.waiting_teams.contains(session_id));
+        if waits_for_teams {
+            return Some(Standing::new(WorkStatus::Waiting, "slot"));
         }
         if let Some(reason) = pause {
             return Some(Standing::new(WorkStatus::Paused, reason));

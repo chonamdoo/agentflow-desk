@@ -2,6 +2,10 @@ use rusqlite::{Connection, params};
 
 use crate::migrate::DeskDb;
 use af_desk_db_core::DbError;
+use af_desk_db_core::team_budget::{
+    has_provisional_team_tokens_on_conn, ran_a_turn_without_usage_on_conn,
+    recorded_team_key_on_conn, task_team_key_on_conn, team_tokens_on_conn,
+};
 use af_desk_db_sessions::SessionsDb;
 pub use af_desk_db_sessions::session_team::*;
 use af_desk_db_usage::TokenCells;
@@ -32,9 +36,7 @@ impl DeskDb {
     ) -> Result<TeamReading, DbError> {
         self.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let team = session_team_on_conn(&tx, session_id, scope)?;
-            let usage = turns_usage_on_conn(&tx, session_id, &team.turn_ids)?;
-            Ok(TeamReading { team, usage })
+            read_session_team_on_conn(&tx, session_id, scope)
         })
     }
 
@@ -50,15 +52,42 @@ impl DeskDb {
     }
 }
 
+pub fn read_session_team_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    scope: TeamScope,
+) -> Result<TeamReading, DbError> {
+    let team = session_team_on_conn(conn, session_id, scope)?;
+    let usage = turns_usage_on_conn(conn, session_id, &team.turn_ids, scope)?;
+    Ok(TeamReading { team, usage })
+}
+
 fn turns_usage_on_conn(
     conn: &Connection,
     session_id: &str,
     turn_ids: &[String],
+    scope: TeamScope,
 ) -> Result<TeamUsage, DbError> {
-    if turn_ids.is_empty() {
+    let Some(last_turn) = turn_ids.last() else {
         return Ok(TeamUsage {
             used_tokens: 0,
             precision: TeamUsagePrecision::Exact,
+        });
+    };
+    let task_key = match scope {
+        TeamScope::AllTurns => task_team_key_on_conn(conn, session_id)?,
+        TeamScope::RecentTurns => None,
+    };
+    let team = match task_key {
+        Some(key) => Some((key, Default::default())),
+        None => recorded_team_key_on_conn(conn, session_id, last_turn)?.map(|key| (key, turn_ids)),
+    };
+    if let Some((key, own_turns)) = team {
+        let is_exact = !has_provisional_team_tokens_on_conn(conn, &key)?
+            && !ran_a_turn_without_usage_on_conn(conn, session_id, &key, own_turns)?;
+        return Ok(TeamUsage {
+            used_tokens: team_tokens_on_conn(conn, &key)?,
+            precision: precision_of(is_exact),
         });
     }
     let mut stmt = conn.prepare_cached(
@@ -83,10 +112,14 @@ fn turns_usage_on_conn(
     }
     Ok(TeamUsage {
         used_tokens: cells.weighted(),
-        precision: if exact_turns == turn_ids.len() {
-            TeamUsagePrecision::Exact
-        } else {
-            TeamUsagePrecision::Partial
-        },
+        precision: precision_of(exact_turns == turn_ids.len()),
     })
+}
+
+fn precision_of(is_exact: bool) -> TeamUsagePrecision {
+    if is_exact {
+        TeamUsagePrecision::Exact
+    } else {
+        TeamUsagePrecision::Partial
+    }
 }

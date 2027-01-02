@@ -120,9 +120,10 @@ enum Mutation {
     ServerMessageAfterBudget,
     SendNowOverlapsTeam,
     WaitForUnreadable,
+    ChargeLateUsageToNewTurn,
 }
 
-const MUTATIONS: [(Mutation, &str); 28] = [
+const MUTATIONS: [(Mutation, &str); 29] = [
     (Mutation::CloseOnFirstAnswer, "TT1"),
     (Mutation::CloseOnStaleAnswer, "TT1"),
     (Mutation::CloseWithoutNotice, "TT1"),
@@ -151,6 +152,7 @@ const MUTATIONS: [(Mutation, &str); 28] = [
     (Mutation::CloseWhileToolRuns, "TT18"),
     (Mutation::AcceptMissingResult, "TT19"),
     (Mutation::WaitForUnreadable, "L_TT"),
+    (Mutation::ChargeLateUsageToNewTurn, "TT20"),
 ];
 
 fn init(by_user: bool) -> State {
@@ -288,6 +290,9 @@ fn violation(prev: &State, next: &State, label: &str) -> Option<&'static str> {
         return Some("TT12 상한을 넘은 턴이 계속 돎");
     }
     if !prev.second && next.second {
+        if prev.budget_stop && next.used != Used::Low {
+            return Some("TT20 지난 턴의 늦은 사용량을 새 팀에 더함");
+        }
         if prev.budget_stop
             && !label.starts_with("env:사람")
             && (prev.from_server || !matches!(prev.message, Message::Queued | Message::Unsure))
@@ -808,6 +813,9 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
             && (!(s.budget_stop && s.from_server) || m == Mutation::ServerMessageAfterBudget)
         {
             let mut next = next_turn(s, !s.narrow && !s.from_server);
+            if s.budget_stop && m == Mutation::ChargeLateUsageToNewTurn {
+                next.used = Used::Near;
+            }
             next.message = Message::Handled;
             push(
                 &mut out,
@@ -1309,7 +1317,82 @@ fn check_requests(show_trace: bool) {
     );
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RestartFault {
+    None,
+    RenewBeforePin,
+    ClaimBeforeSlot,
+    DropPromptOnWait,
+}
+
+fn team_restart(fault: RestartFault, pinned: bool, owner: bool, active: usize) -> bool {
+    let mut old = pinned.then_some(0);
+    let mut period = 0;
+    let mut starts = 0;
+    let mut prompt_pending = true;
+    for occupied in [active, 3] {
+        if fault == RestartFault::ClaimBeforeSlot {
+            starts += 1;
+        }
+        if occupied == 4 {
+            if fault == RestartFault::DropPromptOnWait {
+                prompt_pending = false;
+            }
+            if (starts, period, old) != (0, 0, pinned.then_some(0)) {
+                return false;
+            }
+            continue;
+        }
+        if fault != RestartFault::ClaimBeforeSlot {
+            starts += 1;
+        }
+        if fault != RestartFault::RenewBeforePin {
+            old.get_or_insert(period);
+        }
+        if owner {
+            period += 1;
+        }
+        old.get_or_insert(period);
+        let mut usage = [900_000, 0];
+        usage[old.unwrap()] += 100_000;
+        return starts == 1 && prompt_pending && usage[period] == if owner { 0 } else { 1_000_000 };
+    }
+    false
+}
+
+fn check_team_restart() {
+    use RestartFault::*;
+    let mut schedules = Vec::new();
+    for pinned in [false, true] {
+        for owner in [false, true] {
+            for active in 0..=4 {
+                schedules.push((pinned, owner, active));
+            }
+        }
+    }
+    let failures = |fault| {
+        schedules
+            .iter()
+            .filter(|&&(pinned, owner, active)| !team_restart(fault, pinned, owner, active))
+            .count()
+    };
+    assert_eq!(failures(None), 0, "team restart counterexample");
+    let faults = [RenewBeforePin, ClaimBeforeSlot, DropPromptOnWait];
+    for fault in faults {
+        let count = failures(fault);
+        println!("team restart {fault:?}: {count} counterexamples");
+        assert!(count > 0, "missed team restart fault: {fault:?}");
+    }
+    println!(
+        "team restart: {} schedules, 0 counterexamples, {}/{} mutations",
+        schedules.len(),
+        faults.len(),
+        faults.len()
+    );
+}
+
 pub(super) fn check(show_trace: bool) {
+    check_team_restart();
     println!("== #4835: 팀이 끝날 때까지 여는 턴 모델 ==");
     let bases = [true, false].map(|by_user| run_one(Mutation::None, by_user));
     for base in &bases {

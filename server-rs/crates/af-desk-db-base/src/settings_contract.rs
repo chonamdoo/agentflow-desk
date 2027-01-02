@@ -9,8 +9,9 @@ use crate::settings::{
     AF_ATTACH_SAFE_INTEGER_MAX, BOTS_OPT_IN_BOOL_KEYS, LSP_OPT_IN_BOOL_KEYS, LimitResumeMode,
     PROVIDERS_OPT_IN_BOOL_KEYS, RESPONSE_STYLE_CUSTOM_TEXT_MAX_CHARS, SESSIONS_BOOL_KEYS,
     SETTINGS_SCHEMA_VERSION, TokenSaverLevel, is_valid_http_endpoint_host,
-    is_valid_response_style_preset, normalize_autonomy_level, normalize_theme_mode,
-    normalize_ui_locale, read_settings_schema_version,
+    is_valid_response_style_preset, is_valid_team_turn_limit, normalize_autonomy_level,
+    normalize_theme_mode, normalize_ui_locale, read_settings_schema_version,
+    validate_team_turn_limit,
 };
 use af_desk_db_core::DbError;
 
@@ -1092,6 +1093,7 @@ fn validate_settings_contract_inner(
     }
     if let Some(sess) = root.get("sessions") {
         let obj = require_object(sess, "sessions")?;
+        validate_team_turn_limit(obj)?;
         for field in SESSIONS_BOOL_KEYS {
             if obj.get(*field).is_some_and(|v| !v.is_boolean()) {
                 return Err(invalid_patch(format!("sessions.{field} must be a boolean")));
@@ -1927,6 +1929,12 @@ pub(crate) fn sanitize_settings_contract_for_read(settings: &mut Value) {
         if let Some(obj) = sess.as_object_mut() {
             if obj.get("autoRetry").is_some_and(|v| !v.is_boolean()) {
                 obj.insert("autoRetry".to_string(), Value::Bool(false));
+            }
+            if obj
+                .get("teamTurnLimit")
+                .is_some_and(|limit| !is_valid_team_turn_limit(limit))
+            {
+                obj.remove("teamTurnLimit");
             }
             for field in SESSIONS_BOOL_KEYS {
                 if *field != "autoRetry" && obj.get(*field).is_some_and(|v| !v.is_boolean()) {

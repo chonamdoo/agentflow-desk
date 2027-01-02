@@ -2,19 +2,25 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use af_desk_db::held_queue::{PreStartTurnOutcome, is_held_inbox_id};
+use af_desk_db::team_budget::{TEAM_BUDGET_SPENT, TEAM_BUDGET_SPENT_MESSAGE, TEAM_SLOT_FULL};
+use af_desk_db::turn_results::TurnNoticeInput;
 use af_desk_db::write_sessions::TurnOrigin;
 use af_desk_db::{DbError, DeskDb, QueuedMessageRecord};
 use serde_json::{Value, json};
 
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::http_primitives::run_db;
-use crate::policy_shadow::TurnProvenance;
+use crate::policy_shadow::{StopEnforceError, TurnProvenance};
 use crate::session_state::SessionRuntimeState;
 use crate::turn_wake::TurnWake;
+
+const WAITING_FOR_TEAMS_MESSAGE: &str =
+    "다른 팀이 일하고 있어 기다리고 있어요. 자리가 나면 자동으로 이어 해요.";
 
 pub(crate) enum PreStartStartResult {
     Ready,
     StopNoDrain,
+    WaitForTeamSlot,
     FallthroughDrain,
 }
 
@@ -251,6 +257,10 @@ pub(crate) async fn start_queued_turn_or_hold(
             }
             PreStartStartResult::StopNoDrain
         }
+        Ok((PreStartTurnOutcome::WaitsForTeamSlot, _)) => {
+            tell_waiting_for_team_slot(db, realtime, &sid_wake, &trid_wake).await;
+            PreStartStartResult::WaitForTeamSlot
+        }
         Ok((PreStartTurnOutcome::NotQueued, changed)) => {
             if changed {
                 sync_db_events_and_notify(db, realtime).await;
@@ -346,6 +356,64 @@ pub(crate) async fn interrupt_preserving_held(
         }
     }
     sync_db_events_and_notify(db, realtime).await;
+}
+
+pub(crate) async fn interrupt_for_policy(
+    db: &Arc<DeskDb>,
+    state: &Arc<SessionRuntimeState>,
+    realtime: &Arc<Batch4State>,
+    (session_id, turn_id): (&str, &str),
+    reason: &StopEnforceError,
+) {
+    if !matches!(reason, StopEnforceError::TeamBudgetSpent) {
+        let why = json!({
+            "reason": reason.code("internal_error"),
+            "message": reason.message(),
+        });
+        return interrupt_preserving_held(db, state, realtime, session_id, why).await;
+    }
+    let sid = session_id.to_string();
+    let why = json!({
+        "reason": TEAM_BUDGET_SPENT,
+        "message": TEAM_BUDGET_SPENT_MESSAGE,
+        "turnId": turn_id,
+    });
+    let stopped = run_db(db, move |d| {
+        d.append_session_turn_message(&sid, "interrupt", &why, TurnOrigin::Host)
+    })
+    .await;
+    if let Err(err) = stopped {
+        eprintln!("held_queue: stopping the spent team failed for {session_id}: {err}");
+    }
+    sync_db_events_and_notify(db, realtime).await;
+}
+
+pub async fn tell_waiting_for_team_slot(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    session_id: &str,
+    turn_id: &str,
+) {
+    let (sid, tid) = (session_id.to_string(), turn_id.to_string());
+    let recorded = run_db(db, move |d| {
+        d.record_turn_notice(&TurnNoticeInput {
+            session_id: &sid,
+            turn_id: &tid,
+            thread_id: None,
+            level: "info",
+            code: TEAM_SLOT_FULL,
+            message: WAITING_FOR_TEAMS_MESSAGE,
+            data: None,
+        })
+    })
+    .await;
+    match recorded {
+        Ok(notice) if !notice.inserted => {}
+        Ok(_) => sync_db_events_and_notify(db, realtime).await,
+        Err(err) => {
+            eprintln!("team slot notice failed for {session_id}:{turn_id}: {err}");
+        }
+    }
 }
 
 pub fn split_held_inbox_ids(ids: Vec<String>) -> (Vec<String>, Vec<String>) {

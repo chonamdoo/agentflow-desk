@@ -737,6 +737,8 @@ pub(crate) const SESSIONS_BOOL_KEYS: &[&str] = &[
     "pmWorkTasks",
     "continueAfterRestart",
 ];
+pub const DEFAULT_TEAM_TURN_LIMIT: usize = 4;
+const TEAM_TURN_LIMITS: std::ops::RangeInclusive<u64> = 1..=8;
 pub(crate) const BOTS_OPT_IN_BOOL_KEYS: &[&str] = &["memoryRestoreReview"];
 pub(crate) const PROVIDERS_OPT_IN_BOOL_KEYS: &[&str] =
     &["multiAccountLogin", "claudeForceLivePreflight"];
@@ -759,6 +761,7 @@ pub struct OptInSettingsPatchTouch {
     pub(crate) sessions_approved_recall: bool,
     pub(crate) sessions_pm_work_tasks: bool,
     pub(crate) sessions_continue_after_restart: bool,
+    pub(crate) sessions_team_turn_limit: bool,
     pub(crate) sessions_limit_resume_auto_resume: bool,
     pub(crate) project_skill_approvals: bool,
     pub(crate) bots_section_invalid: bool,
@@ -785,6 +788,7 @@ impl OptInSettingsPatchTouch {
             || self.sessions_approved_recall
             || self.sessions_pm_work_tasks
             || self.sessions_continue_after_restart
+            || self.sessions_team_turn_limit
             || self.sessions_limit_resume_auto_resume
             || self.project_skill_approvals
             || self.providers_section_invalid
@@ -1165,6 +1169,7 @@ pub fn inspect_opt_in_settings_patch(patch: &Value) -> OptInSettingsPatchTouch {
             out.sessions_approved_recall = obj.contains_key("approvedRecall");
             out.sessions_pm_work_tasks = obj.contains_key("pmWorkTasks");
             out.sessions_continue_after_restart = obj.contains_key("continueAfterRestart");
+            out.sessions_team_turn_limit = obj.contains_key("teamTurnLimit");
             out.sessions_limit_resume_auto_resume =
                 obj.get("limitResumeMode").and_then(Value::as_str)
                     == Some(LimitResumeMode::AutoResume.as_str());
@@ -2581,6 +2586,7 @@ pub fn ensure_limit_resume_policy_for_initial_seed(
 
 fn apply_projected_sessions_limit_policy(view: &mut Value, policy: EffectiveSessionsLimitPolicy) {
     let continues_after_restart = read_continue_after_restart(view);
+    let team_turn_limit = read_team_turn_limit(view);
     let Some(root) = view.as_object_mut() else {
         return;
     };
@@ -2605,6 +2611,7 @@ fn apply_projected_sessions_limit_policy(view: &mut Value, policy: EffectiveSess
             "continueAfterRestart".to_string(),
             Value::Bool(continues_after_restart),
         );
+        sessions.insert("teamTurnLimit".to_string(), json!(team_turn_limit));
     }
 }
 
@@ -2636,6 +2643,39 @@ pub fn read_continue_after_restart(settings: &Value) -> bool {
         },
         Some(_) => false,
     }
+}
+
+fn parse_team_turn_limit(value: &Value) -> Option<usize> {
+    value
+        .as_u64()
+        .filter(|limit| TEAM_TURN_LIMITS.contains(limit))
+        .and_then(|limit| usize::try_from(limit).ok())
+}
+
+pub(crate) fn is_valid_team_turn_limit(value: &Value) -> bool {
+    parse_team_turn_limit(value).is_some()
+}
+
+pub fn read_team_turn_limit(settings: &Value) -> usize {
+    settings
+        .get("sessions")
+        .and_then(|sessions| sessions.get("teamTurnLimit"))
+        .and_then(parse_team_turn_limit)
+        .unwrap_or(DEFAULT_TEAM_TURN_LIMIT)
+}
+
+pub(crate) fn validate_team_turn_limit(
+    sessions: &serde_json::Map<String, Value>,
+) -> Result<(), DbError> {
+    if sessions
+        .get("teamTurnLimit")
+        .is_some_and(|limit| !is_valid_team_turn_limit(limit))
+    {
+        return Err(invalid_settings_patch(
+            "sessions.teamTurnLimit must be an integer from 1 to 8",
+        ));
+    }
+    Ok(())
 }
 
 pub fn read_desktop_keep_awake(settings: &Value) -> bool {
@@ -3069,6 +3109,7 @@ fn validate_runtime_settings_sections(patch: &Value) -> Result<(), DbError> {
     }
     if let Some(sess) = patch.get("sessions") {
         let obj = require_settings_object(sess, "sessions")?;
+        validate_team_turn_limit(obj)?;
         for field in SESSIONS_BOOL_KEYS {
             if obj.get(*field).is_some_and(|v| !v.is_boolean()) {
                 return Err(invalid_settings_patch(format!(

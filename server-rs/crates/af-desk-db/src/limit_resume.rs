@@ -8,7 +8,9 @@ use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
 use crate::models::{SessionRecord, serialize_session_record_value};
-use crate::pm_swarm::work::is_work_task_closed_on_conn;
+use crate::pm_swarm::work::{
+    PAUSED_BY_BUDGET, is_work_task_closed_on_conn, pm_work_task_for_session_on_conn,
+};
 use crate::read::{get_inbox_item_on_conn, get_session_on_conn};
 use crate::settings::normalize_provider_id;
 use crate::write::{append_event_on_conn, list_provider_accounts_on_conn, new_uuid, with_write_tx};
@@ -518,6 +520,20 @@ fn account_matches_on_conn(
     Ok(account_of(session, &accounts, login_in_use).as_ref() == Some(&target.account))
 }
 
+fn stopped_reason_on_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<LimitResumeReason, DbError> {
+    let task = pm_work_task_for_session_on_conn(conn, session_id)?;
+    Ok(
+        if task.as_ref().and_then(|t| t.pause()) == Some(PAUSED_BY_BUDGET) {
+            LimitResumeReason::PolicyDenied
+        } else {
+            LimitResumeReason::Stopped
+        },
+    )
+}
+
 fn check_on_conn(
     conn: &Connection,
     reservation: &LimitResumeReservation,
@@ -531,7 +547,7 @@ fn check_on_conn(
     let session = get_session_on_conn(conn, &reservation.session_id)?;
     let is_stopped = is_session_stopped_for_limit_on_conn(conn, &session, reservation.estop_epoch)?;
     let refused = if is_stopped {
-        Some(LimitResumeReason::Stopped)
+        Some(stopped_reason_on_conn(conn, &session.id)?)
     } else if now.signed_duration_since(reservation.resume_at) > MAX_LATENESS {
         Some(LimitResumeReason::Expired)
     } else if !reservation.target.is_selected_in(&session) {
@@ -658,7 +674,7 @@ pub(crate) fn record_limit_resume_on_conn(
         || is_estop_on_conn(conn)?
         || is_work_task_closed_on_conn(conn, &session.id)?
     {
-        Err(LimitResumeReason::Stopped)
+        Err(stopped_reason_on_conn(conn, &session.id)?)
     } else {
         request.resume_at.and_then(|at| {
             (streak.failures <= MAX_CONSECUTIVE_LIMIT_FAILURES)
@@ -1368,6 +1384,30 @@ impl DeskDb {
                 None => Ok(LimitNotificationCheck::Gone),
             },
         )
+    }
+
+    pub fn close_limit_resume_for_spent_team(
+        &self,
+        reservation: &LimitResumeReservation,
+    ) -> Result<bool, DbError> {
+        let sid = &reservation.session_id;
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let Some(current) = reservation_on_conn(tx, sid, &reservation.failed_turn_id)?
+                else {
+                    return Ok(false);
+                };
+                if current.revision != reservation.revision
+                    || !crate::team_budget::pause_if_spent_on_conn(tx, sid)?
+                {
+                    return Ok(false);
+                }
+                if close_limit_resume_only_on_conn(tx, sid, LimitResumeReason::PolicyDenied)? {
+                    emit_session_updated_on_conn(tx, sid)?;
+                }
+                Ok(true)
+            })
+        })
     }
 
     pub fn close_limit_resume(

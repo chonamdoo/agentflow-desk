@@ -686,6 +686,12 @@ fn board_of(session_id: &str, project_id: &str, work: &WorkFacts, host_hold: boo
         blocks: HashMap::new(),
         answers: PmAnswerSummary::default(),
         teams: WorkTeams::default(),
+        waiting_teams: work
+            .sessions
+            .iter()
+            .filter(|(_, facts)| facts.waits_for_team_slot)
+            .map(|(id, _)| id.clone())
+            .collect(),
         estop: work.estop,
         estop_epoch: work.estop_epoch,
         host_hold,

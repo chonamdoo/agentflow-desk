@@ -39,6 +39,7 @@ pub(super) struct RunningUsageCfg {
     pub sinks: AttemptSinks,
     pub spec: Option<TeamRecordSpec>,
     pub record_root: Option<PathBuf>,
+    pub budget_spent: Option<oneshot::Sender<()>>,
 }
 
 pub(super) struct RunningUsage {
@@ -62,6 +63,7 @@ impl RunningUsage {
             };
             loop {
                 writer.check().await;
+                writer.stop_when_team_is_spent().await;
                 let is_over = tokio::select! {
                     biased;
                     _ = &mut stopped => true,
@@ -225,7 +227,9 @@ impl Writer {
             );
         }
         let spent = usage.cells_with_team().weighted();
-        if spent < self.written.saturating_add(WRITE_STEP_TOKENS) {
+        if spent < self.written.saturating_add(WRITE_STEP_TOKENS)
+            && !self.was_written_before_its_team().await
+        {
             return;
         }
         self.written = spent;
@@ -235,6 +239,33 @@ impl Writer {
         let target = self.cfg.target.clone();
         persist_usage_snapshot(&self.cfg.db, target, Some(&usage), UsageStage::Running).await;
         self.announce().await;
+    }
+
+    async fn was_written_before_its_team(&self) -> bool {
+        if self.written == 0 {
+            return false;
+        }
+        let (session_id, turn_id) = (self.cfg.target.session_id.clone(), self.cfg.turn_id.clone());
+        run_db(&self.cfg.db, move |d| {
+            d.counts_tokens_before_its_team(&session_id, &turn_id)
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    async fn stop_when_team_is_spent(&mut self) {
+        if self.cfg.budget_spent.is_none() {
+            return;
+        }
+        let (session_id, turn_id) = (self.cfg.target.session_id.clone(), self.cfg.turn_id.clone());
+        let is_spent = run_db(&self.cfg.db, move |d| {
+            d.is_turn_stopped_by_team_budget(&session_id, &turn_id)
+        })
+        .await
+        .unwrap_or(false);
+        if is_spent && let Some(tell) = self.cfg.budget_spent.take() {
+            let _ = tell.send(());
+        }
     }
 
     fn leader_so_far(&self) -> Option<CliUsageSnapshot> {

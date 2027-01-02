@@ -202,13 +202,23 @@ pub(crate) async fn resume_session(
             crate::restart_resume::RecoverySource::Unchanged => fallback_turn_id,
             crate::restart_resume::RecoverySource::Turn(source_turn_id) => source_turn_id,
         };
-        let val = match &cut_turn_id {
-            Some(cut) => {
-                db.continue_session_after_restart(&sid_c, cut, source_turn_id.as_deref())?
-            }
-            None => db.resume_session_recovery_for_turn(&sid_c, source_turn_id.as_deref())?,
-        };
+        let val = db.queue_prepared_recovery(
+            &sid_c,
+            source_turn_id.as_deref(),
+            cut_turn_id.as_deref(),
+            &last_prompt,
+        )?;
         if has_live_runner {
+            if val.get("alreadyQueued").and_then(Value::as_bool) == Some(false)
+                && let Some(turn_id) = val.get("turnId").and_then(Value::as_str)
+            {
+                crate::policy_shadow::park_queued_turn_provenance_db(
+                    db,
+                    &sid_c,
+                    turn_id,
+                    crate::policy_shadow::narrow_turn_provenance(last_sender, rec_provenance),
+                )?;
+            }
             return Ok((val, None));
         }
         if val.get("alreadyQueued").and_then(Value::as_bool) == Some(false) {

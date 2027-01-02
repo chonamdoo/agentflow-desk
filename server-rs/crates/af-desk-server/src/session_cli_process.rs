@@ -449,7 +449,7 @@ async fn clear_spawned_cli_process_if_gone_inner(rec: RecordedCliProcess) -> boo
     if rec.tracker.is_stopping.load(Ordering::Acquire) {
         return end_recorded_cli(&rec).await;
     }
-    let ident = rec.ident;
+    let ident = rec.ident.clone();
     let mut outcome = probed(&ident).await;
     if outcome == RestartReapOutcome::UnprovableAlive {
         let deadline = tokio::time::Instant::now() + CLEAR_REAP_POLL_WINDOW;
@@ -462,10 +462,14 @@ async fn clear_spawned_cli_process_if_gone_inner(rec: RecordedCliProcess) -> boo
             outcome = probed(&ident).await;
         }
     }
-    let sid = rec.tracker.session_id;
-    let tid = rec.tracker.turn_id;
+    let sid = rec.tracker.session_id.clone();
+    let tid = rec.tracker.turn_id.clone();
     let pid = ident.pid;
     let _turn = lock_turn(&sid, &tid).await;
+    if rec.tracker.is_stopping.load(Ordering::Acquire) {
+        drop(_turn);
+        return end_recorded_cli(&rec).await;
+    }
     if outcome != RestartReapOutcome::UnprovableAlive {
         let _ = run_db(&rec.tracker.db, move |d| {
             d.clear_session_cli_process(&sid, &tid, Some(pid))

@@ -96,6 +96,10 @@ D22 작업 세션 도달 가능성: 6 / 6
   DeskClaimsNativeResearchTask -> D22W9
 D22 작업 세션 변이 검출: 10 / 10
 
+team restart RenewBeforePin: 5 counterexamples
+team restart ClaimBeforeSlot: 4 counterexamples
+team restart DropPromptOnWait: 4 counterexamples
+team restart: 20 schedules, 0 counterexamples, 3/3 mutations
 == #4835: 팀이 끝날 때까지 여는 턴 모델 ==
 팀 턴 모델  상태 1883544  전이 4130320  반례 0  순환 0
   도달 team_answer_collected
@@ -143,7 +147,8 @@ D22 작업 세션 변이 검출: 10 / 10
   CloseWhileToolRuns -> TT18
   AcceptMissingResult -> TT19
   WaitForUnreadable -> L_TT
-팀 턴 변이 검출: 28 / 28
+  ChargeLateUsageToNewTurn -> TT20
+팀 턴 변이 검출: 29 / 29
 결과 요청 모델  상태 135  전이 214  반례 0  순환 0
   도달 earlier_result_accepted_while_next_team_works
   도달 earlier_result_outlives_a_lost_later_team

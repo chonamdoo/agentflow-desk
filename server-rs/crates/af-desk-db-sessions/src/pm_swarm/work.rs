@@ -8,6 +8,9 @@ use af_desk_db_core::LimitResumeReason;
 use af_desk_db_core::UsageInitiatorKind;
 use af_desk_db_core::append_event_on_conn;
 use af_desk_db_core::models::TURN_STOP_REASON_USER_STOP;
+use af_desk_db_core::team_budget::{
+    TEAM_BUDGET_SPENT, TEAM_BUDGET_SPENT_MESSAGE, is_key_spent_on_conn, plan_team_key,
+};
 
 pub const WORK_REQUEST_PREFIX: &str = "wreq-";
 pub const WORK_REQUEST_TURN_FLAG_NAME: &str = "pm_work_req_turn";
@@ -17,6 +20,7 @@ pub const MCP_ROLE_SESSION_WORK_TASK: &str = "session_work_task";
 pub const PAUSED_BY_USER: &str = "user";
 pub const PAUSED_BY_RESTART: &str = "server_restarted";
 pub const PAUSED_BY_INTERRUPT: &str = "turn_interrupted";
+pub const PAUSED_BY_BUDGET: &str = "budget";
 pub const START_FAILED: &str = "start_failed";
 pub const COMPOSITION_CHANGED: &str = "composition_changed";
 
@@ -356,7 +360,7 @@ fn session_is_deleted(conn: &Connection, session_id: &str) -> Result<bool, DbErr
     )?)
 }
 
-fn work_session_notes_on_conn(
+pub fn work_session_notes_on_conn(
     conn: &Connection,
     session_id: &str,
 ) -> Result<WorkSessionNotes, DbError> {
@@ -495,7 +499,10 @@ fn require_session_task(conn: &Connection, session_id: &str) -> Result<PmWorkTas
     })
 }
 
-fn list_on_conn(conn: &Connection, parent_session_id: &str) -> Result<Vec<PmWorkTask>, DbError> {
+pub fn list_on_conn(
+    conn: &Connection,
+    parent_session_id: &str,
+) -> Result<Vec<PmWorkTask>, DbError> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {} {WORK_FROM} AND s.parent_session_id = ?1 \
          AND NOT (n.consumed_at IS NOT NULL AND n.approved_at IS NULL) \
@@ -584,10 +591,12 @@ fn write_plan_columns(
     tasks: &[NewPmWorkTask],
 ) -> Result<(), DbError> {
     for task in tasks {
+        let plan_id = task.slice.plan_id.as_deref().unwrap_or_default();
+        let team_key = plan_key_on_conn(conn, plan_id)?;
         conn.execute(
             "UPDATE pm_swarm_slices SET executor = ?2, completion_kind = ?3, task_kind = ?4, \
-             title = ?5, depends_on_json = ?6, parent_session_id = ?7, wake_seen = '[]' \
-             WHERE slice_id = ?1",
+             title = ?5, depends_on_json = ?6, parent_session_id = ?7, wake_seen = '[]', \
+             team_key = ?8 WHERE slice_id = ?1",
             params![
                 task.slice.slice_id,
                 task.completion.executor(),
@@ -596,10 +605,104 @@ fn write_plan_columns(
                 task.title,
                 serde_json::to_string(&task.depends_on)?,
                 parent_session_id,
+                team_key,
             ],
         )?;
     }
     Ok(())
+}
+
+fn plan_key_on_conn(conn: &Connection, plan_id: &str) -> Result<String, DbError> {
+    let latest: Option<String> = conn
+        .query_row(
+            "SELECT team_key FROM pm_swarm_slices WHERE plan_id = ?1 AND team_key IS NOT NULL \
+             ORDER BY accepted_at IS NULL DESC, rowid DESC LIMIT 1",
+            [plan_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(latest.unwrap_or_else(|| plan_team_key(plan_id)))
+}
+
+pub fn pause_spent_team_on_conn(conn: &Connection, team_key: &str) -> Result<usize, DbError> {
+    let now = now_iso();
+    Ok(conn.execute(
+        "UPDATE pm_swarm_slices SET stopped_at = ?2, stop_reason = ?3, updated_at = ?2 \
+         WHERE team_key = ?1 AND accepted_at IS NULL AND request_json IS NULL \
+           AND COALESCE(stop_reason, '') NOT IN (?3, ?4) \
+           AND (state = 'approved' OR (session_id IS NOT NULL AND state <> 'withdrawn'))",
+        params![team_key, now, PAUSED_BY_BUDGET, PAUSED_BY_USER],
+    )?)
+}
+
+pub fn renew_spent_plan_team_on_conn(conn: &Connection, session_id: &str) -> Result<bool, DbError> {
+    let Some(task) = load_work_task(conn, "session_id", session_id)? else {
+        return Ok(false);
+    };
+    renew_spent_team_of_task(conn, &task)
+}
+
+fn renew_spent_team_of_task(conn: &Connection, task: &PmWorkTask) -> Result<bool, DbError> {
+    let (Some(key), Some(plan_id)) = (
+        team_key_of_slice(conn, &task.slice.slice_id)?,
+        task.slice.plan_id.as_deref(),
+    ) else {
+        return Ok(false);
+    };
+    if !is_key_spent_on_conn(conn, &key)? {
+        return Ok(false);
+    }
+    let paused: Vec<PmWorkTask> = list_on_conn(conn, &task.parent_session_id)?
+        .into_iter()
+        .filter(|other| {
+            other.slice.plan_id == task.slice.plan_id
+                && other.slice.slice_id != task.slice.slice_id
+                && other.stop_reason.as_deref() == Some(PAUSED_BY_BUDGET)
+        })
+        .collect();
+    conn.execute(
+        "UPDATE pm_swarm_slices SET team_key = ?2, \
+           stopped_at = CASE WHEN stop_reason = ?3 THEN NULL ELSE stopped_at END, \
+           stop_reason = CASE WHEN stop_reason = ?3 THEN NULL ELSE stop_reason END \
+         WHERE team_key = ?1 AND accepted_at IS NULL",
+        params![
+            key,
+            format!("{}:{}", plan_team_key(plan_id), af_desk_db_core::new_uuid()),
+            PAUSED_BY_BUDGET
+        ],
+    )?;
+    for other in paused {
+        let was_cut = other.turn.as_ref().is_some_and(|turn| {
+            matches!(turn.status.as_str(), "interrupted" | "running" | "starting")
+        });
+        if was_cut && other.outbox.is_empty() {
+            push_message(conn, &other, CONTINUE_TEXT.to_string())?;
+        }
+    }
+    Ok(true)
+}
+
+fn is_task_team_spent(conn: &Connection, task: &PmWorkTask) -> Result<bool, DbError> {
+    match team_key_of_slice(conn, &task.slice.slice_id)? {
+        Some(key) => is_key_spent_on_conn(conn, &key),
+        None => Ok(false),
+    }
+}
+
+fn push_answer(conn: &Connection, task: &PmWorkTask, text: String) -> Result<(), DbError> {
+    renew_spent_team_of_task(conn, task)?;
+    push_message(conn, task, text)
+}
+
+fn team_key_of_slice(conn: &Connection, slice_id: &str) -> Result<Option<String>, DbError> {
+    Ok(conn
+        .query_row(
+            "SELECT team_key FROM pm_swarm_slices WHERE slice_id = ?1",
+            [slice_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten())
 }
 
 pub(super) fn copy_plan_columns_on_conn(
@@ -627,8 +730,9 @@ pub(super) fn copy_plan_columns_on_conn(
     };
     conn.execute(
         "UPDATE pm_swarm_slices SET (executor, completion_kind, task_kind, title, \
-         depends_on_json, parent_session_id, wake_seen) = (SELECT executor, completion_kind, \
-         task_kind, title, depends_on_json, parent_session_id, '[]' FROM pm_swarm_slices WHERE slice_id = ?2) \
+         depends_on_json, parent_session_id, wake_seen, team_key) = (SELECT executor, \
+         completion_kind, task_kind, title, depends_on_json, parent_session_id, '[]', team_key \
+         FROM pm_swarm_slices WHERE slice_id = ?2) \
          WHERE slice_id = ?1",
         params![created.slice_id, from],
     )?;
@@ -839,6 +943,9 @@ fn check_startable(
 ) -> Result<(), DbError> {
     if task.pause().is_some() {
         return Err(conflict("task_paused", "The work task is paused"));
+    }
+    if is_task_team_spent(conn, task)? {
+        return Err(conflict(TEAM_BUDGET_SPENT, TEAM_BUDGET_SPENT_MESSAGE));
     }
     check_place_on_conn(conn, task)?;
     let siblings = list_on_conn(conn, &task.parent_session_id)?;
@@ -1297,7 +1404,7 @@ pub fn apply_work_answer_on_conn(
             if task.completion == WorkCompletion::HumanChoice =>
         {
             store_request(conn, task_id, None)?;
-            push_message(
+            push_answer(
                 conn,
                 &task,
                 format!("결과를 고쳐 주세요. 사용자의 말:\n{text}"),
@@ -1305,7 +1412,7 @@ pub fn apply_work_answer_on_conn(
         }
         (WorkRequestType::Result, WorkAnswer::Deny(message)) => {
             store_request(conn, task_id, None)?;
-            push_message(
+            push_answer(
                 conn,
                 &task,
                 match message {
@@ -1321,7 +1428,7 @@ pub fn apply_work_answer_on_conn(
                 .iter()
                 .find(|option| option.id == text)
                 .map_or(text, |option| option.title.as_str());
-            push_message(
+            push_answer(
                 conn,
                 &task,
                 format!("질문: {}\n사용자의 답: {shown}", request.title),
@@ -1343,7 +1450,7 @@ pub fn apply_work_answer_on_conn(
         }
         (WorkRequestType::Send, WorkAnswer::Deny(message)) => {
             store_request(conn, task_id, None)?;
-            push_message(
+            push_answer(
                 conn,
                 &task,
                 match message {
@@ -1357,7 +1464,7 @@ pub fn apply_work_answer_on_conn(
         }
         (WorkRequestType::SendCheck, WorkAnswer::Choice(SEND_NOT_SENT)) => {
             store_request(conn, task_id, None)?;
-            push_message(
+            push_answer(
                 conn,
                 &task,
                 "사용자가 확인했어요. 발송은 되지 않았어요. 다시 보내려면 승인을 새로 요청하세요."
@@ -2368,6 +2475,37 @@ impl SessionsDb<'_> {
         })
     }
 
+    pub fn pause_spent_pm_teams(&self, parent_session_id: &str) -> Result<usize, DbError> {
+        let spent = self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT team_key FROM pm_swarm_slices \
+                 WHERE parent_session_id = ?1 AND team_key IS NOT NULL AND accepted_at IS NULL",
+            )?;
+            let keys = stmt
+                .query_map([parent_session_id], |r| r.get(0))?
+                .collect::<Result<Vec<String>, _>>()?;
+            let mut spent = Vec::new();
+            for key in keys {
+                if is_key_spent_on_conn(conn, &key)? {
+                    spent.push(key);
+                }
+            }
+            Ok(spent)
+        })?;
+        if spent.is_empty() {
+            return Ok(0);
+        }
+        self.with_write_tx(|conn| {
+            let mut paused = 0;
+            for key in &spent {
+                if is_key_spent_on_conn(conn, key)? {
+                    paused += pause_spent_team_on_conn(conn, key)?;
+                }
+            }
+            Ok(paused)
+        })
+    }
+
     pub fn pm_work_plan_parent(&self, plan_id: &str) -> Result<Option<String>, DbError> {
         self.with_conn(|conn| {
             Ok(conn
@@ -3043,6 +3181,7 @@ impl SessionsDb<'_> {
     pub fn resume_pm_work_task(&self, task_id: &str) -> Result<PmWorkTask, DbError> {
         self.with_write_tx(|conn| {
             let task = require_resumable(conn, task_id)?;
+            let is_renewed = renew_spent_team_of_task(conn, &task)?;
             if let Some(session_id) = task.session_id.as_deref()
                 && !task.has_active_turn()
             {
@@ -3062,11 +3201,16 @@ impl SessionsDb<'_> {
                  AND approved_at IS NOT NULL AND consumed_at IS NOT NULL",
                 params![task.slice.plan_id, task.slice.plan_sha, epoch, now],
             )?;
-            let idle = task.session_id.is_some()
+            let is_stopping = is_renewed
+                && task
+                    .turn
+                    .as_ref()
+                    .is_some_and(|turn| matches!(turn.status.as_str(), "starting" | "running"));
+            let needs_word = task.session_id.is_some()
                 && task.outbox.is_empty()
                 && task.request.is_none()
-                && !task.has_active_turn();
-            if idle {
+                && (is_stopping || !task.has_active_turn());
+            if needs_word {
                 push_message(conn, &task, CONTINUE_TEXT.to_string())?;
             }
             require_work_task(conn, task_id)
@@ -3116,17 +3260,22 @@ impl SessionsDb<'_> {
     }
 
     pub fn pm_work_session_provider(&self, slice_id: &str) -> Result<Option<String>, DbError> {
-        self.with_conn(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT s.provider FROM pm_swarm_slices p \
-                     JOIN sessions s ON s.id = p.session_id WHERE p.slice_id = ?1",
-                    [slice_id],
-                    |r| r.get(0),
-                )
-                .optional()?)
-        })
+        self.with_conn(|conn| pm_work_session_provider_on_conn(conn, slice_id))
     }
+}
+
+pub fn pm_work_session_provider_on_conn(
+    conn: &Connection,
+    slice_id: &str,
+) -> Result<Option<String>, DbError> {
+    Ok(conn
+        .query_row(
+            "SELECT s.provider FROM pm_swarm_slices p \
+                     JOIN sessions s ON s.id = p.session_id WHERE p.slice_id = ?1",
+            [slice_id],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 fn note_interruptions(conn: &Connection, reason: &str) -> Result<usize, DbError> {
