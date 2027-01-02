@@ -2977,6 +2977,10 @@ async fn a_conversation_without_tasks_is_put_away_only_after_its_whole_team_ende
         assert_eq!(left_pids(&refused), [loose], "{refused}");
         let message = refused["error"]["message"].as_str().expect("message");
         assert!(message.contains(&format!("kill -9 {loose}")), "{message}");
+        assert!(
+            message.starts_with("The conversation could not be stopped"),
+            "{message}"
+        );
     }
     assert!(!is_running(member), "the proven teammate was left running");
     assert!(is_running(loose) && is_running(dev));
@@ -2987,6 +2991,17 @@ async fn a_conversation_without_tasks_is_put_away_only_after_its_whole_team_ende
         let (status, denied) = fx.call_as(&stranger, Method::POST, path, body).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {denied}");
         assert!(denied.get("leftProcesses").is_none(), "{path}: {denied}");
+    }
+    let reader = fx.phone("mobile:readonly", &desk.project_id).await;
+    for (token, want) in [
+        ("not-a-token", StatusCode::UNAUTHORIZED),
+        (reader.as_str(), StatusCode::FORBIDDEN),
+    ] {
+        let (status, denied) = fx
+            .call_as(token, Method::POST, &interrupt, check.clone())
+            .await;
+        assert_eq!(status, want, "{denied}");
+        assert!(denied.get("leftProcesses").is_none(), "{denied}");
     }
 
     for restarted in [false, true] {

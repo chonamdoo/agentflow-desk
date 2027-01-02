@@ -10003,6 +10003,7 @@ async fn run_gated_session_turn_attempt(
     };
     *ctx.usage_sink.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let team_usage = TeamUsageSink::default();
+    let family = crate::session_cli_process::FamilyWatch::new(ctx.db, ctx.session_id, ctx.turn_id);
     let (live_progress_tx, live_progress_handle, handled) =
         spawn_live_progress_consumer(LiveProgressConsumerCfg {
             db: Arc::clone(ctx.db),
@@ -10015,11 +10016,7 @@ async fn run_gated_session_turn_attempt(
             todo_plan_config,
             team_records,
             team_usage: Arc::clone(&team_usage),
-            family: crate::session_cli_process::FamilyWatch::new(
-                ctx.db,
-                ctx.session_id,
-                ctx.turn_id,
-            ),
+            family: family.clone(),
         });
     let expected_session_identity = match transport {
         TurnTransport::AcpSession { plan, .. } => {
@@ -10112,6 +10109,7 @@ async fn run_gated_session_turn_attempt(
             biased;
             _ = cancel_rx => {
                 revoke_skill_mcp();
+                family.end();
                 stopped_cli.begin_stop().await;
                 if let Some(tx) = acp_cancel_tx.take() {
                     let _ = tx.send(());
@@ -10140,6 +10138,7 @@ async fn run_gated_session_turn_attempt(
             }
         }
     };
+    family.end();
     if matches!(outcome, GatedSessionAttemptOutcome::Cancelled) {
         crate::session_cli_process::end_cut_turn(ctx.db, ctx.session_id, ctx.turn_id).await;
         let settled = ctx

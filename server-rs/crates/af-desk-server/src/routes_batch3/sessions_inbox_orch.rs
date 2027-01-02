@@ -23,6 +23,7 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
+use super::work_tasks::{BeforeLeaving, NOT_STOPPED_CODE, Stopped};
 use crate::auth::try_decode_uri_component;
 use crate::batch1_context::db_error_response;
 use crate::chat_attachments::{
@@ -50,6 +51,7 @@ use crate::orchestration::role_wake::{
 use crate::project_materials::MaterialSendTarget;
 use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
+use crate::session_cli_process::StopState;
 use crate::session_runner::{SpawnTurnParams, cancel_active_turn};
 use crate::worktree_identity::{WorktreeIdentity, WorktreeProbe};
 use crate::worktree_retirement::{
@@ -820,7 +822,9 @@ async fn dispatch_session_turn_action_inner(
     )
     .await;
     drop(guard);
-    env.confirm_stop(&stopped_sid, reply).await
+    let (mut reply, stop) = env.confirm_stop(&stopped_sid, reply).await?;
+    stop.describe(&mut reply);
+    Ok(reply)
 }
 
 enum StopRequest {
@@ -846,7 +850,7 @@ impl<'a> TurnDispatchEnv<'a> {
         &self,
         sid: &str,
         reply: Result<Value, SessionTurnDispatchError>,
-    ) -> Result<Value, SessionTurnDispatchError> {
+    ) -> Result<(Value, StopState), SessionTurnDispatchError> {
         let asked = std::mem::replace(
             &mut *self
                 .stop_request
@@ -855,27 +859,21 @@ impl<'a> TurnDispatchEnv<'a> {
             StopRequest::NotAsked,
         );
         let StopRequest::Asked(cancelled) = asked else {
-            return reply;
+            return reply.map(|reply| (reply, StopState::Stopped));
         };
         let has_settled = match cancelled {
             Some(turn) => turn.cli_settled().await,
             None => true,
         };
-        let stop = crate::session_cli_process::finish_stop(self.db, sid).await;
-        let mut reply = reply?;
-        match stop {
-            Ok(stop) => {
-                stop.describe(&mut reply);
-                if !has_settled {
-                    reply["stopping"] = Value::Bool(true);
-                }
-            }
+        let stop = match crate::session_cli_process::finish_stop(self.db, sid).await {
+            Ok(StopState::Stopped) if !has_settled => StopState::Stopping(Vec::new()),
+            Ok(stop) => stop,
             Err(err) => {
                 eprintln!("stop confirmation warning for session {sid}: {err}");
-                reply["stopping"] = Value::Bool(true);
+                StopState::Stopping(Vec::new())
             }
-        }
-        Ok(reply)
+        };
+        Ok((reply?, stop))
     }
 
     fn with_scope(
@@ -942,6 +940,7 @@ pub(crate) async fn deliver_user_message_to_session(
         true,
     )
     .await
+    .map(|(reply, _)| reply)
 }
 
 pub(crate) async fn deliver_work_message_to_session(
@@ -967,6 +966,7 @@ pub(crate) async fn deliver_work_message_to_session(
         false,
     )
     .await
+    .map(|(reply, _)| reply)
 }
 
 pub(crate) async fn interrupt_work_session(
@@ -975,7 +975,7 @@ pub(crate) async fn interrupt_work_session(
     realtime: &Arc<Batch4State>,
     data_dir: &Path,
     session_id: &str,
-) -> Result<Value, (String, String)> {
+) -> Result<StopState, (String, String)> {
     let action = (session_id, "interrupt");
     deliver_host_turn(
         db,
@@ -987,6 +987,7 @@ pub(crate) async fn interrupt_work_session(
         false,
     )
     .await
+    .map(|(_, stop)| stop)
 }
 
 const SIDE_CHAT_DELIVER_MAX_CHARS: usize = SIDE_CHAT_QUESTION_MAX_CHARS;
@@ -1285,7 +1286,7 @@ async fn deliver_host_turn(
     (session_id, action): (&str, &str),
     body: Value,
     clear_auto_pause: bool,
-) -> Result<Value, (String, String)> {
+) -> Result<(Value, StopState), (String, String)> {
     let env = TurnDispatchEnv {
         db,
         state,
@@ -5192,11 +5193,21 @@ pub async fn handle(
                     {
                         return Some(db_error_response(err, &b1));
                     }
-                    if let Some(reply) = super::work_tasks::stop_before_archive(&sid, ctx).await {
-                        return Some(reply);
-                    }
+                }
+                let stopped = if archive {
+                    super::work_tasks::stop_before_archive(&sid, ctx).await
+                } else {
+                    BeforeLeaving::GoOn
+                };
+                if let BeforeLeaving::Refused(reply) = stopped {
+                    return Some(reply);
                 }
                 let session_lease = ctx.state.session_lock(&sid).lock_owned().await;
+                if let BeforeLeaving::Stopped(stopped) = &stopped
+                    && let Some(reply) = super::work_tasks::refuse_if_open(ctx, stopped).await
+                {
+                    return Some(reply);
+                }
                 let sid_role_check = sid.clone();
                 let registry = match run_db(ctx.db, move |db| {
                     let session = db.get_session(&sid_role_check)?;
@@ -8613,6 +8624,7 @@ async fn handle_orchestration(
                 json!({})
             };
             let force_new = tail == "pm/start-fresh";
+            let mut stopped = Stopped::default();
             if force_new {
                 let pid_held = project_id.clone();
                 if let Err(err) = run_db(ctx.db, move |db| {
@@ -8622,10 +8634,10 @@ async fn handle_orchestration(
                 {
                     return Some(db_error_response(err, &b1));
                 }
-                if let Some(reply) =
-                    super::work_tasks::stop_before_fresh_start(&project_id, ctx).await
-                {
-                    return Some(reply);
+                match super::work_tasks::stop_before_fresh_start(&project_id, ctx).await {
+                    BeforeLeaving::GoOn => {}
+                    BeforeLeaving::Stopped(confirmed) => stopped = confirmed,
+                    BeforeLeaving::Refused(reply) => return Some(reply),
                 }
             }
             let data_dir = ctx.data_dir.to_path_buf();
@@ -8634,8 +8646,10 @@ async fn handle_orchestration(
                 crate::policy_shadow::elevation_grant_for_actor(ctx.actor),
             );
             let fresh_project_id = project_id.clone();
+            let confirmed = stopped.clone();
             let start = move |db: &DeskDb, replacing: Option<&[String]>| {
                 let _ = db.get_project(&project_id)?;
+                confirmed.ensure_still_stopped(db)?;
                 let (mut session, seq, archived_ids) = ensure_role_session_with_enabled_provider(
                     db,
                     &data_dir,
@@ -8685,6 +8699,12 @@ async fn handle_orchestration(
                         ctx.csp_host,
                         ctx.skip_csp,
                     )
+                }
+                Err(err @ DbError::Conflict { code, .. }) if code == NOT_STOPPED_CODE => {
+                    match super::work_tasks::refuse_if_open(ctx, &stopped).await {
+                        Some(reply) => reply,
+                        None => db_error_response(err, &b1),
+                    }
                 }
                 Err(err) => db_error_response(err, &b1),
             });

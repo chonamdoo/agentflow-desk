@@ -1,6 +1,6 @@
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use af_desk_db::session_cli_processes::{
@@ -13,6 +13,7 @@ use af_qa_node::process_identity::{
     current_boot_id, probe_verified_cli_process_state, reap_verified_cli_process_group_async,
 };
 use serde_json::{Value, json};
+use tokio::sync::{OwnedMutexGuard, watch};
 
 use crate::cli_turn_types::{CliTurnError, pgid_reap_grace_duration};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
@@ -31,6 +32,28 @@ const FAMILY_READ_DELAY: Duration = Duration::from_millis(300);
 const FAMILY_READ_TRIES: usize = 3;
 const FAMILY_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const FAMILY_KILLED_WAIT: Duration = Duration::from_millis(500);
+
+type TurnKey = (String, String);
+
+static TURN_LOCKS: LazyLock<Mutex<HashMap<TurnKey, Weak<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(Mutex::default);
+
+async fn lock_turn(session_id: &str, turn_id: &str) -> OwnedMutexGuard<()> {
+    let key = (session_id.to_string(), turn_id.to_string());
+    let lock = {
+        let mut locks = TURN_LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        match locks.get(&key).and_then(Weak::upgrade) {
+            Some(lock) => lock,
+            None => {
+                let lock = Arc::default();
+                locks.insert(key, Arc::downgrade(&lock));
+                lock
+            }
+        }
+    };
+    lock.lock_owned().await
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Touch {
@@ -74,6 +97,7 @@ pub(crate) struct FamilyWatch {
     session_id: String,
     turn_id: String,
     is_waiting: Arc<AtomicBool>,
+    has_ended: Arc<watch::Sender<bool>>,
 }
 
 impl FamilyWatch {
@@ -83,18 +107,31 @@ impl FamilyWatch {
             session_id: session_id.to_string(),
             turn_id: turn_id.to_string(),
             is_waiting: Arc::default(),
+            has_ended: Arc::new(watch::Sender::new(false)),
         }
     }
 
+    pub(crate) fn end(&self) {
+        self.has_ended.send_replace(true);
+    }
+
     pub(crate) fn nudge(&self) {
-        if self.is_waiting.swap(true, Ordering::AcqRel) {
+        let mut has_ended = self.has_ended.subscribe();
+        if *has_ended.borrow() || self.is_waiting.swap(true, Ordering::AcqRel) {
             return;
         }
         let watch = self.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(FAMILY_READ_DELAY).await;
+            tokio::select! {
+                biased;
+                _ = has_ended.wait_for(|ended| *ended) => return,
+                () = tokio::time::sleep(FAMILY_READ_DELAY) => {}
+            }
             watch.is_waiting.store(false, Ordering::Release);
-            read_turn_family(&watch.db, &watch.session_id, &watch.turn_id).await;
+            let _turn = lock_turn(&watch.session_id, &watch.turn_id).await;
+            if !*has_ended.borrow() {
+                read_locked_family(&watch.db, &watch.session_id, &watch.turn_id).await;
+            }
         });
     }
 }
@@ -111,6 +148,11 @@ async fn turn_rows(
 }
 
 async fn read_turn_family(db: &Arc<DeskDb>, session_id: &str, turn_id: &str) {
+    let _turn = lock_turn(session_id, turn_id).await;
+    read_locked_family(db, session_id, turn_id).await;
+}
+
+async fn read_locked_family(db: &Arc<DeskDb>, session_id: &str, turn_id: &str) {
     match turn_rows(db, session_id, turn_id).await {
         Ok(mut rows) => {
             for row in &mut rows {
@@ -350,6 +392,13 @@ async fn record_spawned_cli_process_inner(
     Ok(RecordedCliProcess { tracker, ident })
 }
 
+async fn probed(ident: &VerifiedCliProcessIdentity) -> RestartReapOutcome {
+    let ident = ident.clone();
+    tokio::task::spawn_blocking(move || probe_verified_cli_process_state(&ident))
+        .await
+        .unwrap_or(RestartReapOutcome::UnprovableAlive)
+}
+
 async fn end_recorded_cli(rec: &RecordedCliProcess) -> bool {
     let tracker = &rec.tracker;
     end_cut_turn(&tracker.db, &tracker.session_id, &tracker.turn_id).await;
@@ -363,12 +412,7 @@ async fn clear_spawned_cli_process_if_gone_inner(rec: RecordedCliProcess) -> boo
         return end_recorded_cli(&rec).await;
     }
     let ident = rec.ident;
-    let probe = |id: VerifiedCliProcessIdentity| async move {
-        tokio::task::spawn_blocking(move || probe_verified_cli_process_state(&id))
-            .await
-            .unwrap_or(RestartReapOutcome::UnprovableAlive)
-    };
-    let mut outcome = probe(ident.clone()).await;
+    let mut outcome = probed(&ident).await;
     if outcome == RestartReapOutcome::UnprovableAlive {
         let deadline = tokio::time::Instant::now() + CLEAR_REAP_POLL_WINDOW;
         while outcome == RestartReapOutcome::UnprovableAlive {
@@ -377,12 +421,13 @@ async fn clear_spawned_cli_process_if_gone_inner(rec: RecordedCliProcess) -> boo
                 break;
             }
             tokio::time::sleep(CLEAR_REAP_POLL_INTERVAL.min(deadline - now)).await;
-            outcome = probe(ident.clone()).await;
+            outcome = probed(&ident).await;
         }
     }
     let sid = rec.tracker.session_id;
     let tid = rec.tracker.turn_id;
     let pid = ident.pid;
+    let _turn = lock_turn(&sid, &tid).await;
     if outcome != RestartReapOutcome::UnprovableAlive {
         let _ = run_db(&rec.tracker.db, move |d| {
             d.clear_session_cli_process(&sid, &tid, Some(pid))
@@ -431,33 +476,43 @@ async fn reconcile_single_record(
 ) -> StopState {
     let sid = row.session_id.clone();
     let tid = row.turn_id.clone();
-    let Some(ident) = record_to_identity(row) else {
+    let _turn = lock_turn(&sid, &tid).await;
+    let mut row = match turn_rows(db, &sid, &tid).await {
+        Ok(rows) => match rows.into_iter().next() {
+            Some(current) if current.cli_pid == row.cli_pid => current,
+            Some(replaced) => return StopState::of(&[replaced]),
+            None => return StopState::Stopped,
+        },
+        Err(err) => {
+            eprintln!("session_cli_process reload warning: {err}");
+            return StopState::of(std::slice::from_ref(row));
+        }
+    };
+    let Some(ident) = record_to_identity(&row) else {
         let _ = run_db(db, move |d| d.clear_session_cli_process(&sid, &tid, None)).await;
         return StopState::Stopped;
     };
     let pid = ident.pid;
-    let mut row = row.clone();
     let same_boot = has_same_boot(&row);
     let mut was_read = true;
     if same_boot != Some(false) {
         was_read = read_family(db, &mut row).await;
     }
-    let outcome = match touch {
+    let mut outcome = match touch {
         Touch::End => reap_verified_cli_process_group_async(&ident, RESTART_REAP_GRACE).await,
-        Touch::Look => {
-            tokio::task::spawn_blocking(move || probe_verified_cli_process_state(&ident))
-                .await
-                .unwrap_or(RestartReapOutcome::UnprovableAlive)
-        }
+        Touch::Look => probed(&ident).await,
     };
     if same_boot != Some(false) {
-        was_read = was_read
-            && match touch {
-                Touch::End if same_boot == Some(true) => end_family(db, &mut row).await,
-                Touch::End | Touch::Look => read_family(db, &mut row).await,
-            };
+        let was_read_after = match touch {
+            Touch::End if same_boot == Some(true) => end_family(db, &mut row).await,
+            Touch::End | Touch::Look => read_family(db, &mut row).await,
+        };
+        was_read = was_read && was_read_after;
     }
     let has_family = same_boot != Some(false) && (!was_read || !row.family.is_empty());
+    if touch == Touch::End && outcome == RestartReapOutcome::UnprovableAlive && !has_family {
+        outcome = probed(&ident).await;
+    }
     if outcome == RestartReapOutcome::UnprovableAlive || has_family {
         let _ = run_db(db, move |d| {
             d.mark_session_cli_process_unverified(&sid, &tid, pid)

@@ -65,7 +65,7 @@ pub fn read(record: &SessionCliProcessRecord, rows: &[ProcessRow]) -> Vec<CliFam
         .filter(|row| program(row) == CORE_COMMAND)
         .map(|row| row.pid)
         .collect();
-    let mut skipped = below(rows, core_roots, &BTreeSet::new());
+    let mut skipped = below(rows, core_roots, &BTreeSet::from([own_pid]));
     skipped.insert(own_pid);
 
     let cli = seen(rows, record.cli_pid, record.cli_start_time.as_deref());

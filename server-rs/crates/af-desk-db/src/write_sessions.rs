@@ -7590,6 +7590,16 @@ impl DeskDb {
         })
     }
 
+    pub fn has_running_session_turn(&self, session_id: &str) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status IN ('running', 'starting'))",
+                [session_id],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     pub fn has_session_account_reseed(&self, session_id: &str) -> Result<bool, DbError> {
         let key = format!("session_account_reseed:{session_id}");
         self.with_conn(|conn| {
