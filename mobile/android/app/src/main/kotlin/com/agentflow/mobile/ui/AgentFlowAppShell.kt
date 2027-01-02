@@ -467,8 +467,11 @@ fun AgentFlowAppShell(
                 is com.agentflow.mobile.core.model.DeskRealtimeEvent.SessionDeleted,
                 is com.agentflow.mobile.core.model.DeskRealtimeEvent.ProjectUpdated,
                 is com.agentflow.mobile.core.model.DeskRealtimeEvent.SettingsUpdated,
-                is com.agentflow.mobile.core.model.DeskRealtimeEvent.ProvidersUpdated,
                 -> homeViewModel.refresh()
+                is com.agentflow.mobile.core.model.DeskRealtimeEvent.ProvidersUpdated -> {
+                    workspace.clearProviderDiscovery()
+                    homeViewModel.refresh()
+                }
                 is com.agentflow.mobile.core.model.DeskRealtimeEvent.SessionUpdated -> {
                     val existing = currentSnapshot?.let { snap ->
                         snap.projects.asSequence().flatMap { it.sessions.asSequence() }
@@ -2868,17 +2871,10 @@ fun AgentFlowAppShell(
                                         nowMs = nowMs,
                                         onRefresh = sessionParityViewModel::refreshToolApprovals,
                                         onDecide = { approval, decision ->
-                                            val hasTurnPlan = approval.turnId.isNotBlank() &&
-                                                approval.turnId in projectSessionState.nonEmptyPlanTurnIds
-                                            sessionParityViewModel.decideToolApproval(
-                                                approval = approval,
-                                                decision = decision,
-                                                turnHasNonEmptyPlan = hasTurnPlan,
-                                            )
+                                            sessionParityViewModel.decideToolApproval(approval, decision)
                                         },
                                         offline = sessionOffline,
                                         authExpired = homeState.authExpired,
-                                        nonEmptyPlanTurnIds = projectSessionState.nonEmptyPlanTurnIds,
                                     )
                                 }
                             } else {

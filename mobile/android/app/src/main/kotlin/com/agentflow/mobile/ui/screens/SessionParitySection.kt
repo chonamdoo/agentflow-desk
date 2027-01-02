@@ -152,13 +152,12 @@ internal fun toolApprovalBlockedReason(
     offline: Boolean,
     nowMs: Long,
     authExpired: Boolean = false,
-    turnHasNonEmptyPlan: Boolean = false,
 ): String = when {
     authExpired -> ""
     offline -> "연결이 끊겨 지금은 답할 수 없어요. 다시 연결되면 답할 수 있어요."
     !ParityPermissionPolicy.isWritable(scope) -> "이 기기는 보기만 할 수 있어요. 답하려면 승인·검토 권한으로 다시 연결해 주세요."
     ParityPermissionPolicy.isExpired(approval.expiresAt, nowMs) -> "답할 시간이 지났어요."
-    PlanApprovalGuard.isEmptyPlanApprovalBlocked(approval, turnHasNonEmptyPlan) -> PlanApprovalGuard.EMPTY_PLAN_BLOCKED_REASON_KO
+    PlanApprovalGuard.isEmptyPlanApprovalBlocked(approval) -> PlanApprovalGuard.EMPTY_PLAN_BLOCKED_REASON_KO
     else -> "현재 위험 등급(${approval.riskLevel.wire}) 또는 정책에 따라 모바일 승인이 차단됩니다."
 }
 
@@ -192,7 +191,6 @@ fun SessionToolApprovalsSection(
     modifier: Modifier = Modifier,
     offline: Boolean = false,
     authExpired: Boolean = false,
-    nonEmptyPlanTurnIds: Set<String> = emptySet(),
 ) {
     val tokens = AgentFlowTokens.colors
     var pendingDecision by remember { mutableStateOf<Pair<SessionToolApproval, String>?>(null) }
@@ -221,13 +219,11 @@ fun SessionToolApprovalsSection(
         }
         state.toolApprovals.forEach { approval ->
             val busy = approval.approvalId in state.busyApprovalIds
-            val turnHasNonEmptyPlan = approval.turnId.isNotBlank() && approval.turnId in nonEmptyPlanTurnIds
-            val emptyPlanBlocked = PlanApprovalGuard.isEmptyPlanApprovalBlocked(approval, turnHasNonEmptyPlan)
+            val emptyPlanBlocked = PlanApprovalGuard.isEmptyPlanApprovalBlocked(approval)
             val canApprove = !offline && !authExpired && ParityPermissionPolicy.canApproveTool(
                 scope = scope,
                 approval = approval,
                 nowEpochMs = nowMs,
-                turnHasNonEmptyPlan = turnHasNonEmptyPlan,
             )
             val canDeny = !offline && !authExpired && ParityPermissionPolicy.canDenyTool(scope, approval, nowMs)
             val tone = when (approval.riskLevel) {
@@ -265,7 +261,6 @@ fun SessionToolApprovalsSection(
                             offline = offline,
                             nowMs = nowMs,
                             authExpired = authExpired,
-                            turnHasNonEmptyPlan = turnHasNonEmptyPlan,
                         )
                         if (reason.isNotBlank()) {
                             Text(

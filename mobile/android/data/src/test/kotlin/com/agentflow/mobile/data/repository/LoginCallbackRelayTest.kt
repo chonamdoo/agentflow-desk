@@ -4,8 +4,12 @@ import com.agentflow.mobile.core.model.CapabilityAvailability
 import com.agentflow.mobile.core.model.CapabilityDecision
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.PlanApprovalGuard
+import com.agentflow.mobile.core.model.ProviderDiscoveryFormatter
+import com.agentflow.mobile.core.model.ProviderDiscoveryInfo
 import com.agentflow.mobile.core.model.UpdateAccessPolicy
 import com.agentflow.mobile.core.model.UpdateRemoteBlockReason
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -74,5 +78,74 @@ class LoginCallbackRelayTest {
                 estopActive = false,
             ),
         )
+        assertEquals(
+            UpdateRemoteBlockReason.CONFLICT_409,
+            UpdateAccessPolicy.resolveServerRemoteInstallBlock(
+                scope = MobileScope.MOBILE_STANDARD.wire,
+                capability = CapabilityDecision(availability = CapabilityAvailability.AVAILABLE),
+                hostMode = null,
+                estopActive = false,
+            ),
+        )
+        assertEquals(
+            UpdateRemoteBlockReason.CONFLICT_409,
+            UpdateAccessPolicy.resolveServerRemoteInstallBlock(
+                scope = MobileScope.MOBILE_STANDARD.wire,
+                capability = CapabilityDecision(availability = CapabilityAvailability.AVAILABLE),
+                hostMode = "   ",
+                estopActive = false,
+            ),
+        )
+        assertNull(
+            UpdateAccessPolicy.resolveServerRemoteInstallBlock(
+                scope = MobileScope.MOBILE_STANDARD.wire,
+                capability = CapabilityDecision(availability = CapabilityAvailability.AVAILABLE),
+                hostMode = "normal",
+                estopActive = false,
+            ),
+        )
+
+        assertTrue(PlanApprovalGuard.hasNonEmptyPlanText("수정"))
+        assertTrue(PlanApprovalGuard.hasNonEmptyPlanText("[수정]"))
+        assertTrue(PlanApprovalGuard.hasNonEmptyPlanText("deploy"))
+        assertFalse(PlanApprovalGuard.hasNonEmptyPlanText("{}"))
+        assertFalse(PlanApprovalGuard.hasNonEmptyPlanText("null"))
+        assertFalse(PlanApprovalGuard.hasNonEmptyPlanText("true"))
+        assertFalse(PlanApprovalGuard.hasNonEmptyPlanText("123"))
+        assertFalse(
+            PlanApprovalGuard.isEmptyPlanApprovalBlocked(
+                toolName = "ExitPlanMode",
+                toolInput = Json.parseToJsonElement("""{"plan":"수정"}"""),
+            ),
+        )
+        assertTrue(
+            PlanApprovalGuard.isEmptyPlanApprovalBlocked(
+                toolName = "ExitPlanMode",
+                toolInput = Json.parseToJsonElement("{}"),
+            ),
+        )
+
+        val staleCache = ProviderDiscoveryInfo(
+            status = "failed",
+            failureKind = "auth_required",
+            fetchedAt = "2027-01-02T00:00:00Z",
+        )
+        val freshSnapshot = ProviderDiscoveryInfo(
+            status = "live",
+            omittedModelCount = 1,
+            fetchedAt = "2027-01-02T01:00:00Z",
+        )
+        val untimestampedCache = ProviderDiscoveryInfo(
+            status = "failed",
+            failureKind = "unavailable",
+        )
+        val newerRefresh = ProviderDiscoveryInfo(
+            status = "live",
+            omittedModelCount = 2,
+            fetchedAt = "2027-01-02T02:00:00Z",
+        )
+        assertEquals(freshSnapshot, ProviderDiscoveryFormatter.selectFresher(staleCache, freshSnapshot))
+        assertEquals(freshSnapshot, ProviderDiscoveryFormatter.selectFresher(untimestampedCache, freshSnapshot))
+        assertEquals(newerRefresh, ProviderDiscoveryFormatter.selectFresher(newerRefresh, freshSnapshot))
     }
 }

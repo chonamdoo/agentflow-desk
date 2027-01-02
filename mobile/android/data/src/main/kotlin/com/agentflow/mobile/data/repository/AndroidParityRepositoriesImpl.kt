@@ -843,26 +843,6 @@ class SessionParityRepositoryImpl @Inject constructor(
         actionHash: String,
         reason: String?,
         nowEpochMs: Long,
-    ): Result<SessionToolApproval> = decideToolApproval(
-        host = host,
-        sessionId = sessionId,
-        approvalId = approvalId,
-        decision = decision,
-        actionHash = actionHash,
-        reason = reason,
-        nowEpochMs = nowEpochMs,
-        turnHasNonEmptyPlan = false,
-    )
-
-    override suspend fun decideToolApproval(
-        host: HostProfile,
-        sessionId: String,
-        approvalId: String,
-        decision: String,
-        actionHash: String,
-        reason: String?,
-        nowEpochMs: Long,
-        turnHasNonEmptyPlan: Boolean,
     ): Result<SessionToolApproval> = guard.execute(host, write = true) { binding ->
         val cleanSession = requireCleanId(sessionId, "세션")
         val cleanApproval = requireCleanId(approvalId, "승인")
@@ -887,7 +867,7 @@ class SessionParityRepositoryImpl @Inject constructor(
                 isConflict = true,
             )
         }
-        if (normalizedDecision == "approve" && PlanApprovalGuard.isEmptyPlanApprovalBlocked(latest, turnHasNonEmptyPlan)) {
+        if (normalizedDecision == "approve" && PlanApprovalGuard.isEmptyPlanApprovalBlocked(latest)) {
             throw ParityFailureException(
                 "empty_plan_approval",
                 PlanApprovalGuard.EMPTY_PLAN_BLOCKED_REASON_KO,
@@ -895,7 +875,7 @@ class SessionParityRepositoryImpl @Inject constructor(
             )
         }
         val permitted = if (normalizedDecision == "approve") {
-            ParityPermissionPolicy.canApproveTool(host.scope, latest, nowEpochMs, turnHasNonEmptyPlan)
+            ParityPermissionPolicy.canApproveTool(host.scope, latest, nowEpochMs)
         } else {
             ParityPermissionPolicy.canDenyTool(host.scope, latest, nowEpochMs)
         }

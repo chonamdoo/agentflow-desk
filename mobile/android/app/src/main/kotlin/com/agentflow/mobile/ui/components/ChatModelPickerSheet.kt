@@ -649,11 +649,13 @@ internal fun ChatModelPickerContent(
     val droppedScopeProvider = selectedRailItem?.providerId?.takeUnless { searching || tab == FAVORITES_TAB }
     val activeDiscoveryInfo = remember(droppedScopeProvider, discoveryByProvider, localDiscovery, providers) {
         val key = droppedScopeProvider ?: return@remember null
-        discoveryByProvider[key]
+        val explicitHit = discoveryByProvider[key]
             ?: discoveryByProvider.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }?.value
-            ?: localDiscovery[key]
+        val localHit = localDiscovery[key]
             ?: localDiscovery.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }?.value
-            ?: providers.entry(key)?.discovery
+        val snapshotHit = providers.entry(key)?.discovery
+        val cachedHit = ProviderDiscoveryFormatter.selectFresher(explicitHit, localHit)
+        ProviderDiscoveryFormatter.selectFresher(cachedHit, snapshotHit)
     }
     val activeDiscoveryNotice = remember(activeDiscoveryInfo) {
         ProviderDiscoveryFormatter.resolveNotice(activeDiscoveryInfo)
@@ -740,70 +742,30 @@ internal fun ChatModelPickerContent(
                 }
                 if (result?.isSuccess == true && activeDiscoveryNotice.isVisible && shown.isNotEmpty()) {
                     item(key = "server-discovery-notice") {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(AgentFlowRadius.md))
-                                .background(tokens.s2, RoundedCornerShape(AgentFlowRadius.md))
-                                .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s1_5u)
-                                .semantics(mergeDescendants = true) {}
-                                .testTag("model-picker-discovery-notice"),
-                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(
-                                imageVector = if (activeDiscoveryNotice.kind == ProviderDiscoveryNoticeKind.PARTIAL_OMITTED) {
-                                    DsIcons.Info
-                                } else {
-                                    DsIcons.Warning
-                                },
-                                contentDescription = null,
-                                tint = if (activeDiscoveryNotice.kind == ProviderDiscoveryNoticeKind.PARTIAL_OMITTED) {
-                                    tokens.fg3
-                                } else {
-                                    tokens.needs
-                                },
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Text(
-                                text = activeDiscoveryNotice.lineKo,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = tokens.fg2,
-                                maxLines = 4,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
+                        PickerCompactNoticeRow(
+                            text = activeDiscoveryNotice.lineKo,
+                            icon = if (activeDiscoveryNotice.kind == ProviderDiscoveryNoticeKind.PARTIAL_OMITTED) {
+                                DsIcons.Info
+                            } else {
+                                DsIcons.Warning
+                            },
+                            tint = if (activeDiscoveryNotice.kind == ProviderDiscoveryNoticeKind.PARTIAL_OMITTED) {
+                                tokens.fg3
+                            } else {
+                                tokens.needs
+                            },
+                            testTag = "model-picker-discovery-notice",
+                        )
                     }
                 }
                 if (result?.isSuccess == true && !scopedDroppedNotice.isNullOrBlank() && shown.isNotEmpty()) {
                     item(key = "dropped-models-notice") {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(AgentFlowRadius.md))
-                                .background(tokens.s2, RoundedCornerShape(AgentFlowRadius.md))
-                                .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s1_5u)
-                                .semantics(mergeDescendants = true) {}
-                                .testTag("model-picker-dropped-models-notice"),
-                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(
-                                imageVector = DsIcons.Info,
-                                contentDescription = null,
-                                tint = tokens.fg3,
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Text(
-                                text = scopedDroppedNotice,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = tokens.fg2,
-                                maxLines = 4,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
+                        PickerCompactNoticeRow(
+                            text = scopedDroppedNotice,
+                            icon = DsIcons.Info,
+                            tint = tokens.fg3,
+                            testTag = "model-picker-dropped-models-notice",
+                        )
                     }
                 }
                 when {
@@ -1591,5 +1553,41 @@ internal fun SpeedTierChoices(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PickerCompactNoticeRow(
+    text: String,
+    icon: ImageVector,
+    tint: Color,
+    testTag: String,
+) {
+    val tokens = AgentFlowTokens.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(AgentFlowRadius.md))
+            .background(tokens.s2, RoundedCornerShape(AgentFlowRadius.md))
+            .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s1_5u)
+            .semantics(mergeDescendants = true) {}
+            .testTag(testTag),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(AgentFlowComponentSize.iconSm),
+        )
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelMedium,
+            color = tokens.fg2,
+            maxLines = 4,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
     }
 }

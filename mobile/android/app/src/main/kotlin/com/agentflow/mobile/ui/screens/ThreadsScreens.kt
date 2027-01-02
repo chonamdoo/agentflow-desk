@@ -2364,14 +2364,41 @@ internal fun WorkflowRunCard(
     val tokens = AgentFlowTokens.colors
     val needsOwner = run.status.requiresOwnerAction
     val barShape = RoundedCornerShape(AgentFlowRadius.pill)
-    val replayScope = rememberCoroutineScope()
     var replayExpanded by remember(run.workflowRunId) { mutableStateOf(initialExpanded) }
     var replayLoading by remember(run.workflowRunId) { mutableStateOf(false) }
     var replayError by remember(run.workflowRunId) { mutableStateOf<String?>(null) }
     var loadedDetail by remember(run.workflowRunId) { mutableStateOf<com.agentflow.mobile.core.model.WorkflowRunStepsDetail?>(null) }
+    var loadedSyncKey by remember(run.workflowRunId) { mutableStateOf<String?>(null) }
+    var reloadNonce by remember(run.workflowRunId) { mutableStateOf(0) }
+    val runSyncKey = remember(
+        run.workflowRunId,
+        run.status,
+        run.completedSteps,
+        run.currentStepIndex,
+        run.updatedAtEpochMs,
+        run.pendingHandoff?.handoffId,
+        run.pendingHandoff?.state,
+    ) {
+        "${run.workflowRunId}:${run.status.name}:${run.completedSteps}:${run.currentStepIndex}:${run.updatedAtEpochMs}:${run.pendingHandoff?.handoffId.orEmpty()}:${run.pendingHandoff?.state.orEmpty()}"
+    }
+    LaunchedEffect(replayExpanded, runSyncKey, reloadNonce, onLoadSteps) {
+        if (!replayExpanded || onLoadSteps == null) return@LaunchedEffect
+        if (loadedSyncKey == runSyncKey && loadedDetail != null) return@LaunchedEffect
+        replayLoading = true
+        replayError = null
+        onLoadSteps(run.workflowRunId)
+            .onSuccess { detail ->
+                loadedDetail = detail
+                loadedSyncKey = runSyncKey
+                replayError = null
+            }
+            .onFailure { err ->
+                replayError = err.message ?: "실행 단계를 불러오지 못했습니다."
+            }
+        replayLoading = false
+    }
     val activeSnapshot = loadedDetail?.snapshot ?: run.snapshot
     val activeSteps = loadedDetail?.steps ?: run.steps
-    val activeRun = loadedDetail?.workflowRun ?: run
     NaraAskCard(modifier = Modifier.hidesScrollToEnd(needsOwner).testTag("workflow-run-card-${run.workflowRunId}")) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -2379,15 +2406,15 @@ internal fun WorkflowRunCard(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
-                Text(activeRun.displayTitle, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                Text(run.displayTitle, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                 Text(
-                    "${activeRun.runVersionLabel} · ${activeRun.completedSteps} / ${activeRun.stepCount} 단계",
+                    "${run.runVersionLabel} · ${run.completedSteps} / ${run.stepCount} 단계",
                     style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                     color = tokens.fg3,
                     modifier = Modifier.testTag("workflow-run-meta-${run.workflowRunId}"),
                 )
             }
-            StatusPill(workflowRunProgressLabel(activeRun), activeRun.status.tone)
+            StatusPill(workflowRunProgressLabel(run), run.status.tone)
         }
         Box(
             modifier = Modifier
@@ -2399,9 +2426,9 @@ internal fun WorkflowRunCard(
         ) {
             Box(
                 modifier = Modifier
-                    .fillMaxWidth(activeRun.progressFraction.coerceAtLeast(0.04f))
+                    .fillMaxWidth(run.progressFraction.coerceAtLeast(0.04f))
                     .height(AgentFlowSpacing.s1_5u)
-                    .background(tokens.toneColor(activeRun.status.tone), barShape),
+                    .background(tokens.toneColor(run.status.tone), barShape),
             )
         }
         if (onLoadSteps != null || activeSnapshot != null || activeSteps.isNotEmpty()) {
@@ -2410,20 +2437,8 @@ internal fun WorkflowRunCard(
                 onClick = {
                     val nextOpen = !replayExpanded
                     replayExpanded = nextOpen
-                    if (nextOpen && onLoadSteps != null && activeSnapshot == null && activeSteps.isEmpty() && !replayLoading) {
-                        replayLoading = true
-                        replayError = null
-                        replayScope.launch {
-                            onLoadSteps(run.workflowRunId)
-                                .onSuccess { detail ->
-                                    loadedDetail = detail
-                                    replayError = null
-                                }
-                                .onFailure { err ->
-                                    replayError = err.message ?: "실행 단계를 불러오지 못했습니다."
-                                }
-                            replayLoading = false
-                        }
+                    if (nextOpen && replayError != null) {
+                        reloadNonce += 1
                     }
                 },
                 modifier = Modifier
@@ -2432,7 +2447,7 @@ internal fun WorkflowRunCard(
             )
             if (replayExpanded) {
                 WorkflowRunReplaySection(
-                    run = activeRun,
+                    run = run,
                     snapshot = activeSnapshot,
                     steps = activeSteps,
                     loading = replayLoading,

@@ -2419,7 +2419,7 @@ class BotLiveViewModel @Inject constructor(
             if (updated != null) {
                 mutableState.value = BotLiveReducer.reduce(
                     mutableState.value,
-                    BotLiveUiIntent.WorkflowUpdated(updated),
+                    BotLiveUiIntent.WorkflowStepsLoaded(updated),
                 ).state
             }
         }

@@ -51,7 +51,6 @@ import com.agentflow.mobile.core.model.McpPreviewServer
 import com.agentflow.mobile.core.model.McpPreviewStatus
 import com.agentflow.mobile.core.model.NotificationEntry
 import com.agentflow.mobile.core.model.OutboundSendPreview
-import com.agentflow.mobile.core.model.PlanApprovalGuard
 import com.agentflow.mobile.core.model.PrimaryUiLabels
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectMode
@@ -1540,16 +1539,6 @@ object DeskMappers {
         val activeTurnStartedAt = ownTurns
             .lastOrNull { it.status.trim().lowercase() in STARTED_TURN_STATUSES }
             ?.startedAt
-        val nonEmptyPlanTurnIds = sortedItems
-            .asSequence()
-            .filter { it.sessionId.isBlank() || it.sessionId == session.sessionId }
-            .filter { entry ->
-                val obj = entry.item as? JsonObject ?: return@filter false
-                val kind = obj["kind"].primitiveContentOrNull()?.trim()?.lowercase().orEmpty()
-                kind == "plan" && PlanApprovalGuard.hasNonEmptyPlanText(obj["text"].primitiveContentOrNull())
-            }
-            .mapNotNull { it.turnId.trim().takeIf { tid -> tid.isNotEmpty() } }
-            .toImmutableSet()
         return ProjectSessionDetail(
             session = session,
             messages = messages,
@@ -1566,7 +1555,6 @@ object DeskMappers {
             limitState = SessionLimitParser.parse(sessionDto.limitResume, ownTurns.lastOrNull()?.error),
             turnTiming = turnTiming,
             workTasks = PmWorkTasksMapper.mapListJson(dto.workTasks),
-            nonEmptyPlanTurnIds = nonEmptyPlanTurnIds,
         )
     }
 

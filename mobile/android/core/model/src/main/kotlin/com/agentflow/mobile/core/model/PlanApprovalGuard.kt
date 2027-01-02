@@ -22,6 +22,7 @@ object PlanApprovalGuard {
     )
     private val PLAN_TOOL_NAMES = setOf("exitplanmode", "planapproval", "plan")
     private val FENCE_TAGS = listOf("markdown", "json", "text", "md")
+    private val JSON_NUMBER_REGEX = Regex("^-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$")
     private val json = Json { ignoreUnknownKeys = true }
 
     fun isPlanApprovalTool(toolName: String?, toolKind: String? = null): Boolean =
@@ -45,8 +46,33 @@ object PlanApprovalGuard {
         val normalized = normalizePlanText(raw)
         val body = unfencePlan(normalized.trim())
         if (body.isEmpty()) return false
-        val parsed = runCatching { json.parseToJsonElement(body) }.getOrNull()
+        val parsed = parseStrictJson(body)
         return if (parsed != null) hasNonEmptyPlanValue(parsed) else true
+    }
+
+    private fun parseStrictJson(body: String): JsonElement? {
+        if (body == "null" || body == "true" || body == "false" || JSON_NUMBER_REGEX.matches(body)) {
+            return runCatching { json.parseToJsonElement(body) }.getOrNull()
+        }
+        val first = body.firstOrNull() ?: return null
+        val last = body.lastOrNull() ?: return null
+        val looksLikeContainerOrString =
+            (first == '"' && last == '"' && body.length >= 2) ||
+                (first == '{' && last == '}') ||
+                (first == '[' && last == ']')
+        if (!looksLikeContainerOrString) return null
+        val parsed = runCatching { json.parseToJsonElement(body) }.getOrNull() ?: return null
+        return parsed.takeIf(::isStrictJsonValue)
+    }
+
+    private fun isStrictJsonValue(element: JsonElement): Boolean = when (element) {
+        JsonNull -> true
+        is JsonPrimitive -> element.isString ||
+            element.content == "true" ||
+            element.content == "false" ||
+            JSON_NUMBER_REGEX.matches(element.content)
+        is JsonArray -> element.all(::isStrictJsonValue)
+        is JsonObject -> element.values.all(::isStrictJsonValue)
     }
 
     fun hasNonEmptyPlanValue(value: JsonElement?): Boolean = when (value) {
@@ -60,21 +86,17 @@ object PlanApprovalGuard {
         toolName: String?,
         toolKind: String? = null,
         toolInput: JsonElement? = null,
-        turnHasNonEmptyPlan: Boolean = false,
     ): Boolean {
         if (!isPlanApprovalTool(toolName, toolKind)) return false
-        if (hasNonEmptyPlanValue(toolInput)) return false
-        return !turnHasNonEmptyPlan
+        return !hasNonEmptyPlanValue(toolInput)
     }
 
     fun isEmptyPlanApprovalBlocked(
         approval: SessionToolApproval,
-        turnHasNonEmptyPlan: Boolean = false,
     ): Boolean = isEmptyPlanApprovalBlocked(
         toolName = approval.toolName,
         toolKind = approval.toolKind,
         toolInput = approval.toolInput,
-        turnHasNonEmptyPlan = turnHasNonEmptyPlan,
     )
 
     private fun normalizePlanText(raw: String): String = buildString(raw.length) {

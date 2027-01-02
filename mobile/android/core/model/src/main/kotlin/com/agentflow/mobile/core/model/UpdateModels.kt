@@ -644,8 +644,8 @@ object UpdateAccessPolicy {
             }
             CapabilityAvailability.AVAILABLE -> when {
                 runtimeBlock != null && !runtimeBlock.isTransient -> runtimeBlock
-                hostMode != null && HostMode.fromWire(hostMode) == HostMode.BOOT_HOLD -> UpdateRemoteBlockReason.HOST_BOOT_HOLD
-                hostMode != null && HostMode.fromWire(hostMode).isRestricted -> UpdateRemoteBlockReason.CONFLICT_409
+                HostMode.fromWire(hostMode) == HostMode.BOOT_HOLD -> UpdateRemoteBlockReason.HOST_BOOT_HOLD
+                HostMode.fromWire(hostMode).isRestricted -> UpdateRemoteBlockReason.CONFLICT_409
                 estopActive == true -> UpdateRemoteBlockReason.ESTOP_ACTIVE
                 runtimeBlock != null -> runtimeBlock
                 else -> null

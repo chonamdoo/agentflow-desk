@@ -63,8 +63,10 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraModelHandoffDi
 import com.agentflow.mobile.core.designsystem.components.nara.NaraModelHandoffHop
 import com.agentflow.mobile.core.designsystem.components.nara.NaraModelHandoffState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraModelHandoffStatus
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.components.nara.TurnJumpRailDefaults
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -74,6 +76,8 @@ import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotControlPolicy
 import com.agentflow.mobile.core.model.BotSummary
+import com.agentflow.mobile.core.model.BotTemplateCategory
+import com.agentflow.mobile.core.model.BotTemplateSummary
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.ChatModelDroppedRegistry
 import com.agentflow.mobile.core.model.ChatModelOption
@@ -100,6 +104,7 @@ import com.agentflow.mobile.core.model.NotificationEntryRouteResolver
 import com.agentflow.mobile.core.model.NotificationFilter
 import com.agentflow.mobile.core.model.OmittedModelReasonSummary
 import com.agentflow.mobile.core.model.PairingPayload
+import com.agentflow.mobile.core.model.ParityPermissionPolicy
 import com.agentflow.mobile.core.model.PlanApprovalGuard
 import com.agentflow.mobile.core.model.PersonalActionState
 import com.agentflow.mobile.core.model.PersonalActionSummaryModel
@@ -133,6 +138,7 @@ import com.agentflow.mobile.core.model.ToolApprovalRiskLevel
 import com.agentflow.mobile.core.model.WorkflowRunSnapshot
 import com.agentflow.mobile.core.model.WorkflowRunSnapshotNode
 import com.agentflow.mobile.core.model.WorkflowRunStatus
+import com.agentflow.mobile.core.model.WorkflowRunStepsDetail
 import com.agentflow.mobile.core.model.WorkflowRunSummary
 import com.agentflow.mobile.core.model.WorkflowStepDisplayState
 import com.agentflow.mobile.core.model.WorkflowStepExecution
@@ -217,9 +223,12 @@ import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
 import com.agentflow.mobile.data.repository.SessionOverviewRepositoryImpl
 import com.agentflow.mobile.data.repository.WorkspaceRepository
 import com.agentflow.mobile.domain.mvi.BotChatComposerState
+import com.agentflow.mobile.domain.mvi.BotLiveReducer
+import com.agentflow.mobile.domain.mvi.BotLiveUiIntent
 import com.agentflow.mobile.domain.mvi.BotLiveUiState
 import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.domain.mvi.Loadable
+import com.agentflow.mobile.domain.mvi.RoomThreadUiState
 import com.agentflow.mobile.domain.repository.BiometricKeyProvider
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
@@ -266,6 +275,7 @@ import com.agentflow.mobile.ui.screens.AccountFailoverSectionPanel
 import com.agentflow.mobile.ui.screens.AccountFields
 import com.agentflow.mobile.ui.screens.AccountManagementEntry
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
+import com.agentflow.mobile.ui.screens.BotCatalogScreen
 import com.agentflow.mobile.ui.screens.BotThreadScreen
 import com.agentflow.mobile.ui.screens.ImageEnginePickerFields
 import com.agentflow.mobile.ui.screens.NotificationsScreen
@@ -279,17 +289,20 @@ import com.agentflow.mobile.ui.screens.ProjectSubagentsSection
 import com.agentflow.mobile.ui.screens.ProjectTab
 import com.agentflow.mobile.ui.screens.ProviderCliUpdatesReadOnlySection
 import com.agentflow.mobile.ui.screens.RegisteredHostsCard
+import com.agentflow.mobile.ui.screens.RoomMembersEditSheet
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
 import com.agentflow.mobile.ui.screens.SessionMessageRow
 import com.agentflow.mobile.ui.screens.SessionToolApprovalsSection
 import com.agentflow.mobile.ui.screens.SettingsScreen
 import com.agentflow.mobile.ui.screens.SwarmPlanSection
 import com.agentflow.mobile.ui.screens.UpdateStatusSection
+import com.agentflow.mobile.ui.screens.WorkflowRunCard
 import com.agentflow.mobile.ui.screens.WorkflowRunReplaySection
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.ui.screens.buildRoomProgressWorkingCard
 import com.agentflow.mobile.ui.screens.roomMemberState
 import com.agentflow.mobile.update.AppReleaseUpdateUiState
+import com.agentflow.mobile.viewmodel.BotCatalogUiState
 import com.agentflow.mobile.viewmodel.ConnectionViewModel
 import com.agentflow.mobile.viewmodel.HomeViewModel
 import com.agentflow.mobile.viewmodel.NotificationsViewModel
@@ -4088,7 +4101,7 @@ class AndroidWiringServerTest : WiringServerCase() {
             toolInput = json.parseToJsonElement("""{"command":"rm -rf ./tmp-cache"}"""),
             riskLevel = ToolApprovalRiskLevel.HIGH,
             mobileApprovable = true,
-            actionHash = "hash-b6-cap-1",
+            actionHash = "a".repeat(64),
             status = "pending",
             decision = null,
             decisionReason = null,
@@ -4109,7 +4122,7 @@ class AndroidWiringServerTest : WiringServerCase() {
             toolInput = json.parseToJsonElement("{}"),
             riskLevel = ToolApprovalRiskLevel.MEDIUM,
             mobileApprovable = true,
-            actionHash = "hash-b6-cap-2",
+            actionHash = "b".repeat(64),
             status = "pending",
             decision = null,
             decisionReason = null,
@@ -4119,6 +4132,104 @@ class AndroidWiringServerTest : WiringServerCase() {
             decidedAt = null,
             consumedAt = null,
         )
+        assertFalse(
+            ParityPermissionPolicy.canApproveTool(
+                scope = MobileScope.MOBILE_STANDARD.wire,
+                approval = b6EmptyPlanApproval,
+                nowEpochMs = System.currentTimeMillis(),
+            ),
+        )
+        assertTrue(
+            ParityPermissionPolicy.canApproveTool(
+                scope = MobileScope.MOBILE_STANDARD.wire,
+                approval = b6EmptyPlanApproval.copy(toolInput = json.parseToJsonElement("""{"plan":"수정"}""")),
+                nowEpochMs = System.currentTimeMillis(),
+            ),
+        )
+        val b6BusyWorkflowReduced = BotLiveReducer.reduce(
+            BotLiveUiState(
+                workflows = persistentListOf(b6Run1Summary),
+                busyWorkflowRunIds = kotlinx.collections.immutable.persistentSetOf(b6Run1Id),
+            ),
+            BotLiveUiIntent.WorkflowStepsLoaded(b6Run1Summary.copy(steps = b6Run1Steps.steps)),
+        ).state
+        assertTrue(b6Run1Id in b6BusyWorkflowReduced.busyWorkflowRunIds)
+        var b6LiveRunCardState by mutableStateOf(b6Run1Summary.copy(completedSteps = 1, snapshot = null, steps = persistentListOf()))
+        var b6RunCardLoadCalls = 0
+        val b6BotsForUi = persistentListOf(
+            BotSummary(
+                botId = "bot-b6-alpha",
+                slug = "alpha",
+                displayName = "알파 봇",
+                role = "assistant",
+                cardState = CardState.WORKING,
+                characterState = BotCharacterState.WORKING,
+                hueSlot = AgentHueSlot.SLOT_1,
+                policyEpoch = 1,
+                identitySeed = "seed-alpha",
+                stateRaw = "running",
+            ),
+            BotSummary(
+                botId = "bot-b6-beta",
+                slug = "beta",
+                displayName = "베타 봇",
+                role = "reviewer",
+                cardState = CardState.IDLE,
+                characterState = BotCharacterState.IDLE,
+                hueSlot = AgentHueSlot.SLOT_2,
+                policyEpoch = 1,
+                identitySeed = "seed-beta",
+                stateRaw = "idle",
+            ),
+            BotSummary(
+                botId = "bot-b6-gamma",
+                slug = "gamma",
+                displayName = "감마 봇",
+                role = "planner",
+                cardState = CardState.PAUSED,
+                characterState = BotCharacterState.PAUSED,
+                hueSlot = AgentHueSlot.SLOT_3,
+                policyEpoch = 1,
+                identitySeed = "seed-gamma",
+                stateRaw = "paused",
+            ),
+        )
+        val b6CatalogState = BotCatalogUiState(
+            selectedCategoryId = "all",
+            categories = persistentListOf(
+                BotTemplateCategory("all", "전체"),
+                BotTemplateCategory("ops", "운영 자동화"),
+                BotTemplateCategory("dev", "개발 지원"),
+            ),
+            templates = persistentListOf(
+                BotTemplateSummary(
+                    templateId = "tpl-b6-1",
+                    packId = "pack-b6",
+                    packVersion = 1,
+                    galleryCategory = "ops",
+                    titleKo = "릴리스 점검 봇",
+                    summaryKo = "배포 전 체크리스트를 점검하고 요약합니다.",
+                    source = "builtin",
+                ),
+            ),
+        )
+        val b6BaseRoom = RoomSummary(
+            roomId = "room-b6-edit-1",
+            name = "초기 그룹",
+            mode = "round_robin",
+            memberCount = 2,
+            turnSeq = 2,
+            maxHops = 6,
+            chainStatus = "idle",
+            members = listOf("bot-b6-alpha", "bot-b6-beta"),
+        )
+        var b6RoomUiState by mutableStateOf(
+            RoomThreadUiState(
+                roomId = b6BaseRoom.roomId,
+                room = b6BaseRoom,
+            ),
+        )
+        var b6RoomSaveAttempts = 0
         val b6MixedEmptySwarmBatch = SwarmBatch(
             batchId = "batch-b6-mixed-empty",
             planSha = "1234567890abcdef",
@@ -4287,6 +4398,39 @@ class AndroidWiringServerTest : WiringServerCase() {
                                 onOpenDrawer = {},
                                 onAllWork = {},
                                 lastReadEpochMs = 0L,
+                            )
+                        } else if (batch4Surface == "b6_schedules_bot_avatar") {
+                            BotCatalogScreen(
+                                state = b6CatalogState,
+                                installedBots = b6BotsForUi,
+                                scope = MobileScope.MOBILE_STANDARD.wire,
+                                estopActive = false,
+                                hostMode = HostMode.UNKNOWN,
+                                onSelectCategory = {},
+                                onRetry = {},
+                                onOpenBot = {},
+                                onBack = {},
+                            )
+                        } else if (batch4Surface == "b6_room_members_edit") {
+                            RoomThreadScreen(
+                                state = b6RoomUiState,
+                                installedBots = b6BotsForUi,
+                                scope = MobileScope.MOBILE_STANDARD.wire,
+                                estopActive = false,
+                                hostMode = HostMode.NORMAL,
+                                nowMs = System.currentTimeMillis(),
+                                onEditInput = {},
+                                onInsertMention = {},
+                                onSendMessage = {},
+                                onRetryDelivery = {},
+                                onDiscardDelivery = {},
+                                onUpdateRoom = { _, _, _ ->
+                                    b6RoomSaveAttempts += 1
+                                    b6RoomUiState = b6RoomUiState.copy(isUpdating = true, errorMessage = null)
+                                },
+                                onStopRoom = {},
+                                onRetry = {},
+                                onBack = {},
                             )
                         } else if (batch4Surface == "batch5_overview_agents") {
                             HostResourcesSheetBody(
@@ -4642,7 +4786,7 @@ class AndroidWiringServerTest : WiringServerCase() {
                                             onBack = {},
                                             currentProvider = "agy",
                                             droppedModels = DroppedModelsSummary(count = 2, fallbackReason = "클라이언트 필터"),
-                                            modifier = Modifier.height(640.dp),
+                                            modifier = Modifier.height(AgentFlowComponentSize.composerPanel * 2),
                                         )
                                     }
                                 }
@@ -4683,10 +4827,25 @@ class AndroidWiringServerTest : WiringServerCase() {
                                     )
                                 }
                                 "b6_workflow_replay" -> {
-                                    WorkflowRunReplaySection(
-                                        run = b6Run1Summary,
-                                        snapshot = b6Run1Snapshot,
-                                        steps = b6Run1Steps.steps,
+                                    WorkflowRunCard(
+                                        run = b6LiveRunCardState,
+                                        canResolve = true,
+                                        isBusy = false,
+                                        scope = MobileScope.MOBILE_STANDARD.wire,
+                                        estopActive = false,
+                                        onApprove = {},
+                                        onReject = {},
+                                        initialExpanded = true,
+                                        onLoadSteps = {
+                                            b6RunCardLoadCalls += 1
+                                            Result.success(
+                                                WorkflowRunStepsDetail(
+                                                    workflowRun = b6LiveRunCardState,
+                                                    snapshot = b6Run1Snapshot,
+                                                    steps = b6Run1Steps.steps,
+                                                ),
+                                            )
+                                        },
                                     )
                                     WorkflowRunReplaySection(
                                         run = b6LegacyRun,
@@ -4968,18 +5127,82 @@ class AndroidWiringServerTest : WiringServerCase() {
         compose.onNodeWithTag("session-error-inline-media-budget").performScrollTo().assertIsDisplayed()
         compose.onNodeWithTag("session-notice-inline_media_omitted").performScrollTo().assertIsDisplayed()
         val tabBounds = compose.onNodeWithText("승인").getUnclippedBoundsInRoot()
-        assertTrue("ChoiceStrip tab height < 48dp: $tabBounds", tabBounds.bottom - tabBounds.top >= 48.dp)
+        assertTrue("ChoiceStrip tab height < 48dp: $tabBounds", tabBounds.bottom - tabBounds.top >= NaraTouchMetrics.touchTarget)
         val segBounds = compose.onNodeWithText("실행 중").getUnclippedBoundsInRoot()
-        assertTrue("SegmentedTab height < 48dp: $segBounds", segBounds.bottom - segBounds.top >= 48.dp)
+        assertTrue("SegmentedTab height < 48dp: $segBounds", segBounds.bottom - segBounds.top >= NaraTouchMetrics.touchTarget)
 
         compose.runOnIdle { batch4Surface = "b6_workflow_replay" }
         compose.waitForIdle()
+        assertEquals(1, b6RunCardLoadCalls)
+        compose.onNodeWithTag("workflow-run-meta-$b6Run1Id").assertIsDisplayed()
+        compose.onNodeWithText("1 / 2 단계", substring = true).assertIsDisplayed()
         captureBatch6Pair("b6-workflow-vn-replay")
         compose.onNodeWithTag("workflow-replay-snapshot-$b6Run1Id").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("v1 당시 구성 기준 (2단계)").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("1. v1-check-step").performScrollTo().assertIsDisplayed()
         compose.onNodeWithTag("workflow-replay-fallback-wf-legacy-no-snapshot").performScrollTo().assertIsDisplayed()
         compose.onAllNodesWithText("v2-only-step", substring = true).assertCountEquals(0)
+        compose.runOnIdle {
+            b6LiveRunCardState = b6LiveRunCardState.copy(
+                completedSteps = 2,
+                status = WorkflowRunStatus.SUCCEEDED,
+                updatedAtEpochMs = 99_999L,
+            )
+        }
+        compose.waitForIdle()
+        assertEquals(2, b6RunCardLoadCalls)
+        compose.onNodeWithText("2 / 2 단계", substring = true).assertIsDisplayed()
+
+        compose.runOnIdle { batch4Surface = "b6_schedules_bot_avatar" }
+        compose.waitForIdle()
+        captureBatch6Pair("b6-schedules-bot-avatar-touch")
+        compose.onNodeWithText("알파 봇").assertIsDisplayed()
+        compose.onAllNodesWithText("현재 호스트 상태(상태 미확인)", substring = true)[0].assertIsDisplayed()
+        val catBounds = compose.onNodeWithText("운영 자동화").performScrollTo().getUnclippedBoundsInRoot()
+        assertTrue("BotCatalog category height < 48dp: $catBounds", catBounds.bottom - catBounds.top >= NaraTouchMetrics.touchTarget)
+
+        compose.runOnIdle { batch4Surface = "b6_room_members_edit" }
+        compose.waitForIdle()
+        compose.onNodeWithContentDescription("멤버 편집").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("그룹 멤버 편집").assertIsDisplayed()
+        compose.onNode(
+            hasText("초기 그룹") and SemanticsMatcher.keyIsDefined(SemanticsActions.SetText),
+        ).performTextReplacement("수정한 그룹 이름")
+        compose.waitForIdle()
+        compose.runOnIdle {
+            b6RoomUiState = b6RoomUiState.copy(
+                room = b6BaseRoom.copy(name = "서버 백그라운드 갱신", turnSeq = 3),
+            )
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("수정한 그룹 이름").assertIsDisplayed()
+        compose.onNodeWithText("변경 사항 저장").performClick()
+        compose.waitForIdle()
+        assertEquals(1, b6RoomSaveAttempts)
+        compose.runOnIdle {
+            b6RoomUiState = b6RoomUiState.copy(
+                isUpdating = false,
+                errorMessage = "다른 기기에서 그룹 설정이 변경됐습니다.",
+            )
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("그룹 멤버 편집").assertIsDisplayed()
+        compose.onNodeWithTag("room-members-edit-error").assertIsDisplayed()
+        compose.onNodeWithText("수정한 그룹 이름").assertIsDisplayed()
+        captureBatch6Pair("b6-room-members-edit-preserve")
+        compose.onNodeWithText("변경 사항 저장").performClick()
+        compose.waitForIdle()
+        assertEquals(2, b6RoomSaveAttempts)
+        compose.runOnIdle {
+            b6RoomUiState = b6RoomUiState.copy(
+                isUpdating = false,
+                errorMessage = null,
+                room = b6BaseRoom.copy(name = "수정한 그룹 이름", turnSeq = 4),
+            )
+        }
+        compose.waitForIdle()
+        compose.onAllNodesWithText("그룹 멤버 편집").assertCountEquals(0)
     }
 
     @Test
@@ -5909,7 +6132,7 @@ class AndroidWiringServerTest : WiringServerCase() {
             toolInput = json.parseToJsonElement("""{"command":"rm -rf ./cache"}"""),
             riskLevel = ToolApprovalRiskLevel.HIGH,
             mobileApprovable = true,
-            actionHash = "hash-b6-n-1",
+            actionHash = "c".repeat(64),
             status = "pending",
             decision = null,
             decisionReason = null,
@@ -5930,7 +6153,7 @@ class AndroidWiringServerTest : WiringServerCase() {
             toolInput = json.parseToJsonElement("{}"),
             riskLevel = ToolApprovalRiskLevel.MEDIUM,
             mobileApprovable = true,
-            actionHash = "hash-b6-n-2",
+            actionHash = "d".repeat(64),
             status = "pending",
             decision = null,
             decisionReason = null,
@@ -5939,6 +6162,60 @@ class AndroidWiringServerTest : WiringServerCase() {
             expiresAt = "2099-01-01T00:00:00Z",
             decidedAt = null,
             consumedAt = null,
+        )
+        val b6NarrowBots = persistentListOf(
+            BotSummary(
+                botId = "bot-b6-n1",
+                slug = "alpha",
+                displayName = "알파 봇",
+                role = "assistant",
+                cardState = CardState.WORKING,
+                characterState = BotCharacterState.WORKING,
+                hueSlot = AgentHueSlot.SLOT_1,
+                policyEpoch = 1,
+                identitySeed = "seed-alpha",
+                stateRaw = "running",
+            ),
+            BotSummary(
+                botId = "bot-b6-n2",
+                slug = "beta",
+                displayName = "베타 봇",
+                role = "reviewer",
+                cardState = CardState.IDLE,
+                characterState = BotCharacterState.IDLE,
+                hueSlot = AgentHueSlot.SLOT_2,
+                policyEpoch = 1,
+                identitySeed = "seed-beta",
+                stateRaw = "idle",
+            ),
+        )
+        val b6NarrowCatalogState = BotCatalogUiState(
+            selectedCategoryId = "all",
+            categories = persistentListOf(
+                BotTemplateCategory("all", "전체"),
+                BotTemplateCategory("ops", "운영 자동화"),
+            ),
+            templates = persistentListOf(
+                BotTemplateSummary(
+                    templateId = "tpl-b6-n1",
+                    packId = "pack-b6",
+                    packVersion = 1,
+                    galleryCategory = "ops",
+                    titleKo = "릴리스 점검 봇",
+                    summaryKo = "배포 전 체크리스트를 점검하고 요약합니다.",
+                    source = "builtin",
+                ),
+            ),
+        )
+        val b6NarrowRoom = RoomSummary(
+            roomId = "room-b6-n-1",
+            name = "수정한 그룹 이름",
+            mode = "round_robin",
+            memberCount = 2,
+            turnSeq = 2,
+            maxHops = 6,
+            chainStatus = "idle",
+            members = listOf("bot-b6-n1", "bot-b6-n2"),
         )
         val b6NarrowDiscovery = ProviderDiscoveryInfo(
             status = "live",
@@ -6068,6 +6345,27 @@ class AndroidWiringServerTest : WiringServerCase() {
                                     onOpenAgents = {},
                                 ),
                             )
+                        } else if (narrowSurface == "b6_narrow_schedules_bot") {
+                            BotCatalogScreen(
+                                state = b6NarrowCatalogState,
+                                installedBots = b6NarrowBots,
+                                scope = MobileScope.MOBILE_STANDARD.wire,
+                                estopActive = false,
+                                hostMode = HostMode.UNKNOWN,
+                                onSelectCategory = {},
+                                onRetry = {},
+                                onOpenBot = {},
+                                onBack = {},
+                            )
+                        } else if (narrowSurface == "b6_narrow_room_edit") {
+                            RoomMembersEditSheet(
+                                room = b6NarrowRoom,
+                                installedBots = b6NarrowBots,
+                                isSaving = false,
+                                errorMessage = "다른 기기에서 그룹 설정이 변경됐습니다.",
+                                onDismiss = {},
+                                onSave = { _, _, _ -> },
+                            )
                         } else {
                             Column(
                                 modifier = Modifier
@@ -6131,7 +6429,7 @@ class AndroidWiringServerTest : WiringServerCase() {
                                                 onSelectEffort = {},
                                                 onBack = {},
                                                 currentProvider = "agy",
-                                                modifier = Modifier.height(620.dp),
+                                                modifier = Modifier.height(AgentFlowComponentSize.composerPanel * 2),
                                             )
                                         }
                                     }
@@ -6302,6 +6600,18 @@ class AndroidWiringServerTest : WiringServerCase() {
         compose.onNodeWithText("승인 대기").assertIsDisplayed()
         compose.onNodeWithText("건너뜀").assertIsDisplayed()
         compose.onNodeWithText("미실행").assertIsDisplayed()
+
+        compose.runOnIdle { narrowSurface = "b6_narrow_schedules_bot" }
+        compose.waitForIdle()
+        captureBatch6NarrowPair("b6-schedules-bot-avatar-touch")
+        compose.onNodeWithText("알파 봇").assertIsDisplayed()
+        compose.onAllNodesWithText("현재 호스트 상태(상태 미확인)", substring = true)[0].assertIsDisplayed()
+
+        compose.runOnIdle { narrowSurface = "b6_narrow_room_edit" }
+        compose.waitForIdle()
+        captureBatch6NarrowPair("b6-room-members-edit-preserve")
+        compose.onNodeWithText("그룹 멤버 편집").assertIsDisplayed()
+        compose.onNodeWithTag("room-members-edit-error").assertIsDisplayed()
     }
 }
 

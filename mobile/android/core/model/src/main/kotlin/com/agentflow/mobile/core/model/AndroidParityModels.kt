@@ -527,7 +527,6 @@ object ParityPermissionPolicy {
         scope: String?,
         approval: SessionToolApproval,
         nowEpochMs: Long?,
-        turnHasNonEmptyPlan: Boolean = false,
     ): Boolean =
         isWritable(scope) &&
             approval.mobileApprovable &&
@@ -535,7 +534,7 @@ object ParityPermissionPolicy {
             approval.status == "pending" &&
             isValidActionHash(approval.actionHash) &&
             !isExpired(approval.expiresAt, nowEpochMs) &&
-            !PlanApprovalGuard.isEmptyPlanApprovalBlocked(approval, turnHasNonEmptyPlan)
+            !PlanApprovalGuard.isEmptyPlanApprovalBlocked(approval)
 
     fun canDenyTool(
         scope: String?,

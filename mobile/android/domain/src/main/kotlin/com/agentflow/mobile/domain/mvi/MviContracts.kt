@@ -590,6 +590,7 @@ sealed interface BotLiveUiIntent {
     @Immutable data class RoutineToggleFailed(val routineId: String, val message: String) : BotLiveUiIntent
     @Immutable data class WorkflowActionStarted(val workflowRunId: String) : BotLiveUiIntent
     @Immutable data class WorkflowUpdated(val updated: WorkflowRunSummary) : BotLiveUiIntent
+    @Immutable data class WorkflowStepsLoaded(val updated: WorkflowRunSummary) : BotLiveUiIntent
     @Immutable data class WorkflowActionFailed(val workflowRunId: String, val message: String) : BotLiveUiIntent
     @Immutable data object BrowserWallResolveStarted : BotLiveUiIntent
     @Immutable data class BrowserWallResolved(val wallKey: String) : BotLiveUiIntent
@@ -764,6 +765,17 @@ object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEff
             is BotLiveUiIntent.WorkflowUpdated -> Reduction(
                 state.copy(
                     busyWorkflowRunIds = (state.busyWorkflowRunIds - intent.updated.workflowRunId).toImmutableSet(),
+                    workflows = state.workflows.map { current ->
+                        if (current.workflowRunId == intent.updated.workflowRunId) {
+                            intent.updated.copy(name = intent.updated.name.ifBlank { current.name })
+                        } else {
+                            current
+                        }
+                    }.toImmutableList(),
+                ),
+            )
+            is BotLiveUiIntent.WorkflowStepsLoaded -> Reduction(
+                state.copy(
                     workflows = state.workflows.map { current ->
                         if (current.workflowRunId == intent.updated.workflowRunId) {
                             intent.updated.copy(name = intent.updated.name.ifBlank { current.name })

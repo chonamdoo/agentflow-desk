@@ -394,6 +394,7 @@ class UpdatesRepositoryImpl @Inject constructor(
 ) : UpdatesRepository {
 
     private val lastProviders = ConcurrentHashMap<String, ProviderDirectory>()
+    private val lastHostModes = ConcurrentHashMap<String, String>()
 
     override suspend fun loadOverview(refresh: Boolean): Result<HostUpdatesOverview> = executeGuarded { host ->
         val scope = host.scope
@@ -438,6 +439,11 @@ class UpdatesRepositoryImpl @Inject constructor(
                     snapshotSucceeded = true
                     providers = mapProviderDirectory(body.providers).also { lastProviders[host.id] = it }
                     hostMode = body.hostMode?.trim()?.takeIf { it.isNotEmpty() }
+                    if (hostMode != null) {
+                        lastHostModes[host.id] = hostMode
+                    } else {
+                        lastHostModes.remove(host.id)
+                    }
                     appSelfUpdateCap = UpdatesMapper.parseCapability(
                         body.capabilities,
                         UpdatesMapper.CAPABILITY_APP_SELF_UPDATE,
@@ -698,6 +704,7 @@ class UpdatesRepositoryImpl @Inject constructor(
             dto = body,
             scope = host.scope,
             appSelfUpdateCapability = CapabilityDecision(CapabilityAvailability.AVAILABLE),
+            hostMode = lastHostModes[host.id],
         )
     }
 
@@ -709,6 +716,7 @@ class UpdatesRepositoryImpl @Inject constructor(
             dto = body,
             scope = host.scope,
             appSelfUpdateCapability = CapabilityDecision(CapabilityAvailability.AVAILABLE),
+            hostMode = lastHostModes[host.id],
         )
     }
 
@@ -720,6 +728,7 @@ class UpdatesRepositoryImpl @Inject constructor(
             dto = body,
             scope = host.scope,
             appSelfUpdateCapability = CapabilityDecision(CapabilityAvailability.AVAILABLE),
+            hostMode = lastHostModes[host.id],
         )
     }
 

@@ -1515,7 +1515,6 @@ data class ProjectSessionDetail(
     val limitState: SessionLimitState? = null,
     val turnTiming: TurnTiming? = null,
     val workTasks: WorkTaskListSnapshot? = null,
-    val nonEmptyPlanTurnIds: kotlinx.collections.immutable.ImmutableSet<String> = kotlinx.collections.immutable.persistentSetOf(),
 )
 
 @Immutable

@@ -141,24 +141,6 @@ interface SessionParityRepository {
         reason: String?,
         nowEpochMs: Long,
     ): Result<SessionToolApproval>
-    suspend fun decideToolApproval(
-        host: HostProfile,
-        sessionId: String,
-        approvalId: String,
-        decision: String,
-        actionHash: String,
-        reason: String?,
-        nowEpochMs: Long,
-        turnHasNonEmptyPlan: Boolean,
-    ): Result<SessionToolApproval> = decideToolApproval(
-        host = host,
-        sessionId = sessionId,
-        approvalId = approvalId,
-        decision = decision,
-        actionHash = actionHash,
-        reason = reason,
-        nowEpochMs = nowEpochMs,
-    )
     suspend fun respondToQuestion(
         host: HostProfile,
         sessionId: String,

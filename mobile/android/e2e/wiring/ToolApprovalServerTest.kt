@@ -141,11 +141,8 @@ class ToolApprovalServerTest : WiringServerCase() {
                             nowMs = System.currentTimeMillis(),
                             onRefresh = { approvals.refreshToolApprovals() },
                             onDecide = { approval, decision ->
-                                val turnHasPlan = approval.turnId.isNotBlank() &&
-                                    approval.turnId in state.nonEmptyPlanTurnIds
-                                approvals.decideToolApproval(approval, decision, turnHasNonEmptyPlan = turnHasPlan)
+                                approvals.decideToolApproval(approval, decision)
                             },
-                            nonEmptyPlanTurnIds = state.nonEmptyPlanTurnIds,
                         )
                     },
                 )
@@ -251,7 +248,6 @@ class ToolApprovalServerTest : WiringServerCase() {
                 actionHash = warnedApproval.actionHash,
                 reason = null,
                 nowEpochMs = System.currentTimeMillis(),
-                turnHasNonEmptyPlan = false,
             )
         }
         assertTrue(clientBlockedApprove.isFailure)
@@ -263,6 +259,21 @@ class ToolApprovalServerTest : WiringServerCase() {
             PlanApprovalGuard.EMPTY_PLAN_BLOCKED_REASON_KO,
             clientBlockedApprove.exceptionOrNull()?.message,
         )
+
+        val directEmptyPlanReq = Request.Builder()
+            .url("${phone.host.baseUrl.trimEnd('/')}/api/sessions/$sessionId/tool-approvals/$warnedPlanId/decision")
+            .header("Authorization", "Bearer $token")
+            .post(
+                """{"decision":"approve","actionHash":"$planActionHash"}"""
+                    .toRequestBody("application/json".toMediaType()),
+            )
+            .build()
+        OkHttpClient().newCall(directEmptyPlanReq).execute().use { response ->
+            val raw = response.body?.string().orEmpty()
+            assertEquals(raw, 400, response.code)
+            val body = json.parseToJsonElement(raw).jsonObject
+            assertEquals("empty_plan_approval", body.getValue("error").jsonObject.text("code"))
+        }
 
         assertEquals(
             PlanApprovalGuard.EMPTY_PLAN_BLOCKED_REASON_KO,
@@ -278,10 +289,13 @@ class ToolApprovalServerTest : WiringServerCase() {
                 "VALUES ('$sessionId', 'plan-item-b6-1', 'root', '$planTurnId', 99, 'plan', 'completed', '{\"id\":\"plan-item-b6-1\",\"kind\":\"plan\",\"text\":\"1. 변경 파일 점검 후 반영\"}', '$nowIso', '$nowIso'); " +
                 "UPDATE sessions SET updated_at = '$expIso' WHERE id = '$sessionId';",
         )
-        val freshSessionPhone = Device(token, MobileScope.MOBILE_STANDARD.wire)
-        val reloadedWithPlan = runBlocking { freshSessionPhone.sessions.loadSession(sessionId).getOrThrow() }
-        assertTrue(planTurnId in reloadedWithPlan.nonEmptyPlanTurnIds)
-        assertFalse(PlanApprovalGuard.isEmptyPlanApprovalBlocked(warnedApproval, turnHasNonEmptyPlan = true))
+        assertTrue(PlanApprovalGuard.isEmptyPlanApprovalBlocked(warnedApproval))
+        OkHttpClient().newCall(directEmptyPlanReq).execute().use { response ->
+            val raw = response.body?.string().orEmpty()
+            assertEquals(raw, 400, response.code)
+            val body = json.parseToJsonElement(raw).jsonObject
+            assertEquals("empty_plan_approval", body.getValue("error").jsonObject.text("code"))
+        }
 
         val deniedResult = runBlocking {
             phone.parity.decideToolApproval(
@@ -292,7 +306,6 @@ class ToolApprovalServerTest : WiringServerCase() {
                 actionHash = warnedApproval.actionHash,
                 reason = "빈 계획 거절",
                 nowEpochMs = System.currentTimeMillis(),
-                turnHasNonEmptyPlan = false,
             ).getOrThrow()
         }
         assertEquals("denied", deniedResult.status)
@@ -302,10 +315,10 @@ class ToolApprovalServerTest : WiringServerCase() {
         val validActionHash = "b".repeat(64)
         sqlite(
             "INSERT INTO session_tool_approvals (approval_id, session_id, turn_id, provider, request_id, tool_name, tool_input_json, risk_level, action_hash, status, created_at, expires_at, security_warning) " +
-                "VALUES ('$validWarnId', '$sessionId', '$planTurnId', 'claude', 'req-b6-plan-2', 'ExitPlanMode', '{\"plan\":\"1. 테스트 실행\"}', 'medium', '$validActionHash', 'pending', '$nowIso', '$expIso', '$escapedWarning');",
+                "VALUES ('$validWarnId', '$sessionId', '$planTurnId', 'claude', 'req-b6-plan-2', 'ExitPlanMode', '{\"plan\":\"수정\"}', 'medium', '$validActionHash', 'pending', '$nowIso', '$expIso', '$escapedWarning');",
         )
         val validApproval = stored("pending").single { it.approvalId == validWarnId }
-        assertFalse(PlanApprovalGuard.isEmptyPlanApprovalBlocked(validApproval, turnHasNonEmptyPlan = false))
+        assertFalse(PlanApprovalGuard.isEmptyPlanApprovalBlocked(validApproval))
         val approvedWithWarning = runBlocking {
             phone.parity.decideToolApproval(
                 host = phone.host,
@@ -315,7 +328,6 @@ class ToolApprovalServerTest : WiringServerCase() {
                 actionHash = validApproval.actionHash,
                 reason = null,
                 nowEpochMs = System.currentTimeMillis(),
-                turnHasNonEmptyPlan = false,
             ).getOrThrow()
         }
         assertEquals("approved", approvedWithWarning.status)

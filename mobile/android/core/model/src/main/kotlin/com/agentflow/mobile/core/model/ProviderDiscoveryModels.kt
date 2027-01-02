@@ -49,6 +49,27 @@ data class ProviderDiscoveryNotice(
 object ProviderDiscoveryFormatter {
     private val SAFE_SAMPLE_REGEX = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
+    fun selectFresher(
+        preferred: ProviderDiscoveryInfo?,
+        fallback: ProviderDiscoveryInfo?,
+    ): ProviderDiscoveryInfo? {
+        if (preferred == null) return fallback
+        if (fallback == null) return preferred
+        val preferredTs = parseFetchedAtEpochMs(preferred.fetchedAt)
+        val fallbackTs = parseFetchedAtEpochMs(fallback.fetchedAt)
+        return when {
+            preferredTs != null && fallbackTs != null ->
+                if (fallbackTs > preferredTs) fallback else preferred
+            preferredTs == null && fallbackTs != null -> fallback
+            else -> preferred
+        }
+    }
+
+    private fun parseFetchedAtEpochMs(raw: String?): Long? {
+        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return runCatching { java.time.Instant.parse(trimmed).toEpochMilli() }.getOrNull()
+    }
+
     fun sanitizeSamples(rawSamples: List<String>?): List<String> =
         rawSamples.orEmpty()
             .asSequence()

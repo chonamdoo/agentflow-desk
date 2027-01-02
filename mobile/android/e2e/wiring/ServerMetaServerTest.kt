@@ -199,8 +199,13 @@ class ServerMetaServerTest : WiringServerCase() {
             val providers = runBlocking { phone.snapshots.fetchSnapshot().getOrThrow() }.providers
             assertEquals(true, providers.entry("claude")?.liveTodoStream)
             assertEquals(true, providers.entry("claude")?.liveSubagentStream)
-            assertEquals(false, providers.entry("agy")?.liveSubagentStream)
-            assertEquals("이 AI는 하위 작업을 실시간으로 알려 주지 않아요.", liveStreamNoteKo(providers.entry("agy")))
+            assertEquals(true, providers.entry("agy")?.liveTodoStream)
+            assertEquals(true, providers.entry("agy")?.liveSubagentStream)
+            assertEquals(null, liveStreamNoteKo(providers.entry("agy")))
+            assertEquals(
+                "이 AI는 하위 작업을 실시간으로 알려 주지 않아요.",
+                liveStreamNoteKo(providers.entry("agy")?.copy(liveSubagentStream = false)),
+            )
 
             send(first, "HOLD_TURN")
             await { load(first).turnTiming != null }

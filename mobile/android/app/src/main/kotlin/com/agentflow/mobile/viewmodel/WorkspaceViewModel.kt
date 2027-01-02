@@ -148,9 +148,7 @@ class WorkspaceViewModel @Inject constructor(
     suspend fun flowRunSteps(host: HostProfile, runId: String) = repository.flowRunSteps(host, runId)
     suspend fun providerModelsDiscovery(host: HostProfile): Result<Map<String, ProviderDiscoveryInfo>> =
         repository.providerModelsDiscovery(host).onSuccess { map ->
-            if (map.isNotEmpty()) {
-                mutableProviderDiscovery.update { it + map }
-            }
+            mutableProviderDiscovery.value = map
         }
     suspend fun codingFlows(host: HostProfile, project: String) = repository.codingFlows(host, project)
     suspend fun saveCodingFlow(host: HostProfile, project: String, id: String, yaml: String, expectedSha256: String?) =

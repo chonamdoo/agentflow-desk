@@ -48,6 +48,7 @@ import com.agentflow.mobile.core.model.WorkflowRunSnapshot
 import com.agentflow.mobile.core.model.WorkflowRunStatus
 import com.agentflow.mobile.core.model.WorkflowRunStepsDetail
 import com.agentflow.mobile.core.model.WorkflowRunSummary
+import com.agentflow.mobile.core.model.WorkflowStepDisplayState
 import com.agentflow.mobile.core.model.WorkflowStepExecution
 import com.agentflow.mobile.core.model.WorkflowStepKindRecord
 import com.agentflow.mobile.domain.repository.BotFlow
@@ -111,7 +112,7 @@ internal fun workflowRunProgressLabel(
 
 internal fun workflowStepKindLabelKo(kind: String): String = when (kind.trim().lowercase()) {
     "check" -> "조건 확인"
-    "file" -> "파일 읽기"
+    "file" -> "파일 작업"
     "tabular_query" -> "표 조회"
     "extract" -> "값 추출"
     "connector_read" -> "연결 조회"
@@ -126,6 +127,67 @@ internal fun workflowStepKindLabelKo(kind: String): String = when (kind.trim().l
     else -> kind.trim().ifEmpty { "단계" }
 }
 
+private fun workflowRunSyncKey(run: WorkflowRunSummary): String =
+    "${run.status.name}:${run.completedSteps}:${run.currentStepIndex}:${run.updatedAtEpochMs}:${run.pendingHandoff?.handoffId.orEmpty()}:${run.pendingHandoff?.state.orEmpty()}"
+
+@Composable
+private fun WorkflowReplayStepCard(
+    title: String,
+    subtitle: String,
+    displayState: WorkflowStepDisplayState,
+    detail: String?,
+    testTag: String,
+) {
+    val tokens = AgentFlowTokens.colors
+    val rowShape = RoundedCornerShape(AgentFlowRadius.md)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(rowShape)
+            .background(tokens.s2, rowShape)
+            .border(AgentFlowBorder.hairline, tokens.line, rowShape)
+            .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s2u)
+            .testTag(testTag),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                    color = tokens.fg,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tokens.fg3,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            StatusPill(displayState.labelKo, displayState.tone)
+        }
+        if (detail != null) {
+            Text(
+                text = detail,
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                color = tokens.fg3,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
 @Composable
 internal fun WorkflowRunReplaySection(
     run: WorkflowRunSummary,
@@ -136,7 +198,6 @@ internal fun WorkflowRunReplaySection(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
-    val rowShape = RoundedCornerShape(AgentFlowRadius.md)
     val latestExecutionByStep = remember(steps) {
         buildMap<Int, WorkflowStepExecution> {
             steps.forEach { step -> put(step.stepIndex, step) }
@@ -170,60 +231,22 @@ internal fun WorkflowRunReplaySection(
                 )
                 snapshot.nodes.forEach { node ->
                     val exec = latestExecutionByStep[node.stepIndex]
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(rowShape)
-                            .background(tokens.s2, rowShape)
-                            .border(AgentFlowBorder.hairline, tokens.line, rowShape)
-                            .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s2u)
-                            .testTag("workflow-replay-node-${node.nodeId}"),
-                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
-                            ) {
-                                Text(
-                                    text = "${node.stepIndex + 1}. ${node.displayName}",
-                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                                    color = tokens.fg,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = buildList {
-                                        add(workflowStepKindLabelKo(node.kind))
-                                        node.outputKey?.let { add("출력: $it") }
-                                        if (node.thenNextIndex != null || node.elseNextIndex != null) {
-                                            add("분기 → ${node.thenNextIndex?.plus(1) ?: "-"} / ${node.elseNextIndex?.plus(1) ?: "-"}")
-                                        }
-                                    }.joinToString(" · "),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = tokens.fg3,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            StatusPill(node.displayState.labelKo, node.displayState.tone)
+                    val subtitle = buildList {
+                        add(workflowStepKindLabelKo(node.kind))
+                        node.outputKey?.let { add("출력: $it") }
+                        if (node.thenNextIndex != null || node.elseNextIndex != null) {
+                            add("분기 → ${node.thenNextIndex?.plus(1) ?: "-"} / ${node.elseNextIndex?.plus(1) ?: "-"}")
                         }
-                        val detail = exec?.outputSummary?.takeIf { it.isNotBlank() }
-                            ?: exec?.reasonCode?.takeIf { it.isNotBlank() }
-                        if (detail != null) {
-                            Text(
-                                text = detail,
-                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                                color = tokens.fg3,
-                                maxLines = 3,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
+                    }.joinToString(" · ")
+                    val detail = exec?.outputSummary?.takeIf { it.isNotBlank() }
+                        ?: exec?.reasonCode?.takeIf { it.isNotBlank() }
+                    WorkflowReplayStepCard(
+                        title = "${node.stepIndex + 1}. ${node.displayName}",
+                        subtitle = subtitle,
+                        displayState = node.displayState,
+                        detail = detail,
+                        testTag = "workflow-replay-node-${node.nodeId}",
+                    )
                 }
             }
         } else if (steps.isNotEmpty()) {
@@ -239,52 +262,15 @@ internal fun WorkflowRunReplaySection(
                     color = tokens.fg2,
                 )
                 steps.forEach { step ->
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(rowShape)
-                            .background(tokens.s2, rowShape)
-                            .border(AgentFlowBorder.hairline, tokens.line, rowShape)
-                            .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s2u)
-                            .testTag("workflow-replay-step-${step.stepIndex}-${step.attempt}"),
-                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
-                            ) {
-                                Text(
-                                    text = "${step.stepIndex + 1}. ${step.displayName}",
-                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                                    color = tokens.fg,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = workflowStepKindLabelKo(step.kind),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = tokens.fg3,
-                                )
-                            }
-                            StatusPill(step.displayState.labelKo, step.displayState.tone)
-                        }
-                        val detail = step.outputSummary.takeIf { it.isNotBlank() }
-                            ?: step.reasonCode?.takeIf { it.isNotBlank() }
-                        if (detail != null) {
-                            Text(
-                                text = detail,
-                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                                color = tokens.fg3,
-                                maxLines = 3,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
+                    val detail = step.outputSummary.takeIf { it.isNotBlank() }
+                        ?: step.reasonCode?.takeIf { it.isNotBlank() }
+                    WorkflowReplayStepCard(
+                        title = "${step.stepIndex + 1}. ${step.displayName}",
+                        subtitle = workflowStepKindLabelKo(step.kind),
+                        displayState = step.displayState,
+                        detail = detail,
+                        testTag = "workflow-replay-step-${step.stepIndex}-${step.attempt}",
+                    )
                 }
             }
         } else {
@@ -320,9 +306,44 @@ internal fun FlowBrowser(
     val replayScope = rememberCoroutineScope()
     val expandedRunIds = remember { mutableStateMapOf<String, Boolean>() }
     val replayDetails = remember { mutableStateMapOf<String, Result<WorkflowRunStepsDetail>>() }
+    val replaySyncKeys = remember { mutableStateMapOf<String, String>() }
     val loadingReplayIds = remember { mutableStateMapOf<String, Boolean>() }
+
+    fun fetchReplay(run: WorkflowRunSummary) {
+        if (loadingReplayIds[run.workflowRunId] == true) return
+        val syncKey = workflowRunSyncKey(run)
+        loadingReplayIds[run.workflowRunId] = true
+        replayScope.launch {
+            val result = workspace.flowRunSteps(host, run.workflowRunId)
+            replayDetails[run.workflowRunId] = result
+            if (result.isSuccess) {
+                replaySyncKeys[run.workflowRunId] = syncKey
+            }
+            loadingReplayIds[run.workflowRunId] = false
+        }
+    }
+
+    fun reconcileReplayCache(freshRuns: List<WorkflowRunSummary>) {
+        freshRuns.forEach { fresh ->
+            val id = fresh.workflowRunId
+            val freshKey = workflowRunSyncKey(fresh)
+            val cachedKey = replaySyncKeys[id]
+            if (cachedKey != null && cachedKey != freshKey) {
+                replayDetails.remove(id)
+                replaySyncKeys.remove(id)
+                if (expandedRunIds[id] == true) {
+                    fetchReplay(fresh)
+                }
+            }
+        }
+    }
+
     LaunchedEffect(tab, bot?.botId, retry) {
-        if (tab == "실행 기록") runs = workspace.flowRuns(host)
+        if (tab == "실행 기록") {
+            val loaded = workspace.flowRuns(host)
+            runs = loaded
+            loaded.getOrNull()?.let(::reconcileReplayCache)
+        }
         if (tab == "봇 작업 흐름" && bot != null) flows = workspace.flows(host, bot.botId)
     }
     LaunchedEffect(realtimeEvents, tab, bot?.botId, host) {
@@ -337,7 +358,10 @@ internal fun FlowBrowser(
             if (!relevant) return@collect
             if (tab == "실행 기록") {
                 val next = workspace.flowRuns(host)
-                if (runs?.isSuccess != true || next.isSuccess) runs = next
+                if (runs?.isSuccess != true || next.isSuccess) {
+                    runs = next
+                    next.getOrNull()?.let(::reconcileReplayCache)
+                }
             } else if (tab == "봇 작업 흐름" && bot != null) {
                 val next = workspace.flows(host, bot.botId)
                 if (flows?.isSuccess != true || next.isSuccess) flows = next
@@ -375,6 +399,7 @@ internal fun FlowBrowser(
                         val detailResult = replayDetails[run.workflowRunId]
                         val detail = detailResult?.getOrNull()
                         val loadingReplay = loadingReplayIds[run.workflowRunId] == true
+                        val runSyncKey = workflowRunSyncKey(run)
                         DsCard {
                             Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                                 Row(
@@ -402,12 +427,8 @@ internal fun FlowBrowser(
                                     onClick = {
                                         val nextOpen = !expanded
                                         expandedRunIds[run.workflowRunId] = nextOpen
-                                        if (nextOpen && !loadingReplay && detailResult?.isSuccess != true) {
-                                            loadingReplayIds[run.workflowRunId] = true
-                                            replayScope.launch {
-                                                replayDetails[run.workflowRunId] = workspace.flowRunSteps(host, run.workflowRunId)
-                                                loadingReplayIds[run.workflowRunId] = false
-                                            }
+                                        if (nextOpen && !loadingReplay && (detailResult?.isSuccess != true || replaySyncKeys[run.workflowRunId] != runSyncKey)) {
+                                            fetchReplay(run)
                                         }
                                     },
                                     modifier = Modifier
@@ -416,7 +437,7 @@ internal fun FlowBrowser(
                                 )
                                 if (expanded) {
                                     WorkflowRunReplaySection(
-                                        run = detail?.workflowRun ?: run,
+                                        run = run,
                                         snapshot = detail?.snapshot ?: run.snapshot,
                                         steps = detail?.steps ?: run.steps,
                                         loading = loadingReplay,
