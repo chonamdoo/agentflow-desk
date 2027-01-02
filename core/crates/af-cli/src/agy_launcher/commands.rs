@@ -23,12 +23,107 @@ struct Call {
     command: Option<String>,
     cwd: Option<PathBuf>,
     record: Option<usize>,
-    approved: bool,
-    rejected: bool,
-    started: bool,
-    finished: bool,
-    redacted: bool,
-    invalid: bool,
+    state: CallState,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum CallState {
+    #[default]
+    Pending,
+    Approved,
+    Started,
+    ApprovedStarted,
+    Rejected,
+    RejectedStarted,
+    Finished,
+    Invalid,
+    InvalidLocked,
+    Redacted,
+}
+
+impl CallState {
+    fn mark_invalid(&mut self) {
+        *self = match *self {
+            Self::Redacted => Self::Redacted,
+            Self::Pending | Self::Started | Self::Invalid => Self::Invalid,
+            Self::Approved
+            | Self::ApprovedStarted
+            | Self::Rejected
+            | Self::RejectedStarted
+            | Self::Finished
+            | Self::InvalidLocked => Self::InvalidLocked,
+        };
+    }
+
+    fn mark_invalid_locked(&mut self) {
+        *self = match *self {
+            Self::Redacted => Self::Redacted,
+            _ => Self::InvalidLocked,
+        };
+    }
+
+    fn reject(&mut self) {
+        *self = match *self {
+            Self::Pending => Self::Rejected,
+            Self::Started => Self::RejectedStarted,
+            Self::Rejected => Self::Rejected,
+            Self::RejectedStarted => Self::RejectedStarted,
+            Self::Approved
+            | Self::ApprovedStarted
+            | Self::Finished
+            | Self::Invalid
+            | Self::InvalidLocked => Self::InvalidLocked,
+            Self::Redacted => Self::Redacted,
+        };
+    }
+
+    fn can_bind_approval(self) -> bool {
+        matches!(self, Self::Pending | Self::Started | Self::Invalid)
+    }
+
+    fn approve(&mut self) {
+        *self = match *self {
+            Self::Pending => Self::Approved,
+            Self::Started => Self::ApprovedStarted,
+            Self::Invalid => Self::InvalidLocked,
+            other => other,
+        };
+    }
+
+    fn on_update(&mut self, is_tool_call: bool, bad_name: bool) {
+        if bad_name {
+            self.mark_invalid();
+        }
+        match (*self, is_tool_call) {
+            (Self::Redacted, _) => {}
+            (Self::Finished, _) => self.mark_invalid_locked(),
+            (Self::Pending, true) => *self = Self::Started,
+            (Self::Approved, true) => *self = Self::ApprovedStarted,
+            (Self::Rejected, true) => *self = Self::RejectedStarted,
+            (Self::Started | Self::ApprovedStarted | Self::RejectedStarted, true) => {
+                self.mark_invalid();
+            }
+            (Self::Invalid | Self::InvalidLocked, true) => {}
+            (_, false) => {}
+        }
+    }
+
+    fn finish(&mut self, ok: bool) {
+        *self = match *self {
+            Self::Redacted => Self::Redacted,
+            Self::Pending | Self::Approved | Self::Started | Self::ApprovedStarted if ok => {
+                Self::Finished
+            }
+            _ => Self::InvalidLocked,
+        };
+    }
+
+    fn is_unverified(self) -> bool {
+        !matches!(
+            self,
+            Self::Rejected | Self::RejectedStarted | Self::Finished
+        )
+    }
 }
 
 impl CommandStream {
@@ -56,10 +151,7 @@ impl CommandStream {
             return;
         };
         let call = self.calls.entry(id.to_owned()).or_default();
-        if call.approved || call.finished {
-            call.invalid = true;
-        }
-        call.rejected = true;
+        call.state.reject();
     }
 
     pub(super) fn approved(&mut self, params: &Value, req: &PermissionRequest) {
@@ -90,25 +182,23 @@ impl CommandStream {
             Err(()) => false,
         };
         let call = self.calls.entry(id.to_owned()).or_default();
-        if call.approved
-            || call.rejected
-            || call.finished
+        if !call.state.can_bind_approval()
             || !cwd_ok
             || command.is_empty()
             || af_core::secret::secret_shaped(command).is_some()
             || call.command.as_deref().is_some_and(|old| old != command)
         {
-            call.invalid = true;
+            call.state.mark_invalid();
             return;
         }
         if let Ok(Some(path)) = resolved_cwd {
             if call.cwd.as_deref().is_some_and(|old| old != path) {
-                call.invalid = true;
+                call.state.mark_invalid();
                 return;
             }
             call.cwd = Some(path);
         }
-        call.approved = true;
+        call.state.approve();
         call.command = Some(command.to_owned());
     }
 
@@ -182,27 +272,28 @@ impl CommandStream {
             _ => false,
         };
         let call = self.calls.entry(id.to_owned()).or_default();
-        call.invalid |= failed || malformed || update_cwd_invalid;
+        if failed || malformed || update_cwd_invalid {
+            call.state.mark_invalid();
+        }
         if let Some(Ok(Some(path))) = update_cwd {
             if call.cwd.as_deref().is_some_and(|old| old != path) {
-                call.invalid = true;
+                call.state.mark_invalid();
             } else {
                 call.cwd = Some(path);
             }
         }
-        if call.rejected && (update["status"] == "completed" || has_zero) {
-            call.invalid = true;
+        if matches!(call.state, CallState::Rejected | CallState::RejectedStarted)
+            && (update["status"] == "completed" || has_zero)
+        {
+            call.state.mark_invalid_locked();
         }
-        if call.redacted {
+        if call.state == CallState::Redacted {
             return;
         }
-        if call.finished
-            || (call.started && kind == Some("tool_call"))
-            || name.is_some_and(|n| n != "run_command")
-        {
-            call.invalid = true;
-        }
-        call.started |= kind == Some("tool_call");
+        call.state.on_update(
+            kind == Some("tool_call"),
+            name.is_some_and(|n| n != "run_command"),
+        );
         let mut merged = update.clone();
         if input.is_none()
             && let Some(command) = &call.command
@@ -214,18 +305,20 @@ impl CommandStream {
                 if let Some(slot) = call.record {
                     self.records[slot] = None;
                 }
-                call.redacted = true;
+                call.state = CallState::Redacted;
                 self.dropped += 1;
                 self.incomplete = true;
                 return;
             }
             ToolCallMapping::NotCommand => {
-                call.invalid |= update["status"] == "completed";
+                if update["status"] == "completed" {
+                    call.state.mark_invalid();
+                }
                 return;
             }
             ToolCallMapping::Recorded(ev) => {
                 if call.command.as_ref().is_some_and(|old| old != &ev.command) {
-                    call.invalid = true;
+                    call.state.mark_invalid();
                     return;
                 }
                 call.command.get_or_insert_with(|| ev.command.clone());
@@ -237,12 +330,11 @@ impl CommandStream {
             }
         }
         if update["status"] == "completed" {
-            call.finished = true;
-            call.invalid |= call.rejected
-                || !has_zero
-                || !call.record.is_some_and(|slot| {
+            let ok = has_zero
+                && call.record.is_some_and(|slot| {
                     self.records[slot].as_ref().and_then(|ev| ev.exit_code) == Some(0)
                 });
+            call.state.finish(ok);
         }
     }
 
@@ -253,12 +345,7 @@ impl CommandStream {
         if self.failed {
             return AcpExitKind::CommandFailed;
         }
-        if self.incomplete
-            || self
-                .calls
-                .values()
-                .any(|call| call.invalid || (!call.rejected && !call.finished))
-        {
+        if self.incomplete || self.calls.values().any(|call| call.state.is_unverified()) {
             return AcpExitKind::CommandUnverified;
         }
         transport
@@ -266,7 +353,7 @@ impl CommandStream {
 
     pub(super) fn evidence(mut self) -> Vec<StreamCommandEvidence> {
         for call in self.calls.values() {
-            if (call.invalid || call.rejected || !call.finished)
+            if call.state != CallState::Finished
                 && let Some(slot) = call.record
                 && let Some(record) = &mut self.records[slot]
                 && record.exit_code == Some(0)

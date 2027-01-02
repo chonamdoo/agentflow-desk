@@ -1045,16 +1045,17 @@ fn apply_scanned_login_metadata(rec: &mut AttemptRecord, scanned: ScannedLoginLi
         return;
     }
     if let Some(target) = scanned.oauth_redirect {
-        let can_set_listener = rec.assigned_loopback_port.is_none()
-            || rec
-                .assigned_loopback_path
-                .as_deref()
-                .is_none_or(|p| p == "/");
+        let can_set_listener = rec
+            .loopback_listener
+            .as_ref()
+            .is_none_or(|listener| listener.path == "/");
         if can_set_listener {
-            rec.assigned_loopback_port = Some(target.port);
-            rec.assigned_loopback_path = Some(target.path);
+            rec.loopback_listener = Some(LoopbackListener {
+                port: target.port,
+                path: target.path,
+                expected_oauth_state: target.expected_oauth_state,
+            });
             rec.authorization_url = Some(target.authorization_url);
-            rec.expected_oauth_state = target.expected_oauth_state;
         }
     }
     if let Some(url) = scanned.device_verification_url
@@ -1201,6 +1202,19 @@ struct ReapWaitHandle {
     fallback_pgid: Option<u32>,
 }
 
+struct LoopbackListener {
+    port: u16,
+    path: String,
+    expected_oauth_state: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallbackRelayState {
+    Idle,
+    InFlight,
+    Completed,
+}
+
 struct AttemptRecord {
     attempt_id: String,
     account_id: String,
@@ -1215,11 +1229,8 @@ struct AttemptRecord {
     device_user_code: Option<String>,
     device_verification_url: Option<String>,
     authorization_url: Option<String>,
-    assigned_loopback_port: Option<u16>,
-    assigned_loopback_path: Option<String>,
-    expected_oauth_state: Option<String>,
-    callback_relay_in_flight: bool,
-    callback_relay_completed: bool,
+    loopback_listener: Option<LoopbackListener>,
+    callback_relay: CallbackRelayState,
     allow_device_code: bool,
     reason_code: Option<String>,
     message: Option<String>,
@@ -1250,6 +1261,15 @@ impl AttemptRecord {
             message: self.message.clone(),
             deduplicated,
             recheck_required: self.recheck_required,
+        }
+    }
+
+    fn clear_sensitive_prompt_data(&mut self) {
+        self.device_user_code = None;
+        self.device_verification_url = None;
+        self.authorization_url = None;
+        if let Some(listener) = self.loopback_listener.as_mut() {
+            listener.expected_oauth_state = None;
         }
     }
 
@@ -1304,10 +1324,7 @@ impl ManagerInner {
         if !record.transition_to(next_state) {
             return None;
         }
-        record.device_user_code = None;
-        record.device_verification_url = None;
-        record.authorization_url = None;
-        record.expected_oauth_state = None;
+        record.clear_sensitive_prompt_data();
         record.reason_code = reason_code;
         record.message = message;
         record.recheck_required = recheck_required;
@@ -1497,45 +1514,43 @@ impl ProviderLoginSessionManager {
         if rec.state != ProviderLoginAttemptState::AwaitingUser {
             return Err(ProviderLoginError::Conflict("login_session_not_active"));
         }
-        let assigned_port =
-            rec.assigned_loopback_port
-                .filter(|&p| p > 0)
-                .ok_or(ProviderLoginError::Conflict(
-                    "callback_listener_unavailable",
-                ))?;
-        let assigned_path = rec
-            .assigned_loopback_path
-            .as_deref()
-            .filter(|p| is_safe_non_root_callback_path(p))
-            .map(ToOwned::to_owned)
+        let listener = rec
+            .loopback_listener
+            .as_ref()
+            .filter(|l| l.port > 0 && is_safe_non_root_callback_path(&l.path))
             .ok_or(ProviderLoginError::Conflict(
                 "callback_listener_unavailable",
             ))?;
-        if rec.callback_relay_in_flight {
-            return Err(ProviderLoginError::Conflict("callback_relay_in_progress"));
+        match rec.callback_relay {
+            CallbackRelayState::InFlight => {
+                return Err(ProviderLoginError::Conflict("callback_relay_in_progress"));
+            }
+            CallbackRelayState::Completed => {
+                return Err(ProviderLoginError::Conflict("callback_already_relayed"));
+            }
+            CallbackRelayState::Idle => {}
         }
-        if rec.callback_relay_completed {
-            return Err(ProviderLoginError::Conflict("callback_already_relayed"));
-        }
-        rec.callback_relay_in_flight = true;
+        rec.callback_relay = CallbackRelayState::InFlight;
         Ok(ActiveLoopbackSession {
             attempt_id: rec.attempt_id.clone(),
             account_id: rec.account_id.clone(),
             owner_session: rec.owner_session.clone(),
             auth_generation: rec.auth_generation,
-            assigned_port,
-            assigned_path,
-            expected_oauth_state: rec.expected_oauth_state.clone(),
+            assigned_port: listener.port,
+            assigned_path: listener.path.clone(),
+            expected_oauth_state: listener.expected_oauth_state.clone(),
         })
     }
 
     pub fn finish_loopback_callback_relay(&self, attempt_id: &str, accepted: bool) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(rec) = inner.attempts.get_mut(attempt_id) {
-            rec.callback_relay_in_flight = false;
-            if accepted {
-                rec.callback_relay_completed = true;
-            }
+            rec.callback_relay = match (rec.callback_relay, accepted) {
+                (_, true) | (CallbackRelayState::Completed, false) => CallbackRelayState::Completed,
+                (CallbackRelayState::Idle | CallbackRelayState::InFlight, false) => {
+                    CallbackRelayState::Idle
+                }
+            };
         }
     }
 
@@ -1670,11 +1685,8 @@ impl ProviderLoginSessionManager {
                             device_user_code: None,
                             device_verification_url: None,
                             authorization_url: None,
-                            assigned_loopback_port: None,
-                            assigned_loopback_path: None,
-                            expected_oauth_state: None,
-                            callback_relay_in_flight: false,
-                            callback_relay_completed: false,
+                            loopback_listener: None,
+                            callback_relay: CallbackRelayState::Idle,
                             allow_device_code: allow_mobile_device_code,
                             reason_code: None,
                             message: None,
@@ -2121,10 +2133,7 @@ impl ProviderLoginSessionManager {
                     if let Some(rec) = guard.attempts.get_mut(&attempt_id)
                         && !rec.state.is_terminal()
                     {
-                        rec.device_user_code = None;
-                        rec.device_verification_url = None;
-                        rec.authorization_url = None;
-                        rec.expected_oauth_state = None;
+                        rec.clear_sensitive_prompt_data();
                     }
                 }
                 reap_login_child(&mut child, pgid, reap_grace).await;
@@ -2158,10 +2167,7 @@ impl ProviderLoginSessionManager {
                     if let Some(rec) = guard.attempts.get_mut(&attempt_id)
                         && !rec.state.is_terminal()
                     {
-                        rec.device_user_code = None;
-                        rec.device_verification_url = None;
-                        rec.authorization_url = None;
-                        rec.expected_oauth_state = None;
+                        rec.clear_sensitive_prompt_data();
                     }
                 }
                 reap_login_child(&mut child, pgid, reap_grace).await;
@@ -2259,10 +2265,7 @@ impl ProviderLoginSessionManager {
                     if !rec.transition_to(ProviderLoginAttemptState::Verifying) {
                         return;
                     }
-                    rec.device_user_code = None;
-                    rec.device_verification_url = None;
-                    rec.authorization_url = None;
-                    rec.expected_oauth_state = None;
+                    rec.clear_sensitive_prompt_data();
                 }
 
                 let verification_fut: Pin<

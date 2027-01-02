@@ -514,12 +514,20 @@ enum CachedPrTerminal {
     ClosedUntil(std::time::Instant),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DrainState {
+    #[default]
+    Active,
+    Draining {
+        deadline: Option<Timestamp>,
+    },
+}
+
 struct ProjectWorkerHandle {
     notify: Arc<Notify>,
     force_intake: Arc<AtomicBool>,
     kill_switch: Arc<AtomicBool>,
-    draining: Arc<AtomicBool>,
-    drain_deadline: Arc<Mutex<Option<Timestamp>>>,
+    drain_state: Mutex<DrainState>,
     resume_epoch: Arc<AtomicU64>,
     stop_tx: watch::Sender<bool>,
     pass_lock: Arc<tokio::sync::Mutex<()>>,
@@ -536,8 +544,7 @@ impl ProjectWorkerHandle {
             notify: Arc::new(Notify::new()),
             force_intake: Arc::new(AtomicBool::new(false)),
             kill_switch: Arc::new(AtomicBool::new(false)),
-            draining: Arc::new(AtomicBool::new(false)),
-            drain_deadline: Arc::new(Mutex::new(None)),
+            drain_state: Mutex::new(DrainState::Active),
             resume_epoch: Arc::new(AtomicU64::new(0)),
             stop_tx,
             pass_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -548,15 +555,43 @@ impl ProjectWorkerHandle {
         }
     }
 
-    fn next_drain_wait(&self, now: Timestamp, max_wait: Duration) -> Option<Duration> {
-        if !self.draining.load(Ordering::Acquire) {
-            return None;
+    fn is_draining(&self) -> bool {
+        matches!(
+            *self.drain_state.lock().unwrap_or_else(|p| p.into_inner()),
+            DrainState::Draining { .. }
+        )
+    }
+
+    fn clear_drain(&self) {
+        *self.drain_state.lock().unwrap_or_else(|p| p.into_inner()) = DrainState::Active;
+    }
+
+    fn set_draining(&self, deadline: Option<Timestamp>) {
+        *self.drain_state.lock().unwrap_or_else(|p| p.into_inner()) =
+            DrainState::Draining { deadline };
+    }
+
+    fn set_draining_preserving_deadline(&self) {
+        let mut guard = self.drain_state.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(*guard, DrainState::Active) {
+            *guard = DrainState::Draining { deadline: None };
         }
-        let deadline = *self
-            .drain_deadline
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let deadline = deadline?;
+    }
+
+    fn set_drain_deadline(&self, deadline: Option<Timestamp>) {
+        let mut guard = self.drain_state.lock().unwrap_or_else(|p| p.into_inner());
+        if let DrainState::Draining { deadline: current } = &mut *guard {
+            *current = deadline;
+        }
+    }
+
+    fn next_drain_wait(&self, now: Timestamp, max_wait: Duration) -> Option<Duration> {
+        let DrainState::Draining {
+            deadline: Some(deadline),
+        } = *self.drain_state.lock().unwrap_or_else(|p| p.into_inner())
+        else {
+            return None;
+        };
         let remaining_secs = deadline.saturating_sub(now);
         let wait = if remaining_secs <= 0 {
             MIN_DRAIN_RETRY_WAIT.min(max_wait)
@@ -1054,11 +1089,7 @@ impl FactorySupervisor {
         if let Some(entry) = self.get_project_handle(project_id) {
             entry.kill_switch.store(active, Ordering::Release);
             if active {
-                entry.draining.store(false, Ordering::Release);
-                *entry
-                    .drain_deadline
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner()) = None;
+                entry.clear_drain();
             }
             entry.notify.notify_one();
         }
@@ -1066,12 +1097,10 @@ impl FactorySupervisor {
 
     pub fn set_project_draining(self: &Arc<Self>, project_id: &str, draining: bool) {
         if let Some(entry) = self.get_project_handle(project_id) {
-            entry.draining.store(draining, Ordering::Release);
-            if !draining {
-                *entry
-                    .drain_deadline
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner()) = None;
+            if draining {
+                entry.set_draining_preserving_deadline();
+            } else {
+                entry.clear_drain();
             }
             entry.notify.notify_one();
         }
@@ -1079,10 +1108,7 @@ impl FactorySupervisor {
 
     pub fn set_project_drain_deadline(&self, project_id: &str, deadline: Option<Timestamp>) {
         if let Some(entry) = self.get_project_handle(project_id) {
-            *entry
-                .drain_deadline
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = deadline;
+            entry.set_drain_deadline(deadline);
             entry.notify.notify_one();
         }
     }
@@ -1090,7 +1116,7 @@ impl FactorySupervisor {
     #[cfg(any(test, feature = "test-support"))]
     pub fn is_project_draining(&self, project_id: &str) -> bool {
         self.get_project_handle(project_id)
-            .is_some_and(|entry| entry.draining.load(Ordering::Acquire))
+            .is_some_and(|entry| entry.is_draining())
     }
 
     pub fn mark_project_resumed(&self, project_id: &str) {
@@ -1379,27 +1405,15 @@ impl FactorySupervisor {
         let mut drain_allowed_ids: Option<HashSet<String>> = None;
         if let Some(stop_reason) = loop_state.gate_stop_reason() {
             if clears_drain_on_stop(stop_reason) {
-                entry.draining.store(false, Ordering::Release);
-                *entry
-                    .drain_deadline
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner()) = None;
+                entry.clear_drain();
+            } else if drain_record.is_some() {
+                entry.set_draining(None);
             } else {
-                entry
-                    .draining
-                    .store(drain_record.is_some(), Ordering::Release);
-                *entry
-                    .drain_deadline
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner()) = None;
+                entry.clear_drain();
             }
         } else if let Some(record) = drain_record {
             let deadline_ts = record.deadline_ts();
-            entry.draining.store(true, Ordering::Release);
-            *entry
-                .drain_deadline
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = deadline_ts;
+            entry.set_draining(deadline_ts);
             let pid_drain = project_id.to_string();
             let completion = run_db(&self.db, move |db| {
                 db.complete_project_drain_if_ready(&pid_drain, now)
@@ -1408,31 +1422,19 @@ impl FactorySupervisor {
             .map_err(|err| err.to_string())?;
             match completion {
                 DrainCompletion::NotDraining => {
-                    entry.draining.store(false, Ordering::Release);
-                    *entry
-                        .drain_deadline
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = None;
+                    entry.clear_drain();
                 }
                 DrainCompletion::StillDraining { .. } => {
                     drain_allowed_ids = Some(record.item_ids.into_iter().collect());
                 }
                 DrainCompletion::Stopped { .. } => {
-                    entry.draining.store(false, Ordering::Release);
-                    *entry
-                        .drain_deadline
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = None;
+                    entry.clear_drain();
                     self.abort_completion_checks_if_stopped().await;
                     loop_state.project_kill_switch = true;
                 }
             }
         } else {
-            entry.draining.store(false, Ordering::Release);
-            *entry
-                .drain_deadline
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = None;
+            entry.clear_drain();
         }
 
         if let Some(stop_reason) = loop_state.gate_stop_reason() {
@@ -2392,7 +2394,7 @@ impl FactorySupervisor {
         }
 
         if drain_allowed_ids.is_none()
-            && !entry.draining.load(Ordering::Acquire)
+            && !entry.is_draining()
             && loop_state.effective_pause_reason(&limits).is_none()
             && limits.intake_batch_limit > 0
             && let (Some(repo_ref), Some(viewer), Some(issues)) = (
@@ -2487,7 +2489,7 @@ impl FactorySupervisor {
             Some(&closed_prs),
         );
 
-        if drain_allowed_ids.is_some() || !entry.draining.load(Ordering::Acquire) {
+        if drain_allowed_ids.is_some() || !entry.is_draining() {
             let mut work_ctx = PassWorkCtx {
                 project_id,
                 project: &project,
@@ -2682,7 +2684,7 @@ impl FactorySupervisor {
         resumed_next_loop.insert("workerNotices".to_string(), worker_notices_val.clone());
 
         let mut is_draining = drain_allowed_ids.is_some();
-        if is_draining || entry.draining.load(Ordering::Acquire) {
+        if is_draining || entry.is_draining() {
             let pid_drain = project_id.to_string();
             let drain_now = self.ports.clock.now();
             match run_db(&self.db, move |db| {
@@ -2693,21 +2695,13 @@ impl FactorySupervisor {
             {
                 DrainCompletion::NotDraining => {
                     is_draining = false;
-                    entry.draining.store(false, Ordering::Release);
-                    *entry
-                        .drain_deadline
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = None;
+                    entry.clear_drain();
                 }
                 DrainCompletion::StillDraining { .. } => {
                     is_draining = true;
                 }
                 DrainCompletion::Stopped { expired, .. } => {
-                    entry.draining.store(false, Ordering::Release);
-                    *entry
-                        .drain_deadline
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = None;
+                    entry.clear_drain();
                     loop_state.project_kill_switch = true;
                     if expired {
                         let empty_issues = BTreeMap::new();
@@ -3210,7 +3204,7 @@ impl FactorySupervisor {
             }
         }
         let mut throttled = initial_start_throttled;
-        if ctx.is_draining() || !ctx.entry.draining.load(Ordering::Acquire) {
+        if ctx.is_draining() || !ctx.entry.is_draining() {
             for idx in 0..items.len() {
                 if !ctx.is_drain_allowed_item(&items[idx].id) {
                     continue;
@@ -4987,9 +4981,7 @@ impl FactorySupervisor {
         if let Some(report) = self.mid_pass_stop(ctx).await? {
             return Ok(StartCallResult::Stopped(report));
         }
-        if !ctx.is_drain_allowed_item(&row.id)
-            || (!ctx.is_draining() && ctx.entry.draining.load(Ordering::Acquire))
-        {
+        if !ctx.is_drain_allowed_item(&row.id) || (!ctx.is_draining() && ctx.entry.is_draining()) {
             if matches!(row.state.data, StageData::Building { run: None, .. }) {
                 let _ = self
                     .apply_row_event(
@@ -5043,7 +5035,7 @@ impl FactorySupervisor {
             .await
             .map_err(|e| e.to_string())?;
             if !allowed_during_drain {
-                ctx.entry.draining.store(true, Ordering::Release);
+                ctx.entry.set_draining_preserving_deadline();
                 if matches!(row.state.data, StageData::Building { run: None, .. }) {
                     let _ = self
                         .apply_row_event(
@@ -5058,7 +5050,7 @@ impl FactorySupervisor {
                 return Ok(StartCallResult::StopStartingMore);
             }
             let Some(stop_check) = stop_check else {
-                ctx.entry.draining.store(true, Ordering::Release);
+                ctx.entry.set_draining_preserving_deadline();
                 if matches!(row.state.data, StageData::Building { run: None, .. }) {
                     let _ = self
                         .apply_row_event(
@@ -5391,12 +5383,7 @@ impl FactorySupervisor {
                 );
                 write_safety_loop_fields(&mut resumed_loop, &resumed_loop_state);
                 if clears_drain_on_stop(stop_reason) {
-                    args.entry.draining.store(false, Ordering::Release);
-                    *args
-                        .entry
-                        .drain_deadline
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = None;
+                    args.entry.clear_drain();
                     next_loop.insert("drain".to_string(), Value::Null);
                     resumed_loop.insert("drain".to_string(), Value::Null);
                 }
@@ -5528,7 +5515,7 @@ impl FactorySupervisor {
         resumed_loop.insert("lastError".to_string(), Value::String(err_msg));
         resumed_loop.extend(worker_fields);
 
-        let summary_state = if ctx.entry.draining.load(Ordering::Acquire)
+        let summary_state = if ctx.entry.is_draining()
             && !matches!(phase, LoopPhase::Stopped | LoopPhase::Paused)
         {
             "draining"
