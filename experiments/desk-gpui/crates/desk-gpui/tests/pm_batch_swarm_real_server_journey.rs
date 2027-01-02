@@ -8316,9 +8316,10 @@ pub fn run() {
                 let global_cmds = runtime_batch4
                     .block_on(verify_client.list_global_slash_commands(None))
                     .expect("list global slash commands");
+                assert!(raw_proj_cmds.iter().all(|c| c.name != "batch4-verify"));
                 let filtered_unapproved =
                     crate::thread_pane::slash_commands::filter_slash_commands_by_project_trust(
-                        raw_proj_cmds.clone(),
+                        raw_proj_cmds,
                         Some(&skills_resp),
                         Some(&global_cmds),
                     );
@@ -8348,9 +8349,13 @@ pub fn run() {
                         .iter()
                         .any(|c| c.approval.slug == "batch4-verify" && c.approved)
                 );
+                let approved_cmds = runtime_batch4
+                    .block_on(verify_client.list_project_slash_commands(&proj_a_batch4, None))
+                    .expect("reload commands after approval");
+                assert!(approved_cmds.iter().any(|c| c.name == "batch4-verify"));
                 let filtered_approved =
                     crate::thread_pane::slash_commands::filter_slash_commands_by_project_trust(
-                        raw_proj_cmds.clone(),
+                        approved_cmds,
                         Some(&skills_after),
                         Some(&global_cmds),
                     );
@@ -8388,9 +8393,13 @@ pub fn run() {
                     .expect("modified candidate");
                 assert_ne!(cand_modified.approval.sha256, cand_before.approval.sha256);
                 assert!(!cand_modified.approved);
+                let modified_cmds = runtime_batch4
+                    .block_on(verify_client.list_project_slash_commands(&proj_a_batch4, None))
+                    .expect("reload commands after mutation");
+                assert!(modified_cmds.iter().all(|c| c.name != "batch4-verify"));
                 let filtered_modified =
                     crate::thread_pane::slash_commands::filter_slash_commands_by_project_trust(
-                        raw_proj_cmds,
+                        modified_cmds,
                         Some(&skills_modified),
                         Some(&global_cmds),
                     );

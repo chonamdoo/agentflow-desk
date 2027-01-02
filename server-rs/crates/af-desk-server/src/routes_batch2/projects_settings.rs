@@ -982,9 +982,11 @@ pub async fn handle(
                             ),
                         });
                     };
+                    let resolved_root = crate::session_runner::real_project_folder(&project.path)
+                        .unwrap_or_else(|| PathBuf::from(&project.path));
                     match crate::agent_instructions::project_skill_trust::capture_approval_pins(
                         &project.id,
-                        Path::new(&project.path),
+                        &resolved_root,
                         list,
                         *next_version,
                     ) {

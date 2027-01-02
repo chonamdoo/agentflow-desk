@@ -283,6 +283,16 @@ fn write_fake_provider(provider: &str, script_path: &Path, calls_dir: &Path, mod
                printf '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-c48-1\",\"result\":\"verified src/parser.rs tests passed\",\"usage\":{{\"input_tokens\":40000,\"output_tokens\":120}}}}\\n'\n\
                exit 0\n\
              fi\n\
+             if [ \"$MODE\" = \"normal\" ] || [ \"$MODE\" = \"omit_token_once\" ]; then\n\
+               if [ ! -t 0 ]; then\n\
+                 IFS= read -r STDIN_LINE && printf 'STDIN=%s\\n' \"$STDIN_LINE\" >> \"$CALL_FILE\" || true\n\
+               fi\n\
+             fi\n\
+             if [ \"$MODE\" = \"omit_token_once\" ]; then\n\
+               echo \"normal\" > \"$MODE_FILE\"\n\
+               printf '{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok-no-token-%s\",\"usage\":{{\"input_tokens\":30000,\"output_tokens\":80}}}}\\n' \"$SEQ\"\n\
+               exit 0\n\
+             fi\n\
              printf '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cl-c48-1\",\"result\":\"ok-%s\",\"usage\":{{\"input_tokens\":30000,\"output_tokens\":80}}}}\\n' \"$SEQ\"\n"
         ),
         "codex" => format!(
@@ -780,8 +790,7 @@ async fn run_project_session(
             "provider": provider,
             "role": role,
             "text": "Check the project",
-            "cwd": cwd.display().to_string(),
-            "startMeta": { "pinnedSkills": ["linked-skill"] }
+            "cwd": cwd.display().to_string()
         })),
     )
     .await;
@@ -816,6 +825,73 @@ fn assert_ran_at_real_location(provider: &str, call_file: &Path, real: &Path, li
     );
 }
 
+async fn assert_exposure_failure_blocks_launch(
+    port: u16,
+    provider: &str,
+    project_id: &str,
+    app_link: &Path,
+    srv_root: &Path,
+    calls_dir: &Path,
+) {
+    let call_count = || {
+        fs::read_to_string(calls_dir.join("count"))
+            .unwrap()
+            .trim()
+            .parse::<usize>()
+            .unwrap()
+    };
+    let (blocked_sid, initial) =
+        run_project_session(port, provider, "agent", project_id, app_link).await;
+    assert_eq!(initial["turns"][0]["status"], "completed");
+    let full_log = af_desk_server::agent_instructions::session_skill_receipts_path(
+        &srv_root.join("data"),
+        &blocked_sid,
+    )
+    .with_extension("project-exposures.jsonl");
+    fs::write(&full_log, vec![b' '; 512 * 1024]).expect("fill exposure log");
+    let before = call_count();
+    let url = format!("/api/sessions/{blocked_sid}/messages");
+    let (st, sent) = http_req(
+        port,
+        Method::POST,
+        &url,
+        Some(json!({"text": "/skill:linked-skill fail before launch"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    let failed = wait_for_turns_settled(port, &blocked_sid, 2).await;
+    assert_eq!(failed["turns"][1]["status"], "failed", "{failed}");
+    assert!(
+        failed
+            .to_string()
+            .contains("project_skills_exposure_persist_failed"),
+        "{failed}"
+    );
+    assert_eq!(
+        call_count(),
+        before,
+        "failed persistence must block CLI launch"
+    );
+    fs::remove_file(full_log).unwrap();
+    let (st, sent) = http_req(
+        port,
+        Method::POST,
+        &url,
+        Some(json!({"text": "Continue after failure"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    let recovered = wait_for_turns_settled(port, &blocked_sid, 3).await;
+    assert_eq!(recovered["turns"][2]["status"], "completed", "{recovered}");
+    assert!(
+        !read_captured_turn_text(
+            provider,
+            &calls_dir.join(format!("call-{}.txt", before + 1))
+        )
+        .contains("--resume")
+    );
+}
+
 #[tokio::test]
 async fn linked_project_folders_get_instructions_and_skills_while_links_inside_stay_blocked() {
     let root = fs::canonicalize(unique_temp_dir("linked-project")).expect("canonical root");
@@ -833,7 +909,7 @@ async fn linked_project_folders_get_instructions_and_skills_while_links_inside_s
     }
     let rules = |project: &Path| project.join(".agent-flow/INSTRUCTIONS.md");
     fs::write(rules(&real), "LINKED_PROJECT_RULE_3305\n").expect("project rule");
-    let skill_dir = real.join(".claude/skills/linked-skill");
+    let skill_dir = real.join(".agent-flow/skills/linked-skill");
     fs::create_dir_all(&skill_dir).expect("project skill dir");
     fs::write(
         skill_dir.join("SKILL.md"),
@@ -855,12 +931,12 @@ async fn linked_project_folders_get_instructions_and_skills_while_links_inside_s
     let leaky_link = &leaky_link;
     futures_util::future::join_all(
         [
-            ("claude", true, true),
-            ("codex", true, false),
-            ("agy", false, false),
+            ("claude", true, true, true),
+            ("codex", true, false, false),
+            ("agy", false, false, false),
         ]
         .into_iter()
-        .map(|(provider, runs_pm, rejects_inner_link)| async move {
+        .map(|(provider, runs_pm, rejects_inner_link, omit_token)| async move {
             let srv_root = root.join(format!("srv-{provider}"));
             let calls_dir = srv_root.join("calls");
             fs::create_dir_all(&calls_dir).expect("calls dir");
@@ -893,6 +969,69 @@ async fn linked_project_folders_get_instructions_and_skills_while_links_inside_s
                 project_ids.push(created["project"]["id"].as_str().expect("pid").to_string());
             }
 
+            let (pre_st, pre_cmds) = http_req(
+                srv.port,
+                Method::GET,
+                &format!("/api/projects/{}/commands", project_ids[0]),
+                None,
+            )
+            .await;
+            assert_eq!(pre_st, StatusCode::OK, "{provider}: {pre_cmds}");
+            assert!(
+                !pre_cmds
+                    .as_array()
+                    .expect("commands array")
+                    .iter()
+                    .any(|c| c["name"] == "linked-skill"),
+                "{provider}: unapproved linked-skill must be hidden before approval: {pre_cmds}"
+            );
+            let (cfg_st, cfg_json) = http_req(
+                srv.port,
+                Method::GET,
+                &format!("/api/agent-config/skills?projectId={}", project_ids[0]),
+                None,
+            )
+            .await;
+            assert_eq!(cfg_st, StatusCode::OK, "{provider}: {cfg_json}");
+            let approval = cfg_json["projectTrust"]["candidates"]
+                .as_array()
+                .expect("candidates")
+                .iter()
+                .find(|c| c["approval"]["slug"] == "linked-skill")
+                .expect("linked-skill candidate")["approval"]
+                .clone();
+            let (patch_st, patch_json) = http_req(
+                srv.port,
+                Method::PATCH,
+                "/api/settings",
+                Some(json!({
+                    "projects": {
+                        (&project_ids[0]): {
+                            "approvedSkills": [approval],
+                            "approvedSkillsVersion": 0
+                        }
+                    }
+                })),
+            )
+            .await;
+            assert_eq!(patch_st, StatusCode::OK, "{provider}: {patch_json}");
+            let (post_st, post_cmds) = http_req(
+                srv.port,
+                Method::GET,
+                &format!("/api/projects/{}/commands", project_ids[0]),
+                None,
+            )
+            .await;
+            assert_eq!(post_st, StatusCode::OK, "{provider}: {post_cmds}");
+            assert!(
+                post_cmds
+                    .as_array()
+                    .expect("commands array")
+                    .iter()
+                    .any(|c| c["name"] == "linked-skill"),
+                "{provider}: approved linked-skill must appear in /commands: {post_cmds}"
+            );
+
             let (sid, snap) =
                 run_project_session(srv.port, provider, "agent", &project_ids[0], app_link).await;
             assert_eq!(
@@ -906,19 +1045,24 @@ async fn linked_project_folders_get_instructions_and_skills_while_links_inside_s
                 "{provider}: {first}"
             );
             assert!(
-                first.contains(AUTO_SKILLS_SECTION_HEADER),
+                !first.contains("LINKED_PROJECT_SKILL_3305"),
                 "{provider}: {first}"
             );
-            assert!(
-                first.contains("LINKED_PROJECT_SKILL_3305"),
-                "{provider}: {first}"
-            );
+            let exposure_file = af_desk_server::agent_instructions::session_skill_receipts_path(
+                &srv_root.join("data"),
+                &sid,
+            )
+            .with_extension("project-exposures.jsonl");
+            assert!(!exposure_file.exists());
 
+            if omit_token {
+                fs::write(&mode_file, "omit_token_once").expect("set omit_token_once");
+            }
             let (st, sent) = http_req(
                 srv.port,
                 Method::POST,
                 &format!("/api/sessions/{sid}/messages"),
-                Some(json!({ "text": "Continue the check" })),
+                Some(json!({ "text": "/skill:linked-skill Continue the check" })),
             )
             .await;
             assert_eq!(st, StatusCode::OK, "{provider}: {sent}");
@@ -928,6 +1072,91 @@ async fn linked_project_folders_get_instructions_and_skills_while_links_inside_s
                 "{provider}: {snap}"
             );
             assert_ran_at_real_location(provider, &call_file(2), real, app_link);
+            let second_prompt = read_captured_turn_text(provider, &call_file(2));
+            assert!(
+                second_prompt.contains(AUTO_SKILLS_SECTION_HEADER)
+                    && second_prompt.contains("LINKED_PROJECT_SKILL_3305"),
+                "{provider}: {second_prompt}"
+            );
+            assert_eq!(fs::read_to_string(&mode_file).unwrap().trim(), "normal");
+            let second = fs::read_to_string(call_file(2)).expect("second call");
+            match provider {
+                "claude" => assert!(
+                    second.contains("--resume"),
+                    "claude turn 2 before revoke must resume without symlink false reseed: {second}"
+                ),
+                "codex" => assert!(
+                    second.lines().any(|line| line == "resume"),
+                    "codex turn 2 before revoke must resume without symlink false reseed: {second}"
+                ),
+                "agy" => assert!(
+                    second.contains("\"method\":\"session/resume\"")
+                        || second.contains("\"method\":\"session/load\""),
+                    "agy turn 2 before revoke must resume without symlink false reseed: {second}"
+                ),
+                _ => {}
+            }
+
+            let (revoke_st, revoke_json) = http_req(
+                srv.port,
+                Method::PATCH,
+                "/api/settings",
+                Some(json!({
+                    "projects": {
+                        (&project_ids[0]): {
+                            "approvedSkills": [],
+                            "approvedSkillsVersion": 1
+                        }
+                    }
+                })),
+            )
+            .await;
+            assert_eq!(revoke_st, StatusCode::OK, "{provider}: {revoke_json}");
+            let (st, sent) = http_req(
+                srv.port,
+                Method::POST,
+                &format!("/api/sessions/{sid}/messages"),
+                Some(json!({ "text": "Check after revoke" })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{provider}: {sent}");
+            let snap = wait_for_turns_settled(srv.port, &sid, 3).await;
+            assert_eq!(
+                snap["turns"][2]["status"], "completed",
+                "{provider}: {snap}"
+            );
+            assert_ran_at_real_location(provider, &call_file(3), real, app_link);
+            let third = fs::read_to_string(call_file(3)).expect("third call");
+            match provider {
+                "claude" => assert!(
+                    !third.contains("--resume"),
+                    "claude turn 3 after revoke must reseed (even after omitted token): {third}"
+                ),
+                "codex" => assert!(
+                    !third.lines().any(|line| line == "resume"),
+                    "codex turn 3 after revoke must reseed: {third}"
+                ),
+                "agy" => assert!(
+                    third.contains("\"method\":\"session/new\"")
+                        && !third.contains("\"method\":\"session/resume\"")
+                        && !third.contains("\"method\":\"session/load\""),
+                    "agy turn 3 after revoke must reseed: {third}"
+                ),
+                _ => {}
+            }
+
+            if omit_token {
+                let (st, reapproved) = http_req(
+                    srv.port,
+                    Method::PATCH,
+                    "/api/settings",
+                    Some(json!({"projects": {(&project_ids[0]): {
+                        "approvedSkills": [approval], "approvedSkillsVersion": 2
+                    }}})),
+                ).await;
+                assert_eq!(st, StatusCode::OK, "{reapproved}");
+                assert_exposure_failure_blocks_launch(srv.port, provider, &project_ids[0], app_link, &srv_root, &calls_dir).await;
+            }
 
             let before = call_count();
             let (_, snap) =

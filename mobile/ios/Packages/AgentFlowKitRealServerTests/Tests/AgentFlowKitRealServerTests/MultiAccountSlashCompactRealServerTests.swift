@@ -201,10 +201,28 @@ final class MultiAccountSlashCompactRealServerTests: XCTestCase {
             let shared = ComposerDirectoryEntry(name: "load-shared", kind: .skill)
             let command = ComposerDirectoryEntry(name: "ops:project-check", kind: .command)
             let mine: Set = [own, open, shared, command]
+            let before = try await names(.project(project.id), "claude-code")
+            XCTAssertEqual(before.intersection(mine), [command])
+            let url = desk.baseURL.appendingPathComponent("api/agent-config/skills")
+                .appending(queryItems: [URLQueryItem(name: "projectId", value: project.id)])
+            var request = URLRequest(url: url)
+            request.setValue("Bearer \(desk.token)", forHTTPHeaderField: "Authorization")
+            let (data, response) = try await URLSession.shared.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+            let config = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let trust = try XCTUnwrap(config["projectTrust"] as? [String: Any])
+            let candidates = try XCTUnwrap(trust["candidates"] as? [[String: Any]])
+            let approvals = candidates.compactMap { $0["approval"] as? [String: Any] }
+                .filter { ["load-own", "load-open", "load-shared"].contains($0["slug"] as? String ?? "") }
+            XCTAssertEqual(approvals.count, 3)
+            let version = try XCTUnwrap(trust["version"] as? Int)
+            _ = try await desk.call("PATCH", "/api/settings", [
+                "projects": [project.id: ["approvedSkills": approvals, "approvedSkillsVersion": version] as [String: Any]]
+            ])
             for (selected, expected) in [
-                ("claude-code", Set([own, shared, command])),
-                ("codex", Set([open, shared])),
-                ("antigravity", Set([open, shared]))
+                ("claude-code", mine),
+                ("codex", Set([own, open, shared])),
+                ("antigravity", Set([own, open, shared]))
             ] {
                 let listed = try await names(.project(project.id), selected)
                 XCTAssertEqual(listed.intersection(mine), expected, selected)
@@ -218,12 +236,12 @@ final class MultiAccountSlashCompactRealServerTests: XCTestCase {
 
             let session = try await self.startSession(phone, projectId: project.id, prompt: "list")
             let inSession = try await workspace.composerEntries(for: .session(session), slash: true)
-            XCTAssertEqual(Set(inSession).intersection(mine), [own, shared, command])
+            XCTAssertEqual(Set(inSession).intersection(mine), mine)
             let override = UnifiedChatComposer.slashProvider(
                 target: .session(session), selected: "codex", explicit: nil, current: "claude", providers: providers
             )
             let overridden = try await workspace.composerEntries(for: .session(session), slash: true, provider: override)
-            XCTAssertEqual(Set(overridden).intersection(mine), [open, shared])
+            XCTAssertEqual(Set(overridden).intersection(mine), [own, open, shared])
             await assertRefused("지원하지 않는 프로바이더", codes: ["invalid_request"]) {
                 _ = try await workspace.composerEntries(for: .session(session), slash: true, provider: "future-model")
             }
