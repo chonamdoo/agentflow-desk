@@ -241,6 +241,7 @@ import com.agentflow.mobile.ui.components.SessionSchedulesSheet
 import com.agentflow.mobile.ui.components.speechServiceStatusRes
 import com.agentflow.mobile.ui.resolveHostOnline
 import com.agentflow.mobile.ui.resolveSettingsReachable
+import com.agentflow.mobile.ui.shouldSyncPmActiveSession
 import com.agentflow.mobile.ui.screens.AccountFailoverSectionPanel
 import com.agentflow.mobile.ui.screens.AccountFields
 import com.agentflow.mobile.ui.screens.AccountManagementEntry
@@ -4857,6 +4858,56 @@ class AndroidWiringServerTest : WiringServerCase() {
         assertEquals("검수자", nullTitlePage.items[0].title)
         assertEquals("작업", nullTitlePage.items[1].title)
         assertTrue(nullTitlePage.items.none { it.title.contains("raw-key") })
+        assertEquals(
+            "시작 01/02 10:00 · 종료 10:04",
+            SessionOverviewFormatter.formatAgentTimeRange(
+                startedAt = "2027-01-02T10:00:00+09:00",
+                endedAt = "2027-01-02T10:04:00+09:00",
+                zoneId = java.time.ZoneId.of("Asia/Seoul"),
+            ),
+        )
+        assertFalse(
+            shouldSyncPmActiveSession(
+                boundParentSessionId = pmSessionId,
+                expectedParentSessionId = pmSessionId,
+                previewTaskId = "slice-preview",
+                pendingAgentPreviewTask = null,
+            ),
+        )
+        assertFalse(
+            shouldSyncPmActiveSession(
+                boundParentSessionId = pmSessionId,
+                expectedParentSessionId = pmSessionId,
+                previewTaskId = null,
+                pendingAgentPreviewTask = SessionAgentTarget.Task(pmSessionId, "slice-preview"),
+            ),
+        )
+        assertTrue(
+            shouldSyncPmActiveSession(
+                boundParentSessionId = pmSessionId,
+                expectedParentSessionId = pmSessionId,
+                previewTaskId = null,
+                pendingAgentPreviewTask = null,
+            ),
+        )
+        val previewSyncVm = PmWorkTasksViewModel(standardDevice.pmWorkTasks)
+        previewSyncVm.bind(
+            host = standardDevice.host,
+            parentSessionId = pmSessionId,
+            projectId = projectId,
+            available = true,
+            onPmSession = true,
+        )
+        await { previewSyncVm.state.value.parentSessionId == pmSessionId }
+        previewSyncVm.openTask("slice-preview")
+        assertEquals("slice-preview", previewSyncVm.state.value.activeTaskId)
+        if (shouldSyncPmActiveSession(pmSessionId, pmSessionId, "slice-preview", null)) {
+            previewSyncVm.syncActiveSession(pmSessionId)
+        }
+        assertEquals("slice-preview", previewSyncVm.state.value.activeTaskId)
+        previewSyncVm.clearActiveTask()
+        assertNull(previewSyncVm.state.value.activeTaskId)
+        assertNull(previewSyncVm.state.value.activeDetail)
 
         val firstFetchGate = CompletableDeferred<Unit>()
         val firstFetchStarted = CompletableDeferred<Unit>()
@@ -5036,12 +5087,22 @@ class AndroidWiringServerTest : WiringServerCase() {
         offlineOverviewVm.bindSession(
             host = standardDevice.host,
             sessionId = normalSessionId,
+            offline = false,
+            revoked = false,
+            sessionsAgentsAvailable = true,
+        )
+        await { !offlineOverviewVm.state.value.agents.isLoading && offlineOverviewVm.state.value.agents.page != null }
+        offlineOverviewVm.selectAgentsScope(SessionAgentsScope.PAST)
+        offlineOverviewVm.bindSession(
+            host = standardDevice.host,
+            sessionId = normalSessionId,
             offline = true,
             revoked = false,
             sessionsAgentsAvailable = true,
         )
         assertTrue(offlineOverviewVm.state.value.isOffline)
         assertTrue(offlineOverviewVm.state.value.agents.available)
+        assertEquals(SessionAgentsScope.PAST, offlineOverviewVm.state.value.agents.scope)
         assertNull(offlineOverviewVm.state.value.agents.page)
 
         val all32Reasons = listOf(
@@ -5498,6 +5559,14 @@ class AndroidWiringServerTest : WiringServerCase() {
         }
         val narrowAgentsPage = page1.copy(
             scope = SessionAgentsScope.PAST,
+            counts = SessionAgentCounts(
+                done = 49,
+                failed = 1,
+                cancelled = 1,
+                active = 0,
+                past = 51,
+                total = 51,
+            ),
             items = listOf(
                 SessionAgentItem(
                     key = "narrow-task-done",
@@ -5596,8 +5665,8 @@ class AndroidWiringServerTest : WiringServerCase() {
                                     else -> {
                                         if (showOfflineAgentsSheet) {
                                             SessionAgentsSheetBody(
-                                                scope = SessionAgentsScope.ACTIVE,
-                                                page = null,
+                                                scope = SessionAgentsScope.PAST,
+                                                page = page1.copy(scope = SessionAgentsScope.ACTIVE),
                                                 items = emptyList(),
                                                 isLoading = false,
                                                 isLoadingMore = false,
@@ -5695,6 +5764,7 @@ class AndroidWiringServerTest : WiringServerCase() {
         compose.waitForIdle()
         compose.onNodeWithTag("session-agents-unqueried-note").assertIsDisplayed()
         assertTrue(compose.onAllNodesWithText("작업 중인 에이전트가 없어요.").fetchSemanticsNodes().isEmpty())
+        assertTrue(compose.onAllNodesWithText("이전 실행 기록이 없어요.").fetchSemanticsNodes().isEmpty())
         compose.runOnIdle { showOfflineAgentsSheet = false }
         compose.waitForIdle()
 

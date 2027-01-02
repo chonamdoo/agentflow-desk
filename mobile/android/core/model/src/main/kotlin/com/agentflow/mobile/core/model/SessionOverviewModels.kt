@@ -2,7 +2,7 @@ package com.agentflow.mobile.core.model
 
 import androidx.compose.runtime.Immutable
 import java.net.URI
-import java.time.Instant
+import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -758,9 +758,9 @@ object SessionOverviewFormatter {
         zoneId: ZoneId = ZoneId.systemDefault(),
     ): String? {
         val start = startedAt?.trim()?.takeIf { it.isNotEmpty() }
-            ?.let { runCatching { Instant.parse(it).atZone(zoneId) }.getOrNull() }
+            ?.let { runCatching { OffsetDateTime.parse(it).toInstant().atZone(zoneId) }.getOrNull() }
         val end = endedAt?.trim()?.takeIf { it.isNotEmpty() }
-            ?.let { runCatching { Instant.parse(it).atZone(zoneId) }.getOrNull() }
+            ?.let { runCatching { OffsetDateTime.parse(it).toInstant().atZone(zoneId) }.getOrNull() }
         return when {
             start != null && end != null -> {
                 val startText = agentDateTimeFormatter.format(start)

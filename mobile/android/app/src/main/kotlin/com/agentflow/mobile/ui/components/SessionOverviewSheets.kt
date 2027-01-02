@@ -1011,7 +1011,7 @@ internal fun SessionAgentsSheetBody(
                     state = NaraLoadState.LOADING,
                     modifier = Modifier.testTag("session-agents-loading"),
                 )
-            } else if (page == null && items.isEmpty() && errorMessage.isNullOrBlank()) {
+            } else if ((page == null || page.scope != scope) && items.isEmpty() && errorMessage.isNullOrBlank()) {
                 val reason = if (isOffline) {
                     "연결이 끊겨 에이전트 상태를 확인하지 못했어요. 다시 연결되면 새로고침해 주세요."
                 } else {
@@ -1159,7 +1159,7 @@ internal fun SessionAgentsSheetBody(
                 }
             }
 
-            if (page?.nextCursor != null) {
+            if (page != null && page.scope == scope && page.nextCursor != null) {
                 if (items.isNotEmpty()) {
                     Text(
                         text = "${items.size}+건 표시 중 · 다음 페이지가 더 있어요",

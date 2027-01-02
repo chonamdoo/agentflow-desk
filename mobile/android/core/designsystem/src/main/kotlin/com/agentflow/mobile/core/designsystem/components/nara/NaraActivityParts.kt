@@ -423,9 +423,10 @@ fun NaraAgentsSheet(
     onDismissNotice: ((String) -> Unit)? = null,
     sheetId: String = "nara-agents-sheet",
     listTestTag: String = "nara-agents-sheet",
+    initialSelectedId: String? = null,
 ) {
     val tokens = AgentFlowTokens.colors
-    var selectedId by remember(sheetId) { mutableStateOf<String?>(null) }
+    var selectedId by remember(sheetId, initialSelectedId) { mutableStateOf(initialSelectedId) }
     val selectedItem = selectedId?.let { id -> items.firstOrNull { it.id == id } }
     LaunchedEffect(items, selectedId) {
         if (selectedId != null && items.none { it.id == selectedId }) {

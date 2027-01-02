@@ -358,6 +358,7 @@ fun ProjectSessionScreen(
     initialScrollPosition: Pair<Int, Int>? = null,
     onScrollPositionChanged: ((Int, Int) -> Unit)? = null,
     openSubagentsSignal: Int = 0,
+    openSubagentItemId: String? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -577,6 +578,7 @@ fun ProjectSessionScreen(
     val streamNote = liveStreamNoteKo(sessionProvider)
     var todoSheetOpen by rememberSaveable(state.sessionId) { mutableStateOf(false) }
     var subagentSheetOpen by rememberSaveable(state.sessionId) { mutableStateOf(false) }
+    var selectedSubagentId by rememberSaveable(state.sessionId) { mutableStateOf<String?>(null) }
     var infoSheetOpen by rememberSaveable(state.sessionId) { mutableStateOf(false) }
     var canScrollToBottom by remember(state.sessionId) { mutableStateOf(false) }
     var hasNewResponse by remember(state.sessionId) { mutableStateOf(false) }
@@ -584,10 +586,14 @@ fun ProjectSessionScreen(
     LaunchedEffect(state.subagents.items.isEmpty()) {
         if (state.subagents.items.isEmpty()) {
             subagentSheetOpen = false
+            selectedSubagentId = null
         }
     }
     LaunchedEffect(openSubagentsSignal) {
         if (openSubagentsSignal > 0 && state.subagents.items.isNotEmpty()) {
+            selectedSubagentId = openSubagentItemId?.takeIf { id ->
+                state.subagents.items.any { it.itemId == id }
+            }
             subagentSheetOpen = true
         }
     }
@@ -1219,7 +1225,10 @@ fun ProjectSessionScreen(
                 device = overlayDevice,
                 activeAgents = overlayActiveAgents,
                 totalAgents = overlayTotalAgents,
-                onOpenAgents = { subagentSheetOpen = true },
+                onOpenAgents = {
+                    selectedSubagentId = null
+                    subagentSheetOpen = true
+                },
                 canScrollToBottom = canScrollToBottom,
                 hasNewResponse = hasNewResponse,
                 onScrollToBottom = { scrollToBottomAction?.invoke() },
@@ -1318,7 +1327,10 @@ fun ProjectSessionScreen(
                         icon = DsIcons.Spinner,
                         startedAtEpochMs = state.turnStartedAtEpochMs,
                         onClick = if (totalSubagents > 0) {
-                            { subagentSheetOpen = true }
+                            {
+                                selectedSubagentId = null
+                                subagentSheetOpen = true
+                            }
                         } else {
                             null
                         },
@@ -1363,7 +1375,10 @@ fun ProjectSessionScreen(
                             else -> "끝난 작업 포함"
                         },
                         icon = DsIcons.TabBots,
-                        onClick = { subagentSheetOpen = true },
+                        onClick = {
+                            selectedSubagentId = null
+                            subagentSheetOpen = true
+                        },
                     ),
                 )
             }
@@ -2087,11 +2102,15 @@ fun ProjectSessionScreen(
             }
             NaraAgentsSheet(
                 items = agentRows,
-                onDismiss = { subagentSheetOpen = false },
+                onDismiss = {
+                    subagentSheetOpen = false
+                    selectedSubagentId = null
+                },
                 onStopAgent = subagentActions.onStopSubagent,
                 onDismissNotice = subagentActions.onDismissNotice,
                 sheetId = "session-subagents:${state.sessionId}",
                 listTestTag = "session-subagents-sheet",
+                initialSelectedId = selectedSubagentId,
             )
         }
         liveSurfaceOverlaySlot?.invoke()

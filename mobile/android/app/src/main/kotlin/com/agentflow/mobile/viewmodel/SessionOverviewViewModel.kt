@@ -559,7 +559,7 @@ class SessionOverviewViewModel @Inject constructor(
                 agents = prev.agents.copy(
                     scope = scope,
                     items = emptyList(),
-                    page = prev.agents.page?.copy(nextCursor = null),
+                    page = null,
                     errorMessage = null,
                     staleReloadNotice = null,
                 ),
