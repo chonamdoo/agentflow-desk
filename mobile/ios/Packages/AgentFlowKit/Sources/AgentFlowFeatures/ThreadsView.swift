@@ -1748,11 +1748,18 @@ public struct BotLiveRunView: View {
         }
         .onChange(of: requiresRepair) { _, revoked in
             guard revoked else { return }
+            pauseConfirmPresented = false
+            deleteAlertPresented = false
             composerQuotesByBotId.removeAll()
             clearLastSubmission()
             pendingSentBotQuotesByBotId.removeAll()
             activeBotSelectionByMessageId.removeAll()
             keyboardBotMenuMessageId = nil
+        }
+        .onChange(of: Self.shouldDismissPendingBotAlerts(scope: sessionScope, estopActive: estopActive, requiresRepair: requiresRepair)) { _, shouldDismiss in
+            guard shouldDismiss else { return }
+            pauseConfirmPresented = false
+            deleteAlertPresented = false
         }
         .onChange(of: draft) { _, updated in
             guard syncedDraftBotId == botId else { return }
@@ -2646,6 +2653,14 @@ public struct BotLiveRunView: View {
             .alert(UserFacingCopy.pauseThisBotLabel, isPresented: $pauseConfirmPresented) {
                 Button("취소", role: .cancel) {}
                 Button(UserFacingCopy.pauseThisBotConfirmAction) {
+                    guard Self.canMutateBotControl(
+                        scope: sessionScope,
+                        estopActive: estopActive,
+                        requiresRepair: requiresRepair
+                    ) else {
+                        pauseConfirmPresented = false
+                        return
+                    }
                     onToggleBotState?(false)
                 }
                 .accessibilityIdentifier("bot-pause-confirm-button")
@@ -2654,6 +2669,11 @@ public struct BotLiveRunView: View {
             }
             .alert(UserFacingCopy.deleteBotConfirmTitle, isPresented: $deleteAlertPresented) {
                 Button("삭제", role: .destructive) {
+                    guard MobileBotActionGate.canDeleteBot(scope: sessionScope, estopActive: estopActive)
+                        && !requiresRepair else {
+                        deleteAlertPresented = false
+                        return
+                    }
                     onDeleteBot?()
                 }
                 Button("취소", role: .cancel) {}
@@ -2669,6 +2689,14 @@ public struct BotLiveRunView: View {
         requiresRepair: Bool
     ) -> Bool {
         MobileBotActionGate.canToggleBotState(scope: scope, estopActive: estopActive) && !requiresRepair
+    }
+
+    package nonisolated static func shouldDismissPendingBotAlerts(
+        scope: MobileScope?,
+        estopActive: Bool,
+        requiresRepair: Bool
+    ) -> Bool {
+        !canMutateBotControl(scope: scope, estopActive: estopActive, requiresRepair: requiresRepair)
     }
 
     @ViewBuilder

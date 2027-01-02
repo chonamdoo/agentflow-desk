@@ -29,21 +29,38 @@ package enum FirstProjectEmptyGuideCopy {
         return "프로젝트마다 대화와 작업이 따로 모여요."
     }
 
-    package static func canShowActions(canEditWorkspace: Bool, isLoading: Bool) -> Bool {
-        canEditWorkspace && !isLoading
+    package static func isOffline(
+        connectionState: ConnectionState,
+        isHostReachableOnline: Bool = true
+    ) -> Bool {
+        !isHostReachableOnline || connectionState.isHealthOffline
+    }
+
+    package static func canShowActions(
+        canEditWorkspace: Bool,
+        isLoading: Bool,
+        isOffline: Bool = false,
+        hasProjectsStore: Bool = true
+    ) -> Bool {
+        hasProjectsStore && canEditWorkspace && !isLoading && !isOffline
     }
 }
 
 struct FirstProjectEmptyGuide: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isHostReachableOnline) private var isHostReachableOnline
     let connectionState: ConnectionState
     let isLoading: Bool
+    var hasProjectsStore: Bool = true
     let onAddProject: () -> Void
     let onStartWithoutProject: (() -> Void)?
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let isOffline = connectionState.health?.ok == false
+        let isOffline = FirstProjectEmptyGuideCopy.isOffline(
+            connectionState: connectionState,
+            isHostReachableOnline: isHostReachableOnline
+        )
         let isReadonly = connectionState.activeProfile?.scope != .standard
         let subtitle = FirstProjectEmptyGuideCopy.subtitle(
             requiresRepair: connectionState.requiresRepair,
@@ -52,7 +69,9 @@ struct FirstProjectEmptyGuide: View {
         )
         let showActions = FirstProjectEmptyGuideCopy.canShowActions(
             canEditWorkspace: connectionState.canEditWorkspace,
-            isLoading: isLoading
+            isLoading: isLoading,
+            isOffline: isOffline,
+            hasProjectsStore: hasProjectsStore
         )
         VStack(spacing: AgentFlowSpace.u3) {
             Text(FirstProjectEmptyGuideCopy.title)
@@ -95,6 +114,7 @@ public struct EvidenceListView: View {
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     @Environment(\.providerDirectory) private var providers
     @Environment(\.naraLayoutTier) private var layoutTier
+    @Environment(\.isHostReachableOnline) private var isHostReachableOnline
     private let board: BoardStore
     private let projects: ProjectsStore?
     private let connection: ConnectionStore
@@ -205,6 +225,7 @@ public struct EvidenceListView: View {
                     FirstProjectEmptyGuide(
                         connectionState: connection.state,
                         isLoading: projects?.state.isLoading == true,
+                        hasProjectsStore: projects != nil,
                         onAddProject: openAddProjectSheet,
                         onStartWithoutProject: onStartWithoutProject
                     )
@@ -292,7 +313,7 @@ public struct EvidenceListView: View {
 
     private func openAddProjectSheet() {
         searchFocused = false
-        guard connection.state.canEditWorkspace else { return }
+        guard projects != nil, connection.state.canEditWorkspace, isHostReachableOnline else { return }
         if NaraSheetSlotHelper.acquire(id: "evidence-project-chooser", coordinator: sheetCoordinator) {
             chooserStartsAdding = true
             choosing = true
@@ -383,22 +404,20 @@ public struct EvidenceListView: View {
                         .contentShape(Capsule(style: .continuous))
                         .onTapGesture { searchFocused = true }
 
-                        Button {
-                            searchFocused = false
-                            guard connection.state.canEditWorkspace else { return }
-                            if NaraSheetSlotHelper.acquire(id: "evidence-project-chooser", coordinator: sheetCoordinator) {
-                                chooserStartsAdding = true
-                                choosing = true
-                            }
-                        } label: {
+                        let canAddProject = projects != nil
+                            && connection.state.activeProfile != nil
+                            && connection.state.canEditWorkspace
+                            && isHostReachableOnline
+                            && projects?.state.isLoading != true
+                        Button(action: openAddProjectSheet) {
                             Image(systemName: "plus")
                                 .font(.system(size: AgentFlowComponentSize.iconLg, weight: .medium))
-                                .foregroundStyle(connection.state.canEditWorkspace ? palette.fg : palette.fg4)
+                                .foregroundStyle(canAddProject ? palette.fg : palette.fg4)
                                 .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .disabled(projects == nil || connection.state.activeProfile == nil || !connection.state.canEditWorkspace || projects?.state.isLoading == true)
+                        .disabled(!canAddProject)
                         .accessibilityLabel("프로젝트 추가")
                         .accessibilityIdentifier("project-add-button")
                     }
@@ -502,6 +521,7 @@ public struct EvidenceListView: View {
                                     FirstProjectEmptyGuide(
                                         connectionState: connection.state,
                                         isLoading: projects?.state.isLoading == true,
+                                        hasProjectsStore: projects != nil,
                                         onAddProject: openAddProjectSheet,
                                         onStartWithoutProject: onStartWithoutProject
                                     )

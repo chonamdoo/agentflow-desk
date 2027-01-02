@@ -88,9 +88,13 @@ struct WorkspaceDrawer: ViewModifier {
     @State private var pendingQuickAccessAction: HomeQuickAccessAction?
     @State private var pinErrorMessage: String?
 
+    private var effectiveOnline: Bool {
+        isOnline && envIsHostReachableOnline
+    }
+
     func body(content: Content) -> some View {
         let state = orchestrator.state
-        let effectiveOnline = isOnline && envIsHostReachableOnline
+        let canEditOnline = connection.state.canEditWorkspace && effectiveOnline
         content
             .accessibilityHidden(quickAccessPresented)
             .mobileDrawer(isPresented: $quickAccessPresented, onDismiss: executePendingQuickAccess) {
@@ -129,7 +133,7 @@ struct WorkspaceDrawer: ViewModifier {
                             onError: { pinErrorMessage = $0 }
                         )
                     },
-                    canEditWorkspace: connection.state.canEditWorkspace,
+                    canEditWorkspace: canEditOnline,
                     pinErrorMessage: pinErrorMessage,
                     onDismissPinError: { pinErrorMessage = nil },
                     installedVersion: appUpdates?.state.installed.version ?? InstalledAppIdentity.current().version,
@@ -159,7 +163,7 @@ struct WorkspaceDrawer: ViewModifier {
                         quickAccessPresented = false
                         if let onCreateGroup { onCreateGroup() } else { onOpenBots() }
                     },
-                    onAddProject: connection.state.canEditWorkspace && projects != nil ? {
+                    onAddProject: canEditOnline && projects != nil ? {
                         pendingAddProjectAfterQuickAccess = true
                         quickAccessPresented = false
                     } : nil
@@ -345,7 +349,7 @@ struct WorkspaceDrawer: ViewModifier {
         }
         if pendingAddProjectAfterQuickAccess {
             pendingAddProjectAfterQuickAccess = false
-            guard connection.state.canEditWorkspace, projects != nil else { return }
+            guard connection.state.canEditWorkspace, effectiveOnline, projects != nil else { return }
             if sheetCoordinator?.presentSheet(id: "drawer-project-addProject") ?? true {
                 choosingFor = .addProject
             }

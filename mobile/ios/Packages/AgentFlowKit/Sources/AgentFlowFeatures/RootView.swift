@@ -677,7 +677,7 @@ public struct RootView: View {
             onOpenDrawer: { projectDrawerPresented = true },
             onStartWithoutProject: {
                 stores.orchestrator.send(.selectProjectTarget(id: nil, name: nil))
-                router.selectedTab = .home
+                router.startWithoutProject()
             },
             onPair: { router.isPairingPresented = true }
         )
@@ -1490,7 +1490,7 @@ public struct RootView: View {
                     onError: { sidebarPinErrorMessage = $0 }
                 )
             },
-            canEditWorkspace: stores.connection.state.canEditWorkspace,
+            canEditWorkspace: stores.connection.state.canEditWorkspace && isHostReachableOnline,
             pinErrorMessage: sidebarPinErrorMessage,
             onDismissPinError: { sidebarPinErrorMessage = nil },
             installedVersion: stores.appUpdates.state.installed.version,
@@ -1523,8 +1523,9 @@ public struct RootView: View {
                 layoutState.setLeftDrawerOpen(false)
                 openCreateRoom()
             },
-            onAddProject: stores.connection.state.canEditWorkspace ? {
+            onAddProject: stores.connection.state.canEditWorkspace && isHostReachableOnline ? {
                 layoutState.setLeftDrawerOpen(false)
+                guard stores.connection.state.canEditWorkspace, isHostReachableOnline else { return }
                 if router.sheetCoordinator.presentSheet(id: "sidebar-project-addProject") {
                     sidebarChoosingFor = .addProject
                 }
@@ -2110,6 +2111,11 @@ public struct RootView: View {
                     stores.bots.send(.toggleMcpForBot(installId: installId, botId: botId, enabled: enabled))
                 },
                 onToggleBotState: { nextActive in
+                    guard BotLiveRunView.canMutateBotControl(
+                        scope: stores.connection.state.activeProfile?.scope,
+                        estopActive: stores.halt.state.estop.active,
+                        requiresRepair: stores.connection.state.requiresRepair
+                    ) else { return }
                     stores.bots.send(.toggleBotState(botId: botId, active: nextActive))
                 },
                 conversationStops: stores.bots.state.conversationStops,
@@ -2124,6 +2130,10 @@ public struct RootView: View {
                     stores.bots.send(.botConversationTerminal(event))
                 },
                 onDeleteBot: {
+                    guard MobileBotActionGate.canDeleteBot(
+                        scope: stores.connection.state.activeProfile?.scope,
+                        estopActive: stores.halt.state.estop.active
+                    ), !stores.connection.state.requiresRepair else { return }
                     stores.bots.send(.deleteBot(botId: botId))
                 },
                 onToggleRoutine: { routineId, paused in

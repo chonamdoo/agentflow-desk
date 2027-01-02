@@ -987,8 +987,12 @@ extension ConnectionState {
         return Container.shared.liveRepository().workspace(for: activeProfile)
     }
 
+    package var isHealthOffline: Bool {
+        health?.ok == false || (health == nil && !isCheckingHealth && errorMessage != nil)
+    }
+
     var canEditWorkspace: Bool {
-        activeProfile?.scope == .standard && !requiresRepair && health?.ok != false
+        activeProfile?.scope == .standard && !requiresRepair && !isHealthOffline
     }
 }
 

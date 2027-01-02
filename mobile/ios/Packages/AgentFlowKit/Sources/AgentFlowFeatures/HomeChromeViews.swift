@@ -1174,8 +1174,11 @@ struct HomeQuickAccessSheet: View {
                     }
                     if !groups.visibleProjects.isEmpty {
                         HStack(spacing: AgentFlowSpace.u2) {
-                            SectionHeading(text: "프로젝트 · \(groups.visibleProjects.count)개")
-                            Spacer(minLength: 0)
+                            Text("프로젝트 · \(groups.visibleProjects.count)개")
+                                .font(AgentFlowFont.xxs.weight(.semibold))
+                                .foregroundStyle(palette.fg3)
+                                .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
+                                .accessibilityAddTraits(.isHeader)
                             if canEditWorkspace, let onAddProject {
                                 Button(action: onAddProject) {
                                     Image(systemName: "plus")
@@ -1189,6 +1192,7 @@ struct HomeQuickAccessSheet: View {
                                 .accessibilityIdentifier("home-drawer-add-project-btn")
                             }
                         }
+                        .padding(.top, AgentFlowSpace.u1)
                         ForEach(groups.visibleProjects) { project in
                             let projectSessions = groups.sessionsByProjectId[project.id] ?? []
                             VStack(alignment: .leading, spacing: 0) {

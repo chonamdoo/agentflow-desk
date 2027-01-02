@@ -291,18 +291,31 @@ struct SettingsPrivacyView: View {
                 if permissionsExpanded {
                     ForEach(rows) { row in
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                            HStack(spacing: AgentFlowSpace.u2) {
-                                Text(row.label)
-                                    .font(AgentFlowFont.ui.weight(.medium))
-                                    .foregroundStyle(palette.fg)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                Spacer(minLength: AgentFlowSpace.u2)
-                                Text(row.state.labelKo)
-                                    .font(AgentFlowFont.xxs)
-                                    .foregroundStyle(statusColor(row.state, palette: palette))
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
+                            ViewThatFits(in: .horizontal) {
+                                HStack(spacing: AgentFlowSpace.u2) {
+                                    Text(row.label)
+                                        .font(AgentFlowFont.ui.weight(.medium))
+                                        .foregroundStyle(palette.fg)
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                    Spacer(minLength: AgentFlowSpace.u2)
+                                    Text(row.state.labelKo)
+                                        .font(AgentFlowFont.xxs)
+                                        .foregroundStyle(statusColor(row.state, palette: palette))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                                    Text(row.label)
+                                        .font(AgentFlowFont.ui.weight(.medium))
+                                        .foregroundStyle(palette.fg)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Text(row.state.labelKo)
+                                        .font(AgentFlowFont.xxs)
+                                        .foregroundStyle(statusColor(row.state, palette: palette))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             }
                             Text(row.detail)
                                 .font(AgentFlowFont.xxs)
