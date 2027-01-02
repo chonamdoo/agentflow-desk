@@ -85,6 +85,7 @@ public struct RootView: View {
     }
 
     private struct SidebarSheetsModifier: ViewModifier {
+        @Environment(\.isHostReachableOnline) private var isHostReachableOnline
         let router: AppRouter
         let stores: AppStores
         @Binding var choosingFor: SidebarProjectAction?
@@ -142,6 +143,7 @@ public struct RootView: View {
                             }
                         }
                     }
+                    .environment(\.isHostReachableOnline, isHostReachableOnline)
                     .onDisappear {
                         router.sheetCoordinator.dismissSheet(id: "sidebar-project-\(action)")
                     }

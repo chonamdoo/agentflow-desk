@@ -1057,6 +1057,52 @@ final class ProjectsBotsRoomsRealServerTests: XCTestCase {
             )
             XCTAssertFalse(healthyConn.isHealthOffline)
             XCTAssertTrue(healthyConn.canEditWorkspace)
+            XCTAssertTrue(healthyConn.canEditWorkspaceOnline(isHostReachableOnline: true))
+            XCTAssertFalse(healthyConn.canEditWorkspaceOnline(isHostReachableOnline: false))
+            XCTAssertFalse(
+                ProjectChooser.canAddProject(
+                    connectionState: healthyConn,
+                    isHostReachableOnline: false,
+                    isLoading: false
+                )
+            )
+            XCTAssertTrue(
+                ProjectChooser.canAddProject(
+                    connectionState: healthyConn,
+                    isHostReachableOnline: true,
+                    isLoading: false
+                )
+            )
+            XCTAssertFalse(
+                AddProjectForm.canSubmitProjectAdd(
+                    connectionState: healthyConn,
+                    isHostReachableOnline: false
+                )
+            )
+            XCTAssertTrue(
+                AddProjectForm.canSubmitProjectAdd(
+                    connectionState: healthyConn,
+                    isHostReachableOnline: true
+                )
+            )
+            XCTAssertFalse(
+                BriefingView.canOpenProjectChooser(
+                    isConnected: true,
+                    hasProjectsStore: true,
+                    hasSelectableProjects: false,
+                    hasSelectedProject: false,
+                    isHostReachableOnline: false
+                )
+            )
+            XCTAssertTrue(
+                BriefingView.canOpenProjectChooser(
+                    isConnected: true,
+                    hasProjectsStore: true,
+                    hasSelectableProjects: true,
+                    hasSelectedProject: false,
+                    isHostReachableOnline: false
+                )
+            )
             XCTAssertFalse(FirstProjectEmptyGuideCopy.isOffline(connectionState: healthyConn, isHostReachableOnline: true))
             XCTAssertTrue(FirstProjectEmptyGuideCopy.isOffline(connectionState: healthyConn, isHostReachableOnline: false))
 

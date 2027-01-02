@@ -257,6 +257,7 @@ public struct EvidenceListView: View {
                 ) { project in
                     select(project)
                 }
+                .environment(\.isHostReachableOnline, isHostReachableOnline)
             }
         }
         #if os(iOS)

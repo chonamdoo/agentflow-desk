@@ -202,6 +202,7 @@ struct WorkspaceDrawer: ViewModifier {
                     ) { project in
                         if let project { open(action, for: project) }
                     }
+                    .environment(\.isHostReachableOnline, effectiveOnline)
                     .onDisappear {
                         sheetCoordinator?.dismissSheet(id: "drawer-project-\(action)")
                     }
