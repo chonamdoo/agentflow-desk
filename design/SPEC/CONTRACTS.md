@@ -6005,7 +6005,7 @@ Grok은 현재 연결의 취소 메서드와 명시적인 부모 세션 ID를 �
 
 `af-board/1` `runs[]`에 읽기 전용 안정 첨가 필드 `provider_block`(`null` 또는 `{ category, exhausted, retry_at, error_seq }`)을 더했다. `exhausted == true`일 때만 Desk가 `review/<error_seq>.unavailable.json` 1개를 조상 심볼릭 링크 차단·`O_NOFOLLOW`·4096B 상한으로 읽어 `run_blocked` 안내(원장 직접 읽기 금지)를 표시하며, 보관된 대화 INBOX 알림(`§20.3`)도 `provider_block.exhausted == true`를 포함한다. `provider_block.retry_at`은 `decision.retry_after`(정책 백오프 포함)를 쓴다. `plan_slices`는 `baseOid` 생략·`null`·빈 문자열·공백 시 git `HEAD`를 자동 조회하고, `PlanWarnings`에 `reviewer_auth_missing`(`af doctor` `host.reviewer_auth`, `unblock: null`)을 추가했다. 닿는 패키지는 `af-core`, `af-cli`, `af-desk-db-sessions`, `af-desk-server`다.
 
-### 2027-01-01 · MCP 도구 이름에서 점을 없앰 (`§26.3`·`§46.3`·`§54.3`·`§54.5`·`§54.6`, #5043)
+### 2027-01-01 · MCP 도구 이름에서 점을 없앰 (`§26.3`·`§46.3`·`§54.3`·`§54.5`·`§54.6`·`§54.8`, #5043)
 
 agy는 점이 든 도구 이름을 거절한다. 그래서 작업 결과 제출과 할 일 도구를 쓰지 못했다. 도구 14개의 점을 `_`로 바꾸고 이름 규칙을 §54.5에 적었다. 옛 이름의 호출은 첫 배포판 뒤 90일까지 받는다. 도구의 권한, 입력, 출력, 상태 전이는 그대로다. 닿는 패키지는 `af-desk-server`다.
 

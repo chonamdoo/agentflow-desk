@@ -7995,7 +7995,7 @@ async fn post_approval_agy_without_read_only_opt_in_leaves_approval_unconsumed()
         let (status, approved) = fx.approve(&desk, &plan).await;
         assert_eq!(status, StatusCode::OK, "{approved}");
     } else {
-        fx.refuses_unstartable(&desk, &plan).await;
+        fx.refuses_unstartable(&desk, &plan, agy).await;
         db.decide_pm_batch(
             &desk.project_id,
             plan["data"]["plan_id"].as_str().expect("plan id"),

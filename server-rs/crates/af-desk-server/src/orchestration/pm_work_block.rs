@@ -221,13 +221,16 @@ impl<'a> PlanWarnings<'a> {
                     && let Ok(provider) = SupportedProvider::from_id(id)
                 {
                     let name = provider.descriptor().display_name;
-                    warnings.push(warning_json(
+                    let warning = warning_json(
                         PROVIDER_MCP_UNSUPPORTED,
                         &format!(
                             "{name} 작업자는 결과를 제출할 수 없어요. 다른 작업자를 골라 주세요."
                         ),
                         None,
-                    ));
+                    );
+                    if !warnings.contains(&warning) {
+                        warnings.push(warning);
+                    }
                 }
             }
         }
