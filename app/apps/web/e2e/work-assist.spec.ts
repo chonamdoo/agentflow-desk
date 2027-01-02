@@ -155,6 +155,10 @@ test("phone account toggle, worktree overlap notice and risk briefing on the rea
   await expect(briefing).toHaveAttribute("data-risk-tier", "human_required");
   await expect(briefing).toContainText("DB 마이그레이션");
   await expect(briefing).toContainText(".github/workflows/ci.yml");
+  const deleted = briefing.getByRole("listitem").filter({ hasText: "README.md" });
+  await expect(deleted).toContainText("삭제된 파일");
+  await api(page, server, "PATCH", "/settings", { appearance: { language: "en" } });
+  await expect(deleted).toContainText("Deleted file");
 
   expect(pageErrors).toEqual([]);
 });

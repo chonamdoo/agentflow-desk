@@ -26,7 +26,7 @@ export async function startWorkAssistServer(
       const script = join(base, "work-assist-provider.mjs");
       writeFileSync(
         script,
-        `import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+        `import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 const out = (v) => process.stdout.write(JSON.stringify(v) + "\\n");
 if (!process.argv.includes("--version")) {
   out({ type: "thread.started", thread_id: "work-assist-" + process.pid });
@@ -34,11 +34,14 @@ if (!process.argv.includes("--version")) {
     await new Promise((done) => setTimeout(done, 200));
   }
   if (existsSync(${JSON.stringify(editFile)})) {
+    if (!process.cwd().startsWith(${JSON.stringify(`${base}/`)})) throw new Error("Expected a test project");
+    unlinkSync("README.md");
     mkdirSync("migrations", { recursive: true });
     writeFileSync("migrations/0001_init.sql", "create table demo (id integer);\\n");
     mkdirSync(".github/workflows", { recursive: true });
     writeFileSync(".github/workflows/ci.yml", "name: ci\\non: push\\n");
     const changes = [
+      { path: "README.md", kind: "delete", diff: "-# Demo repo" },
       { path: "migrations/0001_init.sql", kind: "add", diff: "+create table demo (id integer);" },
       { path: ".github/workflows/ci.yml", kind: "add", diff: "+name: ci\\n+on: push" },
     ];
