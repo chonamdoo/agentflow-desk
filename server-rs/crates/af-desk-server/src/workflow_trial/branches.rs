@@ -1,15 +1,20 @@
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use af_desk_db::bot_workflows::{
-    MAX_WORKFLOW_STEPS, eval_extract_step, execute_tabular_query_with_deadline, handed_input,
-    parallel,
+    MAX_WORKFLOW_STEPS, PARALLEL_STEP_DEADLINE_MS, eval_extract_step,
+    execute_tabular_query_with_deadline, handed_input, parallel,
 };
 use serde_json::{Map, Value};
 use tokio::runtime::Handle;
 
 use super::jstr;
+
+pub(crate) fn deadline() -> Instant {
+    Instant::now() + Duration::from_millis(PARALLEL_STEP_DEADLINE_MS as u64)
+}
 
 pub(crate) struct Completed {
     pub output: Value,
@@ -81,6 +86,10 @@ pub(crate) fn run(
     let mut patch = Map::new();
     let mut cap = 3;
     let mut sessions = Vec::new();
+    let unavailable = || {
+        failed.store(true, Ordering::Release);
+        "parallel_unavailable".to_string()
+    };
     thread::scope(|scope| {
         let mut workers = Vec::new();
         for (lane, steps) in parallel::branches(step).enumerate() {
@@ -88,21 +97,19 @@ pub(crate) fn run(
             workers.push(
                 thread::Builder::new()
                     .spawn_scoped(scope, move || {
-                        let result = branch(lane, steps);
+                        let result = catch_unwind(AssertUnwindSafe(|| branch(lane, steps)))
+                            .unwrap_or_else(|_| Err("parallel_unavailable".into()));
                         if result.is_err() {
                             failed.store(true, Ordering::Release);
                         }
                         result
                     })
-                    .map_err(|_| "parallel_unavailable")?,
+                    .map_err(|_| unavailable())?,
             );
         }
         let mut failure = None;
         for worker in workers {
-            match worker
-                .join()
-                .unwrap_or_else(|_| Err("parallel_unavailable".into()))
-            {
+            match worker.join().unwrap_or_else(|_| Err(unavailable())) {
                 Ok((values, limit, ids)) => {
                     patch.extend(values);
                     cap = cap.min(limit);

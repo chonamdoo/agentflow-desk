@@ -1086,7 +1086,15 @@ impl BotsDb<'_> {
                     .as_deref()
                     .and_then(|s| serde_json::from_str(s).ok())
                     .ok_or_else(|| trial_bad("Trial has no locked spec"))?;
-                let cap = if trial_pins(&row)?.is_null() { STAGE1_WALL_TIMEOUT_MS } else { MODEL_WALL_TIMEOUT_MS };
+                let draft_definition: Value = row
+                    .draft_definition_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .ok_or_else(|| trial_bad("Trial has no draft definition"))?;
+                let steps = draft_definition["steps"].as_array().ok_or_else(|| trial_bad("Missing steps"))?;
+                let initial_state = parse_map(&final_init_str);
+                parallel::check_state(steps, &initial_state)?;
+                let cap = trial_wall_cap(steps);
                 let confirm_wall_ms = locked_spec
                     .pointer("/limits/wallMs")
                     .and_then(Value::as_i64)
@@ -1125,13 +1133,6 @@ impl BotsDb<'_> {
                     None,
                     None,
                 )?;
-                let draft_definition: Value = row
-                    .draft_definition_json
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str(s).ok())
-                    .ok_or_else(|| trial_bad("Trial has no draft definition"))?;
-                let initial_state=parse_map(&final_init_str);
-                parallel::check_state(draft_definition["steps"].as_array().ok_or_else(||trial_bad("Missing steps"))?,&initial_state)?;
                 Ok(TrialConfirmReady {
                     generation: new_gen,
                     draft_definition,

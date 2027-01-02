@@ -29,6 +29,7 @@ pub mod parallel;
 pub use effect_send::{WorkflowSend, approved_send_body, paired_send, send_binding};
 
 pub const MAX_WORKFLOW_STEPS: usize = 64;
+pub const PARALLEL_STEP_DEADLINE_MS: i64 = 300_000;
 pub const MAX_WORKFLOW_SKILLS: usize = 24;
 pub const MAX_TABULAR_INPUT_ROWS: usize = 10_000;
 pub const MAX_TABULAR_INPUT_BYTES: usize = 4_194_304;
@@ -2617,6 +2618,7 @@ impl RunState {
         let def_dl = match k {
             "ask_owner" => 1_800_000,
             "delegate_af" => 3_600_000,
+            "parallel" => PARALLEL_STEP_DEADLINE_MS,
             _ => 300_000,
         };
         let dl = now

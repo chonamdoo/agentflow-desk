@@ -291,7 +291,7 @@ pub fn run_trial(
                 },
                 "parallel" => {
                     let result = branches::run(
-                        idx, step, &state, deadline, || model.check(),
+                        idx, step, &state, deadline.min(branches::deadline()), || model.check(),
                         |id, s, input, left, failed| model.invoke(id, s, input, left, Some(failed)),
                     ).and_then(|run| {
                         let calls = parallel::join(

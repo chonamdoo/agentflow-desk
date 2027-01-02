@@ -611,7 +611,7 @@ pub(super) async fn run_parallel(
             req.step_index as usize,
             &operation,
             &state,
-            std::time::Instant::now() + Duration::from_secs(300),
+            branches::deadline(),
             || check_link_scope(&rt, &req, false),
             |id, step, inputs, remaining, failed| {
                 let session = format!("wf-run-{}-{id}-{}", req.workflow_run_id, req.generation);

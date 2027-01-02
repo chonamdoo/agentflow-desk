@@ -13714,6 +13714,87 @@ mod u18_pr7 {
 }
 
 #[cfg(unix)]
+fn verify_parallel_budget_and_sibling_stop(step: &Value) {
+    use af_desk_server::workflow_trial::{TrialModel, TrialRunInput, run_trial};
+    use std::sync::{OnceLock, atomic::AtomicBool};
+
+    struct Probe {
+        budget: OnceLock<Duration>,
+        stopped: AtomicBool,
+        panic_worker: bool,
+    }
+
+    impl TrialModel for Probe {
+        fn context(&mut self, _: i64, _: &'static str) {}
+        fn assisted(&self) -> bool {
+            false
+        }
+        fn check(&self) -> Result<(), &'static str> {
+            Ok(())
+        }
+        fn invoke(
+            &self,
+            _: usize,
+            step: &Value,
+            _: Value,
+            remaining: Duration,
+            failed: Option<&AtomicBool>,
+        ) -> Result<(Value, String, i64), &'static str> {
+            let limit = Instant::now() + Duration::from_secs(5);
+            if step["outputKey"] == "left" {
+                self.budget.set(remaining).unwrap();
+                let failed = failed.unwrap();
+                while !failed.load(Ordering::Acquire) && Instant::now() < limit {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                self.stopped
+                    .store(failed.load(Ordering::Acquire), Ordering::Release);
+                return Err("parallel_stopped");
+            }
+            while self.budget.get().is_none() && Instant::now() < limit {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if self.panic_worker {
+                panic!("branch panic fixture");
+            }
+            Err("workflow_invalid_output")
+        }
+    }
+    for (wall, expected, panic_worker) in [(600, 300, false), (60, 60, true)] {
+        let probe = Probe {
+            budget: OnceLock::new(),
+            stopped: AtomicBool::new(false),
+            panic_worker,
+        };
+        let input = TrialRunInput {
+            workspace_root: None,
+            protected_login_dirs: Vec::new(),
+            definition: json!({"trigger":{"type":"manual"},"steps":[step]}),
+            locked_spec: json!({"limits":{"wallMs":wall*1000}}),
+            initial_state: Default::default(),
+            stubs: Default::default(),
+        };
+        let output = run_trial(input, &probe, None);
+        let budget = *probe.budget.get().unwrap();
+        assert!(
+            (Duration::from_secs(expected - 5)..=Duration::from_secs(expected)).contains(&budget),
+            "unexpected parallel budget {budget:?}"
+        );
+        assert!(
+            probe.stopped.load(Ordering::Acquire),
+            "sibling missed branch failure"
+        );
+        let reason = if panic_worker {
+            "parallel_unavailable"
+        } else {
+            "workflow_invalid_output"
+        };
+        assert_eq!(output.reason_code.as_deref(), Some(reason));
+        assert!(output.receipt_verdict.is_none());
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn u18_pr8_parallel_atomic_join() {
     let h = TestHarness::start("u18-pr8", HostMode::Normal).await;
@@ -13843,6 +13924,44 @@ async fn u18_pr8_parallel_atomic_join() {
             assert!(records.iter().all(|r| r["status"] != "succeeded"));
         }
     }
+    let (st, pending) = h
+        .req(
+            Method::POST,
+            &trial,
+            Some(json!({
+                "runImmediately":false,
+                "source":{"kind":"definition","steps":steps},
+                "initialState":initial,
+                "lockedSpec":{"schema":1,"allowedToolIds":["data.compute"]}
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{pending}");
+    let pending = &pending["trial"];
+    let id = pending["trialId"].as_str().unwrap();
+    let meta = db.get_workflow_trial_meta(owner, id).unwrap();
+    db.begin_workflow_trial_confirm(
+        owner,
+        id,
+        meta.revision,
+        pending["lockedSpecSha256"].as_str().unwrap(),
+        &meta.tools_sha256,
+        None,
+        None,
+    )
+    .unwrap();
+    let wall: i64 = db
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT deadline_at-updated_at FROM workflow_trials WHERE trial_id=?1",
+                [id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(wall, 25_000);
+    db.cancel_workflow_trial(owner, id, &meta.tools_sha256)
+        .unwrap();
     let fake = h.root.join("join-turn");
     let log = h.root.join("lanes");
     let hold = h.root.join("hold");
@@ -13863,6 +13982,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","result":"{{\"ok\":true}}",
     let turn = |id: &str, key: &str| json!({"kind":"bot_turn","stepName":key,"assigneeBotId":id,"goalPrompt":"Answer ok","inputStateKeys":[],"outputKey":key});
     let mut model = pair(&turn(owner, "left"), &turn(worker, "right"));
     model["branches"][0]["steps"].as_array_mut().unwrap().push(json!({"kind":"extract","stepName":"read","sourceStateKey":"left","pointer":"/ok","valueType":"boolean","outputKey":"answer"}));
+    verify_parallel_budget_and_sibling_stop(&model);
     for lock in [
         json!({"schema":1,"allowedToolIds":["data.compute"]}),
         json!({"schema":1,"allowedToolIds":["data.compute","model.bot_turn"],"forbiddenEffects":["model_call"]}),
@@ -14017,6 +14137,16 @@ async fn u18_pr8_parallel_late_finish_and_recovery() {
             review_payload_sha256: None,
             now_ms: now_millis(),
         };
+        let budget: i64 = db
+            .with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT deadline_at-created_at FROM workflow_handoffs WHERE handoff_id=?1",
+                    [&req.handoff_id],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(budget, 300_000);
         let claimed = db.claim_workflow_model_handoff(&req).unwrap().claim;
         assert!(db.claim_workflow_model_handoff(&req).is_err());
         FinishWorkflowModelHandoffInput {
