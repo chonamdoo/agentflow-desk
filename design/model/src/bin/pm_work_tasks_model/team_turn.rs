@@ -1317,7 +1317,42 @@ fn check_requests(show_trace: bool) {
     );
 }
 
+fn check_team_restart() {
+    let mut checked = 0;
+    for already_pinned in [false, true] {
+        for owner in [false, true] {
+            for active in 0..=4 {
+                let mut old = already_pinned.then_some(0);
+                let mut period = 0;
+                let mut starts = 0;
+                let mut prompt_pending = true;
+                for occupied in [active, 3] {
+                    if occupied == 4 {
+                        assert_eq!((starts, period, old), (0, 0, already_pinned.then_some(0)));
+                        assert!(prompt_pending);
+                        continue;
+                    }
+                    old.get_or_insert(period);
+                    if owner {
+                        period += 1;
+                    }
+                    starts += 1;
+                    prompt_pending = false;
+                    break;
+                }
+                let mut usage = [900_000, 0];
+                usage[old.unwrap()] += 100_000;
+                assert_eq!(usage[period], if owner { 0 } else { 1_000_000 });
+                assert_eq!((starts, prompt_pending), (1, false));
+                checked += 1;
+            }
+        }
+    }
+    println!("team restart: {checked} schedules");
+}
+
 pub(super) fn check(show_trace: bool) {
+    check_team_restart();
     println!("== #4835: 팀이 끝날 때까지 여는 턴 모델 ==");
     let bases = [true, false].map(|by_user| run_one(Mutation::None, by_user));
     for base in &bases {

@@ -96,6 +96,7 @@ D22 작업 세션 도달 가능성: 6 / 6
   DeskClaimsNativeResearchTask -> D22W9
 D22 작업 세션 변이 검출: 10 / 10
 
+team restart: 20 schedules
 == #4835: 팀이 끝날 때까지 여는 턴 모델 ==
 팀 턴 모델  상태 1883544  전이 4130320  반례 0  순환 0
   도달 team_answer_collected
