@@ -3040,7 +3040,10 @@ for line in sys.stdin:
         result = {"protocolVersion":1, "agentCapabilities":{"mcpCapabilities":{"http":True}}}
     elif method == "session/new":
         server = next((s for s in msg["params"]["mcpServers"] if s["name"]=="afdesk_question"), None)
-        result = {"sessionId":"lead"}
+        result = {"sessionId":"lead","modes":{"availableModes":[{"id":"default"},{"id":"plan"}]}}
+    elif method == "session/set_mode":
+        emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"lead",
+            "update":{"sessionUpdate":"current_mode_update","currentModeId":msg["params"]["modeId"]}}})
     elif method == "_x.ai/hooks/list":
         result = {"result":{"hooks":[{"name":"plugin/desk-ask-first/", "matcher":m, "disabled":False}
             for m in ("^Bash$", "^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$")]}}
