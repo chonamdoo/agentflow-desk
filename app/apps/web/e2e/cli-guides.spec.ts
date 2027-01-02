@@ -35,6 +35,7 @@ test("the tools' global instructions go from different to same, and the original
     await expect(page.getByTestId("cli-guide-claude")).toContainText("다름");
     await expect(page.getByTestId("cli-guide-codex")).toContainText("파일 없음");
     await expect(page.getByTestId("cli-guide-agy")).toContainText("확인 못 함");
+    await expect(page.getByTestId("cli-guide-grok")).toContainText("Grok Build");
 
     await guides.getByRole("button", { name: "지침 맞추기" }).click();
     const dialog = page.getByTestId("cli-guides-dialog");

@@ -10,6 +10,7 @@ pub use crate::setup_status::{SetupProbeEnv, find_executable};
 pub use crate::providers::agy::AGY_INSTALL_METHODS;
 pub use crate::providers::claude::CLAUDE_INSTALL_METHODS;
 pub use crate::providers::codex::CODEX_INSTALL_METHODS;
+pub use crate::providers::grok::GROK_INSTALL_METHODS;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliUpdateDescriptor {
